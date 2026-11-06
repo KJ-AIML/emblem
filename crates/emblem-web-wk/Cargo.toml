@@ -9,7 +9,9 @@ publish = false
 
 # ADR-002 (R8): one of the two crates that may hold `unsafe`. Cargo cannot override one lint
 # next to `[lints] workspace = true`, so the workspace tables are repeated here with
-# `unsafe_code = "deny"`. Keep them in step with the root Cargo.toml (gate file).
+# `unsafe_code = "deny"`, plus `undocumented_unsafe_blocks = "deny"` (the clippy twin of the
+# `// SAFETY:` rule). Keep them in step with the root Cargo.toml (gate file); `cargo xtask verify`
+# (gate `unsafe`) fails when the three tables drift.
 [lints.rust]
 unsafe_code = "deny"
 
@@ -22,3 +24,4 @@ unimplemented = "deny"
 unreachable = "deny"
 dbg_macro = "deny"
 as_conversions = "deny"
+undocumented_unsafe_blocks = "deny"

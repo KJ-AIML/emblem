@@ -23,7 +23,7 @@ cargo build --workspace
 cargo test --workspace
 cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
-cargo xtask verify        # the repo's gates; a stub until the gate task lands
+cargo xtask verify        # the repo's gates: layers, purity, unsafe, tests (commands-complete is skipped until Task 12)
 ```
 
 The P0 spike is a standalone project, outside the workspace:

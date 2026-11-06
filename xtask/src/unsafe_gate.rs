@@ -1,0 +1,1132 @@
+//! `unsafe`: where unsafe code may live, how it is justified, and how FFI callbacks are guarded
+//! (ADR-002, R5, R8).
+//!
+//! Four checks:
+//! 1. **Allow-list.** The `unsafe` keyword appears only in the crates of [`UNSAFE_ALLOWED`]
+//!    (`emblem-sys-mac`, `emblem-web-wk`). Any `unsafe` token elsewhere is a violation, the
+//!    `#[unsafe(no_mangle)]` attribute form included.
+//! 2. **`// SAFETY:` comment.** Every `unsafe` block, `unsafe fn`, `unsafe impl`, `unsafe trait`
+//!    and `unsafe extern` block has a plain `//` comment line starting with `SAFETY:` in the
+//!    comment block that ends on the line directly above the `unsafe` keyword. A comment block is
+//!    a run of consecutive comment-only `//` lines, so a justification may take several lines and
+//!    a `///` doc comment may sit above it. A blank line, a line of code, a `/* */` comment or a
+//!    comment on the same line does not count. The attribute form `#[unsafe(...)]` and function
+//!    pointer types (`unsafe extern "C" fn(i32)`) are not unsafe code and need no comment.
+//! 3. **Trampoline guard (R5).** The body of every `extern "<abi>" fn` item (any ABI but
+//!    `"Rust"`) and the closure body of every `RcBlock::new(` starts with the crate's guard call:
+//!    `trampoline::guard(` in `emblem-sys-mac`, `wk::guard(` in `emblem-web-wk` ([`GUARDS`]); a
+//!    leading `crate::` is accepted. Comments before it do not count as a statement. In any other
+//!    crate there is no guard, so an `extern` callback there is a violation: callbacks live in the
+//!    two unsafe crates.
+//! 4. **Lint tables (ruling A).** `unsafe_code` is `forbid` in the root `[workspace.lints.rust]`;
+//!    in the two unsafe crates, `[lints.rust]` is exactly `unsafe_code = "deny"` and
+//!    `[lints.clippy]` is the root `[workspace.lints.clippy]` plus
+//!    `undocumented_unsafe_blocks = "deny"`. Cargo forbids `workspace = true` next to overrides,
+//!    so the crates repeat the table; this check keeps the three in step.
+//!
+//! This is a token scan (`lex`), not a parser. Comments and strings are ignored. Known limits:
+//! - Rule 3 sees `extern ... fn name(...) { ... }` and `RcBlock::new(` only. It does not see
+//!   objc2 `define_class!` methods (`#[unsafe(method(...))]`), `block2::StackBlock`, or a GPUI
+//!   callback closure: those are reviewed by hand, as ADR-002 item 4 asks.
+//! - An `RcBlock::new` whose argument is not a closure literal (`RcBlock::new(handler)`) is
+//!   flagged, because its body cannot be checked here.
+//! - A comment on the closing line of a multi-line string literal can look like a comment-only
+//!   line to rule 2.
+//! - `unsafe` produced by a macro expansion is not seen; the compiler's lints still apply to it.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use crate::lex::{Comment, CommentKind, Lexed, Tok, Token, lex};
+
+/// The crates that may hold `unsafe` (ADR-002 item 2): `(crate, what it is for)`. A new platform
+/// crate joins by an ADR that supersedes the list, in the commit that creates it.
+pub const UNSAFE_ALLOWED: &[(&str, &str)] = &[
+    (
+        "emblem-sys-mac",
+        "NSView hosting in GPUI windows, overlay windows, memory pressure, keychain, Touch ID",
+    ),
+    (
+        "emblem-web-wk",
+        "WKWebView, content rule lists, user scripts",
+    ),
+];
+
+/// The module that holds the FFI guard in each unsafe crate (ADR-002 item 4): L5 crates never
+/// depend on each other, so each has its own, with the same contract.
+pub const GUARDS: &[(&str, &str)] = &[("emblem-sys-mac", "trampoline"), ("emblem-web-wk", "wk")];
+
+/// One crate's sources: every `.rs` file under the crate directory, with its path relative to the
+/// repo root.
+#[derive(Debug, Clone)]
+pub struct CrateSrc {
+    pub name: String,
+    pub files: Vec<(PathBuf, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Violation {
+    UnsafeOutsideAllowList {
+        krate: String,
+        file: PathBuf,
+        line: usize,
+    },
+    MissingSafety {
+        krate: String,
+        file: PathBuf,
+        line: usize,
+        /// `block`, `fn`, `impl`, `trait`, `extern block` or `unsafe`.
+        form: &'static str,
+    },
+    MissingGuard {
+        krate: String,
+        file: PathBuf,
+        line: usize,
+        what: String,
+        /// The guard call the body must start with; `None` where the crate has no guard.
+        expected: Option<String>,
+    },
+    LintDrift {
+        /// A crate name, or `workspace` for the root manifest.
+        krate: String,
+        /// `rust` or `clippy`.
+        table: &'static str,
+        lint: String,
+        expected: Option<String>,
+        found: Option<String>,
+    },
+}
+
+fn show(path: &Path) -> String {
+    crate::slashes(&path.display().to_string())
+}
+
+impl Violation {
+    /// The line of the finding (0 for a lint table, which has no source line).
+    pub fn line(&self) -> usize {
+        match self {
+            Violation::UnsafeOutsideAllowList { line, .. }
+            | Violation::MissingSafety { line, .. }
+            | Violation::MissingGuard { line, .. } => *line,
+            Violation::LintDrift { .. } => 0,
+        }
+    }
+
+    /// One finding: a location, the problem, and a `fix:` hint.
+    pub fn render(&self) -> String {
+        match self {
+            Violation::UnsafeOutsideAllowList { krate, file, line } => format!(
+                "verify[unsafe] FAIL {}:{line}  `unsafe` in {krate}: only {} may hold unsafe code\n  fix: put the call behind a safe function in one of those crates; a new unsafe crate needs an ADR that supersedes ADR-002",
+                show(file),
+                allowed_names()
+            ),
+            Violation::MissingSafety {
+                file, line, form, ..
+            } => format!(
+                "verify[unsafe] FAIL {}:{line}  unsafe {form} without a `// SAFETY:` line directly above it\n  fix: add `// SAFETY: <why this is sound: which invariant holds, and where it is established>` on the line above (ADR-002 item 3)",
+                show(file)
+            ),
+            Violation::MissingGuard {
+                krate,
+                file,
+                line,
+                what,
+                expected,
+            } => match expected {
+                Some(guard) => format!(
+                    "verify[unsafe] FAIL {}:{line}  {what} in {krate}: the body must start with `{guard}`\n  fix: wrap the body in {guard}...); a panic must never unwind across FFI (R5, ADR-002 item 4)",
+                    show(file)
+                ),
+                None => format!(
+                    "verify[unsafe] FAIL {}:{line}  {what} in {krate}: this crate has no FFI guard\n  fix: FFI callbacks live in emblem-sys-mac (trampoline::guard) or emblem-web-wk (wk::guard) (R5, ADR-002 item 4)",
+                    show(file)
+                ),
+            },
+            Violation::LintDrift {
+                krate,
+                table,
+                lint,
+                expected,
+                found,
+            } => {
+                let (file, section) = if krate == "workspace" {
+                    ("Cargo.toml".to_owned(), format!("workspace.lints.{table}"))
+                } else {
+                    (
+                        format!("crates/{krate}/Cargo.toml"),
+                        format!("lints.{table}"),
+                    )
+                };
+                let text = |v: &Option<String>| {
+                    v.as_ref()
+                        .map_or("absent".to_owned(), |v| format!("`{lint} = {v:?}`"))
+                };
+                format!(
+                    "verify[unsafe] FAIL {file}  [{section}] {lint}: expected {}, found {}\n  fix: keep the three lint tables in step (ADR-002 'Mechanics'): the root [workspace.lints] and, in emblem-sys-mac and emblem-web-wk, the same clippy table plus `undocumented_unsafe_blocks = \"deny\"` and `[lints.rust] unsafe_code = \"deny\"`",
+                    text(expected),
+                    text(found)
+                )
+            }
+        }
+    }
+}
+
+fn allowed_names() -> String {
+    UNSAFE_ALLOWED
+        .iter()
+        .map(|(k, _)| *k)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+// ---- source rules --------------------------------------------------------------------------
+
+fn tok_at(toks: &[Token], i: usize) -> Option<&Tok> {
+    toks.get(i).map(|t| &t.tok)
+}
+
+fn is_ident(toks: &[Token], i: usize, name: &str) -> bool {
+    matches!(tok_at(toks, i), Some(Tok::Ident(n)) if n == name)
+}
+
+fn is_punct(toks: &[Token], i: usize, c: char) -> bool {
+    tok_at(toks, i) == Some(&Tok::Punct(c))
+}
+
+/// Check the source rules (1 to 3) over the given crates.
+pub fn check(crates: &[CrateSrc]) -> Vec<Violation> {
+    let mut out = Vec::new();
+    for c in crates {
+        let allowed = UNSAFE_ALLOWED.iter().any(|(k, _)| *k == c.name);
+        for (path, src) in &c.files {
+            let lexed = lex(src);
+            let mut found = unsafe_rules(&c.name, path, &lexed, allowed);
+            found.extend(guard_rules(&c.name, path, &lexed.tokens));
+            found.sort_by_key(Violation::line);
+            found.dedup();
+            out.extend(found);
+        }
+    }
+    out
+}
+
+/// What kind of unsafe code the `unsafe` keyword at `toks[i]` starts, if it needs a SAFETY line.
+fn safety_form(toks: &[Token], i: usize) -> Option<&'static str> {
+    let item_fn =
+        |k: usize| is_ident(toks, k, "fn") && matches!(tok_at(toks, k + 1), Some(Tok::Ident(_)));
+    match tok_at(toks, i + 1) {
+        Some(Tok::Punct('{')) => Some("block"),
+        // `#[unsafe(no_mangle)]`
+        Some(Tok::Punct('(')) => None,
+        Some(Tok::Ident(next)) => match next.as_str() {
+            // `unsafe fn(u8)` is a pointer type
+            "fn" => item_fn(i + 1).then_some("fn"),
+            "impl" => Some("impl"),
+            "trait" => Some("trait"),
+            "extern" => {
+                let k = i + 2 + usize::from(matches!(tok_at(toks, i + 2), Some(Tok::Str(_))));
+                if is_ident(toks, k, "fn") {
+                    item_fn(k).then_some("fn")
+                } else if is_punct(toks, k, '{') {
+                    Some("extern block")
+                } else {
+                    Some("unsafe")
+                }
+            }
+            _ => Some("unsafe"),
+        },
+        _ => Some("unsafe"),
+    }
+}
+
+/// Lines that hold a `//` comment and no code, by line number.
+fn comment_only_lines(lexed: &Lexed) -> HashMap<usize, &Comment> {
+    let code: HashSet<usize> = lexed.tokens.iter().map(|t| t.line).collect();
+    lexed
+        .comments
+        .iter()
+        .filter(|c| c.kind != CommentKind::Block && !code.contains(&c.line))
+        .map(|c| (c.line, c))
+        .collect()
+}
+
+/// Does the comment block that ends on the line above `line` hold a `// SAFETY:` line?
+fn has_safety_above(comment_lines: &HashMap<usize, &Comment>, line: usize) -> bool {
+    let mut l = line;
+    while l > 1 {
+        l -= 1;
+        match comment_lines.get(&l) {
+            Some(c)
+                if c.kind == CommentKind::Line && c.text.trim_start().starts_with("SAFETY:") =>
+            {
+                return true;
+            }
+            Some(_) => {}
+            None => return false,
+        }
+    }
+    false
+}
+
+/// Rules 1 and 2: the allow-list and the SAFETY lines.
+fn unsafe_rules(krate: &str, file: &Path, lexed: &Lexed, allowed: bool) -> Vec<Violation> {
+    let comment_lines = comment_only_lines(lexed);
+    let toks = &lexed.tokens;
+    let mut out = Vec::new();
+    for (i, t) in toks.iter().enumerate() {
+        if !is_ident(toks, i, "unsafe") {
+            continue;
+        }
+        if !allowed {
+            out.push(Violation::UnsafeOutsideAllowList {
+                krate: krate.to_owned(),
+                file: file.to_path_buf(),
+                line: t.line,
+            });
+        } else if let Some(form) = safety_form(toks, i)
+            && !has_safety_above(&comment_lines, t.line)
+        {
+            out.push(Violation::MissingSafety {
+                krate: krate.to_owned(),
+                file: file.to_path_buf(),
+                line: t.line,
+                form,
+            });
+        }
+    }
+    out
+}
+
+/// The index of the `{` that opens the body of the fn whose signature continues at `toks[from]`;
+/// `None` for a declaration (`;` first).
+fn fn_body_start(toks: &[Token], from: usize) -> Option<usize> {
+    let mut depth = 0_usize;
+    for (j, t) in toks.iter().enumerate().skip(from) {
+        match t.tok {
+            Tok::Punct('(' | '[') => depth += 1,
+            Tok::Punct(')' | ']') => depth = depth.saturating_sub(1),
+            Tok::Punct('{') if depth == 0 => return Some(j),
+            Tok::Punct(';') if depth == 0 => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Where the body of the closure that starts at `toks[at]` begins (after a block's `{`), or
+/// `None` if there is no closure literal there.
+fn closure_body_start(toks: &[Token], at: usize) -> Option<usize> {
+    let mut k = at + usize::from(is_ident(toks, at, "move"));
+    if !is_punct(toks, k, '|') {
+        return None;
+    }
+    k += 1;
+    while tok_at(toks, k).is_some() && !is_punct(toks, k, '|') {
+        k += 1;
+    }
+    if !is_punct(toks, k, '|') {
+        return None;
+    }
+    k += 1;
+    // `-> T { ... }`
+    if is_punct(toks, k, '-') && is_punct(toks, k + 1, '>') {
+        while tok_at(toks, k).is_some() && !is_punct(toks, k, '{') {
+            k += 1;
+        }
+    }
+    Some(k + usize::from(is_punct(toks, k, '{')))
+}
+
+/// Does the code at `toks[at]` start with `<guard module>::guard(`?
+fn starts_with_guard(toks: &[Token], at: usize, module: Option<&str>) -> bool {
+    let Some(module) = module else { return false };
+    let k = at
+        + if is_ident(toks, at, "crate") && tok_at(toks, at + 1) == Some(&Tok::PathSep) {
+            2
+        } else {
+            0
+        };
+    is_ident(toks, k, module)
+        && tok_at(toks, k + 1) == Some(&Tok::PathSep)
+        && is_ident(toks, k + 2, "guard")
+        && is_punct(toks, k + 3, '(')
+}
+
+/// Rule 3: the trampoline guard.
+fn guard_rules(krate: &str, file: &Path, toks: &[Token]) -> Vec<Violation> {
+    let module = GUARDS.iter().find(|(k, _)| *k == krate).map(|(_, m)| *m);
+    let expected = module.map(|m| format!("{m}::guard("));
+    let mut out = Vec::new();
+    let mut flag = |line: usize, what: String| {
+        out.push(Violation::MissingGuard {
+            krate: krate.to_owned(),
+            file: file.to_path_buf(),
+            line,
+            what,
+            expected: expected.clone(),
+        });
+    };
+    for (i, t) in toks.iter().enumerate() {
+        if is_ident(toks, i, "extern") {
+            // `extern "C" fn name(...) { body }`; a bare `extern fn` is the C ABI
+            let (abi, k) = match tok_at(toks, i + 1) {
+                Some(Tok::Str(s)) => (s.as_str(), i + 2),
+                _ => ("C", i + 1),
+            };
+            let Some(Tok::Ident(name)) = tok_at(toks, k + 1) else {
+                continue; // a pointer type, an `extern { }` block, `extern crate`
+            };
+            if abi == "Rust" || !is_ident(toks, k, "fn") {
+                continue;
+            }
+            let Some(body) = fn_body_start(toks, k + 2) else {
+                continue;
+            };
+            if !starts_with_guard(toks, body + 1, module) {
+                flag(t.line, format!("extern \"{abi}\" fn {name}"));
+            }
+        } else if is_ident(toks, i, "RcBlock")
+            && tok_at(toks, i + 1) == Some(&Tok::PathSep)
+            && is_ident(toks, i + 2, "new")
+            && is_punct(toks, i + 3, '(')
+        {
+            let ok = closure_body_start(toks, i + 4)
+                .is_some_and(|body| starts_with_guard(toks, body, module));
+            if !ok {
+                flag(t.line, "block2::RcBlock::new closure".to_owned());
+            }
+        }
+    }
+    out
+}
+
+// ---- ruling A: the lint tables -------------------------------------------------------------
+
+/// The `rust` and `clippy` lint tables of one manifest, each lint as its level text.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LintTables {
+    pub rust: BTreeMap<String, String>,
+    pub clippy: BTreeMap<String, String>,
+}
+
+/// A lint's level as text: `deny`, or `deny (priority 1)` for the table form; the sub-table
+/// form `[lints.clippy.x] level = "deny"` reads like the string form.
+fn level_text(v: &toml::Value) -> String {
+    let toml::Value::Table(t) = v else {
+        return match v {
+            toml::Value::String(s) => s.clone(),
+            other => other.to_string(),
+        };
+    };
+    let level = t.get("level").and_then(toml::Value::as_str);
+    let priority = t.get("priority").and_then(toml::Value::as_integer);
+    match (level, priority, t.len()) {
+        (Some(level), None, 1) => level.to_owned(),
+        (Some(level), Some(p), 2) => format!("{level} (priority {p})"),
+        _ => v.to_string(),
+    }
+}
+
+/// Read the lint tables of a manifest: `[workspace.lints.*]` of the root (`workspace`), or
+/// `[lints.*]` of a crate. `[lints] workspace = true` leaves both tables empty.
+pub fn lint_tables(manifest: &str, workspace: bool) -> Result<LintTables, String> {
+    let doc: toml::Table = manifest
+        .parse()
+        .map_err(|e| format!("not valid TOML: {e}"))?;
+    let lints = if workspace {
+        doc.get("workspace").and_then(|w| w.get("lints"))
+    } else {
+        doc.get("lints")
+    };
+    let table = |name: &str| -> BTreeMap<String, String> {
+        lints
+            .and_then(|l| l.get(name))
+            .and_then(toml::Value::as_table)
+            .into_iter()
+            .flatten()
+            .map(|(k, v)| (k.clone(), level_text(v)))
+            .collect()
+    };
+    Ok(LintTables {
+        rust: table("rust"),
+        clippy: table("clippy"),
+    })
+}
+
+fn diff(
+    krate: &str,
+    table: &'static str,
+    want: &BTreeMap<String, String>,
+    got: &BTreeMap<String, String>,
+    out: &mut Vec<Violation>,
+) {
+    let keys: BTreeSet<&String> = want.keys().chain(got.keys()).collect();
+    for key in keys {
+        let (w, g) = (want.get(key), got.get(key));
+        if w != g {
+            out.push(Violation::LintDrift {
+                krate: krate.to_owned(),
+                table,
+                lint: key.clone(),
+                expected: w.cloned(),
+                found: g.cloned(),
+            });
+        }
+    }
+}
+
+/// Rule 4: the root forbids `unsafe_code`; each unsafe crate repeats the root's clippy table plus
+/// `undocumented_unsafe_blocks = "deny"` and sets `unsafe_code = "deny"` as its whole rust table.
+pub fn check_lint_tables(
+    workspace: &LintTables,
+    crates: &[(String, LintTables)],
+) -> Vec<Violation> {
+    let mut out = Vec::new();
+    let forbid = workspace.rust.get("unsafe_code");
+    if forbid.map(String::as_str) != Some("forbid") {
+        out.push(Violation::LintDrift {
+            krate: "workspace".into(),
+            table: "rust",
+            lint: "unsafe_code".into(),
+            expected: Some("forbid".into()),
+            found: forbid.cloned(),
+        });
+    }
+    let want_rust = BTreeMap::from([("unsafe_code".to_owned(), "deny".to_owned())]);
+    let mut want_clippy = workspace.clippy.clone();
+    want_clippy.insert("undocumented_unsafe_blocks".into(), "deny".into());
+    for (name, t) in crates {
+        diff(name, "rust", &want_rust, &t.rust, &mut out);
+        diff(name, "clippy", &want_clippy, &t.clippy, &mut out);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layers;
+
+    fn krate(name: &str, src: &str) -> CrateSrc {
+        CrateSrc {
+            name: name.into(),
+            files: vec![(
+                PathBuf::from(format!("crates/{name}/src/lib.rs")),
+                src.into(),
+            )],
+        }
+    }
+
+    fn mac(src: &str) -> Vec<Violation> {
+        check(&[krate("emblem-sys-mac", src)])
+    }
+
+    fn wk(src: &str) -> Vec<Violation> {
+        check(&[krate("emblem-web-wk", src)])
+    }
+
+    fn lines_of(v: &[Violation]) -> Vec<usize> {
+        v.iter().map(Violation::line).collect()
+    }
+
+    // ---- rule 1: where unsafe may live -----------------------------------------------------
+
+    #[test]
+    fn unsafe_rejects_in_engine() {
+        let src = "fn f() {\n    // SAFETY: a fine reason\n    unsafe { g() };\n}\n";
+        let v = check(&[krate("emblem-engine", src)]);
+        assert!(
+            matches!(&v[..], [Violation::UnsafeOutsideAllowList { krate, line: 3, .. }] if krate == "emblem-engine"),
+            "{v:?}"
+        );
+        let s = v[0].render();
+        assert!(
+            s.starts_with("verify[unsafe] FAIL crates/emblem-engine/src/lib.rs:3  "),
+            "{s}"
+        );
+        assert!(
+            s.contains("emblem-sys-mac") && s.contains("emblem-web-wk"),
+            "{s}"
+        );
+        assert!(s.contains("\n  fix:"), "{s}");
+        // every other crate of the table is just as strict, whatever the form
+        for (name, _) in layers::TABLE {
+            if UNSAFE_ALLOWED.iter().any(|(k, _)| k == name) {
+                continue;
+            }
+            for form in [
+                "unsafe fn f() {}",
+                "unsafe impl Send for X {}",
+                "#[unsafe(no_mangle)] fn g() {}",
+            ] {
+                let v = check(&[krate(name, form)]);
+                assert!(
+                    matches!(&v[..], [Violation::UnsafeOutsideAllowList { .. }]),
+                    "{name}: {form}: {v:?}"
+                );
+            }
+        }
+        // the two allowed crates are not flagged for the keyword itself
+        assert!(mac(src).is_empty());
+        assert!(wk(src).is_empty());
+    }
+
+    #[test]
+    fn unsafe_in_comments_strings_and_identifiers_is_ignored() {
+        let src = "\
+//! The word unsafe { } in a doc.
+/// unsafe fn in a doc comment
+// unsafe impl in a comment
+/* unsafe { } */
+const A: &str = \"unsafe { g() }\";
+const B: &str = r#\"unsafe fn\"#;
+#![allow(unsafe_code)]
+fn f(unsafe_flag: bool, my_unsafe: u8) {}
+";
+        assert!(check(&[krate("emblem-engine", src)]).is_empty());
+    }
+
+    #[test]
+    fn every_file_of_a_crate_is_scanned() {
+        let c = CrateSrc {
+            name: "emblem-engine".into(),
+            files: vec![
+                (
+                    PathBuf::from("crates/emblem-engine/src/lib.rs"),
+                    "fn a() {}".into(),
+                ),
+                (
+                    PathBuf::from("crates/emblem-engine/tests/t.rs"),
+                    "\nunsafe fn b() {}".into(),
+                ),
+            ],
+        };
+        let v = check(&[c]);
+        assert_eq!(v.len(), 1, "{v:?}");
+        assert!(v[0].render().contains("crates/emblem-engine/tests/t.rs:2"));
+    }
+
+    // ---- rule 2: the SAFETY comment --------------------------------------------------------
+
+    #[test]
+    fn unsafe_requires_safety_comment() {
+        for (form, what) in [
+            ("let x = unsafe { g() };", "block"),
+            ("unsafe fn f() {}", "fn"),
+            ("pub unsafe fn f() {}", "fn"),
+            ("pub(crate) unsafe extern \"C\" fn f() {}", "fn"),
+            ("unsafe impl Send for X {}", "impl"),
+            ("unsafe trait T {}", "trait"),
+            ("unsafe extern \"C\" { fn f(); }", "extern block"),
+        ] {
+            // the guard rule is not the point here: keep extern fns out of this loop's way
+            let bare = format!("fn pad() {{}}\n{form}\n");
+            let v = mac(&bare);
+            assert!(
+                v.iter().any(
+                    |v| matches!(v, Violation::MissingSafety { line: 2, form: f, .. } if *f == what)
+                ),
+                "{form}: {v:?}"
+            );
+            let ok = format!("fn pad() {{}}\n// SAFETY: documented\n{form}\n");
+            let v = mac(&ok);
+            assert!(
+                !v.iter()
+                    .any(|v| matches!(v, Violation::MissingSafety { .. })),
+                "{form}: {v:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_safety_is_rendered_with_a_fix() {
+        let v = mac("\n\nlet x = unsafe { g() };\n");
+        let s = v[0].render();
+        assert!(
+            s.starts_with("verify[unsafe] FAIL crates/emblem-sys-mac/src/lib.rs:3  "),
+            "{s}"
+        );
+        assert!(s.contains("// SAFETY:"), "{s}");
+        assert!(s.contains("\n  fix:"), "{s}");
+    }
+
+    #[test]
+    fn safety_comment_must_sit_directly_above() {
+        // the comment is two lines up
+        assert_eq!(lines_of(&mac("// SAFETY: x\n\nunsafe { g() };\n")), [3]);
+        assert_eq!(
+            lines_of(&mac("// SAFETY: x\nlet a = 1;\nunsafe { g() };\n")),
+            [3]
+        );
+        // a trailing comment on a code line is not a comment line
+        assert_eq!(
+            lines_of(&mac("let a = 1; // SAFETY: x\nunsafe { g() };\n")),
+            [2]
+        );
+        // the same line does not count either
+        assert_eq!(lines_of(&mac("unsafe { g() }; // SAFETY: x\n")), [1]);
+        // a block comment does not count
+        assert_eq!(lines_of(&mac("/* SAFETY: x */\nunsafe { g() };\n")), [2]);
+        // the marker is `SAFETY:`, upper case, with a colon
+        for bad in [
+            "// safety: x",
+            "// SAFETY x",
+            "// this is safe",
+            "// UNSAFE: x",
+        ] {
+            assert_eq!(
+                lines_of(&mac(&format!("{bad}\nunsafe {{ g() }};\n"))),
+                [2],
+                "{bad}"
+            );
+        }
+        // an outer doc comment is documentation, not the justification
+        assert_eq!(
+            lines_of(&mac("/// # Safety\n/// caller checks\nunsafe fn f() {}\n")),
+            [3]
+        );
+    }
+
+    #[test]
+    fn a_comment_block_that_starts_with_safety_counts() {
+        let src = "\
+fn f() {
+    // SAFETY: initWithFrame:configuration: is the designated initializer;
+    // `this` is a fresh allocation and the config outlives the call.
+    unsafe { g() };
+    // SAFETY: one line
+    unsafe { h() };
+    // Not the marker line itself,
+    // SAFETY: but later in the same comment block
+    unsafe { i() };
+}
+";
+        assert!(mac(src).is_empty(), "{:?}", mac(src));
+        // a doc comment may precede the SAFETY line
+        assert!(mac("/// Docs.\n// SAFETY: x\nunsafe fn f() {}\n").is_empty());
+        // but a blank line ends the block
+        assert_eq!(
+            lines_of(&mac("// SAFETY: x\n\n// other\nunsafe { g() };\n")),
+            [4]
+        );
+    }
+
+    #[test]
+    fn two_unsafe_blocks_on_one_line_share_the_comment_above() {
+        assert!(
+            mac("// SAFETY: both\nlet (a, b) = (unsafe { f() }, unsafe { g() });\n").is_empty()
+        );
+    }
+
+    #[test]
+    fn attributes_and_pointer_types_need_no_safety_comment() {
+        let src = "\
+#[unsafe(no_mangle)]
+#[unsafe(export_name = \"x\")]
+static X: u8 = 0;
+struct S { cb: unsafe extern \"C\" fn(i32), cb2: Option<unsafe fn(u8)> }
+";
+        assert!(mac(src).is_empty(), "{:?}", mac(src));
+    }
+
+    // ---- rule 3: the trampoline guard ------------------------------------------------------
+
+    #[test]
+    fn unsafe_requires_trampoline_in_extern_c() {
+        // sys-mac: `trampoline::guard(` first
+        let good = "\
+pub extern \"C\" fn cb(x: i32) -> i32 {
+    // the guard comes first; comments do not count
+    trampoline::guard(\"cb\", || x)
+}
+extern \"C\" fn cb2() { crate::trampoline::guard(\"cb2\", || ()) }
+// SAFETY: called by C with a valid pointer
+unsafe extern \"C\" fn cb3(p: *mut u8) {
+    trampoline::guard(\"cb3\", || ())
+}
+impl S {
+    extern \"C\" fn cb4(&self) { trampoline::guard(\"cb4\", || ()); }
+}
+";
+        assert!(mac(good).is_empty(), "{:?}", mac(good));
+
+        // no guard
+        let v = mac("extern \"C\" fn cb() {\n    do_it();\n}\n");
+        assert!(
+            matches!(&v[..], [Violation::MissingGuard { krate, line: 1, expected: Some(e), .. }] if krate == "emblem-sys-mac" && *e == "trampoline::guard("),
+            "{v:?}"
+        );
+        let s = v[0].render();
+        assert!(
+            s.starts_with("verify[unsafe] FAIL crates/emblem-sys-mac/src/lib.rs:1  "),
+            "{s}"
+        );
+        assert!(s.contains("trampoline::guard("), "{s}");
+        assert!(s.contains("\n  fix:"), "{s}");
+        // guard not first
+        let v =
+            mac("extern \"C\" fn cb() {\n    let a = 1;\n    trampoline::guard(\"cb\", || a)\n}\n");
+        assert_eq!(lines_of(&v), [1], "{v:?}");
+        // the other crate's guard does not count
+        let v = mac("extern \"C\" fn cb() { wk::guard(\"cb\", || ()) }\n");
+        assert_eq!(lines_of(&v), [1], "{v:?}");
+        // a helper that merely mentions the guard later in the name does not count
+        let v = mac("extern \"C\" fn cb() { my_trampoline::guard(\"cb\", || ()) }\n");
+        assert_eq!(lines_of(&v), [1], "{v:?}");
+        let v = mac("extern \"C\" fn cb() { trampoline::guarded(\"cb\") }\n");
+        assert_eq!(lines_of(&v), [1], "{v:?}");
+        // unsafe extern fn without a guard
+        let v = mac("// SAFETY: x\nunsafe extern \"C\" fn cb() { do_it(); }\n");
+        assert!(
+            matches!(&v[..], [Violation::MissingGuard { line: 2, .. }]),
+            "{v:?}"
+        );
+    }
+
+    #[test]
+    fn web_wk_uses_its_own_guard() {
+        assert!(wk("extern \"C\" fn cb() { wk::guard(\"cb\", || ()) }\n").is_empty());
+        let v = wk("extern \"C\" fn cb() { trampoline::guard(\"cb\", || ()) }\n");
+        assert!(
+            matches!(&v[..], [Violation::MissingGuard { krate, expected: Some(e), .. }] if krate == "emblem-web-wk" && *e == "wk::guard("),
+            "{v:?}"
+        );
+    }
+
+    #[test]
+    fn extern_c_fn_outside_the_unsafe_crates_has_no_guard_to_use() {
+        let v = check(&[krate(
+            "emblem-engine",
+            "extern \"C\" fn cb() { trampoline::guard(\"cb\", || ()) }\n",
+        )]);
+        assert!(
+            matches!(&v[..], [Violation::MissingGuard { krate, expected: None, .. }] if krate == "emblem-engine"),
+            "{v:?}"
+        );
+        assert!(v[0].render().contains("emblem-sys-mac"));
+    }
+
+    #[test]
+    fn extern_declarations_and_pointer_types_are_not_callbacks() {
+        let src = "\
+extern crate alloc;
+unsafe extern \"C\" { pub fn f(cb: extern \"C\" fn(i32)); }
+type Cb = extern \"C\" fn(i32) -> i32;
+struct S { cb: Option<extern \"C\" fn(*mut u8)> }
+extern \"Rust\" fn rust_abi() {}
+";
+        // the `unsafe extern` block still needs its SAFETY line; nothing else is flagged
+        let v = mac(src);
+        assert!(
+            matches!(&v[..], [Violation::MissingSafety { line: 2, .. }]),
+            "{v:?}"
+        );
+    }
+
+    #[test]
+    fn rcblock_closure_bodies_start_with_the_guard() {
+        let good = "\
+fn f() {
+    let a = block2::RcBlock::new(move |x: i32| {
+        trampoline::guard(\"a\", || x)
+    });
+    let b = RcBlock::new(|| trampoline::guard(\"b\", || ()));
+    let c = block2::RcBlock::new(move |a: i32, b: i32| -> i32 { trampoline::guard(\"c\", || a + b) });
+    let d = RcBlock::new(|(a, b): (i32, i32)| { crate::trampoline::guard(\"d\", || a + b) });
+}
+";
+        assert!(mac(good).is_empty(), "{:?}", mac(good));
+        for (bad, line) in [
+            (
+                "fn f() {\n    let a = RcBlock::new(move |x: i32| {\n        work(x)\n    });\n}\n",
+                2,
+            ),
+            (
+                "fn f() {\n    let a = block2::RcBlock::new(|| work());\n}\n",
+                2,
+            ),
+            (
+                "fn f() {\n    let a = RcBlock::new(|| {\n        let y = 1;\n        trampoline::guard(\"a\", || y)\n    });\n}\n",
+                2,
+            ),
+            ("fn f() {\n    let a = RcBlock::new(handler);\n}\n", 2),
+            (
+                "fn f() {\n    let a = RcBlock::new(|| wk::guard(\"a\", || ()));\n}\n",
+                2,
+            ),
+        ] {
+            let v = mac(bad);
+            assert!(
+                matches!(&v[..], [Violation::MissingGuard { line: l, .. }] if *l == line),
+                "{bad}: {v:?}"
+            );
+        }
+        // web-wk: wk::guard
+        assert!(wk("fn f() { let a = RcBlock::new(|| wk::guard(\"a\", || ())); }").is_empty());
+        assert_eq!(
+            wk("fn f() { let a = RcBlock::new(|| trampoline::guard(\"a\", || ())); }").len(),
+            1
+        );
+    }
+
+    #[test]
+    fn rcblock_in_comments_and_strings_is_ignored() {
+        assert!(
+            mac("// RcBlock::new(|| work())\nconst S: &str = \"RcBlock::new(|| work())\";\n")
+                .is_empty()
+        );
+        // an unrelated `new` is not a block
+        assert!(mac("fn f() { let a = Rc::new(|| work()); Block::new(1); }").is_empty());
+    }
+
+    // ---- ruling A: the three lint tables ---------------------------------------------------
+
+    fn tables(rust: &[(&str, &str)], clippy: &[(&str, &str)]) -> LintTables {
+        let map = |rows: &[(&str, &str)]| {
+            rows.iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect()
+        };
+        LintTables {
+            rust: map(rust),
+            clippy: map(clippy),
+        }
+    }
+
+    const ROOT_CLIPPY: &[(&str, &str)] = &[
+        ("unwrap_used", "deny"),
+        ("expect_used", "deny"),
+        ("panic", "deny"),
+        ("todo", "deny"),
+        ("unimplemented", "deny"),
+        ("unreachable", "deny"),
+        ("dbg_macro", "deny"),
+        ("as_conversions", "deny"),
+    ];
+
+    fn root() -> LintTables {
+        tables(&[("unsafe_code", "forbid")], ROOT_CLIPPY)
+    }
+
+    fn crate_clippy() -> Vec<(&'static str, &'static str)> {
+        let mut v = ROOT_CLIPPY.to_vec();
+        v.push(("undocumented_unsafe_blocks", "deny"));
+        v
+    }
+
+    fn good_crate() -> LintTables {
+        tables(&[("unsafe_code", "deny")], &crate_clippy())
+    }
+
+    fn drift(root: &LintTables, a: LintTables) -> Vec<Violation> {
+        check_lint_tables(
+            root,
+            &[
+                ("emblem-sys-mac".into(), a),
+                ("emblem-web-wk".into(), good_crate()),
+            ],
+        )
+    }
+
+    #[test]
+    fn unsafe_lint_tables_agree() {
+        // the tables as committed: no finding
+        let v = check_lint_tables(
+            &root(),
+            &[
+                ("emblem-sys-mac".into(), good_crate()),
+                ("emblem-web-wk".into(), good_crate()),
+            ],
+        );
+        assert!(v.is_empty(), "{v:?}");
+
+        // a clippy lint missing from the crate
+        let mut t = good_crate();
+        t.clippy.remove("panic");
+        let v = drift(&root(), t);
+        assert!(
+            matches!(&v[..], [Violation::LintDrift { krate, table: "clippy", lint, expected: Some(e), found: None }] if krate == "emblem-sys-mac" && lint == "panic" && e == "deny"),
+            "{v:?}"
+        );
+        let s = v[0].render();
+        assert!(
+            s.starts_with("verify[unsafe] FAIL crates/emblem-sys-mac/Cargo.toml"),
+            "{s}"
+        );
+        assert!(
+            s.contains("panic") && s.contains("deny") && s.contains("absent"),
+            "{s}"
+        );
+        assert!(s.contains("\n  fix:"), "{s}");
+
+        // a clippy lint weakened in the crate
+        let mut t = good_crate();
+        t.clippy.insert("unwrap_used".into(), "warn".into());
+        let v = drift(&root(), t);
+        assert!(
+            matches!(&v[..], [Violation::LintDrift { lint, expected: Some(e), found: Some(f), .. }] if lint == "unwrap_used" && e == "deny" && f == "warn"),
+            "{v:?}"
+        );
+
+        // an extra clippy lint in the crate
+        let mut t = good_crate();
+        t.clippy.insert("pedantic".into(), "warn".into());
+        let v = drift(&root(), t);
+        assert!(
+            matches!(&v[..], [Violation::LintDrift { lint, expected: None, found: Some(_), .. }] if lint == "pedantic"),
+            "{v:?}"
+        );
+
+        // undocumented_unsafe_blocks missing, or not deny
+        let mut t = good_crate();
+        t.clippy.remove("undocumented_unsafe_blocks");
+        let v = drift(&root(), t);
+        assert!(
+            matches!(&v[..], [Violation::LintDrift { lint, found: None, .. }] if lint == "undocumented_unsafe_blocks"),
+            "{v:?}"
+        );
+        let mut t = good_crate();
+        t.clippy
+            .insert("undocumented_unsafe_blocks".into(), "warn".into());
+        let v = drift(&root(), t);
+        assert!(
+            matches!(&v[..], [Violation::LintDrift { lint, found: Some(f), .. }] if lint == "undocumented_unsafe_blocks" && f == "warn"),
+            "{v:?}"
+        );
+
+        // [lints.rust]: forbid (cannot be lowered by the module's allow), allow, missing, extra
+        for (value, found) in [("forbid", Some("forbid")), ("allow", Some("allow"))] {
+            let mut t = good_crate();
+            t.rust.insert("unsafe_code".into(), value.into());
+            let v = drift(&root(), t);
+            assert!(
+                matches!(&v[..], [Violation::LintDrift { table: "rust", lint, expected: Some(e), found: f, .. }] if lint == "unsafe_code" && e == "deny" && f.as_deref() == found),
+                "{value}: {v:?}"
+            );
+        }
+        let mut t = good_crate();
+        t.rust.clear();
+        let v = drift(&root(), t);
+        assert!(
+            matches!(
+                &v[..],
+                [Violation::LintDrift {
+                    table: "rust",
+                    found: None,
+                    ..
+                }]
+            ),
+            "{v:?}"
+        );
+        let mut t = good_crate();
+        t.rust.insert("unused_must_use".into(), "deny".into());
+        let v = drift(&root(), t);
+        assert!(
+            matches!(&v[..], [Violation::LintDrift { table: "rust", lint, expected: None, .. }] if lint == "unused_must_use"),
+            "{v:?}"
+        );
+
+        // the root table moves and the crates do not: both crates drift
+        let mut r = root();
+        r.clippy.insert("print_stdout".into(), "deny".into());
+        let v = check_lint_tables(
+            &r,
+            &[
+                ("emblem-sys-mac".into(), good_crate()),
+                ("emblem-web-wk".into(), good_crate()),
+            ],
+        );
+        assert_eq!(v.len(), 2, "{v:?}");
+        assert!(v.iter().all(|v| matches!(v, Violation::LintDrift { lint, found: None, .. } if lint == "print_stdout")));
+
+        // the root no longer forbids unsafe
+        let mut r = root();
+        r.rust.insert("unsafe_code".into(), "deny".into());
+        let v = check_lint_tables(
+            &r,
+            &[
+                ("emblem-sys-mac".into(), good_crate()),
+                ("emblem-web-wk".into(), good_crate()),
+            ],
+        );
+        assert!(
+            matches!(&v[..], [Violation::LintDrift { krate, table: "rust", expected: Some(e), found: Some(f), .. }] if krate == "workspace" && e == "forbid" && f == "deny"),
+            "{v:?}"
+        );
+        assert!(v[0].render().contains("Cargo.toml"));
+    }
+
+    #[test]
+    fn lint_tables_are_read_from_manifests() {
+        let ws = r#"
+[workspace]
+members = ["crates/*"]
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+panic = { level = "deny", priority = 0 }
+"#;
+        let t = lint_tables(ws, true).unwrap();
+        assert_eq!(
+            t.rust.get("unsafe_code").map(String::as_str),
+            Some("forbid")
+        );
+        assert_eq!(
+            t.clippy.get("unwrap_used").map(String::as_str),
+            Some("deny")
+        );
+        assert_eq!(
+            t.clippy.get("panic").map(String::as_str),
+            Some("deny (priority 0)")
+        );
+
+        let krate = r#"
+[package]
+name = "emblem-sys-mac"
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy.unwrap_used]
+level = "deny"
+"#;
+        let t = lint_tables(krate, false).unwrap();
+        assert_eq!(t.rust.get("unsafe_code").map(String::as_str), Some("deny"));
+        // the sub-table form reads like the string form
+        assert_eq!(
+            t.clippy.get("unwrap_used").map(String::as_str),
+            Some("deny")
+        );
+
+        // `[lints] workspace = true` leaves no table of its own
+        let t = lint_tables(
+            "[package]\nname = \"x\"\n[lints]\nworkspace = true\n",
+            false,
+        )
+        .unwrap();
+        assert!(t.rust.is_empty() && t.clippy.is_empty());
+        assert!(
+            lint_tables("[package]\nname = \"x\"\n", false)
+                .unwrap()
+                .rust
+                .is_empty()
+        );
+        assert!(lint_tables("not toml [", false).is_err());
+    }
+
+    #[test]
+    fn allow_list_rows_have_reasons_and_guards() {
+        for (k, reason) in UNSAFE_ALLOWED {
+            assert!(!reason.is_empty(), "{k}");
+            assert!(GUARDS.iter().any(|(g, _)| g == k), "{k} needs a guard row");
+            assert!(layers::classify(k).is_some(), "{k} is not in layers::TABLE");
+        }
+        assert_eq!(
+            GUARDS,
+            &[("emblem-sys-mac", "trampoline"), ("emblem-web-wk", "wk")]
+        );
+    }
+}

@@ -1,26 +1,354 @@
-//! `xtask`: the repo's gates. A stub until Task 2 builds `verify` (layers, purity, unsafe, tests,
-//! commands-complete). Run as `cargo xtask <command>` (alias in `.cargo/config.toml`).
+//! `cargo xtask`: the repo gates (AGENTS.md; ADR-001 "Crate tree", ADR-002).
+//!
+//! Usage:
+//!   cargo xtask verify [--only <gate>]
+//!       all gates in order: layers (dependency layering, restricted dependencies), purity (L0-L2
+//!       use no I/O, clock, thread, async or OS crate), unsafe (allow-list, SAFETY lines, FFI
+//!       guard, lint tables), tests (`cargo test --workspace`), commands-complete (skipped until
+//!       Task 12).
+//!   cargo xtask help
+//!
+//! `xtask/**` is a gate file: never edit it to make a change pass.
 
-use std::process::ExitCode;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+
+mod commands_complete;
+mod layers;
+mod lex;
+mod purity;
+mod unsafe_gate;
+mod verify;
+
+use verify::Outcome;
 
 const USAGE: &str = "\
 usage: cargo xtask <command>
 
-commands (not built yet; Task 2 adds verify):
-  verify   run the gates: layers, purity, unsafe, tests, commands-complete
+commands:
+  verify [--only <gate>]   run the gates: layers, purity, unsafe, tests, commands-complete
+  help                     print this text
 
-`cargo xtask help` prints this text.";
+exit status: 0 all gates pass, 1 a gate failed, 2 bad usage.";
+
+fn repo_root() -> PathBuf {
+    // xtask/ sits directly under the repo root.
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    manifest
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| manifest.to_path_buf())
+}
+
+/// Every relative path the gates see uses `/`, on every OS: `Path::display` gives `src\lib.rs`
+/// on Windows, and the findings are read by people and agents who match on `/`.
+fn slashes(s: &str) -> String {
+    s.replace('\\', "/")
+}
+
+/// `path` relative to `base` as text; a path outside `base` yields an empty string.
+fn display_rel(base: &Path, path: &Path) -> String {
+    path.strip_prefix(base)
+        .map(|r| slashes(&r.display().to_string()))
+        .unwrap_or_default()
+}
+
+/// Recursively list `*.rs` files under `dir` (sorted, relative to `base`, `/` separators),
+/// skipping `target/` and `.git/`. A missing `dir` yields no files.
+fn rust_files(base: &Path, dir: &Path) -> Result<Vec<(PathBuf, String)>, String> {
+    let mut out = Vec::new();
+    if !dir.exists() {
+        return Ok(out);
+    }
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let entries =
+            std::fs::read_dir(&d).map_err(|e| format!("read_dir {}: {e}", d.display()))?;
+        for entry in entries {
+            let path = entry.map_err(|e| format!("read_dir entry: {e}"))?.path();
+            if path.is_dir() {
+                let skip = path
+                    .file_name()
+                    .is_some_and(|n| n == "target" || n == ".git");
+                if !skip {
+                    stack.push(path);
+                }
+            } else if path.extension().is_some_and(|x| x == "rs") {
+                let src = std::fs::read_to_string(&path)
+                    .map_err(|e| format!("read {}: {e}", path.display()))?;
+                out.push((PathBuf::from(display_rel(base, &path)), src));
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+fn cargo_command() -> Command {
+    Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
+}
+
+/// The workspace as `cargo metadata --no-deps` reports it.
+fn load_model(root: &Path) -> Result<layers::Model, String> {
+    let output = cargo_command()
+        .args(["metadata", "--format-version", "1", "--no-deps", "--locked"])
+        .current_dir(root)
+        .output()
+        .map_err(|e| format!("cargo metadata: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "cargo metadata failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    let meta: serde_json::Value =
+        serde_json::from_slice(&output.stdout).map_err(|e| format!("cargo metadata json: {e}"))?;
+    layers::from_metadata(&meta)
+}
+
+/// The directory of a crate: the parent of its manifest.
+fn crate_dir(c: &layers::Crate) -> Result<PathBuf, String> {
+    Path::new(&c.manifest)
+        .parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| format!("{}: manifest without a directory", c.name))
+}
+
+fn gate_layers(root: &Path) -> Result<Outcome, String> {
+    let model = load_model(root)?;
+    let manifest_of = |k: &str| {
+        model
+            .crates
+            .iter()
+            .find(|c| c.name == k)
+            .map(|c| display_rel(root, Path::new(&c.manifest)))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| k.to_owned())
+    };
+    Ok(Outcome::from_findings(
+        layers::check(&model)
+            .iter()
+            .map(|v| v.render(&manifest_of))
+            .collect(),
+    ))
+}
+
+fn gate_purity(root: &Path) -> Result<Outcome, String> {
+    let model = load_model(root)?;
+    let mut files = Vec::new();
+    for c in model
+        .crates
+        .iter()
+        .filter(|c| purity::is_pure_crate(&c.name))
+    {
+        files.extend(rust_files(root, &crate_dir(c)?.join("src"))?);
+    }
+    Ok(Outcome::from_findings(
+        purity::check(&files)
+            .iter()
+            .map(purity::Violation::render)
+            .collect(),
+    ))
+}
+
+fn gate_unsafe(root: &Path) -> Result<Outcome, String> {
+    let model = load_model(root)?;
+    let mut crates = Vec::new();
+    for c in &model.crates {
+        crates.push(unsafe_gate::CrateSrc {
+            name: c.name.clone(),
+            files: rust_files(root, &crate_dir(c)?)?,
+        });
+    }
+    let mut findings: Vec<String> = unsafe_gate::check(&crates)
+        .iter()
+        .map(unsafe_gate::Violation::render)
+        .collect();
+
+    // ruling A: the root table and the two repeats agree
+    let read =
+        |p: &Path| std::fs::read_to_string(p).map_err(|e| format!("read {}: {e}", p.display()));
+    let workspace = unsafe_gate::lint_tables(&read(&root.join("Cargo.toml"))?, true)
+        .map_err(|e| format!("Cargo.toml: {e}"))?;
+    let mut repeats = Vec::new();
+    for (name, _) in unsafe_gate::UNSAFE_ALLOWED {
+        let Some(c) = model.crates.iter().find(|c| c.name == *name) else {
+            continue;
+        };
+        let tables = unsafe_gate::lint_tables(&read(Path::new(&c.manifest))?, false)
+            .map_err(|e| format!("{}: {e}", display_rel(root, Path::new(&c.manifest))))?;
+        repeats.push(((*name).to_owned(), tables));
+    }
+    findings.extend(
+        unsafe_gate::check_lint_tables(&workspace, &repeats)
+            .iter()
+            .map(unsafe_gate::Violation::render),
+    );
+    Ok(Outcome::from_findings(findings))
+}
+
+fn gate_tests(root: &Path) -> Result<Outcome, String> {
+    let args = verify::test_args();
+    let status = cargo_command()
+        .args(&args)
+        .current_dir(root)
+        .status()
+        .map_err(|e| format!("cargo {}: {e}", args.join(" ")))?;
+    Ok(if status.success() {
+        Outcome::Pass
+    } else {
+        Outcome::Findings(vec![format!(
+            "verify[tests] FAIL `cargo {}` failed (see output above)\n  fix: make the failing test pass; never weaken it",
+            args.join(" ")
+        )])
+    })
+}
+
+/// One enabled gate.
+fn run_gate(root: &Path, name: &str) -> Result<Outcome, String> {
+    match name {
+        "layers" => gate_layers(root),
+        "purity" => gate_purity(root),
+        "unsafe" => gate_unsafe(root),
+        "tests" => gate_tests(root),
+        "commands-complete" => Ok(commands_complete::gate()),
+        other => Err(format!(
+            "gate `{other}` is in xtask/src/verify.rs GATES but has no runner in main.rs"
+        )),
+    }
+}
+
+/// Print the outcome of one gate; true if it passed.
+fn report(gate: &str, result: Result<Outcome, String>) -> bool {
+    match result {
+        Ok(outcome) => {
+            if let Outcome::Findings(findings) = &outcome {
+                for f in findings {
+                    eprintln!("{f}");
+                }
+                eprintln!("{}", outcome.line(gate));
+            } else {
+                println!("{}", outcome.line(gate));
+            }
+            outcome.passed()
+        }
+        Err(e) => {
+            eprintln!("verify[{gate}] ERROR {e}");
+            false
+        }
+    }
+}
+
+fn run_verify(root: &Path, args: &[String]) -> ExitCode {
+    let opts = match verify::parse_args(args) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("verify: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let mut all_ok = true;
+    for gate in verify::GATES.iter().filter(|g| verify::selected(g, &opts)) {
+        all_ok &= report(gate, run_gate(root, gate));
+    }
+    println!("verify: {}", if all_ok { "OK" } else { "FAILED" });
+    if all_ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
 
 fn main() -> ExitCode {
-    let mut args = std::env::args().skip(1);
-    match args.next().as_deref() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
         None | Some("help" | "--help" | "-h") => {
             println!("{USAGE}");
             ExitCode::SUCCESS
         }
+        Some("verify") => run_verify(&repo_root(), args.get(1..).unwrap_or_default()),
         Some(other) => {
-            eprintln!("xtask: `{other}` is not built yet\n\n{USAGE}");
+            eprintln!("xtask: unknown command `{other}`\n\n{USAGE}");
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    /// A throw-away directory under the OS temp dir, removed on drop.
+    struct TempTree(PathBuf);
+
+    impl TempTree {
+        fn new(name: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("emblem-xtask-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            TempTree(dir)
+        }
+
+        fn write(&self, rel: &str, text: &str) {
+            let p = self.0.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        }
+    }
+
+    impl Drop for TempTree {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn relative_paths_use_forward_slashes() {
+        // the string rule: a backslash path (what `Path::display` gives on Windows) becomes `/`
+        assert_eq!(slashes("src\\lib.rs"), "src/lib.rs");
+        assert_eq!(slashes("crates/a\\b/c.rs"), "crates/a/b/c.rs");
+        // the path helper built from the real separator of this OS
+        let base = Path::new("repo");
+        let file = base.join("crates").join("x").join("Cargo.toml");
+        assert_eq!(display_rel(base, &file), "crates/x/Cargo.toml");
+        // a path outside `base` yields nothing
+        assert_eq!(display_rel(base, Path::new("elsewhere/a.rs")), "");
+    }
+
+    #[test]
+    fn rust_files_are_listed_sorted_relative_and_skip_build_output() {
+        let t = TempTree::new("walk");
+        t.write("crates/a/src/lib.rs", "// a\n");
+        t.write("crates/a/src/deep/mod.rs", "// deep\n");
+        t.write("crates/a/tests/t.rs", "// t\n");
+        t.write("crates/a/build.rs", "// b\n");
+        t.write("crates/a/Cargo.toml", "[package]\n");
+        t.write("crates/a/target/debug/gen.rs", "// generated\n");
+        t.write("crates/a/.git/hooks/x.rs", "// git\n");
+        let files = rust_files(&t.0, &t.0.join("crates/a")).unwrap();
+        let paths: Vec<String> = files
+            .iter()
+            .map(|(p, _)| slashes(&p.display().to_string()))
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                "crates/a/build.rs",
+                "crates/a/src/deep/mod.rs",
+                "crates/a/src/lib.rs",
+                "crates/a/tests/t.rs"
+            ]
+        );
+        assert_eq!(files[2].1, "// a\n");
+        // a directory that does not exist has no files
+        assert!(rust_files(&t.0, &t.0.join("nope")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_repo_root_is_the_parent_of_xtask() {
+        assert!(repo_root().join("xtask/Cargo.toml").is_file());
+        assert!(repo_root().join("Cargo.toml").is_file());
     }
 }
