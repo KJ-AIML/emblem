@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Pre-push hook. Turn it on once per clone:
 #   git config core.hooksPath scripts/git-hooks
-# It refuses pushes to an existing `main` (one branch per task, the owner merges; only the very
-# first push may create `main`), then runs scripts/ci-local.sh, the same steps as CI.
+# It refuses a push to an existing `main`: agents push task branches and the owner merges to
+# `main`; only the very first push may create `main`. Then it runs scripts/ci-local.sh, the same
+# steps as CI. The `--no-verify` flag of the push command skips the whole hook, the gate and the
+# `main` rule alike.
 set -euo pipefail
 
 zero=0000000000000000000000000000000000000000

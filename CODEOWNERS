@@ -9,9 +9,10 @@
 # emblem-sys-mac and emblem-web-wk repeat the lint table.
 Cargo.toml           @KJ-AIML
 
-# clippy configuration (root and per-crate), licence and source policy
+# clippy configuration (root and per-crate), licence and source policy, the pinned toolchain
 clippy.toml          @KJ-AIML
 deny.toml            @KJ-AIML
+/rust-toolchain.toml @KJ-AIML
 
 # CI, the local CI script, the hook and the notices generator
 /.github/**          @KJ-AIML

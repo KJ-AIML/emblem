@@ -41,7 +41,15 @@ rows() {
     }' | LC_ALL=C sort
 }
 
-table="$(printf '| Crate | Version | Licences |\n| --- | --- | --- |\n%s' "$(rows)")"
+# Its own assignment, not inside the printf below: a command substitution nested in another
+# command's arguments hides its exit status from `set -e`, so a failing `cargo deny` would
+# otherwise write a header-only table and report success.
+rows_out="$(rows)"
+if [ -z "$rows_out" ]; then
+  echo "notices: cargo deny list returned no third-party crates; refusing to write an empty table" >&2
+  exit 1
+fi
+table="$(printf '| Crate | Version | Licences |\n| --- | --- | --- |\n%s' "$rows_out")"
 
 out="$(mktemp)"
 trap 'rm -f "$out"' EXIT
