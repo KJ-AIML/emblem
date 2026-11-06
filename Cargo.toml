@@ -67,6 +67,9 @@ sha1_smol = "1"
 dispatch2 = "0.3"
 # libproc / dlsym (emblem-sys-mac `proc`).
 libc = "0.2"
+# The app's main-thread queue of web events (`futures::channel::mpsc::unbounded`), awaited by a GPUI
+# task: no polling. apps/emblem only; already in the tree through GPUI.
+futures = { version = "0.3", default-features = false, features = ["std"] }
 
 # ---- Lints: gate file (CODEOWNERS). Deny centrally; tests are allowed via clippy.toml.
 # emblem-sys-mac and emblem-web-wk (ADR-002) repeat this table with `unsafe_code = "deny"`:

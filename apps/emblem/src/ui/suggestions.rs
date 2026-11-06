@@ -1,0 +1,218 @@
+//! The suggestions under the address field: the root view of an `Overlay` (a child window, so
+//! it covers the page). It shows what `field.suggest` answered; a click picks a line, which the
+//! main window turns into a command (`WindowView::pick`).
+
+use emblem_primitives::TabId;
+use gpui::{
+    Context, FontWeight, MouseButton, Pixels, SharedString, Window, WindowHandle, div, prelude::*,
+    px,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::ui::theme::Theme;
+use crate::ui::window::WindowView;
+
+/// One line of `field.suggest`'s answer (its wire form).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum Line {
+    /// A page from the history.
+    Url {
+        url: String,
+        title: String,
+        inline: bool,
+    },
+    /// An open tab: switch to it.
+    OpenTab { id: TabId, title: String },
+    /// Search for this.
+    Search { query: String },
+}
+
+impl Line {
+    /// The command that picking this line runs, with its params.
+    pub fn command(&self) -> (&'static str, Value) {
+        match self {
+            Line::Url { url, .. } => ("field.submit", json!({ "text": url })),
+            Line::OpenTab { id, .. } => ("tab.select", json!({ "id": id.0 })),
+            Line::Search { query } => ("field.submit", json!({ "text": query })),
+        }
+    }
+}
+
+/// `field.suggest`'s answer as lines; anything else is no lines.
+pub fn lines_of(answer: Option<Value>) -> Vec<Line> {
+    answer
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default()
+}
+
+/// The height of one line, and the panel's padding.
+pub const ROW: f32 = 30.;
+pub const PAD: f32 = 4.;
+
+/// The panel's height for `rows` lines.
+pub fn panel_height(rows: usize) -> Pixels {
+    let rows = u16::try_from(rows).unwrap_or(u16::MAX);
+    px(f32::from(rows) * ROW + 2. * PAD)
+}
+
+/// The overlay's view.
+pub struct Suggestions {
+    pub lines: Vec<Line>,
+    pub chosen: Option<usize>,
+    /// The main window, which a click reports to.
+    pub main: Option<WindowHandle<WindowView>>,
+}
+
+impl Suggestions {
+    pub fn new() -> Suggestions {
+        Suggestions {
+            lines: Vec::new(),
+            chosen: None,
+            main: None,
+        }
+    }
+}
+
+impl Render for Suggestions {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::for_appearance(window.appearance());
+        let main = self.main;
+        let rows = self.lines.iter().enumerate().map(|(i, line)| {
+            let chosen = self.chosen == Some(i);
+            let (strong, weak): (SharedString, SharedString) = match line {
+                Line::Url { url, title, .. } if title.is_empty() => (url.clone().into(), "".into()),
+                Line::Url { url, title, .. } => (title.clone().into(), url.clone().into()),
+                Line::OpenTab { title, .. } => ("Switch to tab".into(), title.clone().into()),
+                Line::Search { query } => (
+                    format!("Search for \u{201c}{query}\u{201d}").into(),
+                    "".into(),
+                ),
+            };
+            div()
+                .id(("suggestion", i))
+                .h(px(ROW))
+                .px(px(10.))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .rounded(px(6.))
+                .when(chosen, |row| row.bg(theme.panel_chosen))
+                .hover(|row| row.bg(theme.panel_chosen))
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    emblem_sys_mac::trampoline::guard(|| {
+                        if let Some(main) = main {
+                            let _gone =
+                                main.update(cx, |root, window, cx| root.pick(i, window, cx));
+                        }
+                    });
+                })
+                .child(
+                    div()
+                        .text_color(theme.ink)
+                        .font_weight(FontWeight::MEDIUM)
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .child(strong),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .text_color(theme.ink_dim)
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .child(weak),
+                )
+        });
+        div()
+            .size_full()
+            .p(px(PAD))
+            .bg(theme.panel)
+            .border_1()
+            .border_color(theme.rule)
+            .rounded(px(8.))
+            .text_size(px(13.))
+            .children(rows)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use emblem_domain::BrowserState;
+    use emblem_engine::{
+        Call, Capabilities, Effect, Engine, Host, Outcome, Registry, WebEngine, cmds,
+    };
+    use emblem_primitives::{Millis, SiteUrl, SurfaceId};
+    use std::sync::Arc;
+
+    struct NoWeb;
+    impl WebEngine for NoWeb {
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::default()
+        }
+        fn apply(&mut self, _: &Effect) -> Result<Option<SurfaceId>, emblem_engine::WebError> {
+            Ok(None)
+        }
+    }
+    struct NoHost;
+    impl Host for NoHost {
+        fn persist(&mut self, _: emblem_store::Persisted<emblem_store::Record>) {}
+        fn reply(
+            &mut self,
+            _: emblem_primitives::ReplyId,
+            _: Result<Value, emblem_engine::EngineError>,
+        ) {
+        }
+    }
+
+    #[test]
+    fn the_field_reads_what_field_suggest_answers() {
+        let mut state = BrowserState::default();
+        let url = SiteUrl::parse("https://example.com/docs").unwrap();
+        state.history.record(&url, "Example docs", Millis(1_000));
+        let mut engine = Engine::new(
+            Registry::build(cmds::all()).unwrap(),
+            state,
+            Arc::new(crate::wiring::SystemClock),
+        );
+        let out = engine
+            .execute(
+                "field.suggest",
+                json!({ "text": "exam" }),
+                Call::ui(),
+                &mut NoWeb,
+                &mut NoHost,
+            )
+            .unwrap();
+        let Outcome::Ready(answer) = out else {
+            panic!("field.suggest is a query");
+        };
+        let lines = lines_of(Some(answer));
+        assert!(
+            lines
+                .iter()
+                .any(|l| matches!(l, Line::Url { url, .. } if url.contains("example.com"))),
+            "{lines:?}"
+        );
+        assert!(matches!(lines.last(), Some(Line::Search { query }) if query == "exam"));
+        assert_eq!(
+            lines.last().unwrap().command(),
+            ("field.submit", json!({ "text": "exam" }))
+        );
+        assert_eq!(lines_of(Some(json!("nope"))), Vec::new());
+        assert_eq!(lines_of(None), Vec::new());
+    }
+
+    #[test]
+    fn an_open_tab_line_selects_the_tab() {
+        let line: Line =
+            serde_json::from_value(json!({ "type": "openTab", "id": 4, "title": "Four" })).unwrap();
+        assert_eq!(line.command(), ("tab.select", json!({ "id": 4 })));
+        assert_eq!(panel_height(0), px(2. * PAD));
+        assert_eq!(panel_height(2), px(2. * ROW + 2. * PAD));
+    }
+}

@@ -8,9 +8,8 @@
 #![allow(unsafe_code)]
 
 use std::cell::Cell;
-use std::sync::mpsc::Sender;
 
-use emblem_engine::{WebError, WebEvent};
+use emblem_engine::WebError;
 use emblem_primitives::{SiteUrl, SurfaceId, TabId};
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
@@ -39,7 +38,7 @@ impl View {
         surface: SurfaceId,
         config: &WKWebViewConfiguration,
         private_store: Option<Retained<WKWebsiteDataStore>>,
-        events: Sender<WebEvent>,
+        events: crate::Events,
     ) -> View {
         // SAFETY: WKWebView's designated initializer on a fresh allocation, with a live
         // configuration, on the main thread.

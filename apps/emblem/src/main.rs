@@ -1,4 +1,159 @@
 //! `emblem`: the GPUI app. Views only: every action is `Engine::execute`. `gpui` is allowed in
-//! this crate and in `emblem-sys-mac` only (ADR-001 "Crate tree").
+//! this crate and in `emblem-sys-mac` only (ADR-001 "Crate tree"); `unsafe` is forbidden here,
+//! so every FFI call goes through `emblem-sys-mac` or `emblem-web-wk`.
+//!
+//! Launch, in this order:
+//! 1. the panic sinks of both FFI trampolines (R5) log to stderr;
+//! 2. the command line (`--world NAME`; a debug build without it is world `dev`, R9);
+//! 3. the profile folder of the world, created if missing;
+//! 4. `Store::open`. Another Emblem on this world holds its lock (`StoreError::Locked`): bring it
+//!    to the front (`activate_running`) and exit 0. Any other failure exits 1;
+//! 5. settings, session and history; a part that cannot be read is logged and starts at its
+//!    defaults (nothing is overwritten until a change is written);
+//! 6. the `BrowserState`, with `world_is_test` and `kill_for_test` from the web engine;
+//! 7. the `Engine`, over `cmds::all()` and the system clock;
+//! 8. `shield.install`, then 9. `session.restore` (one blank tab when there is no session);
+//! 10. the menus and keys; 11. the memory-pressure source; 12. `tabs.tick` every 30 s;
+//!
+//! and then the window (`ui::window`).
 
-fn main() {}
+mod app;
+mod timers;
+mod ui;
+mod wiring;
+mod world_args;
+
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use emblem_domain::BrowserState;
+use emblem_engine::{Engine, Registry, WebEngine as _, WebEvent, cmds};
+use emblem_primitives::World;
+use emblem_sys_mac::{safari, trampoline};
+use emblem_web_wk::{EventSink, WkEngine};
+use gpui::{App, AppContext as _};
+use serde_json::json;
+
+use crate::app::Browser;
+use crate::wiring::{AppHost, AppWeb, OpenError, Profile, SystemClock, log};
+
+fn main() -> ExitCode {
+    // 1. Both sinks: the first call wins, and nothing else sets them.
+    trampoline::set_sink(wiring::log_panic);
+    emblem_web_wk::wk::set_sink(wiring::log_panic);
+
+    // 2.
+    let args = match world_args::parse(std::env::args().skip(1), cfg!(debug_assertions)) {
+        Ok(args) => args,
+        Err(e) => {
+            log(&e.to_string());
+            return ExitCode::from(2);
+        }
+    };
+    let world = args.world;
+
+    // 3 to 5.
+    let profile =
+        match wiring::home().and_then(|home| wiring::open_profile(&home, &world, &SystemClock)) {
+            Ok(profile) => profile,
+            Err(OpenError::Locked) => {
+                // A bundled Emblem is brought to the front; under `cargo run` there is no bundle.
+                let shown = emblem_sys_mac::activate_running(wiring::BUNDLE_ID);
+                log(&format!(
+                    "Emblem is already running for world {}{}",
+                    world_name(&world),
+                    if shown {
+                        "; brought it to the front"
+                    } else {
+                        ""
+                    }
+                ));
+                return ExitCode::SUCCESS;
+            }
+            Err(OpenError::Failed(why)) => {
+                log(&format!("cannot open the profile: {why}"));
+                return ExitCode::FAILURE;
+            }
+        };
+
+    gpui_platform::application().run(move |cx: &mut App| {
+        trampoline::guard(|| {
+            if let Err(why) = start(&world, profile, cx) {
+                log(&format!("cannot start: {why}"));
+                cx.quit();
+            }
+        });
+    });
+    ExitCode::SUCCESS
+}
+
+fn world_name(world: &World) -> &str {
+    match world {
+        World::Real => "Emblem",
+        World::Named(name) => name.as_str(),
+    }
+}
+
+/// Steps 6 to 12, and the window.
+fn start(world: &World, profile: Profile, cx: &mut App) -> Result<(), String> {
+    let Profile {
+        dir,
+        store,
+        settings,
+        session,
+        history,
+    } = profile;
+
+    // WebKit's events are queued here and handed to the engine by the browser's task.
+    let (events_in, events_out) = futures::channel::mpsc::unbounded::<WebEvent>();
+    let sink: EventSink = Box::new(move |e| {
+        // Err only once the browser (the receiver) is gone, at shutdown.
+        let _gone = events_in.unbounded_send(e);
+    });
+    let wk = WkEngine::new(world, dir, safari::version(), sink).map_err(|e| e.to_string())?;
+    let caps = wk.capabilities();
+
+    // 6, 7.
+    let state = BrowserState {
+        settings,
+        history,
+        world_is_test: world.is_test(),
+        kill_for_test: caps.kill_for_test,
+        ..BrowserState::default()
+    };
+    let registry = Registry::build(cmds::all()).map_err(|e| e.to_string())?;
+    let engine = Engine::new(registry, state, Arc::new(SystemClock));
+    let host = AppHost::new(wiring::spawn_writer(store));
+    let browser = cx.new(|cx| Browser::new(engine, AppWeb::new(wk), host, events_out, cx));
+
+    // 8, 9.
+    browser.update(cx, |b, cx| {
+        b.internal("shield.install", json!({}), cx);
+        let restored = b.internal(
+            "session.restore",
+            wiring::restore_params(session.as_ref()),
+            cx,
+        );
+        if cfg!(debug_assertions) {
+            let tabs = &b.state().strip.tabs;
+            let with_view = tabs.iter().filter(|t| t.life.has_view()).count();
+            log(&format!(
+                "world {}: session.restore {}; {} tabs, {with_view} with a web view",
+                world_name(world),
+                restored.unwrap_or_default(),
+                tabs.len(),
+            ));
+        }
+    });
+
+    // 10 to 12.
+    app::install_keys_and_menus(&browser, cx);
+    browser.update(cx, |b, cx| {
+        b.watch_memory_pressure(cx);
+        timers::start_tick(cx);
+    });
+
+    ui::window::open(browser, cx)?;
+    cx.activate(true);
+    Ok(())
+}

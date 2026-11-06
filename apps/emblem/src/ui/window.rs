@@ -1,0 +1,433 @@
+//! The window: the tab row (top or left), the toolbar with the address field, and the page slot.
+//! It renders `engine.snapshot()` and redraws only when the browser notifies (a command ran, a
+//! web event came) or the system appearance changes.
+//!
+//! **Focus** (P0 findings 2 to 4). GPUI focus is always on the field or on the page slot, never
+//! blurred. Each move also moves AppKit's first responder:
+//! - to the field (⌘L, a click on it): `HostView::focus_gpui`;
+//! - to the page (Enter, Escape, Tab, a pick): GPUI focus on the slot and `HostView::focus_page`;
+//! - a click on a page makes it first responder through AppKit; `HostView::on_page_click` tells
+//!   us, and a deferred task moves GPUI focus to the slot.
+//!
+//! **Suggestions.** Each edit runs `field.suggest` (a query, from the window); the lines go to the
+//! `Suggestions` overlay, which a canvas under the field places right below it on every frame
+//! while it has lines (so it follows a resize). Up and Down choose a line, Enter or a click picks
+//! it, Escape closes it. The overlay window is closed when this view is released.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use emblem_blueprint::TabsPosition;
+use emblem_primitives::SurfaceId;
+use emblem_sys_mac::{HostView, Overlay, trampoline};
+use gpui::{
+    App, AppContext as _, AsyncWindowContext, Bounds, Context, Entity, FocusHandle, MouseButton,
+    Pixels, Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions, canvas, div, point,
+    prelude::*, px, size,
+};
+use serde_json::json;
+
+use crate::app::{Browser, BrowserEvent};
+use crate::ui::field::{Field, FieldEvent};
+use crate::ui::page_slot::{SharedHost, page_slot};
+use crate::ui::suggestions::{self, Line, Suggestions};
+use crate::ui::tab_row::tab_row;
+use crate::ui::theme::Theme;
+use crate::wiring::log;
+
+type SharedOverlay = Rc<RefCell<Option<Overlay<Suggestions>>>>;
+
+/// The gap between the field and the suggestions panel.
+const PANEL_GAP: f32 = 4.;
+
+pub struct WindowView {
+    browser: Entity<Browser>,
+    field: Entity<Field>,
+    slot_focus: FocusHandle,
+    host: SharedHost,
+    overlay: SharedOverlay,
+    lines: Vec<Line>,
+    chosen: Option<usize>,
+    _subscriptions: Vec<Subscription>,
+}
+
+/// Opens the browser window (and its suggestions overlay, hidden).
+pub fn open(browser: Entity<Browser>, cx: &mut App) -> Result<(), String> {
+    let host: SharedHost = Rc::default();
+    let overlay: SharedOverlay = Rc::default();
+    let bounds = Bounds::centered(None, size(px(1200.), px(800.)), cx);
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        titlebar: Some(TitlebarOptions {
+            title: Some("Emblem".into()),
+            ..TitlebarOptions::default()
+        }),
+        ..WindowOptions::default()
+    };
+    let (built_host, built_overlay) = (host.clone(), overlay.clone());
+    let handle = cx
+        .open_window(options, move |window, cx| {
+            match HostView::attach(window) {
+                Ok(view) => *built_host.borrow_mut() = Some(view),
+                Err(e) => log(&format!("no native view for pages: {e}")),
+            }
+            cx.new(|cx| WindowView::new(browser, built_host, built_overlay, window, cx))
+        })
+        .map_err(|e| e.to_string())?;
+
+    let opened = match host.try_borrow() {
+        Ok(view) => view.as_ref().map(|view| {
+            Overlay::open(cx, view, |_, cx| {
+                cx.new(|_| Suggestions {
+                    main: Some(handle),
+                    ..Suggestions::new()
+                })
+            })
+        }),
+        Err(_) => None,
+    };
+    match opened {
+        Some(Ok(panel)) => *overlay.borrow_mut() = Some(panel),
+        Some(Err(e)) => log(&format!("no suggestions panel: {e}")),
+        None => {}
+    }
+    handle
+        .update(cx, |root, window, cx| root.opened(window, cx))
+        .map_err(|e| e.to_string())
+}
+
+impl WindowView {
+    fn new(
+        browser: Entity<Browser>,
+        host: SharedHost,
+        overlay: SharedOverlay,
+        window: &mut Window,
+        cx: &mut Context<WindowView>,
+    ) -> WindowView {
+        let field = cx.new(|cx| Field::new(browser.clone(), cx));
+        let subscriptions = vec![
+            cx.observe(&browser, |_, _, cx| cx.notify()),
+            cx.subscribe_in(&browser, window, |this, _, e: &BrowserEvent, window, cx| {
+                trampoline::guard(|| match e {
+                    BrowserEvent::FocusField => this.focus_field(window, cx),
+                });
+            }),
+            cx.subscribe_in(&field, window, |this, _, e: &FieldEvent, window, cx| {
+                trampoline::guard(|| this.on_field(e, window, cx));
+            }),
+            cx.observe_window_appearance(window, |_, _, cx| cx.notify()),
+            cx.on_release(|this: &mut WindowView, cx| {
+                let panel = this.overlay.borrow_mut().take();
+                if let Some(panel) = panel {
+                    panel.close(cx);
+                }
+            }),
+        ];
+        WindowView {
+            browser,
+            field,
+            slot_focus: cx.focus_handle(),
+            host,
+            overlay,
+            lines: Vec::new(),
+            chosen: None,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    /// After the window is up: the page-click report, closing quits, and the first focus.
+    fn opened(&mut self, window: &mut Window, cx: &mut Context<WindowView>) {
+        let weak = cx.entity().downgrade();
+        let async_cx = window.to_async(cx);
+        if let Ok(mut host) = self.host.try_borrow_mut()
+            && let Some(host) = host.as_mut()
+        {
+            host.on_page_click(move |surface| {
+                let weak = weak.clone();
+                // Deferred: the click can arrive inside a GPUI update.
+                async_cx
+                    .spawn(async move |cx: &mut AsyncWindowContext| {
+                        trampoline::guard(|| {
+                            let _gone = weak.update_in(cx, |root, window, cx| {
+                                root.page_clicked(surface, window, cx);
+                            });
+                        });
+                    })
+                    .detach();
+            });
+        }
+        let browser = self.browser.clone();
+        window.on_window_should_close(cx, move |_, cx| {
+            trampoline::guard(|| Browser::quit(&browser, cx));
+            true
+        });
+        // A blank tab starts in the field, a page with the keyboard.
+        let blank = self
+            .browser
+            .read(cx)
+            .state()
+            .strip
+            .selected_tab()
+            .is_none_or(|t| t.url.is_none());
+        if blank {
+            self.focus_field(window, cx);
+        } else {
+            self.focus_page(window, cx);
+        }
+    }
+
+    // ---- focus --------------------------------------------------------------------------------
+
+    fn selected_surface(&self, cx: &App) -> Option<SurfaceId> {
+        self.browser
+            .read(cx)
+            .state()
+            .strip
+            .selected_tab()
+            .and_then(|t| t.surface)
+    }
+
+    fn focus_field(&mut self, window: &mut Window, cx: &mut Context<WindowView>) {
+        self.field.update(cx, |field, cx| {
+            if !field.is_editing() {
+                let address = field.address(cx);
+                field.begin(address, cx);
+            }
+        });
+        let focus = self.field.read(cx).focus_handle().clone();
+        window.focus(&focus, cx);
+        self.with_host(|host| host.focus_gpui());
+    }
+
+    /// The page gets the keyboard: GPUI focus on the slot, the selected page first responder (on
+    /// the next frame when it is not placed yet).
+    fn focus_page(&mut self, window: &mut Window, cx: &mut Context<WindowView>) {
+        window.focus(&self.slot_focus, cx);
+        if !self.focus_selected_page(cx) {
+            cx.on_next_frame(window, |this, _, cx| {
+                trampoline::guard(|| {
+                    this.focus_selected_page(cx);
+                });
+            });
+        }
+    }
+
+    fn focus_selected_page(&self, cx: &App) -> bool {
+        match self.selected_surface(cx) {
+            Some(surface) => self.with_host(|host| host.focus_page(surface)),
+            None => false,
+        }
+    }
+
+    fn with_host(&self, f: impl FnOnce(&mut HostView) -> bool) -> bool {
+        match self.host.try_borrow_mut() {
+            Ok(mut host) => host.as_mut().is_some_and(f),
+            Err(_) => false,
+        }
+    }
+
+    /// A page took the keyboard by a click.
+    fn page_clicked(&mut self, _: SurfaceId, window: &mut Window, cx: &mut Context<WindowView>) {
+        self.leave_field(cx);
+        window.focus(&self.slot_focus, cx);
+    }
+
+    // ---- the field and its suggestions ---------------------------------------------------
+
+    fn on_field(&mut self, e: &FieldEvent, window: &mut Window, cx: &mut Context<WindowView>) {
+        match e {
+            FieldEvent::Edited(text) => self.suggest(text, cx),
+            FieldEvent::Submit(text) => match self.chosen {
+                Some(i) => self.pick(i, window, cx),
+                None => self.submit(text, window, cx),
+            },
+            FieldEvent::Cancel | FieldEvent::FocusPage => {
+                self.leave_field(cx);
+                self.focus_page(window, cx);
+            }
+            FieldEvent::Up => self.choose(-1, cx),
+            FieldEvent::Down => self.choose(1, cx),
+            FieldEvent::Clicked => self.focus_field(window, cx),
+        }
+    }
+
+    fn suggest(&mut self, text: &str, cx: &mut Context<WindowView>) {
+        let answer = self.browser.update(cx, |b, cx| {
+            b.ui("field.suggest", json!({ "text": text }), cx)
+        });
+        self.lines = suggestions::lines_of(answer);
+        self.chosen = None;
+        self.sync_overlay(cx);
+    }
+
+    /// Moves the chosen line by `step` (wrapping; none chosen before goes to the first or last).
+    fn choose(&mut self, step: isize, cx: &mut Context<WindowView>) {
+        let n = self.lines.len();
+        if n == 0 {
+            return;
+        }
+        self.chosen = Some(match (self.chosen, step < 0) {
+            (None, false) => 0,
+            (None, true) => n - 1,
+            (Some(i), false) => (i + 1) % n,
+            (Some(i), true) => (i + n - 1) % n,
+        });
+        self.sync_overlay(cx);
+    }
+
+    /// Runs line `i` of the suggestions (Enter on a chosen line, or a click in the panel).
+    pub fn pick(&mut self, i: usize, window: &mut Window, cx: &mut Context<WindowView>) {
+        let Some(line) = self.lines.get(i).cloned() else {
+            return;
+        };
+        let (id, params) = line.command();
+        self.leave_field(cx);
+        self.browser.update(cx, |b, cx| b.ui(id, params, cx));
+        self.focus_page(window, cx);
+    }
+
+    fn submit(&mut self, text: &str, window: &mut Window, cx: &mut Context<WindowView>) {
+        self.leave_field(cx);
+        if !text.trim().is_empty() {
+            self.browser.update(cx, |b, cx| {
+                b.ui("field.submit", json!({ "text": text }), cx)
+            });
+        }
+        self.focus_page(window, cx);
+    }
+
+    /// The field stops editing and the suggestions close.
+    fn leave_field(&mut self, cx: &mut Context<WindowView>) {
+        self.field.update(cx, |field, cx| field.end(cx));
+        self.lines.clear();
+        self.chosen = None;
+        self.sync_overlay(cx);
+    }
+
+    /// Gives the overlay the lines, and redraws this window (whose canvas shows or hides it).
+    fn sync_overlay(&mut self, cx: &mut Context<WindowView>) {
+        let handle = self
+            .overlay
+            .try_borrow()
+            .ok()
+            .and_then(|o| o.as_ref().map(Overlay::handle));
+        if let Some(handle) = handle {
+            let (lines, chosen) = (self.lines.clone(), self.chosen);
+            let _gone = handle.update(cx, |panel, _, cx| {
+                panel.lines = lines;
+                panel.chosen = chosen;
+                cx.notify();
+            });
+        }
+        cx.notify();
+    }
+
+    fn nav_button(&self, label: &'static str, id: &'static str, theme: Theme) -> impl IntoElement {
+        let browser = self.browser.clone();
+        div()
+            .id(id)
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(px(26.))
+            .rounded(px(6.))
+            .text_color(theme.ink_dim)
+            .hover(|s| s.bg(theme.tab_hover))
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                trampoline::guard(|| {
+                    browser.update(cx, |b, cx| b.ui(id, json!({}), cx));
+                });
+            })
+            .child(label)
+    }
+}
+
+/// Shows the panel right under the field (`field` is its bounds) with `rows` lines, or hides it.
+fn place_overlay(overlay: &SharedOverlay, field: Bounds<Pixels>, rows: usize) {
+    let Ok(overlay) = overlay.try_borrow() else {
+        return;
+    };
+    let Some(panel) = overlay.as_ref() else {
+        return;
+    };
+    if rows == 0 {
+        if panel.is_shown() {
+            panel.hide();
+        }
+        return;
+    }
+    let rect = Bounds::new(
+        point(field.left(), field.bottom() + px(PANEL_GAP)),
+        size(field.size.width, suggestions::panel_height(rows)),
+    );
+    panel.show_at(rect);
+}
+
+impl Render for WindowView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::for_appearance(window.appearance());
+        let state = self.browser.read(cx).state();
+        let vertical = state.settings.tabs_position == TabsPosition::Left;
+        let loading = state.strip.selected_tab().is_some_and(|t| t.loading);
+        let tabs = tab_row(state, theme, &self.browser);
+
+        let field_focused = self.field.read(cx).focus_handle().is_focused(window);
+        let rows = if field_focused { self.lines.len() } else { 0 };
+        let overlay = self.overlay.clone();
+        let field = div()
+            .relative()
+            .flex()
+            .flex_1()
+            .child(self.field.clone())
+            .child(
+                canvas(
+                    move |bounds, _, _| {
+                        trampoline::guard(|| place_overlay(&overlay, bounds, rows));
+                    },
+                    |_, (), _, _| {},
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            );
+        let toolbar = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(4.))
+            .h(px(40.))
+            .px(px(8.))
+            .bg(theme.chrome)
+            .border_b_1()
+            .border_color(if loading { theme.accent } else { theme.rule })
+            .child(self.nav_button("\u{2039}", "tab.back", theme))
+            .child(self.nav_button("\u{203a}", "tab.forward", theme))
+            .child(self.nav_button("\u{21bb}", "tab.reload", theme))
+            .child(field);
+        let page = page_slot(&self.browser, &self.host, &self.slot_focus, theme.page);
+
+        let root = div()
+            .size_full()
+            .flex()
+            .bg(theme.chrome)
+            .text_color(theme.ink);
+        if vertical {
+            root.flex_row().child(tabs).child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .h_full()
+                    .child(toolbar)
+                    .child(page),
+            )
+        } else {
+            root.flex_col()
+                .child(div().border_b_1().border_color(theme.rule).child(tabs))
+                .child(toolbar)
+                .child(page)
+        }
+    }
+}

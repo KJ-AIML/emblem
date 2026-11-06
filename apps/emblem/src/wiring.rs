@@ -1,0 +1,294 @@
+//! What joins the engine to the machine: the wall clock, the `Host` (the profile writer and the
+//! replies), the `WebEngine` the engine talks to (WebKit, with the timers and the field focus
+//! taken out), and the profile as it is loaded before the window opens.
+//!
+//! Nothing here touches GPUI: `app` turns what `AppWeb` collected into GPUI timers and focus.
+
+use std::collections::HashMap;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use emblem_blueprint::Settings;
+use emblem_domain::{History, SessionDoc};
+use emblem_engine::{Capabilities, Effect, EngineError, Host, WebEngine, WebError};
+use emblem_primitives::{Clock, Millis, ReplyId, SurfaceId, World};
+use emblem_store::{Persisted, Record, Store, StoreError, Writer, WriterHandle};
+use emblem_web_wk::WkEngine;
+use serde_json::Value;
+
+/// The bundle id of Emblem (AGENTS.md).
+pub const BUNDLE_ID: &str = "app.emblem.Emblem";
+
+/// The longest a record waits in the writer, and the least time between two writes (ADR-001 F5:
+/// one session write per second at most).
+pub const WRITE_DEBOUNCE: Duration = Duration::from_secs(1);
+
+/// One line on stderr. A failed write is ignored: there is nowhere else to report it.
+pub fn log(message: &str) {
+    let _ignored = writeln!(std::io::stderr(), "emblem: {message}");
+}
+
+/// The trampoline sink (`fn(&str)`, as `trampoline::set_sink` and `wk::set_sink` take).
+pub fn log_panic(message: &str) {
+    log(message);
+}
+
+// ---- the clock ------------------------------------------------------------------------------
+
+/// The system's wall clock, in milliseconds since the Unix epoch. It can go backwards (see
+/// `Millis`); a clock set before 1970 reads 0. The engine's layers below cannot read time, so
+/// this lives in the app.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> Millis {
+        let since = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        Millis(u64::try_from(since.as_millis()).unwrap_or(u64::MAX))
+    }
+}
+
+// ---- the host -------------------------------------------------------------------------------
+
+/// The app side of the engine: records go to the profile writer, replies wait for the script
+/// socket (Task 18), which takes them out by id. A reply can arrive before `execute` has returned
+/// its `Pending` id (a timer of 0 ms, a page that answers at once), so it is kept until then.
+pub struct AppHost {
+    writer: Option<WriterHandle>,
+    replies: HashMap<ReplyId, Result<Value, EngineError>>,
+}
+
+impl AppHost {
+    pub fn new(writer: WriterHandle) -> AppHost {
+        AppHost {
+            writer: Some(writer),
+            replies: HashMap::new(),
+        }
+    }
+
+    /// Writes what is pending and stops the writer, which frees the profile's lock. Records that
+    /// come after are dropped. Safe to call twice.
+    pub fn shutdown(&mut self) {
+        if let Some(writer) = self.writer.take()
+            && let Err(e) = writer.shutdown()
+        {
+            log(&format!("the profile writer failed: {e}"));
+        }
+    }
+}
+
+impl Host for AppHost {
+    fn persist(&mut self, p: Persisted<Record>) {
+        if let Some(writer) = &self.writer {
+            writer.submit(p);
+        }
+    }
+
+    fn reply(&mut self, id: ReplyId, v: Result<Value, EngineError>) {
+        self.replies.insert(id, v);
+    }
+}
+
+// ---- the web engine -------------------------------------------------------------------------
+
+/// What the app owes the engine after a call: the timers to start and whether the field asked
+/// for the keyboard.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Owed {
+    pub timers: Vec<(u64, ReplyId)>,
+    pub focus_field: bool,
+}
+
+/// The `WebEngine` the engine runs: `Effect::Timer` and `Effect::FocusField` are the app's (they
+/// are kept for `app` to act on once `execute` returns), every other effect goes to the page
+/// side, `P` (WebKit in the app).
+pub struct AppWeb<P> {
+    pub page: P,
+    owed: Owed,
+}
+
+impl<P: WebEngine> AppWeb<P> {
+    pub fn new(page: P) -> AppWeb<P> {
+        AppWeb {
+            page,
+            owed: Owed::default(),
+        }
+    }
+
+    /// What the last calls left for the app, taken out.
+    pub fn take_owed(&mut self) -> Owed {
+        std::mem::take(&mut self.owed)
+    }
+}
+
+impl<P: WebEngine> WebEngine for AppWeb<P> {
+    fn capabilities(&self) -> Capabilities {
+        self.page.capabilities()
+    }
+
+    fn apply(&mut self, e: &Effect) -> Result<Option<SurfaceId>, WebError> {
+        match e {
+            Effect::Timer { after_ms, reply } => {
+                self.owed.timers.push((*after_ms, *reply));
+                Ok(None)
+            }
+            Effect::FocusField => {
+                self.owed.focus_field = true;
+                Ok(None)
+            }
+            other => self.page.apply(other),
+        }
+    }
+}
+
+/// The web engine of the app.
+pub type Web = AppWeb<WkEngine>;
+
+// ---- the profile, before the window ----------------------------------------------------------
+
+/// The profile as it was on disk at launch.
+pub struct Profile {
+    pub dir: PathBuf,
+    pub store: Store,
+    pub settings: Settings,
+    pub session: Option<SessionDoc>,
+    pub history: History,
+}
+
+/// Why the profile could not be opened.
+#[derive(Debug)]
+pub enum OpenError {
+    /// Another Emblem has this world's profile open.
+    Locked,
+    /// Anything else (the folder, the file).
+    Failed(String),
+}
+
+/// The home folder (`$HOME`).
+pub fn home() -> Result<PathBuf, OpenError> {
+    std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| OpenError::Failed("HOME is not set".to_owned()))
+}
+
+/// Opens the world's profile under `home` and loads it. A part that cannot be read is logged and
+/// starts empty (or at its defaults); nothing is overwritten until a change is written.
+pub fn open_profile(home: &Path, world: &World, clock: &dyn Clock) -> Result<Profile, OpenError> {
+    let dir = emblem_store::profile_dir(home, world);
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| OpenError::Failed(format!("{}: {e}", dir.display())))?;
+    let store = match Store::open(&dir) {
+        Ok(store) => store,
+        Err(StoreError::Locked) => return Err(OpenError::Locked),
+        Err(e) => return Err(OpenError::Failed(format!("{}: {e}", dir.display()))),
+    };
+    let settings = store.load_settings(clock).unwrap_or_else(|e| {
+        log(&format!("settings: {e}; using the defaults"));
+        Settings::default()
+    });
+    let session = store.load_session(clock).unwrap_or_else(|e| {
+        log(&format!("session: {e}; starting with one blank tab"));
+        None
+    });
+    let history = store.load_history(clock).unwrap_or_else(|e| {
+        log(&format!("history: {e}; starting empty"));
+        History::default()
+    });
+    Ok(Profile {
+        dir,
+        store,
+        settings,
+        session,
+        history,
+    })
+}
+
+/// The params of `session.restore`: the stored session, or one with no tabs.
+pub fn restore_params(session: Option<&SessionDoc>) -> Value {
+    let doc = session
+        .and_then(|doc| serde_json::to_value(doc).ok())
+        .unwrap_or_else(|| serde_json::json!({ "version": 1, "tabs": [] }));
+    serde_json::json!({ "doc": doc })
+}
+
+/// Starts the writer over the profile's store.
+pub fn spawn_writer(store: Store) -> WriterHandle {
+    Writer::spawn(store, WRITE_DEBOUNCE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use emblem_primitives::TabId;
+
+    #[test]
+    fn system_clock_reads_the_wall_clock() {
+        let before = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        let now = SystemClock.now().0;
+        let after = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        assert!(u128::from(now) >= before && u128::from(now) <= after);
+        // After 2020-01-01 and before 2100-01-01: milliseconds, not seconds or microseconds.
+        assert!(now > 1_577_836_800_000 && now < 4_102_444_800_000, "{now}");
+    }
+
+    struct Page(Vec<Effect>);
+    impl WebEngine for Page {
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                content_rules: true,
+                ..Capabilities::default()
+            }
+        }
+        fn apply(&mut self, e: &Effect) -> Result<Option<SurfaceId>, WebError> {
+            self.0.push(e.clone());
+            Ok(Some(SurfaceId(7)))
+        }
+    }
+
+    #[test]
+    fn app_web_keeps_timers_and_focus_and_passes_the_rest() {
+        let mut web = AppWeb::new(Page(Vec::new()));
+        assert!(web.capabilities().content_rules);
+        let timer = Effect::Timer {
+            after_ms: 250,
+            reply: ReplyId(3),
+        };
+        assert_eq!(web.apply(&timer), Ok(None));
+        assert_eq!(web.apply(&Effect::FocusField), Ok(None));
+        let reload = Effect::Reload { tab: TabId(1) };
+        assert_eq!(web.apply(&reload), Ok(Some(SurfaceId(7))));
+        assert_eq!(web.page.0, vec![reload]);
+        assert_eq!(
+            web.take_owed(),
+            Owed {
+                timers: vec![(250, ReplyId(3))],
+                focus_field: true
+            }
+        );
+        assert_eq!(web.take_owed(), Owed::default());
+    }
+
+    #[test]
+    fn no_session_restores_an_empty_document() {
+        assert_eq!(
+            restore_params(None),
+            serde_json::json!({ "doc": { "version": 1, "tabs": [] } })
+        );
+        let doc = SessionDoc {
+            version: 1,
+            tabs: Vec::new(),
+            selected: None,
+        };
+        assert_eq!(restore_params(Some(&doc))["doc"]["version"], 1);
+    }
+}

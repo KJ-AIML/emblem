@@ -1,5 +1,5 @@
-//! What WebKit tells a view's delegate, turned into `WebEvent`s (sent through the engine's
-//! `Sender`; the app drains them after each `execute`).
+//! What WebKit tells a view's delegate, turned into `WebEvent`s (handed to the engine's sink,
+//! `EventSink`, which only queues them; the app gives them to the engine after `execute`).
 //!
 //! | WebKit                                             | `WebEvent`                           |
 //! |----------------------------------------------------|--------------------------------------|
@@ -29,7 +29,6 @@
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
-use std::sync::mpsc::Sender;
 
 use emblem_engine::WebEvent;
 use emblem_primitives::{SiteUrl, TabId};
@@ -165,7 +164,7 @@ impl PartialEq for Nav {
 /// The delegate's state.
 pub(crate) struct Ivars {
     tab: TabId,
-    events: Sender<WebEvent>,
+    events: crate::Events,
     loads: RefCell<Loads<Nav>>,
     title: RefCell<Option<String>>,
     /// The sleep snapshot shown over a restored page until it has loaded.
@@ -346,11 +345,7 @@ define_class!(
 );
 
 impl Delegate {
-    pub(crate) fn new(
-        mtm: MainThreadMarker,
-        tab: TabId,
-        events: Sender<WebEvent>,
-    ) -> Retained<Self> {
+    pub(crate) fn new(mtm: MainThreadMarker, tab: TabId, events: crate::Events) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(Ivars {
             tab,
             events,
@@ -464,8 +459,8 @@ impl Delegate {
     }
 
     pub(crate) fn send(&self, event: WebEvent) {
-        // The receiver is the app's; if it is gone the browser is shutting down.
-        let _gone = self.ivars().events.send(event);
+        // The app's sink only queues it (see `EventSink`).
+        (self.ivars().events)(event);
     }
 }
 

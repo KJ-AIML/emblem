@@ -4,9 +4,11 @@
 //! `wk::guard` (R5).
 //!
 //! [`WkEngine`] turns the engine's `Effect`s into WKWebView calls (`apply`), and WebKit's
-//! delegate callbacks into `WebEvent`s, which go out through the `Sender` given to
-//! [`WkEngine::new`] only, never by calling into the engine: the app drains the receiver after
-//! each `Engine::execute` and hands each event to `Engine::on_web_event`.
+//! delegate callbacks into `WebEvent`s, which go out through the sink given to
+//! [`WkEngine::new`] only, never by calling into the engine. The sink runs on the main thread,
+//! sometimes inside `WebEngine::apply` (WebKit calls some delegates synchronously while a view is
+//! made), so it must only queue the event: the app hands each queued event to
+//! `Engine::on_web_event` once the current `Engine::execute` has returned.
 //!
 //! | `Effect`               | WebKit                                                          |
 //! |------------------------|-----------------------------------------------------------------|
@@ -42,7 +44,6 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
-use std::sync::mpsc::Sender;
 
 use block2::RcBlock;
 use emblem_engine::{Capabilities, Effect, WebEngine, WebError, WebEvent};
@@ -62,11 +63,18 @@ pub const RULE_STORE: &str = "WebKit/ContentRuleLists";
 
 type Naps = Rc<RefCell<HashMap<TabId, Sleep>>>;
 
+/// Where the web engine sends its events: called on the main thread, possibly while
+/// `WebEngine::apply` runs, so it must queue the event and never call into the engine.
+pub type EventSink = Box<dyn Fn(WebEvent)>;
+
+/// The sink, shared by every view and completion block of the engine.
+pub(crate) type Events = Rc<dyn Fn(WebEvent)>;
+
 /// The macOS web engine (see the crate docs).
 pub struct WkEngine {
     mtm: MainThreadMarker,
     world: World,
-    events: Sender<WebEvent>,
+    events: Events,
     profile_dir: PathBuf,
     app_name: Retained<NSString>,
     store: Retained<WKWebsiteDataStore>,
@@ -84,7 +92,7 @@ impl WkEngine {
     /// The engine for `world`, whose profile folder is `profile_dir`
     /// (`~/Library/Application Support/<World::folder_name()>`; the app computes it as the store
     /// does). `safari_version` is the installed Safari's (`emblem_sys_mac::safari::version()`),
-    /// for the user agent. Events go to `events`.
+    /// for the user agent. Events go to `events` (see [`EventSink`]).
     ///
     /// Fails off the main thread, for a test world on a WebKit that cannot give it a data store
     /// of its own, and when the rule list store cannot be opened.
@@ -92,7 +100,7 @@ impl WkEngine {
         world: &World,
         profile_dir: PathBuf,
         safari_version: Option<String>,
-        events: Sender<WebEvent>,
+        events: EventSink,
     ) -> Result<WkEngine, WebError> {
         let mtm = MainThreadMarker::new()
             .ok_or_else(|| WebError::new("WkEngine must be made on the main thread"))?;
@@ -108,7 +116,7 @@ impl WkEngine {
         Ok(WkEngine {
             mtm,
             world: world.clone(),
-            events,
+            events: Rc::from(events),
             profile_dir,
             app_name: config::application_name(safari_version.as_deref()),
             store,
@@ -187,7 +195,7 @@ impl WkEngine {
             surface,
             &config,
             private_store,
-            self.events.clone(),
+            Rc::clone(&self.events),
         );
         if let Ok(mut rules) = self.rules.try_borrow_mut() {
             rules.add_view(tab, view.controller());
@@ -300,7 +308,7 @@ impl WkEngine {
                 "{name:?} is not a screenshot file name"
             )));
         }
-        let events = self.events.clone();
+        let events = Rc::clone(&self.events);
         let dir = self.profile_dir.clone();
         let name = name.to_owned();
         let done = RcBlock::new(move |image: *mut NSImage, _error: *mut NSError| {
@@ -309,7 +317,7 @@ impl WkEngine {
                 let ok = unsafe { image.as_ref() }
                     .and_then(snapshot::png_bytes)
                     .is_some_and(|png| snapshot::write_screenshot(&dir, &name, &png).is_ok());
-                let _gone = events.send(WebEvent::ScreenshotDone { reply, ok });
+                events(WebEvent::ScreenshotDone { reply, ok });
             })
         });
         // SAFETY: a live view and handler on the main thread; a nil configuration is the visible
@@ -383,7 +391,7 @@ impl WebEngine for WkEngine {
                     &self.content_world,
                     script,
                     *reply,
-                    self.events.clone(),
+                    Rc::clone(&self.events),
                 );
                 Ok(None)
             }

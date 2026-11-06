@@ -16,7 +16,6 @@
 #![allow(unsafe_code)]
 
 use std::ptr::NonNull;
-use std::sync::mpsc::Sender;
 
 use block2::RcBlock;
 use emblem_engine::WebEvent;
@@ -44,7 +43,7 @@ pub(crate) fn eval(
     world: &WKContentWorld,
     script: &str,
     reply: ReplyId,
-    events: Sender<WebEvent>,
+    events: crate::Events,
 ) {
     let done = RcBlock::new(move |result: *mut AnyObject, error: *mut NSError| {
         wk::guard(|| {
@@ -54,7 +53,7 @@ pub(crate) fn eval(
                 // SAFETY: WebKit passes a valid object or nil, alive for the call.
                 None => Ok(result_text(unsafe { result.as_ref() })),
             };
-            let _gone = events.send(WebEvent::EvalResult { reply, value });
+            events(WebEvent::EvalResult { reply, value });
         })
     });
     // SAFETY: `web`, the script, `world` and the handler are live; a nil frame is the main frame;

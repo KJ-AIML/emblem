@@ -167,7 +167,10 @@ impl H {
     ) -> Option<H> {
         let world = World::parse(WORLD).ok()?;
         let (tx, rx) = channel();
-        let engine = match WkEngine::new(&world, dir.clone(), Some("26.1".to_owned()), tx) {
+        let sink = Box::new(move |e| {
+            let _gone = tx.send(e);
+        });
+        let engine = match WkEngine::new(&world, dir.clone(), Some("26.1".to_owned()), sink) {
             Ok(e) => e,
             Err(e) => {
                 r.check("WkEngine::new", false, e);
@@ -533,9 +536,12 @@ fn rules_compile_once_then_cache_hit(mtm: MainThreadMarker, port: u16, r: &mut R
 
     // A new engine on the same profile finds the compiled list on disk.
     let (tx, _rx) = channel();
-    let second = World::parse(WORLD)
-        .ok()
-        .and_then(|w| WkEngine::new(&w, profile.clone(), None, tx).ok());
+    let second = World::parse(WORLD).ok().and_then(|w| {
+        let sink = Box::new(move |e| {
+            let _gone = tx.send(e);
+        });
+        WkEngine::new(&w, profile.clone(), None, sink).ok()
+    });
     let Some(mut second) = second else {
         r.check("second engine", false, "");
         return;

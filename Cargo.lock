@@ -1060,6 +1060,21 @@ dependencies = [
 [[package]]
 name = "emblem"
 version = "0.1.0"
+dependencies = [
+ "emblem-blueprint",
+ "emblem-domain",
+ "emblem-engine",
+ "emblem-primitives",
+ "emblem-store",
+ "emblem-sys-mac",
+ "emblem-web-wk",
+ "futures",
+ "gpui",
+ "gpui_platform",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
 
 [[package]]
 name = "emblem-bench"
