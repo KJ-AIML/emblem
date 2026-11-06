@@ -3,5 +3,452 @@
 //! block has a `// SAFETY:` line directly above it, and every FFI callback goes through
 //! `wk::guard` (R5).
 //!
+//! [`WkEngine`] turns the engine's `Effect`s into WKWebView calls (`apply`), and WebKit's
+//! delegate callbacks into `WebEvent`s, which go out through the `Sender` given to
+//! [`WkEngine::new`] only, never by calling into the engine: the app drains the receiver after
+//! each `Engine::execute` and hands each event to `Engine::on_web_event`.
+//!
+//! | `Effect`               | WebKit                                                          |
+//! |------------------------|-----------------------------------------------------------------|
+//! | `CreateView`           | a new `WKWebView` (its own configuration, `config`); `loadRequest` with a URL. A view already there for the tab is destroyed first. Answers `Some(SurfaceId)` |
+//! | `DestroyView`          | the view goes, and everything kept for the tab; with `snapshot`, `interactionState` and `takeSnapshot` are kept (memory only) first. Never fails |
+//! | `RestoreView`          | a new view, `setInteractionState` (or the URL) from what was kept, the snapshot shown until it has loaded. `Err` when nothing was kept |
+//! | `Navigate`, `Reload`, `Back`, `Forward` | `loadRequest`, `reload`, `goBack`, `goForward`; one that starts nothing (`nil`) is a `LoadFinished` at once |
+//! | `InstallRules`, `RemoveRules` | `WKContentRuleListStore` look-up, compile on a miss, add to every view (`rules`) |
+//! | `Eval`                 | `evaluateJavaScript:inFrame:inContentWorld:` in the `"Emblem"` world (`eval`) |
+//! | `Screenshot`           | `takeSnapshotWithConfiguration:`, PNG, `<profile>/screenshots/<name>` (`snapshot`) |
+//! | `KillContentForTest`   | `SIGKILL` to the content process (`_webProcessIdentifier`, SPI, `spi`), test worlds only |
+//! | `FocusField`, `Timer`  | nothing: the app's, not the page's (`Ok(None)`)                 |
+//!
+//! The events are listed in `delegates`. Every `WKWebView` call happens on the main thread:
+//! `WkEngine::new` refuses any other, and `WkEngine` is not `Send`.
+//!
 //! Layer rules: ADR-001 "Crate tree"; checked by `cargo xtask verify` (layers, unsafe).
 //! L5 crates never depend on each other.
+
+#![allow(unsafe_code)]
+
+pub mod config;
+mod delegates;
+mod dialog;
+pub mod eval;
+mod rules;
+pub mod snapshot;
+pub mod spi;
+mod view;
+pub mod wk;
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::rc::{Rc, Weak};
+use std::sync::mpsc::Sender;
+
+use block2::RcBlock;
+use emblem_engine::{Capabilities, Effect, WebEngine, WebError, WebEvent};
+use emblem_primitives::{ReplyId, SiteUrl, SurfaceId, TabId, World};
+use objc2::MainThreadMarker;
+use objc2::rc::Retained;
+use objc2_app_kit::{NSImage, NSView};
+use objc2_foundation::{NSError, NSString, NSURL, NSURLRequest};
+use objc2_web_kit::{WKContentRuleListStore, WKContentWorld, WKWebView, WKWebsiteDataStore};
+
+use crate::rules::{Rules, SharedRules};
+use crate::snapshot::Sleep;
+use crate::view::View;
+
+/// Where the compiled rule lists of a profile live, under the profile folder.
+pub const RULE_STORE: &str = "WebKit/ContentRuleLists";
+
+type Naps = Rc<RefCell<HashMap<TabId, Sleep>>>;
+
+/// The macOS web engine (see the crate docs).
+pub struct WkEngine {
+    mtm: MainThreadMarker,
+    world: World,
+    events: Sender<WebEvent>,
+    profile_dir: PathBuf,
+    app_name: Retained<NSString>,
+    store: Retained<WKWebsiteDataStore>,
+    content_world: Retained<WKContentWorld>,
+    rule_store: Retained<WKContentRuleListStore>,
+    rules: SharedRules,
+    views: BTreeMap<TabId, View>,
+    naps: Naps,
+    caps: Capabilities,
+    last_surface: u64,
+    last_nap: u64,
+}
+
+impl WkEngine {
+    /// The engine for `world`, whose profile folder is `profile_dir`
+    /// (`~/Library/Application Support/<World::folder_name()>`; the app computes it as the store
+    /// does). `safari_version` is the installed Safari's (`emblem_sys_mac::safari::version()`),
+    /// for the user agent. Events go to `events`.
+    ///
+    /// Fails off the main thread, for a test world on a WebKit that cannot give it a data store
+    /// of its own, and when the rule list store cannot be opened.
+    pub fn new(
+        world: &World,
+        profile_dir: PathBuf,
+        safari_version: Option<String>,
+        events: Sender<WebEvent>,
+    ) -> Result<WkEngine, WebError> {
+        let mtm = MainThreadMarker::new()
+            .ok_or_else(|| WebError::new("WkEngine must be made on the main thread"))?;
+        let store = config::world_store(world, mtm)?;
+        let rule_store = open_rule_store(&profile_dir, mtm)?;
+        let caps = Capabilities {
+            content_rules: true,
+            user_scripts_at_start: true,
+            isolated_world: true,
+            session_state: spi::has_interaction_state(),
+            kill_for_test: world.is_test() && spi::can_kill_content(),
+        };
+        Ok(WkEngine {
+            mtm,
+            world: world.clone(),
+            events,
+            profile_dir,
+            app_name: config::application_name(safari_version.as_deref()),
+            store,
+            content_world: eval::isolated_world(mtm),
+            rule_store,
+            rules: Rc::new(RefCell::new(Rules::default())),
+            views: BTreeMap::new(),
+            naps: Rc::new(RefCell::new(HashMap::new())),
+            caps,
+            last_surface: 0,
+            last_nap: 0,
+        })
+    }
+
+    /// The view of `surface`, for the app to place (`HostView::place`). `None` once it is gone.
+    pub fn ns_view(&self, surface: SurfaceId) -> Option<Retained<NSView>> {
+        self.views
+            .values()
+            .find(|v| v.surface == surface)
+            .map(View::ns_view)
+    }
+
+    /// The surface of `tab`'s view, if it has one.
+    pub fn surface_of(&self, tab: TabId) -> Option<SurfaceId> {
+        self.views.get(&tab).map(|v| v.surface)
+    }
+
+    /// The picture a sleeping `tab` keeps (for its tab row). It arrives a moment after the
+    /// `DestroyView {snapshot: true}`.
+    pub fn sleep_snapshot(&self, tab: TabId) -> Option<Retained<NSImage>> {
+        self.naps.try_borrow().ok()?.get(&tab)?.snapshot.clone()
+    }
+
+    /// The identifier of the Shield list on the pages now (`emblem-shield-v1-…`), if any.
+    pub fn rules_installed(&self) -> Option<String> {
+        self.rules.try_borrow().ok()?.installed_id()
+    }
+
+    /// How many rule lists this engine compiled (store misses), for tests and diagnostics.
+    pub fn rule_compiles(&self) -> u64 {
+        self.rules.try_borrow().map_or(0, |r| r.compiles())
+    }
+
+    /// Why the last rule list failed to compile, if it did (the compile is asynchronous, so this
+    /// is where its failure is reported; see `rules`).
+    pub fn rules_error(&self) -> Option<String> {
+        self.rules.try_borrow().ok()?.last_error()
+    }
+
+    /// The profile folder (screenshots go to its `screenshots` folder).
+    pub fn profile_dir(&self) -> &Path {
+        &self.profile_dir
+    }
+
+    fn view(&self, tab: TabId) -> Result<&View, WebError> {
+        self.views
+            .get(&tab)
+            .ok_or_else(|| WebError::new(format!("tab {} has no view", tab.0)))
+    }
+
+    /// Makes and registers a view for `tab`. `private_store` is the private tab's own store
+    /// (`None`: the world's).
+    fn make_view(
+        &mut self,
+        tab: TabId,
+        private_store: Option<Retained<WKWebsiteDataStore>>,
+    ) -> &View {
+        self.forget(tab);
+        self.last_surface += 1;
+        let surface = SurfaceId(self.last_surface);
+        let store = private_store.as_ref().unwrap_or(&self.store);
+        let config = config::configuration(self.mtm, &self.app_name, store);
+        let view = View::new(
+            self.mtm,
+            tab,
+            surface,
+            &config,
+            private_store,
+            self.events.clone(),
+        );
+        if let Ok(mut rules) = self.rules.try_borrow_mut() {
+            rules.add_view(tab, view.controller());
+        }
+        self.views.entry(tab).or_insert(view)
+    }
+
+    /// Drops `tab`'s view (if any) and everything kept for it. Returns the view, still attached
+    /// to nothing, when the caller wants to keep it a moment (the sleep snapshot).
+    fn take_view(&mut self, tab: TabId) -> Option<View> {
+        if let Ok(mut rules) = self.rules.try_borrow_mut() {
+            rules.remove_view(tab);
+        }
+        self.views.remove(&tab)
+    }
+
+    /// `DestroyView {snapshot: false}`: nothing is left of `tab` here.
+    fn forget(&mut self, tab: TabId) {
+        drop(self.take_view(tab));
+        if let Ok(mut naps) = self.naps.try_borrow_mut() {
+            naps.remove(&tab);
+        }
+    }
+
+    fn create(
+        &mut self,
+        tab: TabId,
+        url: Option<&SiteUrl>,
+        private: bool,
+    ) -> Result<SurfaceId, WebError> {
+        let private_store = private.then(|| config::private_store(self.mtm));
+        let view = self.make_view(tab, private_store);
+        let surface = view.surface;
+        if let Some(url) = url
+            && let Err(refused) = view.load(url)
+        {
+            // The engine records no view for a refused CreateView, so none is left here either.
+            self.forget(tab);
+            return Err(refused);
+        }
+        Ok(surface)
+    }
+
+    /// `DestroyView {snapshot: true}`: keep the interaction state and a picture, then drop the
+    /// view.
+    fn sleep(&mut self, tab: TabId) {
+        let Some(view) = self.take_view(tab) else {
+            return; // nothing to keep; what was kept (an earlier nap) stays
+        };
+        self.last_nap += 1;
+        let nap = self.last_nap;
+        let sleep = Sleep {
+            state: view.interaction_state(),
+            url: view.url(),
+            snapshot: None,
+            private_store: view.private_store.clone(),
+            nap,
+        };
+        if let Ok(mut naps) = self.naps.try_borrow_mut() {
+            naps.insert(tab, sleep);
+        }
+        // The picture is asynchronous: its block keeps the web view alive until it arrives.
+        // Dropping `view` right after detaches it (no more events from it) and takes it out of
+        // the window.
+        take_picture(&view.web, &Rc::downgrade(&self.naps), tab, nap);
+        drop(view);
+    }
+
+    fn restore(&mut self, tab: TabId) -> Result<SurfaceId, WebError> {
+        let kept = self
+            .naps
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut naps| naps.remove(&tab))
+            .ok_or_else(|| WebError::new(format!("nothing kept for tab {}", tab.0)))?;
+        let Sleep {
+            state,
+            url,
+            snapshot,
+            private_store,
+            ..
+        } = kept;
+        let mtm = self.mtm;
+        let view = self.make_view(tab, private_store);
+        if let Some(image) = &snapshot {
+            view.cover(mtm, image);
+        }
+        match (state, url) {
+            (Some(state), _) => view.restore(&state),
+            (None, Some(url)) => {
+                // SAFETY: loading a request in a live view on the main thread.
+                let nav = unsafe { view.web.loadRequest(&NSURLRequest::requestWithURL(&url)) };
+                view.started(nav);
+            }
+            (None, None) => view.started(None),
+        }
+        Ok(view.surface)
+    }
+
+    fn screenshot(&self, tab: TabId, name: &str, reply: ReplyId) -> Result<(), WebError> {
+        let view = self.view(tab)?;
+        if !snapshot::is_screenshot_name(name) {
+            return Err(WebError::new(format!(
+                "{name:?} is not a screenshot file name"
+            )));
+        }
+        let events = self.events.clone();
+        let dir = self.profile_dir.clone();
+        let name = name.to_owned();
+        let done = RcBlock::new(move |image: *mut NSImage, _error: *mut NSError| {
+            wk::guard(|| {
+                // SAFETY: WebKit passes a valid image or nil, alive for the call.
+                let ok = unsafe { image.as_ref() }
+                    .and_then(snapshot::png_bytes)
+                    .is_some_and(|png| snapshot::write_screenshot(&dir, &name, &png).is_ok());
+                let _gone = events.send(WebEvent::ScreenshotDone { reply, ok });
+            })
+        });
+        // SAFETY: a live view and handler on the main thread; a nil configuration is the visible
+        // bounds; WebKit copies the handler and calls it once.
+        unsafe {
+            view.web
+                .takeSnapshotWithConfiguration_completionHandler(None, &done)
+        };
+        Ok(())
+    }
+
+    fn history_move(&self, tab: TabId, back: bool) -> Result<(), WebError> {
+        let view = self.view(tab)?;
+        // SAFETY: history moves on a live view on the main thread; `nil` when there is nowhere
+        // to go, which `started` turns into an immediate `LoadFinished`.
+        let nav = unsafe {
+            if back {
+                view.web.goBack()
+            } else {
+                view.web.goForward()
+            }
+        };
+        view.started(nav);
+        Ok(())
+    }
+}
+
+impl WebEngine for WkEngine {
+    fn capabilities(&self) -> Capabilities {
+        self.caps
+    }
+
+    fn apply(&mut self, e: &Effect) -> Result<Option<SurfaceId>, WebError> {
+        match e {
+            Effect::CreateView { tab, url, private } => {
+                self.create(*tab, url.as_ref(), *private).map(Some)
+            }
+            Effect::DestroyView { tab, snapshot } => {
+                if *snapshot {
+                    self.sleep(*tab);
+                } else {
+                    self.forget(*tab);
+                }
+                Ok(None)
+            }
+            Effect::RestoreView { tab } => self.restore(*tab).map(Some),
+            Effect::Navigate { tab, url } => self.view(*tab)?.load(url).map(|()| None),
+            Effect::Reload { tab } => {
+                let view = self.view(*tab)?;
+                // SAFETY: reloading a live view on the main thread (`nil`: nothing to reload).
+                let nav = unsafe { view.web.reload() };
+                view.started(nav);
+                Ok(None)
+            }
+            Effect::Back { tab } => self.history_move(*tab, true).map(|()| None),
+            Effect::Forward { tab } => self.history_move(*tab, false).map(|()| None),
+            Effect::InstallRules { json, hash } => {
+                rules::install(&self.rules, &self.rule_store, json, hash).map(|()| None)
+            }
+            Effect::RemoveRules => {
+                self.rules
+                    .try_borrow_mut()
+                    .map_err(|_| WebError::new("the rule state is busy"))?
+                    .remove();
+                Ok(None)
+            }
+            Effect::Eval { tab, script, reply } => {
+                let view = self.view(*tab)?;
+                eval::eval(
+                    &view.web,
+                    &self.content_world,
+                    script,
+                    *reply,
+                    self.events.clone(),
+                );
+                Ok(None)
+            }
+            Effect::Screenshot { tab, name, reply } => {
+                self.screenshot(*tab, name, *reply).map(|()| None)
+            }
+            Effect::KillContentForTest { tab } => {
+                if !self.world.is_test() {
+                    return Err(WebError::new("killing a page is for test worlds only"));
+                }
+                if !spi::kill_content(&self.view(*tab)?.web) {
+                    return Err(WebError::new(
+                        "cannot kill this page's content process (no _webProcessIdentifier, or kill refused)",
+                    ));
+                }
+                Ok(None)
+            }
+            Effect::FocusField | Effect::Timer { .. } => Ok(None),
+        }
+    }
+}
+
+/// Opens (creating its folder) the profile's rule list store.
+fn open_rule_store(
+    profile_dir: &Path,
+    mtm: MainThreadMarker,
+) -> Result<Retained<WKContentRuleListStore>, WebError> {
+    let dir = profile_dir.join(RULE_STORE);
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| WebError::new(format!("cannot make {}: {e}", dir.display())))?;
+    let path = dir
+        .to_str()
+        .ok_or_else(|| WebError::new("the profile folder is not UTF-8"))?;
+    let url = NSURL::fileURLWithPath_isDirectory(&NSString::from_str(path), true);
+    // SAFETY: a class method with a live file URL, on the main thread.
+    unsafe { WKContentRuleListStore::storeWithURL(Some(&url), mtm) }.ok_or_else(|| {
+        WebError::new(format!(
+            "WebKit cannot open a rule store in {}",
+            dir.display()
+        ))
+    })
+}
+
+/// Takes the sleep picture of `web` and puts it in nap `nap` of `tab`, if that nap is still the
+/// tab's when it arrives. The block holds `web` until then.
+fn take_picture(
+    web: &Retained<WKWebView>,
+    naps: &Weak<RefCell<HashMap<TabId, Sleep>>>,
+    tab: TabId,
+    nap: u64,
+) {
+    let naps = naps.clone();
+    let keep = RefCell::new(Some(web.clone()));
+    let done = RcBlock::new(move |image: *mut NSImage, _error: *mut NSError| {
+        wk::guard(|| {
+            // SAFETY: WebKit passes a valid image or nil, retained for the call.
+            let image = unsafe { Retained::retain(image) };
+            if let (Some(image), Some(naps)) = (image, naps.upgrade())
+                && let Ok(mut naps) = naps.try_borrow_mut()
+                && let Some(sleep) = naps.get_mut(&tab)
+                && sleep.nap == nap
+            {
+                sleep.snapshot = Some(image);
+            }
+            // The view may go now.
+            if let Ok(mut keep) = keep.try_borrow_mut() {
+                keep.take();
+            }
+        })
+    });
+    // SAFETY: a live view and handler on the main thread; WebKit copies the handler and calls
+    // it once.
+    unsafe { web.takeSnapshotWithConfiguration_completionHandler(None, &done) };
+}

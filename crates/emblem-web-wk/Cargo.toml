@@ -25,3 +25,24 @@ unreachable = "deny"
 dbg_macro = "deny"
 as_conversions = "deny"
 undocumented_unsafe_blocks = "deny"
+
+[dependencies]
+emblem-primitives.workspace = true
+emblem-domain.workspace = true
+emblem-engine.workspace = true
+objc2.workspace = true
+objc2-foundation.workspace = true
+objc2-app-kit.workspace = true
+objc2-web-kit.workspace = true
+block2.workspace = true
+libc.workspace = true
+sha1.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+# WebKit needs the main thread and its run loop, which libtest's worker threads are not; this
+# target has its own `main` and runs only with `-- --ignored` (it needs a WindowServer session).
+[[test]]
+name = "wk"
+harness = false

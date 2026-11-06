@@ -1,0 +1,142 @@
+//! One page view: a `WKWebView` with its own configuration, its delegate, and (for a private
+//! tab) its own data store.
+//!
+//! The view is handed out bare (`WkEngine::ns_view`): the app's `HostView` puts it inside its
+//! own key-swallowing container, so this crate adds none. A sleep snapshot shown after a restore
+//! is a subview of the web view itself, sized with it, removed when the page has loaded.
+
+#![allow(unsafe_code)]
+
+use std::cell::Cell;
+use std::sync::mpsc::Sender;
+
+use emblem_engine::{WebError, WebEvent};
+use emblem_primitives::{SiteUrl, SurfaceId, TabId};
+use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
+use objc2::{MainThreadMarker, MainThreadOnly};
+use objc2_app_kit::{NSAutoresizingMaskOptions, NSImage, NSImageScaling, NSImageView, NSView};
+use objc2_foundation::{NSRect, NSString, NSURL, NSURLRequest};
+use objc2_web_kit::{
+    WKNavigation, WKUserContentController, WKWebView, WKWebViewConfiguration, WKWebsiteDataStore,
+};
+
+use crate::delegates::Delegate;
+
+pub(crate) struct View {
+    pub(crate) tab: TabId,
+    pub(crate) surface: SurfaceId,
+    pub(crate) web: Retained<WKWebView>,
+    pub(crate) delegate: Retained<Delegate>,
+    /// A private tab's own store (the configuration holds it too; kept to hand to a nap).
+    pub(crate) private_store: Option<Retained<WKWebsiteDataStore>>,
+    attached: Cell<bool>,
+}
+
+impl View {
+    pub(crate) fn new(
+        mtm: MainThreadMarker,
+        tab: TabId,
+        surface: SurfaceId,
+        config: &WKWebViewConfiguration,
+        private_store: Option<Retained<WKWebsiteDataStore>>,
+        events: Sender<WebEvent>,
+    ) -> View {
+        // SAFETY: WKWebView's designated initializer on a fresh allocation, with a live
+        // configuration, on the main thread.
+        let web = unsafe {
+            WKWebView::initWithFrame_configuration(WKWebView::alloc(mtm), NSRect::ZERO, config)
+        };
+        let delegate = Delegate::new(mtm, tab, events);
+        delegate.attach(&web);
+        View {
+            tab,
+            surface,
+            web,
+            delegate,
+            private_store,
+            attached: Cell::new(true),
+        }
+    }
+
+    /// The view's user content controller (where rule lists go).
+    pub(crate) fn controller(&self) -> Retained<WKUserContentController> {
+        // SAFETY: property reads of a live view on the main thread.
+        unsafe { self.web.configuration().userContentController() }
+    }
+
+    /// The view as the app places it.
+    pub(crate) fn ns_view(&self) -> Retained<NSView> {
+        Retained::into_super(self.web.clone())
+    }
+
+    /// Starts loading `url`.
+    pub(crate) fn load(&self, url: &SiteUrl) -> Result<(), WebError> {
+        let ns_url = NSURL::URLWithString(&NSString::from_str(url.as_str()))
+            .ok_or_else(|| WebError::new("WebKit cannot read this URL"))?;
+        let request = NSURLRequest::requestWithURL(&ns_url);
+        // SAFETY: loading a request in a live view on the main thread.
+        let nav = unsafe { self.web.loadRequest(&request) };
+        self.started(nav);
+        Ok(())
+    }
+
+    /// WebKit started (or, with `None`, did not start) a load the engine asked for. One that did
+    /// not start is over at once: `LoadFinished` now, so `tab.wait` does not wait for nothing.
+    pub(crate) fn started(&self, nav: Option<Retained<WKNavigation>>) {
+        match nav {
+            Some(nav) => self.delegate.requested(&nav),
+            None => self.delegate.send(WebEvent::LoadFinished { tab: self.tab }),
+        }
+    }
+
+    /// `interactionState`, when this WebKit has it and the page has one.
+    pub(crate) fn interaction_state(&self) -> Option<Retained<AnyObject>> {
+        if !crate::spi::has_interaction_state() {
+            return None;
+        }
+        // SAFETY: the property exists (checked above); a read of a live view on the main thread.
+        unsafe { self.web.interactionState() }
+    }
+
+    /// Restores `state` (from `interaction_state`), which loads the page it was on.
+    pub(crate) fn restore(&self, state: &AnyObject) {
+        // SAFETY: `state` came from `interactionState` of a view of this WebKit (the only thing
+        // the setter takes), and the property exists (it was read); main thread.
+        unsafe { self.web.setInteractionState(Some(state)) };
+    }
+
+    /// The page's URL now.
+    pub(crate) fn url(&self) -> Option<Retained<NSURL>> {
+        // SAFETY: a property read of a live view on the main thread.
+        unsafe { self.web.URL() }
+    }
+
+    /// Shows `image` over the page until it has loaded.
+    pub(crate) fn cover(&self, mtm: MainThreadMarker, image: &NSImage) {
+        let cover = NSImageView::imageViewWithImage(image, mtm);
+        cover.setImageScaling(NSImageScaling::ScaleAxesIndependently);
+        cover.setFrame(self.web.bounds());
+        cover.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewWidthSizable
+                | NSAutoresizingMaskOptions::ViewHeightSizable,
+        );
+        self.web.addSubview(&cover);
+        self.delegate
+            .cover_with(Retained::into_super(Retained::into_super(cover)));
+    }
+
+    /// No more callbacks from this view, and it leaves the window. Called once, by drop.
+    fn detach(&self) {
+        if self.attached.replace(false) {
+            self.delegate.detach(&self.web);
+            self.web.removeFromSuperview();
+        }
+    }
+}
+
+impl Drop for View {
+    fn drop(&mut self) {
+        self.detach();
+    }
+}

@@ -192,9 +192,12 @@ After you add, remove or upgrade a dependency, regenerate the table and commit t
 | objc2-core-video | 0.3.2 | Apache-2.0, MIT, Zlib |
 | objc2-encode | 4.1.0 | MIT |
 | objc2-foundation | 0.3.2 | MIT |
+| objc2-javascript-core | 0.3.2 | Apache-2.0, MIT, Zlib |
 | objc2-metal | 0.3.2 | Apache-2.0, MIT, Zlib |
 | objc2-quartz-core | 0.3.2 | Apache-2.0, MIT, Zlib |
+| objc2-security | 0.3.2 | Apache-2.0, MIT, Zlib |
 | objc2-uniform-type-identifiers | 0.3.2 | Apache-2.0, MIT, Zlib |
+| objc2-web-kit | 0.3.2 | Apache-2.0, MIT, Zlib |
 | object | 0.40.0 | Apache-2.0, MIT |
 | once_cell | 1.21.4 | Apache-2.0, MIT |
 | parking | 2.2.1 | Apache-2.0, MIT |
@@ -265,6 +268,7 @@ After you add, remove or upgrade a dependency, regenerate the table and commit t
 | serde_path_to_error | 0.1.20 | Apache-2.0, MIT |
 | serde_spanned | 1.1.2 | Apache-2.0, MIT |
 | serde_urlencoded | 0.7.1 | Apache-2.0, MIT |
+| sha1 | 0.11.0 | Apache-2.0, MIT |
 | sha1_smol | 1.0.1 | BSD-3-Clause |
 | sha2 | 0.11.1 | Apache-2.0, MIT |
 | shlex | 2.0.1 | Apache-2.0, MIT |
