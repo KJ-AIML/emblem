@@ -25,3 +25,27 @@ unreachable = "deny"
 dbg_macro = "deny"
 as_conversions = "deny"
 undocumented_unsafe_blocks = "deny"
+
+[dependencies]
+emblem-primitives.workspace = true
+emblem-domain.workspace = true
+thiserror.workspace = true
+gpui.workspace = true
+raw-window-handle.workspace = true
+objc2.workspace = true
+objc2-foundation.workspace = true
+objc2-app-kit.workspace = true
+block2.workspace = true
+dispatch2.workspace = true
+libc.workspace = true
+
+[dev-dependencies]
+gpui_platform.workspace = true
+tempfile.workspace = true
+
+# Window tests need the main thread (AppKit), which libtest's worker threads are not; this one
+# has its own `main` and runs only with `-- --ignored` (it needs a WindowServer session).
+[[test]]
+name = "window"
+harness = false
+

@@ -1,0 +1,707 @@
+//! WindowServer test: a real GPUI window with a page view placed by `HostView`, the container's
+//! key swallowing, the focus helpers, the page-click report, and an `Overlay` child window.
+//!
+//! AppKit must run on the main thread, and libtest runs `#[test]`s on worker threads, so this
+//! target has `harness = false` and its own `main`. It behaves like an `#[ignore = "needs
+//! WindowServer"]` test: `cargo test` lists it as ignored; `cargo test -p emblem-sys-mac --test
+//! window -- --ignored` (or `--include-ignored`) runs it. It needs a logged-in GUI session.
+//!
+//! Without libtest there is no `cfg(test)`, so the crate's deny lints (no `unwrap`, `expect`,
+//! `panic`) apply here too: checks are recorded and the exit code says whether all passed.
+
+#![allow(unsafe_code)]
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use emblem_primitives::SurfaceId;
+use emblem_sys_mac::{HostView, Overlay, pressure, trampoline};
+use gpui::{
+    App, AppContext, AsyncApp, Bounds, Context, FocusHandle, KeyBinding, KeyDownEvent, MouseButton,
+    Pixels, Render, Window, WindowBounds, WindowHandle, WindowOptions, actions, canvas, div, point,
+    prelude::*, px, rgb, size,
+};
+use gpui_platform::application;
+use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, NSObject};
+use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send};
+use objc2_app_kit::{
+    NSApplication, NSEvent, NSEventModifierFlags, NSEventType, NSResponder, NSView, NSWindow,
+    NSWindowStyleMask,
+};
+use objc2_foundation::{NSPoint, NSProcessInfo, NSRect, NSSize, NSString};
+
+const NAME: &str = "window_hosting_and_overlay";
+const BAR: f32 = 40.0;
+const PAGE: SurfaceId = SurfaceId(1);
+
+actions!(window_test, [Ping]);
+
+/// Key-downs the probe page saw.
+static PROBE_KEYS: AtomicUsize = AtomicUsize::new(0);
+
+define_class!(
+    // SAFETY: NSView -> NSResponder -> NSObject; no ivars; two NSResponder overrides with their
+    // exact signatures.
+    #[unsafe(super(NSView, NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "EmblemTestKeyProbe"]
+    struct KeyProbe;
+
+    impl KeyProbe {
+        // SAFETY: matches `- (BOOL)acceptsFirstResponder`.
+        #[unsafe(method(acceptsFirstResponder))]
+        fn accepts_first_responder(&self) -> bool {
+            trampoline::guard(|| true)
+        }
+
+        // SAFETY: matches `- (void)keyDown:(NSEvent *)event`.
+        #[unsafe(method(keyDown:))]
+        fn key_down(&self, event: &NSEvent) {
+            trampoline::guard(|| {
+                PROBE_KEYS.fetch_add(1, Ordering::SeqCst);
+                // Like a page that ignores the key: hand it to the next responder.
+                // SAFETY: forwarding the same selector and argument to NSView.
+                let () = unsafe { msg_send![super(self), keyDown: event] };
+            });
+        }
+    }
+);
+
+impl KeyProbe {
+    fn new_view(mtm: MainThreadMarker) -> Retained<NSView> {
+        let this = Self::alloc(mtm).set_ivars(());
+        // SAFETY: NSView's designated initializer on a freshly allocated KeyProbe.
+        let probe: Retained<KeyProbe> =
+            unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
+        Retained::into_super(probe)
+    }
+}
+
+type Host = Rc<RefCell<Option<HostView>>>;
+
+/// The main window: a 40 pt bar on top, the page slot below it.
+struct Root {
+    focus: FocusHandle,
+    host: Host,
+    /// The page the slot's canvas places on every frame (None: the slot places nothing).
+    page: Option<Retained<NSView>>,
+    keys: Vec<String>,
+    pings: usize,
+}
+
+impl Render for Root {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let host = self.host.clone();
+        let page = self.page.clone();
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(0xffffff))
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, _| {
+                this.keys.push(event.keystroke.key.clone());
+            }))
+            .on_action(cx.listener(|this, _: &Ping, _, _| this.pings += 1))
+            .child(div().h(px(BAR)).w_full().bg(rgb(0xe4e4e7)))
+            .child(
+                div().flex_1().w_full().child(
+                    canvas(
+                        move |bounds, _, _| {
+                            if let (Some(view), Ok(mut host)) =
+                                (page.clone(), host.try_borrow_mut())
+                                && let Some(host) = host.as_mut()
+                            {
+                                host.place(PAGE, view, bounds);
+                            }
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .size_full(),
+                ),
+            )
+    }
+}
+
+/// The overlay's root view: solid red, counting its renders.
+struct Painted {
+    renders: Rc<Cell<usize>>,
+    clicks: Rc<Cell<usize>>,
+}
+
+impl Render for Painted {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        self.renders.set(self.renders.get() + 1);
+        let clicks = self.clicks.clone();
+        div()
+            .size_full()
+            .bg(rgb(0xff0000))
+            .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                clicks.set(clicks.get() + 1)
+            })
+    }
+}
+
+#[derive(Default)]
+struct Report {
+    failed: usize,
+    passed: usize,
+}
+
+impl Report {
+    fn check(&mut self, name: &str, ok: bool, detail: String) {
+        if ok {
+            self.passed += 1;
+            println!("  PASS  {name}  ({detail})");
+        } else {
+            self.failed += 1;
+            println!("  FAIL  {name}  ({detail})");
+        }
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--list") {
+        println!("{NAME}: test");
+        return;
+    }
+    if !args
+        .iter()
+        .any(|a| a == "--ignored" || a == "--include-ignored")
+    {
+        println!("\nrunning 1 test\ntest {NAME} ... ignored, needs WindowServer\n");
+        println!("test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out\n");
+        return;
+    }
+    println!("\nrunning 1 test\ntest {NAME} (WindowServer)");
+    application().run(|cx: &mut App| {
+        cx.bind_keys([KeyBinding::new("cmd-k", Ping, None)]);
+        let host: Host = Rc::default();
+        let bounds = Bounds::centered(None, size(px(800.0), px(600.0)), cx);
+        let built = host.clone();
+        let opened = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                ..WindowOptions::default()
+            },
+            move |window, cx| {
+                match HostView::attach(window) {
+                    Ok(view) => *built.borrow_mut() = Some(view),
+                    Err(err) => println!("  FAIL  HostView::attach ({err})"),
+                }
+                let root = cx.new(|cx| Root {
+                    focus: cx.focus_handle(),
+                    host: built,
+                    page: None,
+                    keys: Vec::new(),
+                    pings: 0,
+                });
+                let focus = root.read(cx).focus.clone();
+                window.focus(&focus, cx);
+                root
+            },
+        );
+        let handle = match opened {
+            Ok(handle) => handle,
+            Err(err) => {
+                println!("  FAIL  open the main window ({err})");
+                std::process::exit(1);
+            }
+        };
+        cx.activate(true);
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            let report = run(handle, host, cx).await;
+            let ok = report.failed == 0;
+            println!(
+                "test {NAME} ... {}\n\ntest result: {}. {} checks passed; {} failed\n",
+                if ok { "ok" } else { "FAILED" },
+                if ok { "ok" } else { "FAILED" },
+                report.passed,
+                report.failed
+            );
+            std::process::exit(i32::from(!ok));
+        })
+        .detach();
+    });
+}
+
+async fn wait(cx: &AsyncApp, ms: u64) {
+    cx.background_executor()
+        .timer(Duration::from_millis(ms))
+        .await;
+}
+
+fn uptime() -> f64 {
+    NSProcessInfo::processInfo().systemUptime()
+}
+
+fn rect_str(r: NSRect) -> String {
+    format!(
+        "x={} y={} w={} h={}",
+        r.origin.x, r.origin.y, r.size.width, r.size.height
+    )
+}
+
+fn close(a: NSRect, b: NSRect) -> bool {
+    let near = |x: f64, y: f64| (x - y).abs() < 0.5;
+    near(a.origin.x, b.origin.x)
+        && near(a.origin.y, b.origin.y)
+        && near(a.size.width, b.size.width)
+        && near(a.size.height, b.size.height)
+}
+
+/// keyDown + keyUp through `NSApp sendEvent:`, the route a real key press takes.
+fn press(
+    mtm: MainThreadMarker,
+    window: &NSWindow,
+    chars: &str,
+    flags: NSEventModifierFlags,
+    code: u16,
+) {
+    let app = NSApplication::sharedApplication(mtm);
+    let text = NSString::from_str(chars);
+    for kind in [NSEventType::KeyDown, NSEventType::KeyUp] {
+        let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+            kind, NSPoint::ZERO, flags, uptime(), window.windowNumber(), None, &text, &text, false, code,
+        );
+        if let Some(event) = event {
+            app.sendEvent(&event);
+        }
+    }
+}
+
+/// A left click at a point in GPUIView coordinates, through `NSApp sendEvent:`.
+fn click(mtm: MainThreadMarker, gpui_view: &NSView, window: &NSWindow, at: NSPoint) {
+    let app = NSApplication::sharedApplication(mtm);
+    let in_window = gpui_view.convertPoint_toView(at, None);
+    for kind in [NSEventType::LeftMouseDown, NSEventType::LeftMouseUp] {
+        let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+            kind, in_window, NSEventModifierFlags::empty(), uptime(), window.windowNumber(), None, 0, 1, 1.0,
+        );
+        if let Some(event) = event {
+            app.sendEvent(&event);
+        }
+    }
+}
+
+fn class_name(object: &AnyObject) -> String {
+    object.class().name().to_string_lossy().into_owned()
+}
+
+fn is_child_of(child: &NSWindow, parent: &NSWindow) -> bool {
+    let has_parent = child
+        .parentWindow()
+        .is_some_and(|p| std::ptr::eq::<NSWindow>(&*p, parent));
+    let listed = parent.childWindows().is_some_and(|children| {
+        children
+            .iter()
+            .any(|c| std::ptr::eq::<NSWindow>(&*c, child))
+    });
+    has_parent && listed
+}
+
+/// The screen rect of `rect` (GPUI coordinates of the main window), computed from the window's
+/// content rect, independently of the `convertRect` chain `Overlay` uses.
+fn expected_screen(window: &NSWindow, rect: Bounds<Pixels>) -> NSRect {
+    let content = window.contentRectForFrameRect(window.frame());
+    let x = f64::from(f32::from(rect.origin.x));
+    let y = f64::from(f32::from(rect.origin.y));
+    let w = f64::from(f32::from(rect.size.width));
+    let h = f64::from(f32::from(rect.size.height));
+    NSRect::new(
+        NSPoint::new(
+            content.origin.x + x,
+            content.origin.y + content.size.height - y - h,
+        ),
+        NSSize::new(w, h),
+    )
+}
+
+async fn run(handle: WindowHandle<Root>, host: Host, cx: &mut AsyncApp) -> Report {
+    let mut r = Report::default();
+    let Some(mtm) = MainThreadMarker::new() else {
+        r.check(
+            "main thread",
+            false,
+            "the test task is off the main thread".into(),
+        );
+        return r;
+    };
+    let natives = host.borrow().as_ref().map(|h| {
+        let view: Retained<NSView> = Retained::from(h.gpui_view());
+        let window: Retained<NSWindow> = Retained::from(h.ns_window());
+        (view, window)
+    });
+    let Some((gpui_view, ns_window)) = natives else {
+        r.check("HostView::attach", false, "no host view".into());
+        return r;
+    };
+    r.check(
+        "HostView::attach",
+        true,
+        format!("view {}", class_name(&gpui_view)),
+    );
+    wait(cx, 300).await;
+
+    // ---- place: the slot's canvas places the probe on every frame ----
+    let probe = KeyProbe::new_view(mtm);
+    let set_page = |page: Option<Retained<NSView>>, cx: &mut AsyncApp| {
+        handle
+            .update(cx, |root, _, cx| {
+                root.page = page;
+                cx.notify();
+            })
+            .is_ok()
+    };
+    set_page(Some(probe.clone()), cx);
+    wait(cx, 300).await;
+    let view_bounds = gpui_view.bounds();
+    let expected = NSRect::new(
+        NSPoint::new(0.0, 0.0),
+        NSSize::new(
+            view_bounds.size.width,
+            view_bounds.size.height - f64::from(BAR),
+        ),
+    );
+    let container = host.borrow().as_ref().and_then(|h| h.container(PAGE));
+    match &container {
+        Some(container) => {
+            r.check(
+                "place: container frame is the slot, flipped into GPUIView",
+                close(container.frame(), expected),
+                format!("{} vs {}", rect_str(container.frame()), rect_str(expected)),
+            );
+            r.check(
+                "place: container is an EmblemPageContainer inside GPUIView",
+                class_name(container) == "EmblemPageContainer"
+                    && container.isDescendantOf(&gpui_view),
+                class_name(container),
+            );
+            r.check(
+                "place: page view fills its container",
+                probe.isDescendantOf(container) && close(probe.frame(), container.bounds()),
+                rect_str(probe.frame()),
+            );
+        }
+        None => r.check("place", false, "no container for the surface".into()),
+    }
+
+    // Resize the window: the next frame re-places the container.
+    let frame = ns_window.frame();
+    ns_window.setFrame_display(
+        NSRect::new(
+            frame.origin,
+            NSSize::new(frame.size.width + 200.0, frame.size.height + 100.0),
+        ),
+        true,
+    );
+    wait(cx, 400).await;
+    if let Some(container) = &container {
+        let b = gpui_view.bounds();
+        let expected = NSRect::new(
+            NSPoint::new(0.0, 0.0),
+            NSSize::new(b.size.width, b.size.height - f64::from(BAR)),
+        );
+        r.check(
+            "place: after a resize the container follows the slot",
+            close(container.frame(), expected) && close(probe.frame(), container.bounds()),
+            format!("{} vs {}", rect_str(container.frame()), rect_str(expected)),
+        );
+    }
+
+    // ---- focus and keys ----
+    let focused = host.borrow().as_ref().is_some_and(|h| h.focus_page(PAGE));
+    let has = host.borrow().as_ref().and_then(HostView::page_has_focus);
+    r.check(
+        "focus_page: page is first responder",
+        focused && has == Some(PAGE),
+        format!("{has:?}"),
+    );
+
+    let keys_before = handle
+        .update(cx, |root, _, _| root.keys.len())
+        .unwrap_or(usize::MAX);
+    let probe_before = PROBE_KEYS.load(Ordering::SeqCst);
+    press(mtm, &ns_window, "z", NSEventModifierFlags::empty(), 6);
+    wait(cx, 100).await;
+    let keys_after = handle
+        .update(cx, |root, _, _| root.keys.clone())
+        .unwrap_or_default();
+    r.check(
+        "container: a key the page ignores reaches the page and not GPUI",
+        PROBE_KEYS.load(Ordering::SeqCst) == probe_before + 1 && keys_after.len() == keys_before,
+        format!(
+            "probe keys +{}, GPUI keys {keys_after:?}",
+            PROBE_KEYS.load(Ordering::SeqCst) - probe_before
+        ),
+    );
+
+    let pings = handle
+        .update(cx, |root, _, _| root.pings)
+        .unwrap_or(usize::MAX);
+    press(mtm, &ns_window, "k", NSEventModifierFlags::Command, 40);
+    wait(cx, 100).await;
+    let pings_after = handle.update(cx, |root, _, _| root.pings).unwrap_or(0);
+    r.check(
+        "container: a GPUI cmd shortcut still fires while the page is first responder",
+        pings_after == pings + 1,
+        format!("pings {pings} -> {pings_after}"),
+    );
+
+    let control = KeyProbe::new_view(mtm);
+    gpui_view.addSubview(&control);
+    let control_ok = ns_window.makeFirstResponder(Some(&control));
+    let before = handle.update(cx, |root, _, _| root.keys.len()).unwrap_or(0);
+    press(mtm, &ns_window, "y", NSEventModifierFlags::empty(), 16);
+    wait(cx, 100).await;
+    let leaked = handle.update(cx, |root, _, _| root.keys.len()).unwrap_or(0) > before;
+    control.removeFromSuperview();
+    r.check(
+        "control: without a container the ignored key does reach GPUI (P0 finding 5)",
+        control_ok && leaked,
+        format!("leaked={leaked}"),
+    );
+
+    let gpui_focused = host.borrow().as_ref().is_some_and(HostView::focus_gpui);
+    let has = host.borrow().as_ref().and_then(HostView::page_has_focus);
+    let before = handle.update(cx, |root, _, _| root.keys.len()).unwrap_or(0);
+    press(mtm, &ns_window, "a", NSEventModifierFlags::empty(), 0);
+    wait(cx, 100).await;
+    let keys = handle
+        .update(cx, |root, _, _| root.keys.clone())
+        .unwrap_or_default();
+    r.check(
+        "focus_gpui: GPUIView is first responder and keys reach GPUI",
+        gpui_focused
+            && has.is_none()
+            && keys.len() == before + 1
+            && keys.last().is_some_and(|k| k == "a"),
+        format!("page_has_focus {has:?}, keys {keys:?}"),
+    );
+
+    // ---- on_page_click ----
+    let clicked: Rc<RefCell<Vec<SurfaceId>>> = Rc::default();
+    {
+        let clicked = clicked.clone();
+        if let Some(h) = host.borrow_mut().as_mut() {
+            h.on_page_click(move |surface| clicked.borrow_mut().push(surface));
+        }
+    }
+    let b = gpui_view.bounds();
+    let in_page = NSPoint::new(b.size.width / 2.0, (b.size.height - f64::from(BAR)) / 2.0);
+    let in_bar = NSPoint::new(b.size.width / 2.0, b.size.height - f64::from(BAR) / 2.0);
+    click(mtm, &gpui_view, &ns_window, in_page);
+    click(mtm, &gpui_view, &ns_window, in_bar);
+    wait(cx, 100).await;
+    r.check(
+        "on_page_click: a click on the page reports it, a click on the bar does not",
+        *clicked.borrow() == vec![PAGE],
+        format!("{:?}", clicked.borrow()),
+    );
+
+    // ---- hide and remove ----
+    set_page(None, cx);
+    wait(cx, 100).await;
+    if let Some(h) = host.borrow_mut().as_mut() {
+        h.hide(PAGE);
+    }
+    clicked.borrow_mut().clear();
+    click(mtm, &gpui_view, &ns_window, in_page);
+    r.check(
+        "hide: container hidden, clicks on its area not reported",
+        container.as_ref().is_some_and(|c| c.isHidden()) && clicked.borrow().is_empty(),
+        format!("{:?}", clicked.borrow()),
+    );
+    if let Some(h) = host.borrow_mut().as_mut() {
+        h.remove(PAGE);
+    }
+    let surfaces = host
+        .borrow()
+        .as_ref()
+        .map(HostView::surfaces)
+        .unwrap_or_default();
+    r.check(
+        "remove: container and page view are out of the window",
+        surfaces.is_empty()
+            && !probe.isDescendantOf(&gpui_view)
+            && container
+                .as_ref()
+                .is_some_and(|c| !c.isDescendantOf(&gpui_view)),
+        format!("surfaces {surfaces:?}"),
+    );
+
+    // ---- overlay ----
+    let renders: Rc<Cell<usize>> = Rc::default();
+    let clicks: Rc<Cell<usize>> = Rc::default();
+    let built = renders.clone();
+    let built_clicks = clicks.clone();
+    let opened = cx.update(|cx| {
+        let host = host.borrow();
+        let Some(parent) = host.as_ref() else {
+            return Err("no host".to_owned());
+        };
+        Overlay::open(cx, parent, move |_, cx| {
+            cx.new(|_| Painted {
+                renders: built,
+                clicks: built_clicks,
+            })
+        })
+        .map_err(|e| e.to_string())
+    });
+    let overlay = match opened {
+        Ok(overlay) => overlay,
+        Err(err) => {
+            r.check("Overlay::open", false, err);
+            return r;
+        }
+    };
+    let panel: Retained<NSWindow> = Retained::from(overlay.ns_window());
+    r.check(
+        "Overlay::open: hidden, borderless, not yet a child, at the main window's level",
+        !panel.isVisible()
+            && panel.parentWindow().is_none()
+            && !panel.styleMask().contains(NSWindowStyleMask::Titled)
+            && panel.level() == ns_window.level(),
+        format!(
+            "class {}, style {:?}, level {}",
+            class_name(&panel),
+            panel.styleMask(),
+            panel.level()
+        ),
+    );
+
+    let rect = Bounds::new(point(px(20.0), px(60.0)), size(px(200.0), px(100.0)));
+    overlay.show_at(rect);
+    wait(cx, 300).await;
+    let expected = expected_screen(&ns_window, rect);
+    r.check(
+        "show_at: overlay NSWindow is a child of the main window",
+        is_child_of(&panel, &ns_window) && panel.isVisible() && overlay.is_shown(),
+        format!("visible {}", panel.isVisible()),
+    );
+    r.check(
+        "show_at: overlay has the expected screen frame",
+        close(panel.frame(), expected),
+        format!("{} vs {}", rect_str(panel.frame()), rect_str(expected)),
+    );
+    let gpui_bounds = overlay
+        .handle()
+        .update(cx, |_, window, _| window.bounds())
+        .ok();
+    r.check(
+        "show_at: GPUI sees the overlay's new size",
+        gpui_bounds.is_some_and(|b| b.size == rect.size),
+        format!("{gpui_bounds:?}"),
+    );
+    let first = renders.get();
+    let _notified = overlay.handle().update(cx, |_, _, cx| cx.notify());
+    wait(cx, 300).await;
+    r.check(
+        "overlay: GPUI renders the overlay's view, and again after notify while shown",
+        first > 0 && renders.get() > first,
+        format!("renders {first} -> {}", renders.get()),
+    );
+    r.check(
+        "overlay: the main window stays key",
+        ns_window.isKeyWindow() && !panel.isKeyWindow(),
+        format!(
+            "main key {}, overlay key {}",
+            ns_window.isKeyWindow(),
+            panel.isKeyWindow()
+        ),
+    );
+    let app = NSApplication::sharedApplication(mtm);
+    let centre = NSPoint::new(
+        panel.frame().size.width / 2.0,
+        panel.frame().size.height / 2.0,
+    );
+    for kind in [NSEventType::LeftMouseDown, NSEventType::LeftMouseUp] {
+        let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+            kind, centre, NSEventModifierFlags::empty(), uptime(), panel.windowNumber(), None, 0, 1, 1.0,
+        );
+        if let Some(event) = event {
+            app.sendEvent(&event);
+        }
+    }
+    wait(cx, 100).await;
+    r.check(
+        "overlay: a click in the overlay reaches its GPUI view and leaves the main window key",
+        clicks.get() == 1 && ns_window.isKeyWindow() && !panel.isKeyWindow(),
+        format!(
+            "clicks {}, main key {}, overlay key {}",
+            clicks.get(),
+            ns_window.isKeyWindow(),
+            panel.isKeyWindow()
+        ),
+    );
+
+    // AppKit moves a child window with its parent.
+    let before = panel.frame();
+    let frame = ns_window.frame();
+    ns_window.setFrameOrigin(NSPoint::new(frame.origin.x + 40.0, frame.origin.y - 30.0));
+    wait(cx, 200).await;
+    let after = panel.frame();
+    r.check(
+        "parent move: the overlay moves by the same amount",
+        (after.origin.x - before.origin.x - 40.0).abs() < 0.5
+            && (after.origin.y - before.origin.y + 30.0).abs() < 0.5,
+        format!("{} -> {}", rect_str(before), rect_str(after)),
+    );
+    // A resize keeps the bottom-left offset, so show_at re-places it.
+    let frame = ns_window.frame();
+    ns_window.setFrame_display(
+        NSRect::new(
+            frame.origin,
+            NSSize::new(frame.size.width - 150.0, frame.size.height + 120.0),
+        ),
+        true,
+    );
+    overlay.show_at(rect);
+    wait(cx, 200).await;
+    let expected = expected_screen(&ns_window, rect);
+    r.check(
+        "parent resize + show_at: the overlay is at the new expected frame",
+        close(panel.frame(), expected),
+        format!("{} vs {}", rect_str(panel.frame()), rect_str(expected)),
+    );
+
+    overlay.hide();
+    r.check(
+        "hide: overlay off screen and detached",
+        !panel.isVisible() && panel.parentWindow().is_none() && !overlay.is_shown(),
+        format!("visible {}", panel.isVisible()),
+    );
+    overlay.show_at(rect);
+    r.check(
+        "show_at after hide: attached again",
+        is_child_of(&panel, &ns_window) && panel.isVisible(),
+        String::new(),
+    );
+    cx.update(|cx| overlay.close(cx));
+    wait(cx, 200).await;
+    r.check(
+        "close: overlay gone",
+        !panel.isVisible() && panel.parentWindow().is_none(),
+        String::new(),
+    );
+
+    // ---- memory pressure on the main thread ----
+    let subscription = pressure::subscribe(|level| println!("  pressure event: {level:?}"));
+    r.check(
+        "pressure::subscribe on the main thread installs a source",
+        subscription.is_active(),
+        String::new(),
+    );
+    drop(subscription);
+    wait(cx, 100).await;
+    r.check(
+        "pressure: dropping the subscription cancels it without a crash",
+        true,
+        String::new(),
+    );
+    r
+}

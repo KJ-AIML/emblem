@@ -1,0 +1,336 @@
+//! Native page views inside a GPUI window (ported from the P0 spike, `Native::attach`/`place`).
+//!
+//! GPUI draws the window into one AppKit view, GPUIView. A page (the `NSView` the web engine
+//! hands out, a `WKWebView` on macOS) is a subview of GPUIView, so it sits above everything GPUI
+//! paints there: overlays must be child windows ([`crate::overlay`]).
+//!
+//! Each page view sits inside its own **container**, an `EmblemPageContainer` (`NSView`
+//! subclass). The container swallows `keyDown:`, `keyUp:` and `flagsChanged:`: a key the page
+//! does not handle goes up the responder chain to its superview, and without the container that is
+//! GPUIView, which hands it to whatever GPUI has focused (P0 finding 5: an ignored `z` landed in
+//! the GPUI field). `performKeyEquivalent:` is untouched, so GPUI's ⌘ shortcuts still work (AppKit
+//! offers key equivalents to GPUIView first, P0 finding 1).
+//!
+//! **Focus.** GPUI focus and the AppKit first responder are separate, and GPUI does not sync them
+//! (P0 finding 2). The app moves both: [`HostView::focus_gpui`] when GPUI content takes the
+//! keyboard (a click on the field, ⌘L), [`HostView::focus_page`] when a page does (Tab out of the
+//! field). A click on a page makes it first responder through AppKit itself; GPUI has no notice of
+//! that (P0 finding 4), so [`HostView::on_page_click`] reports it.
+//!
+//! [decided-by-agent] The spike learned of the click by subclassing `WKWebView` and overriding
+//! `becomeFirstResponder`. This crate does not create the page views (the web engine does, and L5
+//! crates never depend on each other), so it cannot subclass them. Instead a local `NSEvent`
+//! monitor sees every mouse-down in the window before AppKit dispatches it, and reports the page
+//! whose container is under the pointer. It does not see a page taking the keyboard without a
+//! click; the only such path is the app's own `focus_page`, and the app knows about that one.
+
+#![allow(unsafe_code)]
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::ptr::NonNull;
+use std::rc::Rc;
+
+use block2::RcBlock;
+use emblem_primitives::SurfaceId;
+use gpui::{Bounds, Pixels};
+use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, NSObject};
+use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send};
+use objc2_app_kit::{
+    NSAutoresizingMaskOptions, NSEvent, NSEventMask, NSResponder, NSView, NSWindow,
+};
+use objc2_foundation::{NSPoint, NSRect, NSSize};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+use crate::{SysError, trampoline};
+
+define_class!(
+    // SAFETY: the superclass chain is NSView -> NSResponder -> NSObject; the class adds no ivars
+    // and overrides three NSResponder methods with their exact signatures.
+    #[unsafe(super(NSView, NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "EmblemPageContainer"]
+    pub struct PageContainer;
+
+    impl PageContainer {
+        // SAFETY: matches NSResponder's `- (void)keyDown:(NSEvent *)event`.
+        #[unsafe(method(keyDown:))]
+        fn key_down(&self, _event: &NSEvent) {
+            // Swallowed: a key the page left unhandled stops here instead of reaching GPUIView.
+            trampoline::guard(|| ());
+        }
+
+        // SAFETY: matches NSResponder's `- (void)keyUp:(NSEvent *)event`.
+        #[unsafe(method(keyUp:))]
+        fn key_up(&self, _event: &NSEvent) {
+            trampoline::guard(|| ());
+        }
+
+        // SAFETY: matches NSResponder's `- (void)flagsChanged:(NSEvent *)event`.
+        #[unsafe(method(flagsChanged:))]
+        fn flags_changed(&self, _event: &NSEvent) {
+            trampoline::guard(|| ());
+        }
+    }
+);
+
+impl PageContainer {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(());
+        // SAFETY: `initWithFrame:` is NSView's designated initializer and `this` is a freshly
+        // allocated PageContainer (an NSView subclass with no ivars of its own).
+        unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] }
+    }
+}
+
+/// One placed page: its container (a subview of GPUIView) and the page view inside it.
+struct Page {
+    container: Retained<PageContainer>,
+    view: Retained<NSView>,
+}
+
+type Pages = Rc<RefCell<BTreeMap<SurfaceId, Page>>>;
+
+/// GPUI's AppKit view and window, and the page views placed in it.
+pub struct HostView {
+    mtm: MainThreadMarker,
+    gpui_view: Retained<NSView>,
+    window: Retained<NSWindow>,
+    pages: Pages,
+    /// The local event monitor of `on_page_click`, removed on drop.
+    click_monitor: Option<Retained<AnyObject>>,
+}
+
+/// GPUI's AppKit view (GPUIView) and its NSWindow, from a GPUI window.
+pub(crate) fn native_of(
+    window: &gpui::Window,
+) -> Result<(Retained<NSView>, Retained<NSWindow>), SysError> {
+    // Fully qualified: gpui::Window also has an inherent `window_handle()` (its AnyWindowHandle).
+    let handle = HasWindowHandle::window_handle(window)
+        .map_err(|e| SysError::NoNativeWindow(e.to_string()))?;
+    let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+        return Err(SysError::NoNativeWindow("not an AppKit window".to_owned()));
+    };
+    // SAFETY: on macOS GPUI hands out its GPUIView (an NSView subclass, a subview of the window's
+    // contentView) as `ns_view`, non-null and alive as long as the window; we retain it.
+    let gpui_view = unsafe { Retained::retain(appkit.ns_view.as_ptr().cast::<NSView>()) }
+        .ok_or_else(|| SysError::NoNativeWindow("null ns_view".to_owned()))?;
+    let ns_window = gpui_view
+        .window()
+        .ok_or_else(|| SysError::NoNativeWindow("GPUIView is in no NSWindow".to_owned()))?;
+    Ok((gpui_view, ns_window))
+}
+
+/// `bounds` (GPUI: points, top-left origin) as a rect in `view`, which is not flipped.
+pub(crate) fn flipped_rect(view: &NSView, bounds: Bounds<Pixels>) -> NSRect {
+    let view_height = view.bounds().size.height;
+    let x = f64::from(f32::from(bounds.origin.x));
+    let top = f64::from(f32::from(bounds.origin.y));
+    let width = f64::from(f32::from(bounds.size.width));
+    let height = f64::from(f32::from(bounds.size.height));
+    NSRect::new(
+        NSPoint::new(x, view_height - (top + height)),
+        NSSize::new(width, height),
+    )
+}
+
+impl HostView {
+    /// Finds GPUI's AppKit view and window. Call it inside the `open_window` build closure or
+    /// later: the view is already in its window then.
+    pub fn attach(window: &gpui::Window) -> Result<HostView, SysError> {
+        let mtm = MainThreadMarker::new().ok_or(SysError::NotMainThread)?;
+        let (gpui_view, window) = native_of(window)?;
+        Ok(HostView {
+            mtm,
+            gpui_view,
+            window,
+            pages: Rc::default(),
+            click_monitor: None,
+        })
+    }
+
+    /// GPUI's AppKit view (GPUIView): the superview of every page container.
+    pub fn gpui_view(&self) -> &NSView {
+        &self.gpui_view
+    }
+
+    /// The NSWindow GPUI draws into.
+    pub fn ns_window(&self) -> &NSWindow {
+        &self.window
+    }
+
+    /// Shows `view` for `surface` at `bounds` (GPUI coordinates of this window). Call it on every
+    /// GPUI frame from the page slot's `canvas` prepaint; it changes nothing when nothing moved.
+    ///
+    /// The first call adds a container for `surface`; a different `view` for the same surface
+    /// replaces the old one (which is taken out of the container). The view fills the container
+    /// and follows its size.
+    pub fn place(&mut self, surface: SurfaceId, view: Retained<NSView>, bounds: Bounds<Pixels>) {
+        let frame = flipped_rect(&self.gpui_view, bounds);
+        let mut pages = self.pages.borrow_mut();
+        let page = pages.entry(surface).or_insert_with(|| {
+            let container = PageContainer::new(self.mtm);
+            self.gpui_view.addSubview(&container);
+            Page {
+                container,
+                view: view.clone(),
+            }
+        });
+        if !std::ptr::eq(&*page.view, &*view) {
+            page.view.removeFromSuperview();
+            page.view = view;
+        }
+        if page.container.frame() != frame {
+            page.container.setFrame(frame);
+        }
+        let inside = page.container.bounds();
+        let in_container = page.view.isDescendantOf(&page.container);
+        if !in_container {
+            page.view.setAutoresizingMask(
+                NSAutoresizingMaskOptions::ViewWidthSizable
+                    | NSAutoresizingMaskOptions::ViewHeightSizable,
+            );
+            page.container.addSubview(&page.view);
+        }
+        if page.view.frame() != inside {
+            page.view.setFrame(inside);
+        }
+        if page.container.isHidden() {
+            page.container.setHidden(false);
+        }
+    }
+
+    /// Hides `surface`'s page (it stays placed, and `place` shows it again).
+    pub fn hide(&mut self, surface: SurfaceId) {
+        if let Some(page) = self.pages.borrow().get(&surface) {
+            page.container.setHidden(true);
+        }
+    }
+
+    /// Takes `surface`'s page out of the window and drops its container. The page view itself
+    /// belongs to the web engine; it is only taken out of the container.
+    pub fn remove(&mut self, surface: SurfaceId) {
+        let removed = self.pages.borrow_mut().remove(&surface);
+        if let Some(page) = removed {
+            page.view.removeFromSuperview();
+            page.container.removeFromSuperview();
+        }
+    }
+
+    /// The surfaces placed now, in id order.
+    pub fn surfaces(&self) -> Vec<SurfaceId> {
+        self.pages.borrow().keys().copied().collect()
+    }
+
+    /// The container `surface`'s view sits in (for checks and tests).
+    pub fn container(&self, surface: SurfaceId) -> Option<Retained<NSView>> {
+        self.pages
+            .borrow()
+            .get(&surface)
+            .map(|page| Retained::into_super(page.container.clone()))
+    }
+
+    /// Makes GPUIView the first responder, so keys go to GPUI. Call it with every GPUI focus
+    /// change to GPUI content (a click on the field, ⌘L): AppKit does not do it on a click,
+    /// because GPUIView answers NO to `acceptsFirstResponder` (P0 finding 2).
+    pub fn focus_gpui(&self) -> bool {
+        self.window.makeFirstResponder(Some(&self.gpui_view))
+    }
+
+    /// Makes `surface`'s page view the first responder. `false` if it is not placed or refused.
+    pub fn focus_page(&self, surface: SurfaceId) -> bool {
+        let view = self
+            .pages
+            .borrow()
+            .get(&surface)
+            .map(|page| page.view.clone());
+        match view {
+            Some(view) => {
+                let responder: &NSResponder = &view;
+                self.window.makeFirstResponder(Some(responder))
+            }
+            None => false,
+        }
+    }
+
+    /// The page that has the keyboard: the first responder is its view or inside it.
+    pub fn page_has_focus(&self) -> Option<SurfaceId> {
+        let responder = self.window.firstResponder()?;
+        let view = responder.downcast::<NSView>().ok()?;
+        self.pages
+            .borrow()
+            .iter()
+            .find(|(_, page)| view.isDescendantOf(&page.container))
+            .map(|(surface, _)| *surface)
+    }
+
+    /// Calls `on(surface)` when a mouse button goes down over a visible page in this window,
+    /// before AppKit hands the click to the page (which then becomes first responder). The app
+    /// moves GPUI focus to that page's slot in answer; it should do so in a deferred task
+    /// (`cx.spawn`), as the spike did, because a synthesized event can arrive inside a GPUI update.
+    /// A second call replaces the first callback.
+    pub fn on_page_click(&mut self, on: impl Fn(SurfaceId) + 'static) {
+        self.remove_click_monitor();
+        let pages = self.pages.clone();
+        let window = self.window.clone();
+        let handler = RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
+            trampoline::guard(|| {
+                // SAFETY: AppKit passes a valid NSEvent that lives for the whole call.
+                let event = unsafe { event.as_ref() };
+                if let Some(surface) = clicked_page(&pages, &window, event) {
+                    on(surface);
+                }
+            });
+            // The event goes on to AppKit unchanged.
+            event.as_ptr()
+        });
+        let mask =
+            NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown | NSEventMask::OtherMouseDown;
+        // SAFETY: the handler returns the event it was given (a valid pointer), as the method
+        // requires. AppKit runs local monitors on the main thread only, inside `sendEvent:`, so the
+        // non-`Send` captures never leave this thread; the block is `'static` and its body guarded.
+        self.click_monitor =
+            unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &handler) };
+    }
+
+    fn remove_click_monitor(&mut self) {
+        if let Some(monitor) = self.click_monitor.take() {
+            // SAFETY: `monitor` is the object `addLocalMonitorForEventsMatchingMask:handler:`
+            // returned, removed once (it was taken out of the field).
+            unsafe { NSEvent::removeMonitor(&monitor) };
+        }
+    }
+}
+
+/// The visible page under a mouse-down in `window`, if any.
+fn clicked_page(pages: &Pages, window: &NSWindow, event: &NSEvent) -> Option<SurfaceId> {
+    let in_window = event.window(window.mtm())?;
+    if !std::ptr::eq(&*in_window, window) {
+        return None;
+    }
+    let location = event.locationInWindow();
+    let pages = pages.try_borrow().ok()?;
+    pages
+        .iter()
+        .filter(|(_, page)| !page.container.isHiddenOrHasHiddenAncestor())
+        .find(|(_, page)| {
+            let point = page.container.convertPoint_fromView(location, None);
+            let bounds = page.container.bounds();
+            point.x >= bounds.origin.x
+                && point.y >= bounds.origin.y
+                && point.x < bounds.origin.x + bounds.size.width
+                && point.y < bounds.origin.y + bounds.size.height
+        })
+        .map(|(surface, _)| *surface)
+}
+
+impl Drop for HostView {
+    fn drop(&mut self) {
+        self.remove_click_monitor();
+        for (_, page) in std::mem::take(&mut *self.pages.borrow_mut()) {
+            page.view.removeFromSuperview();
+            page.container.removeFromSuperview();
+        }
+    }
+}

@@ -44,6 +44,24 @@ sha2 = "0.11"
 redb = "4"
 # Dev-only: a fresh temporary profile folder per test (emblem-store tests).
 tempfile = "3"
+# GPUI (ADR-001 "GPUI source"): Zed's `gpui`, pinned to the git revision the P0 spike proved
+# (log/devlog/2026-11-06-p0-spike.md). apps/emblem and emblem-sys-mac only (gate `layers`).
+# `gpui_platform` gives `application()`; `runtime_shaders` because this machine has no Metal
+# Toolchain component (shaders compile at launch). Release builds should precompile.
+gpui = { git = "https://github.com/zed-industries/zed", rev = "1478fb5e60f8b7852a2b0da32aa3da5cd9bb6954" }
+gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "1478fb5e60f8b7852a2b0da32aa3da5cd9bb6954", features = ["font-kit", "runtime_shaders"] }
+# GPUI window -> AppKit NSView (emblem-sys-mac `host_view`).
+raw-window-handle = "0.6"
+# Objective-C bindings: emblem-sys-mac and emblem-web-wk only (gate `layers`). GPUI pins
+# objc2-foundation / objc2-core-graphics `=0.3.2`, so these stay at 0.3.2.
+objc2 = "0.6"
+objc2-foundation = "0.3.2"
+objc2-app-kit = "0.3.2"
+block2 = "0.6"
+# libdispatch (memory-pressure source, main queue): emblem-sys-mac `pressure`.
+dispatch2 = "0.3"
+# libproc / dlsym (emblem-sys-mac `proc`).
+libc = "0.2"
 
 # ---- Lints: gate file (CODEOWNERS). Deny centrally; tests are allowed via clippy.toml.
 # emblem-sys-mac and emblem-web-wk (ADR-002) repeat this table with `unsafe_code = "deny"`:
