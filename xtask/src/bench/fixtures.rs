@@ -3,8 +3,9 @@
 //! thread to accept and one per connection. Every request's path (with its query) is logged in
 //! order, so a check can ask whether the browser asked for something, and how many times.
 //!
-//! Pages (`xtask/fixtures/*.html`): `/page-a.html`, `/page-b.html`, `/form.html` and
-//! `/ad-host.html`, whose scripts are `/first.js` (first-party), `http://ok.localhost:<port>/
+//! Pages (`xtask/fixtures/*.html`): `/page-a.html`, `/page-b.html` (with `?pressure=N` it asks
+//! for `/alive?tab=N` every 250 ms while its page runs), `/form.html`, `/long.html` (with
+//! `?scroll=1` it scrolls itself) and `/ad-host.html`, whose scripts are `/first.js` (first-party), `http://ok.localhost:<port>/
 //! control.js` (third-party, on no list) and `http://ads.localhost:<port>/ad.js` (third-party,
 //! on the test Shield list). Any query is ignored for routing, so `/page-a.html?n=7` is page A.
 //! Every answer is `Cache-Control: no-store` with `Connection: close`, so a reload is a request
@@ -32,11 +33,16 @@ pub const AD_PAGE: &str = "/ad-host.html";
 pub const AD_SCRIPT: &str = "/ad.js";
 pub const CONTROL_SCRIPT: &str = "/control.js";
 pub const FIRST_PARTY_SCRIPT: &str = "/first.js";
+/// What page B with `?pressure=N` asks for every 250 ms (`/alive?tab=N&t=...`).
+pub const ALIVE: &str = "/alive";
+/// A tall page; `?scroll=1` scrolls itself for 3 s.
+pub const LONG: &str = "/long.html";
 
 const PAGE_A_HTML: &str = include_str!("../../fixtures/page-a.html");
 const PAGE_B_HTML: &str = include_str!("../../fixtures/page-b.html");
 const FORM_HTML: &str = include_str!("../../fixtures/form.html");
 const AD_HOST_HTML: &str = include_str!("../../fixtures/ad-host.html");
+const LONG_HTML: &str = include_str!("../../fixtures/long.html");
 
 /// The longest request head read.
 const MAX_HEAD: usize = 64 * 1024;
@@ -200,6 +206,8 @@ fn answer(path: &str, port: u16) -> (&'static str, &'static str, String) {
         PAGE_B => ok("text/html", PAGE_B_HTML),
         FORM => ok("text/html", FORM_HTML),
         AD_PAGE => ok("text/html", AD_HOST_HTML),
+        LONG => ok("text/html", LONG_HTML),
+        ALIVE => ("204 No Content", "text/plain", String::new()),
         FIRST_PARTY_SCRIPT => ok("text/javascript", "document.title += ' (first)';\n"),
         CONTROL_SCRIPT => ok("text/javascript", "window.controlLoaded = true;\n"),
         AD_SCRIPT => ok(
@@ -241,9 +249,27 @@ mod tests {
         );
         assert!(ad.contains(&format!("http://ok.localhost:{port}/control.js")));
         assert!(!ad.contains("{{PORT}}"));
+        let (b, body) = get(port, "/page-b.html?pressure=2").unwrap();
+        assert_eq!(b, "HTTP/1.1 200 OK");
+        assert!(body.contains("\"/alive?tab=\""), "{body}");
+        let (alive, _) = get(port, "/alive?tab=2&t=1").unwrap();
+        assert_eq!(alive, "HTTP/1.1 204 No Content");
+        let (long, body) = get(port, "/long.html?scroll=1").unwrap();
+        assert_eq!(long, "HTTP/1.1 200 OK");
+        assert!(body.contains("Paragraph 200"));
         let (missing, _) = get(port, "/nope").unwrap();
         assert_eq!(missing, "HTTP/1.1 404 Not Found");
-        assert_eq!(server.requests(), ["/page-a.html?n=7", AD_PAGE, "/nope"]);
+        assert_eq!(
+            server.requests(),
+            [
+                "/page-a.html?n=7",
+                AD_PAGE,
+                "/page-b.html?pressure=2",
+                "/alive?tab=2&t=1",
+                "/long.html?scroll=1",
+                "/nope"
+            ]
+        );
         assert_eq!(server.count("n=7"), 1);
         assert!(server.saw_path(PAGE_A));
         assert!(!server.saw_path(AD_SCRIPT));

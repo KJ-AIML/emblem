@@ -40,11 +40,31 @@ type SharedOverlay = Rc<RefCell<Option<Overlay<Suggestions>>>>;
 /// The gap between the field and the suggestions panel.
 const PANEL_GAP: f32 = 4.;
 
-/// How many drawables the window's `CAMetalLayer` may hold (GPUI asks for 3). Each one is a
-/// window-sized `IOSurface` in our own footprint (`emblem_sys_mac::window::limit_drawables`): 15 MB
-/// at 1200×800 pt on a 2× display. Measured with `cargo xtask bench demo-local` (Task 19): with 3,
-/// one run in three held a third surface (91 MB own instead of 76 MB); with 2, none did, and the
-/// window draws the same.
+/// `DRAWABLES` on a GPUI window.
+fn limit_drawables(window: &Window) {
+    match emblem_sys_mac::window::limit_drawables(window, DRAWABLES) {
+        Ok(true) => {}
+        Ok(false) => log("drawable count: the window's layer is not a CAMetalLayer"),
+        Err(e) => log(&format!("drawable count: {e}")),
+    }
+}
+
+/// `n` points as GPUI's `f32` (sizes here are at most 4000, exact in an `f32`).
+fn f32_of(n: u32) -> f32 {
+    u16::try_from(n).map_or(f32::from(u16::MAX), f32::from)
+}
+
+/// How many drawables each GPUI window's `CAMetalLayer` may hold (GPUI asks for 3), the main
+/// window's and the suggestions overlay's (`emblem_sys_mac::window::limit_drawables`). Each is a
+/// window-sized `IOSurface` in our own footprint: 15 MB at 1200×800 pt on a 2× display.
+///
+/// Measured in Task 19, own footprint in MB, 1200×800 pt at 2×:
+/// - `cargo xtask bench demo-local`, 10 runs each: with 3, median 76.3 and p90 91.1 (4 runs of 10
+///   held a third 15 MB surface); with 2, median 76.0 and p90 76.3.
+/// - `cargo xtask bench footprint --runs 10`: no third surface with either (median 77.5 both; p90
+///   77.6 with 3, 77.9 with 2).
+///
+/// A resize and a self-scrolling page draw correctly with 2 (`footprint --smoke`).
 pub const DRAWABLES: usize = 2;
 
 pub struct WindowView {
@@ -75,11 +95,7 @@ pub fn open(browser: Entity<Browser>, cx: &mut App) -> Result<(), String> {
     let (built_host, built_overlay) = (host.clone(), overlay.clone());
     let handle = cx
         .open_window(options, move |window, cx| {
-            match emblem_sys_mac::window::limit_drawables(window, DRAWABLES) {
-                Ok(true) => {}
-                Ok(false) => log("drawable count: the window's layer is not a CAMetalLayer"),
-                Err(e) => log(&format!("drawable count: {e}")),
-            }
+            limit_drawables(window);
             match HostView::attach(window) {
                 Ok(view) => *built_host.borrow_mut() = Some(view),
                 Err(e) => log(&format!("no native view for pages: {e}")),
@@ -90,7 +106,8 @@ pub fn open(browser: Entity<Browser>, cx: &mut App) -> Result<(), String> {
 
     let opened = match host.try_borrow() {
         Ok(view) => view.as_ref().map(|view| {
-            Overlay::open(cx, view, |_, cx| {
+            Overlay::open(cx, view, |window, cx| {
+                limit_drawables(window);
                 cx.new(|_| Suggestions {
                     main: Some(handle),
                     ..Suggestions::new()
@@ -123,6 +140,10 @@ impl WindowView {
             cx.subscribe_in(&browser, window, |this, _, e: &BrowserEvent, window, cx| {
                 trampoline::guard(|| match e {
                     BrowserEvent::FocusField => this.focus_field(window, cx),
+                    BrowserEvent::ResizeWindow { width, height } => {
+                        let to = size(px(f32_of(*width)), px(f32_of(*height)));
+                        window.resize(to);
+                    }
                 });
             }),
             cx.subscribe_in(&field, window, |this, _, e: &FieldEvent, window, cx| {

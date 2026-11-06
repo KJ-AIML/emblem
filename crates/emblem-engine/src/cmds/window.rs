@@ -1,17 +1,23 @@
-//! `window.*`: the window. `window.toggleTabsPosition` (the window only) and `window.probe` (what
-//! a script sees of the tabs).
+//! `window.*`: the window. `window.toggleTabsPosition` (the window only), `window.probe` (what
+//! a script sees of the tabs) and `window.resizeForTest` (test worlds: `cargo xtask bench`).
 
 use emblem_blueprint::TabsPosition;
-use emblem_domain::{Event, Life};
-use emblem_primitives::TabId;
+use emblem_domain::{BrowserState, Event, Life};
+use emblem_primitives::{DisabledReason, ErrorCode, TabId};
 use schemars::JsonSchema;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-use super::NoParams;
-use crate::{Access, CmdError, Command, CommandSpec, Ctx, Example, Kind, Outcome, Surfaces, spec};
+use super::{NoParams, test_world_only};
+use crate::{
+    Access, CmdError, Command, CommandSpec, Ctx, Effect, Example, Kind, Outcome, Surfaces, spec,
+};
 
 pub(super) fn all() -> Vec<CommandSpec> {
-    vec![spec::<WindowToggleTabsPosition>(), spec::<WindowProbe>()]
+    vec![
+        spec::<WindowToggleTabsPosition>(),
+        spec::<WindowProbe>(),
+        spec::<WindowResizeForTest>(),
+    ]
 }
 
 /// `window.toggleTabsPosition {}`, UI only: the tab strip moves between the top and the left
@@ -126,5 +132,73 @@ impl Command for WindowProbe {
             .filter(|t| shown(t.private))
             .map(|t| t.id);
         Ok(Outcome::Ready(Probe { tabs, selected }))
+    }
+}
+
+// ---- window.resizeForTest (test worlds) ----------------------------------------------------------
+
+/// The smallest and largest size `window.resizeForTest` takes, in points.
+const RESIZE_MIN: u32 = 400;
+const RESIZE_MAX: u32 = 4000;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ResizeParams {
+    /// The window content's width in points, 400 to 4000.
+    pub width: u32,
+    /// The window content's height in points, 400 to 4000.
+    pub height: u32,
+}
+
+/// `window.resizeForTest {width, height}`, SCRIPT, test worlds only: the app resizes the window
+/// (`Effect::ResizeWindowForTest`), so the bench can check that the window and its page still
+/// draw after a resize. `BadParams` outside 400 to 4000 points. It changes no state.
+pub(crate) struct WindowResizeForTest;
+
+impl Command for WindowResizeForTest {
+    const ID: &'static str = "window.resizeForTest";
+    const KIND: Kind = Kind::Action;
+    const ACCESS: Access = Access::Open;
+    const SURFACES: Surfaces = Surfaces::SCRIPT;
+    type Params = ResizeParams;
+    type Output = ();
+
+    fn available(s: &BrowserState) -> Result<(), DisabledReason> {
+        test_world_only(s.world_is_test)
+    }
+
+    fn examples() -> Vec<Example<ResizeParams>> {
+        vec![
+            Example::ok(
+                ResizeParams {
+                    width: 900,
+                    height: 600,
+                },
+                "a smaller window (test worlds)",
+            ),
+            Example::err(
+                ResizeParams {
+                    width: 10,
+                    height: 600,
+                },
+                ErrorCode::BadParams,
+                "too small",
+            ),
+        ]
+    }
+
+    fn run(ctx: &mut Ctx<'_>, p: ResizeParams) -> Result<Outcome<()>, CmdError> {
+        let ok = |n: u32| (RESIZE_MIN..=RESIZE_MAX).contains(&n);
+        if !(ok(p.width) && ok(p.height)) {
+            return Err(CmdError::bad_params(format!(
+                "{}x{} is outside {RESIZE_MIN} to {RESIZE_MAX} points",
+                p.width, p.height
+            )));
+        }
+        ctx.effect(Effect::ResizeWindowForTest {
+            width: p.width,
+            height: p.height,
+        });
+        Ok(Outcome::Ready(()))
     }
 }

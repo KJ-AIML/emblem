@@ -117,12 +117,31 @@ pub struct DemoReport {
     pub why: Vec<String>,
 }
 
-/// The design's pass criteria on the three rows (Emblem first).
-pub fn judge(rows: &[Row], budgets: &Budgets) -> (bool, Vec<String>) {
+/// The demo's answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verdict {
+    /// Every pass criterion of ADR-001 §6 measured and met.
+    Pass,
+    /// A measured criterion failed (exit 1).
+    Fail(Vec<String>),
+    /// Everything measured passed, but a criterion could not be measured, so the demo cannot say
+    /// pass (exit 2): the owner decides.
+    OwnerDecision(Vec<String>),
+}
+
+/// What `judge` says when the Shield criterion is unevaluated.
+pub const BLOCKED_UNMEASURED: &str =
+    "owner decision needed: blocked-request count not measured on real sites";
+
+/// The design's pass criteria on the three rows: Emblem's own footprint within budget, its idle
+/// CPU under 0.5 %, its total lower than Safari's and Search's, and the Shield blocking ads on
+/// real sites (blocked requests > 0). The last one is not measurable from outside WebKit, so
+/// while Emblem's `blocked_requests` is `None` the best answer is `OwnerDecision`, never `Pass`.
+pub fn judge(rows: &[Row], budgets: &Budgets) -> Verdict {
     let mut why = Vec::new();
     let find = |name: &str| rows.iter().find(|r| r.browser == name);
     let Some(emblem) = find("Emblem") else {
-        return (false, vec!["no Emblem row".to_owned()]);
+        return Verdict::Fail(vec!["no Emblem row".to_owned()]);
     };
     match emblem.own_mb {
         Some(mb) if mb <= f64::from(budgets.own_process_mb) => {}
@@ -146,7 +165,19 @@ pub fn judge(rows: &[Row], budgets: &Budgets) -> (bool, Vec<String>) {
             _ => why.push(format!("no total to compare with {other}")),
         }
     }
-    (why.is_empty(), why)
+    match emblem.blocked_requests {
+        Some(n) if n > 0 => {}
+        Some(_) => why.push("the Shield blocked no request on the real sites".to_owned()),
+        None if why.is_empty() => {
+            return Verdict::OwnerDecision(vec![BLOCKED_UNMEASURED.to_owned()]);
+        }
+        None => why.push(BLOCKED_UNMEASURED.to_owned()),
+    }
+    if why.is_empty() {
+        Verdict::Pass
+    } else {
+        Verdict::Fail(why)
+    }
 }
 
 /// The table, one line per browser.
@@ -204,16 +235,20 @@ pub fn main(root: &Path, opts: &Options) -> ExitCode {
     };
     let outcome = run(root, opts, &list, &mut report);
     let code = match outcome {
-        Ok(()) => {
-            let (pass, why) = judge(&report.rows, &Budgets::DEFAULT);
-            report.pass = pass;
-            report.why = why;
-            if pass {
+        Ok(()) => match judge(&report.rows, &Budgets::DEFAULT) {
+            Verdict::Pass => {
+                report.pass = true;
                 ExitCode::SUCCESS
-            } else {
+            }
+            Verdict::Fail(why) => {
+                report.why = why;
                 ExitCode::FAILURE
             }
-        }
+            Verdict::OwnerDecision(why) => {
+                report.why = why;
+                ExitCode::from(2)
+            }
+        },
         Err(Stop::Manual(step)) => {
             eprintln!("bench demo: {step}");
             report.why.push(step);
@@ -264,8 +299,14 @@ impl Drop for Cleanup {
             }
             super::stop(pid, Duration::from_secs(10));
         }
-        if let Some(pid) = self.emblem_pid.take() {
-            super::stop(pid, Duration::from_secs(10));
+        // A launch that failed half-way: the world's pid file names the app.
+        let pid = self.emblem_pid.take().or_else(|| {
+            self.emblem
+                .as_ref()
+                .and_then(|(world, _)| super::pid_in_file(world))
+        });
+        if let Some(pid) = pid {
+            super::stop_emblem(pid, Duration::from_secs(10));
         }
         if let Some((world, keep)) = self.emblem.take() {
             if keep {
@@ -365,7 +406,22 @@ fn run(root: &Path, opts: &Options, list: &[String], report: &mut DemoReport) ->
             }
         }
     }
-    safari.pid = pids_named("Safari").into_iter().next();
+    let automation = automation_safari_pids();
+    safari.pid = automation.first().copied();
+    if safari.pid.is_none() {
+        safari.pid = pids_named("Safari").into_iter().next();
+        if safari.pid.is_some() {
+            let note = "NO Safari with `--automation` found: measuring the first Safari process, \
+                        which may be the person's own Safari and not the WebDriver one";
+            eprintln!("bench demo: WARNING: {note}");
+            safari.notes.push(format!("WARNING: {note}"));
+        }
+    } else if automation.len() > 1 {
+        safari.notes.push(format!(
+            "{} Safari processes with --automation; measured the first",
+            automation.len()
+        ));
+    }
 
     let mut search = Row::new("Search");
     search.pid = Some(search_pid);
@@ -652,19 +708,31 @@ impl Safari {
     }
 }
 
-/// Stops each Safari that safaridriver launched (its command line has `--automation`); a Safari
-/// the person runs has no such argument and is left alone.
+/// The Safari processes safaridriver launched: their command line has `--automation`. A Safari
+/// the person runs has no such argument.
+fn automation_safari_pids() -> Vec<i32> {
+    pids_named("Safari")
+        .into_iter()
+        .filter(|pid| {
+            Command::new("/bin/ps")
+                .args(["-o", "args=", "-p", &pid.to_string()])
+                .output()
+                .map(|o| {
+                    String::from_utf8_lossy(&o.stdout)
+                        .split_whitespace()
+                        .any(|a| a == "--automation")
+                })
+                .unwrap_or(false)
+        })
+        .collect()
+}
+
+/// Stops each Safari that safaridriver launched (`automation_safari_pids`); the person's own
+/// Safari is left alone.
 fn stop_automation_safari() {
     std::thread::sleep(Duration::from_secs(1));
-    for pid in pids_named("Safari") {
-        let args = Command::new("/bin/ps")
-            .args(["-o", "args=", "-p", &pid.to_string()])
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-            .unwrap_or_default();
-        if args.split_whitespace().any(|a| a == "--automation") {
-            super::stop(pid, Duration::from_secs(10));
-        }
+    for pid in automation_safari_pids() {
+        super::stop(pid, Duration::from_secs(10));
     }
 }
 
@@ -800,21 +868,34 @@ mod tests {
             row("Safari", 300.0, 1500.0, 0.2),
             row("Search", 200.0, 1200.0, 0.3),
         ];
-        assert_eq!(judge(&good, &b), (true, Vec::new()));
+        // Everything measured passes, but the Shield criterion is not measured: the owner decides.
+        assert_eq!(
+            judge(&good, &b),
+            Verdict::OwnerDecision(vec![BLOCKED_UNMEASURED.to_owned()])
+        );
+        let mut measured = good.clone();
+        measured[0].blocked_requests = Some(12);
+        assert_eq!(judge(&measured, &b), Verdict::Pass);
+        let mut none_blocked = measured.clone();
+        none_blocked[0].blocked_requests = Some(0);
+        assert!(matches!(judge(&none_blocked, &b), Verdict::Fail(_)));
         let mut heavy = good.clone();
         heavy[0].own_mb = Some(84.0);
-        assert!(!judge(&heavy, &b).0);
+        assert!(matches!(judge(&heavy, &b), Verdict::Fail(_)));
         let mut busy = good.clone();
         busy[0].idle_cpu_percent = Some(0.5);
-        assert!(!judge(&busy, &b).0);
+        assert!(matches!(judge(&busy, &b), Verdict::Fail(_)));
         let mut bigger = good.clone();
         bigger[0].total_mb = Some(1300.0);
-        let (pass, why) = judge(&bigger, &b);
-        assert!(!pass);
-        assert_eq!(why.len(), 1, "{why:?}");
+        let Verdict::Fail(why) = judge(&bigger, &b) else {
+            panic!("a bigger total must fail");
+        };
+        assert_eq!(why.len(), 2, "{why:?}");
+        assert!(why[0].contains("not under Search"), "{why:?}");
+        assert_eq!(why[1], BLOCKED_UNMEASURED);
         let mut missing = good.clone();
         missing[2].total_mb = None;
-        assert!(!judge(&missing, &b).0);
+        assert!(matches!(judge(&missing, &b), Verdict::Fail(_)));
         let t = table(&good);
         assert!(t.contains("Emblem") && t.contains("not measurable"), "{t}");
     }

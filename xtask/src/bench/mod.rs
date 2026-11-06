@@ -6,6 +6,8 @@
 //! - `cargo xtask bench demo [--idle-secs N]`: the same script on 50 real sites, for Emblem,
 //!   Safari (`safaridriver`) and Search (its own bench socket, in a test world): a table and
 //!   `target/bench/demo.json` (`demo`). Manual: the owner's Mac.
+//! - `cargo xtask bench footprint [--runs N] [--label L] [--smoke]`: the own footprint over N
+//!   launches as a distribution, and a resize/scroll smoke test of the window (`footprint`).
 //!
 //! What both share is here:
 //! - the release build and the app bundle `target/bench/Emblem.app` (bundle id
@@ -28,6 +30,7 @@ use serde_json::{Value, json};
 pub mod demo;
 pub mod demo_local;
 pub mod fixtures;
+pub mod footprint;
 pub mod measure;
 
 /// The bundle id of the bench app (AGENTS.md: `app.emblem.Emblem`).
@@ -45,7 +48,7 @@ const WORLD_STORE_NAMESPACE: [u8; 16] = [
 ];
 
 const USAGE: &str = "\
-usage: cargo xtask bench <demo-local | demo> [options]
+usage: cargo xtask bench <demo-local | demo | footprint> [options]
 
   demo-local [--no-build] [--keep-world]
       the P2 memory demo on local fixture pages, eight checks; writes target/bench/demo-local.json.
@@ -54,9 +57,15 @@ usage: cargo xtask bench <demo-local | demo> [options]
       the same script on the 50 sites of xtask/fixtures/sites-50.txt, on Emblem, Safari and
       Search; idles N seconds (default 900) before it measures; writes target/bench/demo.json.
       Exit 0 on the design's pass criteria, 1 when they fail, 2 when a browser needs a manual
-      step first (it says which).
+      step first (it says which), or when a criterion could not be measured (the owner decides).
+  footprint [--no-build] [--runs N] [--label NAME] [--smoke]
+      the app's own footprint over N launches (default 10) of demo-local's 50-tab restore:
+      min, median, p90, max; writes target/bench/footprint-NAME.json. --smoke also resizes the
+      window and scrolls a page on the first run, with screenshots in target/bench/.
 
-Both need a logged-in GUI session. They use a fresh test world `bench-<pid>` and remove it.";
+All need a logged-in GUI session. They use fresh test worlds `bench-<pid>[-N]` and remove them
+at the end, and stop the app they launched. Ctrl-C skips that cleanup: the app keeps running and
+the world folder stays (`~/Library/Application Support/Emblem (bench-…)`).";
 
 /// `cargo xtask bench ...`.
 pub fn run(root: &Path, args: &[String]) -> ExitCode {
@@ -74,6 +83,7 @@ pub fn run(root: &Path, args: &[String]) -> ExitCode {
     match verb {
         "demo-local" => demo_local::main(root, &opts),
         "demo" => demo::main(root, &opts),
+        "footprint" => footprint::main(root, &opts),
         "help" | "--help" | "-h" => {
             println!("{USAGE}");
             ExitCode::SUCCESS
@@ -94,6 +104,12 @@ pub struct Options {
     pub keep_world: bool,
     /// `demo`: how long the browsers idle before they are measured.
     pub idle_secs: u64,
+    /// `footprint`: how many launches.
+    pub runs: usize,
+    /// `footprint`: the name of the setting measured (`d2`, `d3`), for the report's file name.
+    pub label: String,
+    /// `footprint`: the resize and scroll smoke test on the first run.
+    pub smoke: bool,
 }
 
 impl Options {
@@ -102,12 +118,31 @@ impl Options {
             no_build: false,
             keep_world: false,
             idle_secs: 900,
+            runs: 10,
+            label: "default".to_owned(),
+            smoke: false,
         };
         let mut it = args.iter();
         while let Some(a) = it.next() {
             match a.as_str() {
                 "--no-build" => o.no_build = true,
                 "--keep-world" => o.keep_world = true,
+                "--smoke" => o.smoke = true,
+                "--runs" => {
+                    let n = it.next().ok_or("--runs needs a number")?;
+                    o.runs = n
+                        .parse()
+                        .ok()
+                        .filter(|n| *n > 0)
+                        .ok_or_else(|| format!("--runs: `{n}` is not a number of runs"))?;
+                }
+                "--label" => {
+                    let l = it.next().ok_or("--label needs a name")?;
+                    if l.is_empty() || !l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+                        return Err(format!("--label: `{l}` must be letters, digits and `-`"));
+                    }
+                    o.label.clone_from(l);
+                }
                 "--idle-secs" => {
                     let n = it.next().ok_or("--idle-secs needs a number")?;
                     o.idle_secs = n
@@ -160,10 +195,12 @@ pub fn bench_dir(root: &Path) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-/// The bundle's `Info.plist`. `NSAllowsArbitraryLoads`: a browser loads `http://` pages, and
-/// without it App Transport Security blocks every cleartext load to a named host from a bundled
-/// app (IP addresses and `localhost` are exempt, `ok.localhost` is not). Safari's and Search's
-/// bundles carry the same key.
+/// The bundle's `Info.plist`. `NSAllowsArbitraryLoadsInWebContent`: a browser's pages load
+/// `http://` sites, and without the key App Transport Security drops every cleartext load to a
+/// named host from a bundled app's web views (IP addresses and `localhost` are exempt,
+/// `ok.localhost` is not: the Shield control script never loaded). The key lifts ATS for web
+/// content only; the app's own connections stay under it. (Search ships the broader
+/// `NSAllowsArbitraryLoads`; Safari's bundle has neither key.)
 pub fn info_plist() -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -188,7 +225,7 @@ pub fn info_plist() -> String {
 	<true/>
 	<key>NSAppTransportSecurity</key>
 	<dict>
-		<key>NSAllowsArbitraryLoads</key>
+		<key>NSAllowsArbitraryLoadsInWebContent</key>
 		<true/>
 	</dict>
 </dict>
@@ -270,7 +307,16 @@ pub struct BenchWorld {
 impl BenchWorld {
     /// `bench-<pid>` under `home`. Refuses if its folder exists already: a fresh world only.
     pub fn fresh(home: &Path) -> Result<BenchWorld, String> {
-        let name = format!("bench-{}", std::process::id());
+        BenchWorld::fresh_named(home, &format!("bench-{}", std::process::id()))
+    }
+
+    /// The world `name` (which must start with `bench-`) under `home`, fresh: refused if its
+    /// folder exists already.
+    pub fn fresh_named(home: &Path, name: &str) -> Result<BenchWorld, String> {
+        if !name.starts_with("bench-") {
+            return Err(format!("{name}: a bench world's name starts with `bench-`"));
+        }
+        let name = name.to_owned();
         let world = World::parse(&name).map_err(|e| format!("world {name}: {e}"))?;
         if !world.is_test() {
             return Err(format!("{name} is not a test world"));
@@ -302,11 +348,14 @@ impl BenchWorld {
     pub fn remove(&self) -> Vec<String> {
         let mut problems = Vec::new();
         for dir in [&self.profile, &self.webkit_store] {
-            // R9 guard: only a folder whose name carries this world's name, or its store UUID.
-            let ours = dir
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.contains(&self.name) || dir == &self.webkit_store);
+            // R9 guard: the profile folder is removed only if its own name carries this world's
+            // name (`Emblem (bench-…)`); the WebKit store is the folder `fresh` derived from that
+            // name (its UUID), so it is this world's by construction.
+            let ours = dir == &self.webkit_store
+                || dir
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.contains(&self.name));
             if !ours {
                 problems.push(format!("{}: not this world's folder; left", dir.display()));
                 continue;
@@ -352,6 +401,15 @@ pub fn launch_app(
     let started = Instant::now();
     run_status(cmd, "open -n -a Emblem.app")?;
     Ok(started)
+}
+
+/// The pid in the world's pid file now, if there is one: the cleanup's fallback when a launch
+/// failed half-way (the app is up but the bench never learnt its pid).
+pub fn pid_in_file(world: &BenchWorld) -> Option<i32> {
+    std::fs::read_to_string(world.profile.join(PID_FILE))
+        .ok()
+        .and_then(|t| t.trim().parse::<i32>().ok())
+        .filter(|p| *p > 0)
 }
 
 /// The pid in the world's pid file, once the app has written it (within `within`).
@@ -408,6 +466,16 @@ pub fn stop(pid: i32, within: Duration) -> bool {
     }
     let _killed = signal(pid, "KILL");
     false
+}
+
+/// `stop`, only if `pid` is an Emblem (`proc_name` is `emblem`): a pid read back from a stale
+/// pid file may belong to another process by now.
+pub fn stop_emblem(pid: i32, within: Duration) -> bool {
+    match emblem_sys_mac::proc::process_name(pid) {
+        Some(name) if name == "emblem" => stop(pid, within),
+        Some(_) => false,
+        None => true,
+    }
 }
 
 // ---- the script socket ----------------------------------------------------------------------
@@ -579,7 +647,7 @@ mod tests {
             ("CFBundleName", "<string>Emblem</string>"),
             ("LSMinimumSystemVersion", "<string>14.0</string>"),
             ("NSHighResolutionCapable", "<true/>"),
-            ("NSAllowsArbitraryLoads", "<true/>"),
+            ("NSAllowsArbitraryLoadsInWebContent", "<true/>"),
         ] {
             let at = plist
                 .find(&format!("<key>{key}</key>"))
@@ -587,6 +655,8 @@ mod tests {
             let next = plist[at..].lines().nth(1).unwrap().trim();
             assert_eq!(next, value, "{key}");
         }
+        // Web content only: the app-wide switch is not set.
+        assert!(!plist.contains("<key>NSAllowsArbitraryLoads</key>"));
         assert!(plist.starts_with("<?xml"));
         assert!(plist.trim_end().ends_with("</plist>"));
     }
@@ -637,6 +707,14 @@ mod tests {
         assert_eq!((o.no_build, o.idle_secs), (true, 60));
         assert!(Options::parse(&["--idle-secs".to_owned()]).is_err());
         assert!(Options::parse(&["--fast".to_owned()]).is_err());
+        let args: Vec<String> = ["--runs", "12", "--label", "d2", "--smoke"]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        let o = Options::parse(&args).unwrap();
+        assert_eq!((o.runs, o.label.as_str(), o.smoke), (12, "d2", true));
+        assert!(Options::parse(&["--runs".to_owned(), "0".to_owned()]).is_err());
+        assert!(Options::parse(&["--label".to_owned(), "../x".to_owned()]).is_err());
     }
 
     #[test]

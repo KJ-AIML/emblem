@@ -409,7 +409,9 @@ impl WebEngine for WkEngine {
                 }
                 Ok(None)
             }
-            Effect::FocusField | Effect::Timer { .. } => Ok(None),
+            Effect::FocusField | Effect::Timer { .. } | Effect::ResizeWindowForTest { .. } => {
+                Ok(None)
+            }
         }
     }
 }

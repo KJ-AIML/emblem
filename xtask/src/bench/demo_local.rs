@@ -97,10 +97,26 @@ pub struct Numbers {
     pub scanned_bytes: u64,
     pub private_marker_files: Vec<String>,
     pub restored_marker_files: Vec<String>,
+    /// Check 5's positive control: restored tab 0 navigated to a page with this run's control
+    /// marker before the private tab opened. It must be on disk after the quit.
+    pub control_marker_files: Vec<String>,
+    /// Every folder check 5 scanned, and whether it existed.
+    pub scan_roots: Vec<ScanRoot>,
+    /// Check 3: per bench tab, the `/alive` pings its page sent before `pressure critical`, and
+    /// in the 2.5 s after it.
+    pub alive_pings_before: Vec<usize>,
+    pub alive_pings_after: Vec<usize>,
     /// `footprint -p <app>` when memory was read: its category lines (`IOSurface`, `MALLOC_*`,
     /// ...), largest first, as it prints them. The whole output is in
     /// `target/bench/demo-local-footprint.txt`.
     pub footprint_top: Vec<String>,
+}
+
+/// One folder of check 5's scan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanRoot {
+    pub path: String,
+    pub existed: bool,
 }
 
 /// `target/bench/demo-local.json`.
@@ -280,8 +296,10 @@ struct Live {
 
 impl Drop for Live {
     fn drop(&mut self) {
-        if let Some(pid) = self.pid.take() {
-            super::stop(pid, Duration::from_secs(10));
+        // A launch that failed half-way may have an app up whose pid the run never learnt: the
+        // world's pid file names it (`stop_emblem` checks the process is an `emblem`).
+        if let Some(pid) = self.pid.take().or_else(|| super::pid_in_file(&self.world)) {
+            super::stop_emblem(pid, Duration::from_secs(10));
         }
         if self.keep_world {
             eprintln!(
@@ -448,7 +466,7 @@ fn run_into(root: &Path, opts: &Options, report: &mut Report) -> Result<(), Stri
     );
 
     // 1. restore
-    restore_check(report, &mut conn, &probe, pid)?;
+    let tab0 = restore_check(report, &mut conn, &probe, pid)?;
 
     // 7, 8. memory and CPU with the 50 restored tabs.
     std::thread::sleep(SETTLE);
@@ -490,7 +508,15 @@ fn run_into(root: &Path, opts: &Options, report: &mut Report) -> Result<(), Stri
     let crash = crash_check(report, &mut conn, &server);
     record(report, 6, crash);
     // 5. private, last: it quits the app.
-    let private = private_check(report, conn, &server, &mut live, &home, &restored_marker);
+    let private = private_check(
+        report,
+        conn,
+        &server,
+        &mut live,
+        &home,
+        tab0,
+        &restored_marker,
+    );
     record(report, 5, private);
     drop(live);
     drop(server);
@@ -534,12 +560,13 @@ fn round3(x: f64) -> f64 {
     (x * 1000.0).round() / 1000.0
 }
 
+/// Check 1. Answers the selected restored tab (tab 0 of the session).
 fn restore_check(
     report: &mut Report,
     conn: &mut Conn,
     probe: &Value,
     pid: i32,
-) -> Result<(), String> {
+) -> Result<u64, String> {
     let tabs = super::probe_tabs(probe).len();
     report.numbers.restored_tabs = Some(tabs);
     let selected = probe
@@ -562,8 +589,12 @@ fn restore_check(
                 .is_some_and(|l| l == "active" || l == "background")
         })
         .count();
-    let pass =
-        tabs == RESTORED_TABS && web <= MAX_WEB_CONTENT_AT_RESTORE && attributed && responsible_ok;
+    // Only the selected tab loads at restore (R1, lazy restore).
+    let pass = tabs == RESTORED_TABS
+        && views == 1
+        && web <= MAX_WEB_CONTENT_AT_RESTORE
+        && attributed
+        && responsible_ok;
     let mut detail = format!(
         "{tabs} tabs restored, {views} with a view; {web} {WEB_CONTENT} among {} processes the app \
          is responsible for ({})",
@@ -584,28 +615,44 @@ fn restore_check(
         ));
     }
     report.check(1, pass, detail);
-    Ok(())
+    Ok(selected)
 }
 
+/// The `/alive` pings of each `?pressure=N` page so far.
+fn alive_counts(server: &Server, tabs: usize) -> Vec<usize> {
+    (0..tabs)
+        .map(|i| server.count(&format!("{}?tab={i}&", fixtures::ALIVE)))
+        .collect()
+}
+
+/// Check 3. Three bench tabs in the background, each page pinging `/alive` every 250 ms. After
+/// `pressure critical`: the command says it slept all three, `probe` shows them `sleeping` with no
+/// background view left, and no page pings for 2.5 s (a destroyed view runs no timers), while
+/// each had pinged before.
 fn pressure_check(
     report: &mut Report,
     conn: &mut Conn,
     server: &Server,
 ) -> Result<(bool, String), String> {
+    const TABS: usize = 3;
     let mut ids = Vec::new();
-    for i in 0..3 {
+    for i in 0..TABS {
         let id = conn.open_tab(&server.url(&format!("{}?pressure={i}", fixtures::PAGE_B)))?;
         conn.wait_tab(id, LOAD)?;
         ids.push(id);
     }
+    // Long enough for each page to have pinged, even with background timers throttled to 1 s.
+    std::thread::sleep(Duration::from_millis(2500));
     let before = conn.probe()?;
     let lives_before: Vec<Option<String>> =
         ids.iter().map(|id| super::life_of(&before, *id)).collect();
+    let pings_before = alive_counts(server, TABS);
     let slept = conn.call(
         "tabs.pressureForTest",
         json!({ "level": "critical" }),
         Duration::ZERO,
     )?;
+    let at_pressure = alive_counts(server, TABS);
     report.numbers.slept = slept
         .get("slept")
         .and_then(Value::as_array)
@@ -618,10 +665,21 @@ fn pressure_check(
         .iter()
         .filter(|t| t.get("life").and_then(Value::as_str) == Some("background"))
         .count();
+    std::thread::sleep(Duration::from_millis(2500));
+    let pings_after: Vec<usize> = alive_counts(server, TABS)
+        .iter()
+        .zip(&at_pressure)
+        .map(|(now, then)| now.saturating_sub(*then))
+        .collect();
+    report.numbers.alive_pings_before.clone_from(&pings_before);
+    report.numbers.alive_pings_after.clone_from(&pings_after);
     let all_were_background = lives_before
         .iter()
         .all(|l| l.as_deref() == Some("background"));
     let all_sleeping = lives_after.iter().all(|l| l.as_deref() == Some("sleeping"));
+    let slept_all = ids.iter().all(|id| report.numbers.slept.contains(id));
+    let alive_before = pings_before.iter().all(|n| *n > 0);
+    let silent_after = pings_after.iter().all(|n| *n == 0);
     // Back to normal for the checks after this one.
     conn.call(
         "tabs.pressureForTest",
@@ -629,10 +687,16 @@ fn pressure_check(
         Duration::ZERO,
     )?;
     Ok((
-        all_were_background && all_sleeping && background_left == 0,
+        all_were_background
+            && all_sleeping
+            && background_left == 0
+            && slept_all
+            && alive_before
+            && silent_after,
         format!(
-            "bench tabs {ids:?}: {lives_before:?} -> {lives_after:?}; slept {:?}; {background_left} \
-             background views left; probe answered",
+            "bench tabs {ids:?}: {lives_before:?} -> {lives_after:?}; slept {:?} (all three: \
+             {slept_all}); {background_left} background views left; /alive pings before {pings_before:?}, \
+             in the 2.5 s after {pings_after:?}; probe answered",
             report.numbers.slept
         ),
     ))
@@ -729,14 +793,31 @@ fn crash_check(
     ))
 }
 
+/// Check 5. First a positive control: restored tab 0 (a user tab) is navigated to a page with a
+/// fresh control marker, which the session and the history must keep. Then a private tab loads
+/// a page with the private marker. After the quit, every byte of the world folder, its WebKit
+/// store and the bundle's own folders is read: the control marker must be in the world folder,
+/// the private marker nowhere.
 fn private_check(
     report: &mut Report,
     mut conn: Conn,
     server: &Server,
     live: &mut Live,
     home: &Path,
+    tab0: u64,
     restored_marker: &str,
 ) -> Result<(bool, String), String> {
+    let control = super::marker("control-marker");
+    conn.call(
+        "tab.navigate",
+        json!({ "id": tab0, "url": server.url(&format!("{}?{control}", fixtures::PAGE_A)) }),
+        Duration::ZERO,
+    )?;
+    // `tab.wait` answers at once for a tab that is still on its old, loaded page: wait for the
+    // request first.
+    let control_loaded = poll(Duration::from_secs(10), || server.count(&control) > 0);
+    conn.wait_tab(tab0, LOAD)?;
+
     let marker = super::marker("private-marker");
     let opened = conn.call(
         "tab.new",
@@ -768,12 +849,24 @@ fn private_check(
         lib.join("Saved Application State")
             .join(format!("{BUNDLE_ID}.savedState")),
     );
-    let found = scan(&roots, &[&marker, restored_marker]);
-    let shown = |paths: &[PathBuf]| -> Vec<String> {
-        paths.iter().map(|p| p.display().to_string()).collect()
+    report.numbers.scan_roots = roots
+        .iter()
+        .map(|r| ScanRoot {
+            path: r.display().to_string(),
+            existed: r.exists(),
+        })
+        .collect();
+    let found = scan(&roots, &[&marker, &control, restored_marker]);
+    let shown = |i: usize| -> Vec<String> {
+        found
+            .hits
+            .get(i)
+            .map(|h| h.iter().map(|p| p.display().to_string()).collect())
+            .unwrap_or_default()
     };
-    let private_hits = found.hits.first().map(|h| shown(h)).unwrap_or_default();
-    let restored_hits = found.hits.get(1).map(|h| shown(h)).unwrap_or_default();
+    let private_hits = shown(0);
+    let control_hits = shown(1);
+    let restored_hits = shown(2);
     report.numbers.scanned_files = found.files;
     report.numbers.scanned_bytes = found.bytes;
     report
@@ -782,21 +875,39 @@ fn private_check(
         .clone_from(&private_hits);
     report
         .numbers
+        .control_marker_files
+        .clone_from(&control_hits);
+    report
+        .numbers
         .restored_marker_files
         .clone_from(&restored_hits);
-    let in_profile = restored_hits
+    let control_in_world = control_hits
         .iter()
         .any(|p| Path::new(p).starts_with(&world.profile));
+    let existed: Vec<String> = report
+        .numbers
+        .scan_roots
+        .iter()
+        .map(|r| {
+            format!(
+                "{}: {}",
+                r.path,
+                if r.existed { "scanned" } else { "absent" }
+            )
+        })
+        .collect();
     Ok((
-        loaded && private_hits.is_empty() && in_profile,
+        control_loaded && loaded && private_hits.is_empty() && control_in_world,
         format!(
-            "private tab {id} loaded its marker page: {loaded}; quit with SIGTERM (exited on TERM: \
-             {clean}); scanned {} files, {} bytes; private marker in {} files; restored marker in \
-             {} files (in the world folder: {in_profile})",
+            "control: tab {tab0} navigated to its marker page: {control_loaded}, marker in {} \
+             files (in the world folder: {control_in_world}); private tab {id} loaded its marker \
+             page: {loaded}, marker in {} files; quit with SIGTERM (exited on TERM: {clean}); \
+             scanned {} files, {} bytes; roots: {}",
+            control_hits.len(),
+            private_hits.len(),
             found.files,
             found.bytes,
-            private_hits.len(),
-            restored_hits.len()
+            existed.join("; ")
         ),
     ))
 }

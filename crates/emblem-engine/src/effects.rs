@@ -80,6 +80,12 @@ pub enum Effect {
     KillContentForTest {
         tab: TabId,
     },
+    /// Test worlds only: resize the browser window's content to `width` × `height` points
+    /// (`window.resizeForTest`). The app does it; the web engine has nothing to do.
+    ResizeWindowForTest {
+        width: u32,
+        height: u32,
+    },
     /// After `after_ms` milliseconds the app delivers `WebEvent::TimerFired { reply }` to the
     /// engine, which resolves the pending `Wait::Timer` reply.
     Timer {

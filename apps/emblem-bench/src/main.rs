@@ -60,6 +60,7 @@ tab.wait
 tab.crashForTest
 tabs.pressureForTest
 window.probe
+window.resizeForTest
 field.suggest
 field.submit
 page.text

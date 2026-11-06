@@ -10,5 +10,17 @@
 <li>Three</li>
 </ul>
 <p><a href="/page-a.html">Page A</a></p>
+<script>
+// `?pressure=N`: the page proves it is alive by asking for `/alive?tab=N` every 250 ms. A page
+// whose view was destroyed (a sleeping tab) runs no timers, so the pings stop: check 3 of
+// `cargo xtask bench demo-local` reads them in the fixture server's log.
+(function () {
+  var tab = new URLSearchParams(location.search).get("pressure");
+  if (tab === null) return;
+  setInterval(function () {
+    fetch("/alive?tab=" + tab + "&t=" + Date.now(), { cache: "no-store" });
+  }, 250);
+})();
+</script>
 </body>
 </html>

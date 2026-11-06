@@ -46,6 +46,8 @@ use crate::wiring::{AppHost, Web, log};
 pub enum BrowserEvent {
     /// `Effect::FocusField`: put the keyboard in the address field.
     FocusField,
+    /// `Effect::ResizeWindowForTest` (test worlds): resize the window to this many points.
+    ResizeWindow { width: u32, height: u32 },
 }
 
 /// The engine, its ports, and what keeps the app's sources alive.
@@ -176,6 +178,9 @@ impl Browser {
         timers::schedule(owed.timers, cx);
         if owed.focus_field {
             cx.emit(BrowserEvent::FocusField);
+        }
+        if let Some((width, height)) = owed.resize {
+            cx.emit(BrowserEvent::ResizeWindow { width, height });
         }
         cx.notify();
     }

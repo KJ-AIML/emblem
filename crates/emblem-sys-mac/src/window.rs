@@ -3,8 +3,8 @@
 //! - [`limit_drawables`]: how many drawables GPUI's `CAMetalLayer` may hold at once. GPUI asks
 //!   for 3 (`gpui_apple::metal_renderer`, `setMaximumDrawableCount(3)`); each one is an
 //!   `IOSurface` the size of the window in pixels (1200×800 pt at 2× is 2400×1600 px, about
-//!   15 MB each), and they are counted in the app's own footprint. Two is double buffering:
-//!   enough for a browser's chrome, which redraws on input and not every frame.
+//!   15 MB each), and they are counted in the app's own footprint. Two is double buffering.
+//!   The app sets 2 on its windows (apps/emblem `ui::window::DRAWABLES`, with the numbers).
 
 #![allow(unsafe_code)]
 

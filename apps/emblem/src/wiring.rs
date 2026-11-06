@@ -132,12 +132,14 @@ impl Host for AppHost {
 
 // ---- the web engine -------------------------------------------------------------------------
 
-/// What the app owes the engine after a call: the timers to start and whether the field asked
-/// for the keyboard.
+/// What the app owes the engine after a call: the timers to start, whether the field asked
+/// for the keyboard, and (test worlds) a window size.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Owed {
     pub timers: Vec<(u64, ReplyId)>,
     pub focus_field: bool,
+    /// Test worlds: the window content size `window.resizeForTest` asked for, in points.
+    pub resize: Option<(u32, u32)>,
 }
 
 /// The `WebEngine` the engine runs: `Effect::Timer` and `Effect::FocusField` are the app's (they
@@ -175,6 +177,10 @@ impl<P: WebEngine> WebEngine for AppWeb<P> {
             }
             Effect::FocusField => {
                 self.owed.focus_field = true;
+                Ok(None)
+            }
+            Effect::ResizeWindowForTest { width, height } => {
+                self.owed.resize = Some((*width, *height));
                 Ok(None)
             }
             other => self.page.apply(other),
@@ -348,6 +354,11 @@ mod tests {
         };
         assert_eq!(web.apply(&timer), Ok(None));
         assert_eq!(web.apply(&Effect::FocusField), Ok(None));
+        let resize = Effect::ResizeWindowForTest {
+            width: 900,
+            height: 600,
+        };
+        assert_eq!(web.apply(&resize), Ok(None));
         let reload = Effect::Reload { tab: TabId(1) };
         assert_eq!(web.apply(&reload), Ok(Some(SurfaceId(7))));
         assert_eq!(web.page.0, vec![reload]);
@@ -355,7 +366,8 @@ mod tests {
             web.take_owed(),
             Owed {
                 timers: vec![(250, ReplyId(3))],
-                focus_field: true
+                focus_field: true,
+                resize: Some((900, 600)),
             }
         );
         assert_eq!(web.take_owed(), Owed::default());

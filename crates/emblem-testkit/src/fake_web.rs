@@ -147,6 +147,7 @@ impl WebEngine for FakeWeb {
             | Effect::Eval { .. }
             | Effect::Screenshot { .. }
             | Effect::KillContentForTest { .. }
+            | Effect::ResizeWindowForTest { .. }
             | Effect::Timer { .. } => None,
         })
     }

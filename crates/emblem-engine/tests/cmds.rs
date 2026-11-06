@@ -997,6 +997,46 @@ fn crash_for_test_kills_the_content() -> Res<()> {
 }
 
 #[test]
+fn resize_for_test_is_a_test_world_window_effect() -> Res<()> {
+    let mut w = World::test_world()?;
+    w.script(
+        "window.resizeForTest",
+        json!({ "width": 900, "height": 600 }),
+    )?;
+    assert_eq!(
+        w.web.applied.last(),
+        Some(&Effect::ResizeWindowForTest {
+            width: 900,
+            height: 600
+        })
+    );
+    assert_eq!(
+        code(w.script(
+            "window.resizeForTest",
+            json!({ "width": 900, "height": 5000 })
+        ))?,
+        ErrorCode::BadParams
+    );
+    // A real world, and the window's own surface, do not have it.
+    let mut real = World::new()?;
+    assert_eq!(
+        code(real.script(
+            "window.resizeForTest",
+            json!({ "width": 900, "height": 600 })
+        ))?,
+        ErrorCode::Unavailable
+    );
+    assert_eq!(
+        code(w.ui(
+            "window.resizeForTest",
+            json!({ "width": 900, "height": 600 })
+        ))?,
+        ErrorCode::SurfaceDenied
+    );
+    Ok(())
+}
+
+#[test]
 fn pressure_for_test_runs_the_memory_pressure_path() -> Res<()> {
     let mut w = World::test_world()?;
     w.open(json!({ "url": "https://a.example/" }))?;
@@ -3047,6 +3087,7 @@ const EXPECTED: &[(&str, &[Surface])] = &[
     ("tabs.pressureForTest", &[Surface::Script]),
     ("window.toggleTabsPosition", &[Surface::Ui]),
     ("window.probe", &[Surface::Script]),
+    ("window.resizeForTest", &[Surface::Script]),
     ("session.restore", &[Surface::Internal]),
     // Task 14.
     ("field.focus", &[Surface::Ui]),
