@@ -42,7 +42,9 @@ pub enum Event {
     },
     /// The tab's life changed. `surface` is the web view the engine just created for it; with
     /// `None`, a tab that still has a view keeps its surface, and a tab that no longer has one
-    /// loses it.
+    /// loses it. A life with a view is normalised by the selection when applied: the selected
+    /// tab becomes `Active` and any other `Background`, so an event that arrives after the
+    /// person has moved on cannot leave two `Active` tabs.
     TabLife {
         id: TabId,
         life: Life,

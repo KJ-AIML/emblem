@@ -33,6 +33,7 @@ pub enum World {
 
 /// The name of a test world: 1 to 32 characters of `a-z`, `0-9` and `-`. The only way to get
 /// one is `World::parse`.
+// If `World` ever gains serde, `WorldName` needs a manual `Deserialize` that goes through `parse`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct WorldName(String);
 

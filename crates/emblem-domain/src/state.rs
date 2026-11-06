@@ -4,7 +4,7 @@ use emblem_blueprint::Settings;
 use emblem_primitives::IdGen;
 
 use crate::events::Event;
-use crate::tabs::{Pressure, Strip};
+use crate::tabs::{Life, Pressure, Strip};
 
 /// The state the engine owns. Commands read it; only `apply` changes it.
 #[derive(Debug, Clone)]
@@ -67,8 +67,16 @@ impl BrowserState {
                 }
             }
             Event::TabLife { id, life, surface } => {
+                let selected = self.strip.selected == Some(*id);
                 if let Some(tab) = self.strip.get_mut(*id) {
-                    tab.life = *life;
+                    // A late event must not strand a view: with a view, the selected tab is
+                    // `Active` and every other tab `Background` (the only life `tick` sleeps).
+                    // A life without a view is taken as stated.
+                    tab.life = match *life {
+                        Life::Active | Life::Background if selected => Life::Active,
+                        Life::Active | Life::Background => Life::Background,
+                        other => other,
+                    };
                     if !life.has_view() {
                         tab.surface = None;
                     } else if surface.is_some() {
@@ -230,36 +238,115 @@ mod tests {
 
     #[test]
     fn tab_life_sets_the_life_and_the_surface() {
+        // Tab 1 is selected; tab 2 is not.
         let mut st = BrowserState::default();
         open(&mut st, 1, Life::Record);
-        let life_event = |life, surface| Event::TabLife {
+        open(&mut st, 2, Life::Record);
+        st.apply(&Event::TabSelected {
             id: TabId(1),
+            at: Millis(0),
+        });
+        let life_event = |n, life, surface| Event::TabLife {
+            id: TabId(n),
             life,
             surface,
         };
-        st.apply(&life_event(Life::Active, Some(SurfaceId(7))));
+        let surface = |st: &BrowserState, n| st.strip.get(TabId(n)).unwrap().surface;
+
+        st.apply(&life_event(1, Life::Active, Some(SurfaceId(7))));
         assert_eq!(life(&st, 1), Life::Active);
-        assert_eq!(st.strip.get(TabId(1)).unwrap().surface, Some(SurfaceId(7)));
+        assert_eq!(surface(&st, 1), Some(SurfaceId(7)));
+
+        st.apply(&life_event(2, Life::Background, Some(SurfaceId(8))));
+        assert_eq!(life(&st, 2), Life::Background);
+        assert_eq!(surface(&st, 2), Some(SurfaceId(8)));
         // Still has a view and no new surface: the surface stays.
-        st.apply(&life_event(Life::Background, None));
-        assert_eq!(life(&st, 1), Life::Background);
-        assert_eq!(st.strip.get(TabId(1)).unwrap().surface, Some(SurfaceId(7)));
+        st.apply(&life_event(2, Life::Background, None));
+        assert_eq!(life(&st, 2), Life::Background);
+        assert_eq!(surface(&st, 2), Some(SurfaceId(8)));
         // No view any more: the surface goes, even if one is named.
-        st.apply(&life_event(Life::Sleeping, Some(SurfaceId(8))));
-        assert_eq!(life(&st, 1), Life::Sleeping);
-        assert_eq!(st.strip.get(TabId(1)).unwrap().surface, None);
+        st.apply(&life_event(2, Life::Sleeping, Some(SurfaceId(9))));
+        assert_eq!(life(&st, 2), Life::Sleeping);
+        assert_eq!(surface(&st, 2), None);
         st.apply(&life_event(
+            2,
             Life::Crashed {
                 auto_reloaded: true,
             },
             None,
         ));
         assert_eq!(
-            life(&st, 1),
+            life(&st, 2),
             Life::Crashed {
                 auto_reloaded: true
             }
         );
+        assert_eq!(surface(&st, 2), None);
+    }
+
+    #[test]
+    fn stale_active_for_unselected_tab_becomes_background() {
+        // The person selects B (a Record tab) and the engine starts creating its view; before
+        // that finishes they select C. B's `TabLife Active` arrives late.
+        let mut st = BrowserState::default();
+        for n in 1..=3 {
+            open(&mut st, n, Life::Record);
+        }
+        let (b, c) = (TabId(2), TabId(3));
+        st.apply(&Event::TabSelected {
+            id: b,
+            at: Millis(0),
+        });
+        st.apply(&Event::TabSelected {
+            id: c,
+            at: Millis(1000),
+        });
+        st.apply(&Event::TabLife {
+            id: c,
+            life: Life::Active,
+            surface: Some(SurfaceId(30)),
+        });
+        st.apply(&Event::TabLife {
+            id: b,
+            life: Life::Active,
+            surface: Some(SurfaceId(20)),
+        });
+
+        // B has its view but is off screen: Background, not a second Active.
+        assert_eq!(life(&st, 2), Life::Background);
+        assert_eq!(st.strip.get(b).unwrap().surface, Some(SurfaceId(20)));
+        assert_eq!(life(&st, 3), Life::Active);
+        let active = st.strip.tabs.iter().filter(|t| t.life == Life::Active);
+        assert_eq!(active.count(), 1);
+
+        // And the timer can see it: B was left at 1000 ms, so it sleeps 15 minutes later.
+        let just_before = Millis(1000 + 899_999);
+        assert_eq!(
+            tick(&st.strip, just_before, &st.settings, Pressure::Normal),
+            []
+        );
+        let due = Millis(1000 + 900_000);
+        assert_eq!(
+            tick(&st.strip, due, &st.settings, Pressure::Normal),
+            [Transition::Sleep(b)]
+        );
+    }
+
+    #[test]
+    fn background_for_selected_tab_becomes_active() {
+        let mut st = BrowserState::default();
+        open(&mut st, 1, Life::Record);
+        st.apply(&Event::TabSelected {
+            id: TabId(1),
+            at: Millis(0),
+        });
+        st.apply(&Event::TabLife {
+            id: TabId(1),
+            life: Life::Background,
+            surface: Some(SurfaceId(5)),
+        });
+        assert_eq!(life(&st, 1), Life::Active);
+        assert_eq!(st.strip.get(TabId(1)).unwrap().surface, Some(SurfaceId(5)));
     }
 
     #[test]

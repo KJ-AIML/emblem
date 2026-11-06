@@ -105,10 +105,9 @@ fn is_held(tab: &Tab, s: &Settings) -> bool {
 
 /// What to do when `next` is selected: wake it if it has no web view and is not just
 /// `Background` or `Active`. Whether `prev` steps back to `Background` is the strip's business
-/// (`Strip::select`), so the answer depends on `next` only; `prev` is there for the caller's
+/// (`Strip::select`), so the answer depends on `next` only; `_prev` is there for the caller's
 /// symmetry and for rules that may look at it later.
-pub fn on_select(prev: Option<&Tab>, next: &Tab) -> Vec<Transition> {
-    let _ = prev;
+pub fn on_select(_prev: Option<&Tab>, next: &Tab) -> Vec<Transition> {
     match next.life {
         Life::Record | Life::Sleeping | Life::Crashed { .. } => vec![Transition::Wake(next.id)],
         Life::Active | Life::Background => Vec::new(),

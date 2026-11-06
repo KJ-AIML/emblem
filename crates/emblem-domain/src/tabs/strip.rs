@@ -212,6 +212,7 @@ impl Strip {
             tab.last_used = now;
         }
     }
+
     /// Opens `tab` at `index`, moved into its own part of the strip. Refuses a tab id that is
     /// already open.
     fn insert_at(&mut self, tab: Tab, index: usize) -> bool {
@@ -650,7 +651,6 @@ mod tests {
         s.touch(TabId(9), Millis(1));
     }
 
-    // `Persistence` and `Hold` are used by the implementation; keep the imports honest in tests.
     #[test]
     fn closed_tabs_were_persistable() {
         let mut s = strip_of(2);
