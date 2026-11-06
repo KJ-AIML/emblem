@@ -60,9 +60,9 @@ objc2-app-kit = "0.3.2"
 block2 = "0.6"
 # WKWebView, content rule lists, data stores: emblem-web-wk only (gate `layers`, objc2*).
 objc2-web-kit = "0.3.2"
-# SHA-1, pure Rust, no I/O: the name-based UUID (v5) of a test world's WebKit data store
-# (emblem-web-wk `config`). Same RustCrypto family as `sha2`.
-sha1 = "0.11"
+# SHA-1, pure Rust, no I/O, no dependencies (already in the tree through GPUI): the name-based
+# UUID (v5) of a test world's WebKit data store (emblem-web-wk `config`).
+sha1_smol = "1"
 # libdispatch (memory-pressure source, main queue): emblem-sys-mac `pressure`.
 dispatch2 = "0.3"
 # libproc / dlsym (emblem-sys-mac `proc`).

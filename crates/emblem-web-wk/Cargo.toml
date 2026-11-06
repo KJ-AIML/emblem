@@ -36,7 +36,7 @@ objc2-app-kit.workspace = true
 objc2-web-kit.workspace = true
 block2.workspace = true
 libc.workspace = true
-sha1.workspace = true
+sha1_smol.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

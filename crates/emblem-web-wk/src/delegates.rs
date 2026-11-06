@@ -71,6 +71,7 @@ impl<N: PartialEq> Loads<N> {
     /// The engine asked for a load and WebKit named it (`loadRequest`, `reload`, `goBack`, …):
     /// it is the latest.
     pub(crate) fn requested(&mut self, nav: N) {
+        self.dead.clear();
         self.latest = Some((nav, false));
     }
 
@@ -78,6 +79,8 @@ impl<N: PartialEq> Loads<N> {
     /// changes nothing).
     pub(crate) fn started(&mut self, nav: Option<N>) {
         if let Some(nav) = nav {
+            // A new load: what the last crash ended is history (keeps `dead` bounded).
+            self.dead.clear();
             self.latest = Some((nav, true));
         }
     }
@@ -100,7 +103,9 @@ impl<N: PartialEq> Loads<N> {
             (Some(nav), true) if !self.is_latest(nav) => false,
             // An unnamed one cancelled while a named one runs: superseded too.
             (None, true) if cancelled => false,
-            (Some(_), true) => {
+            // An unnamed one that ended otherwise ends the load; the named one must not end it
+            // a second time.
+            (_, true) => {
                 self.latest = None;
                 true
             }
@@ -112,6 +117,15 @@ impl<N: PartialEq> Loads<N> {
     /// engine asked for if that load never started provisionally: WebKit names the same-document
     /// navigation with a different object than `loadRequest` returned (measured), so identity
     /// cannot tell. A page's own `pushState` while nothing is pending ends nothing.
+    ///
+    /// Known races (both end a load early; `tab.wait` then answers before the page is there,
+    /// and the next `Committed` marks the tab loading again):
+    /// - a page's `pushState` between the engine's `loadRequest` and its provisional start ends
+    ///   that load here;
+    /// - a navigation the page starts itself (a script's `location = …`) that supersedes the
+    ///   engine's load: if WebKit reports the engine's load cancelled before the page's one
+    ///   starts provisionally, the engine's load is still the latest, so its cancel ends it
+    ///   (`ended`), and the page's load sends its own `LoadFinished` later.
     pub(crate) fn same_document(&mut self, nav: Option<N>) -> bool {
         let ours = match (&nav, &self.latest) {
             (Some(nav), Some((latest, _))) if nav == latest => true,
@@ -306,9 +320,7 @@ define_class!(
                     .try_borrow_mut()
                     .is_ok_and(|mut loads| loads.same_document(Nav::of(nav)));
                 if done {
-                    self.send(WebEvent::LoadFinished {
-                        tab: self.ivars().tab,
-                    });
+                    self.load_over();
                 }
             });
         }
@@ -414,11 +426,17 @@ impl Delegate {
             .try_borrow_mut()
             .is_ok_and(|mut loads| loads.ended(Nav::of(nav), cancelled));
         if done {
-            self.uncover();
-            self.send(WebEvent::LoadFinished {
-                tab: self.ivars().tab,
-            });
+            self.load_over();
         }
+    }
+
+    /// The load is over: the restore cover goes and `LoadFinished` goes out. Every
+    /// `LoadFinished` of a view is sent here, so none can leave the cover up.
+    pub(crate) fn load_over(&self) {
+        self.uncover();
+        self.send(WebEvent::LoadFinished {
+            tab: self.ivars().tab,
+        });
     }
 
     /// Sends `Title` if the view's title is not the one sent last.
@@ -488,6 +506,43 @@ mod tests {
         assert!(!l.ended(Some(3), false));
         assert!(!l.ended(None, true));
         assert!(l.ended(Some(4), false));
+    }
+
+    #[test]
+    fn an_unnamed_end_ends_the_named_load_once() {
+        let mut l = Loads::default();
+        l.requested(1);
+        l.started(Some(1));
+        assert!(
+            l.ended(None, false),
+            "WebKit reported the end without naming it"
+        );
+        assert!(!l.same_document(Some(5)), "nothing is pending any more");
+        assert!(
+            l.ended(Some(1), false),
+            "an unknown late report still reports (no latest)"
+        );
+    }
+
+    #[test]
+    fn a_new_load_forgets_what_the_crash_ended() {
+        let mut l = Loads::default();
+        l.requested(1);
+        l.crashed();
+        assert_eq!(l.dead.len(), 1);
+        l.requested(2);
+        assert!(l.dead.is_empty(), "requested clears it");
+        l.crashed();
+        l.started(Some(3));
+        assert!(l.dead.is_empty(), "started clears it");
+    }
+
+    /// The selector in `define_class!` cannot name the constant, so this ties the two.
+    #[test]
+    fn the_delegate_has_the_same_document_spi_method() {
+        let name = std::ffi::CString::new(crate::spi::SAME_DOCUMENT).unwrap();
+        let sel = objc2::runtime::Sel::register(&name);
+        assert!(<Delegate as objc2::ClassType>::class().responds_to(sel));
     }
 
     #[test]

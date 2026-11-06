@@ -24,7 +24,6 @@ use objc2_web_kit::{
 use crate::delegates::Delegate;
 
 pub(crate) struct View {
-    pub(crate) tab: TabId,
     pub(crate) surface: SurfaceId,
     pub(crate) web: Retained<WKWebView>,
     pub(crate) delegate: Retained<Delegate>,
@@ -50,7 +49,6 @@ impl View {
         let delegate = Delegate::new(mtm, tab, events);
         delegate.attach(&web);
         View {
-            tab,
             surface,
             web,
             delegate,
@@ -86,7 +84,7 @@ impl View {
     pub(crate) fn started(&self, nav: Option<Retained<WKNavigation>>) {
         match nav {
             Some(nav) => self.delegate.requested(&nav),
-            None => self.delegate.send(WebEvent::LoadFinished { tab: self.tab }),
+            None => self.delegate.load_over(),
         }
     }
 
@@ -99,11 +97,15 @@ impl View {
         unsafe { self.web.interactionState() }
     }
 
-    /// Restores `state` (from `interaction_state`), which loads the page it was on.
-    pub(crate) fn restore(&self, state: &AnyObject) {
+    /// Restores `state` (from `interaction_state`), which loads the page it was on. Answers
+    /// whether there is such a page: a tab that never committed one (blank, or its first load
+    /// failed) restores an empty history, and nothing loads.
+    pub(crate) fn restore(&self, state: &AnyObject) -> bool {
         // SAFETY: `state` came from `interactionState` of a view of this WebKit (the only thing
         // the setter takes), and the property exists (it was read); main thread.
         unsafe { self.web.setInteractionState(Some(state)) };
+        // SAFETY: property reads of a live view on the main thread.
+        unsafe { self.web.backForwardList().currentItem() }.is_some()
     }
 
     /// The page's URL now.

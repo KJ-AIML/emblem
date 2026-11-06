@@ -12,11 +12,11 @@
 //! |------------------------|-----------------------------------------------------------------|
 //! | `CreateView`           | a new `WKWebView` (its own configuration, `config`); `loadRequest` with a URL. A view already there for the tab is destroyed first. Answers `Some(SurfaceId)` |
 //! | `DestroyView`          | the view goes, and everything kept for the tab; with `snapshot`, `interactionState` and `takeSnapshot` are kept (memory only) first. Never fails |
-//! | `RestoreView`          | a new view, `setInteractionState` (or the URL) from what was kept, the snapshot shown until it has loaded. `Err` when nothing was kept |
+//! | `RestoreView`          | a new view, `setInteractionState` (or the URL) from what was kept, the snapshot shown until it has loaded. A restored history with no current page (a blank tab, a failed first load) or no kept URL loads nothing: `LoadFinished` at once, cover removed. `Err` when nothing was kept |
 //! | `Navigate`, `Reload`, `Back`, `Forward` | `loadRequest`, `reload`, `goBack`, `goForward`; one that starts nothing (`nil`) is a `LoadFinished` at once |
 //! | `InstallRules`, `RemoveRules` | `WKContentRuleListStore` look-up, compile on a miss, add to every view (`rules`) |
 //! | `Eval`                 | `evaluateJavaScript:inFrame:inContentWorld:` in the `"Emblem"` world (`eval`) |
-//! | `Screenshot`           | `takeSnapshotWithConfiguration:`, PNG, `<profile>/screenshots/<name>` (`snapshot`) |
+//! | `Screenshot`           | `takeSnapshotWithConfiguration:`, PNG, a new temp file renamed onto `<profile>/screenshots/<name>` (`snapshot`) |
 //! | `KillContentForTest`   | `SIGKILL` to the content process (`_webProcessIdentifier`, SPI, `spi`), test worlds only |
 //! | `FocusField`, `Timer`  | nothing: the app's, not the page's (`Ok(None)`)                 |
 //!
@@ -276,7 +276,13 @@ impl WkEngine {
             view.cover(mtm, image);
         }
         match (state, url) {
-            (Some(state), _) => view.restore(&state),
+            // A restored history with a current page loads it; without one (or with no page URL
+            // kept: a blank tab), nothing loads, so the load ends now (and the cover goes).
+            (Some(state), url) => {
+                if !view.restore(&state) || url.is_none() {
+                    view.started(None);
+                }
+            }
             (None, Some(url)) => {
                 // SAFETY: loading a request in a live view on the main thread.
                 let nav = unsafe { view.web.loadRequest(&NSURLRequest::requestWithURL(&url)) };

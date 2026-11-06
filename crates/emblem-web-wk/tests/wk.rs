@@ -13,25 +13,30 @@
 
 #![allow(unsafe_code)]
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
+use std::rc::Rc;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
+use block2::RcBlock;
 use emblem_domain::shield::{self, RuleSet};
 use emblem_engine::{Effect, WebEngine, WebEvent};
 use emblem_primitives::{ReplyId, SiteUrl, SurfaceId, TabId, World};
-use emblem_web_wk::{WkEngine, config};
+use emblem_web_wk::{WkEngine, config, wk};
 use objc2::rc::Retained;
 use objc2::{MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSApplication,
-    NSApplicationActivationPolicy, NSBackingStoreType, NSTextField, NSView, NSWindow,
+    NSApplicationActivationPolicy, NSBackingStoreType, NSImageView, NSTextField, NSView, NSWindow,
     NSWindowStyleMask,
 };
-use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSPoint, NSRect, NSRunLoop, NSSize};
-use objc2_web_kit::WKWebView;
+use objc2_foundation::{
+    NSArray, NSDate, NSDefaultRunLoopMode, NSPoint, NSRect, NSRunLoop, NSSize, NSString, NSURL,
+};
+use objc2_web_kit::{WKContentRuleListStore, WKWebView};
 
 const TESTS: &[&str] = &[
     "ua_contains_safari_token",
@@ -45,6 +50,11 @@ const TESTS: &[&str] = &[
     "screenshot_refuses_symlink",
     "sleep_and_restore",
     "dialogs_answer_once",
+    "restore_blank_tab_ends_load_and_uncovers",
+    "restore_after_failed_first_load_ends",
+    "screenshot_does_not_write_through_hard_link",
+    "destroy_during_load_emits_nothing_after",
+    "rules_prune_to_one_list",
 ];
 
 const WORLD: &str = "wk-test";
@@ -697,10 +707,12 @@ fn every_load_ends(mtm: MainThreadMarker, port: u16, r: &mut Report) {
         h.seen.clear();
         let _ = h.apply(Effect::Navigate { tab: T1, url });
         let failed = h.wait(10000, |e| *e == WebEvent::LoadFinished { tab: T1 });
+        h.spin(1000);
+        let more = h.count(|e| *e == WebEvent::LoadFinished { tab: T1 });
         r.check(
-            "a load that fails also ends in LoadFinished",
-            failed.is_some(),
-            "",
+            "a load that fails ends in exactly one LoadFinished",
+            failed.is_some() && more == 0,
+            format!("{more} more, {:?}", h.seen),
         );
     }
 }
@@ -857,12 +869,15 @@ fn sleep_and_restore(mtm: MainThreadMarker, port: u16, r: &mut Report) {
         format!("{restored:?} vs {first:?}"),
     );
     let loaded = h.wait(8000, |e| *e == WebEvent::LoadFinished { tab: T1 });
+    h.spin(500);
+    let more = h.count(|e| *e == WebEvent::LoadFinished { tab: T1 });
     let href = h.eval(T1, "location.pathname");
     r.check(
-        "the restored page loads where it was",
-        loaded.is_some() && href.as_deref() == Ok("/two"),
+        "the restored page loads where it was, one LoadFinished",
+        loaded.is_some() && more == 0 && href.as_deref() == Ok("/two"),
         format!("{href:?} {:?}", h.seen),
     );
+    r.check("the cover is gone after the load", !has_cover(&h, T1), "");
     // SAFETY: a property read of a live view on the main thread.
     let can_back = h.web(T1).is_some_and(|w| unsafe { w.canGoBack() });
     r.check("with its history", can_back, "");
@@ -890,6 +905,223 @@ fn sleep_and_restore(mtm: MainThreadMarker, port: u16, r: &mut Report) {
         snapshot: false,
     });
     r.check("DestroyView of no view is Ok", missing == Ok(None), "");
+}
+
+/// Is a restore cover (an `NSImageView`) over `tab`'s page?
+fn has_cover(h: &H, tab: TabId) -> bool {
+    h.web(tab).is_some_and(|w| {
+        w.subviews()
+            .iter()
+            .any(|v| v.downcast_ref::<NSImageView>().is_some())
+    })
+}
+
+/// Puts `tab` to sleep (waiting for its picture, so a restore has a cover to show), restores it,
+/// and reports the restore's load: one `LoadFinished`, no cover left.
+fn sleep_and_wake(h: &mut H, r: &mut Report, what: &str) {
+    let slept = h.apply(Effect::DestroyView {
+        tab: T1,
+        snapshot: true,
+    });
+    let pictured = h.until(5000, |h| h.engine.sleep_snapshot(T1).is_some());
+    h.seen.clear();
+    let restored = h.apply(Effect::RestoreView { tab: T1 });
+    if let Ok(Some(s)) = restored {
+        h.show(s);
+    }
+    let covered_at_first = has_cover(h, T1);
+    let ended = h.wait(3000, |e| *e == WebEvent::LoadFinished { tab: T1 });
+    h.spin(1000);
+    let more = h.count(|e| *e == WebEvent::LoadFinished { tab: T1 });
+    r.check(
+        &format!("{what}: RestoreView ends its load once"),
+        slept == Ok(None) && matches!(restored, Ok(Some(_))) && ended.is_some() && more == 0,
+        format!("{restored:?}, picture {pictured}, {:?}", h.seen),
+    );
+    r.check(
+        &format!("{what}: no cover left"),
+        !has_cover(h, T1),
+        format!("cover right after RestoreView: {covered_at_first}"),
+    );
+}
+
+fn restore_blank_tab_ends_load_and_uncovers(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    let surface = h.apply(Effect::CreateView {
+        tab: T1,
+        url: None,
+        private: false,
+    });
+    if let Ok(Some(s)) = surface {
+        h.show(s);
+    }
+    h.spin(300);
+    sleep_and_wake(&mut h, r, "a blank tab");
+}
+
+fn restore_after_failed_first_load_ends(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    let url = SiteUrl::parse("http://127.0.0.1:9/nothing-listens").ok();
+    let surface = h.apply(Effect::CreateView {
+        tab: T1,
+        url,
+        private: false,
+    });
+    if let Ok(Some(s)) = surface {
+        h.show(s);
+    }
+    let failed = h.wait(10000, |e| *e == WebEvent::LoadFinished { tab: T1 });
+    r.check(
+        "the first load fails and ends",
+        failed.is_some(),
+        format!("{surface:?}"),
+    );
+    sleep_and_wake(&mut h, r, "after a failed first load");
+}
+
+fn screenshot_does_not_write_through_hard_link(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    h.open(T1, "/hard", false);
+    let folder = h.dir.join("screenshots");
+    let outside = h.dir.join("outside.txt");
+    let made = std::fs::create_dir_all(&folder)
+        .and_then(|()| std::fs::write(&outside, b"keep"))
+        .and_then(|()| std::fs::hard_link(&outside, folder.join("x.png")));
+    r.check("set up the hard link", made.is_ok(), format!("{made:?}"));
+    let applied = h.apply(Effect::Screenshot {
+        tab: T1,
+        name: "x.png".to_owned(),
+        reply: ReplyId(7),
+    });
+    let done = h.wait(
+        8000,
+        |e| matches!(e, WebEvent::ScreenshotDone { reply, .. } if *reply == ReplyId(7)),
+    );
+    let png = std::fs::read(folder.join("x.png")).unwrap_or_default();
+    r.check(
+        "the screenshot succeeds with a PNG at x.png",
+        applied == Ok(None)
+            && done
+                == Some(WebEvent::ScreenshotDone {
+                    reply: ReplyId(7),
+                    ok: true,
+                })
+            && png.starts_with(b"\x89PNG\r\n\x1a\n"),
+        format!("{done:?}, {} bytes", png.len()),
+    );
+    let kept = std::fs::read(&outside);
+    r.check(
+        "the file outside is unchanged",
+        kept.as_deref().ok() == Some(&b"keep"[..]),
+        format!("{kept:?}"),
+    );
+}
+
+fn destroy_during_load_emits_nothing_after(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    h.open(T1, "/before", false);
+    let _ = h.apply(Effect::Navigate {
+        tab: T1,
+        url: h.url("/slow/destroyed"),
+    });
+    h.spin(300);
+    h.seen.clear();
+    let destroyed = h.apply(Effect::DestroyView {
+        tab: T1,
+        snapshot: false,
+    });
+    // Past the slow page's 2.5 s.
+    h.spin(3500);
+    r.check(
+        "DestroyView during a load: no event for the tab after it",
+        destroyed == Ok(None) && h.seen.is_empty(),
+        format!("{:?}", h.seen),
+    );
+}
+
+/// The Shield lists in the rule store of `profile`, sorted.
+fn stored_lists(profile: &std::path::Path) -> Option<Vec<String>> {
+    let mtm = MainThreadMarker::new()?;
+    let dir = profile.join(emblem_web_wk::RULE_STORE);
+    let url = NSURL::fileURLWithPath_isDirectory(&NSString::from_str(dir.to_str()?), true);
+    // SAFETY: a class method with a live file URL, on the main thread.
+    let store = unsafe { WKContentRuleListStore::storeWithURL(Some(&url), mtm) }?;
+    let found: Rc<RefCell<Option<Vec<String>>>> = Rc::default();
+    let into = found.clone();
+    let block = RcBlock::new(move |ids: *mut NSArray<NSString>| {
+        wk::guard(|| {
+            // SAFETY: WebKit passes a valid array or nil, alive for the call.
+            let ids = unsafe { ids.as_ref() };
+            let mut list: Vec<String> = ids
+                .map(|ids| ids.iter().map(|i| i.to_string()).collect())
+                .unwrap_or_default();
+            list.retain(|i| i.starts_with("emblem-shield-"));
+            list.sort();
+            *into.borrow_mut() = Some(list);
+        })
+    });
+    // SAFETY: a live store and handler on the main thread; WebKit copies the handler.
+    unsafe { store.getAvailableContentRuleListIdentifiers(Some(&block)) };
+    let until = Instant::now() + Duration::from_secs(5);
+    while found.borrow().is_none() && Instant::now() < until {
+        let date = NSDate::dateWithTimeIntervalSinceNow(0.02);
+        // SAFETY: reading an immutable framework constant.
+        NSRunLoop::currentRunLoop().runMode_beforeDate(unsafe { NSDefaultRunLoopMode }, &date);
+    }
+    found.borrow_mut().take()
+}
+
+fn rules_prune_to_one_list(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    let profile = h.dir.clone();
+    let (json_a, hash_a) = hide_ad_rules();
+    let json_b = r##"[{"trigger":{"url-filter":".*"},"action":{"type":"css-display-none","selector":"#p"}}]"##.to_owned();
+    let hash_b = shield::content_rules_hash(&json_b);
+    let (id_a, id_b) = (shield::rule_list_id(&hash_a), shield::rule_list_id(&hash_b));
+    let _ = h.apply(Effect::InstallRules {
+        json: json_a,
+        hash: hash_a,
+    });
+    let a = h.until(15000, |h| {
+        h.engine.rules_installed().as_deref() == Some(id_a.as_str())
+    });
+    let after_a = stored_lists(&profile);
+    r.check(
+        "after the first install the store holds it",
+        a && after_a.as_deref() == Some(&[id_a.clone()][..]),
+        format!("{after_a:?}"),
+    );
+    let _ = h.apply(Effect::InstallRules {
+        json: json_b,
+        hash: hash_b,
+    });
+    let b = h.until(15000, |h| {
+        h.engine.rules_installed().as_deref() == Some(id_b.as_str())
+    });
+    let mut after_b = None;
+    let until = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < until {
+        after_b = stored_lists(&profile);
+        if after_b.as_deref() == Some(&[id_b.clone()][..]) {
+            break;
+        }
+        h.spin(100);
+    }
+    r.check(
+        "a second, different install leaves only that list stored",
+        b && after_b.as_deref() == Some(&[id_b.clone()][..]),
+        format!("{after_b:?}, compiles {}", h.engine.rule_compiles()),
+    );
 }
 
 /// Every text of the text fields under `view`.
@@ -989,6 +1221,19 @@ fn run(name: &str, mtm: MainThreadMarker, port: u16, r: &mut Report) {
         "screenshot_refuses_symlink" => screenshot_refuses_symlink(mtm, port, r),
         "sleep_and_restore" => sleep_and_restore(mtm, port, r),
         "dialogs_answer_once" => dialogs_answer_once(mtm, port, r),
+        "restore_blank_tab_ends_load_and_uncovers" => {
+            restore_blank_tab_ends_load_and_uncovers(mtm, port, r)
+        }
+        "restore_after_failed_first_load_ends" => {
+            restore_after_failed_first_load_ends(mtm, port, r)
+        }
+        "screenshot_does_not_write_through_hard_link" => {
+            screenshot_does_not_write_through_hard_link(mtm, port, r)
+        }
+        "destroy_during_load_emits_nothing_after" => {
+            destroy_during_load_emits_nothing_after(mtm, port, r)
+        }
+        "rules_prune_to_one_list" => rules_prune_to_one_list(mtm, port, r),
         _ => r.check(name, false, "unknown test"),
     }
 }

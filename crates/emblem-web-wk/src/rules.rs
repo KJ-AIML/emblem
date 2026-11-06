@@ -11,7 +11,12 @@
 //! 3. only on a miss is the JSON compiled (`compileContentRuleListForIdentifier:…`);
 //! 4. when the list arrives it replaces the installed one on every view's user content
 //!    controller, and every view made later gets it too, unless another `InstallRules` or a
-//!    `RemoveRules` came in the meantime (then it is dropped).
+//!    `RemoveRules` came in the meantime (then it is dropped);
+//! 5. once a list is installed, the store is pruned: every stored `emblem-shield-v1-*` list but
+//!    the installed one and the wanted one is removed (`getAvailableContentRuleListIdentifiers:`,
+//!    `removeContentRuleListForIdentifier:`), so the store holds one list, not one per hash ever
+//!    seen. A list kept after `RemoveRules` stays until the next install, so turning Shield back
+//!    on is a cache hit.
 //!
 //! Both store calls are asynchronous, so `apply` answers `Ok(None)` at once and the list is
 //! installed when WebKit calls back. A list that does not compile is reported through
@@ -31,8 +36,9 @@ use block2::RcBlock;
 use emblem_domain::shield;
 use emblem_engine::WebError;
 use emblem_primitives::TabId;
+use objc2::Message;
 use objc2::rc::Retained;
-use objc2_foundation::{NSError, NSString};
+use objc2_foundation::{NSArray, NSError, NSString};
 use objc2_web_kit::{WKContentRuleList, WKContentRuleListStore, WKUserContentController};
 
 use crate::wk;
@@ -54,6 +60,10 @@ pub(crate) struct Rules {
 }
 
 pub(crate) type SharedRules = Rc<RefCell<Rules>>;
+
+/// The prefix of every Shield list identifier this crate stores (`shield::rule_list_id`); the
+/// prune removes only these.
+pub(crate) const LIST_PREFIX: &str = "emblem-shield-v1-";
 
 impl Rules {
     pub(crate) fn installed_id(&self) -> Option<String> {
@@ -154,7 +164,7 @@ pub(crate) fn install(
             // SAFETY: WebKit passes a valid list or nil, retained for the call; retaining it
             // keeps it alive after.
             match unsafe { Retained::retain(list) } {
-                Some(list) => with_rules(&weak, |r| r.arrived(&lookup_id, list)),
+                Some(list) => arrived(&weak, &compile_store, &lookup_id, list),
                 // A miss (the store's error says "not found"): compile it.
                 None => compile(&weak, &compile_store, &lookup_id, &json),
             }
@@ -183,11 +193,12 @@ fn compile(weak: &Weak<RefCell<Rules>>, store: &WKContentRuleListStore, id: &str
     }
     let done_weak = weak.clone();
     let done_id = id.to_owned();
+    let done_store = store.retain();
     let on_compiled = RcBlock::new(move |list: *mut WKContentRuleList, error: *mut NSError| {
         wk::guard(|| {
             // SAFETY: WebKit passes a valid list or nil, retained for the call.
             match unsafe { Retained::retain(list) } {
-                Some(list) => with_rules(&done_weak, |r| r.arrived(&done_id, list)),
+                Some(list) => arrived(&done_weak, &done_store, &done_id, list),
                 None => {
                     let why = NonNull::new(error).map_or_else(
                         || "WebKit returned neither a list nor an error".to_owned(),
@@ -212,6 +223,67 @@ fn compile(weak: &Weak<RefCell<Rules>>, store: &WKContentRuleListStore, id: &str
     }
 }
 
+/// The list `id` arrived: install it (`Rules::arrived`), and if it is now the installed one,
+/// prune the store.
+fn arrived(
+    weak: &Weak<RefCell<Rules>>,
+    store: &WKContentRuleListStore,
+    id: &str,
+    list: Retained<WKContentRuleList>,
+) {
+    let mut installed = false;
+    with_rules(weak, |r| {
+        r.arrived(id, list);
+        installed = r.installed.as_ref().is_some_and(|(have, _)| have == id);
+    });
+    if installed {
+        prune(weak, store);
+    }
+}
+
+/// Removes every stored Shield list but the installed and the wanted one (read when the store
+/// answers, so a list asked for in the meantime is kept). Nothing is removed once the engine is
+/// gone.
+fn prune(weak: &Weak<RefCell<Rules>>, store: &WKContentRuleListStore) {
+    let weak = weak.clone();
+    let remove_store = store.retain();
+    let on_ids = RcBlock::new(move |ids: *mut NSArray<NSString>| {
+        wk::guard(|| {
+            // SAFETY: WebKit passes a valid array or nil, alive for the call.
+            let Some(ids) = (unsafe { ids.as_ref() }) else {
+                return;
+            };
+            let mut keep: Option<Vec<String>> = None;
+            with_rules(&weak, |r| {
+                keep = Some(
+                    r.installed_id()
+                        .into_iter()
+                        .chain(r.wanted.clone())
+                        .collect(),
+                );
+            });
+            let Some(keep) = keep else { return };
+            for id in ids.iter() {
+                let text = id.to_string();
+                if text.starts_with(LIST_PREFIX) && !keep.contains(&text) {
+                    let done = RcBlock::new(|_error: *mut NSError| wk::guard(|| ()));
+                    // SAFETY: the store, the identifier and the handler are live; WebKit copies
+                    // the handler. A list a view still holds stays valid (it is mapped).
+                    unsafe {
+                        remove_store.removeContentRuleListForIdentifier_completionHandler(
+                            Some(&id),
+                            Some(&done),
+                        );
+                    }
+                }
+            }
+        })
+    });
+    // SAFETY: the store and the handler are live; WebKit copies the handler and calls it once,
+    // on the main thread.
+    unsafe { store.getAvailableContentRuleListIdentifiers(Some(&on_ids)) };
+}
+
 /// Runs `f` on the rules if the engine is still there and the state is not borrowed (it never
 /// is when WebKit calls back from the run loop; if it were, the update is lost and said so).
 fn with_rules(weak: &Weak<RefCell<Rules>>, f: impl FnOnce(&mut Rules)) {
@@ -219,5 +291,17 @@ fn with_rules(weak: &Weak<RefCell<Rules>>, f: impl FnOnce(&mut Rules)) {
     match rules.try_borrow_mut() {
         Ok(mut r) => f(&mut r),
         Err(_) => wk::report("a rule list callback found the rule state busy; update lost"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_prune_prefix_is_the_identifier_prefix() {
+        let id = shield::rule_list_id(&[0xab; 32]);
+        assert!(id.starts_with(LIST_PREFIX), "{id}");
+        assert_eq!(id.len(), LIST_PREFIX.len() + 16);
     }
 }

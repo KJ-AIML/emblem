@@ -22,7 +22,6 @@ use objc2::rc::Retained;
 use objc2::{ClassType, MainThreadMarker, sel};
 use objc2_foundation::{NSString, NSUUID};
 use objc2_web_kit::{WKWebViewConfiguration, WKWebsiteDataStore};
-use sha1::{Digest, Sha1};
 
 /// The namespace of the test-world store UUIDs (RFC 9562 §5.5). Fixed for ever: changing it
 /// gives every test world a new, empty store.
@@ -33,10 +32,10 @@ pub const WORLD_STORE_NAMESPACE: [u8; 16] = [
 /// A name-based UUID, version 5 (SHA-1), of `name` in `namespace` (RFC 9562 §5.5): the first 16
 /// bytes of `SHA-1(namespace ‖ name)`, with the version (5) and the variant (`10`) bits set.
 pub fn uuid_v5(namespace: &[u8; 16], name: &str) -> [u8; 16] {
-    let mut hasher = Sha1::new();
+    let mut hasher = sha1_smol::Sha1::new();
     hasher.update(namespace);
     hasher.update(name.as_bytes());
-    let digest = hasher.finalize();
+    let digest = hasher.digest().bytes();
     let mut out = [0_u8; 16];
     for (slot, byte) in out.iter_mut().zip(digest.iter()) {
         *slot = *byte;

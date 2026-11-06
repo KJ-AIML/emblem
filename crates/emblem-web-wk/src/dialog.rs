@@ -55,7 +55,8 @@ impl Once {
 
 impl Drop for Once {
     fn drop(&mut self) {
-        self.answer(false);
+        // A drop can run from WebKit's side (the sheet block released), so it is guarded too.
+        wk::guard(|| self.answer(false));
     }
 }
 

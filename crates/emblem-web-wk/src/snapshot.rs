@@ -7,9 +7,14 @@
 //!   of `[A-Za-z0-9._-]`, ending in `.png`, not starting with a dot;
 //! - the `screenshots` folder is created when it is missing, and must then be a real folder, not
 //!   a link to one;
-//! - the file is opened with `O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW` (a link is refused, not
-//!   followed) and `O_NONBLOCK` (so a FIFO left there cannot hang the main thread), and what was
-//!   opened must be a regular file before a byte is written.
+//! - what is at `<name>` now must be nothing or a regular file: a link, a folder or a FIFO there is
+//!   refused, and left as it is;
+//! - the picture is written to a new file `screenshots/.<name>.<pid>.tmp`, opened with
+//!   `O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW` (so it is a file this call made, never one that
+//!   was there), and then `rename`d onto `<name>`. A rename replaces the directory entry and never
+//!   writes into the file that was there, so a hard link at `<name>` to a file elsewhere leaves
+//!   that file as it was. A temp file left by a crash is removed first (removing a link removes
+//!   the link, not its target), and on any failure the temp file is removed.
 
 #![allow(unsafe_code)]
 
@@ -74,21 +79,38 @@ pub fn write_screenshot(profile_dir: &Path, name: &str, bytes: &[u8]) -> io::Res
         ));
     }
     let path = folder.join(name);
+    match fs::symlink_metadata(&path) {
+        Ok(there) if !there.file_type().is_file() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} is not a regular file", path.display()),
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let tmp = folder.join(format!(".{name}.{}.tmp", std::process::id()));
+    match fs::remove_file(&tmp) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let written = write_new(&tmp, bytes).and_then(|()| fs::rename(&tmp, &path));
+    if written.is_err() {
+        let _cleanup = fs::remove_file(&tmp);
+    }
+    written.map(|()| path)
+}
+
+/// Writes `bytes` to a file at `path` that this call creates (`O_EXCL`, `O_NOFOLLOW`).
+fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut file = OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(&path)?;
-    if !file.metadata()?.file_type().is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("{} is not a regular file", path.display()),
-        ));
-    }
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
     file.write_all(bytes)?;
-    file.flush()?;
-    Ok(path)
+    file.flush()
 }
 
 /// `image` as PNG bytes (through its TIFF representation and `NSBitmapImageRep`).
@@ -153,6 +175,39 @@ mod tests {
         symlink(&missing, dir.path().join("screenshots/y.png")).unwrap();
         assert!(write_screenshot(dir.path(), "y.png", b"evil").is_err());
         assert!(!missing.exists());
+    }
+
+    #[test]
+    fn does_not_write_through_a_hard_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside.txt");
+        fs::write(&outside, b"keep").unwrap();
+        fs::create_dir(dir.path().join(SCREENSHOTS)).unwrap();
+        let shot = dir.path().join("screenshots/x.png");
+        fs::hard_link(&outside, &shot).unwrap();
+        write_screenshot(dir.path(), "x.png", b"new").unwrap();
+        assert_eq!(fs::read(&outside).unwrap(), b"keep");
+        assert_eq!(fs::read(&shot).unwrap(), b"new");
+        let left: Vec<_> = fs::read_dir(dir.path().join(SCREENSHOTS))
+            .unwrap()
+            .collect();
+        assert_eq!(left.len(), 1, "no temp file left");
+    }
+
+    #[test]
+    fn a_stale_temp_link_is_removed_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside.txt");
+        fs::write(&outside, b"keep").unwrap();
+        fs::create_dir(dir.path().join(SCREENSHOTS)).unwrap();
+        let tmp = format!("screenshots/.x.png.{}.tmp", std::process::id());
+        symlink(&outside, dir.path().join(tmp)).unwrap();
+        write_screenshot(dir.path(), "x.png", b"new").unwrap();
+        assert_eq!(fs::read(&outside).unwrap(), b"keep");
+        assert_eq!(
+            fs::read(dir.path().join("screenshots/x.png")).unwrap(),
+            b"new"
+        );
     }
 
     #[test]

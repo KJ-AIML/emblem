@@ -268,7 +268,6 @@ After you add, remove or upgrade a dependency, regenerate the table and commit t
 | serde_path_to_error | 0.1.20 | Apache-2.0, MIT |
 | serde_spanned | 1.1.2 | Apache-2.0, MIT |
 | serde_urlencoded | 0.7.1 | Apache-2.0, MIT |
-| sha1 | 0.11.0 | Apache-2.0, MIT |
 | sha1_smol | 1.0.1 | BSD-3-Clause |
 | sha2 | 0.11.1 | Apache-2.0, MIT |
 | shlex | 2.0.1 | Apache-2.0, MIT |
