@@ -11,7 +11,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::tab::{navigate_tab, open_tab};
-use super::{NoParams, hidden_from_script, script_on_real_world};
+use super::{NoParams, hidden_from_script, refuse_private_for_script};
 use crate::{
     Access, CmdError, Command, CommandSpec, Ctx, Effect, Example, Kind, Outcome, Surface, Surfaces,
     spec,
@@ -244,11 +244,8 @@ impl Command for FieldSubmit {
         let st = ctx.state();
         // R4: a script on a real world has no private tabs to type into: it cannot open one, and
         // a private selected tab is not there for it (the page opens in a bench tab instead).
-        if p.private && script_on_real_world(ctx) {
-            return Err(CmdError::new(
-                ErrorCode::Unavailable,
-                "private tabs are not scriptable here",
-            ));
+        if p.private {
+            refuse_private_for_script(ctx)?;
         }
         let (url, intent) = match interpret(&p.text, st.settings.search_engine) {
             Intent::Go(url) => (strip_click_ids(&url), SubmitKind::Go),

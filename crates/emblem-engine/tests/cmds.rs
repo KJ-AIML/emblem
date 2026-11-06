@@ -1027,12 +1027,59 @@ fn script_new_tab_is_a_bench_tab_and_never_selected() -> Res<()> {
         return Err("no session record".into());
     };
     assert_eq!(doc.tabs.len(), 1);
-    // `tab.newPrivate` from a script is a bench tab too.
-    let out = w.script("tab.newPrivate", json!({}))?;
+
+    // In a test world a script may open a private tab, which is a bench tab too (on a real world
+    // it may not: `script_new_private_refused_on_real_world`).
+    let mut t = World::test_world()?;
+    let a = t.open(json!({ "url": "https://a.example/" }))?;
+    let out = t.script("tab.newPrivate", json!({}))?;
     let p: TabId = serde_json::from_value(out["id"].clone())?;
-    assert_eq!(w.tab(p)?.origin, TabOrigin::Bench);
+    assert_eq!(t.tab(p)?.origin, TabOrigin::Bench);
+    assert!(t.tab(p)?.private);
+    assert_eq!(t.selected(), Some(a));
+    let out = t.script(
+        "tab.new",
+        json!({ "private": true, "url": "https://p.example/" }),
+    )?;
+    let q: TabId = serde_json::from_value(out["id"].clone())?;
+    assert_eq!(t.tab(q)?.origin, TabOrigin::Bench);
+    assert!(t.tab(q)?.private);
+    assert_eq!(t.selected(), Some(a));
+    Ok(())
+}
+
+#[test]
+fn script_new_private_refused_on_real_world() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    let applied = w.web.applied.len();
+    let persisted = w.host.persisted.len();
+    // A script on a real world cannot open a private tab, so it never holds the id of one. The
+    // message is the one `field.submit` gives.
+    for (id, params) in [
+        ("tab.new", json!({ "private": true })),
+        (
+            "tab.new",
+            json!({ "private": true, "url": "https://p.example/", "background": true }),
+        ),
+        ("tab.newPrivate", json!({})),
+        (
+            "field.submit",
+            json!({ "text": "example.com", "private": true }),
+        ),
+    ] {
+        let e = w.script(id, params).err().ok_or("expected an error")?;
+        assert_eq!(e.code, ErrorCode::Unavailable, "{id}");
+        assert_eq!(e.message, "private tabs are not scriptable here", "{id}");
+    }
+    assert_eq!(w.ids(), [a.0]);
+    assert_eq!(w.web.applied.len(), applied);
+    assert_eq!(w.host.persisted.len(), persisted);
+    // A normal tab is as before, and the window may open a private one.
+    w.script("tab.new", json!({ "private": false }))?;
+    let out = w.ui("tab.newPrivate", json!({}))?;
+    let p: TabId = serde_json::from_value(out["id"].clone())?;
     assert!(w.tab(p)?.private);
-    assert_eq!(w.selected(), Some(a));
     Ok(())
 }
 

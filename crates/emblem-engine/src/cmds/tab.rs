@@ -14,8 +14,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    MaybeTab, NoParams, OneTab, select_and_wake, target, test_world_only, visible_strip, wake,
-    wake_effect,
+    MaybeTab, NoParams, OneTab, refuse_private_for_script, select_and_wake, target,
+    test_world_only, visible_strip, wake, wake_effect,
 };
 use crate::{
     Access, CmdError, Command, CommandSpec, Ctx, Effect, Example, Kind, Outcome, Surface, Surfaces,
@@ -103,7 +103,8 @@ pub(crate) struct NewParams {
     pub background: bool,
 }
 
-/// `tab.new {url?, private?, background?}`: a new tab, with its web view.
+/// `tab.new {url?, private?, background?}`: a new tab, with its web view. A script on a real world
+/// cannot open a private one (`refuse_private_for_script`).
 pub(crate) struct TabNew;
 
 impl Command for TabNew {
@@ -144,12 +145,16 @@ impl Command for TabNew {
     }
 
     fn run(ctx: &mut Ctx<'_>, p: NewParams) -> Result<Outcome<Opened>, CmdError> {
+        if p.private {
+            refuse_private_for_script(ctx)?;
+        }
         let url = p.url.as_deref().map(clean_url).transpose()?;
         Ok(Outcome::Ready(open_tab(ctx, url, p.private, p.background)))
     }
 }
 
-/// `tab.newPrivate {}`: `tab.new {private: true}`.
+/// `tab.newPrivate {}`: `tab.new {private: true}` (and refused to a script on a real world, as it
+/// is).
 pub(crate) struct TabNewPrivate;
 
 impl Command for TabNewPrivate {
@@ -165,6 +170,7 @@ impl Command for TabNewPrivate {
     }
 
     fn run(ctx: &mut Ctx<'_>, _: NoParams) -> Result<Outcome<Opened>, CmdError> {
+        refuse_private_for_script(ctx)?;
         Ok(Outcome::Ready(open_tab(ctx, None, true, false)))
     }
 }

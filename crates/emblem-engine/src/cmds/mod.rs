@@ -88,6 +88,21 @@ pub(crate) fn script_on_real_world(ctx: &Ctx<'_>) -> bool {
     ctx.surface() == Surface::Script && !ctx.state().world_is_test
 }
 
+/// A script on a real world cannot open a private tab (it could not name it afterwards, and it
+/// would hold the id of one): `Unavailable`, "private tabs are not scriptable here", the same
+/// words from every command that can open one (`tab.new`, `tab.newPrivate`, `field.submit`).
+/// Test worlds and the window may.
+pub(crate) fn refuse_private_for_script(ctx: &Ctx<'_>) -> Result<(), CmdError> {
+    if script_on_real_world(ctx) {
+        Err(CmdError::new(
+            ErrorCode::Unavailable,
+            "private tabs are not scriptable here",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 /// The tab `id` names, or the selected one; `NotFound` when there is none. For a script on a real
 /// world a private tab is none, named by `id` or selected (`hidden_from_script`): the error is
 /// the one for a tab that was never there, so a script cannot tell a private tab from no tab.
