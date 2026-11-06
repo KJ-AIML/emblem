@@ -6,16 +6,27 @@
 //!    (`emblem-sys-mac`, `emblem-web-wk`). Any `unsafe` token elsewhere is a violation, the
 //!    `#[unsafe(no_mangle)]` attribute form included.
 //! 2. **`// SAFETY:` comment.** Every `unsafe` block, `unsafe fn`, `unsafe impl`, `unsafe trait`
-//!    and `unsafe extern` block has a plain `//` comment line starting with `SAFETY:` in the
-//!    comment block that ends on the line directly above the `unsafe` keyword. A comment block is
-//!    a run of consecutive comment-only `//` lines, so a justification may take several lines and
-//!    a `///` doc comment may sit above it. A blank line, a line of code, a `/* */` comment or a
-//!    comment on the same line does not count. The attribute form `#[unsafe(...)]` and function
-//!    pointer types (`unsafe extern "C" fn(i32)`) are not unsafe code and need no comment.
+//!    and `unsafe extern` block has a plain `//` comment line starting with `SAFETY:` in a
+//!    comment block that ends directly above it. A comment block is a run of consecutive
+//!    comment-only `//` lines, so a justification may take several lines and a `///` doc comment
+//!    may sit above or below the `SAFETY:` line. "Directly above" means either of
+//!    - the line above the `unsafe` keyword, or
+//!    - the line above the **statement or item that holds it**, attributes included. This is the
+//!      layout clippy's `undocumented_unsafe_blocks` accepts, and rustfmt's: the comment above
+//!      `let x: T =` with `unsafe { .. }` on the next line; the comment above an
+//!      `#[allow(unsafe_code)]` or `#[inline]` line that sits above `unsafe impl` / `unsafe fn`.
+//!
+//!    The statement starts after the previous `;`, after an enclosing `{`, or after a `}` that does
+//!    not continue the expression (`.` or `?` next); so an unrelated statement between the comment
+//!    and the `unsafe` is still a finding, and so is a comment above a `fn` for an `unsafe` block
+//!    inside it. A blank line, a `/* */` comment or a comment on the same line as code does not
+//!    count. The attribute form `#[unsafe(...)]` and function pointer types
+//!    (`unsafe extern "C" fn(i32)`) are not unsafe code and need no comment.
 //! 3. **Trampoline guard (R5).** The body of every `extern "<abi>" fn` item (any ABI but
-//!    `"Rust"`) and the closure body of every `RcBlock::new(` starts with the crate's guard call:
-//!    `trampoline::guard(` in `emblem-sys-mac`, `wk::guard(` in `emblem-web-wk` ([`GUARDS`]); a
-//!    leading `crate::` is accepted. Comments before it do not count as a statement. In any other
+//!    `"Rust"`) and the closure body of every `RcBlock::new(` (also `RcBlock::<T>::new(`) starts
+//!    with the crate's guard call: `trampoline::guard(` in `emblem-sys-mac`, `wk::guard(` in
+//!    `emblem-web-wk` ([`GUARDS`]); a leading `crate::` and a turbofish (`guard::<T>(`) are
+//!    accepted. Comments before it do not count as a statement. In any other
 //!    crate there is no guard, so an `extern` callback there is a violation: callbacks live in the
 //!    two unsafe crates.
 //! 4. **Lint tables (ruling A).** `unsafe_code` is `forbid` in the root `[workspace.lints.rust]`;
@@ -32,6 +43,9 @@
 //!   flagged, because its body cannot be checked here.
 //! - A comment on the closing line of a multi-line string literal can look like a comment-only
 //!   line to rule 2.
+//! - Rule 2 finds the statement by its `;` and braces. `,` is no boundary, so for an `unsafe` in
+//!   a match arm a comment above the whole `match` counts; and an `unsafe` block inside an
+//!   `if c { .. }` of a `let` needs its comment inside the braces.
 //! - `unsafe` produced by a macro expansion is not seen; the compiler's lints still apply to it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -268,6 +282,38 @@ fn has_safety_above(comment_lines: &HashMap<usize, &Comment>, line: usize) -> bo
     false
 }
 
+/// The index of the first token of the statement or item that holds `toks[i]`, attributes
+/// included. Going back from `i`, a `;` or an unmatched `{` ends the search, and so does a `}`
+/// unless a `.` or `?` follows it (`Foo { a: 1 }.bar(unsafe { .. })`); `(`, `)`, `[` and `]` are
+/// part of the statement. A token scan, not a parser: `,` is no boundary, so in a match arm the
+/// statement is the whole `match`.
+fn statement_start(toks: &[Token], i: usize) -> usize {
+    let mut depth = 0_usize;
+    let mut start = i;
+    for j in (0..i).rev() {
+        match tok_at(toks, j) {
+            Some(Tok::Punct(')' | ']')) => depth += 1,
+            Some(Tok::Punct('}')) => {
+                if depth == 0 && !matches!(tok_at(toks, j + 1), Some(Tok::Punct('.' | '?'))) {
+                    break;
+                }
+                depth += 1;
+            }
+            Some(Tok::Punct('(' | '[')) => depth = depth.saturating_sub(1),
+            Some(Tok::Punct('{')) => {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+            }
+            Some(Tok::Punct(';')) if depth == 0 => break,
+            _ => {}
+        }
+        start = j;
+    }
+    start
+}
+
 /// Rules 1 and 2: the allow-list and the SAFETY lines.
 fn unsafe_rules(krate: &str, file: &Path, lexed: &Lexed, allowed: bool) -> Vec<Violation> {
     let comment_lines = comment_only_lines(lexed);
@@ -285,6 +331,11 @@ fn unsafe_rules(krate: &str, file: &Path, lexed: &Lexed, allowed: bool) -> Vec<V
             });
         } else if let Some(form) = safety_form(toks, i)
             && !has_safety_above(&comment_lines, t.line)
+            && !has_safety_above(
+                &comment_lines,
+                toks.get(statement_start(toks, i))
+                    .map_or(t.line, |s| s.line),
+            )
         {
             out.push(Violation::MissingSafety {
                 krate: krate.to_owned(),
@@ -337,7 +388,27 @@ fn closure_body_start(toks: &[Token], at: usize) -> Option<usize> {
     Some(k + usize::from(is_punct(toks, k, '{')))
 }
 
-/// Does the code at `toks[at]` start with `<guard module>::guard(`?
+/// If `toks[k]` is the `::` of a turbofish (`::<A, B<C>>`), the index after its closing `>`;
+/// otherwise `k`. The `>` of an `->` inside the arguments (`dyn Fn() -> u8`) does not close it.
+fn skip_turbofish(toks: &[Token], k: usize) -> usize {
+    if tok_at(toks, k) != Some(&Tok::PathSep) || !is_punct(toks, k + 1, '<') {
+        return k;
+    }
+    let mut depth = 0_usize;
+    for j in k + 1..toks.len() {
+        if is_punct(toks, j, '<') {
+            depth += 1;
+        } else if is_punct(toks, j, '>') && !is_punct(toks, j.saturating_sub(1), '-') {
+            depth -= 1;
+            if depth == 0 {
+                return j + 1;
+            }
+        }
+    }
+    k
+}
+
+/// Does the code at `toks[at]` start with `<guard module>::guard(` (or `guard::<T>(`)?
 fn starts_with_guard(toks: &[Token], at: usize, module: Option<&str>) -> bool {
     let Some(module) = module else { return false };
     let k = at
@@ -349,7 +420,7 @@ fn starts_with_guard(toks: &[Token], at: usize, module: Option<&str>) -> bool {
     is_ident(toks, k, module)
         && tok_at(toks, k + 1) == Some(&Tok::PathSep)
         && is_ident(toks, k + 2, "guard")
-        && is_punct(toks, k + 3, '(')
+        && is_punct(toks, skip_turbofish(toks, k + 3), '(')
 }
 
 /// Rule 3: the trampoline guard.
@@ -386,11 +457,12 @@ fn guard_rules(krate: &str, file: &Path, toks: &[Token]) -> Vec<Violation> {
                 flag(t.line, format!("extern \"{abi}\" fn {name}"));
             }
         } else if is_ident(toks, i, "RcBlock")
-            && tok_at(toks, i + 1) == Some(&Tok::PathSep)
-            && is_ident(toks, i + 2, "new")
-            && is_punct(toks, i + 3, '(')
+            && let sep = skip_turbofish(toks, i + 1)
+            && tok_at(toks, sep) == Some(&Tok::PathSep)
+            && is_ident(toks, sep + 1, "new")
+            && is_punct(toks, sep + 2, '(')
         {
-            let ok = closure_body_start(toks, i + 4)
+            let ok = closure_body_start(toks, sep + 3)
                 .is_some_and(|body| starts_with_guard(toks, body, module));
             if !ok {
                 flag(t.line, "block2::RcBlock::new closure".to_owned());
@@ -708,6 +780,138 @@ fn f() {
         assert_eq!(
             lines_of(&mac("// SAFETY: x\n\n// other\nunsafe { g() };\n")),
             [4]
+        );
+    }
+
+    /// rustfmt puts `unsafe { .. }` of a long `let` on the next line; clippy's
+    /// `undocumented_unsafe_blocks` accepts the comment above the `let`, and so does the gate.
+    /// This is the exact shape of spikes/p0-host/src/main.rs.
+    #[test]
+    fn safety_above_enclosing_let_ok() {
+        let spike = "\
+fn f() {
+    let RawWindowHandle::AppKit(appkit) = raw else {
+        panic!(\"expected an AppKit window handle, got {raw:?}\");
+    };
+    // SAFETY: on macOS GPUI hands out its GPUIView (an NSView subclass, a subview of the
+    // window's contentView) as `ns_view`. It lives as long as the window; we retain it.
+    let gpui_view: Retained<NSView> =
+        unsafe { Retained::retain(appkit.ns_view.as_ptr().cast::<NSView>()) }
+            .expect(\"non-null ns_view\");
+    let ns_window = gpui_view.window();
+}
+";
+        assert!(mac(spike).is_empty(), "{:?}", mac(spike));
+        // other statements that hold the unsafe block
+        for ok in [
+            "// SAFETY: x\nlet v = foo(\n    a,\n    unsafe { b() },\n);\n",
+            "// SAFETY: x\nlet v: u8 =\n    unsafe { b() };\n",
+            "// SAFETY: x\nreturn\n    unsafe { b() };\n",
+            "// SAFETY: x\nfoo.bar()\n    .baz(unsafe { b() });\n",
+            "// SAFETY: x\nlet v = Foo { a: 1 }\n    .bar(unsafe { b() });\n",
+            "fn f() {\n    let a = 1;\n    // SAFETY: x\n    let v =\n        unsafe { b() };\n}\n",
+        ] {
+            assert!(mac(ok).is_empty(), "{ok}: {:?}", mac(ok));
+        }
+        // an unrelated statement between the comment and the unsafe block: still a finding
+        assert_eq!(
+            lines_of(&mac(
+                "// SAFETY: x\nlet a = 1;\nlet b =\n    unsafe { g() };\n"
+            )),
+            [4]
+        );
+        assert_eq!(
+            lines_of(&mac("// SAFETY: x\nfoo();\nunsafe { g() };\n")),
+            [3]
+        );
+        // a block boundary also ends the statement: the comment is above the fn, not the block
+        assert_eq!(
+            lines_of(&mac("// SAFETY: x\nfn f() {\n    unsafe { g() };\n}\n")),
+            [3]
+        );
+        assert_eq!(
+            lines_of(&mac(
+                "fn f() {\n    // SAFETY: x\n    foo(|| {\n        bar();\n        unsafe { g() }\n    });\n}\n"
+            )),
+            [5]
+        );
+        // the comment must still end directly above the statement
+        assert_eq!(
+            lines_of(&mac("// SAFETY: x\n\nlet v =\n    unsafe { g() };\n")),
+            [4]
+        );
+    }
+
+    /// An attribute between the `// SAFETY:` comment and `unsafe fn` / `unsafe impl` is fine
+    /// (clippy accepts it too).
+    #[test]
+    fn safety_with_attribute_between_ok() {
+        for ok in [
+            "// SAFETY: x\n#[allow(unsafe_code)]\nunsafe impl Send for X {}\n",
+            "// SAFETY: x\n#[inline]\nunsafe fn f() {}\n",
+            "// SAFETY: x\n#[inline]\n#[must_use]\npub unsafe fn f() {}\n",
+            "// SAFETY: x\n#[cfg(target_os = \"macos\")]\nunsafe impl Sync for X {}\n",
+            "// SAFETY: x\n// more\n#[allow(unsafe_code)]\n#[doc = \"d\"]\nunsafe trait T {}\n",
+            "struct S;\n// SAFETY: x\n#[allow(unsafe_code)]\nunsafe impl Send for S {}\n",
+            "// SAFETY: x\n#[unsafe(no_mangle)]\nextern \"C\" fn f() { trampoline::guard(\"f\", || ()) }\n",
+        ] {
+            assert!(
+                !mac(ok)
+                    .iter()
+                    .any(|v| matches!(v, Violation::MissingSafety { .. })),
+                "{ok}: {:?}",
+                mac(ok)
+            );
+        }
+        // a comment above the attribute and the attribute above `unsafe`: the old layout too
+        assert!(mac("#[inline]\n// SAFETY: x\nunsafe fn f() {}\n").is_empty());
+        // an unrelated item between the comment and the attribute: a finding
+        assert_eq!(
+            lines_of(&mac(
+                "// SAFETY: x\nfn other() {}\n#[inline]\nunsafe fn f() {}\n"
+            )),
+            [4]
+        );
+        assert_eq!(
+            lines_of(&mac(
+                "// SAFETY: x\nstruct S;\n#[allow(unsafe_code)]\nunsafe impl Send for S {}\n"
+            )),
+            [4]
+        );
+        // no comment at all
+        assert_eq!(lines_of(&mac("#[inline]\nunsafe fn f() {}\n")), [2]);
+    }
+
+    /// `RcBlock::<dyn Fn()>::new(` and `guard::<T>(` are the same calls with explicit types.
+    #[test]
+    fn turbofish_forms_are_seen() {
+        let good = "\
+fn f() {
+    let a = block2::RcBlock::<dyn Fn()>::new(|| trampoline::guard(\"a\", || ()));
+    let b = RcBlock::<dyn Fn(i32) -> i32>::new(move |x| { trampoline::guard(\"b\", || x) });
+    let c = RcBlock::<dyn Fn(Option<Vec<u8>>)>::new(|v| trampoline::guard::<()>(\"c\", || drop(v)));
+}
+extern \"C\" fn cb() { trampoline::guard::<u8>(\"cb\", || 1); }
+";
+        assert!(mac(good).is_empty(), "{:?}", mac(good));
+        let v = mac("fn f() {\n    let a = RcBlock::<dyn Fn()>::new(|| work());\n}\n");
+        assert!(
+            matches!(&v[..], [Violation::MissingGuard { line: 2, .. }]),
+            "{v:?}"
+        );
+        let v =
+            mac("fn f() {\n    let a = block2::RcBlock::<dyn Fn(i32) -> i32>::new(handler);\n}\n");
+        assert!(
+            matches!(&v[..], [Violation::MissingGuard { line: 2, .. }]),
+            "{v:?}"
+        );
+        let v = mac("extern \"C\" fn cb() { work::<u8>(); }\n");
+        assert_eq!(lines_of(&v), [1], "{v:?}");
+        // web-wk
+        assert!(wk("fn f() { RcBlock::<dyn Fn()>::new(|| wk::guard(\"a\", || ())); }").is_empty());
+        assert_eq!(
+            wk("fn f() { RcBlock::<dyn Fn()>::new(|| work()); }").len(),
+            1
         );
     }
 

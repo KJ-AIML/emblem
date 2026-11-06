@@ -108,15 +108,24 @@ fn tok_at(toks: &[Token], i: usize) -> Option<&Tok> {
     toks.get(i).map(|t| &t.tok)
 }
 
+/// Keywords after which a path may start: `fn f() -> ::std::...`, `&mut ::std::...`,
+/// `impl ::std::...`, `x as ::std::...`. Any other identifier before `::` is a path segment
+/// (`foo::std`), and so are `crate`, `self`, `super` and `Self`.
+const KEYWORDS_BEFORE_PATH: &[&str] = &[
+    "as", "async", "await", "break", "const", "continue", "dyn", "else", "enum", "extern", "fn",
+    "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref",
+    "return", "static", "struct", "trait", "type", "unsafe", "use", "where", "while", "yield",
+];
+
 /// Does the path starting at `toks[i]` start at the root? `a::std` is `a`'s module `std`, not the
-/// crate; `::std` and a plain `std` are the crate.
+/// crate; `::std` and a plain `std` are the crate. A leading `::` is the root unless the token
+/// before it is an identifier that is not a keyword, i.e. a path segment.
 fn is_path_root(toks: &[Token], i: usize) -> bool {
     if i.checked_sub(1).and_then(|p| tok_at(toks, p)) != Some(&Tok::PathSep) {
         return true;
     }
     match i.checked_sub(2).and_then(|p| tok_at(toks, p)) {
-        Some(Tok::Ident(k)) => matches!(k.as_str(), "use" | "return" | "in"),
-        Some(Tok::Punct('>')) => false,
+        Some(Tok::Ident(k)) => KEYWORDS_BEFORE_PATH.contains(&k.as_str()),
         _ => true,
     }
 }
@@ -368,6 +377,96 @@ fn f(m: &mut HashMap<String, Duration>) -> std::time::Duration { std::time::Dura
         // a module or a variable of the same name is not the crate
         assert!(domain("use crate::redb::Row;\nfn f(gpui: u8) -> u8 { gpui }").is_empty());
         assert!(domain("mod tokio {}\nfn f() { self::tokio::x(); a::gpui::y(); }").is_empty());
+    }
+
+    /// `::std::...` after a keyword, an arrow, `=>`, `<`, `&mut`, `dyn` or `impl` is still the
+    /// standard library, wherever the path sits.
+    #[test]
+    fn leading_colon_std_paths_are_flagged() {
+        for (src, what) in [
+            (
+                "fn f() -> ::std::thread::JoinHandle<()> { g() }",
+                "std::thread::JoinHandle",
+            ),
+            (
+                "fn f() { match x { _ => ::std::fs::read(\"a\") } }",
+                "std::fs::read",
+            ),
+            ("fn f(x: &mut ::std::fs::File) {}", "std::fs::File"),
+            (
+                "fn f(x: &dyn ::std::net::ToSocketAddrs) {}",
+                "std::net::ToSocketAddrs",
+            ),
+            (
+                "fn f(x: impl ::std::net::ToSocketAddrs) {}",
+                "std::net::ToSocketAddrs",
+            ),
+            (
+                "fn f() { let _ = 1 as ::std::thread::Id; }",
+                "std::thread::Id",
+            ),
+            (
+                "fn f() { let _ = ::std::fs::read(\"a\"); }",
+                "std::fs::read",
+            ),
+            ("fn f() { if ::std::fs::exists() {} }", "std::fs::exists"),
+            (
+                "fn f() { for e in ::std::fs::read_dir(\".\") {} }",
+                "std::fs::read_dir",
+            ),
+            (
+                "fn f<T>() where T: ::std::thread::Builder {}",
+                "std::thread::Builder",
+            ),
+            ("fn f(x: Vec<::std::fs::File>) {}", "std::fs::File"),
+            ("fn f(x: &'static ::std::fs::File) {}", "std::fs::File"),
+            (
+                "fn f() { return ::std::process::exit(1); }",
+                "std::process::exit",
+            ),
+            ("use ::std::process;", "std::process"),
+            ("pub use ::std::time::Instant;", "std::time::Instant"),
+            (
+                "fn f() { let _ = (::std::fs::read(\"a\"), 1); }",
+                "std::fs::read",
+            ),
+            (
+                "fn f() { let _ = [::std::fs::read(\"a\")]; }",
+                "std::fs::read",
+            ),
+            ("fn f() { x, ::std::fs::read(\"a\") }", "std::fs::read"),
+            ("fn f() { let _ = -::std::fs::X; }", "std::fs::X"),
+            ("fn f() { let _ = !::std::fs::X; }", "std::fs::X"),
+            ("fn f() { let _ = &::std::fs::X; }", "std::fs::X"),
+            ("fn f() { let _ = a == ::std::fs::X; }", "std::fs::X"),
+            ("fn f() { x.then(|| ::std::fs::X) }", "std::fs::X"),
+            ("fn f() { let a: ::std::net::X; }", "std::net::X"),
+        ] {
+            assert_eq!(whats(src), [what], "{src}");
+        }
+        // the crates too
+        assert_eq!(
+            whats("fn f() -> ::tokio::task::JoinHandle<()> { g() }"),
+            ["tokio"]
+        );
+        assert_eq!(whats("fn f(x: &mut ::redb::Database) {}"), ["redb"]);
+    }
+
+    /// `a::std` is a module of `a`, not the crate, whatever `a` is.
+    #[test]
+    fn std_as_a_path_segment_is_not_the_crate() {
+        for src in [
+            "fn f() { foo::std::fs::read(); }",
+            "fn f() { self::std::fs::read(); }",
+            "fn f() { super::std::fs::read(); }",
+            "fn f() { crate::std::fs::read(); }",
+            "fn f() { Self::std::fs::read(); }",
+            "use foo::std::thread;",
+            "fn f() -> foo::std::thread::X { g() }",
+            "fn f() { a::b::c::std::net::X; }",
+        ] {
+            assert!(domain(src).is_empty(), "{src}: {:?}", domain(src));
+        }
     }
 
     #[test]

@@ -53,8 +53,19 @@ fn display_rel(base: &Path, path: &Path) -> String {
         .unwrap_or_default()
 }
 
+/// Is `path` a directory the walker skips? Only build output and the repo's own git data:
+/// a `target/` directly beside a `Cargo.toml` (the workspace root's, or a crate's), and `.git`
+/// directly under `base`. A module directory named `target` or `.git` deeper in a crate is
+/// source, and the gates must see it.
+fn is_skipped_dir(base: &Path, path: &Path) -> bool {
+    let name = path.file_name();
+    let parent = path.parent();
+    (name.is_some_and(|n| n == "target") && parent.is_some_and(|p| p.join("Cargo.toml").is_file()))
+        || (name.is_some_and(|n| n == ".git") && parent == Some(base))
+}
+
 /// Recursively list `*.rs` files under `dir` (sorted, relative to `base`, `/` separators),
-/// skipping `target/` and `.git/`. A missing `dir` yields no files.
+/// skipping build output and `.git` (see `is_skipped_dir`). A missing `dir` yields no files.
 fn rust_files(base: &Path, dir: &Path) -> Result<Vec<(PathBuf, String)>, String> {
     let mut out = Vec::new();
     if !dir.exists() {
@@ -67,10 +78,7 @@ fn rust_files(base: &Path, dir: &Path) -> Result<Vec<(PathBuf, String)>, String>
         for entry in entries {
             let path = entry.map_err(|e| format!("read_dir entry: {e}"))?.path();
             if path.is_dir() {
-                let skip = path
-                    .file_name()
-                    .is_some_and(|n| n == "target" || n == ".git");
-                if !skip {
+                if !is_skipped_dir(base, &path) {
                     stack.push(path);
                 }
             } else if path.extension().is_some_and(|x| x == "rs") {
@@ -317,23 +325,29 @@ mod tests {
         assert_eq!(display_rel(base, Path::new("elsewhere/a.rs")), "");
     }
 
+    fn listed(files: &[(PathBuf, String)]) -> Vec<String> {
+        files
+            .iter()
+            .map(|(p, _)| slashes(&p.display().to_string()))
+            .collect()
+    }
+
     #[test]
     fn rust_files_are_listed_sorted_relative_and_skip_build_output() {
         let t = TempTree::new("walk");
+        t.write("Cargo.toml", "[workspace]\n");
+        t.write("crates/a/Cargo.toml", "[package]\n");
         t.write("crates/a/src/lib.rs", "// a\n");
         t.write("crates/a/src/deep/mod.rs", "// deep\n");
         t.write("crates/a/tests/t.rs", "// t\n");
         t.write("crates/a/build.rs", "// b\n");
-        t.write("crates/a/Cargo.toml", "[package]\n");
+        // build output: the workspace-root target/ and a crate-root target/
+        t.write("target/debug/build/gen.rs", "// generated\n");
         t.write("crates/a/target/debug/gen.rs", "// generated\n");
-        t.write("crates/a/.git/hooks/x.rs", "// git\n");
+        t.write(".git/hooks/x.rs", "// git\n");
         let files = rust_files(&t.0, &t.0.join("crates/a")).unwrap();
-        let paths: Vec<String> = files
-            .iter()
-            .map(|(p, _)| slashes(&p.display().to_string()))
-            .collect();
         assert_eq!(
-            paths,
+            listed(&files),
             [
                 "crates/a/build.rs",
                 "crates/a/src/deep/mod.rs",
@@ -342,8 +356,48 @@ mod tests {
             ]
         );
         assert_eq!(files[2].1, "// a\n");
+        // the whole tree: the root target/ and .git are skipped there too
+        let all = rust_files(&t.0, &t.0).unwrap();
+        assert_eq!(listed(&all), listed(&files));
         // a directory that does not exist has no files
         assert!(rust_files(&t.0, &t.0.join("nope")).unwrap().is_empty());
+    }
+
+    /// Only cargo's own output directories are skipped: a module directory that happens to be
+    /// called `target` (or `.git`) deeper in a crate is source and must be scanned.
+    #[test]
+    fn rust_files_scan_nested_directories_named_target() {
+        let t = TempTree::new("nested-target");
+        t.write("Cargo.toml", "[workspace]\n");
+        t.write("crates/a/Cargo.toml", "[package]\n");
+        t.write("crates/a/src/lib.rs", "mod target;\n");
+        t.write("crates/a/src/target/mod.rs", "unsafe fn x() {}\n");
+        t.write("crates/a/src/deep/target/y.rs", "// y\n");
+        t.write("crates/a/tests/target/z.rs", "// z\n");
+        t.write("crates/a/src/.git/w.rs", "// w\n");
+        t.write("crates/a/target/debug/gen.rs", "// generated\n");
+        t.write("target/debug/gen.rs", "// generated\n");
+        let want = [
+            "crates/a/src/.git/w.rs",
+            "crates/a/src/deep/target/y.rs",
+            "crates/a/src/lib.rs",
+            "crates/a/src/target/mod.rs",
+            "crates/a/tests/target/z.rs",
+        ];
+        // the unsafe gate scans the crate directory ...
+        let files = rust_files(&t.0, &t.0.join("crates/a")).unwrap();
+        assert_eq!(listed(&files), want);
+        // ... and the purity gate scans `src/` of the crate
+        let src = rust_files(&t.0, &t.0.join("crates/a/src")).unwrap();
+        assert_eq!(
+            listed(&src),
+            [
+                "crates/a/src/.git/w.rs",
+                "crates/a/src/deep/target/y.rs",
+                "crates/a/src/lib.rs",
+                "crates/a/src/target/mod.rs"
+            ]
+        );
     }
 
     #[test]
