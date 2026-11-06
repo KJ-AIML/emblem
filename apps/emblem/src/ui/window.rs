@@ -29,7 +29,7 @@ use serde_json::json;
 
 use crate::app::{Browser, BrowserEvent, with_browser};
 use crate::ui::field::{Field, FieldEvent};
-use crate::ui::page_slot::{SharedHost, page_slot};
+use crate::ui::page_slot::{SharedHost, page_slot, prune_pages};
 use crate::ui::suggestions::{self, Line, Suggestions};
 use crate::ui::tab_row::tab_row;
 use crate::ui::theme::Theme;
@@ -136,7 +136,13 @@ impl WindowView {
     ) -> WindowView {
         let field = cx.new(|cx| Field::new(browser.clone(), cx));
         let subscriptions = vec![
-            cx.observe(&browser, |_, _, cx| cx.notify()),
+            // Every engine notify (a command, a web event, a timer, the pressure, the tick):
+            // pages the engine dropped leave the window now, not at the next paint, which a
+            // hidden window never gets (I1).
+            cx.observe(&browser, |this, browser, cx| {
+                trampoline::guard(|| prune_pages(&browser, &this.host, cx));
+                cx.notify();
+            }),
             cx.subscribe_in(&browser, window, |this, _, e: &BrowserEvent, window, cx| {
                 trampoline::guard(|| match e {
                     BrowserEvent::FocusField => this.focus_field(window, cx),

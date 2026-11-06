@@ -7,7 +7,11 @@
 //! - the selected tab's view is placed over the slot (`HostView::place`; nothing changes when
 //!   nothing moved);
 //! - every other placed view is hidden;
-//! - a placed surface no tab holds any more (closed, slept, crashed) is removed;
+//! - a placed surface no tab holds any more (closed, slept, crashed) is removed
+//!   (`HostView::prune`). Paint alone is not enough for that: GPUI does not paint a hidden or
+//!   minimized window, so the window also prunes from its observer of the browser
+//!   (`prune_pages`, on every engine notify), and `HostView` holds each page view weakly, so a
+//!   view the web engine dropped is gone at once even before it is pruned (I1);
 //! - if a page that had the keyboard was hidden or removed, the keyboard goes to the selected
 //!   page (or to GPUI when there is none).
 
@@ -15,6 +19,7 @@ use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
+use emblem_domain::Strip;
 use emblem_primitives::SurfaceId;
 use emblem_sys_mac::{HostView, trampoline};
 use gpui::{App, Bounds, Entity, FocusHandle, Pixels, Rgba, canvas, div, prelude::*};
@@ -50,6 +55,77 @@ pub fn page_slot(
         )
 }
 
+/// What `prune_and_refocus` needs of the window's pages (`HostView`; a fake in the tests).
+pub trait Pages {
+    fn prune(&mut self, live: &BTreeSet<SurfaceId>);
+    fn page_has_focus(&self) -> Option<SurfaceId>;
+    fn focus_page(&self, surface: SurfaceId) -> bool;
+    fn focus_gpui(&self) -> bool;
+}
+
+impl Pages for HostView {
+    fn prune(&mut self, live: &BTreeSet<SurfaceId>) {
+        HostView::prune(self, live);
+    }
+    fn page_has_focus(&self) -> Option<SurfaceId> {
+        HostView::page_has_focus(self)
+    }
+    fn focus_page(&self, surface: SurfaceId) -> bool {
+        HostView::focus_page(self, surface)
+    }
+    fn focus_gpui(&self) -> bool {
+        HostView::focus_gpui(self)
+    }
+}
+
+/// The surfaces that may stay in the window: a tab holds them and the web engine still has
+/// their view (`has_view`).
+pub fn live_surfaces(strip: &Strip, has_view: impl Fn(SurfaceId) -> bool) -> BTreeSet<SurfaceId> {
+    strip
+        .tabs
+        .iter()
+        .filter_map(|t| t.surface)
+        .filter(|s| has_view(*s))
+        .collect()
+}
+
+/// Drops every page not in `live`. If the page that had the keyboard went, the keyboard goes
+/// to `selected` (or to GPUI when it cannot take it).
+pub fn prune_and_refocus(
+    pages: &mut impl Pages,
+    live: &BTreeSet<SurfaceId>,
+    selected: Option<SurfaceId>,
+) {
+    let had_keyboard = pages.page_has_focus();
+    pages.prune(live);
+    if let Some(lost) = had_keyboard
+        && !live.contains(&lost)
+    {
+        let moved = selected.is_some_and(|s| pages.focus_page(s));
+        if !moved {
+            pages.focus_gpui();
+        }
+    }
+}
+
+/// I1: runs from the window's observer of the browser (every engine notify: a command, a web
+/// event, a timer, the memory pressure, the tick), outside paint, so a page the engine slept,
+/// closed or lost leaves the window even when GPUI paints nothing (a hidden or minimized
+/// window). The prepaint (`place_pages`) still does the same on every frame.
+pub fn prune_pages(browser: &Entity<Browser>, host: &SharedHost, cx: &App) {
+    let Ok(mut host) = host.try_borrow_mut() else {
+        return;
+    };
+    let Some(host) = host.as_mut() else {
+        return;
+    };
+    let b = browser.read(cx);
+    let strip = &b.state().strip;
+    let live = live_surfaces(strip, |s| b.wk().ns_view(s).is_some());
+    let selected = strip.selected_tab().and_then(|t| t.surface);
+    prune_and_refocus(host, &live, selected);
+}
+
 /// See the module docs.
 fn place_pages(browser: &Entity<Browser>, host: &SharedHost, bounds: Bounds<Pixels>, cx: &App) {
     let Ok(mut host) = host.try_borrow_mut() else {
@@ -61,14 +137,10 @@ fn place_pages(browser: &Entity<Browser>, host: &SharedHost, bounds: Bounds<Pixe
     let b = browser.read(cx);
     let strip = &b.state().strip;
     let selected = strip.selected_tab().and_then(|t| t.surface);
-    let live: BTreeSet<SurfaceId> = strip.tabs.iter().filter_map(|t| t.surface).collect();
+    let live = live_surfaces(strip, |s| b.wk().ns_view(s).is_some());
     let had_keyboard = host.page_has_focus();
 
-    for surface in host.surfaces() {
-        if !live.contains(&surface) || b.wk().ns_view(surface).is_none() {
-            host.remove(surface);
-        }
-    }
+    host.prune(&live);
     if let Some(surface) = selected
         && let Some(view) = b.wk().ns_view(surface)
     {
@@ -87,5 +159,98 @@ fn place_pages(browser: &Entity<Browser>, host: &SharedHost, bounds: Bounds<Pixe
         if !moved {
             host.focus_gpui();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+
+    use emblem_domain::Tab;
+    use emblem_primitives::{Millis, TabId};
+
+    /// Placed pages, the one with the keyboard, and where the keyboard was sent.
+    #[derive(Default)]
+    struct FakePages {
+        placed: BTreeSet<SurfaceId>,
+        focus: Cell<Option<SurfaceId>>,
+        gpui_focused: Cell<bool>,
+        pruned: RefCell<Vec<BTreeSet<SurfaceId>>>,
+    }
+
+    impl Pages for FakePages {
+        fn prune(&mut self, live: &BTreeSet<SurfaceId>) {
+            self.pruned.borrow_mut().push(live.clone());
+            self.placed.retain(|s| live.contains(s));
+            if self.focus.get().is_some_and(|f| !live.contains(&f)) {
+                self.focus.set(None);
+            }
+        }
+        fn page_has_focus(&self) -> Option<SurfaceId> {
+            self.focus.get()
+        }
+        fn focus_page(&self, surface: SurfaceId) -> bool {
+            let ok = self.placed.contains(&surface);
+            if ok {
+                self.focus.set(Some(surface));
+            }
+            ok
+        }
+        fn focus_gpui(&self) -> bool {
+            self.gpui_focused.set(true);
+            true
+        }
+    }
+
+    fn placed(surfaces: &[u64], focus: Option<u64>) -> FakePages {
+        FakePages {
+            placed: surfaces.iter().map(|s| SurfaceId(*s)).collect(),
+            focus: Cell::new(focus.map(SurfaceId)),
+            ..FakePages::default()
+        }
+    }
+
+    /// I1: with no live surface (every tab slept or closed) the page is dropped, outside paint,
+    /// and the keyboard it had goes back to GPUI.
+    #[test]
+    fn prune_with_nothing_live_drops_the_page() {
+        let mut pages = placed(&[1], Some(1));
+        prune_and_refocus(&mut pages, &BTreeSet::new(), None);
+        assert_eq!(pages.pruned.borrow().as_slice(), [BTreeSet::new()]);
+        assert!(pages.placed.is_empty());
+        assert!(pages.gpui_focused.get());
+    }
+
+    #[test]
+    fn prune_keeps_the_live_pages_and_moves_a_lost_keyboard_to_the_selected_one() {
+        let mut pages = placed(&[1, 2], Some(2));
+        let live = BTreeSet::from([SurfaceId(1)]);
+        prune_and_refocus(&mut pages, &live, Some(SurfaceId(1)));
+        assert_eq!(pages.placed, live);
+        assert_eq!(pages.focus.get(), Some(SurfaceId(1)));
+        assert!(!pages.gpui_focused.get());
+        // The keyboard on a page that stays is left alone.
+        let mut pages = placed(&[1, 2], Some(2));
+        prune_and_refocus(
+            &mut pages,
+            &BTreeSet::from([SurfaceId(2)]),
+            Some(SurfaceId(1)),
+        );
+        assert_eq!(pages.focus.get(), Some(SurfaceId(2)));
+        assert!(!pages.gpui_focused.get());
+    }
+
+    #[test]
+    fn live_surfaces_are_the_tabs_views_the_web_engine_still_has() {
+        let mut strip = Strip::default();
+        for (id, surface) in [(1, Some(10)), (2, None), (3, Some(30))] {
+            let mut tab = Tab::new(TabId(id), Millis(0));
+            tab.surface = surface.map(SurfaceId);
+            strip.tabs.push(tab);
+        }
+        let live = live_surfaces(&strip, |s| s != SurfaceId(30));
+        assert_eq!(live, BTreeSet::from([SurfaceId(10)]));
+        assert!(live_surfaces(&Strip::default(), |_| true).is_empty());
     }
 }

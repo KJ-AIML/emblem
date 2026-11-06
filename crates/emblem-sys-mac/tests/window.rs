@@ -534,6 +534,91 @@ async fn run(handle: WindowHandle<Root>, host: Host, cx: &mut AsyncApp) -> Repor
         format!("surfaces {surfaces:?}"),
     );
 
+    // ---- I1: a page the web engine dropped is not kept alive by the host ----
+    // The web engine takes a destroyed view out of its container and drops it (web-wk
+    // `View::detach`); the host must not hold it alive until the next paint, which never comes
+    // while the window is hidden. `prune` (run from the browser's observer, outside paint) then
+    // drops the empty container.
+    let dropped_page = SurfaceId(3);
+    let (weak, container) = {
+        let page = KeyProbe::new_view(mtm);
+        let weak = objc2::rc::Weak::from_retained(&page);
+        let bounds = Bounds::new(point(px(0.0), px(BAR)), size(px(200.0), px(200.0)));
+        let container = host.borrow_mut().as_mut().and_then(|h| {
+            h.place(dropped_page, page.clone(), bounds);
+            h.container(dropped_page)
+        });
+        // What web-wk does on DestroyView: out of the window, then its last reference goes.
+        page.removeFromSuperview();
+        drop(page);
+        (weak, container)
+    };
+    wait(cx, 100).await;
+    let placed = host
+        .borrow()
+        .as_ref()
+        .map(HostView::surfaces)
+        .unwrap_or_default();
+    r.check(
+        "weak page: a view the web engine dropped is dead before any prune or paint",
+        weak.load().is_none() && placed == [dropped_page],
+        format!("alive {}, surfaces {placed:?}", weak.load().is_some()),
+    );
+    if let Some(h) = host.borrow_mut().as_mut() {
+        h.prune(&std::collections::BTreeSet::new());
+    }
+    let placed = host
+        .borrow()
+        .as_ref()
+        .map(HostView::surfaces)
+        .unwrap_or_default();
+    r.check(
+        "prune: a surface not live loses its container",
+        placed.is_empty()
+            && container
+                .as_ref()
+                .is_some_and(|c| !c.isDescendantOf(&gpui_view)),
+        format!("surfaces {placed:?}"),
+    );
+    // prune with the page still alive: it leaves its container, and the host's reference goes.
+    let pruned_page = SurfaceId(4);
+    let kept_page = SurfaceId(5);
+    let (weak, gone, in_container, kept) = {
+        let page = KeyProbe::new_view(mtm);
+        let other = KeyProbe::new_view(mtm);
+        let weak = objc2::rc::Weak::from_retained(&page);
+        let bounds = Bounds::new(point(px(0.0), px(BAR)), size(px(200.0), px(200.0)));
+        let gone = host.borrow_mut().as_mut().is_some_and(|h| {
+            h.place(pruned_page, page.clone(), bounds);
+            h.place(kept_page, other.clone(), bounds);
+            h.prune(&std::collections::BTreeSet::from([kept_page]));
+            h.container(pruned_page).is_none()
+        });
+        let in_container = page.isDescendantOf(&gpui_view);
+        drop(page);
+        (weak, gone, in_container, other)
+    };
+    wait(cx, 100).await;
+    let placed = host
+        .borrow()
+        .as_ref()
+        .map(HostView::surfaces)
+        .unwrap_or_default();
+    r.check(
+        "prune: a pruned page leaves its container and is dropped; a live one stays",
+        gone && !in_container
+            && weak.load().is_none()
+            && placed == [kept_page]
+            && kept.isDescendantOf(&gpui_view),
+        format!(
+            "container gone {gone}, page in the window {in_container}, alive {}, surfaces {placed:?}",
+            weak.load().is_some()
+        ),
+    );
+    if let Some(h) = host.borrow_mut().as_mut() {
+        h.remove(kept_page);
+    }
+
     // ---- overlay ----
     let renders: Rc<Cell<usize>> = Rc::default();
     let clicks: Rc<Cell<usize>> = Rc::default();

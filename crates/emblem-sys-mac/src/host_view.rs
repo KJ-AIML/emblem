@@ -11,6 +11,11 @@
 //! the GPUI field). `performKeyEquivalent:` is untouched, so GPUI's ⌘ shortcuts still work (AppKit
 //! offers key equivalents to GPUIView first, P0 finding 1).
 //!
+//! **Lifetime (I1).** A page view belongs to the web engine; the host holds it weakly and owns
+//! only its container. When the web engine destroys a view (it takes it out of its container and
+//! drops it) nothing here keeps it alive, and `HostView::prune` drops the empty container. The
+//! app prunes outside paint as well as in it, because GPUI does not paint a hidden window.
+//!
 //! **Focus.** GPUI focus and the AppKit first responder are separate, and GPUI does not sync them
 //! (P0 finding 2). The app moves both: [`HostView::focus_gpui`] when GPUI content takes the
 //! keyboard (a click on the field, ⌘L), [`HostView::focus_page`] when a page does (Tab out of the
@@ -27,14 +32,14 @@
 #![allow(unsafe_code)]
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ptr::NonNull;
 use std::rc::Rc;
 
 use block2::RcBlock;
 use emblem_primitives::SurfaceId;
 use gpui::{Bounds, Pixels};
-use objc2::rc::Retained;
+use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyObject, NSObject};
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
@@ -85,9 +90,15 @@ impl PageContainer {
 }
 
 /// One placed page: its container (a subview of GPUIView) and the page view inside it.
+///
+/// The page view is held **weakly**: it belongs to the web engine, which takes it out of its
+/// container and drops it when it destroys the view (a tab put to sleep, closed or crashed). With
+/// a strong reference here the view (a `WKWebView`, and its WebContent process) would live on
+/// until the next GPUI paint called `remove` or `prune`, and GPUI does not paint a hidden or
+/// minimized window (I1). The container is ours and is dropped by `remove` or `prune`.
 struct Page {
     container: Retained<PageContainer>,
-    view: Retained<NSView>,
+    view: Weak<NSView>,
 }
 
 type Pages = Rc<RefCell<BTreeMap<SurfaceId, Page>>>;
@@ -174,27 +185,30 @@ impl HostView {
             self.gpui_view.addSubview(&container);
             Page {
                 container,
-                view: view.clone(),
+                view: Weak::from_retained(&view),
             }
         });
-        if !std::ptr::eq(&*page.view, &*view) {
-            page.view.removeFromSuperview();
-            page.view = view;
+        let old = page.view.load();
+        if !old.as_ref().is_some_and(|old| std::ptr::eq(&**old, &*view)) {
+            if let Some(old) = old {
+                old.removeFromSuperview();
+            }
+            page.view = Weak::from_retained(&view);
         }
         if page.container.frame() != frame {
             page.container.setFrame(frame);
         }
         let inside = page.container.bounds();
-        let in_container = page.view.isDescendantOf(&page.container);
+        let in_container = view.isDescendantOf(&page.container);
         if !in_container {
-            page.view.setAutoresizingMask(
+            view.setAutoresizingMask(
                 NSAutoresizingMaskOptions::ViewWidthSizable
                     | NSAutoresizingMaskOptions::ViewHeightSizable,
             );
-            page.container.addSubview(&page.view);
+            page.container.addSubview(&view);
         }
-        if page.view.frame() != inside {
-            page.view.setFrame(inside);
+        if view.frame() != inside {
+            view.setFrame(inside);
         }
         if page.container.isHidden() {
             page.container.setHidden(false);
@@ -213,8 +227,26 @@ impl HostView {
     pub fn remove(&mut self, surface: SurfaceId) {
         let removed = self.pages.borrow_mut().remove(&surface);
         if let Some(page) = removed {
-            page.view.removeFromSuperview();
-            page.container.removeFromSuperview();
+            take_out(&page);
+        }
+    }
+
+    /// Removes (as `remove`) every placed page whose surface is not in `live`: the surfaces a tab
+    /// still holds and the web engine still has a view for. The app calls it each time the
+    /// browser changes, outside paint, so a destroyed page leaves the window even while GPUI
+    /// paints nothing (a hidden or minimized window, I1); the page slot's prepaint calls it too.
+    pub fn prune(&mut self, live: &BTreeSet<SurfaceId>) {
+        let gone: Vec<Page> = {
+            let mut pages = self.pages.borrow_mut();
+            let dead: Vec<SurfaceId> = pages
+                .keys()
+                .filter(|s| !live.contains(s))
+                .copied()
+                .collect();
+            dead.iter().filter_map(|s| pages.remove(s)).collect()
+        };
+        for page in &gone {
+            take_out(page);
         }
     }
 
@@ -244,7 +276,7 @@ impl HostView {
             .pages
             .borrow()
             .get(&surface)
-            .map(|page| page.view.clone());
+            .and_then(|page| page.view.load());
         match view {
             Some(view) => {
                 let responder: &NSResponder = &view;
@@ -325,12 +357,20 @@ fn clicked_page(pages: &Pages, window: &NSWindow, event: &NSEvent) -> Option<Sur
         .map(|(surface, _)| *surface)
 }
 
+/// `page`'s view (if it is still alive) out of its container, and the container out of the window.
+fn take_out(page: &Page) {
+    if let Some(view) = page.view.load() {
+        view.removeFromSuperview();
+    }
+    page.container.removeFromSuperview();
+}
+
 impl Drop for HostView {
     fn drop(&mut self) {
         self.remove_click_monitor();
-        for (_, page) in std::mem::take(&mut *self.pages.borrow_mut()) {
-            page.view.removeFromSuperview();
-            page.container.removeFromSuperview();
+        let pages = std::mem::take(&mut *self.pages.borrow_mut());
+        for page in pages.values() {
+            take_out(page);
         }
     }
 }
