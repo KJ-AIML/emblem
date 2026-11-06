@@ -1,0 +1,76 @@
+# CI. Gate file: CODEOWNERS (the owner reviews .github/**).
+#
+# `check` is the one job: fmt, clippy (also the backstop for SAFETY comments), xtask verify,
+# the licence check and the notices check, on macOS because Emblem builds only there for now.
+# `ci-ok` always runs and is the one check to require in branch protection: it fails when
+# `check` failed, was cancelled or was skipped. Do not require `check` directly.
+# `scripts/ci-local.sh` runs the same steps on a laptop.
+#
+# No remote exists yet, so this file does nothing until the owner adds one. Until then
+# scripts/ci-local.sh and the pre-push hook (scripts/git-hooks/pre-push) are the gate.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+# A newer run on the same PR branch cancels the older one. pull_request and
+# workflow_dispatch share the branch name. Pushes to main are not cancelled.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: ${{ github.event_name != 'push' }}
+
+jobs:
+  check:
+    name: fmt · clippy · verify · licences
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the pinned toolchain (rust-toolchain.toml)
+        run: |
+          channel="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
+          rustup toolchain install "$channel" --profile minimal --component rustfmt --component clippy
+          rustup show active-toolchain
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.20.2
+      - name: cargo fmt --all --check
+        run: cargo fmt --all --check
+      - name: cargo clippy (deny warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: cargo xtask verify
+        run: cargo xtask verify
+      - name: cargo deny check licenses bans
+        run: cargo deny check licenses bans
+      - name: THIRD_PARTY_NOTICES.md is up to date
+        run: scripts/notices.sh --check
+
+  # Always runs. This is the branch-protection check.
+  ci-ok:
+    name: ci-ok
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: [check]
+    if: always()
+    steps:
+      - name: Fail if the check job failed, was cancelled or was skipped
+        run: |
+          set -eu
+          echo "check=${{ needs.check.result }}"
+          if [ "${{ needs.check.result }}" != "success" ]; then
+            echo "ci-ok: the check job failed, was cancelled or was skipped"
+            exit 1
+          fi
+          echo "ci-ok: every job succeeded"

@@ -1,0 +1,21 @@
+# Gate files need the owner's review (AGENTS.md "Never edit a gate to make yourself pass").
+# Enforced once the repo has a remote with branch protection; until then the owner merges every
+# branch by hand. "Any new #[allow(" cannot be expressed here; xtask purity reports it instead.
+
+# xtask gates
+/xtask/**            @KJ-AIML
+
+# Lint tables and manifests. No leading slash: this also covers the per-crate Cargo.toml, where
+# emblem-sys-mac and emblem-web-wk repeat the lint table.
+Cargo.toml           @KJ-AIML
+
+# clippy configuration (root and per-crate), licence and source policy
+clippy.toml          @KJ-AIML
+deny.toml            @KJ-AIML
+
+# CI, the local CI script, the hook and the notices generator
+/.github/**          @KJ-AIML
+/scripts/**          @KJ-AIML
+
+# Accepted ADRs
+/docs/decisions/**   @KJ-AIML

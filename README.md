@@ -26,6 +26,14 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo xtask verify        # the repo's gates: layers, purity, unsafe, tests (commands-complete is skipped until Task 12)
 ```
 
+`scripts/ci-local.sh` runs all of that plus the licence check (`cargo deny check licenses bans`, needs `cargo install --locked cargo-deny`) and the notices check. It is the gate until the repo has a remote. Turn on the pre-push hook, which runs it, once per clone:
+
+```sh
+git config core.hooksPath scripts/git-hooks
+```
+
+After a dependency change, run `scripts/notices.sh` to regenerate the table in `THIRD_PARTY_NOTICES.md`.
+
 The P0 spike is a standalone project, outside the workspace:
 
 ```sh

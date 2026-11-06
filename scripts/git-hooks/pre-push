@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Pre-push hook. Turn it on once per clone:
+#   git config core.hooksPath scripts/git-hooks
+# It refuses pushes to an existing `main` (one branch per task, the owner merges; only the very
+# first push may create `main`), then runs scripts/ci-local.sh, the same steps as CI.
+set -euo pipefail
+
+zero=0000000000000000000000000000000000000000
+while read -r local_ref local_sha remote_ref remote_sha; do
+  if [[ "$remote_ref" == "refs/heads/main" && "$local_sha" != "$zero" ]]; then
+    if [[ "$remote_sha" != "$zero" ]]; then
+      echo "pre-push: refusing to push to main: push your task branch; the owner merges (AGENTS.md)" >&2
+      exit 1
+    fi
+    echo "pre-push: creating main on the remote (first push only)" >&2
+  fi
+done
+
+cd "$(git rev-parse --show-toplevel)"
+# Git exports GIT_DIR and friends to hooks (githooks(5)); clear them so the checks below see the
+# working tree like a plain shell does.
+unset $(git rev-parse --local-env-vars)
+exec scripts/ci-local.sh

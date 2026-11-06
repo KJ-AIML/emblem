@@ -30,7 +30,28 @@ Emblem studies the behaviour of the Search browser (Office Commun) and some of i
 
 ## Dependencies
 
-The list below is generated from `cargo deny list -f tsv`. Do not edit between the markers. It is empty until the CI task writes the generator.
+The table below lists every third-party crate in `Cargo.lock` with the licences `cargo deny` found for it. Emblem's own crates are left out. It is generated from `cargo deny list -f tsv` by `scripts/notices.sh`. Do not edit between the markers.
+
+After you add, remove or upgrade a dependency, regenerate the table and commit the result:
+
+    scripts/notices.sh
+
+`scripts/ci-local.sh` and CI run `scripts/notices.sh --check`, which changes nothing and fails when the table is stale. `scripts/notices.sh` needs `cargo-deny` (`cargo install --locked cargo-deny`).
 
 <!-- BEGIN GENERATED: cargo deny list -->
+
+| Crate | Version | Licences |
+| --- | --- | --- |
+| itoa | 1.0.18 | Apache-2.0, MIT |
+| memchr | 2.8.3 | MIT, Unlicense |
+| serde_core | 1.0.229 | Apache-2.0, MIT |
+| serde_json | 1.0.154 | Apache-2.0, MIT |
+| serde_spanned | 1.1.2 | Apache-2.0, MIT |
+| toml | 1.2.0+spec-1.1.0 | Apache-2.0, MIT |
+| toml_datetime | 1.1.2+spec-1.1.0 | Apache-2.0, MIT |
+| toml_parser | 1.1.5+spec-1.1.0 | Apache-2.0, MIT |
+| toml_writer | 1.2.0+spec-1.1.0 | Apache-2.0, MIT |
+| winnow | 1.0.5 | MIT |
+| zmij | 1.0.23 | MIT |
+
 <!-- END GENERATED -->
