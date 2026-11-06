@@ -21,16 +21,93 @@ pub type RunFn = fn(&mut Ctx<'_>, Value) -> Result<Outcome<Value>, EngineError>;
 /// Validates params against the command's `Params` type without running anything.
 pub type CheckFn = fn(&Value) -> Result<(), EngineError>;
 
-/// One registered command.
+/// One registered command: its policy (id, kind, access, surfaces, `available`) is read through
+/// getters and cannot be changed after `spec::<C>()` made it. The registry hands specs to the
+/// engine as they came from the command's own constants, so a crate that builds a registry
+/// cannot widen a command's surfaces or drop its gesture requirement (R3, R7) or its test-world
+/// gate on the way.
+///
+/// ```
+/// # use emblem_engine::{Access, CmdError, Command, Ctx, Example, Kind, Outcome, Surfaces, spec};
+/// # struct Ping;
+/// # impl Command for Ping {
+/// #     const ID: &'static str = "test.ping";
+/// #     const KIND: Kind = Kind::Query;
+/// #     const ACCESS: Access = Access::Gesture;
+/// #     const SURFACES: Surfaces = Surfaces::UI;
+/// #     type Params = ();
+/// #     type Output = ();
+/// #     fn examples() -> Vec<Example<()>> { vec![Example::ok((), "")] }
+/// #     fn run(_: &mut Ctx<'_>, _: ()) -> Result<Outcome<()>, CmdError> { Ok(Outcome::Ready(())) }
+/// # }
+/// let s = spec::<Ping>();
+/// assert_eq!(s.id(), "test.ping");
+/// assert_eq!(s.kind(), Kind::Query);
+/// assert_eq!(s.access(), Access::Gesture);
+/// assert_eq!(s.surfaces(), Surfaces::UI);
+/// ```
+///
+/// The fields are private, so none of them can be assigned from another crate:
+///
+/// ```compile_fail,E0616
+/// # use emblem_engine::{Access, CmdError, Command, Ctx, Example, Kind, Outcome, Surfaces, spec};
+/// # struct Ping;
+/// # impl Command for Ping {
+/// #     const ID: &'static str = "test.ping";
+/// #     const KIND: Kind = Kind::Query;
+/// #     const ACCESS: Access = Access::Gesture;
+/// #     const SURFACES: Surfaces = Surfaces::UI;
+/// #     type Params = ();
+/// #     type Output = ();
+/// #     fn examples() -> Vec<Example<()>> { vec![Example::ok((), "")] }
+/// #     fn run(_: &mut Ctx<'_>, _: ()) -> Result<Outcome<()>, CmdError> { Ok(Outcome::Ready(())) }
+/// # }
+/// let mut s = spec::<Ping>();
+/// s.access = Access::Open;
+/// ```
+///
+/// ```compile_fail,E0616
+/// # use emblem_engine::{Access, CmdError, Command, Ctx, Example, Kind, Outcome, Surfaces, spec};
+/// # struct Ping;
+/// # impl Command for Ping {
+/// #     const ID: &'static str = "test.ping";
+/// #     const KIND: Kind = Kind::Query;
+/// #     const ACCESS: Access = Access::Gesture;
+/// #     const SURFACES: Surfaces = Surfaces::UI;
+/// #     type Params = ();
+/// #     type Output = ();
+/// #     fn examples() -> Vec<Example<()>> { vec![Example::ok((), "")] }
+/// #     fn run(_: &mut Ctx<'_>, _: ()) -> Result<Outcome<()>, CmdError> { Ok(Outcome::Ready(())) }
+/// # }
+/// let mut s = spec::<Ping>();
+/// s.surfaces = Surfaces::UI.union(Surfaces::SCRIPT);
+/// ```
+///
+/// ```compile_fail,E0616
+/// # use emblem_engine::{Access, CmdError, Command, Ctx, Example, Kind, Outcome, Surfaces, spec};
+/// # struct Ping;
+/// # impl Command for Ping {
+/// #     const ID: &'static str = "test.ping";
+/// #     const KIND: Kind = Kind::Query;
+/// #     const ACCESS: Access = Access::Gesture;
+/// #     const SURFACES: Surfaces = Surfaces::UI;
+/// #     type Params = ();
+/// #     type Output = ();
+/// #     fn examples() -> Vec<Example<()>> { vec![Example::ok((), "")] }
+/// #     fn run(_: &mut Ctx<'_>, _: ()) -> Result<Outcome<()>, CmdError> { Ok(Outcome::Ready(())) }
+/// # }
+/// let mut s = spec::<Ping>();
+/// s.available = |_| Ok(());
+/// ```
 pub struct CommandSpec {
-    pub id: &'static str,
-    pub kind: Kind,
-    pub access: Access,
-    pub surfaces: Surfaces,
-    pub available: fn(&BrowserState) -> Result<(), DisabledReason>,
-    pub params_schema: fn() -> schemars::Schema,
-    pub output_schema: fn() -> schemars::Schema,
-    pub examples: fn() -> Vec<Example<Value>>,
+    id: &'static str,
+    kind: Kind,
+    access: Access,
+    surfaces: Surfaces,
+    available: fn(&BrowserState) -> Result<(), DisabledReason>,
+    params_schema: fn() -> schemars::Schema,
+    output_schema: fn() -> schemars::Schema,
+    examples: fn() -> Vec<Example<Value>>,
     pub(crate) check: CheckFn,
     pub(crate) run: RunFn,
 }
@@ -49,6 +126,42 @@ impl std::fmt::Debug for CommandSpec {
 }
 
 impl CommandSpec {
+    pub fn id(&self) -> &'static str {
+        self.id
+    }
+
+    pub fn kind(&self) -> Kind {
+        self.kind
+    }
+
+    pub fn access(&self) -> Access {
+        self.access
+    }
+
+    pub fn surfaces(&self) -> Surfaces {
+        self.surfaces
+    }
+
+    /// The command's `available` for this state (execute step 4).
+    pub fn is_available(&self, state: &BrowserState) -> Result<(), DisabledReason> {
+        (self.available)(state)
+    }
+
+    /// The JSON schema of the command's params.
+    pub fn params_schema(&self) -> schemars::Schema {
+        (self.params_schema)()
+    }
+
+    /// The JSON schema of the command's output.
+    pub fn output_schema(&self) -> schemars::Schema {
+        (self.output_schema)()
+    }
+
+    /// The command's examples, with their params as JSON.
+    pub fn examples(&self) -> Vec<Example<Value>> {
+        (self.examples)()
+    }
+
     /// Do these params match the command's `Params` type? (execute step 5; also used by the
     /// `commands-complete` gate on every example.)
     pub fn check_params(&self, params: &Value) -> Result<(), EngineError> {
@@ -244,7 +357,10 @@ mod tests {
         }
         fn run(ctx: &mut Ctx<'_>, _: ()) -> Result<Outcome<()>, CmdError> {
             let reply = ctx.pending(Wait::Timer);
-            ctx.effect(Effect::Timer { after: 50, reply });
+            ctx.effect(Effect::Timer {
+                after_ms: 50,
+                reply,
+            });
             Ok(Outcome::Pending(reply))
         }
     }
@@ -256,13 +372,13 @@ mod tests {
     #[test]
     fn a_spec_copies_the_commands_constants() {
         let s = spec::<Close>();
-        assert_eq!(s.id, "tab.close");
-        assert_eq!(s.kind, Kind::Action);
-        assert_eq!(s.access, Access::Open);
-        assert_eq!(s.surfaces, Surfaces::UI | Surfaces::SCRIPT);
+        assert_eq!(s.id(), "tab.close");
+        assert_eq!(s.kind(), Kind::Action);
+        assert_eq!(s.access(), Access::Open);
+        assert_eq!(s.surfaces(), Surfaces::UI | Surfaces::SCRIPT);
         let (m, p) = (spec::<Missing>(), spec::<Peek>());
-        assert_eq!((m.kind, m.access), (Kind::Action, Access::Gesture));
-        assert_eq!(p.kind, Kind::Query);
+        assert_eq!((m.kind(), m.access()), (Kind::Action, Access::Gesture));
+        assert_eq!(p.kind(), Kind::Query);
         assert!(format!("{s:?}").contains("tab.close"));
     }
 
@@ -271,17 +387,17 @@ mod tests {
         let s = spec::<Close>();
         let mut state = BrowserState::default();
         assert_eq!(
-            (s.available)(&state),
+            s.is_available(&state),
             Err(DisabledReason {
                 code: ErrorCode::Unavailable,
                 message: "only in a test world"
             })
         );
         state.world_is_test = true;
-        assert_eq!((s.available)(&state), Ok(()));
+        assert_eq!(s.is_available(&state), Ok(()));
         // The default says yes.
         assert_eq!(
-            (spec::<Count>().available)(&BrowserState::default()),
+            spec::<Count>().is_available(&BrowserState::default()),
             Ok(())
         );
     }
@@ -362,7 +478,7 @@ mod tests {
         assert_eq!(
             got.effects,
             [Effect::Timer {
-                after: 50,
+                after_ms: 50,
                 reply: ReplyId(1)
             }]
         );
@@ -388,7 +504,7 @@ mod tests {
     #[test]
     fn examples_and_schemas_are_json() {
         let s = spec::<Close>();
-        let ex = (s.examples)();
+        let ex = s.examples();
         assert_eq!(ex.len(), 2);
         assert_eq!(ex[0].params, json!({ "id": 1 }));
         assert_eq!(ex[0].expect, Expect::Ok);
@@ -399,9 +515,9 @@ mod tests {
             assert!(s.check_params(&e.params).is_ok(), "{:?}", e.params);
         }
 
-        let params = serde_json::to_value((s.params_schema)()).unwrap();
+        let params = serde_json::to_value(s.params_schema()).unwrap();
         assert!(params.pointer("/properties/id").is_some(), "{params}");
-        let output = serde_json::to_value((s.output_schema)()).unwrap();
+        let output = serde_json::to_value(s.output_schema()).unwrap();
         assert!(output.pointer("/properties/closed").is_some(), "{output}");
     }
 }

@@ -45,8 +45,9 @@ pub enum Surface {
     Ui,
     /// The script socket (`emblem-bench`, tests, tools).
     Script,
-    /// The engine itself: timers, web events, start-up. No outside caller can reach a command
-    /// that is only here.
+    /// Only the engine and the app's own wiring use it: timers, web events, start-up. No outside
+    /// caller can reach a command that is only here, so the script socket must build its calls
+    /// with `Call::script()`, never `Call::internal()`.
     Internal,
 }
 

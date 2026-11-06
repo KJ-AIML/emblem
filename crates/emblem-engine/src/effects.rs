@@ -64,9 +64,10 @@ pub enum Effect {
     KillContentForTest {
         tab: TabId,
     },
-    /// Fire `reply` after `after` milliseconds.
+    /// After `after_ms` milliseconds the app delivers `WebEvent::TimerFired { reply }` to the
+    /// engine, which resolves the pending `Wait::Timer` reply.
     Timer {
-        after: u64,
+        after_ms: u64,
         reply: ReplyId,
     },
 }

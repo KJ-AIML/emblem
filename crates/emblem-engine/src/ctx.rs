@@ -26,6 +26,10 @@ pub struct Ctx<'a> {
 /// Everything a command collected, in order, for the engine to apply: events first (to the state,
 /// then to the store), then effects (to the ports). On an error or a panic the engine drops it
 /// all.
+///
+/// For each event the engine does `state.apply(&event)` and then
+/// `Persisted::from_event(&event, &state)`, in that order: the record is built from the state
+/// after the event (see `Persisted::from_event` in `emblem-store/src/persisted.rs`, line 57).
 #[derive(Debug, Clone)]
 pub struct CtxOutput {
     pub events: Vec<Event>,
@@ -188,7 +192,7 @@ mod tests {
         assert_eq!((a, b, c), (ReplyId(1), ReplyId(2), ReplyId(3)));
         // The pending pairs and the effects that carry the ids keep the order they were asked in.
         ctx.effect(Effect::Timer {
-            after: 10,
+            after_ms: 10,
             reply: c,
         });
         let out = ctx.finish();

@@ -76,8 +76,9 @@ pub trait Host {
     fn reply(&mut self, id: ReplyId, v: Result<serde_json::Value, EngineError>);
 }
 
-/// Something that happened in a page, sent from the web engine to the engine. The engine routes
-/// each one to the internal command `tab.webEvent`, so it is also that command's params.
+/// Something that happened outside the engine, sent to it by the web engine (and, for
+/// `TimerFired`, by the app). The engine routes each one to the internal command `tab.webEvent`,
+/// so it is also that command's params.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
 pub enum WebEvent {
@@ -96,6 +97,9 @@ pub enum WebEvent {
     },
     /// The answer to an `Effect::Screenshot`.
     ScreenshotDone { reply: ReplyId, ok: bool },
+    /// The delay of an `Effect::Timer` has passed. The app delivers it; it is not a page event,
+    /// but it comes the same way so the engine has one entry point for what happens outside.
+    TimerFired { reply: ReplyId },
 }
 
 #[cfg(test)]
@@ -132,6 +136,7 @@ mod tests {
                 reply: ReplyId(5),
                 ok: true,
             },
+            WebEvent::TimerFired { reply: ReplyId(6) },
         ]
     }
 
@@ -157,6 +162,10 @@ mod tests {
         let crashed: WebEvent =
             serde_json::from_value(json!({ "type": "contentCrashed", "tab": 9 })).unwrap();
         assert_eq!(crashed, WebEvent::ContentCrashed { tab: TabId(9) });
+        assert_eq!(
+            serde_json::to_value(WebEvent::TimerFired { reply: ReplyId(8) }).unwrap(),
+            json!({ "type": "timerFired", "reply": 8 })
+        );
         let eval: WebEvent = serde_json::from_value(
             json!({ "type": "evalResult", "reply": 2, "value": { "Ok": "x" } }),
         )
@@ -176,6 +185,8 @@ mod tests {
             json!({ "type": "nope", "tab": 1 }),
             json!({ "type": "loadFinished", "tab": 1, "extra": true }),
             json!({ "type": "loadFinished" }),
+            json!({ "type": "timerFired" }),
+            json!({ "type": "timerFired", "reply": 1, "after": 5 }),
             json!({ "tab": 1 }),
             // A scheme off the allow-list is not a SiteUrl, so it is not a Committed.
             json!({ "type": "committed", "tab": 1, "url": "javascript:alert(1)" }),

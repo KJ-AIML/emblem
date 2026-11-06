@@ -46,11 +46,12 @@ impl Registry {
         let mut specs = Vec::new();
         let mut by_id = HashMap::new();
         for spec in groups.into_iter().flatten() {
-            if !is_valid_id(spec.id) {
-                return Err(RegistryError::BadId(spec.id));
+            let id = spec.id();
+            if !is_valid_id(id) {
+                return Err(RegistryError::BadId(id));
             }
-            if by_id.insert(spec.id, specs.len()).is_some() {
-                return Err(RegistryError::Duplicate(spec.id));
+            if by_id.insert(id, specs.len()).is_some() {
+                return Err(RegistryError::Duplicate(id));
             }
             specs.push(spec);
         }
@@ -87,7 +88,7 @@ mod tests {
     fake_command!(ADup, "fake.a");
 
     fn ids(r: &Registry) -> Vec<&'static str> {
-        r.iter().map(|s| s.id).collect()
+        r.iter().map(|s| s.id()).collect()
     }
 
     #[test]
@@ -182,7 +183,7 @@ mod tests {
         assert_eq!(r.len(), 3);
         assert!(!r.is_empty());
         for id in ["fake.a", "fake.b", "fake.c"] {
-            assert_eq!(r.get(id).map(|s| s.id), Some(id));
+            assert_eq!(r.get(id).map(|s| s.id()), Some(id));
         }
         assert!(r.get("fake.zzz").is_none());
         assert!(r.get("").is_none());
