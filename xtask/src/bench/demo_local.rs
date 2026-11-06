@@ -2,8 +2,10 @@
 //! local fixture pages, in a fresh test world (`bench-<pid>`, R9).
 //!
 //! In order:
-//! 0. the release build, then `cargo test -p emblem-web-wk --test wk -- --ignored` (R5: the web
-//!    engine's WindowServer tests pass first, or the demo fails);
+//! 0. the release build, then the WindowServer suites (`PRECHECKS`):
+//!    `cargo test -p emblem-web-wk --test wk -- --ignored` (R5: the web engine's) and
+//!    `cargo test -p emblem-sys-mac --test window -- --ignored` (the window hosting's, I1's
+//!    prune included). Both pass first, or the demo fails;
 //! 1. a session of 50 fixture tabs is seeded into the world's store (selected: the first), the
 //!    fixture server starts, and `target/bench/Emblem.app` is launched with `open -n -a`;
 //! 2. the checks, numbered as in the brief:
@@ -361,24 +363,35 @@ fn run(root: &Path, opts: &Options) -> Report {
     report
 }
 
-/// `cargo test -p emblem-web-wk --test wk -- --ignored` (R5 ruling).
-fn wk_precheck(root: &Path) -> Check {
+/// The WindowServer suites that run before the demo, `(package, test target)`: each is
+/// `cargo test --locked -p <package> --test <target> -- --ignored` (a `harness = false` target
+/// that runs only with `--ignored`). The web engine's (R5 ruling) and the window hosting's.
+pub const PRECHECKS: &[(&str, &str)] = &[("emblem-web-wk", "wk"), ("emblem-sys-mac", "window")];
+
+/// The command line of a precheck, as the report names it.
+pub fn precheck_name(package: &str, test: &str) -> String {
+    format!("cargo test -p {package} --test {test} -- --ignored")
+}
+
+/// Runs one WindowServer suite (`PRECHECKS`).
+fn window_precheck(root: &Path, package: &str, test: &str) -> Check {
     let mut cmd = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
     cmd.args([
         "test",
         "--locked",
         "-p",
-        "emblem-web-wk",
+        package,
         "--test",
-        "wk",
+        test,
         "--",
         "--ignored",
     ])
     .current_dir(root);
-    let result = super::run_status(cmd, "cargo test -p emblem-web-wk --test wk -- --ignored");
+    let name = precheck_name(package, test);
+    let result = super::run_status(cmd, &name);
     Check {
         id: 0,
-        name: "cargo test -p emblem-web-wk --test wk -- --ignored".to_owned(),
+        name,
         pass: result.is_ok(),
         detail: result.err().unwrap_or_else(|| "ok".to_owned()),
     }
@@ -388,11 +401,21 @@ fn run_into(root: &Path, opts: &Options, report: &mut Report) -> Result<(), Stri
     if !opts.no_build {
         super::build_release(root)?;
     }
-    let wk = wk_precheck(root);
-    let wk_ok = wk.pass;
-    report.prechecks.push(wk);
-    if !wk_ok {
-        return Err("the web engine's WindowServer tests failed: the demo does not run".to_owned());
+    for (package, test) in PRECHECKS {
+        let check = window_precheck(root, package, test);
+        report.prechecks.push(check);
+    }
+    let failed: Vec<&str> = report
+        .prechecks
+        .iter()
+        .filter(|c| !c.pass)
+        .map(|c| c.name.as_str())
+        .collect();
+    if !failed.is_empty() {
+        return Err(format!(
+            "WindowServer tests failed ({}): the demo does not run",
+            failed.join("; ")
+        ));
     }
     let app = super::assemble_bundle(root)?;
     let bench = super::bench_dir(root)?;
@@ -968,6 +991,31 @@ mod tests {
       "error": null,
       "notes": []
     }"#;
+
+    /// M2: both WindowServer suites gate the demo.
+    #[test]
+    fn both_window_server_suites_are_prechecks() {
+        assert_eq!(
+            PRECHECKS,
+            [("emblem-web-wk", "wk"), ("emblem-sys-mac", "window")]
+        );
+        assert_eq!(
+            precheck_name("emblem-sys-mac", "window"),
+            "cargo test -p emblem-sys-mac --test window -- --ignored"
+        );
+        // Each names a `harness = false` test target of its package.
+        let root = crate::repo_root();
+        for (package, test) in PRECHECKS {
+            let dir = root.join("crates").join(package);
+            let manifest = std::fs::read_to_string(dir.join("Cargo.toml")).unwrap();
+            assert!(
+                manifest.contains(&format!("name = \"{test}\""))
+                    && manifest.contains("harness = false"),
+                "{package}: no harness = false target `{test}`"
+            );
+            assert!(dir.join("tests").join(format!("{test}.rs")).is_file());
+        }
+    }
 
     #[test]
     fn demo_local_report_shape() {
