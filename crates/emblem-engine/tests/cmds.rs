@@ -1182,9 +1182,11 @@ fn navigate_a_selected_sleeping_tab_restores_it_then_loads() -> Res<()> {
     let b = w.open(json!({ "url": "https://b.example/", "background": true }))?;
     w.clock.set(SLEEP_AFTER);
     w.internal("tabs.tick", json!({}))?;
-    // The view the selection asks for is refused: B is selected and still asleep.
-    w.web.fail_next = Some(WebError::new("no view now"));
+    // Every view the selection asks for is refused (the restore, then the fresh view it falls
+    // back to): B is selected and still asleep.
+    w.web.refuse = Some(|e| matches!(e, Effect::RestoreView { .. } | Effect::CreateView { .. }));
     w.ui("tab.select", json!({ "id": b.0 }))?;
+    w.web.refuse = None;
     assert_eq!(w.selected(), Some(b));
     assert_eq!(w.life(b)?, Life::Sleeping);
     let n = w.web.applied.len();
@@ -1201,6 +1203,58 @@ fn navigate_a_selected_sleeping_tab_restores_it_then_loads() -> Res<()> {
     );
     assert_eq!(w.life(b)?, Life::Active);
     assert_eq!(w.life(a)?, Life::Background);
+    Ok(())
+}
+
+/// M4: the web engine refuses to restore the selected sleeping tab (it kept nothing, or the
+/// view could not be made): the tab is not left selected with no view; it loads its URL in a
+/// fresh view instead.
+#[test]
+fn a_refused_restore_of_the_selected_tab_loads_it_fresh() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    let b = w.open(json!({ "url": "https://b.example/", "background": true }))?;
+    w.clock.set(SLEEP_AFTER);
+    w.internal("tabs.tick", json!({}))?;
+    assert_eq!(w.life(b)?, Life::Sleeping);
+
+    w.web.refuse = Some(|e| matches!(e, Effect::RestoreView { .. }));
+    let n = w.web.applied.len();
+    w.ui("tab.select", json!({ "id": b.0 }))?;
+    assert_eq!(
+        w.web.applied.get(n..),
+        Some(
+            &[
+                Effect::RestoreView { tab: b },
+                Effect::CreateView {
+                    tab: b,
+                    url: Some(url("https://b.example/")?),
+                    private: false,
+                }
+            ][..]
+        )
+    );
+    assert_eq!(w.selected(), Some(b));
+    assert_eq!(w.life(b)?, Life::Active);
+    assert!(w.tab(b)?.surface.is_some());
+    assert!(w.tab(b)?.loading);
+    assert_eq!(w.life(a)?, Life::Background);
+    // The refusal is still reported.
+    let errors = w.engine.last_effect_errors();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0].code, ErrorCode::WebEngine);
+
+    // A web engine that refuses the fresh view too: no loop, the tab stays asleep.
+    w.ui("tab.select", json!({ "id": a.0 }))?;
+    w.clock.set(2 * SLEEP_AFTER);
+    w.internal("tabs.tick", json!({}))?;
+    assert_eq!(w.life(b)?, Life::Sleeping);
+    w.web.refuse = Some(|e| matches!(e, Effect::RestoreView { .. } | Effect::CreateView { .. }));
+    let n = w.web.applied.len();
+    w.ui("tab.select", json!({ "id": b.0 }))?;
+    assert_eq!(w.web.applied.len() - n, 2);
+    assert_eq!(w.life(b)?, Life::Sleeping);
+    assert_eq!(w.engine.last_effect_errors().len(), 2);
     Ok(())
 }
 

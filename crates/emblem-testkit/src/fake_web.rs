@@ -41,6 +41,10 @@ pub struct FakeWeb {
     /// survives a web engine that crashes. The effect is recorded in `applied` first, as with
     /// `fail_next`.
     pub panic_next: bool,
+    /// When `Some`, every effect it says `true` for is refused (recorded in `applied` first),
+    /// until a test sets it back to `None`: a web engine that keeps saying no to one kind of
+    /// effect.
+    pub refuse: Option<fn(&Effect) -> bool>,
     /// The tabs that hold a live view now (see `live()`).
     pub live: BTreeSet<TabId>,
     /// The tabs a `CreateView` or `RestoreView` was made for while they still held a live view,
@@ -62,6 +66,7 @@ impl FakeWeb {
             next_surface: 1,
             fail_next: None,
             panic_next: false,
+            refuse: None,
             live: BTreeSet::new(),
             overwritten: Vec::new(),
         }
@@ -114,6 +119,9 @@ impl WebEngine for FakeWeb {
         }
         if let Some(err) = self.fail_next.take() {
             return Err(err);
+        }
+        if self.refuse.is_some_and(|refused| refused(e)) {
+            return Err(WebError::new("FakeWeb::refuse"));
         }
         Ok(match e {
             Effect::CreateView { tab, .. } => {
@@ -247,6 +255,21 @@ mod tests {
         assert_eq!(w.applied, [create(1)]);
         assert!(w.created.is_empty());
         assert_eq!(w.apply(&create(2)), Ok(Some(SurfaceId(1))));
+    }
+
+    #[test]
+    fn refuse_refuses_its_kind_until_cleared() {
+        let mut w = FakeWeb::new();
+        w.refuse = Some(|e| matches!(e, Effect::RestoreView { .. }));
+        let restore = Effect::RestoreView { tab: TabId(1) };
+        assert!(w.apply(&restore).is_err());
+        assert!(w.apply(&restore).is_err());
+        assert_eq!(w.apply(&create(2)), Ok(Some(SurfaceId(1))));
+        assert!(w.restored.is_empty());
+        assert_eq!(w.live(), [TabId(2)]);
+        w.refuse = None;
+        assert_eq!(w.apply(&restore), Ok(Some(SurfaceId(2))));
+        assert_eq!(w.applied.len(), 4);
     }
 
     #[test]

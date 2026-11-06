@@ -24,7 +24,9 @@
 //! 8. the pending replies the command registered are kept;
 //! 9. the effects, in order, through `WebEngine::apply`. The surface a `CreateView` or
 //!    `RestoreView` answers with goes into the tab as one more event, `Event::TabLife`; an effect
-//!    that starts a page load and was accepted marks the tab loading, `Event::TabLoading`.
+//!    that starts a page load and was accepted marks the tab loading, `Event::TabLoading`. A
+//!    `RestoreView` of the selected tab that the web engine refuses is followed by a
+//!    `CreateView` of its URL, so the tab on screen loads fresh instead of staying asleep.
 //!
 //! What `run` collected (events, effects, pendings, the advanced id generator) is applied only
 //! after it returned `Ok`: on an error or a panic all of it is dropped, so a failed command
@@ -300,9 +302,38 @@ impl Engine {
                     );
                 }
             }
-            Ok(Err(refused)) => self.effect_failed(effect, EngineError::from(refused), host),
-            Err(panicked) => self.effect_failed(effect, panicked, host),
+            Ok(Err(refused)) => {
+                self.effect_failed(effect, EngineError::from(refused), host);
+                self.restore_refused(effect, web, host);
+            }
+            Err(panicked) => {
+                self.effect_failed(effect, panicked, host);
+                self.restore_refused(effect, web, host);
+            }
         }
+    }
+
+    /// A `RestoreView` that did not happen leaves its tab `Sleeping`, with no view. When that tab
+    /// is the selected one it would sit on screen with nothing in it, so it loads its URL in a
+    /// fresh view instead (`CreateView`, which `run_effect` handles like any other: the surface
+    /// becomes `Event::TabLife`, so the state and the web engine still agree). Only once: a
+    /// refused `CreateView` is reported and the tab stays asleep.
+    fn restore_refused(&mut self, effect: &Effect, web: &mut dyn WebEngine, host: &mut dyn Host) {
+        let Effect::RestoreView { tab } = effect else {
+            return;
+        };
+        let Some(t) = self.state.strip.selected_tab().filter(|t| t.id == *tab) else {
+            return;
+        };
+        if t.life != Life::Sleeping {
+            return;
+        }
+        let fresh = Effect::CreateView {
+            tab: t.id,
+            url: t.url.clone(),
+            private: t.private,
+        };
+        self.run_effect(&fresh, web, host);
     }
 
     /// An effect did not happen (refused, or the web engine panicked): keep the error, and fail

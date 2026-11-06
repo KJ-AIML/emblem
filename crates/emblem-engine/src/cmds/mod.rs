@@ -139,7 +139,8 @@ pub(crate) fn visible_strip<'a>(ctx: &Ctx<'a>) -> Cow<'a, Strip> {
 
 /// What gives `tab` a web view again (`Transition::Wake`):
 /// - `Record`: a new view at its URL;
-/// - `Sleeping`: the view the web engine kept the state of (`RestoreView`);
+/// - `Sleeping`: the view the web engine kept the state of (`RestoreView`; if the web engine
+///   refuses it for the selected tab, the engine gives the tab a fresh view at its URL);
 /// - `Crashed`: a new view at its URL. A crashed tab has no view, in the state or in the web
 ///   engine (its view was destroyed with the crash), so the new one is clean; it takes the tab
 ///   back to `Active` and clears `reload_spent` (R5);
