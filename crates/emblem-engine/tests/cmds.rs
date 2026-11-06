@@ -1,16 +1,21 @@
-//! The tab, tabs, window and session commands (Task 13), through `Engine::execute` and
-//! `Engine::on_web_event` with the registry the app builds (`cmds::all()`) and the fakes of
-//! `emblem-testkit`. R1: only the selected tab and `Background` tabs hold web views. R4: the
-//! probe hides private tabs outside a test world. R5: at most one automatic reload after a crash.
+//! The tab, tabs, window and session commands (Task 13) and the field, history, Shield and page
+//! commands (Task 14), through `Engine::execute` and `Engine::on_web_event` with the registry the
+//! app builds (`cmds::all()`) and the fakes of `emblem-testkit`. R1: only the selected tab and
+//! `Background` tabs hold web views. R2: the field sends nothing. R4: the probe and the
+//! suggestions hide private tabs outside a test world, and a private visit is not recorded. R5:
+//! at most one automatic reload after a crash, and every wait has a timeout.
 
 use std::error::Error;
 use std::sync::Arc;
 
+use emblem_blueprint::{SearchEngine, Settings};
+use emblem_domain::shield::{content_rules_hash, rule_list_id};
 use emblem_domain::{BrowserState, Life, Tab, TabOrigin};
 use emblem_engine::{
-    Call, Effect, Engine, EngineError, Expect, Outcome, Registry, Surface, WebError, WebEvent, cmds,
+    Call, Effect, Engine, EngineError, Expect, Kind, Outcome, Registry, Surface, WebError,
+    WebEvent, cmds,
 };
-use emblem_primitives::{ErrorCode, SiteUrl, TabId};
+use emblem_primitives::{ErrorCode, Millis, ReplyId, SiteUrl, TabId};
 use emblem_store::Record;
 use emblem_testkit::{FakeClock, FakeHost, FakeWeb};
 use serde_json::{Value, json};
@@ -70,8 +75,9 @@ impl World {
     }
 
     /// The live-view invariant: the tabs the state says have a view are exactly the tabs the
-    /// web engine holds a live view for, and no view was ever made over one that was still
-    /// there. (An `Internal` error, so a test that expects another code fails too.)
+    /// web engine holds a live view for, no view was ever made over one that was still there,
+    /// and every tab whose life has a view has a surface while the others have none. (An
+    /// `Internal` error, so a test that expects another code fails too.)
     fn views_agree(&self) -> Result<(), EngineError> {
         let mut in_state = self.with_view();
         in_state.sort();
@@ -83,6 +89,21 @@ impl World {
                     "views disagree: state {in_state:?}, web engine {live:?}, made over a live view {:?}",
                     self.web.overwritten
                 ),
+            ));
+        }
+        // The surface says the same: a tab whose life has a view has one, and the others none.
+        let wrong: Vec<(TabId, Life, bool)> = self
+            .state()
+            .strip
+            .tabs
+            .iter()
+            .filter(|t| t.life.has_view() != t.surface.is_some())
+            .map(|t| (t.id, t.life, t.surface.is_some()))
+            .collect();
+        if !wrong.is_empty() {
+            return Err(EngineError::new(
+                ErrorCode::Internal,
+                format!("surface and life disagree (tab, life, has surface): {wrong:?}"),
             ));
         }
         Ok(())
@@ -98,6 +119,32 @@ impl World {
 
     fn internal(&mut self, id: &str, params: Value) -> Result<Value, EngineError> {
         self.exec(id, params, Call::internal())
+    }
+
+    /// A command that answers later: the reply id it returned. The views are checked like for
+    /// any other step.
+    fn pending(&mut self, id: &str, params: Value, call: Call) -> Result<ReplyId, EngineError> {
+        let out = self
+            .engine
+            .execute(id, params, call, &mut self.web, &mut self.host);
+        self.views_agree()?;
+        match out? {
+            Outcome::Pending(r) => Ok(r),
+            Outcome::Ready(v) => Err(EngineError::new(
+                ErrorCode::Internal,
+                format!("expected Pending, got Ready({v})"),
+            )),
+        }
+    }
+
+    /// What the host was told about `reply`: nothing yet, or one answer (a reply resolves once).
+    fn answers(&self, reply: ReplyId) -> Vec<&Result<Value, EngineError>> {
+        self.host
+            .replies
+            .iter()
+            .filter(|(r, _)| *r == reply)
+            .map(|(_, v)| v)
+            .collect()
     }
 
     fn web_event(&mut self, e: WebEvent) -> Result<(), EngineError> {
@@ -1243,9 +1290,1060 @@ fn closing_a_tab_drops_what_the_web_engine_keeps() -> Res<()> {
     Ok(())
 }
 
+// ---- Task 14: field, history, Shield and page commands -----------------------------------------
+
+/// The script that `page.text` runs in the page's isolated world.
+const PAGE_TEXT_SCRIPT: &str = "document.body ? document.body.innerText : ''";
+
+/// A state in the real world with `url` in the history, as a person who has visited it.
+fn visited(urls: &[(&str, &str)]) -> Res<BrowserState> {
+    let mut state = BrowserState::default();
+    for (u, title) in urls {
+        state.history.record(&url(u)?, title, Millis(1_000));
+    }
+    Ok(state)
+}
+
+/// The kinds of the suggestions in the answer of `field.suggest`, in order.
+fn kinds(answer: &Value) -> Res<Vec<String>> {
+    answer
+        .as_array()
+        .ok_or("not an array")?
+        .iter()
+        .map(|s| Ok(s["type"].as_str().ok_or("no type")?.to_owned()))
+        .collect()
+}
+
+#[test]
+fn suggest_has_no_effects() -> Res<()> {
+    let mut w = World::with_state(visited(&[("https://example.com/docs", "Example docs")])?)?;
+    w.open(json!({ "url": "https://example.org/" }))?;
+    let applied = w.web.applied.len();
+    let persisted = w.host.persisted.len();
+    let replies = w.host.replies.len();
+    let tabs = w.ids();
+    let history = w.state().history.clone();
+
+    for call in [Call::ui(), Call::script()] {
+        let out = w.exec("field.suggest", json!({ "text": "exam" }), call)?;
+        // A page from the history, the open tab, and the search line, last.
+        assert_eq!(kinds(&out)?, ["openTab", "url", "search"], "{out}");
+        assert_eq!(out[1]["url"], json!("https://example.com/docs"));
+        assert_eq!(out[1]["title"], json!("Example docs"));
+        assert_eq!(out[2]["query"], json!("exam"));
+    }
+    // R2: nothing was sent, nothing was written, nothing changed.
+    assert_eq!(w.web.applied.len(), applied);
+    assert_eq!(w.host.persisted.len(), persisted);
+    assert_eq!(w.host.replies.len(), replies);
+    assert_eq!(w.ids(), tabs);
+    assert_eq!(w.state().history, history);
+    // And it is a query: the engine itself refuses one that emits.
+    let registry = Registry::build(cmds::all())?;
+    let spec = registry.get("field.suggest").ok_or("no field.suggest")?;
+    assert_eq!(spec.kind(), Kind::Query);
+    // Nothing typed, nothing suggested.
+    assert_eq!(w.ui("field.suggest", json!({ "text": "  " }))?, json!([]));
+    Ok(())
+}
+
+#[test]
+fn suggest_script_hides_private_tabs() -> Res<()> {
+    for (world_is_test, script_sees_it) in [(false, false), (true, true)] {
+        let mut w = World::with_state(BrowserState {
+            world_is_test,
+            ..BrowserState::default()
+        })?;
+        w.open(json!({ "url": "https://plain.example/" }))?;
+        let p = w.open(json!({ "url": "https://private-marker.example/", "private": true }))?;
+
+        // The window sees its own private tab, whatever the world.
+        let ui = w.ui("field.suggest", json!({ "text": "private-marker" }))?;
+        assert_eq!(kinds(&ui)?, ["openTab", "search"], "{ui}");
+        assert_eq!(ui[0]["id"], json!(p.0));
+
+        let script = w.script("field.suggest", json!({ "text": "private-marker" }))?;
+        if script_sees_it {
+            assert_eq!(kinds(&script)?, ["openTab", "search"], "{script}");
+        } else {
+            // R4: the script surface is told nothing of the private tab; only the search line is
+            // left, which is the text the caller typed.
+            assert_eq!(kinds(&script)?, ["search"], "{script}");
+            assert!(!script.to_string().contains("private-marker.example"));
+        }
+        // A normal tab is suggested to both.
+        let plain = w.script("field.suggest", json!({ "text": "plain" }))?;
+        assert_eq!(kinds(&plain)?, ["openTab", "search"]);
+    }
+    Ok(())
+}
+
+#[test]
+fn submit_search_uses_engine() -> Res<()> {
+    let mut w = World::with_state(BrowserState {
+        settings: Settings {
+            search_engine: SearchEngine::Kagi,
+            ..Settings::default()
+        },
+        ..BrowserState::default()
+    })?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    let out = w.ui(
+        "field.submit",
+        json!({ "text": "  rust lifetimes & borrows " }),
+    )?;
+    assert_eq!(out["id"], json!(a.0));
+    assert_eq!(out["intent"], json!("search"));
+    // The settings' engine, the trimmed text, the selected tab navigated (no new tab).
+    let want = url(&SearchEngine::Kagi.query_url("rust lifetimes & borrows"))?;
+    assert_eq!(
+        want.as_str(),
+        "https://kagi.com/search?q=rust+lifetimes+%26+borrows"
+    );
+    assert_eq!(w.tab(a)?.url, Some(want.clone()));
+    assert_eq!(
+        w.web.applied.last(),
+        Some(&Effect::Navigate { tab: a, url: want })
+    );
+    assert_eq!(w.ids(), [a.0]);
+
+    // The default engine is DuckDuckGo.
+    let mut d = World::new()?;
+    let b = d.open(json!({ "url": "https://b.example/" }))?;
+    d.ui("field.submit", json!({ "text": "weather" }))?;
+    assert_eq!(
+        d.tab(b)?.url,
+        Some(url("https://duckduckgo.com/?q=weather")?)
+    );
+    Ok(())
+}
+
+#[test]
+fn submit_go_strips_click_ids_and_navigates_the_selected_tab() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    let out = w.ui(
+        "field.submit",
+        json!({ "text": "shop.com/p?id=7&gclid=abc&fbclid=x" }),
+    )?;
+    assert_eq!(out["intent"], json!("go"));
+    let clean = url("https://shop.com/p?id=7")?;
+    assert_eq!(w.tab(a)?.url, Some(clean.clone()));
+    assert_eq!(
+        w.web.applied.last(),
+        Some(&Effect::Navigate { tab: a, url: clean })
+    );
+    // Typed with a scheme, from the script surface: the same.
+    w.script(
+        "field.submit",
+        json!({ "text": "https://b.example/?utm_source=x&msclkid=1" }),
+    )?;
+    assert_eq!(w.tab(a)?.url, Some(url("https://b.example/?utm_source=x")?));
+    Ok(())
+}
+
+#[test]
+fn submit_private_opens_private_tab() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    let out = w.ui(
+        "field.submit",
+        json!({ "text": "example.com", "private": true }),
+    )?;
+    let p: TabId = serde_json::from_value(out["id"].clone())?;
+    assert_ne!(p, a);
+    assert!(w.tab(p)?.private);
+    assert_eq!(w.selected(), Some(p));
+    assert_eq!(
+        w.web.applied.last(),
+        Some(&Effect::CreateView {
+            tab: p,
+            url: Some(url("https://example.com/")?),
+            private: true
+        })
+    );
+    // The tab it was typed in is as it was.
+    assert_eq!(w.tab(a)?.url, Some(url("https://a.example/")?));
+    // R4: a private tab is not in the session the store keeps.
+    let Some(Record::Session(doc)) = w.host.persisted.last() else {
+        return Err("no session record".into());
+    };
+    assert_eq!(doc.tabs.len(), 1);
+
+    // A search from the private field is a private search tab.
+    let out = w.ui(
+        "field.submit",
+        json!({ "text": "weather", "private": true }),
+    )?;
+    let q: TabId = serde_json::from_value(out["id"].clone())?;
+    assert!(w.tab(q)?.private);
+    assert_eq!(
+        w.tab(q)?.url,
+        Some(url("https://duckduckgo.com/?q=weather")?)
+    );
+    Ok(())
+}
+
+#[test]
+fn submit_opens_a_tab_when_none_is_selected() -> Res<()> {
+    let mut w = World::new()?;
+    assert_eq!(w.selected(), None);
+    let out = w.ui(
+        "field.submit",
+        json!({ "text": "https://example.com/?gclid=1" }),
+    )?;
+    let id: TabId = serde_json::from_value(out["id"].clone())?;
+    assert_eq!(w.selected(), Some(id));
+    assert!(!w.tab(id)?.private);
+    assert_eq!(w.tab(id)?.url, Some(url("https://example.com/")?));
+    assert_eq!(w.life(id)?, Life::Active);
+    Ok(())
+}
+
+#[test]
+fn submit_navigates_a_selected_tab_that_has_no_view() -> Res<()> {
+    // The same path as `tab.navigate`: a crashed selected tab gets a new view at the page.
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    w.crash(a)?;
+    w.crash(a)?;
+    assert_eq!(
+        w.life(a)?,
+        Life::Crashed {
+            auto_reloaded: true
+        }
+    );
+    w.ui("field.submit", json!({ "text": "https://b.example/" }))?;
+    assert_eq!(
+        w.web.applied.last(),
+        Some(&Effect::CreateView {
+            tab: a,
+            url: Some(url("https://b.example/")?),
+            private: false
+        })
+    );
+    assert_eq!(w.life(a)?, Life::Active);
+    Ok(())
+}
+
+#[test]
+fn submit_with_nothing_typed_is_bad_params() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    let applied = w.web.applied.len();
+    for text in ["", "   ", "\t\n"] {
+        assert_eq!(
+            code(w.ui("field.submit", json!({ "text": text })))?,
+            ErrorCode::BadParams,
+            "{text:?}"
+        );
+    }
+    assert_eq!(w.web.applied.len(), applied);
+    assert_eq!(w.ids(), [a.0]);
+    Ok(())
+}
+
+#[test]
+fn focus_is_a_window_command_that_asks_for_the_focus() -> Res<()> {
+    let mut w = World::new()?;
+    w.ui("field.focus", json!({}))?;
+    assert_eq!(w.web.applied, [Effect::FocusField]);
+    assert_eq!(
+        code(w.script("field.focus", json!({})))?,
+        ErrorCode::SurfaceDenied
+    );
+    Ok(())
+}
+
+#[test]
+fn visit_recorded_for_normal_tab_only() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    let p = w.open(json!({ "url": "https://p.example/", "private": true }))?;
+    let b = {
+        let out = w.script("tab.new", json!({ "url": "https://bench.example/" }))?;
+        serde_json::from_value::<TabId>(out["id"].clone())?
+    };
+    assert_eq!(w.tab(b)?.origin, TabOrigin::Bench);
+    let visits = |w: &World| {
+        w.host
+            .persisted
+            .iter()
+            .filter(|r| matches!(r, Record::Visit { .. }))
+            .count()
+    };
+    assert_eq!(visits(&w), 0);
+
+    // A normal tab: the tab's title at that moment goes in with the page.
+    w.web_event(WebEvent::Title {
+        tab: a,
+        title: "A page".to_owned(),
+    })?;
+    let next = url("https://a.example/next?x=1#frag")?;
+    w.web_event(WebEvent::Committed {
+        tab: a,
+        url: next.clone(),
+    })?;
+    assert_eq!(w.tab(a)?.url, Some(next.clone()));
+    let entry = w.state().history.get(&next).ok_or("not in the history")?;
+    assert_eq!(
+        (entry.count, entry.title.as_str(), entry.last),
+        (1, "A page", Millis(0))
+    );
+    let Some(Record::Visit { key, entry }) = w.host.persisted.last() else {
+        return Err("no visit record".into());
+    };
+    assert_eq!(key, "https://a.example/next?x=1");
+    assert_eq!(entry.count, 1);
+    assert_eq!(visits(&w), 1);
+    // A second visit counts again, at the time of the event.
+    w.clock.advance(5_000);
+    w.web_event(WebEvent::Committed {
+        tab: a,
+        url: next.clone(),
+    })?;
+    let entry = w.state().history.get(&next).ok_or("not in the history")?;
+    assert_eq!((entry.count, entry.last), (2, Millis(5_000)));
+
+    // R4: a private tab and a bench tab keep nothing, in memory or on disk.
+    let before = w.state().history.clone();
+    let recorded = visits(&w);
+    for (tab, page) in [
+        (p, "https://p.example/secret"),
+        (b, "https://bench.example/x"),
+    ] {
+        let page = url(page)?;
+        w.web_event(WebEvent::Title {
+            tab,
+            title: "hidden".to_owned(),
+        })?;
+        w.web_event(WebEvent::Committed {
+            tab,
+            url: page.clone(),
+        })?;
+        assert_eq!(
+            w.tab(tab)?.url,
+            Some(page.clone()),
+            "the tab still follows its page"
+        );
+        assert!(w.state().history.get(&page).is_none());
+    }
+    assert_eq!(w.state().history, before);
+    assert_eq!(visits(&w), recorded);
+    let on_disk = format!("{:?}", w.host.persisted);
+    assert!(
+        !on_disk.contains("secret") && !on_disk.contains("bench.example"),
+        "{on_disk}"
+    );
+    Ok(())
+}
+
+#[test]
+fn visit_is_not_recorded_for_about_pages_or_unknown_tabs() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    let blank = url("about:blank")?;
+    w.web_event(WebEvent::Committed {
+        tab: a,
+        url: blank.clone(),
+    })?;
+    assert_eq!(w.tab(a)?.url, Some(blank));
+    assert!(w.state().history.is_empty());
+    w.web_event(WebEvent::Committed {
+        tab: TabId(99),
+        url: url("https://ghost.example/")?,
+    })?;
+    assert!(w.state().history.is_empty());
+    assert!(
+        !w.host
+            .persisted
+            .iter()
+            .any(|r| matches!(r, Record::Visit { .. }))
+    );
+    Ok(())
+}
+
+/// The last `InstallRules` the web engine got, parsed.
+fn installed(w: &World) -> Res<(Vec<Value>, [u8; 32], String)> {
+    let Some(Effect::InstallRules { json, hash }) = w.web.applied.last() else {
+        return Err(format!("last effect: {:?}", w.web.applied.last()).into());
+    };
+    let rules: Vec<Value> = serde_json::from_str(json)?;
+    Ok((rules, *hash, json.clone()))
+}
+
+#[test]
+fn shield_pause_reinstalls_rules_with_ignore() -> Res<()> {
+    let mut w = World::new()?;
+    w.open(json!({ "url": "https://a.example/" }))?;
+
+    // Normalised: lower case, one trailing dot dropped.
+    w.ui(
+        "shield.pause",
+        json!({ "host": "Example.COM.", "paused": true }),
+    )?;
+    let hosts = &w.state().settings.shield_paused_hosts;
+    assert_eq!(
+        hosts.iter().map(String::as_str).collect::<Vec<_>>(),
+        ["example.com"]
+    );
+    // The pause is a settings change, so it is saved.
+    let Some(Record::Settings(saved)) = w.host.persisted.last() else {
+        return Err("no settings record".into());
+    };
+    assert!(saved.shield_paused_hosts.contains("example.com"));
+
+    let (rules, hash, json) = installed(&w)?;
+    let last = rules.last().ok_or("no rules")?;
+    assert_eq!(last["action"]["type"], json!("ignore-previous-rules"));
+    assert!(
+        last["trigger"]["if-top-url"][0]
+            .as_str()
+            .ok_or("no if-top-url")?
+            .contains("example\\.com")
+    );
+    // The hash names this JSON, and the list's id is built from it.
+    assert_eq!(hash, content_rules_hash(&json));
+    let paused_id = rule_list_id(&hash);
+    assert!(
+        paused_id.starts_with("emblem-shield-v1-") && paused_id.len() == 33,
+        "{paused_id}"
+    );
+    assert_eq!(w.web.rules_installed, 1);
+
+    // Lifting the pause installs the list without the ignore rule, under another name.
+    w.ui(
+        "shield.pause",
+        json!({ "host": "example.com", "paused": false }),
+    )?;
+    assert!(w.state().settings.shield_paused_hosts.is_empty());
+    let (rules, hash2, _) = installed(&w)?;
+    assert!(
+        rules
+            .iter()
+            .all(|r| r["action"]["type"] != "ignore-previous-rules")
+    );
+    assert_ne!(rule_list_id(&hash2), paused_id);
+    assert_eq!(w.web.rules_installed, 2);
+    assert_eq!(w.web.rules_removed, 0);
+
+    // Pausing twice is not an error.
+    w.ui(
+        "shield.pause",
+        json!({ "host": "example.com", "paused": true }),
+    )?;
+    w.ui(
+        "shield.pause",
+        json!({ "host": "example.com", "paused": true }),
+    )?;
+    assert_eq!(w.state().settings.shield_paused_hosts.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn shield_pause_refuses_a_host_that_is_not_one() -> Res<()> {
+    let mut w = World::new()?;
+    w.open(json!({ "url": "https://a.example/" }))?;
+    for host in [
+        "",
+        "  ",
+        ".",
+        "a b",
+        "https://a.example",
+        "a.example/x",
+        "[::1]",
+    ] {
+        assert_eq!(
+            code(w.ui("shield.pause", json!({ "host": host, "paused": true })))?,
+            ErrorCode::BadParams,
+            "{host:?}"
+        );
+    }
+    assert!(w.state().settings.shield_paused_hosts.is_empty());
+    assert_eq!(w.web.rules_installed, 0);
+    // It is for the window only.
+    assert_eq!(
+        code(w.script(
+            "shield.pause",
+            json!({ "host": "a.example", "paused": true })
+        ))?,
+        ErrorCode::SurfaceDenied
+    );
+    Ok(())
+}
+
+#[test]
+fn pause_refused_from_private_tab() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    let p = w.open(json!({ "url": "https://p.example/", "private": true }))?;
+    assert_eq!(w.selected(), Some(p));
+    let applied = w.web.applied.len();
+    let persisted = w.host.persisted.len();
+
+    // The paused host would be saved with the settings: a trace of the private tab.
+    let e = w
+        .ui(
+            "shield.pause",
+            json!({ "host": "p.example", "paused": true }),
+        )
+        .err()
+        .ok_or("expected an error")?;
+    assert_eq!(e.code, ErrorCode::Unavailable);
+    assert!(e.message.contains("not from a private tab"), "{e}");
+    assert!(w.state().settings.shield_paused_hosts.is_empty());
+    assert_eq!(w.web.applied.len(), applied);
+    assert_eq!(w.host.persisted.len(), persisted);
+    // Lifting a pause is refused too: the same tab, the same settings.
+    assert_eq!(
+        code(w.ui(
+            "shield.pause",
+            json!({ "host": "p.example", "paused": false })
+        ))?,
+        ErrorCode::Unavailable
+    );
+
+    // From a normal tab it works.
+    w.ui("tab.select", json!({ "id": a.0 }))?;
+    w.ui(
+        "shield.pause",
+        json!({ "host": "a.example", "paused": true }),
+    )?;
+    assert!(w.state().settings.shield_paused_hosts.contains("a.example"));
+    Ok(())
+}
+
+#[test]
+fn shield_install_builds_the_rules_from_the_default_list_and_the_paused_hosts() -> Res<()> {
+    let mut state = BrowserState::default();
+    state
+        .settings
+        .shield_paused_hosts
+        .insert("paused.example".to_owned());
+    let mut w = World::with_state(state)?;
+    w.internal("shield.install", json!({}))?;
+    let (rules, hash, json) = installed(&w)?;
+    let blocks = rules
+        .iter()
+        .filter(|r| r["action"]["type"] == "block")
+        .count();
+    assert!(blocks >= 40, "{blocks} block rules");
+    let last = rules.last().ok_or("no rules")?;
+    assert_eq!(last["action"]["type"], json!("ignore-previous-rules"));
+    assert_eq!(hash, content_rules_hash(&json));
+    assert_eq!(w.web.rules_installed, 1);
+    // At launch only: no outside caller reaches it.
+    for call in [Call::ui(), Call::script()] {
+        assert_eq!(
+            code(w.exec("shield.install", json!({}), call))?,
+            ErrorCode::SurfaceDenied
+        );
+    }
+    // It changes nothing in the state and writes nothing.
+    assert!(w.host.persisted.is_empty());
+    Ok(())
+}
+
+#[test]
+fn shield_off_removes_rules() -> Res<()> {
+    let mut w = World::with_state(BrowserState {
+        settings: Settings {
+            shield: false,
+            ..Settings::default()
+        },
+        ..BrowserState::default()
+    })?;
+    w.open(json!({ "url": "https://a.example/" }))?;
+    // At launch with the Shield off: nothing is compiled, whatever is installed is removed. (WebKit
+    // refuses a list with no rules, so `[]` is never sent.)
+    w.internal("shield.install", json!({}))?;
+    assert_eq!(w.web.applied.last(), Some(&Effect::RemoveRules));
+    assert_eq!(w.web.rules_removed, 1);
+    // Pausing a host while it is off keeps the setting and also removes: there is nothing to pause.
+    w.ui(
+        "shield.pause",
+        json!({ "host": "example.com", "paused": true }),
+    )?;
+    assert_eq!(w.web.applied.last(), Some(&Effect::RemoveRules));
+    assert!(
+        w.state()
+            .settings
+            .shield_paused_hosts
+            .contains("example.com")
+    );
+    assert_eq!(w.web.rules_removed, 2);
+    assert_eq!(w.web.rules_installed, 0);
+    assert!(
+        !w.web
+            .applied
+            .iter()
+            .any(|e| matches!(e, Effect::InstallRules { .. })),
+        "{:?}",
+        w.web.applied
+    );
+    Ok(())
+}
+
+#[test]
+fn page_text_resolves_from_eval_result() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    let reply = w.pending("page.text", json!({ "id": a.0 }), Call::script())?;
+    // The script runs in the page, and a timer bounds the wait: one reply id for both.
+    let n = w.web.applied.len();
+    assert_eq!(
+        w.web.applied.get(n - 2..),
+        Some(
+            &[
+                Effect::Eval {
+                    tab: a,
+                    script: PAGE_TEXT_SCRIPT.to_owned(),
+                    reply
+                },
+                Effect::Timer {
+                    after_ms: 10_000,
+                    reply
+                },
+            ][..]
+        )
+    );
+    assert!(w.answers(reply).is_empty(), "not answered yet");
+
+    w.web_event(WebEvent::EvalResult {
+        reply,
+        value: Ok("Hello, page".to_owned()),
+    })?;
+    assert_eq!(w.answers(reply), [&Ok(json!("Hello, page"))]);
+    // The timer comes later and finds nothing waiting: the first answer won.
+    w.web_event(WebEvent::TimerFired { reply })?;
+    assert_eq!(w.answers(reply).len(), 1);
+
+    // A page that cannot run it is a web engine error.
+    let reply = w.pending("page.text", json!({ "id": a.0 }), Call::script())?;
+    w.web_event(WebEvent::EvalResult {
+        reply,
+        value: Err("TypeError".to_owned()),
+    })?;
+    let [Err(e)] = w.answers(reply)[..] else {
+        return Err("expected one error".into());
+    };
+    assert_eq!(e.code, ErrorCode::WebEngine);
+    Ok(())
+}
+
+#[test]
+fn page_text_times_out() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    let reply = w.pending("page.text", json!({ "id": a.0 }), Call::script())?;
+    w.web_event(WebEvent::TimerFired { reply })?;
+    let [Err(e)] = w.answers(reply)[..] else {
+        return Err("expected one error".into());
+    };
+    assert_eq!(e.code, ErrorCode::Timeout);
+    // The page answers too late: ignored.
+    w.web_event(WebEvent::EvalResult {
+        reply,
+        value: Ok("late".to_owned()),
+    })?;
+    assert_eq!(w.answers(reply).len(), 1);
+    Ok(())
+}
+
+/// `page.text` and `page.screenshot` of a tab with no view answer `Unavailable` at once.
+fn assert_unavailable_page_commands(w: &mut World, tab: TabId) -> Res<()> {
+    for (id, params) in [
+        ("page.text", json!({ "id": tab.0 })),
+        (
+            "page.screenshot",
+            json!({ "id": tab.0, "path": "/tmp/emblem-test-shot.png" }),
+        ),
+    ] {
+        assert_eq!(
+            code(w.script(id, params))?,
+            ErrorCode::Unavailable,
+            "{id} {tab:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn page_text_on_sleeping_tab_unavailable() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    let b = w.open(json!({ "url": "https://b.example/", "background": true }))?;
+    let c = w.open(json!({ "url": "https://c.example/", "background": true }))?;
+    // C crashes off screen, then the tick puts B to sleep (a crashed tab is never put to sleep).
+    w.crash(c)?;
+    assert_eq!(
+        w.life(c)?,
+        Life::Crashed {
+            auto_reloaded: false
+        }
+    );
+    w.clock.set(SLEEP_AFTER);
+    w.internal("tabs.tick", json!({}))?;
+    assert_eq!(w.life(b)?, Life::Sleeping);
+    assert_eq!(
+        w.life(c)?,
+        Life::Crashed {
+            auto_reloaded: false
+        }
+    );
+    let applied = w.web.applied.len();
+
+    // No view, no page to read: at once, nothing waits and nothing is sent.
+    for tab in [b, c] {
+        assert_unavailable_page_commands(&mut w, tab)?;
+    }
+    assert_eq!(w.web.applied.len(), applied);
+    // A restored tab that was never opened is a record: no view either.
+    let mut r = World::new()?;
+    let urls = pages(2);
+    r.restore(&unpinned(&urls), Some(0))?;
+    assert_eq!(r.life(TabId(2))?, Life::Record);
+    assert_unavailable_page_commands(&mut r, TabId(2))?;
+    assert_eq!(
+        r.count(|e| matches!(e, Effect::Eval { .. } | Effect::Screenshot { .. })),
+        0
+    );
+    // A tab that does not exist is not found.
+    assert_eq!(
+        code(w.script("page.text", json!({ "id": 99 })))?,
+        ErrorCode::NotFound
+    );
+    // The tab with a view works.
+    w.pending("page.text", json!({ "id": a.0 }), Call::script())?;
+    Ok(())
+}
+
+#[test]
+fn page_commands_on_a_private_tab_are_not_found_in_a_real_world() -> Res<()> {
+    for (world_is_test, allowed) in [(false, false), (true, true)] {
+        let mut w = World::with_state(BrowserState {
+            world_is_test,
+            ..BrowserState::default()
+        })?;
+        let p = w.open(json!({ "url": "https://p.example/", "private": true }))?;
+        let text = w.pending("page.text", json!({ "id": p.0 }), Call::script());
+        let shot = w.pending(
+            "page.screenshot",
+            json!({ "id": p.0, "path": "/tmp/emblem-test-shot.png" }),
+            Call::script(),
+        );
+        let wait = w.pending(
+            "tab.wait",
+            json!({ "id": p.0, "timeout_ms": 1000 }),
+            Call::script(),
+        );
+        if allowed {
+            text?;
+            shot?;
+            wait?;
+        } else {
+            // R4: the script surface cannot read a private page, and is not told it exists.
+            for r in [text, shot, wait] {
+                assert_eq!(r.err().map(|e| e.code), Some(ErrorCode::NotFound));
+            }
+            assert!(
+                !w.web
+                    .applied
+                    .iter()
+                    .any(|e| matches!(e, Effect::Eval { .. } | Effect::Screenshot { .. }))
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn page_screenshot_resolves_on_done_or_times_out() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    let reply = w.pending(
+        "page.screenshot",
+        json!({ "id": a.0, "path": "/tmp/emblem-test-shot.png" }),
+        Call::script(),
+    )?;
+    let n = w.web.applied.len();
+    assert_eq!(
+        w.web.applied.get(n - 2..),
+        Some(
+            &[
+                Effect::Screenshot {
+                    tab: a,
+                    path: "/tmp/emblem-test-shot.png".into(),
+                    reply
+                },
+                Effect::Timer {
+                    after_ms: 10_000,
+                    reply
+                },
+            ][..]
+        )
+    );
+    w.web_event(WebEvent::ScreenshotDone { reply, ok: true })?;
+    assert_eq!(w.answers(reply), [&Ok(Value::Null)]);
+    w.web_event(WebEvent::TimerFired { reply })?;
+    assert_eq!(w.answers(reply).len(), 1);
+
+    // A failed picture is a web engine error; a silent page is a timeout.
+    let failed = w.pending(
+        "page.screenshot",
+        json!({ "id": a.0, "path": "/tmp/emblem-test-shot.png" }),
+        Call::script(),
+    )?;
+    w.web_event(WebEvent::ScreenshotDone {
+        reply: failed,
+        ok: false,
+    })?;
+    assert_eq!(
+        w.answers(failed)
+            .first()
+            .map(|r| r.as_ref().err().map(|e| e.code)),
+        Some(Some(ErrorCode::WebEngine))
+    );
+    let silent = w.pending(
+        "page.screenshot",
+        json!({ "id": a.0, "path": "/tmp/emblem-test-shot.png" }),
+        Call::script(),
+    )?;
+    w.web_event(WebEvent::TimerFired { reply: silent })?;
+    assert_eq!(
+        w.answers(silent)
+            .first()
+            .map(|r| r.as_ref().err().map(|e| e.code)),
+        Some(Some(ErrorCode::Timeout))
+    );
+
+    // Closing the tab fails a wait that is still open (`Wait::Eval` covers screenshots too).
+    let open = w.pending(
+        "page.screenshot",
+        json!({ "id": a.0, "path": "/tmp/emblem-test-shot.png" }),
+        Call::script(),
+    )?;
+    w.ui("tab.close", json!({ "id": a.0 }))?;
+    assert_eq!(
+        w.answers(open)
+            .first()
+            .map(|r| r.as_ref().err().map(|e| e.code)),
+        Some(Some(ErrorCode::NotFound))
+    );
+    Ok(())
+}
+
+#[test]
+fn page_screenshot_wants_a_plain_absolute_path() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    for path in [
+        "",
+        "shot.png",
+        "./shot.png",
+        "/tmp/../etc/x.png",
+        "/tmp/a\u{0}b.png",
+    ] {
+        assert_eq!(
+            code(w.script("page.screenshot", json!({ "id": a.0, "path": path })))?,
+            ErrorCode::BadParams,
+            "{path:?}"
+        );
+    }
+    assert!(
+        !w.web
+            .applied
+            .iter()
+            .any(|e| matches!(e, Effect::Screenshot { .. }))
+    );
+    Ok(())
+}
+
+#[test]
+fn wait_times_out() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    let reply = w.pending(
+        "tab.wait",
+        json!({ "id": a.0, "timeout_ms": 2500 }),
+        Call::script(),
+    )?;
+    assert_eq!(
+        w.web.applied.last(),
+        Some(&Effect::Timer {
+            after_ms: 2500,
+            reply
+        })
+    );
+    assert!(w.answers(reply).is_empty());
+    w.web_event(WebEvent::TimerFired { reply })?;
+    let [Err(e)] = w.answers(reply)[..] else {
+        return Err("expected one error".into());
+    };
+    assert_eq!(e.code, ErrorCode::Timeout);
+    // The load comes after the timeout: the first answer won.
+    w.web_event(WebEvent::LoadFinished { tab: a })?;
+    assert_eq!(w.answers(reply).len(), 1);
+    Ok(())
+}
+
+#[test]
+fn wait_resolves_on_load_finished() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    let b = w.open(json!({ "url": "https://b.example/", "background": true }))?;
+    let reply = w.pending(
+        "tab.wait",
+        json!({ "id": a.0, "timeout_ms": 60_000 }),
+        Call::script(),
+    )?;
+    // Another tab's load is not this one's.
+    w.web_event(WebEvent::LoadFinished { tab: b })?;
+    assert!(w.answers(reply).is_empty());
+    w.web_event(WebEvent::LoadFinished { tab: a })?;
+    assert_eq!(w.answers(reply), [&Ok(Value::Null)]);
+    // The timer that bounded it fires later: nothing more is said.
+    w.web_event(WebEvent::TimerFired { reply })?;
+    assert_eq!(w.answers(reply).len(), 1);
+
+    // A tab closed while waited for ends the wait (the engine's rule for `Wait::Loaded`).
+    let reply = w.pending(
+        "tab.wait",
+        json!({ "id": b.0, "timeout_ms": 60_000 }),
+        Call::script(),
+    )?;
+    w.ui("tab.close", json!({ "id": b.0 }))?;
+    let [Err(e)] = w.answers(reply)[..] else {
+        return Err("expected one error".into());
+    };
+    assert_eq!(e.code, ErrorCode::NotFound);
+    Ok(())
+}
+
+#[test]
+fn wait_needs_a_tab_and_a_bounded_timeout() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    assert_eq!(
+        code(w.script("tab.wait", json!({ "id": 99, "timeout_ms": 1000 })))?,
+        ErrorCode::NotFound
+    );
+    // Every wait has a timeout: none is 0, and none is so long that it is no timeout at all.
+    for timeout_ms in [
+        json!(0),
+        json!(600_001),
+        json!(u64::MAX),
+        json!(-1),
+        json!("soon"),
+    ] {
+        assert_eq!(
+            code(w.script("tab.wait", json!({ "id": a.0, "timeout_ms": timeout_ms })))?,
+            ErrorCode::BadParams,
+            "{timeout_ms}"
+        );
+    }
+    assert_eq!(
+        code(w.script("tab.wait", json!({ "id": a.0 })))?,
+        ErrorCode::BadParams
+    );
+    w.pending(
+        "tab.wait",
+        json!({ "id": a.0, "timeout_ms": 600_000 }),
+        Call::script(),
+    )?;
+    // A tab with no view yet may be waited for: it loads when it is selected.
+    let urls = pages(2);
+    let mut r = World::new()?;
+    r.restore(&unpinned(&urls), Some(0))?;
+    r.pending(
+        "tab.wait",
+        json!({ "id": 2, "timeout_ms": 1000 }),
+        Call::script(),
+    )?;
+    // It is for scripts only.
+    assert_eq!(
+        code(w.ui("tab.wait", json!({ "id": a.0, "timeout_ms": 1000 })))?,
+        ErrorCode::SurfaceDenied
+    );
+    Ok(())
+}
+
+#[test]
+fn a_crash_ends_the_waits_on_that_tab() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    let text = w.pending("page.text", json!({ "id": a.0 }), Call::script())?;
+    let wait = w.pending(
+        "tab.wait",
+        json!({ "id": a.0, "timeout_ms": 5000 }),
+        Call::script(),
+    )?;
+    w.crash(a)?;
+    for reply in [text, wait] {
+        let [Err(e)] = w.answers(reply)[..] else {
+            return Err("expected one error".into());
+        };
+        assert_eq!(e.code, ErrorCode::WebEngine);
+    }
+    Ok(())
+}
+
+#[test]
+fn navigate_unselected_sleeping_tab_loads_new_url_on_wake() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    let b = w.open(json!({ "url": "https://b.example/", "background": true }))?;
+    w.clock.set(SLEEP_AFTER);
+    w.internal("tabs.tick", json!({}))?;
+    assert_eq!(w.life(b)?, Life::Sleeping);
+    assert_eq!(w.selected(), Some(a));
+
+    // The kept state is of the old page: it is forgotten, and the tab is a record at the new URL.
+    w.ui(
+        "tab.navigate",
+        json!({ "id": b.0, "url": "https://c.example/?gclid=1" }),
+    )?;
+    let c = url("https://c.example/")?;
+    assert_eq!(w.tab(b)?.url, Some(c.clone()));
+    assert_eq!(w.life(b)?, Life::Record);
+    assert_eq!(w.tab(b)?.surface, None);
+    assert_eq!(
+        w.web.applied.last(),
+        Some(&Effect::DestroyView {
+            tab: b,
+            snapshot: false
+        })
+    );
+    assert!(
+        !w.web
+            .applied
+            .iter()
+            .any(|e| matches!(e, Effect::Navigate { .. }))
+    );
+
+    // The next wake loads the new page, with a view of its own (not the old one's kept state).
+    let restored = w.web.restored.len();
+    w.ui("tab.select", json!({ "id": b.0 }))?;
+    assert_eq!(
+        w.web.applied.last(),
+        Some(&Effect::CreateView {
+            tab: b,
+            url: Some(c),
+            private: false
+        })
+    );
+    assert_eq!(
+        w.web.restored.len(),
+        restored,
+        "no RestoreView of the old page"
+    );
+    assert_eq!(w.life(b)?, Life::Active);
+    Ok(())
+}
+
 // ---- the registry -----------------------------------------------------------------------------
 
-/// The commands Task 13 promises, with the surfaces each one is on.
+/// The commands of Tasks 13 and 14, with the surfaces each one is on.
 const EXPECTED: &[(&str, &[Surface])] = &[
     ("tab.new", &[Surface::Ui, Surface::Script]),
     ("tab.newPrivate", &[Surface::Ui, Surface::Script]),
@@ -1269,6 +2367,15 @@ const EXPECTED: &[(&str, &[Surface])] = &[
     ("window.toggleTabsPosition", &[Surface::Ui]),
     ("window.probe", &[Surface::Script]),
     ("session.restore", &[Surface::Internal]),
+    // Task 14.
+    ("field.focus", &[Surface::Ui]),
+    ("field.suggest", &[Surface::Ui, Surface::Script]),
+    ("field.submit", &[Surface::Ui, Surface::Script]),
+    ("shield.pause", &[Surface::Ui]),
+    ("shield.install", &[Surface::Internal]),
+    ("page.text", &[Surface::Script]),
+    ("page.screenshot", &[Surface::Script]),
+    ("tab.wait", &[Surface::Script]),
 ];
 
 #[test]

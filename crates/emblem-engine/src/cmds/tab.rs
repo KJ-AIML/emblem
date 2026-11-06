@@ -57,7 +57,12 @@ pub(crate) struct Opened {
 /// tab, or a `Background` one: R1 lets both hold a view). Its `last_used` is now, so a tab opened
 /// in the background does not sleep at the next tick. From the script surface it is a bench tab
 /// and is never selected, whatever `background` says.
-fn open_tab(ctx: &mut Ctx<'_>, url: Option<SiteUrl>, private: bool, background: bool) -> Opened {
+pub(super) fn open_tab(
+    ctx: &mut Ctx<'_>,
+    url: Option<SiteUrl>,
+    private: bool,
+    background: bool,
+) -> Opened {
     let bench = ctx.surface() == Surface::Script;
     let id = ctx.next_tab_id();
     let mut tab = Tab::new(id, ctx.now());
@@ -485,11 +490,10 @@ pub(crate) struct NavigateParams {
     pub url: String,
 }
 
-/// `tab.navigate {id?, url}`: the URL loses its click IDs first (`clean_link`). A tab with a view
-/// loads it (`Effect::Navigate`). A tab without one (a record, a sleeping or crashed page) only
-/// takes the new URL, which it loads when it is woken; except the selected tab, which is woken
-/// at once: a sleeping one is restored (`RestoreView`) and then loads the URL, a record or a
-/// crashed one gets a new view at the URL.
+/// `tab.navigate {id?, url}`: the URL loses its click IDs first (`clean_link`), then the tab takes
+/// it as `navigate_tab` says: a tab with a view loads it, the selected tab without one is woken
+/// at once, and any other tab without a view loads it when it is woken (a sleeping one forgets
+/// the page it kept).
 pub(crate) struct TabNavigate;
 
 impl Command for TabNavigate {
@@ -530,25 +534,49 @@ impl Command for TabNavigate {
     fn run(ctx: &mut Ctx<'_>, p: NavigateParams) -> Result<Outcome<()>, CmdError> {
         let url = clean_url(&p.url)?;
         let tab = target(ctx, p.id)?;
-        let selected = ctx.state().strip.selected == Some(tab.id);
-        ctx.emit(Event::TabNavigated {
-            id: tab.id,
-            url: url.clone(),
-        });
-        if tab.life.has_view() {
-            ctx.effect(Effect::Navigate { tab: tab.id, url });
-        } else if selected && tab.life == Life::Sleeping {
-            // Its kept state first (the back list), then the new page.
-            ctx.effect(Effect::RestoreView { tab: tab.id });
-            ctx.effect(Effect::Navigate { tab: tab.id, url });
-        } else if selected {
-            ctx.effect(Effect::CreateView {
-                tab: tab.id,
-                url: Some(url),
-                private: tab.private,
-            });
-        }
+        navigate_tab(ctx, tab, url);
         Ok(Outcome::Ready(()))
+    }
+}
+
+/// Gives `tab` the page `url` (already checked and clean): `tab.navigate` and `field.submit`.
+/// What it does depends on the tab's life:
+/// - a view (`Active`, `Background`): `Navigate`;
+/// - the selected tab without one: it is woken at once. A sleeping one is restored
+///   (`RestoreView`: its back list) and then loads the URL; a record or a crashed one gets a new
+///   view at the URL;
+/// - any other tab without a view only takes the URL, which it loads when it is woken. For a
+///   `Sleeping` one that needs more: its kept state is of the old page, and `RestoreView` would
+///   bring the old page back. So the state is forgotten (`DestroyView {snapshot: false}`) and the
+///   tab becomes a `Record` at the new URL, which the next wake loads with a `CreateView`.
+pub(super) fn navigate_tab(ctx: &mut Ctx<'_>, tab: &Tab, url: SiteUrl) {
+    let selected = ctx.state().strip.selected == Some(tab.id);
+    ctx.emit(Event::TabNavigated {
+        id: tab.id,
+        url: url.clone(),
+    });
+    if tab.life.has_view() {
+        ctx.effect(Effect::Navigate { tab: tab.id, url });
+    } else if selected && tab.life == Life::Sleeping {
+        // Its kept state first (the back list), then the new page.
+        ctx.effect(Effect::RestoreView { tab: tab.id });
+        ctx.effect(Effect::Navigate { tab: tab.id, url });
+    } else if selected {
+        ctx.effect(Effect::CreateView {
+            tab: tab.id,
+            url: Some(url),
+            private: tab.private,
+        });
+    } else if tab.life == Life::Sleeping {
+        ctx.emit(Event::TabLife {
+            id: tab.id,
+            life: Life::Record,
+            surface: None,
+        });
+        ctx.effect(Effect::DestroyView {
+            tab: tab.id,
+            snapshot: false,
+        });
     }
 }
 
@@ -592,9 +620,8 @@ impl Command for TabReload {
     }
 }
 
-/// The tab `id` names (or the selected one), which must have a page loaded for history moves.
-fn with_view<'a>(ctx: &Ctx<'a>, id: Option<TabId>) -> Result<&'a Tab, CmdError> {
-    let tab = target(ctx, id)?;
+/// `tab` if it has a page loaded (a web view); else `Unavailable`.
+pub(super) fn require_view(tab: &Tab) -> Result<&Tab, CmdError> {
     if tab.life.has_view() {
         Ok(tab)
     } else {
@@ -603,6 +630,11 @@ fn with_view<'a>(ctx: &Ctx<'a>, id: Option<TabId>) -> Result<&'a Tab, CmdError> 
             format!("tab {} has no page loaded", tab.id.0),
         ))
     }
+}
+
+/// The tab `id` names (or the selected one), which must have a page loaded for history moves.
+fn with_view<'a>(ctx: &Ctx<'a>, id: Option<TabId>) -> Result<&'a Tab, CmdError> {
+    require_view(target(ctx, id)?)
 }
 
 /// `tab.back {id?}`: one step back in the tab's history. `Unavailable` for a tab without a view.
@@ -667,7 +699,10 @@ pub(crate) struct WebEventParams {
 /// `tab.webEvent {event}`, INTERNAL: `Engine::on_web_event` runs it for every `WebEvent`, after
 /// it has resolved the pending replies the event answers (this command resolves none).
 ///
-/// - `Committed {tab, url}`: the tab's URL (`TabNavigated`). Recording the visit is Task 14.
+/// - `Committed {tab, url}`: the tab's URL (`TabNavigated`), and the visit (`Visited`, with the
+///   tab's title as it is now: the page's own title arrives later, in `Title`, so the first visit
+///   to a page carries the title of the page before it). Nothing for an `about:` page. The
+///   history keeps the visit only for a tab that may persist (not private, not bench: R4).
 /// - `Title {tab, title}`: the tab's title (`TabTitle`).
 /// - `ContentCrashed {tab}` (R5: at most one automatic reload per view, never a loop):
 ///   - the selected tab with a view whose reload is not spent (`Tab::reload_spent`): the bit is
@@ -718,8 +753,22 @@ impl Command for TabWebEvent {
         let strip = &ctx.state().strip;
         match p.event {
             WebEvent::Committed { tab, url } => {
-                if strip.get(tab).is_some() {
-                    ctx.emit(Event::TabNavigated { id: tab, url });
+                if let Some(t) = strip.get(tab) {
+                    ctx.emit(Event::TabNavigated {
+                        id: tab,
+                        url: url.clone(),
+                    });
+                    // The history hears of it too, except for an `about:` page. Whether it is kept
+                    // is the tab's to say (`Event::persistence`: a private or a bench tab's visit
+                    // is neither in the history nor written, R4), so no check here.
+                    if !url.as_str().starts_with("about:") {
+                        ctx.emit(Event::Visited {
+                            tab,
+                            url,
+                            title: t.title.clone(),
+                            at: ctx.now(),
+                        });
+                    }
                 }
             }
             WebEvent::Title { tab, title } => {

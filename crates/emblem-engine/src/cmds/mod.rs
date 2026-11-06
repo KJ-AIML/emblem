@@ -9,16 +9,22 @@
 //!   `tab.webEvent`, which turns what the web engine reports into events: crash recovery, R5);
 //! - `tabs`: the lifecycle of all of them (`tabs.tick`, `tabs.memoryPressure`, R1);
 //! - `window`: the window (`window.toggleTabsPosition`, `window.probe`);
-//! - `session`: `session.restore`, the strip at start.
-//!
-//! Task 14 adds `field`, `shield` and `page`, each as one more group here.
+//! - `session`: `session.restore`, the strip at start;
+//! - `field`: the address field (`field.focus`, `field.suggest`, `field.submit`);
+//! - `shield`: `shield.pause` and `shield.install` (the Shield rules, `InstallRules` or
+//!   `RemoveRules`);
+//! - `page`: what a script reads of a page and waits for (`page.text`, `page.screenshot`,
+//!   `tab.wait`), each `Pending` with a timeout.
 //!
 //! **Who holds a web view (R1).** Only the selected tab and `Background` tabs. A command that
 //! selects a tab asks `lifecycle::on_select` and carries out its `Wake` (`wake_effect`); a tab
 //! opened in the background gets its view at once and `last_used = now` (its `TabOpened`), so it
 //! does not sleep at the next tick; nothing else wakes a tab that is off screen.
 
+mod field;
+mod page;
 mod session;
+mod shield;
 mod tab;
 mod tabs;
 mod window;
@@ -34,7 +40,15 @@ use crate::{CmdError, CommandSpec, Ctx, Effect};
 /// Every command of this build, in groups; the order of the groups and of the specs in each is
 /// the order of `Registry::iter`.
 pub fn all() -> Vec<Vec<CommandSpec>> {
-    vec![tab::all(), tabs::all(), window::all(), session::all()]
+    vec![
+        tab::all(),
+        tabs::all(),
+        window::all(),
+        session::all(),
+        field::all(),
+        shield::all(),
+        page::all(),
+    ]
 }
 
 /// The params of a command that takes none: `{}`.

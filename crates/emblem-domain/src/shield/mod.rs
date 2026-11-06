@@ -14,7 +14,7 @@ pub mod webkit;
 
 pub use ir::{Rule, RuleSet};
 pub use list::{ParseError, parse};
-pub use webkit::to_content_rules;
+pub use webkit::{content_rules_hash, plain_host, rule_list_id, to_content_rules};
 
 /// The list that ships with Emblem, in the format `list::parse` reads.
 pub const DEFAULT: &str = include_str!("../../data/shield.txt");

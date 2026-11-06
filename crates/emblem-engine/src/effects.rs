@@ -39,11 +39,17 @@ pub enum Effect {
         tab: TabId,
     },
     /// Compile and install the Shield rules: `json` is the WebKit content-blocker list and `hash`
-    /// names it (a list with the same hash is not compiled twice).
+    /// (the SHA-256 of that JSON, `shield::content_rules_hash`) names it, so a list with the same
+    /// hash is not compiled twice. The rule list's identifier is `shield::rule_list_id(&hash)`
+    /// (`emblem-shield-v1-<first 16 hex digits of the hash>`). The JSON is never `[]`: WebKit
+    /// refuses a list with no rules, so the commands send `RemoveRules` instead.
     InstallRules {
         json: String,
         hash: [u8; 32],
     },
+    /// Take the Shield rules off every page: the Shield is off, or there is nothing to block.
+    /// Whatever list was installed before is removed; with none installed it does nothing.
+    RemoveRules,
     /// Put the keyboard focus in the address field.
     FocusField,
     /// Run `script` in the page's isolated world; the answer is `WebEvent::EvalResult` with

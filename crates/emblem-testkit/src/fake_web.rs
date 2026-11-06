@@ -28,6 +28,8 @@ pub struct FakeWeb {
     pub destroyed: Vec<TabId>,
     /// How many `InstallRules` effects succeeded.
     pub rules_installed: u32,
+    /// How many `RemoveRules` effects succeeded.
+    pub rules_removed: u32,
     /// What `capabilities()` reports. All `false` until a test sets them.
     pub caps: Capabilities,
     /// The id of the next surface `apply` makes; it moves on by one each time.
@@ -55,6 +57,7 @@ impl FakeWeb {
             restored: Vec::new(),
             destroyed: Vec::new(),
             rules_installed: 0,
+            rules_removed: 0,
             caps: Capabilities::default(),
             next_surface: 1,
             fail_next: None,
@@ -130,6 +133,10 @@ impl WebEngine for FakeWeb {
             }
             Effect::InstallRules { .. } => {
                 self.rules_installed += 1;
+                None
+            }
+            Effect::RemoveRules => {
+                self.rules_removed += 1;
                 None
             }
             Effect::Navigate { .. }
@@ -212,6 +219,7 @@ mod tests {
                 json: "[]".to_owned(),
                 hash: [0; 32],
             },
+            Effect::RemoveRules,
             Effect::FocusField,
             Effect::Timer {
                 after_ms: 5,
@@ -223,6 +231,7 @@ mod tests {
         }
         assert_eq!(w.destroyed, [TabId(3)]);
         assert_eq!(w.rules_installed, 1);
+        assert_eq!(w.rules_removed, 1);
         assert_eq!(w.applied, fx);
         assert!(w.created.is_empty());
     }

@@ -39,6 +39,7 @@
 use super::ir::{Rule, RuleSet};
 use super::list;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
 /// The JSON for `set`, and for each host in `paused_hosts` a rule that turns the rest off there.
@@ -56,6 +57,23 @@ pub fn to_content_rules(set: &RuleSet, paused_hosts: &BTreeSet<String>) -> Strin
     // These types hold strings and options only, so this cannot fail; an empty list is the safe
     // answer to the impossible.
     serde_json::to_string(&rules).unwrap_or_else(|_| "[]".to_owned())
+}
+
+/// The hash that names a compiled list: the SHA-256 of its JSON. It is the hash of the output of
+/// `to_content_rules`, not of the `RuleSet` alone (`RuleSet::hash`), because pausing a host
+/// changes the JSON and not the rules: a web engine that skips a list whose hash it has already
+/// compiled must see a new hash for it.
+pub fn content_rules_hash(json: &str) -> [u8; 32] {
+    Sha256::digest(json.as_bytes()).into()
+}
+
+/// The identifier of the rule list compiled from the JSON with this hash:
+/// `emblem-shield-v1-` and the first 16 hex digits (8 bytes) of `hash`. The web engine names the
+/// list in `WKContentRuleListStore` with it, so a list is compiled once per hash, and the old
+/// ones can be told apart from the current one. The `v1` changes with the way the JSON is built.
+pub fn rule_list_id(hash: &[u8; 32]) -> String {
+    let hex: String = hash.iter().take(8).map(|b| format!("{b:02x}")).collect();
+    format!("emblem-shield-v1-{hex}")
 }
 
 #[derive(Serialize)]
@@ -158,8 +176,9 @@ fn escape(text: &str) -> String {
 /// A paused host as the rule wants it: trimmed, lower case, one root dot at the end taken off
 /// (`localhost.` is `localhost`; the pattern allows the dot again), and only letters, digits,
 /// `-`, `_` and dots in non-empty labels (so `localhost` and `127.0.0.1` work; an IPv6 literal
-/// does not, and stays unpaused).
-fn plain_host(host: &str) -> Option<String> {
+/// does not, and stays unpaused). `None` for anything else. `shield.pause` stores the host in
+/// this form, so what is saved is what `to_content_rules` uses.
+pub fn plain_host(host: &str) -> Option<String> {
     let host = host.trim().to_ascii_lowercase();
     let host = host.strip_suffix('.').unwrap_or(&host);
     let plain = !host.is_empty()
@@ -805,5 +824,69 @@ mod tests {
                 .iter()
                 .all(|r| r["action"]["type"] != "ignore-previous-rules")
         );
+    }
+
+    // ---- The name of a compiled list ---------------------------------------------------------
+
+    #[test]
+    fn rule_list_id_is_the_version_and_sixteen_hex_digits_of_the_hash() {
+        let mut hash = [0_u8; 32];
+        for (i, b) in hash.iter_mut().enumerate() {
+            *b = u8::try_from(i * 7 + 1).unwrap();
+        }
+        // The first 8 bytes only: 01 08 0f 16 1d 24 2b 32.
+        assert_eq!(rule_list_id(&hash), "emblem-shield-v1-01080f161d242b32");
+        assert_eq!(
+            rule_list_id(&[0xab; 32]),
+            "emblem-shield-v1-abababababababab"
+        );
+        let id = rule_list_id(&content_rules_hash("[]"));
+        assert_eq!(id.len(), "emblem-shield-v1-".len() + 16);
+        assert!(id.starts_with("emblem-shield-v1-"));
+    }
+
+    #[test]
+    fn the_hash_names_the_json_so_pausing_a_host_changes_it() {
+        let set = set(DEFAULT);
+        let none = to_content_rules(&set, &BTreeSet::new());
+        let paused = to_content_rules(&set, &BTreeSet::from(["example.com".to_owned()]));
+        assert_ne!(none, paused);
+        // Same rules, different JSON: the hash of the rules alone would not tell them apart.
+        assert_ne!(content_rules_hash(&none), content_rules_hash(&paused));
+        assert_ne!(
+            rule_list_id(&content_rules_hash(&none)),
+            rule_list_id(&content_rules_hash(&paused))
+        );
+        // And it is a function of the text: the same JSON, the same hash.
+        assert_eq!(content_rules_hash(&none), content_rules_hash(&none.clone()));
+        // SHA-256 of the empty text.
+        assert_eq!(
+            rule_list_id(&content_rules_hash("")),
+            "emblem-shield-v1-e3b0c44298fc1c14"
+        );
+    }
+
+    #[test]
+    fn plain_host_trims_lowercases_and_drops_one_root_dot() {
+        assert_eq!(plain_host("Example.COM"), Some("example.com".to_owned()));
+        assert_eq!(
+            plain_host("  example.com. "),
+            Some("example.com".to_owned())
+        );
+        assert_eq!(plain_host("localhost"), Some("localhost".to_owned()));
+        assert_eq!(plain_host("127.0.0.1"), Some("127.0.0.1".to_owned()));
+        for bad in [
+            "",
+            " ",
+            ".",
+            "a..b",
+            "a b",
+            "a/b",
+            "http://a.com",
+            "[::1]",
+            "a.com:80",
+        ] {
+            assert_eq!(plain_host(bad), None, "{bad:?}");
+        }
     }
 }
