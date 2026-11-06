@@ -1,0 +1,283 @@
+//! The ports: traits the engine calls and an outer crate implements. `WebEngine` is the page
+//! side (`emblem-web-wk` on macOS, `FakeWeb` in the testkit); `Host` is the app side (the
+//! profile writer, the script socket). `WebEvent` is what the web engine sends back.
+//!
+//! Traits only: nothing here does I/O.
+
+use emblem_primitives::{ErrorCode, ReplyId, SiteUrl, SurfaceId, TabId};
+use emblem_store::{Persisted, Record};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::effects::Effect;
+use crate::error::EngineError;
+
+/// What the web engine on this machine can do. A command whose `available` needs one checks the
+/// flag; the app fills it in at start. All `false` by default, so an engine that says nothing
+/// promises nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Capabilities {
+    /// Content-blocker rule lists (Shield).
+    pub content_rules: bool,
+    /// User scripts that run at document start.
+    pub user_scripts_at_start: bool,
+    /// A separate script world, so a page cannot see what the engine runs.
+    pub isolated_world: bool,
+    /// The page's own back-forward and scroll state can be saved and restored.
+    pub session_state: bool,
+    /// The content process can be killed on request (`tab.crashForTest`).
+    pub kill_for_test: bool,
+}
+
+/// The web engine refused or failed an effect. Its code is always `ErrorCode::WebEngine`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebError {
+    /// For developers and logs.
+    pub message: String,
+}
+
+impl WebError {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+
+    pub fn code(&self) -> ErrorCode {
+        ErrorCode::WebEngine
+    }
+}
+
+impl std::fmt::Display for WebError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "web engine: {}", self.message)
+    }
+}
+
+impl std::error::Error for WebError {}
+
+/// The page side of the browser.
+pub trait WebEngine {
+    fn capabilities(&self) -> Capabilities;
+
+    /// Runs one effect. `CreateView` and `RestoreView` answer with the surface of the view they
+    /// made (the engine puts it in the tab with `Event::TabLife`); every other effect answers
+    /// `None`. An effect the engine cannot run is a `WebError`, never a panic.
+    fn apply(&mut self, e: &Effect) -> Result<Option<SurfaceId>, WebError>;
+}
+
+/// The app side of the browser.
+pub trait Host {
+    /// Hands a record to the profile writer. `Persisted` can only be built from an event that
+    /// may reach the disk (R4), so nothing private gets here.
+    fn persist(&mut self, p: Persisted<Record>);
+
+    /// Resolves a `Pending` reply: the script socket answers its caller, a wait ends.
+    fn reply(&mut self, id: ReplyId, v: Result<serde_json::Value, EngineError>);
+}
+
+/// Something that happened in a page, sent from the web engine to the engine. The engine routes
+/// each one to the internal command `tab.webEvent`, so it is also that command's params.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
+pub enum WebEvent {
+    /// The tab committed a page at `url`.
+    Committed { tab: TabId, url: SiteUrl },
+    /// The page's title changed.
+    Title { tab: TabId, title: String },
+    /// The page finished loading.
+    LoadFinished { tab: TabId },
+    /// The content process of the tab died.
+    ContentCrashed { tab: TabId },
+    /// The answer to an `Effect::Eval`: the result as text, or the page's error text.
+    EvalResult {
+        reply: ReplyId,
+        value: Result<String, String>,
+    },
+    /// The answer to an `Effect::Screenshot`.
+    ScreenshotDone { reply: ReplyId, ok: bool },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use emblem_domain::{BrowserState, Event};
+    use serde_json::json;
+
+    fn url() -> SiteUrl {
+        SiteUrl::parse("https://example.com/a").unwrap()
+    }
+
+    fn every_event() -> Vec<WebEvent> {
+        vec![
+            WebEvent::Committed {
+                tab: TabId(1),
+                url: url(),
+            },
+            WebEvent::Title {
+                tab: TabId(1),
+                title: "Example".to_owned(),
+            },
+            WebEvent::LoadFinished { tab: TabId(1) },
+            WebEvent::ContentCrashed { tab: TabId(2) },
+            WebEvent::EvalResult {
+                reply: ReplyId(3),
+                value: Ok("hello".to_owned()),
+            },
+            WebEvent::EvalResult {
+                reply: ReplyId(4),
+                value: Err("ReferenceError".to_owned()),
+            },
+            WebEvent::ScreenshotDone {
+                reply: ReplyId(5),
+                ok: true,
+            },
+        ]
+    }
+
+    #[test]
+    fn web_events_round_trip_through_json() {
+        for e in every_event() {
+            let json = serde_json::to_value(&e).unwrap();
+            let back: WebEvent = serde_json::from_value(json.clone()).unwrap();
+            assert_eq!(back, e, "{json}");
+        }
+    }
+
+    #[test]
+    fn web_events_have_a_tagged_camel_case_wire_form() {
+        let e = WebEvent::Committed {
+            tab: TabId(1),
+            url: url(),
+        };
+        assert_eq!(
+            serde_json::to_value(e).unwrap(),
+            json!({ "type": "committed", "tab": 1, "url": "https://example.com/a" })
+        );
+        let crashed: WebEvent =
+            serde_json::from_value(json!({ "type": "contentCrashed", "tab": 9 })).unwrap();
+        assert_eq!(crashed, WebEvent::ContentCrashed { tab: TabId(9) });
+        let eval: WebEvent = serde_json::from_value(
+            json!({ "type": "evalResult", "reply": 2, "value": { "Ok": "x" } }),
+        )
+        .unwrap();
+        assert_eq!(
+            eval,
+            WebEvent::EvalResult {
+                reply: ReplyId(2),
+                value: Ok("x".to_owned())
+            }
+        );
+    }
+
+    #[test]
+    fn web_events_refuse_what_they_do_not_know() {
+        for bad in [
+            json!({ "type": "nope", "tab": 1 }),
+            json!({ "type": "loadFinished", "tab": 1, "extra": true }),
+            json!({ "type": "loadFinished" }),
+            json!({ "tab": 1 }),
+            // A scheme off the allow-list is not a SiteUrl, so it is not a Committed.
+            json!({ "type": "committed", "tab": 1, "url": "javascript:alert(1)" }),
+        ] {
+            assert!(
+                serde_json::from_value::<WebEvent>(bad.clone()).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn web_event_has_a_json_schema() {
+        let schema = serde_json::to_value(schemars::schema_for!(WebEvent)).unwrap();
+        assert!(schema.to_string().contains("contentCrashed"), "{schema}");
+    }
+
+    #[test]
+    fn capabilities_default_to_nothing() {
+        let c = Capabilities::default();
+        assert!(
+            !c.content_rules
+                && !c.user_scripts_at_start
+                && !c.isolated_world
+                && !c.session_state
+                && !c.kill_for_test
+        );
+    }
+
+    #[test]
+    fn a_web_error_is_a_web_engine_error_with_its_message() {
+        let e = WebError::new("no such view");
+        assert_eq!(e.code(), ErrorCode::WebEngine);
+        assert_eq!(e.to_string(), "web engine: no such view");
+    }
+
+    struct Web {
+        applied: Vec<Effect>,
+    }
+    impl WebEngine for Web {
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                content_rules: true,
+                ..Capabilities::default()
+            }
+        }
+        fn apply(&mut self, e: &Effect) -> Result<Option<SurfaceId>, WebError> {
+            self.applied.push(e.clone());
+            match e {
+                Effect::CreateView { tab, .. } => Ok(Some(SurfaceId(tab.0))),
+                Effect::KillContentForTest { .. } => Err(WebError::new("not supported")),
+                _ => Ok(None),
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct Hostess {
+        persisted: Vec<Persisted<Record>>,
+        replies: Vec<(ReplyId, Result<serde_json::Value, EngineError>)>,
+    }
+    impl Host for Hostess {
+        fn persist(&mut self, p: Persisted<Record>) {
+            self.persisted.push(p);
+        }
+        fn reply(&mut self, id: ReplyId, v: Result<serde_json::Value, EngineError>) {
+            self.replies.push((id, v));
+        }
+    }
+
+    #[test]
+    fn the_ports_work_as_trait_objects() {
+        let mut web = Web { applied: vec![] };
+        let w: &mut dyn WebEngine = &mut web;
+        assert!(w.capabilities().content_rules);
+        let create = Effect::CreateView {
+            tab: TabId(4),
+            url: None,
+            private: false,
+        };
+        assert_eq!(w.apply(&create), Ok(Some(SurfaceId(4))));
+        assert_eq!(w.apply(&Effect::FocusField), Ok(None));
+        assert_eq!(
+            w.apply(&Effect::KillContentForTest { tab: TabId(4) }),
+            Err(WebError::new("not supported"))
+        );
+        assert_eq!(web.applied.len(), 3);
+
+        let mut host = Hostess::default();
+        let h: &mut dyn Host = &mut host;
+        // `Persisted` only comes from `from_event`, as the engine builds it.
+        let state = BrowserState::default();
+        let event = Event::SettingsChanged(state.settings.clone());
+        let p = Persisted::from_event(&event, &state).unwrap();
+        h.persist(p);
+        h.reply(ReplyId(1), Ok(json!("done")));
+        h.reply(
+            ReplyId(2),
+            Err(EngineError::new(ErrorCode::NotFound, "no tab")),
+        );
+        assert_eq!(host.persisted.len(), 1);
+        assert_eq!(host.replies[0], (ReplyId(1), Ok(json!("done"))));
+        assert_eq!(host.replies[1].0, ReplyId(2));
+    }
+}

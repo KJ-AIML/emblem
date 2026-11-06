@@ -1,0 +1,236 @@
+//! `Ctx`: what a command's `run` sees. It reads the state and collects what the command wants
+//! done: events, effects and pending replies, each in the order the command asked. Nothing is
+//! applied here: the engine takes the collected output (`finish`) and applies it. Ported from
+//! `talvyn-mesh`'s `mesh-engine/src/ctx.rs`, which held a database transaction; this holds a
+//! read-only borrow of `BrowserState` instead.
+
+use emblem_domain::{BrowserState, Event};
+use emblem_primitives::{IdGen, Millis, ReplyId, TabId};
+
+use crate::command::Surface;
+use crate::effects::Effect;
+use crate::reply::Wait;
+
+/// What a command's `run` sees. Built by `Engine::execute` for one call.
+#[derive(Debug)]
+pub struct Ctx<'a> {
+    state: &'a BrowserState,
+    now: Millis,
+    surface: Surface,
+    ids: IdGen,
+    events: Vec<Event>,
+    effects: Vec<Effect>,
+    pendings: Vec<(ReplyId, Wait)>,
+}
+
+/// Everything a command collected, in order, for the engine to apply: events first (to the state,
+/// then to the store), then effects (to the ports). On an error or a panic the engine drops it
+/// all.
+#[derive(Debug, Clone)]
+pub struct CtxOutput {
+    pub events: Vec<Event>,
+    pub effects: Vec<Effect>,
+    /// Each reply id the command allocated, with what it waits for.
+    pub pendings: Vec<(ReplyId, Wait)>,
+    /// The id generator after the command's allocations. The engine puts it back in
+    /// `BrowserState::ids`, so the next call does not reuse an id.
+    pub ids: IdGen,
+}
+
+impl<'a> Ctx<'a> {
+    /// `ids` is a copy of `state.ids`: the state is borrowed read-only, so the command allocates
+    /// from the copy and the engine takes the advanced one back from `finish`.
+    pub fn new(state: &'a BrowserState, now: Millis, surface: Surface, ids: IdGen) -> Self {
+        Self {
+            state,
+            now,
+            surface,
+            ids,
+            events: Vec::new(),
+            effects: Vec::new(),
+            pendings: Vec::new(),
+        }
+    }
+
+    /// The state as it was when the call began. Events emitted by this command are not in it.
+    pub fn state(&self) -> &'a BrowserState {
+        self.state
+    }
+
+    /// The time of this call, read from the `Clock` once.
+    pub fn now(&self) -> Millis {
+        self.now
+    }
+
+    /// The surface the call came from.
+    pub fn surface(&self) -> Surface {
+        self.surface
+    }
+
+    /// A fresh id for a tab the command is about to open (`Event::TabOpened`).
+    pub fn next_tab_id(&mut self) -> TabId {
+        self.ids.next_tab()
+    }
+
+    /// Queue an event. The engine applies it to the state and then persists it.
+    pub fn emit(&mut self, e: Event) {
+        self.events.push(e);
+    }
+
+    /// Queue an effect. The engine runs it through the ports after the events are applied.
+    pub fn effect(&mut self, f: Effect) {
+        self.effects.push(f);
+    }
+
+    /// Allocate a reply id and record what it waits for. The command returns
+    /// `Outcome::Pending(id)` (and puts the id in the effect that will answer it, if any).
+    pub fn pending(&mut self, wait: Wait) -> ReplyId {
+        let id = self.ids.next_reply();
+        self.pendings.push((id, wait));
+        id
+    }
+
+    /// Has the command emitted an event or an effect? (`Kind::Query` may not.)
+    pub(crate) fn has_emitted(&self) -> bool {
+        !self.events.is_empty() || !self.effects.is_empty()
+    }
+
+    /// The collected output, for the engine.
+    pub fn finish(self) -> CtxOutput {
+        CtxOutput {
+            events: self.events,
+            effects: self.effects,
+            pendings: self.pendings,
+            ids: self.ids,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn closed(n: u64) -> Event {
+        Event::TabClosed(TabId(n))
+    }
+
+    #[test]
+    fn ctx_collects_events_and_effects_in_order() {
+        let state = BrowserState::default();
+        let mut ctx = Ctx::new(&state, Millis(5), Surface::Script, IdGen::new());
+        ctx.emit(closed(1));
+        ctx.effect(Effect::Reload { tab: TabId(1) });
+        ctx.emit(closed(2));
+        ctx.effect(Effect::FocusField);
+        ctx.emit(Event::TabSelected {
+            id: TabId(3),
+            at: Millis(5),
+        });
+        ctx.effect(Effect::DestroyView {
+            tab: TabId(2),
+            snapshot: true,
+        });
+        let out = ctx.finish();
+        assert_eq!(
+            out.events,
+            [
+                closed(1),
+                closed(2),
+                Event::TabSelected {
+                    id: TabId(3),
+                    at: Millis(5)
+                }
+            ]
+        );
+        assert_eq!(
+            out.effects,
+            [
+                Effect::Reload { tab: TabId(1) },
+                Effect::FocusField,
+                Effect::DestroyView {
+                    tab: TabId(2),
+                    snapshot: true
+                },
+            ]
+        );
+        assert!(out.pendings.is_empty());
+    }
+
+    #[test]
+    fn a_fresh_ctx_has_collected_nothing() {
+        let state = BrowserState::default();
+        let ctx = Ctx::new(&state, Millis(0), Surface::Ui, IdGen::new());
+        assert!(!ctx.has_emitted());
+        let out = ctx.finish();
+        assert!(out.events.is_empty() && out.effects.is_empty() && out.pendings.is_empty());
+    }
+
+    #[test]
+    fn has_emitted_sees_an_event_or_an_effect_but_not_a_pending() {
+        let state = BrowserState::default();
+        let mut ctx = Ctx::new(&state, Millis(0), Surface::Ui, IdGen::new());
+        ctx.pending(Wait::Timer);
+        assert!(!ctx.has_emitted());
+        ctx.emit(closed(1));
+        assert!(ctx.has_emitted());
+        let mut ctx = Ctx::new(&state, Millis(0), Surface::Ui, IdGen::new());
+        ctx.effect(Effect::FocusField);
+        assert!(ctx.has_emitted());
+    }
+
+    #[test]
+    fn pending_allocates_increasing_reply_ids_and_records_the_waits() {
+        let state = BrowserState::default();
+        let mut ctx = Ctx::new(&state, Millis(0), Surface::Script, IdGen::new());
+        let a = ctx.pending(Wait::Loaded(TabId(4)));
+        let b = ctx.pending(Wait::Eval);
+        let c = ctx.pending(Wait::Timer);
+        assert_eq!((a, b, c), (ReplyId(1), ReplyId(2), ReplyId(3)));
+        // The pending pairs and the effects that carry the ids keep the order they were asked in.
+        ctx.effect(Effect::Timer {
+            after: 10,
+            reply: c,
+        });
+        let out = ctx.finish();
+        assert_eq!(
+            out.pendings,
+            [
+                (ReplyId(1), Wait::Loaded(TabId(4))),
+                (ReplyId(2), Wait::Eval),
+                (ReplyId(3), Wait::Timer),
+            ]
+        );
+    }
+
+    #[test]
+    fn reply_ids_continue_from_the_seed_and_come_back_advanced() {
+        let state = BrowserState::default();
+        let mut seed = IdGen::new();
+        seed.next_reply();
+        seed.next_reply();
+        seed.next_tab();
+        let mut ctx = Ctx::new(&state, Millis(0), Surface::Internal, seed);
+        assert_eq!(ctx.pending(Wait::Eval), ReplyId(3));
+        assert_eq!(ctx.next_tab_id(), TabId(2));
+        let mut out = ctx.finish();
+        // The engine writes `out.ids` back into the state: the next ids are new ones.
+        assert_eq!(out.ids.next_reply(), ReplyId(4));
+        assert_eq!(out.ids.next_tab(), TabId(3));
+    }
+
+    #[test]
+    fn state_now_and_surface_are_what_the_engine_gave() {
+        let state = BrowserState {
+            world_is_test: true,
+            ..BrowserState::default()
+        };
+        let mut ctx = Ctx::new(&state, Millis(42), Surface::Internal, IdGen::new());
+        assert_eq!(ctx.now(), Millis(42));
+        assert_eq!(ctx.surface(), Surface::Internal);
+        // The state can be held while the command emits: `state()` does not borrow the ctx.
+        let st = ctx.state();
+        ctx.emit(closed(9));
+        assert!(st.world_is_test);
+        assert_eq!(ctx.finish().events, [closed(9)]);
+    }
+}

@@ -81,6 +81,7 @@ After you add, remove or upgrade a dependency, regenerate the table and commit t
 | serde_derive | 1.0.229 | Apache-2.0, MIT |
 | serde_derive_internals | 0.30.0 | Apache-2.0, MIT |
 | serde_json | 1.0.154 | Apache-2.0, MIT |
+| serde_path_to_error | 0.1.20 | Apache-2.0, MIT |
 | serde_spanned | 1.1.2 | Apache-2.0, MIT |
 | sha2 | 0.11.1 | Apache-2.0, MIT |
 | smallvec | 1.16.4 | Apache-2.0, MIT |
