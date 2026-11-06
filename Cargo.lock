@@ -30,6 +30,12 @@ version = "0.1.0"
 [[package]]
 name = "emblem-blueprint"
 version = "0.1.0"
+dependencies = [
+ "schemars",
+ "serde",
+ "serde_json",
+ "url",
+]
 
 [[package]]
 name = "emblem-domain"
