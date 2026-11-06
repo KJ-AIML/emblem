@@ -1,4 +1,4 @@
-p0-host pid=39161 window_number=35310 views=10
+p0-host pid=46655 window_number=35547 views=10 shared_config=false distinct_sites=false
 env: NSApp.isActive=true window.isKeyWindow=true firstResponder=GPUIView
 PASS  page loaded  (isLoading=false url=https://example.com/ title="Example Domain"; 525 ms after selftest start)
 PASS  web view frame == slot bounds after resize  (window 1000x733 -> 1240x849; gpui view 1240x817; web view x=0 y=0 w=1240 h=777; expected x=0 y=0 w=1240 h=777; slot Some(Bounds { origin: Point { x: 0px, y: 40px }, size: Size { 1240px × 777px } }))
@@ -15,5 +15,7 @@ PASS  click on the field focuses it (GPUI focus + first responder)  (field focus
 PASS  click on the page moves focus to it, and the page gets keys  (firstResponder=NSKVONotifying_EmblemP0PageView field focused=false; page title "key:y::2")
 PASS  unbound ⌘B with the page focused reaches the page  (page title "key:b:meta:3"; route=["gpui-keymap:cmd-b->-"])
 PASS  ⌘L after clicking the page focuses the field again  (field focused=true firstResponder=GPUIView; route=["action:FocusField", "gpui-keymap:cmd-l->p0::FocusField"])
-selftest: 15 passed, 0 failed
+PASS  without makeFirstResponder, a field click leaves the page first responder  (before: page first responder=true; GPUIView acceptsFirstResponder=false; after click: firstResponder=NSKVONotifying_EmblemP0PageView GPUI field focused=true; typed z -> page title "key:z::4")
+PASS  a key the page ignores bubbles on to GPUI; a key it handles does not  (z (page ignores): page title "key:z::4", GPUI field "ab" -> "abz"; q (page preventDefault): page title "key:q::5", GPUI field "abz" -> "abz")
+selftest: 17 passed, 0 failed
 exit=0

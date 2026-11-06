@@ -1,0 +1,56 @@
+# command: p0-host --views 0  (release build)
+# measured: 2026-11-06T10:52:40Z, 15s after launch
+# tool: footprint <app pid> <new WebKit helper pids> (macOS phys_footprint)
+# app pid: 44221; new WebKit helpers (diff of pgrep -f com.apple.WebKit before/after launch):
+# WebContent count: 0
+
+======================================================================
+p0-host [44221]: 64-bit    Footprint: 49 MB (16384 bytes per page)
+======================================================================
+
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+  22 MB        0 B          0 B         27    IOSurface
+  12 MB        0 B       512 KB         14    Malloc Small
+4160 KB        0 B      2288 KB         28    IOAccelerator (graphics)
+2013 KB        0 B          0 B        937    __DATA_DIRTY
+1568 KB        0 B          0 B       1058    __DATA
+1120 KB        0 B          0 B          6    CoreUI Image Data
+1008 KB        0 B          0 B         12    Malloc Metadata
+ 816 KB        0 B          0 B         12    Owned physical footprint (unmapped) (graphics)
+ 673 KB        0 B          0 B          1    page table
+ 610 KB        0 B          0 B        698    __AUTH
+ 546 KB        0 B          0 B       2848    unused dyld shared cache area
+ 528 KB        0 B          0 B          1    CG Image
+ 480 KB        0 B          0 B         31    Untagged
+ 416 KB        0 B          0 B       1056    __DATA_CONST
+ 304 KB        0 B          0 B          1    Malloc Tiny
+ 288 KB        0 B          0 B         10    Stack
+ 288 KB        0 B          0 B         21    CoreAnimation
+ 128 KB        0 B          0 B          1    Accelerate Framework
+ 112 KB        0 B          0 B          4    __TPRO_CONST
+  64 KB        0 B          0 B          2    IOAccelerator
+  64 KB        0 B          0 B          7    IOKit
+  48 KB        0 B          0 B          3    CoreGraphics
+  47 KB        0 B          0 B          1    __OBJC_RW
+  32 KB        0 B          0 B          1    Activity Tracing
+  32 KB        0 B          0 B          1    Malloc Nano
+  16 KB        0 B          0 B          1    Deferred Reclaim
+  16 KB        0 B          0 B          1    OS Alloc Once
+  16 KB        0 B          0 B          1    Foundation
+  16 KB        0 B          0 B          1    ColorSync
+    0 B      14 MB          0 B         34    mapped file
+    0 B    2704 KB          0 B       1143    __TEXT
+    0 B      80 KB          0 B          4    __LINKEDIT
+    0 B        0 B          0 B          1    __OBJC_RO
+    0 B        0 B          0 B          1    __FONT_DATA
+    0 B        0 B          0 B          1    __CTF
+    0 B        0 B          0 B       1049    __AUTH_CONST
+    0 B        0 B          0 B          3    Owned physical footprint (unmapped)
+    ---        ---          ---        ---    ---
+  49 MB      17 MB      2800 KB       9023    TOTAL
+
+Auxiliary data:
+    phys_footprint: 49 MB
+    phys_footprint_peak: 86 MB
+

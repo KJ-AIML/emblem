@@ -1,0 +1,2098 @@
+# command: p0-host --views 10 --shared-config --distinct-sites  (release build)
+# measured: 2026-11-06T10:53:41Z, 15s after launch
+# tool: footprint <app pid> <new WebKit helper pids> (macOS phys_footprint)
+# app pid: 44943; new WebKit helpers (diff of pgrep -f com.apple.WebKit before/after launch):
+#   44947 com.apple.WebKit.GPU
+#   44949 com.apple.WebKit.WebContent
+#   44951 com.apple.WebKit.Networking
+#   44952 com.apple.WebKit.WebContent
+#   44953 com.apple.WebKit.WebContent
+#   44955 com.apple.WebKit.WebContent
+#   44956 com.apple.WebKit.WebContent
+#   44957 com.apple.WebKit.WebContent
+#   44958 com.apple.WebKit.WebContent
+#   44959 com.apple.WebKit.WebContent
+#   44960 com.apple.WebKit.WebContent
+#   44974 com.apple.WebKit.WebContent
+# WebContent count: 10
+
+======================================================================
+com.apple.WebKit.WebContent [44958]: 64-bit    Footprint: 87 MB (16384 bytes per page)
+======================================================================
+
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+  43 MB        0 B        19 MB          8    WebKit Malloc
+6848 KB        0 B      9312 KB        495    Malloc Small
+2000 KB        0 B          0 B         21    Untagged
+1258 KB        0 B          0 B        154    __DATA_DIRTY
+1184 KB        0 B        48 KB        545    WebAssembly Memory
+ 744 KB        0 B          0 B         71    __DATA
+ 721 KB        0 B          0 B          1    page table
+ 688 KB        0 B        16 KB         12    Malloc Metadata
+ 656 KB        0 B      1552 KB          3    JS JIT Generated Code
+ 496 KB        0 B        16 KB         34    Stack
+ 247 KB        0 B          0 B         93    unused dyld shared cache area
+ 224 KB        0 B          0 B          1    Malloc Tiny
+ 133 KB        0 B          0 B         21    __AUTH
+  80 KB        0 B          0 B          4    App-Specific Tag 2
+  52 KB        0 B          0 B          4    __TPRO_CONST
+  47 KB        0 B          0 B          1    __OBJC_RW
+  32 KB        0 B          0 B          2    ColorSync
+  16 KB        0 B          0 B          1    Foundation
+  16 KB        0 B          0 B          1    CoreServices
+  16 KB        0 B          0 B          1    OS Alloc Once
+    0 B    1600 KB          0 B         10    mapped file
+    0 B      16 KB          0 B          1    __DATA_CONST
+    0 B        0 B          0 B         80    Guard
+    0 B        0 B          0 B          1    Dyld Private Memory
+    ---        ---          ---        ---    ---
+  58 MB    1616 KB        30 MB       1567    TOTAL
+
+Shared with p0-host [44943]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+  32 KB        0 B          0 B          1    Untagged
+    ---        ---          ---        ---    ---
+  32 KB        0 B          0 B          1    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44960], com.apple.WebKit.WebContent [44974], com.apple.WebKit.WebContent [44949], p0-host [44943], com.apple.WebKit.Networking [44951], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B      64 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+    0 B      64 KB          0 B          1    TOTAL
+
+Shared with p0-host [44943], com.apple.WebKit.GPU [44947], com.apple.WebKit.WebContent [44949], com.apple.WebKit.WebContent [44974], com.apple.WebKit.Networking [44951], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953], com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44960]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+  48 KB        0 B          0 B          2    Untagged
+    0 B    1456 KB          0 B          5    mapped file
+    0 B      16 KB          0 B         13    __LINKEDIT
+    0 B      16 KB          0 B         13    __TEXT
+    ---        ---          ---        ---    ---
+  48 KB    1488 KB          0 B         33    TOTAL
+
+Shared with com.apple.WebKit.GPU [44947]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+ 288 KB        0 B          0 B          1    Untagged
+    0 B     128 KB          0 B          1    mapped file
+    0 B        0 B          0 B          1    IOSurface (graphics)
+    ---        ---          ---        ---    ---
+ 288 KB     128 KB          0 B          3    TOTAL
+
+Shared with com.apple.WebKit.GPU [44947], p0-host [44943]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+  28 MB        0 B        62 MB         61    IOSurface (graphics)
+    ---        ---          ---        ---    ---
+  28 MB        0 B        62 MB         61    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44949], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     288 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+    0 B     288 KB          0 B          1    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44960], com.apple.WebKit.WebContent [44974], com.apple.WebKit.WebContent [44949], com.apple.WebKit.GPU [44947], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B    1312 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+    0 B    1312 KB          0 B          1    TOTAL
+
+Shared with com.apple.WebKit.GPU [44947], com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], p0-host [44943], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44974]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     128 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+    0 B     128 KB          0 B          1    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44960], com.apple.WebKit.WebContent [44974], com.apple.WebKit.WebContent [44949], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     640 KB          0 B          3    mapped file
+    0 B      16 KB          0 B         10    __LINKEDIT
+    0 B      16 KB          0 B         10    __TEXT
+    ---        ---          ---        ---    ---
+    0 B     672 KB          0 B         23    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], p0-host [44943], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44960], com.apple.WebKit.WebContent [44974], com.apple.WebKit.WebContent [44949], com.apple.WebKit.GPU [44947], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     112 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+    0 B     112 KB          0 B          1    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44960], com.apple.WebKit.WebContent [44974], com.apple.WebKit.WebContent [44949], p0-host [44943], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     352 KB          0 B          2    mapped file
+    ---        ---          ---        ---    ---
+    0 B     352 KB          0 B          2    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44960], com.apple.WebKit.WebContent [44974], com.apple.WebKit.WebContent [44949], com.apple.WebKit.GPU [44947], com.apple.WebKit.Networking [44951], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B      48 KB          0 B          2    mapped file
+    ---        ---          ---        ---    ---
+    0 B      48 KB          0 B          2    TOTAL
+
+Auxiliary data:
+    phys_footprint: 87 MB
+    phys_footprint_peak: 181 MB
+
+======================================================================
+p0-host [44943]: 64-bit    Footprint: 61 MB (16384 bytes per page)
+======================================================================
+
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+  22 MB        0 B          0 B          4    IOSurface
+  20 MB        0 B          0 B         17    Malloc Small
+4160 KB        0 B      2288 KB         28    IOAccelerator (graphics)
+2600 KB        0 B          0 B        407    __DATA_DIRTY
+2464 KB        0 B       192 KB          6    WebKit Malloc
+1894 KB        0 B          0 B        143    __DATA
+1344 KB        0 B          0 B         14    Malloc Metadata
+1120 KB        0 B          0 B          6    CoreUI Image Data
+ 817 KB        0 B          0 B          1    page table
+ 816 KB        0 B          0 B         12    Owned physical footprint (unmapped) (graphics)
+ 709 KB        0 B          0 B        114    __AUTH
+ 669 KB        0 B          0 B        248    unused dyld shared cache area
+ 528 KB        0 B          0 B          1    CG Image
+ 432 KB        0 B          0 B          3    __DATA_CONST
+ 400 KB        0 B          0 B         27    Untagged
+ 320 KB        0 B          0 B         20    Stack
+ 288 KB        0 B          0 B          1    Malloc Tiny
+ 288 KB        0 B          0 B         21    CoreAnimation
+ 128 KB        0 B          0 B          1    Accelerate Framework
+ 112 KB        0 B          0 B          3    __TPRO_CONST
+  48 KB        0 B          0 B          1    IOAccelerator
+  48 KB        0 B          0 B          1    Activity Tracing
+  48 KB        0 B          0 B          3    CoreGraphics
+  47 KB        0 B          0 B          1    __OBJC_RW
+  32 KB        0 B          0 B          1    SQLite Page Cache
+  32 KB        0 B          0 B          1    Malloc Nano
+  32 KB        0 B          0 B          2    ColorSync
+  32 KB        0 B          0 B          2    IOKit
+  16 KB        0 B          0 B          1    Deferred Reclaim
+  16 KB        0 B          0 B          1    OS Alloc Once
+  16 KB        0 B          0 B          1    Foundation
+    0 B      17 MB          0 B         37    mapped file
+    0 B    2912 KB          0 B          3    __TEXT
+    0 B      80 KB          0 B          3    __LINKEDIT
+    0 B        0 B          0 B         32    WebAssembly Memory
+    0 B        0 B          0 B          3    Owned physical footprint (unmapped)
+    ---        ---          ---        ---    ---
+  61 MB      20 MB      2480 KB       1172    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44953], com.apple.WebKit.GPU [44947]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B      12 MB          0 B          3    IOSurface
+    ---        ---          ---        ---    ---
+    0 B      12 MB          0 B          3    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44958]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B      32 KB          0 B          1    Untagged
+    ---        ---          ---        ---    ---
+    0 B      32 KB          0 B          1    TOTAL
+
+Shared with com.apple.WebKit.Networking [44951]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+  32 KB        0 B          0 B          2    Untagged
+    ---        ---          ---        ---    ---
+  32 KB        0 B          0 B          2    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44949], com.apple.WebKit.GPU [44947]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B      12 MB          0 B          3    IOSurface
+    ---        ---          ---        ---    ---
+    0 B      12 MB          0 B          3    TOTAL
+
+Shared with com.apple.WebKit.GPU [44947], com.apple.WebKit.WebContent [44957]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B      16 MB          0 B          5    IOSurface
+    ---        ---          ---        ---    ---
+    0 B      16 MB          0 B          5    TOTAL
+
+Shared with com.apple.WebKit.GPU [44947]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+  32 KB        0 B          0 B          6    IOKit
+  16 KB        0 B          0 B          1    IOAccelerator
+    0 B     768 KB          0 B          1    mapped file
+    0 B        0 B          0 B        102    IOSurface
+    ---        ---          ---        ---    ---
+  48 KB     768 KB          0 B        110    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44960], com.apple.WebKit.WebContent [44974], com.apple.WebKit.WebContent [44949], com.apple.WebKit.Networking [44951], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B      64 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+    0 B      64 KB          0 B          1    TOTAL
+
+Shared with com.apple.WebKit.GPU [44947], com.apple.WebKit.WebContent [44949], com.apple.WebKit.WebContent [44974], com.apple.WebKit.Networking [44951], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953], com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44960]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+  48 KB        0 B          0 B          2    Untagged
+    0 B     944 KB          0 B          5    mapped file
+    0 B      16 KB          0 B         13    __LINKEDIT
+    0 B      16 KB          0 B         13    __TEXT
+    ---        ---          ---        ---    ---
+  48 KB     976 KB          0 B         33    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44957]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B      16 KB          0 B          1    Untagged
+    ---        ---          ---        ---    ---
+    0 B      16 KB          0 B          1    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B      16 KB          0 B          1    Untagged
+    ---        ---          ---        ---    ---
+    0 B      16 KB          0 B          1    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44952], com.apple.WebKit.GPU [44947]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B      12 MB          0 B          3    IOSurface
+    ---        ---          ---        ---    ---
+    0 B      12 MB          0 B          3    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44959], com.apple.WebKit.GPU [44947]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B      17 MB          0 B          7    IOSurface
+    ---        ---          ---        ---    ---
+    0 B      17 MB          0 B          7    TOTAL
+
+Shared with com.apple.WebKit.GPU [44947], com.apple.WebKit.WebContent [44960]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B      16 MB          0 B          5    IOSurface
+    ---        ---          ---        ---    ---
+    0 B      16 MB          0 B          5    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44960]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B      16 KB          0 B          1    Untagged
+    ---        ---          ---        ---    ---
+    0 B      16 KB          0 B          1    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44958], com.apple.WebKit.GPU [44947]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B      28 MB          0 B         58    IOSurface
+    0 B        0 B          0 B          3    IOSurface (graphics)
+    ---        ---          ---        ---    ---
+    0 B      28 MB          0 B         61    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44956]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B      16 KB          0 B          1    Untagged
+    ---        ---          ---        ---    ---
+    0 B      16 KB          0 B          1    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44974]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B      16 KB          0 B          1    Untagged
+    ---        ---          ---        ---    ---
+    0 B      16 KB          0 B          1    TOTAL
+
+Shared with com.apple.WebKit.GPU [44947], com.apple.WebKit.Networking [44951]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+  16 KB        0 B          0 B          1    Untagged
+    0 B      80 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+  16 KB      80 KB          0 B          2    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44974], com.apple.WebKit.GPU [44947]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B      16 MB          0 B          5    IOSurface
+    ---        ---          ---        ---    ---
+    0 B      16 MB          0 B          5    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44953], com.apple.WebKit.WebContent [44949], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44959]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     560 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+    0 B     560 KB          0 B          1    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44956], com.apple.WebKit.GPU [44947]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B      16 MB          0 B          3    IOSurface
+    ---        ---          ---        ---    ---
+    0 B      16 MB          0 B          3    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44949]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B      16 KB          0 B          1    Untagged
+    ---        ---          ---        ---    ---
+    0 B      16 KB          0 B          1    TOTAL
+
+Shared with com.apple.WebKit.GPU [44947], com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44974]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     112 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+    0 B     112 KB          0 B          1    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44960], com.apple.WebKit.WebContent [44974], com.apple.WebKit.WebContent [44949], com.apple.WebKit.GPU [44947], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B    1072 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+    0 B    1072 KB          0 B          1    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44952]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B      16 KB          0 B          1    Untagged
+    ---        ---          ---        ---    ---
+    0 B      16 KB          0 B          1    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44960], com.apple.WebKit.WebContent [44974], com.apple.WebKit.WebContent [44949], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     352 KB          0 B          2    mapped file
+    ---        ---          ---        ---    ---
+    0 B     352 KB          0 B          2    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44959]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B      32 KB          0 B          1    Untagged
+    ---        ---          ---        ---    ---
+    0 B      32 KB          0 B          1    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.GPU [44947]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B      16 MB          0 B          5    IOSurface
+    0 B      48 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+    0 B      16 MB          0 B          6    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B      16 KB          0 B          1    Untagged
+    ---        ---          ---        ---    ---
+    0 B      16 KB          0 B          1    TOTAL
+
+Auxiliary data:
+    phys_footprint: 61 MB
+    phys_footprint_peak: 98 MB
+
+======================================================================
+com.apple.WebKit.WebContent [44955]: 64-bit    Footprint: 51 MB (16384 bytes per page)
+======================================================================
+
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+  16 MB        0 B      3584 KB          5    WebKit Malloc
+  14 MB        0 B      4704 KB        844    Malloc Small
+1253 KB        0 B          0 B        149    __DATA_DIRTY
+ 801 KB        0 B          0 B          1    page table
+ 786 KB        0 B          0 B         76    __DATA
+ 528 KB        0 B          0 B         11    Malloc Metadata
+ 400 KB        0 B          0 B          3    JS JIT Generated Code
+ 336 KB        0 B          0 B         26    Stack
+ 288 KB        0 B          0 B          1    Malloc Tiny
+ 257 KB        0 B          0 B         99    unused dyld shared cache area
+ 133 KB        0 B          0 B         21    __AUTH
+ 128 KB        0 B          0 B          7    Untagged
+  80 KB        0 B        32 KB        546    WebAssembly Memory
+  80 KB        0 B          0 B          4    App-Specific Tag 2
+  52 KB        0 B          0 B          4    __TPRO_CONST
+  47 KB        0 B          0 B          1    __OBJC_RW
+  32 KB        0 B          0 B          2    ColorSync
+  16 KB        0 B          0 B          1    Foundation
+  16 KB        0 B          0 B          1    CoreServices
+  16 KB        0 B          0 B          1    OS Alloc Once
+    0 B    6032 KB          0 B         65    mapped file
+    0 B      16 KB          0 B          1    __DATA_CONST
+    0 B        0 B          0 B        122    Guard
+    0 B        0 B          0 B          1    Dyld Private Memory
+    ---        ---          ---        ---    ---
+  35 MB    6048 KB      8320 KB       1994    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44960], com.apple.WebKit.WebContent [44974], com.apple.WebKit.WebContent [44949], p0-host [44943], com.apple.WebKit.Networking [44951], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B      64 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+    0 B      64 KB          0 B          1    TOTAL
+
+Shared with p0-host [44943], com.apple.WebKit.GPU [44947], com.apple.WebKit.WebContent [44949], com.apple.WebKit.WebContent [44974], com.apple.WebKit.Networking [44951], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953], com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44960]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+  48 KB        0 B          0 B          2    Untagged
+    0 B    3776 KB          0 B          5    mapped file
+    0 B      16 KB          0 B         13    __LINKEDIT
+    0 B      16 KB          0 B         13    __TEXT
+    ---        ---          ---        ---    ---
+  48 KB    3808 KB          0 B         33    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44960]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     112 KB          0 B          2    mapped file
+    ---        ---          ---        ---    ---
+    0 B     112 KB          0 B          2    TOTAL
+
+Shared with com.apple.WebKit.GPU [44947], com.apple.WebKit.WebContent [44949], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     528 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+    0 B     528 KB          0 B          1    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44974]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     144 KB          0 B          2    mapped file
+    ---        ---          ---        ---    ---
+    0 B     144 KB          0 B          2    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44974], com.apple.WebKit.WebContent [44956]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     176 KB          0 B          5    mapped file
+    ---        ---          ---        ---    ---
+    0 B     176 KB          0 B          5    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44949], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     224 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+    0 B     224 KB          0 B          1    TOTAL
+
+Shared with com.apple.WebKit.GPU [44947], com.apple.WebKit.WebContent [44957]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     592 KB          0 B          2    mapped file
+    ---        ---          ---        ---    ---
+    0 B     592 KB          0 B          2    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44960], com.apple.WebKit.WebContent [44974], com.apple.WebKit.WebContent [44949], com.apple.WebKit.GPU [44947], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B    1312 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+    0 B    1312 KB          0 B          1    TOTAL
+
+Shared with com.apple.WebKit.GPU [44947], com.apple.WebKit.WebContent [44956], p0-host [44943], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44974]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     112 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+    0 B     112 KB          0 B          1    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44960], com.apple.WebKit.WebContent [44974], com.apple.WebKit.WebContent [44949], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     464 KB          0 B          4    mapped file
+    0 B      16 KB          0 B         10    __LINKEDIT
+    0 B      16 KB          0 B         10    __TEXT
+    ---        ---          ---        ---    ---
+    0 B     496 KB          0 B         24    TOTAL
+
+Shared with com.apple.WebKit.GPU [44947]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+ 176 KB        0 B          0 B          1    Untagged
+    0 B        0 B        10 MB          1    IOSurface (graphics)
+    0 B     384 KB          0 B          4    mapped file
+    ---        ---          ---        ---    ---
+ 176 KB     384 KB        10 MB          6    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44956], p0-host [44943], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44960], com.apple.WebKit.WebContent [44974], com.apple.WebKit.WebContent [44949], com.apple.WebKit.GPU [44947], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B    2016 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+    0 B    2016 KB          0 B          1    TOTAL
+
+Shared with com.apple.WebKit.GPU [44947], com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44949], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B    2336 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+    0 B    2336 KB          0 B          1    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44960], com.apple.WebKit.WebContent [44974], com.apple.WebKit.WebContent [44949], p0-host [44943], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     352 KB          0 B          2    mapped file
+    ---        ---          ---        ---    ---
+    0 B     352 KB          0 B          2    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44949], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     416 KB          0 B          4    mapped file
+    ---        ---          ---        ---    ---
+    0 B     416 KB          0 B          4    TOTAL
+
+Shared with com.apple.WebKit.GPU [44947], p0-host [44943]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+  16 MB        0 B        16 MB          5    IOSurface (graphics)
+    0 B     336 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+  16 MB     336 KB        16 MB          6    TOTAL
+
+Shared with p0-host [44943]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+  16 KB        0 B          0 B          1    Untagged
+    ---        ---          ---        ---    ---
+  16 KB        0 B          0 B          1    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44960], com.apple.WebKit.WebContent [44974], com.apple.WebKit.WebContent [44949], com.apple.WebKit.GPU [44947], com.apple.WebKit.Networking [44951], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B      48 KB          0 B          2    mapped file
+    ---        ---          ---        ---    ---
+    0 B      48 KB          0 B          2    TOTAL
+
+Auxiliary data:
+    phys_footprint: 51 MB
+    phys_footprint_peak: 76 MB
+
+======================================================================
+com.apple.WebKit.WebContent [44959]: 64-bit    Footprint: 48 MB (16384 bytes per page)
+======================================================================
+
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+  21 MB        0 B      1520 KB          5    WebKit Malloc
+3696 KB        0 B       608 KB        433    Malloc Small
+1260 KB        0 B          0 B        150    __DATA_DIRTY
+ 741 KB        0 B          0 B         75    __DATA
+ 656 KB        0 B          0 B        546    WebAssembly Memory
+ 625 KB        0 B          0 B          1    page table
+ 496 KB        0 B        32 KB         11    Malloc Metadata
+ 448 KB        0 B        64 KB          3    JS JIT Generated Code
+ 448 KB        0 B          0 B         28    Stack
+ 352 KB        0 B          0 B         10    Untagged
+ 266 KB        0 B          0 B        101    unused dyld shared cache area
+ 224 KB        0 B          0 B          1    Malloc Tiny
+ 146 KB        0 B          0 B         24    __AUTH
+  80 KB        0 B          0 B          4    App-Specific Tag 2
+  52 KB        0 B          0 B          4    __TPRO_CONST
+  47 KB        0 B          0 B          1    __OBJC_RW
+  32 KB        0 B          0 B          2    ColorSync
+  16 KB        0 B          0 B          1    Foundation
+  16 KB        0 B          0 B          1    CoreServices
+  16 KB        0 B          0 B          1    OS Alloc Once
+    0 B     464 KB          0 B          8    mapped file
+    0 B      16 KB          0 B          1    __DATA_CONST
+    0 B        0 B          0 B         58    Guard
+    0 B        0 B          0 B          1    Dyld Private Memory
+    ---        ---          ---        ---    ---
+  30 MB     480 KB      2224 KB       1472    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44960], com.apple.WebKit.WebContent [44974], com.apple.WebKit.WebContent [44949], p0-host [44943], com.apple.WebKit.Networking [44951], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B      64 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+    0 B      64 KB          0 B          1    TOTAL
+
+Shared with p0-host [44943], com.apple.WebKit.GPU [44947], com.apple.WebKit.WebContent [44949], com.apple.WebKit.WebContent [44974], com.apple.WebKit.Networking [44951], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953], com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44960]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+  48 KB        0 B          0 B          2    Untagged
+    0 B    1296 KB          0 B          5    mapped file
+    0 B      16 KB          0 B         13    __LINKEDIT
+    0 B      16 KB          0 B         13    __TEXT
+    ---        ---          ---        ---    ---
+  48 KB    1328 KB          0 B         33    TOTAL
+
+Shared with p0-host [44943], com.apple.WebKit.GPU [44947]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+  17 MB        0 B        17 MB          7    IOSurface (graphics)
+    ---        ---          ---        ---    ---
+  17 MB        0 B        17 MB          7    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44953], com.apple.WebKit.WebContent [44949], p0-host [44943], com.apple.WebKit.WebContent [44952]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     272 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+    0 B     272 KB          0 B          1    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44960], com.apple.WebKit.WebContent [44974], com.apple.WebKit.WebContent [44949], com.apple.WebKit.GPU [44947], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B    1312 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+    0 B    1312 KB          0 B          1    TOTAL
+
+Shared with com.apple.WebKit.GPU [44947], com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], p0-host [44943], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44974]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     352 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+    0 B     352 KB          0 B          1    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44960], com.apple.WebKit.WebContent [44974], com.apple.WebKit.WebContent [44949], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     560 KB          0 B          3    mapped file
+    0 B      16 KB          0 B         10    __LINKEDIT
+    0 B      16 KB          0 B         10    __TEXT
+    ---        ---          ---        ---    ---
+    0 B     592 KB          0 B         23    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], p0-host [44943], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44960], com.apple.WebKit.WebContent [44974], com.apple.WebKit.WebContent [44949], com.apple.WebKit.GPU [44947], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     112 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+    0 B     112 KB          0 B          1    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44960], com.apple.WebKit.WebContent [44974], com.apple.WebKit.WebContent [44949], p0-host [44943], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     352 KB          0 B          2    mapped file
+    ---        ---          ---        ---    ---
+    0 B     352 KB          0 B          2    TOTAL
+
+Shared with p0-host [44943]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+  32 KB        0 B          0 B          1    Untagged
+    ---        ---          ---        ---    ---
+  32 KB        0 B          0 B          1    TOTAL
+
+Shared with com.apple.WebKit.GPU [44947]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+ 624 KB        0 B          0 B          1    Untagged
+    0 B        0 B          0 B          1    IOSurface (graphics)
+    ---        ---          ---        ---    ---
+ 624 KB        0 B          0 B          2    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44960], com.apple.WebKit.WebContent [44974], com.apple.WebKit.WebContent [44949], com.apple.WebKit.GPU [44947], com.apple.WebKit.Networking [44951], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B      48 KB          0 B          2    mapped file
+    ---        ---          ---        ---    ---
+    0 B      48 KB          0 B          2    TOTAL
+
+Auxiliary data:
+    phys_footprint: 48 MB
+    phys_footprint_peak: 90 MB
+
+======================================================================
+com.apple.WebKit.WebContent [44974]: 64-bit    Footprint: 44 MB (16384 bytes per page)
+======================================================================
+
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+  16 MB        0 B      5984 KB          5    WebKit Malloc
+5072 KB        0 B      1552 KB        429    Malloc Small
+2096 KB        0 B          0 B          8    Untagged
+1247 KB        0 B          0 B        148    __DATA_DIRTY
+ 710 KB        0 B          0 B         74    __DATA
+ 608 KB        0 B        16 KB        546    WebAssembly Memory
+ 577 KB        0 B          0 B          1    page table
+ 448 KB        0 B        80 KB          3    JS JIT Generated Code
+ 448 KB        0 B          0 B         10    Malloc Metadata
+ 384 KB        0 B          0 B         26    Stack
+ 258 KB        0 B          0 B         99    unused dyld shared cache area
+ 240 KB        0 B          0 B          1    Malloc Tiny
+ 133 KB        0 B          0 B         21    __AUTH
+  52 KB        0 B          0 B          4    __TPRO_CONST
+  47 KB        0 B          0 B          1    __OBJC_RW
+  32 KB        0 B          0 B          2    ColorSync
+  16 KB        0 B          0 B          1    Foundation
+  16 KB        0 B          0 B          1    CoreServices
+  16 KB        0 B          0 B          1    OS Alloc Once
+    0 B     832 KB          0 B          6    mapped file
+    0 B      16 KB          0 B          1    __DATA_CONST
+    0 B        0 B          0 B         56    Guard
+    0 B        0 B          0 B          1    Dyld Private Memory
+    ---        ---          ---        ---    ---
+  28 MB     848 KB      7632 KB       1447    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44960], com.apple.WebKit.WebContent [44949], p0-host [44943], com.apple.WebKit.Networking [44951], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B      64 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+    0 B      64 KB          0 B          1    TOTAL
+
+Shared with p0-host [44943], com.apple.WebKit.GPU [44947], com.apple.WebKit.WebContent [44949], com.apple.WebKit.Networking [44951], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953], com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44960]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+  48 KB        0 B          0 B          2    Untagged
+    0 B    1280 KB          0 B          5    mapped file
+    0 B      16 KB          0 B         13    __LINKEDIT
+    0 B      16 KB          0 B         13    __TEXT
+    ---        ---          ---        ---    ---
+  48 KB    1312 KB          0 B         33    TOTAL
+
+Shared with com.apple.WebKit.GPU [44947]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+  80 KB        0 B          0 B          1    Untagged
+    0 B        0 B        14 MB          2    IOSurface (graphics)
+    ---        ---          ---        ---    ---
+  80 KB        0 B        14 MB          3    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     176 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+    0 B     176 KB          0 B          1    TOTAL
+
+Shared with p0-host [44943]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+  16 KB        0 B          0 B          1    Untagged
+    ---        ---          ---        ---    ---
+  16 KB        0 B          0 B          1    TOTAL
+
+Shared with p0-host [44943], com.apple.WebKit.GPU [44947]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+  16 MB        0 B        16 MB          5    IOSurface (graphics)
+    ---        ---          ---        ---    ---
+  16 MB        0 B        16 MB          5    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     224 KB          0 B          4    mapped file
+    ---        ---          ---        ---    ---
+    0 B     224 KB          0 B          4    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44960], com.apple.WebKit.WebContent [44949], com.apple.WebKit.GPU [44947], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B    1312 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+    0 B    1312 KB          0 B          1    TOTAL
+
+Shared with com.apple.WebKit.GPU [44947], com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], p0-host [44943], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     208 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+    0 B     208 KB          0 B          1    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44960], com.apple.WebKit.WebContent [44949], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     512 KB          0 B          3    mapped file
+    0 B      16 KB          0 B         10    __LINKEDIT
+    0 B      16 KB          0 B         10    __TEXT
+    ---        ---          ---        ---    ---
+    0 B     544 KB          0 B         23    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], p0-host [44943], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44960], com.apple.WebKit.WebContent [44949], com.apple.WebKit.GPU [44947], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     224 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+    0 B     224 KB          0 B          1    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44960], com.apple.WebKit.WebContent [44949], p0-host [44943], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     352 KB          0 B          2    mapped file
+    ---        ---          ---        ---    ---
+    0 B     352 KB          0 B          2    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44960], com.apple.WebKit.WebContent [44949], com.apple.WebKit.GPU [44947], com.apple.WebKit.Networking [44951], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B      48 KB          0 B          2    mapped file
+    ---        ---          ---        ---    ---
+    0 B      48 KB          0 B          2    TOTAL
+
+Auxiliary data:
+    phys_footprint: 44 MB
+    phys_footprint_peak: 82 MB
+
+======================================================================
+com.apple.WebKit.WebContent [44957]: 64-bit    Footprint: 37 MB (16384 bytes per page)
+======================================================================
+
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+  12 MB        0 B      2208 KB          5    WebKit Malloc
+3248 KB        0 B      1424 KB        425    Malloc Small
+1256 KB        0 B          0 B        154    __DATA_DIRTY
+ 770 KB        0 B          0 B         75    __DATA
+ 593 KB        0 B          0 B          1    page table
+ 384 KB        0 B          0 B         26    Stack
+ 368 KB        0 B        48 KB          3    JS JIT Generated Code
+ 352 KB        0 B          0 B          9    Malloc Metadata
+ 272 KB        0 B          0 B          1    Malloc Tiny
+ 254 KB        0 B          0 B         98    unused dyld shared cache area
+ 208 KB        0 B          0 B         10    Untagged
+ 133 KB        0 B          0 B         21    __AUTH
+  80 KB        0 B          0 B          4    App-Specific Tag 2
+  80 KB        0 B          0 B        546    WebAssembly Memory
+  52 KB        0 B          0 B          4    __TPRO_CONST
+  47 KB        0 B          0 B          1    __OBJC_RW
+  32 KB        0 B          0 B          2    ColorSync
+  16 KB        0 B          0 B          1    Foundation
+  16 KB        0 B          0 B          1    CoreServices
+  16 KB        0 B          0 B          1    OS Alloc Once
+    0 B    1360 KB          0 B         19    mapped file
+    0 B      16 KB          0 B          1    __DATA_CONST
+    0 B        0 B          0 B         67    Guard
+    0 B        0 B          0 B          1    Dyld Private Memory
+    ---        ---          ---        ---    ---
+  20 MB    1376 KB      3680 KB       1478    TOTAL
+
+Shared with p0-host [44943], com.apple.WebKit.GPU [44947]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+  16 MB        0 B        16 MB          5    IOSurface (graphics)
+    ---        ---          ---        ---    ---
+  16 MB        0 B        16 MB          5    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44960], com.apple.WebKit.WebContent [44974], com.apple.WebKit.WebContent [44949], p0-host [44943], com.apple.WebKit.Networking [44951], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B      64 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+    0 B      64 KB          0 B          1    TOTAL
+
+Shared with p0-host [44943], com.apple.WebKit.GPU [44947], com.apple.WebKit.WebContent [44949], com.apple.WebKit.WebContent [44974], com.apple.WebKit.Networking [44951], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953], com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44960]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+  48 KB        0 B          0 B          2    Untagged
+    0 B    1424 KB          0 B          5    mapped file
+    0 B      16 KB          0 B         13    __LINKEDIT
+    0 B      16 KB          0 B         13    __TEXT
+    ---        ---          ---        ---    ---
+  48 KB    1456 KB          0 B         33    TOTAL
+
+Shared with p0-host [44943]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+  16 KB        0 B          0 B          1    Untagged
+    ---        ---          ---        ---    ---
+  16 KB        0 B          0 B          1    TOTAL
+
+Shared with com.apple.WebKit.GPU [44947]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+1040 KB        0 B          0 B          1    IOAccelerator (graphics)
+ 224 KB        0 B          0 B          1    Untagged
+    0 B     176 KB          0 B          2    mapped file
+    0 B        0 B          0 B          1    IOSurface (graphics)
+    ---        ---          ---        ---    ---
+1264 KB     176 KB          0 B          5    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.GPU [44947]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     464 KB          0 B          2    mapped file
+    ---        ---          ---        ---    ---
+    0 B     464 KB          0 B          2    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44960], com.apple.WebKit.WebContent [44974], com.apple.WebKit.WebContent [44949], com.apple.WebKit.GPU [44947], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B    1312 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+    0 B    1312 KB          0 B          1    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44960], com.apple.WebKit.WebContent [44974], com.apple.WebKit.WebContent [44949], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     512 KB          0 B          3    mapped file
+    0 B      16 KB          0 B         10    __LINKEDIT
+    0 B      16 KB          0 B         10    __TEXT
+    ---        ---          ---        ---    ---
+    0 B     544 KB          0 B         23    TOTAL
+
+Shared with com.apple.WebKit.GPU [44947], com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44949], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B    1616 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+    0 B    1616 KB          0 B          1    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44960], com.apple.WebKit.WebContent [44974], com.apple.WebKit.WebContent [44949], p0-host [44943], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     352 KB          0 B          2    mapped file
+    ---        ---          ---        ---    ---
+    0 B     352 KB          0 B          2    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44960], com.apple.WebKit.WebContent [44974], com.apple.WebKit.WebContent [44949], com.apple.WebKit.GPU [44947], com.apple.WebKit.Networking [44951], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B      48 KB          0 B          2    mapped file
+    ---        ---          ---        ---    ---
+    0 B      48 KB          0 B          2    TOTAL
+
+Auxiliary data:
+    phys_footprint: 37 MB
+    phys_footprint_peak: 71 MB
+
+======================================================================
+com.apple.WebKit.WebContent [44956]: 64-bit    Footprint: 33 MB (16384 bytes per page)
+======================================================================
+
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+9824 KB        0 B      5808 KB          5    WebKit Malloc
+3088 KB        0 B      1856 KB        389    Malloc Small
+1246 KB        0 B          0 B        146    __DATA_DIRTY
+ 726 KB        0 B          0 B         74    __DATA
+ 577 KB        0 B          0 B          1    page table
+ 352 KB        0 B          0 B          9    Malloc Metadata
+ 304 KB        0 B          0 B         22    Stack
+ 288 KB        0 B        16 KB          3    JS JIT Generated Code
+ 256 KB        0 B          0 B          1    Malloc Tiny
+ 243 KB        0 B          0 B         96    unused dyld shared cache area
+ 192 KB        0 B          0 B         10    Untagged
+ 133 KB        0 B          0 B         21    __AUTH
+  80 KB        0 B          0 B        546    WebAssembly Memory
+  52 KB        0 B          0 B          4    __TPRO_CONST
+  47 KB        0 B          0 B          1    __OBJC_RW
+  32 KB        0 B          0 B          2    ColorSync
+  16 KB        0 B          0 B          1    Foundation
+  16 KB        0 B          0 B          1    CoreServices
+  16 KB        0 B          0 B          1    OS Alloc Once
+    0 B     176 KB          0 B          4    mapped file
+    0 B      16 KB          0 B          1    __DATA_CONST
+    0 B        0 B          0 B         53    Guard
+    0 B        0 B          0 B          1    Dyld Private Memory
+    ---        ---          ---        ---    ---
+  17 MB     192 KB      7680 KB       1394    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44960], com.apple.WebKit.WebContent [44974], com.apple.WebKit.WebContent [44949], p0-host [44943], com.apple.WebKit.Networking [44951], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B      64 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+    0 B      64 KB          0 B          1    TOTAL
+
+Shared with p0-host [44943], com.apple.WebKit.GPU [44947], com.apple.WebKit.WebContent [44949], com.apple.WebKit.WebContent [44974], com.apple.WebKit.Networking [44951], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953], com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44960]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+  48 KB        0 B          0 B          2    Untagged
+    0 B    1136 KB          0 B          5    mapped file
+    0 B      16 KB          0 B         13    __LINKEDIT
+    0 B      16 KB          0 B         13    __TEXT
+    ---        ---          ---        ---    ---
+  48 KB    1168 KB          0 B         33    TOTAL
+
+Shared with p0-host [44943]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+  16 KB        0 B          0 B          1    Untagged
+    ---        ---          ---        ---    ---
+  16 KB        0 B          0 B          1    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44974]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     176 KB          0 B          4    mapped file
+    ---        ---          ---        ---    ---
+    0 B     176 KB          0 B          4    TOTAL
+
+Shared with p0-host [44943], com.apple.WebKit.GPU [44947]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+  16 MB        0 B          0 B          3    IOSurface (graphics)
+    ---        ---          ---        ---    ---
+  16 MB        0 B          0 B          3    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44960], com.apple.WebKit.WebContent [44974], com.apple.WebKit.WebContent [44949], com.apple.WebKit.GPU [44947], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B    1312 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+    0 B    1312 KB          0 B          1    TOTAL
+
+Shared with com.apple.WebKit.GPU [44947]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+  48 KB        0 B          0 B          1    Untagged
+    0 B        0 B        10 MB          1    IOSurface (graphics)
+    ---        ---          ---        ---    ---
+  48 KB        0 B        10 MB          2    TOTAL
+
+Shared with com.apple.WebKit.GPU [44947], com.apple.WebKit.WebContent [44955], p0-host [44943], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44974]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     288 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+    0 B     288 KB          0 B          1    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44960], com.apple.WebKit.WebContent [44974], com.apple.WebKit.WebContent [44949], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     512 KB          0 B          3    mapped file
+    0 B      16 KB          0 B         10    __LINKEDIT
+    0 B      16 KB          0 B         10    __TEXT
+    ---        ---          ---        ---    ---
+    0 B     544 KB          0 B         23    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], p0-host [44943], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44960], com.apple.WebKit.WebContent [44974], com.apple.WebKit.WebContent [44949], com.apple.WebKit.GPU [44947], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     112 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+    0 B     112 KB          0 B          1    TOTAL
+
+Shared with com.apple.WebKit.GPU [44947], com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44949], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     704 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+    0 B     704 KB          0 B          1    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44960], com.apple.WebKit.WebContent [44974], com.apple.WebKit.WebContent [44949], p0-host [44943], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     352 KB          0 B          2    mapped file
+    ---        ---          ---        ---    ---
+    0 B     352 KB          0 B          2    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44960], com.apple.WebKit.WebContent [44974], com.apple.WebKit.WebContent [44949], com.apple.WebKit.GPU [44947], com.apple.WebKit.Networking [44951], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B      48 KB          0 B          2    mapped file
+    ---        ---          ---        ---    ---
+    0 B      48 KB          0 B          2    TOTAL
+
+Auxiliary data:
+    phys_footprint: 33 MB
+    phys_footprint_peak: 46 MB
+
+======================================================================
+com.apple.WebKit.WebContent [44960]: 64-bit    Footprint: 30 MB (16384 bytes per page)
+======================================================================
+
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+7728 KB        0 B      1984 KB          5    WebKit Malloc
+2176 KB        0 B       224 KB        330    Malloc Small
+1246 KB        0 B          0 B        146    __DATA_DIRTY
+ 710 KB        0 B          0 B         72    __DATA
+ 529 KB        0 B          0 B          1    page table
+ 336 KB        0 B          0 B          9    Malloc Metadata
+ 304 KB        0 B          0 B         22    Stack
+ 272 KB        0 B          0 B          3    JS JIT Generated Code
+ 243 KB        0 B          0 B         94    unused dyld shared cache area
+ 176 KB        0 B          0 B          1    Malloc Tiny
+ 133 KB        0 B          0 B         21    __AUTH
+  52 KB        0 B          0 B          4    __TPRO_CONST
+  48 KB        0 B          0 B          5    Untagged
+  47 KB        0 B          0 B          1    __OBJC_RW
+  32 KB        0 B          0 B          2    ColorSync
+  32 KB        0 B          0 B        546    WebAssembly Memory
+  16 KB        0 B          0 B          1    Foundation
+  16 KB        0 B          0 B          1    CoreServices
+  16 KB        0 B          0 B          1    OS Alloc Once
+    0 B     112 KB          0 B          3    mapped file
+    0 B      16 KB          0 B          1    __DATA_CONST
+    0 B        0 B          0 B         43    Guard
+    0 B        0 B          0 B          1    Dyld Private Memory
+    ---        ---          ---        ---    ---
+  14 MB     128 KB      2208 KB       1315    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44974], com.apple.WebKit.WebContent [44949], p0-host [44943], com.apple.WebKit.Networking [44951], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B      64 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+    0 B      64 KB          0 B          1    TOTAL
+
+Shared with p0-host [44943], com.apple.WebKit.GPU [44947], com.apple.WebKit.WebContent [44949], com.apple.WebKit.WebContent [44974], com.apple.WebKit.Networking [44951], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953], com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+  48 KB        0 B          0 B          2    Untagged
+    0 B    1152 KB          0 B          5    mapped file
+    0 B      16 KB          0 B         13    __LINKEDIT
+    0 B      16 KB          0 B         13    __TEXT
+    ---        ---          ---        ---    ---
+  48 KB    1184 KB          0 B         33    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     112 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+    0 B     112 KB          0 B          1    TOTAL
+
+Shared with com.apple.WebKit.GPU [44947]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+ 176 KB        0 B          0 B          1    Untagged
+    0 B        0 B        10 MB          1    IOSurface (graphics)
+    0 B     176 KB          0 B          2    mapped file
+    ---        ---          ---        ---    ---
+ 176 KB     176 KB        10 MB          4    TOTAL
+
+Shared with p0-host [44943], com.apple.WebKit.GPU [44947]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+  16 MB        0 B        16 MB          5    IOSurface (graphics)
+    ---        ---          ---        ---    ---
+  16 MB        0 B        16 MB          5    TOTAL
+
+Shared with p0-host [44943]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+  16 KB        0 B          0 B          1    Untagged
+    ---        ---          ---        ---    ---
+  16 KB        0 B          0 B          1    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44974], com.apple.WebKit.WebContent [44949], com.apple.WebKit.GPU [44947], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B    1312 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+    0 B    1312 KB          0 B          1    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44974], com.apple.WebKit.WebContent [44949], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     464 KB          0 B          3    mapped file
+    0 B      16 KB          0 B         10    __LINKEDIT
+    0 B      16 KB          0 B         10    __TEXT
+    ---        ---          ---        ---    ---
+    0 B     496 KB          0 B         23    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], p0-host [44943], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44974], com.apple.WebKit.WebContent [44949], com.apple.WebKit.GPU [44947], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     112 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+    0 B     112 KB          0 B          1    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44974], com.apple.WebKit.WebContent [44949], p0-host [44943], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     352 KB          0 B          2    mapped file
+    ---        ---          ---        ---    ---
+    0 B     352 KB          0 B          2    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44974], com.apple.WebKit.WebContent [44949], com.apple.WebKit.GPU [44947], com.apple.WebKit.Networking [44951], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B      48 KB          0 B          2    mapped file
+    ---        ---          ---        ---    ---
+    0 B      48 KB          0 B          2    TOTAL
+
+Auxiliary data:
+    phys_footprint: 30 MB
+    phys_footprint_peak: 57 MB
+
+======================================================================
+com.apple.WebKit.GPU [44947]: 64-bit    Footprint: 29 MB (16384 bytes per page)
+======================================================================
+
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+  18 MB        0 B      9936 KB        918    Malloc Small
+2080 KB        0 B      1536 KB         18    IOAccelerator (graphics)
+1792 KB        0 B      1280 KB          8    WebKit Malloc
+1632 KB        0 B          0 B         22    Owned physical footprint (unmapped) (graphics)
+1090 KB        0 B          0 B          1    page table
+1080 KB        0 B          0 B        151    __DATA_DIRTY
+ 864 KB        0 B          0 B         12    Malloc Metadata
+ 800 KB        0 B          0 B         30    Stack
+ 627 KB        0 B          0 B         63    __DATA
+ 295 KB        0 B          0 B        100    unused dyld shared cache area
+ 288 KB        0 B          0 B          1    Malloc Tiny
+ 160 KB        0 B          0 B         13    Untagged
+ 128 KB        0 B          0 B          1    Accelerate Framework
+ 112 KB        0 B          0 B          7    CoreAnimation
+  96 KB        0 B          0 B          2    IOAccelerator
+  92 KB        0 B          0 B         22    __AUTH
+  80 KB        0 B          0 B          4    App-Specific Tag 2
+  64 KB        0 B          0 B          4    ColorSync
+  52 KB        0 B          0 B          4    __TPRO_CONST
+  47 KB        0 B          0 B          1    __OBJC_RW
+  32 KB        0 B          0 B          1    Activity Tracing
+  32 KB        0 B          0 B          2    IOKit
+  16 KB        0 B          0 B          1    CoreServices
+  16 KB        0 B          0 B          1    OS Alloc Once
+  16 KB        0 B          0 B          1    Foundation
+    0 B    5776 KB          0 B          7    mapped file
+    0 B      16 KB          0 B          1    __LINKEDIT
+    0 B      16 KB          0 B          1    __DATA_CONST
+    0 B      16 KB          0 B          1    __TEXT
+    0 B        0 B          0 B         32    WebAssembly Memory
+    0 B        0 B          0 B          1    Dyld Private Memory
+    0 B        0 B          0 B        231    Guard
+    0 B        0 B          0 B          6    Owned physical footprint (unmapped)
+    ---        ---          ---        ---    ---
+  29 MB    5824 KB        12 MB       1670    TOTAL
+
+Shared with p0-host [44943], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B      12 MB          0 B          3    IOSurface
+    ---        ---          ---        ---    ---
+    0 B      12 MB          0 B          3    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44949], p0-host [44943]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B      12 MB          0 B          3    IOSurface
+    ---        ---          ---        ---    ---
+    0 B      12 MB          0 B          3    TOTAL
+
+Shared with p0-host [44943], com.apple.WebKit.WebContent [44957]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B      16 MB          0 B          5    IOSurface
+    ---        ---          ---        ---    ---
+    0 B      16 MB          0 B          5    TOTAL
+
+Shared with p0-host [44943]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+  32 KB        0 B          0 B          6    IOKit
+  16 KB        0 B          0 B          1    IOAccelerator
+    0 B     768 KB          0 B          1    mapped file
+    0 B        0 B          0 B        102    IOSurface
+    ---        ---          ---        ---    ---
+  48 KB     768 KB          0 B        110    TOTAL
+
+Shared with p0-host [44943], com.apple.WebKit.WebContent [44949], com.apple.WebKit.WebContent [44974], com.apple.WebKit.Networking [44951], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953], com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44960]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+  48 KB        0 B          0 B          2    Untagged
+    0 B     704 KB          0 B          5    mapped file
+    0 B      16 KB          0 B         13    __LINKEDIT
+    0 B      16 KB          0 B         13    __TEXT
+    ---        ---          ---        ---    ---
+  48 KB     736 KB          0 B         33    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44958]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     288 KB          0 B          1    Untagged
+    0 B      96 KB          0 B          1    mapped file
+    0 B        0 B          0 B          1    IOSurface (graphics)
+    ---        ---          ---        ---    ---
+    0 B     384 KB          0 B          3    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44960]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     176 KB          0 B          2    mapped file
+    0 B     176 KB          0 B          1    Untagged
+    0 B        0 B          0 B          1    IOSurface
+    ---        ---          ---        ---    ---
+    0 B     352 KB          0 B          4    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44974]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B      80 KB          0 B          1    Untagged
+    0 B        0 B          0 B          2    IOSurface
+    ---        ---          ---        ---    ---
+    0 B      80 KB          0 B          3    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B      48 KB          0 B          1    Untagged
+    0 B        0 B          0 B          1    IOSurface
+    ---        ---          ---        ---    ---
+    0 B      48 KB          0 B          2    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44949], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     464 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+    0 B     464 KB          0 B          1    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44952], p0-host [44943]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B      12 MB          0 B          3    IOSurface
+    ---        ---          ---        ---    ---
+    0 B      12 MB          0 B          3    TOTAL
+
+Shared with p0-host [44943], com.apple.WebKit.WebContent [44959]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B      17 MB          0 B          7    IOSurface
+    ---        ---          ---        ---    ---
+    0 B      17 MB          0 B          7    TOTAL
+
+Shared with p0-host [44943], com.apple.WebKit.WebContent [44960]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B      16 MB          0 B          5    IOSurface
+    ---        ---          ---        ---    ---
+    0 B      16 MB          0 B          5    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44957]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B    1040 KB          0 B          1    IOAccelerator
+    0 B     224 KB          0 B          1    Untagged
+    0 B     160 KB          0 B          2    mapped file
+    0 B        0 B          0 B          1    IOSurface (graphics)
+    ---        ---          ---        ---    ---
+    0 B    1424 KB          0 B          5    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44958], p0-host [44943]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B      28 MB          0 B         58    IOSurface
+    0 B        0 B          0 B          3    IOSurface (graphics)
+    ---        ---          ---        ---    ---
+    0 B      28 MB          0 B         61    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44949]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B      48 KB          0 B          1    Untagged
+    0 B        0 B          0 B          1    IOSurface (graphics)
+    ---        ---          ---        ---    ---
+    0 B      48 KB          0 B          2    TOTAL
+
+Shared with p0-host [44943], com.apple.WebKit.Networking [44951]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+  16 KB        0 B          0 B          1    Untagged
+    0 B      80 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+  16 KB      80 KB          0 B          2    TOTAL
+
+Shared with p0-host [44943], com.apple.WebKit.WebContent [44974]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B      16 MB          0 B          5    IOSurface
+    ---        ---          ---        ---    ---
+    0 B      16 MB          0 B          5    TOTAL
+
+Shared with p0-host [44943], com.apple.WebKit.WebContent [44956]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B      16 MB          0 B          3    IOSurface
+    ---        ---          ---        ---    ---
+    0 B      16 MB          0 B          3    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44957]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     688 KB          0 B          2    mapped file
+    ---        ---          ---        ---    ---
+    0 B     688 KB          0 B          2    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44960], com.apple.WebKit.WebContent [44974], com.apple.WebKit.WebContent [44949], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B    1312 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+    0 B    1312 KB          0 B          1    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44956]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B      48 KB          0 B          1    Untagged
+    0 B        0 B          0 B          1    IOSurface
+    ---        ---          ---        ---    ---
+    0 B      48 KB          0 B          2    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], p0-host [44943], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44974]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     304 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+    0 B     304 KB          0 B          1    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     192 KB          0 B          2    mapped file
+    0 B     176 KB          0 B          1    Untagged
+    0 B        0 B          0 B          1    IOSurface
+    ---        ---          ---        ---    ---
+    0 B     368 KB          0 B          4    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], p0-host [44943], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44960], com.apple.WebKit.WebContent [44974], com.apple.WebKit.WebContent [44949], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B    1712 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+    0 B    1712 KB          0 B          1    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44952]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B      48 KB          0 B          1    Untagged
+    0 B        0 B          0 B          1    IOSurface
+    ---        ---          ---        ---    ---
+    0 B      48 KB          0 B          2    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44949], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B    4032 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+    0 B    4032 KB          0 B          1    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44959]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     624 KB          0 B          1    Untagged
+    0 B        0 B          0 B          1    IOSurface (graphics)
+    ---        ---          ---        ---    ---
+    0 B     624 KB          0 B          2    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], p0-host [44943]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B      16 MB          0 B          5    IOSurface
+    0 B     224 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+    0 B      16 MB          0 B          6    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44960], com.apple.WebKit.WebContent [44974], com.apple.WebKit.WebContent [44949], com.apple.WebKit.Networking [44951], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B      64 KB          0 B          2    mapped file
+    ---        ---          ---        ---    ---
+    0 B      64 KB          0 B          2    TOTAL
+
+Auxiliary data:
+    phys_footprint: 29 MB
+    phys_footprint_peak: 102 MB
+
+======================================================================
+com.apple.WebKit.WebContent [44949]: 64-bit    Footprint: 26 MB (16384 bytes per page)
+======================================================================
+
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+6496 KB        0 B        48 KB          5    WebKit Malloc
+3216 KB        0 B          0 B        394    Malloc Small
+1241 KB        0 B          0 B        142    __DATA_DIRTY
+ 694 KB        0 B          0 B         65    __DATA
+ 593 KB        0 B          0 B          1    page table
+ 336 KB        0 B          0 B          9    Malloc Metadata
+ 240 KB        0 B          0 B         20    Stack
+ 232 KB        0 B          0 B         90    unused dyld shared cache area
+ 224 KB        0 B          0 B          1    Malloc Tiny
+ 208 KB        0 B          0 B          3    JS JIT Generated Code
+ 133 KB        0 B          0 B         21    __AUTH
+  52 KB        0 B          0 B          4    __TPRO_CONST
+  48 KB        0 B          0 B          5    Untagged
+  48 KB        0 B          0 B        546    WebAssembly Memory
+  47 KB        0 B          0 B          1    __OBJC_RW
+  32 KB        0 B          0 B          2    ColorSync
+  16 KB        0 B          0 B          1    Foundation
+  16 KB        0 B          0 B          1    CoreServices
+  16 KB        0 B          0 B          1    OS Alloc Once
+    0 B      16 KB          0 B          1    __DATA_CONST
+    0 B        0 B          0 B         46    Guard
+    0 B        0 B          0 B          1    Dyld Private Memory
+    ---        ---          ---        ---    ---
+  14 MB      16 KB        48 KB       1362    TOTAL
+
+Shared with com.apple.WebKit.GPU [44947], p0-host [44943]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+  12 MB        0 B          0 B          3    IOSurface (graphics)
+    ---        ---          ---        ---    ---
+  12 MB        0 B          0 B          3    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44960], com.apple.WebKit.WebContent [44974], p0-host [44943], com.apple.WebKit.Networking [44951], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B      64 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+    0 B      64 KB          0 B          1    TOTAL
+
+Shared with p0-host [44943], com.apple.WebKit.GPU [44947], com.apple.WebKit.WebContent [44974], com.apple.WebKit.Networking [44951], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953], com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44960]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+  48 KB        0 B          0 B          2    Untagged
+    0 B    1312 KB          0 B          5    mapped file
+    0 B      16 KB          0 B         13    __LINKEDIT
+    0 B      16 KB          0 B         13    __TEXT
+    ---        ---          ---        ---    ---
+  48 KB    1344 KB          0 B         33    TOTAL
+
+Shared with com.apple.WebKit.GPU [44947], com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     544 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+    0 B     544 KB          0 B          1    TOTAL
+
+Shared with com.apple.WebKit.GPU [44947]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+  48 KB        0 B          0 B          1    Untagged
+    0 B        0 B          0 B          1    IOSurface (graphics)
+    ---        ---          ---        ---    ---
+  48 KB        0 B          0 B          2    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44953], p0-host [44943], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44959]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     272 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+    0 B     272 KB          0 B          1    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     192 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+    0 B     192 KB          0 B          1    TOTAL
+
+Shared with p0-host [44943]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+  16 KB        0 B          0 B          1    Untagged
+    ---        ---          ---        ---    ---
+  16 KB        0 B          0 B          1    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44960], com.apple.WebKit.WebContent [44974], com.apple.WebKit.GPU [44947], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B    1312 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+    0 B    1312 KB          0 B          1    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44960], com.apple.WebKit.WebContent [44974], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     464 KB          0 B          3    mapped file
+    0 B      16 KB          0 B         10    __LINKEDIT
+    0 B      16 KB          0 B         10    __TEXT
+    ---        ---          ---        ---    ---
+    0 B     496 KB          0 B         23    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], p0-host [44943], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44960], com.apple.WebKit.WebContent [44974], com.apple.WebKit.GPU [44947], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     976 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+    0 B     976 KB          0 B          1    TOTAL
+
+Shared with com.apple.WebKit.GPU [44947], com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     752 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+    0 B     752 KB          0 B          1    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44960], com.apple.WebKit.WebContent [44974], p0-host [44943], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     352 KB          0 B          2    mapped file
+    ---        ---          ---        ---    ---
+    0 B     352 KB          0 B          2    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     144 KB          0 B          3    mapped file
+    ---        ---          ---        ---    ---
+    0 B     144 KB          0 B          3    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44960], com.apple.WebKit.WebContent [44974], com.apple.WebKit.GPU [44947], com.apple.WebKit.Networking [44951], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B      48 KB          0 B          2    mapped file
+    ---        ---          ---        ---    ---
+    0 B      48 KB          0 B          2    TOTAL
+
+Auxiliary data:
+    phys_footprint: 26 MB
+    phys_footprint_peak: 36 MB
+
+======================================================================
+com.apple.WebKit.WebContent [44953]: 64-bit    Footprint: 25 MB (16384 bytes per page)
+======================================================================
+
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+6080 KB        0 B       928 KB          5    WebKit Malloc
+2992 KB        0 B       576 KB        362    Malloc Small
+1241 KB        0 B          0 B        142    __DATA_DIRTY
+ 694 KB        0 B          0 B         65    __DATA
+ 577 KB        0 B          0 B          1    page table
+ 336 KB        0 B          0 B          9    Malloc Metadata
+ 304 KB        0 B          0 B         22    Stack
+ 232 KB        0 B          0 B         90    unused dyld shared cache area
+ 224 KB        0 B          0 B          1    Malloc Tiny
+ 208 KB        0 B          0 B          3    JS JIT Generated Code
+ 133 KB        0 B          0 B         21    __AUTH
+  52 KB        0 B          0 B          4    __TPRO_CONST
+  48 KB        0 B          0 B          5    Untagged
+  48 KB        0 B          0 B        546    WebAssembly Memory
+  47 KB        0 B          0 B          1    __OBJC_RW
+  32 KB        0 B          0 B          2    ColorSync
+  16 KB        0 B          0 B          1    Foundation
+  16 KB        0 B          0 B          1    CoreServices
+  16 KB        0 B          0 B          1    OS Alloc Once
+    0 B      16 KB          0 B          1    __DATA_CONST
+    0 B        0 B          0 B         48    Guard
+    0 B        0 B          0 B          1    Dyld Private Memory
+    ---        ---          ---        ---    ---
+  13 MB      16 KB      1504 KB       1334    TOTAL
+
+Shared with p0-host [44943], com.apple.WebKit.GPU [44947]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+  12 MB        0 B          0 B          3    IOSurface (graphics)
+    ---        ---          ---        ---    ---
+  12 MB        0 B          0 B          3    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44960], com.apple.WebKit.WebContent [44974], com.apple.WebKit.WebContent [44949], p0-host [44943], com.apple.WebKit.Networking [44951], com.apple.WebKit.WebContent [44952]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B      48 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+    0 B      48 KB          0 B          1    TOTAL
+
+Shared with p0-host [44943], com.apple.WebKit.GPU [44947], com.apple.WebKit.WebContent [44949], com.apple.WebKit.WebContent [44974], com.apple.WebKit.Networking [44951], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44960]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+  48 KB        0 B          0 B          2    Untagged
+    0 B    1312 KB          0 B          5    mapped file
+    0 B      16 KB          0 B         13    __LINKEDIT
+    0 B      16 KB          0 B         13    __TEXT
+    ---        ---          ---        ---    ---
+  48 KB    1344 KB          0 B         33    TOTAL
+
+Shared with com.apple.WebKit.GPU [44947]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+  48 KB        0 B          0 B          1    Untagged
+    0 B        0 B        10 MB          1    IOSurface (graphics)
+    ---        ---          ---        ---    ---
+  48 KB        0 B        10 MB          2    TOTAL
+
+Shared with com.apple.WebKit.GPU [44947], com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44949], com.apple.WebKit.WebContent [44952]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     544 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+    0 B     544 KB          0 B          1    TOTAL
+
+Shared with p0-host [44943]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+  16 KB        0 B          0 B          1    Untagged
+    ---        ---          ---        ---    ---
+  16 KB        0 B          0 B          1    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44949], p0-host [44943], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44959]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     272 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+    0 B     272 KB          0 B          1    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44949], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44952]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     192 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+    0 B     192 KB          0 B          1    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44960], com.apple.WebKit.WebContent [44974], com.apple.WebKit.WebContent [44949], com.apple.WebKit.GPU [44947], com.apple.WebKit.WebContent [44952]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B    1312 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+    0 B    1312 KB          0 B          1    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44960], com.apple.WebKit.WebContent [44974], com.apple.WebKit.WebContent [44949], com.apple.WebKit.WebContent [44952]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     464 KB          0 B          3    mapped file
+    0 B      16 KB          0 B         10    __LINKEDIT
+    0 B      16 KB          0 B         10    __TEXT
+    ---        ---          ---        ---    ---
+    0 B     496 KB          0 B         23    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], p0-host [44943], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44960], com.apple.WebKit.WebContent [44974], com.apple.WebKit.WebContent [44949], com.apple.WebKit.GPU [44947], com.apple.WebKit.WebContent [44952]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     976 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+    0 B     976 KB          0 B          1    TOTAL
+
+Shared with com.apple.WebKit.GPU [44947], com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44949], com.apple.WebKit.WebContent [44952]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     752 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+    0 B     752 KB          0 B          1    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44960], com.apple.WebKit.WebContent [44974], com.apple.WebKit.WebContent [44949], p0-host [44943], com.apple.WebKit.WebContent [44952]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     352 KB          0 B          2    mapped file
+    ---        ---          ---        ---    ---
+    0 B     352 KB          0 B          2    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44949], com.apple.WebKit.WebContent [44952]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     144 KB          0 B          3    mapped file
+    ---        ---          ---        ---    ---
+    0 B     144 KB          0 B          3    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44960], com.apple.WebKit.WebContent [44974], com.apple.WebKit.WebContent [44949], com.apple.WebKit.GPU [44947], com.apple.WebKit.Networking [44951], com.apple.WebKit.WebContent [44952]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B      48 KB          0 B          2    mapped file
+    ---        ---          ---        ---    ---
+    0 B      48 KB          0 B          2    TOTAL
+
+Auxiliary data:
+    phys_footprint: 25 MB
+    phys_footprint_peak: 35 MB
+
+======================================================================
+com.apple.WebKit.WebContent [44952]: 64-bit    Footprint: 25 MB (16384 bytes per page)
+======================================================================
+
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+6064 KB        0 B      1088 KB          5    WebKit Malloc
+2992 KB        0 B       576 KB        394    Malloc Small
+1241 KB        0 B          0 B        142    __DATA_DIRTY
+ 694 KB        0 B          0 B         65    __DATA
+ 561 KB        0 B          0 B          1    page table
+ 336 KB        0 B          0 B          9    Malloc Metadata
+ 304 KB        0 B          0 B         22    Stack
+ 232 KB        0 B          0 B         90    unused dyld shared cache area
+ 224 KB        0 B          0 B          1    Malloc Tiny
+ 208 KB        0 B          0 B          3    JS JIT Generated Code
+ 133 KB        0 B          0 B         21    __AUTH
+  52 KB        0 B          0 B          4    __TPRO_CONST
+  48 KB        0 B          0 B          5    Untagged
+  48 KB        0 B          0 B        546    WebAssembly Memory
+  47 KB        0 B          0 B          1    __OBJC_RW
+  32 KB        0 B          0 B          2    ColorSync
+  16 KB        0 B          0 B          1    Foundation
+  16 KB        0 B          0 B          1    CoreServices
+  16 KB        0 B          0 B          1    OS Alloc Once
+    0 B      16 KB          0 B          1    __DATA_CONST
+    0 B        0 B          0 B         46    Guard
+    0 B        0 B          0 B          1    Dyld Private Memory
+    ---        ---          ---        ---    ---
+  13 MB      16 KB      1664 KB       1364    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44960], com.apple.WebKit.WebContent [44974], com.apple.WebKit.WebContent [44949], p0-host [44943], com.apple.WebKit.Networking [44951], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B      64 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+    0 B      64 KB          0 B          1    TOTAL
+
+Shared with p0-host [44943], com.apple.WebKit.GPU [44947], com.apple.WebKit.WebContent [44949], com.apple.WebKit.WebContent [44974], com.apple.WebKit.Networking [44951], com.apple.WebKit.WebContent [44953], com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44960]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+  48 KB        0 B          0 B          2    Untagged
+    0 B    1312 KB          0 B          5    mapped file
+    0 B      16 KB          0 B         13    __LINKEDIT
+    0 B      16 KB          0 B         13    __TEXT
+    ---        ---          ---        ---    ---
+  48 KB    1344 KB          0 B         33    TOTAL
+
+Shared with com.apple.WebKit.GPU [44947], com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44949], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     544 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+    0 B     544 KB          0 B          1    TOTAL
+
+Shared with com.apple.WebKit.GPU [44947], p0-host [44943]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+  12 MB        0 B          0 B          3    IOSurface (graphics)
+    ---        ---          ---        ---    ---
+  12 MB        0 B          0 B          3    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44953], com.apple.WebKit.WebContent [44949], p0-host [44943], com.apple.WebKit.WebContent [44959]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     272 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+    0 B     272 KB          0 B          1    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44949], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     192 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+    0 B     192 KB          0 B          1    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44960], com.apple.WebKit.WebContent [44974], com.apple.WebKit.WebContent [44949], com.apple.WebKit.GPU [44947], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B    1312 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+    0 B    1312 KB          0 B          1    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44960], com.apple.WebKit.WebContent [44974], com.apple.WebKit.WebContent [44949], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     464 KB          0 B          3    mapped file
+    0 B      16 KB          0 B         10    __LINKEDIT
+    0 B      16 KB          0 B         10    __TEXT
+    ---        ---          ---        ---    ---
+    0 B     496 KB          0 B         23    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], p0-host [44943], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44960], com.apple.WebKit.WebContent [44974], com.apple.WebKit.WebContent [44949], com.apple.WebKit.GPU [44947], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     976 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+    0 B     976 KB          0 B          1    TOTAL
+
+Shared with p0-host [44943]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+  16 KB        0 B          0 B          1    Untagged
+    ---        ---          ---        ---    ---
+  16 KB        0 B          0 B          1    TOTAL
+
+Shared with com.apple.WebKit.GPU [44947]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+  48 KB        0 B          0 B          1    Untagged
+    0 B        0 B        10 MB          1    IOSurface (graphics)
+    ---        ---          ---        ---    ---
+  48 KB        0 B        10 MB          2    TOTAL
+
+Shared with com.apple.WebKit.GPU [44947], com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44949], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     752 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+    0 B     752 KB          0 B          1    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44960], com.apple.WebKit.WebContent [44974], com.apple.WebKit.WebContent [44949], p0-host [44943], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     352 KB          0 B          2    mapped file
+    ---        ---          ---        ---    ---
+    0 B     352 KB          0 B          2    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44949], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B     144 KB          0 B          3    mapped file
+    ---        ---          ---        ---    ---
+    0 B     144 KB          0 B          3    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44960], com.apple.WebKit.WebContent [44974], com.apple.WebKit.WebContent [44949], com.apple.WebKit.GPU [44947], com.apple.WebKit.Networking [44951], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B      48 KB          0 B          2    mapped file
+    ---        ---          ---        ---    ---
+    0 B      48 KB          0 B          2    TOTAL
+
+Auxiliary data:
+    phys_footprint: 25 MB
+    phys_footprint_peak: 35 MB
+
+======================================================================
+com.apple.WebKit.Networking [44951]: 64-bit    Footprint: 15 MB (16384 bytes per page)
+======================================================================
+
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+8064 KB        0 B        23 MB        935    Malloc Small
+3040 KB        0 B       544 KB          8    WebKit Malloc
+1151 KB        0 B          0 B        148    __DATA_DIRTY
+ 752 KB        0 B          0 B         10    Malloc Metadata
+ 635 KB        0 B          0 B         67    __DATA
+ 433 KB        0 B          0 B          1    page table
+ 273 KB        0 B          0 B         97    unused dyld shared cache area
+ 256 KB        0 B          0 B          1    Malloc Tiny
+ 224 KB        0 B          0 B         14    Stack
+ 210 KB        0 B          0 B         38    __AUTH
+  52 KB        0 B          0 B          4    __TPRO_CONST
+  48 KB        0 B          0 B          5    Untagged
+  48 KB        0 B          0 B          1    Activity Tracing
+  47 KB        0 B          0 B          1    __OBJC_RW
+  16 KB        0 B       208 KB          7    SQLite Page Cache
+  16 KB        0 B          0 B          1    Foundation
+  16 KB        0 B          0 B          1    OS Alloc Once
+    0 B     304 KB          0 B         10    mapped file
+    0 B      16 KB          0 B          1    Owned physical footprint (unmapped) (network) (nofootprint)
+    0 B      16 KB          0 B          1    __TEXT
+    0 B      16 KB          0 B          1    __DATA_CONST
+    0 B      16 KB          0 B          1    Skywalk Networking (network) (nofootprint)
+    0 B      16 KB          0 B          1    __LINKEDIT
+    0 B        0 B          0 B          1    Skywalk Networking
+    0 B        0 B          0 B         35    Guard
+    0 B        0 B          0 B          1    Dyld Private Memory
+    0 B        0 B          0 B         32    WebAssembly Memory
+    ---        ---          ---        ---    ---
+  15 MB     384 KB        23 MB       1425    TOTAL
+
+Shared with p0-host [44943]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+  32 KB        0 B          0 B          2    Untagged
+    ---        ---          ---        ---    ---
+  32 KB        0 B          0 B          2    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44960], com.apple.WebKit.WebContent [44974], com.apple.WebKit.WebContent [44949], p0-host [44943], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B      64 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+    0 B      64 KB          0 B          1    TOTAL
+
+Shared with p0-host [44943], com.apple.WebKit.GPU [44947], com.apple.WebKit.WebContent [44949], com.apple.WebKit.WebContent [44974], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953], com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44960]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+  48 KB        0 B          0 B          2    Untagged
+    0 B    1088 KB          0 B          5    mapped file
+    0 B      16 KB          0 B         13    __LINKEDIT
+    0 B      16 KB          0 B         13    __TEXT
+    ---        ---          ---        ---    ---
+  48 KB    1120 KB          0 B         33    TOTAL
+
+Shared with p0-host [44943], com.apple.WebKit.GPU [44947]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+  16 KB        0 B          0 B          1    Untagged
+    0 B      80 KB          0 B          1    mapped file
+    ---        ---          ---        ---    ---
+  16 KB      80 KB          0 B          2    TOTAL
+
+Shared with com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44960], com.apple.WebKit.WebContent [44974], com.apple.WebKit.WebContent [44949], com.apple.WebKit.GPU [44947], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B      48 KB          0 B          2    mapped file
+    ---        ---          ---        ---    ---
+    0 B      48 KB          0 B          2    TOTAL
+
+Auxiliary data:
+    phys_footprint: 15 MB
+    phys_footprint_peak: 38 MB
+
+======================================================================
+Shared Cache C284A291-B68B-3D0D-A1A0-3F866F87EFDC
+======================================================================
+
+Shared with p0-host [44943], com.apple.WebKit.GPU [44947], com.apple.WebKit.WebContent [44949], com.apple.WebKit.WebContent [44974], com.apple.WebKit.Networking [44951], com.apple.WebKit.WebContent [44952], com.apple.WebKit.WebContent [44953], com.apple.WebKit.WebContent [44955], com.apple.WebKit.WebContent [44956], com.apple.WebKit.WebContent [44957], com.apple.WebKit.WebContent [44958], com.apple.WebKit.WebContent [44959], com.apple.WebKit.WebContent [44960]:
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+    0 B        0 B          0 B       8288    __DATA_CONST
+    0 B        0 B          0 B         13    __FONT_DATA
+    0 B        0 B          0 B      14510    unused dyld shared cache area
+    0 B        0 B          0 B         13    __OBJC_RO
+    0 B        0 B          0 B       4428    __AUTH
+    0 B        0 B          0 B       4804    __DATA_DIRTY
+    0 B        0 B          0 B       8302    __AUTH_CONST
+    0 B        0 B          0 B          1    __GLSLBUILTINS
+    0 B        0 B          0 B       9370    __TEXT
+    0 B        0 B          0 B         13    __LINKEDIT
+    0 B        0 B          0 B         13    __CTF
+    0 B        0 B          0 B          1    __TPRO_CONST
+    0 B        0 B          0 B       7061    __DATA
+    ---        ---          ---        ---    ---
+    0 B        0 B          0 B      56817    TOTAL
+
+======================================================================
+Summary Footprint: 510 MB
+======================================================================
+
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+ 161 MB        0 B       207 MB        322    IOSurface (graphics)
+ 150 MB        0 B        44 MB         75    WebKit Malloc
+  92 MB        0 B        53 MB       6365    Malloc Small
+  22 MB        0 B          0 B        208    IOSurface
+  17 MB        0 B          0 B       6983    __DATA_DIRTY
+  10 MB        0 B          0 B       8046    __DATA
+8492 KB        0 B          0 B         13    page table
+7824 KB        0 B          0 B        204    Untagged
+7280 KB        0 B      3824 KB         48    IOAccelerator (graphics)
+7168 KB        0 B        48 KB        134    Malloc Metadata
+4848 KB        0 B        16 KB        312    Stack
+3703 KB        0 B          0 B      15905    unused dyld shared cache area
+3504 KB        0 B      1760 KB         30    JS JIT Generated Code
+3184 KB        0 B          0 B         13    Malloc Tiny
+2864 KB        0 B        96 KB       5555    WebAssembly Memory
+2448 KB        0 B          0 B         34    Owned physical footprint (unmapped) (graphics)
+2358 KB        0 B          0 B       4815    __AUTH
+1120 KB        0 B          0 B          6    CoreUI Image Data
+ 735 KB        0 B          0 B         52    __TPRO_CONST
+ 609 KB        0 B          0 B         13    __OBJC_RW
+ 528 KB        0 B          0 B          1    CG Image
+ 432 KB     192 KB          0 B       8303    __DATA_CONST
+ 416 KB        0 B          0 B         26    ColorSync
+ 400 KB        0 B          0 B         20    App-Specific Tag 2
+ 400 KB        0 B          0 B         28    CoreAnimation
+ 256 KB        0 B          0 B          2    Accelerate Framework
+ 208 KB        0 B          0 B         13    OS Alloc Once
+ 208 KB        0 B          0 B         13    Foundation
+ 176 KB        0 B          0 B         11    CoreServices
+ 160 KB        0 B          0 B          5    IOAccelerator
+ 128 KB        0 B          0 B          3    Activity Tracing
+  96 KB        0 B          0 B         16    IOKit
+  48 KB        0 B       208 KB          8    SQLite Page Cache
+  48 KB        0 B          0 B          3    CoreGraphics
+  32 KB        0 B          0 B          1    Malloc Nano
+  16 KB        0 B          0 B          1    Deferred Reclaim
+    0 B      54 MB          0 B        436    mapped file
+    0 B    2976 KB          0 B       9398    __TEXT
+    0 B     144 KB          0 B         41    __LINKEDIT
+    0 B      16 KB          0 B          1    Skywalk Networking (network) (nofootprint)
+    0 B      16 KB          0 B          1    Owned physical footprint (unmapped) (network) (nofootprint)
+    0 B        0 B          0 B          1    __GLSLBUILTINS
+    0 B        0 B          0 B          1    Skywalk Networking
+    0 B        0 B          0 B         13    __OBJC_RO
+    0 B        0 B          0 B         13    __FONT_DATA
+    0 B        0 B          0 B         12    Dyld Private Memory
+    0 B        0 B          0 B        885    Guard
+    0 B        0 B          0 B         13    __CTF
+    0 B        0 B          0 B       8302    __AUTH_CONST
+    0 B        0 B          0 B          9    Owned physical footprint (unmapped)
+    ---        ---          ---        ---    ---
+ 510 MB      57 MB       310 MB      76739    TOTAL

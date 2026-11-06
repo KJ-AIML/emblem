@@ -11,6 +11,8 @@
 //!   p0-host                 open the window (one page)
 //!   p0-host --views 10      ten web views, nine hidden (for the memory measurement)
 //!   p0-host --views 0       no web view: GPUI + panel baseline (memory measurement only)
+//!   --shared-config         one WKWebViewConfiguration for every view (memory experiments)
+//!   --distinct-sites        view i loads one of ten different sites instead of example.com
 //!   p0-host --selftest      run every check programmatically, print PASS/FAIL, exit
 //!   p0-host --screenshot F  wait for the page, write a PNG of the window + overlay to F, exit
 
@@ -42,14 +44,28 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 actions!(p0, [FocusField, FocusPage, Backspace, Quit]);
 
 const PAGE_URL: &str = "https://example.com";
+/// `--distinct-sites`: page i loads DISTINCT_SITES[i % 10] instead of PAGE_URL.
+const DISTINCT_SITES: [&str; 10] = [
+    "https://example.com",
+    "https://example.org",
+    "https://example.net",
+    "https://www.iana.org",
+    "https://www.wikipedia.org",
+    "https://www.rust-lang.org",
+    "https://www.w3.org",
+    "https://www.apple.com",
+    "https://developer.mozilla.org",
+    "https://news.ycombinator.com",
+];
 const FIELD_HEIGHT: f32 = 40.0;
 const PANEL_SIZE: NSSize = NSSize::new(300.0, 200.0);
 const PANEL_GAP: f64 = 10.0; // panel top sits this far below the field
 const PANEL_INSET: f64 = 10.0; // and this far in from the slot's left edge
 
 // Test-only page script: mirrors the last keydown into document.title so the selftest can
-// see, from the app side, whether the page received a key.
-const KEY_PROBE_JS: &str = "(function(){var n=0;document.addEventListener('keydown',function(e){n++;document.title='key:'+e.key+':'+(e.metaKey?'meta':'')+':'+n;},true);})();";
+// see, from the app side, whether the page received a key. It handles (preventDefault) `q`
+// only, so the selftest can tell "page handled the key" from "page ignored it".
+const KEY_PROBE_JS: &str = "(function(){var n=0;document.addEventListener('keydown',function(e){n++;if(e.key==='q'){e.preventDefault();}document.title='key:'+e.key+':'+(e.metaKey?'meta':'')+':'+n;},true);})();";
 
 // ---------------------------------------------------------------------------------------------
 // WKWebView subclass: tells the app when the page takes first responder (a click on the page),
@@ -107,10 +123,24 @@ struct Native {
     panel: Retained<NSPanel>,
     /// Last slot bounds GPUI laid out, in GPUI's top-left coordinates (for the selftest).
     slot: Cell<Option<Bounds<Pixels>>>,
+    /// When false, a click on the field does NOT call makeFirstResponder(gpui_view). The
+    /// selftest turns it off once to observe what AppKit does on its own.
+    click_takes_first_responder: Cell<bool>,
+}
+
+/// How the web views are built (memory experiments).
+#[derive(Clone, Copy)]
+struct PageOptions {
+    count: usize,
+    key_probe: bool,
+    /// One WKWebViewConfiguration (and so one process pool / data store) for every view.
+    shared_config: bool,
+    /// Ten different sites instead of example.com for every view.
+    distinct_sites: bool,
 }
 
 impl Native {
-    fn attach(window: &Window, page_count: usize, key_probe: bool) -> Self {
+    fn attach(window: &Window, options: PageOptions) -> Self {
         let mtm = MainThreadMarker::new().expect("GPUI builds windows on the main thread");
 
         // 1. GPUI window -> NSView -> NSWindow. Fully qualified: gpui::Window also has an
@@ -132,12 +162,11 @@ impl Native {
 
         // 2. Web views, added as subviews of GPUI's view. Frames are set on every frame by
         //    `place`. All but the first are hidden (the "ten views, nine hidden" case).
-        let mut pages = Vec::with_capacity(page_count);
-        for index in 0..page_count {
+        let make_config = || {
             // SAFETY: plain WebKit object construction and configuration on the main thread.
-            let page = unsafe {
+            unsafe {
                 let config = WKWebViewConfiguration::new(mtm);
-                if key_probe {
+                if options.key_probe {
                     let script = WKUserScript::initWithSource_injectionTime_forMainFrameOnly(
                         WKUserScript::alloc(mtm),
                         &NSString::from_str(KEY_PROBE_JS),
@@ -146,11 +175,22 @@ impl Native {
                     );
                     config.userContentController().addUserScript(&script);
                 }
-                let page = PageView::new(mtm, &config);
-                let url = NSURL::URLWithString(&NSString::from_str(PAGE_URL)).expect("valid URL");
-                page.loadRequest(&NSURLRequest::requestWithURL(&url));
-                page
+                config
+            }
+        };
+        let shared = options.shared_config.then(make_config);
+        let mut pages = Vec::with_capacity(options.count);
+        for index in 0..options.count {
+            let config = shared.clone().unwrap_or_else(make_config);
+            let url = if options.distinct_sites {
+                DISTINCT_SITES[index % DISTINCT_SITES.len()]
+            } else {
+                PAGE_URL
             };
+            let page = PageView::new(mtm, &config);
+            let url = NSURL::URLWithString(&NSString::from_str(url)).expect("valid URL");
+            // SAFETY: loading a request in a live WKWebView on the main thread.
+            unsafe { page.loadRequest(&NSURLRequest::requestWithURL(&url)) };
             page.setHidden(index != 0);
             gpui_view.addSubview(&page);
             pages.push(page);
@@ -182,6 +222,7 @@ impl Native {
             pages,
             panel,
             slot: Cell::new(None),
+            click_takes_first_responder: Cell::new(true),
         }
     }
 
@@ -387,7 +428,9 @@ impl Render for UrlField {
                     window.focus(&this.focus, cx);
                     // GPUIView doesn't accept first responder on click, so a click here
                     // would leave the page holding the keyboard. Take it back explicitly.
-                    this.native.focus_gpui_view();
+                    if this.native.click_takes_first_responder.get() {
+                        this.native.focus_gpui_view();
+                    }
                     cx.notify();
                 }),
             )
@@ -488,6 +531,8 @@ struct Args {
     selftest: bool,
     views: usize,
     screenshot: Option<String>,
+    shared_config: bool,
+    distinct_sites: bool,
 }
 
 fn parse_args() -> Args {
@@ -495,11 +540,15 @@ fn parse_args() -> Args {
         selftest: false,
         views: 1,
         screenshot: None,
+        shared_config: false,
+        distinct_sites: false,
     };
     let mut iter = std::env::args().skip(1);
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--selftest" => args.selftest = true,
+            "--shared-config" => args.shared_config = true,
+            "--distinct-sites" => args.distinct_sites = true,
             "--views" => {
                 args.views = iter
                     .next()
@@ -551,7 +600,12 @@ fn main() {
 
         let bounds = Bounds::centered(None, size(px(1000.0), px(700.0)), cx);
         let views = args.views;
-        let key_probe = args.selftest;
+        let page_options = PageOptions {
+            count: views,
+            key_probe: args.selftest,
+            shared_config: args.shared_config,
+            distinct_sites: args.distinct_sites,
+        };
         let host_log = log.clone();
         let handle: WindowHandle<Host> = cx
             .open_window(
@@ -560,7 +614,7 @@ fn main() {
                     ..Default::default()
                 },
                 move |window, cx| {
-                    let native = Rc::new(Native::attach(window, views, key_probe));
+                    let native = Rc::new(Native::attach(window, page_options));
                     let field = cx.new(|cx| UrlField {
                         focus: cx.focus_handle(),
                         text: String::new(),
@@ -602,8 +656,10 @@ fn main() {
             .expect("window alive");
         let pid = std::process::id();
         println!(
-            "p0-host pid={pid} window_number={} views={views}",
-            native.window.windowNumber()
+            "p0-host pid={pid} window_number={} views={views} shared_config={} distinct_sites={}",
+            native.window.windowNumber(),
+            page_options.shared_config,
+            page_options.distinct_sites
         );
 
         if let Some(path) = args.screenshot.clone() {
@@ -1100,7 +1156,7 @@ async fn selftest(
     let field_after = field_text(cx);
     report.check(
         "Tab moves focus to the page, and the page gets keys",
-        tab_ok && title_after.starts_with("key:x:") && field_after == text_after,
+        tab_ok && title_after == "key:x::1" && field_after == text_after,
         format!(
             "field had focus before Tab={tab_from_field}; firstResponder={} field focused={}; page title {title_before:?} -> {title_after:?}; field text {field_after:?}",
             native.first_responder_name(),
@@ -1136,7 +1192,7 @@ async fn selftest(
     let title_after_click = page_title(&native);
     report.check(
         "click on the page moves focus to it, and the page gets keys",
-        click_page_ok && title_after_click.starts_with("key:y:") && field_text(cx) == text_after,
+        click_page_ok && title_after_click == "key:y::2" && field_text(cx) == text_after,
         format!(
             "firstResponder={} field focused={}; page title {title_after_click:?}",
             native.first_responder_name(),
@@ -1151,7 +1207,7 @@ async fn selftest(
     let title_cmd_b = page_title(&native);
     report.check(
         "unbound ⌘B with the page focused reaches the page",
-        title_cmd_b.starts_with("key:b:meta:") && native.page_is_first_responder(),
+        title_cmd_b == "key:b:meta:3" && native.page_is_first_responder(),
         format!("page title {title_cmd_b:?}; route={:?}", log.borrow()),
     );
 
@@ -1167,6 +1223,48 @@ async fn selftest(
             field_focused(cx),
             native.first_responder_name(),
             log.borrow()
+        ),
+    );
+
+    // --- Why the explicit makeFirstResponder(gpui_view) on a field click? ------------------
+    // Put the page in charge with a click, switch the workaround off, click the field, and
+    // record what AppKit does on its own. Then type `z` and see who gets it.
+    click(&native, NSPoint::new(view_w - 150.0, 150.0));
+    wait(cx, 400).await;
+    let page_had_it = native.page_is_first_responder();
+    native.click_takes_first_responder.set(false);
+    let accepts = native.gpui_view.acceptsFirstResponder();
+    click(
+        &native,
+        NSPoint::new(200.0, view_h - f64::from(FIELD_HEIGHT) / 2.0),
+    );
+    wait(cx, 400).await;
+    let responder_after = native.first_responder_name();
+    let page_kept_it = native.page_is_first_responder();
+    let gpui_field_focused = field_focused(cx);
+    let text_before_z = field_text(cx);
+    press(&native, "z", NSEventModifierFlags::empty(), 6);
+    wait(cx, 600).await;
+    let title_z = page_title(&native);
+    let text_z = field_text(cx);
+    // `q` is the one key the probe script handles (preventDefault).
+    press(&native, "q", NSEventModifierFlags::empty(), 12);
+    wait(cx, 600).await;
+    let title_q = page_title(&native);
+    let text_q = field_text(cx);
+    native.click_takes_first_responder.set(true);
+    report.check(
+        "without makeFirstResponder, a field click leaves the page first responder",
+        page_had_it && page_kept_it && gpui_field_focused && title_z == "key:z::4",
+        format!(
+            "before: page first responder={page_had_it}; GPUIView acceptsFirstResponder={accepts}; after click: firstResponder={responder_after} GPUI field focused={gpui_field_focused}; typed z -> page title {title_z:?}"
+        ),
+    );
+    report.check(
+        "a key the page ignores bubbles on to GPUI; a key it handles does not",
+        text_z == format!("{text_before_z}z") && title_q == "key:q::5" && text_q == text_z,
+        format!(
+            "z (page ignores): page title {title_z:?}, GPUI field {text_before_z:?} -> {text_z:?}; q (page preventDefault): page title {title_q:?}, GPUI field {text_z:?} -> {text_q:?}"
         ),
     );
 
