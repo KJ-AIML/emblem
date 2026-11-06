@@ -24,6 +24,8 @@ serde.workspace = true
 serde_json.workspace = true
 futures.workspace = true
 thiserror.workspace = true
+nix.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+emblem-testkit.workspace = true

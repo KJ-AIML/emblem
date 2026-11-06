@@ -279,6 +279,7 @@ After you add, remove or upgrade a dependency, regenerate the table and commit t
 | naga | 30.0.0 | Apache-2.0, MIT |
 | naga-types | 30.0.0 | Apache-2.0, MIT |
 | ndk-sys | 0.6.0+11769913 | Apache-2.0, MIT |
+| nix | 0.31.3 | MIT |
 | notify-rust | 4.18.2 | Apache-2.0, MIT |
 | num | 0.4.3 | Apache-2.0, MIT |
 | num-bigint | 0.4.8 | Apache-2.0, MIT |

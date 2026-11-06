@@ -329,6 +329,34 @@ pub fn profile_dir(home: &Path, world: &World) -> PathBuf {
         .join(world.folder_name())
 }
 
+/// The file name of the script socket in the profile folder.
+pub const SCRIPT_SOCKET_FILE: &str = "script.sock";
+
+/// The longest path a Unix socket may have on macOS: `sun_path` holds 104 bytes, the last of
+/// which is the NUL.
+pub const MAX_SOCKET_PATH: usize = 103;
+
+/// Where the script socket of `world` lives (ADR-001 F13), the one rule that the app (which
+/// binds it) and `emblem-bench` (which connects) share:
+/// - `<profile_dir>/script.sock` when that path fits in `sun_path` (`MAX_SOCKET_PATH` bytes);
+/// - otherwise `<tmp>/emblem-<name>.sock` (`emblem.sock` for the real world), where `tmp` is the
+///   per-user temporary folder (`std::env::temp_dir()`, `$TMPDIR` on macOS);
+/// - `None` when neither fits.
+///
+/// Pure: the caller reads `$TMPDIR`.
+pub fn script_socket_path(profile_dir: &Path, world: &World, tmp: &Path) -> Option<PathBuf> {
+    let fits = |p: &Path| p.as_os_str().len() <= MAX_SOCKET_PATH;
+    let own = profile_dir.join(SCRIPT_SOCKET_FILE);
+    if fits(&own) {
+        return Some(own);
+    }
+    let name = match world {
+        World::Real => "emblem.sock".to_owned(),
+        World::Named(name) => format!("emblem-{}.sock", name.as_str()),
+    };
+    Some(tmp.join(name)).filter(|p| fits(p))
+}
+
 /// Test helpers: raw reads and writes of a table, to set up what the store itself would never
 /// write (an unreadable record).
 #[cfg(test)]
@@ -378,6 +406,48 @@ mod tests {
 
     /// The bound of the timing test, in seconds.
     const TIMING_BOUND_SECS: u64 = 1;
+
+    #[test]
+    fn long_profile_path_falls_back_to_tmpdir() {
+        let t1 = World::parse("t1").unwrap();
+        let tmp = Path::new("/var/folders/ab/xyz/T");
+        // A usual home: the socket is in the profile folder.
+        let short = profile_dir(Path::new("/Users/me"), &t1);
+        assert_eq!(
+            script_socket_path(&short, &t1, tmp),
+            Some(short.join("script.sock"))
+        );
+        // A home so long that the path would not fit in `sun_path`: the temporary folder.
+        let long_home = PathBuf::from(format!("/Users/{}", "h".repeat(80)));
+        let long = profile_dir(&long_home, &t1);
+        assert!(long.join("script.sock").as_os_str().len() > MAX_SOCKET_PATH);
+        assert_eq!(
+            script_socket_path(&long, &t1, tmp),
+            Some(tmp.join("emblem-t1.sock"))
+        );
+        assert_eq!(
+            script_socket_path(&profile_dir(&long_home, &World::Real), &World::Real, tmp),
+            Some(tmp.join("emblem.sock"))
+        );
+        // Exactly at the limit still fits; one byte more does not.
+        let at_limit = PathBuf::from(format!("/{}", "d".repeat(MAX_SOCKET_PATH - 13)));
+        assert_eq!(
+            at_limit.join("script.sock").as_os_str().len(),
+            MAX_SOCKET_PATH
+        );
+        assert_eq!(
+            script_socket_path(&at_limit, &t1, tmp),
+            Some(at_limit.join("script.sock"))
+        );
+        let over = PathBuf::from(format!("/{}", "d".repeat(MAX_SOCKET_PATH - 12)));
+        assert_eq!(
+            script_socket_path(&over, &t1, tmp),
+            Some(tmp.join("emblem-t1.sock"))
+        );
+        // Neither fits: no socket.
+        let long_tmp = PathBuf::from(format!("/{}", "t".repeat(100)));
+        assert_eq!(script_socket_path(&long, &t1, &long_tmp), None);
+    }
 
     #[test]
     fn second_open_is_locked() {

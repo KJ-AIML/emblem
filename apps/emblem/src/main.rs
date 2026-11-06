@@ -15,10 +15,12 @@
 //! 7. the `Engine`, over `cmds::all()` and the system clock;
 //! 8. `shield.install`, then 9. `session.restore` (one blank tab when there is no session);
 //! 10. the menus and keys; 11. the memory-pressure source; 12. `tabs.tick` every 30 s;
+//! 13. the script socket, in a test world or when `settings.script_socket` is on (R9, `script`);
 //!
 //! and then the window (`ui::window`).
 
 mod app;
+mod script;
 mod timers;
 mod ui;
 mod wiring;
@@ -110,6 +112,10 @@ fn start(world: &World, profile: Profile, cx: &mut App) -> Result<(), String> {
         history,
     } = profile;
 
+    // Read before the settings move into the state.
+    let script_on = script::allowed(world, settings.script_socket);
+    let profile_dir = dir.clone();
+
     // WebKit's events are queued here and handed to the engine by the browser's task.
     let (events_in, events_out) = futures::channel::mpsc::unbounded::<WebEvent>();
     let sink: EventSink = Box::new(move |e| {
@@ -133,7 +139,7 @@ fn start(world: &World, profile: Profile, cx: &mut App) -> Result<(), String> {
     let browser = cx.new(|cx| Browser::new(engine, AppWeb::new(wk), host, events_out, cx));
 
     // 8, 9.
-    browser.update(cx, |b, cx| {
+    app::with_browser(&browser, cx, |b, cx| {
         b.internal("shield.install", json!({}), cx);
         let restored = b.internal(
             "session.restore",
@@ -154,10 +160,32 @@ fn start(world: &World, profile: Profile, cx: &mut App) -> Result<(), String> {
 
     // 10 to 12.
     app::install_keys_and_menus(&browser, cx);
-    browser.update(cx, |b, cx| {
+    app::with_browser(&browser, cx, |b, cx| {
         b.watch_memory_pressure(cx);
         timers::start_tick(cx);
     });
+
+    // 13.
+    if script_on {
+        let (requests_in, requests) = futures::channel::mpsc::unbounded::<script::Request>();
+        let forward: script::Forward = Arc::new(move |r| requests_in.unbounded_send(r).is_ok());
+        match script::open(
+            world,
+            script_on,
+            &profile_dir,
+            &std::env::temp_dir(),
+            forward,
+        ) {
+            Ok(Some(server)) => {
+                log(&format!("script socket: {}", server.path().display()));
+                app::with_browser(&browser, cx, |b, cx| {
+                    b.serve_script(server, requests, cx);
+                });
+            }
+            Ok(None) => {}
+            Err(e) => log(&format!("script socket: {e}")),
+        }
+    }
 
     ui::window::open(browser, cx)?;
     cx.activate(true);

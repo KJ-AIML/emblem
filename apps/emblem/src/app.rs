@@ -12,6 +12,11 @@
 //! raised while `execute` runs (a delegate that fires inside `CreateView`) is handled after it
 //! returns; the engine is never re-entered from a delegate, and nothing polls.
 //!
+//! The script socket's requests come the same way (`serve_script`): the socket's threads push
+//! them into a channel, one task awaits it and runs each through `script::Router`, which answers
+//! a `Pending` request once the host holds its reply. The host tells that task each time a reply
+//! lands, so a reply that comes from a timer or a web event is answered without polling.
+//!
 //! R5: everything here that GPUI or AppKit calls (actions, tasks, the pressure source) runs
 //! through `trampoline::guard`.
 
@@ -21,6 +26,7 @@ use std::rc::Rc;
 use emblem_blueprint::Keymap;
 use emblem_domain::{BrowserState, Pressure};
 use emblem_engine::{Call, Engine, EngineError, Outcome, WebEvent};
+use emblem_primitives::ReplyId;
 use emblem_sys_mac::{Edit, PressureSubscription, pressure, trampoline};
 use emblem_web_wk::WkEngine;
 use futures::StreamExt as _;
@@ -31,6 +37,7 @@ use gpui::{
 };
 use serde_json::{Value, json};
 
+use crate::script::{self, Router, Target};
 use crate::timers;
 use crate::wiring::{AppHost, Web, log};
 
@@ -48,6 +55,8 @@ pub struct Browser {
     host: AppHost,
     /// The memory-pressure source; dropping it cancels it.
     pressure: Option<PressureSubscription>,
+    /// The script socket, when R9 let it open; its file is removed on quit.
+    script: Option<script::Server>,
     /// The writer is shut down once (on quit), and the app quits once.
     quitting: Rc<Cell<bool>>,
 }
@@ -86,6 +95,7 @@ impl Browser {
             web,
             host,
             pressure: None,
+            script: None,
             quitting: Rc::new(Cell::new(false)),
         }
     }
@@ -195,8 +205,46 @@ impl Browser {
         self.pressure = Some(subscription);
     }
 
-    /// Writes what is pending and stops the writer. Safe to call twice.
+    /// Serves the script socket `server`, whose threads push into `requests`: one task takes
+    /// each request, and each "a reply landed" of the host, and hands it to a `Router` inside
+    /// the browser's lease (see the module docs).
+    pub fn serve_script(
+        &mut self,
+        server: script::Server,
+        requests: UnboundedReceiver<script::Request>,
+        cx: &mut Context<Browser>,
+    ) {
+        let (landed_in, landed) = futures::channel::mpsc::unbounded::<()>();
+        self.host.notify_replies(landed_in);
+        self.script = Some(server);
+        cx.spawn(async move |this: WeakEntity<Browser>, cx: &mut AsyncApp| {
+            let mut wakes =
+                futures::stream::select(requests.map(Wake::Request), landed.map(|()| Wake::Landed));
+            let mut router = Router::default();
+            while let Some(wake) = wakes.next().await {
+                // A panic is caught inside the lease; a request it held is answered `internal`
+                // when its responder drops. The loop ends only when the browser is gone.
+                let alive = with_weak_browser(&this, cx, |browser, cx| {
+                    let mut target = ScriptTarget { browser, cx };
+                    match wake {
+                        Wake::Request(req) => router.handle(req, &mut target),
+                        Wake::Landed => router.drain(&mut target),
+                    }
+                });
+                if alive.is_none() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Removes the script socket's file, writes what is pending and stops the writer. Safe to
+    /// call twice.
     pub fn shutdown(&mut self) {
+        if let Some(server) = self.script.take() {
+            server.remove();
+        }
         self.host.shutdown();
     }
 
@@ -231,6 +279,29 @@ pub fn with_weak_browser<R: Default>(
     browser
         .update(cx, |b, cx| trampoline::guard(|| f(b, cx)))
         .ok()
+}
+
+/// What wakes the script socket's task.
+enum Wake {
+    Request(script::Request),
+    /// A reply landed in the host.
+    Landed,
+}
+
+/// The browser as the script router sees it: `execute` is `Browser::run` with `Call::script()`.
+struct ScriptTarget<'a, 'b> {
+    browser: &'a mut Browser,
+    cx: &'a mut Context<'b, Browser>,
+}
+
+impl Target for ScriptTarget<'_, '_> {
+    fn execute(&mut self, cmd: &str, params: Value) -> Result<Outcome<Value>, EngineError> {
+        self.browser.run(cmd, params, Call::script(), self.cx)
+    }
+
+    fn take_reply(&mut self, id: ReplyId) -> Option<Result<Value, EngineError>> {
+        self.browser.host.take_reply(id)
+    }
 }
 
 /// `tabs.memoryPressure`'s `level`.

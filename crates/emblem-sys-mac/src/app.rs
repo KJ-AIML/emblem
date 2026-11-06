@@ -12,17 +12,40 @@ use objc2::MainThreadMarker;
 use objc2::sel;
 use objc2_app_kit::{NSApplication, NSApplicationActivationOptions, NSRunningApplication};
 
+/// The bundle identifier of Emblem's app bundle.
+pub const BUNDLE_ID: &str = "app.emblem.Emblem";
+
+/// The file name of Emblem's executable, which an unbundled run (`cargo run`) has.
+pub const EXECUTABLE_NAME: &str = "emblem";
+
 /// Brings the running app with process id `pid` to the front. `false` when `pid` is this
-/// process, is no running application (it has quit, or is not a GUI app), or AppKit refused. A
-/// process started from a shell (`cargo run`) is still a running application with a pid, so this
-/// works without an app bundle; the caller finds the pid in the profile's pid file.
+/// process, is no running application (it has quit, or is not a GUI app), is not an Emblem
+/// (`is_emblem`: a stale pid file can name a pid the system has given to another app), or AppKit
+/// refused. A process started from a shell (`cargo run`) is still a running application with a
+/// pid, so this works without an app bundle; the caller finds the pid in the profile's pid file.
 pub fn activate_pid(pid: i32) -> bool {
     if u32::try_from(pid).map_or(true, |p| p == std::process::id() || p == 0) {
         return false;
     }
     NSRunningApplication::runningApplicationWithProcessIdentifier(pid).is_some_and(|app| {
-        app.activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows)
+        let bundle = app.bundleIdentifier().map(|id| id.to_string());
+        let exe = app
+            .executableURL()
+            .and_then(|url| url.lastPathComponent())
+            .map(|name| name.to_string());
+        is_emblem(bundle.as_deref(), exe.as_deref())
+            && app.activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows)
     })
+}
+
+/// Is a running application with this bundle identifier and executable file name an Emblem? A
+/// bundled app must be ours (`BUNDLE_ID`); one with no bundle identifier (an unbundled run) must
+/// run an executable named `emblem`.
+pub fn is_emblem(bundle_id: Option<&str>, executable_name: Option<&str>) -> bool {
+    match bundle_id {
+        Some(id) => id == BUNDLE_ID,
+        None => executable_name == Some(EXECUTABLE_NAME),
+    }
 }
 
 /// An edit command for the first responder.
@@ -64,6 +87,20 @@ mod tests {
         let pid = i32::try_from(child.id()).unwrap();
         child.wait().unwrap();
         assert!(!activate_pid(pid));
+    }
+
+    #[test]
+    fn only_an_emblem_is_brought_to_the_front() {
+        assert!(is_emblem(Some("app.emblem.Emblem"), Some("emblem")));
+        assert!(is_emblem(Some("app.emblem.Emblem"), Some("Emblem")));
+        // Another app, whatever its executable is called.
+        assert!(!is_emblem(Some("com.apple.Safari"), Some("emblem")));
+        assert!(!is_emblem(Some(""), Some("emblem")));
+        // An unbundled run: the executable's name decides.
+        assert!(is_emblem(None, Some("emblem")));
+        assert!(!is_emblem(None, Some("emblem-bench")));
+        assert!(!is_emblem(None, Some("Emblem")));
+        assert!(!is_emblem(None, None));
     }
 
     #[test]

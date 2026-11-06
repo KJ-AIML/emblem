@@ -70,6 +70,9 @@ libc = "0.2"
 # The app's main-thread queue of web events (`futures::channel::mpsc::unbounded`), awaited by a GPUI
 # task: no polling. apps/emblem only; already in the tree through GPUI.
 futures = { version = "0.3", default-features = false, features = ["std"] }
+# The script socket's peer check (`getpeereid`, `getuid`) without `unsafe`: apps/emblem only
+# (R9, ADR-001 F13). `socket` + `user` are the two features `getpeereid` needs.
+nix = { version = "0.31", default-features = false, features = ["socket", "user"] }
 
 # ---- Lints: gate file (CODEOWNERS). Deny centrally; tests are allowed via clippy.toml.
 # emblem-sys-mac and emblem-web-wk (ADR-002) repeat this table with `unsafe_code = "deny"`:

@@ -15,6 +15,7 @@ use emblem_engine::{Capabilities, Effect, EngineError, Host, WebEngine, WebError
 use emblem_primitives::{Clock, Millis, ReplyId, SurfaceId, World};
 use emblem_store::{Persisted, Record, Store, StoreError, Writer, WriterHandle};
 use emblem_web_wk::WkEngine;
+use futures::channel::mpsc::UnboundedSender;
 use serde_json::Value;
 
 /// The file in the profile folder that names the process holding the profile (its pid, in
@@ -59,13 +60,15 @@ impl Clock for SystemClock {
 // ---- the host -------------------------------------------------------------------------------
 
 /// The app side of the engine: records go to the profile writer, replies wait for the script
-/// socket (Task 18), which takes them out by id. A reply can arrive before `execute` has returned
+/// socket, which takes them out by id (`take_reply`). A reply can arrive before `execute` has returned
 /// its `Pending` id (a timer of 0 ms, a page that answers at once), so it is kept until then.
 pub struct AppHost {
     writer: Option<WriterHandle>,
     /// The answers, oldest first, at most `MAX_REPLIES`.
     replies: VecDeque<(ReplyId, Result<Value, EngineError>)>,
     pid_file: Option<PathBuf>,
+    /// Told each time a reply lands, so the script socket's task wakes and answers it.
+    notify: Option<UnboundedSender<()>>,
 }
 
 impl AppHost {
@@ -74,21 +77,35 @@ impl AppHost {
             writer: Some(writer),
             replies: VecDeque::new(),
             pid_file,
+            notify: None,
         }
     }
 
-    /// Writes what is pending and stops the writer, which frees the profile's lock, then removes
-    /// the pid file. Records that come after are dropped. Safe to call twice.
+    /// From now on, each reply that lands also sends `()` on `notify`.
+    pub fn notify_replies(&mut self, notify: UnboundedSender<()>) {
+        self.notify = Some(notify);
+    }
+
+    /// The reply for `id`, taken out of the map.
+    pub fn take_reply(&mut self, id: ReplyId) -> Option<Result<Value, EngineError>> {
+        let at = self.replies.iter().position(|(r, _)| *r == id)?;
+        self.replies.remove(at).map(|(_, v)| v)
+    }
+
+    /// Removes the pid file, then writes what is pending and stops the writer, which frees the
+    /// profile's lock. The pid file goes first: once the lock is free another Emblem may take
+    /// the world and write its own, which ours must not remove. Records that come after are
+    /// dropped. Safe to call twice.
     pub fn shutdown(&mut self) {
-        if let Some(writer) = self.writer.take()
-            && let Err(e) = writer.shutdown()
-        {
-            log(&format!("the profile writer failed: {e}"));
-        }
         if let Some(file) = self.pid_file.take()
             && let Err(e) = std::fs::remove_file(&file)
         {
             log(&format!("{}: {e}", file.display()));
+        }
+        if let Some(writer) = self.writer.take()
+            && let Err(e) = writer.shutdown()
+        {
+            log(&format!("the profile writer failed: {e}"));
         }
     }
 }
@@ -105,6 +122,10 @@ impl Host for AppHost {
             self.replies.pop_front();
         }
         self.replies.push_back((id, v));
+        if let Some(notify) = &self.notify {
+            // Err only once the socket's task is gone, at shutdown.
+            let _gone = notify.unbounded_send(());
+        }
     }
 }
 
@@ -345,6 +366,17 @@ mod tests {
             Some(ReplyId(300 - 256))
         );
         assert_eq!(host.replies.back().map(|(r, _)| *r), Some(ReplyId(299)));
+        // Taken out by id, once; an evicted one is gone.
+        assert_eq!(host.take_reply(ReplyId(299)), Some(Ok(Value::Null)));
+        assert_eq!(host.take_reply(ReplyId(299)), None);
+        assert_eq!(host.take_reply(ReplyId(0)), None);
+        assert_eq!(host.replies.len(), MAX_REPLIES - 1);
+        // Each reply that lands is told.
+        let (tx, mut rx) = futures::channel::mpsc::unbounded();
+        host.notify_replies(tx);
+        host.reply(ReplyId(1000), Ok(Value::Bool(true)));
+        assert_eq!(rx.try_recv().ok(), Some(()));
+        assert!(rx.try_recv().is_err());
         host.shutdown();
         assert!(!pid_file.exists());
         host.shutdown();
