@@ -1,9 +1,15 @@
 //! `ErrorCode`: the one set of failure kinds every layer reports.
 
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use std::fmt;
 
-/// What went wrong, in a form a command, the script socket and the UI can all use.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+/// What went wrong, in a form a command, the script socket and the UI can all use. On the wire
+/// it is the string `as_str` returns; a test keeps the two in step.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "kebab-case")]
 pub enum ErrorCode {
     /// The parameters of a command are missing or malformed.
     BadParams,
@@ -89,6 +95,38 @@ mod tests {
                 "internal",
             ]
         );
+    }
+
+    #[test]
+    fn error_codes_serialize_as_their_kebab_case_string() {
+        for code in ALL {
+            let json = serde_json::to_value(code).unwrap();
+            assert_eq!(json, serde_json::Value::String(code.as_str().to_owned()));
+            let back: ErrorCode = serde_json::from_value(json).unwrap();
+            assert_eq!(back, code);
+        }
+    }
+
+    #[test]
+    fn unknown_error_code_string_is_an_error() {
+        for text in [
+            r#""BadParams""#,
+            r#""bad_params""#,
+            r#""nope""#,
+            r#""""#,
+            "3",
+        ] {
+            assert!(serde_json::from_str::<ErrorCode>(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn error_code_schema_lists_every_string() {
+        let schema = serde_json::to_value(schemars::schema_for!(ErrorCode)).unwrap();
+        let text = schema.to_string();
+        for code in ALL {
+            assert!(text.contains(&format!("\"{}\"", code.as_str())), "{code}");
+        }
     }
 
     #[test]

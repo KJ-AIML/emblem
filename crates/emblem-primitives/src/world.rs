@@ -9,8 +9,38 @@ pub enum World {
     /// The person's own profile, in the folder `Emblem`.
     Real,
     /// A test world (`--world NAME`), in the folder `Emblem (NAME)`. Build it with
-    /// `World::parse`, which checks the name.
-    Named(String),
+    /// `World::parse`, which checks the name: a `WorldName` cannot be made any other way, so
+    /// `folder_name` can only ever produce a safe folder.
+    ///
+    /// ```compile_fail,E0277
+    /// use emblem_primitives::World;
+    /// // A plain string is not a `WorldName`, so the check cannot be skipped.
+    /// let _ = World::Named("../x".into());
+    /// ```
+    ///
+    /// ```compile_fail,E0423
+    /// use emblem_primitives::{World, WorldName};
+    /// // The field is private, so a `WorldName` cannot be built outside this module either.
+    /// let _ = World::Named(WorldName("../x".to_owned()));
+    /// ```
+    ///
+    /// ```
+    /// use emblem_primitives::World;
+    /// assert_eq!(World::parse("t1").unwrap().folder_name(), "Emblem (t1)");
+    /// ```
+    Named(WorldName),
+}
+
+/// The name of a test world: 1 to 32 characters of `a-z`, `0-9` and `-`. The only way to get
+/// one is `World::parse`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct WorldName(String);
+
+impl WorldName {
+    /// The name, as `parse` checked it.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
 /// Why a string is not a world name.
@@ -42,14 +72,14 @@ impl World {
         {
             return Err(WorldError::BadChar(c));
         }
-        Ok(World::Named(s.to_owned()))
+        Ok(World::Named(WorldName(s.to_owned())))
     }
 
     /// The profile folder: `Emblem` for the real world, `Emblem (<name>)` for a named one.
     pub fn folder_name(&self) -> String {
         match self {
             World::Real => "Emblem".to_owned(),
-            World::Named(name) => format!("Emblem ({name})"),
+            World::Named(name) => format!("Emblem ({})", name.as_str()),
         }
     }
 
@@ -63,10 +93,18 @@ impl World {
 mod tests {
     use super::*;
 
+    /// The name inside a `Named` world; fails the test for `Real`.
+    fn name_of(w: &World) -> &str {
+        match w {
+            World::Named(n) => n.as_str(),
+            World::Real => "<real>",
+        }
+    }
+
     #[test]
     fn world_folder_names() {
         assert_eq!(World::Real.folder_name(), "Emblem");
-        assert_eq!(World::Named("t1".into()).folder_name(), "Emblem (t1)");
+        assert_eq!(World::parse("t1").unwrap().folder_name(), "Emblem (t1)");
     }
 
     #[test]
@@ -88,11 +126,21 @@ mod tests {
 
     #[test]
     fn world_accepts_good_names() {
-        assert_eq!(World::parse("t1"), Ok(World::Named("t1".into())));
-        assert_eq!(World::parse("dev"), Ok(World::Named("dev".into())));
-        assert_eq!(World::parse("a-b-0"), Ok(World::Named("a-b-0".into())));
-        assert!(World::parse(&"a".repeat(32)).is_ok());
-        assert!(World::parse("a").is_ok());
+        for good in ["t1", "dev", "a-b-0", "a", &"a".repeat(32)] {
+            let w = World::parse(good).unwrap();
+            assert_eq!(name_of(&w), good);
+        }
+    }
+
+    #[test]
+    fn world_name_is_what_parse_checked() {
+        let World::Named(name) = World::parse("t1").unwrap() else {
+            panic!("a named world was expected");
+        };
+        assert_eq!(name.as_str(), "t1");
+        assert_eq!(World::parse("t1").unwrap(), World::parse("t1").unwrap());
+        assert_ne!(World::parse("t1").unwrap(), World::parse("t2").unwrap());
+        assert_ne!(World::parse("t1").unwrap(), World::Real);
     }
 
     #[test]

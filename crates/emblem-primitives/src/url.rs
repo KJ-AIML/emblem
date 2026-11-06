@@ -1,5 +1,9 @@
 //! `SiteUrl`: a parsed URL whose scheme is on a short allow-list.
 
+use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::borrow::Cow;
 use std::fmt;
 
 /// The schemes a page or a tab may have. Anything else (`javascript:`, `data:`, `blob:`,
@@ -12,6 +16,10 @@ const ALLOWED_SCHEMES: [&str; 4] = ["http", "https", "about", "file"];
 /// them. Anything shown to a person or written to a log should use
 /// `display_without_credentials`. There is no `Display` impl, so credentials cannot reach a
 /// `format!("{url}")` by accident, and `Debug` hides them too.
+///
+/// On the wire it is the `as_str` string, so it round-trips exactly (credentials included: a
+/// record that must not carry them has to scrub the URL first). Reading goes through `parse`, so
+/// a stored or received string with a scheme off the allow-list is an error, not a `SiteUrl`.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct SiteUrl(::url::Url);
 
@@ -65,6 +73,33 @@ impl fmt::Debug for SiteUrl {
         f.debug_tuple("SiteUrl")
             .field(&self.display_without_credentials())
             .finish()
+    }
+}
+
+impl Serialize for SiteUrl {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for SiteUrl {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        SiteUrl::parse(&text).map_err(D::Error::custom)
+    }
+}
+
+impl JsonSchema for SiteUrl {
+    fn schema_name() -> Cow<'static, str> {
+        Cow::Borrowed("SiteUrl")
+    }
+
+    fn json_schema(_generator: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "type": "string",
+            "format": "uri",
+            "description": "An http, https, about or file URL.",
+        })
     }
 }
 
@@ -161,5 +196,55 @@ mod tests {
             Some("example.com")
         );
         assert_eq!(SiteUrl::parse("about:blank").unwrap().host_str(), None);
+    }
+
+    #[test]
+    fn url_serializes_as_its_string() {
+        let u = SiteUrl::parse("https://h.com/x?q=1#top").unwrap();
+        assert_eq!(
+            serde_json::to_string(&u).unwrap(),
+            r#""https://h.com/x?q=1#top""#
+        );
+        // The string is the normalised URL, so a round trip is exact.
+        let back: SiteUrl = serde_json::from_str(r#""HTTPS://H.com""#).unwrap();
+        assert_eq!(back.as_str(), "https://h.com/");
+        assert_eq!(
+            serde_json::from_str::<SiteUrl>(&serde_json::to_string(&back).unwrap()).unwrap(),
+            back
+        );
+    }
+
+    #[test]
+    fn url_serde_keeps_credentials_so_navigation_still_works() {
+        let u = SiteUrl::parse("http://u:p@h.com/x").unwrap();
+        assert_eq!(
+            serde_json::to_string(&u).unwrap(),
+            r#""http://u:p@h.com/x""#
+        );
+    }
+
+    #[test]
+    fn url_deserialize_goes_through_parse() {
+        for text in [
+            r#""javascript:alert(1)""#,
+            r#""data:text/html,hi""#,
+            r#""ftp://h.com/""#,
+            r#""blob:https://h.com/x""#,
+            r#""not a url""#,
+            r#""""#,
+            "42",
+            "null",
+            r#"{"url":"https://h.com/"}"#,
+        ] {
+            assert!(serde_json::from_str::<SiteUrl>(text).is_err(), "{text}");
+        }
+        let err = serde_json::from_str::<SiteUrl>(r#""javascript:alert(1)""#).unwrap_err();
+        assert!(err.to_string().contains("javascript"), "{err}");
+    }
+
+    #[test]
+    fn url_schema_is_a_string() {
+        let schema = schemars::schema_for!(SiteUrl);
+        assert_eq!(schema.get("type").and_then(|t| t.as_str()), Some("string"));
     }
 }
