@@ -10,11 +10,11 @@
 //! 3. Otherwise it looks like a host when it has no blanks, no `@` before the first `/`, `?` or
 //!    `#`, and one of these holds: the host is an IP literal (`192.168.1.1`, `[::1]`); it is
 //!    `localhost` or a name under a special-use or private-network suffix (`.localhost`,
-//!    `.local`, `.test`, `.internal`, `.lan`, `.home.arpa`, and `home.arpa` itself); it has a port; or it has two labels or more and
-//!    its suffix is in the public suffix list (the `psl` crate, compiled in; `rust.rs` yes,
-//!    `a.b` and `index.html` no). Then it is a URL, with `https://` put in front; with `http://`
-//!    for IP literals, local names and ports, because a development server rarely has a
-//!    certificate (`:443` is `https`).
+//!    `.local`, `.test`, `.internal`, `.lan`, `.home.arpa`, and `home.arpa` itself); it has a
+//!    port; or it has two labels or more and its suffix is in the public suffix list (the `psl`
+//!    crate, compiled in; `rust.rs` yes, `a.b` and `index.html` no). Then it is a URL, with
+//!    `https://` put in front; with `http://` for IP literals, local names and ports, because a
+//!    development server rarely has a certificate (`:443` is `https`).
 //! 4. Anything else is a search.
 //!
 //! The search URL comes from `SearchEngine::query_url`. A typed name is never sent anywhere by

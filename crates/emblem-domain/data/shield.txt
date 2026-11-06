@@ -36,7 +36,6 @@ analytics.tiktok.com
 ads.linkedin.com
 snap.licdn.com
 bat.bing.com
-sc-static.net
 tr.snapchat.com
 ct.pinterest.com
 ads.yahoo.com
@@ -78,7 +77,6 @@ triplelift.com
 3lift.com
 yieldmo.com
 zemanta.com
-inmobi.com
 smaato.net
 
 # ---- Native-ad and content-recommendation widgets ----
@@ -139,19 +137,25 @@ branch.io
 appsflyer.com
 adjust.com
 
-# ---- Tag managers and marketing automation that exist to track ----
-adobedtm.com
+# ---- Analytics and marketing automation beacons ----
 omtrdc.net
 2o7.net
-tiqcdn.com
 hs-analytics.net
-hs-scripts.com
 marketo.net
-pardot.com
 
 # ---- Share buttons that track (addthis, sharethis) ----
 addthis.com
 sharethis.com
+
+# ---- Left out on purpose: hosts that track but also deliver what a page needs ----
+# A third-party-only block still breaks a site that embeds one of these, so they are not here:
+# the list must not break pages by itself.
+#   pardot.com      embedded Salesforce Pardot contact forms go blank
+#   hs-scripts.com  HubSpot's chat widget and cookie banner load from here
+#   adobedtm.com    Adobe Launch: a tag manager that also delivers a site's own functional code
+#   tiqcdn.com      Tealium: the same, a tag manager carrying the site's own code
+#   inmobi.com      also hosts a consent platform; blocked, a consent gate can hang the page
+#   sc-static.net   possibly Snapchat's own asset host (unconfirmed), so not worth the risk
 
 # ---- Cosmetic: slots that are an ad and nothing else (hidden on every page) ----
 ##.adsbygoogle

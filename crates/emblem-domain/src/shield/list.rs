@@ -142,8 +142,16 @@ pub(super) fn is_selector(selector: &str) -> bool {
                 chars.next();
             }
             '(' | '[' => open.push(c),
-            ')' if open.pop() != Some('(') => return false,
-            ']' if open.pop() != Some('[') => return false,
+            ')' => {
+                if open.pop() != Some('(') {
+                    return false;
+                }
+            }
+            ']' => {
+                if open.pop() != Some('[') {
+                    return false;
+                }
+            }
             '{' | '}' => return false,
             _ => {}
         }

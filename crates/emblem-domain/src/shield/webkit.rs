@@ -3,18 +3,20 @@
 //! The output is an array of rules, in this order: the list's rules in list order, then one
 //! `ignore-previous-rules` rule per paused host (sorted). Each rule is one of:
 //!
-//! - **block**: `{"trigger":{"url-filter":"^https?://([^/]+\\.)?<domain>[:/]","load-type":
+//! - **block**: `{"trigger":{"url-filter":"^https?://([^/]+\\.)?<domain>\\.?[:/]","load-type":
 //!   ["third-party"]},"action":{"type":"block"}}`. The pattern matches the domain and any
 //!   subdomain of it, and nothing where the domain is only part of a longer name
-//!   (`notdoubleclick.net`) or of a path or query (`evil.com/doubleclick.net/`). Third-party
-//!   only: a site's own requests are never blocked.
+//!   (`notdoubleclick.net`) or of a path or query (`evil.com/doubleclick.net/`); a trailing root
+//!   dot (`ads.doubleclick.net./x`) is the same host and is blocked too. Third-party only: a
+//!   site's own requests are never blocked.
 //! - **hide everywhere**: `{"trigger":{"url-filter":".*"},"action":{"type":"css-display-none",
 //!   "selector":"<selector>"}}`.
 //! - **hide on a site**: the same with `"if-domain":["*<host>"]`; the `*` makes it the host and
 //!   its subdomains (WebKit builds `[a-z][a-z+.-]*://([^/]*\.)*<host>[:/]` from it, so
 //!   `notexample.com` is not `example.com`).
-//! - **pause**: `{"trigger":{"url-filter":".*","if-top-url":["^https?://([^/]+\\.)?<host>[:/]"]},
-//!   "action":{"type":"ignore-previous-rules"}}`. `ignore-previous-rules` undoes every rule
+//! - **pause**: `{"trigger":{"url-filter":".*","if-top-url":
+//!   ["^https?://([^/]+\\.)?<host>\\.?[:/]"]},"action":{"type":"ignore-previous-rules"}}`.
+//!   `ignore-previous-rules` undoes every rule
 //!   before it for the loads it matches, so it has to come last. `if-top-url` is matched against
 //!   the URL of the page the tab is on (the top document), not the URL being loaded, so a paused
 //!   host turns Shield off for the whole page and everything on it. WebKit compiles it with the
@@ -133,10 +135,11 @@ fn rule_json(rule: &Rule) -> Option<JsonRule> {
     })
 }
 
-/// `^https?://([^/]+\.)?<host>[:/]`: an http or https URL whose host is `host` or ends in
-/// `.host`; the host ends at a port or the path.
+/// `^https?://([^/]+\.)?<host>\.?[:/]`: an http or https URL whose host is `host` or ends in
+/// `.host`, with or without the root dot (`example.com.` is the same host); the host ends at a
+/// port or the path.
 fn host_pattern(host: &str) -> String {
-    format!("^https?://([^/]+\\.)?{}[:/]", escape(host))
+    format!("^https?://([^/]+\\.)?{}\\.?[:/]", escape(host))
 }
 
 /// `text` with a backslash before everything but letters, digits, `-` and `_`, so it is a
@@ -152,11 +155,13 @@ fn escape(text: &str) -> String {
     out
 }
 
-/// A paused host as the rule wants it: trimmed, lower case, and only letters, digits, `-`, `_`
-/// and dots in non-empty labels (so `localhost` and `127.0.0.1` work; an IPv6 literal does not,
-/// and stays unpaused).
+/// A paused host as the rule wants it: trimmed, lower case, one root dot at the end taken off
+/// (`localhost.` is `localhost`; the pattern allows the dot again), and only letters, digits,
+/// `-`, `_` and dots in non-empty labels (so `localhost` and `127.0.0.1` work; an IPv6 literal
+/// does not, and stays unpaused).
 fn plain_host(host: &str) -> Option<String> {
     let host = host.trim().to_ascii_lowercase();
+    let host = host.strip_suffix('.').unwrap_or(&host);
     let plain = !host.is_empty()
         && host.len() <= 253
         && host.split('.').all(|label| {
@@ -165,7 +170,7 @@ fn plain_host(host: &str) -> Option<String> {
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
         });
-    plain.then_some(host)
+    plain.then(|| host.to_owned())
 }
 
 #[cfg(test)]
@@ -437,7 +442,7 @@ mod tests {
             serde_json::json!(["third-party"])
         );
         let filter = url_filter(rule);
-        assert_eq!(filter, "^https?://([^/]+\\.)?doubleclick\\.net[:/]");
+        assert_eq!(filter, "^https?://([^/]+\\.)?doubleclick\\.net\\.?[:/]");
 
         let hit = |url: &str| matches(filter, url).unwrap();
         assert!(hit("https://ads.doubleclick.net/x"));
@@ -451,6 +456,34 @@ mod tests {
         assert!(!hit("https://evil.com/?u=https://doubleclick.net/"));
         assert!(!hit("https://doubleclickxnet/"));
         assert!(!hit("ftp://doubleclick.net/"));
+    }
+
+    #[test]
+    fn a_host_written_with_a_trailing_dot_is_blocked_too() {
+        // `https://ads.doubleclick.net./x` is the same host as `https://ads.doubleclick.net/x`;
+        // the URL parser keeps the dot, so the pattern has to allow it.
+        let v = json_of("doubleclick.net\n", &[]);
+        let filter = url_filter(&rules_of(&v)[0]).to_owned();
+        let hit = |url: &str| matches(&filter, url).unwrap();
+        assert!(hit("https://ads.doubleclick.net./x"));
+        assert!(hit("https://doubleclick.net./"));
+        assert!(hit("http://doubleclick.net.:8080/x"));
+        assert!(hit("https://doubleclick.net/x"));
+        // The dot is optional and single: it does not open a way around the host boundary.
+        assert!(!hit("https://doubleclick.net.evil.com/"));
+        assert!(!hit("https://doubleclick.net../"));
+        assert!(!hit("https://notdoubleclick.net./"));
+        assert!(!hit("https://evil.com/doubleclick.net./"));
+    }
+
+    #[test]
+    fn a_paused_host_matches_its_pages_with_a_trailing_dot_too() {
+        let v = json_of("a.com\n", &["github.com"]);
+        let gh = pause_pattern(rules_of(&v), "github");
+        assert!(matches(&gh, "https://github.com./rust-lang").unwrap());
+        assert!(matches(&gh, "https://docs.github.com.:8443/").unwrap());
+        assert!(!matches(&gh, "https://github.com.evil.com/").unwrap());
+        assert!(!matches(&gh, "https://github.com../").unwrap());
     }
 
     #[test]
@@ -512,7 +545,7 @@ mod tests {
         assert_eq!(last["trigger"]["url-filter"], ".*");
         assert_eq!(
             last["trigger"]["if-top-url"],
-            serde_json::json!(["^https?://([^/]+\\.)?github\\.com[:/]"])
+            serde_json::json!(["^https?://([^/]+\\.)?github\\.com\\.?[:/]"])
         );
         // Nothing but the pause comes after the others.
         for other in &rules[..4] {
@@ -550,7 +583,7 @@ mod tests {
         assert!(!matches(&local, "http://notlocalhost/").unwrap());
 
         let v4 = pause_pattern(rules, "127");
-        assert_eq!(v4, "^https?://([^/]+\\.)?127\\.0\\.0\\.1[:/]");
+        assert_eq!(v4, "^https?://([^/]+\\.)?127\\.0\\.0\\.1\\.?[:/]");
         assert!(matches(&v4, "http://127.0.0.1:8080/x").unwrap());
         assert!(!matches(&v4, "http://127.0.0.12/x").unwrap());
         assert!(!matches(&v4, "http://127x0x0x1/x").unwrap());
@@ -578,6 +611,30 @@ mod tests {
                 .iter()
                 .all(|r| r["action"]["type"] != "ignore-previous-rules")
         );
+    }
+
+    #[test]
+    fn a_paused_host_with_a_trailing_dot_is_normalised_not_dropped() {
+        // `localhost.` is `localhost`; with both given it is one rule, not two.
+        let v = json_of("a.com\n", &["localhost."]);
+        let rules = rules_of(&v);
+        assert_eq!(rules.len(), 2, "{v}");
+        let p = pause_pattern(rules, "localhost");
+        assert_eq!(p, "^https?://([^/]+\\.)?localhost\\.?[:/]");
+        assert!(matches(&p, "http://localhost:3000/").unwrap());
+        assert!(matches(&p, "http://localhost./").unwrap());
+
+        let v = json_of(
+            "a.com\n",
+            &["GitHub.com.", "github.com", "github.com.", " github.com. "],
+        );
+        assert_eq!(rules_of(&v).len(), 2, "{v}");
+
+        // One dot goes; what is left must still be a plain host name.
+        for junk in [".", "..", "a..", "a..com.", ".a.com.", "a b.com."] {
+            let v = json_of("a.com\n", &[junk]);
+            assert_eq!(rules_of(&v).len(), 1, "{junk:?}: {v}");
+        }
     }
 
     #[test]

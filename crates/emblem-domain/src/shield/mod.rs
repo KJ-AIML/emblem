@@ -156,6 +156,40 @@ mod tests {
         }
     }
 
+    /// Hosts that look like trackers but also deliver what a page needs: embedded contact forms
+    /// (Pardot), chat and cookie banners (HubSpot), tag managers that carry a site's own code
+    /// (Adobe Launch, Tealium), a consent platform (InMobi) and a host that may be Snapchat's
+    /// own assets. A list that blocks them breaks pages, so they stay out (and say why in the
+    /// data file).
+    #[test]
+    fn default_list_leaves_out_hosts_that_break_embeds() {
+        let rules = parse(DEFAULT).unwrap();
+        let domains = blocked(&rules);
+        for d in [
+            "pardot.com",
+            "hs-scripts.com",
+            "adobedtm.com",
+            "tiqcdn.com",
+            "inmobi.com",
+            "sc-static.net",
+        ] {
+            assert!(!domains.contains(d), "{d} must stay out of the list");
+        }
+        // Out of the list, and out of the file's rule lines for any subdomain of them.
+        for d in &domains {
+            for out in [
+                "pardot.com",
+                "hs-scripts.com",
+                "adobedtm.com",
+                "tiqcdn.com",
+                "inmobi.com",
+                "sc-static.net",
+            ] {
+                assert!(!d.ends_with(&format!(".{out}")), "{d} is under {out}");
+            }
+        }
+    }
+
     #[test]
     fn default_list_has_no_duplicate_rules() {
         let rules = parse(DEFAULT).unwrap();
