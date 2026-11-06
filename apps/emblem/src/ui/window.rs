@@ -21,13 +21,13 @@ use emblem_blueprint::TabsPosition;
 use emblem_primitives::SurfaceId;
 use emblem_sys_mac::{HostView, Overlay, trampoline};
 use gpui::{
-    App, AppContext as _, AsyncWindowContext, Bounds, Context, Entity, FocusHandle, MouseButton,
-    Pixels, Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions, canvas, div, point,
-    prelude::*, px, size,
+    App, AppContext as _, AsyncApp, AsyncWindowContext, Bounds, Context, Entity, FocusHandle,
+    MouseButton, Pixels, Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions,
+    canvas, div, point, prelude::*, px, size,
 };
 use serde_json::json;
 
-use crate::app::{Browser, BrowserEvent};
+use crate::app::{Browser, BrowserEvent, with_browser};
 use crate::ui::field::{Field, FieldEvent};
 use crate::ui::page_slot::{SharedHost, page_slot};
 use crate::ui::suggestions::{self, Line, Suggestions};
@@ -46,6 +46,7 @@ pub struct WindowView {
     slot_focus: FocusHandle,
     host: SharedHost,
     overlay: SharedOverlay,
+    overlay_place: SharedPlace,
     lines: Vec<Line>,
     chosen: Option<usize>,
     _subscriptions: Vec<Subscription>,
@@ -129,6 +130,7 @@ impl WindowView {
             slot_focus: cx.focus_handle(),
             host,
             overlay,
+            overlay_place: SharedPlace::default(),
             lines: Vec::new(),
             chosen: None,
             _subscriptions: subscriptions,
@@ -226,6 +228,15 @@ impl WindowView {
         }
     }
 
+    /// A tab in the row was clicked (selected, closed, or a new one): an edit in the field ends,
+    /// with its suggestions, and the page has the keyboard.
+    pub fn tab_clicked(&mut self, window: &mut Window, cx: &mut Context<WindowView>) {
+        if self.field.read(cx).is_editing() {
+            self.leave_field(cx);
+            self.focus_page(window, cx);
+        }
+    }
+
     /// A page took the keyboard by a click.
     fn page_clicked(&mut self, _: SurfaceId, window: &mut Window, cx: &mut Context<WindowView>) {
         self.leave_field(cx);
@@ -252,7 +263,7 @@ impl WindowView {
     }
 
     fn suggest(&mut self, text: &str, cx: &mut Context<WindowView>) {
-        let answer = self.browser.update(cx, |b, cx| {
+        let answer = with_browser(&self.browser, cx, |b, cx| {
             b.ui("field.suggest", json!({ "text": text }), cx)
         });
         self.lines = suggestions::lines_of(answer);
@@ -282,14 +293,14 @@ impl WindowView {
         };
         let (id, params) = line.command();
         self.leave_field(cx);
-        self.browser.update(cx, |b, cx| b.ui(id, params, cx));
+        with_browser(&self.browser, cx, |b, cx| b.ui(id, params, cx));
         self.focus_page(window, cx);
     }
 
     fn submit(&mut self, text: &str, window: &mut Window, cx: &mut Context<WindowView>) {
         self.leave_field(cx);
         if !text.trim().is_empty() {
-            self.browser.update(cx, |b, cx| {
+            with_browser(&self.browser, cx, |b, cx| {
                 b.ui("field.submit", json!({ "text": text }), cx)
             });
         }
@@ -335,33 +346,94 @@ impl WindowView {
             .text_color(theme.ink_dim)
             .hover(|s| s.bg(theme.tab_hover))
             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                trampoline::guard(|| {
-                    browser.update(cx, |b, cx| b.ui(id, json!({}), cx));
-                });
+                with_browser(&browser, cx, |b, cx| b.ui(id, json!({}), cx));
             })
             .child(label)
     }
 }
 
-/// Shows the panel right under the field (`field` is its bounds) with `rows` lines, or hides it.
-fn place_overlay(overlay: &SharedOverlay, field: Bounds<Pixels>, rows: usize) {
-    let Ok(overlay) = overlay.try_borrow() else {
+/// Where the suggestions panel should be. A frame decides it (`want_overlay`, from the field's
+/// canvas prepaint); a task applies it after the frame (`apply_overlay`).
+///
+/// Why not in the frame: `Overlay::show_at` resizes the panel's NSWindow, and AppKit tells the
+/// panel's GPUI view at once; GPUI then needs the `App`, which the main window's draw holds, so
+/// the panel never learnt its new size and laid out at its old one (1×1 pt at first).
+#[derive(Debug, Default)]
+struct OverlayPlace {
+    /// What the latest frame wants: the panel's rect, or `None` to hide it.
+    wanted: Option<Bounds<Pixels>>,
+    /// What was applied last (`None` before the first time).
+    applied: Option<Option<Bounds<Pixels>>>,
+    /// A task to apply `wanted` is on its way.
+    scheduled: bool,
+}
+
+type SharedPlace = Rc<RefCell<OverlayPlace>>;
+
+/// Records where the panel should be: right under the field (`field` is its bounds) with `rows`
+/// lines, or hidden. Starts a task when that differs from what is applied, so a still window
+/// starts none.
+fn want_overlay(
+    overlay: &SharedOverlay,
+    place: &SharedPlace,
+    field: Bounds<Pixels>,
+    rows: usize,
+    cx: &mut App,
+) {
+    let wanted = (rows > 0).then(|| {
+        Bounds::new(
+            point(field.left(), field.bottom() + px(PANEL_GAP)),
+            size(field.size.width, suggestions::panel_height(rows)),
+        )
+    });
+    let Ok(mut p) = place.try_borrow_mut() else {
         return;
     };
-    let Some(panel) = overlay.as_ref() else {
-        return;
-    };
-    if rows == 0 {
-        if panel.is_shown() {
-            panel.hide();
-        }
+    p.wanted = wanted;
+    if p.applied == Some(wanted) || p.scheduled {
         return;
     }
-    let rect = Bounds::new(
-        point(field.left(), field.bottom() + px(PANEL_GAP)),
-        size(field.size.width, suggestions::panel_height(rows)),
-    );
-    panel.show_at(rect);
+    p.scheduled = true;
+    drop(p);
+    let (overlay, place) = (overlay.clone(), place.clone());
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        trampoline::guard(|| apply_overlay(&overlay, &place, cx));
+    })
+    .detach();
+}
+
+/// Moves (or hides) the panel as the latest frame wanted. It runs outside any GPUI update, so the
+/// panel's GPUI window takes its new size from AppKit's resize call; it is then told again
+/// (`bounds_changed`) and redrawn, in case AppKit sent nothing (same frame size).
+fn apply_overlay(overlay: &SharedOverlay, place: &SharedPlace, cx: &mut AsyncApp) {
+    let wanted = {
+        let Ok(mut p) = place.try_borrow_mut() else {
+            return;
+        };
+        p.scheduled = false;
+        p.applied = Some(p.wanted);
+        p.wanted
+    };
+    let handle = {
+        let Ok(overlay) = overlay.try_borrow() else {
+            return;
+        };
+        let Some(panel) = overlay.as_ref() else {
+            return;
+        };
+        match wanted {
+            Some(rect) => panel.show_at(rect),
+            None if panel.is_shown() => panel.hide(),
+            None => {}
+        }
+        panel.handle()
+    };
+    if wanted.is_some() {
+        let _gone = handle.update(cx, |_, window, cx| {
+            window.bounds_changed(cx);
+            window.refresh();
+        });
+    }
 }
 
 impl Render for WindowView {
@@ -370,11 +442,11 @@ impl Render for WindowView {
         let state = self.browser.read(cx).state();
         let vertical = state.settings.tabs_position == TabsPosition::Left;
         let loading = state.strip.selected_tab().is_some_and(|t| t.loading);
-        let tabs = tab_row(state, theme, &self.browser);
+        let tabs = tab_row(state, theme, &self.browser, cx.weak_entity());
 
         let field_focused = self.field.read(cx).focus_handle().is_focused(window);
         let rows = if field_focused { self.lines.len() } else { 0 };
-        let overlay = self.overlay.clone();
+        let (overlay, place) = (self.overlay.clone(), self.overlay_place.clone());
         let field = div()
             .relative()
             .flex()
@@ -382,8 +454,8 @@ impl Render for WindowView {
             .child(self.field.clone())
             .child(
                 canvas(
-                    move |bounds, _, _| {
-                        trampoline::guard(|| place_overlay(&overlay, bounds, rows));
+                    move |bounds, _, cx| {
+                        trampoline::guard(|| want_overlay(&overlay, &place, bounds, rows, cx));
                     },
                     |_, (), _, _| {},
                 )

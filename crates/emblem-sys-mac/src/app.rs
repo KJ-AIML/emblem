@@ -1,5 +1,5 @@
-//! The application as AppKit sees it: bring an Emblem that is already running to the front, and
-//! send an edit command (undo, redo) to whatever has the keyboard.
+//! The application as AppKit sees it: bring an Emblem that is already running (by pid) to the
+//! front, and send an edit command (undo, redo) to whatever has the keyboard.
 //!
 //! GPUI builds the menu bar (`set_menus`). Its `OsAction` items send `cut:`, `copy:`, `paste:` and
 //! `selectAll:` down the responder chain, so a page that has the keyboard gets them. Undo and redo
@@ -11,19 +11,18 @@
 use objc2::MainThreadMarker;
 use objc2::sel;
 use objc2_app_kit::{NSApplication, NSApplicationActivationOptions, NSRunningApplication};
-use objc2_foundation::NSString;
 
-/// Brings to the front another running app with `bundle_id` (not this process). Returns `true`
-/// when one was found and AppKit accepted the request. A process started outside an app bundle
-/// (`cargo run`) has no bundle id, so it is never found and the answer is `false`.
-pub fn activate_running(bundle_id: &str) -> bool {
-    let me = std::process::id();
-    let apps = NSRunningApplication::runningApplicationsWithBundleIdentifier(&NSString::from_str(
-        bundle_id,
-    ));
-    apps.iter()
-        .filter(|app| u32::try_from(app.processIdentifier()).is_ok_and(|pid| pid != me))
-        .any(|app| app.activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows))
+/// Brings the running app with process id `pid` to the front. `false` when `pid` is this
+/// process, is no running application (it has quit, or is not a GUI app), or AppKit refused. A
+/// process started from a shell (`cargo run`) is still a running application with a pid, so this
+/// works without an app bundle; the caller finds the pid in the profile's pid file.
+pub fn activate_pid(pid: i32) -> bool {
+    if u32::try_from(pid).map_or(true, |p| p == std::process::id() || p == 0) {
+        return false;
+    }
+    NSRunningApplication::runningApplicationWithProcessIdentifier(pid).is_some_and(|app| {
+        app.activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows)
+    })
 }
 
 /// An edit command for the first responder.
@@ -55,8 +54,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn no_running_app_has_an_unknown_bundle_id() {
-        assert!(!activate_running("app.emblem.no-such-bundle-for-tests"));
+    fn no_app_to_activate_for_a_bad_pid() {
+        // Not a process, our own process, and the kernel's.
+        assert!(!activate_pid(-1));
+        assert!(!activate_pid(0));
+        assert!(!activate_pid(i32::try_from(std::process::id()).unwrap()));
+        // A process that has exited.
+        let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        let pid = i32::try_from(child.id()).unwrap();
+        child.wait().unwrap();
+        assert!(!activate_pid(pid));
     }
 
     #[test]

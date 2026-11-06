@@ -2,10 +2,15 @@
 //!
 //! - `--world NAME` runs the test world `NAME` (`World::parse`: 1 to 32 of `a-z`, `0-9`, `-`),
 //!   with a profile folder, settings and WebKit data store of its own.
-//! - No `--world`: a debug build runs the world `dev`, so a build from `target/` never opens the
-//!   person's real profile; a release build runs the real one.
+//! - No `--world`: the real profile only for an installed app, a release build whose executable
+//!   is in an app bundle (`….app/Contents/MacOS/`) that is not under a `target/` folder. Anything
+//!   else (a debug build, a binary run from `target/`, a bundle built into `target/`) runs the
+//!   world `dev`, so a build never opens the person's real profile (R9).
 //! - Anything else on the line is left alone (macOS and tools add their own arguments, such as
 //!   `-NSDocumentRevisionsDebugMode YES`).
+
+use std::ffi::OsStr;
+use std::path::Path;
 
 use emblem_primitives::{World, WorldError};
 
@@ -29,9 +34,23 @@ pub enum ArgsError {
     BadWorld(#[from] WorldError),
 }
 
+/// Is `exe` an installed app's executable: inside `<name>.app/Contents/MacOS/`, with no `target`
+/// folder anywhere on its path?
+pub fn is_installed_app(exe: &Path) -> bool {
+    let parts: Vec<&OsStr> = exe.components().map(|c| c.as_os_str()).collect();
+    let in_bundle = parts.windows(4).any(|w| {
+        matches!(w, [app, contents, macos, _exe]
+            if Path::new(app).extension() == Some(OsStr::new("app"))
+                && *contents == "Contents"
+                && *macos == "MacOS")
+    });
+    in_bundle && !parts.iter().any(|p| *p == "target")
+}
+
 /// Reads the arguments after the program name. `debug` is whether this is a debug build
-/// (`cfg!(debug_assertions)`), which decides the world when none is named.
-pub fn parse<I>(args: I, debug: bool) -> Result<Args, ArgsError>
+/// (`cfg!(debug_assertions)`) and `exe` the running executable (`std::env::current_exe`); they
+/// decide the world when none is named (see the module docs).
+pub fn parse<I>(args: I, debug: bool, exe: Option<&Path>) -> Result<Args, ArgsError>
 where
     I: IntoIterator<Item = String>,
 {
@@ -52,8 +71,8 @@ where
     }
     let world = match named {
         Some(world) => world,
-        None if debug => World::parse(DEBUG_WORLD)?,
-        None => World::Real,
+        None if !debug && exe.is_some_and(is_installed_app) => World::Real,
+        None => World::parse(DEBUG_WORLD)?,
     };
     Ok(Args { world })
 }
@@ -62,8 +81,54 @@ where
 mod tests {
     use super::*;
 
+    const INSTALLED: &str = "/Applications/Emblem.app/Contents/MacOS/emblem";
+
     fn args(line: &[&str], debug: bool) -> Result<Args, ArgsError> {
-        parse(line.iter().map(|s| (*s).to_owned()), debug)
+        parse(
+            line.iter().map(|s| (*s).to_owned()),
+            debug,
+            Some(Path::new(INSTALLED)),
+        )
+    }
+
+    fn world_of(debug: bool, exe: &str) -> World {
+        parse(Vec::new(), debug, Some(Path::new(exe)))
+            .unwrap()
+            .world
+    }
+
+    #[test]
+    fn release_binary_outside_bundle_is_dev_world() {
+        let dev = World::parse("dev").unwrap();
+        for exe in [
+            "/Users/me/src/emblem/target/release/emblem",
+            "/Users/me/src/emblem/target/debug/emblem",
+            "/usr/local/bin/emblem",
+            // A bundle built into `target/` is still a build.
+            "/Users/me/src/emblem/target/release/bundle/osx/Emblem.app/Contents/MacOS/emblem",
+            "/tmp/Emblem.app/Contents/Resources/emblem",
+        ] {
+            assert_eq!(world_of(false, exe), dev, "{exe}");
+        }
+        assert_eq!(parse(Vec::new(), false, None).unwrap().world, dev);
+    }
+
+    #[test]
+    fn bundled_exe_is_real_world() {
+        assert_eq!(world_of(false, INSTALLED), World::Real);
+        assert_eq!(
+            world_of(
+                false,
+                "/Users/me/Applications/Emblem Beta.app/Contents/MacOS/emblem"
+            ),
+            World::Real
+        );
+        // A debug build is `dev` wherever it is.
+        assert_eq!(world_of(true, INSTALLED), World::parse("dev").unwrap());
+        assert!(is_installed_app(Path::new(INSTALLED)));
+        assert!(!is_installed_app(Path::new(
+            "/target/Emblem.app/Contents/MacOS/emblem"
+        )));
     }
 
     #[test]
@@ -79,7 +144,7 @@ mod tests {
                 World::parse("t1").unwrap()
             );
         }
-        // None in a debug build is `dev`; in a release build the real profile.
+        // None in a debug build is `dev`; in an installed release build the real profile.
         assert_eq!(args(&[], true).unwrap().world, World::parse("dev").unwrap());
         assert_eq!(args(&[], false).unwrap().world, World::Real);
         // A bad name is an error, never a fallback to another world.

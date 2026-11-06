@@ -11,11 +11,10 @@ use std::time::Duration;
 
 use emblem_engine::WebEvent;
 use emblem_primitives::ReplyId;
-use emblem_sys_mac::trampoline;
 use gpui::{AsyncApp, Context, WeakEntity};
 use serde_json::json;
 
-use crate::app::Browser;
+use crate::app::{Browser, with_weak_browser};
 
 /// How often `tabs.tick` runs.
 pub const TICK: Duration = Duration::from_secs(30);
@@ -27,10 +26,8 @@ pub fn schedule(timers: Vec<(u64, ReplyId)>, cx: &mut Context<Browser>) {
             cx.background_executor()
                 .timer(Duration::from_millis(after_ms))
                 .await;
-            trampoline::guard(|| {
-                let _gone = this.update(cx, |browser, cx| {
-                    browser.web_event(WebEvent::TimerFired { reply }, cx);
-                });
+            with_weak_browser(&this, cx, |browser, cx| {
+                browser.web_event(WebEvent::TimerFired { reply }, cx);
             });
         })
         .detach();
@@ -42,13 +39,12 @@ pub fn start_tick(cx: &mut Context<Browser>) {
     cx.spawn(async move |this: WeakEntity<Browser>, cx: &mut AsyncApp| {
         loop {
             cx.background_executor().timer(TICK).await;
-            let alive = trampoline::guard(|| {
-                this.update(cx, |browser, cx| {
-                    browser.internal("tabs.tick", json!({}), cx);
-                })
-                .is_ok()
+            // A panic in one tick is caught inside the lease; the next tick still runs. The loop
+            // ends only when the browser is gone.
+            let alive = with_weak_browser(&this, cx, |browser, cx| {
+                browser.internal("tabs.tick", json!({}), cx);
             });
-            if !alive {
+            if alive.is_none() {
                 break;
             }
         }

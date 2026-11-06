@@ -15,12 +15,13 @@ use emblem_primitives::TabId;
 use emblem_sys_mac::trampoline;
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, FontWeight, MouseButton, SharedString,
-    Window, div, prelude::*, px,
+    WeakEntity, Window, div, prelude::*, px,
 };
 use serde_json::{Value, json};
 
-use crate::app::Browser;
+use crate::app::{Browser, with_browser};
 use crate::ui::theme::Theme;
+use crate::ui::window::WindowView;
 
 /// The height of the row at the top, and the width of the column on the left.
 pub const TOP_HEIGHT: f32 = 36.;
@@ -97,25 +98,41 @@ impl Render for DraggedTab {
     }
 }
 
-/// Runs a tab command from the row (R5: the listener is guarded).
-fn run(browser: &Entity<Browser>, id: &'static str, params: Value, cx: &mut App) {
-    trampoline::guard(|| {
-        browser.update(cx, |b, cx| b.ui(id, params, cx));
+/// Runs a tab command from the row (R5: under `with_browser`), then tells the window, which ends
+/// an edit in the field (`WindowView::tab_clicked`).
+fn run(
+    browser: &Entity<Browser>,
+    root: &WeakEntity<WindowView>,
+    id: &'static str,
+    params: Value,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    with_browser(browser, cx, |b, cx| b.ui(id, params, cx));
+    let _gone = root.update(cx, |root, cx| {
+        trampoline::guard(|| root.tab_clicked(window, cx));
     });
 }
 
 /// The row, for the state as it is now.
-pub fn tab_row(state: &BrowserState, theme: Theme, browser: &Entity<Browser>) -> AnyElement {
+pub fn tab_row(
+    state: &BrowserState,
+    theme: Theme,
+    browser: &Entity<Browser>,
+    root: WeakEntity<WindowView>,
+) -> AnyElement {
     let vertical = state.settings.tabs_position == TabsPosition::Left;
     let selected = state.strip.selected;
-    let tabs = state
-        .strip
-        .tabs
-        .iter()
-        .enumerate()
-        .map(|(index, t)| tab(t, index, selected == Some(t.id), vertical, theme, browser));
+    let tabs = state.strip.tabs.iter().enumerate().map(|(index, t)| {
+        let at = Place {
+            index,
+            selected: selected == Some(t.id),
+            vertical,
+        };
+        tab(t, at, theme, browser, &root)
+    });
     let new_tab = {
-        let browser = browser.clone();
+        let (browser, root) = (browser.clone(), root.clone());
         div()
             .id("new-tab")
             .flex()
@@ -126,8 +143,8 @@ pub fn tab_row(state: &BrowserState, theme: Theme, browser: &Entity<Browser>) ->
             .rounded(px(6.))
             .text_color(theme.ink_dim)
             .hover(|s| s.bg(theme.tab_hover))
-            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                run(&browser, "tab.new", json!({}), cx);
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                run(&browser, &root, "tab.new", json!({}), window, cx);
             })
             .child("+")
     };
@@ -163,14 +180,26 @@ pub fn tab_row(state: &BrowserState, theme: Theme, browser: &Entity<Browser>) ->
     }
 }
 
-fn tab(
-    t: &Tab,
+/// Where a tab sits in the row.
+#[derive(Debug, Clone, Copy)]
+struct Place {
     index: usize,
     selected: bool,
     vertical: bool,
+}
+
+fn tab(
+    t: &Tab,
+    at: Place,
     theme: Theme,
     browser: &Entity<Browser>,
+    root: &WeakEntity<WindowView>,
 ) -> impl IntoElement {
+    let Place {
+        index,
+        selected,
+        vertical,
+    } = at;
     let id = t.id;
     let asleep = !t.life.has_view() && t.life != Life::Active;
     let ink = if asleep && !selected {
@@ -194,7 +223,11 @@ fn tab(
     let title: SharedString = match label(t, false) {
         Label::Title(s) | Label::Site { registrable: s, .. } => s.into(),
     };
-    let (select, middle, drop) = (browser.clone(), browser.clone(), browser.clone());
+    let (select, middle, drop) = (
+        (browser.clone(), root.clone()),
+        (browser.clone(), root.clone()),
+        (browser.clone(), root.clone()),
+    );
     let dragged = DraggedTab {
         id,
         title: title.clone(),
@@ -211,16 +244,31 @@ fn tab(
         .when(selected, |d| d.bg(theme.tab_selected))
         .when(!selected, |d| d.hover(|s| s.bg(theme.tab_hover)))
         .drag_over::<DraggedTab>(move |s, _, _, _| s.bg(theme.tab_hover))
-        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-            run(&select, "tab.select", json!({ "id": id.0 }), cx);
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            run(
+                &select.0,
+                &select.1,
+                "tab.select",
+                json!({ "id": id.0 }),
+                window,
+                cx,
+            );
         })
-        .on_mouse_down(MouseButton::Middle, move |_, _, cx| {
-            run(&middle, "tab.close", json!({ "id": id.0 }), cx);
+        .on_mouse_down(MouseButton::Middle, move |_, window, cx| {
+            run(
+                &middle.0,
+                &middle.1,
+                "tab.close",
+                json!({ "id": id.0 }),
+                window,
+                cx,
+            );
         })
         .on_drag(dragged, |d: &DraggedTab, _, _, cx| cx.new(|_| d.clone()))
-        .on_drop(move |d: &DraggedTab, _, cx| {
+        .on_drop(move |d: &DraggedTab, window, cx| {
             if d.id != id {
-                run(&drop, "tab.move", json!({ "id": d.id.0, "to": index }), cx);
+                let params = json!({ "id": d.id.0, "to": index });
+                run(&drop.0, &drop.1, "tab.move", params, window, cx);
             }
         });
     if t.pinned {
@@ -232,7 +280,7 @@ fn tab(
             .into_any_element();
     }
     let close = {
-        let browser = browser.clone();
+        let (browser, root) = (browser.clone(), root.clone());
         div()
             .id(("close", id.0))
             .flex()
@@ -243,9 +291,16 @@ fn tab(
             .rounded(px(4.))
             .text_color(theme.ink_dim)
             .hover(|s| s.bg(theme.tab_hover))
-            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 cx.stop_propagation();
-                run(&browser, "tab.close", json!({ "id": id.0 }), cx);
+                run(
+                    &browser,
+                    &root,
+                    "tab.close",
+                    json!({ "id": id.0 }),
+                    window,
+                    cx,
+                );
             })
             .child("\u{00d7}")
     };

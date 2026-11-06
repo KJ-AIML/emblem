@@ -26,8 +26,8 @@ use emblem_web_wk::WkEngine;
 use futures::StreamExt as _;
 use futures::channel::mpsc::UnboundedReceiver;
 use gpui::{
-    App, AsyncApp, Context, Entity, EventEmitter, KeyBinding, KeyBindingContextPredicate, Menu,
-    MenuItem, OsAction, WeakEntity, actions,
+    App, AppContext, AsyncApp, Context, Entity, EventEmitter, KeyBinding,
+    KeyBindingContextPredicate, Menu, MenuItem, OsAction, WeakEntity, actions,
 };
 use serde_json::{Value, json};
 
@@ -67,11 +67,9 @@ impl Browser {
         cx.spawn(async move |this: WeakEntity<Browser>, cx: &mut AsyncApp| {
             let mut events = events;
             while let Some(e) = events.next().await {
-                let delivered = trampoline::guard(|| {
-                    this.update(cx, |browser, cx| browser.web_event(e, cx))
-                        .is_ok()
-                });
-                if !delivered {
+                // A panic in one event is caught inside the lease and reported; the next event
+                // is still delivered. The loop ends only when the browser is gone.
+                if with_weak_browser(&this, cx, |b, cx| b.web_event(e, cx)).is_none() {
                     break;
                 }
             }
@@ -181,14 +179,12 @@ impl Browser {
             // Deferred to a task: the source fires from the main queue, outside any GPUI update.
             async_cx
                 .spawn(async move |cx: &mut AsyncApp| {
-                    trampoline::guard(|| {
-                        let _gone = this.update(cx, |browser, cx| {
-                            browser.internal(
-                                "tabs.memoryPressure",
-                                json!({ "level": level_name(level) }),
-                                cx,
-                            )
-                        });
+                    with_weak_browser(&this, cx, |browser, cx| {
+                        browser.internal(
+                            "tabs.memoryPressure",
+                            json!({ "level": level_name(level) }),
+                            cx,
+                        )
                     });
                 })
                 .detach();
@@ -206,16 +202,35 @@ impl Browser {
 
     /// The quit path: the writer first, then the app.
     pub fn quit(browser: &Entity<Browser>, cx: &mut App) {
-        let first = browser.update(cx, |b, _| {
-            let first = !b.quitting.get();
-            b.quitting.set(true);
-            b.shutdown();
-            first
-        });
-        if first {
+        let quitting = browser.read(cx).quitting.replace(true);
+        with_browser(browser, cx, |b, _| b.shutdown());
+        if !quitting {
             cx.quit();
         }
     }
+}
+
+/// Updates the browser with `f` under `trampoline::guard`, *inside* GPUI's lease of the entity:
+/// a panic in `f` is caught and reported before the lease ends, so GPUI gets the browser back
+/// and it goes on (the answer is `R::default()`). Every update of the browser goes through this
+/// or `with_weak_browser` (R5).
+pub fn with_browser<C: AppContext, R: Default>(
+    browser: &Entity<Browser>,
+    cx: &mut C,
+    f: impl FnOnce(&mut Browser, &mut Context<Browser>) -> R,
+) -> R {
+    browser.update(cx, |b, cx| trampoline::guard(|| f(b, cx)))
+}
+
+/// `with_browser` from a task: `None` once the browser is gone.
+pub fn with_weak_browser<R: Default>(
+    browser: &WeakEntity<Browser>,
+    cx: &mut AsyncApp,
+    f: impl FnOnce(&mut Browser, &mut Context<Browser>) -> R,
+) -> Option<R> {
+    browser
+        .update(cx, |b, cx| trampoline::guard(|| f(b, cx)))
+        .ok()
 }
 
 /// `tabs.memoryPressure`'s `level`.
@@ -327,9 +342,7 @@ pub fn install_keys_and_menus(browser: &Entity<Browser>, cx: &mut App) {
 
     let runner = browser.clone();
     cx.on_action(move |command: &RunCommand, cx: &mut App| {
-        trampoline::guard(|| {
-            runner.update(cx, |b, cx| b.ui(command.id, command.params(), cx));
-        });
+        with_browser(&runner, cx, |b, cx| b.ui(command.id, command.params(), cx));
     });
     let quitter = browser.clone();
     cx.on_action(move |_: &Quit, cx: &mut App| {

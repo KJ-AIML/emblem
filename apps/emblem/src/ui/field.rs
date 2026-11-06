@@ -19,6 +19,7 @@ use gpui::{
 };
 
 use crate::app::{Browser, EditCopy, EditCut, EditPaste, EditSelectAll, FIELD_CONTEXT};
+use crate::ui::field_text::FieldText;
 use crate::ui::theme::Theme;
 use crate::wiring::log;
 
@@ -69,13 +70,8 @@ pub enum FieldEvent {
 pub struct Field {
     focus: FocusHandle,
     browser: Entity<Browser>,
-    /// What is typed, while `editing`.
-    text: String,
-    /// The selection, in bytes of `text` (always on char boundaries); empty is the caret.
-    selected: Range<usize>,
-    reversed: bool,
-    /// The text an input method is composing.
-    marked: Option<Range<usize>>,
+    /// What is typed and the caret, while `editing` (the maths: `FieldText`).
+    buf: FieldText,
     editing: bool,
     layout: Option<ShapedLine>,
     bounds: Option<Bounds<Pixels>>,
@@ -88,10 +84,7 @@ impl Field {
         Field {
             focus: cx.focus_handle(),
             browser,
-            text: String::new(),
-            selected: 0..0,
-            reversed: false,
-            marked: None,
+            buf: FieldText::default(),
             editing: false,
             layout: None,
             bounds: None,
@@ -108,10 +101,7 @@ impl Field {
 
     /// Starts editing with `text`, all of it selected (⌘L, a click).
     pub fn begin(&mut self, text: String, cx: &mut Context<Field>) {
-        self.selected = 0..text.len();
-        self.text = text;
-        self.reversed = false;
-        self.marked = None;
+        self.buf = FieldText::with_all_selected(text);
         self.editing = true;
         cx.notify();
     }
@@ -119,9 +109,7 @@ impl Field {
     /// Stops editing: the field shows the selected tab's address again.
     pub fn end(&mut self, cx: &mut Context<Field>) {
         self.editing = false;
-        self.text.clear();
-        self.selected = 0..0;
-        self.marked = None;
+        self.buf = FieldText::default();
         cx.notify();
     }
 
@@ -137,122 +125,63 @@ impl Field {
             .unwrap_or_default()
     }
 
-    fn caret(&self) -> usize {
-        if self.reversed {
-            self.selected.start
-        } else {
-            self.selected.end
+    /// After a change to the text: say so (the window asks for suggestions) and redraw.
+    fn edited(&mut self, changed: bool, cx: &mut Context<Field>) {
+        if changed {
+            self.editing = true;
+            cx.emit(FieldEvent::Edited(self.buf.text().to_owned()));
         }
-    }
-
-    fn move_to(&mut self, at: usize, cx: &mut Context<Field>) {
-        self.selected = at..at;
-        self.reversed = false;
         cx.notify();
-    }
-
-    fn before(&self, at: usize) -> usize {
-        self.text
-            .get(..at)
-            .and_then(|s| s.char_indices().next_back())
-            .map_or(0, |(i, _)| i)
-    }
-
-    fn after(&self, at: usize) -> usize {
-        self.text
-            .get(at..)
-            .and_then(|s| s.chars().next())
-            .map_or(self.text.len(), |c| at + c.len_utf8())
-    }
-
-    /// Replaces `range` (bytes) with `new`, leaves the caret after it, and says so.
-    fn replace(&mut self, range: Range<usize>, new: &str, cx: &mut Context<Field>) {
-        let (Some(head), Some(tail)) = (self.text.get(..range.start), self.text.get(range.end..))
-        else {
-            return;
-        };
-        self.text = format!("{head}{new}{tail}");
-        let at = range.start + new.len();
-        self.selected = at..at;
-        self.reversed = false;
-        self.marked = None;
-        self.editing = true;
-        cx.emit(FieldEvent::Edited(self.text.clone()));
-        cx.notify();
-    }
-
-    fn selected_text(&self) -> Option<&str> {
-        self.text
-            .get(self.selected.clone())
-            .filter(|s| !s.is_empty())
     }
 
     // ---- actions --------------------------------------------------------------------------
 
     fn backspace(&mut self, _: &Backspace, _: &mut Window, cx: &mut Context<Field>) {
-        let range = if self.selected.is_empty() {
-            self.before(self.caret())..self.caret()
-        } else {
-            self.selected.clone()
-        };
-        if !range.is_empty() {
-            self.replace(range, "", cx);
-        }
+        let changed = self.buf.backspace();
+        self.edited(changed, cx);
     }
 
     fn delete(&mut self, _: &Delete, _: &mut Window, cx: &mut Context<Field>) {
-        let range = if self.selected.is_empty() {
-            self.caret()..self.after(self.caret())
-        } else {
-            self.selected.clone()
-        };
-        if !range.is_empty() {
-            self.replace(range, "", cx);
-        }
+        let changed = self.buf.delete();
+        self.edited(changed, cx);
     }
 
     fn left(&mut self, _: &Left, _: &mut Window, cx: &mut Context<Field>) {
-        let at = if self.selected.is_empty() {
-            self.before(self.caret())
-        } else {
-            self.selected.start
-        };
-        self.move_to(at, cx);
+        self.buf.left();
+        cx.notify();
     }
 
     fn right(&mut self, _: &Right, _: &mut Window, cx: &mut Context<Field>) {
-        let at = if self.selected.is_empty() {
-            self.after(self.caret())
-        } else {
-            self.selected.end
-        };
-        self.move_to(at, cx);
+        self.buf.right();
+        cx.notify();
     }
 
     fn home(&mut self, _: &Home, _: &mut Window, cx: &mut Context<Field>) {
-        self.move_to(0, cx);
+        self.buf.home();
+        cx.notify();
     }
 
     fn end_of_line(&mut self, _: &End, _: &mut Window, cx: &mut Context<Field>) {
-        self.move_to(self.text.len(), cx);
+        self.buf.end();
+        cx.notify();
     }
 
     fn select_all(&mut self, _: &EditSelectAll, _: &mut Window, cx: &mut Context<Field>) {
-        self.selected = 0..self.text.len();
-        self.reversed = false;
+        self.buf.select_all();
         cx.notify();
     }
 
     fn copy(&mut self, _: &EditCopy, _: &mut Window, cx: &mut Context<Field>) {
-        if let Some(text) = self.selected_text() {
+        if let Some(text) = self.buf.selected_text() {
             cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
         }
     }
 
     fn cut(&mut self, _: &EditCut, _: &mut Window, cx: &mut Context<Field>) {
-        if let Some(text) = self.selected_text() {
+        if let Some(text) = self.buf.selected_text() {
             cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
-            self.replace(self.selected.clone(), "", cx);
+            let changed = self.buf.insert("");
+            self.edited(changed, cx);
         }
     }
 
@@ -260,12 +189,13 @@ impl Field {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
             // One line: a pasted line break becomes a space.
             let line = text.replace(['\r', '\n'], " ");
-            self.replace(self.selected.clone(), &line, cx);
+            let changed = self.buf.insert(&line);
+            self.edited(changed, cx);
         }
     }
 
     fn submit(&mut self, _: &Submit, _: &mut Window, cx: &mut Context<Field>) {
-        cx.emit(FieldEvent::Submit(self.text.clone()));
+        cx.emit(FieldEvent::Submit(self.buf.text().to_owned()));
     }
 
     fn cancel(&mut self, _: &Cancel, _: &mut Window, cx: &mut Context<Field>) {
@@ -283,42 +213,6 @@ impl Field {
     fn focus_page(&mut self, _: &FocusPage, _: &mut Window, cx: &mut Context<Field>) {
         cx.emit(FieldEvent::FocusPage);
     }
-
-    // ---- UTF-16 (the platform's input offsets) ---------------------------------------------
-
-    fn bytes_at_utf16(&self, offset: usize) -> usize {
-        let mut bytes = 0;
-        let mut units = 0;
-        for c in self.text.chars() {
-            if units >= offset {
-                break;
-            }
-            units += c.len_utf16();
-            bytes += c.len_utf8();
-        }
-        bytes
-    }
-
-    fn utf16_at_bytes(&self, offset: usize) -> usize {
-        let mut bytes = 0;
-        let mut units = 0;
-        for c in self.text.chars() {
-            if bytes >= offset {
-                break;
-            }
-            bytes += c.len_utf8();
-            units += c.len_utf16();
-        }
-        units
-    }
-
-    fn bytes_range_of_utf16(&self, r: &Range<usize>) -> Range<usize> {
-        self.bytes_at_utf16(r.start)..self.bytes_at_utf16(r.end)
-    }
-
-    fn utf16_range_of_bytes(&self, r: &Range<usize>) -> Range<usize> {
-        self.utf16_at_bytes(r.start)..self.utf16_at_bytes(r.end)
-    }
 }
 
 impl EntityInputHandler for Field {
@@ -329,9 +223,9 @@ impl EntityInputHandler for Field {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<String> {
-        let range = self.bytes_range_of_utf16(&range_utf16);
-        actual_range.replace(self.utf16_range_of_bytes(&range));
-        self.text.get(range).map(str::to_owned)
+        let range = self.buf.bytes_range_of_utf16(&range_utf16);
+        actual_range.replace(self.buf.utf16_range_of_bytes(&range));
+        self.buf.text().get(range).map(str::to_owned)
     }
 
     fn selected_text_range(
@@ -341,8 +235,8 @@ impl EntityInputHandler for Field {
         _: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
         Some(UTF16Selection {
-            range: self.utf16_range_of_bytes(&self.selected),
-            reversed: self.reversed,
+            range: self.buf.utf16_range_of_bytes(&self.buf.selected()),
+            reversed: self.buf.caret() != self.buf.selected().end,
         })
     }
 
@@ -352,21 +246,20 @@ impl EntityInputHandler for Field {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.selected = self.bytes_range_of_utf16(&range_utf16);
-        self.reversed = false;
+        self.buf.set_selection_utf16(&range_utf16);
         cx.notify();
     }
 
     fn text_length_utf16(&mut self, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
-        Some(self.text.encode_utf16().count())
+        Some(self.buf.len_utf16())
     }
 
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
-        self.marked.as_ref().map(|r| self.utf16_range_of_bytes(r))
+        self.buf.marked().map(|r| self.buf.utf16_range_of_bytes(&r))
     }
 
     fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        self.marked = None;
+        self.buf.unmark();
         cx.notify();
     }
 
@@ -377,12 +270,8 @@ impl EntityInputHandler for Field {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let range = range_utf16
-            .as_ref()
-            .map(|r| self.bytes_range_of_utf16(r))
-            .or_else(|| self.marked.clone())
-            .unwrap_or_else(|| self.selected.clone());
-        self.replace(range, new_text, cx);
+        let changed = self.buf.replace_utf16(range_utf16.as_ref(), new_text);
+        self.edited(changed, cx);
     }
 
     fn replace_and_mark_text_in_range(
@@ -393,28 +282,14 @@ impl EntityInputHandler for Field {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let range = range_utf16
-            .as_ref()
-            .map(|r| self.bytes_range_of_utf16(r))
-            .or_else(|| self.marked.clone())
-            .unwrap_or_else(|| self.selected.clone());
-        let (Some(head), Some(tail)) = (self.text.get(..range.start), self.text.get(range.end..))
-        else {
-            return;
-        };
-        self.text = format!("{head}{new_text}{tail}");
-        self.marked = (!new_text.is_empty()).then(|| range.start..range.start + new_text.len());
-        let start = self.utf16_at_bytes(range.start);
-        let len = new_text.encode_utf16().count();
-        self.selected = new_selected_range_utf16.map_or_else(
-            || {
-                let at = range.start + new_text.len();
-                at..at
-            },
-            |s| self.bytes_range_of_utf16(&(start + s.start.min(len)..start + s.end.min(len))),
-        );
-        self.reversed = false;
-        self.editing = true;
+        // Composing text is not a finished edit: no suggestions until it is committed.
+        if self.buf.replace_and_mark_utf16(
+            range_utf16.as_ref(),
+            new_text,
+            new_selected_range_utf16.as_ref(),
+        ) {
+            self.editing = true;
+        }
         cx.notify();
     }
 
@@ -426,7 +301,7 @@ impl EntityInputHandler for Field {
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         let layout = self.layout.as_ref()?;
-        let range = self.bytes_range_of_utf16(&range_utf16);
+        let range = self.buf.bytes_range_of_utf16(&range_utf16);
         Some(Bounds::from_corners(
             point(
                 bounds.left() + layout.x_for_index(range.start),
@@ -447,7 +322,7 @@ impl EntityInputHandler for Field {
     ) -> Option<usize> {
         let local = self.bounds?.localize(&at)?;
         let layout = self.layout.as_ref()?;
-        Some(self.utf16_at_bytes(layout.closest_index_for_x(local.x)))
+        Some(self.buf.utf16_at_bytes(layout.closest_index_for_x(local.x)))
     }
 }
 
@@ -559,7 +434,7 @@ impl Element for TextLine {
         let focused = field.focus.is_focused(window);
         let style = window.text_style();
         let (shown, color) = if field.editing {
-            (field.text.clone(), self.theme.ink)
+            (field.buf.text().to_owned(), self.theme.ink)
         } else {
             let address = field.address(cx);
             if address.is_empty() {
@@ -576,7 +451,8 @@ impl Element for TextLine {
             underline: None,
             strikethrough: None,
         };
-        let runs = match field.marked.as_ref().filter(|_| field.editing) {
+        let selected = field.buf.selected();
+        let runs = match field.buf.marked().filter(|_| field.editing) {
             Some(marked) => [
                 TextRun {
                     len: marked.start,
@@ -608,8 +484,8 @@ impl Element for TextLine {
                 .shape_line(SharedString::from(shown), font_size, &runs, None);
         let (caret, selection) = if !(field.editing && focused) {
             (None, None)
-        } else if field.selected.is_empty() {
-            let x = line.x_for_index(field.caret());
+        } else if selected.is_empty() {
+            let x = line.x_for_index(field.buf.caret());
             let caret = fill(
                 Bounds::new(
                     point(bounds.left() + x, bounds.top()),
@@ -622,11 +498,11 @@ impl Element for TextLine {
             let selection = fill(
                 Bounds::from_corners(
                     point(
-                        bounds.left() + line.x_for_index(field.selected.start),
+                        bounds.left() + line.x_for_index(selected.start),
                         bounds.top(),
                     ),
                     point(
-                        bounds.left() + line.x_for_index(field.selected.end),
+                        bounds.left() + line.x_for_index(selected.end),
                         bounds.bottom(),
                     ),
                 ),

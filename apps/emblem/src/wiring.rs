@@ -4,7 +4,7 @@
 //!
 //! Nothing here touches GPUI: `app` turns what `AppWeb` collected into GPUI timers and focus.
 
-use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -17,8 +17,13 @@ use emblem_store::{Persisted, Record, Store, StoreError, Writer, WriterHandle};
 use emblem_web_wk::WkEngine;
 use serde_json::Value;
 
-/// The bundle id of Emblem (AGENTS.md).
-pub const BUNDLE_ID: &str = "app.emblem.Emblem";
+/// The file in the profile folder that names the process holding the profile (its pid, in
+/// decimal). Written once the store's lock is ours, removed on a clean quit; a second launch on
+/// the same world reads it to bring the first one to the front.
+pub const PID_FILE: &str = "emblem.pid";
+
+/// The most replies kept for the script socket; the oldest goes first.
+pub const MAX_REPLIES: usize = 256;
 
 /// The longest a record waits in the writer, and the least time between two writes (ADR-001 F5:
 /// one session write per second at most).
@@ -58,24 +63,32 @@ impl Clock for SystemClock {
 /// its `Pending` id (a timer of 0 ms, a page that answers at once), so it is kept until then.
 pub struct AppHost {
     writer: Option<WriterHandle>,
-    replies: HashMap<ReplyId, Result<Value, EngineError>>,
+    /// The answers, oldest first, at most `MAX_REPLIES`.
+    replies: VecDeque<(ReplyId, Result<Value, EngineError>)>,
+    pid_file: Option<PathBuf>,
 }
 
 impl AppHost {
-    pub fn new(writer: WriterHandle) -> AppHost {
+    pub fn new(writer: WriterHandle, pid_file: Option<PathBuf>) -> AppHost {
         AppHost {
             writer: Some(writer),
-            replies: HashMap::new(),
+            replies: VecDeque::new(),
+            pid_file,
         }
     }
 
-    /// Writes what is pending and stops the writer, which frees the profile's lock. Records that
-    /// come after are dropped. Safe to call twice.
+    /// Writes what is pending and stops the writer, which frees the profile's lock, then removes
+    /// the pid file. Records that come after are dropped. Safe to call twice.
     pub fn shutdown(&mut self) {
         if let Some(writer) = self.writer.take()
             && let Err(e) = writer.shutdown()
         {
             log(&format!("the profile writer failed: {e}"));
+        }
+        if let Some(file) = self.pid_file.take()
+            && let Err(e) = std::fs::remove_file(&file)
+        {
+            log(&format!("{}: {e}", file.display()));
         }
     }
 }
@@ -88,7 +101,10 @@ impl Host for AppHost {
     }
 
     fn reply(&mut self, id: ReplyId, v: Result<Value, EngineError>) {
-        self.replies.insert(id, v);
+        if self.replies.len() >= MAX_REPLIES {
+            self.replies.pop_front();
+        }
+        self.replies.push_back((id, v));
     }
 }
 
@@ -152,6 +168,8 @@ pub type Web = AppWeb<WkEngine>;
 /// The profile as it was on disk at launch.
 pub struct Profile {
     pub dir: PathBuf,
+    /// Our pid file, when it could be written.
+    pub pid_file: Option<PathBuf>,
     pub store: Store,
     pub settings: Settings,
     pub session: Option<SessionDoc>,
@@ -161,8 +179,8 @@ pub struct Profile {
 /// Why the profile could not be opened.
 #[derive(Debug)]
 pub enum OpenError {
-    /// Another Emblem has this world's profile open.
-    Locked,
+    /// Another Emblem has this world's profile (in this folder) open.
+    Locked(PathBuf),
     /// Anything else (the folder, the file).
     Failed(String),
 }
@@ -183,9 +201,12 @@ pub fn open_profile(home: &Path, world: &World, clock: &dyn Clock) -> Result<Pro
         .map_err(|e| OpenError::Failed(format!("{}: {e}", dir.display())))?;
     let store = match Store::open(&dir) {
         Ok(store) => store,
-        Err(StoreError::Locked) => return Err(OpenError::Locked),
+        Err(StoreError::Locked) => return Err(OpenError::Locked(dir)),
         Err(e) => return Err(OpenError::Failed(format!("{}: {e}", dir.display()))),
     };
+    let pid_file = write_pid_file(&dir, std::process::id())
+        .map_err(|e| log(&format!("{PID_FILE}: {e}")))
+        .ok();
     let settings = store.load_settings(clock).unwrap_or_else(|e| {
         log(&format!("settings: {e}; using the defaults"));
         Settings::default()
@@ -200,11 +221,25 @@ pub fn open_profile(home: &Path, world: &World, clock: &dyn Clock) -> Result<Pro
     });
     Ok(Profile {
         dir,
+        pid_file,
         store,
         settings,
         session,
         history,
     })
+}
+
+/// Writes `pid` to the pid file in `dir` (replacing a stale one) and returns its path.
+pub fn write_pid_file(dir: &Path, pid: u32) -> std::io::Result<PathBuf> {
+    let file = dir.join(PID_FILE);
+    std::fs::write(&file, format!("{pid}\n"))?;
+    Ok(file)
+}
+
+/// The pid the pid file in `dir` names, if it is there and reads as one.
+pub fn read_pid_file(dir: &Path) -> Option<i32> {
+    let text = std::fs::read_to_string(dir.join(PID_FILE)).ok()?;
+    text.trim().parse::<i32>().ok().filter(|pid| *pid > 0)
 }
 
 /// The params of `session.restore`: the stored session, or one with no tabs.
@@ -276,6 +311,43 @@ mod tests {
             }
         );
         assert_eq!(web.take_owed(), Owed::default());
+    }
+
+    #[test]
+    fn the_pid_file_is_written_and_read_back() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(read_pid_file(dir.path()), None);
+        let file = write_pid_file(dir.path(), 4242).unwrap();
+        assert_eq!(file, dir.path().join(PID_FILE));
+        assert_eq!(read_pid_file(dir.path()), Some(4242));
+        // A stale file is replaced.
+        write_pid_file(dir.path(), 77).unwrap();
+        assert_eq!(read_pid_file(dir.path()), Some(77));
+        // Not a pid: none.
+        std::fs::write(&file, "garbage").unwrap();
+        assert_eq!(read_pid_file(dir.path()), None);
+        std::fs::write(&file, "0").unwrap();
+        assert_eq!(read_pid_file(dir.path()), None);
+    }
+
+    #[test]
+    fn the_host_keeps_the_last_replies_and_removes_its_pid_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let pid_file = write_pid_file(dir.path(), 1).unwrap();
+        let mut host = AppHost::new(spawn_writer(store), Some(pid_file.clone()));
+        for i in 0..300_u64 {
+            host.reply(ReplyId(i), Ok(Value::Null));
+        }
+        assert_eq!(host.replies.len(), MAX_REPLIES);
+        assert_eq!(
+            host.replies.front().map(|(r, _)| *r),
+            Some(ReplyId(300 - 256))
+        );
+        assert_eq!(host.replies.back().map(|(r, _)| *r), Some(ReplyId(299)));
+        host.shutdown();
+        assert!(!pid_file.exists());
+        host.shutdown();
     }
 
     #[test]

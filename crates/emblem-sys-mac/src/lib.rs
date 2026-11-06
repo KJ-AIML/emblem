@@ -15,7 +15,7 @@ pub mod pressure;
 pub mod proc;
 pub mod safari;
 pub mod trampoline;
-pub use app::{Edit, activate_running, send_edit};
+pub use app::{Edit, activate_pid, send_edit};
 pub use error::SysError;
 pub use host_view::HostView;
 pub use overlay::Overlay;

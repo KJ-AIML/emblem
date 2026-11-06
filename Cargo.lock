@@ -1073,6 +1073,7 @@ dependencies = [
  "gpui_platform",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror",
 ]
 

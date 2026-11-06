@@ -6,8 +6,9 @@
 //! 1. the panic sinks of both FFI trampolines (R5) log to stderr;
 //! 2. the command line (`--world NAME`; a debug build without it is world `dev`, R9);
 //! 3. the profile folder of the world, created if missing;
-//! 4. `Store::open`. Another Emblem on this world holds its lock (`StoreError::Locked`): bring it
-//!    to the front (`activate_running`) and exit 0. Any other failure exits 1;
+//! 4. `Store::open`, then our pid in `<profile>/emblem.pid` (removed on a clean quit). Another
+//!    Emblem on this world holds the store's lock (`StoreError::Locked`): bring the process its
+//!    pid file names to the front (`activate_pid`) and exit 0. Any other failure exits 1;
 //! 5. settings, session and history; a part that cannot be read is logged and starts at its
 //!    defaults (nothing is overwritten until a change is written);
 //! 6. the `BrowserState`, with `world_is_test` and `kill_for_test` from the web engine;
@@ -43,7 +44,11 @@ fn main() -> ExitCode {
     emblem_web_wk::wk::set_sink(wiring::log_panic);
 
     // 2.
-    let args = match world_args::parse(std::env::args().skip(1), cfg!(debug_assertions)) {
+    let args = match world_args::parse(
+        std::env::args().skip(1),
+        cfg!(debug_assertions),
+        std::env::current_exe().ok().as_deref(),
+    ) {
         Ok(args) => args,
         Err(e) => {
             log(&e.to_string());
@@ -56,9 +61,9 @@ fn main() -> ExitCode {
     let profile =
         match wiring::home().and_then(|home| wiring::open_profile(&home, &world, &SystemClock)) {
             Ok(profile) => profile,
-            Err(OpenError::Locked) => {
-                // A bundled Emblem is brought to the front; under `cargo run` there is no bundle.
-                let shown = emblem_sys_mac::activate_running(wiring::BUNDLE_ID);
+            Err(OpenError::Locked(dir)) => {
+                // The Emblem that holds this world wrote its pid next to the store.
+                let shown = wiring::read_pid_file(&dir).is_some_and(emblem_sys_mac::activate_pid);
                 log(&format!(
                     "Emblem is already running for world {}{}",
                     world_name(&world),
@@ -80,7 +85,7 @@ fn main() -> ExitCode {
         trampoline::guard(|| {
             if let Err(why) = start(&world, profile, cx) {
                 log(&format!("cannot start: {why}"));
-                cx.quit();
+                std::process::exit(1);
             }
         });
     });
@@ -98,6 +103,7 @@ fn world_name(world: &World) -> &str {
 fn start(world: &World, profile: Profile, cx: &mut App) -> Result<(), String> {
     let Profile {
         dir,
+        pid_file,
         store,
         settings,
         session,
@@ -123,7 +129,7 @@ fn start(world: &World, profile: Profile, cx: &mut App) -> Result<(), String> {
     };
     let registry = Registry::build(cmds::all()).map_err(|e| e.to_string())?;
     let engine = Engine::new(registry, state, Arc::new(SystemClock));
-    let host = AppHost::new(wiring::spawn_writer(store));
+    let host = AppHost::new(wiring::spawn_writer(store), pid_file);
     let browser = cx.new(|cx| Browser::new(engine, AppWeb::new(wk), host, events_out, cx));
 
     // 8, 9.
