@@ -1,4 +1,6 @@
-//! `purity`: L0-L2 (`emblem-primitives`, `emblem-blueprint`, `emblem-domain`) are pure.
+//! `purity`: L0-L2 (`emblem-primitives`, `emblem-blueprint`, `emblem-domain`) are pure, and the
+//! engine's commands do no I/O (`check_commands`: of `emblem_store` they name only `Persisted`
+//! and `Record`).
 //!
 //! Their sources use no `std::fs`, `std::net`, `std::process`, `std::thread`,
 //! `std::time::SystemTime` / `Instant`, and no `tokio`, `redb`, `gpui` or `objc2*` (AGENTS.md,
@@ -81,16 +83,24 @@ pub struct Violation {
     pub line: usize,
     /// The forbidden path as written (`std::fs::File`, `tokio`, `Instant::now`).
     pub what: String,
+    /// Where it is not allowed: `PURE_SCOPE` or `COMMANDS_SCOPE`.
+    pub scope: &'static str,
     pub fix: &'static str,
 }
+
+/// The scope of the L0-L2 scan (`check`).
+const PURE_SCOPE: &str = "not allowed in L0-L2 (pure crates)";
+/// The scope of the engine commands' scan (`check_commands`).
+const COMMANDS_SCOPE: &str = "not allowed in emblem-engine commands (commands do no I/O)";
 
 impl Violation {
     pub fn render(&self) -> String {
         format!(
-            "verify[purity] FAIL {}:{}  {}: not allowed in L0-L2 (pure crates)\n  fix: {}",
+            "verify[purity] FAIL {}:{}  {}: {}\n  fix: {}",
             crate::slashes(&self.file.display().to_string()),
             self.line,
             self.what,
+            self.scope,
             self.fix
         )
     }
@@ -102,6 +112,72 @@ pub fn check(files: &[(PathBuf, String)]) -> Vec<Violation> {
         .iter()
         .flat_map(|(path, src)| scan(path, &lex(src).tokens))
         .collect()
+}
+
+/// Where the engine's commands live (AGENTS.md "Commands do no I/O"): scanned by
+/// `check_commands`.
+pub const COMMANDS_DIR: &str = "crates/emblem-engine/src/cmds";
+
+/// The store crate as a path root, and the only items of it a command may name: the record it
+/// builds is applied by the engine (`Persisted`, `Record`); everything else in the store
+/// (`Store`, `Writer`, `ProfileTx`, ...) does I/O.
+const STORE_CRATE: &str = "emblem_store";
+const STORE_ITEMS_ALLOWED: &[&str] = &["Persisted", "Record"];
+const COMMANDS_FIX: &str = "a command returns events and effects and the engine applies them through its ports; of emblem_store name only `Persisted` and `Record`";
+
+/// Scan the engine's command sources (`COMMANDS_DIR`): every path that starts at `emblem_store`
+/// must name `Persisted` or `Record` (or something below them, `Record::Session`). A glob, the
+/// crate itself (`use emblem_store::{self}`) or an alias (`use emblem_store as s;`, which would
+/// hide the items from this scan) is a violation too. A token scan, like `check`.
+pub fn check_commands(files: &[(PathBuf, String)]) -> Vec<Violation> {
+    files
+        .iter()
+        .flat_map(|(path, src)| scan_commands(path, &lex(src).tokens))
+        .collect()
+}
+
+fn scan_commands(file: &Path, toks: &[Token]) -> Vec<Violation> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while let Some(Token { tok, line }) = toks.get(i) {
+        let violation = |what: String, line: usize| Violation {
+            file: file.to_path_buf(),
+            line,
+            what,
+            scope: COMMANDS_SCOPE,
+            fix: COMMANDS_FIX,
+        };
+        let is_store = matches!(tok, Tok::Ident(n) if n == STORE_CRATE);
+        if !is_store || !is_path_root(toks, i) {
+            i += 1;
+            continue;
+        }
+        if tok_at(toks, i + 1) == Some(&Tok::PathSep) {
+            let mut paths = Vec::new();
+            let mut j = i + 2;
+            parse_tree(toks, &mut j, vec![STORE_CRATE.into()], &mut paths);
+            for (path, path_line) in paths {
+                let allowed = path
+                    .get(1)
+                    .is_some_and(|item| STORE_ITEMS_ALLOWED.contains(&item.as_str()));
+                if !allowed {
+                    out.push(violation(path.join("::"), path_line));
+                }
+            }
+            i = j.max(i + 1);
+            continue;
+        }
+        // `use emblem_store;`, `use emblem_store as s;`, `extern crate emblem_store as s;`.
+        let after_use = i
+            .checked_sub(1)
+            .and_then(|p| tok_at(toks, p))
+            .is_some_and(|t| matches!(t, Tok::Ident(k) if k == "use" || k == "crate"));
+        if after_use {
+            out.push(violation(STORE_CRATE.into(), *line));
+        }
+        i += 1;
+    }
+    out
 }
 
 fn tok_at(toks: &[Token], i: usize) -> Option<&Tok> {
@@ -223,6 +299,7 @@ fn scan(file: &Path, toks: &[Token]) -> Vec<Violation> {
             file: file.to_path_buf(),
             line: *line,
             what,
+            scope: PURE_SCOPE,
             fix,
         };
         if name == "std" && followed_by_path && is_path_root(toks, i) {
@@ -492,6 +569,79 @@ const RAW: &str = r#\"use gpui::App;\"#;
                 .collect::<Vec<_>>(),
             [(1, "std::fs"), (3, "std::thread"), (4, "tokio")]
         );
+    }
+
+    fn commands(src: &str) -> Vec<String> {
+        check_commands(&[file("crates/emblem-engine/src/cmds/tab.rs", src)])
+            .into_iter()
+            .map(|v| v.what)
+            .collect()
+    }
+
+    #[test]
+    fn commands_may_name_persisted_and_record_only() {
+        for src in [
+            "use emblem_store::{Persisted, Record};",
+            "use emblem_store::Record;\nfn f(r: &Record) {}",
+            "fn f(p: emblem_store::Persisted<emblem_store::Record>) {}",
+            "fn f() { let _ = emblem_store::Record::Session; }",
+            "use ::emblem_store::Persisted;",
+            "use emblem_store::Record as Rec;",
+            // comments, strings and a module of that name inside another path are not it
+            "// emblem_store::Store::open\nconst S: &str = \"emblem_store::Writer\";",
+            "fn f() { crate::emblem_store::Store::x(); a::emblem_store::Writer::y(); }",
+        ] {
+            assert!(commands(src).is_empty(), "{src}: {:?}", commands(src));
+        }
+    }
+
+    #[test]
+    fn commands_naming_other_store_items_are_flagged() {
+        for (src, what) in [
+            ("use emblem_store::Store;", vec!["emblem_store::Store"]),
+            (
+                "use emblem_store::{Record, Writer, tx::ProfileTx};",
+                vec!["emblem_store::Writer", "emblem_store::tx::ProfileTx"],
+            ),
+            (
+                "fn f() { emblem_store::Store::open(p); }",
+                vec!["emblem_store::Store::open"],
+            ),
+            ("use emblem_store::*;", vec!["emblem_store::*"]),
+            ("use emblem_store::{self};", vec!["emblem_store"]),
+            ("use emblem_store as store;", vec!["emblem_store"]),
+            ("use emblem_store;", vec!["emblem_store"]),
+            ("extern crate emblem_store as s;", vec!["emblem_store"]),
+            (
+                "fn f() -> ::emblem_store::WriterHandle { g() }",
+                vec!["emblem_store::WriterHandle"],
+            ),
+            (
+                "fn f() { emblem_store::profile_dir(h, w); }",
+                vec!["emblem_store::profile_dir"],
+            ),
+        ] {
+            assert_eq!(commands(src), what, "{src}");
+        }
+        let v = check_commands(&[file(
+            "crates/emblem-engine/src/cmds/x.rs",
+            "\nuse emblem_store::Store;",
+        )]);
+        assert_eq!(v[0].line, 2);
+        assert!(
+            v[0].render().contains("commands do no I/O"),
+            "{}",
+            v[0].render()
+        );
+    }
+
+    #[test]
+    fn the_engine_commands_name_no_store_io() {
+        let root = crate::repo_root();
+        let files = crate::rust_files(&root, &root.join(COMMANDS_DIR)).unwrap();
+        assert!(files.len() > 3, "the commands are in {COMMANDS_DIR}");
+        let found = check_commands(&files);
+        assert!(found.is_empty(), "{found:?}");
     }
 
     #[test]

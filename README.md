@@ -23,7 +23,7 @@ cargo build --workspace
 cargo test --workspace
 cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
-cargo xtask verify        # the repo's gates: layers, purity, unsafe, tests (commands-complete is skipped until Task 12)
+cargo xtask verify        # the repo's gates: layers, never-abort, purity, unsafe, tests, commands-complete
 ```
 
 `scripts/ci-local.sh` runs all of that plus the licence check (`cargo deny check licenses bans`, needs `cargo install --locked cargo-deny`) and the notices check. It is the gate until the repo has a remote. Turn on the pre-push hook, which runs it, once per clone:

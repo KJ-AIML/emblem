@@ -2,8 +2,10 @@
 //!
 //! Usage:
 //!   cargo xtask verify [--only <gate>]
-//!       all gates in order: layers (dependency layering, restricted dependencies), purity (L0-L2
-//!       use no I/O, clock, thread, async or OS crate), unsafe (allow-list, SAFETY lines, FFI
+//!       all gates in order: layers (dependency layering, restricted dependencies), never-abort
+//!       (no Cargo profile or config sets `panic = "abort"`), purity (L0-L2 use no I/O, clock,
+//!       thread, async or OS crate; engine commands use no store item but `Persisted` and
+//!       `Record`), unsafe (allow-list, SAFETY lines, FFI
 //!       guard, lint tables), tests (`cargo test --workspace`), commands-complete (every command
 //!       has examples that pass `check_params` and, on the script surface, a place in the bench
 //!       help; every feature flag is off by default and in `Settings`).
@@ -21,6 +23,7 @@ mod bench;
 mod commands_complete;
 mod layers;
 mod lex;
+mod never_abort;
 mod purity;
 mod unsafe_gate;
 mod verify;
@@ -31,7 +34,8 @@ const USAGE: &str = "\
 usage: cargo xtask <command>
 
 commands:
-  verify [--only <gate>]   run the gates: layers, purity, unsafe, tests, commands-complete
+  verify [--only <gate>]   run the gates: layers, never-abort, purity, unsafe, tests,
+                           commands-complete
   bench <demo-local|demo>  the memory bench (`cargo xtask bench help`)
   help                     print this text
 
@@ -147,6 +151,24 @@ fn gate_layers(root: &Path) -> Result<Outcome, String> {
     ))
 }
 
+fn gate_never_abort(root: &Path) -> Result<Outcome, String> {
+    let model = load_model(root)?;
+    let mut manifests = vec![root.join("Cargo.toml")];
+    for c in &model.crates {
+        let m = PathBuf::from(&c.manifest);
+        if !manifests.contains(&m) {
+            manifests.push(m);
+        }
+    }
+    let files = never_abort::files(root, &manifests)?;
+    Ok(Outcome::from_findings(
+        never_abort::check(&files)?
+            .iter()
+            .map(never_abort::Violation::render)
+            .collect(),
+    ))
+}
+
 fn gate_purity(root: &Path) -> Result<Outcome, String> {
     let model = load_model(root)?;
     let mut files = Vec::new();
@@ -157,9 +179,17 @@ fn gate_purity(root: &Path) -> Result<Outcome, String> {
     {
         files.extend(rust_files(root, &crate_dir(c)?.join("src"))?);
     }
+    let commands = rust_files(root, &root.join(purity::COMMANDS_DIR))?;
+    if commands.is_empty() {
+        return Err(format!(
+            "{}: no command sources (moved? update purity::COMMANDS_DIR)",
+            purity::COMMANDS_DIR
+        ));
+    }
     Ok(Outcome::from_findings(
         purity::check(&files)
             .iter()
+            .chain(&purity::check_commands(&commands))
             .map(purity::Violation::render)
             .collect(),
     ))
@@ -222,6 +252,7 @@ fn gate_tests(root: &Path) -> Result<Outcome, String> {
 fn run_gate(root: &Path, name: &str) -> Result<Outcome, String> {
     match name {
         "layers" => gate_layers(root),
+        "never-abort" => gate_never_abort(root),
         "purity" => gate_purity(root),
         "unsafe" => gate_unsafe(root),
         "tests" => gate_tests(root),

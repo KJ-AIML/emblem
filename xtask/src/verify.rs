@@ -4,7 +4,14 @@
 
 /// The gates, in run order. `commands-complete` builds the command registry and checks it (see
 /// `commands_complete`).
-pub const GATES: &[&str] = &["layers", "purity", "unsafe", "tests", "commands-complete"];
+pub const GATES: &[&str] = &[
+    "layers",
+    "never-abort",
+    "purity",
+    "unsafe",
+    "tests",
+    "commands-complete",
+];
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Options {
@@ -97,11 +104,18 @@ mod tests {
     fn gate_list_and_order() {
         assert_eq!(
             GATES,
-            ["layers", "purity", "unsafe", "tests", "commands-complete"]
+            [
+                "layers",
+                "never-abort",
+                "purity",
+                "unsafe",
+                "tests",
+                "commands-complete"
+            ]
         );
         assert_eq!(
             gate_names(),
-            "layers, purity, unsafe, tests, commands-complete"
+            "layers, never-abort, purity, unsafe, tests, commands-complete"
         );
     }
 
@@ -115,7 +129,7 @@ mod tests {
         assert!(parse_args(&s(&["--skip-db"])).is_err());
         let e = parse_args(&s(&["--only", "nope"])).unwrap_err();
         assert!(
-            e.contains("layers, purity, unsafe, tests, commands-complete"),
+            e.contains("layers, never-abort, purity, unsafe, tests, commands-complete"),
             "{e}"
         );
     }
