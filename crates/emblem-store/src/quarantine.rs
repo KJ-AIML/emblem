@@ -3,8 +3,11 @@
 //! A session or a settings record that is unreadable (not JSON, not the right shape, from a
 //! newer version) or over 16 MiB is moved, in one transaction, from its table to `quarantine`
 //! under `<kind>.unreadable-<millis>`, and the load answers as if there had been none: no
-//! session, default settings. The bytes stay in `quarantine` until a person or a later tool
-//! decides what to do with them; nothing in the store reads or removes them.
+//! session, default settings. A history row over 16 MiB is moved the same way, under
+//! `visit.oversized-<millis>` (a history row that is merely unreadable is not kept: the
+//! history is rebuilt from what can be read, see `Store::load_history`). The bytes stay in
+//! `quarantine` until a person or a later tool decides what to do with them; nothing in the
+//! store reads or removes them.
 
 use emblem_primitives::Millis;
 use redb::{ReadableTable, WriteTransaction};
@@ -19,6 +22,53 @@ pub(crate) const MAX_RECORD_BYTES: usize = 16 * 1024 * 1024;
 /// The quarantine key for a record of `kind` set aside at `at`: `session.unreadable-1234`.
 pub(crate) fn key(kind: &str, at: Millis) -> String {
     format!("{kind}.unreadable-{}", at.0)
+}
+
+/// The quarantine key for a history row over `MAX_RECORD_BYTES` set aside at `at`:
+/// `visit.oversized-1234`.
+pub(crate) fn oversized_visit_key(at: Millis) -> String {
+    format!("visit.oversized-{}", at.0)
+}
+
+/// `base`, or `base-2`, `base-3`, ... : the first name that is not a key of `quarantine` yet. Two
+/// records set aside in one millisecond (a test with a clock that stands still) never overwrite
+/// each other.
+fn free_name(
+    quarantine: &impl ReadableTable<&'static str, &'static [u8]>,
+    base: &str,
+) -> Result<String, StoreError> {
+    let mut name = base.to_owned();
+    let mut n = 1_u32;
+    while quarantine.get(name.as_str()).map_err(redb_err)?.is_some() {
+        n = n.saturating_add(1);
+        name = format!("{base}-{n}");
+    }
+    Ok(name)
+}
+
+/// Moves the rows `keys` of `source` to the quarantine table, each under `base` (with a counter
+/// when the name is taken), inside `txn`. A key that is not in `source` is ignored.
+pub(crate) fn set_aside_rows(
+    txn: &WriteTransaction,
+    source: Table,
+    keys: &[String],
+    base: &str,
+) -> Result<(), StoreError> {
+    let mut source = txn.open_table(source).map_err(redb_err)?;
+    let mut quarantine = txn.open_table(tables::QUARANTINE).map_err(redb_err)?;
+    for key in keys {
+        {
+            let Some(stored) = source.get(key.as_str()).map_err(redb_err)? else {
+                continue;
+            };
+            let name = free_name(&quarantine, base)?;
+            quarantine
+                .insert(name.as_str(), stored.value())
+                .map_err(redb_err)?;
+        }
+        source.remove(key.as_str()).map_err(redb_err)?;
+    }
+    Ok(())
 }
 
 /// Reads the one row of `table` (`tables::CURRENT`) inside `txn`. A record that `parse` accepts
@@ -44,15 +94,8 @@ pub(crate) fn load_current<T>(
         {
             return Ok((Some(value), false));
         }
-        // Unreadable or too big: set it aside whole. Two records set aside in one millisecond
-        // (a test with a clock that stands still) get a counter on the key, never overwrite.
-        let base = key(kind, now);
-        let mut name = base.clone();
-        let mut n = 1_u32;
-        while quarantine.get(name.as_str()).map_err(redb_err)?.is_some() {
-            n = n.saturating_add(1);
-            name = format!("{base}-{n}");
-        }
+        // Unreadable or too big: set it aside whole.
+        let name = free_name(&quarantine, &key(kind, now))?;
         quarantine.insert(name.as_str(), bytes).map_err(redb_err)?;
     }
     source.remove(tables::CURRENT).map_err(redb_err)?;

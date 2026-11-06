@@ -3,7 +3,8 @@
 //! (ADR-003).
 //!
 //! - `Store` opens one profile's file (`<profile folder>/emblem.redb`) and reads it back:
-//!   `load_session`, `load_history`, `load_settings`. A second open of the same folder is
+//!   `load_session`, `load_history`, `load_settings`; the history load also prunes the table
+//!   to the history it rebuilds. A second open of the same folder is
 //!   `StoreError::Locked` (redb's file lock).
 //! - `Persisted<Record>` is the only thing the store writes, and `Persisted::from_event` is the
 //!   only way to make one: it says `None` to anything private (R4).
@@ -22,11 +23,12 @@ mod tables;
 mod tx;
 mod writer;
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use emblem_blueprint::Settings;
-use emblem_domain::history::Entry;
+use emblem_domain::history::{Entry, HISTORY_CAP};
 use emblem_domain::{History, SessionDoc};
 use emblem_primitives::{Clock, World};
 use redb::{Database, ReadableDatabase, ReadableTable};
@@ -149,8 +151,8 @@ impl Store {
 
     /// The settings that were stored, or `Settings::default()` when there are none. A record
     /// that cannot be read (not a JSON object, or over 16 MiB) is moved to the quarantine table
-    /// under `settings.unreadable-<millis>`; the defaults come back and are not written, so
-    /// the original bytes stay where they are until a new `Settings` record is written.
+    /// under `settings.unreadable-<millis>` and stays there. The defaults come back but are
+    /// not written: the `settings` table has no row until a new `Settings` record is written.
     pub fn load_settings(&self, clock: &dyn Clock) -> Result<Settings, StoreError> {
         let stored = self.load_current(tables::SETTINGS, "settings", clock, |bytes| {
             serde_json::from_slice::<Settings>(bytes).ok()
@@ -158,40 +160,121 @@ impl Store {
         Ok(stored.unwrap_or_default())
     }
 
-    /// The history, rebuilt from the stored pages with `History::record`, so the cap, the
-    /// credential stripping and the key rules apply again. A row that cannot be read is skipped
-    /// (and left where it is).
-    pub fn load_history(&self) -> Result<History, StoreError> {
-        let txn = self.db.begin_read().map_err(redb_err)?;
-        let table = txn.open_table(tables::VISITS).map_err(redb_err)?;
-        let mut rows = Vec::new();
-        for row in table.iter().map_err(redb_err)? {
-            let (_, value) = row.map_err(redb_err)?;
-            let bytes = value.value();
-            if bytes.len() > quarantine::MAX_RECORD_BYTES {
-                continue;
-            }
-            if let Ok(entry) = serde_json::from_slice::<Entry>(bytes) {
-                rows.push(entry);
+    /// The history, rebuilt from the stored pages, and the `visits` table made to match it.
+    ///
+    /// - The rows that can be read are scored with `Entry::frecency` at `clock.now()`; the best
+    ///   `HISTORY_CAP` of them are replayed oldest first through `History::record`, so the cap,
+    ///   the credential stripping and the key rules apply again. Sorting once and replaying only
+    ///   the pages that stay makes the load O(n log n); replaying every row would cost a pass
+    ///   over 10_000 entries for each row past the cap.
+    /// - `record` counts one visit, so the stored count is put back (rows that land on one key
+    ///   add up). The row's own key is not trusted: the key comes from `entry.url`.
+    /// - Then, in one write transaction (none when nothing needs to change), the table is made
+    ///   to hold exactly the rebuilt history: a row for a page the cap dropped, a row that does
+    ///   not parse (not JSON, a missing field, a scheme that is not allowed) and a row under a
+    ///   key that is not the page's clean key (a password or a fragment in it) are deleted, and
+    ///   the page is written under its clean key. So the table stays at the cap, plus the pages
+    ///   one session adds, instead of growing for ever.
+    /// - A row over 16 MiB is not parsed: it is moved to the quarantine table under
+    ///   `visit.oversized-<millis>` (`millis` is `clock.now()`) and removed from `visits`.
+    pub fn load_history(&self, clock: &dyn Clock) -> Result<History, StoreError> {
+        let now = clock.now();
+        let mut rows: Vec<(String, Entry)> = Vec::new();
+        let mut unreadable: Vec<String> = Vec::new();
+        let mut oversized: Vec<String> = Vec::new();
+        {
+            let txn = self.db.begin_read().map_err(redb_err)?;
+            let table = txn.open_table(tables::VISITS).map_err(redb_err)?;
+            for row in table.iter().map_err(redb_err)? {
+                let (key, value) = row.map_err(redb_err)?;
+                let key = key.value().to_owned();
+                let bytes = value.value();
+                if bytes.len() > quarantine::MAX_RECORD_BYTES {
+                    oversized.push(key);
+                } else if let Ok(entry) = serde_json::from_slice::<Entry>(bytes) {
+                    rows.push((key, entry));
+                } else {
+                    unreadable.push(key);
+                }
             }
         }
-        // Replayed oldest first, so each page is recorded as the visit that last touched it and
-        // the cap drops the pages it would have dropped had they been visited in this order.
-        rows.sort_by(|a, b| {
-            a.last
-                .cmp(&b.last)
-                .then_with(|| a.url.as_str().cmp(b.url.as_str()))
+
+        // Keep the best rows. Highest score first; on a tie the newer visit and then the larger
+        // URL stay, as `History` drops the lower score, then the older visit, then the smaller
+        // key.
+        let mut order: Vec<(f64, usize)> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, (_, entry))| (entry.frecency(now), i))
+            .collect();
+        if order.len() > HISTORY_CAP {
+            order.sort_by(|a, b| {
+                let (ea, eb) = (&rows[a.1].1, &rows[b.1].1);
+                b.0.total_cmp(&a.0)
+                    .then_with(|| eb.last.cmp(&ea.last))
+                    .then_with(|| eb.url.as_str().cmp(ea.url.as_str()))
+            });
+            order.truncate(HISTORY_CAP);
+        }
+        // Replayed oldest first, so each page is recorded as the visit that last touched it.
+        order.sort_by(|a, b| {
+            let (ea, eb) = (&rows[a.1].1, &rows[b.1].1);
+            ea.last
+                .cmp(&eb.last)
+                .then_with(|| ea.url.as_str().cmp(eb.url.as_str()))
         });
         let mut history = History::default();
-        for stored in rows {
+        for &(_, i) in &order {
+            let stored = &rows[i].1;
             let key = History::key(&stored.url);
             let before = history.entries.get(&key).map_or(0, |e| e.count);
             history.record(&stored.url, &stored.title, stored.last);
-            // `record` counts one visit; the row says how many there were. (A page that is in
-            // twice, under two spellings of one key, adds up.)
+            // `record` counts one visit; the row says how many there were.
             if let Some(entry) = history.entries.get_mut(&key) {
                 entry.count = before.saturating_add(stored.count.max(1));
             }
+        }
+
+        // What is on disk and is not the history: go. What is the history and is not on disk as
+        // it is (a page under its clean key): written.
+        let on_disk: HashMap<&str, &Entry> = rows
+            .iter()
+            .map(|(key, entry)| (key.as_str(), entry))
+            .collect();
+        let mut remove = unreadable;
+        remove.extend(
+            rows.iter()
+                .filter(|(key, _)| !history.entries.contains_key(key))
+                .map(|(key, _)| key.clone()),
+        );
+        let mut write = Vec::new();
+        for (key, entry) in &history.entries {
+            if on_disk
+                .get(key.as_str())
+                .is_none_or(|stored| *stored != entry)
+            {
+                let bytes = serde_json::to_vec(entry)
+                    .map_err(|e| StoreError::Io(format!("encode: {e}")))?;
+                write.push((key.as_str(), bytes));
+            }
+        }
+        if !remove.is_empty() || !write.is_empty() || !oversized.is_empty() {
+            self.write(|tx| {
+                quarantine::set_aside_rows(
+                    &tx.txn,
+                    tables::VISITS,
+                    &oversized,
+                    &quarantine::oversized_visit_key(now),
+                )?;
+                let mut visits = tx.txn.open_table(tables::VISITS).map_err(redb_err)?;
+                for key in &remove {
+                    visits.remove(key.as_str()).map_err(redb_err)?;
+                }
+                for (key, bytes) in &write {
+                    visits.insert(*key, bytes.as_slice()).map_err(redb_err)?;
+                }
+                Ok(())
+            })?;
         }
         Ok(history)
     }
@@ -291,6 +374,10 @@ mod tests {
     use crate::tables::VISITS;
     use emblem_primitives::Millis;
     use emblem_testkit::FakeClock;
+    use std::time::Duration;
+
+    /// The bound of the timing test, in seconds.
+    const TIMING_BOUND_SECS: u64 = 1;
 
     #[test]
     fn second_open_is_locked() {
@@ -321,7 +408,7 @@ mod tests {
         // A new profile has no session, no history and default settings.
         let clock = FakeClock::new(1);
         assert_eq!(store.load_session(&clock).unwrap(), None);
-        assert!(store.load_history().unwrap().is_empty());
+        assert!(store.load_history(&FakeClock::new(0)).unwrap().is_empty());
         assert_eq!(store.load_settings(&clock).unwrap(), Settings::default());
     }
 
@@ -406,8 +493,8 @@ mod tests {
             "https://u:s3cret@b.test/x#frag",
             row("https://u:s3cret@b.test/x#frag", "B", 2, 200).as_bytes(),
         );
-        // Bad rows are skipped: not JSON, a missing field, a scheme that is not allowed, an
-        // `about:` page.
+        // Bad rows are not in the history: not JSON, a missing field, a scheme that is not
+        // allowed, an `about:` page.
         store.raw_put(VISITS, "junk", b"not json");
         store.raw_put(VISITS, "https://c.test/", br#"{"url":"https://c.test/"}"#);
         store.raw_put(
@@ -421,7 +508,7 @@ mod tests {
             row("about:blank", "", 1, 1).as_bytes(),
         );
 
-        let h = store.load_history().unwrap();
+        let h = store.load_history(&FakeClock::new(0)).unwrap();
         assert_eq!(h.len(), 2, "{h:?}");
         let a = h.get(&url("https://a.test/")).unwrap();
         assert_eq!((a.count, a.last, a.title.as_str()), (7, Millis(700), "A"));
@@ -430,9 +517,36 @@ mod tests {
         assert!(h.entries.contains_key("https://b.test/x"));
         let dump = format!("{h:?}{}", serde_json::to_string(&h).unwrap());
         assert!(!dump.contains("s3cret"), "{dump}");
-        // The bad rows were left alone: nothing is deleted or quarantined by a history load.
-        assert_eq!(store.raw_keys(VISITS).len(), 6);
+        // The table is made to match what was loaded: the bad rows are gone, and the row with
+        // the password is replaced by the same page under its clean key (nothing of the
+        // password is left in any row). Nothing is quarantined: only an oversized row is.
+        assert_eq!(
+            store.raw_keys(VISITS),
+            ["https://a.test/", "https://b.test/x"]
+        );
+        let clean = store.raw_get(VISITS, "https://b.test/x").unwrap();
+        assert!(!String::from_utf8(clean).unwrap().contains("s3cret"));
         assert!(store.raw_keys(tables::QUARANTINE).is_empty());
+        // And a second load gives the same history.
+        assert_eq!(store.load_history(&FakeClock::new(0)).unwrap(), h);
+    }
+
+    /// Writes `count` visit rows, `https://site<i>.test/`, in one transaction: page `i` was last
+    /// visited at `first_last + i` and once.
+    fn put_visit_rows(store: &Store, count: usize, first_last: usize) {
+        let txn = store.db.begin_write().unwrap();
+        {
+            let mut t = txn.open_table(VISITS).unwrap();
+            for i in 0..count {
+                let page = format!("https://site{i}.test/");
+                let row = format!(
+                    r#"{{"url":"{page}","title":"t","count":1,"last":{}}}"#,
+                    first_last + i
+                );
+                t.insert(page.as_str(), row.as_bytes()).unwrap();
+            }
+        }
+        txn.commit().unwrap();
     }
 
     #[test]
@@ -442,23 +556,130 @@ mod tests {
         let cap = emblem_domain::history::HISTORY_CAP;
         // One more page than the history keeps (a store that ran with an older, larger cap, or
         // a file that was written by hand). Page 0 is the oldest and has the lowest score.
-        let txn = store.db.begin_write().unwrap();
-        {
-            let mut t = txn.open_table(VISITS).unwrap();
-            for i in 0..=cap {
-                let page = format!("https://site{i}.test/");
-                let row = format!(
-                    r#"{{"url":"{page}","title":"t","count":1,"last":{}}}"#,
-                    1_000 + i
-                );
-                t.insert(page.as_str(), row.as_bytes()).unwrap();
-            }
-        }
-        txn.commit().unwrap();
-        let h = store.load_history().unwrap();
+        put_visit_rows(&store, cap + 1, 1_000);
+        let h = store.load_history(&FakeClock::new(0)).unwrap();
         assert_eq!(h.len(), cap);
         assert!(h.get(&url("https://site0.test/")).is_none());
         assert!(h.get(&url(&format!("https://site{cap}.test/"))).is_some());
+    }
+
+    #[test]
+    fn load_history_prunes_evicted_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let cap = emblem_domain::history::HISTORY_CAP;
+        let extra = 50;
+        {
+            let store = Store::open(dir.path()).unwrap();
+            put_visit_rows(&store, cap + extra, 1_000);
+            assert_eq!(store.raw_keys(VISITS).len(), cap + extra);
+            let h = store.load_history(&FakeClock::new(20_000)).unwrap();
+            assert_eq!(h.len(), cap);
+        }
+        // Reopened: the table holds the cap and no more, and what is left is the newest pages
+        // (the `extra` oldest, which have the lowest score, are the ones that went).
+        let store = Store::open(dir.path()).unwrap();
+        let keys = store.raw_keys(VISITS);
+        assert_eq!(keys.len(), cap);
+        for gone in 0..extra {
+            let page = format!("https://site{gone}.test/");
+            assert!(!keys.contains(&page), "{page} is still in the table");
+        }
+        for kept in [extra, extra + 1, cap + extra - 1] {
+            let page = format!("https://site{kept}.test/");
+            assert!(keys.contains(&page), "{page} is not in the table");
+        }
+        // The next load finds the same history, and a load of a table that matches the history
+        // writes nothing: with every write made to fail, it still succeeds.
+        let first = store.load_history(&FakeClock::new(20_000)).unwrap();
+        store
+            .fail_writes
+            .store(1, std::sync::atomic::Ordering::Relaxed);
+        let second = store.load_history(&FakeClock::new(20_000)).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(first.len(), cap);
+    }
+
+    #[test]
+    fn the_score_decides_what_the_cap_keeps_not_the_row_order_or_the_age_alone() {
+        // 10_001 rows. Page 0 is the oldest but was visited 50 times, so it outranks pages that
+        // were visited once and are newer; the page that goes is a once-visited one.
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let cap = emblem_domain::history::HISTORY_CAP;
+        put_visit_rows(&store, cap + 1, 1_000);
+        store.raw_put(
+            VISITS,
+            "https://site0.test/",
+            br#"{"url":"https://site0.test/","title":"fav","count":50,"last":1000}"#,
+        );
+        let h = store.load_history(&FakeClock::new(20_000)).unwrap();
+        assert_eq!(h.len(), cap);
+        let fav = h.get(&url("https://site0.test/")).unwrap();
+        assert_eq!((fav.count, fav.title.as_str()), (50, "fav"));
+        // Page 1 is the oldest of the once-visited pages.
+        assert!(h.get(&url("https://site1.test/")).is_none());
+        assert!(h.get(&url(&format!("https://site{cap}.test/"))).is_some());
+        assert!(
+            !store
+                .raw_keys(VISITS)
+                .contains(&"https://site1.test/".to_owned())
+        );
+    }
+
+    #[test]
+    fn an_oversized_visit_row_is_quarantined() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let good = br#"{"url":"https://a.test/","title":"A","count":1,"last":5}"#;
+        store.raw_put(VISITS, "https://a.test/", good);
+        // A valid row padded with blanks to one byte over the limit, and another one.
+        let mut big = good.to_vec();
+        big.resize(quarantine::MAX_RECORD_BYTES + 1, b' ');
+        store.raw_put(VISITS, "https://big.test/", &big);
+        store.raw_put(VISITS, "https://bigger.test/", &big);
+
+        let h = store.load_history(&FakeClock::new(4_242)).unwrap();
+        assert_eq!(h.len(), 1);
+        assert!(h.get(&url("https://a.test/")).is_some());
+        // Both are set aside, whole, under `visit.oversized-<millis>` (the second with a
+        // counter), and are out of the visits table.
+        assert_eq!(
+            store.raw_keys(tables::QUARANTINE),
+            ["visit.oversized-4242", "visit.oversized-4242-2"]
+        );
+        for name in ["visit.oversized-4242", "visit.oversized-4242-2"] {
+            let kept = store.raw_get(tables::QUARANTINE, name).unwrap();
+            assert!(kept == big, "{name} is not the original bytes");
+        }
+        assert_eq!(store.raw_keys(VISITS), ["https://a.test/"]);
+    }
+
+    #[test]
+    fn load_history_of_30k_rows_does_not_scale_with_rows_times_cap() {
+        // A table that grew past the cap (before rows were pruned): 30_000 pages. Replaying
+        // every row through `History::record` costs a pass over 10_000 entries for each row
+        // past the cap, which was seconds in a release build. Taking the best 10_000 first and
+        // replaying only those makes it one sort, plus the one-time prune. The bound is on the
+        // debug build and is several times what it takes; it fails an O(rows x cap) load by an
+        // order of magnitude.
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        put_visit_rows(&store, 30_000, 1_000);
+        let clock = FakeClock::new(40_000);
+        let start = std::time::Instant::now();
+        let h = store.load_history(&clock).unwrap();
+        let first = start.elapsed();
+        assert_eq!(h.len(), emblem_domain::history::HISTORY_CAP);
+        // The table is pruned now, so the next load has 10_000 rows to read and nothing to write.
+        let start = std::time::Instant::now();
+        let again = store.load_history(&clock).unwrap();
+        let second = start.elapsed();
+        assert_eq!(again, h);
+        assert!(first < Duration::from_secs(TIMING_BOUND_SECS), "{first:?}");
+        assert!(
+            second < Duration::from_secs(TIMING_BOUND_SECS),
+            "{second:?}"
+        );
     }
 
     #[test]

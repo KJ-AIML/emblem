@@ -278,7 +278,7 @@ fn private_urls_never_on_disk() -> Res<()> {
         .ok_or("no session was stored")?;
     assert!(session.tabs.iter().any(|t| t.title == "Normal one again"));
     assert_eq!(session.tabs.len(), 2, "{session:?}");
-    let history = store.load_history()?;
+    let history = store.load_history(&FakeClock::new(0))?;
     assert!(history.get(&url(&normal_url)?).is_some());
     assert!(history.get(&url("https://example.com/")?).is_some());
     assert_eq!(history.len(), 3, "{history:?}");

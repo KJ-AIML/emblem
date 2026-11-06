@@ -3,7 +3,10 @@
 //!
 //! - It runs on one `std::thread`, fed through a `std::sync::mpsc` channel.
 //! - **A session and a settings record coalesce**: only the latest of each is kept while it
-//!   waits. **A visit is appended**: every visit waits its turn and is written in order.
+//!   waits. **A visit is kept per page**: a visit record holds the page's whole history entry,
+//!   so the later record of a page says everything the earlier one did, and the disk gets the
+//!   same rows as if each had been written in turn. That bounds what waits (the pages visited,
+//!   not the visits made), also while writes keep failing.
 //! - The first record after a quiet time opens a window of `debounce`; everything that arrives
 //!   in the window is written together, in one transaction, when it closes. So there is never
 //!   more than one write per `debounce`, and a record waits at most `debounce`. The engine
@@ -17,6 +20,7 @@
 //!   settings record replaces the old one on the way). The first error is kept and comes back
 //!   from `shutdown`.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -121,8 +125,8 @@ struct Pending {
     session: Option<Persisted<Record>>,
     /// Only the latest settings.
     settings: Option<Persisted<Record>>,
-    /// Every visit, in the order it came.
-    visits: Vec<Persisted<Record>>,
+    /// The latest record of each page, by `History::key`.
+    visits: BTreeMap<String, Persisted<Record>>,
 }
 
 impl Pending {
@@ -130,7 +134,10 @@ impl Pending {
         match record.get() {
             Record::Session(_) => self.session = Some(record),
             Record::Settings(_) => self.settings = Some(record),
-            Record::Visit { .. } => self.visits.push(record),
+            Record::Visit { key, .. } => {
+                let key = key.clone();
+                self.visits.insert(key, record);
+            }
         }
     }
 
@@ -138,7 +145,7 @@ impl Pending {
         self.session
             .iter()
             .chain(self.settings.iter())
-            .chain(self.visits.iter())
+            .chain(self.visits.values())
     }
 
     fn is_empty(&self) -> bool {
@@ -157,17 +164,22 @@ impl Core {
         // to add to the clock, for ever: such a writer writes at shutdown only).
         let mut window_end: Option<Instant> = None;
         loop {
+            // The clock first, then the channel: a stream of records that never lets the channel
+            // run empty must not keep the window open. (`recv_timeout` hands out a queued
+            // record before it looks at its time.)
+            if window_end.is_some_and(|end| Instant::now() >= end) {
+                self.flush();
+                // Records kept after a failed write get a window of their own, so two tries
+                // are never closer than `debounce` either.
+                window_end = self.next_window();
+                continue;
+            }
             let msg = match window_end {
                 None => rx.recv().ok(),
                 Some(end) => match rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
                     Ok(msg) => Some(msg),
-                    Err(RecvTimeoutError::Timeout) => {
-                        self.flush();
-                        // Records kept after a failed write get a window of their own, so two
-                        // tries are never closer than `debounce` either.
-                        window_end = self.next_window();
-                        continue;
-                    }
+                    // The window has closed: the check at the top of the loop writes.
+                    Err(RecvTimeoutError::Timeout) => continue,
                     Err(RecvTimeoutError::Disconnected) => None,
                 },
             };
@@ -319,9 +331,11 @@ mod tests {
     #[test]
     fn writer_coalesces_sessions() {
         let (dir, store) = temp_store();
-        let writer = Writer::spawn(store, Duration::from_millis(1_000));
+        // A debounce of a minute, so no timer can split the burst on a slow machine: the only
+        // write is the one `shutdown` makes. (That the timer writes is tested apart.)
+        let writer = Writer::spawn(store, Duration::from_secs(60));
         let stats = writer.stats();
-        // 100 sessions in a burst, well inside one window.
+        // 100 sessions in a burst.
         for i in 0..100 {
             writer.submit(session_record(&format!("session {i}")));
         }
@@ -366,17 +380,17 @@ mod tests {
         writer.submit(settings_record(false));
         assert_eq!(stats.writes(), 0);
         writer.shutdown().unwrap();
-        // One transaction: the session, the settings and the three visits (appended, not
-        // coalesced).
-        assert_eq!((stats.writes(), stats.records()), (1, 5));
+        // One transaction: the session, the settings and one row for each of the two pages
+        // (the second visit of a page replaces the first while it waits).
+        assert_eq!((stats.writes(), stats.records()), (1, 4));
 
         // Everything is on disk, and the thread has let go of the lock.
         let store = Store::open(dir.path()).unwrap();
         let doc = store.load_session(&FakeClock::new(0)).unwrap().unwrap();
         assert_eq!(doc.tabs.len(), 2);
         assert!(!store.load_settings(&FakeClock::new(0)).unwrap().shield);
-        // The visits were appended, in order: the second visit of a page replaced the first.
-        let h = store.load_history().unwrap();
+        // The later visit of a page is what is stored.
+        let h = store.load_history(&FakeClock::new(0)).unwrap();
         assert_eq!(h.len(), 2);
         let one = h.get(&url("https://example.com/one")).unwrap();
         assert_eq!(
@@ -492,6 +506,61 @@ mod tests {
     }
 
     #[test]
+    fn pending_visits_are_kept_once_per_page_so_memory_stays_bounded() {
+        let (dir, store) = temp_store();
+        // The write fails twice, so the visits pile up in the pending set: a thousand visits
+        // to three pages are three rows, not a thousand.
+        store.fail_writes.store(2, Ordering::Relaxed);
+        let writer = Writer::spawn(store, Duration::from_millis(30));
+        let stats = writer.stats();
+        let mut b = Browser::new();
+        b.open(1, "https://a.test/", "A", false).unwrap();
+        for i in 0..1_000_u64 {
+            let page = format!("https://example.com/{}", i % 3);
+            writer.submit(b.visit(1, &page, "P", i).unwrap());
+        }
+        wait_until(|| stats.writes() == 1);
+        assert_eq!(stats.records(), 3);
+        let err = writer.shutdown().unwrap_err();
+        assert_eq!(err, StoreError::Io("injected failure".to_owned()));
+        // The row of each page says how many times it was visited: the last record is the one
+        // that was written.
+        let store = Store::open(dir.path()).unwrap();
+        let h = store.load_history(&FakeClock::new(0)).unwrap();
+        assert_eq!(h.len(), 3);
+        let total: u32 = h.entries.values().map(|e| e.count).sum();
+        assert_eq!(total, 1_000);
+    }
+
+    #[test]
+    fn a_flood_of_records_cannot_postpone_the_write() {
+        // The channel holds 100_000 records and a shutdown before the thread body starts, and
+        // the debounce is 1 ms. Draining that takes far longer than a millisecond, and a loop
+        // that only checks the clock when the channel is empty would write once, at the end.
+        let (_dir, store) = temp_store();
+        let (tx, rx) = mpsc::channel();
+        let stats = WriterStats::default();
+        let core = Core {
+            store,
+            debounce: Duration::from_millis(1),
+            pending: Pending::default(),
+            stats: stats.clone(),
+            first_error: None,
+        };
+        let record = session_record("flood");
+        for _ in 0..100_000 {
+            tx.send(Msg::Record(record.clone())).unwrap();
+        }
+        tx.send(Msg::Shutdown).unwrap();
+        core.run(&rx).unwrap();
+        assert!(
+            stats.writes() >= 2,
+            "the only write was the last one: {}",
+            stats.writes()
+        );
+    }
+
+    #[test]
     fn a_record_that_cannot_be_written_does_not_hold_up_the_others() {
         let (dir, store) = temp_store();
         let writer = Writer::spawn(store, Duration::from_secs(60));
@@ -516,7 +585,7 @@ mod tests {
         assert_eq!(store.load_session(&FakeClock::new(0)).unwrap(), None);
         assert!(
             store
-                .load_history()
+                .load_history(&FakeClock::new(0))
                 .unwrap()
                 .get(&url("https://example.com/kept"))
                 .is_some()
@@ -551,7 +620,7 @@ mod tests {
         assert_eq!(doc.tabs[0].title, "newer");
         assert!(
             store
-                .load_history()
+                .load_history(&FakeClock::new(0))
                 .unwrap()
                 .get(&url("https://example.com/late"))
                 .is_some()

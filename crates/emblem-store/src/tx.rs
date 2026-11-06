@@ -110,7 +110,7 @@ mod tests {
                 tx.put(&two)
             })
             .unwrap();
-        let history = store.load_history().unwrap();
+        let history = store.load_history(&FakeClock::new(0)).unwrap();
         assert_eq!(history.len(), 1);
         let e = history.get(&url("https://example.com/x")).unwrap();
         assert_eq!(
