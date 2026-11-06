@@ -3,17 +3,20 @@
 //! bookmarks < downloads < vault (offers) < reader < crx < spaces.
 //!
 //! So far: the tab strip and the lifecycle state machine (`tabs`, R1), the events that change
-//! the state (`events`) and the state they change (`state`).
+//! the state (`events`), the state they change (`state`) and the session document that brings the
+//! tabs back after a restart (`session`).
 //!
 //! Layer rules: ADR-001 "Crate tree"; checked by `cargo xtask verify` (layers, purity).
 //! Pure crate: no IO, no wall clock, no threads, no tokio, no redb, no gpui, no objc2.
 
 pub mod events;
 mod persistence;
+pub mod session;
 pub mod state;
 pub mod tabs;
 
 pub use events::Event;
 pub use persistence::Persistence;
+pub use session::{SessionDoc, SessionError, SessionTab};
 pub use state::BrowserState;
 pub use tabs::{ClosedTab, Hold, Life, Pressure, Strip, Tab, TabOrigin, Transition};
