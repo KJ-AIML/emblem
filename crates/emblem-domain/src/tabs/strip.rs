@@ -26,7 +26,8 @@ pub const CLOSED_CAP: usize = 20;
 /// A closed tab and where it was.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClosedTab {
-    /// The tab as `reopen` brings it back: `Life::Record`, no surface, no holds.
+    /// The tab as `reopen` brings it back: `Life::Record`, no surface, no holds, its crash reload
+    /// not spent.
     pub tab: Tab,
     /// Its position in `Strip::tabs` when it was closed.
     pub index: usize,
@@ -92,6 +93,7 @@ impl Strip {
             kept.life = Life::Record;
             kept.surface = None;
             kept.hold = Hold::default();
+            kept.reload_spent = false;
             self.closed.push(ClosedTab { tab: kept, index });
             if self.closed.len() > CLOSED_CAP {
                 self.closed.remove(0);

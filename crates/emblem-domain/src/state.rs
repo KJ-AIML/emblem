@@ -85,7 +85,10 @@ impl BrowserState {
                     if !life.has_view() {
                         tab.surface = None;
                     } else if surface.is_some() {
+                        // A new view (`CreateView`, `RestoreView`): a fresh page, so its one
+                        // automatic crash reload (R5) is there again.
                         tab.surface = *surface;
+                        tab.reload_spent = false;
                     }
                 }
             }
@@ -112,6 +115,11 @@ impl BrowserState {
             }
             Event::SettingsChanged(settings) => self.settings = settings.clone(),
             Event::PressureChanged(pressure) => self.pressure = *pressure,
+            Event::TabCrashReloaded(id) => {
+                if let Some(tab) = self.strip.get_mut(*id) {
+                    tab.reload_spent = true;
+                }
+            }
         }
     }
 }
@@ -525,6 +533,56 @@ mod tests {
         };
         st.apply(&Event::SettingsChanged(changed.clone()));
         assert_eq!(st.settings, changed);
+    }
+
+    #[test]
+    fn crash_reloaded_spends_the_reload_until_a_new_view() {
+        let mut st = BrowserState::default();
+        open(&mut st, 1, Life::Active);
+        st.apply(&Event::TabSelected {
+            id: TabId(1),
+            at: Millis(0),
+        });
+        let spent = |st: &BrowserState| st.strip.get(TabId(1)).unwrap().reload_spent;
+        assert!(!spent(&st));
+        st.apply(&Event::TabCrashReloaded(TabId(1)));
+        assert!(spent(&st));
+        assert_eq!(life(&st, 1), Life::Active, "the life is left alone");
+        // A life change without a new surface keeps it spent.
+        st.apply(&Event::TabLife {
+            id: TabId(1),
+            life: Life::Active,
+            surface: None,
+        });
+        assert!(spent(&st));
+        st.apply(&Event::TabLife {
+            id: TabId(1),
+            life: Life::Crashed {
+                auto_reloaded: true,
+            },
+            surface: None,
+        });
+        assert!(spent(&st));
+        // A new view clears it.
+        st.apply(&Event::TabLife {
+            id: TabId(1),
+            life: Life::Active,
+            surface: Some(SurfaceId(3)),
+        });
+        assert!(!spent(&st));
+        // An unknown tab: nothing.
+        let strip = st.strip.clone();
+        st.apply(&Event::TabCrashReloaded(TabId(99)));
+        assert_eq!(st.strip, strip);
+    }
+
+    #[test]
+    fn a_reopened_tab_has_its_crash_reload_again() {
+        let mut st = BrowserState::default();
+        open(&mut st, 1, Life::Active);
+        st.apply(&Event::TabCrashReloaded(TabId(1)));
+        st.apply(&Event::TabClosed(TabId(1)));
+        assert!(!st.strip.closed[0].tab.reload_spent);
     }
 
     #[test]

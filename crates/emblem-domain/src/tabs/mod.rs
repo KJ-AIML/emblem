@@ -83,6 +83,12 @@ pub struct Tab {
     /// When the tab was last on screen (see `Strip::touch`); the sleep timer counts from here.
     pub last_used: Millis,
     pub hold: Hold,
+    /// R5: the one automatic reload after a crash on screen has been spent on this view. Set by
+    /// `Event::TabCrashReloaded`, cleared when the tab gets a new view (`Event::TabLife` with a
+    /// surface: a person selected it, or it is new). Runtime only: the session does not keep it,
+    /// and a restored, new or reopened tab starts with it clear.
+    #[serde(default)]
+    pub reload_spent: bool,
 }
 
 impl Tab {
@@ -100,6 +106,7 @@ impl Tab {
             surface: None,
             last_used,
             hold: Hold::default(),
+            reload_spent: false,
         }
     }
 
@@ -189,6 +196,7 @@ mod tests {
         t.title = "Example".to_owned();
         t.pinned = true;
         t.hold.audio = true;
+        t.reload_spent = true;
         let json = serde_json::to_string(&t).unwrap();
         let back: Tab = serde_json::from_str(&json).unwrap();
         assert_eq!(back, t);

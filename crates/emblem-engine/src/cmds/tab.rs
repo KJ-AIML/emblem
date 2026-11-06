@@ -162,8 +162,8 @@ impl Command for TabNewPrivate {
 // ---- tab.close, tab.reopen --------------------------------------------------------------------
 
 /// `tab.close {id?}`: closes the tab (the selected one by default). Whatever the web engine keeps
-/// for it goes: the view, or the saved state of a sleeping or crashed page (`DestroyView`
-/// without a snapshot). When it was the selected tab, its neighbour (right, else left) is
+/// for it goes: the view, or the saved state of a sleeping page (`DestroyView` without a
+/// snapshot). A record or a crashed tab has nothing there. When it was the selected tab, its neighbour (right, else left) is
 /// selected and woken (`lifecycle::on_select`).
 pub(crate) struct TabClose;
 
@@ -194,7 +194,7 @@ impl Command for TabClose {
         let strip = &ctx.state().strip;
         let was_selected = strip.selected == Some(tab.id);
         ctx.emit(Event::TabClosed(tab.id));
-        if tab.life != Life::Record {
+        if tab.life.has_view() || tab.life == Life::Sleeping {
             ctx.effect(Effect::DestroyView {
                 tab: tab.id,
                 snapshot: false,
@@ -487,8 +487,9 @@ pub(crate) struct NavigateParams {
 
 /// `tab.navigate {id?, url}`: the URL loses its click IDs first (`clean_link`). A tab with a view
 /// loads it (`Effect::Navigate`). A tab without one (a record, a sleeping or crashed page) only
-/// takes the new URL, which it loads when it is woken; except the selected tab, which gets a
-/// view at the new URL at once.
+/// takes the new URL, which it loads when it is woken; except the selected tab, which is woken
+/// at once: a sleeping one is restored (`RestoreView`) and then loads the URL, a record or a
+/// crashed one gets a new view at the URL.
 pub(crate) struct TabNavigate;
 
 impl Command for TabNavigate {
@@ -535,6 +536,10 @@ impl Command for TabNavigate {
             url: url.clone(),
         });
         if tab.life.has_view() {
+            ctx.effect(Effect::Navigate { tab: tab.id, url });
+        } else if selected && tab.life == Life::Sleeping {
+            // Its kept state first (the back list), then the new page.
+            ctx.effect(Effect::RestoreView { tab: tab.id });
             ctx.effect(Effect::Navigate { tab: tab.id, url });
         } else if selected {
             ctx.effect(Effect::CreateView {
@@ -664,15 +669,17 @@ pub(crate) struct WebEventParams {
 ///
 /// - `Committed {tab, url}`: the tab's URL (`TabNavigated`). Recording the visit is Task 14.
 /// - `Title {tab, title}`: the tab's title (`TabTitle`).
-/// - `ContentCrashed {tab}` (R5: at most one automatic reload, never a loop):
-///   - the selected tab, its reload not yet spent: `Crashed {auto_reloaded: true}` and one
-///     `Reload`;
-///   - a tab that is `Crashed {auto_reloaded: true}`: stays as it is, no reload. Only the person
-///     (selecting it again, `tab.reload`) brings it back, with a new view;
-///   - a tab off screen with a view: `Crashed {auto_reloaded: false}`, no reload now; it gets a
-///     new view when it is next selected (`lifecycle::on_select`);
-///   - a tab without a view (a record, a sleeping tab, a crashed tab off screen): a late report,
-///     nothing changes.
+/// - `ContentCrashed {tab}` (R5: at most one automatic reload per view, never a loop):
+///   - the selected tab with a view whose reload is not spent (`Tab::reload_spent`): the bit is
+///     set (`TabCrashReloaded`) and the view reloads (`Reload`). Life and surface stay: the tab
+///     is still `Active` with its view;
+///   - the selected tab whose reload is spent, or a tab off screen with a view: the view goes
+///     (`TabLife Crashed {auto_reloaded: <the bit>}`, `DestroyView {snapshot: false}`). `Crashed`
+///     means "no view" here and in the web engine; `auto_reloaded` only tells the window which
+///     message to show. Selecting it (`lifecycle::on_select`) or `tab.reload` makes a clean
+///     view, and a new view clears the bit: only a person's action gives another reload;
+///   - a tab without a view (a record, a sleeping or a crashed tab): a late report, nothing
+///     changes.
 /// - `LoadFinished`, `EvalResult`, `ScreenshotDone`, `TimerFired`: nothing (the engine has
 ///   already resolved the waits they answer).
 ///
@@ -734,28 +741,33 @@ impl Command for TabWebEvent {
     }
 }
 
-/// R5: what a crash of `tab`'s page does (see `TabWebEvent`).
+/// R5: what a crash of `tab`'s page does (see `TabWebEvent`). `Crashed` always means "no view",
+/// in the state and in the web engine, so the view is destroyed whenever the tab becomes
+/// `Crashed`; a later wake makes a clean one (`wake_effect`).
 fn on_crash(ctx: &mut Ctx<'_>, tab: &Tab, selected: bool) {
-    let crashed = |auto_reloaded| Event::TabLife {
-        id: tab.id,
-        life: Life::Crashed { auto_reloaded },
-        surface: None,
-    };
-    match (tab.life, selected) {
-        (
-            Life::Active
-            | Life::Background
-            | Life::Crashed {
-                auto_reloaded: false,
-            },
-            true,
-        ) => {
-            ctx.emit(crashed(true));
-            ctx.effect(Effect::Reload { tab: tab.id });
-        }
-        (Life::Active | Life::Background, false) => ctx.emit(crashed(false)),
-        (Life::Crashed { .. } | Life::Record | Life::Sleeping, _) => {}
+    if !tab.life.has_view() {
+        // A record, a sleeping or a crashed tab has no view whose page could crash: a late
+        // report.
+        return;
     }
+    if selected && !tab.reload_spent {
+        // The one automatic reload, on the view it has: the tab stays `Active`, so it goes to
+        // the background, sleeps and moves in its history like any other tab.
+        ctx.emit(Event::TabCrashReloaded(tab.id));
+        ctx.effect(Effect::Reload { tab: tab.id });
+        return;
+    }
+    ctx.emit(Event::TabLife {
+        id: tab.id,
+        life: Life::Crashed {
+            auto_reloaded: tab.reload_spent,
+        },
+        surface: None,
+    });
+    ctx.effect(Effect::DestroyView {
+        tab: tab.id,
+        snapshot: false,
+    });
 }
 
 // ---- tab.crashForTest (test worlds) -----------------------------------------------------------

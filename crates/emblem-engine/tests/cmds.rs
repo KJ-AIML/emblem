@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use emblem_domain::{BrowserState, Life, Tab, TabOrigin};
 use emblem_engine::{
-    Call, Effect, Engine, EngineError, Expect, Outcome, Registry, Surface, WebEvent, cmds,
+    Call, Effect, Engine, EngineError, Expect, Outcome, Registry, Surface, WebError, WebEvent, cmds,
 };
 use emblem_primitives::{ErrorCode, SiteUrl, TabId};
 use emblem_store::Record;
@@ -53,17 +53,39 @@ impl World {
         })
     }
 
+    /// Runs a command, then checks that the state tells the truth about the web views
+    /// (`views_agree`): every step of every test checks R1.
     fn exec(&mut self, id: &str, params: Value, call: Call) -> Result<Value, EngineError> {
-        match self
+        let out = self
             .engine
-            .execute(id, params, call, &mut self.web, &mut self.host)?
-        {
+            .execute(id, params, call, &mut self.web, &mut self.host);
+        self.views_agree()?;
+        match out? {
             Outcome::Ready(v) => Ok(v),
             Outcome::Pending(r) => Err(EngineError::new(
                 ErrorCode::Internal,
                 format!("unexpected Pending({})", r.0),
             )),
         }
+    }
+
+    /// The live-view invariant: the tabs the state says have a view are exactly the tabs the
+    /// web engine holds a live view for, and no view was ever made over one that was still
+    /// there. (An `Internal` error, so a test that expects another code fails too.)
+    fn views_agree(&self) -> Result<(), EngineError> {
+        let mut in_state = self.with_view();
+        in_state.sort();
+        let live = self.web.live();
+        if in_state != live || !self.web.overwritten.is_empty() {
+            return Err(EngineError::new(
+                ErrorCode::Internal,
+                format!(
+                    "views disagree: state {in_state:?}, web engine {live:?}, made over a live view {:?}",
+                    self.web.overwritten
+                ),
+            ));
+        }
+        Ok(())
     }
 
     fn ui(&mut self, id: &str, params: Value) -> Result<Value, EngineError> {
@@ -79,7 +101,17 @@ impl World {
     }
 
     fn web_event(&mut self, e: WebEvent) -> Result<(), EngineError> {
-        self.engine.on_web_event(e, &mut self.web, &mut self.host)
+        let out = self.engine.on_web_event(e, &mut self.web, &mut self.host);
+        self.views_agree()?;
+        out
+    }
+
+    fn crash(&mut self, tab: TabId) -> Result<(), EngineError> {
+        self.web_event(WebEvent::ContentCrashed { tab })
+    }
+
+    fn reload_spent(&self, id: TabId) -> Res<bool> {
+        Ok(self.tab(id)?.reload_spent)
     }
 
     /// `tab.new` from the window; the id of the new tab.
@@ -156,10 +188,6 @@ fn is_reload(e: &Effect) -> bool {
 
 fn is_restore(e: &Effect) -> bool {
     matches!(e, Effect::RestoreView { .. })
-}
-
-fn is_destroy(e: &Effect) -> bool {
-    matches!(e, Effect::DestroyView { .. })
 }
 
 fn code<T: std::fmt::Debug>(r: Result<T, EngineError>) -> Res<ErrorCode> {
@@ -264,19 +292,17 @@ fn crash_reloads_once_not_twice() -> Res<()> {
     let a = w.open(json!({ "url": "https://a.example/" }))?;
     assert_eq!(w.life(a)?, Life::Active);
 
-    w.web_event(WebEvent::ContentCrashed { tab: a })?;
-    assert_eq!(
-        w.life(a)?,
-        Life::Crashed {
-            auto_reloaded: true
-        }
-    );
+    // On screen: one reload of the view it has; the tab keeps its life and its view.
+    w.crash(a)?;
     assert_eq!(w.web.applied.last(), Some(&Effect::Reload { tab: a }));
     assert_eq!(w.count(is_reload), 1);
+    assert_eq!(w.life(a)?, Life::Active);
+    assert!(w.tab(a)?.surface.is_some());
+    assert!(w.reload_spent(a)?);
 
-    // The reloaded page crashes again: no second reload (R5), the tab stays Crashed.
-    w.web_event(WebEvent::ContentCrashed { tab: a })?;
-    w.web_event(WebEvent::ContentCrashed { tab: a })?;
+    // The reloaded page crashes again: no second reload (R5). The view goes and the tab is
+    // Crashed, in the state and in the web engine.
+    w.crash(a)?;
     assert_eq!(w.count(is_reload), 1);
     assert_eq!(
         w.life(a)?,
@@ -284,6 +310,160 @@ fn crash_reloads_once_not_twice() -> Res<()> {
             auto_reloaded: true
         }
     );
+    assert_eq!(
+        w.web.applied.last(),
+        Some(&Effect::DestroyView {
+            tab: a,
+            snapshot: false
+        })
+    );
+    assert!(w.web.live().is_empty());
+    // A late third report changes nothing.
+    let applied = w.web.applied.len();
+    w.crash(a)?;
+    assert_eq!(w.web.applied.len(), applied);
+    assert_eq!(w.count(is_reload), 1);
+    Ok(())
+}
+
+#[test]
+fn on_screen_crash_keeps_view_and_reloads() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    w.crash(a)?;
+    w.web_event(WebEvent::LoadFinished { tab: a })?;
+    assert_eq!(w.life(a)?, Life::Active);
+    assert_eq!(w.web.live(), [a]);
+
+    // It is an ordinary tab with a view: history moves work, switching away leaves it in the
+    // background, and the tick puts it to sleep.
+    w.ui("tab.back", json!({}))?;
+    assert_eq!(w.web.applied.last(), Some(&Effect::Back { tab: a }));
+    let b = w.open(json!({ "url": "https://b.example/" }))?;
+    assert_eq!(w.selected(), Some(b));
+    assert_eq!(w.life(a)?, Life::Background);
+    w.clock.set(SLEEP_AFTER);
+    let out = w.internal("tabs.tick", json!({}))?;
+    assert_eq!(out, json!({ "slept": [a.0] }));
+    assert_eq!(w.life(a)?, Life::Sleeping);
+    assert_eq!(w.web.live(), [b]);
+    Ok(())
+}
+
+#[test]
+fn second_crash_after_reload_destroys_view_and_marks_crashed() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    w.crash(a)?;
+    w.web_event(WebEvent::LoadFinished { tab: a })?;
+    // Switched away and back: the same view, so the reload is still spent.
+    let b = w.open(json!({ "url": "https://b.example/" }))?;
+    w.ui("tab.select", json!({ "id": a.0 }))?;
+    assert!(w.reload_spent(a)?);
+    assert_eq!(w.web.created, [a, b], "no new view for a tab that has one");
+
+    w.crash(a)?;
+    assert_eq!(
+        w.life(a)?,
+        Life::Crashed {
+            auto_reloaded: true
+        }
+    );
+    assert_eq!(w.tab(a)?.surface, None);
+    assert!(w.web.destroyed.contains(&a));
+    assert_eq!(w.web.live(), [b]);
+    assert_eq!(w.count(is_reload), 1);
+    // A crashed tab is never put to sleep, and has no history to move in.
+    w.clock.set(10 * SLEEP_AFTER);
+    w.internal("tabs.memoryPressure", json!({ "level": "critical" }))?;
+    assert_eq!(
+        w.life(a)?,
+        Life::Crashed {
+            auto_reloaded: true
+        }
+    );
+    assert_eq!(code(w.ui("tab.back", json!({})))?, ErrorCode::Unavailable);
+    Ok(())
+}
+
+#[test]
+fn off_screen_crash_destroys_view() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    let b = w.open(json!({ "url": "https://b.example/", "background": true }))?;
+    assert_eq!(w.web.live(), [a, b]);
+    w.crash(b)?;
+    assert_eq!(
+        w.life(b)?,
+        Life::Crashed {
+            auto_reloaded: false
+        }
+    );
+    assert_eq!(
+        w.web.applied.last(),
+        Some(&Effect::DestroyView {
+            tab: b,
+            snapshot: false
+        })
+    );
+    assert_eq!(w.count(is_reload), 0);
+    assert_eq!(w.web.live(), [a]);
+    assert!(!w.reload_spent(b)?);
+    Ok(())
+}
+
+#[test]
+fn reselect_crashed_creates_clean_view() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    let b = w.open(json!({ "url": "https://b.example/", "background": true }))?;
+    // Off screen: crashed, no view.
+    w.crash(b)?;
+    w.ui("tab.select", json!({ "id": b.0 }))?;
+    assert_eq!(
+        w.web.applied.last(),
+        Some(&Effect::CreateView {
+            tab: b,
+            url: Some(url("https://b.example/")?),
+            private: false
+        })
+    );
+    assert_eq!(w.life(b)?, Life::Active);
+    // On screen, twice: crashed after its reload; back to it later, a clean view again.
+    w.crash(b)?;
+    w.crash(b)?;
+    assert_eq!(
+        w.life(b)?,
+        Life::Crashed {
+            auto_reloaded: true
+        }
+    );
+    w.ui("tab.select", json!({ "id": a.0 }))?;
+    w.ui("tab.select", json!({ "id": b.0 }))?;
+    assert!(is_create(w.web.applied.last().ok_or("no effect")?));
+    assert_eq!(w.life(b)?, Life::Active);
+    assert!(!w.reload_spent(b)?);
+    assert!(w.web.overwritten.is_empty());
+    Ok(())
+}
+
+#[test]
+fn crash_an_hour_after_reselect_reloads_again() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    let b = w.open(json!({ "url": "https://b.example/", "background": true }))?;
+    w.crash(a)?;
+    w.crash(a)?;
+    assert_eq!(w.count(is_reload), 1);
+    // The person goes elsewhere and comes back: a new view, and with it a new reload.
+    w.ui("tab.select", json!({ "id": b.0 }))?;
+    w.ui("tab.select", json!({ "id": a.0 }))?;
+    assert!(!w.reload_spent(a)?);
+    w.clock.advance(60 * MIN);
+    w.crash(a)?;
+    assert_eq!(w.count(is_reload), 2);
+    assert_eq!(w.life(a)?, Life::Active);
+    assert!(w.reload_spent(a)?);
     Ok(())
 }
 
@@ -705,9 +885,17 @@ fn crash_unselected_waits_for_selection_to_reload() -> Res<()> {
     );
     assert_eq!(w.life(b)?, Life::Active);
     // And it gets its one automatic reload if it crashes on screen, then no more.
-    w.web_event(WebEvent::ContentCrashed { tab: b })?;
-    w.web_event(WebEvent::ContentCrashed { tab: b })?;
+    w.crash(b)?;
     assert_eq!(w.count(is_reload), 1);
+    assert_eq!(w.life(b)?, Life::Active);
+    w.crash(b)?;
+    assert_eq!(w.count(is_reload), 1);
+    assert_eq!(
+        w.life(b)?,
+        Life::Crashed {
+            auto_reloaded: true
+        }
+    );
     Ok(())
 }
 
@@ -849,6 +1037,35 @@ fn navigate_a_selected_tab_without_a_view_creates_it() -> Res<()> {
         })
     );
     assert_eq!(w.life(a)?, Life::Active);
+    Ok(())
+}
+
+#[test]
+fn navigate_a_selected_sleeping_tab_restores_it_then_loads() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    let b = w.open(json!({ "url": "https://b.example/", "background": true }))?;
+    w.clock.set(SLEEP_AFTER);
+    w.internal("tabs.tick", json!({}))?;
+    // The view the selection asks for is refused: B is selected and still asleep.
+    w.web.fail_next = Some(WebError::new("no view now"));
+    w.ui("tab.select", json!({ "id": b.0 }))?;
+    assert_eq!(w.selected(), Some(b));
+    assert_eq!(w.life(b)?, Life::Sleeping);
+    let n = w.web.applied.len();
+    w.ui("tab.navigate", json!({ "url": "https://c.example/" }))?;
+    let c = url("https://c.example/")?;
+    assert_eq!(
+        w.web.applied.get(n..),
+        Some(
+            &[
+                Effect::RestoreView { tab: b },
+                Effect::Navigate { tab: b, url: c }
+            ][..]
+        )
+    );
+    assert_eq!(w.life(b)?, Life::Active);
+    assert_eq!(w.life(a)?, Life::Background);
     Ok(())
 }
 
@@ -1000,10 +1217,24 @@ fn closing_a_tab_drops_what_the_web_engine_keeps() -> Res<()> {
     let b = w.open(json!({ "url": "https://b.example/", "background": true }))?;
     w.clock.set(SLEEP_AFTER);
     w.internal("tabs.tick", json!({}))?;
-    let before = w.count(is_destroy);
+    let n = w.web.applied.len();
     w.ui("tab.close", json!({ "id": b.0 }))?;
-    assert_eq!(w.count(is_destroy), before + 1);
+    assert_eq!(
+        w.web.applied.get(n..),
+        Some(
+            &[Effect::DestroyView {
+                tab: b,
+                snapshot: false
+            }][..]
+        )
+    );
     assert_eq!(w.count(is_restore), 0);
+    // A crashed tab has nothing in the web engine any more: closing it asks for nothing.
+    let c = w.open(json!({ "url": "https://c.example/", "background": true }))?;
+    w.crash(c)?;
+    let n = w.web.applied.len();
+    w.ui("tab.close", json!({ "id": c.0 }))?;
+    assert_eq!(w.web.applied.len(), n);
     // Closing the last tab leaves an empty strip and no view.
     w.ui("tab.close", json!({}))?;
     assert!(w.state().strip.tabs.is_empty());
@@ -1088,6 +1319,7 @@ fn every_example_runs_as_documented() -> Res<()> {
             let got = w
                 .engine
                 .execute(id, example.params.clone(), call, &mut w.web, &mut w.host);
+            w.views_agree()?;
             match (example.expect, got) {
                 (Expect::Ok, Ok(_)) => {}
                 (Expect::Err(want), Err(e)) => assert_eq!(e.code, want, "{id}: {}", example.note),

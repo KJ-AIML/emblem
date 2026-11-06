@@ -1,5 +1,7 @@
 //! `FakeWeb`: a `WebEngine` that keeps a record of what it was asked and makes no web views.
 
+use std::collections::BTreeSet;
+
 use emblem_engine::{Capabilities, Effect, WebEngine, WebError};
 use emblem_primitives::{SurfaceId, TabId};
 
@@ -9,6 +11,11 @@ use emblem_primitives::{SurfaceId, TabId};
 ///
 /// The fields are public: a test reads them, and sets `caps`, `next_surface` or `fail_next`
 /// before the call it wants to shape.
+///
+/// It also keeps the set of tabs that hold a live view (`live()`), as a real engine would: a
+/// `CreateView` or `RestoreView` that succeeds adds the tab, a `DestroyView` removes it. A test
+/// compares it with the tabs the state says have a view (R1), and `overwritten` with nothing: a
+/// view made for a tab that already had one is a view the state lost track of.
 #[derive(Debug)]
 pub struct FakeWeb {
     /// Every effect received, in order.
@@ -32,6 +39,11 @@ pub struct FakeWeb {
     /// survives a web engine that crashes. The effect is recorded in `applied` first, as with
     /// `fail_next`.
     pub panic_next: bool,
+    /// The tabs that hold a live view now (see `live()`).
+    pub live: BTreeSet<TabId>,
+    /// The tabs a `CreateView` or `RestoreView` was made for while they still held a live view,
+    /// in order. Empty in a browser whose state tells the truth about its views.
+    pub overwritten: Vec<TabId>,
 }
 
 impl FakeWeb {
@@ -47,6 +59,8 @@ impl FakeWeb {
             next_surface: 1,
             fail_next: None,
             panic_next: false,
+            live: BTreeSet::new(),
+            overwritten: Vec::new(),
         }
     }
 
@@ -55,6 +69,18 @@ impl FakeWeb {
         FakeWeb {
             caps,
             ..FakeWeb::new()
+        }
+    }
+
+    /// The tabs that hold a live view, in id order.
+    pub fn live(&self) -> Vec<TabId> {
+        self.live.iter().copied().collect()
+    }
+
+    /// A view was made for `tab`.
+    fn made_view(&mut self, tab: TabId) {
+        if !self.live.insert(tab) {
+            self.overwritten.push(tab);
         }
     }
 
@@ -89,14 +115,17 @@ impl WebEngine for FakeWeb {
         Ok(match e {
             Effect::CreateView { tab, .. } => {
                 self.created.push(*tab);
+                self.made_view(*tab);
                 Some(self.new_surface())
             }
             Effect::RestoreView { tab } => {
                 self.restored.push(*tab);
+                self.made_view(*tab);
                 Some(self.new_surface())
             }
             Effect::DestroyView { tab, .. } => {
                 self.destroyed.push(*tab);
+                self.live.remove(tab);
                 None
             }
             Effect::InstallRules { .. } => {
@@ -141,6 +170,34 @@ mod tests {
             Ok(Some(SurfaceId(40)))
         );
         assert_eq!(w.restored, [TabId(1)]);
+    }
+
+    #[test]
+    fn live_views_follow_create_restore_and_destroy() {
+        let mut w = FakeWeb::new();
+        w.apply(&create(2)).unwrap();
+        w.apply(&create(1)).unwrap();
+        assert_eq!(w.live(), [TabId(1), TabId(2)]);
+        let destroy = |t| Effect::DestroyView {
+            tab: TabId(t),
+            snapshot: true,
+        };
+        w.apply(&destroy(2)).unwrap();
+        assert_eq!(w.live(), [TabId(1)]);
+        w.apply(&Effect::RestoreView { tab: TabId(2) }).unwrap();
+        assert_eq!(w.live(), [TabId(1), TabId(2)]);
+        // Destroying a tab with no view is fine and changes nothing.
+        w.apply(&destroy(9)).unwrap();
+        assert_eq!(w.live(), [TabId(1), TabId(2)]);
+        assert!(w.overwritten.is_empty());
+        // A second view for a tab that has one is noted.
+        w.apply(&create(1)).unwrap();
+        w.apply(&Effect::RestoreView { tab: TabId(2) }).unwrap();
+        assert_eq!(w.overwritten, [TabId(1), TabId(2)]);
+        // A refused effect changes nothing.
+        w.fail_next = Some(WebError::new("no"));
+        assert!(w.apply(&create(5)).is_err());
+        assert_eq!(w.live(), [TabId(1), TabId(2)]);
     }
 
     #[test]

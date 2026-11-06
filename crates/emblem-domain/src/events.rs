@@ -70,12 +70,15 @@ pub enum Event {
     /// The OS reported how tight memory is (`tabs.memoryPressure`). The sleep timer of every
     /// later `lifecycle::tick` counts with it. It is about this run only, so it is never written.
     PressureChanged(Pressure),
+    /// R5: the tab's page crashed on screen and the engine spent its one automatic reload on the
+    /// view it has (`Tab::reload_spent`). Runtime only, so never written.
+    TabCrashReloaded(TabId),
 }
 
 impl Event {
     /// Whether the store may write this event (R4). An event about a tab takes the answer from
-    /// that tab; `SettingsChanged` and `ShieldPaused` are `Always`; `PressureChanged` is `Never`
-    /// (it belongs to this run). An event about a tab the
+    /// that tab; `SettingsChanged` and `ShieldPaused` are `Always`; `PressureChanged` and
+    /// `TabCrashReloaded` are `Never` (they belong to this run). An event about a tab the
     /// state does not know is `Never`, so a mistake can only lose a write, not leak a private
     /// tab.
     ///
@@ -91,7 +94,7 @@ impl Event {
         match self {
             Event::TabOpened(tab) => tab.persistence(),
             Event::SettingsChanged(_) | Event::ShieldPaused { .. } => Persistence::Always,
-            Event::PressureChanged(_) => Persistence::Never,
+            Event::PressureChanged(_) | Event::TabCrashReloaded(_) => Persistence::Never,
             Event::TabClosed(id)
             | Event::TabSelected { id, .. }
             | Event::TabMoved { id, .. }
@@ -214,6 +217,17 @@ mod tests {
     }
 
     #[test]
+    fn crash_reloaded_is_never_even_for_a_user_tab() {
+        let st = state();
+        for id in [1, 2, 3, 99] {
+            assert_eq!(
+                Event::TabCrashReloaded(TabId(id)).persistence(&st),
+                Persistence::Never
+            );
+        }
+    }
+
+    #[test]
     fn pressure_changed_is_never() {
         let st = state();
         for p in [Pressure::Normal, Pressure::Warning, Pressure::Critical] {
@@ -259,6 +273,7 @@ mod tests {
                 paused: false,
             },
             Event::PressureChanged(Pressure::Critical),
+            Event::TabCrashReloaded(TabId(4)),
         ];
         events.extend(about(4));
         for e in events {

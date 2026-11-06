@@ -73,9 +73,9 @@ pub(crate) fn target<'a>(ctx: &Ctx<'a>, id: Option<TabId>) -> Result<&'a Tab, Cm
 /// What gives `tab` a web view again (`Transition::Wake`):
 /// - `Record`: a new view at its URL;
 /// - `Sleeping`: the view the web engine kept the state of (`RestoreView`);
-/// - `Crashed`: a new view at its URL. The page's process is gone, and a fresh view also takes
-///   the tab back to `Active`, so a page that crashed off screen is loaded once, when the person
-///   comes back to it (R5);
+/// - `Crashed`: a new view at its URL. A crashed tab has no view, in the state or in the web
+///   engine (its view was destroyed with the crash), so the new one is clean; it takes the tab
+///   back to `Active` and clears `reload_spent` (R5);
 /// - `Active`, `Background`: nothing, it has one.
 pub(crate) fn wake_effect(tab: &Tab) -> Option<Effect> {
     match tab.life {
