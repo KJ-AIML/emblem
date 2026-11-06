@@ -2,7 +2,8 @@
 //! (ADR-001 F11), so a setting cannot exist without a switch.
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::de::IgnoredAny;
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeSet;
 
 /// Where the tab strip sits.
@@ -48,10 +49,18 @@ impl SearchEngine {
     }
 }
 
-/// Everything the person can change. `#[serde(default)]` fills every missing field from
-/// `Settings::default()`, so an older or partial file loads; unknown fields (a newer version's)
-/// are ignored. Do not add `deny_unknown_fields`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+/// Everything the person can change.
+///
+/// Reading is forgiving, because the file may come from another version of Emblem:
+/// - a missing field takes its value from `Settings::default()`;
+/// - an unknown field (a newer version's) is ignored: do not add `deny_unknown_fields`;
+/// - a field whose value is unknown or of the wrong type (a newer version's search engine, a
+///   string where a bool belongs) takes its own default, and every other field is still read.
+///
+/// Only a value that is not an object at all is an error. The tolerant reading lives in `Stored`
+/// and needs a self-describing format such as JSON. `Deserialize` is written by hand, not
+/// derived with `#[serde(from)]`, because `JsonSchema` follows `from` and would describe `Stored`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(default)]
 pub struct Settings {
     /// Where the tab strip sits.
@@ -85,6 +94,76 @@ impl Default for Settings {
             keep_awake_hosts: BTreeSet::new(),
         }
     }
+}
+
+impl<'de> Deserialize<'de> for Settings {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Stored::deserialize(deserializer).map(Settings::from)
+    }
+}
+
+/// `Settings` as read from storage: every field is `None` when it is missing, unknown or the
+/// wrong type, and `From` fills those from `Settings::default()`. A new `Settings` field that is
+/// not added here and to `From` does not compile.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Stored {
+    #[serde(deserialize_with = "tolerant")]
+    tabs_position: Option<TabsPosition>,
+    #[serde(deserialize_with = "tolerant")]
+    sleep_after_ms: Option<u64>,
+    #[serde(deserialize_with = "tolerant")]
+    pressure_warning_ms: Option<u64>,
+    #[serde(deserialize_with = "tolerant")]
+    shield: Option<bool>,
+    #[serde(deserialize_with = "tolerant")]
+    shield_paused_hosts: Option<BTreeSet<String>>,
+    #[serde(deserialize_with = "tolerant")]
+    search_engine: Option<SearchEngine>,
+    #[serde(deserialize_with = "tolerant")]
+    script_socket: Option<bool>,
+    #[serde(deserialize_with = "tolerant")]
+    keep_awake_hosts: Option<BTreeSet<String>>,
+}
+
+impl From<Stored> for Settings {
+    fn from(stored: Stored) -> Self {
+        let default = Settings::default();
+        Settings {
+            tabs_position: stored.tabs_position.unwrap_or(default.tabs_position),
+            sleep_after_ms: stored.sleep_after_ms.unwrap_or(default.sleep_after_ms),
+            pressure_warning_ms: stored
+                .pressure_warning_ms
+                .unwrap_or(default.pressure_warning_ms),
+            shield: stored.shield.unwrap_or(default.shield),
+            shield_paused_hosts: stored
+                .shield_paused_hosts
+                .unwrap_or(default.shield_paused_hosts),
+            search_engine: stored.search_engine.unwrap_or(default.search_engine),
+            script_socket: stored.script_socket.unwrap_or(default.script_socket),
+            keep_awake_hosts: stored.keep_awake_hosts.unwrap_or(default.keep_awake_hosts),
+        }
+    }
+}
+
+/// Reads `Some(value)`, or `None` when the stored value is not a valid `T` (an unknown enum
+/// variant, the wrong JSON type). The bad value is skipped, not an error, so one field cannot
+/// make the whole file unreadable.
+fn tolerant<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Lenient<T> {
+        Known(T),
+        Unknown(IgnoredAny),
+    }
+    Ok(match Lenient::<T>::deserialize(deserializer)? {
+        Lenient::Known(value) => Some(value),
+        Lenient::Unknown(_) => None,
+    })
 }
 
 #[cfg(test)]
@@ -128,18 +207,91 @@ mod tests {
     }
 
     #[test]
+    fn unknown_enum_value_keeps_other_fields() {
+        let s: Settings =
+            serde_json::from_str(r#"{"search_engine":"yandex","shield":false}"#).unwrap();
+        assert!(!s.shield);
+        assert_eq!(s.search_engine, SearchEngine::DuckDuckGo);
+    }
+
+    #[test]
+    fn unknown_enum_value_keeps_the_host_sets() {
+        let s: Settings = serde_json::from_str(
+            r#"{"search_engine":"yandex","shield":false,"shield_paused_hosts":["a.com"],
+                "keep_awake_hosts":["meet.example"]}"#,
+        )
+        .unwrap();
+        assert!(!s.shield);
+        assert_eq!(s.shield_paused_hosts, BTreeSet::from(["a.com".to_owned()]));
+        assert_eq!(
+            s.keep_awake_hosts,
+            BTreeSet::from(["meet.example".to_owned()])
+        );
+    }
+
+    #[test]
+    fn unknown_tabs_position_keeps_other_fields() {
+        let s: Settings = serde_json::from_str(
+            r#"{"tabs_position":"bottom","script_socket":true,"search_engine":"kagi"}"#,
+        )
+        .unwrap();
+        assert_eq!(s.tabs_position, TabsPosition::Top);
+        assert!(s.script_socket);
+        assert_eq!(s.search_engine, SearchEngine::Kagi);
+    }
+
+    #[test]
+    fn wrong_json_type_falls_back_for_that_field_only() {
+        // `shield` defaults to true, so this also shows the fallback is the field's own default.
+        let s: Settings = serde_json::from_str(
+            r#"{"shield":"yes","sleep_after_ms":"soon","pressure_warning_ms":1,
+                "tabs_position":3,"search_engine":null,"keep_awake_hosts":["a.com"]}"#,
+        )
+        .unwrap();
+        assert!(s.shield);
+        assert_eq!(s.sleep_after_ms, 900_000);
+        assert_eq!(s.pressure_warning_ms, 1);
+        assert_eq!(s.tabs_position, TabsPosition::Top);
+        assert_eq!(s.search_engine, SearchEngine::DuckDuckGo);
+        assert_eq!(s.keep_awake_hosts, BTreeSet::from(["a.com".to_owned()]));
+    }
+
+    #[test]
+    fn a_value_that_is_not_an_object_is_still_an_error() {
+        assert!(serde_json::from_str::<Settings>("42").is_err());
+        assert!(serde_json::from_str::<Settings>(r#""top""#).is_err());
+    }
+
+    #[test]
     fn settings_round_trip_through_serde() {
-        let mut s = Settings {
+        // Every field differs from its default, so a field `Stored` forgets to read fails here.
+        let s = Settings {
             tabs_position: TabsPosition::Left,
+            sleep_after_ms: 1,
+            pressure_warning_ms: 2,
+            shield: false,
+            shield_paused_hosts: BTreeSet::from(["example.com".to_owned()]),
             search_engine: SearchEngine::Kagi,
             script_socket: true,
-            ..Settings::default()
+            keep_awake_hosts: BTreeSet::from(["meet.example".to_owned()]),
         };
-        s.shield_paused_hosts.insert("example.com".to_owned());
-        s.keep_awake_hosts.insert("meet.example".to_owned());
         let json = serde_json::to_string(&s).unwrap();
         let back: Settings = serde_json::from_str(&json).unwrap();
         assert_eq!(back, s);
+    }
+
+    #[test]
+    fn schema_describes_settings_with_every_field_optional() {
+        let schema = serde_json::to_value(schemars::schema_for!(Settings)).unwrap();
+        let properties = schema["properties"].as_object().unwrap();
+        let fields = serde_json::to_value(Settings::default()).unwrap();
+        let fields = fields.as_object().unwrap();
+        assert_eq!(properties.len(), fields.len());
+        assert!(fields.keys().all(|k| properties.contains_key(k)));
+        assert!(
+            schema.get("required").is_none(),
+            "every setting has a default"
+        );
     }
 
     #[test]

@@ -116,6 +116,43 @@ mod tests {
     }
 
     #[test]
+    fn accelerators_are_well_formed() {
+        const MODIFIERS: [&str; 3] = ["cmd", "ctrl", "shift"];
+        assert!(!Keymap::default().bindings().is_empty());
+        for (id, accelerator) in Keymap::default().bindings() {
+            assert_eq!(
+                *accelerator,
+                accelerator.to_lowercase(),
+                "{id}: {accelerator} is not lowercase"
+            );
+            let segments: Vec<&str> = accelerator.split('-').collect();
+            assert!(
+                segments.iter().all(|s| !s.is_empty()),
+                "{id}: {accelerator} has an empty segment"
+            );
+            let (key, modifiers) = segments.split_last().unwrap();
+            assert!(
+                !MODIFIERS.contains(key),
+                "{id}: {accelerator} ends in a modifier, not a key"
+            );
+            // Modifiers appear in the order cmd, ctrl, shift, each at most once.
+            let ranks: Vec<usize> = modifiers
+                .iter()
+                .map(|m| {
+                    MODIFIERS
+                        .iter()
+                        .position(|k| k == m)
+                        .unwrap_or_else(|| panic!("{id}: {accelerator}: {m} is not a modifier"))
+                })
+                .collect();
+            assert!(
+                ranks.windows(2).all(|w| w[0] < w[1]),
+                "{id}: {accelerator} modifiers are out of order or repeated"
+            );
+        }
+    }
+
+    #[test]
     fn command_for_looks_up_an_accelerator() {
         let keymap = Keymap::default();
         assert_eq!(keymap.command_for("cmd-t"), Some("tab.new"));
