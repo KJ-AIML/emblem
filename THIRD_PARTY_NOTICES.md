@@ -71,6 +71,7 @@ After you add, remove or upgrade a dependency, regenerate the table and commit t
 | psl | 2.1.248 | Apache-2.0, MIT |
 | psl-types | 2.0.11 | Apache-2.0, MIT |
 | quote | 1.0.47 | Apache-2.0, MIT |
+| redb | 4.5.0 | Apache-2.0, MIT |
 | ref-cast | 1.0.27 | Apache-2.0, MIT |
 | ref-cast-impl | 1.0.27 | Apache-2.0, MIT |
 | schemars | 1.2.3 | MIT |

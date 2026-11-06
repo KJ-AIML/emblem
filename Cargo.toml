@@ -37,6 +37,11 @@ psl = "2"
 # SHA-256, pure Rust, no I/O: the Shield list's hash (emblem-domain `shield::ir`), which names the
 # compiled WebKit rule list so a changed list is recompiled and an unchanged one is not.
 sha2 = "0.11"
+# The profile store: one pure-Rust embedded database file per profile (ADR-003). emblem-store only
+# (gate `layers`).
+redb = "4"
+# Dev-only: a fresh temporary profile folder per test (emblem-store tests).
+tempfile = "3"
 
 # ---- Lints: gate file (CODEOWNERS). Deny centrally; tests are allowed via clippy.toml.
 # emblem-sys-mac and emblem-web-wk (ADR-002) repeat this table with `unsafe_code = "deny"`:

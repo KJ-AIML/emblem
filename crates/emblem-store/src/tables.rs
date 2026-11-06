@@ -1,0 +1,35 @@
+//! The tables of the profile file: one per kind of record (ADR-003 leaves the layout to the
+//! builder). Every key is text and every value is bytes: JSON, written with `serde_json::to_vec`.
+//!
+//! | table        | key                          | value                                  |
+//! | ------------ | ---------------------------- | -------------------------------------- |
+//! | `session`    | `current`                    | the session document                   |
+//! | `visits`     | the page (`History::key`)    | the history `Entry`                    |
+//! | `settings`   | `current`                    | the `Settings`                         |
+//! | `quarantine` | `<kind>.unreadable-<millis>` | the bytes of a record we could not use |
+//!
+//! Text keys and JSON values keep a profile readable with a dump helper and let a newer Emblem
+//! add fields without a table change (ADR-003: no SQL tooling, so a dump is the way in).
+
+use redb::TableDefinition;
+
+/// The name of the profile's database file, inside the profile folder.
+pub(crate) const FILE_NAME: &str = "emblem.redb";
+
+/// Every table holds text keys and byte values.
+pub(crate) type Table = TableDefinition<'static, &'static str, &'static [u8]>;
+
+/// The session document: one row, `CURRENT`.
+pub(crate) const SESSION: Table = TableDefinition::new("session");
+/// The history: one row per page.
+pub(crate) const VISITS: Table = TableDefinition::new("visits");
+/// The settings: one row, `CURRENT`.
+pub(crate) const SETTINGS: Table = TableDefinition::new("settings");
+/// Records that could not be read, set aside whole (see `quarantine`).
+pub(crate) const QUARANTINE: Table = TableDefinition::new("quarantine");
+
+/// The key of the one row in `SESSION` and in `SETTINGS`.
+pub(crate) const CURRENT: &str = "current";
+
+/// Every table, so `Store::open` can create them all and a read never meets a missing one.
+pub(crate) const ALL: [Table; 4] = [SESSION, VISITS, SETTINGS, QUARANTINE];

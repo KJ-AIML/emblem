@@ -1,0 +1,534 @@
+//! `Persisted<T>`: the only thing the store writes (R4, private means nothing on disk).
+//!
+//! A `Persisted<Record>` is built by one function, `Persisted::from_event`, and that function
+//! says no (`None`) for anything whose `Persistence` is `Never`: a private tab, a bench tab, a
+//! tab the state does not know. The field is private and there is no other constructor, so code
+//! outside this module cannot make one by hand. The store's write functions (`ProfileTx::put`)
+//! take a `&Persisted<Record>` and nothing else, so a private tab's event has no way to reach
+//! the disk.
+
+use emblem_domain::history::Entry;
+use emblem_domain::{BrowserState, Event, History, Persistence, SessionDoc};
+
+use emblem_blueprint::Settings;
+
+/// What the store keeps, one row's worth.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Record {
+    /// The tabs that come back after a restart (the whole document; the latest one wins).
+    Session(SessionDoc),
+    /// One page of the history, as the history holds it after the visit (its count and last
+    /// visit included); a later record for the same `key` replaces an earlier one.
+    Visit {
+        /// `History::key` of the page.
+        key: String,
+        entry: Entry,
+    },
+    /// The settings (the whole record; the latest one wins).
+    Settings(Settings),
+}
+
+/// A value that may be written to disk. Only `Persisted::from_event` makes one.
+///
+/// ```compile_fail,E0423
+/// use emblem_blueprint::Settings;
+/// use emblem_store::{Persisted, Record};
+/// // The field is private, so a `Persisted` cannot be built outside this module.
+/// let _ = Persisted(Record::Settings(Settings::default()));
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Persisted<T>(T);
+
+impl<T> Persisted<T> {
+    /// The value.
+    pub fn get(&self) -> &T {
+        &self.0
+    }
+
+    /// The value, consumed.
+    pub fn into_inner(self) -> T {
+        self.0
+    }
+}
+
+impl Persisted<Record> {
+    /// The record that `event` leaves in the store, or `None` when it leaves none.
+    ///
+    /// **Call it after `state.apply(event)`.** `Event::persistence` is documented to run after
+    /// the event is applied (so a tab that was just closed is still found in the closed list),
+    /// and the record is built from that same state: the session is `SessionDoc::capture` of the
+    /// strip as it is now, the visit is the history's entry as it is now, the settings are the
+    /// settings as they are now. The engine therefore does, for every event:
+    ///
+    /// ```text
+    /// state.apply(&event);
+    /// if let Some(p) = Persisted::from_event(&event, &state) { writer.submit(p); }
+    /// ```
+    ///
+    /// - `None` whenever `event.persistence(state)` is `Never` (R4). That covers `TabOpened` of a
+    ///   private or bench tab and every later event about it.
+    /// - A tab event that the session document shows (`TabOpened`, `TabClosed`, `TabSelected`,
+    ///   `TabMoved`, `TabPinned`, `TabNavigated`, `TabTitle`) gives `Record::Session`. A private
+    ///   tab is not in it (`SessionDoc::capture` leaves it out) even while it is selected.
+    /// - `Visited` gives `Record::Visit` from the history entry of that page; `None` if the
+    ///   history did not keep the page (an `about:` page, a key that is too long).
+    /// - `SettingsChanged` gives `Record::Settings`. So does `ShieldPaused`: the hosts where the
+    ///   Shield is paused are part of `Settings`, so pausing is a settings change.
+    /// - `TabLife` and `TabHold` give `None`: a session keeps neither (a restored tab is a
+    ///   `Record` with no holds), so there is nothing to write.
+    pub fn from_event(event: &Event, state: &BrowserState) -> Option<Persisted<Record>> {
+        if event.persistence(state) == Persistence::Never {
+            return None;
+        }
+        // No `_` arm: a new event must be put in one of these groups on purpose.
+        let record = match event {
+            Event::TabOpened(_)
+            | Event::TabClosed(_)
+            | Event::TabSelected { .. }
+            | Event::TabMoved { .. }
+            | Event::TabPinned { .. }
+            | Event::TabNavigated { .. }
+            | Event::TabTitle { .. } => Record::Session(SessionDoc::capture(&state.strip)),
+            Event::Visited { url, .. } => Record::Visit {
+                key: History::key(url),
+                entry: state.history.get(url)?.clone(),
+            },
+            Event::SettingsChanged(_) | Event::ShieldPaused { .. } => {
+                Record::Settings(state.settings.clone())
+            }
+            Event::TabLife { .. } | Event::TabHold { .. } => return None,
+        };
+        Some(Persisted(record))
+    }
+}
+
+/// Builders for the tests of this crate: a `BrowserState` driven like the engine drives it.
+#[cfg(test)]
+pub(crate) mod fixtures {
+    use super::*;
+    use emblem_domain::Tab;
+    use emblem_primitives::{Millis, SiteUrl, TabId};
+
+    pub fn url(s: &str) -> SiteUrl {
+        SiteUrl::parse(s).unwrap()
+    }
+
+    /// A browser state and the engine's two steps for each event: apply it, then ask for its
+    /// record.
+    #[derive(Debug, Default)]
+    pub struct Browser {
+        pub state: BrowserState,
+    }
+
+    impl Browser {
+        pub fn new() -> Browser {
+            Browser::default()
+        }
+
+        /// Applies `event`, then builds its record, as the engine does.
+        pub fn emit(&mut self, event: Event) -> Option<Persisted<Record>> {
+            self.state.apply(&event);
+            Persisted::from_event(&event, &self.state)
+        }
+
+        /// Opens tab `id` with a URL and a title; `private` makes it a private tab.
+        pub fn open(
+            &mut self,
+            id: u64,
+            page: &str,
+            title: &str,
+            private: bool,
+        ) -> Option<Persisted<Record>> {
+            let mut tab = Tab::new(TabId(id), Millis(0));
+            tab.url = Some(url(page));
+            tab.title = title.to_owned();
+            tab.private = private;
+            self.emit(Event::TabOpened(tab))
+        }
+
+        /// Tab `tab` commits `page` at `at`.
+        pub fn visit(
+            &mut self,
+            tab: u64,
+            page: &str,
+            title: &str,
+            at: u64,
+        ) -> Option<Persisted<Record>> {
+            self.emit(Event::Visited {
+                tab: TabId(tab),
+                url: url(page),
+                title: title.to_owned(),
+                at: Millis(at),
+            })
+        }
+    }
+
+    /// A session record with one user tab titled `title`.
+    pub fn session_record(title: &str) -> Persisted<Record> {
+        Browser::new()
+            .open(1, "https://example.com/", title, false)
+            .unwrap()
+    }
+
+    /// A visit record for `page`, the first visit at `at`.
+    pub fn visit_record(page: &str, title: &str, at: u64) -> Persisted<Record> {
+        let mut b = Browser::new();
+        b.open(1, "https://example.com/", "", false).unwrap();
+        b.visit(1, page, title, at).unwrap()
+    }
+
+    /// A settings record with the shield switched to `shield`.
+    pub fn settings_record(shield: bool) -> Persisted<Record> {
+        let settings = Settings {
+            shield,
+            ..Settings::default()
+        };
+        Browser::new()
+            .emit(Event::SettingsChanged(settings))
+            .unwrap()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fixtures::*;
+    use super::*;
+    use emblem_domain::{Hold, Life, TabOrigin};
+    use emblem_primitives::{Millis, TabId};
+
+    fn session_of(p: &Persisted<Record>) -> &SessionDoc {
+        match p.get() {
+            Record::Session(doc) => doc,
+            other => panic!("a session record was expected, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn private_event_has_no_persisted() {
+        let mut b = Browser::new();
+        // The tab opened is private: no record, and the state it leaves has the tab in it.
+        assert_eq!(
+            b.open(1, "https://private-marker.test/", "secret", true),
+            None
+        );
+        assert!(b.state.strip.get(TabId(1)).is_some());
+        // The brief's case in its plainest form: the event alone, against an empty state.
+        let mut tab = emblem_domain::Tab::new(TabId(2), Millis(0));
+        tab.private = true;
+        assert_eq!(
+            Persisted::from_event(&Event::TabOpened(tab), &BrowserState::default()),
+            None
+        );
+    }
+
+    #[test]
+    fn bench_event_has_no_persisted() {
+        let mut b = Browser::new();
+        let mut tab = emblem_domain::Tab::new(TabId(1), Millis(0));
+        tab.origin = TabOrigin::Bench;
+        assert_eq!(b.emit(Event::TabOpened(tab)), None);
+        assert_eq!(b.visit(1, "https://bench-marker.test/", "t", 1), None);
+    }
+
+    #[test]
+    fn every_event_about_a_private_tab_has_no_persisted() {
+        let mut b = Browser::new();
+        assert!(b.open(1, "https://example.com/", "user", false).is_some());
+        assert_eq!(
+            b.open(2, "https://private-marker.test/", "secret", true),
+            None
+        );
+        let id = TabId(2);
+        let events = [
+            Event::TabSelected { id, at: Millis(9) },
+            Event::TabMoved { id, to: 0 },
+            Event::TabPinned { id, pinned: true },
+            Event::TabNavigated {
+                id,
+                url: url("https://private-marker.test/next"),
+            },
+            Event::TabTitle {
+                id,
+                title: "secret".to_owned(),
+            },
+            Event::TabLife {
+                id,
+                life: Life::Sleeping,
+                surface: None,
+            },
+            Event::TabHold {
+                id,
+                hold: Hold::default(),
+            },
+            Event::Visited {
+                tab: id,
+                url: url("https://private-marker.test/next"),
+                title: "secret".to_owned(),
+                at: Millis(9),
+            },
+            Event::TabClosed(id),
+        ];
+        for e in events {
+            assert_eq!(b.emit(e.clone()), None, "{e:?}");
+        }
+    }
+
+    #[test]
+    fn a_private_visit_has_no_persisted_even_if_the_history_held_the_page() {
+        // The state keeps private visits out of the history; if it ever failed to, the record
+        // must still not be built.
+        let mut b = Browser::new();
+        assert_eq!(
+            b.open(1, "https://private-marker.test/", "secret", true),
+            None
+        );
+        b.state
+            .history
+            .record(&url("https://private-marker.test/"), "secret", Millis(1));
+        assert_eq!(
+            b.visit(1, "https://private-marker.test/", "secret", 2),
+            None
+        );
+    }
+
+    #[test]
+    fn an_event_about_an_unknown_tab_has_no_persisted() {
+        let mut b = Browser::new();
+        let ghost = TabId(99);
+        assert_eq!(
+            b.emit(Event::TabTitle {
+                id: ghost,
+                title: "x".to_owned()
+            }),
+            None
+        );
+        assert_eq!(b.visit(99, "https://ghost.test/", "x", 1), None);
+    }
+
+    #[test]
+    fn tab_events_become_a_session_record_of_the_state_after_the_event() {
+        let mut b = Browser::new();
+        let p = b.open(1, "https://a.test/", "A", false).unwrap();
+        assert_eq!(session_of(&p).tabs.len(), 1);
+
+        // A private tab opens: no record. The next session record does not show it.
+        assert_eq!(
+            b.open(2, "https://private-marker.test/", "secret", true),
+            None
+        );
+        let p = b.open(3, "https://c.test/", "C", false).unwrap();
+        let doc = session_of(&p);
+        let urls: Vec<_> = doc
+            .tabs
+            .iter()
+            .map(|t| t.url.as_ref().map(|u| u.as_str().to_owned()))
+            .collect();
+        assert_eq!(
+            urls,
+            [
+                Some("https://a.test/".to_owned()),
+                Some("https://c.test/".to_owned())
+            ]
+        );
+
+        // Each of these changes what the session shows, and each gives a session.
+        let id = TabId(1);
+        let after = [
+            Event::TabSelected { id, at: Millis(5) },
+            Event::TabMoved { id, to: 1 },
+            Event::TabPinned { id, pinned: true },
+            Event::TabNavigated {
+                id,
+                url: url("https://a.test/next"),
+            },
+            Event::TabTitle {
+                id,
+                title: "A2".to_owned(),
+            },
+            Event::TabClosed(TabId(3)),
+        ];
+        for e in after {
+            let p = b
+                .emit(e.clone())
+                .unwrap_or_else(|| panic!("no record for {e:?}"));
+            assert_eq!(
+                *session_of(&p),
+                SessionDoc::capture(&b.state.strip),
+                "{e:?}"
+            );
+        }
+        // The last one closed tab 3: it is not in the session any more.
+        let p = b
+            .emit(Event::TabTitle {
+                id,
+                title: "A3".to_owned(),
+            })
+            .unwrap();
+        let titles: Vec<_> = session_of(&p)
+            .tabs
+            .iter()
+            .map(|t| t.title.as_str())
+            .collect();
+        assert_eq!(titles, ["A3"]);
+    }
+
+    #[test]
+    fn selecting_a_private_tab_leaves_the_session_without_a_selection() {
+        let mut b = Browser::new();
+        b.open(1, "https://a.test/", "A", false).unwrap();
+        assert_eq!(
+            b.open(2, "https://private-marker.test/", "secret", true),
+            None
+        );
+        // Selecting the user tab: a session, selected. Selecting the private one is Never.
+        let p = b
+            .emit(Event::TabSelected {
+                id: TabId(1),
+                at: Millis(1),
+            })
+            .unwrap();
+        assert_eq!(session_of(&p).selected, Some(0));
+        assert_eq!(
+            b.emit(Event::TabSelected {
+                id: TabId(2),
+                at: Millis(2)
+            }),
+            None
+        );
+        // The next record that is written does not name the private tab as selected.
+        let p = b
+            .emit(Event::TabTitle {
+                id: TabId(1),
+                title: "A2".to_owned(),
+            })
+            .unwrap();
+        assert_eq!(session_of(&p).selected, None);
+    }
+
+    #[test]
+    fn visited_becomes_the_history_entry_from_the_state() {
+        let mut b = Browser::new();
+        b.open(1, "https://a.test/", "A", false).unwrap();
+        let first = b.visit(1, "https://example.com/x#top", "One", 10).unwrap();
+        let second = b
+            .visit(1, "https://user:s3cret@example.com/x", "Two", 20)
+            .unwrap();
+        let expect = |p: &Persisted<Record>, count: u32, last: u64, title: &str| match p.get() {
+            Record::Visit { key, entry } => {
+                assert_eq!(key, "https://example.com/x");
+                assert_eq!(entry.url.as_str(), "https://example.com/x");
+                assert_eq!(
+                    (entry.count, entry.last, entry.title.as_str()),
+                    (count, Millis(last), title)
+                );
+            }
+            other => panic!("a visit was expected, got {other:?}"),
+        };
+        expect(&first, 1, 10, "One");
+        // The second record is the entry after the second visit: the count moved on, and the
+        // credentials are gone from the key and from the URL.
+        expect(&second, 2, 20, "Two");
+        assert!(!format!("{second:?}").contains("s3cret"));
+    }
+
+    #[test]
+    fn a_visit_the_history_did_not_keep_has_no_persisted() {
+        let mut b = Browser::new();
+        b.open(1, "https://a.test/", "A", false).unwrap();
+        assert_eq!(b.visit(1, "about:blank", "", 1), None);
+        let long = format!("https://a.test/{}", "x".repeat(3000));
+        assert_eq!(b.visit(1, &long, "", 1), None);
+    }
+
+    #[test]
+    fn settings_events_become_a_settings_record_of_the_state() {
+        let mut b = Browser::new();
+        let settings = Settings {
+            shield: !Settings::default().shield,
+            ..Settings::default()
+        };
+        let p = b.emit(Event::SettingsChanged(settings.clone())).unwrap();
+        assert_eq!(*p.get(), Record::Settings(settings));
+
+        // Pausing the Shield on a host changes `shield_paused_hosts`, which is in `Settings`.
+        let p = b
+            .emit(Event::ShieldPaused {
+                host: "a.test".to_owned(),
+                paused: true,
+            })
+            .unwrap();
+        match p.get() {
+            Record::Settings(s) => assert!(s.shield_paused_hosts.contains("a.test")),
+            other => panic!("settings were expected, got {other:?}"),
+        }
+        let p = b
+            .emit(Event::ShieldPaused {
+                host: "a.test".to_owned(),
+                paused: false,
+            })
+            .unwrap();
+        match p.get() {
+            Record::Settings(s) => assert!(s.shield_paused_hosts.is_empty()),
+            other => panic!("settings were expected, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn life_and_hold_events_have_no_record() {
+        let mut b = Browser::new();
+        b.open(1, "https://a.test/", "A", false).unwrap();
+        let id = TabId(1);
+        assert_eq!(
+            b.emit(Event::TabLife {
+                id,
+                life: Life::Sleeping,
+                surface: None
+            }),
+            None
+        );
+        assert_eq!(
+            b.emit(Event::TabHold {
+                id,
+                hold: Hold {
+                    audio: true,
+                    ..Hold::default()
+                }
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn persisted_is_cloneable_and_gives_its_record_back() {
+        let p = session_record("t");
+        let q = p.clone();
+        assert_eq!(p.get(), q.get());
+        assert_eq!(q.into_inner(), p.get().clone());
+    }
+
+    #[test]
+    fn persistence_always_is_what_from_event_checks() {
+        // For every event a private tab's state sees, `from_event` agrees with `persistence`.
+        let mut b = Browser::new();
+        b.open(1, "https://a.test/", "A", false).unwrap();
+        let events = [
+            Event::TabTitle {
+                id: TabId(1),
+                title: "x".to_owned(),
+            },
+            Event::TabTitle {
+                id: TabId(2),
+                title: "x".to_owned(),
+            },
+        ];
+        for e in events {
+            b.state.apply(&e);
+            let always = e.persistence(&b.state) == Persistence::Always;
+            assert_eq!(
+                Persisted::from_event(&e, &b.state).is_some(),
+                always,
+                "{e:?}"
+            );
+        }
+    }
+}
