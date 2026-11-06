@@ -17,7 +17,7 @@ emblem-blueprint.workspace = true
 # `cargo xtask bench`: process memory and CPU (sys-mac `proc`), the world's profile folder and
 # socket and the seeded session (store), world names (primitives).
 emblem-sys-mac.workspace = true
-emblem-store.workspace = true
+emblem-store = { workspace = true, features = ["bench-seed"] }
 emblem-primitives.workspace = true
 serde.workspace = true
 serde_json = "1"

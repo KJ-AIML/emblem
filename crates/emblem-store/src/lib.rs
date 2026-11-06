@@ -29,8 +29,8 @@ use std::path::{Path, PathBuf};
 
 use emblem_blueprint::Settings;
 use emblem_domain::history::{Entry, HISTORY_CAP};
-use emblem_domain::{BrowserState, Event, History, SessionDoc, Tab};
-use emblem_primitives::{Clock, Millis, SiteUrl, World};
+use emblem_domain::{History, SessionDoc};
+use emblem_primitives::{Clock, World};
 use redb::{Database, ReadableDatabase, ReadableTable};
 
 pub use persisted::{Persisted, Record};
@@ -285,12 +285,18 @@ impl Store {
     /// then `TabSelected` are applied to a fresh `BrowserState`, and the session written is the
     /// `Persisted::from_event` of the last event (R4 holds: nothing private can be in it).
     /// Replaces any stored session. `selected` past the end selects nothing.
+    ///
+    /// Only with the `bench-seed` feature (xtask's), or in this crate's own tests.
+    #[cfg(any(test, feature = "bench-seed"))]
     #[doc(hidden)]
     pub fn seed_session_for_bench(
         &self,
-        tabs: &[(SiteUrl, String)],
+        tabs: &[(emblem_primitives::SiteUrl, String)],
         selected: usize,
     ) -> Result<(), StoreError> {
+        use emblem_domain::{BrowserState, Event, Tab};
+        use emblem_primitives::Millis;
+
         let mut state = BrowserState::default();
         let mut last = None;
         let mut emit = |state: &mut BrowserState, event: Event| {
@@ -444,7 +450,7 @@ mod tests {
     use super::*;
     use crate::persisted::fixtures::*;
     use crate::tables::VISITS;
-    use emblem_primitives::Millis;
+    use emblem_primitives::{Millis, SiteUrl};
     use emblem_testkit::FakeClock;
     use std::time::Duration;
 

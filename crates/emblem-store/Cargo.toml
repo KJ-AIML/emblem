@@ -19,6 +19,11 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 
+[features]
+# `Store::seed_session_for_bench`, the bench's seam (`cargo xtask bench`). Only xtask turns it
+# on; the app never does.
+bench-seed = []
+
 [dev-dependencies]
 emblem-testkit.workspace = true
 tempfile.workspace = true
