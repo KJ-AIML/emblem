@@ -5,23 +5,32 @@
 //! So far: the tab strip and the lifecycle state machine (`tabs`, R1), the events that change
 //! the state (`events`), the state they change (`state`), the session document that brings the
 //! tabs back after a restart (`session`), the browsing `history` and the address field's rules
-//! (`address`: interpret what was typed, rank the suggestions).
+//! (`address`: interpret what was typed, rank the suggestions), Shield (`shield`: the ad and
+//! tracker list and its WebKit content-blocker JSON), `clean_link` (click IDs out of a URL),
+//! `site_identity` (what the tab row shows of a site) and `user_agent` (the application name).
 //!
 //! Layer rules: ADR-001 "Crate tree"; checked by `cargo xtask verify` (layers, purity).
 //! Pure crate: no IO, no wall clock, no threads, no tokio, no redb, no gpui, no objc2.
 
 pub mod address;
+pub mod clean_link;
 pub mod events;
 pub mod history;
 mod persistence;
 pub mod session;
+pub mod shield;
+pub mod site_identity;
 pub mod state;
 pub mod tabs;
+pub mod user_agent;
 
 pub use address::{Intent, Suggestion, interpret, rank};
+pub use clean_link::strip_click_ids;
 pub use events::Event;
 pub use history::History;
 pub use persistence::Persistence;
 pub use session::{SessionDoc, SessionError, SessionTab};
+pub use shield::{Rule, RuleSet};
+pub use site_identity::Identity;
 pub use state::BrowserState;
 pub use tabs::{ClosedTab, Hold, Life, Pressure, Strip, Tab, TabOrigin, Transition};

@@ -1,0 +1,191 @@
+# Emblem Shield: the list that ships.
+#
+# Format (src/shield/list.rs):
+#   domain.tld        block THIRD-PARTY loads from the domain and every subdomain of it
+#   ##selector        hide the elements a CSS selector matches, on every page
+#   host##selector    the same, on that site and its subdomains only
+#   # note            a comment (a comment may not start with two hashes)
+#
+# Rules block third-party loads only: google.com's own requests on google.com, youtube.com's on
+# youtube.com are never touched, because the load-type is "third-party". Still, nothing a person
+# opens directly belongs here (no google.com, youtube.com, facebook.com, ...): name the host that
+# only serves ads or measurement (adservice.google.com), never the site. A site that breaks is
+# paused for that host in Settings, not fixed by editing this list.
+#
+# Written from public knowledge of who runs these hosts, one domain per line, grouped by kind.
+# Cosmetic rules are kept short on purpose: a generous list is how a blocker starts eating the
+# page it was meant to clean. Every whole-class name below is a class that is an ad slot and
+# nothing else.
+
+# ---- Google advertising and measurement (third-party hosts only) ----
+doubleclick.net
+googlesyndication.com
+googleadservices.com
+googletagservices.com
+google-analytics.com
+googletagmanager.com
+adservice.google.com
+2mdn.net
+
+# ---- Amazon, Microsoft, Meta, X, TikTok, LinkedIn, Snap, Pinterest, Yahoo ad tags ----
+amazon-adsystem.com
+connect.facebook.net
+ads-twitter.com
+analytics.twitter.com
+analytics.tiktok.com
+ads.linkedin.com
+snap.licdn.com
+bat.bing.com
+sc-static.net
+tr.snapchat.com
+ct.pinterest.com
+ads.yahoo.com
+analytics.yahoo.com
+
+# ---- Ad exchanges, supply-side platforms and demand-side platforms ----
+adnxs.com
+adsrvr.org
+rubiconproject.com
+pubmatic.com
+openx.net
+casalemedia.com
+indexww.com
+bidswitch.net
+smartadserver.com
+sharethrough.com
+33across.com
+teads.tv
+criteo.com
+criteo.net
+adroll.com
+adform.net
+advertising.com
+adtechus.com
+contextweb.com
+conversantmedia.com
+gumgum.com
+lijit.com
+sovrn.com
+mathtag.com
+media.net
+mookie1.com
+rtbhouse.com
+serving-sys.com
+simpli.fi
+spotxchange.com
+tremorhub.com
+triplelift.com
+3lift.com
+yieldmo.com
+zemanta.com
+inmobi.com
+smaato.net
+
+# ---- Native-ad and content-recommendation widgets ----
+taboola.com
+outbrain.com
+revcontent.com
+mgid.com
+zergnet.com
+
+# ---- Pop-under and aggressive networks ----
+popads.net
+propellerads.com
+exoclick.com
+adcash.com
+
+# ---- Verification, viewability and audience measurement ----
+moatads.com
+doubleverify.com
+adsafeprotected.com
+scorecardresearch.com
+imrworldwide.com
+quantserve.com
+chartbeat.com
+
+# ---- Data brokers and identity graphs ----
+bluekai.com
+demdex.net
+everesttech.net
+exelator.com
+eyeota.net
+krxd.net
+crwdcntrl.net
+liadm.com
+rlcdn.com
+tapad.com
+agkn.com
+ml314.com
+permutive.com
+
+# ---- Product analytics, session replay and heat maps ----
+hotjar.com
+mouseflow.com
+fullstory.com
+clarity.ms
+crazyegg.com
+luckyorange.com
+heapanalytics.com
+mixpanel.com
+mxpnl.com
+amplitude.com
+segment.com
+segment.io
+mc.yandex.ru
+mc.yandex.com
+
+# ---- Mobile attribution ----
+branch.io
+appsflyer.com
+adjust.com
+
+# ---- Tag managers and marketing automation that exist to track ----
+adobedtm.com
+omtrdc.net
+2o7.net
+tiqcdn.com
+hs-analytics.net
+hs-scripts.com
+marketo.net
+pardot.com
+
+# ---- Share buttons that track (addthis, sharethis) ----
+addthis.com
+sharethis.com
+
+# ---- Cosmetic: slots that are an ad and nothing else (hidden on every page) ----
+##.adsbygoogle
+##ins.adsbygoogle
+##[id^="google_ads_"]
+##[id^="div-gpt-ad"]
+##[id^="taboola-"]
+###taboola-below-article
+##iframe[src*="doubleclick.net"]
+##iframe[src*="googlesyndication"]
+##iframe[src*="amazon-adsystem"]
+
+# The boxes a site keeps open for the ad while it loads: with the ad blocked they would stay,
+# empty, a banner's height of nothing. Each is a whole class name from the common generic hiding
+# lists; an element whose class is `ad-slot` goes, one whose class merely contains "ad" stays.
+##.ad-slot
+##.ad-slot-container
+##.top-banner-ad-container
+##.ad-leaderboard
+##.ad-billboard
+##.ad-giga
+##.ad-mpu
+##.ad-mrec
+##.ad-unit
+##.adunit
+##.adslot
+##.dfp-ad
+##.gpt-ad
+##.w_ad
+
+# ---- Cosmetic: slots with names too plain, or too much a site's own, to hide everywhere ----
+as.com##.ad
+elpais.com##.ad
+theguardian.com##.top-fronts-banner-ad-container
+independent.co.uk###billboard-wrapper
+the-independent.com###billboard-wrapper
+cnn.com##.ad-slot-header__wrapper

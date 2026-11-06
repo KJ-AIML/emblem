@@ -9,7 +9,8 @@
 //!    is a search.
 //! 3. Otherwise it looks like a host when it has no blanks, no `@` before the first `/`, `?` or
 //!    `#`, and one of these holds: the host is an IP literal (`192.168.1.1`, `[::1]`); it is
-//!    `localhost`, `*.localhost` or `*.local`; it has a port; or it has two labels or more and
+//!    `localhost` or a name under a special-use or private-network suffix (`.localhost`,
+//!    `.local`, `.test`, `.internal`, `.lan`, `.home.arpa`, and `home.arpa` itself); it has a port; or it has two labels or more and
 //!    its suffix is in the public suffix list (the `psl` crate, compiled in; `rust.rs` yes,
 //!    `a.b` and `index.html` no). Then it is a URL, with `https://` put in front; with `http://`
 //!    for IP literals, local names and ports, because a development server rarely has a
@@ -200,9 +201,23 @@ fn is_dns_name(host: &str) -> bool {
         })
 }
 
+/// Names that are never on the public internet: `localhost` and what sits under the special-use
+/// and private-network suffixes (RFC 6761 `.test` and `.localhost`, RFC 6762 `.local`, RFC 8375
+/// `.home.arpa`, and the `.internal` and `.lan` that clouds and home routers use). None is in the
+/// public suffix list, so without this a typed `router.lan` would be a search.
 fn is_local_name(host: &str) -> bool {
+    const SUFFIXES: [&str; 6] = [
+        ".localhost",
+        ".local",
+        ".test",
+        ".internal",
+        ".lan",
+        ".home.arpa",
+    ];
     let name = host.strip_suffix('.').unwrap_or(host);
-    name == "localhost" || name.ends_with(".localhost") || name.ends_with(".local")
+    name == "localhost"
+        || name == "home.arpa"
+        || SUFFIXES.iter().any(|suffix| name.ends_with(suffix))
 }
 
 /// Two labels or more, and the last ones are in the public suffix list (ICANN or private).
@@ -230,6 +245,11 @@ mod tests {
             ("localhost:3000", Go("http://localhost:3000/")),
             ("192.168.1.1", Go("http://192.168.1.1/")),
             ("foo.local", Go("http://foo.local/")),
+            ("foo.test", Go("http://foo.test/")),
+            ("app.localhost", Go("http://app.localhost/")),
+            ("router.lan", Go("http://router.lan/")),
+            ("nas.home.arpa", Go("http://nas.home.arpa/")),
+            ("svc.internal", Go("http://svc.internal/")),
             ("what is rust?", Search),
             ("rust.rs", Go("https://rust.rs/")),
             ("a.b", Search),
@@ -315,6 +335,63 @@ mod tests {
         // 443 is https, whatever the name.
         assert_eq!(go("example.com:443"), "https://example.com/");
         assert_eq!(go("localhost:443"), "https://localhost/");
+    }
+
+    #[test]
+    fn special_use_dev_names_are_http_hosts() {
+        // RFC 6761 / 6762 / 8375 and the common private-network names: never on the public
+        // suffix list, always somebody's own machine, so a typed one is a page, not a search.
+        for name in [
+            "foo.test",
+            "app.localhost",
+            "router.lan",
+            "nas.home.arpa",
+            "svc.internal",
+            "a.b.test",
+            "ip-10-0-0-1.ec2.internal",
+            "FOO.TEST",
+        ] {
+            let lower = name.to_ascii_lowercase();
+            assert_eq!(go(name), format!("http://{lower}/"), "{name}");
+            assert_eq!(
+                go(&format!("{name}/x?y=1#z")),
+                format!("http://{lower}/x?y=1#z")
+            );
+            assert_eq!(go(&format!("{name}:8080")), format!("http://{lower}:8080/"));
+            // 443 is https, as for any name.
+            assert_eq!(go(&format!("{name}:443")), format!("https://{lower}/"));
+        }
+        // The zone itself, and a trailing dot.
+        assert_eq!(go("home.arpa"), "http://home.arpa/");
+        assert_eq!(go("foo.test."), "http://foo.test./");
+        // A scheme the person typed is kept.
+        assert_eq!(go("https://foo.test"), "https://foo.test/");
+        // Only the whole last label counts, and one label alone is a word.
+        for text in [
+            "test",
+            "lan",
+            "internal",
+            "arpa",
+            "localhost.com.x",
+            "foo.testing",
+            "foo.lan.x",
+            "foo.internals",
+            "bad..test",
+            "-a.test",
+            "a b.test",
+            "me@foo.test",
+        ] {
+            assert!(is_search(text), "{text}");
+        }
+        // `.arpa` itself is a real top-level domain: only `home.arpa` is the home-network zone.
+        assert_eq!(go("foo.arpa"), "https://foo.arpa/");
+        assert_eq!(go("mytest.com"), "https://mytest.com/");
+        assert_eq!(go("latest.test.com"), "https://latest.test.com/");
+        assert_eq!(go("web.lan.example.com"), "https://web.lan.example.com/");
+        assert_eq!(
+            go("my.home.arpa.example.org"),
+            "https://my.home.arpa.example.org/"
+        );
     }
 
     #[test]

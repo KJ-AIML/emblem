@@ -42,9 +42,16 @@ After you add, remove or upgrade a dependency, regenerate the table and commit t
 
 | Crate | Version | Licences |
 | --- | --- | --- |
+| block-buffer | 0.12.1 | Apache-2.0, MIT |
+| cfg-if | 1.0.5 | Apache-2.0, MIT |
+| const-oid | 0.10.2 | Apache-2.0, MIT |
+| cpufeatures | 0.3.1 | Apache-2.0, MIT |
+| crypto-common | 0.2.2 | Apache-2.0, MIT |
+| digest | 0.11.3 | Apache-2.0, MIT |
 | displaydoc | 0.2.7 | Apache-2.0, MIT |
 | dyn-clone | 1.0.20 | Apache-2.0, MIT |
 | form_urlencoded | 1.2.2 | Apache-2.0, MIT |
+| hybrid-array | 0.4.15 | Apache-2.0, MIT |
 | icu_collections | 2.4.0 | Unicode-3.0 |
 | icu_locale_core | 2.4.0 | Unicode-3.0 |
 | icu_normalizer | 2.4.0 | Unicode-3.0 |
@@ -55,6 +62,7 @@ After you add, remove or upgrade a dependency, regenerate the table and commit t
 | idna | 1.1.0 | Apache-2.0, MIT |
 | idna_adapter | 1.2.2 | Apache-2.0, MIT |
 | itoa | 1.0.18 | Apache-2.0, MIT |
+| libc | 0.2.191 | Apache-2.0, MIT |
 | litemap | 0.8.3 | Unicode-3.0 |
 | memchr | 2.8.3 | MIT, Unlicense |
 | percent-encoding | 2.3.2 | Apache-2.0, MIT |
@@ -73,6 +81,7 @@ After you add, remove or upgrade a dependency, regenerate the table and commit t
 | serde_derive_internals | 0.30.0 | Apache-2.0, MIT |
 | serde_json | 1.0.154 | Apache-2.0, MIT |
 | serde_spanned | 1.1.2 | Apache-2.0, MIT |
+| sha2 | 0.11.1 | Apache-2.0, MIT |
 | smallvec | 1.16.4 | Apache-2.0, MIT |
 | stable_deref_trait | 1.2.1 | Apache-2.0, MIT |
 | syn | 3.0.9 | Apache-2.0, MIT |
@@ -84,6 +93,7 @@ After you add, remove or upgrade a dependency, regenerate the table and commit t
 | toml_datetime | 1.1.2+spec-1.1.0 | Apache-2.0, MIT |
 | toml_parser | 1.1.5+spec-1.1.0 | Apache-2.0, MIT |
 | toml_writer | 1.2.0+spec-1.1.0 | Apache-2.0, MIT |
+| typenum | 1.20.1 | Apache-2.0, MIT |
 | unicode-ident | 1.0.27 | Apache-2.0, MIT, Unicode-3.0 |
 | url | 2.5.8 | Apache-2.0, MIT |
 | utf8_iter | 1.1.0 | Apache-2.0, MIT |
