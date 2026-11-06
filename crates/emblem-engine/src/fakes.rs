@@ -1,5 +1,5 @@
 //! Test-only commands, for the tests of this crate. There are no real commands here: they live
-//! in `cmds` (Tasks 13 and 14).
+//! in `cmds`.
 
 /// A command with `()` params and output that does nothing: `fake_command!(Name, "entity.verb")`.
 macro_rules! fake_command {

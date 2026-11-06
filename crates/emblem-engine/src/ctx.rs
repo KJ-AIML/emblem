@@ -76,6 +76,13 @@ impl<'a> Ctx<'a> {
         self.ids.next_tab()
     }
 
+    /// The id generator itself, for a domain function that takes one (`SessionDoc::restore`
+    /// gives each restored tab a fresh id). The engine keeps what it advanced to, as for
+    /// `next_tab_id`.
+    pub(crate) fn ids_mut(&mut self) -> &mut IdGen {
+        &mut self.ids
+    }
+
     /// Queue an event. The engine applies it to the state and then persists it.
     pub fn emit(&mut self, e: Event) {
         self.events.push(e);

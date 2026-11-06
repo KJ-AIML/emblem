@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::Persistence;
 use crate::state::BrowserState;
-use crate::tabs::{Hold, Life, Tab};
+use crate::tabs::{Hold, Life, Pressure, Tab};
 
 /// Something that happened to the browser's state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,11 +67,15 @@ pub enum Event {
         paused: bool,
     },
     SettingsChanged(Settings),
+    /// The OS reported how tight memory is (`tabs.memoryPressure`). The sleep timer of every
+    /// later `lifecycle::tick` counts with it. It is about this run only, so it is never written.
+    PressureChanged(Pressure),
 }
 
 impl Event {
     /// Whether the store may write this event (R4). An event about a tab takes the answer from
-    /// that tab; `SettingsChanged` and `ShieldPaused` are `Always`. An event about a tab the
+    /// that tab; `SettingsChanged` and `ShieldPaused` are `Always`; `PressureChanged` is `Never`
+    /// (it belongs to this run). An event about a tab the
     /// state does not know is `Never`, so a mistake can only lose a write, not leak a private
     /// tab.
     ///
@@ -87,6 +91,7 @@ impl Event {
         match self {
             Event::TabOpened(tab) => tab.persistence(),
             Event::SettingsChanged(_) | Event::ShieldPaused { .. } => Persistence::Always,
+            Event::PressureChanged(_) => Persistence::Never,
             Event::TabClosed(id)
             | Event::TabSelected { id, .. }
             | Event::TabMoved { id, .. }
@@ -209,6 +214,17 @@ mod tests {
     }
 
     #[test]
+    fn pressure_changed_is_never() {
+        let st = state();
+        for p in [Pressure::Normal, Pressure::Warning, Pressure::Critical] {
+            assert_eq!(
+                Event::PressureChanged(p).persistence(&st),
+                Persistence::Never
+            );
+        }
+    }
+
+    #[test]
     fn an_event_about_an_unknown_tab_is_never() {
         let st = state();
         for e in about(99) {
@@ -242,6 +258,7 @@ mod tests {
                 host: "a.com".to_owned(),
                 paused: false,
             },
+            Event::PressureChanged(Pressure::Critical),
         ];
         events.extend(about(4));
         for e in events {

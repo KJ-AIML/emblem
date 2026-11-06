@@ -2,13 +2,14 @@
 //! (`Ui`, `Script`, `Internal`), capabilities and the ports (traits only: `WebEngine`, `Host`;
 //! later `Vault`, `Net`, `Files`, `Notify`). Commands do no I/O: they return events and effects.
 //!
-//! So far (the contracts, the engine, no commands yet):
+//! So far (the contracts, the engine, the tab, window and session commands):
 //! - `engine`: `Engine`, the one entry point. `Engine::execute` runs the steps in a fixed order
 //!   (look up, surface, access, available, params, `run` under `catch_unwind`, events to the
 //!   state and the store, effects to the web engine) and `Engine::on_web_event` resolves pending
 //!   replies and hands the event to `tab.webEvent`;
-//! - `cmds`: `cmds::all()`, the groups of commands the registry is built from (empty until
-//!   Tasks 13 and 14);
+//! - `cmds`: `cmds::all()`, the groups of commands the registry is built from: `tab.*`,
+//!   `tabs.*` (the lifecycle, R1; crash recovery, R5), `window.*` and `session.restore` (Task
+//!   14 adds `field`, `shield` and `page`);
 //! - `command`: `Command`, `Kind`, `Access`, `Surface`/`Surfaces`, `Call` and the `UserGesture`
 //!   token (R7), `Example`, `CmdError`;
 //! - `ctx`: `Ctx`, the read-only view of the state that collects a command's events, effects and

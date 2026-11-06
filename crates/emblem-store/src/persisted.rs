@@ -75,7 +75,8 @@ impl Persisted<Record> {
     /// - `SettingsChanged` gives `Record::Settings`. So does `ShieldPaused`: the hosts where the
     ///   Shield is paused are part of `Settings`, so pausing is a settings change.
     /// - `TabLife` and `TabHold` give `None`: a session keeps neither (a restored tab is a
-    ///   `Record` with no holds), so there is nothing to write.
+    ///   `Record` with no holds), so there is nothing to write. `PressureChanged` gives `None`
+    ///   (its persistence is `Never`: the pressure belongs to this run).
     pub fn from_event(event: &Event, state: &BrowserState) -> Option<Persisted<Record>> {
         if event.persistence(state) == Persistence::Never {
             return None;
@@ -96,7 +97,9 @@ impl Persisted<Record> {
             Event::SettingsChanged(_) | Event::ShieldPaused { .. } => {
                 Record::Settings(state.settings.clone())
             }
-            Event::TabLife { .. } | Event::TabHold { .. } => return None,
+            Event::TabLife { .. } | Event::TabHold { .. } | Event::PressureChanged(_) => {
+                return None;
+            }
         };
         Some(Persisted(record))
     }

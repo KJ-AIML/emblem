@@ -111,6 +111,7 @@ impl BrowserState {
                 self.settings.shield_paused_hosts.remove(host);
             }
             Event::SettingsChanged(settings) => self.settings = settings.clone(),
+            Event::PressureChanged(pressure) => self.pressure = *pressure,
         }
     }
 }
@@ -524,5 +525,18 @@ mod tests {
         };
         st.apply(&Event::SettingsChanged(changed.clone()));
         assert_eq!(st.settings, changed);
+    }
+
+    #[test]
+    fn pressure_changed_sets_the_pressure_and_nothing_else() {
+        let mut st = BrowserState::default();
+        open(&mut st, 1, Life::Background);
+        let strip = st.strip.clone();
+        st.apply(&Event::PressureChanged(Pressure::Critical));
+        assert_eq!(st.pressure, Pressure::Critical);
+        st.apply(&Event::PressureChanged(Pressure::Normal));
+        assert_eq!(st.pressure, Pressure::Normal);
+        assert_eq!(st.strip, strip);
+        assert_eq!(st.settings, Settings::default());
     }
 }

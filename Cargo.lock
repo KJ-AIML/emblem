@@ -110,6 +110,7 @@ dependencies = [
 name = "emblem-engine"
 version = "0.1.0"
 dependencies = [
+ "emblem-blueprint",
  "emblem-domain",
  "emblem-primitives",
  "emblem-store",

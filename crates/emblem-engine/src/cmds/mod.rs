@@ -1,17 +1,128 @@
 //! The commands of the browser, by entity. `all()` is what `Registry::build` takes at start and
-//! what the `commands-complete` gate (`cargo xtask verify`) checks.
+//! what the `commands-complete` gate (`cargo xtask verify`) checks; the app builds its registry
+//! from `all()` only.
 //!
 //! A command file builds its specs only through `spec::<C>()`, so the policy of each command
-//! (surfaces, access, `available`) is the one its own constants state. There are no commands
-//! yet: Task 13 adds `tab`, `tabs`, `window` and `session`, Task 14 `field`, `shield` and
-//! `page`, each as one more group here.
+//! (surfaces, access, `available`) is the one its own constants state.
+//!
+//! - `tab`: one tab (`tab.new`, `tab.close`, `tab.select`, `tab.navigate`, ..., and the internal
+//!   `tab.webEvent`, which turns what the web engine reports into events: crash recovery, R5);
+//! - `tabs`: the lifecycle of all of them (`tabs.tick`, `tabs.memoryPressure`, R1);
+//! - `window`: the window (`window.toggleTabsPosition`, `window.probe`);
+//! - `session`: `session.restore`, the strip at start.
+//!
+//! Task 14 adds `field`, `shield` and `page`, each as one more group here.
+//!
+//! **Who holds a web view (R1).** Only the selected tab and `Background` tabs. A command that
+//! selects a tab asks `lifecycle::on_select` and carries out its `Wake` (`wake_effect`); a tab
+//! opened in the background gets its view at once and `last_used = now` (its `TabOpened`), so it
+//! does not sleep at the next tick; nothing else wakes a tab that is off screen.
 
-use crate::CommandSpec;
+mod session;
+mod tab;
+mod tabs;
+mod window;
+
+use emblem_domain::tabs::lifecycle;
+use emblem_domain::{Event, Life, Tab};
+use emblem_primitives::{DisabledReason, ErrorCode, TabId};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::{CmdError, CommandSpec, Ctx, Effect};
 
 /// Every command of this build, in groups; the order of the groups and of the specs in each is
 /// the order of `Registry::iter`.
 pub fn all() -> Vec<Vec<CommandSpec>> {
-    Vec::new()
+    vec![tab::all(), tabs::all(), window::all(), session::all()]
+}
+
+/// The params of a command that takes none: `{}`.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NoParams {}
+
+/// `{ id? }`: a tab, the selected one when left out.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MaybeTab {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<TabId>,
+}
+
+/// `{ id }`: one tab.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OneTab {
+    pub id: TabId,
+}
+
+/// The tab `id` names, or the selected one; `NotFound` when there is none.
+pub(crate) fn target<'a>(ctx: &Ctx<'a>, id: Option<TabId>) -> Result<&'a Tab, CmdError> {
+    let strip = &ctx.state().strip;
+    match id {
+        Some(id) => strip
+            .get(id)
+            .ok_or_else(|| CmdError::not_found(format!("no tab {}", id.0))),
+        None => strip
+            .selected_tab()
+            .ok_or_else(|| CmdError::not_found("no tab is selected")),
+    }
+}
+
+/// What gives `tab` a web view again (`Transition::Wake`):
+/// - `Record`: a new view at its URL;
+/// - `Sleeping`: the view the web engine kept the state of (`RestoreView`);
+/// - `Crashed`: a new view at its URL. The page's process is gone, and a fresh view also takes
+///   the tab back to `Active`, so a page that crashed off screen is loaded once, when the person
+///   comes back to it (R5);
+/// - `Active`, `Background`: nothing, it has one.
+pub(crate) fn wake_effect(tab: &Tab) -> Option<Effect> {
+    match tab.life {
+        Life::Record | Life::Crashed { .. } => Some(Effect::CreateView {
+            tab: tab.id,
+            url: tab.url.clone(),
+            private: tab.private,
+        }),
+        Life::Sleeping => Some(Effect::RestoreView { tab: tab.id }),
+        Life::Active | Life::Background => None,
+    }
+}
+
+/// Selects `id` (stamping it and the tab it leaves with `now`, `Event::TabSelected`) and wakes it
+/// as `lifecycle::on_select` says. `next` is the tab as the state has it before the event; its
+/// life is what `on_select` reads, and selecting does not change a life without a view.
+pub(crate) fn select_and_wake(ctx: &mut Ctx<'_>, next: &Tab) {
+    let prev = ctx.state().strip.selected_tab();
+    ctx.emit(Event::TabSelected {
+        id: next.id,
+        at: ctx.now(),
+    });
+    wake(ctx, prev, next);
+}
+
+/// The wakes `lifecycle::on_select` asks for when `next` becomes the selected tab.
+pub(crate) fn wake(ctx: &mut Ctx<'_>, prev: Option<&Tab>, next: &Tab) {
+    for t in lifecycle::on_select(prev, next) {
+        if let lifecycle::Transition::Wake(id) = t
+            && id == next.id
+            && let Some(effect) = wake_effect(next)
+        {
+            ctx.effect(effect);
+        }
+    }
+}
+
+/// `available` of a command for test worlds only (R9).
+pub(crate) fn test_world_only(world_is_test: bool) -> Result<(), DisabledReason> {
+    if world_is_test {
+        Ok(())
+    } else {
+        Err(DisabledReason {
+            code: ErrorCode::Unavailable,
+            message: "only in a test world",
+        })
+    }
 }
 
 #[cfg(test)]
@@ -23,5 +134,56 @@ mod tests {
     fn the_groups_build_a_registry() {
         // Whatever the groups hold, they must be a valid registry: no duplicate id, no bad id.
         assert!(Registry::build(all()).is_ok());
+    }
+
+    #[test]
+    fn every_example_passes_its_own_params_check() {
+        let registry = Registry::build(all()).unwrap();
+        for spec in registry.iter() {
+            let examples = spec.examples();
+            assert!(!examples.is_empty(), "{}", spec.id());
+            for e in examples {
+                assert!(
+                    spec.check_params(&e.params).is_ok(),
+                    "{}: {}",
+                    spec.id(),
+                    e.note
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wake_effect_follows_the_life() {
+        let url = emblem_primitives::SiteUrl::parse("https://a.example/").unwrap();
+        let mut t = Tab::new(TabId(4), emblem_primitives::Millis(0));
+        t.url = Some(url.clone());
+        t.private = true;
+        let create = Some(Effect::CreateView {
+            tab: TabId(4),
+            url: Some(url),
+            private: true,
+        });
+        for (life, want) in [
+            (Life::Record, create.clone()),
+            (
+                Life::Crashed {
+                    auto_reloaded: true,
+                },
+                create.clone(),
+            ),
+            (
+                Life::Crashed {
+                    auto_reloaded: false,
+                },
+                create,
+            ),
+            (Life::Sleeping, Some(Effect::RestoreView { tab: TabId(4) })),
+            (Life::Active, None),
+            (Life::Background, None),
+        ] {
+            t.life = life;
+            assert_eq!(wake_effect(&t), want, "{life:?}");
+        }
     }
 }

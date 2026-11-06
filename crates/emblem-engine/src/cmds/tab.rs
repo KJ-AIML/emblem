@@ -1,0 +1,801 @@
+//! `tab.*`: one tab. Opening, closing, selecting, moving, pinning, loading, and the internal
+//! `tab.webEvent`, through which the web engine's reports become events (R5 crash recovery).
+//!
+//! Surfaces are `UI | SCRIPT` unless a command says otherwise. A tab that a script opens is a
+//! bench tab (`TabOrigin::Bench`: never in the session, R4) and never takes the selection.
+
+use emblem_domain::{Event, Life, Tab, TabOrigin, strip_click_ids};
+use emblem_primitives::{DisabledReason, ErrorCode, SiteUrl, TabId};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use super::{
+    MaybeTab, NoParams, OneTab, select_and_wake, target, test_world_only, wake, wake_effect,
+};
+use crate::{
+    Access, CmdError, Command, CommandSpec, Ctx, Effect, Example, Kind, Outcome, Surface, Surfaces,
+    WebEvent, spec,
+};
+
+const UI_SCRIPT: Surfaces = Surfaces::UI.union(Surfaces::SCRIPT);
+
+pub(super) fn all() -> Vec<CommandSpec> {
+    vec![
+        spec::<TabNew>(),
+        spec::<TabNewPrivate>(),
+        spec::<TabClose>(),
+        spec::<TabReopen>(),
+        spec::<TabSelect>(),
+        spec::<TabSelectIndex>(),
+        spec::<TabSelectNext>(),
+        spec::<TabSelectPrev>(),
+        spec::<TabMove>(),
+        spec::<TabPin>(),
+        spec::<TabNavigate>(),
+        spec::<TabReload>(),
+        spec::<TabBack>(),
+        spec::<TabForward>(),
+        spec::<TabWebEvent>(),
+        spec::<TabCrashForTest>(),
+    ]
+}
+
+/// A URL a caller typed or sent, checked (`SiteUrl::parse`: `BadParams` when it is not one, or
+/// has a scheme off the allow-list) and without its click IDs (`clean_link`).
+fn clean_url(s: &str) -> Result<SiteUrl, CmdError> {
+    let url = SiteUrl::parse(s).map_err(|e| CmdError::bad_params(format!("url: {e}")))?;
+    Ok(strip_click_ids(&url))
+}
+
+/// The answer of the commands that open a tab.
+#[derive(Debug, Clone, Copy, Serialize, JsonSchema)]
+pub(crate) struct Opened {
+    pub id: TabId,
+}
+
+/// Opens a tab after the selected one and gives it its web view at once (it is the selected
+/// tab, or a `Background` one: R1 lets both hold a view). Its `last_used` is now, so a tab opened
+/// in the background does not sleep at the next tick. From the script surface it is a bench tab
+/// and is never selected, whatever `background` says.
+fn open_tab(ctx: &mut Ctx<'_>, url: Option<SiteUrl>, private: bool, background: bool) -> Opened {
+    let bench = ctx.surface() == Surface::Script;
+    let id = ctx.next_tab_id();
+    let mut tab = Tab::new(id, ctx.now());
+    tab.url = url.clone();
+    tab.private = private;
+    if bench {
+        tab.origin = TabOrigin::Bench;
+    }
+    ctx.emit(Event::TabOpened(tab));
+    if !(background || bench) {
+        ctx.emit(Event::TabSelected { id, at: ctx.now() });
+    }
+    ctx.effect(Effect::CreateView {
+        tab: id,
+        url,
+        private,
+    });
+    Opened { id }
+}
+
+// ---- tab.new, tab.newPrivate ------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct NewParams {
+    /// The page to load; a blank tab without one. Click IDs are removed (`clean_link`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// A private tab: nothing of it reaches the disk (R4).
+    pub private: bool,
+    /// Open without selecting it. Default `false` from the window; a script's tab is always
+    /// opened in the background.
+    pub background: bool,
+}
+
+/// `tab.new {url?, private?, background?}`: a new tab, with its web view.
+pub(crate) struct TabNew;
+
+impl Command for TabNew {
+    const ID: &'static str = "tab.new";
+    const KIND: Kind = Kind::Action;
+    const ACCESS: Access = Access::Open;
+    const SURFACES: Surfaces = UI_SCRIPT;
+    type Params = NewParams;
+    type Output = Opened;
+
+    fn examples() -> Vec<Example<NewParams>> {
+        vec![
+            Example::ok(
+                NewParams {
+                    url: Some("https://example.com/".to_owned()),
+                    ..NewParams::default()
+                },
+                "open a page in a new tab",
+            ),
+            Example::ok(NewParams::default(), "a blank tab"),
+            Example::ok(
+                NewParams {
+                    url: Some("https://example.com/".to_owned()),
+                    background: true,
+                    ..NewParams::default()
+                },
+                "open behind the current tab",
+            ),
+            Example::err(
+                NewParams {
+                    url: Some("javascript:alert(1)".to_owned()),
+                    ..NewParams::default()
+                },
+                ErrorCode::BadParams,
+                "a scheme off the allow-list",
+            ),
+        ]
+    }
+
+    fn run(ctx: &mut Ctx<'_>, p: NewParams) -> Result<Outcome<Opened>, CmdError> {
+        let url = p.url.as_deref().map(clean_url).transpose()?;
+        Ok(Outcome::Ready(open_tab(ctx, url, p.private, p.background)))
+    }
+}
+
+/// `tab.newPrivate {}`: `tab.new {private: true}`.
+pub(crate) struct TabNewPrivate;
+
+impl Command for TabNewPrivate {
+    const ID: &'static str = "tab.newPrivate";
+    const KIND: Kind = Kind::Action;
+    const ACCESS: Access = Access::Open;
+    const SURFACES: Surfaces = UI_SCRIPT;
+    type Params = NoParams;
+    type Output = Opened;
+
+    fn examples() -> Vec<Example<NoParams>> {
+        vec![Example::ok(NoParams {}, "a blank private tab")]
+    }
+
+    fn run(ctx: &mut Ctx<'_>, _: NoParams) -> Result<Outcome<Opened>, CmdError> {
+        Ok(Outcome::Ready(open_tab(ctx, None, true, false)))
+    }
+}
+
+// ---- tab.close, tab.reopen --------------------------------------------------------------------
+
+/// `tab.close {id?}`: closes the tab (the selected one by default). Whatever the web engine keeps
+/// for it goes: the view, or the saved state of a sleeping or crashed page (`DestroyView`
+/// without a snapshot). When it was the selected tab, its neighbour (right, else left) is
+/// selected and woken (`lifecycle::on_select`).
+pub(crate) struct TabClose;
+
+impl Command for TabClose {
+    const ID: &'static str = "tab.close";
+    const KIND: Kind = Kind::Action;
+    const ACCESS: Access = Access::Open;
+    const SURFACES: Surfaces = UI_SCRIPT;
+    type Params = MaybeTab;
+    type Output = ();
+
+    fn examples() -> Vec<Example<MaybeTab>> {
+        vec![
+            Example::ok(MaybeTab { id: None }, "close the selected tab"),
+            Example::ok(MaybeTab { id: Some(TabId(2)) }, "close tab 2"),
+            Example::err(
+                MaybeTab {
+                    id: Some(TabId(99)),
+                },
+                ErrorCode::NotFound,
+                "no such tab",
+            ),
+        ]
+    }
+
+    fn run(ctx: &mut Ctx<'_>, p: MaybeTab) -> Result<Outcome<()>, CmdError> {
+        let tab = target(ctx, p.id)?;
+        let strip = &ctx.state().strip;
+        let was_selected = strip.selected == Some(tab.id);
+        ctx.emit(Event::TabClosed(tab.id));
+        if tab.life != Life::Record {
+            ctx.effect(Effect::DestroyView {
+                tab: tab.id,
+                snapshot: false,
+            });
+        }
+        if was_selected {
+            // The strip picks the neighbour when the event is applied; work it out the same way.
+            let mut after = strip.clone();
+            after.close(tab.id);
+            if let Some(next) = after.selected_tab() {
+                ctx.emit(Event::TabSelected {
+                    id: next.id,
+                    at: ctx.now(),
+                });
+                wake(ctx, None, next);
+            }
+        }
+        Ok(Outcome::Ready(()))
+    }
+}
+
+/// `tab.reopen {}`: brings the last closed tab back where it was, selected, with a new view.
+/// Off (`Unavailable`) when nothing was closed. Private and bench tabs are never kept for it.
+pub(crate) struct TabReopen;
+
+impl Command for TabReopen {
+    const ID: &'static str = "tab.reopen";
+    const KIND: Kind = Kind::Action;
+    const ACCESS: Access = Access::Open;
+    const SURFACES: Surfaces = UI_SCRIPT;
+    type Params = NoParams;
+    type Output = Opened;
+
+    fn available(s: &emblem_domain::BrowserState) -> Result<(), DisabledReason> {
+        if s.strip.closed.is_empty() {
+            Err(NO_CLOSED_TAB)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn examples() -> Vec<Example<NoParams>> {
+        vec![Example::ok(NoParams {}, "reopen the last closed tab")]
+    }
+
+    fn run(ctx: &mut Ctx<'_>, _: NoParams) -> Result<Outcome<Opened>, CmdError> {
+        let closed = ctx
+            .state()
+            .strip
+            .closed
+            .last()
+            .ok_or(CmdError::new(NO_CLOSED_TAB.code, NO_CLOSED_TAB.message))?;
+        let mut tab = closed.tab.clone();
+        tab.last_used = ctx.now();
+        let id = tab.id;
+        // `TabOpened` takes the tab off the closed list; `TabMoved` puts it back at its place.
+        ctx.emit(Event::TabOpened(tab.clone()));
+        ctx.emit(Event::TabMoved {
+            id,
+            to: closed.index,
+        });
+        select_and_wake(ctx, &tab);
+        Ok(Outcome::Ready(Opened { id }))
+    }
+}
+
+const NO_CLOSED_TAB: DisabledReason = DisabledReason {
+    code: ErrorCode::Unavailable,
+    message: "no closed tab to reopen",
+};
+
+// ---- selection --------------------------------------------------------------------------------
+
+/// `tab.select {id}`: selects the tab and wakes it if it has no view (a record or a crashed page
+/// gets a new view, a sleeping one is restored).
+pub(crate) struct TabSelect;
+
+impl Command for TabSelect {
+    const ID: &'static str = "tab.select";
+    const KIND: Kind = Kind::Action;
+    const ACCESS: Access = Access::Open;
+    const SURFACES: Surfaces = UI_SCRIPT;
+    type Params = OneTab;
+    type Output = ();
+
+    fn examples() -> Vec<Example<OneTab>> {
+        vec![
+            Example::ok(OneTab { id: TabId(2) }, "select tab 2"),
+            Example::err(OneTab { id: TabId(99) }, ErrorCode::NotFound, "no such tab"),
+        ]
+    }
+
+    fn run(ctx: &mut Ctx<'_>, p: OneTab) -> Result<Outcome<()>, CmdError> {
+        let tab = target(ctx, Some(p.id))?;
+        select_and_wake(ctx, tab);
+        Ok(Outcome::Ready(()))
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct IndexParams {
+    /// The digit on the key: 1 to 8 are the first eight tabs, 9 the last, 0 nothing.
+    pub index: u8,
+}
+
+/// `tab.selectIndex {index}`: the tab key number `index` stands for (`Strip::tab_for_index`).
+///
+/// **Convention:** the window's keymap binds `cmd-1` to `cmd-9` to this command and the app
+/// passes the digit itself, so `index` is 1-based: 1 to 8 are the first eight tabs, 9 is the last
+/// tab (not the ninth), 0 and a number past the end select nothing (no event, no effect; the
+/// answer is `null`). Answers the id of the tab it selected.
+pub(crate) struct TabSelectIndex;
+
+impl Command for TabSelectIndex {
+    const ID: &'static str = "tab.selectIndex";
+    const KIND: Kind = Kind::Action;
+    const ACCESS: Access = Access::Open;
+    const SURFACES: Surfaces = UI_SCRIPT;
+    type Params = IndexParams;
+    type Output = Option<TabId>;
+
+    fn examples() -> Vec<Example<IndexParams>> {
+        vec![
+            Example::ok(IndexParams { index: 1 }, "cmd-1: the first tab"),
+            Example::ok(IndexParams { index: 9 }, "cmd-9: the last tab"),
+            Example::ok(IndexParams { index: 0 }, "0 selects nothing"),
+        ]
+    }
+
+    fn run(ctx: &mut Ctx<'_>, p: IndexParams) -> Result<Outcome<Option<TabId>>, CmdError> {
+        let strip = &ctx.state().strip;
+        Ok(Outcome::Ready(select_found(
+            ctx,
+            strip.tab_for_index(p.index),
+        )))
+    }
+}
+
+/// Selects (and wakes) the tab `id` names, if any; answers it.
+fn select_found(ctx: &mut Ctx<'_>, id: Option<TabId>) -> Option<TabId> {
+    let tab = id.and_then(|id| ctx.state().strip.get(id))?;
+    select_and_wake(ctx, tab);
+    Some(tab.id)
+}
+
+/// `tab.selectNext {}`: the tab after the selected one, wrapping round. Nothing on an empty
+/// strip.
+pub(crate) struct TabSelectNext;
+
+impl Command for TabSelectNext {
+    const ID: &'static str = "tab.selectNext";
+    const KIND: Kind = Kind::Action;
+    const ACCESS: Access = Access::Open;
+    const SURFACES: Surfaces = UI_SCRIPT;
+    type Params = NoParams;
+    type Output = Option<TabId>;
+
+    fn examples() -> Vec<Example<NoParams>> {
+        vec![Example::ok(NoParams {}, "the next tab")]
+    }
+
+    fn run(ctx: &mut Ctx<'_>, _: NoParams) -> Result<Outcome<Option<TabId>>, CmdError> {
+        let next = ctx.state().strip.tab_after_selected();
+        Ok(Outcome::Ready(select_found(ctx, next)))
+    }
+}
+
+/// `tab.selectPrev {}`: the tab before the selected one, wrapping round. Nothing on an empty
+/// strip.
+pub(crate) struct TabSelectPrev;
+
+impl Command for TabSelectPrev {
+    const ID: &'static str = "tab.selectPrev";
+    const KIND: Kind = Kind::Action;
+    const ACCESS: Access = Access::Open;
+    const SURFACES: Surfaces = UI_SCRIPT;
+    type Params = NoParams;
+    type Output = Option<TabId>;
+
+    fn examples() -> Vec<Example<NoParams>> {
+        vec![Example::ok(NoParams {}, "the previous tab")]
+    }
+
+    fn run(ctx: &mut Ctx<'_>, _: NoParams) -> Result<Outcome<Option<TabId>>, CmdError> {
+        let prev = ctx.state().strip.tab_before_selected();
+        Ok(Outcome::Ready(select_found(ctx, prev)))
+    }
+}
+
+// ---- order ------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MoveParams {
+    pub id: TabId,
+    /// The index it ends at, kept inside the pinned or the unpinned part.
+    pub to: usize,
+}
+
+/// `tab.move {id, to}`.
+pub(crate) struct TabMove;
+
+impl Command for TabMove {
+    const ID: &'static str = "tab.move";
+    const KIND: Kind = Kind::Action;
+    const ACCESS: Access = Access::Open;
+    const SURFACES: Surfaces = UI_SCRIPT;
+    type Params = MoveParams;
+    type Output = ();
+
+    fn examples() -> Vec<Example<MoveParams>> {
+        vec![Example::ok(
+            MoveParams {
+                id: TabId(1),
+                to: 2,
+            },
+            "move tab 1 to the third place",
+        )]
+    }
+
+    fn run(ctx: &mut Ctx<'_>, p: MoveParams) -> Result<Outcome<()>, CmdError> {
+        let tab = target(ctx, Some(p.id))?;
+        ctx.emit(Event::TabMoved {
+            id: tab.id,
+            to: p.to,
+        });
+        Ok(Outcome::Ready(()))
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PinParams {
+    pub id: TabId,
+    pub pinned: bool,
+}
+
+/// `tab.pin {id, pinned}`: a pinned tab goes after the other pins, an unpinned one first among
+/// the rest.
+pub(crate) struct TabPin;
+
+impl Command for TabPin {
+    const ID: &'static str = "tab.pin";
+    const KIND: Kind = Kind::Action;
+    const ACCESS: Access = Access::Open;
+    const SURFACES: Surfaces = UI_SCRIPT;
+    type Params = PinParams;
+    type Output = ();
+
+    fn examples() -> Vec<Example<PinParams>> {
+        vec![
+            Example::ok(
+                PinParams {
+                    id: TabId(2),
+                    pinned: true,
+                },
+                "pin tab 2",
+            ),
+            Example::ok(
+                PinParams {
+                    id: TabId(2),
+                    pinned: false,
+                },
+                "unpin it",
+            ),
+        ]
+    }
+
+    fn run(ctx: &mut Ctx<'_>, p: PinParams) -> Result<Outcome<()>, CmdError> {
+        let tab = target(ctx, Some(p.id))?;
+        ctx.emit(Event::TabPinned {
+            id: tab.id,
+            pinned: p.pinned,
+        });
+        Ok(Outcome::Ready(()))
+    }
+}
+
+// ---- loading ----------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NavigateParams {
+    /// The selected tab when left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<TabId>,
+    pub url: String,
+}
+
+/// `tab.navigate {id?, url}`: the URL loses its click IDs first (`clean_link`). A tab with a view
+/// loads it (`Effect::Navigate`). A tab without one (a record, a sleeping or crashed page) only
+/// takes the new URL, which it loads when it is woken; except the selected tab, which gets a
+/// view at the new URL at once.
+pub(crate) struct TabNavigate;
+
+impl Command for TabNavigate {
+    const ID: &'static str = "tab.navigate";
+    const KIND: Kind = Kind::Action;
+    const ACCESS: Access = Access::Open;
+    const SURFACES: Surfaces = UI_SCRIPT;
+    type Params = NavigateParams;
+    type Output = ();
+
+    fn examples() -> Vec<Example<NavigateParams>> {
+        vec![
+            Example::ok(
+                NavigateParams {
+                    id: None,
+                    url: "https://example.com/?gclid=abc".to_owned(),
+                },
+                "load a page in the selected tab (the click ID is dropped)",
+            ),
+            Example::ok(
+                NavigateParams {
+                    id: Some(TabId(2)),
+                    url: "https://example.org/".to_owned(),
+                },
+                "give tab 2 a new page",
+            ),
+            Example::err(
+                NavigateParams {
+                    id: None,
+                    url: "not a url".to_owned(),
+                },
+                ErrorCode::BadParams,
+                "not a URL",
+            ),
+        ]
+    }
+
+    fn run(ctx: &mut Ctx<'_>, p: NavigateParams) -> Result<Outcome<()>, CmdError> {
+        let url = clean_url(&p.url)?;
+        let tab = target(ctx, p.id)?;
+        let selected = ctx.state().strip.selected == Some(tab.id);
+        ctx.emit(Event::TabNavigated {
+            id: tab.id,
+            url: url.clone(),
+        });
+        if tab.life.has_view() {
+            ctx.effect(Effect::Navigate { tab: tab.id, url });
+        } else if selected {
+            ctx.effect(Effect::CreateView {
+                tab: tab.id,
+                url: Some(url),
+                private: tab.private,
+            });
+        }
+        Ok(Outcome::Ready(()))
+    }
+}
+
+/// `tab.reload {id?}`: a tab with a view reloads. The selected tab without one is woken (a
+/// record or a crashed page gets a new view, so the person can always bring a crashed page back;
+/// a sleeping one is restored). Any other tab without a view loads when it is selected, so
+/// nothing happens now.
+pub(crate) struct TabReload;
+
+impl Command for TabReload {
+    const ID: &'static str = "tab.reload";
+    const KIND: Kind = Kind::Action;
+    const ACCESS: Access = Access::Open;
+    const SURFACES: Surfaces = UI_SCRIPT;
+    type Params = MaybeTab;
+    type Output = ();
+
+    fn examples() -> Vec<Example<MaybeTab>> {
+        vec![
+            Example::ok(MaybeTab { id: None }, "reload the selected tab"),
+            Example::err(
+                MaybeTab {
+                    id: Some(TabId(99)),
+                },
+                ErrorCode::NotFound,
+                "no such tab",
+            ),
+        ]
+    }
+
+    fn run(ctx: &mut Ctx<'_>, p: MaybeTab) -> Result<Outcome<()>, CmdError> {
+        let tab = target(ctx, p.id)?;
+        if tab.life.has_view() {
+            ctx.effect(Effect::Reload { tab: tab.id });
+        } else if ctx.state().strip.selected == Some(tab.id)
+            && let Some(effect) = wake_effect(tab)
+        {
+            ctx.effect(effect);
+        }
+        Ok(Outcome::Ready(()))
+    }
+}
+
+/// The tab `id` names (or the selected one), which must have a page loaded for history moves.
+fn with_view<'a>(ctx: &Ctx<'a>, id: Option<TabId>) -> Result<&'a Tab, CmdError> {
+    let tab = target(ctx, id)?;
+    if tab.life.has_view() {
+        Ok(tab)
+    } else {
+        Err(CmdError::new(
+            ErrorCode::Unavailable,
+            format!("tab {} has no page loaded", tab.id.0),
+        ))
+    }
+}
+
+/// `tab.back {id?}`: one step back in the tab's history. `Unavailable` for a tab without a view.
+pub(crate) struct TabBack;
+
+impl Command for TabBack {
+    const ID: &'static str = "tab.back";
+    const KIND: Kind = Kind::Action;
+    const ACCESS: Access = Access::Open;
+    const SURFACES: Surfaces = UI_SCRIPT;
+    type Params = MaybeTab;
+    type Output = ();
+
+    fn examples() -> Vec<Example<MaybeTab>> {
+        vec![Example::ok(
+            MaybeTab { id: None },
+            "back in the selected tab",
+        )]
+    }
+
+    fn run(ctx: &mut Ctx<'_>, p: MaybeTab) -> Result<Outcome<()>, CmdError> {
+        let tab = with_view(ctx, p.id)?;
+        ctx.effect(Effect::Back { tab: tab.id });
+        Ok(Outcome::Ready(()))
+    }
+}
+
+/// `tab.forward {id?}`: one step forward in the tab's history. `Unavailable` for a tab without a
+/// view.
+pub(crate) struct TabForward;
+
+impl Command for TabForward {
+    const ID: &'static str = "tab.forward";
+    const KIND: Kind = Kind::Action;
+    const ACCESS: Access = Access::Open;
+    const SURFACES: Surfaces = UI_SCRIPT;
+    type Params = MaybeTab;
+    type Output = ();
+
+    fn examples() -> Vec<Example<MaybeTab>> {
+        vec![Example::ok(
+            MaybeTab { id: None },
+            "forward in the selected tab",
+        )]
+    }
+
+    fn run(ctx: &mut Ctx<'_>, p: MaybeTab) -> Result<Outcome<()>, CmdError> {
+        let tab = with_view(ctx, p.id)?;
+        ctx.effect(Effect::Forward { tab: tab.id });
+        Ok(Outcome::Ready(()))
+    }
+}
+
+// ---- tab.webEvent (internal) ------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WebEventParams {
+    pub event: WebEvent,
+}
+
+/// `tab.webEvent {event}`, INTERNAL: `Engine::on_web_event` runs it for every `WebEvent`, after
+/// it has resolved the pending replies the event answers (this command resolves none).
+///
+/// - `Committed {tab, url}`: the tab's URL (`TabNavigated`). Recording the visit is Task 14.
+/// - `Title {tab, title}`: the tab's title (`TabTitle`).
+/// - `ContentCrashed {tab}` (R5: at most one automatic reload, never a loop):
+///   - the selected tab, its reload not yet spent: `Crashed {auto_reloaded: true}` and one
+///     `Reload`;
+///   - a tab that is `Crashed {auto_reloaded: true}`: stays as it is, no reload. Only the person
+///     (selecting it again, `tab.reload`) brings it back, with a new view;
+///   - a tab off screen with a view: `Crashed {auto_reloaded: false}`, no reload now; it gets a
+///     new view when it is next selected (`lifecycle::on_select`);
+///   - a tab without a view (a record, a sleeping tab, a crashed tab off screen): a late report,
+///     nothing changes.
+/// - `LoadFinished`, `EvalResult`, `ScreenshotDone`, `TimerFired`: nothing (the engine has
+///   already resolved the waits they answer).
+///
+/// An event about a tab that is not there changes nothing.
+pub(crate) struct TabWebEvent;
+
+impl Command for TabWebEvent {
+    const ID: &'static str = "tab.webEvent";
+    const KIND: Kind = Kind::Action;
+    const ACCESS: Access = Access::Open;
+    const SURFACES: Surfaces = Surfaces::INTERNAL;
+    type Params = WebEventParams;
+    type Output = ();
+
+    fn examples() -> Vec<Example<WebEventParams>> {
+        vec![
+            Example::ok(
+                WebEventParams {
+                    event: WebEvent::Title {
+                        tab: TabId(1),
+                        title: "Example".to_owned(),
+                    },
+                },
+                "the page's title changed",
+            ),
+            Example::ok(
+                WebEventParams {
+                    event: WebEvent::ContentCrashed { tab: TabId(1) },
+                },
+                "the selected tab's page crashed: one automatic reload",
+            ),
+        ]
+    }
+
+    fn run(ctx: &mut Ctx<'_>, p: WebEventParams) -> Result<Outcome<()>, CmdError> {
+        let strip = &ctx.state().strip;
+        match p.event {
+            WebEvent::Committed { tab, url } => {
+                if strip.get(tab).is_some() {
+                    ctx.emit(Event::TabNavigated { id: tab, url });
+                }
+            }
+            WebEvent::Title { tab, title } => {
+                if strip.get(tab).is_some() {
+                    ctx.emit(Event::TabTitle { id: tab, title });
+                }
+            }
+            WebEvent::ContentCrashed { tab } => {
+                if let Some(t) = strip.get(tab) {
+                    on_crash(ctx, t, strip.selected == Some(tab));
+                }
+            }
+            WebEvent::LoadFinished { .. }
+            | WebEvent::EvalResult { .. }
+            | WebEvent::ScreenshotDone { .. }
+            | WebEvent::TimerFired { .. } => {}
+        }
+        Ok(Outcome::Ready(()))
+    }
+}
+
+/// R5: what a crash of `tab`'s page does (see `TabWebEvent`).
+fn on_crash(ctx: &mut Ctx<'_>, tab: &Tab, selected: bool) {
+    let crashed = |auto_reloaded| Event::TabLife {
+        id: tab.id,
+        life: Life::Crashed { auto_reloaded },
+        surface: None,
+    };
+    match (tab.life, selected) {
+        (
+            Life::Active
+            | Life::Background
+            | Life::Crashed {
+                auto_reloaded: false,
+            },
+            true,
+        ) => {
+            ctx.emit(crashed(true));
+            ctx.effect(Effect::Reload { tab: tab.id });
+        }
+        (Life::Active | Life::Background, false) => ctx.emit(crashed(false)),
+        (Life::Crashed { .. } | Life::Record | Life::Sleeping, _) => {}
+    }
+}
+
+// ---- tab.crashForTest (test worlds) -----------------------------------------------------------
+
+/// `tab.crashForTest {id}`, SCRIPT, test worlds only, and only where the web engine can kill a
+/// page's process (`kill_for_test`): kills the tab's content process (`KillContentForTest`). The
+/// crash comes back as `WebEvent::ContentCrashed`, like a real one. `Unavailable` for a tab
+/// without a view.
+pub(crate) struct TabCrashForTest;
+
+impl Command for TabCrashForTest {
+    const ID: &'static str = "tab.crashForTest";
+    const KIND: Kind = Kind::Action;
+    const ACCESS: Access = Access::Open;
+    const SURFACES: Surfaces = Surfaces::SCRIPT;
+    type Params = OneTab;
+    type Output = ();
+
+    fn available(s: &emblem_domain::BrowserState) -> Result<(), DisabledReason> {
+        test_world_only(s.world_is_test)?;
+        if s.kill_for_test {
+            Ok(())
+        } else {
+            Err(DisabledReason {
+                code: ErrorCode::Unavailable,
+                message: "the web engine cannot kill a page's process here",
+            })
+        }
+    }
+
+    fn examples() -> Vec<Example<OneTab>> {
+        vec![Example::ok(
+            OneTab { id: TabId(1) },
+            "crash tab 1's page (test worlds)",
+        )]
+    }
+
+    fn run(ctx: &mut Ctx<'_>, p: OneTab) -> Result<Outcome<()>, CmdError> {
+        let tab = with_view(ctx, Some(p.id))?;
+        ctx.effect(Effect::KillContentForTest { tab: tab.id });
+        Ok(Outcome::Ready(()))
+    }
+}
