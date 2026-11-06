@@ -41,14 +41,20 @@ fn rules_effect(set: &RuleSet, paused: &BTreeSet<String>) -> Effect {
 }
 
 /// The effect for the shipped list: `RemoveRules` while the Shield is off, else `rules_effect`.
-/// `paused` is the set of paused hosts to build the rules for.
-fn shield_effect(shield_on: bool, paused: &BTreeSet<String>) -> Result<Effect, CmdError> {
-    if !shield_on {
+/// `paused` is the set of paused hosts to build the rules for. In a test world (`world_is_test`)
+/// the app's `shield_test_extra` rules come after the shipped ones (R9: never in a real world).
+fn shield_effect(state: &BrowserState, paused: &BTreeSet<String>) -> Result<Effect, CmdError> {
+    if !state.settings.shield {
         return Ok(Effect::RemoveRules);
     }
     // The list is compiled into the binary and a test parses it, so this is a bug if it fails.
-    let set = RuleSet::parse(DEFAULT)
+    let mut set = RuleSet::parse(DEFAULT)
         .map_err(|e| CmdError::new(ErrorCode::Internal, format!("the shipped Shield list: {e}")))?;
+    if state.world_is_test && !state.shield_test_extra.is_empty() {
+        let mut rules = set.rules;
+        rules.extend(state.shield_test_extra.iter().cloned());
+        set = RuleSet::new(rules);
+    }
     Ok(rules_effect(&set, paused))
 }
 
@@ -75,8 +81,8 @@ impl Command for ShieldInstall {
     }
 
     fn run(ctx: &mut Ctx<'_>, _: NoParams) -> Result<Outcome<()>, CmdError> {
-        let settings = &ctx.state().settings;
-        let effect = shield_effect(settings.shield, &settings.shield_paused_hosts)?;
+        let state = ctx.state();
+        let effect = shield_effect(state, &state.settings.shield_paused_hosts)?;
         ctx.effect(effect);
         Ok(Outcome::Ready(()))
     }
@@ -154,15 +160,15 @@ impl Command for ShieldPause {
         let host = plain_host(&p.host).ok_or_else(|| {
             CmdError::bad_params(format!("`{}` is not a host name", p.host.trim()))
         })?;
-        let settings = &ctx.state().settings;
+        let state = ctx.state();
         // The rules for the hosts as they will be once the event is applied.
-        let mut paused = settings.shield_paused_hosts.clone();
+        let mut paused = state.settings.shield_paused_hosts.clone();
         if p.paused {
             paused.insert(host.clone());
         } else {
             paused.remove(&host);
         }
-        let effect = shield_effect(settings.shield, &paused)?;
+        let effect = shield_effect(state, &paused)?;
         ctx.emit(Event::ShieldPaused {
             host,
             paused: p.paused,
@@ -218,10 +224,36 @@ mod tests {
     #[test]
     fn the_shipped_list_installs_unless_the_shield_is_off() {
         let paused = BTreeSet::new();
+        let mut state = BrowserState::default();
         assert!(matches!(
-            shield_effect(true, &paused),
+            shield_effect(&state, &paused),
             Ok(Effect::InstallRules { .. })
         ));
-        assert_eq!(shield_effect(false, &paused), Ok(Effect::RemoveRules));
+        state.settings.shield = false;
+        assert_eq!(shield_effect(&state, &paused), Ok(Effect::RemoveRules));
+    }
+
+    fn installed_json(state: &BrowserState) -> String {
+        match shield_effect(state, &BTreeSet::new()) {
+            Ok(Effect::InstallRules { json, .. }) => json,
+            other => panic!("expected InstallRules, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_extra_rules_count_only_in_a_test_world() {
+        let shipped = installed_json(&BrowserState::default());
+        let mut state = BrowserState {
+            shield_test_extra: vec![block("ads.localhost")],
+            ..BrowserState::default()
+        };
+        // A real world ignores them, even if the app had set them (R9).
+        assert_eq!(installed_json(&state), shipped);
+        state.world_is_test = true;
+        let with_extra = installed_json(&state);
+        assert_ne!(with_extra, shipped);
+        assert!(with_extra.contains("ads\\\\.localhost"), "{with_extra}");
+        // The shipped rules are all still there, first.
+        assert!(with_extra.starts_with(shipped.trim_end_matches(']')));
     }
 }

@@ -6,6 +6,7 @@ use emblem_primitives::IdGen;
 use crate::Persistence;
 use crate::events::Event;
 use crate::history::History;
+use crate::shield::Rule;
 use crate::tabs::{Life, Pressure, Strip};
 
 /// The state the engine owns. Commands read it; only `apply` changes it.
@@ -23,6 +24,11 @@ pub struct BrowserState {
     /// True when the web engine can kill a page's process on request. The app sets it before
     /// the engine starts; `tab.crashForTest` reads it.
     pub kill_for_test: bool,
+    /// Test worlds only (R9): rules the app adds to the shipped Shield list, from
+    /// `EMBLEM_TEST_SHIELD_EXTRA`, so `cargo xtask bench demo-local` can block a fixture ad host.
+    /// The app sets it only in a test world, and the Shield commands ignore it unless
+    /// `world_is_test` is set too.
+    pub shield_test_extra: Vec<Rule>,
 }
 
 impl Default for BrowserState {
@@ -35,6 +41,7 @@ impl Default for BrowserState {
             history: History::default(),
             world_is_test: false,
             kill_for_test: false,
+            shield_test_extra: Vec::new(),
         }
     }
 }
@@ -162,6 +169,7 @@ mod tests {
         assert_eq!(st.pressure, Pressure::Normal);
         assert!(!st.world_is_test);
         assert!(!st.kill_for_test);
+        assert!(st.shield_test_extra.is_empty());
         let mut st = st;
         assert_eq!(st.ids.next_tab(), TabId(1));
     }

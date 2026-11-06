@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Fixture ad host</title>
+<!-- Served from 127.0.0.1. Each script is a load the bench looks for in the server's log:
+     - first.js, from this host: first-party, never blocked (the page's own scripts run);
+     - control.js, from ok.localhost: third-party but on no list, so it loads (the host resolves
+       and a third-party load reaches the server);
+     - ad.js, from ads.localhost: third-party and on the test Shield list
+       (EMBLEM_TEST_SHIELD_EXTRA=ads.localhost), so the Shield must stop it before it is sent. -->
+<script src="/first.js"></script>
+<script src="http://ok.localhost:{{PORT}}/control.js"></script>
+<script src="http://ads.localhost:{{PORT}}/ad.js"></script>
+</head>
+<body>
+<h1>Fixture ad host</h1>
+<p>A page with an ad slot below.</p>
+<div class="ad-slot" id="ad">ad goes here</div>
+</body>
+</html>

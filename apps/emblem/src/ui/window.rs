@@ -40,6 +40,13 @@ type SharedOverlay = Rc<RefCell<Option<Overlay<Suggestions>>>>;
 /// The gap between the field and the suggestions panel.
 const PANEL_GAP: f32 = 4.;
 
+/// How many drawables the window's `CAMetalLayer` may hold (GPUI asks for 3). Each one is a
+/// window-sized `IOSurface` in our own footprint (`emblem_sys_mac::window::limit_drawables`): 15 MB
+/// at 1200×800 pt on a 2× display. Measured with `cargo xtask bench demo-local` (Task 19): with 3,
+/// one run in three held a third surface (91 MB own instead of 76 MB); with 2, none did, and the
+/// window draws the same.
+pub const DRAWABLES: usize = 2;
+
 pub struct WindowView {
     browser: Entity<Browser>,
     field: Entity<Field>,
@@ -68,6 +75,11 @@ pub fn open(browser: Entity<Browser>, cx: &mut App) -> Result<(), String> {
     let (built_host, built_overlay) = (host.clone(), overlay.clone());
     let handle = cx
         .open_window(options, move |window, cx| {
+            match emblem_sys_mac::window::limit_drawables(window, DRAWABLES) {
+                Ok(true) => {}
+                Ok(false) => log("drawable count: the window's layer is not a CAMetalLayer"),
+                Err(e) => log(&format!("drawable count: {e}")),
+            }
             match HostView::attach(window) {
                 Ok(view) => *built_host.borrow_mut() = Some(view),
                 Err(e) => log(&format!("no native view for pages: {e}")),

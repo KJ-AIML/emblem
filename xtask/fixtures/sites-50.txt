@@ -1,0 +1,67 @@
+# The 50 sites of the P2 memory demo (ADR-001 §6), for `cargo xtask bench demo`.
+# Public pages only: no page here needs a log-in. One URL per line; `#` starts a comment.
+# The first one is the tab that is selected at restore; `demo` browses the next 20.
+
+# ---- news ----
+https://www.bbc.com/news
+https://www.theguardian.com/international
+https://www.nytimes.com/
+https://www.cnn.com/
+https://www.reuters.com/
+https://apnews.com/
+https://www.washingtonpost.com/
+https://www.lemonde.fr/
+https://www.spiegel.de/
+https://news.ycombinator.com/
+
+# ---- reference and docs ----
+https://en.wikipedia.org/wiki/Main_Page
+https://en.wikipedia.org/wiki/Web_browser
+https://developer.mozilla.org/en-US/docs/Web/HTML
+https://doc.rust-lang.org/book/
+https://docs.rs/serde/latest/serde/
+https://docs.python.org/3/
+https://developer.apple.com/documentation/webkit
+https://learn.microsoft.com/en-us/windows/
+https://kubernetes.io/docs/home/
+https://www.w3.org/TR/
+
+# ---- video and media ----
+https://www.youtube.com/
+https://vimeo.com/
+https://www.twitch.tv/
+https://soundcloud.com/
+https://www.imdb.com/
+
+# ---- mail and accounts (landing pages, signed out) ----
+https://www.google.com/gmail/about/
+https://outlook.live.com/owa/
+https://proton.me/mail
+https://www.icloud.com/
+https://www.fastmail.com/
+
+# ---- code ----
+https://github.com/
+https://github.com/rust-lang/rust
+https://gitlab.com/
+https://stackoverflow.com/questions
+https://crates.io/
+
+# ---- design, work and shopping ----
+https://www.figma.com/
+https://www.notion.com/
+https://slack.com/
+https://www.amazon.com/
+https://www.ebay.com/
+https://www.etsy.com/
+https://www.ikea.com/
+
+# ---- everything else ----
+https://www.reddit.com/
+https://medium.com/
+https://www.apple.com/
+https://www.microsoft.com/
+https://www.booking.com/
+https://www.weather.com/
+https://www.espn.com/
+https://www.nationalgeographic.com/

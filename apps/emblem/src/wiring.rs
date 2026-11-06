@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use emblem_blueprint::Settings;
+use emblem_domain::shield::Rule;
 use emblem_domain::{History, SessionDoc};
 use emblem_engine::{Capabilities, Effect, EngineError, Host, WebEngine, WebError};
 use emblem_primitives::{Clock, Millis, ReplyId, SurfaceId, World};
@@ -263,6 +264,32 @@ pub fn read_pid_file(dir: &Path) -> Option<i32> {
     text.trim().parse::<i32>().ok().filter(|pid| *pid > 0)
 }
 
+/// The environment variable a test world reads extra Shield domains from (comma-separated):
+/// `cargo xtask bench demo-local` blocks its fixture ad host with it. Only a test world reads it
+/// (R9), and the engine ignores the rules outside a test world too.
+pub const TEST_SHIELD_EXTRA: &str = "EMBLEM_TEST_SHIELD_EXTRA";
+
+/// The block rules in `value` (`ads.localhost,tracker.test`): one per comma-separated domain that
+/// the list format reads (`shield::parse`); the others are logged and dropped.
+pub fn test_shield_extra(value: &str) -> Vec<Rule> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .filter_map(|d| match emblem_domain::shield::parse(d) {
+            Ok(rules) if rules.len() == 1 && matches!(rules[..], [Rule::Block { .. }]) => {
+                rules.into_iter().next()
+            }
+            _ => {
+                log(&format!(
+                    "{TEST_SHIELD_EXTRA}: `{d}` is not a domain; skipped"
+                ));
+                None
+            }
+        })
+        .collect()
+}
+
 /// The params of `session.restore`: the stored session, or one with no tabs.
 pub fn restore_params(session: Option<&SessionDoc>) -> Value {
     let doc = session
@@ -380,6 +407,23 @@ mod tests {
         host.shutdown();
         assert!(!pid_file.exists());
         host.shutdown();
+    }
+
+    #[test]
+    fn test_shield_extra_keeps_the_domains_only() {
+        let rules = test_shield_extra(" ads.localhost, ,##.ad, localhost,Tracker.Test ");
+        assert_eq!(
+            rules,
+            [
+                Rule::Block {
+                    domain: "ads.localhost".to_owned()
+                },
+                Rule::Block {
+                    domain: "tracker.test".to_owned()
+                }
+            ]
+        );
+        assert!(test_shield_extra("").is_empty());
     }
 
     #[test]

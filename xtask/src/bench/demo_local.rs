@@ -1,0 +1,914 @@
+//! `cargo xtask bench demo-local`: the P2 memory demo (ADR-001 §6) as an automated test, on
+//! local fixture pages, in a fresh test world (`bench-<pid>`, R9).
+//!
+//! In order:
+//! 0. the release build, then `cargo test -p emblem-web-wk --test wk -- --ignored` (R5: the web
+//!    engine's WindowServer tests pass first, or the demo fails);
+//! 1. a session of 50 fixture tabs is seeded into the world's store (selected: the first), the
+//!    fixture server starts, and `target/bench/Emblem.app` is launched with `open -n -a`;
+//! 2. the checks, numbered as in the brief:
+//!    1. **restore**: `window.probe` shows 50 tabs and at most 2 WebContent processes are ours
+//!       (the selected tab's, and the spare WebKit may keep);
+//!    2. **cold start**: from the `open` call to the first `window.probe` answer, within
+//!       `cold_start_ms`;
+//!    7. **own footprint** with the 50 restored tabs, within `own_process_mb`;
+//!    8. **idle CPU** over 30 s, under 0.5 %;
+//!    3. **pressure**: three bench tabs in the background, `pressure critical`, and all three are
+//!       `sleeping` (no background view is left) while `probe` still answers;
+//!    4. **shield**: the ad-host page loads, its first-party and control scripts reach the
+//!       server, and `ads.localhost/ad.js` (the test Shield list) never does;
+//!    6. **crash**: a selected tab whose page process is killed reloads once and is active
+//!       again; a second kill leaves it `crashed`, and the server saw exactly one reload;
+//!    5. **private**: a private tab's marker URL is loaded, the app is quit (SIGTERM, after the
+//!       writer's 1 s debounce), and the marker is in no file of the world folder or its WebKit
+//!       store, while a restored tab's marker is (so the scan reads what is there);
+//! 3. `target/bench/demo-local.json`, the world folder removed, exit 1 if a check failed.
+//!
+//! A budget is never relaxed to pass: the numbers come from `Budgets::DEFAULT`.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+use std::time::{Duration, Instant};
+
+use emblem_blueprint::Budgets;
+use emblem_primitives::SiteUrl;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use super::fixtures::{self, Server};
+use super::measure::{self, System, WEB_CONTENT};
+use super::{BUNDLE_ID, BenchWorld, Conn, Options, TEST_SHIELD_EXTRA};
+
+/// The tabs in the seeded session.
+pub const RESTORED_TABS: usize = 50;
+/// The most WebContent processes right after restore: the selected tab's and WebKit's spare.
+pub const MAX_WEB_CONTENT_AT_RESTORE: usize = 2;
+/// The window the app opens (apps/emblem `ui::window::open`), the size every footprint here is
+/// measured at.
+pub const WINDOW: &str = "1200x800 pt";
+/// How long the app is left after the selected tab loaded before memory and CPU are read.
+const SETTLE: Duration = Duration::from_secs(10);
+/// How long a page may take to load.
+const LOAD: Duration = Duration::from_secs(20);
+
+/// One check's result.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Check {
+    pub id: u8,
+    pub name: String,
+    pub pass: bool,
+    pub detail: String,
+}
+
+/// The budgets the run was held to (`Budgets::DEFAULT`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BudgetsUsed {
+    pub own_process_mb: u32,
+    pub idle_cpu_below_percent: f64,
+    pub cold_start_ms: u32,
+}
+
+/// Every number the run read. `None` where the step did not get that far.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Numbers {
+    pub app_pid: Option<i32>,
+    /// `responsible_pid(app)`: the app itself when LaunchServices started it.
+    pub app_responsible_pid: Option<i32>,
+    pub cold_start_ms: Option<u64>,
+    /// From `open` to the app's pid file: LaunchServices, the process start and `Store::open`.
+    pub pid_file_ms: Option<u64>,
+    /// From `open` to the script socket's file (bound just before the window opens).
+    pub socket_file_ms: Option<u64>,
+    pub restored_tabs: Option<usize>,
+    pub web_content_after_restore: Option<usize>,
+    pub own_mb: Option<f64>,
+    pub total_mb: Option<f64>,
+    pub idle_cpu_percent: Option<f64>,
+    /// The app and its children together, over the same 30 s.
+    pub idle_cpu_total_percent: Option<f64>,
+    /// What the app was responsible for when memory was read.
+    pub children: Vec<measure::Child>,
+    pub slept: Vec<u64>,
+    pub ad_script_requests: usize,
+    pub control_script_requests: usize,
+    pub crash_page_requests: Option<usize>,
+    pub scanned_files: usize,
+    pub scanned_bytes: u64,
+    pub private_marker_files: Vec<String>,
+    pub restored_marker_files: Vec<String>,
+    /// `footprint -p <app>` when memory was read: its category lines (`IOSurface`, `MALLOC_*`,
+    /// ...), largest first, as it prints them. The whole output is in
+    /// `target/bench/demo-local-footprint.txt`.
+    pub footprint_top: Vec<String>,
+}
+
+/// `target/bench/demo-local.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Report {
+    pub command: String,
+    pub world: String,
+    pub window: String,
+    pub budgets: BudgetsUsed,
+    /// Before the demo: the web engine's WindowServer tests (R5).
+    pub prechecks: Vec<Check>,
+    pub numbers: Numbers,
+    /// The brief's eight, by id.
+    pub checks: Vec<Check>,
+    pub pass: bool,
+    /// What stopped the run early, if anything.
+    pub error: Option<String>,
+    pub notes: Vec<String>,
+}
+
+/// The eight checks' names, by id.
+pub const CHECKS: [(u8, &str); 8] = [
+    (1, "restore: 50 tabs, at most 2 WebContent processes"),
+    (
+        2,
+        "cold start: open to first window.probe answer within cold_start_ms",
+    ),
+    (
+        3,
+        "pressure critical: background views destroyed, probe answers",
+    ),
+    (4, "shield: the fixture ad request is never sent"),
+    (
+        5,
+        "private: the private tab's URL is in no file of the world after quit",
+    ),
+    (6, "crash: one automatic reload, then Crashed (no loop)"),
+    (
+        7,
+        "own footprint with 50 restored tabs within own_process_mb",
+    ),
+    (8, "idle CPU over 30 s under 0.5 %"),
+];
+
+impl Report {
+    pub fn new(world: &str) -> Report {
+        let b = Budgets::DEFAULT;
+        Report {
+            command: "demo-local".to_owned(),
+            world: world.to_owned(),
+            window: WINDOW.to_owned(),
+            budgets: BudgetsUsed {
+                own_process_mb: b.own_process_mb,
+                idle_cpu_below_percent: f64::from(b.idle_cpu_percent) + measure::IDLE_CPU_BELOW,
+                cold_start_ms: b.cold_start_ms,
+            },
+            prechecks: Vec::new(),
+            numbers: Numbers::default(),
+            checks: Vec::new(),
+            pass: false,
+            error: None,
+            notes: Vec::new(),
+        }
+    }
+
+    /// Records check `id`.
+    pub fn check(&mut self, id: u8, pass: bool, detail: impl Into<String>) {
+        let name = CHECKS
+            .iter()
+            .find(|(i, _)| *i == id)
+            .map_or("?", |(_, n)| *n);
+        self.checks.retain(|c| c.id != id);
+        self.checks.push(Check {
+            id,
+            name: name.to_owned(),
+            pass,
+            detail: detail.into(),
+        });
+    }
+
+    /// Fills in every check that did not run as failed, sorts them, and sets `pass`: true only
+    /// when every precheck and all eight checks passed and nothing stopped the run.
+    pub fn finish(&mut self) {
+        for (id, _) in CHECKS {
+            if !self.checks.iter().any(|c| c.id == id) {
+                let why = self
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "did not run".to_owned());
+                self.check(id, false, format!("not run: {why}"));
+            }
+        }
+        self.checks.sort_by_key(|c| c.id);
+        self.pass = self.error.is_none()
+            && self.prechecks.iter().all(|c| c.pass)
+            && self.checks.len() == CHECKS.len()
+            && self.checks.iter().all(|c| c.pass);
+    }
+}
+
+// ---- the scan -------------------------------------------------------------------------------
+
+/// What a scan of folders found.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Scan {
+    pub files: usize,
+    pub bytes: u64,
+    /// For each needle, the files that hold it.
+    pub hits: Vec<Vec<PathBuf>>,
+}
+
+/// `needle` as UTF-16LE bytes (how some stores keep text).
+fn utf16le(needle: &str) -> Vec<u8> {
+    needle.encode_utf16().flat_map(u16::to_le_bytes).collect()
+}
+
+/// Does `hay` hold `needle`?
+pub fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && hay.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Reads every byte of every regular file under `roots` (symbolic links are not followed; a
+/// root that does not exist is skipped) and says which files hold each needle, as UTF-8 or as
+/// UTF-16LE.
+pub fn scan(roots: &[PathBuf], needles: &[&str]) -> Scan {
+    let forms: Vec<[Vec<u8>; 2]> = needles
+        .iter()
+        .map(|n| [n.as_bytes().to_vec(), utf16le(n)])
+        .collect();
+    let mut out = Scan {
+        hits: vec![Vec::new(); needles.len()],
+        ..Scan::default()
+    };
+    let mut stack: Vec<PathBuf> = roots.to_vec();
+    while let Some(path) = stack.pop() {
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(&path) {
+                stack.extend(entries.filter_map(|e| e.ok().map(|e| e.path())));
+            }
+            continue;
+        }
+        if !meta.is_file() {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        out.files += 1;
+        out.bytes = out
+            .bytes
+            .saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+        for (i, [utf8, utf16]) in forms.iter().enumerate() {
+            if (contains(&bytes, utf8) || contains(&bytes, utf16))
+                && let Some(list) = out.hits.get_mut(i)
+            {
+                list.push(path.clone());
+            }
+        }
+    }
+    for list in &mut out.hits {
+        list.sort();
+    }
+    out
+}
+
+// ---- the run --------------------------------------------------------------------------------
+
+/// The app and the things the run must clean up, whatever happens.
+struct Live {
+    world: BenchWorld,
+    keep_world: bool,
+    pid: Option<i32>,
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        if let Some(pid) = self.pid.take() {
+            super::stop(pid, Duration::from_secs(10));
+        }
+        if self.keep_world {
+            eprintln!(
+                "bench: --keep-world: {} left in place",
+                self.world.profile.display()
+            );
+            return;
+        }
+        for problem in self.world.remove() {
+            eprintln!("bench: cleanup: {problem}");
+        }
+    }
+}
+
+/// `cargo xtask bench demo-local`.
+pub fn main(root: &Path, opts: &Options) -> ExitCode {
+    let report = run(root, opts);
+    let out = super::bench_dir(root).map(|d| d.join("demo-local.json"));
+    let text =
+        serde_json::to_string_pretty(&report).unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}"));
+    match out {
+        Ok(path) => match std::fs::write(&path, format!("{text}\n")) {
+            Ok(()) => eprintln!("bench: wrote {}", path.display()),
+            Err(e) => eprintln!("bench: {}: {e}", path.display()),
+        },
+        Err(e) => eprintln!("bench: {e}"),
+    }
+    print_summary(&report);
+    if report.pass {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+fn print_summary(r: &Report) {
+    println!("demo-local ({}, window {}):", r.world, r.window);
+    for c in r.prechecks.iter().chain(&r.checks) {
+        println!(
+            "  [{}] {} {}: {}",
+            if c.pass { "PASS" } else { "FAIL" },
+            c.id,
+            c.name,
+            c.detail
+        );
+    }
+    if let Some(e) = &r.error {
+        println!("  error: {e}");
+    }
+    println!("demo-local: {}", if r.pass { "PASS" } else { "FAIL" });
+}
+
+fn run(root: &Path, opts: &Options) -> Report {
+    let mut report = Report::new("bench-?");
+    if let Err(e) = run_into(root, opts, &mut report) {
+        report.error = Some(e);
+    }
+    report.finish();
+    report
+}
+
+/// `cargo test -p emblem-web-wk --test wk -- --ignored` (R5 ruling).
+fn wk_precheck(root: &Path) -> Check {
+    let mut cmd = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
+    cmd.args([
+        "test",
+        "--locked",
+        "-p",
+        "emblem-web-wk",
+        "--test",
+        "wk",
+        "--",
+        "--ignored",
+    ])
+    .current_dir(root);
+    let result = super::run_status(cmd, "cargo test -p emblem-web-wk --test wk -- --ignored");
+    Check {
+        id: 0,
+        name: "cargo test -p emblem-web-wk --test wk -- --ignored".to_owned(),
+        pass: result.is_ok(),
+        detail: result.err().unwrap_or_else(|| "ok".to_owned()),
+    }
+}
+
+fn run_into(root: &Path, opts: &Options, report: &mut Report) -> Result<(), String> {
+    if !opts.no_build {
+        super::build_release(root)?;
+    }
+    let wk = wk_precheck(root);
+    let wk_ok = wk.pass;
+    report.prechecks.push(wk);
+    if !wk_ok {
+        return Err("the web engine's WindowServer tests failed: the demo does not run".to_owned());
+    }
+    let app = super::assemble_bundle(root)?;
+    let bench = super::bench_dir(root)?;
+    let home = super::home()?;
+    let world = BenchWorld::fresh(&home)?;
+    report.world.clone_from(&world.name);
+    // From here on the world folder is removed whatever happens (unless --keep-world).
+    let mut live = Live {
+        world: world.clone(),
+        keep_world: opts.keep_world,
+        pid: None,
+    };
+    let server = Server::start().map_err(|e| format!("fixture server: {e}"))?;
+    report
+        .notes
+        .push(format!("fixture server on 127.0.0.1:{}", server.port()));
+
+    // The session: 50 fixture tabs, the first selected; each URL carries the restored marker.
+    let restored_marker = super::marker("restored-marker");
+    let tabs: Vec<(SiteUrl, String)> = (0..RESTORED_TABS)
+        .map(|i| {
+            let page = if i % 2 == 0 {
+                fixtures::PAGE_A
+            } else {
+                fixtures::PAGE_B
+            };
+            let url = server.url(&format!("{page}?tab={i}&{restored_marker}"));
+            SiteUrl::parse(&url)
+                .map(|u| (u, format!("Fixture {i}")))
+                .map_err(|e| format!("{url}: {e}"))
+        })
+        .collect::<Result<_, _>>()?;
+    {
+        let store = emblem_store::Store::open(&world.profile).map_err(|e| e.to_string())?;
+        store
+            .seed_session_for_bench(&tabs, 0)
+            .map_err(|e| e.to_string())?;
+        // Dropped here: the app must get the store's lock.
+    }
+
+    let log = bench.join("demo-local-emblem.log");
+    let started = super::launch_app(
+        &app,
+        &world,
+        &[(TEST_SHIELD_EXTRA, fixtures::AD_HOST)],
+        &log,
+    )?;
+    let (launch, mut conn, probe) = super::first_probe(&world, started, Duration::from_secs(60))?;
+    let ms = |d: Option<Duration>| d.and_then(|d| u64::try_from(d.as_millis()).ok());
+    report.numbers.pid_file_ms = ms(launch.pid_file);
+    report.numbers.socket_file_ms = ms(launch.socket_file);
+    let cold = launch.first_probe;
+    let pid = super::wait_pid(&world, Duration::from_secs(5))?;
+    live.pid = Some(pid);
+    report.numbers.app_pid = Some(pid);
+    report.numbers.app_responsible_pid = emblem_sys_mac::proc::responsible_pid(pid).ok();
+    report.notes.push(format!("app stderr: {}", log.display()));
+
+    // 2. cold start
+    let budgets = Budgets::DEFAULT;
+    let cold_ms = u64::try_from(cold.as_millis()).unwrap_or(u64::MAX);
+    report.numbers.cold_start_ms = Some(cold_ms);
+    report.check(
+        2,
+        measure::cold_start_ok(cold_ms, &budgets),
+        format!(
+            "{cold_ms} ms from `open -n -a` to the first window.probe answer (budget {} ms); \
+             the pid file (process up, profile open) at {:?} ms, the socket at {:?} ms",
+            budgets.cold_start_ms, report.numbers.pid_file_ms, report.numbers.socket_file_ms
+        ),
+    );
+
+    // 1. restore
+    restore_check(report, &mut conn, &probe, pid)?;
+
+    // 7, 8. memory and CPU with the 50 restored tabs.
+    std::thread::sleep(SETTLE);
+    let sample = measure::sample(&System, pid, measure::CPU_WINDOW, &mut measure::sleep_wall)?;
+    let own_mb = measure::mb(sample.own_bytes);
+    report.numbers.own_mb = Some(round2(own_mb));
+    report.numbers.total_mb = Some(round2(measure::mb(sample.total_bytes)));
+    report.numbers.idle_cpu_percent = Some(round3(sample.cpu_percent));
+    report.numbers.idle_cpu_total_percent = Some(round3(sample.total_cpu_percent));
+    report.numbers.children.clone_from(&sample.children);
+    report.numbers.footprint_top =
+        footprint_breakdown(pid, &bench.join("demo-local-footprint.txt"));
+    report.check(
+        7,
+        measure::own_within(sample.own_bytes, &budgets),
+        format!(
+            "own {own_mb:.1} MB (budget {} MB), total {:.1} MB with {} helper processes, window {WINDOW}",
+            budgets.own_process_mb,
+            measure::mb(sample.total_bytes),
+            sample.children.len()
+        ),
+    );
+    report.check(
+        8,
+        measure::idle_ok(sample.cpu_percent, &budgets),
+        format!(
+            "{:.3} % of a core over {} ms (app and helpers: {:.3} %)",
+            sample.cpu_percent, sample.window_ms, sample.total_cpu_percent
+        ),
+    );
+
+    // 3. pressure
+    let pressure = pressure_check(report, &mut conn, &server);
+    record(report, 3, pressure);
+    // 4. shield
+    let shield = shield_check(report, &mut conn, &server);
+    record(report, 4, shield);
+    // 6. crash
+    let crash = crash_check(report, &mut conn, &server);
+    record(report, 6, crash);
+    // 5. private, last: it quits the app.
+    let private = private_check(report, conn, &server, &mut live, &home, &restored_marker);
+    record(report, 5, private);
+    drop(live);
+    drop(server);
+    Ok(())
+}
+
+/// `footprint -p <pid>` (macOS's own tool, what the memory numbers are checked against): the
+/// whole output to `out`, and its first category lines.
+fn footprint_breakdown(pid: i32, out: &Path) -> Vec<String> {
+    let Ok(output) = Command::new("/usr/bin/footprint")
+        .args(["-p", &pid.to_string()])
+        .output()
+    else {
+        return vec!["footprint(1) could not run".to_owned()];
+    };
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    let _saved = std::fs::write(out, &text);
+    // The table: a dashed rule, then `<dirty> <clean> <reclaimable> <regions> <category>` lines.
+    text.lines()
+        .skip_while(|l| !l.trim_start().starts_with("---"))
+        .skip(1)
+        .take_while(|l| !l.trim().is_empty() && !l.trim_start().starts_with("---"))
+        .take(8)
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect()
+}
+
+/// Records a check that returned `Ok((pass, detail))`, or failed to run (`Err`).
+fn record(report: &mut Report, id: u8, result: Result<(bool, String), String>) {
+    match result {
+        Ok((pass, detail)) => report.check(id, pass, detail),
+        Err(e) => report.check(id, false, format!("error: {e}")),
+    }
+}
+
+fn round2(x: f64) -> f64 {
+    (x * 100.0).round() / 100.0
+}
+
+fn round3(x: f64) -> f64 {
+    (x * 1000.0).round() / 1000.0
+}
+
+fn restore_check(
+    report: &mut Report,
+    conn: &mut Conn,
+    probe: &Value,
+    pid: i32,
+) -> Result<(), String> {
+    let tabs = super::probe_tabs(probe).len();
+    report.numbers.restored_tabs = Some(tabs);
+    let selected = probe
+        .get("selected")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| format!("no selected tab after restore: {probe}"))?;
+    conn.wait_tab(selected, LOAD)?;
+    // WebKit starts the page's process for the load; give the spare a moment to show too.
+    std::thread::sleep(Duration::from_secs(2));
+    let mem = measure::memory(&System, pid)?;
+    let web = mem.count_named(WEB_CONTENT);
+    report.numbers.web_content_after_restore = Some(web);
+    let responsible_ok = report.numbers.app_responsible_pid == Some(pid);
+    let attributed = web >= 1;
+    let views = super::probe_tabs(&conn.probe()?)
+        .iter()
+        .filter(|t| {
+            t.get("life")
+                .and_then(Value::as_str)
+                .is_some_and(|l| l == "active" || l == "background")
+        })
+        .count();
+    let pass =
+        tabs == RESTORED_TABS && web <= MAX_WEB_CONTENT_AT_RESTORE && attributed && responsible_ok;
+    let mut detail = format!(
+        "{tabs} tabs restored, {views} with a view; {web} {WEB_CONTENT} among {} processes the app \
+         is responsible for ({})",
+        mem.children.len(),
+        mem.children
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    if !attributed {
+        detail.push_str("; ATTRIBUTION FAILED: no WebContent process is attributed to the app");
+    }
+    if !responsible_ok {
+        detail.push_str(&format!(
+            "; the app's responsible pid is {:?}, not itself",
+            report.numbers.app_responsible_pid
+        ));
+    }
+    report.check(1, pass, detail);
+    Ok(())
+}
+
+fn pressure_check(
+    report: &mut Report,
+    conn: &mut Conn,
+    server: &Server,
+) -> Result<(bool, String), String> {
+    let mut ids = Vec::new();
+    for i in 0..3 {
+        let id = conn.open_tab(&server.url(&format!("{}?pressure={i}", fixtures::PAGE_B)))?;
+        conn.wait_tab(id, LOAD)?;
+        ids.push(id);
+    }
+    let before = conn.probe()?;
+    let lives_before: Vec<Option<String>> =
+        ids.iter().map(|id| super::life_of(&before, *id)).collect();
+    let slept = conn.call(
+        "tabs.pressureForTest",
+        json!({ "level": "critical" }),
+        Duration::ZERO,
+    )?;
+    report.numbers.slept = slept
+        .get("slept")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_u64).collect())
+        .unwrap_or_default();
+    let after = conn.probe()?;
+    let lives_after: Vec<Option<String>> =
+        ids.iter().map(|id| super::life_of(&after, *id)).collect();
+    let background_left = super::probe_tabs(&after)
+        .iter()
+        .filter(|t| t.get("life").and_then(Value::as_str) == Some("background"))
+        .count();
+    let all_were_background = lives_before
+        .iter()
+        .all(|l| l.as_deref() == Some("background"));
+    let all_sleeping = lives_after.iter().all(|l| l.as_deref() == Some("sleeping"));
+    // Back to normal for the checks after this one.
+    conn.call(
+        "tabs.pressureForTest",
+        json!({ "level": "normal" }),
+        Duration::ZERO,
+    )?;
+    Ok((
+        all_were_background && all_sleeping && background_left == 0,
+        format!(
+            "bench tabs {ids:?}: {lives_before:?} -> {lives_after:?}; slept {:?}; {background_left} \
+             background views left; probe answered",
+            report.numbers.slept
+        ),
+    ))
+}
+
+fn shield_check(
+    report: &mut Report,
+    conn: &mut Conn,
+    server: &Server,
+) -> Result<(bool, String), String> {
+    let id = conn.open_tab(&server.url(fixtures::AD_PAGE))?;
+    conn.wait_tab(id, LOAD)?;
+    // The page's scripts are fetched during the load; a moment more for a straggler.
+    std::thread::sleep(Duration::from_millis(1500));
+    let page = server.saw_path(fixtures::AD_PAGE);
+    let first = server.saw_path(fixtures::FIRST_PARTY_SCRIPT);
+    let ads = server.count(fixtures::AD_SCRIPT);
+    let control = server.count(fixtures::CONTROL_SCRIPT);
+    report.numbers.ad_script_requests = ads;
+    report.numbers.control_script_requests = control;
+    Ok((
+        page && first && control > 0 && ads == 0,
+        format!(
+            "server saw {}: {page}, {}: {first}, http://{}{}: {control}, http://{}{}: {ads} \
+             (Shield extra list: {})",
+            fixtures::AD_PAGE,
+            fixtures::FIRST_PARTY_SCRIPT,
+            fixtures::CONTROL_HOST,
+            fixtures::CONTROL_SCRIPT,
+            fixtures::AD_HOST,
+            fixtures::AD_SCRIPT,
+            fixtures::AD_HOST
+        ),
+    ))
+}
+
+/// Polls `f` every 100 ms until it is true or `within` has passed.
+fn poll(within: Duration, mut f: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + within;
+    loop {
+        if f() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn crash_check(
+    report: &mut Report,
+    conn: &mut Conn,
+    server: &Server,
+) -> Result<(bool, String), String> {
+    let marker = super::marker("crash");
+    let id = conn.open_tab(&server.url(&format!("{}?{marker}", fixtures::PAGE_A)))?;
+    conn.wait_tab(id, LOAD)?;
+    conn.select(id)?;
+    // A frame for the view to be on screen.
+    std::thread::sleep(Duration::from_millis(500));
+    let selected_life = super::life_of(&conn.probe()?, id);
+
+    conn.call("tab.crashForTest", json!({ "id": id }), Duration::ZERO)?;
+    let reloaded = poll(Duration::from_secs(10), || server.count(&marker) >= 2);
+    if reloaded {
+        conn.wait_tab(id, LOAD)?;
+    }
+    let after_first = super::life_of(&conn.probe()?, id);
+
+    conn.call("tab.crashForTest", json!({ "id": id }), Duration::ZERO)?;
+    let mut after_second = None;
+    let crashed = poll(Duration::from_secs(10), || {
+        after_second = conn.probe().ok().and_then(|p| super::life_of(&p, id));
+        after_second.as_deref() == Some("crashed")
+    });
+    // Long enough for a reload loop to show itself.
+    std::thread::sleep(Duration::from_secs(3));
+    let requests = server.count(&marker);
+    report.numbers.crash_page_requests = Some(requests);
+    let window_works = conn.probe().is_ok();
+    let pass = reloaded
+        && after_first.as_deref() == Some("active")
+        && crashed
+        && requests == 2
+        && window_works;
+    Ok((
+        pass,
+        format!(
+            "tab {id} selected ({selected_life:?}); crash 1: reloaded {reloaded}, life {after_first:?}; \
+             crash 2: life {after_second:?}; {requests} requests for the page (1 load + 1 reload \
+             expected); probe answers after: {window_works}"
+        ),
+    ))
+}
+
+fn private_check(
+    report: &mut Report,
+    mut conn: Conn,
+    server: &Server,
+    live: &mut Live,
+    home: &Path,
+    restored_marker: &str,
+) -> Result<(bool, String), String> {
+    let marker = super::marker("private-marker");
+    let opened = conn.call(
+        "tab.new",
+        json!({ "url": server.url(&format!("{}?{marker}", fixtures::PAGE_A)), "private": true }),
+        Duration::ZERO,
+    )?;
+    let id = opened
+        .get("id")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| format!("tab.new answered {opened}"))?;
+    conn.wait_tab(id, LOAD)?;
+    let loaded = server.count(&marker) > 0;
+    // The writer writes at most once a second: let anything it holds reach the disk.
+    std::thread::sleep(Duration::from_millis(2500));
+    drop(conn);
+    let pid = live.pid.take().ok_or("no app to quit")?;
+    let clean = super::stop(pid, Duration::from_secs(10));
+    // Its WebKit processes write their stores as they go; give them a moment to finish.
+    std::thread::sleep(Duration::from_secs(2));
+
+    let world = &live.world;
+    let mut roots = vec![world.profile.clone(), world.webkit_store.clone()];
+    // The bundle's own folders, shared by every world of this bundle id: a hit there is ours too
+    // (the marker is new to this run).
+    let lib = home.join("Library");
+    roots.push(lib.join("Caches").join(BUNDLE_ID));
+    roots.push(lib.join("HTTPStorages").join(BUNDLE_ID));
+    roots.push(
+        lib.join("Saved Application State")
+            .join(format!("{BUNDLE_ID}.savedState")),
+    );
+    let found = scan(&roots, &[&marker, restored_marker]);
+    let shown = |paths: &[PathBuf]| -> Vec<String> {
+        paths.iter().map(|p| p.display().to_string()).collect()
+    };
+    let private_hits = found.hits.first().map(|h| shown(h)).unwrap_or_default();
+    let restored_hits = found.hits.get(1).map(|h| shown(h)).unwrap_or_default();
+    report.numbers.scanned_files = found.files;
+    report.numbers.scanned_bytes = found.bytes;
+    report
+        .numbers
+        .private_marker_files
+        .clone_from(&private_hits);
+    report
+        .numbers
+        .restored_marker_files
+        .clone_from(&restored_hits);
+    let in_profile = restored_hits
+        .iter()
+        .any(|p| Path::new(p).starts_with(&world.profile));
+    Ok((
+        loaded && private_hits.is_empty() && in_profile,
+        format!(
+            "private tab {id} loaded its marker page: {loaded}; quit with SIGTERM (exited on TERM: \
+             {clean}); scanned {} files, {} bytes; private marker in {} files; restored marker in \
+             {} files (in the world folder: {in_profile})",
+            found.files,
+            found.bytes,
+            private_hits.len(),
+            restored_hits.len()
+        ),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scan_finds_marker_in_bytes() {
+        let dir = std::env::temp_dir().join(format!("emblem-bench-scan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("deep/er")).unwrap();
+        let marker = "private-marker-1234abcd";
+        // In the middle of binary bytes, as a redb page would hold it.
+        let mut bytes = vec![0_u8, 159, 146, 150, 255];
+        bytes.extend_from_slice(format!("{{\"url\":\"http://x/?{marker}\"}}").as_bytes());
+        bytes.extend_from_slice(&[0, 1, 2]);
+        std::fs::write(dir.join("deep/er/emblem.redb"), &bytes).unwrap();
+        // UTF-16LE, as some stores keep text.
+        std::fs::write(dir.join("deep/utf16.db"), utf16le("other-marker-99")).unwrap();
+        std::fs::write(dir.join("plain.txt"), b"nothing here").unwrap();
+        // A link is not followed.
+        std::os::unix::fs::symlink(dir.join("deep/er/emblem.redb"), dir.join("link")).unwrap();
+
+        let found = scan(
+            &[dir.clone(), dir.join("missing")],
+            &[marker, "other-marker-99", "absent-marker"],
+        );
+        assert_eq!(found.files, 3);
+        assert_eq!(found.hits[0], [dir.join("deep/er/emblem.redb")]);
+        assert_eq!(found.hits[1], [dir.join("deep/utf16.db")]);
+        assert!(found.hits[2].is_empty());
+        assert!(contains(b"abc", b"bc"));
+        assert!(!contains(b"abc", b""));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    const CANNED: &str = r#"{
+      "command": "demo-local",
+      "world": "bench-42",
+      "window": "1200x800 pt",
+      "budgets": { "own_process_mb": 60, "idle_cpu_below_percent": 0.5, "cold_start_ms": 200 },
+      "prechecks": [ { "id": 0, "name": "wk", "pass": true, "detail": "ok" } ],
+      "numbers": { "app_pid": 42, "cold_start_ms": 180, "own_mb": 55.5, "total_mb": 140.0,
+                   "idle_cpu_percent": 0.01, "restored_tabs": 50, "web_content_after_restore": 1 },
+      "checks": [
+        { "id": 1, "name": "restore", "pass": true, "detail": "" },
+        { "id": 2, "name": "cold", "pass": true, "detail": "" },
+        { "id": 3, "name": "pressure", "pass": true, "detail": "" },
+        { "id": 4, "name": "shield", "pass": true, "detail": "" },
+        { "id": 5, "name": "private", "pass": true, "detail": "" },
+        { "id": 6, "name": "crash", "pass": true, "detail": "" },
+        { "id": 7, "name": "own", "pass": true, "detail": "" },
+        { "id": 8, "name": "cpu", "pass": true, "detail": "" }
+      ],
+      "pass": true,
+      "error": null,
+      "notes": []
+    }"#;
+
+    #[test]
+    fn demo_local_report_shape() {
+        let mut r: Report = serde_json::from_str(CANNED).unwrap();
+        assert_eq!(r.checks.len(), 8);
+        assert_eq!(r.numbers.own_mb, Some(55.5));
+        // Fields the canned report leaves out take their defaults.
+        assert!(r.numbers.children.is_empty());
+        r.finish();
+        assert!(r.pass);
+        // It writes back as the same shape.
+        let again: Report = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
+        assert_eq!(again, r);
+        // One failed check fails the report; a missing one is filled in as failed.
+        r.check(4, false, "ad.js was requested");
+        r.checks.retain(|c| c.id != 8);
+        r.finish();
+        assert!(!r.pass);
+        assert_eq!(
+            r.checks.iter().map(|c| c.id).collect::<Vec<_>>(),
+            [1, 2, 3, 4, 5, 6, 7, 8]
+        );
+        assert!(r.checks[7].detail.starts_with("not run"));
+        // A failed precheck fails it too.
+        let mut r: Report = serde_json::from_str(CANNED).unwrap();
+        r.prechecks[0].pass = false;
+        r.finish();
+        assert!(!r.pass);
+    }
+
+    #[test]
+    fn a_report_over_budget_fails() {
+        // What `run_into` records for the Task 17 numbers: 84 MB own, 1 % CPU, 450 ms.
+        let b = Budgets::DEFAULT;
+        let mut r = Report::new("bench-1");
+        r.prechecks.push(Check {
+            id: 0,
+            name: "wk".into(),
+            pass: true,
+            detail: String::new(),
+        });
+        for (id, _) in CHECKS {
+            r.check(id, true, "");
+        }
+        r.check(7, measure::own_within(84 * measure::MB, &b), "84 MB");
+        r.check(8, measure::idle_ok(1.0, &b), "1 %");
+        r.check(2, measure::cold_start_ok(450, &b), "450 ms");
+        r.finish();
+        assert!(!r.pass);
+        let failed: Vec<u8> = r.checks.iter().filter(|c| !c.pass).map(|c| c.id).collect();
+        assert_eq!(failed, [2, 7, 8]);
+        assert_eq!(r.budgets.own_process_mb, 60);
+        assert!((r.budgets.idle_cpu_below_percent - 0.5).abs() < 1e-12);
+    }
+}

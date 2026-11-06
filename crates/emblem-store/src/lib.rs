@@ -29,8 +29,8 @@ use std::path::{Path, PathBuf};
 
 use emblem_blueprint::Settings;
 use emblem_domain::history::{Entry, HISTORY_CAP};
-use emblem_domain::{History, SessionDoc};
-use emblem_primitives::{Clock, World};
+use emblem_domain::{BrowserState, Event, History, SessionDoc, Tab};
+use emblem_primitives::{Clock, Millis, SiteUrl, World};
 use redb::{Database, ReadableDatabase, ReadableTable};
 
 pub use persisted::{Persisted, Record};
@@ -279,6 +279,50 @@ impl Store {
         Ok(history)
     }
 
+    /// **Bench seam (`cargo xtask bench`), not for the app.** Writes a session of `tabs` (URL and
+    /// title each, in order) with tab `selected` selected, as if a person had opened them and quit.
+    /// It goes the one way a record is made: each tab's `TabOpened` (a user tab, not private) and
+    /// then `TabSelected` are applied to a fresh `BrowserState`, and the session written is the
+    /// `Persisted::from_event` of the last event (R4 holds: nothing private can be in it).
+    /// Replaces any stored session. `selected` past the end selects nothing.
+    #[doc(hidden)]
+    pub fn seed_session_for_bench(
+        &self,
+        tabs: &[(SiteUrl, String)],
+        selected: usize,
+    ) -> Result<(), StoreError> {
+        let mut state = BrowserState::default();
+        let mut last = None;
+        let mut emit = |state: &mut BrowserState, event: Event| {
+            state.apply(&event);
+            if let Some(p) = Persisted::from_event(&event, state) {
+                last = Some(p);
+            }
+        };
+        let mut ids = Vec::with_capacity(tabs.len());
+        for (url, title) in tabs {
+            let id = state.ids.next_tab();
+            let mut tab = Tab::new(id, Millis(0));
+            tab.url = Some(url.clone());
+            tab.title.clone_from(title);
+            emit(&mut state, Event::TabOpened(tab));
+            ids.push(id);
+        }
+        if let Some(id) = ids.get(selected) {
+            emit(
+                &mut state,
+                Event::TabSelected {
+                    id: *id,
+                    at: Millis(0),
+                },
+            );
+        }
+        let Some(record) = last else {
+            return Ok(());
+        };
+        self.write(|tx| tx.put(&record))
+    }
+
     /// Compacts the file: the pages that deleted data left behind are given back. ADR-003: it
     /// runs after every clear, never on a timer. It needs `&mut self`, so no transaction is
     /// open while it runs.
@@ -406,6 +450,34 @@ mod tests {
 
     /// The bound of the timing test, in seconds.
     const TIMING_BOUND_SECS: u64 = 1;
+
+    #[test]
+    fn a_seeded_session_loads_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let tabs: Vec<(SiteUrl, String)> = (0..50)
+            .map(|i| {
+                (
+                    url(&format!("http://127.0.0.1:9/page-a.html?n={i}")),
+                    format!("A {i}"),
+                )
+            })
+            .collect();
+        store.seed_session_for_bench(&tabs, 0).unwrap();
+        let doc = store.load_session(&FakeClock::new(0)).unwrap().unwrap();
+        assert_eq!(doc.tabs.len(), 50);
+        assert_eq!(doc.selected, Some(0));
+        assert_eq!(doc.tabs[7].title, "A 7");
+        assert_eq!(
+            doc.tabs[49].url.as_ref().map(SiteUrl::as_str),
+            Some("http://127.0.0.1:9/page-a.html?n=49")
+        );
+        // Nothing to seed writes nothing.
+        let empty = tempfile::tempdir().unwrap();
+        let store = Store::open(empty.path()).unwrap();
+        store.seed_session_for_bench(&[], 0).unwrap();
+        assert_eq!(store.load_session(&FakeClock::new(0)).unwrap(), None);
+    }
 
     #[test]
     fn long_profile_path_falls_back_to_tmpdir() {

@@ -9,6 +9,9 @@
 //!   it is found with `dlsym` and checked for null; when it is absent the answer is
 //!   `SysError::Unsupported`.
 //! - [`process_name`]: `proc_name` (Task 19 keeps `com.apple.WebKit.WebContent`).
+//! - [`cpu_time_ns`]: the user + system CPU time the process has used, in nanoseconds
+//!   (`proc_pid_rusage` gives it in Mach absolute-time units, which are not nanoseconds on Apple
+//!   silicon; `mach_timebase_info` converts them). Task 19 reads idle CPU as its delta over time.
 //!
 //! A process launched from a shell is responsible to the app that owns the shell (Terminal, an
 //! IDE), and so are its children. Ask [`responsible_pid`] of our own pid first when the app may
@@ -24,8 +27,24 @@ use crate::SysError;
 /// `pid_t responsibility_get_pid_responsible_for_pid(pid_t)` (libsystem, private).
 type ResponsibleFor = unsafe extern "C" fn(libc::pid_t) -> libc::pid_t;
 
-/// The process's physical footprint in bytes (`ri_phys_footprint`).
-pub fn footprint_bytes(pid: i32) -> Result<u64, SysError> {
+/// `kern_return_t mach_timebase_info(mach_timebase_info_t)`'s struct: absolute time × numer /
+/// denom = nanoseconds. (libc's own binding is deprecated in favour of the `mach2` crate.)
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+struct Timebase {
+    numer: u32,
+    denom: u32,
+}
+
+// SAFETY: the libsystem prototype is `kern_return_t mach_timebase_info(mach_timebase_info_t
+// info)`, where `mach_timebase_info_t` points at two `uint32_t`s (numer, denom): `Timebase` is
+// that struct, `#[repr(C)]`, and `kern_return_t` is an `int`.
+unsafe extern "C" {
+    fn mach_timebase_info(info: *mut Timebase) -> c_int;
+}
+
+/// The process's `rusage_info_v4` (`proc_pid_rusage`).
+fn rusage(pid: i32) -> Result<libc::rusage_info_v4, SysError> {
     // SAFETY: `rusage_info_v4` is a plain C struct of integers; all-zero bytes are a valid value.
     let mut info: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
     let buffer = std::ptr::from_mut(&mut info).cast::<libc::rusage_info_t>();
@@ -36,7 +55,41 @@ pub fn footprint_bytes(pid: i32) -> Result<u64, SysError> {
     if status != 0 {
         return Err(SysError::last_os("proc_pid_rusage"));
     }
-    Ok(info.ri_phys_footprint)
+    Ok(info)
+}
+
+/// The process's physical footprint in bytes (`ri_phys_footprint`).
+pub fn footprint_bytes(pid: i32) -> Result<u64, SysError> {
+    Ok(rusage(pid)?.ri_phys_footprint)
+}
+
+/// The Mach timebase (`mach_timebase_info`), read once.
+fn timebase() -> Result<Timebase, SysError> {
+    static TIMEBASE: OnceLock<Option<Timebase>> = OnceLock::new();
+    let found = *TIMEBASE.get_or_init(|| {
+        let mut info = Timebase::default();
+        // SAFETY: `info` is a live, writable `Timebase` (the C struct, see its declaration) for
+        // the whole call; the function only writes the two fields.
+        let status = unsafe { mach_timebase_info(&raw mut info) };
+        (status == 0 && info.denom != 0).then_some(info)
+    });
+    found.ok_or(SysError::Os {
+        call: "mach_timebase_info",
+        errno: 0,
+    })
+}
+
+/// `ticks` of Mach absolute time in nanoseconds under `base` (saturating).
+fn ticks_to_ns(ticks: u64, base: Timebase) -> u64 {
+    let ns = u128::from(ticks) * u128::from(base.numer) / u128::from(base.denom.max(1));
+    u64::try_from(ns).unwrap_or(u64::MAX)
+}
+
+/// The CPU time the process has used so far, user and system together, in nanoseconds.
+pub fn cpu_time_ns(pid: i32) -> Result<u64, SysError> {
+    let info = rusage(pid)?;
+    let ticks = info.ri_user_time.saturating_add(info.ri_system_time);
+    Ok(ticks_to_ns(ticks, timebase()?))
 }
 
 /// The process's short name (`proc_name`), or `None` when there is no such process or it is not
@@ -132,6 +185,36 @@ mod tests {
     #[test]
     fn footprint_of_a_missing_process_is_an_error() {
         assert!(footprint_bytes(i32::MAX).is_err());
+    }
+
+    #[test]
+    fn cpu_time_of_self_grows_with_work() {
+        let before = cpu_time_ns(self_pid()).unwrap();
+        // Burn some CPU: at least ~20 ms of it.
+        let start = std::time::Instant::now();
+        let mut x = 0_u64;
+        while start.elapsed() < std::time::Duration::from_millis(50) {
+            x = std::hint::black_box(x.wrapping_mul(31).wrapping_add(7));
+        }
+        let after = cpu_time_ns(self_pid()).unwrap();
+        let used = after - before;
+        // Nanoseconds, not ticks: 50 ms of wall time spinning is 20 ms to 1 s of CPU.
+        assert!(
+            (20_000_000..1_000_000_000).contains(&used),
+            "used {used} ns"
+        );
+    }
+
+    #[test]
+    fn ticks_convert_by_the_timebase() {
+        let apple_silicon = Timebase {
+            numer: 125,
+            denom: 3,
+        };
+        assert_eq!(ticks_to_ns(24_000_000, apple_silicon), 1_000_000_000);
+        let intel = Timebase { numer: 1, denom: 1 };
+        assert_eq!(ticks_to_ns(42, intel), 42);
+        assert_eq!(ticks_to_ns(u64::MAX, apple_silicon), u64::MAX);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 [package]
 name = "xtask"
-description = "Repo gates: cargo xtask verify (layers, purity, unsafe, tests, commands-complete)."
+description = "Repo gates (cargo xtask verify) and the memory bench (cargo xtask bench)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,10 +14,18 @@ workspace = true
 # The `commands-complete` gate builds the real registry (xtask is Tooling: exempt from `layers`).
 emblem-engine.workspace = true
 emblem-blueprint.workspace = true
+# `cargo xtask bench`: process memory and CPU (sys-mac `proc`), the world's profile folder and
+# socket and the seeded session (store), world names (primitives).
+emblem-sys-mac.workspace = true
+emblem-store.workspace = true
+emblem-primitives.workspace = true
+serde.workspace = true
 serde_json = "1"
+# The name-based UUID of a test world's WebKit data store (as emblem-web-wk `config` makes it), so
+# the bench can scan and remove that store too.
+sha1_smol.workspace = true
 toml = { version = "1", default-features = false, features = ["parse", "display", "serde"] }
 
 [dev-dependencies]
 # Params types of the gate's own test commands.
-serde.workspace = true
 schemars.workspace = true

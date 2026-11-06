@@ -7,6 +7,9 @@
 //!       guard, lint tables), tests (`cargo test --workspace`), commands-complete (every command
 //!       has examples that pass `check_params` and, on the script surface, a place in the bench
 //!       help; every feature flag is off by default and in `Settings`).
+//!   cargo xtask bench <demo-local | demo> [options]
+//!       the memory bench (`bench`): the P2 memory demo on local fixtures (`demo-local`, an
+//!       automated test) or on 50 real sites against Safari and Search (`demo`, manual).
 //!   cargo xtask help
 //!
 //! `xtask/**` is a gate file: never edit it to make a change pass.
@@ -14,6 +17,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
+mod bench;
 mod commands_complete;
 mod layers;
 mod lex;
@@ -28,6 +32,7 @@ usage: cargo xtask <command>
 
 commands:
   verify [--only <gate>]   run the gates: layers, purity, unsafe, tests, commands-complete
+  bench <demo-local|demo>  the memory bench (`cargo xtask bench help`)
   help                     print this text
 
 exit status: 0 all gates pass, 1 a gate failed, 2 bad usage.";
@@ -276,6 +281,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("verify") => run_verify(&repo_root(), args.get(1..).unwrap_or_default()),
+        Some("bench") => bench::run(&repo_root(), args.get(1..).unwrap_or_default()),
         Some(other) => {
             eprintln!("xtask: unknown command `{other}`\n\n{USAGE}");
             ExitCode::from(2)

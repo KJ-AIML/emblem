@@ -11,7 +11,8 @@
 //!    pid file names to the front (`activate_pid`) and exit 0. Any other failure exits 1;
 //! 5. settings, session and history; a part that cannot be read is logged and starts at its
 //!    defaults (nothing is overwritten until a change is written);
-//! 6. the `BrowserState`, with `world_is_test` and `kill_for_test` from the web engine;
+//! 6. the `BrowserState`, with `world_is_test` and `kill_for_test` from the web engine, and in a
+//!    test world the extra Shield domains of `EMBLEM_TEST_SHIELD_EXTRA` (`cargo xtask bench`);
 //! 7. the `Engine`, over `cmds::all()` and the system clock;
 //! 8. `shield.install`, then 9. `session.restore` (one blank tab when there is no session);
 //! 10. the menus and keys; 11. the memory-pressure source; 12. `tabs.tick` every 30 s;
@@ -94,6 +95,17 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// The extra Shield rules of a test world (`EMBLEM_TEST_SHIELD_EXTRA`); none in the real world,
+/// whatever the environment says (R9).
+fn test_shield_extra(world: &World) -> Vec<emblem_domain::shield::Rule> {
+    if !world.is_test() {
+        return Vec::new();
+    }
+    std::env::var(wiring::TEST_SHIELD_EXTRA)
+        .map(|v| wiring::test_shield_extra(&v))
+        .unwrap_or_default()
+}
+
 fn world_name(world: &World) -> &str {
     match world {
         World::Real => "Emblem",
@@ -131,6 +143,7 @@ fn start(world: &World, profile: Profile, cx: &mut App) -> Result<(), String> {
         history,
         world_is_test: world.is_test(),
         kill_for_test: caps.kill_for_test,
+        shield_test_extra: test_shield_extra(world),
         ..BrowserState::default()
     };
     let registry = Registry::build(cmds::all()).map_err(|e| e.to_string())?;

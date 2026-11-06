@@ -5,6 +5,8 @@
 #   cargo xtask verify                                      (layers, purity, unsafe, tests)
 #   cargo deny check licenses bans                          (needs cargo-deny)
 #   scripts/notices.sh --check                              (THIRD_PARTY_NOTICES.md is up to date)
+# and, only with EMBLEM_CI_UI=1 (it needs a logged-in GUI session, so it is not in CI):
+#   cargo xtask bench demo-local                            (the P2 memory demo, ADR-001 §6)
 # The pre-push hook (scripts/git-hooks/pre-push) runs this script. No remote exists yet, so
 # this script and the hook are the gate until the owner adds one.
 set -euo pipefail
@@ -32,4 +34,10 @@ echo "ci-local: cargo deny check licenses bans" >&2
 cargo deny check licenses bans
 echo "ci-local: scripts/notices.sh --check" >&2
 scripts/notices.sh --check
+if [ "${EMBLEM_CI_UI:-}" = "1" ]; then
+  echo "ci-local: cargo xtask bench demo-local (EMBLEM_CI_UI=1)" >&2
+  cargo xtask bench demo-local
+else
+  echo "ci-local: skipping cargo xtask bench demo-local (set EMBLEM_CI_UI=1 in a GUI session)" >&2
+fi
 echo "ci-local: ok" >&2
