@@ -1,0 +1,125 @@
+//! Typed ids and the generator that hands them out.
+//!
+//! An id is a plain `u64` in its own type, so a `TabId` can never be passed where a `WindowId`
+//! is wanted. The field is public: the store and the script surface build ids from stored or
+//! received numbers. `IdGen` is what makes new ones, and it never hands out 0.
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+macro_rules! define_ids {
+    ($($(#[$doc:meta])* $name:ident),+ $(,)?) => {$(
+        $(#[$doc])*
+        #[derive(
+            Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+            JsonSchema,
+        )]
+        #[serde(transparent)]
+        pub struct $name(pub u64);
+    )+};
+}
+
+define_ids! {
+    /// One tab, for as long as the tab exists.
+    TabId,
+    /// One browser window.
+    WindowId,
+    /// One surface a command can come from or an overlay can live on.
+    SurfaceId,
+    /// Pairs a reply with the request that asked for it.
+    ReplyId,
+}
+
+/// Hands out ids. It keeps one counter per id type, and every counter starts at 1, so ids of one
+/// type are strictly increasing and 0 is never issued.
+#[derive(Debug, Clone)]
+pub struct IdGen {
+    tab: u64,
+    window: u64,
+    surface: u64,
+    reply: u64,
+}
+
+/// Returns the counter's value and moves it on. At `u64::MAX` it stops moving instead of
+/// wrapping to 0, which would break "never 0"; 2^64 ids cannot be issued in practice.
+fn bump(counter: &mut u64) -> u64 {
+    let id = *counter;
+    *counter = id.saturating_add(1);
+    id
+}
+
+impl IdGen {
+    /// A generator whose first id of each type is 1.
+    pub fn new() -> Self {
+        Self {
+            tab: 1,
+            window: 1,
+            surface: 1,
+            reply: 1,
+        }
+    }
+
+    pub fn next_tab(&mut self) -> TabId {
+        TabId(bump(&mut self.tab))
+    }
+
+    pub fn next_window(&mut self) -> WindowId {
+        WindowId(bump(&mut self.window))
+    }
+
+    pub fn next_surface(&mut self) -> SurfaceId {
+        SurfaceId(bump(&mut self.surface))
+    }
+
+    pub fn next_reply(&mut self) -> ReplyId {
+        ReplyId(bump(&mut self.reply))
+    }
+}
+
+impl Default for IdGen {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ids_are_monotonic() {
+        let mut g = IdGen::new();
+        let (a, b, c) = (g.next_tab(), g.next_tab(), g.next_tab());
+        assert_eq!((a, b, c), (TabId(1), TabId(2), TabId(3)));
+        assert!(a < b && b < c);
+    }
+
+    #[test]
+    fn each_id_type_has_its_own_counter() {
+        let mut g = IdGen::new();
+        g.next_tab();
+        g.next_tab();
+        assert_eq!(g.next_window(), WindowId(1));
+        assert_eq!(g.next_surface(), SurfaceId(1));
+        assert_eq!(g.next_reply(), ReplyId(1));
+        assert_eq!(g.next_window(), WindowId(2));
+        assert_eq!(g.next_tab(), TabId(3));
+    }
+
+    #[test]
+    fn default_generator_also_starts_at_one() {
+        assert_eq!(IdGen::default().next_tab(), TabId(1));
+    }
+
+    #[test]
+    fn ids_are_bare_numbers_in_serde_and_schema() {
+        use serde::Deserialize;
+        use serde::de::IntoDeserializer;
+        use serde::de::value::Error;
+
+        let tab = TabId::deserialize(IntoDeserializer::<Error>::into_deserializer(7_u64)).unwrap();
+        assert_eq!(tab, TabId(7));
+        let schema = schemars::schema_for!(TabId);
+        assert_eq!(schema.get("type").and_then(|t| t.as_str()), Some("integer"));
+    }
+}

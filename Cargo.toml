@@ -26,6 +26,10 @@ emblem-web-wk = { path = "crates/emblem-web-wk" }
 #   redb: emblem-store only.   gpui: apps/emblem and emblem-sys-mac only.
 #   objc2*: emblem-sys-mac and emblem-web-wk only.   HTTP clients: emblem-net only (P3).
 #   tokio: nowhere in L0-L3.
+serde = { version = "1", features = ["derive"] }
+schemars = "1"
+thiserror = "2"
+url = "2"
 
 # ---- Lints: gate file (CODEOWNERS). Deny centrally; tests are allowed via clippy.toml.
 # emblem-sys-mac and emblem-web-wk (ADR-002) repeat this table with `unsafe_code = "deny"`:

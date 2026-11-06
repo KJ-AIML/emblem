@@ -42,16 +42,59 @@ After you add, remove or upgrade a dependency, regenerate the table and commit t
 
 | Crate | Version | Licences |
 | --- | --- | --- |
+| displaydoc | 0.2.7 | Apache-2.0, MIT |
+| dyn-clone | 1.0.20 | Apache-2.0, MIT |
+| form_urlencoded | 1.2.2 | Apache-2.0, MIT |
+| icu_collections | 2.4.0 | Unicode-3.0 |
+| icu_locale_core | 2.4.0 | Unicode-3.0 |
+| icu_normalizer | 2.4.0 | Unicode-3.0 |
+| icu_normalizer_data | 2.4.0 | Unicode-3.0 |
+| icu_properties | 2.4.0 | Unicode-3.0 |
+| icu_properties_data | 2.4.0 | Unicode-3.0 |
+| icu_provider | 2.4.0 | Unicode-3.0 |
+| idna | 1.1.0 | Apache-2.0, MIT |
+| idna_adapter | 1.2.2 | Apache-2.0, MIT |
 | itoa | 1.0.18 | Apache-2.0, MIT |
+| litemap | 0.8.3 | Unicode-3.0 |
 | memchr | 2.8.3 | MIT, Unlicense |
+| percent-encoding | 2.3.2 | Apache-2.0, MIT |
+| potential_utf | 0.1.6 | Unicode-3.0 |
+| proc-macro2 | 1.0.107 | Apache-2.0, MIT |
+| quote | 1.0.47 | Apache-2.0, MIT |
+| ref-cast | 1.0.27 | Apache-2.0, MIT |
+| ref-cast-impl | 1.0.27 | Apache-2.0, MIT |
+| schemars | 1.2.3 | MIT |
+| schemars_derive | 1.2.3 | MIT |
+| serde | 1.0.229 | Apache-2.0, MIT |
 | serde_core | 1.0.229 | Apache-2.0, MIT |
+| serde_derive | 1.0.229 | Apache-2.0, MIT |
+| serde_derive_internals | 0.30.0 | Apache-2.0, MIT |
 | serde_json | 1.0.154 | Apache-2.0, MIT |
 | serde_spanned | 1.1.2 | Apache-2.0, MIT |
+| smallvec | 1.16.4 | Apache-2.0, MIT |
+| stable_deref_trait | 1.2.1 | Apache-2.0, MIT |
+| syn | 3.0.9 | Apache-2.0, MIT |
+| synstructure | 0.14.0 | MIT |
+| thiserror | 2.0.21 | Apache-2.0, MIT |
+| thiserror-impl | 2.0.21 | Apache-2.0, MIT |
+| tinystr | 0.8.5 | Unicode-3.0 |
 | toml | 1.2.0+spec-1.1.0 | Apache-2.0, MIT |
 | toml_datetime | 1.1.2+spec-1.1.0 | Apache-2.0, MIT |
 | toml_parser | 1.1.5+spec-1.1.0 | Apache-2.0, MIT |
 | toml_writer | 1.2.0+spec-1.1.0 | Apache-2.0, MIT |
+| unicode-ident | 1.0.27 | Apache-2.0, MIT, Unicode-3.0 |
+| url | 2.5.8 | Apache-2.0, MIT |
+| utf8_iter | 1.1.0 | Apache-2.0, MIT |
+| utf_types | 1.0.0 | Apache-2.0, MIT |
 | winnow | 1.0.5 | MIT |
+| writeable | 0.6.4 | Unicode-3.0 |
+| yoke | 0.8.4 | Unicode-3.0 |
+| yoke-derive | 0.8.4 | Unicode-3.0 |
+| zerofrom | 0.1.8 | Unicode-3.0 |
+| zerofrom-derive | 0.1.8 | Unicode-3.0 |
+| zerotrie | 0.2.5 | Unicode-3.0 |
+| zerovec | 0.11.9 | Unicode-3.0 |
+| zerovec-derive | 0.11.7 | Unicode-3.0 |
 | zmij | 1.0.23 | MIT |
 
 <!-- END GENERATED -->
