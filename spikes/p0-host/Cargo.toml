@@ -1,0 +1,22 @@
+[package]
+name = "p0-host"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "P0 spike: a GPUI window hosting WKWebView child views, a child NSPanel overlay, and menu shortcuts"
+
+# Standalone spike. Not a workspace member: the root Cargo.toml (Task 1) excludes spikes/*.
+[workspace]
+
+[dependencies]
+gpui = { git = "https://github.com/zed-industries/zed", rev = "1478fb5e60f8b7852a2b0da32aa3da5cd9bb6954" }
+# runtime_shaders: this machine has the `metal` shim but not the Metal Toolchain component
+# (xcodebuild -downloadComponent MetalToolchain), so shaders compile at launch instead.
+gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "1478fb5e60f8b7852a2b0da32aa3da5cd9bb6954", features = ["font-kit", "runtime_shaders"] }
+raw-window-handle = "0.6"
+objc2 = "0.6"
+objc2-foundation = "0.3.2"
+objc2-app-kit = "0.3.2"
+objc2-web-kit = "0.3.2"
+# Only for the in-app --screenshot mode (CGWindowListCreateImage).
+objc2-core-graphics = "0.3.2"

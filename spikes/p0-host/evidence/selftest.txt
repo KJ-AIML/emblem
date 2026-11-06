@@ -1,0 +1,18 @@
+p0-host pid=39127 window_number=35296 views=1
+env: NSApp.isActive=true window.isKeyWindow=true firstResponder=GPUIView
+PASS  page loaded  (isLoading=false url=https://example.com/ title="Example Domain"; 521 ms after selftest start)
+PASS  web view frame == slot bounds after resize  (window 1000x733 -> 1240x849; gpui view 1240x817; web view x=0 y=0 w=1240 h=777; expected x=0 y=0 w=1240 h=777; slot Some(Bounds { origin: Point { x: 0px, y: 40px }, size: Size { 1240px × 777px } }))
+PASS  panel follows resize (stays 10 pt below field)  (panel x=245 y=641 w=300 h=200; expected x=245 y=641 w=300 h=200; visible=true)
+PASS  panel follows programmatic setFrameOrigin: move  (window moved (+120,-80); panel moved (+120,-80))
+PASS  panel follows setFrame:display: move+resize  (panel x=305 y=481 w=300 h=200; expected x=305 y=481 w=300 h=200)
+PASS  NSMenu item "Focus Field" has key equivalent ⌘L  (keyEquivalent="l" mask=NSEventModifierFlags(1048576))
+PASS  ⌘L via NSApp sendEvent: (page first responder) focuses GPUI field  (before: page first responder=true; after: field focused=true firstResponder=GPUIView; route=["action:FocusField", "gpui-keymap:cmd-l->p0::FocusField"]; page title="Example Domain")
+PASS  ⌘L via NSMenu performKeyEquivalent: (page first responder) focuses GPUI field  (before: page first responder=true; menu handled=true; field focused=true firstResponder=GPUIView; route=["action:FocusField"])
+PASS  typing after ⌘L goes to the GPUI field  (field text "" -> "ab")
+PASS  Tab moves focus to the page, and the page gets keys  (field had focus before Tab=true; firstResponder=NSKVONotifying_EmblemP0PageView field focused=false; page title "Example Domain" -> "key:x::1"; field text "ab")
+PASS  click on the field focuses it (GPUI focus + first responder)  (field focused=true firstResponder=GPUIView)
+PASS  click on the page moves focus to it, and the page gets keys  (firstResponder=NSKVONotifying_EmblemP0PageView field focused=false; page title "key:y::2")
+PASS  unbound ⌘B with the page focused reaches the page  (page title "key:b:meta:3"; route=["gpui-keymap:cmd-b->-"])
+PASS  ⌘L after clicking the page focuses the field again  (field focused=true firstResponder=GPUIView; route=["action:FocusField", "gpui-keymap:cmd-l->p0::FocusField"])
+selftest: 14 passed, 0 failed
+exit=0
