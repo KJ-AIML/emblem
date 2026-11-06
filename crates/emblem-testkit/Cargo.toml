@@ -1,0 +1,11 @@
+[package]
+name = "emblem-testkit"
+description = "Fake engine, fake clock, fake vault, panic hunt. Dev-dependency only."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true

@@ -1,0 +1,8 @@
+# Root clippy config (gate file, CODEOWNERS). The deny lints live in Cargo.toml
+# [workspace.lints.clippy]; tests may unwrap / expect / panic (pattern: talvyn-mesh/clippy.toml).
+# NOTE: a crate-local clippy.toml REPLACES this file for that crate (no merging), so a crate
+# that needs its own repeats these four lines.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-dbg-in-tests = true

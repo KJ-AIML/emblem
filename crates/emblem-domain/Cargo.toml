@@ -1,0 +1,11 @@
+[package]
+name = "emblem-domain"
+description = "Tabs, session, address, shield, history and the rest of the browser's rules. Pure."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true

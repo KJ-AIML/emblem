@@ -1,0 +1,49 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "apps/*", "xtask"]
+# The P0 spike is a standalone Cargo project (its own `[workspace]`), kept as reference.
+exclude = ["spikes/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "LicenseRef-Proprietary"
+
+[workspace.dependencies]
+# internal crates (layers: ADR-001 "Crate tree"). Later tasks add the external ones below.
+emblem-primitives = { path = "crates/emblem-primitives" }
+emblem-blueprint = { path = "crates/emblem-blueprint" }
+emblem-domain = { path = "crates/emblem-domain" }
+emblem-store = { path = "crates/emblem-store" }
+emblem-engine = { path = "crates/emblem-engine" }
+emblem-testkit = { path = "crates/emblem-testkit" }
+emblem-sys-mac = { path = "crates/emblem-sys-mac" }
+emblem-web-wk = { path = "crates/emblem-web-wk" }
+
+# external
+# Restricted dependencies (checked by `cargo xtask verify`, gate `layers`):
+#   redb: emblem-store only.   gpui: apps/emblem and emblem-sys-mac only.
+#   objc2*: emblem-sys-mac and emblem-web-wk only.   HTTP clients: emblem-net only (P3).
+#   tokio: nowhere in L0-L3.
+
+# ---- Lints: gate file (CODEOWNERS). Deny centrally; tests are allowed via clippy.toml.
+# emblem-sys-mac and emblem-web-wk (ADR-002) repeat this table with `unsafe_code = "deny"`:
+# Cargo cannot override a single lint next to `workspace = true`. Keep the three in step.
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+dbg_macro = "deny"
+as_conversions = "deny"
+
+# Never `panic = "abort"`: Engine::execute relies on catch_unwind (R5), and a panic must not
+# take the whole browser down.
+[profile.dev]
+debug = "line-tables-only"

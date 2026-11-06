@@ -1,0 +1,11 @@
+[package]
+name = "emblem"
+description = "The Emblem browser: a GPUI app, views only; every action is Engine::execute."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true

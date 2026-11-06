@@ -1,2 +1,17 @@
+# Rust build output (the workspace's, and the standalone spikes')
 /target
 spikes/*/target
+
+# Coverage / profiling output
+*.profraw
+
+# Local secrets and env files: never commit
+.env
+.env.*
+!.env.example
+
+# Editors / OS
+.DS_Store
+.idea/
+.vscode/
+*.swp

@@ -1,0 +1,11 @@
+[package]
+name = "emblem-engine"
+description = "Command trait, Registry, Engine::execute, surfaces, capabilities, ports."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true

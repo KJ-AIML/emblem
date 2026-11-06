@@ -1,0 +1,11 @@
+[package]
+name = "emblem-bench"
+description = "CLI on the script socket: drives a test world for benches and demos."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true

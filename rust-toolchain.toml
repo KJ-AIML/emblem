@@ -1,0 +1,6 @@
+# Pinned toolchain, copied from talvyn-mesh. Edition 2024 needs >= 1.85; 1.99.0 is the version
+# on the owner's machine on 2026-11-06 [assumption: bump deliberately, with a devlog entry].
+[toolchain]
+channel = "1.99.0"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

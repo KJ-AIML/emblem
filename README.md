@@ -1,0 +1,49 @@
+# Emblem
+
+A desktop web browser written in Rust. GPUI draws the window; pages are shown by the system's own web engine (WKWebView on macOS), hosted as native child views. The aim is a browser that is lighter on CPU and memory than the ones in daily use, with one field, quiet tabs, ads blocked before load and passwords in the keychain.
+
+macOS comes first. Windows (WebView2) and Linux (WPE WebKit) follow behind the same `WebEngine` port.
+
+**Status:** P1 Foundation, scaffold. The workspace builds, but nothing runs yet. The P0 spike (`spikes/p0-host/`) showed that GPUI can host a `WKWebView` with an overlay window and menu shortcuts; its devlog is in `log/devlog/2026-11-06-p0-spike.md`.
+
+## Where to read
+
+- `docs/decisions/ADR-001-emblem-design.md`: the design (intent, features, rules R1-R9, crate tree, build order).
+- `docs/decisions/ADR-002-unsafe-crates.md`: why two crates may hold `unsafe`.
+- `docs/decisions/ADR-003-store-redb.md`: why the store is `redb`.
+- `AGENTS.md`: the rules for working in this repo.
+- `log/devlog/`: one file per piece of work, newest last.
+
+## Build and test
+
+The toolchain is pinned in `rust-toolchain.toml` (Rust 1.99.0, edition 2024); `rustup` installs it on the first `cargo` call. macOS is the only supported platform for now.
+
+```sh
+cargo build --workspace
+cargo test --workspace
+cargo fmt --all
+cargo clippy --workspace --all-targets -- -D warnings
+cargo xtask verify        # the repo's gates; a stub until the gate task lands
+```
+
+The P0 spike is a standalone project, outside the workspace:
+
+```sh
+cd spikes/p0-host
+cargo run -- --selftest
+```
+
+GPUI's shaders compile at launch in the spike because the Metal Toolchain component is not installed on the build machine (`xcodebuild -downloadComponent MetalToolchain` installs it). A release build needs it.
+
+## Layout
+
+```text
+crates/   emblem-primitives, -blueprint, -domain (pure) < -store < -engine < -sys-mac, -web-wk;  emblem-testkit
+apps/     emblem (the GPUI app), emblem-bench (script-socket CLI)
+xtask/    the gates
+spikes/   throwaway experiments, not workspace members
+```
+
+## Licence
+
+Emblem's own code is proprietary (`LicenseRef-Proprietary`). `THIRD_PARTY_NOTICES.md` carries the notices of the code it studies and depends on.

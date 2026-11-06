@@ -1,0 +1,11 @@
+[package]
+name = "emblem-store"
+description = "The only redb user: ProfileTx, migrations, the debounced writer."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true

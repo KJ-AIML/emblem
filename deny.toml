@@ -1,0 +1,34 @@
+# cargo-deny config (gate file, CODEOWNERS). Task 3 runs `cargo deny check licenses bans` in
+# scripts/ci-local.sh and CI. A licence that is not listed in `allow` is denied, so GPL-* and
+# AGPL-* are out; LGPL (WPE WebKit, P8) is linked dynamically and needs its own entry then.
+[licenses]
+allow = [
+  "MIT",
+  "Apache-2.0",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "Unicode-3.0",
+  "Zlib",
+  "MPL-2.0", # Stylo, P9
+]
+confidence-threshold = 0.8
+# No external dependency yet, and later most of the list stays unused on any given day.
+unused-allowed-license = "allow"
+
+# Our own crates are `publish = false` with `LicenseRef-Proprietary`.
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+unused-allowed-source = "allow"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+# GPUI (ADR-001 "GPUI source"): Zed's `gpui`, pinned to a git revision.
+allow-git = ["https://github.com/zed-industries/zed"]

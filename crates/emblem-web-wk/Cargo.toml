@@ -1,0 +1,24 @@
+[package]
+name = "emblem-web-wk"
+description = "WebEngine for macOS: WKWebView, content rule lists, user scripts, extensions. unsafe allowed (ADR-002)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+# ADR-002 (R8): one of the two crates that may hold `unsafe`. Cargo cannot override one lint
+# next to `[lints] workspace = true`, so the workspace tables are repeated here with
+# `unsafe_code = "deny"`. Keep them in step with the root Cargo.toml (gate file).
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+dbg_macro = "deny"
+as_conversions = "deny"
