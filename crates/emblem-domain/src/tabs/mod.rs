@@ -89,6 +89,15 @@ pub struct Tab {
     /// and a restored, new or reopened tab starts with it clear.
     #[serde(default)]
     pub reload_spent: bool,
+    /// The page is loading: a navigation, reload, history move or restore was accepted by the web
+    /// engine, or the page navigated itself (`WebEvent::Committed`), and `LoadFinished` has not
+    /// come yet. `tab.wait` answers at once for a tab that has a view and is not loading, so a
+    /// load that ended before the call is not missed. Only a tab with a view is loading. Runtime
+    /// only, like `reload_spent`: set and cleared by `Event::TabLoading` (and cleared by a
+    /// `TabLife` without a view); the session does not keep it, and a new, restored or reopened
+    /// tab starts with it clear.
+    #[serde(default)]
+    pub loading: bool,
 }
 
 impl Tab {
@@ -107,6 +116,7 @@ impl Tab {
             last_used,
             hold: Hold::default(),
             reload_spent: false,
+            loading: false,
         }
     }
 
@@ -197,6 +207,7 @@ mod tests {
         t.pinned = true;
         t.hold.audio = true;
         t.reload_spent = true;
+        t.loading = true;
         let json = serde_json::to_string(&t).unwrap();
         let back: Tab = serde_json::from_str(&json).unwrap();
         assert_eq!(back, t);

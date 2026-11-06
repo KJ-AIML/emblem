@@ -113,6 +113,20 @@ impl History {
         }
     }
 
+    /// Gives the page `url` is on the title `title`, if the history has the page. `count` and
+    /// `last` stay as they are: a title is not a visit. A blank title is ignored (it would only
+    /// erase one), the title is clipped like `record`'s, and a page that is not in the history is
+    /// not added (only a visit adds one).
+    pub fn retitle(&mut self, url: &SiteUrl, title: &str) {
+        let title = clip_title(title);
+        if title.is_empty() {
+            return;
+        }
+        if let Some(entry) = self.entries.get_mut(&Self::key(url)) {
+            entry.title = title;
+        }
+    }
+
     /// Drops the entry with the lowest `frecency` at `now`, except the page `keep`. Among equal
     /// scores the older visit goes, then the smaller key, so the choice is the same every time.
     fn drop_lowest(&mut self, keep: &str, now: Millis) {
@@ -177,6 +191,36 @@ mod tests {
 
     fn at(ms: usize) -> Millis {
         Millis(u64::try_from(ms).unwrap())
+    }
+
+    #[test]
+    fn retitle_changes_the_title_of_a_known_page_only() {
+        let mut h = History::default();
+        h.record(&url("https://a.com/x"), "", Millis(5));
+        h.record(&url("https://a.com/x"), "", Millis(9));
+        h.retitle(&url("https://a.com/x#frag"), "  Page X  ");
+        let e = h.get(&url("https://a.com/x")).unwrap();
+        // The title is trimmed; the count and the last visit are what the visits made them.
+        assert_eq!(
+            (e.title.as_str(), e.count, e.last),
+            ("Page X", 2, Millis(9))
+        );
+        // A blank title erases nothing.
+        h.retitle(&url("https://a.com/x"), " \t");
+        assert_eq!(h.get(&url("https://a.com/x")).unwrap().title, "Page X");
+        // A page with no entry does not get one: only a visit adds a page.
+        h.retitle(&url("https://a.com/other"), "Other");
+        assert_eq!(h.len(), 1);
+        // The clip of `record` applies.
+        h.retitle(&url("https://a.com/x"), &"é".repeat(400));
+        assert_eq!(
+            h.get(&url("https://a.com/x"))
+                .unwrap()
+                .title
+                .chars()
+                .count(),
+            MAX_TITLE_CHARS
+        );
     }
 
     #[test]

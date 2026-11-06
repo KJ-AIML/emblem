@@ -84,6 +84,8 @@ impl BrowserState {
                     };
                     if !life.has_view() {
                         tab.surface = None;
+                        // No view, no page that could be loading.
+                        tab.loading = false;
                     } else if surface.is_some() {
                         // A new view (`CreateView`, `RestoreView`): a fresh page, so its one
                         // automatic crash reload (R5) is there again.
@@ -102,6 +104,18 @@ impl BrowserState {
             Event::Visited { url, title, at, .. } => {
                 if e.persistence(self) == Persistence::Always {
                     self.history.record(url, title, *at);
+                }
+            }
+            // The title of a page whose visit was recorded when it was committed. Kept out of the
+            // history the same way as the visit (R4).
+            Event::VisitTitled { url, title, .. } => {
+                if e.persistence(self) == Persistence::Always {
+                    self.history.retitle(url, title);
+                }
+            }
+            Event::TabLoading { id, loading } => {
+                if let Some(tab) = self.strip.get_mut(*id) {
+                    tab.loading = *loading && tab.life.has_view();
                 }
             }
             Event::ShieldPaused { host, paused: true } => {
@@ -467,6 +481,98 @@ mod tests {
                 .unwrap()
                 .contains("private-marker")
         );
+    }
+
+    fn titled(tab: u64, u: &str, title: &str) -> Event {
+        Event::VisitTitled {
+            tab: TabId(tab),
+            url: url(u),
+            title: title.to_owned(),
+        }
+    }
+
+    #[test]
+    fn visit_titled_sets_the_title_of_a_recorded_page_and_nothing_else() {
+        let mut st = visit_state();
+        // The page is committed before its title is known: a blank title, then the real one.
+        st.apply(&visited(1, "https://example.com/a", "", 5));
+        st.apply(&titled(1, "https://example.com/a#frag", "Page A"));
+        let e = st.history.get(&url("https://example.com/a")).unwrap();
+        assert_eq!(
+            (e.count, e.last, e.title.as_str()),
+            (1, Millis(5), "Page A")
+        );
+        // A blank title does not erase it; a page that has no entry does not get one.
+        st.apply(&titled(1, "https://example.com/a", "  "));
+        st.apply(&titled(1, "https://example.com/none", "Nope"));
+        assert_eq!(st.history.len(), 1);
+        assert_eq!(
+            st.history.get(&url("https://example.com/a")).unwrap().title,
+            "Page A"
+        );
+    }
+
+    #[test]
+    fn visit_titled_from_a_private_bench_or_unknown_tab_changes_nothing() {
+        let mut st = visit_state();
+        st.apply(&visited(1, "https://example.com/a", "Page A", 5));
+        let before = st.history.clone();
+        for tab in [2, 3, 99] {
+            st.apply(&titled(tab, "https://example.com/a", "Changed"));
+        }
+        assert_eq!(st.history, before);
+    }
+
+    #[test]
+    fn tab_loading_is_set_and_cleared_and_only_a_tab_with_a_view_loads() {
+        let mut st = BrowserState::default();
+        open(&mut st, 1, Life::Record);
+        let loading = |st: &BrowserState| st.strip.get(TabId(1)).unwrap().loading;
+        let set = |st: &mut BrowserState, on| {
+            st.apply(&Event::TabLoading {
+                id: TabId(1),
+                loading: on,
+            });
+        };
+        // No view: nothing loads.
+        set(&mut st, true);
+        assert!(!loading(&st));
+        st.apply(&Event::TabSelected {
+            id: TabId(1),
+            at: Millis(0),
+        });
+        st.apply(&Event::TabLife {
+            id: TabId(1),
+            life: Life::Active,
+            surface: Some(SurfaceId(1)),
+        });
+        set(&mut st, true);
+        assert!(loading(&st));
+        set(&mut st, false);
+        assert!(!loading(&st));
+        // A life with no view clears it (the page is gone).
+        set(&mut st, true);
+        st.apply(&Event::TabLife {
+            id: TabId(1),
+            life: Life::Sleeping,
+            surface: None,
+        });
+        assert!(!loading(&st));
+        // A tab that is not there changes nothing.
+        st.apply(&Event::TabLoading {
+            id: TabId(99),
+            loading: true,
+        });
+        assert_eq!(st.strip.tabs.len(), 1);
+        // A tab closed while loading comes back not loading (`reopen`).
+        st.apply(&Event::TabLife {
+            id: TabId(1),
+            life: Life::Active,
+            surface: Some(SurfaceId(2)),
+        });
+        set(&mut st, true);
+        st.apply(&Event::TabClosed(TabId(1)));
+        assert!(!st.strip.closed[0].tab.loading);
     }
 
     #[test]

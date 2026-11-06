@@ -6,8 +6,8 @@ Task 14 of the P0 to P2 plan. The last engine commands before the macOS adapters
 
 - **`cmds/field.rs`**: `field.focus` (UI, `FocusField`), `field.suggest` (UI + SCRIPT, a `Query`: `rank` over the history and the open tabs, no event, no effect, no network), `field.submit` (UI + SCRIPT, `interpret`, then `navigate_tab` or `open_tab`).
 - **`cmds/shield.rs`**: `shield.pause {host, paused}` (UI: `ShieldPaused` + the new rules) and `shield.install` (INTERNAL, at launch: the rules from `DEFAULT` and the paused hosts).
-- **`cmds/page.rs`**: `page.text {id}`, `page.screenshot {id, path}` and `tab.wait {id, timeout_ms}` (SCRIPT, each `Pending` with a `Timer` on the same reply id).
-- **`tab.webEvent Committed`** also emits `Visited {tab, url, title: <the tab's title now>, at: now}`, except for an `about:` page. Whether the history keeps it was already decided by the tab (`Event::persistence`: private and bench give `Never`).
+- **`cmds/page.rs`**: `page.text {id}`, `page.screenshot {id, name}` and `tab.wait {id, timeout_ms}` (SCRIPT, each `Pending` with a `Timer` on the same reply id).
+- **`tab.webEvent Committed`** also emits `Visited {tab, url, title: "", at: now}`, except for an `about:` page, and `Title` emits `VisitTitled` for the page the tab is on (fix round 1: the first version put the tab's title, which is the previous page's, on the visit). Whether the history keeps them was already decided by the tab (`Event::persistence`: private and bench give `Never`).
 - **`Effect::RemoveRules`** (contract change), handled by `FakeWeb` (`rules_removed`).
 - **Domain (`shield::webkit`)**: `content_rules_hash(json)`, `rule_list_id(&hash)` (`emblem-shield-v1-<first 16 hex>`) and `plain_host` made public.
 - **Fold-ins from the Task 13 review**: `tab.navigate` on an unselected `Sleeping` tab forgets the kept state and becomes a `Record` at the new URL; `World::views_agree()` also asserts `life.has_view() == surface.is_some()` for every tab.
@@ -28,8 +28,8 @@ Task 14 of the P0 to P2 plan. The last engine commands before the macOS adapters
 - `[decided-by-agent]` **Pausing an already paused host still emits `ShieldPaused` and installs again.** It is idempotent and one write; no special case.
 - `[decided-by-agent]` **`page.screenshot` keeps `Wait::Eval(TabId)`; no `Wait::Screenshot`.** The engine already resolves `ScreenshotDone` against `Wait::Eval` and fails it on close and crash, so a new variant would only duplicate that.
 - `[decided-by-agent]` **`page.text`, `page.screenshot` and `tab.wait` act on a private tab only in a test world** (`NotFound` otherwise, "no tab N"), as `window.probe` and `field.suggest` do. R4 says nothing on disk; the script socket is another way a private page's content could leave, and an id is easy to guess. Not in the rulings: easy to relax.
-- `[decided-by-agent]` **`page.screenshot` wants an absolute path with no `..` and no NUL** (`BadParams`): a relative path would depend on the app's working directory.
-- `[decided-by-agent]` **`tab.wait` takes 1 to 600 000 ms** (`BadParams` outside). "Every Pending command has a timeout" would not hold for `u64::MAX`, and 0 would time out at once. A tab with no view may be waited for (it loads when selected). It does not look back, so a load that finished before the call is never seen.
+- `[decided-by-agent]` **`page.screenshot` takes `{id, name}`, a file name only** (fix round 1; first version: an absolute path). See "Fix round 1".
+- `[decided-by-agent]` **`tab.wait` takes 1 to 600 000 ms** (`BadParams` outside). "Every Pending command has a timeout" would not hold for `u64::MAX`, and 0 would time out at once. (Fix round 1: a tab with no view is `Unavailable`, and a tab that has loaded answers at once.)
 - `[decided-by-agent]` **`tab.wait` is in `page.rs`**, with the other two pending commands, not in `tab.rs`.
 - `[decided-by-agent]` **`field.submit` answers `{id, intent}`** (`intent` is `"go"` or `"search"`). Both navigate the selected tab as `tab.navigate` does (`navigate_tab`, shared); from the script surface a new tab is a bench tab that is never selected, as for `tab.new`. Search URLs are not cleaned: they are the engine's own.
 - `[decided-by-agent]` **`field.suggest` answers lines tagged `type`** (`url`, `openTab`, `search`), a wire type in the engine (`SuggestionLine`), since the domain's `Suggestion` has no `Serialize` and the domain has no `schemars`. A tab with no URL yet is not offered. Bench tabs are offered; only private tabs are hidden.
@@ -37,8 +37,35 @@ Task 14 of the P0 to P2 plan. The last engine commands before the macOS adapters
 
 ## Still open
 
-- **Stale title in the history.** `Committed` comes before the page's own `Title`, so the first visit to a page is recorded with the title of the page the tab was on before (as the ruling says: "the tab's current title"). A revisit takes the then-current title (`History::record` keeps a title unless it is blank), so it corrects itself, but the first entry can be wrong, and a page that is visited once keeps it. A fix needs a domain event that sets the title of an existing entry (or recording on `Title`), so it is Task 17 or later.
-- **`tab.wait` race.** A script that navigates and then waits can miss a `LoadFinished` that arrives in between. A flag on the tab (`loading`) would make the wait answer at once for a loaded page; not in this task.
+- (Closed in fix round 1: the history titles and the `tab.wait` race.)
 - **Task 16 (`emblem-web-wk`)**: handle `Effect::RemoveRules` (remove the installed list, nothing if none), and `Effect::InstallRules` with `shield::rule_list_id(&hash)` as the identifier. Compile only when that identifier is new, and remove the older lists.
 - **Task 17 (app)**: run `shield.install {}` once at launch (after `session.restore`), and deliver `WebEvent::TimerFired {reply}` for each `Effect::Timer`. A `Timer` that outlives its reply fires a no-op.
 - The `page.*` timeout is 10 s, and not a setting.
+
+## Fix round 1 (review): history titles, the loading bit, scoped screenshots, the script private-tab guard
+
+The review found a bug and four rulings. All five are fixed; the tests were written first (15 of 76 failed before, 76 of 76 after).
+
+- **History titles were shifted by one page.** `Committed` came before the page's own `Title`, so the visit took the title of the page before it: with pages A, B and C, B's entry became "Page A", and a revisit did not fix it (it kept the title it had been given). Now:
+  - `Committed` emits `Visited` with a blank title (`History::record` keeps the title an entry has when the new one is blank);
+  - `Title` emits `Event::VisitTitled {tab, url, title}` for the page the tab is on now (not for `about:`, not for a blank title), which `History::retitle` applies to an existing entry only: `count` and `last` stay, a blank title is ignored, the clip of `record` applies;
+  - `VisitTitled` takes its persistence from the tab like `Visited` (R4), and `Persisted::from_event` turns it into `Record::Visit` from the state's entry.
+  - Test `history_titles_follow_their_page`: commit A, B and C with their titles, go back to B while the tab still shows C's title: B is "Page B" with count 2. The R4 test (`visit_recorded_for_normal_tab_only`) also checks that a private and a bench page's title is on no disk.
+- **`tab.wait` race.** `Tab::loading` (runtime only, not in `SessionDoc`, cleared by `Strip::close`) and `Event::TabLoading {id, loading}` (persistence `Never`, no record).
+  - **Set** by the engine when the web engine accepts an effect that starts a load (`Navigate`, `Reload`, `Back`, `Forward`, `CreateView` with a URL, `RestoreView`: `starts_load` in `engine.rs`), after the `TabLife` of a new view; and by `tab.webEvent Committed` (a page that navigates itself).
+  - **Cleared** by `LoadFinished`, by a crash (before the automatic reload, which is a new load if accepted), and by any `TabLife` without a view. `BrowserState::apply` keeps it false for a tab with no view.
+  - `[decided-by-agent]` The engine sets it, not each command: one rule for every path to those effects (a wake by `tab.select`, `tab.close`, `tab.reopen`, `session.restore`, `tab.navigate`, `field.submit`), and a request the web engine refuses is not a load.
+  - `tab.wait` answers `Ready` at once, with no wait and no `Timer`, for a tab that has a view and is not loading; `Unavailable` for a tab with no view (it had stayed Pending: a spec deviation); otherwise Pending with the `Timer` as before.
+- **Screenshots write only where the world says.** `page.screenshot {id, name}`: `name` is `[A-Za-z0-9._-]{1,64}`, ends in `.png`, does not start with a dot (`BadParams` otherwise), and `Effect::Screenshot` is `{tab, name, reply}`. The effect's doc says what Task 16 enforces: the web engine writes `<world folder>/screenshots/<name>`, creates the folder, opens with `O_NOFOLLOW`, regular files only. `emblem-bench` (Task 18) copies the file where the person asks. The absolute-path check is gone.
+- **A script cannot reach a private tab by being "the selected tab" (R4).** On the script surface of a real world:
+  - `target()` (every command without an id) treats a private selected tab as none: `NotFound` ("no tab is selected");
+  - `field.submit` does the same and opens a bench tab instead; `private: true` is `Unavailable`, "private tabs are not scriptable here";
+  - `hidden_from_script` and `script_on_real_world` in `cmds/mod.rs` are the one rule; `page.*` use it too.
+  - `[decided-by-agent]` A private tab named by `id` is still found by `target()` (`tab.close {id}`, `tab.navigate {id}`, `tab.select {id}`): the ruling is about the selected tab. `page.*` and `tab.wait` hide it by id as before.
+- Minor: the "pausing twice" step now checks the set of hosts, the one ignore rule, the saved settings and the install count.
+
+Numbers: 76 integration tests in `tests/cmds.rs` (9 new, 7 rewritten), 6 new domain tests (`retitle`, `VisitTitled`, `TabLoading`, `Strip::close`), 2 new store tests; the on-disk R4 test in `emblem-store` now also sends `VisitTitled` and `TabLoading` for a private tab. `FakeWeb` is unchanged. `scripts/ci-local.sh`: exit 0, 627 tests. 22 mutations of the new code were each caught: the tab's title on the visit, no `VisitTitled`, `retitle` taking a blank title, `LoadFinished` not clearing, `tab.wait` ignoring the bit or the view, the engine not marking a load (or marking a blank `CreateView`), `Committed` not marking, a crash keeping the bit, a no-view tab loading, four name rules (slash, leading dot, `.png`, 65 characters), `target()` and `field.submit` not hiding the selected private tab, `private: true` allowed, and the guard ignoring the test world or the surface.
+
+Still open:
+- **Task 16**: the web engine must end every load it starts with `LoadFinished` (or `ContentCrashed`), including a `Back`/`Forward` that goes nowhere and a load that fails; otherwise the tab stays `loading` and `tab.wait` waits for its timeout. It must also implement the screenshot rule above.
+- A script may still name a private tab by `id` in `tab.close`, `tab.navigate`, `tab.select`..., and `tab.select*` answers the id it selected, so a script can learn a private tab's id. The probe hides it. Closing this means `target()` hiding private tabs by id too; not ruled.

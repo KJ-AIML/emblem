@@ -168,6 +168,15 @@ impl Engine {
                 title: title.to_owned(),
                 at: Millis(at),
             },
+            Event::VisitTitled {
+                tab,
+                url: url(page)?,
+                title: title.to_owned(),
+            },
+            Event::TabLoading {
+                id: tab,
+                loading: true,
+            },
             Event::TabClosed(tab),
         ];
         for event in events {

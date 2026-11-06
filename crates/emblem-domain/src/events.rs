@@ -62,6 +62,14 @@ pub enum Event {
         title: String,
         at: Millis,
     },
+    /// The tab `tab`'s page, at `url`, has the title `title`: it goes on the page's history entry
+    /// (`History::retitle`), which a `Visited` made when the page was committed, before its title
+    /// was known. It names the tab so `persistence` can tell a private page from the others.
+    VisitTitled {
+        tab: TabId,
+        url: SiteUrl,
+        title: String,
+    },
     ShieldPaused {
         host: String,
         paused: bool,
@@ -73,12 +81,18 @@ pub enum Event {
     /// R5: the tab's page crashed on screen and the engine spent its one automatic reload on the
     /// view it has (`Tab::reload_spent`). Runtime only, so never written.
     TabCrashReloaded(TabId),
+    /// The tab's page started or finished loading (`Tab::loading`; only a tab with a view is
+    /// loading). Runtime only, so never written.
+    TabLoading {
+        id: TabId,
+        loading: bool,
+    },
 }
 
 impl Event {
     /// Whether the store may write this event (R4). An event about a tab takes the answer from
-    /// that tab; `SettingsChanged` and `ShieldPaused` are `Always`; `PressureChanged` and
-    /// `TabCrashReloaded` are `Never` (they belong to this run). An event about a tab the
+    /// that tab; `SettingsChanged` and `ShieldPaused` are `Always`; `PressureChanged`,
+    /// `TabCrashReloaded` and `TabLoading` are `Never` (they belong to this run). An event about a tab the
     /// state does not know is `Never`, so a mistake can only lose a write, not leak a private
     /// tab.
     ///
@@ -94,7 +108,9 @@ impl Event {
         match self {
             Event::TabOpened(tab) => tab.persistence(),
             Event::SettingsChanged(_) | Event::ShieldPaused { .. } => Persistence::Always,
-            Event::PressureChanged(_) | Event::TabCrashReloaded(_) => Persistence::Never,
+            Event::PressureChanged(_) | Event::TabCrashReloaded(_) | Event::TabLoading { .. } => {
+                Persistence::Never
+            }
             Event::TabClosed(id)
             | Event::TabSelected { id, .. }
             | Event::TabMoved { id, .. }
@@ -103,7 +119,8 @@ impl Event {
             | Event::TabTitle { id, .. }
             | Event::TabLife { id, .. }
             | Event::TabHold { id, .. }
-            | Event::Visited { tab: id, .. } => of_tab(id),
+            | Event::Visited { tab: id, .. }
+            | Event::VisitTitled { tab: id, .. } => of_tab(id),
         }
     }
 }
@@ -156,6 +173,11 @@ mod tests {
                 url: url("https://example.com/"),
                 title: "t".to_owned(),
                 at: Millis(5),
+            },
+            Event::VisitTitled {
+                tab: id,
+                url: url("https://example.com/"),
+                title: "t".to_owned(),
             },
         ]
     }
@@ -228,6 +250,37 @@ mod tests {
     }
 
     #[test]
+    fn tab_loading_is_never_even_for_a_user_tab() {
+        let st = state();
+        for id in [1, 2, 3, 99] {
+            for loading in [true, false] {
+                assert_eq!(
+                    Event::TabLoading {
+                        id: TabId(id),
+                        loading
+                    }
+                    .persistence(&st),
+                    Persistence::Never
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn visit_titled_from_a_private_or_bench_tab_is_never() {
+        let st = state();
+        let titled = |tab: u64| Event::VisitTitled {
+            tab: TabId(tab),
+            url: url("https://private-marker.test/"),
+            title: "secret".to_owned(),
+        };
+        assert_eq!(titled(1).persistence(&st), Persistence::Always);
+        assert_eq!(titled(2).persistence(&st), Persistence::Never);
+        assert_eq!(titled(3).persistence(&st), Persistence::Never);
+        assert_eq!(titled(99).persistence(&st), Persistence::Never);
+    }
+
+    #[test]
     fn pressure_changed_is_never() {
         let st = state();
         for p in [Pressure::Normal, Pressure::Warning, Pressure::Critical] {
@@ -274,6 +327,10 @@ mod tests {
             },
             Event::PressureChanged(Pressure::Critical),
             Event::TabCrashReloaded(TabId(4)),
+            Event::TabLoading {
+                id: TabId(4),
+                loading: true,
+            },
         ];
         events.extend(about(4));
         for e in events {

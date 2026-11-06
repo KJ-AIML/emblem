@@ -215,7 +215,7 @@ command! { EvalCmd, "test.eval", Action, Open, Surfaces::SCRIPT, TabParams, (), 
 
 command! { ShotCmd, "test.shot", Action, Open, Surfaces::SCRIPT, TabParams, (), |ctx, p| {
     let reply = ctx.pending(Wait::Eval(p.tab));
-    ctx.effect(Effect::Screenshot { tab: p.tab, path: "/tmp/x.png".into(), reply });
+    ctx.effect(Effect::Screenshot { tab: p.tab, name: "x.png".to_owned(), reply });
     Ok(Outcome::Pending(reply))
 } }
 

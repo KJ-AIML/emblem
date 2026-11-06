@@ -94,6 +94,7 @@ impl Strip {
             kept.surface = None;
             kept.hold = Hold::default();
             kept.reload_spent = false;
+            kept.loading = false;
             self.closed.push(ClosedTab { tab: kept, index });
             if self.closed.len() > CLOSED_CAP {
                 self.closed.remove(0);

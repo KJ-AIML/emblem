@@ -2,11 +2,15 @@
 //! effects, and the engine runs them through the ports (`WebEngine::apply`) after the events
 //! are applied to the state and persisted.
 
-use std::path::PathBuf;
-
 use emblem_primitives::{ReplyId, SiteUrl, TabId};
 
 /// One request to the web engine (or the app). Run in the order the command returned them.
+///
+/// **Loads.** `Navigate`, `Reload`, `Back`, `Forward`, `CreateView` with a URL and `RestoreView`
+/// start a page load. When the web engine accepts one, the engine marks the tab loading
+/// (`Event::TabLoading`, `Tab::loading`), and the web engine must end it: `WebEvent::LoadFinished`
+/// when the page has loaded (also for a load that fails, or a history move that goes nowhere), or
+/// `ContentCrashed`. Until then `tab.wait` waits for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
     /// Make the web view of `tab`, loading `url` when there is one. R1: only the engine does
@@ -59,11 +63,17 @@ pub enum Effect {
         script: String,
         reply: ReplyId,
     },
-    /// Write a picture of the page to `path`; the answer is `WebEvent::ScreenshotDone` with
-    /// `reply`.
+    /// Write a picture of the page to the file `name` and answer `WebEvent::ScreenshotDone` with
+    /// `reply`. `name` is a file name only (`page.screenshot` checks it: 1 to 64 of
+    /// `[A-Za-z0-9._-]`, ending in `.png`, not starting with a dot), never a path. The web engine
+    /// writes it to `<world folder>/screenshots/<name>`: it creates the folder if it is not
+    /// there, opens the file with `O_NOFOLLOW` (a link is refused, not followed), and writes only
+    /// a regular file (it replaces one that is there, and refuses anything else). So a script can
+    /// never make the browser write outside that folder, whatever it sends. The script socket's
+    /// client (`emblem-bench`) copies the file where the person asked.
     Screenshot {
         tab: TabId,
-        path: PathBuf,
+        name: String,
         reply: ReplyId,
     },
     /// Test worlds only: kill the page's content process (`tab.crashForTest`).

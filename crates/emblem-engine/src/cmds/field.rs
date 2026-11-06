@@ -6,12 +6,12 @@
 //! out is the page the person asked for, loaded by their own tab.
 
 use emblem_domain::{Intent, Tab, interpret, rank, strip_click_ids};
-use emblem_primitives::TabId;
+use emblem_primitives::{ErrorCode, TabId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::NoParams;
 use super::tab::{navigate_tab, open_tab};
+use super::{NoParams, hidden_from_script, script_on_real_world};
 use crate::{
     Access, CmdError, Command, CommandSpec, Ctx, Effect, Example, Kind, Outcome, Surface, Surfaces,
     spec,
@@ -191,6 +191,11 @@ pub(crate) struct Submitted {
 /// a new tab when no tab is selected or `private` is true (a new private tab, selected from the
 /// window and a bench tab from a script, as `tab.new` does). Click IDs are taken off a page's URL
 /// (`clean_link`); a search URL is the engine's own. Nothing typed is `BadParams`.
+///
+/// R4: for a script on a real world a private selected tab counts as no tab selected (the page
+/// opens in a bench tab, and the private tab is not touched), and `private: true` is
+/// `Unavailable` ("private tabs are not scriptable here"). A test world and the window have no
+/// such rule.
 pub(crate) struct FieldSubmit;
 
 impl Command for FieldSubmit {
@@ -229,7 +234,7 @@ impl Command for FieldSubmit {
                     text: "   ".to_owned(),
                     private: false,
                 },
-                emblem_primitives::ErrorCode::BadParams,
+                ErrorCode::BadParams,
                 "nothing typed",
             ),
         ]
@@ -237,12 +242,24 @@ impl Command for FieldSubmit {
 
     fn run(ctx: &mut Ctx<'_>, p: SubmitParams) -> Result<Outcome<Submitted>, CmdError> {
         let st = ctx.state();
+        // R4: a script on a real world has no private tabs to type into: it cannot open one, and
+        // a private selected tab is not there for it (the page opens in a bench tab instead).
+        if p.private && script_on_real_world(ctx) {
+            return Err(CmdError::new(
+                ErrorCode::Unavailable,
+                "private tabs are not scriptable here",
+            ));
+        }
         let (url, intent) = match interpret(&p.text, st.settings.search_engine) {
             Intent::Go(url) => (strip_click_ids(&url), SubmitKind::Go),
             Intent::Search { url, .. } => (url, SubmitKind::Search),
             Intent::Empty => return Err(CmdError::bad_params("nothing was typed")),
         };
-        let id = match st.strip.selected_tab() {
+        let selected = st
+            .strip
+            .selected_tab()
+            .filter(|t| !hidden_from_script(ctx, t));
+        let id = match selected {
             Some(tab) if !p.private => {
                 navigate_tab(ctx, tab, url);
                 tab.id

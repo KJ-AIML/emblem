@@ -699,11 +699,16 @@ pub(crate) struct WebEventParams {
 /// `tab.webEvent {event}`, INTERNAL: `Engine::on_web_event` runs it for every `WebEvent`, after
 /// it has resolved the pending replies the event answers (this command resolves none).
 ///
-/// - `Committed {tab, url}`: the tab's URL (`TabNavigated`), and the visit (`Visited`, with the
-///   tab's title as it is now: the page's own title arrives later, in `Title`, so the first visit
-///   to a page carries the title of the page before it). Nothing for an `about:` page. The
-///   history keeps the visit only for a tab that may persist (not private, not bench: R4).
-/// - `Title {tab, title}`: the tab's title (`TabTitle`).
+/// - `Committed {tab, url}`: the tab's URL (`TabNavigated`); the tab is loading (`TabLoading`: a
+///   page that navigates itself is a load, if the tab has a view); and the visit (`Visited`, with
+///   a blank title: the tab's own title is still the one of the page before, and a blank title
+///   keeps the one the page already has). Nothing for the visit of an `about:` page. The history
+///   keeps the visit only for a tab that may persist (not private, not bench: R4).
+/// - `Title {tab, title}`: the tab's title (`TabTitle`), and the title of the page it is on
+///   (`VisitTitled`: sets the title of that page's history entry, never its count or its last
+///   visit; not for an `about:` page, or a blank title).
+/// - `LoadFinished {tab}`: the tab is not loading any more (`TabLoading`). `tab.wait` answers at
+///   once for a tab that has a view and is not loading.
 /// - `ContentCrashed {tab}` (R5: at most one automatic reload per view, never a loop):
 ///   - the selected tab with a view whose reload is not spent (`Tab::reload_spent`): the bit is
 ///     set (`TabCrashReloaded`) and the view reloads (`Reload`). Life and surface stay: the tab
@@ -715,8 +720,11 @@ pub(crate) struct WebEventParams {
 ///     view, and a new view clears the bit: only a person's action gives another reload;
 ///   - a tab without a view (a record, a sleeping or a crashed tab): a late report, nothing
 ///     changes.
-/// - `LoadFinished`, `EvalResult`, `ScreenshotDone`, `TimerFired`: nothing (the engine has
-///   already resolved the waits they answer).
+///
+///   The load the crash interrupted is over (`TabLoading` false); the reload, if the web engine
+///   accepts it, is a new one.
+/// - `EvalResult`, `ScreenshotDone`, `TimerFired`: nothing (the engine has already resolved the
+///   waits they answer).
 ///
 /// An event about a tab that is not there changes nothing.
 pub(crate) struct TabWebEvent;
@@ -758,22 +766,54 @@ impl Command for TabWebEvent {
                         id: tab,
                         url: url.clone(),
                     });
+                    // A page that navigates itself (a link, a redirect) is loading, as for a
+                    // navigation the person asked for.
+                    if t.life.has_view() {
+                        ctx.emit(Event::TabLoading {
+                            id: tab,
+                            loading: true,
+                        });
+                    }
                     // The history hears of it too, except for an `about:` page. Whether it is kept
                     // is the tab's to say (`Event::persistence`: a private or a bench tab's visit
-                    // is neither in the history nor written, R4), so no check here.
-                    if !url.as_str().starts_with("about:") {
+                    // is neither in the history nor written, R4), so no check here. The title is
+                    // blank: the tab's title is still the one of the page before this one, and the
+                    // page's own comes later, in `Title`. A blank title keeps the one a page
+                    // already has (`History::record`).
+                    if !is_about(&url) {
                         ctx.emit(Event::Visited {
                             tab,
                             url,
-                            title: t.title.clone(),
+                            title: String::new(),
                             at: ctx.now(),
                         });
                     }
                 }
             }
             WebEvent::Title { tab, title } => {
-                if strip.get(tab).is_some() {
+                if let Some(t) = strip.get(tab) {
+                    // The title is the one of the page the tab is on now, so it goes on that
+                    // page's history entry (not on an `about:` page, which has none).
+                    if let Some(page) = &t.url
+                        && !is_about(page)
+                        && !title.trim().is_empty()
+                    {
+                        ctx.emit(Event::VisitTitled {
+                            tab,
+                            url: page.clone(),
+                            title: title.clone(),
+                        });
+                    }
                     ctx.emit(Event::TabTitle { id: tab, title });
+                }
+            }
+            WebEvent::LoadFinished { tab } => {
+                // The waits for it were resolved by the engine, before this command.
+                if strip.get(tab).is_some_and(|t| t.loading) {
+                    ctx.emit(Event::TabLoading {
+                        id: tab,
+                        loading: false,
+                    });
                 }
             }
             WebEvent::ContentCrashed { tab } => {
@@ -781,13 +821,17 @@ impl Command for TabWebEvent {
                     on_crash(ctx, t, strip.selected == Some(tab));
                 }
             }
-            WebEvent::LoadFinished { .. }
-            | WebEvent::EvalResult { .. }
+            WebEvent::EvalResult { .. }
             | WebEvent::ScreenshotDone { .. }
             | WebEvent::TimerFired { .. } => {}
         }
         Ok(Outcome::Ready(()))
     }
+}
+
+/// Is `url` an `about:` page (`about:blank`)? They are not in the history.
+fn is_about(url: &SiteUrl) -> bool {
+    url.as_str().starts_with("about:")
 }
 
 /// R5: what a crash of `tab`'s page does (see `TabWebEvent`). `Crashed` always means "no view",
@@ -798,6 +842,14 @@ fn on_crash(ctx: &mut Ctx<'_>, tab: &Tab, selected: bool) {
         // A record, a sleeping or a crashed tab has no view whose page could crash: a late
         // report.
         return;
+    }
+    if tab.loading {
+        // The load the crash interrupted is over. (The reload below, if the web engine accepts
+        // it, is a new one; a view that goes takes the bit with it.)
+        ctx.emit(Event::TabLoading {
+            id: tab.id,
+            loading: false,
+        });
     }
     if selected && !tab.reload_spent {
         // The one automatic reload, on the view it has: the tab stays `Active`, so it goes to

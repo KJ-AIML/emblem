@@ -70,13 +70,15 @@ impl Persisted<Record> {
     /// - A tab event that the session document shows (`TabOpened`, `TabClosed`, `TabSelected`,
     ///   `TabMoved`, `TabPinned`, `TabNavigated`, `TabTitle`) gives `Record::Session`. A private
     ///   tab is not in it (`SessionDoc::capture` leaves it out) even while it is selected.
-    /// - `Visited` gives `Record::Visit` from the history entry of that page; `None` if the
-    ///   history did not keep the page (an `about:` page, a key that is too long).
+    /// - `Visited` and `VisitTitled` give `Record::Visit` from the history entry of that page
+    ///   (after the visit, or after the title was set); `None` if the history does not have the
+    ///   page (an `about:` page, a key that is too long, a title for a page never visited).
     /// - `SettingsChanged` gives `Record::Settings`. So does `ShieldPaused`: the hosts where the
     ///   Shield is paused are part of `Settings`, so pausing is a settings change.
     /// - `TabLife` and `TabHold` give `None`: a session keeps neither (a restored tab is a
-    ///   `Record` with no holds), so there is nothing to write. `PressureChanged` and
-    ///   `TabCrashReloaded` give `None` (their persistence is `Never`: they belong to this run).
+    ///   `Record` with no holds), so there is nothing to write. `PressureChanged`,
+    ///   `TabCrashReloaded` and `TabLoading` give `None` (their persistence is `Never`: they belong
+    ///   to this run).
     pub fn from_event(event: &Event, state: &BrowserState) -> Option<Persisted<Record>> {
         if event.persistence(state) == Persistence::Never {
             return None;
@@ -90,7 +92,7 @@ impl Persisted<Record> {
             | Event::TabPinned { .. }
             | Event::TabNavigated { .. }
             | Event::TabTitle { .. } => Record::Session(SessionDoc::capture(&state.strip)),
-            Event::Visited { url, .. } => Record::Visit {
+            Event::Visited { url, .. } | Event::VisitTitled { url, .. } => Record::Visit {
                 key: History::key(url),
                 entry: state.history.get(url)?.clone(),
             },
@@ -100,7 +102,8 @@ impl Persisted<Record> {
             Event::TabLife { .. }
             | Event::TabHold { .. }
             | Event::PressureChanged(_)
-            | Event::TabCrashReloaded(_) => {
+            | Event::TabCrashReloaded(_)
+            | Event::TabLoading { .. } => {
                 return None;
             }
         };
@@ -435,6 +438,65 @@ mod tests {
         // credentials are gone from the key and from the URL.
         expect(&second, 2, 20, "Two");
         assert!(!format!("{second:?}").contains("s3cret"));
+    }
+
+    #[test]
+    fn a_title_becomes_the_history_entry_with_its_count_and_last_visit_kept() {
+        let mut b = Browser::new();
+        b.open(1, "https://a.test/", "A", false).unwrap();
+        b.visit(1, "https://example.com/x", "", 10).unwrap();
+        let titled = b
+            .emit(Event::VisitTitled {
+                tab: TabId(1),
+                url: url("https://example.com/x#top"),
+                title: "Page X".to_owned(),
+            })
+            .unwrap();
+        match titled.get() {
+            Record::Visit { key, entry } => {
+                assert_eq!(key, "https://example.com/x");
+                assert_eq!(
+                    (entry.count, entry.last, entry.title.as_str()),
+                    (1, Millis(10), "Page X")
+                );
+            }
+            other => panic!("a visit was expected, got {other:?}"),
+        }
+        // A title for a page the history does not have leaves nothing to write.
+        let none = b.emit(Event::VisitTitled {
+            tab: TabId(1),
+            url: url("https://example.com/never-visited"),
+            title: "Nope".to_owned(),
+        });
+        assert_eq!(none, None);
+        // And a load is never written.
+        assert_eq!(
+            b.emit(Event::TabLoading {
+                id: TabId(1),
+                loading: true
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn a_title_from_a_private_or_bench_tab_has_no_persisted() {
+        let mut b = Browser::new();
+        b.open(1, "https://private-marker.test/", "secret", true);
+        let mut bench = emblem_domain::Tab::new(TabId(2), Millis(0));
+        bench.origin = TabOrigin::Bench;
+        b.emit(Event::TabOpened(bench));
+        for tab in [1, 2] {
+            assert_eq!(
+                b.emit(Event::VisitTitled {
+                    tab: TabId(tab),
+                    url: url("https://private-marker.test/"),
+                    title: "secret".to_owned(),
+                }),
+                None
+            );
+        }
+        assert!(b.state.history.is_empty());
     }
 
     #[test]

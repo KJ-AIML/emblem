@@ -35,7 +35,7 @@ use emblem_primitives::{DisabledReason, ErrorCode, TabId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::{CmdError, CommandSpec, Ctx, Effect};
+use crate::{CmdError, CommandSpec, Ctx, Effect, Surface};
 
 /// Every command of this build, in groups; the order of the groups and of the specs in each is
 /// the order of `Registry::iter`.
@@ -71,7 +71,22 @@ pub(crate) struct OneTab {
     pub id: TabId,
 }
 
-/// The tab `id` names, or the selected one; `NotFound` when there is none.
+/// Is `tab` one a script may not see (R4)? A private tab, on the script surface of a real world:
+/// `window.probe` leaves it out, `field.suggest` does not offer it and the commands below treat it
+/// as not there. A test world shows it (R9), and the window always does.
+pub(crate) fn hidden_from_script(ctx: &Ctx<'_>, tab: &Tab) -> bool {
+    tab.private && script_on_real_world(ctx)
+}
+
+/// Is the call a script's, in a world that is not a test world? There private tabs are out of
+/// its reach (`hidden_from_script`).
+pub(crate) fn script_on_real_world(ctx: &Ctx<'_>) -> bool {
+    ctx.surface() == Surface::Script && !ctx.state().world_is_test
+}
+
+/// The tab `id` names, or the selected one; `NotFound` when there is none. For a script on a real
+/// world a private selected tab is none: a command without an id must not act on it, or say it
+/// exists (`hidden_from_script`). A tab named by `id` is found as it is.
 pub(crate) fn target<'a>(ctx: &Ctx<'a>, id: Option<TabId>) -> Result<&'a Tab, CmdError> {
     let strip = &ctx.state().strip;
     match id {
@@ -80,6 +95,7 @@ pub(crate) fn target<'a>(ctx: &Ctx<'a>, id: Option<TabId>) -> Result<&'a Tab, Cm
             .ok_or_else(|| CmdError::not_found(format!("no tab {}", id.0))),
         None => strip
             .selected_tab()
+            .filter(|t| !hidden_from_script(ctx, t))
             .ok_or_else(|| CmdError::not_found("no tab is selected")),
     }
 }

@@ -23,7 +23,8 @@
 //!    state after that event goes to `Host::persist` (R4: no record for a private tab);
 //! 8. the pending replies the command registered are kept;
 //! 9. the effects, in order, through `WebEngine::apply`. The surface a `CreateView` or
-//!    `RestoreView` answers with goes into the tab as one more event, `Event::TabLife`.
+//!    `RestoreView` answers with goes into the tab as one more event, `Event::TabLife`; an effect
+//!    that starts a page load and was accepted marks the tab loading, `Event::TabLoading`.
 //!
 //! What `run` collected (events, effects, pendings, the advanced id generator) is applied only
 //! after it returned `Ok`: on an error or a panic all of it is dropped, so a failed command
@@ -273,11 +274,13 @@ impl Engine {
 
     fn run_effect(&mut self, effect: &Effect, web: &mut dyn WebEngine, host: &mut dyn Host) {
         match guarded("WebEngine::apply", || web.apply(effect)) {
-            Ok(Ok(Some(surface))) => {
-                // The web engine made a view; the tab learns its surface the way the state learns
-                // everything, as an event. A tab that is not selected becomes Background when
-                // the event is applied (selection normalises `Active`).
-                if let Effect::CreateView { tab, .. } | Effect::RestoreView { tab } = effect {
+            Ok(Ok(made)) => {
+                if let Some(surface) = made
+                    && let Effect::CreateView { tab, .. } | Effect::RestoreView { tab } = effect
+                {
+                    // The web engine made a view; the tab learns its surface the way the state
+                    // learns everything, as an event. A tab that is not selected becomes
+                    // Background when the event is applied (selection normalises `Active`).
                     let event = Event::TabLife {
                         id: *tab,
                         life: Life::Active,
@@ -285,8 +288,18 @@ impl Engine {
                     };
                     self.apply_event(&event, host);
                 }
+                // After the view, so the tab has one when it is marked: only a tab with a view
+                // is loading.
+                if let Some(tab) = starts_load(effect) {
+                    self.apply_event(
+                        &Event::TabLoading {
+                            id: tab,
+                            loading: true,
+                        },
+                        host,
+                    );
+                }
             }
-            Ok(Ok(None)) => {}
             Ok(Err(refused)) => self.effect_failed(effect, EngineError::from(refused), host),
             Err(panicked) => self.effect_failed(effect, panicked, host),
         }
@@ -408,6 +421,21 @@ impl Engine {
             self.waits.remove(&reply);
             wait
         })
+    }
+}
+
+/// The tab whose page `effect` starts loading, if it does (see the docs of `Effect`).
+fn starts_load(effect: &Effect) -> Option<TabId> {
+    match effect {
+        Effect::Navigate { tab, .. }
+        | Effect::Reload { tab }
+        | Effect::Back { tab }
+        | Effect::Forward { tab }
+        | Effect::RestoreView { tab }
+        | Effect::CreateView {
+            tab, url: Some(_), ..
+        } => Some(*tab),
+        _ => None,
     }
 }
 

@@ -9,19 +9,17 @@
 //! (`NotFound`, `WebEngine`).
 //!
 //! A tab without a web view has no page to read: `page.text` and `page.screenshot` are
-//! `Unavailable` at once and send nothing. R4: like `window.probe`, they act on a private tab only
-//! in a test world; on a real one it is `NotFound`, so a script cannot read a private page or
-//! learn that one is open.
-
-use std::path::{Component, Path, PathBuf};
+//! `Unavailable` at once and send nothing; so is `tab.wait`, which has no page to wait for. R4:
+//! like `window.probe`, they act on a private tab only in a test world; on a real one it is
+//! `NotFound`, so a script cannot read a private page or learn that one is open.
 
 use emblem_domain::Tab;
 use emblem_primitives::{ErrorCode, TabId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::OneTab;
 use super::tab::require_view;
+use super::{OneTab, hidden_from_script};
 use crate::{
     Access, CmdError, Command, CommandSpec, Ctx, Effect, Example, Kind, Outcome, Surfaces, Wait,
     spec,
@@ -46,12 +44,12 @@ const MAX_WAIT_MS: u64 = 600_000;
 const PAGE_TEXT_SCRIPT: &str = "document.body ? document.body.innerText : ''";
 
 /// The tab `id` names, as a script may see it: a private tab does not exist for a script outside a
-/// test world (R4, as in `window.probe`).
+/// test world (R4, `hidden_from_script`).
 fn script_tab<'a>(ctx: &Ctx<'a>, id: TabId) -> Result<&'a Tab, CmdError> {
     ctx.state()
         .strip
         .get(id)
-        .filter(|t| !t.private || ctx.state().world_is_test)
+        .filter(|t| !hidden_from_script(ctx, t))
         .ok_or_else(|| CmdError::not_found(format!("no tab {}", id.0)))
 }
 
@@ -104,24 +102,39 @@ impl Command for PageText {
 #[serde(deny_unknown_fields)]
 pub(crate) struct ScreenshotParams {
     pub id: TabId,
-    /// Where to write the picture: an absolute path without `..`.
-    pub path: String,
+    /// The file name only: 1 to 64 of `A-Z a-z 0-9 . _ -`, ending in `.png`, not starting with a
+    /// dot.
+    pub name: String,
 }
 
-/// An absolute path with no `..` and no NUL: where the app may be asked to write a picture. (The
-/// path is the caller's, so it is only checked for a shape that means one thing.)
-fn screenshot_path(path: &str) -> Result<PathBuf, CmdError> {
-    let p = Path::new(path);
-    if path.is_empty() || path.contains('\0') || !p.is_absolute() {
-        return Err(CmdError::bad_params("path must be an absolute file path"));
+/// The most characters a screenshot's file name may have.
+const MAX_NAME_LEN: usize = 64;
+
+/// `name` if it is a file name this command may ask the web engine to write: 1 to 64 of
+/// `[A-Za-z0-9._-]`, ending in `.png`, not starting with a dot. No `/`, no `..`, no NUL, nothing
+/// that is a path, so the file lands in the screenshots folder of the world and nowhere else
+/// (`Effect::Screenshot`).
+fn screenshot_name(name: &str) -> Result<&str, CmdError> {
+    let chars_ok = name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    if name.is_empty()
+        || name.len() > MAX_NAME_LEN
+        || !chars_ok
+        || name.starts_with('.')
+        || !name.ends_with(".png")
+    {
+        return Err(CmdError::bad_params(
+            "name must be a file name: 1 to 64 of A-Z a-z 0-9 . _ -, ending in .png, not starting with a dot",
+        ));
     }
-    if p.components().any(|c| matches!(c, Component::ParentDir)) {
-        return Err(CmdError::bad_params("path must not contain `..`"));
-    }
-    Ok(p.to_path_buf())
+    Ok(name)
 }
 
-/// `page.screenshot {id, path}`, SCRIPT: writes a picture of the page to `path`. Answers `null`,
+/// `page.screenshot {id, name}`, SCRIPT: writes a picture of the page to the file `name` in the
+/// screenshots folder of the world (`<world folder>/screenshots/<name>`, which the web engine
+/// makes and writes with `O_NOFOLLOW`: see `Effect::Screenshot`). `name` is a file name only,
+/// never a path, so a script cannot make the browser overwrite a file elsewhere. Answers `null`,
 /// later, when the file is written; `WebEngine` if it could not be, `Timeout` after 10 s.
 /// `Unavailable` for a tab with no view.
 ///
@@ -143,28 +156,28 @@ impl Command for PageScreenshot {
             Example::ok(
                 ScreenshotParams {
                     id: TabId(1),
-                    path: "/tmp/emblem-shot.png".to_owned(),
+                    name: "emblem-shot.png".to_owned(),
                 },
-                "a picture of tab 1",
+                "a picture of tab 1, in the world's screenshots folder",
             ),
             Example::err(
                 ScreenshotParams {
                     id: TabId(1),
-                    path: "shot.png".to_owned(),
+                    name: "../shot.png".to_owned(),
                 },
                 ErrorCode::BadParams,
-                "the path is not absolute",
+                "a file name, not a path",
             ),
         ]
     }
 
     fn run(ctx: &mut Ctx<'_>, p: ScreenshotParams) -> Result<Outcome<()>, CmdError> {
-        let path = screenshot_path(&p.path)?;
+        let name = screenshot_name(&p.name)?.to_owned();
         let tab = require_view(script_tab(ctx, p.id)?)?;
         let reply = ctx.pending(Wait::Eval(tab.id));
         ctx.effect(Effect::Screenshot {
             tab: tab.id,
-            path,
+            name,
             reply,
         });
         ctx.effect(Effect::Timer {
@@ -185,11 +198,14 @@ pub(crate) struct WaitParams {
     pub timeout_ms: u64,
 }
 
-/// `tab.wait {id, timeout_ms}`, SCRIPT: answers `null`, later, when the tab finishes loading
-/// (`WebEvent::LoadFinished`); `Timeout` after `timeout_ms`. A tab that is closed while waited
-/// for is `NotFound`, and one whose page crashes `WebEngine`. A tab with no view yet may be waited
-/// for: it loads when it is selected. It does not look back: a load that finished before the call
-/// is not seen, so call it before the navigation that is waited for has had time to end.
+/// `tab.wait {id, timeout_ms}`, SCRIPT: answers `null` when the tab has finished loading.
+/// - A tab that has a view and is not loading (`Tab::loading`) answers at once, with no wait and
+///   no timer: its load ended before the call, and `LoadFinished` will not come again.
+/// - A tab that is loading answers later, on `WebEvent::LoadFinished`, or `Timeout` after
+///   `timeout_ms`. It is `NotFound` if the tab is closed meanwhile and `WebEngine` if its page
+///   crashes.
+/// - A tab with no view (a record, a sleeping or a crashed tab) has no page to wait for:
+///   `Unavailable` at once, as for `page.text`. Select it first.
 pub(crate) struct TabWait;
 
 impl Command for TabWait {
@@ -207,7 +223,7 @@ impl Command for TabWait {
                     id: TabId(1),
                     timeout_ms: 5_000,
                 },
-                "wait up to 5 s for tab 1 to load",
+                "wait up to 5 s for tab 1 to load (at once if it has)",
             ),
             Example::err(
                 WaitParams {
@@ -234,7 +250,10 @@ impl Command for TabWait {
                 "timeout_ms must be between 1 and {MAX_WAIT_MS}"
             )));
         }
-        let tab = script_tab(ctx, p.id)?;
+        let tab = require_view(script_tab(ctx, p.id)?)?;
+        if !tab.loading {
+            return Ok(Outcome::Ready(()));
+        }
         let reply = ctx.pending(Wait::Loaded(tab.id));
         ctx.effect(Effect::Timer {
             after_ms: p.timeout_ms,
