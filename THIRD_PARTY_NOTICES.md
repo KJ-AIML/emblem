@@ -60,6 +60,8 @@ After you add, remove or upgrade a dependency, regenerate the table and commit t
 | percent-encoding | 2.3.2 | Apache-2.0, MIT |
 | potential_utf | 0.1.6 | Unicode-3.0 |
 | proc-macro2 | 1.0.107 | Apache-2.0, MIT |
+| psl | 2.1.248 | Apache-2.0, MIT |
+| psl-types | 2.0.11 | Apache-2.0, MIT |
 | quote | 1.0.47 | Apache-2.0, MIT |
 | ref-cast | 1.0.27 | Apache-2.0, MIT |
 | ref-cast-impl | 1.0.27 | Apache-2.0, MIT |

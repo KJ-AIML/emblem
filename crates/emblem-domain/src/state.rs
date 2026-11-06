@@ -3,7 +3,9 @@
 use emblem_blueprint::Settings;
 use emblem_primitives::IdGen;
 
+use crate::Persistence;
 use crate::events::Event;
+use crate::history::History;
 use crate::tabs::{Life, Pressure, Strip};
 
 /// The state the engine owns. Commands read it; only `apply` changes it.
@@ -13,6 +15,8 @@ pub struct BrowserState {
     pub settings: Settings,
     pub ids: IdGen,
     pub pressure: Pressure,
+    /// The pages visited. Only a visit from a tab that may persist (R4) is recorded here.
+    pub history: History,
     /// True when the run is in a test world (R9). The app sets it before the engine starts;
     /// the test-only commands read it.
     pub world_is_test: bool,
@@ -28,6 +32,7 @@ impl Default for BrowserState {
             settings: Settings::default(),
             ids: IdGen::new(),
             pressure: Pressure::Normal,
+            history: History::default(),
             world_is_test: false,
             kill_for_test: false,
         }
@@ -89,9 +94,13 @@ impl BrowserState {
                     tab.hold = *hold;
                 }
             }
-            // History joins the state in Task 8 (`BrowserState::history`); until then a visit
-            // changes nothing here. It still carries `Persistence`, so the store can write it.
-            Event::Visited { .. } => {}
+            // A private or bench tab's visit never enters the history, not even in memory (R4):
+            // `history` is what the field suggests from, and what the store writes.
+            Event::Visited { url, title, at, .. } => {
+                if e.persistence(self) == Persistence::Always {
+                    self.history.record(url, title, *at);
+                }
+            }
             Event::ShieldPaused { host, paused: true } => {
                 self.settings.shield_paused_hosts.insert(host.clone());
             }
@@ -394,20 +403,99 @@ mod tests {
         );
     }
 
-    #[test]
-    fn visited_changes_nothing_until_history_exists() {
-        // Task 8 gives `BrowserState` a `History` and this event starts to change it.
+    /// Tab 1 is a user tab, 2 is private, 3 is a bench tab.
+    fn visit_state() -> BrowserState {
         let mut st = BrowserState::default();
         open(&mut st, 1, Life::Record);
+        let mut private = tab(2, Life::Record, 0);
+        private.private = true;
+        st.apply(&Event::TabOpened(private));
+        let mut bench = tab(3, Life::Record, 0);
+        bench.origin = crate::tabs::TabOrigin::Bench;
+        st.apply(&Event::TabOpened(bench));
+        st
+    }
+
+    fn visited(tab: u64, u: &str, title: &str, at: u64) -> Event {
+        Event::Visited {
+            tab: TabId(tab),
+            url: url(u),
+            title: title.to_owned(),
+            at: Millis(at),
+        }
+    }
+
+    #[test]
+    fn visited_from_a_user_tab_is_recorded() {
+        let mut st = visit_state();
         let (strip, settings) = (st.strip.clone(), st.settings.clone());
-        st.apply(&Event::Visited {
-            tab: TabId(1),
-            url: url("https://example.com/"),
-            title: "Example".to_owned(),
-            at: Millis(5),
-        });
+        st.apply(&visited(1, "https://example.com/a#top", "Example", 5));
+        st.apply(&visited(1, "https://example.com/a", "Example 2", 9));
+        // Only the history changes.
         assert_eq!(st.strip, strip);
         assert_eq!(st.settings, settings);
+        assert_eq!(st.history.len(), 1);
+        let e = st.history.get(&url("https://example.com/a")).unwrap();
+        assert_eq!(
+            (e.count, e.last, e.title.as_str()),
+            (2, Millis(9), "Example 2")
+        );
+    }
+
+    #[test]
+    fn visited_from_private_tab_not_recorded() {
+        let mut st = visit_state();
+        st.apply(&visited(2, "https://private-marker.test/", "secret", 5));
+        assert!(st.history.is_empty());
+        assert!(
+            st.history
+                .get(&url("https://private-marker.test/"))
+                .is_none()
+        );
+        // Not in any form: the history serialises to nothing of it.
+        assert!(
+            !serde_json::to_string(&st.history)
+                .unwrap()
+                .contains("private-marker")
+        );
+    }
+
+    #[test]
+    fn visited_from_a_bench_tab_or_an_unknown_tab_is_not_recorded() {
+        let mut st = visit_state();
+        st.apply(&visited(3, "https://bench-marker.test/", "bench", 5));
+        st.apply(&visited(99, "https://ghost-marker.test/", "ghost", 6));
+        assert!(st.history.is_empty());
+    }
+
+    #[test]
+    fn visited_is_judged_by_the_tab_at_the_time() {
+        // A private tab that was closed before its visit arrives is still private.
+        let mut st = visit_state();
+        st.apply(&Event::TabClosed(TabId(2)));
+        st.apply(&visited(2, "https://late-private.test/", "late", 5));
+        assert!(st.history.is_empty());
+        // And a user tab's visit arriving after the tab closed is still recorded.
+        st.apply(&Event::TabClosed(TabId(1)));
+        st.apply(&visited(1, "https://late-user.test/", "late", 6));
+        assert_eq!(st.history.len(), 1);
+    }
+
+    #[test]
+    fn visited_never_records_credentials() {
+        let mut st = visit_state();
+        st.apply(&visited(
+            1,
+            "https://user:s3cret@example.com/",
+            "Example",
+            5,
+        ));
+        assert!(
+            !serde_json::to_string(&st.history)
+                .unwrap()
+                .contains("s3cret")
+        );
+        assert!(!format!("{:?}", st.history).contains("s3cret"));
     }
 
     #[test]

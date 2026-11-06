@@ -31,6 +31,9 @@ schemars = "1"
 thiserror = "2"
 url = "2"
 serde_json = "1"
+# Public suffix list, compiled in (pure Rust, no I/O): the address field asks it whether a typed
+# word ends in a real suffix (emblem-domain `address::interpret`).
+psl = "2"
 
 # ---- Lints: gate file (CODEOWNERS). Deny centrally; tests are allowed via clippy.toml.
 # emblem-sys-mac and emblem-web-wk (ADR-002) repeat this table with `unsafe_code = "deny"`:
