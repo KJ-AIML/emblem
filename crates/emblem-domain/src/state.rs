@@ -1,0 +1,353 @@
+//! `BrowserState`: everything the domain knows right now, and how an `Event` changes it.
+
+use emblem_blueprint::Settings;
+use emblem_primitives::IdGen;
+
+use crate::events::Event;
+use crate::tabs::{Pressure, Strip};
+
+/// The state the engine owns. Commands read it; only `apply` changes it.
+#[derive(Debug, Clone)]
+pub struct BrowserState {
+    pub strip: Strip,
+    pub settings: Settings,
+    pub ids: IdGen,
+    pub pressure: Pressure,
+    /// True when the run is in a test world (R9). The app sets it before the engine starts;
+    /// the test-only commands read it.
+    pub world_is_test: bool,
+    /// True when the web engine can kill a page's process on request. The app sets it before
+    /// the engine starts; `tab.crashForTest` reads it.
+    pub kill_for_test: bool,
+}
+
+impl Default for BrowserState {
+    fn default() -> Self {
+        BrowserState {
+            strip: Strip::default(),
+            settings: Settings::default(),
+            ids: IdGen::new(),
+            pressure: Pressure::Normal,
+            world_is_test: false,
+            kill_for_test: false,
+        }
+    }
+}
+
+impl BrowserState {
+    /// Changes the state as `e` says. An event about a tab that is not there changes nothing.
+    pub fn apply(&mut self, e: &Event) {
+        match e {
+            Event::TabOpened(tab) => {
+                self.strip.insert_after_selected(tab.clone());
+            }
+            Event::TabClosed(id) => {
+                self.strip.close(*id);
+            }
+            Event::TabSelected { id, at } => {
+                let before = self.strip.selected;
+                if self.strip.select(*id) {
+                    if let Some(left) = before {
+                        self.strip.touch(left, *at);
+                    }
+                    self.strip.touch(*id, *at);
+                }
+            }
+            Event::TabMoved { id, to } => self.strip.move_to(*id, *to),
+            Event::TabPinned { id, pinned: true } => self.strip.pin(*id),
+            Event::TabPinned { id, pinned: false } => self.strip.unpin(*id),
+            Event::TabNavigated { id, url } => {
+                if let Some(tab) = self.strip.get_mut(*id) {
+                    tab.url = Some(url.clone());
+                }
+            }
+            Event::TabTitle { id, title } => {
+                if let Some(tab) = self.strip.get_mut(*id) {
+                    tab.title.clone_from(title);
+                }
+            }
+            Event::TabLife { id, life, surface } => {
+                if let Some(tab) = self.strip.get_mut(*id) {
+                    tab.life = *life;
+                    if !life.has_view() {
+                        tab.surface = None;
+                    } else if surface.is_some() {
+                        tab.surface = *surface;
+                    }
+                }
+            }
+            Event::TabHold { id, hold } => {
+                if let Some(tab) = self.strip.get_mut(*id) {
+                    tab.hold = *hold;
+                }
+            }
+            // History joins the state in Task 8 (`BrowserState::history`); until then a visit
+            // changes nothing here. It still carries `Persistence`, so the store can write it.
+            Event::Visited { .. } => {}
+            Event::ShieldPaused { host, paused: true } => {
+                self.settings.shield_paused_hosts.insert(host.clone());
+            }
+            Event::ShieldPaused {
+                host,
+                paused: false,
+            } => {
+                self.settings.shield_paused_hosts.remove(host);
+            }
+            Event::SettingsChanged(settings) => self.settings = settings.clone(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tabs::fixtures::*;
+    use crate::tabs::{Hold, Life, Transition, tick};
+    use emblem_primitives::{Millis, SurfaceId, TabId};
+
+    fn open(st: &mut BrowserState, n: u64, life: Life) {
+        st.apply(&Event::TabOpened(tab(n, life, 0)));
+    }
+
+    fn life(st: &BrowserState, n: u64) -> Life {
+        st.strip.get(TabId(n)).unwrap().life
+    }
+
+    #[test]
+    fn a_new_state_is_empty_with_default_settings() {
+        let st = BrowserState::default();
+        assert!(st.strip.tabs.is_empty());
+        assert_eq!(st.strip.selected, None);
+        assert_eq!(st.settings, Settings::default());
+        assert_eq!(st.pressure, Pressure::Normal);
+        assert!(!st.world_is_test);
+        assert!(!st.kill_for_test);
+        let mut st = st;
+        assert_eq!(st.ids.next_tab(), TabId(1));
+    }
+
+    #[test]
+    fn tab_events_change_the_strip() {
+        let mut st = BrowserState::default();
+        for n in 1..=3 {
+            open(&mut st, n, Life::Record);
+        }
+        assert_eq!(ids(&st.strip), [1, 2, 3]);
+
+        st.apply(&Event::TabSelected {
+            id: TabId(2),
+            at: Millis(10),
+        });
+        assert_eq!(st.strip.selected, Some(TabId(2)));
+
+        // A new tab opens after the selected one.
+        open(&mut st, 4, Life::Record);
+        assert_eq!(ids(&st.strip), [1, 2, 4, 3]);
+
+        st.apply(&Event::TabMoved {
+            id: TabId(4),
+            to: 0,
+        });
+        assert_eq!(ids(&st.strip), [4, 1, 2, 3]);
+
+        st.apply(&Event::TabPinned {
+            id: TabId(3),
+            pinned: true,
+        });
+        assert_eq!(ids(&st.strip), [3, 4, 1, 2]);
+        assert!(st.strip.get(TabId(3)).unwrap().pinned);
+        st.apply(&Event::TabPinned {
+            id: TabId(3),
+            pinned: false,
+        });
+        // An unpinned tab lands first among the unpinned ones.
+        assert_eq!(ids(&st.strip), [3, 4, 1, 2]);
+        assert!(!st.strip.get(TabId(3)).unwrap().pinned);
+
+        st.apply(&Event::TabNavigated {
+            id: TabId(1),
+            url: url("https://example.com/"),
+        });
+        st.apply(&Event::TabTitle {
+            id: TabId(1),
+            title: "Example".to_owned(),
+        });
+        let hold = Hold {
+            audio: true,
+            ..Hold::default()
+        };
+        st.apply(&Event::TabHold { id: TabId(1), hold });
+        let t = st.strip.get(TabId(1)).unwrap();
+        assert_eq!(t.url, Some(url("https://example.com/")));
+        assert_eq!(t.title, "Example");
+        assert_eq!(t.hold, hold);
+
+        st.apply(&Event::TabClosed(TabId(2)));
+        assert_eq!(ids(&st.strip), [3, 4, 1]);
+        // The selected tab was closed: with no tab to its right, the one on its left is selected.
+        assert_eq!(st.strip.selected, Some(TabId(1)));
+    }
+
+    #[test]
+    fn events_about_unknown_tabs_change_nothing() {
+        let mut st = BrowserState::default();
+        open(&mut st, 1, Life::Record);
+        let before = st.strip.clone();
+        let ghost = TabId(99);
+        for e in [
+            Event::TabClosed(ghost),
+            Event::TabSelected {
+                id: ghost,
+                at: Millis(1),
+            },
+            Event::TabMoved { id: ghost, to: 0 },
+            Event::TabPinned {
+                id: ghost,
+                pinned: true,
+            },
+            Event::TabNavigated {
+                id: ghost,
+                url: url("https://a.com/"),
+            },
+            Event::TabTitle {
+                id: ghost,
+                title: "x".to_owned(),
+            },
+            Event::TabLife {
+                id: ghost,
+                life: Life::Active,
+                surface: Some(SurfaceId(1)),
+            },
+            Event::TabHold {
+                id: ghost,
+                hold: Hold::default(),
+            },
+        ] {
+            st.apply(&e);
+            assert_eq!(st.strip, before, "{e:?}");
+        }
+    }
+
+    #[test]
+    fn tab_life_sets_the_life_and_the_surface() {
+        let mut st = BrowserState::default();
+        open(&mut st, 1, Life::Record);
+        let life_event = |life, surface| Event::TabLife {
+            id: TabId(1),
+            life,
+            surface,
+        };
+        st.apply(&life_event(Life::Active, Some(SurfaceId(7))));
+        assert_eq!(life(&st, 1), Life::Active);
+        assert_eq!(st.strip.get(TabId(1)).unwrap().surface, Some(SurfaceId(7)));
+        // Still has a view and no new surface: the surface stays.
+        st.apply(&life_event(Life::Background, None));
+        assert_eq!(life(&st, 1), Life::Background);
+        assert_eq!(st.strip.get(TabId(1)).unwrap().surface, Some(SurfaceId(7)));
+        // No view any more: the surface goes, even if one is named.
+        st.apply(&life_event(Life::Sleeping, Some(SurfaceId(8))));
+        assert_eq!(life(&st, 1), Life::Sleeping);
+        assert_eq!(st.strip.get(TabId(1)).unwrap().surface, None);
+        st.apply(&life_event(
+            Life::Crashed {
+                auto_reloaded: true,
+            },
+            None,
+        ));
+        assert_eq!(
+            life(&st, 1),
+            Life::Crashed {
+                auto_reloaded: true
+            }
+        );
+    }
+
+    #[test]
+    fn selecting_stamps_the_last_use_of_both_tabs() {
+        let mut st = BrowserState::default();
+        open(&mut st, 1, Life::Active);
+        open(&mut st, 2, Life::Background);
+        open(&mut st, 3, Life::Background);
+        st.apply(&Event::TabSelected {
+            id: TabId(1),
+            at: Millis(100),
+        });
+        st.apply(&Event::TabSelected {
+            id: TabId(2),
+            at: Millis(7_200_000),
+        });
+        let used = |n| st.strip.get(TabId(n)).unwrap().last_used;
+        assert_eq!(used(1), Millis(7_200_000));
+        assert_eq!(used(2), Millis(7_200_000));
+        assert_eq!(used(3), Millis(0));
+    }
+
+    #[test]
+    fn a_tab_left_after_two_hours_does_not_sleep_at_once() {
+        // Tab 1 is on screen for two hours; its `last_used` is still the time it was opened.
+        let mut st = BrowserState::default();
+        open(&mut st, 1, Life::Active);
+        open(&mut st, 2, Life::Background);
+        st.apply(&Event::TabSelected {
+            id: TabId(1),
+            at: Millis(0),
+        });
+        let two_hours = Millis(2 * 60 * 60 * 1000);
+        st.apply(&Event::TabSelected {
+            id: TabId(2),
+            at: two_hours,
+        });
+        let soon = Millis(two_hours.0 + 1000);
+        assert_eq!(tick(&st.strip, soon, &st.settings, Pressure::Normal), []);
+        // It sleeps 15 minutes after it was left.
+        let later = Millis(two_hours.0 + 900_000);
+        assert_eq!(
+            tick(&st.strip, later, &st.settings, Pressure::Normal),
+            [Transition::Sleep(TabId(1))]
+        );
+    }
+
+    #[test]
+    fn visited_changes_nothing_until_history_exists() {
+        // Task 8 gives `BrowserState` a `History` and this event starts to change it.
+        let mut st = BrowserState::default();
+        open(&mut st, 1, Life::Record);
+        let (strip, settings) = (st.strip.clone(), st.settings.clone());
+        st.apply(&Event::Visited {
+            tab: TabId(1),
+            url: url("https://example.com/"),
+            title: "Example".to_owned(),
+            at: Millis(5),
+        });
+        assert_eq!(st.strip, strip);
+        assert_eq!(st.settings, settings);
+    }
+
+    #[test]
+    fn shield_pause_and_settings_events_change_the_settings() {
+        let mut st = BrowserState::default();
+        let host = || "ads.example".to_owned();
+        st.apply(&Event::ShieldPaused {
+            host: host(),
+            paused: true,
+        });
+        assert!(st.settings.shield_paused_hosts.contains("ads.example"));
+        st.apply(&Event::ShieldPaused {
+            host: host(),
+            paused: false,
+        });
+        assert!(st.settings.shield_paused_hosts.is_empty());
+        // Unpausing a host that is not paused is fine.
+        st.apply(&Event::ShieldPaused {
+            host: host(),
+            paused: false,
+        });
+
+        let changed = Settings {
+            sleep_after_ms: 1,
+            ..Settings::default()
+        };
+        st.apply(&Event::SettingsChanged(changed.clone()));
+        assert_eq!(st.settings, changed);
+    }
+}

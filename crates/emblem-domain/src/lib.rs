@@ -2,5 +2,18 @@
 //! drop) < session < address (interpret, rank) < shield (lists to IR) < curtain < history <
 //! bookmarks < downloads < vault (offers) < reader < crx < spaces.
 //!
+//! So far: the tab strip and the lifecycle state machine (`tabs`, R1), the events that change
+//! the state (`events`) and the state they change (`state`).
+//!
 //! Layer rules: ADR-001 "Crate tree"; checked by `cargo xtask verify` (layers, purity).
 //! Pure crate: no IO, no wall clock, no threads, no tokio, no redb, no gpui, no objc2.
+
+pub mod events;
+mod persistence;
+pub mod state;
+pub mod tabs;
+
+pub use events::Event;
+pub use persistence::Persistence;
+pub use state::BrowserState;
+pub use tabs::{ClosedTab, Hold, Life, Pressure, Strip, Tab, TabOrigin, Transition};

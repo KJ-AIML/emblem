@@ -9,3 +9,11 @@ publish = false
 
 [lints]
 workspace = true
+
+[dependencies]
+emblem-primitives.workspace = true
+emblem-blueprint.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

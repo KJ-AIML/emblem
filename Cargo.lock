@@ -40,6 +40,12 @@ dependencies = [
 [[package]]
 name = "emblem-domain"
 version = "0.1.0"
+dependencies = [
+ "emblem-blueprint",
+ "emblem-primitives",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "emblem-engine"

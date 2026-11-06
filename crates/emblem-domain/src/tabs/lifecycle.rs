@@ -1,0 +1,469 @@
+//! The lifecycle state machine (R1): which tabs keep a live web view.
+//!
+//! This module only decides. `tick` says which Background tabs should go to sleep, `on_select`
+//! says which tab to wake; the engine does the work (destroying or creating web views, a
+//! snapshot before sleeping) and reports back with `Event::TabLife`. Time comes in as `Millis`;
+//! nothing here reads a clock.
+//!
+//! A tab never sleeps while it is selected, while it has a hold (audio, unsent form text, "keep
+//! awake") or while its host is in `Settings::keep_awake_hosts`. Only a `Background` tab sleeps:
+//! a `Record` or `Crashed` tab has no web view to give up.
+
+use emblem_blueprint::Settings;
+use emblem_primitives::{Millis, TabId};
+use serde::{Deserialize, Serialize};
+
+use super::strip::Strip;
+use super::{Life, Tab};
+
+/// How tight memory is, as the OS reports it (the L5 crate maps the OS signal into this).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Pressure {
+    #[default]
+    Normal,
+    Warning,
+    Critical,
+}
+
+/// A change of life the engine should carry out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transition {
+    /// Destroy the tab's web view (after a snapshot): `Background` to `Sleeping`.
+    Sleep(TabId),
+    /// Give the tab a web view: `Record`, `Sleeping` or `Crashed` to `Active` (or `Background`).
+    Wake(TabId),
+}
+
+impl Transition {
+    /// The tab it concerns.
+    pub fn tab(self) -> TabId {
+        match self {
+            Transition::Sleep(id) | Transition::Wake(id) => id,
+        }
+    }
+
+    /// The life the tab has once the engine has carried this out, given which tab is selected:
+    /// `Sleeping` after a `Sleep`; after a `Wake`, `Active` for the selected tab and
+    /// `Background` for any other.
+    pub fn target_life(self, selected: Option<TabId>) -> Life {
+        match self {
+            Transition::Sleep(_) => Life::Sleeping,
+            Transition::Wake(id) if selected == Some(id) => Life::Active,
+            Transition::Wake(_) => Life::Background,
+        }
+    }
+}
+
+/// The Background tabs to put to sleep now, oldest `last_used` first.
+///
+/// A tab sleeps once `now - last_used` reaches the threshold: `sleep_after_ms` normally,
+/// `pressure_warning_ms` under a memory warning (never more than `sleep_after_ms`), 0 under
+/// critical pressure. If `now` is before `last_used` (the clock went backwards) the tab is left
+/// alone.
+pub fn tick(strip: &Strip, now: Millis, s: &Settings, pressure: Pressure) -> Vec<Transition> {
+    let threshold = threshold_ms(s, pressure);
+    let mut candidates: Vec<&Tab> = strip
+        .tabs
+        .iter()
+        .filter(|t| t.life == Life::Background)
+        .collect();
+    // Oldest first; equal times keep the strip's order (the sort is stable).
+    candidates.sort_by_key(|t| t.last_used);
+    candidates
+        .into_iter()
+        .filter(|t| strip.selected != Some(t.id) && !is_held(t, s))
+        .filter(|t| {
+            // `None` is a clock that went backwards: no reading says the tab is idle.
+            now.0
+                .checked_sub(t.last_used.0)
+                .is_some_and(|idle| idle >= threshold)
+        })
+        .map(|t| Transition::Sleep(t.id))
+        .collect()
+}
+
+/// How long a Background tab may sit unused, in ms, under this pressure.
+fn threshold_ms(s: &Settings, pressure: Pressure) -> u64 {
+    match pressure {
+        Pressure::Normal => s.sleep_after_ms,
+        // A warning shortens the wait; it must never lengthen it.
+        Pressure::Warning => s.pressure_warning_ms.min(s.sleep_after_ms),
+        Pressure::Critical => 0,
+    }
+}
+
+/// Does something keep this tab awake: a hold, or its host being on the keep-awake list?
+fn is_held(tab: &Tab, s: &Settings) -> bool {
+    tab.hold.any()
+        || tab.host().is_some_and(|host| {
+            s.keep_awake_hosts
+                .iter()
+                .any(|kept| kept.eq_ignore_ascii_case(host))
+        })
+}
+
+/// What to do when `next` is selected: wake it if it has no web view and is not just
+/// `Background` or `Active`. Whether `prev` steps back to `Background` is the strip's business
+/// (`Strip::select`), so the answer depends on `next` only; `prev` is there for the caller's
+/// symmetry and for rules that may look at it later.
+pub fn on_select(prev: Option<&Tab>, next: &Tab) -> Vec<Transition> {
+    let _ = prev;
+    match next.life {
+        Life::Record | Life::Sleeping | Life::Crashed { .. } => vec![Transition::Wake(next.id)],
+        Life::Active | Life::Background => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::fixtures::*;
+    use super::*;
+
+    const MIN: u64 = 60_000;
+    const HOUR: u64 = 60 * MIN;
+
+    fn defaults() -> Settings {
+        Settings::default()
+    }
+
+    /// One selected Active tab (id 1) and Background tabs 2.. with the given `last_used` times.
+    fn with_background(last_used: &[u64]) -> Strip {
+        let mut tabs = vec![tab(1, Life::Active, 0)];
+        for (i, lu) in (2..).zip(last_used) {
+            tabs.push(tab(i, Life::Background, *lu));
+        }
+        strip(tabs, Some(1))
+    }
+
+    fn sleeps(ids: &[u64]) -> Vec<Transition> {
+        ids.iter().map(|i| Transition::Sleep(TabId(*i))).collect()
+    }
+
+    #[test]
+    fn fifty_restored_tabs_one_active() {
+        // Restore 50 tabs: all Record, nothing selected, no web view anywhere.
+        let mut s = Strip::default();
+        for i in 1..=50 {
+            assert!(s.insert_after_selected(tab(i, Life::Record, 0)));
+        }
+        assert!(s.tabs.iter().all(|t| t.life == Life::Record));
+        assert!(s.tabs.iter().all(|t| t.surface.is_none()));
+
+        // Select the first tab (key 1). Only that one is woken.
+        let prev = s.selected_tab().cloned();
+        let id = s.select_index(1).unwrap();
+        let moves = on_select(prev.as_ref(), s.get(id).unwrap());
+        assert_eq!(moves, [Transition::Wake(id)]);
+        for m in &moves {
+            let life = m.target_life(s.selected);
+            s.get_mut(m.tab()).unwrap().life = life;
+        }
+
+        let active: Vec<TabId> = s
+            .tabs
+            .iter()
+            .filter(|t| t.life == Life::Active)
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(active, [id]);
+        assert_eq!(s.tabs.iter().filter(|t| t.life == Life::Record).count(), 49);
+
+        // Nothing sleeps or wakes on a tick: the 49 Records have no view to give up.
+        let now = Millis(100 * HOUR);
+        assert_eq!(tick(&s, now, &defaults(), Pressure::Critical), []);
+    }
+
+    #[test]
+    fn switching_keeps_exactly_one_active() {
+        let mut s = Strip::default();
+        for i in 1..=4 {
+            s.insert_after_selected(tab(i, Life::Record, 0));
+        }
+        for n in [1, 3, 2, 3, 4, 1] {
+            let prev = s.selected_tab().cloned();
+            let id = s.select_index(n).unwrap();
+            for m in on_select(prev.as_ref(), s.get(id).unwrap()) {
+                let life = m.target_life(s.selected);
+                s.get_mut(m.tab()).unwrap().life = life;
+            }
+            let active: Vec<TabId> = s
+                .tabs
+                .iter()
+                .filter(|t| t.life == Life::Active)
+                .map(|t| t.id)
+                .collect();
+            assert_eq!(active, [id], "after selecting {n}");
+        }
+        // Tabs 1 to 4 have all been opened once, and only the selected one is Active.
+        assert_eq!(
+            s.tabs.iter().filter(|t| t.life == Life::Background).count(),
+            3
+        );
+    }
+
+    #[test]
+    fn background_sleeps_after_15_min() {
+        let s = with_background(&[0]);
+        assert_eq!(tick(&s, Millis(899_999), &defaults(), Pressure::Normal), []);
+        assert_eq!(
+            tick(&s, Millis(900_000), &defaults(), Pressure::Normal),
+            sleeps(&[2])
+        );
+        assert_eq!(
+            tick(&s, Millis(900_001), &defaults(), Pressure::Normal),
+            sleeps(&[2])
+        );
+        // The timer counts from `last_used`, not from zero.
+        let later = with_background(&[10_000]);
+        assert_eq!(
+            tick(&later, Millis(909_999), &defaults(), Pressure::Normal),
+            []
+        );
+        assert_eq!(
+            tick(&later, Millis(910_000), &defaults(), Pressure::Normal),
+            sleeps(&[2])
+        );
+    }
+
+    #[test]
+    fn the_threshold_follows_settings() {
+        let s = with_background(&[0]);
+        let quick = Settings {
+            sleep_after_ms: 1000,
+            ..defaults()
+        };
+        assert_eq!(tick(&s, Millis(999), &quick, Pressure::Normal), []);
+        assert_eq!(
+            tick(&s, Millis(1000), &quick, Pressure::Normal),
+            sleeps(&[2])
+        );
+    }
+
+    #[test]
+    fn pressure_warning_uses_5_min() {
+        let s = with_background(&[0]);
+        assert_eq!(
+            tick(&s, Millis(299_999), &defaults(), Pressure::Warning),
+            []
+        );
+        assert_eq!(
+            tick(&s, Millis(300_000), &defaults(), Pressure::Warning),
+            sleeps(&[2])
+        );
+        // The same moment is too early without the warning.
+        assert_eq!(tick(&s, Millis(300_000), &defaults(), Pressure::Normal), []);
+    }
+
+    #[test]
+    fn a_warning_never_makes_a_tab_wait_longer_than_normal() {
+        let s = with_background(&[0]);
+        let odd = Settings {
+            sleep_after_ms: 60_000,
+            pressure_warning_ms: 300_000,
+            ..defaults()
+        };
+        assert_eq!(
+            tick(&s, Millis(60_000), &odd, Pressure::Warning),
+            sleeps(&[2])
+        );
+    }
+
+    #[test]
+    fn pressure_critical_sleeps_all_background_now() {
+        // Used 100, 50 and 75 ms ago ... at the very moment `now`.
+        let s = with_background(&[100, 50, 75]);
+        let got = tick(&s, Millis(100), &defaults(), Pressure::Critical);
+        // All three, oldest first: tab 3 (50), tab 4 (75), tab 2 (100).
+        assert_eq!(got, sleeps(&[3, 4, 2]));
+        // Without the pressure, none of them is old enough.
+        assert_eq!(tick(&s, Millis(100), &defaults(), Pressure::Normal), []);
+    }
+
+    #[test]
+    fn selected_never_sleeps() {
+        for pressure in [Pressure::Normal, Pressure::Warning, Pressure::Critical] {
+            // The selected tab is Active, or even (wrongly) Background and very old.
+            for life in [Life::Active, Life::Background] {
+                let s = strip(vec![tab(1, life, 0), tab(2, Life::Background, 0)], Some(1));
+                let got = tick(&s, Millis(100 * HOUR), &defaults(), pressure);
+                assert_eq!(got, sleeps(&[2]), "{pressure:?} {life:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn holds_prevent_sleep() {
+        let mut audio = tab(2, Life::Background, 0);
+        audio.hold.audio = true;
+        let mut form = tab(3, Life::Background, 0);
+        form.hold.form_dirty = true;
+        let mut awake = tab(4, Life::Background, 0);
+        awake.hold.keep_awake = true;
+        let mut meet = tab(5, Life::Background, 0);
+        meet.url = Some(url("https://meet.example/room"));
+        let mut other = tab(6, Life::Background, 0);
+        other.url = Some(url("https://news.example/"));
+        let plain = tab(7, Life::Background, 0);
+        let s = strip(
+            vec![
+                tab(1, Life::Active, 0),
+                audio,
+                form,
+                awake,
+                meet,
+                other,
+                plain,
+            ],
+            Some(1),
+        );
+        let settings = Settings {
+            keep_awake_hosts: ["meet.example".to_owned()].into(),
+            ..defaults()
+        };
+        for pressure in [Pressure::Normal, Pressure::Warning, Pressure::Critical] {
+            let got = tick(&s, Millis(100 * HOUR), &settings, pressure);
+            // Only the tab on another host and the tab without a URL go to sleep.
+            assert_eq!(got, sleeps(&[6, 7]), "{pressure:?}");
+        }
+    }
+
+    #[test]
+    fn keep_awake_hosts_match_without_regard_to_case() {
+        let mut meet = tab(2, Life::Background, 0);
+        meet.url = Some(url("https://Meet.Example/room"));
+        let s = strip(vec![tab(1, Life::Active, 0), meet], Some(1));
+        let settings = Settings {
+            keep_awake_hosts: ["MEET.example".to_owned()].into(),
+            ..defaults()
+        };
+        assert_eq!(
+            tick(&s, Millis(100 * HOUR), &settings, Pressure::Normal),
+            []
+        );
+    }
+
+    #[test]
+    fn clock_jump_keeps_active_awake() {
+        // A laptop lid closed for eight hours: every tab is "idle" for 8 h at the next tick.
+        let mut private = tab(4, Life::Background, 1000);
+        private.private = true;
+        let mut pinned = tab(5, Life::Background, 1000);
+        pinned.pinned = true;
+        let s = strip(
+            vec![
+                tab(1, Life::Active, 1000),
+                tab(2, Life::Background, 1000),
+                tab(3, Life::Background, 1000),
+                private,
+                pinned,
+            ],
+            Some(1),
+        );
+        let now = Millis(1000 + 8 * HOUR);
+        for pressure in [Pressure::Normal, Pressure::Warning, Pressure::Critical] {
+            let got = tick(&s, now, &defaults(), pressure);
+            // Every Background tab, in strip order for equal times; the Active tab is untouched.
+            assert_eq!(got, sleeps(&[2, 3, 4, 5]), "{pressure:?}");
+        }
+    }
+
+    #[test]
+    fn clock_backwards_is_noop() {
+        let s = with_background(&[10_000, 20_000]);
+        for pressure in [Pressure::Normal, Pressure::Warning, Pressure::Critical] {
+            assert_eq!(tick(&s, Millis(5_000), &defaults(), pressure), []);
+        }
+        // Between the two readings only the tab whose reading is behind `now` can be old.
+        assert_eq!(
+            tick(&s, Millis(15_000), &defaults(), Pressure::Critical),
+            sleeps(&[2])
+        );
+    }
+
+    #[test]
+    fn tick_goes_through_the_oldest_first() {
+        let s = with_background(&[300, 100, 200, 100]);
+        let got = tick(&s, Millis(10 * HOUR), &defaults(), Pressure::Normal);
+        // Equal times keep the strip order (tab 3 before tab 5).
+        assert_eq!(got, sleeps(&[3, 5, 4, 2]));
+    }
+
+    #[test]
+    fn only_background_tabs_sleep() {
+        let s = strip(
+            vec![
+                tab(1, Life::Active, 0),
+                tab(2, Life::Record, 0),
+                tab(3, Life::Sleeping, 0),
+                tab(
+                    4,
+                    Life::Crashed {
+                        auto_reloaded: false,
+                    },
+                    0,
+                ),
+                tab(5, Life::Background, 0),
+            ],
+            // Nothing selected: the Active tab 1 is still not a candidate.
+            None,
+        );
+        assert_eq!(
+            tick(&s, Millis(100 * HOUR), &defaults(), Pressure::Critical),
+            sleeps(&[5])
+        );
+        assert_eq!(
+            tick(
+                &Strip::default(),
+                Millis(1),
+                &defaults(),
+                Pressure::Critical
+            ),
+            []
+        );
+    }
+
+    #[test]
+    fn on_select_wakes_a_tab_without_a_view() {
+        let prev = tab(9, Life::Active, 0);
+        for life in [
+            Life::Record,
+            Life::Sleeping,
+            Life::Crashed {
+                auto_reloaded: false,
+            },
+            Life::Crashed {
+                auto_reloaded: true,
+            },
+        ] {
+            let next = tab(1, life, 0);
+            assert_eq!(on_select(Some(&prev), &next), [Transition::Wake(TabId(1))]);
+            assert_eq!(on_select(None, &next), [Transition::Wake(TabId(1))]);
+        }
+        for life in [Life::Active, Life::Background] {
+            assert_eq!(on_select(Some(&prev), &tab(1, life, 0)), []);
+            assert_eq!(on_select(None, &tab(1, life, 0)), []);
+        }
+    }
+
+    #[test]
+    fn a_transition_names_its_tab_and_its_life() {
+        let (sleep, wake) = (Transition::Sleep(TabId(3)), Transition::Wake(TabId(4)));
+        assert_eq!((sleep.tab(), wake.tab()), (TabId(3), TabId(4)));
+        assert_eq!(sleep.target_life(Some(TabId(3))), Life::Sleeping);
+        assert_eq!(wake.target_life(Some(TabId(4))), Life::Active);
+        assert_eq!(wake.target_life(Some(TabId(1))), Life::Background);
+        assert_eq!(wake.target_life(None), Life::Background);
+    }
+
+    #[test]
+    fn pressure_has_lowercase_names_and_defaults_to_normal() {
+        assert_eq!(Pressure::default(), Pressure::Normal);
+        let p: Pressure = serde_json::from_str(r#""critical""#).unwrap();
+        assert_eq!(p, Pressure::Critical);
+        assert_eq!(
+            serde_json::to_string(&Pressure::Warning).unwrap(),
+            r#""warning""#
+        );
+    }
+}

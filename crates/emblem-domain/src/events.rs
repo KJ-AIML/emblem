@@ -1,0 +1,251 @@
+//! `Event`: the facts that change `BrowserState`, and whether each may reach the disk.
+//!
+//! Commands do no I/O: they return events (and effects). The engine applies the events with
+//! `BrowserState::apply` and then asks `Event::persistence` whether the store may write them.
+
+use emblem_blueprint::Settings;
+use emblem_primitives::{Millis, SiteUrl, SurfaceId, TabId};
+use serde::{Deserialize, Serialize};
+
+use crate::Persistence;
+use crate::state::BrowserState;
+use crate::tabs::{Hold, Life, Tab};
+
+/// Something that happened to the browser's state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Event {
+    /// A tab was opened, after the selected tab.
+    TabOpened(Tab),
+    TabClosed(TabId),
+    /// The tab was selected at `at`. The tab that was selected before it, and this one, are
+    /// stamped with `at` as their last use, which is what the sleep timer counts from.
+    TabSelected {
+        id: TabId,
+        at: Millis,
+    },
+    /// The tab moved to index `to` (kept inside the pinned or the unpinned part).
+    TabMoved {
+        id: TabId,
+        to: usize,
+    },
+    TabPinned {
+        id: TabId,
+        pinned: bool,
+    },
+    TabNavigated {
+        id: TabId,
+        url: SiteUrl,
+    },
+    TabTitle {
+        id: TabId,
+        title: String,
+    },
+    /// The tab's life changed. `surface` is the web view the engine just created for it; with
+    /// `None`, a tab that still has a view keeps its surface, and a tab that no longer has one
+    /// loses it.
+    TabLife {
+        id: TabId,
+        life: Life,
+        surface: Option<SurfaceId>,
+    },
+    TabHold {
+        id: TabId,
+        hold: Hold,
+    },
+    /// The tab `tab` committed a page. It names the tab so `persistence` can tell a private
+    /// visit from the others.
+    Visited {
+        tab: TabId,
+        url: SiteUrl,
+        title: String,
+        at: Millis,
+    },
+    ShieldPaused {
+        host: String,
+        paused: bool,
+    },
+    SettingsChanged(Settings),
+}
+
+impl Event {
+    /// Whether the store may write this event (R4). An event about a tab takes the answer from
+    /// that tab; `SettingsChanged` and `ShieldPaused` are `Always`. An event about a tab the
+    /// state does not know is `Never`, so a mistake can only lose a write, not leak a private
+    /// tab.
+    ///
+    /// The engine asks after it has applied the event, so a tab that was just closed is looked
+    /// up in the closed list too (`Strip::find`).
+    pub fn persistence(&self, state: &BrowserState) -> Persistence {
+        let of_tab = |id: &TabId| {
+            state
+                .strip
+                .find(*id)
+                .map_or(Persistence::Never, Tab::persistence)
+        };
+        match self {
+            Event::TabOpened(tab) => tab.persistence(),
+            Event::SettingsChanged(_) | Event::ShieldPaused { .. } => Persistence::Always,
+            Event::TabClosed(id)
+            | Event::TabSelected { id, .. }
+            | Event::TabMoved { id, .. }
+            | Event::TabPinned { id, .. }
+            | Event::TabNavigated { id, .. }
+            | Event::TabTitle { id, .. }
+            | Event::TabLife { id, .. }
+            | Event::TabHold { id, .. }
+            | Event::Visited { tab: id, .. } => of_tab(id),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tabs::TabOrigin;
+    use crate::tabs::fixtures::*;
+
+    /// Tab 1 is a user tab, 2 is private, 3 is a bench tab; all Background.
+    fn state() -> BrowserState {
+        let mut private = tab(2, Life::Background, 0);
+        private.private = true;
+        let mut bench = tab(3, Life::Background, 0);
+        bench.origin = TabOrigin::Bench;
+        BrowserState {
+            strip: strip(vec![tab(1, Life::Active, 0), private, bench], Some(1)),
+            ..BrowserState::default()
+        }
+    }
+
+    /// Every event that names a tab, for the tab `id`.
+    fn about(id: u64) -> Vec<Event> {
+        let id = TabId(id);
+        vec![
+            Event::TabClosed(id),
+            Event::TabSelected { id, at: Millis(5) },
+            Event::TabMoved { id, to: 0 },
+            Event::TabPinned { id, pinned: true },
+            Event::TabNavigated {
+                id,
+                url: url("https://example.com/"),
+            },
+            Event::TabTitle {
+                id,
+                title: "t".to_owned(),
+            },
+            Event::TabLife {
+                id,
+                life: Life::Sleeping,
+                surface: None,
+            },
+            Event::TabHold {
+                id,
+                hold: Hold::default(),
+            },
+            Event::Visited {
+                tab: id,
+                url: url("https://example.com/"),
+                title: "t".to_owned(),
+                at: Millis(5),
+            },
+        ]
+    }
+
+    #[test]
+    fn tab_events_take_their_persistence_from_the_tab() {
+        let st = state();
+        for e in about(1) {
+            assert_eq!(e.persistence(&st), Persistence::Always, "{e:?}");
+        }
+        for private_or_bench in [2, 3] {
+            for e in about(private_or_bench) {
+                assert_eq!(e.persistence(&st), Persistence::Never, "{e:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn visited_from_a_private_or_bench_tab_is_never() {
+        let st = state();
+        let visit = |tab: u64| Event::Visited {
+            tab: TabId(tab),
+            url: url("https://private-marker.test/"),
+            title: "secret".to_owned(),
+            at: Millis(1),
+        };
+        assert_eq!(visit(1).persistence(&st), Persistence::Always);
+        assert_eq!(visit(2).persistence(&st), Persistence::Never);
+        assert_eq!(visit(3).persistence(&st), Persistence::Never);
+    }
+
+    #[test]
+    fn tab_opened_carries_its_own_persistence() {
+        // The state does not know the tab yet when the event is judged.
+        let st = BrowserState::default();
+        let user = tab(5, Life::Record, 0);
+        let mut private = tab(6, Life::Record, 0);
+        private.private = true;
+        let mut bench = tab(7, Life::Record, 0);
+        bench.origin = TabOrigin::Bench;
+        assert_eq!(Event::TabOpened(user).persistence(&st), Persistence::Always);
+        assert_eq!(
+            Event::TabOpened(private).persistence(&st),
+            Persistence::Never
+        );
+        assert_eq!(Event::TabOpened(bench).persistence(&st), Persistence::Never);
+    }
+
+    #[test]
+    fn settings_and_shield_events_are_always() {
+        let st = state();
+        let e = Event::SettingsChanged(Settings::default());
+        assert_eq!(e.persistence(&st), Persistence::Always);
+        let e = Event::ShieldPaused {
+            host: "a.com".to_owned(),
+            paused: true,
+        };
+        assert_eq!(e.persistence(&st), Persistence::Always);
+    }
+
+    #[test]
+    fn an_event_about_an_unknown_tab_is_never() {
+        let st = state();
+        for e in about(99) {
+            assert_eq!(e.persistence(&st), Persistence::Never, "{e:?}");
+        }
+    }
+
+    #[test]
+    fn tab_closed_is_judged_right_after_it_is_applied() {
+        // The engine applies the event first and asks afterwards.
+        let mut st = state();
+        let closed_user = Event::TabClosed(TabId(1));
+        let closed_private = Event::TabClosed(TabId(2));
+        let closed_bench = Event::TabClosed(TabId(3));
+        for e in [&closed_user, &closed_private, &closed_bench] {
+            st.apply(e);
+        }
+        assert_eq!(closed_user.persistence(&st), Persistence::Always);
+        assert_eq!(closed_private.persistence(&st), Persistence::Never);
+        assert_eq!(closed_bench.persistence(&st), Persistence::Never);
+    }
+
+    #[test]
+    fn events_round_trip_through_json() {
+        let mut t = tab(4, Life::Sleeping, 77);
+        t.url = Some(url("https://example.com/x"));
+        let mut events = vec![
+            Event::TabOpened(t),
+            Event::SettingsChanged(Settings::default()),
+            Event::ShieldPaused {
+                host: "a.com".to_owned(),
+                paused: false,
+            },
+        ];
+        events.extend(about(4));
+        for e in events {
+            let json = serde_json::to_string(&e).unwrap();
+            let back: Event = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, e, "{json}");
+        }
+    }
+}
