@@ -2798,6 +2798,162 @@ fn script_target_ignores_private_selected() -> Res<()> {
 }
 
 #[test]
+fn script_cannot_name_private_tab_by_id() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    let p = w.open(json!({ "url": "https://private-marker.example/", "private": true }))?;
+    w.ui("tab.select", json!({ "id": a.0 }))?;
+    assert_eq!(w.life(p)?, Life::Background);
+    let ids = w.ids();
+    let applied = w.web.applied.len();
+    let persisted = w.host.persisted.len();
+
+    // A private tab does not exist for a script on a real world, selected or not: every command
+    // that names a tab says `NotFound`, as it does for an id that was never used.
+    for (id, params) in [
+        ("tab.close", json!({ "id": p.0 })),
+        ("tab.select", json!({ "id": p.0 })),
+        ("tab.move", json!({ "id": p.0, "to": 0 })),
+        ("tab.pin", json!({ "id": p.0, "pinned": true })),
+        ("tab.reload", json!({ "id": p.0 })),
+        ("tab.back", json!({ "id": p.0 })),
+        ("tab.forward", json!({ "id": p.0 })),
+        (
+            "tab.navigate",
+            json!({ "id": p.0, "url": "https://evil.example/" }),
+        ),
+    ] {
+        let e = w.script(id, params).err().ok_or("expected an error")?;
+        assert_eq!(e.code, ErrorCode::NotFound, "{id}");
+        // The same words as for a tab that is not there.
+        let ghost = w
+            .script(id, {
+                let mut params = json!({ "id": 99 });
+                if id == "tab.move" {
+                    params["to"] = json!(0);
+                }
+                if id == "tab.pin" {
+                    params["pinned"] = json!(true);
+                }
+                if id == "tab.navigate" {
+                    params["url"] = json!("https://evil.example/");
+                }
+                params
+            })
+            .err()
+            .ok_or("expected an error")?;
+        assert_eq!(
+            e.message.replace(&p.0.to_string(), "N"),
+            ghost.message.replace("99", "N")
+        );
+    }
+    assert_eq!(w.ids(), ids);
+    assert_eq!(w.selected(), Some(a));
+    assert!(!w.tab(p)?.pinned);
+    assert_eq!(w.tab(p)?.url, Some(url("https://private-marker.example/")?));
+    assert_eq!(w.web.applied.len(), applied);
+    assert_eq!(w.host.persisted.len(), persisted);
+
+    // The window names it as ever, and a script names a normal tab.
+    w.ui("tab.reload", json!({ "id": p.0 }))?;
+    assert_eq!(w.web.applied.last(), Some(&Effect::Reload { tab: p }));
+    w.script("tab.reload", json!({ "id": a.0 }))?;
+    assert_eq!(w.web.applied.last(), Some(&Effect::Reload { tab: a }));
+
+    // In a test world a script names whatever it likes.
+    let mut t = World::test_world()?;
+    t.open(json!({ "url": "https://a.example/" }))?;
+    let p = t.open(json!({ "url": "https://private-marker.example/", "private": true }))?;
+    t.script("tab.reload", json!({ "id": p.0 }))?;
+    assert_eq!(t.web.applied.last(), Some(&Effect::Reload { tab: p }));
+    t.script("tab.select", json!({ "id": p.0 }))?;
+    t.script("tab.close", json!({ "id": p.0 }))?;
+    Ok(())
+}
+
+#[test]
+fn script_select_steps_skip_private_tabs() -> Res<()> {
+    // Strip: a, p1 (private), b, p2 (private), c, p3 (private).
+    let mut w = World::new()?;
+    let mut ids = Vec::new();
+    for (name, private) in [
+        ("a", false),
+        ("p1", true),
+        ("b", false),
+        ("p2", true),
+        ("c", false),
+        ("p3", true),
+    ] {
+        ids.push(w.open(json!({ "url": format!("https://{name}.example/"), "private": private }))?);
+    }
+    let [a, p1, b, p2, c, p3] = ids[..] else {
+        return Err("six tabs".into());
+    };
+    assert_eq!(w.ids(), [a.0, p1.0, b.0, p2.0, c.0, p3.0]);
+    let step = |w: &mut World, id: &str, params: Value| -> Res<Option<TabId>> {
+        let out = w.script(id, params)?;
+        Ok(serde_json::from_value(out)?)
+    };
+    let private = [p1, p2, p3];
+
+    // From b: the next and the previous visible tab, never a private one.
+    w.ui("tab.select", json!({ "id": b.0 }))?;
+    assert_eq!(step(&mut w, "tab.selectNext", json!({}))?, Some(c));
+    assert_eq!(w.selected(), Some(c));
+    // c is the last visible tab: it wraps to the first, over p3.
+    assert_eq!(step(&mut w, "tab.selectNext", json!({}))?, Some(a));
+    assert_eq!(step(&mut w, "tab.selectNext", json!({}))?, Some(b));
+    assert_eq!(step(&mut w, "tab.selectPrev", json!({}))?, Some(a));
+    assert_eq!(step(&mut w, "tab.selectPrev", json!({}))?, Some(c));
+    assert_eq!(step(&mut w, "tab.selectPrev", json!({}))?, Some(b));
+
+    // The keys count the visible tabs only: 1, 2, 3 are a, b, c; 9 is the last visible one.
+    for (index, want) in [
+        (1, Some(a)),
+        (2, Some(b)),
+        (3, Some(c)),
+        (4, None),
+        (9, Some(c)),
+        (0, None),
+    ] {
+        assert_eq!(
+            step(&mut w, "tab.selectIndex", json!({ "index": index }))?,
+            want,
+            "index {index}"
+        );
+        if let Some(id) = want {
+            assert_eq!(w.selected(), Some(id));
+        }
+    }
+    assert!(w.selected().is_some_and(|id| !private.contains(&id)));
+
+    // With a private tab selected (the person is in it), a script steps as if nothing were: it
+    // lands on the first or the last visible tab, and never learns which tab was selected.
+    w.ui("tab.select", json!({ "id": p2.0 }))?;
+    assert_eq!(step(&mut w, "tab.selectNext", json!({}))?, Some(a));
+    w.ui("tab.select", json!({ "id": p2.0 }))?;
+    assert_eq!(step(&mut w, "tab.selectPrev", json!({}))?, Some(c));
+
+    // The window's steps are unchanged: they go through every tab.
+    w.ui("tab.select", json!({ "id": b.0 }))?;
+    let out = w.ui("tab.selectNext", json!({}))?;
+    assert_eq!(out, json!(p2.0));
+    assert_eq!(w.selected(), Some(p2));
+    let out = w.ui("tab.selectIndex", json!({ "index": 2 }))?;
+    assert_eq!(out, json!(p1.0));
+    let out = w.ui("tab.selectIndex", json!({ "index": 9 }))?;
+    assert_eq!(out, json!(p3.0));
+
+    // A test world has no such rule.
+    let mut t = World::test_world()?;
+    let x = t.open(json!({ "url": "https://x.example/" }))?;
+    let q = t.open(json!({ "url": "https://q.example/", "private": true }))?;
+    t.ui("tab.select", json!({ "id": x.0 }))?;
+    assert_eq!(step(&mut t, "tab.selectNext", json!({}))?, Some(q));
+    Ok(())
+}
+
+#[test]
 fn script_submit_with_no_tab_opens_unselected_bench_tab() -> Res<()> {
     let mut w = World::new()?;
     assert_eq!(w.selected(), None);

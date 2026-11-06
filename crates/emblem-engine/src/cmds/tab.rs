@@ -3,6 +3,10 @@
 //!
 //! Surfaces are `UI | SCRIPT` unless a command says otherwise. A tab that a script opens is a
 //! bench tab (`TabOrigin::Bench`: never in the session, R4) and never takes the selection.
+//!
+//! R4 (ADR-001 F13): on the script surface of a real world a private tab is not there. A command
+//! that names it by `id`, or by being selected, says `NotFound` (`target`), and the selection
+//! steps go over it (`visible_strip`). The window and test worlds see every tab.
 
 use emblem_domain::{Event, Life, Tab, TabOrigin, strip_click_ids};
 use emblem_primitives::{DisabledReason, ErrorCode, SiteUrl, TabId};
@@ -10,7 +14,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    MaybeTab, NoParams, OneTab, select_and_wake, target, test_world_only, wake, wake_effect,
+    MaybeTab, NoParams, OneTab, select_and_wake, target, test_world_only, visible_strip, wake,
+    wake_effect,
 };
 use crate::{
     Access, CmdError, Command, CommandSpec, Ctx, Effect, Example, Kind, Outcome, Surface, Surfaces,
@@ -306,7 +311,9 @@ pub(crate) struct IndexParams {
     pub index: u8,
 }
 
-/// `tab.selectIndex {index}`: the tab key number `index` stands for (`Strip::tab_for_index`).
+/// `tab.selectIndex {index}`: the tab key number `index` stands for (`Strip::tab_for_index`). A
+/// script on a real world counts the tabs that are not private only (`visible_strip`): 1 is its
+/// first visible tab, 9 its last.
 ///
 /// **Convention:** the window's keymap binds `cmd-1` to `cmd-9` to this command and the app
 /// passes the digit itself, so `index` is 1-based: 1 to 8 are the first eight tabs, 9 is the last
@@ -331,11 +338,8 @@ impl Command for TabSelectIndex {
     }
 
     fn run(ctx: &mut Ctx<'_>, p: IndexParams) -> Result<Outcome<Option<TabId>>, CmdError> {
-        let strip = &ctx.state().strip;
-        Ok(Outcome::Ready(select_found(
-            ctx,
-            strip.tab_for_index(p.index),
-        )))
+        let id = visible_strip(ctx).tab_for_index(p.index);
+        Ok(Outcome::Ready(select_found(ctx, id)))
     }
 }
 
@@ -347,7 +351,7 @@ fn select_found(ctx: &mut Ctx<'_>, id: Option<TabId>) -> Option<TabId> {
 }
 
 /// `tab.selectNext {}`: the tab after the selected one, wrapping round. Nothing on an empty
-/// strip.
+/// strip. A script on a real world steps over private tabs (`visible_strip`).
 pub(crate) struct TabSelectNext;
 
 impl Command for TabSelectNext {
@@ -363,13 +367,13 @@ impl Command for TabSelectNext {
     }
 
     fn run(ctx: &mut Ctx<'_>, _: NoParams) -> Result<Outcome<Option<TabId>>, CmdError> {
-        let next = ctx.state().strip.tab_after_selected();
+        let next = visible_strip(ctx).tab_after_selected();
         Ok(Outcome::Ready(select_found(ctx, next)))
     }
 }
 
 /// `tab.selectPrev {}`: the tab before the selected one, wrapping round. Nothing on an empty
-/// strip.
+/// strip. A script on a real world steps over private tabs (`visible_strip`).
 pub(crate) struct TabSelectPrev;
 
 impl Command for TabSelectPrev {
@@ -385,7 +389,7 @@ impl Command for TabSelectPrev {
     }
 
     fn run(ctx: &mut Ctx<'_>, _: NoParams) -> Result<Outcome<Option<TabId>>, CmdError> {
-        let prev = ctx.state().strip.tab_before_selected();
+        let prev = visible_strip(ctx).tab_before_selected();
         Ok(Outcome::Ready(select_found(ctx, prev)))
     }
 }

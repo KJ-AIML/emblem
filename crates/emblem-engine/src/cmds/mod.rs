@@ -30,7 +30,9 @@ mod tabs;
 mod window;
 
 use emblem_domain::tabs::lifecycle;
-use emblem_domain::{Event, Life, Tab};
+use std::borrow::Cow;
+
+use emblem_domain::{Event, Life, Strip, Tab};
 use emblem_primitives::{DisabledReason, ErrorCode, TabId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -71,9 +73,11 @@ pub(crate) struct OneTab {
     pub id: TabId,
 }
 
-/// Is `tab` one a script may not see (R4)? A private tab, on the script surface of a real world:
-/// `window.probe` leaves it out, `field.suggest` does not offer it and the commands below treat it
-/// as not there. A test world shows it (R9), and the window always does.
+/// Is `tab` one a script may not see (R4, ADR-001 F13)? A private tab, on the script surface of a
+/// real world: it is not in `window.probe` or in `field.suggest`, a command that names it by `id`
+/// (or by being selected) says `NotFound`, and the selection steps go over it
+/// (`tab.selectIndex`, `selectNext`, `selectPrev`). A test world shows it (R9), and the window
+/// always does.
 pub(crate) fn hidden_from_script(ctx: &Ctx<'_>, tab: &Tab) -> bool {
     tab.private && script_on_real_world(ctx)
 }
@@ -85,19 +89,37 @@ pub(crate) fn script_on_real_world(ctx: &Ctx<'_>) -> bool {
 }
 
 /// The tab `id` names, or the selected one; `NotFound` when there is none. For a script on a real
-/// world a private selected tab is none: a command without an id must not act on it, or say it
-/// exists (`hidden_from_script`). A tab named by `id` is found as it is.
+/// world a private tab is none, named by `id` or selected (`hidden_from_script`): the error is
+/// the one for a tab that was never there, so a script cannot tell a private tab from no tab.
 pub(crate) fn target<'a>(ctx: &Ctx<'a>, id: Option<TabId>) -> Result<&'a Tab, CmdError> {
     let strip = &ctx.state().strip;
     match id {
         Some(id) => strip
             .get(id)
+            .filter(|t| !hidden_from_script(ctx, t))
             .ok_or_else(|| CmdError::not_found(format!("no tab {}", id.0))),
         None => strip
             .selected_tab()
             .filter(|t| !hidden_from_script(ctx, t))
             .ok_or_else(|| CmdError::not_found("no tab is selected")),
     }
+}
+
+/// The strip as the caller may see it: the whole one, except for a script on a real world, which
+/// sees the tabs that are not private, in order, with the selection only if it is one of them
+/// (a private selected tab counts as no selection). The selection steps (`tab.selectIndex`,
+/// `selectNext`, `selectPrev`) count and move in this strip, so they never land on a private tab
+/// or answer its id.
+pub(crate) fn visible_strip<'a>(ctx: &Ctx<'a>) -> Cow<'a, Strip> {
+    let strip = &ctx.state().strip;
+    if !script_on_real_world(ctx) {
+        return Cow::Borrowed(strip);
+    }
+    Cow::Owned(Strip {
+        tabs: strip.tabs.iter().filter(|t| !t.private).cloned().collect(),
+        selected: strip.selected_tab().filter(|t| !t.private).map(|t| t.id),
+        closed: Vec::new(),
+    })
 }
 
 /// What gives `tab` a web view again (`Transition::Wake`):

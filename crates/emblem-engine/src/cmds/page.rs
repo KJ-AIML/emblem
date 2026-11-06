@@ -19,7 +19,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::tab::require_view;
-use super::{OneTab, hidden_from_script};
+use super::{OneTab, target};
 use crate::{
     Access, CmdError, Command, CommandSpec, Ctx, Effect, Example, Kind, Outcome, Surfaces, Wait,
     spec,
@@ -44,13 +44,9 @@ const MAX_WAIT_MS: u64 = 600_000;
 const PAGE_TEXT_SCRIPT: &str = "document.body ? document.body.innerText : ''";
 
 /// The tab `id` names, as a script may see it: a private tab does not exist for a script outside a
-/// test world (R4, `hidden_from_script`).
+/// test world (R4, `target`).
 fn script_tab<'a>(ctx: &Ctx<'a>, id: TabId) -> Result<&'a Tab, CmdError> {
-    ctx.state()
-        .strip
-        .get(id)
-        .filter(|t| !hidden_from_script(ctx, t))
-        .ok_or_else(|| CmdError::not_found(format!("no tab {}", id.0)))
+    target(ctx, Some(id))
 }
 
 // ---- page.text --------------------------------------------------------------------------------
