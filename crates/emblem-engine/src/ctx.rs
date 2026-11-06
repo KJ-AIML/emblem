@@ -187,7 +187,7 @@ mod tests {
         let state = BrowserState::default();
         let mut ctx = Ctx::new(&state, Millis(0), Surface::Script, IdGen::new());
         let a = ctx.pending(Wait::Loaded(TabId(4)));
-        let b = ctx.pending(Wait::Eval);
+        let b = ctx.pending(Wait::Eval(TabId(5)));
         let c = ctx.pending(Wait::Timer);
         assert_eq!((a, b, c), (ReplyId(1), ReplyId(2), ReplyId(3)));
         // The pending pairs and the effects that carry the ids keep the order they were asked in.
@@ -200,7 +200,7 @@ mod tests {
             out.pendings,
             [
                 (ReplyId(1), Wait::Loaded(TabId(4))),
-                (ReplyId(2), Wait::Eval),
+                (ReplyId(2), Wait::Eval(TabId(5))),
                 (ReplyId(3), Wait::Timer),
             ]
         );
@@ -214,7 +214,7 @@ mod tests {
         seed.next_reply();
         seed.next_tab();
         let mut ctx = Ctx::new(&state, Millis(0), Surface::Internal, seed);
-        assert_eq!(ctx.pending(Wait::Eval), ReplyId(3));
+        assert_eq!(ctx.pending(Wait::Eval(TabId(1))), ReplyId(3));
         assert_eq!(ctx.next_tab_id(), TabId(2));
         let mut out = ctx.finish();
         // The engine writes `out.ids` back into the state: the next ids are new ones.

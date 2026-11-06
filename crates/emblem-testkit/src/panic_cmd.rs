@@ -38,7 +38,7 @@ impl Command for PanicCmd {
     fn run(ctx: &mut Ctx<'_>, _: ()) -> Result<Outcome<()>, CmdError> {
         ctx.emit(Event::TabClosed(TabId(1)));
         ctx.effect(Effect::FocusField);
-        let _reply = ctx.pending(Wait::Eval);
+        let _reply = ctx.pending(Wait::Eval(TabId(1)));
         let _tab = ctx.next_tab_id();
         std::panic::resume_unwind(Box::new("test.panic"))
     }

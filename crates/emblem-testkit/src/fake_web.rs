@@ -28,6 +28,10 @@ pub struct FakeWeb {
     /// When `Some`, the next `apply` returns this error instead of working (and clears it), so
     /// a test fails exactly one effect.
     pub fail_next: Option<WebError>,
+    /// When true, the next `apply` panics (and clears this), so a test shows that the engine
+    /// survives a web engine that crashes. The effect is recorded in `applied` first, as with
+    /// `fail_next`.
+    pub panic_next: bool,
 }
 
 impl FakeWeb {
@@ -42,6 +46,7 @@ impl FakeWeb {
             caps: Capabilities::default(),
             next_surface: 1,
             fail_next: None,
+            panic_next: false,
         }
     }
 
@@ -73,6 +78,11 @@ impl WebEngine for FakeWeb {
 
     fn apply(&mut self, e: &Effect) -> Result<Option<SurfaceId>, WebError> {
         self.applied.push(e.clone());
+        if std::mem::take(&mut self.panic_next) {
+            // `resume_unwind` unwinds like `panic!` without running the panic hook: a test run
+            // prints nothing, and no lint objects.
+            std::panic::resume_unwind(Box::new("FakeWeb::panic_next"));
+        }
         if let Some(err) = self.fail_next.take() {
             return Err(err);
         }
@@ -167,6 +177,19 @@ mod tests {
         assert_eq!(w.apply(&create(1)), Err(WebError::new("view gone")));
         assert!(w.fail_next.is_none());
         // The failed effect was received, but made nothing.
+        assert_eq!(w.applied, [create(1)]);
+        assert!(w.created.is_empty());
+        assert_eq!(w.apply(&create(2)), Ok(Some(SurfaceId(1))));
+    }
+
+    #[test]
+    fn panic_next_panics_once_after_recording_the_effect() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        let mut w = FakeWeb::new();
+        w.panic_next = true;
+        let caught = catch_unwind(AssertUnwindSafe(|| w.apply(&create(1))));
+        assert!(caught.is_err());
+        assert!(!w.panic_next, "it panics once");
         assert_eq!(w.applied, [create(1)]);
         assert!(w.created.is_empty());
         assert_eq!(w.apply(&create(2)), Ok(Some(SurfaceId(1))));

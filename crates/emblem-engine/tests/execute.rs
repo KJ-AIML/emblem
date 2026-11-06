@@ -116,7 +116,7 @@ command! { OpenTab, "test.open", Action, Open, UI_AND_SCRIPT, OpenParams, TabId,
 // Takes ids, emits an event and an effect, then fails: all of it must be dropped.
 command! { Fails, "test.fail", Action, Open, ALL, (), (), |ctx, _p| {
     let _ = ctx.next_tab_id();
-    let _ = ctx.pending(Wait::Eval);
+    let _ = ctx.pending(Wait::Eval(TabId(1)));
     ctx.emit(Event::TabClosed(TabId(1)));
     ctx.effect(Effect::FocusField);
     Err(CmdError::not_found("no tab 7"))
@@ -208,13 +208,13 @@ command! { PanicOther, "test.panicOther", Action, Open, ALL, (), (), |_ctx, _p| 
 
 // An answer that comes later: an `Eval` in the page, resolved by `EvalResult`.
 command! { EvalCmd, "test.eval", Action, Open, Surfaces::SCRIPT, TabParams, (), |ctx, p| {
-    let reply = ctx.pending(Wait::Eval);
+    let reply = ctx.pending(Wait::Eval(p.tab));
     ctx.effect(Effect::Eval { tab: p.tab, script: "1+1".to_owned(), reply });
     Ok(Outcome::Pending(reply))
 } }
 
 command! { ShotCmd, "test.shot", Action, Open, Surfaces::SCRIPT, TabParams, (), |ctx, p| {
-    let reply = ctx.pending(Wait::Eval);
+    let reply = ctx.pending(Wait::Eval(p.tab));
     ctx.effect(Effect::Screenshot { tab: p.tab, path: "/tmp/x.png".into(), reply });
     Ok(Outcome::Pending(reply))
 } }
@@ -248,6 +248,46 @@ command! { TabWebEvent, "tab.webEvent", Action, Open, Surfaces::INTERNAL, WebEve
     Ok(Outcome::Ready(()))
 } }
 
+// Closes a tab.
+command! { CloseTab, "test.close", Action, Open, ALL, TabParams, (), |ctx, p| {
+    ctx.emit(Event::TabClosed(p.tab));
+    Ok(Outcome::Ready(()))
+} }
+
+/// A bug in a command's `available`: it panics.
+struct AvailablePanics;
+impl Command for AvailablePanics {
+    const ID: &'static str = "test.availablePanics";
+    const KIND: Kind = Kind::Query;
+    const ACCESS: Access = Access::Open;
+    const SURFACES: Surfaces = ALL;
+    type Params = ();
+    type Output = ();
+    fn available(_: &BrowserState) -> Result<(), DisabledReason> {
+        std::panic::resume_unwind(Box::new("available boom"))
+    }
+    fn examples() -> Vec<Example<()>> {
+        Vec::new()
+    }
+    fn run(_: &mut Ctx<'_>, _: ()) -> Result<Outcome<()>, CmdError> {
+        Ok(Outcome::Ready(()))
+    }
+}
+
+/// Params whose `Deserialize` panics: reading them is command code too.
+#[derive(Serialize, JsonSchema)]
+struct Explosive;
+
+impl<'de> Deserialize<'de> for Explosive {
+    fn deserialize<D: serde::Deserializer<'de>>(_: D) -> Result<Self, D::Error> {
+        std::panic::resume_unwind(Box::new("params boom"))
+    }
+}
+
+command! { ParamsPanic, "test.paramsPanic", Query, Open, ALL, Explosive, (), |_ctx, _p| {
+    Ok(Outcome::Ready(()))
+} }
+
 // ---- the rig ---------------------------------------------------------------------------------
 
 fn specs() -> Vec<CommandSpec> {
@@ -269,6 +309,9 @@ fn specs() -> Vec<CommandSpec> {
         spec::<WaitLoaded>(),
         spec::<Sleep>(),
         spec::<BadPending>(),
+        spec::<CloseTab>(),
+        spec::<AvailablePanics>(),
+        spec::<ParamsPanic>(),
     ]
 }
 
@@ -1060,5 +1103,224 @@ fn the_state_at_a_call_is_the_state_the_clock_dates() -> Res<()> {
     // Tab 1 was last used when tab 2 was selected, tab 2 when it was.
     assert_eq!(tab(1), Some(Millis(5_010)));
     assert_eq!(tab(2), Some(Millis(5_010)));
+    Ok(())
+}
+
+// ---- fix round 1: R5 for everything the engine calls ---------------------------------------
+
+/// Runs a command that must answer `Pending` and returns the reply id.
+fn pending(rig: &mut Rig, id: &str, params: Value) -> Res<ReplyId> {
+    match rig.script(id, params)? {
+        Outcome::Pending(r) => Ok(r),
+        Outcome::Ready(_) => Err("expected a pending reply".into()),
+    }
+}
+
+#[test]
+fn available_panic_returns_internal() -> Res<()> {
+    let mut rig = Rig::new()?;
+    rig.open(json!({}))?;
+    let state = rig.state_text();
+    let e = rig.script("test.availablePanics", Value::Null).unwrap_err();
+    assert_eq!(e.code, ErrorCode::Internal);
+    for part in ["test.availablePanics", "available", "available boom"] {
+        assert!(e.message.contains(part), "{part}: {e}");
+    }
+    assert_eq!(rig.state_text(), state);
+    // The app keeps running.
+    assert_eq!(rig.open(json!({}))?, TabId(2));
+    Ok(())
+}
+
+#[test]
+fn params_panic_returns_internal() -> Res<()> {
+    let mut rig = Rig::new()?;
+    let state = rig.state_text();
+    let e = rig.script("test.paramsPanic", json!({})).unwrap_err();
+    assert_eq!(e.code, ErrorCode::Internal);
+    for part in ["test.paramsPanic", "check_params", "params boom"] {
+        assert!(e.message.contains(part), "{part}: {e}");
+    }
+    assert_eq!(rig.state_text(), state);
+    Ok(())
+}
+
+#[test]
+fn web_apply_panic_is_recorded_and_rest_continue() -> Res<()> {
+    let mut rig = Rig::new()?;
+    // The first of three effects panics: the other two still run, and the call succeeds.
+    rig.web.panic_next = true;
+    assert_eq!(
+        rig.script("test.burst", Value::Null)?,
+        Outcome::Ready(Value::Null)
+    );
+    assert_eq!(
+        rig.web.applied,
+        [
+            Effect::FocusField,
+            Effect::Reload { tab: TabId(1) },
+            Effect::Back { tab: TabId(1) },
+        ]
+    );
+    let errors = rig.engine.last_effect_errors();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0].code, ErrorCode::Internal);
+    assert!(
+        errors[0].message.contains("FakeWeb::panic_next"),
+        "{}",
+        errors[0]
+    );
+
+    // Committed, port failed: the events of a command whose `CreateView` panicked are in the state
+    // and in the store; the tab just has no view.
+    rig.web.panic_next = true;
+    rig.open(json!({ "url": "https://example.com/" }))?;
+    let tab = rig.tab(1)?;
+    assert_eq!((tab.life, tab.surface), (Life::Record, None));
+    assert_eq!(rig.host.persisted.len(), 3);
+    assert_eq!(rig.engine.last_effect_errors().len(), 1);
+
+    // The engine keeps working.
+    rig.open(json!({}))?;
+    assert_eq!(rig.tab(2)?.surface, Some(SurfaceId(1)));
+    assert!(rig.engine.last_effect_errors().is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_panic_applying_an_eval_fails_its_reply() -> Res<()> {
+    let mut rig = Rig::new()?;
+    rig.web.panic_next = true;
+    let r = pending(&mut rig, "test.eval", json!({ "tab": 1 }))?;
+    let [(id, Err(e))] = rig.host.replies.as_slice() else {
+        return Err(format!("unexpected replies: {:?}", rig.host.replies).into());
+    };
+    assert_eq!((*id, e.code), (r, ErrorCode::Internal));
+    Ok(())
+}
+
+#[test]
+fn host_persist_panic_is_recorded() -> Res<()> {
+    let mut rig = Rig::new()?;
+    rig.host.panic_persist = true;
+    // Three events, each with a record: every persist panics, and everything else goes on.
+    let out = rig.script("test.open", json!({ "url": "https://example.com/" }))?;
+    assert_eq!(out, Outcome::Ready(json!(1)));
+    let tab = rig.tab(1)?;
+    assert_eq!(
+        (tab.life, tab.surface),
+        (Life::Active, Some(SurfaceId(1))),
+        "the events were applied and the effect ran"
+    );
+    assert_eq!(rig.engine.snapshot().history.len(), 1);
+    assert!(rig.host.persisted.is_empty());
+    let errors = rig.engine.last_effect_errors();
+    assert_eq!(errors.len(), 3, "{errors:?}");
+    for e in errors {
+        assert_eq!(e.code, ErrorCode::Internal);
+        assert!(e.message.contains("persist"), "{e}");
+    }
+
+    // With the host back, records are kept again.
+    rig.host.panic_persist = false;
+    rig.open(json!({}))?;
+    assert!(!rig.host.persisted.is_empty());
+    assert!(rig.engine.last_effect_errors().is_empty());
+    Ok(())
+}
+
+#[test]
+fn host_reply_panic_is_recorded() -> Res<()> {
+    let mut rig = Rig::new()?;
+    let r = pending(&mut rig, "test.wait", json!({ "tab": 1, "timeout_ms": 50 }))?;
+    rig.host.panic_reply = true;
+    rig.event(WebEvent::LoadFinished { tab: TabId(1) })?;
+    let errors = rig.engine.last_effect_errors();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0].code, ErrorCode::Internal);
+    assert!(errors[0].message.contains("reply"), "{}", errors[0]);
+    // The wait was resolved all the same: the timer finds nothing.
+    rig.host.panic_reply = false;
+    rig.event(WebEvent::TimerFired { reply: r })?;
+    assert!(rig.host.replies.is_empty());
+    assert!(
+        rig.engine.last_effect_errors().is_empty(),
+        "one call's errors only"
+    );
+    Ok(())
+}
+
+// ---- fix round 1: a wait cannot outlive its tab ------------------------------------------------
+
+#[test]
+fn tab_close_fails_its_waits() -> Res<()> {
+    let mut rig = Rig::new()?;
+    rig.open(json!({}))?;
+    rig.open(json!({}))?;
+    let load1 = pending(&mut rig, "test.wait", json!({ "tab": 1, "timeout_ms": 50 }))?;
+    let eval1 = pending(&mut rig, "test.eval", json!({ "tab": 1 }))?;
+    let load2 = pending(&mut rig, "test.wait", json!({ "tab": 2, "timeout_ms": 50 }))?;
+
+    rig.script("test.close", json!({ "tab": 1 }))?;
+    let closed = || EngineError::new(ErrorCode::NotFound, "tab closed");
+    assert_eq!(
+        rig.host.replies,
+        [(load1, Err(closed())), (eval1, Err(closed()))]
+    );
+
+    // What comes later for the closed tab's replies is ignored; tab 2's wait is untouched.
+    rig.event(WebEvent::TimerFired { reply: load1 })?;
+    rig.event(WebEvent::EvalResult {
+        reply: eval1,
+        value: Ok("x".to_owned()),
+    })?;
+    rig.event(WebEvent::LoadFinished { tab: TabId(1) })?;
+    assert_eq!(rig.host.replies.len(), 2);
+    rig.event(WebEvent::LoadFinished { tab: TabId(2) })?;
+    assert_eq!(rig.host.replies[2], (load2, Ok(Value::Null)));
+    Ok(())
+}
+
+#[test]
+fn crash_fails_its_waits() -> Res<()> {
+    let mut rig = Rig::new()?;
+    let load1 = pending(&mut rig, "test.wait", json!({ "tab": 1, "timeout_ms": 50 }))?;
+    let eval1 = pending(&mut rig, "test.eval", json!({ "tab": 1 }))?;
+    let load2 = pending(&mut rig, "test.wait", json!({ "tab": 2, "timeout_ms": 50 }))?;
+
+    rig.event(WebEvent::ContentCrashed { tab: TabId(1) })?;
+    let crashed = || EngineError::new(ErrorCode::WebEngine, "page crashed");
+    assert_eq!(
+        rig.host.replies,
+        [(load1, Err(crashed())), (eval1, Err(crashed()))]
+    );
+
+    // A second crash finds nothing; the other tab's wait is still there.
+    rig.event(WebEvent::ContentCrashed { tab: TabId(1) })?;
+    assert_eq!(rig.host.replies.len(), 2);
+    rig.event(WebEvent::LoadFinished { tab: TabId(2) })?;
+    assert_eq!(rig.host.replies[2], (load2, Ok(Value::Null)));
+    Ok(())
+}
+
+#[test]
+fn refused_timeout_timer_fails_reply() -> Res<()> {
+    let mut rig = Rig::new()?;
+    // The timer is the timeout of a load wait: with no timer the wait could hang for ever.
+    rig.web.fail_next = Some(WebError::new("no timers"));
+    let r = pending(&mut rig, "test.wait", json!({ "tab": 1, "timeout_ms": 50 }))?;
+    let refused = || EngineError::new(ErrorCode::WebEngine, "no timers");
+    assert_eq!(rig.host.replies, [(r, Err(refused()))]);
+    rig.event(WebEvent::LoadFinished { tab: TabId(1) })?;
+    assert_eq!(
+        rig.host.replies.len(),
+        1,
+        "it was resolved: the load finds nothing"
+    );
+
+    // A plain sleep as well.
+    rig.web.fail_next = Some(WebError::new("no timers"));
+    let sleep = pending(&mut rig, "test.sleep", json!({ "n": 5 }))?;
+    assert_eq!(rig.host.replies[1], (sleep, Err(refused())));
     Ok(())
 }

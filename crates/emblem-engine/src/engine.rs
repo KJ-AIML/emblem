@@ -14,7 +14,11 @@
 //! 3. the command's access: `Access::Gesture` needs a `UserGesture` (`GestureRequired`, R7);
 //! 4. `available` for the current state (`Unavailable`, or the reason's own code);
 //! 5. the params parse (`BadParams`);
-//! 6. `run`, under `catch_unwind` (R5): a panic is `Internal`;
+//! 6. `run`;
+//!
+//! Steps 4 to 6 are all command code, so they run together under one `catch_unwind` (R5): a
+//! panic in any of them is `Internal`, and the message says which step.
+//!
 //! 7. the events, in order: `state.apply`, then the record `Persisted::from_event` builds from the
 //!    state after that event goes to `Host::persist` (R4: no record for a private tab);
 //! 8. the pending replies the command registered are kept;
@@ -25,17 +29,22 @@
 //! after it returned `Ok`: on an error or a panic all of it is dropped, so a failed command
 //! consumes no ids either.
 //!
-//! An effect that the web engine refuses does not undo the events: the state changed, and the
-//! call still succeeds. The refusals are kept for the app to read (`last_effect_errors`), and the
-//! rest of the effects still run.
+//! **Committed, port failed.** Once the events are applied the state is committed and is never
+//! rolled back. Each call into a port (`Host::persist`, `WebEngine::apply`, `Host::reply`) is
+//! guarded on its own, so neither a refusal nor a panic in a port stops the rest: the next events
+//! and effects still run, the call returns `Ok(outcome)`, and the failure is kept for the app to
+//! read (`last_effect_errors`): an `ErrorCode::WebEngine` error for an effect the web engine
+//! refused, `ErrorCode::Internal` for a panic. (A record whose `persist` failed is not retried:
+//! the session and the settings are whole documents, and the next event writes them again.)
 
 use std::any::Any;
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use emblem_domain::{BrowserState, Event, Life};
-use emblem_primitives::{Clock, ErrorCode, ReplyId};
+use emblem_primitives::{Clock, ErrorCode, ReplyId, TabId};
 use emblem_store::Persisted;
 use serde_json::Value;
 
@@ -88,7 +97,19 @@ impl Engine {
         host: &mut dyn Host,
     ) -> Result<Outcome<Value>, EngineError> {
         self.effect_errors.clear();
+        self.run_command(id, params, call, web, host)
+    }
 
+    /// `execute` without clearing `effect_errors` first (`on_web_event` has already put the
+    /// failures of its own replies there).
+    fn run_command(
+        &mut self,
+        id: &str,
+        params: Value,
+        call: Call,
+        web: &mut dyn WebEngine,
+        host: &mut dyn Host,
+    ) -> Result<Outcome<Value>, EngineError> {
         let spec = self
             .registry
             .get(id)
@@ -108,25 +129,32 @@ impl Engine {
                 format!("`{id}` needs a user gesture"),
             ));
         }
-        spec.is_available(&self.state)?;
-        spec.check_params(&params)?;
 
-        // `run` sees the state through a shared borrow only, so a panic cannot leave it half
+        // `available`, the params reader and `run` are the command's own code: one guard for all
+        // three. They see the state through a shared borrow only, so a panic cannot leave it half
         // changed; the ctx and everything it collected are dropped with the unwind.
         let now = self.clock.now();
-        let ran = catch_unwind(AssertUnwindSafe(|| {
-            let mut ctx = Ctx::new(&self.state, now, call.surface(), self.state.ids.clone());
-            let result = (spec.run)(&mut ctx, params);
-            (result, ctx.finish())
-        }));
+        let stage = Cell::new("available");
+        let ran = catch_unwind(AssertUnwindSafe(
+            || -> Result<(Outcome<Value>, CtxOutput), EngineError> {
+                spec.is_available(&self.state)?;
+                stage.set("check_params");
+                spec.check_params(&params)?;
+                stage.set("run");
+                let mut ctx = Ctx::new(&self.state, now, call.surface(), self.state.ids.clone());
+                let outcome = (spec.run)(&mut ctx, params)?;
+                Ok((outcome, ctx.finish()))
+            },
+        ));
         let (outcome, out) = match ran {
-            Ok((Ok(outcome), out)) => (outcome, out),
-            Ok((Err(e), _dropped)) => return Err(e),
+            Ok(Ok(done)) => done,
+            Ok(Err(e)) => return Err(e),
             Err(payload) => {
                 return Err(EngineError::new(
                     ErrorCode::Internal,
                     format!(
-                        "command `{id}` panicked: {}",
+                        "command `{id}` panicked in {}: {}",
+                        stage.get(),
                         panic_message(payload.as_ref())
                     ),
                 ));
@@ -154,10 +182,11 @@ impl Engine {
     ///
     /// First the pending replies it answers are resolved through `Host::reply` and forgotten:
     /// `EvalResult` and `ScreenshotDone` answer the `Wait::Eval` reply they name, `LoadFinished`
-    /// every `Wait::Loaded` for that tab, and `TimerFired` the reply it names (`Err` with
-    /// `ErrorCode::Timeout` if it waited for something else, `Ok` if it was a `Wait::Timer`).
-    /// An answer for a reply that is no longer pending (it came twice, or the other half of a
-    /// load-or-timeout pair came second) is ignored.
+    /// every `Wait::Loaded` for that tab, `ContentCrashed` every wait on that tab (`Loaded` or
+    /// `Eval`) with `Err(WebEngine, "page crashed")`, and `TimerFired` the reply it names (`Err`
+    /// with `ErrorCode::Timeout` if it waited for something else, `Ok` if it was a
+    /// `Wait::Timer`). An answer for a reply that is no longer pending (it came twice, or the
+    /// other half of a load-or-timeout pair came second) is ignored.
     ///
     /// Then, if the registry has the internal command `tab.webEvent`, it runs with `{"event": e}`
     /// and `Call::internal()`, and its error (if any) is returned. Before the command exists the
@@ -168,6 +197,7 @@ impl Engine {
         web: &mut dyn WebEngine,
         host: &mut dyn Host,
     ) -> Result<(), EngineError> {
+        self.effect_errors.clear();
         self.resolve_waits(&e, host);
         if self.registry.get(WEB_EVENT_COMMAND).is_none() {
             return Ok(());
@@ -176,7 +206,7 @@ impl Engine {
             EngineError::new(ErrorCode::Internal, format!("web event is not JSON: {err}"))
         })?;
         let params = serde_json::json!({ "event": event });
-        self.execute(WEB_EVENT_COMMAND, params, Call::internal(), web, host)
+        self.run_command(WEB_EVENT_COMMAND, params, Call::internal(), web, host)
             .map(drop)
     }
 
@@ -196,10 +226,12 @@ impl Engine {
             .collect()
     }
 
-    /// What the web engine refused during the latest `execute` (and so the latest
-    /// `on_web_event` that ran `tab.webEvent`), as `ErrorCode::WebEngine` errors in the order
-    /// the effects ran. It is cleared at the start of every `execute`, so it holds the errors of
-    /// one call; a call that failed before its effects ran leaves it empty.
+    /// What the ports got wrong during the latest `execute` or `on_web_event`, in the order it
+    /// happened: an `ErrorCode::WebEngine` error for each effect the web engine refused, an
+    /// `ErrorCode::Internal` one for each panic in `WebEngine::apply`, `Host::persist` or
+    /// `Host::reply` (committed, port failed: see the module docs). It is cleared at the start of
+    /// each of those calls, so it holds one call's errors; a call that failed before it got to
+    /// the ports leaves it empty.
     ///
     /// The workspace has no logging crate, so the app reads this after each call and logs it.
     pub fn last_effect_errors(&self) -> &[EngineError] {
@@ -226,17 +258,22 @@ impl Engine {
     }
 
     /// The state changes first, then the store hears of it: the record is built from the state
-    /// after the event (`Persisted::from_event`).
+    /// after the event (`Persisted::from_event`). A tab that is closed takes its waits with it.
     fn apply_event(&mut self, e: &Event, host: &mut dyn Host) {
         self.state.apply(e);
-        if let Some(record) = Persisted::from_event(e, &self.state) {
-            host.persist(record);
+        if let Some(record) = Persisted::from_event(e, &self.state)
+            && let Err(failed) = guarded("Host::persist", || host.persist(record))
+        {
+            self.effect_errors.push(failed);
+        }
+        if let Event::TabClosed(tab) = e {
+            self.fail_waits_of(*tab, ErrorCode::NotFound, "tab closed", host);
         }
     }
 
     fn run_effect(&mut self, effect: &Effect, web: &mut dyn WebEngine, host: &mut dyn Host) {
-        match web.apply(effect) {
-            Ok(Some(surface)) => {
+        match guarded("WebEngine::apply", || web.apply(effect)) {
+            Ok(Ok(Some(surface))) => {
                 // The web engine made a view; the tab learns its surface the way the state learns
                 // everything, as an event. A tab that is not selected becomes Background when
                 // the event is applied (selection normalises `Active`).
@@ -249,54 +286,88 @@ impl Engine {
                     self.apply_event(&event, host);
                 }
             }
-            Ok(None) => {}
-            Err(refused) => {
-                let error = EngineError::from(refused);
-                self.effect_errors.push(error.clone());
-                // An answer that only this effect could bring will never come: fail it now,
-                // rather than leave the caller of a `Pending` waiting.
-                if let Some(reply) = self.unanswerable_reply(effect) {
-                    self.waits.remove(&reply);
-                    host.reply(reply, Err(error));
-                }
-            }
+            Ok(Ok(None)) => {}
+            Ok(Err(refused)) => self.effect_failed(effect, EngineError::from(refused), host),
+            Err(panicked) => self.effect_failed(effect, panicked, host),
         }
     }
 
-    /// The pending reply that a refused `effect` leaves without an answer, if there is one: an
-    /// `Eval` or `Screenshot` is answered by its page only, and a `Timer` by itself only when
-    /// the reply is a `Wait::Timer` (as the timeout of a load it is not the only way out).
+    /// An effect did not happen (refused, or the web engine panicked): keep the error, and fail
+    /// the reply that only this effect could have answered, rather than leave the caller of a
+    /// `Pending` waiting for ever.
+    fn effect_failed(&mut self, effect: &Effect, error: EngineError, host: &mut dyn Host) {
+        self.effect_errors.push(error.clone());
+        if let Some(reply) = self.unanswerable_reply(effect) {
+            self.waits.remove(&reply);
+            self.deliver(host, reply, Err(error));
+        }
+    }
+
+    /// The pending reply that a failed `effect` leaves without an answer, if there is one: an
+    /// `Eval` or a `Screenshot` is answered by its page only, and a `Timer` is the reply's whole
+    /// answer (`Wait::Timer`) or its timeout (`Wait::Loaded`), so a wait with no timer could
+    /// hang.
     fn unanswerable_reply(&self, effect: &Effect) -> Option<ReplyId> {
-        let reply = match effect {
-            Effect::Eval { reply, .. } | Effect::Screenshot { reply, .. } => *reply,
-            Effect::Timer { reply, .. } if self.waits.get(reply) == Some(&Wait::Timer) => *reply,
-            _ => return None,
+        let (Effect::Eval { reply, .. }
+        | Effect::Screenshot { reply, .. }
+        | Effect::Timer { reply, .. }) = effect
+        else {
+            return None;
         };
-        self.waits.contains_key(&reply).then_some(reply)
+        self.waits.contains_key(reply).then_some(*reply)
+    }
+
+    /// `Host::reply`, guarded: a host that panics loses that one answer (the reply is resolved
+    /// all the same) and the error is kept with the others.
+    fn deliver(&mut self, host: &mut dyn Host, reply: ReplyId, answer: Result<Value, EngineError>) {
+        if let Err(failed) = guarded("Host::reply", || host.reply(reply, answer)) {
+            self.effect_errors.push(failed);
+        }
+    }
+
+    /// Resolves every wait on `tab` (`Loaded` or `Eval`) with an error: the tab is gone, or its
+    /// page is, and nothing will answer them.
+    fn fail_waits_of(&mut self, tab: TabId, code: ErrorCode, why: &str, host: &mut dyn Host) {
+        let doomed: Vec<ReplyId> = self
+            .waits
+            .iter()
+            .filter(|(_, w)| matches!(w, Wait::Loaded(t) | Wait::Eval(t) if *t == tab))
+            .map(|(reply, _)| *reply)
+            .collect();
+        for reply in doomed {
+            self.waits.remove(&reply);
+            self.deliver(host, reply, Err(EngineError::new(code, why)));
+        }
     }
 
     /// Resolves the pending replies that `e` answers (see `on_web_event`).
     fn resolve_waits(&mut self, e: &WebEvent, host: &mut dyn Host) {
         match e {
             WebEvent::EvalResult { reply, value } => {
-                if self.take_wait(*reply, |w| w == Wait::Eval).is_some() {
+                if self
+                    .take_wait(*reply, |w| matches!(w, Wait::Eval(_)))
+                    .is_some()
+                {
                     let answer = match value {
                         Ok(text) => Ok(Value::String(text.clone())),
                         Err(page_error) => {
                             Err(EngineError::new(ErrorCode::WebEngine, page_error.clone()))
                         }
                     };
-                    host.reply(*reply, answer);
+                    self.deliver(host, *reply, answer);
                 }
             }
             WebEvent::ScreenshotDone { reply, ok } => {
-                if self.take_wait(*reply, |w| w == Wait::Eval).is_some() {
+                if self
+                    .take_wait(*reply, |w| matches!(w, Wait::Eval(_)))
+                    .is_some()
+                {
                     let answer = if *ok {
                         Ok(Value::Null)
                     } else {
                         Err(EngineError::new(ErrorCode::WebEngine, "screenshot failed"))
                     };
-                    host.reply(*reply, answer);
+                    self.deliver(host, *reply, answer);
                 }
             }
             WebEvent::TimerFired { reply } => {
@@ -304,11 +375,11 @@ impl Engine {
                 if let Some(wait) = self.take_wait(*reply, |_| true) {
                     let answer = match wait {
                         Wait::Timer => Ok(Value::Null),
-                        Wait::Loaded(_) | Wait::Eval => {
+                        Wait::Loaded(_) | Wait::Eval(_) => {
                             Err(EngineError::new(ErrorCode::Timeout, "timed out"))
                         }
                     };
-                    host.reply(*reply, answer);
+                    self.deliver(host, *reply, answer);
                 }
             }
             WebEvent::LoadFinished { tab } => {
@@ -320,12 +391,13 @@ impl Engine {
                     .collect();
                 for reply in done {
                     self.waits.remove(&reply);
-                    host.reply(reply, Ok(Value::Null));
+                    self.deliver(host, reply, Ok(Value::Null));
                 }
             }
-            WebEvent::Committed { .. }
-            | WebEvent::Title { .. }
-            | WebEvent::ContentCrashed { .. } => {}
+            WebEvent::ContentCrashed { tab } => {
+                self.fail_waits_of(*tab, ErrorCode::WebEngine, "page crashed", host);
+            }
+            WebEvent::Committed { .. } | WebEvent::Title { .. } => {}
         }
     }
 
@@ -337,6 +409,16 @@ impl Engine {
             wait
         })
     }
+}
+
+/// Calls into a port so that a panic in it is an error (`Internal`), not a crash (R5).
+fn guarded<R>(what: &str, f: impl FnOnce() -> R) -> Result<R, EngineError> {
+    catch_unwind(AssertUnwindSafe(f)).map_err(|payload| {
+        EngineError::new(
+            ErrorCode::Internal,
+            format!("{what} panicked: {}", panic_message(payload.as_ref())),
+        )
+    })
 }
 
 fn surface_name(s: Surface) -> &'static str {

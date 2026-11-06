@@ -83,8 +83,8 @@ pub fn check_commands(registry: &Registry, help: Option<&str>) -> Vec<String> {
     if help.is_none() && registry.iter().any(on_script) {
         out.push(finding(
             BENCH_MAIN,
-            "no `pub const HELP: &str`",
-            "add the constant: the text `emblem-bench` prints, naming every SCRIPT command",
+            "no top-level `pub const HELP: &str`",
+            "add the constant at the top level of the file (not inside a `mod`, a function or an impl): the text `emblem-bench` prints, naming every SCRIPT command",
         ));
     }
     for spec in registry.iter() {
@@ -151,21 +151,38 @@ pub fn check_flags(all: &[(&str, FlagGetter)], defaults: &Flags, settings: &Valu
     out
 }
 
-/// The text of the `pub const HELP: &str = ...;` in a source file: every string literal between
-/// the `=` and the `;`, joined (so a `concat!` of literals reads as one text). A comment or a
-/// string elsewhere in the file is not part of it. `None` if the file has no such constant.
+/// The text of the top-level `pub const HELP: &str = ...;` in a source file: every string literal
+/// between the `=` and the `;`, joined (so a `concat!` of literals reads as one text). A comment
+/// or a string elsewhere in the file is not part of it, and neither is a `HELP` inside a `mod`, a
+/// function or an impl, or one that is not `pub`. `None` if the file has no such constant.
 pub fn help_text(src: &str) -> Option<String> {
     let tokens = lex(src).tokens;
     let toks: Vec<&Tok> = tokens.iter().map(|t| &t.tok).collect();
+    // The brace depth before each token: only depth 0 is the top level of the file.
+    let mut depth = 0_usize;
+    let depths: Vec<usize> = toks
+        .iter()
+        .map(|t| {
+            let before = depth;
+            match t {
+                Tok::Punct('{') => depth += 1,
+                Tok::Punct('}') => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            before
+        })
+        .collect();
     let is_ident = |t: &Tok, name: &str| matches!(t, Tok::Ident(s) if s == name);
-    let at = toks.windows(5).position(|w| {
-        is_ident(w[0], "const")
-            && is_ident(w[1], "HELP")
-            && matches!(w[2], Tok::Punct(':'))
-            && matches!(w[3], Tok::Punct('&'))
-            && is_ident(w[4], "str")
+    let at = toks.windows(6).enumerate().position(|(i, w)| {
+        depths.get(i) == Some(&0)
+            && is_ident(w[0], "pub")
+            && is_ident(w[1], "const")
+            && is_ident(w[2], "HELP")
+            && matches!(w[3], Tok::Punct(':'))
+            && matches!(w[4], Tok::Punct('&'))
+            && is_ident(w[5], "str")
     })?;
-    let after = toks.get(at + 5..)?;
+    let after = toks.get(at + 6..)?;
     let eq = after.iter().position(|t| matches!(t, Tok::Punct('=')))?;
     let mut text = String::new();
     for t in after.get(eq + 1..)? {
@@ -344,7 +361,16 @@ mod tests {
         let r = registry(vec![spec::<TabNew>(), spec::<TabNewPrivate>()]);
         let f = check_commands(&r, None);
         assert_eq!(f.len(), 1, "{f:?}");
-        assert!(f[0].contains("no `pub const HELP: &str`"), "{}", f[0]);
+        assert!(
+            f[0].contains("no top-level `pub const HELP: &str`"),
+            "{}",
+            f[0]
+        );
+        assert!(
+            f[0].contains("not inside a `mod`"),
+            "says where it must be: {}",
+            f[0]
+        );
         // Without a SCRIPT command the constant is not needed.
         let r = registry(vec![spec::<WindowToggle>()]);
         assert!(check_commands(&r, None).is_empty());
@@ -373,8 +399,24 @@ mod tests {
             Some("a".into())
         );
         assert_eq!(help_text("fn main() {}"), None);
+        // Only a top-level `pub const`: one in a module, a function or an impl is not the one the
+        // bench prints, and a private one is not public.
+        for hidden in [
+            r#"mod help { pub const HELP: &str = "tab.new"; }"#,
+            r#"fn main() { pub const HELP: &str = "tab.new"; }"#,
+            r#"impl X { pub const HELP: &str = "tab.new"; }"#,
+            r#"const HELP: &str = "tab.new";"#,
+        ] {
+            assert_eq!(help_text(hidden), None, "{hidden}");
+        }
+        // After a block closes, the top level is back.
+        let src = r#"mod a { const X: u8 = 1; } pub const HELP: &str = "tab.new";"#;
+        assert_eq!(help_text(src), Some("tab.new".into()));
+        // A top-level one wins over one inside a module that comes first.
+        let src = r#"mod m { pub const HELP: &str = "inner"; } pub const HELP: &str = "outer";"#;
+        assert_eq!(help_text(src), Some("outer".into()));
         assert_eq!(
-            help_text(r#"const HELP: u8 = 1; const X: &str = "x";"#),
+            help_text(r#"pub const HELP: u8 = 1; const X: &str = "x";"#),
             None
         );
         // An unterminated constant is not a text.
