@@ -4,7 +4,7 @@
 //!
 //! Nothing here touches GPUI: `app` turns what `AppWeb` collected into GPUI timers and focus.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -60,11 +60,44 @@ impl Clock for SystemClock {
 
 // ---- the host -------------------------------------------------------------------------------
 
+/// A kind of whole-document record that a failed read makes read-only for the run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RecordKind {
+    Session,
+    Settings,
+}
+
+impl RecordKind {
+    /// The kind of `record`, if it is a whole document (`Visit` is not).
+    pub fn of(record: &Record) -> Option<RecordKind> {
+        match record {
+            Record::Session(_) => Some(RecordKind::Session),
+            Record::Settings(_) => Some(RecordKind::Settings),
+            Record::Visit { .. } => None,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            RecordKind::Session => "session",
+            RecordKind::Settings => "settings",
+        }
+    }
+}
+
 /// The app side of the engine: records go to the profile writer, replies wait for the script
 /// socket, which takes them out by id (`take_reply`). A reply can arrive before `execute` has returned
 /// its `Pending` id (a timer of 0 ms, a page that answers at once), so it is kept until then.
+///
+/// A kind in `read_only` (its load at launch failed with a store error, so what is on disk was
+/// not read and may well be good) is never written this run: each such record is dropped, and
+/// the first one is logged. Without this, the blank tab the app opens in place of an unreadable
+/// session would overwrite the stored session within a second (I2).
 pub struct AppHost {
     writer: Option<WriterHandle>,
+    read_only: BTreeSet<RecordKind>,
+    /// The read-only kinds whose first dropped record was logged.
+    told: BTreeSet<RecordKind>,
     /// The answers, oldest first, at most `MAX_REPLIES`.
     replies: VecDeque<(ReplyId, Result<Value, EngineError>)>,
     pid_file: Option<PathBuf>,
@@ -73,9 +106,15 @@ pub struct AppHost {
 }
 
 impl AppHost {
-    pub fn new(writer: WriterHandle, pid_file: Option<PathBuf>) -> AppHost {
+    pub fn new(
+        writer: WriterHandle,
+        pid_file: Option<PathBuf>,
+        read_only: BTreeSet<RecordKind>,
+    ) -> AppHost {
         AppHost {
             writer: Some(writer),
+            read_only,
+            told: BTreeSet::new(),
             replies: VecDeque::new(),
             pid_file,
             notify: None,
@@ -113,6 +152,18 @@ impl AppHost {
 
 impl Host for AppHost {
     fn persist(&mut self, p: Persisted<Record>) {
+        if let Some(kind) = RecordKind::of(p.get())
+            && self.read_only.contains(&kind)
+        {
+            if self.told.insert(kind) {
+                log(&format!(
+                    "{0}: not saved this run (the stored {0} could not be read at launch and is \
+                     kept as it was)",
+                    kind.name()
+                ));
+            }
+            return;
+        }
         if let Some(writer) = &self.writer {
             writer.submit(p);
         }
@@ -202,6 +253,66 @@ pub struct Profile {
     pub settings: Settings,
     pub session: Option<SessionDoc>,
     pub history: History,
+    /// The kinds whose load failed (a store error, not a record set aside): `AppHost` writes
+    /// none of them this run.
+    pub read_only: BTreeSet<RecordKind>,
+}
+
+/// What `open_profile` reads from the store (the `Store` itself; a test gives one that fails).
+pub trait ProfileReads {
+    fn load_settings(&self, clock: &dyn Clock) -> Result<Settings, StoreError>;
+    fn load_session(&self, clock: &dyn Clock) -> Result<Option<SessionDoc>, StoreError>;
+    fn load_history(&self, clock: &dyn Clock) -> Result<History, StoreError>;
+}
+
+impl ProfileReads for Store {
+    fn load_settings(&self, clock: &dyn Clock) -> Result<Settings, StoreError> {
+        Store::load_settings(self, clock)
+    }
+    fn load_session(&self, clock: &dyn Clock) -> Result<Option<SessionDoc>, StoreError> {
+        Store::load_session(self, clock)
+    }
+    fn load_history(&self, clock: &dyn Clock) -> Result<History, StoreError> {
+        Store::load_history(self, clock)
+    }
+}
+
+/// The settings, session and history of a profile, and which of them must not be written.
+#[derive(Debug)]
+pub struct Loaded {
+    pub settings: Settings,
+    pub session: Option<SessionDoc>,
+    pub history: History,
+    pub read_only: BTreeSet<RecordKind>,
+}
+
+/// Loads the three parts. A part that cannot be read is logged and starts empty (or at its
+/// defaults). A record the store could read but not parse was set aside by the store and comes
+/// back `Ok` (empty), so its kind stays writable; a store *error* (`Err`) means what is on disk
+/// was not read at all, so the session or the settings become read-only for the run (I2).
+/// History is written per page, never as a whole document, so it stays writable.
+pub fn load_parts(store: &impl ProfileReads, clock: &dyn Clock) -> Loaded {
+    let mut read_only = BTreeSet::new();
+    let settings = store.load_settings(clock).unwrap_or_else(|e| {
+        log(&format!("settings: {e}; using the defaults"));
+        read_only.insert(RecordKind::Settings);
+        Settings::default()
+    });
+    let session = store.load_session(clock).unwrap_or_else(|e| {
+        log(&format!("session: {e}; starting with one blank tab"));
+        read_only.insert(RecordKind::Session);
+        None
+    });
+    let history = store.load_history(clock).unwrap_or_else(|e| {
+        log(&format!("history: {e}; starting empty"));
+        History::default()
+    });
+    Loaded {
+        settings,
+        session,
+        history,
+        read_only,
+    }
 }
 
 /// Why the profile could not be opened.
@@ -221,8 +332,9 @@ pub fn home() -> Result<PathBuf, OpenError> {
         .ok_or_else(|| OpenError::Failed("HOME is not set".to_owned()))
 }
 
-/// Opens the world's profile under `home` and loads it. A part that cannot be read is logged and
-/// starts empty (or at its defaults); nothing is overwritten until a change is written.
+/// Opens the world's profile under `home` and loads it (`load_parts`: a part that cannot be read
+/// is logged and starts empty, and a session or settings the store failed to read is never
+/// overwritten this run).
 pub fn open_profile(home: &Path, world: &World, clock: &dyn Clock) -> Result<Profile, OpenError> {
     let dir = emblem_store::profile_dir(home, world);
     std::fs::create_dir_all(&dir)
@@ -235,18 +347,12 @@ pub fn open_profile(home: &Path, world: &World, clock: &dyn Clock) -> Result<Pro
     let pid_file = write_pid_file(&dir, std::process::id())
         .map_err(|e| log(&format!("{PID_FILE}: {e}")))
         .ok();
-    let settings = store.load_settings(clock).unwrap_or_else(|e| {
-        log(&format!("settings: {e}; using the defaults"));
-        Settings::default()
-    });
-    let session = store.load_session(clock).unwrap_or_else(|e| {
-        log(&format!("session: {e}; starting with one blank tab"));
-        None
-    });
-    let history = store.load_history(clock).unwrap_or_else(|e| {
-        log(&format!("history: {e}; starting empty"));
-        History::default()
-    });
+    let Loaded {
+        settings,
+        session,
+        history,
+        read_only,
+    } = load_parts(&store, clock);
     Ok(Profile {
         dir,
         pid_file,
@@ -254,6 +360,7 @@ pub fn open_profile(home: &Path, world: &World, clock: &dyn Clock) -> Result<Pro
         settings,
         session,
         history,
+        read_only,
     })
 }
 
@@ -395,7 +502,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
         let pid_file = write_pid_file(dir.path(), 1).unwrap();
-        let mut host = AppHost::new(spawn_writer(store), Some(pid_file.clone()));
+        let mut host = AppHost::new(spawn_writer(store), Some(pid_file.clone()), BTreeSet::new());
         for i in 0..300_u64 {
             host.reply(ReplyId(i), Ok(Value::Null));
         }
@@ -419,6 +526,125 @@ mod tests {
         host.shutdown();
         assert!(!pid_file.exists());
         host.shutdown();
+    }
+
+    /// The session and settings reads fail as a disk error would; the history reads through.
+    struct FailingReads<'a>(&'a Store);
+
+    impl ProfileReads for FailingReads<'_> {
+        fn load_settings(&self, _: &dyn Clock) -> Result<Settings, StoreError> {
+            Err(StoreError::Io("injected read failure".to_owned()))
+        }
+        fn load_session(&self, _: &dyn Clock) -> Result<Option<SessionDoc>, StoreError> {
+            Err(StoreError::Io("injected read failure".to_owned()))
+        }
+        fn load_history(&self, clock: &dyn Clock) -> Result<History, StoreError> {
+            self.0.load_history(clock)
+        }
+    }
+
+    /// One launch of the app over the profile in `dir`, as `main` wires it (the engine with the
+    /// real registry and a fake web engine): the profile is loaded (through `FailingReads` when
+    /// `fail`), `session.restore` gets what was loaded, a tab at `open` is opened, the tabs position is
+    /// toggled `toggles` times; then the writer is flushed and stopped. What was loaded comes back.
+    fn launch(dir: &Path, fail: bool, open: &str, toggles: usize) -> (Loaded, AppHost) {
+        use emblem_domain::BrowserState;
+        use emblem_engine::{Call, Engine, Registry, cmds};
+        use emblem_testkit::{FakeClock, FakeWeb};
+        use std::sync::Arc;
+
+        let clock = Arc::new(FakeClock::new(0));
+        let store = Store::open(dir).unwrap();
+        let loaded = if fail {
+            load_parts(&FailingReads(&store), clock.as_ref())
+        } else {
+            load_parts(&store, clock.as_ref())
+        };
+        let mut host = AppHost::new(spawn_writer(store), None, loaded.read_only.clone());
+        let state = BrowserState {
+            settings: loaded.settings.clone(),
+            history: loaded.history.clone(),
+            ..BrowserState::default()
+        };
+        let mut engine = Engine::new(Registry::build(cmds::all()).unwrap(), state, clock);
+        let mut web = FakeWeb::new();
+        let params = restore_params(loaded.session.as_ref());
+        engine
+            .execute(
+                "session.restore",
+                params,
+                Call::internal(),
+                &mut web,
+                &mut host,
+            )
+            .unwrap();
+        let open = serde_json::json!({ "url": open });
+        engine
+            .execute("tab.new", open, Call::ui(), &mut web, &mut host)
+            .unwrap();
+        for _ in 0..toggles {
+            engine
+                .execute(
+                    "window.toggleTabsPosition",
+                    serde_json::json!({}),
+                    Call::ui(),
+                    &mut web,
+                    &mut host,
+                )
+                .unwrap();
+        }
+        host.shutdown();
+        (loaded, host)
+    }
+
+    /// I2: a session or settings the store failed to read is not overwritten by the blank tab
+    /// and the default settings the app starts with instead.
+    #[test]
+    fn a_failed_read_leaves_the_stored_session_and_settings_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = emblem_testkit::FakeClock::new(0);
+        // A first run stores a session (a blank tab and one opened) and settings (tabs on the
+        // left).
+        let (first, _) = launch(dir.path(), false, "https://first.example/", 1);
+        assert!(first.read_only.is_empty());
+        let (stored_session, stored_settings) = {
+            let store = Store::open(dir.path()).unwrap();
+            (
+                store.load_session(&clock).unwrap().unwrap(),
+                store.load_settings(&clock).unwrap(),
+            )
+        };
+        assert_eq!(stored_session.tabs.len(), 2);
+        assert_ne!(stored_settings, Settings::default());
+
+        // The next run cannot read them: it starts blank, at the defaults, opens a tab and
+        // toggles the tabs position twice (back to the default, which differs from the stored).
+        let (second, host) = launch(dir.path(), true, "https://second.example/", 2);
+        assert_eq!(
+            second.read_only,
+            BTreeSet::from([RecordKind::Session, RecordKind::Settings])
+        );
+        assert_eq!(second.session, None);
+        assert_eq!(second.settings, Settings::default());
+
+        let store = Store::open(dir.path()).unwrap();
+        assert_eq!(store.load_session(&clock).unwrap(), Some(stored_session));
+        assert_eq!(store.load_settings(&clock).unwrap(), stored_settings);
+        // Both kinds were dropped, and each was told once.
+        assert_eq!(host.told, second.read_only);
+    }
+
+    #[test]
+    fn only_a_store_error_makes_a_kind_read_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let clock = emblem_testkit::FakeClock::new(0);
+        // An empty (or set-aside) record is `Ok`: writable.
+        assert!(load_parts(&store, &clock).read_only.is_empty());
+        assert_eq!(
+            RecordKind::of(&Record::Settings(Settings::default())),
+            Some(RecordKind::Settings)
+        );
     }
 
     #[test]

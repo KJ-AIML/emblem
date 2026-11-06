@@ -10,7 +10,8 @@
 //!    Emblem on this world holds the store's lock (`StoreError::Locked`): bring the process its
 //!    pid file names to the front (`activate_pid`) and exit 0. Any other failure exits 1;
 //! 5. settings, session and history; a part that cannot be read is logged and starts at its
-//!    defaults (nothing is overwritten until a change is written);
+//!    defaults. A session or settings the store failed to read (an error, not a record it set
+//!    aside) is read-only for the run: `AppHost` drops its records, so the stored one survives;
 //! 6. the `BrowserState`, with `world_is_test` and `kill_for_test` from the web engine, and in a
 //!    test world the extra Shield domains of `EMBLEM_TEST_SHIELD_EXTRA` (`cargo xtask bench`);
 //! 7. the `Engine`, over `cmds::all()` and the system clock;
@@ -122,6 +123,7 @@ fn start(world: &World, profile: Profile, cx: &mut App) -> Result<(), String> {
         settings,
         session,
         history,
+        read_only,
     } = profile;
 
     // Read before the settings move into the state.
@@ -148,7 +150,7 @@ fn start(world: &World, profile: Profile, cx: &mut App) -> Result<(), String> {
     };
     let registry = Registry::build(cmds::all()).map_err(|e| e.to_string())?;
     let engine = Engine::new(registry, state, Arc::new(SystemClock));
-    let host = AppHost::new(wiring::spawn_writer(store), pid_file);
+    let host = AppHost::new(wiring::spawn_writer(store), pid_file, read_only);
     let browser = cx.new(|cx| Browser::new(engine, AppWeb::new(wk), host, events_out, cx));
 
     // 8, 9.
