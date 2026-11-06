@@ -2,9 +2,11 @@
 //! (ADR-001 F11), so a setting cannot exist without a switch.
 
 use schemars::JsonSchema;
-use serde::de::IgnoredAny;
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeSet;
+use std::fmt;
 
 /// Where the tab strip sits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -57,8 +59,9 @@ impl SearchEngine {
 /// - a field whose value is unknown or of the wrong type (a newer version's search engine, a
 ///   string where a bool belongs) takes its own default, and every other field is still read.
 ///
-/// Only a value that is not an object at all is an error. The tolerant reading lives in `Stored`
-/// and needs a self-describing format such as JSON. `Deserialize` is written by hand, not
+/// Only a value that is not a JSON object is an error (a number, a string, `null`, an array), so
+/// the store can quarantine such a record. The tolerant reading lives in `Stored` and needs a
+/// self-describing format such as JSON. `Deserialize` is written by hand, not
 /// derived with `#[serde(from)]`, because `JsonSchema` follows `from` and would describe `Stored`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(default)]
@@ -97,8 +100,24 @@ impl Default for Settings {
 }
 
 impl<'de> Deserialize<'de> for Settings {
+    /// Asks for a map, so an array (which a derived struct would read field by field) is an
+    /// error, and so is any other value that is not an object.
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Stored::deserialize(deserializer).map(Settings::from)
+        struct SettingsVisitor;
+
+        impl<'de> Visitor<'de> for SettingsVisitor {
+            type Value = Settings;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a settings object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Settings, A::Error> {
+                Stored::deserialize(MapAccessDeserializer::new(map)).map(Settings::from)
+            }
+        }
+
+        deserializer.deserialize_map(SettingsVisitor)
     }
 }
 
@@ -257,9 +276,17 @@ mod tests {
     }
 
     #[test]
-    fn a_value_that_is_not_an_object_is_still_an_error() {
-        assert!(serde_json::from_str::<Settings>("42").is_err());
-        assert!(serde_json::from_str::<Settings>(r#""top""#).is_err());
+    fn a_value_that_is_not_an_object_is_an_error() {
+        // The store quarantines a record that is not an object, so none of these may load; in
+        // particular an array must not be read field by field.
+        for text in ["42", r#""top""#, "[]", "[1,2,3]", "[[],{}]", "null", "true"] {
+            assert!(
+                serde_json::from_str::<Settings>(text).is_err(),
+                "{text} loaded as Settings"
+            );
+        }
+        let err = serde_json::from_str::<Settings>("[1,2,3]").unwrap_err();
+        assert!(err.to_string().contains("a settings object"), "{err}");
     }
 
     #[test]
