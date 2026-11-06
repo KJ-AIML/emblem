@@ -113,6 +113,7 @@ dependencies = [
  "emblem-domain",
  "emblem-primitives",
  "emblem-store",
+ "emblem-testkit",
  "schemars",
  "serde",
  "serde_json",
@@ -154,7 +155,11 @@ version = "0.1.0"
 name = "emblem-testkit"
 version = "0.1.0"
 dependencies = [
+ "emblem-domain",
+ "emblem-engine",
  "emblem-primitives",
+ "emblem-store",
+ "serde_json",
 ]
 
 [[package]]
@@ -737,6 +742,10 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 name = "xtask"
 version = "0.1.0"
 dependencies = [
+ "emblem-blueprint",
+ "emblem-engine",
+ "schemars",
+ "serde",
  "serde_json",
  "toml",
 ]

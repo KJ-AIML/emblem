@@ -4,8 +4,9 @@
 //!   cargo xtask verify [--only <gate>]
 //!       all gates in order: layers (dependency layering, restricted dependencies), purity (L0-L2
 //!       use no I/O, clock, thread, async or OS crate), unsafe (allow-list, SAFETY lines, FFI
-//!       guard, lint tables), tests (`cargo test --workspace`), commands-complete (skipped until
-//!       Task 12).
+//!       guard, lint tables), tests (`cargo test --workspace`), commands-complete (every command
+//!       has examples that pass `check_params` and, on the script surface, a place in the bench
+//!       help; every feature flag is off by default and in `Settings`).
 //!   cargo xtask help
 //!
 //! `xtask/**` is a gate file: never edit it to make a change pass.
@@ -219,7 +220,7 @@ fn run_gate(root: &Path, name: &str) -> Result<Outcome, String> {
         "purity" => gate_purity(root),
         "unsafe" => gate_unsafe(root),
         "tests" => gate_tests(root),
-        "commands-complete" => Ok(commands_complete::gate()),
+        "commands-complete" => commands_complete::gate(root),
         other => Err(format!(
             "gate `{other}` is in xtask/src/verify.rs GATES but has no runner in main.rs"
         )),

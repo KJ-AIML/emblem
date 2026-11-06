@@ -1,6 +1,7 @@
 //! The settings schema and its defaults. The Settings page is generated from this schema
 //! (ADR-001 F11), so a setting cannot exist without a switch.
 
+use crate::Flags;
 use schemars::JsonSchema;
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{IgnoredAny, MapAccess, Visitor};
@@ -82,6 +83,9 @@ pub struct Settings {
     pub script_socket: bool,
     /// Hosts whose tabs never sleep.
     pub keep_awake_hosts: BTreeSet<String>,
+    /// One switch per add-on, all off until turned on (R6). The Settings page lists them from
+    /// the schema, so a flag cannot exist without its switch.
+    pub flags: Flags,
 }
 
 impl Default for Settings {
@@ -95,6 +99,7 @@ impl Default for Settings {
             search_engine: SearchEngine::DuckDuckGo,
             script_socket: false,
             keep_awake_hosts: BTreeSet::new(),
+            flags: Flags::default(),
         }
     }
 }
@@ -143,6 +148,8 @@ struct Stored {
     script_socket: Option<bool>,
     #[serde(deserialize_with = "tolerant")]
     keep_awake_hosts: Option<BTreeSet<String>>,
+    #[serde(deserialize_with = "tolerant")]
+    flags: Option<Flags>,
 }
 
 impl From<Stored> for Settings {
@@ -161,6 +168,7 @@ impl From<Stored> for Settings {
             search_engine: stored.search_engine.unwrap_or(default.search_engine),
             script_socket: stored.script_socket.unwrap_or(default.script_socket),
             keep_awake_hosts: stored.keep_awake_hosts.unwrap_or(default.keep_awake_hosts),
+            flags: stored.flags.unwrap_or(default.flags),
         }
     }
 }
@@ -301,6 +309,12 @@ mod tests {
             search_engine: SearchEngine::Kagi,
             script_socket: true,
             keep_awake_hosts: BTreeSet::from(["meet.example".to_owned()]),
+            flags: Flags {
+                search_suggest: true,
+                bookmarks_bar: true,
+                easylist: true,
+                lite_tabs: true,
+            },
         };
         let json = serde_json::to_string(&s).unwrap();
         let back: Settings = serde_json::from_str(&json).unwrap();
@@ -328,6 +342,70 @@ mod tests {
         assert_eq!(json["search_engine"], "duckduckgo");
         let left: TabsPosition = serde_json::from_str(r#""left""#).unwrap();
         assert_eq!(left, TabsPosition::Left);
+    }
+
+    #[test]
+    fn flags_default_to_all_off_and_are_part_of_settings() {
+        let s = Settings::default();
+        assert_eq!(s.flags, Flags::default());
+        for (name, get) in Flags::all() {
+            assert!(!get(&s.flags), "flag {name} must default to false (R6)");
+        }
+        // The Settings page is generated from the schema, so the flags must be in it.
+        let schema = serde_json::to_value(schemars::schema_for!(Settings)).unwrap();
+        assert!(schema["properties"].get("flags").is_some(), "{schema}");
+        let json = serde_json::to_value(&s).unwrap();
+        for (name, _) in Flags::all() {
+            assert_eq!(json["flags"][*name], false, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_stored_flag_is_read_and_the_others_stay_off() {
+        let s: Settings = serde_json::from_str(
+            r#"{"flags":{"easylist":true,"future_flag":true},"shield":false}"#,
+        )
+        .unwrap();
+        assert!(s.flags.easylist);
+        assert!(!s.flags.search_suggest && !s.flags.bookmarks_bar && !s.flags.lite_tabs);
+        assert!(!s.shield);
+    }
+
+    #[test]
+    fn a_flags_value_that_is_not_an_object_falls_back_to_the_default_flags() {
+        // Not an error: the other fields are still read (only `Settings` itself must be an object).
+        for bad in [
+            "3",
+            r#""on""#,
+            "null",
+            "true",
+            "[true,true,true,true]",
+            "[]",
+        ] {
+            let text = format!(r#"{{"flags":{bad},"shield":false,"search_engine":"kagi"}}"#);
+            let s: Settings = serde_json::from_str(&text).unwrap();
+            assert_eq!(s.flags, Flags::default(), "{bad}");
+            assert!(!s.shield, "{bad}");
+            assert_eq!(s.search_engine, SearchEngine::Kagi, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_bad_flag_value_falls_back_for_that_flag_only() {
+        let s: Settings = serde_json::from_str(
+            r#"{"flags":{"easylist":"yes","lite_tabs":true,"bookmarks_bar":7,"search_suggest":null}}"#,
+        )
+        .unwrap();
+        assert!(!s.flags.easylist);
+        assert!(s.flags.lite_tabs);
+        assert!(!s.flags.bookmarks_bar);
+        assert!(!s.flags.search_suggest);
+    }
+
+    #[test]
+    fn settings_without_flags_load_with_default_flags() {
+        let s: Settings = serde_json::from_str(r#"{"shield":false}"#).unwrap();
+        assert_eq!(s.flags, Flags::default());
     }
 
     #[test]

@@ -2,8 +2,8 @@
 //! gate is one row in `GATES` and an arm in `main.rs::run_gate`; `xtask/**` is a gate file
 //! (AGENTS.md: the owner reviews it), so a new gate needs a devlog entry too.
 
-/// The gates, in run order. `commands-complete` is skipped until Task 12 builds the command
-/// registry it checks (see `commands_complete`).
+/// The gates, in run order. `commands-complete` builds the command registry and checks it (see
+/// `commands_complete`).
 pub const GATES: &[&str] = &["layers", "purity", "unsafe", "tests", "commands-complete"];
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -54,8 +54,8 @@ pub fn test_args() -> Vec<&'static str> {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {
     Pass,
-    /// Not run, with the reason. Counts as a pass.
-    Skipped(String),
+    /// A pass that says what it checked, printed after `ok`: `commands-complete ok (3 commands)`.
+    PassWith(String),
     /// Rendered findings, each a location, the problem and a `fix:` hint.
     Findings(Vec<String>),
 }
@@ -74,12 +74,12 @@ impl Outcome {
         !matches!(self, Outcome::Findings(_))
     }
 
-    /// The summary line of the gate: `layers ok`, `commands-complete skipped: until Task 12`,
+    /// The summary line of the gate: `layers ok`, `commands-complete ok (3 commands)`,
     /// `unsafe FAILED (2 finding(s))`.
     pub fn line(&self, gate: &str) -> String {
         match self {
             Outcome::Pass => format!("{gate} ok"),
-            Outcome::Skipped(why) => format!("{gate} skipped: {why}"),
+            Outcome::PassWith(detail) => format!("{gate} ok ({detail})"),
             Outcome::Findings(f) => format!("{gate} FAILED ({} finding(s))", f.len()),
         }
     }
@@ -152,15 +152,16 @@ mod tests {
     fn outcomes_print_like_the_brief() {
         assert_eq!(Outcome::Pass.line("layers"), "layers ok");
         assert_eq!(
-            Outcome::Skipped("until Task 12".into()).line("commands-complete"),
-            "commands-complete skipped: until Task 12"
+            Outcome::PassWith("3 commands".into()).line("commands-complete"),
+            "commands-complete ok (3 commands)"
         );
+        assert!(Outcome::PassWith("0 commands".into()).passed());
         assert_eq!(
             Outcome::Findings(vec!["a".into(), "b".into()]).line("unsafe"),
             "unsafe FAILED (2 finding(s))"
         );
         assert!(Outcome::Pass.passed());
-        assert!(Outcome::Skipped("x".into()).passed());
+        assert!(Outcome::PassWith("x".into()).passed());
         assert!(!Outcome::Findings(vec!["a".into()]).passed());
         // an empty list of findings is a pass
         assert_eq!(Outcome::from_findings(Vec::new()), Outcome::Pass);

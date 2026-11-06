@@ -19,3 +19,8 @@ serde_json.workspace = true
 serde_path_to_error.workspace = true
 schemars.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+# The fakes (FakeWeb, FakeHost, PanicCmd) for the tests in `tests/`. A dev-dependency cycle is
+# fine for cargo, and `tests/` links the same `emblem-engine` the testkit does, so the types match.
+emblem-testkit.workspace = true

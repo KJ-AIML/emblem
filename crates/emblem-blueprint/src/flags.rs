@@ -3,14 +3,26 @@
 //! `Default` is derived, so a new flag is `false` unless someone writes code to make it `true`;
 //! the `commands-complete` gate reads `Flags::all()` to check that none is on.
 
+use std::fmt;
+
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{IgnoredAny, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 
 /// Reads one flag from a `Flags`.
 pub type FlagGetter = fn(&Flags) -> bool;
 
-/// One switch per add-on. Unknown names in stored data are ignored; missing ones are off.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+/// One switch per add-on. Reading is forgiving, because the stored data may come from another
+/// version of Emblem: a name this version does not know is ignored, a missing flag is off, and a
+/// flag whose value is not a bool (`"yes"`, `1`, `null`) is off too, without spoiling the others.
+/// Only a value that is not a JSON object is an error (a number, a string, `null`, an array);
+/// `Settings` turns that into `Flags::default()`.
+///
+/// `Deserialize` is written by hand, not derived with `#[serde(from)]`, because `JsonSchema`
+/// follows `from` and would describe `Stored`. `Default` is derived, so a new flag is `false`
+/// unless someone writes code to make it `true`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, JsonSchema)]
 #[serde(default)]
 pub struct Flags {
     /// Search suggestions in the field.
@@ -21,6 +33,69 @@ pub struct Flags {
     pub easylist: bool,
     /// The lite tab style.
     pub lite_tabs: bool,
+}
+
+impl<'de> Deserialize<'de> for Flags {
+    /// Asks for a map, so an array (which a derived struct would read field by field) is an
+    /// error, and so is any other value that is not an object.
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct FlagsVisitor;
+
+        impl<'de> Visitor<'de> for FlagsVisitor {
+            type Value = Flags;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a flags object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Flags, A::Error> {
+                Stored::deserialize(MapAccessDeserializer::new(map)).map(Flags::from)
+            }
+        }
+
+        deserializer.deserialize_map(FlagsVisitor)
+    }
+}
+
+/// `Flags` as read from storage: a flag that is missing or not a bool is off. A new `Flags`
+/// field that is not added here and to `From` does not compile (and the tests of `Flags::all()`
+/// check that every flag is read tolerantly).
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Stored {
+    #[serde(deserialize_with = "flag")]
+    search_suggest: bool,
+    #[serde(deserialize_with = "flag")]
+    bookmarks_bar: bool,
+    #[serde(deserialize_with = "flag")]
+    easylist: bool,
+    #[serde(deserialize_with = "flag")]
+    lite_tabs: bool,
+}
+
+impl From<Stored> for Flags {
+    fn from(stored: Stored) -> Self {
+        Flags {
+            search_suggest: stored.search_suggest,
+            bookmarks_bar: stored.bookmarks_bar,
+            easylist: stored.easylist,
+            lite_tabs: stored.lite_tabs,
+        }
+    }
+}
+
+/// Reads a bool, or `false` for any other value (R6: when in doubt a flag is off).
+fn flag<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Lenient {
+        Known(bool),
+        Unknown(IgnoredAny),
+    }
+    Ok(matches!(
+        Lenient::deserialize(deserializer)?,
+        Lenient::Known(true)
+    ))
 }
 
 impl Flags {
@@ -63,6 +138,61 @@ mod tests {
         let listed: BTreeSet<&str> = Flags::all().iter().map(|(name, _)| *name).collect();
         assert_eq!(listed.len(), Flags::all().len(), "a flag is listed twice");
         assert_eq!(listed, fields);
+    }
+
+    #[test]
+    fn a_bad_value_turns_that_flag_off_and_leaves_the_others() {
+        // Every flag, so a new one that is not read tolerantly fails here.
+        for (name, get) in Flags::all() {
+            for bad in [
+                serde_json::json!("yes"),
+                serde_json::json!(1),
+                serde_json::json!(null),
+                serde_json::json!([true]),
+                serde_json::json!({"on": true}),
+            ] {
+                let flags: Flags =
+                    serde_json::from_value(serde_json::json!({ *name: bad })).unwrap();
+                assert!(!get(&flags), "{name}: {bad}");
+            }
+            // A bad value next to a good one: the good one is still read.
+            let other = Flags::all().iter().find(|(n, _)| n != name).unwrap();
+            let flags: Flags =
+                serde_json::from_value(serde_json::json!({ *name: "x", other.0: true })).unwrap();
+            assert!(!get(&flags), "{name}");
+            assert!((other.1)(&flags), "{} lost next to a bad {name}", other.0);
+        }
+    }
+
+    #[test]
+    fn unknown_names_are_ignored_and_missing_ones_are_off() {
+        let flags: Flags = serde_json::from_str(r#"{"future":true}"#).unwrap();
+        assert_eq!(flags, Flags::default());
+        let flags: Flags = serde_json::from_str("{}").unwrap();
+        assert_eq!(flags, Flags::default());
+    }
+
+    #[test]
+    fn a_value_that_is_not_an_object_is_an_error() {
+        // `Settings` turns it into the default flags; read on its own, it is refused (an array
+        // must not be read field by field).
+        for text in ["3", r#""on""#, "null", "[]", "[true,true,true,true]"] {
+            assert!(serde_json::from_str::<Flags>(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn flags_round_trip_through_serde() {
+        let all_on: Flags = serde_json::from_value(serde_json::Value::Object(
+            Flags::all()
+                .iter()
+                .map(|(n, _)| ((*n).to_owned(), serde_json::Value::Bool(true)))
+                .collect(),
+        ))
+        .unwrap();
+        assert!(Flags::all().iter().all(|(_, get)| get(&all_on)));
+        let back: Flags = serde_json::from_str(&serde_json::to_string(&all_on).unwrap()).unwrap();
+        assert_eq!(back, all_on);
     }
 
     #[test]

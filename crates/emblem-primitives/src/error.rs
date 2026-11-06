@@ -27,6 +27,8 @@ pub enum ErrorCode {
     Store,
     /// The web engine failed.
     WebEngine,
+    /// A wait ran out of time before what it waited for happened (`tab.wait`).
+    Timeout,
     /// A bug in Emblem.
     Internal,
 }
@@ -43,6 +45,7 @@ impl ErrorCode {
             ErrorCode::Locked => "locked",
             ErrorCode::Store => "store",
             ErrorCode::WebEngine => "web-engine",
+            ErrorCode::Timeout => "timeout",
             ErrorCode::Internal => "internal",
         }
     }
@@ -66,7 +69,7 @@ pub struct DisabledReason {
 mod tests {
     use super::*;
 
-    const ALL: [ErrorCode; 9] = [
+    const ALL: [ErrorCode; 10] = [
         ErrorCode::BadParams,
         ErrorCode::NotFound,
         ErrorCode::SurfaceDenied,
@@ -75,6 +78,7 @@ mod tests {
         ErrorCode::Locked,
         ErrorCode::Store,
         ErrorCode::WebEngine,
+        ErrorCode::Timeout,
         ErrorCode::Internal,
     ];
 
@@ -92,6 +96,7 @@ mod tests {
                 "locked",
                 "store",
                 "web-engine",
+                "timeout",
                 "internal",
             ]
         );

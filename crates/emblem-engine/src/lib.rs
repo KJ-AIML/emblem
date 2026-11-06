@@ -2,7 +2,13 @@
 //! (`Ui`, `Script`, `Internal`), capabilities and the ports (traits only: `WebEngine`, `Host`;
 //! later `Vault`, `Net`, `Files`, `Notify`). Commands do no I/O: they return events and effects.
 //!
-//! So far (the contracts, no commands yet):
+//! So far (the contracts, the engine, no commands yet):
+//! - `engine`: `Engine`, the one entry point. `Engine::execute` runs the steps in a fixed order
+//!   (look up, surface, access, available, params, `run` under `catch_unwind`, events to the
+//!   state and the store, effects to the web engine) and `Engine::on_web_event` resolves pending
+//!   replies and hands the event to `tab.webEvent`;
+//! - `cmds`: `cmds::all()`, the groups of commands the registry is built from (empty until
+//!   Tasks 13 and 14);
 //! - `command`: `Command`, `Kind`, `Access`, `Surface`/`Surfaces`, `Call` and the `UserGesture`
 //!   token (R7), `Example`, `CmdError`;
 //! - `ctx`: `Ctx`, the read-only view of the state that collects a command's events, effects and
@@ -16,9 +22,11 @@
 //!
 //! Layer rules: ADR-001 "Crate tree"; checked by `cargo xtask verify` (layers).
 
+pub mod cmds;
 mod command;
 mod ctx;
 mod effects;
+mod engine;
 mod error;
 mod ports;
 mod registry;
@@ -33,6 +41,7 @@ pub use command::{
 };
 pub use ctx::{Ctx, CtxOutput};
 pub use effects::Effect;
+pub use engine::Engine;
 pub use error::EngineError;
 pub use ports::{Capabilities, Host, WebEngine, WebError, WebEvent};
 pub use registry::{Registry, RegistryError};
