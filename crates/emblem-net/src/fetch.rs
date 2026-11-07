@@ -14,15 +14,18 @@ use crate::{NetError, NetRequest};
 pub const TIMEOUT: Duration = Duration::from_secs(8);
 /// The most redirects followed (each one to the same host).
 pub const MAX_REDIRECTS: usize = 3;
-/// What the requests call themselves.
-const USER_AGENT: &str = "Emblem";
 /// How much is read at a time.
 const CHUNK: usize = 16 * 1024;
 
-/// Runs `req` (see the module docs).
-pub(crate) fn fetch(req: &NetRequest) -> Result<Vec<u8>, NetError> {
+/// Runs `req` (see the module docs), sending `user_agent`.
+pub(crate) fn fetch(req: &NetRequest, user_agent: &str) -> Result<Vec<u8>, NetError> {
+    fetch_within(req, user_agent, TIMEOUT)
+}
+
+/// `fetch` with a budget of `budget` for the whole request.
+fn fetch_within(req: &NetRequest, user_agent: &str, budget: Duration) -> Result<Vec<u8>, NetError> {
     allowed(&req.purpose, &req.url).map_err(|_| NetError::Denied)?;
-    let deadline = Instant::now() + TIMEOUT;
+    let deadline = Instant::now() + budget;
     let accept = req.accept.join(", ");
     let mut url = req.url.clone();
     for _ in 0..=MAX_REDIRECTS {
@@ -30,7 +33,7 @@ pub(crate) fn fetch(req: &NetRequest) -> Result<Vec<u8>, NetError> {
             .checked_duration_since(Instant::now())
             .filter(|d| !d.is_zero())
             .ok_or(NetError::Timeout)?;
-        let mut response = agent(left)
+        let mut response = agent(left, user_agent)
             .get(url.as_str())
             .header("Accept", accept.as_str())
             .call()
@@ -43,7 +46,7 @@ pub(crate) fn fetch(req: &NetRequest) -> Result<Vec<u8>, NetError> {
                 .and_then(|v| v.to_str().ok())
                 .and_then(|location| url.join(location))
                 .ok_or(NetError::Status(status))?;
-            if !redirect_allowed(&url, &next) {
+            if !redirect_allowed(&req.purpose, &url, &next) {
                 return Err(NetError::Denied);
             }
             url = next;
@@ -59,8 +62,9 @@ pub(crate) fn fetch(req: &NetRequest) -> Result<Vec<u8>, NetError> {
 
 /// A fresh agent for one request: nothing is shared with another request (no pool, no cookie
 /// jar: the `cookies` feature is off), no proxy from the environment, redirects left to
-/// `fetch`, every status handed back, `timeout` for the whole call.
-fn agent(timeout: Duration) -> ureq::Agent {
+/// `fetch`, every status handed back, `timeout` for the whole call (the body's read included),
+/// and the pages' own `user_agent`, so the request has no fingerprint of its own.
+fn agent(timeout: Duration, user_agent: &str) -> ureq::Agent {
     let tls = TlsConfig::builder()
         .provider(TlsProvider::NativeTls)
         .root_certs(RootCerts::PlatformVerifier)
@@ -71,7 +75,7 @@ fn agent(timeout: Duration) -> ureq::Agent {
         .http_status_as_error(false)
         .max_idle_connections(0)
         .proxy(None)
-        .user_agent(USER_AGENT)
+        .user_agent(user_agent)
         .tls_config(tls)
         .build()
         .into()
@@ -82,9 +86,7 @@ fn read_capped(mut body: impl std::io::Read, max_bytes: usize) -> Result<Vec<u8>
     let mut out = Vec::new();
     let mut chunk = vec![0_u8; CHUNK];
     loop {
-        let n = body
-            .read(&mut chunk)
-            .map_err(|e| NetError::Failed(e.to_string()))?;
+        let n = body.read(&mut chunk).map_err(read_error)?;
         if n == 0 {
             return Ok(out);
         }
@@ -92,6 +94,24 @@ fn read_capped(mut body: impl std::io::Read, max_bytes: usize) -> Result<Vec<u8>
             return Err(NetError::TooLarge);
         }
         out.extend_from_slice(chunk.get(..n).unwrap_or_default());
+    }
+}
+
+/// A failed read of the body: the budget ran out (`Timeout`), or anything else (`Failed`).
+fn read_error(e: std::io::Error) -> NetError {
+    let ureq_timeout = e
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<ureq::Error>())
+        .is_some_and(|inner| matches!(inner, ureq::Error::Timeout(_)));
+    if ureq_timeout
+        || matches!(
+            e.kind(),
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+        )
+    {
+        NetError::Timeout
+    } else {
+        NetError::Failed(e.to_string())
     }
 }
 
@@ -105,7 +125,43 @@ fn from_ureq(e: ureq::Error) -> NetError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Read as _;
+    use crate::Purpose;
+    use emblem_primitives::SiteUrl;
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+
+    #[test]
+    fn a_body_that_stalls_past_the_budget_is_a_timeout() {
+        // Headers and 10 of 1,000 promised bytes, then nothing for 5 s.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0_u8; 1024];
+                let _ = stream.read(&mut buf);
+                let _ =
+                    stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n0123456789");
+                let _ = stream.flush();
+                std::thread::sleep(Duration::from_secs(5));
+            }
+        });
+        let url = SiteUrl::parse(&format!("http://127.0.0.1:{port}/slow.png")).unwrap();
+        let req = NetRequest {
+            id: 1,
+            purpose: Purpose::Favicon {
+                page_declared: vec![url.clone()],
+            },
+            url,
+            max_bytes: 4096,
+            accept: &["image/png"],
+        };
+        let started = Instant::now();
+        assert_eq!(
+            fetch_within(&req, "ua", Duration::from_millis(400)),
+            Err(NetError::Timeout)
+        );
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
 
     #[test]
     fn a_body_past_the_limit_is_refused_while_it_is_read() {

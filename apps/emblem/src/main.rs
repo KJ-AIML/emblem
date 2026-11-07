@@ -137,7 +137,10 @@ fn start(world: &World, profile: Profile, cx: &mut App) -> Result<(), String> {
     // bridge's answers (from its own threads) join the same queue.
     let (events_in, events_out) = futures::channel::mpsc::unbounded::<WebEvent>();
     let net_events = events_in.clone();
-    let net = net::NetBridge::spawn(move |e| {
+    // Emblem's own requests carry the pages' user agent: nothing to tell them apart by.
+    let safari_version = safari::version();
+    let user_agent = emblem_domain::user_agent::full(safari_version.as_deref());
+    let net = net::NetBridge::spawn(user_agent, move |e| {
         // Err only once the browser (the receiver) is gone, at shutdown.
         let _gone = net_events.unbounded_send(e);
     });
@@ -145,13 +148,15 @@ fn start(world: &World, profile: Profile, cx: &mut App) -> Result<(), String> {
         // Err only once the browser (the receiver) is gone, at shutdown.
         let _gone = events_in.unbounded_send(e);
     });
-    let wk = WkEngine::new(world, dir, safari::version(), sink).map_err(|e| e.to_string())?;
+    let wk = WkEngine::new(world, dir, safari_version, sink).map_err(|e| e.to_string())?;
     let caps = wk.capabilities();
 
     // 6, 7.
     let state = BrowserState {
         settings,
         history,
+        // What the store gave back is on disk already.
+        icons_persisted: icons.keys().cloned().collect(),
         icons,
         world_is_test: world.is_test(),
         kill_for_test: caps.kill_for_test,

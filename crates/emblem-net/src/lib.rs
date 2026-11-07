@@ -4,8 +4,9 @@
 //!
 //! - `purpose`: `Purpose::{Favicon, Update}`, `allowed` (pure) and the redirect rule;
 //! - `fetch`: one blocking GET with an ephemeral agent: no cookies, the system's TLS and trust
-//!   store, 8 s for the whole request, no redirect to another host, `max_bytes` enforced while
-//!   the body is read;
+//!   store, the pages' own user agent, 8 s for the whole request (body included), no redirect to
+//!   another host (an `Update` redirect keeps scheme, host and port and passes `allowed` again),
+//!   `max_bytes` enforced while the body is read;
 //! - `worker`: `NetWorker`, at most 4 requests at once on its own threads, each answered through
 //!   `on_done`. The app owns it and hands each answer to the engine as a `WebEvent`; never on the
 //!   main thread, never inside a command.

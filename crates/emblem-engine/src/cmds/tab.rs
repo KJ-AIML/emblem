@@ -819,11 +819,14 @@ pub(crate) struct WebEventParams {
 ///
 ///   The load the crash interrupted is over (`TabLoading` false); the reload, if the web engine
 ///   accepts it, is a new one.
-/// - `IconLinks {tab, links}` (F1, R2, R4): for a tab that is not private, on an `http` or
-///   `https` page whose site (`IconKey`) has no icon in the state yet, one `FetchIcon`: the link
+/// - `IconLinks {tab, page, links}` (F1, R2, R4): dropped unless `page` is on the site the tab is
+///   on now (a late report). For a tab that is not private, on an `http` or `https` page whose
+///   site (`IconKey`) has no icon in the state yet, one `FetchIcon`: the link
 ///   `icons::pick` chooses from the declared ones and the page's own `/favicon.ico`
 ///   (`icons::with_fallback`), which are also all the fetch may go to (`declared`). A bench tab
-///   fetches too (its icon stays in memory). Nothing for a private tab, ever.
+///   fetches too (its icon stays in memory). A site whose icon is in memory but not on disk (a
+///   bench tab fetched it) gets `IconStored` from memory when a tab that may persist reports it,
+///   with no fetch. Nothing for a private tab, ever.
 /// - `IconFetched {key, png}`: with a `png`, `IconStored` for a tab that is on that site now and
 ///   is not private, one that may persist first, so the icon is written when any tab on the site
 ///   may write it, and only kept in memory when the only ones are bench tabs (R4). No such tab
@@ -936,9 +939,9 @@ impl Command for TabWebEvent {
                     on_crash(ctx, t, strip.selected == Some(tab));
                 }
             }
-            WebEvent::IconLinks { tab, links } => {
+            WebEvent::IconLinks { tab, page, links } => {
                 if let Some(t) = strip.get(tab) {
-                    icon_links(ctx, t, links);
+                    icon_links(ctx, t, &page, links);
                 }
             }
             WebEvent::IconFetched {
@@ -954,19 +957,33 @@ impl Command for TabWebEvent {
     }
 }
 
-/// `IconLinks` of `tab` (see `TabWebEvent`): at most one `FetchIcon`.
-fn icon_links(ctx: &mut Ctx<'_>, tab: &Tab, links: Vec<IconLink>) {
+/// `IconLinks` of `tab` about `page` (see `TabWebEvent`): at most one `FetchIcon`, or the icon
+/// in memory written for a tab that may persist.
+fn icon_links(ctx: &mut Ctx<'_>, tab: &Tab, page: &SiteUrl, links: Vec<IconLink>) {
     // R4: a private tab's site is never asked for anything.
     if tab.private {
         return;
     }
-    let Some(page) = &tab.url else {
-        return;
-    };
+    // The report must be about the site the tab is on now: one that comes after the tab moved
+    // to another site would put that site's icon under this one, for good.
     let Some(key) = IconKey::of(page) else {
         return;
     };
-    if ctx.state().icons.contains_key(&key) {
+    if tab.url.as_ref().and_then(IconKey::of).as_ref() != Some(&key) {
+        return;
+    }
+    let state = ctx.state();
+    if let Some(png) = state.icons.get(&key) {
+        // Known: a bench tab fetched it (memory only). A tab that may persist writes it now,
+        // without a fetch.
+        if tab.persistence() == Persistence::Always && !state.icons_persisted.contains(&key) {
+            ctx.emit(Event::IconStored {
+                tab: tab.id,
+                key,
+                png: png.clone(),
+                at: ctx.now(),
+            });
+        }
         return;
     }
     let links = icons::with_fallback(page, links);
@@ -977,12 +994,10 @@ fn icon_links(ctx: &mut Ctx<'_>, tab: &Tab, links: Vec<IconLink>) {
     ctx.effect(Effect::FetchIcon { key, url, declared });
 }
 
-/// `IconFetched` with an icon (see `TabWebEvent`): `IconStored` for a tab on that site.
+/// `IconFetched` with an icon (see `TabWebEvent`): `IconStored` for a tab whose current site is
+/// `key` (a tab that moved to another site since the fetch began is not one).
 fn icon_fetched(ctx: &mut Ctx<'_>, key: IconKey, png: Png) {
     let state = ctx.state();
-    if state.icons.get(&key) == Some(&png) {
-        return;
-    }
     let on_site =
         |t: &&Tab| !t.private && t.url.as_ref().and_then(IconKey::of).as_ref() == Some(&key);
     // `false` sorts first: a tab that may persist is preferred.
@@ -995,6 +1010,11 @@ fn icon_fetched(ctx: &mut Ctx<'_>, key: IconKey, png: Png) {
     else {
         return;
     };
+    // The same icon again: nothing new, unless it can reach the disk now.
+    let persists = tab.persistence() == Persistence::Always;
+    if state.icons.get(&key) == Some(&png) && (!persists || state.icons_persisted.contains(&key)) {
+        return;
+    }
     ctx.emit(Event::IconStored {
         tab: tab.id,
         key,

@@ -347,6 +347,13 @@ fn ua_contains_safari_token(mtm: MainThreadMarker, port: u16, r: &mut Report) {
             .is_ok_and(|ua| ua.ends_with("Version/26.1 Safari/605.1.15")),
         format!("{ua:?}"),
     );
+    // emblem-net sends `user_agent::full`: it must be exactly what the page sends.
+    let full = emblem_domain::user_agent::full(Some("26.1"));
+    r.check(
+        "the whole UA is user_agent::full (emblem-net sends the same)",
+        ua.as_deref() == Ok(full.as_str()),
+        format!("{ua:?} vs {full:?}"),
+    );
 }
 
 fn isolated_eval_not_visible_to_page(mtm: MainThreadMarker, port: u16, r: &mut Report) {
@@ -1230,12 +1237,18 @@ fn icon_links_collected_not_for_private(mtm: MainThreadMarker, port: u16, r: &mu
         5000,
         |e| matches!(e, WebEvent::IconLinks { tab, .. } if *tab == T1),
     );
-    let hrefs: Vec<String> = match &got {
-        Some(WebEvent::IconLinks { links, .. }) => {
-            links.iter().map(|l| l.href.as_str().to_owned()).collect()
-        }
-        _ => Vec::new(),
+    let (page, hrefs): (Option<String>, Vec<String>) = match &got {
+        Some(WebEvent::IconLinks { page, links, .. }) => (
+            Some(page.as_str().to_owned()),
+            links.iter().map(|l| l.href.as_str().to_owned()).collect(),
+        ),
+        _ => (None, Vec::new()),
     };
+    r.check(
+        "the report names the page it read",
+        page.as_deref() == Some(h.url("/icons/page").as_str()),
+        format!("{page:?}"),
+    );
     let want = [h.url("/i.png"), h.url("/icons/touch.png")]
         .map(|u| u.as_str().to_owned())
         .to_vec();

@@ -5,7 +5,7 @@
 //!   one too), so `http://a.test` and `http://a.test:8080` are two sites (Search #413 kept them
 //!   under one key).
 //! - `IconLink` is one `<link rel="…icon…">` a page declared, as the isolated-world collector
-//!   reports it (`links_from_json`).
+//!   reports it, with the page it read them from (`report_from_json`).
 //! - `pick` chooses the link to fetch: a PNG or an apple-touch-icon of 32 px or more first, then
 //!   any other declared icon that is not SVG, then `/favicon.ico` (`with_fallback` adds the
 //!   page's own one to the list, so it counts as declared by the page's origin, R2).
@@ -267,12 +267,27 @@ impl IconLink {
     }
 }
 
-/// The links of the collector's report, the JSON text of an array of
-/// `{href, rel, sizes, type}` objects. What is not a link of an icon on `http` or `https`
-/// (another scheme, credentials, too long) is left out, and only the first `MAX_LINKS` are read.
-/// Text that is not such an array gives no links.
-pub fn links_from_json(text: &str) -> Vec<IconLink> {
-    let Ok(serde_json::Value::Array(items)) = serde_json::from_str(text) else {
+/// The collector's report: the JSON text of `{page, links}`, where `page` is the URL of the
+/// document the links were read from (`document.URL`) and `links` an array of
+/// `{href, rel, sizes, type}` objects. `None` when the text is not such an object or `page` is not
+/// an `http` or `https` URL: a report must say which page it is about, so a late one cannot be
+/// taken for the page the tab is on now.
+pub fn report_from_json(text: &str) -> Option<(SiteUrl, Vec<IconLink>)> {
+    let report: serde_json::Value = serde_json::from_str(text).ok()?;
+    let page = report
+        .get("page")?
+        .as_str()
+        .filter(|p| p.len() <= MAX_HREF)
+        .and_then(|p| SiteUrl::parse(p).ok())
+        .filter(|p| IconKey::of(p).is_some())?;
+    Some((page, links_from_value(report.get("links")?)))
+}
+
+/// The links of a report: what is not a link of an icon on `http` or `https` (another scheme,
+/// credentials, too long) is left out, and only the first `MAX_LINKS` are read. A value that is
+/// not an array gives no links.
+fn links_from_value(links: &serde_json::Value) -> Vec<IconLink> {
+    let Some(items) = links.as_array() else {
         return Vec::new();
     };
     let field = |item: &serde_json::Value, name: &str, max: usize| -> Option<String> {
@@ -570,7 +585,9 @@ mod tests {
             {"rel":"icon"},
             {"href":"https://a.test/b.ico","rel":"shortcut icon"}
         ]"#;
-        let links = links_from_json(text);
+        let report = format!(r#"{{"page":"https://a.test/x#top","links":{text}}}"#);
+        let (page, links) = report_from_json(&report).unwrap();
+        assert_eq!(page, url("https://a.test/x#top"));
         assert_eq!(
             links,
             [
@@ -578,14 +595,23 @@ mod tests {
                 link("https://a.test/b.ico", "shortcut icon", "", ""),
             ]
         );
-        assert!(links_from_json("not json").is_empty());
-        assert!(links_from_json(r#"{"href":"https://a.test/"}"#).is_empty());
+        // No page, or a page off the web: no report. Links that are not an array: none.
+        assert_eq!(report_from_json(&format!(r#"{{"links":{text}}}"#)), None);
+        assert_eq!(
+            report_from_json(&format!(r#"{{"page":"about:blank","links":{text}}}"#)),
+            None
+        );
+        assert_eq!(report_from_json("not json"), None);
+        let (_, none) =
+            report_from_json(r#"{"page":"https://a.test/","links":{"href":"x"}}"#).unwrap();
+        assert!(none.is_empty());
         let many: Vec<String> = (0..40)
             .map(|i| format!(r#"{{"href":"https://a.test/{i}.png","rel":"icon"}}"#))
             .collect();
-        assert_eq!(
-            links_from_json(&format!("[{}]", many.join(","))).len(),
-            MAX_LINKS
+        let report = format!(
+            r#"{{"page":"https://a.test/","links":[{}]}}"#,
+            many.join(",")
         );
+        assert_eq!(report_from_json(&report).unwrap().1.len(), MAX_LINKS);
     }
 }

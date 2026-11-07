@@ -101,9 +101,15 @@ pub enum WebEvent {
     /// The delay of an `Effect::Timer` has passed. The app delivers it; it is not a page event,
     /// but it comes the same way so the engine has one entry point for what happens outside.
     TimerFired { reply: ReplyId },
-    /// The tab's page finished loading and declares these icons (`<link rel="…icon…">`, read by
-    /// a script in the isolated world; at most `icons::MAX_LINKS`). Not sent for a private tab.
-    IconLinks { tab: TabId, links: Vec<IconLink> },
+    /// The tab's page `page` (the URL of the document the script read, `document.URL`) finished
+    /// loading and declares these icons (`<link rel="…icon…">`, read by a script in the isolated
+    /// world; at most `icons::MAX_LINKS`). Not sent for a private tab. A report whose `page` is
+    /// not on the site the tab is on now is a late one, and is dropped.
+    IconLinks {
+        tab: TabId,
+        page: SiteUrl,
+        links: Vec<IconLink>,
+    },
     /// The answer to an `Effect::FetchIcon`, from the app's network bridge: the icon as a PNG
     /// (`icons::accept`), or `None` when the fetch was refused or failed or what came was not an
     /// icon.
@@ -147,6 +153,7 @@ mod tests {
             WebEvent::TimerFired { reply: ReplyId(6) },
             WebEvent::IconLinks {
                 tab: TabId(1),
+                page: url(),
                 links: vec![IconLink::new(url(), "icon")],
             },
             WebEvent::IconFetched {
@@ -225,7 +232,7 @@ mod tests {
             json!({ "type": "iconFetched", "key": "https://example.com:443", "png": null })
         );
         let links: WebEvent = serde_json::from_value(json!({
-            "type": "iconLinks", "tab": 2,
+            "type": "iconLinks", "tab": 2, "page": "https://example.com/a",
             "links": [{ "href": "https://example.com/i.png", "rel": "icon" }]
         }))
         .unwrap();
@@ -233,6 +240,7 @@ mod tests {
             links,
             WebEvent::IconLinks {
                 tab: TabId(2),
+                page: url(),
                 links: vec![IconLink::new(
                     SiteUrl::parse("https://example.com/i.png").unwrap(),
                     "icon"

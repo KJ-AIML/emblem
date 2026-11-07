@@ -14,6 +14,8 @@ use emblem_primitives::SiteUrl;
 type Res<T> = Result<T, Box<dyn Error>>;
 
 const ACCEPT: &[&str] = &["image/png", "image/x-icon"];
+/// The user agent the worker is given, as the app gives it Safari's.
+const UA: &str = "Mozilla/5.0 (Macintosh) Test/1.0";
 
 /// A fixture server: answers each request with `respond(path, port)` (the whole HTTP response)
 /// and keeps the text of every request it got.
@@ -87,7 +89,7 @@ fn response(status: &str, headers: &[(&str, String)], body: &[u8]) -> Vec<u8> {
 /// A worker whose answers come out of the returned channel.
 fn worker() -> (NetWorker, Receiver<NetDone>) {
     let (tx, rx) = channel();
-    let w = NetWorker::spawn(move |done| {
+    let w = NetWorker::spawn(UA.to_owned(), move |done| {
         let _ = tx.send(done);
     });
     (w, rx)
@@ -172,7 +174,12 @@ fn a_same_host_redirect_is_followed_and_the_body_comes_back() -> Res<()> {
             lower.contains("\r\naccept: image/png, image/x-icon\r\n"),
             "{request}"
         );
-        assert!(lower.contains("\r\nuser-agent: emblem\r\n"), "{request}");
+        // The user agent it was given (the app gives it the pages' own), no name of its own.
+        assert!(
+            request.contains(&format!("\r\nuser-agent: {UA}\r\n"))
+                || request.contains(&format!("\r\nUser-Agent: {UA}\r\n")),
+            "{request}"
+        );
     }
     Ok(())
 }
@@ -233,5 +240,57 @@ fn requests_run_side_by_side() -> Res<()> {
         .collect::<Result<_, _>>()?;
     ids.sort_unstable();
     assert_eq!(ids, (0..8).collect::<Vec<_>>());
+    Ok(())
+}
+
+/// A fixture that holds every connection `hold` before it answers, and keeps the most it had
+/// open at once.
+fn holding_server(hold: Duration) -> Res<(u16, Arc<std::sync::atomic::AtomicUsize>)> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let open = Arc::new(AtomicUsize::new(0));
+    let most = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&most);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let (open, most) = (Arc::clone(&open), Arc::clone(&most));
+            std::thread::spawn(move || {
+                if read_request(&mut stream).is_none() {
+                    return;
+                }
+                let now = open.fetch_add(1, Ordering::SeqCst) + 1;
+                most.fetch_max(now, Ordering::SeqCst);
+                std::thread::sleep(hold);
+                open.fetch_sub(1, Ordering::SeqCst);
+                let _ = stream.write_all(&response("200 OK", &[], b"ok"));
+            });
+        }
+    });
+    Ok((port, seen))
+}
+
+#[test]
+fn at_most_max_concurrent_requests_are_open_at_once() -> Res<()> {
+    use std::sync::atomic::Ordering;
+    let (port, most) = holding_server(Duration::from_millis(400))?;
+    let (w, rx) = worker();
+    let url = SiteUrl::parse(&format!("http://127.0.0.1:{port}/held"))?;
+    for id in 0..12 {
+        w.fetch(NetRequest {
+            id,
+            purpose: favicon(&[&url]),
+            url: url.clone(),
+            max_bytes: 1024,
+            accept: ACCEPT,
+        });
+    }
+    for _ in 0..12 {
+        let done = rx.recv_timeout(Duration::from_secs(20))?;
+        assert_eq!(done.result, Ok(b"ok".to_vec()));
+    }
+    let most = most.load(Ordering::SeqCst);
+    assert_eq!(most, emblem_net::MAX_CONCURRENT, "{most} open at once");
     Ok(())
 }

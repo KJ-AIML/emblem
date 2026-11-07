@@ -9,6 +9,11 @@
 /// Safari's frozen WebKit build token.
 const WEBKIT_TOKEN: &str = "605.1.15";
 
+/// What WebKit on macOS puts before the application name (frozen by Apple since 2020: the OS
+/// version and the WebKit build never change in it).
+const WEBKIT_PREFIX: &str =
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)";
+
 /// What to use when Safari's version cannot be read (or is not a version).
 const FALLBACK: (u16, u16) = (26, 0);
 
@@ -18,6 +23,13 @@ const FALLBACK: (u16, u16) = (26, 0);
 pub fn application_name(safari_version: Option<&str>) -> String {
     let (major, minor) = safari_version.and_then(parse).unwrap_or(FALLBACK);
     format!("Version/{major}.{minor} Safari/{WEBKIT_TOKEN}")
+}
+
+/// The whole user agent a page's requests carry: WebKit's frozen prefix and
+/// `application_name(safari_version)`. Emblem's own requests (`emblem-net`) send the same, so a
+/// server cannot tell an icon request from the page's (no fingerprint of its own).
+pub fn full(safari_version: Option<&str>) -> String {
+    format!("{WEBKIT_PREFIX} {}", application_name(safari_version))
 }
 
 /// `major[.minor[.patch]]`, each a number of 1 to 4 digits; the patch is checked and dropped.
@@ -41,6 +53,16 @@ fn number(part: &str) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_full_user_agent_is_safaris() {
+        assert_eq!(
+            full(Some("26.1")),
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 \
+             (KHTML, like Gecko) Version/26.1 Safari/605.1.15"
+        );
+        assert!(full(None).ends_with(&application_name(None)));
+    }
 
     #[test]
     fn ua_uses_safari_version() {

@@ -626,6 +626,7 @@ mod tests {
             settings: loaded.settings.clone(),
             history: loaded.history.clone(),
             icons: loaded.icons.clone(),
+            icons_persisted: loaded.icons.keys().cloned().collect(),
             ..BrowserState::default()
         };
         let mut engine = Engine::new(Registry::build(cmds::all()).unwrap(), state, clock);

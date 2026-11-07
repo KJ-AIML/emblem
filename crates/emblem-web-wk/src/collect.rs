@@ -4,9 +4,11 @@
 //!
 //! - Only for a view that is not private (`Delegate`'s `icons` flag): a private tab's page is
 //!   never asked (R4), and the engine would not fetch for it anyway.
-//! - The script returns JSON text (`href` already resolved against the page by the DOM, `rel`,
-//!   `sizes`, `type`, at most `icons::MAX_LINKS`); `icons::links_from_json` keeps only `http` and
-//!   `https` links without credentials. A script that fails (the view went, or another page
+//! - The script returns JSON text: `page` (`document.URL`, the document it read) and `links`
+//!   (`href` already resolved against the page by the DOM, `rel`, `sizes`, `type`, at most
+//!   `icons::MAX_LINKS`). `icons::report_from_json` keeps only `http` and `https` links without
+//!   credentials, and nothing at all without a web `page`: the engine drops a report whose page is
+//!   not on the tab's current site. A script that fails (the view went, or another page
 //!   replaced this one) sends nothing: its answer would be about a page the tab is no longer on.
 //! - The completion handler runs inside `wk::guard` (R5).
 
@@ -37,7 +39,7 @@ pub(crate) const ICON_LINKS_SCRIPT: &str = r#"(() => {
     });
     if (out.length >= 16) break;
   }
-  return JSON.stringify(out);
+  return JSON.stringify({ page: String(document.URL), links: out });
 })()"#;
 
 /// Runs the collector on `web`'s main frame in `world`; `IconLinks` for `tab` goes to `events`.
@@ -53,8 +55,10 @@ pub(crate) fn icon_links(
                 return;
             }
             // SAFETY: WebKit passes a valid object or nil, alive for the call.
-            let links = icons::links_from_json(&eval::result_text(unsafe { result.as_ref() }));
-            events(WebEvent::IconLinks { tab, links });
+            let text = eval::result_text(unsafe { result.as_ref() });
+            if let Some((page, links)) = icons::report_from_json(&text) {
+                events(WebEvent::IconLinks { tab, page, links });
+            }
         });
     });
     // SAFETY: `web`, the script, `world` and the handler are live; a nil frame is the main frame;
@@ -85,7 +89,7 @@ mod tests {
         ] {
             assert!(!ICON_LINKS_SCRIPT.contains(forbidden), "{forbidden}");
         }
-        assert!(ICON_LINKS_SCRIPT.contains("JSON.stringify"));
+        assert!(ICON_LINKS_SCRIPT.contains("JSON.stringify({ page: String(document.URL)"));
         assert!(ICON_LINKS_SCRIPT.contains(&format!(">= {}", icons::MAX_LINKS)));
     }
 }

@@ -1,6 +1,6 @@
 //! `BrowserState`: everything the domain knows right now, and how an `Event` changes it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use emblem_blueprint::Settings;
 use emblem_primitives::IdGen;
@@ -36,6 +36,10 @@ pub struct BrowserState {
     /// `icons::ICON_CAP` of them) and those fetched since, a bench tab's included (memory only).
     /// Never a private tab's (R4).
     pub icons: BTreeMap<IconKey, Png>,
+    /// The sites of `icons` whose icon is on disk: loaded from the store at start (the app sets
+    /// it with `icons`), or stored this run for a tab that may persist. A site that is in `icons`
+    /// and not here (a bench tab fetched it) is written when a normal tab visits it.
+    pub icons_persisted: BTreeSet<IconKey>,
 }
 
 impl Default for BrowserState {
@@ -50,6 +54,7 @@ impl Default for BrowserState {
             kill_for_test: false,
             shield_test_extra: Vec::new(),
             icons: BTreeMap::new(),
+            icons_persisted: BTreeSet::new(),
         }
     }
 }
@@ -154,6 +159,9 @@ impl BrowserState {
             Event::IconStored { tab, key, png, .. } => {
                 if self.strip.find(*tab).is_some_and(|t| !t.private) {
                     self.icons.insert(key.clone(), png.clone());
+                    if e.persistence(self) == Persistence::Always {
+                        self.icons_persisted.insert(key.clone());
+                    }
                 }
             }
         }
@@ -275,6 +283,9 @@ mod tests {
         st.apply(&stored(99, "https://ghost.test/"));
         let keys: Vec<&str> = st.icons.keys().map(IconKey::as_str).collect();
         assert_eq!(keys, ["https://bench.test:443", "https://normal.test:443"]);
+        // Only the normal tab's icon is on disk.
+        let saved: Vec<&str> = st.icons_persisted.iter().map(IconKey::as_str).collect();
+        assert_eq!(saved, ["https://normal.test:443"]);
     }
 
     #[test]

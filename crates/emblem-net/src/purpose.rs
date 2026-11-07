@@ -39,15 +39,22 @@ pub fn allowed(purpose: &Purpose, url: &SiteUrl) -> Result<(), ErrorCode> {
     }
 }
 
-/// May a request that went to `from` follow a redirect to `to`? Only to the same host, over
-/// `http` or `https`, never from `https` down to `http`, and never with credentials.
-pub fn redirect_allowed(from: &SiteUrl, to: &SiteUrl) -> bool {
+/// May a request for `purpose` that went to `from` follow a redirect to `to`? Only to the same
+/// host, over `http` or `https`, never from `https` down to `http`, and never with credentials.
+/// An `Update` redirect must also keep the scheme and the port, and pass `allowed` again.
+pub fn redirect_allowed(purpose: &Purpose, from: &SiteUrl, to: &SiteUrl) -> bool {
     let downgrade = from.scheme() == "https" && to.scheme() != "https";
-    matches!(to.scheme(), "http" | "https")
-        && !downgrade
-        && !to.has_credentials()
-        && from.host_str().is_some()
-        && from.host_str() == to.host_str()
+    let same_host = from.host_str().is_some() && from.host_str() == to.host_str();
+    let base =
+        matches!(to.scheme(), "http" | "https") && !downgrade && !to.has_credentials() && same_host;
+    match purpose {
+        Purpose::Favicon { .. } => base,
+        Purpose::Update { .. } => {
+            base && from.scheme() == to.scheme()
+                && from.port_or_known_default() == to.port_or_known_default()
+                && allowed(purpose, to).is_ok()
+        }
+    }
 }
 
 #[cfg(test)]
@@ -147,14 +154,52 @@ mod tests {
 
     #[test]
     fn redirects_stay_on_the_host_and_never_downgrade() {
+        let fav = favicon(&["https://a.test/i.png"]);
         let from = url("https://a.test/i.png");
-        assert!(redirect_allowed(&from, &url("https://a.test/other.png")));
-        assert!(redirect_allowed(&from, &url("https://a.test:8443/i.png")));
-        assert!(!redirect_allowed(&from, &url("https://b.test/i.png")));
-        assert!(!redirect_allowed(&from, &url("http://a.test/i.png")));
-        assert!(!redirect_allowed(&from, &url("https://u:p@a.test/i.png")));
-        assert!(!redirect_allowed(&from, &url("file:///a.test/i.png")));
+        assert!(redirect_allowed(
+            &fav,
+            &from,
+            &url("https://a.test/other.png")
+        ));
+        assert!(redirect_allowed(
+            &fav,
+            &from,
+            &url("https://a.test:8443/i.png")
+        ));
+        assert!(!redirect_allowed(&fav, &from, &url("https://b.test/i.png")));
+        assert!(!redirect_allowed(&fav, &from, &url("http://a.test/i.png")));
+        assert!(!redirect_allowed(
+            &fav,
+            &from,
+            &url("https://u:p@a.test/i.png")
+        ));
+        assert!(!redirect_allowed(&fav, &from, &url("file:///a.test/i.png")));
         let plain = url("http://a.test/i.png");
-        assert!(redirect_allowed(&plain, &url("https://a.test/i.png")));
+        assert!(redirect_allowed(&fav, &plain, &url("https://a.test/i.png")));
+    }
+
+    #[test]
+    fn an_update_redirect_keeps_scheme_host_and_port_and_its_purpose() {
+        let update = Purpose::Update {
+            feed_host: "updates.emblem.test".to_owned(),
+        };
+        let from = url("https://updates.emblem.test/feed.json");
+        assert!(redirect_allowed(
+            &update,
+            &from,
+            &url("https://updates.emblem.test/v2/feed.json")
+        ));
+        assert!(redirect_allowed(
+            &update,
+            &from,
+            &url("https://UPDATES.emblem.test:443/x")
+        ));
+        for denied in [
+            "https://updates.emblem.test:8443/feed.json",
+            "https://cdn.emblem.test/feed.json",
+            "http://updates.emblem.test/feed.json",
+        ] {
+            assert!(!redirect_allowed(&update, &from, &url(denied)), "{denied}");
+        }
     }
 }

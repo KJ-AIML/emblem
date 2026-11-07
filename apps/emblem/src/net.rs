@@ -47,11 +47,12 @@ pub struct NetBridge {
 }
 
 impl NetBridge {
-    /// Starts the worker; each answer goes to `send` (on a worker thread), as a `WebEvent`.
-    pub fn spawn(send: impl Fn(WebEvent) + Send + 'static) -> NetBridge {
+    /// Starts the worker, whose requests send `user_agent` (the pages' own,
+    /// `user_agent::full`); each answer goes to `send` (on a worker thread), as a `WebEvent`.
+    pub fn spawn(user_agent: String, send: impl Fn(WebEvent) + Send + Sync + 'static) -> NetBridge {
         let shared = Arc::new(Mutex::new(Shared::default()));
         let theirs = Arc::clone(&shared);
-        let worker = NetWorker::spawn(move |done| {
+        let worker = NetWorker::spawn(user_agent, move |done| {
             if let Some(event) = answer(&theirs, done) {
                 send(event);
             }
@@ -88,7 +89,8 @@ impl NetBridge {
 }
 
 /// The event for `done` (on a worker thread): `IconFetched` with the icon `accept` keeps, or
-/// `None`. `None` for a request the bridge does not know.
+/// `None`. `None` for a request the bridge does not know. The icon is decoded (an ICO turned into
+/// a PNG) before the shared lock is taken, so the pool's threads decode side by side.
 fn answer(shared: &Mutex<Shared>, done: NetDone) -> Option<WebEvent> {
     let png = done.result.ok().and_then(|bytes| icons::accept(&bytes));
     let mut shared = shared.lock().ok()?;
@@ -149,7 +151,7 @@ mod tests {
 
     fn bridge() -> (NetBridge, Receiver<WebEvent>) {
         let (tx, rx) = channel();
-        let b = NetBridge::spawn(move |e| {
+        let b = NetBridge::spawn("Mozilla/5.0 test".to_owned(), move |e| {
             let _ = tx.send(e);
         });
         (b, rx)

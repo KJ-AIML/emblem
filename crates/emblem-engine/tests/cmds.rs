@@ -3638,7 +3638,11 @@ fn loaded_with_icons(w: &mut World, tab: TabId, page: &str, links: Vec<IconLink>
         url: url(page)?,
     })?;
     w.web_event(WebEvent::LoadFinished { tab })?;
-    w.web_event(WebEvent::IconLinks { tab, links })?;
+    w.web_event(WebEvent::IconLinks {
+        tab,
+        page: url(page)?,
+        links,
+    })?;
     Ok(())
 }
 
@@ -3764,18 +3768,22 @@ fn icon_links_of_an_internal_or_unknown_tab_fetch_nothing() -> Res<()> {
     let mut w = World::new()?;
     let h = open_page(&mut w, "history")?;
     let links = vec![IconLink::new(url("https://a.test/i.png")?, "icon")];
+    let page = url("https://a.test/")?;
     w.web_event(WebEvent::IconLinks {
         tab: h,
+        page: page.clone(),
         links: links.clone(),
     })?;
     w.web_event(WebEvent::IconLinks {
         tab: TabId(99),
+        page: page.clone(),
         links,
     })?;
     // A blank tab has no site.
     let blank = w.open(json!({}))?;
     w.web_event(WebEvent::IconLinks {
         tab: blank,
+        page,
         links: Vec::new(),
     })?;
     assert_eq!(w.count(is_fetch), 0);
@@ -3785,5 +3793,90 @@ fn icon_links_of_an_internal_or_unknown_tab_fetch_nothing() -> Res<()> {
         png: png_1x1(),
     })?;
     assert!(w.state().icons.is_empty());
+    Ok(())
+}
+
+#[test]
+fn late_icon_links_after_navigation_dropped() -> Res<()> {
+    let mut w = World::new()?;
+    let t = w.open(json!({ "url": "https://a.test/" }))?;
+    w.web_event(WebEvent::Committed {
+        tab: t,
+        url: url("https://a.test/")?,
+    })?;
+    w.web_event(WebEvent::LoadFinished { tab: t })?;
+    // The tab moves on to b.test before a.test's report comes.
+    w.web_event(WebEvent::Committed {
+        tab: t,
+        url: url("https://b.test/")?,
+    })?;
+    w.web_event(WebEvent::IconLinks {
+        tab: t,
+        page: url("https://a.test/")?,
+        links: vec![IconLink::new(url("https://a.test/i.png")?, "icon")],
+    })?;
+    assert_eq!(w.count(is_fetch), 0, "a.test's links fetched for b.test");
+    // An answer for a.test that comes now finds no tab on a.test: kept under no key at all.
+    w.web_event(WebEvent::IconFetched {
+        key: icon_key("https://a.test/")?,
+        png: png_1x1(),
+    })?;
+    assert!(w.state().icons.is_empty());
+    assert!(icon_records(&w).is_empty());
+    // b.test's own report fetches for b.test.
+    w.web_event(WebEvent::IconLinks {
+        tab: t,
+        page: url("https://b.test/page")?,
+        links: Vec::new(),
+    })?;
+    assert_eq!(
+        fetches(&w),
+        [(
+            "https://b.test:443".to_owned(),
+            "https://b.test/favicon.ico".to_owned(),
+            vec!["https://b.test/favicon.ico".to_owned()]
+        )]
+    );
+    Ok(())
+}
+
+#[test]
+fn bench_icon_persisted_when_normal_tab_visits() -> Res<()> {
+    let mut w = World::new()?;
+    let bench = w.script("tab.new", json!({ "url": "https://shared.test/" }))?;
+    let bench: TabId = serde_json::from_value(bench["id"].clone())?;
+    loaded_with_icons(&mut w, bench, "https://shared.test/", Vec::new())?;
+    w.web_event(WebEvent::IconFetched {
+        key: icon_key("https://shared.test/")?,
+        png: png_1x1(),
+    })?;
+    assert!(icon_records(&w).is_empty());
+    assert!(w.state().icons_persisted.is_empty());
+
+    // A normal tab on the site: the icon in memory is written, with no fetch.
+    let normal = w.open(json!({ "url": "https://shared.test/x" }))?;
+    loaded_with_icons(&mut w, normal, "https://shared.test/x", Vec::new())?;
+    assert_eq!(w.count(is_fetch), 1);
+    assert_eq!(icon_records(&w), ["https://shared.test:443"]);
+    assert!(
+        w.state()
+            .icons_persisted
+            .contains(&icon_key("https://shared.test/")?)
+    );
+    // Once is enough.
+    loaded_with_icons(&mut w, normal, "https://shared.test/y", Vec::new())?;
+    assert_eq!(icon_records(&w).len(), 1);
+
+    // An icon that came from the store is on disk already: nothing to write, nothing to fetch.
+    let key = icon_key("https://stored.test/")?;
+    let mut w = World::with_state(BrowserState {
+        icons: [(key.clone(), png_1x1().ok_or("no png")?)].into(),
+        icons_persisted: [key].into(),
+        ..BrowserState::default()
+    })?;
+    let t = w.open(json!({ "url": "https://stored.test/" }))?;
+    loaded_with_icons(&mut w, t, "https://stored.test/", Vec::new())?;
+    assert_eq!(w.count(is_fetch), 0);
+    assert!(icon_records(&w).is_empty());
     Ok(())
 }

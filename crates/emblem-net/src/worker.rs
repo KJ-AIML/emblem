@@ -71,12 +71,20 @@ pub struct NetDone {
     pub result: Result<Vec<u8>, NetError>,
 }
 
-/// The answer callback, shared by the pool's threads (one call at a time).
-type OnDone = Mutex<Box<dyn Fn(NetDone) + Send>>;
+/// The answer callback, shared by the pool's threads. It is `Sync`, so the threads call it side
+/// by side: whatever it does with an answer (decoding an icon) is never queued behind another.
+type OnDone = dyn Fn(NetDone) + Send + Sync;
 
 /// The pool (see the module docs).
 pub struct NetWorker {
     requests: Sender<NetRequest>,
+}
+
+/// What every pool thread shares.
+struct Pool {
+    queue: Mutex<Receiver<NetRequest>>,
+    on_done: Box<OnDone>,
+    user_agent: String,
 }
 
 impl std::fmt::Debug for NetWorker {
@@ -86,20 +94,28 @@ impl std::fmt::Debug for NetWorker {
 }
 
 impl NetWorker {
-    /// Starts the pool. `on_done` is called once per request, on one of the pool's threads (one
-    /// call at a time), so it must only hand the answer on (a channel). A panic in it, or in a
-    /// request, is caught: the request is reported `Failed`, the thread goes on.
-    pub fn spawn(on_done: impl Fn(NetDone) + Send + 'static) -> NetWorker {
+    /// Starts the pool. Every request sends `user_agent` (the app gives it the pages' own,
+    /// `user_agent::full`). `on_done` is called once per request, on one of the pool's threads,
+    /// possibly on several at once, so it must only hand the answer on (a channel) after any work
+    /// of its own. A panic in it, or in a request, is caught: the request is reported `Failed`,
+    /// the thread goes on.
+    pub fn spawn(
+        user_agent: String,
+        on_done: impl Fn(NetDone) + Send + Sync + 'static,
+    ) -> NetWorker {
         let (requests, queue) = channel::<NetRequest>();
-        let queue = Arc::new(Mutex::new(queue));
-        let on_done: Arc<OnDone> = Arc::new(Mutex::new(Box::new(on_done)));
+        let pool = Arc::new(Pool {
+            queue: Mutex::new(queue),
+            on_done: Box::new(on_done),
+            user_agent,
+        });
         for n in 0..MAX_CONCURRENT {
-            let (queue, on_done) = (Arc::clone(&queue), Arc::clone(&on_done));
+            let pool = Arc::clone(&pool);
             // A thread that cannot be started leaves a smaller pool; with none, requests wait in
             // the channel and are never answered, which the caller sees as no icon.
             let _started = std::thread::Builder::new()
                 .name(format!("emblem-net-{n}"))
-                .spawn(move || serve(&queue, &on_done));
+                .spawn(move || serve(&pool));
         }
         NetWorker { requests }
     }
@@ -113,22 +129,20 @@ impl NetWorker {
 }
 
 /// A pool thread: one request at a time, until the `NetWorker` is dropped.
-fn serve(queue: &Mutex<Receiver<NetRequest>>, on_done: &OnDone) {
+fn serve(pool: &Pool) {
     loop {
         // The lock is held only while waiting for the next request; another thread that wants
         // one waits on the lock, and none spins.
-        let next = match queue.lock() {
+        let next = match pool.queue.lock() {
             Ok(queue) => queue.recv(),
             Err(_) => return,
         };
         let Ok(req) = next else {
             return;
         };
-        let result = catch_unwind(AssertUnwindSafe(|| fetch(&req)))
+        let result = catch_unwind(AssertUnwindSafe(|| fetch(&req, &pool.user_agent)))
             .unwrap_or_else(|_| Err(NetError::Failed("the request panicked".to_owned())));
         let done = NetDone { id: req.id, result };
-        if let Ok(on_done) = on_done.lock() {
-            let _lost = catch_unwind(AssertUnwindSafe(|| on_done(done)));
-        }
+        let _lost = catch_unwind(AssertUnwindSafe(|| (pool.on_done)(done)));
     }
 }
