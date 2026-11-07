@@ -83,6 +83,9 @@ pub struct Settings {
     pub script_socket: bool,
     /// Hosts whose tabs never sleep.
     pub keep_awake_hosts: BTreeSet<String>,
+    /// Sites (registrable domains, `example.com`) whose pages may open a tab without a click or
+    /// a key first (inv #9: the pop-up ledger). Added by "Always allow" (`popup.allowSite`).
+    pub popup_sites: BTreeSet<String>,
     /// One switch per add-on, all off until turned on (R6). The Settings page lists them from
     /// the schema, so a flag cannot exist without its switch.
     pub flags: Flags,
@@ -99,6 +102,7 @@ impl Default for Settings {
             search_engine: SearchEngine::DuckDuckGo,
             script_socket: false,
             keep_awake_hosts: BTreeSet::new(),
+            popup_sites: BTreeSet::new(),
             flags: Flags::default(),
         }
     }
@@ -149,6 +153,8 @@ struct Stored {
     #[serde(deserialize_with = "tolerant")]
     keep_awake_hosts: Option<BTreeSet<String>>,
     #[serde(deserialize_with = "tolerant")]
+    popup_sites: Option<BTreeSet<String>>,
+    #[serde(deserialize_with = "tolerant")]
     flags: Option<Flags>,
 }
 
@@ -168,6 +174,7 @@ impl From<Stored> for Settings {
             search_engine: stored.search_engine.unwrap_or(default.search_engine),
             script_socket: stored.script_socket.unwrap_or(default.script_socket),
             keep_awake_hosts: stored.keep_awake_hosts.unwrap_or(default.keep_awake_hosts),
+            popup_sites: stored.popup_sites.unwrap_or(default.popup_sites),
             flags: stored.flags.unwrap_or(default.flags),
         }
     }
@@ -208,6 +215,7 @@ mod tests {
         assert_eq!(s.search_engine, SearchEngine::DuckDuckGo);
         assert!(!s.script_socket);
         assert!(s.keep_awake_hosts.is_empty());
+        assert!(s.popup_sites.is_empty());
     }
 
     #[test]
@@ -284,6 +292,21 @@ mod tests {
     }
 
     #[test]
+    fn popup_sites_are_read_tolerantly() {
+        let s: Settings =
+            serde_json::from_str(r#"{"popup_sites":["a.com","b.org"],"shield":false}"#).unwrap();
+        assert_eq!(
+            s.popup_sites,
+            BTreeSet::from(["a.com".to_owned(), "b.org".to_owned()])
+        );
+        // A wrong type keeps the default for this field only.
+        let s: Settings =
+            serde_json::from_str(r#"{"popup_sites":"a.com","shield":false}"#).unwrap();
+        assert!(s.popup_sites.is_empty());
+        assert!(!s.shield);
+    }
+
+    #[test]
     fn a_value_that_is_not_an_object_is_an_error() {
         // The store quarantines a record that is not an object, so none of these may load; in
         // particular an array must not be read field by field.
@@ -309,6 +332,7 @@ mod tests {
             search_engine: SearchEngine::Kagi,
             script_socket: true,
             keep_awake_hosts: BTreeSet::from(["meet.example".to_owned()]),
+            popup_sites: BTreeSet::from(["popups.example".to_owned()]),
             flags: Flags {
                 search_suggest: true,
                 bookmarks_bar: true,

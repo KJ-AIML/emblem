@@ -8,6 +8,7 @@ use emblem_primitives::{Millis, SiteUrl, SurfaceId, TabId};
 use serde::{Deserialize, Serialize};
 
 use crate::Persistence;
+use crate::popups::BlockedPopup;
 
 pub use lifecycle::{Pressure, Transition, on_select, tick};
 pub use strip::{ClosedTab, Strip};
@@ -111,6 +112,11 @@ pub struct Tab {
     /// tab starts with it clear.
     #[serde(default)]
     pub loading: bool,
+    /// The pop-ups this tab's pages tried to open without a gesture (inv #9), oldest first, at
+    /// most `popups::BLOCKED_CAP`. Runtime only: never in the session, cleared when the tab
+    /// navigates (`Event::TabNavigated`) and when it is closed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked: Vec<BlockedPopup>,
 }
 
 impl Tab {
@@ -130,6 +136,7 @@ impl Tab {
             hold: Hold::default(),
             reload_spent: false,
             loading: false,
+            blocked: Vec::new(),
         }
     }
 

@@ -9,6 +9,21 @@
 //! | `webView:didFail(Provisional)Navigation:withError:`| `LoadFinished`, or nothing (below)   |
 //! | `_webView:navigation:didSameDocumentNavigation:`   | `LoadFinished` for a load we started |
 //! | `webViewWebContentProcessDidTerminate:`            | `ContentCrashed`                     |
+//! | `webView:decidePolicyForNavigationAction:decisionHandler:` | allow; a ⌘- or middle click on a link: cancel, `Opened {surface: None}`; a scheme for another app: cancel, `ExternalScheme` |
+//! | `webView:createWebViewWithConfiguration:…` (UI)    | a pending view (`popup`), `Opened {surface}` |
+//!
+//! **Pages that open tabs (inv #9).** `gesture` in `Opened` and `ExternalScheme` is the view's
+//! ledger (`gesture::Ledger`): a trusted click or key on the page within
+//! `popups::GESTURE_WINDOW_MS`. A ⌘-click (⇧⌘: in front) or a middle click on a link counts only
+//! with such a gesture: a page that dispatches its own click with `metaKey` set gets an ordinary
+//! navigation, not a background tab. Schemes a web view loads itself (`http`, `https`, `about`,
+//! `data`, `blob`, `file`, `javascript`) are allowed as before; `emblem:` is cancelled (no web
+//! view ever shows an internal page); any other is cancelled and reported as
+//! `ExternalScheme` (the engine decides).
+//!
+//! **A pending view** (one WebKit made us create for a window, `popup`) has no tab yet: what it
+//! reports is held (titles coalesced, at most `HELD_CAP`), then sent under its tab when the
+//! engine adopts it (`adopt`). It opens no window itself and runs no icon collector.
 //!
 //! **Every load ends once** (the `tab.wait` contract, `Loads`). The delegate remembers the latest
 //! navigation (the one `loadRequest`/`reload`/`goBack` returned, or the last that started), and
@@ -30,19 +45,102 @@
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 
+use std::rc::Weak;
+use std::time::Instant;
+
+use block2::RcBlock;
+use emblem_domain::ExternalUrl;
 use emblem_engine::WebEvent;
 use emblem_primitives::{SiteUrl, TabId};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send};
-use objc2_app_kit::NSView;
+use objc2_app_kit::{NSEventModifierFlags, NSView};
 use objc2_foundation::{
     NSDictionary, NSError, NSInteger, NSKeyValueObservingOptions,
     NSObjectNSKeyValueObserverRegistration, NSString, NSURLErrorCancelled, NSURLErrorDomain,
 };
-use objc2_web_kit::{WKFrameInfo, WKNavigation, WKNavigationDelegate, WKUIDelegate, WKWebView};
+use objc2_web_kit::{
+    WKFrameInfo, WKNavigation, WKNavigationAction, WKNavigationActionPolicy, WKNavigationDelegate,
+    WKNavigationType, WKUIDelegate, WKWebView, WKWebViewConfiguration, WKWindowFeatures,
+};
 
+use crate::gesture::Ledger;
+use crate::popup::Popups;
 use crate::{collect, dialog, eval, wk};
+
+/// At most this many events are held for a pending view (titles are coalesced first).
+pub(crate) const HELD_CAP: usize = 32;
+
+/// The tab a held event names until its view is adopted (`retarget` replaces it).
+const NO_TAB: TabId = TabId(0);
+
+/// The middle mouse button, as `WKNavigationAction.buttonNumber` counts (AppKit's numbering).
+const MIDDLE_BUTTON: isize = 2;
+
+/// What a navigation's scheme is to a web view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Scheme {
+    /// One WebKit loads itself: allow.
+    Web,
+    /// `emblem:`: no web view shows an internal page. Cancel, say nothing.
+    Ours,
+    /// Another app's: cancel, `ExternalScheme`.
+    Other,
+}
+
+/// `scheme` (lower case) as a navigation sees it.
+pub(crate) fn classify(scheme: &str) -> Scheme {
+    match scheme {
+        "" | "http" | "https" | "about" | "data" | "blob" | "file" | "javascript" => Scheme::Web,
+        "emblem" => Scheme::Ours,
+        _ => Scheme::Other,
+    }
+}
+
+/// `e` with `tab` in the place of the tab it named (a held event of a pending view).
+pub(crate) fn retarget(e: WebEvent, tab: TabId) -> WebEvent {
+    match e {
+        WebEvent::Committed { url, .. } => WebEvent::Committed { tab, url },
+        WebEvent::Title { title, .. } => WebEvent::Title { tab, title },
+        WebEvent::LoadFinished { .. } => WebEvent::LoadFinished { tab },
+        WebEvent::ContentCrashed { .. } => WebEvent::ContentCrashed { tab },
+        WebEvent::IconLinks { page, links, .. } => WebEvent::IconLinks { tab, page, links },
+        WebEvent::ExternalScheme { url, gesture, .. } => {
+            WebEvent::ExternalScheme { tab, url, gesture }
+        }
+        other => other,
+    }
+}
+
+/// Holds `e` for a pending view: a title replaces the one held before it; past `HELD_CAP` a new
+/// event is dropped.
+pub(crate) fn hold(held: &mut Vec<WebEvent>, e: WebEvent) {
+    if matches!(e, WebEvent::Title { .. }) {
+        held.retain(|h| !matches!(h, WebEvent::Title { .. }));
+    }
+    if held.len() < HELD_CAP {
+        held.push(e);
+    }
+}
+
+/// WebKit's decision handler for one navigation: answered once, `Allow` on drop if nothing
+/// answered it (a panic), so WebKit never waits for ever.
+struct Decide(Option<RcBlock<dyn Fn(WKNavigationActionPolicy)>>);
+
+impl Decide {
+    fn answer(&mut self, policy: WKNavigationActionPolicy) {
+        if let Some(handler) = self.0.take() {
+            handler.call((policy,));
+        }
+    }
+}
+
+impl Drop for Decide {
+    fn drop(&mut self) {
+        wk::guard(|| self.answer(WKNavigationActionPolicy::Allow));
+    }
+}
 
 /// The key path observed for titles.
 const TITLE: &str = "title";
@@ -163,7 +261,14 @@ impl PartialEq for Nav {
 
 /// The delegate's state.
 pub(crate) struct Ivars {
-    tab: TabId,
+    /// `None` while the view is pending (`popup`).
+    tab: Cell<Option<TabId>>,
+    /// What a pending view reported, sent under its tab on adoption.
+    held: RefCell<Vec<WebEvent>>,
+    /// When the person last clicked or pressed a key on the page (`gesture`).
+    ledger: Ledger,
+    /// The engine's pending views and surfaces, for a window the page opens.
+    popups: Weak<Popups>,
     events: crate::Events,
     loads: RefCell<Loads<Nav>>,
     title: RefCell<Option<String>>,
@@ -192,6 +297,22 @@ define_class!(
 
     // SAFETY: every method matches `WKNavigationDelegate`'s declaration (objc2-web-kit's).
     unsafe impl WKNavigationDelegate for Delegate {
+        // SAFETY: `- webView:decidePolicyForNavigationAction:decisionHandler:`.
+        #[unsafe(method(webView:decidePolicyForNavigationAction:decisionHandler:))]
+        fn decide_policy(
+            &self,
+            _web: &WKWebView,
+            action: &WKNavigationAction,
+            handler: &block2::DynBlock<dyn Fn(WKNavigationActionPolicy)>,
+        ) {
+            // Copied first: whatever happens after, `Decide`'s drop answers WebKit once.
+            let mut decide = Decide(Some(handler.copy()));
+            wk::guard(|| {
+                let policy = self.policy(action);
+                decide.answer(policy);
+            });
+        }
+
         // SAFETY: `- webView:didStartProvisionalNavigation:`.
         #[unsafe(method(webView:didStartProvisionalNavigation:))]
         fn did_start(&self, _web: &WKWebView, nav: Option<&WKNavigation>) {
@@ -211,7 +332,7 @@ define_class!(
                 let url = unsafe { web.URL() }.and_then(|u| u.absoluteString());
                 if let Some(url) = url.and_then(|u| SiteUrl::parse(&u.to_string()).ok()) {
                     self.send(WebEvent::Committed {
-                        tab: self.ivars().tab,
+                        tab: self.tab_or_held(),
                         url,
                     });
                 }
@@ -225,9 +346,9 @@ define_class!(
             wk::guard(|| {
                 self.title_of(web);
                 self.ended(nav, false);
-                if self.ivars().icons {
+                if let (true, Some(tab)) = (self.ivars().icons, self.tab()) {
                     let world = eval::isolated_world(self.mtm());
-                    collect::icon_links(web, &world, self.ivars().tab, self.ivars().events.clone());
+                    collect::icon_links(web, &world, tab, self.ivars().events.clone());
                 }
             });
         }
@@ -253,8 +374,12 @@ define_class!(
                     loads.crashed();
                 }
                 self.uncover();
+                // The windows its page opened and no tab has yet go with it.
+                if let (Some(tab), Some(popups)) = (self.tab(), self.ivars().popups.upgrade()) {
+                    popups.drop_of(tab);
+                }
                 self.send(WebEvent::ContentCrashed {
-                    tab: self.ivars().tab,
+                    tab: self.tab_or_held(),
                 });
             });
         }
@@ -262,6 +387,20 @@ define_class!(
 
     // SAFETY: every method matches `WKUIDelegate`'s declaration (objc2-web-kit's).
     unsafe impl WKUIDelegate for Delegate {
+        // SAFETY: `- webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:`;
+        // the view is returned autoreleased (method family none), made with `configuration`, as
+        // WebKit requires.
+        #[unsafe(method_id(webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:))]
+        fn create_web_view(
+            &self,
+            _web: &WKWebView,
+            configuration: &WKWebViewConfiguration,
+            action: &WKNavigationAction,
+            _features: &WKWindowFeatures,
+        ) -> Option<Retained<WKWebView>> {
+            wk::guard(|| self.open_window(configuration, action))
+        }
+
         // SAFETY: `- webView:runJavaScriptAlertPanelWithMessage:initiatedByFrame:completionHandler:`.
         #[unsafe(method(webView:runJavaScriptAlertPanelWithMessage:initiatedByFrame:completionHandler:))]
         fn alert(
@@ -352,16 +491,20 @@ define_class!(
 );
 
 impl Delegate {
-    /// The delegate of `tab`'s view; `icons` runs the icon-link collector after each load (off
+    /// The delegate of `tab`'s view (`None`: a pending one); `icons` runs the icon-link collector after each load (off
     /// for a private tab).
     pub(crate) fn new(
         mtm: MainThreadMarker,
-        tab: TabId,
+        tab: Option<TabId>,
         events: crate::Events,
         icons: bool,
+        popups: Weak<Popups>,
     ) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(Ivars {
-            tab,
+            tab: Cell::new(tab),
+            held: RefCell::new(Vec::new()),
+            ledger: Ledger::default(),
+            popups,
             events,
             loads: RefCell::new(Loads::default()),
             title: RefCell::new(None),
@@ -445,7 +588,7 @@ impl Delegate {
     pub(crate) fn load_over(&self) {
         self.uncover();
         self.send(WebEvent::LoadFinished {
-            tab: self.ivars().tab,
+            tab: self.tab_or_held(),
         });
     }
 
@@ -467,16 +610,150 @@ impl Delegate {
         };
         if changed {
             self.send(WebEvent::Title {
-                tab: self.ivars().tab,
+                tab: self.tab_or_held(),
                 title,
             });
         }
     }
 
+    /// Sends `event`, or holds it while the view is pending.
     pub(crate) fn send(&self, event: WebEvent) {
+        if self.tab().is_none() {
+            if let Ok(mut held) = self.ivars().held.try_borrow_mut() {
+                hold(&mut held, event);
+            }
+            return;
+        }
         // The app's sink only queues it (see `EventSink`).
         (self.ivars().events)(event);
     }
+
+    /// The view's tab; `None` while it is pending.
+    pub(crate) fn tab(&self) -> Option<TabId> {
+        self.ivars().tab.get()
+    }
+
+    /// The tab to name in an event: the view's, or a placeholder for a held one.
+    fn tab_or_held(&self) -> TabId {
+        self.tab().unwrap_or(NO_TAB)
+    }
+
+    /// The pending view became `tab`'s: what it held goes out under `tab`, in order.
+    pub(crate) fn adopt(&self, tab: TabId) {
+        self.ivars().tab.set(Some(tab));
+        let held = self
+            .ivars()
+            .held
+            .try_borrow_mut()
+            .map(|mut h| std::mem::take(&mut *h))
+            .unwrap_or_default();
+        for e in held {
+            self.send(retarget(e, tab));
+        }
+    }
+
+    /// The person clicked or pressed a key on the page now (`gesture`, or `GestureForTest`).
+    pub(crate) fn mark_gesture(&self) {
+        self.ivars().ledger.mark(Instant::now());
+    }
+
+    /// Was there a gesture on the page within `popups::GESTURE_WINDOW_MS`?
+    fn gesture(&self) -> bool {
+        self.ivars().ledger.recent(Instant::now())
+    }
+
+    /// `createWebView…`: the pending view for a window the page opened, and `Opened`.
+    fn open_window(
+        &self,
+        configuration: &WKWebViewConfiguration,
+        action: &WKNavigationAction,
+    ) -> Option<Retained<WKWebView>> {
+        // A pending view has no tab to be the opener: no window from it.
+        let opener = self.tab()?;
+        let popups = self.ivars().popups.upgrade()?;
+        let url = request_url(action)
+            .and_then(|u| SiteUrl::parse(&u).ok())
+            .filter(|u| !u.is_internal() && u.as_str() != "about:blank");
+        let gesture = self.gesture();
+        let (surface, web) = popups.open_pending(configuration, opener)?;
+        self.send(WebEvent::Opened {
+            opener,
+            surface: Some(surface),
+            url,
+            gesture,
+            background: false,
+        });
+        Some(web)
+    }
+
+    /// The policy for a navigation (see the module docs).
+    fn policy(&self, action: &WKNavigationAction) -> WKNavigationActionPolicy {
+        let Some(text) = request_url(action) else {
+            return WKNavigationActionPolicy::Allow;
+        };
+        let scheme = text
+            .split_once(':')
+            .map(|(s, _)| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        match classify(&scheme) {
+            Scheme::Web => match self.new_tab_click(action) {
+                Some(background) => {
+                    if let Some(opener) = self.tab() {
+                        let url = SiteUrl::parse(&text).ok().filter(|u| !u.is_internal());
+                        self.send(WebEvent::Opened {
+                            opener,
+                            surface: None,
+                            url,
+                            gesture: true,
+                            background,
+                        });
+                    }
+                    WKNavigationActionPolicy::Cancel
+                }
+                None => WKNavigationActionPolicy::Allow,
+            },
+            Scheme::Ours => WKNavigationActionPolicy::Cancel,
+            Scheme::Other => {
+                if let Ok(url) = ExternalUrl::parse(&text) {
+                    self.send(WebEvent::ExternalScheme {
+                        tab: self.tab_or_held(),
+                        url,
+                        gesture: self.gesture(),
+                    });
+                }
+                WKNavigationActionPolicy::Cancel
+            }
+        }
+    }
+
+    /// `Some(background)` for a link the person ⌘-clicked (⇧⌘: `background` false) or
+    /// middle-clicked, with a real gesture on the page; `None` for anything else.
+    fn new_tab_click(&self, action: &WKNavigationAction) -> Option<bool> {
+        // SAFETY: property reads of a live navigation action on the main thread.
+        let (kind, flags, button) = unsafe {
+            (
+                action.navigationType(),
+                action.modifierFlags(),
+                action.buttonNumber(),
+            )
+        };
+        let wants_tab = flags.contains(NSEventModifierFlags::Command) || button == MIDDLE_BUTTON;
+        (kind == WKNavigationType::LinkActivated
+            && wants_tab
+            && self.tab().is_some()
+            && self.gesture())
+        .then_some(!flags.contains(NSEventModifierFlags::Shift))
+    }
+}
+
+/// The URL a navigation action asks for, as text.
+fn request_url(action: &WKNavigationAction) -> Option<String> {
+    // SAFETY: property reads of a live navigation action and its request on the main thread.
+    let request = unsafe { action.request() };
+    request
+        .URL()
+        .and_then(|u| u.absoluteString())
+        .map(|s| s.to_string())
 }
 
 /// `NSURLErrorCancelled` in `NSURLErrorDomain`: what a superseded navigation fails with.
@@ -545,6 +822,54 @@ mod tests {
         l.crashed();
         l.started(Some(3));
         assert!(l.dead.is_empty(), "started clears it");
+    }
+
+    #[test]
+    fn schemes_are_web_ours_or_another_apps() {
+        for web in [
+            "http",
+            "https",
+            "about",
+            "data",
+            "blob",
+            "file",
+            "javascript",
+            "",
+        ] {
+            assert_eq!(classify(web), Scheme::Web, "{web}");
+        }
+        assert_eq!(classify("emblem"), Scheme::Ours);
+        for other in ["mailto", "tel", "zoommtg", "x-apple-data-detectors"] {
+            assert_eq!(classify(other), Scheme::Other, "{other}");
+        }
+    }
+
+    #[test]
+    fn held_events_coalesce_titles_cap_and_retarget() {
+        let mut held = Vec::new();
+        let title = |t: &str| WebEvent::Title {
+            tab: NO_TAB,
+            title: t.to_owned(),
+        };
+        hold(&mut held, title("a"));
+        hold(&mut held, WebEvent::LoadFinished { tab: NO_TAB });
+        hold(&mut held, title("b"));
+        assert_eq!(held, [WebEvent::LoadFinished { tab: NO_TAB }, title("b")]);
+        for _ in 0..100 {
+            hold(&mut held, WebEvent::LoadFinished { tab: NO_TAB });
+        }
+        assert_eq!(held.len(), HELD_CAP);
+        assert_eq!(
+            retarget(title("b"), TabId(7)),
+            WebEvent::Title {
+                tab: TabId(7),
+                title: "b".to_owned()
+            }
+        );
+        assert_eq!(
+            retarget(WebEvent::LoadFinished { tab: NO_TAB }, TabId(7)),
+            WebEvent::LoadFinished { tab: TabId(7) }
+        );
     }
 
     /// The selector in `define_class!` cannot name the constant, so this ties the two.

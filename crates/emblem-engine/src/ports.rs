@@ -4,7 +4,7 @@
 //!
 //! Traits only: nothing here does I/O.
 
-use emblem_domain::{IconKey, IconLink, Png};
+use emblem_domain::{ExternalUrl, IconKey, IconLink, Png};
 use emblem_primitives::{ErrorCode, ReplyId, SiteUrl, SurfaceId, TabId};
 use emblem_store::{Persisted, Record};
 use schemars::JsonSchema;
@@ -61,8 +61,8 @@ impl std::error::Error for WebError {}
 pub trait WebEngine {
     fn capabilities(&self) -> Capabilities;
 
-    /// Runs one effect. `CreateView` and `RestoreView` answer with the surface of the view they
-    /// made (the engine puts it in the tab with `Event::TabLife`); every other effect answers
+    /// Runs one effect. `CreateView`, `RestoreView` and `AdoptView` answer with the surface of
+    /// the view they made (or adopted) (the engine puts it in the tab with `Event::TabLife`); every other effect answers
     /// `None`. An effect the engine cannot run is a `WebError`, never a panic.
     fn apply(&mut self, e: &Effect) -> Result<Option<SurfaceId>, WebError>;
 }
@@ -114,6 +114,33 @@ pub enum WebEvent {
     /// (`icons::accept`), or `None` when the fetch was refused or failed or what came was not an
     /// icon.
     IconFetched { key: IconKey, png: Option<Png> },
+    /// A page of `opener` opened a window (inv #9):
+    /// - `surface: Some`: `target=_blank` or `window.open`. WebKit needs the new view at once, so
+    ///   the web engine made it (with the opener's configuration, so its data store) and holds it
+    ///   *pending*, in no tab, until the engine adopts it (`Effect::AdoptView`) or rejects it
+    ///   (`Effect::RejectView`). Every one is answered exactly once.
+    /// - `surface: None`: a ⌘-click or a middle click on a link (the navigation was cancelled):
+    ///   the engine makes the tab and its view itself (`CreateView`). `background` is true unless
+    ///   ⇧ was held too.
+    ///
+    /// `url`: what it loads (`None`: a blank page, or a scheme a tab cannot have). `gesture`: the
+    /// person clicked or pressed a key on the opener within `popups::GESTURE_WINDOW_MS` (the
+    /// web engine's ledger); always true for a ⌘-click.
+    Opened {
+        opener: TabId,
+        surface: Option<SurfaceId>,
+        url: Option<SiteUrl>,
+        gesture: bool,
+        #[serde(default)]
+        background: bool,
+    },
+    /// A page of `tab` went to a link for another app (`mailto:`, `tel:`, `zoommtg:`): the web
+    /// engine cancelled the navigation. `gesture` as for `Opened`.
+    ExternalScheme {
+        tab: TabId,
+        url: ExternalUrl,
+        gesture: bool,
+    },
 }
 
 #[cfg(test)]
@@ -159,6 +186,25 @@ mod tests {
             WebEvent::IconFetched {
                 key: IconKey::of(&url()).unwrap(),
                 png: None,
+            },
+            WebEvent::Opened {
+                opener: TabId(1),
+                surface: Some(SurfaceId(7)),
+                url: Some(url()),
+                gesture: true,
+                background: false,
+            },
+            WebEvent::Opened {
+                opener: TabId(1),
+                surface: None,
+                url: None,
+                gesture: false,
+                background: true,
+            },
+            WebEvent::ExternalScheme {
+                tab: TabId(1),
+                url: ExternalUrl::parse("mailto:a@b.c").unwrap(),
+                gesture: true,
             },
         ]
     }
@@ -327,6 +373,7 @@ mod tests {
             tab: TabId(4),
             url: None,
             private: false,
+            share_store_with: None,
         };
         assert_eq!(w.apply(&create), Ok(Some(SurfaceId(4))));
         assert_eq!(w.apply(&Effect::FocusField), Ok(None));

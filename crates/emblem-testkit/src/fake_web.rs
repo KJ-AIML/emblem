@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 
+use emblem_domain::ExternalUrl;
 use emblem_engine::{Capabilities, Effect, WebEngine, WebError};
 use emblem_primitives::{SurfaceId, TabId};
 
@@ -16,6 +17,12 @@ use emblem_primitives::{SurfaceId, TabId};
 /// `CreateView` or `RestoreView` that succeeds adds the tab, a `DestroyView` removes it. A test
 /// compares it with the tabs the state says have a view (R1), and `overwritten` with nothing: a
 /// view made for a tab that already had one is a view the state lost track of.
+///
+/// **Pending views** (a page that opened a window, `WebEvent::Opened`): a test that sends an
+/// `Opened` with a surface first registers it (`open_pending`), as the real engine makes it
+/// before it sends the event. A pending surface is in no tab, so it is not in `live`;
+/// `AdoptView` moves it to its tab, `RejectView` drops it, and a test checks that `pending` is
+/// empty after every step: each one was answered.
 #[derive(Debug)]
 pub struct FakeWeb {
     /// Every effect received, in order.
@@ -50,6 +57,16 @@ pub struct FakeWeb {
     /// The tabs a `CreateView` or `RestoreView` was made for while they still held a live view,
     /// in order. Empty in a browser whose state tells the truth about its views.
     pub overwritten: Vec<TabId>,
+    /// The pending views (`open_pending`) not yet adopted or rejected.
+    pub pending: BTreeSet<SurfaceId>,
+    /// The `AdoptView` effects that succeeded: (tab, surface), in order.
+    pub adopted: Vec<(TabId, SurfaceId)>,
+    /// The surfaces of the `RejectView` effects, in order (also one that was not pending).
+    pub rejected: Vec<SurfaceId>,
+    /// The URLs of the `OpenExternal` effects, in order.
+    pub externals: Vec<ExternalUrl>,
+    /// The tabs of the `GestureForTest` effects, in order.
+    pub gestures: Vec<TabId>,
 }
 
 impl FakeWeb {
@@ -69,7 +86,17 @@ impl FakeWeb {
             refuse: None,
             live: BTreeSet::new(),
             overwritten: Vec::new(),
+            pending: BTreeSet::new(),
+            adopted: Vec::new(),
+            rejected: Vec::new(),
+            externals: Vec::new(),
+            gestures: Vec::new(),
         }
+    }
+
+    /// A page opened a window and the web engine made its view, pending (see the type's docs).
+    pub fn open_pending(&mut self, surface: SurfaceId) {
+        self.pending.insert(surface);
     }
 
     /// A web engine that reports `caps`.
@@ -139,6 +166,27 @@ impl WebEngine for FakeWeb {
                 self.live.remove(tab);
                 None
             }
+            Effect::AdoptView { tab, surface } => {
+                if !self.pending.remove(surface) {
+                    return Err(WebError::new(format!("no pending view {}", surface.0)));
+                }
+                self.adopted.push((*tab, *surface));
+                self.made_view(*tab);
+                Some(*surface)
+            }
+            Effect::RejectView { surface } => {
+                self.pending.remove(surface);
+                self.rejected.push(*surface);
+                None
+            }
+            Effect::OpenExternal { url } => {
+                self.externals.push(url.clone());
+                None
+            }
+            Effect::GestureForTest { tab } => {
+                self.gestures.push(*tab);
+                None
+            }
             Effect::InstallRules { .. } => {
                 self.rules_installed += 1;
                 None
@@ -172,6 +220,7 @@ mod tests {
             tab: TabId(tab),
             url: None,
             private: false,
+            share_store_with: None,
         }
     }
 
@@ -284,6 +333,29 @@ mod tests {
         assert_eq!(w.applied, [create(1)]);
         assert!(w.created.is_empty());
         assert_eq!(w.apply(&create(2)), Ok(Some(SurfaceId(1))));
+    }
+
+    #[test]
+    fn a_pending_view_is_adopted_once_or_rejected() {
+        let mut w = FakeWeb::new();
+        w.open_pending(SurfaceId(70));
+        w.open_pending(SurfaceId(71));
+        assert!(w.live().is_empty(), "a pending view is no tab's");
+        let adopt = Effect::AdoptView {
+            tab: TabId(4),
+            surface: SurfaceId(70),
+        };
+        assert_eq!(w.apply(&adopt), Ok(Some(SurfaceId(70))));
+        assert_eq!(w.live(), [TabId(4)]);
+        assert!(w.apply(&adopt).is_err(), "not pending any more");
+        let reject = Effect::RejectView {
+            surface: SurfaceId(71),
+        };
+        assert_eq!(w.apply(&reject), Ok(None));
+        assert!(w.pending.is_empty());
+        // Rejecting one that is gone is fine.
+        assert_eq!(w.apply(&reject), Ok(None));
+        assert_eq!(w.rejected, [SurfaceId(71), SurfaceId(71)]);
     }
 
     #[test]

@@ -77,14 +77,15 @@ impl Persisted<Record> {
     /// - `Visited` and `VisitTitled` give `Record::Visit` from the history entry of that page
     ///   (after the visit, or after the title was set); `None` if the history does not have the
     ///   page (an `about:` page, a key that is too long, a title for a page never visited).
-    /// - `SettingsChanged` gives `Record::Settings`. So does `ShieldPaused`: the hosts where the
-    ///   Shield is paused are part of `Settings`, so pausing is a settings change.
+    /// - `SettingsChanged` gives `Record::Settings`. So do `ShieldPaused` and `PopupSiteAllowed`:
+    ///   the hosts where the Shield is paused and the sites allowed to open pop-ups are part of
+    ///   `Settings`.
     /// - `IconStored` gives `Record::Icon`, from the event itself (only for a tab that may
     ///   persist: a bench tab's icon stays in memory, R4).
     /// - `TabLife` and `TabHold` give `None`: a session keeps neither (a restored tab is a
     ///   `Record` with no holds), so there is nothing to write. `PressureChanged`,
-    ///   `TabCrashReloaded` and `TabLoading` give `None` (their persistence is `Never`: they belong
-    ///   to this run).
+    ///   `TabCrashReloaded`, `TabLoading`, `PopupBlocked` and `PopupTaken` give `None` (their
+    ///   persistence is `Never`: they belong to this run).
     pub fn from_event(event: &Event, state: &BrowserState) -> Option<Persisted<Record>> {
         if event.persistence(state) == Persistence::Never {
             return None;
@@ -102,9 +103,9 @@ impl Persisted<Record> {
                 key: History::key(url),
                 entry: state.history.get(url)?.clone(),
             },
-            Event::SettingsChanged(_) | Event::ShieldPaused { .. } => {
-                Record::Settings(state.settings.clone())
-            }
+            Event::SettingsChanged(_)
+            | Event::ShieldPaused { .. }
+            | Event::PopupSiteAllowed { .. } => Record::Settings(state.settings.clone()),
             Event::IconStored { key, png, at, .. } => Record::Icon {
                 site: key.clone(),
                 png: png.clone(),
@@ -114,7 +115,9 @@ impl Persisted<Record> {
             | Event::TabHold { .. }
             | Event::PressureChanged(_)
             | Event::TabCrashReloaded(_)
-            | Event::TabLoading { .. } => {
+            | Event::TabLoading { .. }
+            | Event::PopupBlocked { .. }
+            | Event::PopupTaken { .. } => {
                 return None;
             }
         };

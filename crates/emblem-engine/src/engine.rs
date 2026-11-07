@@ -22,8 +22,9 @@
 //! 7. the events, in order: `state.apply`, then the record `Persisted::from_event` builds from the
 //!    state after that event goes to `Host::persist` (R4: no record for a private tab);
 //! 8. the pending replies the command registered are kept;
-//! 9. the effects, in order, through `WebEngine::apply`. The surface a `CreateView` or
-//!    `RestoreView` answers with goes into the tab as one more event, `Event::TabLife`; an effect
+//! 9. the effects, in order, through `WebEngine::apply`. The surface a `CreateView`,
+//!    `RestoreView` or `AdoptView` answers with goes into the tab as one more event,
+//!    `Event::TabLife`; an effect
 //!    that starts a page load and was accepted marks the tab loading, `Event::TabLoading`. A
 //!    `RestoreView` of the selected tab that the web engine refuses is followed by a
 //!    `CreateView` of its URL, so the tab on screen loads fresh instead of staying asleep.
@@ -308,7 +309,9 @@ impl Engine {
         match guarded("WebEngine::apply", || web.apply(effect)) {
             Ok(Ok(made)) => {
                 if let Some(surface) = made
-                    && let Effect::CreateView { tab, .. } | Effect::RestoreView { tab } = effect
+                    && let Effect::CreateView { tab, .. }
+                    | Effect::RestoreView { tab }
+                    | Effect::AdoptView { tab, .. } = effect
                 {
                     // The web engine made a view; the tab learns its surface the way the state
                     // learns everything, as an event. A tab that is not selected becomes
@@ -335,10 +338,12 @@ impl Engine {
             Ok(Err(refused)) => {
                 self.effect_failed(effect, EngineError::from(refused), host);
                 self.restore_refused(effect, web, host);
+                self.adopt_refused(effect, web, host);
             }
             Err(panicked) => {
                 self.effect_failed(effect, panicked, host);
                 self.restore_refused(effect, web, host);
+                self.adopt_refused(effect, web, host);
             }
         }
     }
@@ -351,6 +356,7 @@ impl Engine {
             Effect::CreateView { tab, url, .. } => (*tab, url.as_ref()),
             Effect::Navigate { tab, url } => (*tab, Some(url)),
             Effect::RestoreView { tab }
+            | Effect::AdoptView { tab, .. }
             | Effect::Reload { tab }
             | Effect::Back { tab }
             | Effect::Forward { tab }
@@ -389,6 +395,30 @@ impl Engine {
             tab: t.id,
             url: t.url.clone(),
             private: t.private,
+            share_store_with: None,
+        };
+        self.run_effect(&fresh, web, host);
+    }
+
+    /// An `AdoptView` that did not happen (the pending view went with its opener's crash or
+    /// close before the engine got to it) leaves a new tab with no view. It loads its URL in a
+    /// fresh view instead (`CreateView`; a private tab gets a fresh private store, never the
+    /// world's). Only once, like `restore_refused`.
+    fn adopt_refused(&mut self, effect: &Effect, web: &mut dyn WebEngine, host: &mut dyn Host) {
+        let Effect::AdoptView { tab, .. } = effect else {
+            return;
+        };
+        let Some(t) = self.state.strip.get(*tab) else {
+            return;
+        };
+        if t.life != Life::Record {
+            return;
+        }
+        let fresh = Effect::CreateView {
+            tab: t.id,
+            url: t.url.clone(),
+            private: t.private,
+            share_store_with: None,
         };
         self.run_effect(&fresh, web, host);
     }
@@ -501,7 +531,9 @@ impl Engine {
             WebEvent::Committed { .. }
             | WebEvent::Title { .. }
             | WebEvent::IconLinks { .. }
-            | WebEvent::IconFetched { .. } => {}
+            | WebEvent::IconFetched { .. }
+            | WebEvent::Opened { .. }
+            | WebEvent::ExternalScheme { .. } => {}
         }
     }
 

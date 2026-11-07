@@ -2,8 +2,8 @@
 //! effects, and the engine runs them through the ports (`WebEngine::apply`) after the events
 //! are applied to the state and persisted.
 
-use emblem_domain::IconKey;
-use emblem_primitives::{ReplyId, SiteUrl, TabId};
+use emblem_domain::{ExternalUrl, IconKey};
+use emblem_primitives::{ReplyId, SiteUrl, SurfaceId, TabId};
 
 /// One request to the web engine (or the app). Run in the order the command returned them.
 ///
@@ -16,10 +16,43 @@ use emblem_primitives::{ReplyId, SiteUrl, TabId};
 pub enum Effect {
     /// Make the web view of `tab`, loading `url` when there is one. R1: only the engine does
     /// this, and only for a tab that is `Active` or `Background`.
+    ///
+    /// `share_store_with`: a tab opened from another one (a ⌘-click, an unblocked pop-up). A
+    /// private tab opened from a private tab uses its opener's data store (Search inv #9: "a
+    /// link opened from it shares that store"), so a sign-in carries over; a tab that is not
+    /// private uses the world's store whatever this says. When the opener has no store any more
+    /// (it closed), a private tab gets a fresh one of its own, never the world's (R4).
     CreateView {
         tab: TabId,
         url: Option<SiteUrl>,
         private: bool,
+        share_store_with: Option<TabId>,
+    },
+    /// Give the pending view `surface` (one the web engine made for a page that opened a window,
+    /// `WebEvent::Opened`) to `tab`: from now on it is that tab's view, and the web engine sends
+    /// what it reported while it was pending, under `tab`. Answers `Some(surface)` like
+    /// `CreateView`. Not a load the engine starts: the page loads on its own, and its
+    /// `Committed` marks the tab loading. `Err` when there is no such pending view (it was
+    /// rejected, or its opener closed or crashed first).
+    AdoptView {
+        tab: TabId,
+        surface: SurfaceId,
+    },
+    /// Destroy the pending view `surface` (a blocked pop-up, or one whose opener is gone). One
+    /// that is not there any more is fine: the web engine drops the pending views of an opener
+    /// that closes or crashes by itself.
+    RejectView {
+        surface: SurfaceId,
+    },
+    /// Open `url` in the app macOS chooses for its scheme (`mailto:` in Mail). The app does it
+    /// (`emblem-sys-mac`, `NSWorkspace`); the web engine has nothing to do.
+    OpenExternal {
+        url: ExternalUrl,
+    },
+    /// Test worlds only (`tab.gestureForTest`): the web engine records a click on `tab`'s page
+    /// now, in the pop-up ledger, as if the person had clicked.
+    GestureForTest {
+        tab: TabId,
     },
     /// Drop the web view of `tab`; with `snapshot`, keep a picture of the page for the tab row.
     DestroyView {

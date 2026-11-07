@@ -1,6 +1,8 @@
 //! The window's views. They render `engine.snapshot()` and never change state themselves: what a
 //! person does becomes a command through `Browser::ui`.
 //!
+//! - `blocked_popups`: the pop-ups a page tried to open without a gesture: a badge in the tab
+//!   row and a bar under the toolbar, with **Open** and **Always allow**;
 //! - `window`: the root view; the tab row, the field and the page slot, the focus moves;
 //! - `tab_row`: the tabs, at the top or on the left (`settings.tabs_position`);
 //! - `field`: the address field, a single-line text input; `field_text` its text and caret maths;
@@ -11,6 +13,7 @@
 //! - `pages`: the internal pages (`emblem://history`, ...), drawn by GPUI instead of a web view;
 //! - `theme`: the colours, light and dark.
 
+pub mod blocked_popups;
 pub mod field;
 pub mod field_text;
 pub mod page_slot;

@@ -91,6 +91,9 @@ pub(crate) struct ProbeTab {
     /// The state has an icon for the tab's site (`BrowserState::icons`), so the tab row draws
     /// it instead of the letter tile.
     pub icon: bool,
+    /// How many pop-ups the tab's page tried to open without a gesture and were blocked
+    /// (`Tab::blocked`; the URLs are not shown).
+    pub blocked: usize,
 }
 
 /// What `window.probe` answers.
@@ -138,6 +141,7 @@ impl Command for WindowProbe {
                     .as_ref()
                     .and_then(IconKey::of)
                     .is_some_and(|k| st.icons.contains_key(&k)),
+                blocked: t.blocked.len(),
             })
             .collect();
         let selected = st

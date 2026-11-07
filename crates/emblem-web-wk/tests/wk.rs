@@ -30,11 +30,12 @@ use objc2::rc::Retained;
 use objc2::{MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSApplication,
-    NSApplicationActivationPolicy, NSBackingStoreType, NSImageView, NSTextField, NSView, NSWindow,
-    NSWindowStyleMask,
+    NSApplicationActivationPolicy, NSBackingStoreType, NSEvent, NSEventModifierFlags, NSEventType,
+    NSImageView, NSTextField, NSView, NSWindow, NSWindowStyleMask,
 };
 use objc2_foundation::{
-    NSArray, NSDate, NSDefaultRunLoopMode, NSPoint, NSRect, NSRunLoop, NSSize, NSString, NSURL,
+    NSArray, NSDate, NSDefaultRunLoopMode, NSPoint, NSProcessInfo, NSRect, NSRunLoop, NSSize,
+    NSString, NSURL,
 };
 use objc2_web_kit::{WKContentRuleListStore, WKWebView};
 
@@ -56,6 +57,10 @@ const TESTS: &[&str] = &[
     "destroy_during_load_emits_nothing_after",
     "rules_prune_to_one_list",
     "icon_links_collected_not_for_private",
+    "window_open_on_load_is_rejected",
+    "window_open_with_click_is_adopted",
+    "page_cannot_post_to_gesture_handler",
+    "private_popup_shares_opener_store",
 ];
 
 const WORLD: &str = "wk-test";
@@ -99,6 +104,9 @@ fn answer(mut stream: TcpStream) {
     if path.starts_with("/slow") {
         std::thread::sleep(Duration::from_millis(2500));
     }
+    if path.starts_with("/popup") {
+        return reply(&mut stream, POPUP_HTML);
+    }
     let title = path.trim_start_matches('/').replace('/', "-");
     // `/icons…` declares two icons and a stylesheet (which the collector leaves out).
     let links = if path.starts_with("/icons") {
@@ -114,6 +122,10 @@ fn answer(mut stream: TcpStream) {
          <script>window.x = 1; document.body.setAttribute('data-x', typeof window.x);</script>\
          </body></html>"
     );
+    reply(&mut stream, &body);
+}
+
+fn reply(stream: &mut TcpStream, body: &str) {
     let _ = write!(
         stream,
         "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n\
@@ -121,6 +133,30 @@ fn answer(mut stream: TcpStream) {
         body.len()
     );
 }
+
+/// The fixture `popup.html` (any `/popup…` path), in an 800 × 600 view:
+/// - a button over the top 200 points that calls `window.open('/child-click')`;
+/// - a link to `/linked` at 250–350 points from the top (for a ⌘-click);
+/// - a `mailto:` link at 400–500 points from the top;
+/// - the page's own script (main world) writes whether it can see the gesture handler
+///   (`data-handlers`) and whether posting to it worked (`data-posted`), and with `?onload` it
+///   opens three windows at once, with no gesture.
+const POPUP_HTML: &str = r#"<!doctype html><html><head><title>popup</title></head>
+<body style="margin:0">
+<button id="b" style="position:absolute;left:0;top:0;width:400px;height:200px"
+  onclick="window.open('/child-click')">open</button>
+<a id="l" href="/linked" style="position:absolute;left:0;top:250px;width:400px;height:100px;display:block">link</a>
+<a id="m" href="mailto:someone@example.com" style="position:absolute;left:0;top:400px;width:400px;height:100px;display:block">mail</a>
+<script>
+  const h = window.webkit && window.webkit.messageHandlers;
+  document.body.setAttribute('data-handlers', String(typeof (h && h.emblemGesture)));
+  let posted = 'no';
+  try { h.emblemGesture.postMessage(1); posted = 'yes'; } catch (e) { posted = 'threw'; }
+  document.body.setAttribute('data-posted', posted);
+  if (location.search === '?onload') {
+    for (let i = 0; i < 3; i++) window.open('/onload-child-' + i);
+  }
+</script></body></html>"#;
 
 // ---- the harness -------------------------------------------------------------------------------
 
@@ -232,6 +268,7 @@ impl H {
                 tab,
                 url: Some(url),
                 private,
+                share_store_with: None,
             })
             .ok()??;
         self.show(surface);
@@ -313,6 +350,36 @@ impl H {
             Some(WebEvent::EvalResult { value, .. }) => value,
             _ => Err("no EvalResult in 5 s".to_owned()),
         }
+    }
+
+    /// A real (trusted) click of the left button at `(x, y)` in window points (origin bottom
+    /// left) on `tab`'s view, with `flags` held: AppKit events straight to the view, as WebKit's
+    /// own tests do.
+    fn click(&mut self, tab: TabId, x: f64, y: f64, flags: NSEventModifierFlags) -> bool {
+        let Some(web) = self.web(tab) else {
+            return false;
+        };
+        let at = NSPoint::new(x, y);
+        let number = self.window.windowNumber();
+        let uptime = NSProcessInfo::processInfo().systemUptime();
+        let event = |kind| {
+            NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+                kind, at, flags, uptime, number, None, 0, 1, 1.0,
+            )
+        };
+        let (Some(down), Some(up)) = (
+            event(NSEventType::LeftMouseDown),
+            event(NSEventType::LeftMouseUp),
+        ) else {
+            return false;
+        };
+        web.mouseDown(&down);
+        web.mouseUp(&up);
+        true
+    }
+
+    fn opened(&mut self, ms: u64) -> Option<WebEvent> {
+        self.wait(ms, |e| matches!(e, WebEvent::Opened { .. }))
     }
 
     fn count(&self, want: impl Fn(&WebEvent) -> bool) -> usize {
@@ -975,6 +1042,7 @@ fn restore_blank_tab_ends_load_and_uncovers(mtm: MainThreadMarker, port: u16, r:
         tab: T1,
         url: None,
         private: false,
+        share_store_with: None,
     });
     if let Ok(Some(s)) = surface {
         h.show(s);
@@ -992,6 +1060,7 @@ fn restore_after_failed_first_load_ends(mtm: MainThreadMarker, port: u16, r: &mu
         tab: T1,
         url,
         private: false,
+        share_store_with: None,
     });
     if let Ok(Some(s)) = surface {
         h.show(s);
@@ -1264,6 +1333,284 @@ fn icon_links_collected_not_for_private(mtm: MainThreadMarker, port: u16, r: &mu
     r.check("no IconLinks for a private tab", private == 0, private);
 }
 
+// ---- pages that open tabs (P3 Task 3) -----------------------------------------------------------
+
+/// The parts of an `Opened`: (opener, surface, url, gesture, background).
+type OpenedParts = (TabId, Option<SurfaceId>, Option<String>, bool, bool);
+
+fn parts(e: &WebEvent) -> Option<OpenedParts> {
+    match e {
+        WebEvent::Opened {
+            opener,
+            surface,
+            url,
+            gesture,
+            background,
+        } => Some((
+            *opener,
+            *surface,
+            url.as_ref().map(|u| u.as_str().to_owned()),
+            *gesture,
+            *background,
+        )),
+        _ => None,
+    }
+}
+
+fn window_open_on_load_is_rejected(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    h.open(T1, "/popup?onload", false);
+    let mut got = Vec::new();
+    while let Some(e) = h.opened(3000) {
+        got.extend(parts(&e));
+        if got.len() == 3 {
+            break;
+        }
+    }
+    let want_urls: Vec<Option<String>> = (0..3)
+        .map(|i| Some(h.url(&format!("/onload-child-{i}")).as_str().to_owned()))
+        .collect();
+    r.check(
+        "three windows on load: Opened from T1, each a pending view, no gesture",
+        got.len() == 3
+            && got
+                .iter()
+                .all(|(o, s, _, g, _)| *o == T1 && s.is_some() && !*g)
+            && got.iter().map(|p| p.2.clone()).collect::<Vec<_>>() == want_urls,
+        format!("{got:?}"),
+    );
+    let surfaces: Vec<SurfaceId> = got.iter().filter_map(|p| p.1).collect();
+    r.check(
+        "pending views are no tab's",
+        h.engine.pending_surfaces() == surfaces
+            && surfaces.iter().all(|s| h.engine.ns_view(*s).is_none()),
+        format!("{:?}", h.engine.pending_surfaces()),
+    );
+    // Rejected: the view goes, and nothing more comes from it.
+    let first = surfaces.first().copied().unwrap_or(SurfaceId(0));
+    let rejected = h.apply(Effect::RejectView { surface: first });
+    r.check(
+        "RejectView destroys it",
+        rejected == Ok(None) && !h.engine.pending_surfaces().contains(&first),
+        format!("{rejected:?}"),
+    );
+    // Rejecting it again is fine; adopting it is not.
+    let again = h.apply(Effect::RejectView { surface: first });
+    let adopt = h.apply(Effect::AdoptView {
+        tab: T2,
+        surface: first,
+    });
+    r.check(
+        "a second RejectView is a no-op, an AdoptView of it fails",
+        again == Ok(None) && adopt.is_err(),
+        format!("{again:?} {adopt:?}"),
+    );
+    // The opener closes before the rest are answered: web-wk drops them itself.
+    let _ = h.apply(Effect::DestroyView {
+        tab: T1,
+        snapshot: false,
+    });
+    r.check(
+        "the opener closes: its pending views go with it",
+        h.engine.pending_surfaces().is_empty(),
+        format!("{:?}", h.engine.pending_surfaces()),
+    );
+    h.seen.clear();
+    h.spin(800);
+    // Only T1's own reports (sent before it went) may still be in the queue.
+    let stray = h
+        .seen
+        .iter()
+        .filter(|e| {
+            !matches!(
+                e,
+                WebEvent::Title { tab, .. }
+                    | WebEvent::LoadFinished { tab }
+                    | WebEvent::IconLinks { tab, .. }
+                    | WebEvent::Committed { tab, .. } if *tab == T1
+            )
+        })
+        .count();
+    r.check(
+        "nothing comes from a rejected or dropped pending view",
+        stray == 0,
+        format!("{:?}", h.seen),
+    );
+}
+
+fn window_open_with_click_is_adopted(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    h.open(T1, "/popup", false);
+    let clicked = h.click(T1, 200.0, 500.0, NSEventModifierFlags::empty());
+    let got = h.opened(5000).as_ref().and_then(parts);
+    r.check(
+        "a click on the button: Opened with a gesture and a pending view",
+        clicked
+            && got.as_ref().is_some_and(|(o, s, u, g, b)| {
+                *o == T1
+                    && s.is_some()
+                    && u.as_deref() == Some(h.url("/child-click").as_str())
+                    && *g
+                    && !*b
+            }),
+        format!("{got:?}"),
+    );
+    let surface = got.and_then(|p| p.1).unwrap_or(SurfaceId(0));
+    h.spin(500); // the page loads while it is pending; what it says is held
+    let early = h.count(|e| matches!(e, WebEvent::LoadFinished { tab } if *tab != T1));
+    let adopted = h.apply(Effect::AdoptView { tab: T2, surface });
+    r.check(
+        "AdoptView answers the surface, nothing was sent for it while pending",
+        adopted == Ok(Some(surface)) && early == 0,
+        format!("{adopted:?}, early {early}"),
+    );
+    r.check(
+        "it is T2's view now",
+        h.engine.surface_of(T2) == Some(surface)
+            && h.engine.ns_view(surface).is_some()
+            && h.engine.pending_surfaces().is_empty(),
+        format!("{:?}", h.engine.surface_of(T2)),
+    );
+    let committed = h.wait(
+        5000,
+        |e| matches!(e, WebEvent::Committed { tab, .. } if *tab == T2),
+    );
+    let finished = h.wait(5000, |e| *e == WebEvent::LoadFinished { tab: T2 });
+    r.check(
+        "its load reports under T2 (held events sent on adoption)",
+        matches!(&committed, Some(WebEvent::Committed { url, .. }) if url.as_str() == h.url("/child-click").as_str())
+            && finished.is_some(),
+        format!("{committed:?} {finished:?}"),
+    );
+    // ⌘-click on the link: no navigation in T1, an Opened with no view, in the background.
+    h.seen.clear();
+    let clicked = h.click(T1, 200.0, 300.0, NSEventModifierFlags::Command);
+    let got = h.opened(5000).as_ref().and_then(parts);
+    r.check(
+        "⌘-click: Opened, no pending view, gesture, background",
+        clicked
+            && got.as_ref().is_some_and(|(o, s, u, g, b)| {
+                *o == T1
+                    && s.is_none()
+                    && u.as_deref() == Some(h.url("/linked").as_str())
+                    && *g
+                    && *b
+            }),
+        format!("{got:?}"),
+    );
+    h.spin(700);
+    let moved = h.count(|e| matches!(e, WebEvent::Committed { tab, .. } if *tab == T1));
+    r.check("the ⌘-click did not navigate T1", moved == 0, moved);
+    // A mailto: link clicked: handed out, the navigation cancelled.
+    h.click(T1, 200.0, 150.0, NSEventModifierFlags::empty());
+    let mail = h.wait(5000, |e| matches!(e, WebEvent::ExternalScheme { .. }));
+    r.check(
+        "a mailto: click is ExternalScheme with a gesture",
+        matches!(&mail, Some(WebEvent::ExternalScheme { tab, url, gesture })
+            if *tab == T1 && url.as_str() == "mailto:someone@example.com" && *gesture),
+        format!("{mail:?}"),
+    );
+    // Long after the click, a script's own navigation to mailto: has no gesture.
+    h.spin(1200);
+    let _ = h.eval(T1, "location.href = 'mailto:late@example.com'; 1");
+    let late = h.wait(5000, |e| matches!(e, WebEvent::ExternalScheme { .. }));
+    r.check(
+        "no gesture 1 s after the last click",
+        matches!(&late, Some(WebEvent::ExternalScheme { gesture: false, .. })),
+        format!("{late:?}"),
+    );
+}
+
+fn page_cannot_post_to_gesture_handler(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    h.open(T1, "/popup?onload", false);
+    let seen = h.eval(T1, "document.body.getAttribute('data-handlers')");
+    let posted = h.eval(T1, "document.body.getAttribute('data-posted')");
+    r.check(
+        "the page's own world has no gesture handler, and its post throws",
+        seen.as_deref() == Ok("undefined") && posted.as_deref() == Ok("threw"),
+        format!("{seen:?} {posted:?}"),
+    );
+    let ours = h.eval(T1, "typeof window.webkit.messageHandlers.emblemGesture");
+    r.check(
+        "the isolated world has it (control)",
+        ours.as_deref() == Ok("object"),
+        format!("{ours:?}"),
+    );
+    let mut gestures = Vec::new();
+    while let Some(e) = h.opened(2000) {
+        gestures.extend(parts(&e).map(|p| (p.1, p.3)));
+        if gestures.len() == 3 {
+            break;
+        }
+    }
+    r.check(
+        "so the page's windows have no gesture",
+        gestures.len() == 3 && gestures.iter().all(|(_, g)| !*g),
+        format!("{gestures:?}"),
+    );
+    for (surface, _) in gestures {
+        if let Some(surface) = surface {
+            let _ = h.apply(Effect::RejectView { surface });
+        }
+    }
+    // tab.gestureForTest: a gesture now opens the next one.
+    let marked = h.apply(Effect::GestureForTest { tab: T1 });
+    let _ = h.eval(T1, "window.open('/after-gesture'); 1");
+    let got = h.opened(3000).as_ref().and_then(parts);
+    r.check(
+        "GestureForTest counts as a click",
+        marked == Ok(None) && got.as_ref().is_some_and(|p| p.3),
+        format!("{marked:?} {got:?}"),
+    );
+    if let Some(surface) = got.and_then(|p| p.1) {
+        let _ = h.apply(Effect::RejectView { surface });
+    }
+}
+
+fn private_popup_shares_opener_store(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    h.open(T1, "/p-opener", true);
+    let set = h.eval(
+        T1,
+        "document.cookie = 'k=private-1; path=/'; document.cookie",
+    );
+    let url = h.url("/p-child");
+    let shared = h.apply(Effect::CreateView {
+        tab: T2,
+        url: Some(url.clone()),
+        private: true,
+        share_store_with: Some(T1),
+    });
+    h.wait(5000, |e| *e == WebEvent::LoadFinished { tab: T2 });
+    let other = h.apply(Effect::CreateView {
+        tab: T3,
+        url: Some(url),
+        private: true,
+        share_store_with: None,
+    });
+    h.wait(5000, |e| *e == WebEvent::LoadFinished { tab: T3 });
+    let in_child = h.eval(T2, "document.cookie");
+    let in_other = h.eval(T3, "document.cookie");
+    r.check(
+        "a private tab opened from a private tab shares its store; another private tab does not",
+        set.as_deref() == Ok("k=private-1")
+            && shared.is_ok()
+            && other.is_ok()
+            && in_child.as_deref() == Ok("k=private-1")
+            && in_other.as_deref() == Ok(""),
+        format!("{set:?} {in_child:?} {in_other:?}"),
+    );
+}
+
 fn run(name: &str, mtm: MainThreadMarker, port: u16, r: &mut Report) {
     match name {
         "ua_contains_safari_token" => ua_contains_safari_token(mtm, port, r),
@@ -1295,6 +1642,10 @@ fn run(name: &str, mtm: MainThreadMarker, port: u16, r: &mut Report) {
         "icon_links_collected_not_for_private" => {
             icon_links_collected_not_for_private(mtm, port, r)
         }
+        "window_open_on_load_is_rejected" => window_open_on_load_is_rejected(mtm, port, r),
+        "window_open_with_click_is_adopted" => window_open_with_click_is_adopted(mtm, port, r),
+        "page_cannot_post_to_gesture_handler" => page_cannot_post_to_gesture_handler(mtm, port, r),
+        "private_popup_shares_opener_store" => private_popup_shares_opener_store(mtm, port, r),
         _ => r.check(name, false, "unknown test"),
     }
 }

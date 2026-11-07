@@ -27,6 +27,7 @@
 mod field;
 mod internal;
 mod page;
+mod popup;
 mod session;
 mod shield;
 mod tab;
@@ -55,6 +56,7 @@ pub fn all() -> Vec<Vec<CommandSpec>> {
         shield::all(),
         page::all(),
         internal::all(),
+        popup::all(),
     ]
 }
 
@@ -157,6 +159,7 @@ pub(crate) fn wake_effect(tab: &Tab) -> Option<Effect> {
             tab: tab.id,
             url: tab.url.clone(),
             private: tab.private,
+            share_store_with: None,
         }),
         Life::Sleeping => Some(Effect::RestoreView { tab: tab.id }),
         Life::Active | Life::Background | Life::Internal => None,
@@ -237,6 +240,7 @@ mod tests {
             tab: TabId(4),
             url: Some(url),
             private: true,
+            share_store_with: None,
         });
         for (life, want) in [
             (Life::Record, create.clone()),

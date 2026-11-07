@@ -20,9 +20,12 @@
 //! | `Eval`                 | `evaluateJavaScript:inFrame:inContentWorld:` in the `"Emblem"` world (`eval`) |
 //! | `Screenshot`           | `takeSnapshotWithConfiguration:`, PNG, a new temp file renamed onto `<profile>/screenshots/<name>` (`snapshot`) |
 //! | `KillContentForTest`   | `SIGKILL` to the content process (`_webProcessIdentifier`, SPI, `spi`), test worlds only |
-//! | `FocusField`, `Timer`, `FetchIcon` | nothing: the app's, not the page's (`Ok(None)`)     |
+//! | `AdoptView`, `RejectView` | the pending view (a window a page opened, `popup`) becomes the tab's, its held events go out; or it is destroyed (also fine when it is gone) |
+//! | `GestureForTest`       | a gesture on the tab's page now (`gesture::Ledger`), test worlds only |
+//! | `FocusField`, `Timer`, `FetchIcon`, `OpenExternal` | nothing: the app's, not the page's (`Ok(None)`) |
 //!
-//! The events are listed in `delegates`; after each load of a view that is not private, the
+//! Every view's user content controller has the pop-up gesture ledger (`gesture`: an
+//! isolated-world script and its message handler). The events are listed in `delegates`; after each load of a view that is not private, the
 //! isolated-world collector (`collect`) reports the page's icon links (`WebEvent::IconLinks`). Every `WKWebView` call happens on the main thread:
 //! `WkEngine::new` refuses any other, and `WkEngine` is not `Send`.
 //!
@@ -36,6 +39,8 @@ pub mod config;
 mod delegates;
 mod dialog;
 pub mod eval;
+pub mod gesture;
+pub mod popup;
 mod rules;
 pub mod snapshot;
 pub mod spi;
@@ -56,6 +61,8 @@ use objc2_app_kit::{NSImage, NSView};
 use objc2_foundation::{NSError, NSString, NSURL, NSURLRequest};
 use objc2_web_kit::{WKContentRuleListStore, WKContentWorld, WKWebView, WKWebsiteDataStore};
 
+use crate::gesture::GestureHandler;
+use crate::popup::Popups;
 use crate::rules::{Rules, SharedRules};
 use crate::snapshot::Sleep;
 use crate::view::View;
@@ -86,7 +93,10 @@ pub struct WkEngine {
     views: BTreeMap<TabId, View>,
     naps: Naps,
     caps: Capabilities,
-    last_surface: u64,
+    /// The surfaces, and the pending views of pages that opened a window (`popup`).
+    popups: Rc<Popups>,
+    /// The gesture ledger's message handler, in every view's controller (`gesture`).
+    gestures: Retained<GestureHandler>,
     last_nap: u64,
 }
 
@@ -115,10 +125,13 @@ impl WkEngine {
             session_state: spi::has_interaction_state(),
             kill_for_test: world.is_test() && spi::can_kill_content(),
         };
+        let events: Events = Rc::from(events);
         Ok(WkEngine {
             mtm,
             world: world.clone(),
-            events: Rc::from(events),
+            popups: Popups::new(mtm, Rc::clone(&events)),
+            gestures: GestureHandler::new(mtm),
+            events,
             profile_dir,
             app_name: config::application_name(safari_version.as_deref()),
             store,
@@ -128,7 +141,6 @@ impl WkEngine {
             views: BTreeMap::new(),
             naps: Rc::new(RefCell::new(HashMap::new())),
             caps,
-            last_surface: 0,
             last_nap: 0,
         })
     }
@@ -139,6 +151,12 @@ impl WkEngine {
             .values()
             .find(|v| v.surface == surface)
             .map(View::ns_view)
+    }
+
+    /// The surfaces of the pending views (pages that opened a window, not yet adopted or
+    /// rejected), in order. For tests and diagnostics: the app never places one.
+    pub fn pending_surfaces(&self) -> Vec<SurfaceId> {
+        self.popups.surfaces()
     }
 
     /// The surface of `tab`'s view, if it has one.
@@ -187,17 +205,20 @@ impl WkEngine {
         private_store: Option<Retained<WKWebsiteDataStore>>,
     ) -> &View {
         self.forget(tab);
-        self.last_surface += 1;
-        let surface = SurfaceId(self.last_surface);
+        let surface = self.popups.new_surface();
         let store = private_store.as_ref().unwrap_or(&self.store);
         let config = config::configuration(self.mtm, &self.app_name, store);
+        // SAFETY: a property read of a live configuration on the main thread.
+        let controller = unsafe { config.userContentController() };
+        gesture::install(self.mtm, &controller, &self.gestures, &self.content_world);
         let view = View::new(
             self.mtm,
-            tab,
+            Some(tab),
             surface,
             &config,
             private_store,
             Rc::clone(&self.events),
+            self.popups.weak(),
         );
         if let Ok(mut rules) = self.rules.try_borrow_mut() {
             rules.add_view(tab, view.controller());
@@ -214,12 +235,27 @@ impl WkEngine {
         self.views.remove(&tab)
     }
 
-    /// `DestroyView {snapshot: false}`: nothing is left of `tab` here.
+    /// `DestroyView {snapshot: false}`: nothing is left of `tab` here, not even the windows its
+    /// page opened that no tab has yet.
     fn forget(&mut self, tab: TabId) {
+        self.popups.drop_of(tab);
         drop(self.take_view(tab));
         if let Ok(mut naps) = self.naps.try_borrow_mut() {
             naps.remove(&tab);
         }
+    }
+
+    /// The private data store `tab` uses (its view's, or its nap's), if it has one.
+    fn private_store_of(&self, tab: TabId) -> Option<Retained<WKWebsiteDataStore>> {
+        if let Some(view) = self.views.get(&tab) {
+            return view.private_store.clone();
+        }
+        self.naps
+            .try_borrow()
+            .ok()?
+            .get(&tab)?
+            .private_store
+            .clone()
     }
 
     fn create(
@@ -227,8 +263,15 @@ impl WkEngine {
         tab: TabId,
         url: Option<&SiteUrl>,
         private: bool,
+        share_store_with: Option<TabId>,
     ) -> Result<SurfaceId, WebError> {
-        let private_store = private.then(|| config::private_store(self.mtm));
+        // A private tab opened from a private tab uses its opener's store; any other private tab
+        // (or one whose opener is gone) a fresh one, never the world's (R4).
+        let private_store = private.then(|| {
+            share_store_with
+                .and_then(|opener| self.private_store_of(opener))
+                .unwrap_or_else(|| config::private_store(self.mtm))
+        });
         let view = self.make_view(tab, private_store);
         let surface = view.surface;
         if let Some(url) = url
@@ -264,6 +307,21 @@ impl WkEngine {
         // the window.
         take_picture(&view.web, &Rc::downgrade(&self.naps), tab, nap);
         drop(view);
+    }
+
+    /// `AdoptView`: the pending view `surface` becomes `tab`'s, and what it held goes out.
+    fn adopt(&mut self, tab: TabId, surface: SurfaceId) -> Result<SurfaceId, WebError> {
+        let view = self
+            .popups
+            .take(surface)
+            .ok_or_else(|| WebError::new(format!("no pending view {}", surface.0)))?;
+        self.forget(tab);
+        if let Ok(mut rules) = self.rules.try_borrow_mut() {
+            rules.add_view(tab, view.controller());
+        }
+        let view = self.views.entry(tab).or_insert(view);
+        view.delegate.adopt(tab);
+        Ok(surface)
     }
 
     fn restore(&mut self, tab: TabId) -> Result<SurfaceId, WebError> {
@@ -353,10 +411,17 @@ impl WebEngine for WkEngine {
     }
 
     fn apply(&mut self, e: &Effect) -> Result<Option<SurfaceId>, WebError> {
+        // The backstop for a pending view nobody answered (`popup::PENDING_TTL`).
+        self.popups.prune(std::time::Instant::now());
         match e {
-            Effect::CreateView { tab, url, private } => {
-                self.create(*tab, url.as_ref(), *private).map(Some)
-            }
+            Effect::CreateView {
+                tab,
+                url,
+                private,
+                share_store_with,
+            } => self
+                .create(*tab, url.as_ref(), *private, *share_store_with)
+                .map(Some),
             Effect::DestroyView { tab, snapshot } => {
                 if *snapshot {
                     self.sleep(*tab);
@@ -411,10 +476,25 @@ impl WebEngine for WkEngine {
                 }
                 Ok(None)
             }
+            Effect::AdoptView { tab, surface } => self.adopt(*tab, *surface).map(Some),
+            Effect::RejectView { surface } => {
+                if let Some(view) = self.popups.take(*surface) {
+                    view.stop();
+                }
+                Ok(None)
+            }
+            Effect::GestureForTest { tab } => {
+                if !self.world.is_test() {
+                    return Err(WebError::new("a test gesture is for test worlds only"));
+                }
+                self.view(*tab)?.delegate.mark_gesture();
+                Ok(None)
+            }
             Effect::FocusField
             | Effect::Timer { .. }
             | Effect::ResizeWindowForTest { .. }
-            | Effect::FetchIcon { .. } => Ok(None),
+            | Effect::FetchIcon { .. }
+            | Effect::OpenExternal { .. } => Ok(None),
         }
     }
 }

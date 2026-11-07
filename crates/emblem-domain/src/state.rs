@@ -9,6 +9,7 @@ use crate::Persistence;
 use crate::events::Event;
 use crate::history::History;
 use crate::icons::{IconKey, Png};
+use crate::popups;
 use crate::shield::Rule;
 use crate::tabs::{Life, Pressure, Strip};
 
@@ -84,6 +85,8 @@ impl BrowserState {
             Event::TabNavigated { id, url } => {
                 if let Some(tab) = self.strip.get_mut(*id) {
                     tab.url = Some(url.clone());
+                    // The blocked pop-ups were the page before's.
+                    tab.blocked.clear();
                 }
             }
             Event::TabTitle { id, title } => {
@@ -148,6 +151,21 @@ impl BrowserState {
                 self.settings.shield_paused_hosts.remove(host);
             }
             Event::SettingsChanged(settings) => self.settings = settings.clone(),
+            Event::PopupBlocked { tab, popup } => {
+                if let Some(tab) = self.strip.get_mut(*tab) {
+                    popups::push_blocked(&mut tab.blocked, popup.clone());
+                }
+            }
+            Event::PopupTaken { tab, index } => {
+                if let Some(tab) = self.strip.get_mut(*tab)
+                    && *index < tab.blocked.len()
+                {
+                    tab.blocked.remove(*index);
+                }
+            }
+            Event::PopupSiteAllowed { site } => {
+                self.settings.popup_sites.insert(site.clone());
+            }
             Event::PressureChanged(pressure) => self.pressure = *pressure,
             Event::TabCrashReloaded(id) => {
                 if let Some(tab) = self.strip.get_mut(*id) {
@@ -762,5 +780,64 @@ mod tests {
         assert_eq!(st.pressure, Pressure::Normal);
         assert_eq!(st.strip, strip);
         assert_eq!(st.settings, Settings::default());
+    }
+
+    #[test]
+    fn blocked_popups_are_listed_capped_taken_and_cleared_on_navigation() {
+        use crate::popups::{BLOCKED_CAP, BlockedPopup};
+        let mut st = BrowserState::default();
+        open(&mut st, 1, Life::Active);
+        let popup = |n: usize| BlockedPopup {
+            url: Some(url(&format!("https://ads.example/{n}"))),
+        };
+        for n in 0..BLOCKED_CAP + 3 {
+            st.apply(&Event::PopupBlocked {
+                tab: TabId(1),
+                popup: popup(n),
+            });
+        }
+        let blocked = |st: &BrowserState| st.strip.get(TabId(1)).unwrap().blocked.clone();
+        assert_eq!(blocked(&st).len(), BLOCKED_CAP);
+        assert_eq!(blocked(&st)[0], popup(3));
+        st.apply(&Event::PopupTaken {
+            tab: TabId(1),
+            index: 0,
+        });
+        assert_eq!(blocked(&st)[0], popup(4));
+        // An index past the end changes nothing.
+        st.apply(&Event::PopupTaken {
+            tab: TabId(1),
+            index: 99,
+        });
+        assert_eq!(blocked(&st).len(), BLOCKED_CAP - 1);
+        // Both are runtime only.
+        let e = Event::PopupBlocked {
+            tab: TabId(1),
+            popup: popup(0),
+        };
+        assert_eq!(e.persistence(&st), Persistence::Never);
+        st.apply(&Event::TabNavigated {
+            id: TabId(1),
+            url: url("https://elsewhere.example/"),
+        });
+        assert!(blocked(&st).is_empty());
+        // A closed tab keeps no list for `reopen`.
+        st.apply(&Event::PopupBlocked {
+            tab: TabId(1),
+            popup: popup(0),
+        });
+        st.apply(&Event::TabClosed(TabId(1)));
+        assert!(st.strip.closed[0].tab.blocked.is_empty());
+    }
+
+    #[test]
+    fn an_allowed_popup_site_is_a_written_setting() {
+        let mut st = BrowserState::default();
+        let e = Event::PopupSiteAllowed {
+            site: "example.com".to_owned(),
+        };
+        st.apply(&e);
+        assert!(st.settings.popup_sites.contains("example.com"));
+        assert_eq!(e.persistence(&st), Persistence::Always);
     }
 }

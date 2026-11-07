@@ -8,6 +8,7 @@
 #![allow(unsafe_code)]
 
 use std::cell::Cell;
+use std::rc::Weak;
 
 use emblem_engine::WebError;
 use emblem_primitives::{SiteUrl, SurfaceId, TabId};
@@ -21,6 +22,7 @@ use objc2_web_kit::{
 };
 
 use crate::delegates::Delegate;
+use crate::popup::Popups;
 
 pub(crate) struct View {
     pub(crate) surface: SurfaceId,
@@ -32,13 +34,16 @@ pub(crate) struct View {
 }
 
 impl View {
+    /// A view for `tab`, or (`None`) a pending one: a page opened a window and no tab has it
+    /// yet (`popup`).
     pub(crate) fn new(
         mtm: MainThreadMarker,
-        tab: TabId,
+        tab: Option<TabId>,
         surface: SurfaceId,
         config: &WKWebViewConfiguration,
         private_store: Option<Retained<WKWebsiteDataStore>>,
         events: crate::Events,
+        popups: Weak<Popups>,
     ) -> View {
         // SAFETY: WKWebView's designated initializer on a fresh allocation, with a live
         // configuration, on the main thread.
@@ -46,7 +51,7 @@ impl View {
             WKWebView::initWithFrame_configuration(WKWebView::alloc(mtm), NSRect::ZERO, config)
         };
         // R4: a private tab's page is never asked for its icons.
-        let delegate = Delegate::new(mtm, tab, events, private_store.is_none());
+        let delegate = Delegate::new(mtm, tab, events, private_store.is_none(), popups);
         delegate.attach(&web);
         View {
             surface,
@@ -126,6 +131,12 @@ impl View {
         self.web.addSubview(&cover);
         self.delegate
             .cover_with(Retained::into_super(Retained::into_super(cover)));
+    }
+
+    /// Stops whatever the page is loading (a pending view that is destroyed).
+    pub(crate) fn stop(&self) {
+        // SAFETY: a call on a live view on the main thread.
+        unsafe { self.web.stopLoading() };
     }
 
     /// No more callbacks from this view, and it leaves the window. Called once, by drop.

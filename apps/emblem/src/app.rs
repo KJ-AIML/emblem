@@ -6,6 +6,7 @@
 //!   through `Browser::web_event`;
 //! - hands the icon fetches the engine asked for to the network bridge (`net::NetBridge`, R2),
 //!   whose `IconFetched` comes back through the same queue as WebKit's events;
+//! - hands the links for other apps (`mailto:`, `tel:`) to macOS (`open_external`);
 //! - tells the window to focus the field when `field.focus` asked (`BrowserEvent::FocusField`);
 //! - notifies its observers, so the window redraws from `engine.snapshot()`.
 //!
@@ -187,6 +188,9 @@ impl Browser {
         for fetch in owed.fetches {
             self.net.fetch_icon(fetch.key, fetch.url, fetch.declared);
         }
+        for url in owed.externals {
+            open_external(&url, self.engine.snapshot().world_is_test);
+        }
         if owed.focus_field {
             cx.emit(BrowserEvent::FocusField);
         }
@@ -271,6 +275,19 @@ impl Browser {
         if !quitting {
             cx.quit();
         }
+    }
+}
+
+/// `Effect::OpenExternal`: the app macOS has for the scheme opens `url`. A test world only logs
+/// it (`[decided-by-agent]`): a test run never opens Mail or FaceTime on the person's Mac (R9).
+fn open_external(url: &emblem_domain::ExternalUrl, world_is_test: bool) {
+    if world_is_test {
+        log(&format!(
+            "open external (test world, not opened): {}",
+            url.as_str()
+        ));
+    } else if !emblem_sys_mac::app::open_external(url) {
+        log(&format!("open external: no app took {}", url.scheme()));
     }
 }
 

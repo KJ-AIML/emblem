@@ -109,7 +109,7 @@ command! { OpenTab, "test.open", Action, Open, UI_AND_SCRIPT, OpenParams, TabId,
     if let Some(url) = url {
         ctx.emit(Event::Visited { tab: id, url, title: "A page".to_owned(), at: now });
     }
-    ctx.effect(Effect::CreateView { tab: id, url: None, private: p.private });
+    ctx.effect(Effect::CreateView { tab: id, url: None, private: p.private, share_store_with: None });
     Ok(Outcome::Ready(id))
 } }
 

@@ -17,6 +17,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::internal::{open_page, page_of, tab_of};
+use super::popup;
 use super::{
     MaybeTab, NoParams, OneTab, refuse_private_for_script, select_and_wake, target,
     test_world_only, visible_strip, wake, wake_effect,
@@ -46,6 +47,7 @@ pub(super) fn all() -> Vec<CommandSpec> {
         spec::<TabForward>(),
         spec::<TabWebEvent>(),
         spec::<TabCrashForTest>(),
+        spec::<TabGestureForTest>(),
     ]
 }
 
@@ -97,6 +99,7 @@ pub(super) fn open_tab(
         tab: id,
         url,
         private,
+        share_store_with: None,
     });
     Ok(Opened { id })
 }
@@ -604,6 +607,7 @@ pub(super) fn navigate_tab(ctx: &mut Ctx<'_>, tab: &Tab, url: SiteUrl) -> Result
                 tab: tab.id,
                 url: Some(url),
                 private: tab.private,
+                share_store_with: None,
             });
         }
     } else if tab.life.has_view() {
@@ -617,6 +621,7 @@ pub(super) fn navigate_tab(ctx: &mut Ctx<'_>, tab: &Tab, url: SiteUrl) -> Result
             tab: tab.id,
             url: Some(url),
             private: tab.private,
+            share_store_with: None,
         });
     } else if tab.life == Life::Sleeping {
         ctx.emit(Event::TabLife {
@@ -866,6 +871,28 @@ impl Command for TabWebEvent {
     }
 
     fn run(ctx: &mut Ctx<'_>, p: WebEventParams) -> Result<Outcome<()>, CmdError> {
+        // Before the internal-tab check below: a pending view must be answered whatever its
+        // opener is now (`popup::on_opened` rejects it then).
+        if let WebEvent::Opened {
+            opener,
+            surface,
+            url,
+            gesture,
+            background,
+        } = p.event
+        {
+            popup::on_opened(
+                ctx,
+                popup::Request {
+                    opener,
+                    surface,
+                    url,
+                    gesture,
+                    background,
+                },
+            );
+            return Ok(Outcome::Ready(()));
+        }
         let strip = &ctx.state().strip;
         // An internal tab has no web view; a report about it is a late one from the view it had
         // before it showed the page, and changes nothing.
@@ -951,7 +978,11 @@ impl Command for TabWebEvent {
             WebEvent::IconFetched { png: None, .. }
             | WebEvent::EvalResult { .. }
             | WebEvent::ScreenshotDone { .. }
-            | WebEvent::TimerFired { .. } => {}
+            | WebEvent::TimerFired { .. }
+            | WebEvent::Opened { .. } => {}
+            WebEvent::ExternalScheme { tab, url, gesture } => {
+                popup::on_external(ctx, tab, url, gesture);
+            }
         }
         Ok(Outcome::Ready(()))
     }
@@ -1030,8 +1061,12 @@ fn event_tab(e: &WebEvent) -> Option<TabId> {
         | WebEvent::Title { tab, .. }
         | WebEvent::LoadFinished { tab }
         | WebEvent::ContentCrashed { tab }
-        | WebEvent::IconLinks { tab, .. } => Some(*tab),
-        WebEvent::EvalResult { .. }
+        | WebEvent::IconLinks { tab, .. }
+        | WebEvent::ExternalScheme { tab, .. } => Some(*tab),
+        // Handled before the internal-tab check: a pending view must be answered whatever the
+        // opener is now.
+        WebEvent::Opened { .. }
+        | WebEvent::EvalResult { .. }
         | WebEvent::ScreenshotDone { .. }
         | WebEvent::TimerFired { .. }
         | WebEvent::IconFetched { .. } => None,
@@ -1118,6 +1153,40 @@ impl Command for TabCrashForTest {
     fn run(ctx: &mut Ctx<'_>, p: OneTab) -> Result<Outcome<()>, CmdError> {
         let tab = with_view(ctx, Some(p.id))?;
         ctx.effect(Effect::KillContentForTest { tab: tab.id });
+        Ok(Outcome::Ready(()))
+    }
+}
+
+// ---- tab.gestureForTest (test worlds) ---------------------------------------------------------
+
+/// `tab.gestureForTest {id}`, SCRIPT, test worlds only: the web engine records a click on the
+/// tab's page now in its pop-up ledger (`GestureForTest`), as if the person had clicked, so a
+/// script can check that a pop-up within `popups::GESTURE_WINDOW_MS` of it opens. `Unavailable`
+/// for a tab without a view.
+pub(crate) struct TabGestureForTest;
+
+impl Command for TabGestureForTest {
+    const ID: &'static str = "tab.gestureForTest";
+    const KIND: Kind = Kind::Action;
+    const ACCESS: Access = Access::Open;
+    const SURFACES: Surfaces = Surfaces::SCRIPT;
+    type Params = OneTab;
+    type Output = ();
+
+    fn available(s: &emblem_domain::BrowserState) -> Result<(), DisabledReason> {
+        test_world_only(s.world_is_test)
+    }
+
+    fn examples() -> Vec<Example<OneTab>> {
+        vec![Example::ok(
+            OneTab { id: TabId(1) },
+            "a click on tab 1's page, now (test worlds)",
+        )]
+    }
+
+    fn run(ctx: &mut Ctx<'_>, p: OneTab) -> Result<Outcome<()>, CmdError> {
+        let tab = with_view(ctx, Some(p.id))?;
+        ctx.effect(Effect::GestureForTest { tab: tab.id });
         Ok(Outcome::Ready(()))
     }
 }

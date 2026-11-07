@@ -8,7 +8,8 @@
 //! (`address`: interpret what was typed, rank the suggestions), Shield (`shield`: the ad and
 //! tracker list and its WebKit content-blocker JSON), `clean_link` (click IDs out of a URL),
 //! `site_identity` (what the tab row shows of a site), `user_agent` (the application name) and
-//! `icons` (site icons: their key, which link to fetch, which bytes to keep).
+//! `icons` (site icons: their key, which link to fetch, which bytes to keep) and `popups` (pages
+//! that open tabs: the gesture window, the blocked list, links for other apps).
 //!
 //! Layer rules: ADR-001 "Crate tree"; checked by `cargo xtask verify` (layers, purity).
 //! Pure crate: no IO, no wall clock, no threads, no tokio, no redb, no gpui, no objc2.
@@ -20,6 +21,7 @@ pub mod history;
 pub mod icons;
 pub mod internal;
 mod persistence;
+pub mod popups;
 pub mod session;
 pub mod shield;
 pub mod site_identity;
@@ -34,6 +36,7 @@ pub use history::History;
 pub use icons::{IconKey, IconLink, Png};
 pub use internal::InternalPage;
 pub use persistence::Persistence;
+pub use popups::{BlockedPopup, ExternalUrl};
 pub use session::{SessionDoc, SessionError, SessionTab};
 pub use shield::{Rule, RuleSet};
 pub use site_identity::Identity;

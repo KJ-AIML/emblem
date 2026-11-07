@@ -31,6 +31,7 @@ use gpui::{
 use serde_json::json;
 
 use crate::app::{Browser, BrowserEvent, with_browser};
+use crate::ui::blocked_popups;
 use crate::ui::field::{Field, FieldEvent};
 use crate::ui::page_slot::{SharedHost, page_slot, prune_pages};
 use crate::ui::pages::selected_page;
@@ -545,6 +546,7 @@ impl Render for WindowView {
             .child(self.nav_button("\u{203a}", "tab.forward", theme))
             .child(self.nav_button("\u{21bb}", "tab.reload", theme))
             .child(field);
+        let blocked = blocked_popups::bar(state, theme, &self.browser);
         let page = page_slot(
             &self.browser,
             &self.host,
@@ -566,12 +568,14 @@ impl Render for WindowView {
                     .flex_1()
                     .h_full()
                     .child(toolbar)
+                    .children(blocked)
                     .child(page),
             )
         } else {
             root.flex_col()
                 .child(div().border_b_1().border_color(theme.rule).child(tabs))
                 .child(toolbar)
+                .children(blocked)
                 .child(page)
         }
     }

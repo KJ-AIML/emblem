@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::Persistence;
 use crate::icons::{IconKey, Png};
+use crate::popups::BlockedPopup;
 use crate::state::BrowserState;
 use crate::tabs::{Hold, Life, Pressure, Tab};
 
@@ -97,12 +98,32 @@ pub enum Event {
         png: Png,
         at: Millis,
     },
+    /// A page of `tab` tried to open `popup` without a gesture and it was blocked: it goes on the
+    /// tab's list (`Tab::blocked`, the oldest dropped past `popups::BLOCKED_CAP`). Runtime only,
+    /// so never written, whatever the tab.
+    PopupBlocked {
+        tab: TabId,
+        popup: BlockedPopup,
+    },
+    /// Entry `index` of `tab`'s blocked list was opened (`popup.open`): it leaves the list.
+    /// Runtime only.
+    PopupTaken {
+        tab: TabId,
+        index: usize,
+    },
+    /// The site `site` (a registrable domain) may open tabs without a gesture from now on
+    /// (`Settings::popup_sites`). A settings change, so it is written. `popup.allowSite` never
+    /// emits it for a private tab (R4).
+    PopupSiteAllowed {
+        site: String,
+    },
 }
 
 impl Event {
     /// Whether the store may write this event (R4). An event about a tab (`IconStored` too) takes
-    /// the answer from that tab; `SettingsChanged` and `ShieldPaused` are `Always`; `PressureChanged`,
-    /// `TabCrashReloaded` and `TabLoading` are `Never` (they belong to this run). An event about a tab the
+    /// the answer from that tab; `SettingsChanged`, `ShieldPaused` and `PopupSiteAllowed` are
+    /// `Always`; `PressureChanged`, `TabCrashReloaded`, `TabLoading`, `PopupBlocked` and
+    /// `PopupTaken` are `Never` (they belong to this run). An event about a tab the
     /// state does not know is `Never`, so a mistake can only lose a write, not leak a private
     /// tab.
     ///
@@ -117,10 +138,14 @@ impl Event {
         };
         match self {
             Event::TabOpened(tab) => tab.persistence(),
-            Event::SettingsChanged(_) | Event::ShieldPaused { .. } => Persistence::Always,
-            Event::PressureChanged(_) | Event::TabCrashReloaded(_) | Event::TabLoading { .. } => {
-                Persistence::Never
-            }
+            Event::SettingsChanged(_)
+            | Event::ShieldPaused { .. }
+            | Event::PopupSiteAllowed { .. } => Persistence::Always,
+            Event::PressureChanged(_)
+            | Event::TabCrashReloaded(_)
+            | Event::TabLoading { .. }
+            | Event::PopupBlocked { .. }
+            | Event::PopupTaken { .. } => Persistence::Never,
             Event::TabClosed(id)
             | Event::TabSelected { id, .. }
             | Event::TabMoved { id, .. }

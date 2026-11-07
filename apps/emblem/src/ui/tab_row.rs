@@ -8,6 +8,8 @@
 //! - The selected tab shows its site (`site_identity::of`): the registrable domain in strong ink,
 //!   the subdomain dimmed, and "Not secure" for a page that is not `https`.
 //!
+//! A tab whose page had pop-ups blocked shows "⧉ N" beside its title (`blocked_popups::badge`).
+//!
 //! A click selects (`tab.select`), a middle click or the × closes (`tab.close`), dropping a tab
 //! on another moves it there (`tab.move`), and + opens a tab (`tab.new`). Everything goes through
 //! `Browser::ui`.
@@ -26,6 +28,7 @@ use gpui::{
 use serde_json::{Value, json};
 
 use crate::app::{Browser, with_browser};
+use crate::ui::blocked_popups;
 use crate::ui::theme::Theme;
 use crate::ui::window::WindowView;
 
@@ -424,6 +427,7 @@ fn tab(
         .when(!vertical, |d| d.flex_1().min_w(px(60.)).max_w(px(220.)))
         .child(tile)
         .child(text)
+        .children(blocked_popups::badge(t, theme))
         .child(close)
         .into_any_element()
 }

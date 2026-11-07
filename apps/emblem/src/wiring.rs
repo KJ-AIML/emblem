@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use emblem_blueprint::Settings;
 use emblem_domain::shield::Rule;
-use emblem_domain::{History, IconKey, Png, SessionDoc};
+use emblem_domain::{ExternalUrl, History, IconKey, Png, SessionDoc};
 use emblem_engine::{Capabilities, Effect, EngineError, Host, WebEngine, WebError};
 use emblem_primitives::{Clock, Millis, ReplyId, SiteUrl, SurfaceId, World};
 use emblem_store::{Persisted, Record, Store, StoreError, Writer, WriterHandle};
@@ -192,7 +192,8 @@ pub struct IconFetch {
 }
 
 /// What the app owes the engine after a call: the timers to start, whether the field asked
-/// for the keyboard, the icons to fetch, and (test worlds) a window size.
+/// for the keyboard, the icons to fetch, the links to hand to other apps, and (test worlds) a
+/// window size.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Owed {
     pub timers: Vec<(u64, ReplyId)>,
@@ -201,10 +202,12 @@ pub struct Owed {
     pub resize: Option<(u32, u32)>,
     /// For the network bridge (`net::NetBridge`), never fetched here.
     pub fetches: Vec<IconFetch>,
+    /// `Effect::OpenExternal`: links for other apps (`emblem_sys_mac::app::open_external`).
+    pub externals: Vec<ExternalUrl>,
 }
 
-/// The `WebEngine` the engine runs: `Effect::Timer`, `Effect::FocusField` and `Effect::FetchIcon`
-/// are the app's (they are kept for `app` to act on once `execute` returns), every other effect
+/// The `WebEngine` the engine runs: `Effect::Timer`, `Effect::FocusField`, `Effect::FetchIcon`
+/// and `Effect::OpenExternal` are the app's (they are kept for `app` to act on once `execute` returns), every other effect
 /// goes to the page side, `P` (WebKit in the app).
 pub struct AppWeb<P> {
     pub page: P,
@@ -250,6 +253,10 @@ impl<P: WebEngine> WebEngine for AppWeb<P> {
                     url: url.clone(),
                     declared: declared.clone(),
                 });
+                Ok(None)
+            }
+            Effect::OpenExternal { url } => {
+                self.owed.externals.push(url.clone());
                 Ok(None)
             }
             other => self.page.apply(other),
@@ -514,6 +521,9 @@ mod tests {
             declared: vec![page.clone()],
         };
         assert_eq!(web.apply(&fetch), Ok(None));
+        let mail = emblem_domain::ExternalUrl::parse("mailto:a@b.test").unwrap();
+        let open = Effect::OpenExternal { url: mail.clone() };
+        assert_eq!(web.apply(&open), Ok(None));
         let reload = Effect::Reload { tab: TabId(1) };
         assert_eq!(web.apply(&reload), Ok(Some(SurfaceId(7))));
         // The page side never sees a fetch (R2: only the bridge's NetWorker does).
@@ -529,6 +539,7 @@ mod tests {
                     url: page.clone(),
                     declared: vec![page],
                 }],
+                externals: vec![mail],
             }
         );
         assert_eq!(web.take_owed(), Owed::default());

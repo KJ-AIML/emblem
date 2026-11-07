@@ -1,5 +1,6 @@
 //! The application as AppKit sees it: bring an Emblem that is already running (by pid) to the
-//! front, and send an edit command (undo, redo) to whatever has the keyboard.
+//! front, send an edit command (undo, redo) to whatever has the keyboard, and hand a link for
+//! another app (`mailto:`, `tel:`) to macOS (`open_external`).
 //!
 //! GPUI builds the menu bar (`set_menus`). Its `OsAction` items send `cut:`, `copy:`, `paste:` and
 //! `selectAll:` down the responder chain, so a page that has the keyboard gets them. Undo and redo
@@ -8,9 +9,13 @@
 
 #![allow(unsafe_code)]
 
+use emblem_domain::ExternalUrl;
 use objc2::MainThreadMarker;
 use objc2::sel;
-use objc2_app_kit::{NSApplication, NSApplicationActivationOptions, NSRunningApplication};
+use objc2_app_kit::{
+    NSApplication, NSApplicationActivationOptions, NSRunningApplication, NSWorkspace,
+};
+use objc2_foundation::{NSString, NSURL};
 
 /// The bundle identifier of Emblem's app bundle.
 pub const BUNDLE_ID: &str = "app.emblem.Emblem";
@@ -48,6 +53,21 @@ pub fn is_emblem(bundle_id: Option<&str>, executable_name: Option<&str>) -> bool
     }
 }
 
+/// Opens `url` in the app macOS has for its scheme (`NSWorkspace openURL:`: Mail for `mailto:`,
+/// FaceTime for `tel:`). An `ExternalUrl` is never a web scheme or a file (`emblem-domain`
+/// `popups`), so this can only hand a link to another app, never open a file or a web page.
+/// `false` off the main thread, for a URL Foundation cannot read, or when no app took it. Synchronous:
+/// no callback.
+pub fn open_external(url: &ExternalUrl) -> bool {
+    if MainThreadMarker::new().is_none() {
+        return false;
+    }
+    let Some(ns_url) = NSURL::URLWithString(&NSString::from_str(url.as_str())) else {
+        return false;
+    };
+    NSWorkspace::sharedWorkspace().openURL(&ns_url)
+}
+
 /// An edit command for the first responder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Edit {
@@ -75,6 +95,13 @@ pub fn send_edit(edit: Edit) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_external_is_main_thread_only() {
+        // libtest runs this on a worker thread: refused, and no Mail opens.
+        let url = ExternalUrl::parse("mailto:nobody@example.invalid").unwrap();
+        assert!(!open_external(&url));
+    }
 
     #[test]
     fn no_app_to_activate_for_a_bad_pid() {

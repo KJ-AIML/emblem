@@ -99,6 +99,26 @@ impl World {
                 ),
             ));
         }
+        // A pending view (a page that opened a window) is no tab's, and every one is answered
+        // (adopted or rejected) by the step that heard of it: none is left over, and no tab holds
+        // a surface the web engine still has as pending.
+        let pending_in_tabs: Vec<TabId> = self
+            .state()
+            .strip
+            .tabs
+            .iter()
+            .filter(|t| t.surface.is_some_and(|s| self.web.pending.contains(&s)))
+            .map(|t| t.id)
+            .collect();
+        if !self.web.pending.is_empty() || !pending_in_tabs.is_empty() {
+            return Err(EngineError::new(
+                ErrorCode::Internal,
+                format!(
+                    "pending views left over {:?}, held by tabs {pending_in_tabs:?}",
+                    self.web.pending
+                ),
+            ));
+        }
         // The surface says the same: a tab whose life has a view has one, and the others none.
         let wrong: Vec<(TabId, Life, bool)> = self
             .state()
@@ -232,6 +252,13 @@ impl World {
     }
 
     fn web_event(&mut self, e: WebEvent) -> Result<(), EngineError> {
+        // The real web engine makes a pending view before it reports it.
+        if let WebEvent::Opened {
+            surface: Some(s), ..
+        } = &e
+        {
+            self.web.open_pending(*s);
+        }
         let out = self.engine.on_web_event(e, &mut self.web, &mut self.host);
         self.views_agree()?;
         out
@@ -556,7 +583,8 @@ fn reselect_crashed_creates_clean_view() -> Res<()> {
         Some(&Effect::CreateView {
             tab: b,
             url: Some(url("https://b.example/")?),
-            private: false
+            private: false,
+            share_store_with: None
         })
     );
     assert_eq!(w.life(b)?, Life::Active);
@@ -638,7 +666,8 @@ fn new_tab_creates_view_immediately() -> Res<()> {
         [Effect::CreateView {
             tab: a,
             url: Some(url("https://a.example/")?),
-            private: false
+            private: false,
+            share_store_with: None
         }]
     );
     assert_eq!(w.selected(), Some(a));
@@ -659,7 +688,8 @@ fn new_tab_creates_view_immediately() -> Res<()> {
         Some(&Effect::CreateView {
             tab: p,
             url: None,
-            private: true
+            private: true,
+            share_store_with: None
         })
     );
     assert!(w.tab(p)?.private);
@@ -715,7 +745,8 @@ fn close_selected_selects_neighbour() -> Res<()> {
         Some(&Effect::CreateView {
             tab: three,
             url: Some(url("https://site-3.example/")?),
-            private: false
+            private: false,
+            share_store_with: None
         })
     );
     assert_eq!(w.life(three)?, Life::Active);
@@ -765,7 +796,8 @@ fn close_selected_recreates_a_crashed_neighbour() -> Res<()> {
         Some(&Effect::CreateView {
             tab: b,
             url: Some(url("https://b.example/")?),
-            private: false
+            private: false,
+            share_store_with: None
         })
     );
     assert_eq!(w.life(b)?, Life::Active);
@@ -915,7 +947,8 @@ fn session_restore_with_no_tabs_opens_one_blank_tab() -> Res<()> {
         [Effect::CreateView {
             tab: TabId(1),
             url: None,
-            private: false
+            private: false,
+            share_store_with: None
         }]
     );
     assert_eq!(w.life(TabId(1))?, Life::Active);
@@ -1011,7 +1044,8 @@ fn crash_unselected_waits_for_selection_to_reload() -> Res<()> {
         Some(&Effect::CreateView {
             tab: b,
             url: Some(url("https://b.example/")?),
-            private: false
+            private: false,
+            share_store_with: None
         })
     );
     assert_eq!(w.life(b)?, Life::Active);
@@ -1251,7 +1285,8 @@ fn navigate_a_selected_tab_without_a_view_creates_it() -> Res<()> {
         Some(&Effect::CreateView {
             tab: a,
             url: Some(url("https://b.example/")?),
-            private: false
+            private: false,
+            share_store_with: None
         })
     );
     assert_eq!(w.life(a)?, Life::Active);
@@ -1313,6 +1348,7 @@ fn a_refused_restore_of_the_selected_tab_loads_it_fresh() -> Res<()> {
                     tab: b,
                     url: Some(url("https://b.example/")?),
                     private: false,
+                    share_store_with: None,
                 }
             ][..]
         )
@@ -1421,7 +1457,8 @@ fn reopen_brings_the_closed_tab_back_where_it_was() -> Res<()> {
         Some(&Effect::CreateView {
             tab: TabId(2),
             url: Some(url("https://site-2.example/")?),
-            private: false
+            private: false,
+            share_store_with: None
         })
     );
     assert!(w.state().strip.closed.is_empty());
@@ -1684,7 +1721,8 @@ fn submit_private_opens_private_tab() -> Res<()> {
         Some(&Effect::CreateView {
             tab: p,
             url: Some(url("https://example.com/")?),
-            private: true
+            private: true,
+            share_store_with: None
         })
     );
     // The tab it was typed in is as it was.
@@ -1744,7 +1782,8 @@ fn submit_navigates_a_selected_tab_that_has_no_view() -> Res<()> {
         Some(&Effect::CreateView {
             tab: a,
             url: Some(url("https://b.example/")?),
-            private: false
+            private: false,
+            share_store_with: None
         })
     );
     assert_eq!(w.life(a)?, Life::Active);
@@ -2722,7 +2761,8 @@ fn navigate_unselected_sleeping_tab_loads_new_url_on_wake() -> Res<()> {
         Some(&Effect::CreateView {
             tab: b,
             url: Some(c),
-            private: false
+            private: false,
+            share_store_with: None
         })
     );
     assert_eq!(
@@ -2925,7 +2965,8 @@ fn script_submit_with_private_selected_opens_bench_tab() -> Res<()> {
             &[Effect::CreateView {
                 tab: b,
                 url: Some(url("https://example.com/")?),
-                private: false
+                private: false,
+                share_store_with: None
             }][..]
         )
     );
@@ -3236,6 +3277,10 @@ const EXPECTED: &[(&str, &[Surface])] = &[
     ("page.screenshot", &[Surface::Script]),
     ("tab.wait", &[Surface::Script]),
     ("page.open", &[Surface::Ui]),
+    // P3 Task 3.
+    ("tab.gestureForTest", &[Surface::Script]),
+    ("popup.open", &[Surface::Ui]),
+    ("popup.allowSite", &[Surface::Ui]),
 ];
 
 #[test]
@@ -3266,6 +3311,10 @@ fn example_world(id: &str) -> Res<World> {
     let urls = pages(4);
     w.restore(&unpinned(&urls), Some(0))?;
     w.ui("tab.close", json!({ "id": 4 }))?;
+    if id.starts_with("popup.") {
+        // Tab 1 has a blocked pop-up.
+        w.web_event(opened(TabId(1), 0, "https://ads.example/", false)?)?;
+    }
     Ok(w)
 }
 
@@ -3473,6 +3522,7 @@ fn navigating_into_and_out_of_an_internal_page() -> Res<()> {
             tab: a,
             url: Some(url("https://c.example/")?),
             private: false,
+            share_store_with: None,
         }]
     );
 
@@ -3878,5 +3928,357 @@ fn bench_icon_persisted_when_normal_tab_visits() -> Res<()> {
     loaded_with_icons(&mut w, t, "https://stored.test/", Vec::new())?;
     assert_eq!(w.count(is_fetch), 0);
     assert!(icon_records(&w).is_empty());
+    Ok(())
+}
+
+// ---- pages that open tabs, the pop-up ledger, other apps (P3 Task 3, inv #9) -------------------
+
+/// A pending surface the tests make up, far from the ones `FakeWeb` hands out.
+fn pending(n: u64) -> emblem_primitives::SurfaceId {
+    emblem_primitives::SurfaceId(900 + n)
+}
+
+/// A page of `opener` opened `url` in a pending view `surface`.
+fn opened(opener: TabId, surface: u64, url: &str, gesture: bool) -> Res<WebEvent> {
+    Ok(WebEvent::Opened {
+        opener,
+        surface: Some(pending(surface)),
+        url: Some(SiteUrl::parse(url)?),
+        gesture,
+        background: false,
+    })
+}
+
+fn is_reject(e: &Effect) -> bool {
+    matches!(e, Effect::RejectView { .. })
+}
+
+fn is_adopt(e: &Effect) -> bool {
+    matches!(e, Effect::AdoptView { .. })
+}
+
+fn external(s: &str) -> Res<emblem_domain::ExternalUrl> {
+    Ok(emblem_domain::ExternalUrl::parse(s)?)
+}
+
+#[test]
+fn blank_target_with_gesture_opens_tab_adopting_view() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    let b = w.open(json!({ "url": "https://b.example/", "background": true }))?;
+    assert_eq!(w.selected(), Some(a));
+    let creates = w.count(is_create);
+    w.web_event(opened(a, 1, "https://c.example/x", true)?)?;
+    // A new tab right after its opener, selected, holding the view the web engine made.
+    let ids = w.ids();
+    assert_eq!(ids.len(), 3);
+    let new = TabId(ids[1]);
+    assert_eq!(ids, [a.0, new.0, b.0]);
+    assert_eq!(w.selected(), Some(new));
+    let t = w.tab(new)?;
+    assert_eq!(t.url, Some(url("https://c.example/x")?));
+    assert_eq!(t.surface, Some(pending(1)));
+    assert_eq!(t.life, Life::Active);
+    assert!(!t.private);
+    assert_eq!(w.web.adopted, [(new, pending(1))]);
+    assert_eq!(w.count(is_create), creates, "no second view for it");
+    // Not a load the engine started: its own `Committed` marks it loading.
+    assert!(!w.tab(new)?.loading);
+    w.web_event(WebEvent::Committed {
+        tab: new,
+        url: url("https://c.example/x")?,
+    })?;
+    assert!(w.tab(new)?.loading);
+    Ok(())
+}
+
+#[test]
+fn popup_without_gesture_rejected_and_listed() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    w.web_event(opened(a, 1, "https://ads.example/1", false)?)?;
+    assert_eq!(w.ids(), [a.0], "no tab");
+    assert_eq!(
+        w.web.rejected,
+        [pending(1)],
+        "its view is destroyed at once"
+    );
+    assert_eq!(
+        w.tab(a)?.blocked,
+        [emblem_domain::BlockedPopup {
+            url: Some(url("https://ads.example/1")?)
+        }]
+    );
+    let probe = w.script("window.probe", json!({}))?;
+    assert_eq!(probe["tabs"][0]["blocked"], json!(1), "{probe}");
+    // Runtime only: nothing about it is written.
+    let written = w.host.persisted.len();
+    w.web_event(opened(a, 2, "https://ads.example/2", false)?)?;
+    assert_eq!(w.host.persisted.len(), written);
+    // **Open** opens it in a new tab after the opener, selected, and takes it off the list.
+    let out = w.ui("popup.open", json!({ "tab": a.0, "index": 1 }))?;
+    let new: TabId = serde_json::from_value(out["id"].clone())?;
+    assert_eq!(w.ids(), [a.0, new.0]);
+    assert_eq!(w.selected(), Some(new));
+    assert_eq!(w.tab(new)?.url, Some(url("https://ads.example/2")?));
+    assert!(w.tab(new)?.life.has_view());
+    assert_eq!(w.tab(a)?.blocked.len(), 1);
+    assert_eq!(
+        code(w.ui("popup.open", json!({ "tab": a.0, "index": 5 })))?,
+        ErrorCode::NotFound
+    );
+    // UI only.
+    assert_eq!(
+        code(w.script("popup.open", json!({ "tab": a.0, "index": 0 })))?,
+        ErrorCode::SurfaceDenied
+    );
+    Ok(())
+}
+
+#[test]
+fn popup_flood_rejected_and_capped() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://flood.example/" }))?;
+    for n in 0..50 {
+        w.web_event(opened(a, n, &format!("https://ads.example/{n}"), false)?)?;
+    }
+    assert_eq!(w.ids(), [a.0], "not one tab opened");
+    assert_eq!(w.count(is_reject), 50, "every view destroyed");
+    assert_eq!(w.count(is_adopt), 0);
+    let blocked = &w.tab(a)?.blocked;
+    assert_eq!(blocked.len(), emblem_domain::popups::BLOCKED_CAP);
+    assert_eq!(
+        blocked.last().and_then(|p| p.url.clone()),
+        Some(url("https://ads.example/49")?)
+    );
+    // The page goes; so does its list.
+    w.web_event(WebEvent::Committed {
+        tab: a,
+        url: url("https://calm.example/")?,
+    })?;
+    assert!(w.tab(a)?.blocked.is_empty());
+    Ok(())
+}
+
+#[test]
+fn allowed_site_opens_without_gesture() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://www.a.example/page" }))?;
+    w.web_event(opened(a, 1, "https://a.example/pop", false)?)?;
+    assert_eq!(w.tab(a)?.blocked.len(), 1);
+    // **Always allow**: the opener's registrable domain, written with the settings.
+    w.ui("popup.allowSite", json!({ "tab": a.0 }))?;
+    assert!(w.state().settings.popup_sites.contains("a.example"));
+    assert!(matches!(
+        w.host.persisted.last(),
+        Some(Record::Settings(s)) if s.popup_sites.contains("a.example")
+    ));
+    w.web_event(opened(a, 2, "https://a.example/pop", false)?)?;
+    assert_eq!(w.ids().len(), 2, "opened without a gesture");
+    assert_eq!(w.web.adopted.len(), 1);
+    // Another site is still blocked.
+    let other = w.open(json!({ "url": "https://b.example/" }))?;
+    w.web_event(opened(other, 3, "https://b.example/pop", false)?)?;
+    assert_eq!(w.tab(other)?.blocked.len(), 1);
+    assert_eq!(
+        code(w.script("popup.allowSite", json!({ "tab": a.0 })))?,
+        ErrorCode::SurfaceDenied
+    );
+    Ok(())
+}
+
+#[test]
+fn opened_from_private_tab_is_private() -> Res<()> {
+    let mut w = World::new()?;
+    let p = w.open(json!({ "url": "https://secret.example/", "private": true }))?;
+    let written = w.host.persisted.len();
+    w.web_event(opened(p, 1, "https://secret.example/pop", true)?)?;
+    let child = TabId(w.ids()[1]);
+    assert!(
+        w.tab(child)?.private,
+        "a pop-up of a private tab is private"
+    );
+    assert_eq!(w.web.adopted, [(child, pending(1))]);
+    // A ⌘-click: the engine makes the view, on the opener's store.
+    w.web_event(WebEvent::Opened {
+        opener: p,
+        surface: None,
+        url: Some(url("https://secret.example/link")?),
+        gesture: true,
+        background: true,
+    })?;
+    let clicked = TabId(*w.ids().iter().max().ok_or("no tab")?);
+    assert!(w.tab(clicked)?.private);
+    assert!(w.web.applied.contains(&Effect::CreateView {
+        tab: clicked,
+        url: Some(url("https://secret.example/link")?),
+        private: true,
+        share_store_with: Some(p),
+    }));
+    // A blocked list on a private tab, and Always allow refused there (R4): nothing written.
+    w.web_event(opened(p, 2, "https://ads.example/", false)?)?;
+    assert_eq!(w.tab(p)?.blocked.len(), 1);
+    assert_eq!(
+        code(w.ui("popup.allowSite", json!({ "tab": p.0 })))?,
+        ErrorCode::Unavailable
+    );
+    assert!(w.state().settings.popup_sites.is_empty());
+    assert_eq!(
+        w.host.persisted.len(),
+        written,
+        "nothing private reaches the disk"
+    );
+    Ok(())
+}
+
+#[test]
+fn opened_from_private_tab_is_hidden_from_a_script() -> Res<()> {
+    let mut w = World::new()?;
+    let p = w.open(json!({ "url": "https://secret.example/", "private": true }))?;
+    w.web_event(opened(p, 1, "https://secret.example/pop", true)?)?;
+    let probe = w.script("window.probe", json!({}))?;
+    assert_eq!(probe["tabs"], json!([]), "{probe}");
+    Ok(())
+}
+
+#[test]
+fn mailto_with_gesture_opens_external() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    let ext = |u: &str, gesture: bool| -> Res<WebEvent> {
+        Ok(WebEvent::ExternalScheme {
+            tab: a,
+            url: external(u)?,
+            gesture,
+        })
+    };
+    w.web_event(ext("mailto:someone@example.com", true)?)?;
+    assert_eq!(w.web.externals, [external("mailto:someone@example.com")?]);
+    w.web_event(ext("tel:+15551234", true)?)?;
+    assert_eq!(w.web.externals.len(), 2);
+    // Without a gesture nothing opens; another app's scheme is dropped for now (R3).
+    w.web_event(ext("mailto:spam@example.com", false)?)?;
+    w.web_event(ext("zoommtg://zoom.us/join", true)?)?;
+    assert_eq!(w.web.externals.len(), 2);
+    // A tab that is not there opens nothing.
+    w.web_event(WebEvent::ExternalScheme {
+        tab: TabId(99),
+        url: external("mailto:a@b.c")?,
+        gesture: true,
+    })?;
+    assert_eq!(w.web.externals.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn pending_view_rejected_when_opener_closes() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    let b = w.open(json!({ "url": "https://b.example/" }))?;
+    // The window opened, then its opener closed before the engine heard of it.
+    w.ui("tab.close", json!({ "id": a.0 }))?;
+    w.web_event(opened(a, 1, "https://c.example/", true)?)?;
+    assert_eq!(w.ids(), [b.0], "no tab for it");
+    assert_eq!(w.web.rejected, [pending(1)]);
+    // An opener that shows an internal page now has no page: rejected too.
+    w.ui(
+        "tab.navigate",
+        json!({ "id": b.0, "url": "emblem://settings" }),
+    )?;
+    w.web_event(opened(b, 2, "https://c.example/", true)?)?;
+    assert_eq!(w.web.rejected, [pending(1), pending(2)]);
+    assert_eq!(w.ids(), [b.0]);
+    // A ⌘-click from a tab that is gone opens nothing.
+    w.web_event(WebEvent::Opened {
+        opener: a,
+        surface: None,
+        url: Some(url("https://c.example/")?),
+        gesture: true,
+        background: true,
+    })?;
+    assert_eq!(w.ids(), [b.0]);
+    Ok(())
+}
+
+#[test]
+fn adopting_a_view_that_went_loads_a_fresh_one() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    // The opener crashed and the web engine dropped the pending view before the engine got to
+    // it: the adopt fails and the new tab loads its URL in a view of its own.
+    w.web.refuse = Some(|e| matches!(e, Effect::AdoptView { .. }));
+    w.web.open_pending(pending(1));
+    w.web.pending.clear();
+    let out = w.engine.on_web_event(
+        opened(a, 1, "https://c.example/", true)?,
+        &mut w.web,
+        &mut w.host,
+    );
+    w.views_agree()?;
+    out?;
+    let new = TabId(w.ids()[1]);
+    assert!(w.tab(new)?.life.has_view());
+    assert!(w.web.created.contains(&new));
+    Ok(())
+}
+
+#[test]
+fn cmd_click_opens_background_tab() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    let b = w.open(json!({ "url": "https://b.example/", "background": true }))?;
+    let click = |background: bool| -> Res<WebEvent> {
+        Ok(WebEvent::Opened {
+            opener: a,
+            surface: None,
+            url: Some(url("https://a.example/linked")?),
+            gesture: true,
+            background,
+        })
+    };
+    w.web_event(click(true)?)?;
+    let ids = w.ids();
+    let new = TabId(ids[1]);
+    assert_eq!(ids, [a.0, new.0, b.0], "right after its opener");
+    assert_eq!(w.selected(), Some(a), "⌘-click: the background");
+    assert_eq!(w.life(new)?, Life::Background, "with its view at once (R1)");
+    assert!(w.web.applied.contains(&Effect::CreateView {
+        tab: new,
+        url: Some(url("https://a.example/linked")?),
+        private: false,
+        share_store_with: Some(a),
+    }));
+    // ⇧⌘-click: in front.
+    w.web_event(click(false)?)?;
+    let front = TabId(*w.ids().iter().max().ok_or("no tab")?);
+    assert_eq!(w.selected(), Some(front));
+    assert_eq!(w.life(front)?, Life::Active);
+    // A pop-up of a tab that is not selected never takes the selection.
+    w.web_event(opened(b, 1, "https://b.example/pop", true)?)?;
+    assert_eq!(w.selected(), Some(front));
+    Ok(())
+}
+
+#[test]
+fn gesture_for_test_is_test_world_only() -> Res<()> {
+    let mut real = World::new()?;
+    let a = real.open(json!({ "url": "https://a.example/" }))?;
+    assert_eq!(
+        code(real.script("tab.gestureForTest", json!({ "id": a.0 })))?,
+        ErrorCode::Unavailable
+    );
+    assert!(real.web.gestures.is_empty());
+    let mut test = World::test_world()?;
+    let a = test.open(json!({ "url": "https://a.example/" }))?;
+    test.script("tab.gestureForTest", json!({ "id": a.0 }))?;
+    assert_eq!(test.web.gestures, [a]);
+    assert_eq!(
+        code(test.ui("tab.gestureForTest", json!({ "id": a.0 })))?,
+        ErrorCode::SurfaceDenied
+    );
+    assert_eq!(
+        code(test.script("tab.gestureForTest", json!({ "id": 99 })))?,
+        ErrorCode::NotFound
+    );
     Ok(())
 }
