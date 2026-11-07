@@ -7,7 +7,7 @@
 //!
 //! A tab never sleeps while it is selected, while it has a hold (audio, unsent form text, "keep
 //! awake") or while its host is in `Settings::keep_awake_hosts`. Only a `Background` tab sleeps:
-//! a `Record` or `Crashed` tab has no web view to give up.
+//! a `Record`, `Crashed` or `Internal` tab has no web view to give up.
 
 use emblem_blueprint::Settings;
 use emblem_primitives::{Millis, TabId};
@@ -107,10 +107,12 @@ fn is_held(tab: &Tab, s: &Settings) -> bool {
 /// `Background` or `Active`. Whether `prev` steps back to `Background` is the strip's business
 /// (`Strip::select`), so the answer depends on `next` only; `_prev` is there for the caller's
 /// symmetry and for rules that may look at it later.
+///
+/// An `Internal` tab is never woken: the window draws it, and it has no web view to make.
 pub fn on_select(_prev: Option<&Tab>, next: &Tab) -> Vec<Transition> {
     match next.life {
         Life::Record | Life::Sleeping | Life::Crashed { .. } => vec![Transition::Wake(next.id)],
-        Life::Active | Life::Background => Vec::new(),
+        Life::Active | Life::Background | Life::Internal => Vec::new(),
     }
 }
 
@@ -442,6 +444,27 @@ mod tests {
         for life in [Life::Active, Life::Background] {
             assert_eq!(on_select(Some(&prev), &tab(1, life, 0)), []);
             assert_eq!(on_select(None, &tab(1, life, 0)), []);
+        }
+    }
+
+    #[test]
+    fn internal_tab_never_gets_a_view() {
+        let mut history = tab(2, Life::Internal, 0);
+        history.url = Some(url("emblem://history"));
+        // Selected or not, it is never woken.
+        let prev = tab(1, Life::Active, 0);
+        assert_eq!(on_select(Some(&prev), &history), []);
+        assert_eq!(on_select(None, &history), []);
+        // And never put to sleep, whatever the pressure and however long it sat.
+        for selected in [Some(1), Some(2), None] {
+            let s = strip(vec![tab(1, Life::Active, 0), history.clone()], selected);
+            for pressure in [Pressure::Normal, Pressure::Warning, Pressure::Critical] {
+                assert_eq!(
+                    tick(&s, Millis(100 * HOUR), &defaults(), pressure),
+                    [],
+                    "{selected:?} {pressure:?}"
+                );
+            }
         }
     }
 

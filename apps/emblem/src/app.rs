@@ -320,23 +320,27 @@ fn level_name(p: Pressure) -> &'static str {
 
 // ---- actions ----------------------------------------------------------------------------------
 
-/// A menu item or shortcut that runs command `id` from the window. `index` is the digit of a
-/// `cmd-N` shortcut, passed to `tab.selectIndex` as `{index: N}` (its 1-based convention).
+/// A menu item or shortcut that runs command `id` from the window with `params`, JSON text as
+/// the keymap writes it (`KeyBinding::params`): `cmd-3` is `tab.selectIndex {"index":3}`, `cmd-y`
+/// is `page.open {"page":"history"}`. `None` is `{}`.
 #[derive(Debug, Clone, PartialEq, Eq, gpui::Action)]
 #[action(namespace = emblem, no_json, no_register)]
 pub struct RunCommand {
     pub id: &'static str,
-    pub index: Option<u8>,
+    pub params: Option<&'static str>,
 }
 
 impl RunCommand {
     pub const fn new(id: &'static str) -> RunCommand {
-        RunCommand { id, index: None }
+        RunCommand { id, params: None }
     }
 
+    /// The params `execute` gets. Text that is not JSON is `null`, which every command refuses
+    /// (`BadParams`): a broken binding fails loudly instead of running with no params. The
+    /// app's tests check that every binding's params pass its command's check.
     pub fn params(&self) -> Value {
-        match self.index {
-            Some(n) => json!({ "index": n }),
+        match self.params {
+            Some(text) => serde_json::from_str(text).unwrap_or(Value::Null),
             None => json!({}),
         }
     }
@@ -359,25 +363,19 @@ actions!(
     ]
 );
 
-/// The digit of a `cmd-N` accelerator (1 to 9), the index `tab.selectIndex` gets.
-fn digit(accelerator: &str) -> Option<u8> {
-    let key = accelerator.strip_prefix("cmd-")?;
-    let n = key.parse::<u8>().ok()?;
-    (key.len() == 1 && (1..=9).contains(&n)).then_some(n)
-}
-
-/// The keymap's `(accelerator, command)` pairs, with the digit of `tab.selectIndex`'s nine.
+/// The keymap's `(accelerator, command)` pairs; each command carries its binding's params.
 pub fn keymap_commands(keymap: &Keymap) -> Vec<(&'static str, RunCommand)> {
     keymap
         .bindings()
         .iter()
-        .map(|(id, accelerator)| {
-            let index = if *id == "tab.selectIndex" {
-                digit(accelerator)
-            } else {
-                None
-            };
-            (*accelerator, RunCommand { id, index })
+        .map(|b| {
+            (
+                b.accel,
+                RunCommand {
+                    id: b.id,
+                    params: b.params,
+                },
+            )
         })
         .collect()
 }
@@ -451,21 +449,31 @@ fn command(name: &'static str, id: &'static str) -> MenuItem {
     MenuItem::action(name, RunCommand::new(id))
 }
 
+/// A menu item for the keymap's binding at `accelerator`, so the item runs exactly what the
+/// shortcut does (and the menu shows the shortcut). An accelerator the keymap does not bind
+/// gives an item that runs `id` with no params, which `every_menu_command_is_known` catches.
+fn bound(name: &'static str, id: &'static str, accelerator: &str) -> MenuItem {
+    let params = Keymap::default()
+        .bindings()
+        .iter()
+        .find(|b| b.id == id && b.accel == accelerator)
+        .and_then(|b| b.params);
+    MenuItem::action(name, RunCommand { id, params })
+}
+
 fn tab_number(name: &'static str, n: u8) -> MenuItem {
-    MenuItem::action(
-        name,
-        RunCommand {
-            id: "tab.selectIndex",
-            index: Some(n),
-        },
-    )
+    bound(name, "tab.selectIndex", &format!("cmd-{n}"))
 }
 
 /// The menu bar. Every keymap shortcut is also a menu item (ADR-001), and the edit items are
 /// `OsAction`s so a focused page gets them.
 fn menus() -> Vec<Menu> {
     vec![
-        Menu::new("Emblem").items([MenuItem::action("Quit Emblem", Quit)]),
+        Menu::new("Emblem").items([
+            bound("Settings…", "page.open", "cmd-,"),
+            MenuItem::separator(),
+            MenuItem::action("Quit Emblem", Quit),
+        ]),
         Menu::new("File").items([
             command("New Tab", "tab.new"),
             command("New Private Tab", "tab.newPrivate"),
@@ -486,11 +494,16 @@ fn menus() -> Vec<Menu> {
             command("Reload Page", "tab.reload"),
             MenuItem::separator(),
             command("Move Tabs to the Side or Top", "window.toggleTabsPosition"),
+            MenuItem::separator(),
+            bound("Show Downloads", "page.open", "cmd-shift-j"),
         ]),
         Menu::new("History").items([
             command("Back", "tab.back"),
             command("Forward", "tab.forward"),
+            MenuItem::separator(),
+            bound("Show All History", "page.open", "cmd-y"),
         ]),
+        Menu::new("Bookmarks").items([bound("Show Bookmarks", "page.open", "cmd-alt-b")]),
         Menu::new("Tabs").items([
             command("Open Location…", "field.focus"),
             MenuItem::separator(),
@@ -529,7 +542,7 @@ mod tests {
                 "{accelerator}: `{}` is not on the window's surface",
                 command.id
             );
-            // Its params pass the command's own check.
+            // Every binding's params pass that command's own check.
             assert!(
                 spec.check_params(&command.params()).is_ok(),
                 "{accelerator}: {} {}",
@@ -542,30 +555,44 @@ mod tests {
                 "{accelerator} is not a GPUI keystroke"
             );
         }
-        // `cmd-N` is `tab.selectIndex {index: N}`, and nothing else carries an index.
-        for n in 1..=9_u8 {
-            let accelerator = format!("cmd-{n}");
-            let found: Vec<&RunCommand> = commands
-                .iter()
-                .filter(|(a, _)| *a == accelerator)
-                .map(|(_, c)| c)
-                .collect();
-            assert_eq!(
-                found,
-                [&RunCommand {
-                    id: "tab.selectIndex",
-                    index: Some(n)
-                }],
-                "{accelerator}"
-            );
-            assert_eq!(found[0].params(), json!({ "index": n }));
-        }
-        assert!(
+        // The params are the keymap's, passed on as they are written.
+        let params = |accelerator: &str| {
             commands
                 .iter()
-                .filter(|(_, c)| c.id != "tab.selectIndex")
-                .all(|(_, c)| c.index.is_none() && c.params() == json!({}))
+                .find(|(a, _)| *a == accelerator)
+                .map(|(_, c)| (c.id, c.params()))
+                .unwrap()
+        };
+        for n in 1..=9_u8 {
+            assert_eq!(
+                params(&format!("cmd-{n}")),
+                ("tab.selectIndex", json!({ "index": n }))
+            );
+        }
+        assert_eq!(params("cmd-y"), ("page.open", json!({ "page": "history" })));
+        assert_eq!(
+            params("cmd-shift-j"),
+            ("page.open", json!({ "page": "downloads" }))
         );
+        assert_eq!(
+            params("cmd-,"),
+            ("page.open", json!({ "page": "settings" }))
+        );
+        assert_eq!(
+            params("cmd-alt-b"),
+            ("page.open", json!({ "page": "bookmarks" }))
+        );
+        assert_eq!(params("cmd-t"), ("tab.new", json!({})));
+    }
+
+    #[test]
+    fn params_that_are_not_json_are_null_so_the_command_refuses_them() {
+        let broken = RunCommand {
+            id: "tab.selectIndex",
+            params: Some("{index"),
+        };
+        assert_eq!(broken.params(), Value::Null);
+        assert_eq!(RunCommand::new("tab.new").params(), json!({}));
     }
 
     #[test]
@@ -589,12 +616,28 @@ mod tests {
     }
 
     #[test]
-    fn only_cmd_and_one_digit_is_a_tab_number() {
-        assert_eq!(digit("cmd-1"), Some(1));
-        assert_eq!(digit("cmd-9"), Some(9));
-        for no in ["cmd-0", "cmd-10", "ctrl-1", "cmd-shift-1", "cmd-t", "1"] {
-            assert_eq!(digit(no), None, "{no}");
+    fn every_page_has_a_menu_item() {
+        let mut pages = Vec::new();
+        for menu in menus() {
+            for item in menu.items {
+                if let MenuItem::Action { action, .. } = item
+                    && let Some(command) = action.as_any().downcast_ref::<RunCommand>()
+                    && command.id == "page.open"
+                {
+                    pages.push(command.params()["page"].clone());
+                }
+            }
         }
+        pages.sort_by_key(ToString::to_string);
+        assert_eq!(
+            pages,
+            [
+                json!("bookmarks"),
+                json!("downloads"),
+                json!("history"),
+                json!("settings")
+            ]
+        );
     }
 
     #[test]

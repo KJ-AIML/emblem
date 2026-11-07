@@ -201,7 +201,8 @@ fn tab(
         vertical,
     } = at;
     let id = t.id;
-    let asleep = !t.life.has_view() && t.life != Life::Active;
+    // An internal page has no web view either, but it is never asleep: the window draws it.
+    let asleep = !t.life.has_view() && !matches!(t.life, Life::Active | Life::Internal);
     let ink = if asleep && !selected {
         theme.ink_dim
     } else {

@@ -11,5 +11,5 @@ mod settings;
 
 pub use budgets::Budgets;
 pub use flags::{FlagGetter, Flags};
-pub use keymap::Keymap;
+pub use keymap::{KeyBinding, Keymap};
 pub use settings::{SearchEngine, Settings, TabsPosition};

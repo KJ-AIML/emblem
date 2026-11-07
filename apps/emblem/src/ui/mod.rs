@@ -6,12 +6,15 @@
 //! - `field`: the address field, a single-line text input; `field_text` its text and caret maths;
 //! - `suggestions`: the list under the field, drawn in an `Overlay` child window because a page
 //!   covers anything GPUI paints in the main window;
-//! - `page_slot`: where the selected tab's page is placed (`HostView::place`);
+//! - `page_slot`: where the selected tab's page is placed (`HostView::place`), or its internal
+//!   page drawn (`pages`);
+//! - `pages`: the internal pages (`emblem://history`, ...), drawn by GPUI instead of a web view;
 //! - `theme`: the colours, light and dark.
 
 pub mod field;
 pub mod field_text;
 pub mod page_slot;
+pub mod pages;
 pub mod suggestions;
 pub mod tab_row;
 pub mod theme;

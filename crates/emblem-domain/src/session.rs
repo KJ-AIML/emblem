@@ -9,7 +9,11 @@
 //!   on the wire (`SessionTab` serialises through `display_without_credentials`), so a session
 //!   never has a password in it, however the document was built.
 //! - **Not kept at all:** `last_used` (a restored tab starts at `now`), the life, the surface and
-//!   the holds (a restored tab is a `Record`), and the closed-tab list.
+//!   the holds (a restored tab is a `Record`, or `Internal` for an `emblem://` page), and the
+//!   closed-tab list.
+//! - **Internal pages** are kept by their URL (`emblem://history`, ...) and come back as
+//!   `Life::Internal`, never with a web view. A reader tab (`emblem://reader?tab=N`) is not kept:
+//!   it names a tab by an id that only lasts one run.
 //!
 //! Reading never crashes (Review Focus 1). `from_json` returns `SessionError::Unreadable` for
 //! bytes that are not a session and `SessionError::NewerVersion` for one a later Emblem wrote, so
@@ -22,7 +26,8 @@ use serde::{Serialize, Serializer};
 use serde_json::Value;
 
 use crate::Persistence;
-use crate::tabs::{Strip, Tab};
+use crate::internal::InternalPage;
+use crate::tabs::{Life, Strip, Tab};
 
 /// The version `capture` writes and the only one `from_json` reads.
 pub const SESSION_VERSION: u32 = 1;
@@ -71,7 +76,7 @@ impl SessionDoc {
         let mut tabs = Vec::new();
         let mut selected = None;
         for tab in &strip.tabs {
-            if tab.persistence() == Persistence::Never {
+            if tab.persistence() == Persistence::Never || !keeps(tab.url.as_ref()) {
                 continue;
             }
             if strip.selected == Some(tab.id) {
@@ -92,8 +97,8 @@ impl SessionDoc {
 
     /// The strip this session stands for, with fresh tab ids from `ids`.
     ///
-    /// - Every tab is `Life::Record` with no surface, no holds, not private, `TabOrigin::User`
-    ///   and `last_used == now`.
+    /// - Every tab is `Life::Record` (`Life::Internal` for an internal page) with no surface, no
+    ///   holds, not private, `TabOrigin::User` and `last_used == now`.
     /// - Pinned tabs come first, each group in document order (the strip's rule), so a document
     ///   that lists them otherwise is put right.
     /// - `strip.selected` is the tab `selected` points at, `None` when that is out of range or
@@ -109,6 +114,7 @@ impl SessionDoc {
         let mut selected = None;
         for (index, stored) in self.tabs.into_iter().enumerate() {
             let mut tab = Tab::new(ids.next_tab(), now);
+            tab.life = Life::dormant(stored.url.as_ref());
             tab.url = stored.url;
             tab.title = stored.title;
             tab.pinned = stored.pinned;
@@ -139,7 +145,8 @@ impl SessionDoc {
     /// - Each entry of `tabs` is read on its own, as `Settings` reads its fields, so one bad entry
     ///   costs that tab and not the session. **An entry is dropped** when it is not an object, or
     ///   its `url` is not a string that `SiteUrl::parse` accepts (a `javascript:` or `data:` URL,
-    ///   garbage, a number). A missing or `null` `url` is a blank tab, not a bad one. A missing or
+    ///   garbage, a number), or is an `emblem:` URL that a session does not keep (a reader, or no
+    ///   page at all). A missing or `null` `url` is a blank tab, not a bad one. A missing or
     ///   mistyped `title` or `pinned` takes its default (`""`, `false`). Unknown fields are
     ///   ignored.
     /// - URLs lose any credentials in the file.
@@ -188,6 +195,25 @@ impl SessionDoc {
     }
 }
 
+/// Does a session keep a tab at `url`? Every web page and blank tab, and the internal pages
+/// that stand on their own (`emblem://history`, `bookmarks`, `downloads`, `settings`). Not a
+/// reader (`emblem://reader?tab=N`), which names a tab by an id that a restart does not keep, nor
+/// an `emblem:` URL that is no page at all.
+fn keeps(url: Option<&SiteUrl>) -> bool {
+    match url {
+        Some(url) if url.is_internal() => matches!(
+            InternalPage::from_url(url),
+            Some(
+                InternalPage::History
+                    | InternalPage::Bookmarks
+                    | InternalPage::Downloads
+                    | InternalPage::Settings
+            )
+        ),
+        _ => true,
+    }
+}
+
 /// `url` without its username and password, or `None` if what is left will not parse (it always
 /// does: the parts removed are not what the scheme check looks at). The fallback is a blank tab,
 /// never a leak.
@@ -216,6 +242,9 @@ fn read_tab(entry: Value) -> Option<SessionTab> {
         Some(Value::String(text)) => Some(SiteUrl::parse(&text).ok()?),
         Some(_) => return None,
     };
+    if !keeps(url.as_ref()) {
+        return None;
+    }
     let title = match fields.remove("title") {
         Some(Value::String(title)) => title,
         _ => String::new(),
@@ -336,6 +365,69 @@ mod tests {
         let doc = SessionDoc::capture(&s);
         assert_eq!(doc.tabs.len(), 1);
         assert_eq!(doc.selected, None);
+    }
+
+    #[test]
+    fn session_restores_internal_tabs() {
+        let mut history = with_url(tab(2, Life::Internal, 0), "emblem://history");
+        history.title = "History".to_owned();
+        let settings = with_url(tab(3, Life::Internal, 0), "emblem://settings");
+        // A reader names a tab by its id, which a restart does not keep: it is left out.
+        let reader = with_url(tab(4, Life::Internal, 0), "emblem://reader?tab=1");
+        let s = strip(
+            vec![
+                with_url(tab(1, Life::Background, 0), "https://one.example/"),
+                history,
+                settings,
+                reader,
+            ],
+            Some(2),
+        );
+
+        let doc = SessionDoc::capture(&s);
+        assert_eq!(
+            urls(&doc),
+            [
+                some("https://one.example/"),
+                some("emblem://history"),
+                some("emblem://settings"),
+            ]
+        );
+        assert_eq!(doc.selected, Some(1));
+
+        // Through the bytes the store keeps, and back into a strip.
+        let json = serde_json::to_string(&doc).unwrap();
+        let back = SessionDoc::from_json(json.as_bytes()).unwrap();
+        assert_eq!(back, doc);
+        let mut ids = IdGen::new();
+        let restored = back.restore(&mut ids, Millis(5));
+        let lives: Vec<Life> = restored.tabs.iter().map(|t| t.life).collect();
+        assert_eq!(
+            lives,
+            [Life::Record, Life::Internal, Life::Internal],
+            "an emblem:// tab comes back as Internal"
+        );
+        assert!(restored.tabs.iter().all(|t| t.surface.is_none()));
+        let selected = restored.selected_tab().unwrap();
+        assert_eq!(selected.title, "History");
+        // The selected internal tab is not woken: it never gets a view.
+        assert_eq!(on_select(None, selected), []);
+    }
+
+    #[test]
+    fn a_file_with_an_unknown_or_reader_page_drops_that_tab() {
+        let doc = read(
+            r#"{"version":1,"tabs":[
+                {"url":"emblem://reader?tab=2"},
+                {"url":"emblem://reader"},
+                {"url":"emblem://history/today"},
+                {"url":"emblem://evil"},
+                {"url":"emblem://downloads"}
+            ],"selected":4}"#,
+        )
+        .unwrap();
+        assert_eq!(urls(&doc), [some("emblem://downloads")]);
+        assert_eq!(doc.selected, Some(0));
     }
 
     #[test]

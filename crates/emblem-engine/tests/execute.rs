@@ -743,6 +743,26 @@ fn create_view_records_surface() -> Res<()> {
     Ok(())
 }
 
+#[test]
+fn the_engine_makes_no_view_for_an_internal_page() -> Res<()> {
+    // `test.open` asks for a view whatever the URL: the engine refuses it for an `emblem://` tab
+    // (R1: an internal page never has a view), and says so as an effect error.
+    let mut rig = Rig::new()?;
+    let out = rig.script("test.open", json!({ "url": "emblem://history" }))?;
+    assert_eq!(out, Outcome::Ready(json!(1)));
+    assert_eq!(rig.web.applied, []);
+    assert_eq!(rig.tab(1)?.surface, None);
+    assert_eq!(
+        rig.engine
+            .last_effect_errors()
+            .iter()
+            .map(|e| e.code)
+            .collect::<Vec<_>>(),
+        [ErrorCode::Internal]
+    );
+    Ok(())
+}
+
 // ---- effect errors (ruling 4) -------------------------------------------------------------------
 
 #[test]

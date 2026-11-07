@@ -7,7 +7,9 @@
 //! - to the field (⌘L, a click on it): `HostView::focus_gpui`;
 //! - to the page (Enter, Escape, Tab, a pick): GPUI focus on the slot and `HostView::focus_page`;
 //! - a click on a page makes it first responder through AppKit; `HostView::on_page_click` tells
-//!   us, and a deferred task moves GPUI focus to the slot.
+//!   us, and a deferred task moves GPUI focus to the slot;
+//! - an internal page (`emblem://…`) is a GPUI view in the slot: "to the page" is GPUI focus on
+//!   the slot and `HostView::focus_gpui`, never a web view.
 //!
 //! **Suggestions.** Each edit runs `field.suggest` (a query, from the window); the lines go to the
 //! `Suggestions` overlay, which a canvas under the field places right below it on every frame
@@ -18,6 +20,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use emblem_blueprint::TabsPosition;
+use emblem_domain::Life;
 use emblem_primitives::SurfaceId;
 use emblem_sys_mac::{HostView, Overlay, trampoline};
 use gpui::{
@@ -30,6 +33,7 @@ use serde_json::json;
 use crate::app::{Browser, BrowserEvent, with_browser};
 use crate::ui::field::{Field, FieldEvent};
 use crate::ui::page_slot::{SharedHost, page_slot, prune_pages};
+use crate::ui::pages::selected_page;
 use crate::ui::suggestions::{self, Line, Suggestions};
 use crate::ui::tab_row::tab_row;
 use crate::ui::theme::Theme;
@@ -253,11 +257,26 @@ impl WindowView {
         }
     }
 
+    /// The selected tab's page takes the keyboard: its web view, or GPUI for an internal page
+    /// (which the slot draws; the slot has GPUI focus already). False when the web view is not
+    /// placed yet.
     fn focus_selected_page(&self, cx: &App) -> bool {
+        if self.selected_is_internal(cx) {
+            return self.with_host(|host| host.focus_gpui());
+        }
         match self.selected_surface(cx) {
             Some(surface) => self.with_host(|host| host.focus_page(surface)),
             None => false,
         }
+    }
+
+    fn selected_is_internal(&self, cx: &App) -> bool {
+        self.browser
+            .read(cx)
+            .state()
+            .strip
+            .selected_tab()
+            .is_some_and(|t| t.life == Life::Internal)
     }
 
     fn with_host(&self, f: impl FnOnce(&mut HostView) -> bool) -> bool {
@@ -517,7 +536,13 @@ impl Render for WindowView {
             .child(self.nav_button("\u{203a}", "tab.forward", theme))
             .child(self.nav_button("\u{21bb}", "tab.reload", theme))
             .child(field);
-        let page = page_slot(&self.browser, &self.host, &self.slot_focus, theme.page);
+        let page = page_slot(
+            &self.browser,
+            &self.host,
+            &self.slot_focus,
+            theme.page,
+            selected_page(&state.strip),
+        );
 
         let root = div()
             .size_full()

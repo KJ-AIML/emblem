@@ -14,6 +14,11 @@
 //!   view the web engine dropped is gone at once even before it is pruned (I1);
 //! - if a page that had the keyboard was hidden or removed, the keyboard goes to the selected
 //!   page (or to GPUI when there is none).
+//!
+//! **Internal pages.** When the selected tab is an internal page (`Life::Internal`,
+//! `emblem://…`), the slot draws its GPUI view (`pages::selected_page`) and hosts no web view:
+//! the tab has no surface, so the reconcile above hides every page view, and a web view that had
+//! the keyboard gives it to GPUI.
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -25,34 +30,43 @@ use emblem_sys_mac::{HostView, trampoline};
 use gpui::{App, Bounds, Entity, FocusHandle, Pixels, Rgba, canvas, div, prelude::*};
 
 use crate::app::Browser;
+use crate::ui::pages::PageView;
 
 /// The window's `HostView`, shared by the window and the slot's canvas.
 pub type SharedHost = Rc<RefCell<Option<HostView>>>;
 
-/// The slot element.
+/// The slot element. `page` is the internal page to draw (`pages::selected_page`), `None` when
+/// the selected tab is a web page (or there is none).
 pub fn page_slot(
     browser: &Entity<Browser>,
     host: &SharedHost,
     focus: &FocusHandle,
     background: Rgba,
+    page: Option<PageView>,
 ) -> impl IntoElement {
     let browser = browser.clone();
     let host = host.clone();
     div()
         .id("page-slot")
         .track_focus(focus)
+        .relative()
         .flex_1()
         .size_full()
         .bg(background)
         .child(
+            // It only measures the slot and reconciles the web views; it draws nothing.
             canvas(
                 move |bounds, _, cx| {
                     trampoline::guard(|| place_pages(&browser, &host, bounds, cx));
                 },
                 |_, (), _, _| {},
             )
+            .absolute()
+            .top_0()
+            .left_0()
             .size_full(),
         )
+        .children(page)
 }
 
 /// What `prune_and_refocus` needs of the window's pages (`HostView`; a fake in the tests).

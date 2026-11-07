@@ -1,0 +1,136 @@
+//! The internal pages (`emblem://…`): what the page slot draws, with GPUI, for a tab whose life
+//! is `Life::Internal`. No web view is involved: the engine never makes one for these tabs.
+//!
+//! Each page is a placeholder for now, a title and an empty state; its own task fills it in
+//! (history, bookmarks, downloads, settings, the reader). `view_for` picks the view of a page,
+//! `selected_page` the view the slot draws for the selected tab.
+
+use emblem_domain::{InternalPage, Life, Strip};
+use gpui::{App, FontWeight, IntoElement, RenderOnce, Window, div, prelude::*, px};
+
+use crate::ui::theme::Theme;
+
+/// One internal page, as the slot draws it: its title and what it says while it has nothing to
+/// show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, IntoElement)]
+pub struct PageView {
+    pub title: &'static str,
+    pub empty: &'static str,
+}
+
+/// The view of `page`.
+pub fn view_for(page: InternalPage) -> PageView {
+    let empty = match page {
+        InternalPage::History => "The pages you visit will be listed here.",
+        InternalPage::Bookmarks => "The pages you bookmark will be listed here.",
+        InternalPage::Downloads => "The files you download will be listed here.",
+        InternalPage::Settings => "Emblem's settings will be here.",
+        InternalPage::Reader { .. } => "The article will be shown here.",
+    };
+    PageView {
+        title: page.title(),
+        empty,
+    }
+}
+
+/// What the slot draws for an internal tab whose URL is no page (a session written by hand):
+/// still no web view.
+const UNKNOWN: PageView = PageView {
+    title: "Page Not Found",
+    empty: "Emblem has no page at this address.",
+};
+
+/// The view the slot draws for the selected tab: `Some` only when it is an internal page. The
+/// slot places no web view then (the tab has none, so every page view is hidden).
+pub fn selected_page(strip: &Strip) -> Option<PageView> {
+    let tab = strip.selected_tab().filter(|t| t.life == Life::Internal)?;
+    Some(
+        tab.url
+            .as_ref()
+            .and_then(InternalPage::from_url)
+            .map_or(UNKNOWN, view_for),
+    )
+}
+
+impl RenderOnce for PageView {
+    fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
+        let theme = Theme::for_appearance(window.appearance());
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(8.))
+            .bg(theme.page)
+            .child(
+                div()
+                    .text_size(px(22.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.ink)
+                    .child(self.title),
+            )
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(theme.ink_dim)
+                    .child(self.empty),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use emblem_domain::{InternalPage, Life, Strip, Tab};
+    use emblem_primitives::{Millis, SiteUrl, SurfaceId, TabId};
+
+    const PAGES: [InternalPage; 5] = [
+        InternalPage::History,
+        InternalPage::Bookmarks,
+        InternalPage::Downloads,
+        InternalPage::Settings,
+        InternalPage::Reader { tab: TabId(1) },
+    ];
+
+    #[test]
+    fn pages_view_for_each_page() {
+        let mut titles = Vec::new();
+        for page in PAGES {
+            let view = view_for(page);
+            assert_eq!(view.title, page.title(), "{page:?}");
+            assert!(!view.empty.is_empty(), "{page:?}");
+            titles.push(view.title);
+        }
+        titles.dedup();
+        assert_eq!(titles.len(), PAGES.len());
+    }
+
+    fn tab(id: u64, url: &str, life: Life) -> Tab {
+        let mut t = Tab::new(TabId(id), Millis(0));
+        t.url = Some(SiteUrl::parse(url).unwrap());
+        t.life = life;
+        t.surface = life.has_view().then_some(SurfaceId(id));
+        t
+    }
+
+    #[test]
+    fn the_slot_draws_a_page_only_for_a_selected_internal_tab() {
+        let mut strip = Strip {
+            tabs: vec![
+                tab(1, "https://a.example/", Life::Active),
+                tab(2, "emblem://downloads", Life::Internal),
+            ],
+            selected: Some(TabId(1)),
+            ..Strip::default()
+        };
+        assert!(selected_page(&strip).is_none());
+        strip.selected = Some(TabId(2));
+        assert_eq!(
+            selected_page(&strip).map(|v| v.title),
+            Some(InternalPage::Downloads.title())
+        );
+        strip.selected = None;
+        assert!(selected_page(&strip).is_none());
+    }
+}

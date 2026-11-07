@@ -14,14 +14,18 @@
 //! - `shield`: `shield.pause` and `shield.install` (the Shield rules, `InstallRules` or
 //!   `RemoveRules`);
 //! - `page`: what a script reads of a page and waits for (`page.text`, `page.screenshot`,
-//!   `tab.wait`), each `Pending` with a timeout.
+//!   `tab.wait`), each `Pending` with a timeout;
+//! - `internal`: the internal pages (`page.open`, UI only: `emblem://history`, `bookmarks`,
+//!   `downloads`, `settings`), tabs the window draws with `Life::Internal` and no web view.
 //!
 //! **Who holds a web view (R1).** Only the selected tab and `Background` tabs. A command that
 //! selects a tab asks `lifecycle::on_select` and carries out its `Wake` (`wake_effect`); a tab
 //! opened in the background gets its view at once and `last_used = now` (its `TabOpened`), so it
-//! does not sleep at the next tick; nothing else wakes a tab that is off screen.
+//! does not sleep at the next tick; nothing else wakes a tab that is off screen. An internal
+//! page (`Life::Internal`) never holds one: no opener, wake, tick or restore makes it a view.
 
 mod field;
+mod internal;
 mod page;
 mod session;
 mod shield;
@@ -50,6 +54,7 @@ pub fn all() -> Vec<Vec<CommandSpec>> {
         field::all(),
         shield::all(),
         page::all(),
+        internal::all(),
     ]
 }
 
@@ -144,7 +149,8 @@ pub(crate) fn visible_strip<'a>(ctx: &Ctx<'a>) -> Cow<'a, Strip> {
 /// - `Crashed`: a new view at its URL. A crashed tab has no view, in the state or in the web
 ///   engine (its view was destroyed with the crash), so the new one is clean; it takes the tab
 ///   back to `Active` and clears `reload_spent` (R5);
-/// - `Active`, `Background`: nothing, it has one.
+/// - `Active`, `Background`: nothing, it has one;
+/// - `Internal`: nothing, ever: the window draws an internal page, and it never has a view.
 pub(crate) fn wake_effect(tab: &Tab) -> Option<Effect> {
     match tab.life {
         Life::Record | Life::Crashed { .. } => Some(Effect::CreateView {
@@ -153,7 +159,7 @@ pub(crate) fn wake_effect(tab: &Tab) -> Option<Effect> {
             private: tab.private,
         }),
         Life::Sleeping => Some(Effect::RestoreView { tab: tab.id }),
-        Life::Active | Life::Background => None,
+        Life::Active | Life::Background | Life::Internal => None,
     }
 }
 

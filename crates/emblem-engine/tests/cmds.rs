@@ -5,6 +5,7 @@
 //! suggestions hide private tabs outside a test world, and a private visit is not recorded. R5:
 //! at most one automatic reload after a crash, and every wait has a timeout.
 
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::error::Error;
 use std::sync::Arc;
@@ -33,6 +34,10 @@ struct World {
     web: FakeWeb,
     host: FakeHost,
     clock: Arc<FakeClock>,
+    /// How many of `web.applied` `views_agree` has looked at, and the internal tabs it saw
+    /// then: the next check looks only at the effects since.
+    checked: Cell<usize>,
+    internal_before: RefCell<BTreeSet<TabId>>,
 }
 
 impl World {
@@ -56,6 +61,8 @@ impl World {
             web: FakeWeb::new(),
             host: FakeHost::new(),
             clock,
+            checked: Cell::new(0),
+            internal_before: RefCell::new(BTreeSet::new()),
         })
     }
 
@@ -105,6 +112,68 @@ impl World {
             return Err(EngineError::new(
                 ErrorCode::Internal,
                 format!("surface and life disagree (tab, life, has surface): {wrong:?}"),
+            ));
+        }
+        self.internal_tabs_have_no_view()
+    }
+
+    /// `Life::Internal` never has a view (R1): an `emblem://` tab is `Internal` and the other
+    /// tabs are not; no web view is made, restored or told to load for a tab that is internal
+    /// now, and none is destroyed for a tab that was internal before this step and still is;
+    /// and no web view is ever asked to load an `emblem://` URL.
+    fn internal_tabs_have_no_view(&self) -> Result<(), EngineError> {
+        let internal_now: BTreeSet<TabId> = self
+            .state()
+            .strip
+            .tabs
+            .iter()
+            .filter(|t| t.life == Life::Internal)
+            .map(|t| t.id)
+            .collect();
+        let misfiled: Vec<TabId> = self
+            .state()
+            .strip
+            .tabs
+            .iter()
+            .filter(|t| {
+                t.url.as_ref().is_some_and(SiteUrl::is_internal) != (t.life == Life::Internal)
+            })
+            .map(|t| t.id)
+            .collect();
+        let before = self.internal_before.replace(internal_now.clone());
+        let new = self
+            .web
+            .applied
+            .get(self.checked.get()..)
+            .unwrap_or_default();
+        self.checked.set(self.web.applied.len());
+        let bad: Vec<&Effect> = new
+            .iter()
+            .filter(|e| match e {
+                Effect::CreateView { tab, url, .. } => {
+                    internal_now.contains(tab) || url.as_ref().is_some_and(SiteUrl::is_internal)
+                }
+                Effect::Navigate { tab, url } => internal_now.contains(tab) || url.is_internal(),
+                Effect::RestoreView { tab }
+                | Effect::Reload { tab }
+                | Effect::Back { tab }
+                | Effect::Forward { tab } => internal_now.contains(tab),
+                Effect::DestroyView { tab, .. } => {
+                    before.contains(tab) && internal_now.contains(tab)
+                }
+                _ => false,
+            })
+            .collect();
+        if !misfiled.is_empty()
+            || !bad.is_empty()
+            || self.web.live().iter().any(|t| internal_now.contains(t))
+        {
+            return Err(EngineError::new(
+                ErrorCode::Internal,
+                format!(
+                    "an internal tab and a web view meet: misfiled {misfiled:?}, effects {bad:?}, live {:?}",
+                    self.web.live()
+                ),
             ));
         }
         Ok(())
@@ -3152,6 +3221,7 @@ const EXPECTED: &[(&str, &[Surface])] = &[
     ("page.text", &[Surface::Script]),
     ("page.screenshot", &[Surface::Script]),
     ("tab.wait", &[Surface::Script]),
+    ("page.open", &[Surface::Ui]),
 ];
 
 #[test]
@@ -3214,5 +3284,269 @@ fn every_example_runs_as_documented() -> Res<()> {
             }
         }
     }
+    Ok(())
+}
+
+// ---- internal pages (P3 Task 1) ----------------------------------------------------------------
+
+/// `page.open {page}` from the window; the id of the page's tab.
+fn open_page(w: &mut World, page: &str) -> Res<TabId> {
+    let out = w.ui("page.open", json!({ "page": page }))?;
+    Ok(serde_json::from_value(out["id"].clone())?)
+}
+
+/// The effects the web engine got for `tab` from `from` on (its index in `applied`).
+fn effects_for(w: &World, tab: TabId, from: usize) -> Vec<Effect> {
+    w.web.applied[from..]
+        .iter()
+        .filter(|e| match e {
+            Effect::CreateView { tab: t, .. }
+            | Effect::DestroyView { tab: t, .. }
+            | Effect::RestoreView { tab: t }
+            | Effect::Navigate { tab: t, .. }
+            | Effect::Reload { tab: t }
+            | Effect::Back { tab: t }
+            | Effect::Forward { tab: t }
+            | Effect::Eval { tab: t, .. }
+            | Effect::Screenshot { tab: t, .. } => *t == tab,
+            _ => false,
+        })
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn internal_tab_never_gets_a_view() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    let b = w.open(json!({ "url": "https://b.example/", "background": true }))?;
+    let from = w.web.applied.len();
+
+    // Opened: selected, Internal, no view.
+    let h = open_page(&mut w, "history")?;
+    assert_eq!(w.selected(), Some(h));
+    assert_eq!(w.life(h)?, Life::Internal);
+    assert_eq!(w.tab(h)?.url, Some(url("emblem://history")?));
+    assert_eq!(w.tab(h)?.title, "History");
+    assert_eq!(w.tab(h)?.surface, None);
+
+    // Selected away and back, by every way there is.
+    w.ui("tab.select", json!({ "id": a.0 }))?;
+    w.ui("tab.select", json!({ "id": h.0 }))?;
+    w.ui("tab.selectNext", json!({}))?;
+    w.ui("tab.selectPrev", json!({}))?;
+    assert_eq!(w.selected(), Some(h));
+    // Reloaded, and asked to move in its history.
+    w.ui("tab.reload", json!({}))?;
+    assert_eq!(code(w.ui("tab.back", json!({})))?, ErrorCode::Unavailable);
+    assert_eq!(
+        code(w.ui("tab.forward", json!({})))?,
+        ErrorCode::Unavailable
+    );
+
+    // Hours pass, selected and not, under every pressure.
+    w.clock.set(10 * SLEEP_AFTER);
+    w.internal("tabs.tick", json!({}))?;
+    for level in ["warning", "critical", "normal"] {
+        w.internal("tabs.memoryPressure", json!({ "level": level }))?;
+    }
+    w.ui("tab.select", json!({ "id": a.0 }))?;
+    w.clock.set(20 * SLEEP_AFTER);
+    w.internal("tabs.tick", json!({}))?;
+    w.internal("tabs.memoryPressure", json!({ "level": "critical" }))?;
+    assert_eq!(w.life(h)?, Life::Internal);
+    // The web tab off screen did sleep: the tick ran.
+    assert_eq!(w.life(b)?, Life::Sleeping);
+
+    // Selected again after all that, then closed and reopened.
+    w.ui("tab.select", json!({ "id": h.0 }))?;
+    w.ui("tab.close", json!({ "id": h.0 }))?;
+    w.ui("tab.reopen", json!({}))?;
+    assert_eq!(w.selected(), Some(h));
+    assert_eq!(w.life(h)?, Life::Internal);
+
+    // Not one effect for the internal tab in all of it.
+    assert_eq!(effects_for(&w, h, from), []);
+    Ok(())
+}
+
+#[test]
+fn page_open_reuses_existing_tab() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    let h = open_page(&mut w, "history")?;
+    assert_eq!(w.ids(), [a.0, h.0]);
+
+    // Again, from the page itself and from another tab: the same tab, selected.
+    assert_eq!(open_page(&mut w, "history")?, h);
+    w.ui("tab.select", json!({ "id": a.0 }))?;
+    assert_eq!(open_page(&mut w, "history")?, h);
+    assert_eq!(w.selected(), Some(h));
+    assert_eq!(w.ids(), [a.0, h.0]);
+
+    // Another page is another tab, opened after the selected one.
+    w.ui("tab.select", json!({ "id": a.0 }))?;
+    let s = open_page(&mut w, "settings")?;
+    assert_ne!(s, h);
+    assert_eq!(w.ids(), [a.0, s.0, h.0]);
+    assert_eq!(w.selected(), Some(s));
+    let d = open_page(&mut w, "downloads")?;
+    let bm = open_page(&mut w, "bookmarks")?;
+    for (id, page) in [(d, "downloads"), (bm, "bookmarks")] {
+        assert_eq!(w.life(id)?, Life::Internal);
+        assert_eq!(w.tab(id)?.url, Some(url(&format!("emblem://{page}"))?));
+    }
+
+    // `tab.new` and `field.submit` with a page's URL find the same tab.
+    w.ui("tab.select", json!({ "id": a.0 }))?;
+    assert_eq!(w.open(json!({ "url": "emblem://history" }))?, h);
+    assert_eq!(w.selected(), Some(h));
+    w.ui("tab.select", json!({ "id": a.0 }))?;
+    let out = w.ui("field.submit", json!({ "text": "emblem://settings" }))?;
+    assert_eq!(out["id"], json!(s.0));
+    assert_eq!(w.selected(), Some(s));
+    // The tab the person typed in still has its page.
+    assert_eq!(w.tab(a)?.url, Some(url("https://a.example/")?));
+    assert_eq!(w.life(a)?, Life::Background);
+    assert_eq!(w.state().strip.tabs.len(), 5);
+
+    // Only the four pages; the reader is opened from its tab (Task 12).
+    for bad in [
+        json!({ "page": "reader" }),
+        json!({ "page": "evil" }),
+        json!({}),
+    ] {
+        assert_eq!(
+            code(w.ui("page.open", bad.clone()))?,
+            ErrorCode::BadParams,
+            "{bad}"
+        );
+    }
+    // The window's only.
+    assert_eq!(
+        code(w.script("page.open", json!({ "page": "history" })))?,
+        ErrorCode::SurfaceDenied
+    );
+    Ok(())
+}
+
+#[test]
+fn navigating_into_and_out_of_an_internal_page() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    let b = w.open(json!({ "url": "https://b.example/", "background": true }))?;
+    w.web_event(WebEvent::Committed {
+        tab: a,
+        url: url("https://a.example/")?,
+    })?;
+    assert!(w.tab(a)?.loading);
+
+    // The selected tab goes to a page: its view goes (no picture), and it is Internal.
+    w.ui("tab.navigate", json!({ "url": "emblem://downloads" }))?;
+    assert_eq!(w.life(a)?, Life::Internal);
+    assert_eq!(w.tab(a)?.url, Some(url("emblem://downloads")?));
+    assert_eq!(w.tab(a)?.title, "Downloads");
+    assert!(!w.tab(a)?.loading);
+    assert_eq!(w.web.destroyed, [a]);
+
+    // And back to the web: a new view at the URL.
+    let from = w.web.applied.len();
+    w.ui("tab.navigate", json!({ "url": "https://c.example/" }))?;
+    assert_eq!(w.life(a)?, Life::Active);
+    assert_eq!(
+        effects_for(&w, a, from),
+        [Effect::CreateView {
+            tab: a,
+            url: Some(url("https://c.example/")?),
+            private: false,
+        }]
+    );
+
+    // A tab off screen goes to a page too, and comes back from one without a view until it is
+    // selected.
+    w.ui(
+        "tab.navigate",
+        json!({ "id": b.0, "url": "emblem://bookmarks" }),
+    )?;
+    assert_eq!(w.life(b)?, Life::Internal);
+    w.ui(
+        "tab.navigate",
+        json!({ "id": b.0, "url": "https://d.example/" }),
+    )?;
+    assert_eq!(w.life(b)?, Life::Record);
+    w.ui("tab.select", json!({ "id": b.0 }))?;
+    assert_eq!(w.life(b)?, Life::Active);
+
+    // An `emblem://` URL that is not a page opens nothing.
+    for bad in ["emblem://reader", "emblem://history/today"] {
+        assert_eq!(
+            code(w.ui("tab.navigate", json!({ "url": bad })))?,
+            ErrorCode::BadParams,
+            "{bad}"
+        );
+        assert_eq!(
+            code(w.ui("tab.new", json!({ "url": bad })))?,
+            ErrorCode::BadParams,
+            "{bad}"
+        );
+    }
+    // A web page that says it went to one is not believed.
+    w.web_event(WebEvent::Committed {
+        tab: b,
+        url: url("emblem://settings")?,
+    })?;
+    assert_eq!(w.tab(b)?.url, Some(url("https://d.example/")?));
+    assert_eq!(w.life(b)?, Life::Active);
+    Ok(())
+}
+
+#[test]
+fn session_restores_internal_tabs() -> Res<()> {
+    let mut w = World::new()?;
+    w.restore(
+        &[
+            ("https://a.example/", false),
+            ("emblem://history", false),
+            ("emblem://settings", true),
+        ],
+        Some(1),
+    )?;
+    // Ids in document order; pins first in the strip: settings, a, history (selected).
+    let (a, history, settings) = (TabId(1), TabId(2), TabId(3));
+    assert_eq!(w.ids(), [3, 1, 2]);
+    assert_eq!(w.selected(), Some(history));
+    assert_eq!(w.life(history)?, Life::Internal);
+    assert_eq!(w.life(settings)?, Life::Internal);
+    assert_eq!(w.life(a)?, Life::Record);
+    // R1: the selected tab is a page the window draws, so no view at all.
+    assert_eq!(w.web.applied, []);
+    // Selecting the web tab makes its one view; the internal tab never gets one.
+    w.ui("tab.select", json!({ "id": a.0 }))?;
+    assert_eq!(w.web.created, [a]);
+    w.ui("tab.select", json!({ "id": settings.0 }))?;
+    assert_eq!(w.web.created, [a]);
+    Ok(())
+}
+
+#[test]
+fn probe_shows_internal_tabs_but_page_text_refuses() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    let h = open_page(&mut w, "history")?;
+    let probe = w.script("window.probe", json!({}))?;
+    assert_eq!(probe["selected"], json!(h.0));
+    let tabs = probe["tabs"].as_array().ok_or("no tabs")?;
+    assert_eq!(tabs.len(), 2);
+    assert_eq!(tabs[1]["id"], json!(h.0));
+    assert_eq!(tabs[1]["url"], json!("emblem://history"));
+    assert_eq!(tabs[1]["life"], json!("internal"));
+    assert_eq!(tabs[1]["title"], json!("History"));
+
+    // Its content is the window's: nothing for a script to read or wait for.
+    let from = w.web.applied.len();
+    assert_unavailable_page_commands(&mut w, h)?;
+    assert_eq!(w.web.applied.len(), from);
+    // The web tab still answers (later).
+    w.pending("page.text", json!({ "id": a.0 }), Call::script())?;
     Ok(())
 }

@@ -8,7 +8,13 @@ use std::fmt;
 
 /// The schemes a page or a tab may have. Anything else (`javascript:`, `data:`, `blob:`,
 /// `ftp:`, ...) is refused at the door, so the rest of the code never has to ask.
-const ALLOWED_SCHEMES: [&str; 4] = ["http", "https", "about", "file"];
+const ALLOWED_SCHEMES: [&str; 5] = ["http", "https", "about", "file", INTERNAL_SCHEME];
+
+/// The scheme of the internal pages, which the window draws itself (never a web view).
+const INTERNAL_SCHEME: &str = "emblem";
+
+/// The only hosts an `emblem:` URL may have: one per internal page.
+const INTERNAL_HOSTS: [&str; 5] = ["history", "bookmarks", "downloads", "settings", "reader"];
 
 /// A URL with an allowed scheme. It wraps `url::Url`.
 ///
@@ -29,21 +35,40 @@ pub enum UrlError {
     /// The string is not a URL; the text is the parser's reason.
     #[error("not a valid URL: {0}")]
     Invalid(String),
-    /// It is a URL, but its scheme (lower case, as parsed) is not `http`, `https`, `about` or
-    /// `file`.
+    /// It is a URL, but its scheme (lower case, as parsed) is not `http`, `https`, `about`,
+    /// `file` or `emblem`.
     #[error("scheme `{0}` is not allowed")]
     SchemeNotAllowed(String),
+    /// An `emblem:` URL that is not `emblem://<page>` for one of the internal pages (`history`,
+    /// `bookmarks`, `downloads`, `settings`, `reader`), or one with a user, a password or a port.
+    /// The text is the URL without credentials.
+    #[error("`{0}` is not an internal page")]
+    InternalPageUnknown(String),
 }
 
 impl SiteUrl {
     /// Parses `s`. Leading and trailing blanks are ignored and the scheme is matched without
     /// regard to case, as the URL standard says.
+    ///
+    /// An `emblem:` URL must be `emblem://<page>` with one of the internal pages' hosts, matched
+    /// without regard to case and kept in lower case, and no user, password or port
+    /// (`UrlError::InternalPageUnknown`). What follows the host is the page's business
+    /// (`emblem_domain::InternalPage::from_url`).
     pub fn parse(s: &str) -> Result<SiteUrl, UrlError> {
-        let url = ::url::Url::parse(s).map_err(|e| UrlError::Invalid(e.to_string()))?;
+        let mut url = ::url::Url::parse(s).map_err(|e| UrlError::Invalid(e.to_string()))?;
         if !ALLOWED_SCHEMES.contains(&url.scheme()) {
             return Err(UrlError::SchemeNotAllowed(url.scheme().to_owned()));
         }
+        if url.scheme() == INTERNAL_SCHEME {
+            internal_host(&mut url)?;
+        }
         Ok(SiteUrl(url))
+    }
+
+    /// Is this an internal page (`emblem://…`), which the window draws and no web view ever
+    /// loads?
+    pub fn is_internal(&self) -> bool {
+        self.0.scheme() == INTERNAL_SCHEME
     }
 
     /// The normalised URL, credentials included.
@@ -66,6 +91,28 @@ impl SiteUrl {
     pub fn host_str(&self) -> Option<&str> {
         self.0.host_str()
     }
+}
+
+/// Checks the host of an `emblem:` URL (see `SiteUrl::parse`) and puts it in lower case. The
+/// URL parser keeps the case of a host for a scheme it does not know.
+fn internal_host(url: &mut ::url::Url) -> Result<(), UrlError> {
+    let refuse = |url: &::url::Url| {
+        let mut shown = url.clone();
+        let _ = shown.set_username("");
+        let _ = shown.set_password(None);
+        UrlError::InternalPageUnknown(shown.into())
+    };
+    let Some(host) = url.host_str().map(str::to_ascii_lowercase) else {
+        return Err(refuse(url));
+    };
+    let plain = url.username().is_empty() && url.password().is_none() && url.port().is_none();
+    if !plain || !INTERNAL_HOSTS.contains(&host.as_str()) {
+        return Err(refuse(url));
+    }
+    if url.host_str() != Some(host.as_str()) {
+        url.set_host(Some(&host)).map_err(|_| refuse(url))?;
+    }
+    Ok(())
 }
 
 impl fmt::Debug for SiteUrl {
@@ -98,7 +145,7 @@ impl JsonSchema for SiteUrl {
         json_schema!({
             "type": "string",
             "format": "uri",
-            "description": "An http, https, about or file URL.",
+            "description": "An http, https, about, file or emblem (internal page) URL.",
         })
     }
 }
@@ -172,6 +219,55 @@ mod tests {
         ] {
             assert!(SiteUrl::parse(s).is_ok(), "{s}");
         }
+    }
+
+    #[test]
+    fn emblem_urls_parse_only_known_hosts() {
+        for s in [
+            "emblem://history",
+            "emblem://bookmarks",
+            "emblem://downloads",
+            "emblem://settings",
+            "emblem://reader?tab=3",
+            "emblem://history/",
+        ] {
+            let u = SiteUrl::parse(s).unwrap();
+            assert!(u.is_internal(), "{s}");
+        }
+        // The scheme and the host are matched without regard to case, and kept in lower case.
+        let u = SiteUrl::parse("  EMBLEM://History ").unwrap();
+        assert_eq!(u.as_str(), "emblem://history");
+        assert_eq!(u.host_str(), Some("history"));
+        for s in [
+            "emblem://",
+            "emblem:history",
+            "emblem:///history",
+            "emblem://evil",
+            "emblem://historyx",
+            "emblem://history.evil.example",
+            "emblem://u:p@history",
+            "emblem://u@settings",
+            "emblem://history:80",
+            "emblem://newtab",
+        ] {
+            assert!(
+                matches!(SiteUrl::parse(s), Err(UrlError::InternalPageUnknown(_))),
+                "{s}: {:?}",
+                SiteUrl::parse(s)
+            );
+        }
+        // A web page is not internal, even one whose host is a page's name.
+        for s in [
+            "https://history/",
+            "http://settings.example/",
+            "about:blank",
+        ] {
+            assert!(!SiteUrl::parse(s).unwrap().is_internal(), "{s}");
+        }
+        // Through serde too.
+        let back: SiteUrl = serde_json::from_str(r#""emblem://settings""#).unwrap();
+        assert!(back.is_internal());
+        assert!(serde_json::from_str::<SiteUrl>(r#""emblem://evil""#).is_err());
     }
 
     #[test]

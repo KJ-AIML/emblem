@@ -90,7 +90,7 @@ impl Strip {
         let tab = self.tabs.remove(index);
         if tab.persistence() == Persistence::Always {
             let mut kept = tab.clone();
-            kept.life = Life::Record;
+            kept.life = Life::dormant(kept.url.as_ref());
             kept.surface = None;
             kept.hold = Hold::default();
             kept.reload_spent = false;
@@ -569,6 +569,18 @@ mod tests {
         assert_eq!(back.surface, None);
         assert!(!back.hold.any());
         assert_eq!(back.last_used, Millis(500));
+    }
+
+    #[test]
+    fn a_closed_internal_page_comes_back_as_an_internal_page() {
+        let mut settings = tab(2, Life::Internal, 0);
+        settings.url = Some(url("emblem://settings"));
+        let mut s = strip(vec![tab(1, Life::Active, 0), settings], Some(2));
+        s.close(TabId(2));
+        assert_eq!(s.closed[0].tab.life, Life::Internal);
+        s.reopen();
+        assert_eq!(s.get(TabId(2)).unwrap().life, Life::Internal);
+        assert_eq!(s.get(TabId(2)).unwrap().surface, None);
     }
 
     #[test]

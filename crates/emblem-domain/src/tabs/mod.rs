@@ -23,7 +23,7 @@ pub enum TabOrigin {
 }
 
 /// Where a tab is in its life. Every tab is in exactly one state (R1), and only `Active` and
-/// `Background` have a web view.
+/// `Background` have a web view. A tab whose URL is `emblem://…` is `Internal`, and only it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Life {
@@ -38,12 +38,25 @@ pub enum Life {
     /// The page's process died. `auto_reloaded` is true once the one automatic reload (R5) has
     /// been spent.
     Crashed { auto_reloaded: bool },
+    /// An internal page (`emblem://…`, `InternalPage`), which the window draws. It never has a
+    /// web view: the lifecycle never wakes it or puts it to sleep, selected or not.
+    Internal,
 }
 
 impl Life {
     /// Does a tab in this state have a web view?
     pub fn has_view(self) -> bool {
         matches!(self, Life::Active | Life::Background)
+    }
+
+    /// The life of a tab at `url` that has no web view and is not asleep or crashed: a new,
+    /// restored or reopened tab. `Internal` for an internal page, `Record` for anything else.
+    pub fn dormant(url: Option<&SiteUrl>) -> Life {
+        if url.is_some_and(SiteUrl::is_internal) {
+            Life::Internal
+        } else {
+            Life::Record
+        }
     }
 }
 
@@ -230,6 +243,7 @@ mod tests {
             Life::Crashed {
                 auto_reloaded: false,
             },
+            Life::Internal,
         ]
         .iter()
         .map(|l| serde_json::to_string(l).unwrap())
@@ -242,7 +256,21 @@ mod tests {
                 r#""background""#,
                 r#""sleeping""#,
                 r#"{"crashed":{"auto_reloaded":false}}"#,
+                r#""internal""#,
             ]
+        );
+    }
+
+    #[test]
+    fn a_tab_without_a_view_rests_as_a_record_or_an_internal_page() {
+        assert_eq!(Life::dormant(None), Life::Record);
+        assert_eq!(
+            Life::dormant(Some(&url("https://example.com/"))),
+            Life::Record
+        );
+        assert_eq!(
+            Life::dormant(Some(&url("emblem://settings"))),
+            Life::Internal
         );
     }
 
@@ -251,6 +279,7 @@ mod tests {
         assert!(Life::Active.has_view());
         assert!(Life::Background.has_view());
         assert!(!Life::Record.has_view());
+        assert!(!Life::Internal.has_view());
         assert!(!Life::Sleeping.has_view());
         assert!(
             !Life::Crashed {

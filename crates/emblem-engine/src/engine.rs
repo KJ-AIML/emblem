@@ -47,7 +47,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use emblem_domain::{BrowserState, Event, Life};
-use emblem_primitives::{Clock, ErrorCode, ReplyId, TabId};
+use emblem_primitives::{Clock, ErrorCode, ReplyId, SiteUrl, TabId};
 use emblem_store::Persisted;
 use serde_json::Value;
 
@@ -275,6 +275,12 @@ impl Engine {
     }
 
     fn run_effect(&mut self, effect: &Effect, web: &mut dyn WebEngine, host: &mut dyn Host) {
+        // R1: an internal page never has a web view. The commands never ask for one; this is
+        // the backstop, so a mistake is an effect error and not a view the state cannot see.
+        if let Some(refused) = self.refused_for_internal(effect) {
+            self.effect_failed(effect, refused, host);
+            return;
+        }
         match guarded("WebEngine::apply", || web.apply(effect)) {
             Ok(Ok(made)) => {
                 if let Some(surface) = made
@@ -318,6 +324,33 @@ impl Engine {
     /// fresh view instead (`CreateView`, which `run_effect` handles like any other: the surface
     /// becomes `Event::TabLife`, so the state and the web engine still agree). Only once: a
     /// refused `CreateView` is reported and the tab stays asleep.
+    /// `Some` (an `Internal` error) for an effect that would make, restore or drive a web view
+    /// for an internal page: a tab that is `Life::Internal` or whose URL is `emblem://…`, or a
+    /// load of an `emblem://` URL.
+    fn refused_for_internal(&self, effect: &Effect) -> Option<EngineError> {
+        let (tab, url) = match effect {
+            Effect::CreateView { tab, url, .. } => (*tab, url.as_ref()),
+            Effect::Navigate { tab, url } => (*tab, Some(url)),
+            Effect::RestoreView { tab }
+            | Effect::Reload { tab }
+            | Effect::Back { tab }
+            | Effect::Forward { tab }
+            | Effect::Eval { tab, .. }
+            | Effect::Screenshot { tab, .. }
+            | Effect::KillContentForTest { tab } => (*tab, None),
+            _ => return None,
+        };
+        let internal_tab = self.state.strip.get(tab).is_some_and(|t| {
+            t.life == Life::Internal || t.url.as_ref().is_some_and(SiteUrl::is_internal)
+        });
+        (internal_tab || url.is_some_and(SiteUrl::is_internal)).then(|| {
+            EngineError::new(
+                ErrorCode::Internal,
+                format!("tab {} is an internal page: no web view for it", tab.0),
+            )
+        })
+    }
+
     fn restore_refused(&mut self, effect: &Effect, web: &mut dyn WebEngine, host: &mut dyn Host) {
         let Effect::RestoreView { tab } = effect else {
             return;

@@ -257,11 +257,8 @@ impl Command for FieldSubmit {
             .selected_tab()
             .filter(|t| !hidden_from_script(ctx, t));
         let id = match selected {
-            Some(tab) if !p.private => {
-                navigate_tab(ctx, tab, url);
-                tab.id
-            }
-            _ => open_tab(ctx, Some(url), p.private, false).id,
+            Some(tab) if !p.private => navigate_tab(ctx, tab, url)?,
+            _ => open_tab(ctx, Some(url), p.private, false)?.id,
         };
         Ok(Outcome::Ready(Submitted { id, intent }))
     }

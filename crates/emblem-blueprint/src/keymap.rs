@@ -1,47 +1,85 @@
-//! The default key bindings: `(command id, accelerator)` pairs. Command ids are
-//! `<entity>.<verb>` with a camelCase verb.
+//! The default key bindings: a command id, an accelerator and, for a command that needs them,
+//! its params. Command ids are `<entity>.<verb>` with a camelCase verb.
 
-/// Accelerators are lowercase, joined by `-`: modifiers (`cmd`, `ctrl`, `shift`) then the key.
-/// The app turns them into GPUI key bindings.
+/// One shortcut: run command `id` with `params` when `accel` is pressed.
+///
+/// `accel` is lowercase, joined by `-`: modifiers (`cmd`, `ctrl`, `alt`, `shift`, in that
+/// order) then the key. The app turns it into a GPUI key binding.
+///
+/// `params` is the command's params as JSON text, passed to `Engine::execute` as they are
+/// (`None` is `{}`): `cmd-3` is `tab.selectIndex {"index":3}`, `cmd-y` is
+/// `page.open {"page":"history"}`. The app's tests check that each one passes its command's
+/// params check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyBinding {
+    pub id: &'static str,
+    pub accel: &'static str,
+    pub params: Option<&'static str>,
+}
+
+/// A binding without params.
+const fn key(id: &'static str, accel: &'static str) -> KeyBinding {
+    KeyBinding {
+        id,
+        accel,
+        params: None,
+    }
+}
+
+/// A binding with params (JSON text).
+const fn with(id: &'static str, accel: &'static str, params: &'static str) -> KeyBinding {
+    KeyBinding {
+        id,
+        accel,
+        params: Some(params),
+    }
+}
+
+/// The default bindings (`Keymap::default()`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Keymap {
-    bindings: Vec<(&'static str, &'static str)>,
+    bindings: Vec<KeyBinding>,
 }
 
 impl Default for Keymap {
     fn default() -> Self {
         Keymap {
             bindings: vec![
-                ("tab.new", "cmd-t"),
-                ("tab.close", "cmd-w"),
-                ("tab.reopen", "cmd-shift-t"),
-                ("field.focus", "cmd-l"),
-                ("tab.newPrivate", "cmd-shift-n"),
-                // Nine accelerators, one command: the app passes the index it reads from the
-                // accelerator (`cmd-3` selects tab 3).
-                ("tab.selectIndex", "cmd-1"),
-                ("tab.selectIndex", "cmd-2"),
-                ("tab.selectIndex", "cmd-3"),
-                ("tab.selectIndex", "cmd-4"),
-                ("tab.selectIndex", "cmd-5"),
-                ("tab.selectIndex", "cmd-6"),
-                ("tab.selectIndex", "cmd-7"),
-                ("tab.selectIndex", "cmd-8"),
-                ("tab.selectIndex", "cmd-9"),
-                ("tab.selectNext", "ctrl-tab"),
-                ("tab.selectPrev", "ctrl-shift-tab"),
-                ("tab.reload", "cmd-r"),
-                ("tab.back", "cmd-["),
-                ("tab.forward", "cmd-]"),
-                ("window.toggleTabsPosition", "cmd-shift-s"),
+                key("tab.new", "cmd-t"),
+                key("tab.close", "cmd-w"),
+                key("tab.reopen", "cmd-shift-t"),
+                key("field.focus", "cmd-l"),
+                key("tab.newPrivate", "cmd-shift-n"),
+                // Nine accelerators, one command: each passes its digit (`cmd-3` selects tab 3,
+                // `cmd-9` the last tab: the command's 1-based convention).
+                with("tab.selectIndex", "cmd-1", r#"{"index":1}"#),
+                with("tab.selectIndex", "cmd-2", r#"{"index":2}"#),
+                with("tab.selectIndex", "cmd-3", r#"{"index":3}"#),
+                with("tab.selectIndex", "cmd-4", r#"{"index":4}"#),
+                with("tab.selectIndex", "cmd-5", r#"{"index":5}"#),
+                with("tab.selectIndex", "cmd-6", r#"{"index":6}"#),
+                with("tab.selectIndex", "cmd-7", r#"{"index":7}"#),
+                with("tab.selectIndex", "cmd-8", r#"{"index":8}"#),
+                with("tab.selectIndex", "cmd-9", r#"{"index":9}"#),
+                key("tab.selectNext", "ctrl-tab"),
+                key("tab.selectPrev", "ctrl-shift-tab"),
+                key("tab.reload", "cmd-r"),
+                key("tab.back", "cmd-["),
+                key("tab.forward", "cmd-]"),
+                key("window.toggleTabsPosition", "cmd-shift-s"),
+                // The internal pages: each opens its page's tab, or selects it.
+                with("page.open", "cmd-y", r#"{"page":"history"}"#),
+                with("page.open", "cmd-shift-j", r#"{"page":"downloads"}"#),
+                with("page.open", "cmd-,", r#"{"page":"settings"}"#),
+                with("page.open", "cmd-alt-b", r#"{"page":"bookmarks"}"#),
             ],
         }
     }
 }
 
 impl Keymap {
-    /// Every `(command id, accelerator)` pair, in the order they are listed in the design.
-    pub fn bindings(&self) -> &[(&'static str, &'static str)] {
+    /// Every binding, in the order they are listed in the design.
+    pub fn bindings(&self) -> &[KeyBinding] {
         &self.bindings
     }
 
@@ -49,8 +87,8 @@ impl Keymap {
     pub fn command_for(&self, accelerator: &str) -> Option<&'static str> {
         self.bindings
             .iter()
-            .find(|(_, a)| *a == accelerator)
-            .map(|(id, _)| *id)
+            .find(|b| b.accel == accelerator)
+            .map(|b| b.id)
     }
 }
 
@@ -63,9 +101,18 @@ mod tests {
         Keymap::default()
             .bindings()
             .iter()
-            .filter(|(c, _)| *c == id)
-            .map(|(_, a)| *a)
+            .filter(|b| b.id == id)
+            .map(|b| b.accel)
             .collect()
+    }
+
+    /// The binding of an accelerator.
+    fn bound(accelerator: &str) -> KeyBinding {
+        *Keymap::default()
+            .bindings()
+            .iter()
+            .find(|b| b.accel == accelerator)
+            .unwrap()
     }
 
     #[test]
@@ -84,29 +131,61 @@ mod tests {
     }
 
     #[test]
-    fn select_index_is_bound_to_cmd_1_through_9() {
+    fn select_index_is_bound_to_cmd_1_through_9_with_its_index() {
         let expected: Vec<String> = (1..=9).map(|n| format!("cmd-{n}")).collect();
         assert_eq!(accel("tab.selectIndex"), expected);
+        for n in 1..=9 {
+            let b = bound(&format!("cmd-{n}"));
+            let params = format!("{{\"index\":{n}}}");
+            assert_eq!((b.id, b.params), ("tab.selectIndex", Some(params.as_str())));
+        }
+    }
+
+    #[test]
+    fn page_open_is_bound_to_each_page() {
+        for (accelerator, page) in [
+            ("cmd-y", "history"),
+            ("cmd-shift-j", "downloads"),
+            ("cmd-,", "settings"),
+            ("cmd-alt-b", "bookmarks"),
+        ] {
+            let b = bound(accelerator);
+            let params = format!("{{\"page\":\"{page}\"}}");
+            assert_eq!(
+                (b.id, b.params),
+                ("page.open", Some(params.as_str())),
+                "{accelerator}"
+            );
+        }
+        assert_eq!(accel("page.open").len(), 4);
+    }
+
+    #[test]
+    fn only_select_index_and_page_open_take_params() {
+        for b in Keymap::default().bindings() {
+            let takes = matches!(b.id, "tab.selectIndex" | "page.open");
+            assert_eq!(b.params.is_some(), takes, "{}", b.accel);
+        }
     }
 
     #[test]
     fn exactly_the_designed_bindings_exist() {
-        // Eleven single bindings and the nine `tab.selectIndex` ones.
-        assert_eq!(Keymap::default().bindings().len(), 11 + 9);
+        // Eleven single bindings, the nine `tab.selectIndex` ones and the four pages.
+        assert_eq!(Keymap::default().bindings().len(), 11 + 9 + 4);
     }
 
     #[test]
     fn no_accelerator_is_bound_twice() {
         let keymap = Keymap::default();
         assert!(!keymap.bindings().is_empty());
-        let accels: BTreeSet<&str> = keymap.bindings().iter().map(|(_, a)| *a).collect();
+        let accels: BTreeSet<&str> = keymap.bindings().iter().map(|b| b.accel).collect();
         assert_eq!(accels.len(), keymap.bindings().len());
     }
 
     #[test]
     fn command_ids_are_entity_dot_camel_case_verb() {
         assert!(!Keymap::default().bindings().is_empty());
-        for (id, _) in Keymap::default().bindings() {
+        for KeyBinding { id, .. } in Keymap::default().bindings() {
             let (entity, verb) = id.split_once('.').unwrap();
             assert!(!entity.is_empty() && !verb.contains('.'), "{id}");
             assert!(entity.chars().all(|c| c.is_ascii_lowercase()), "{id}");
@@ -117,37 +196,37 @@ mod tests {
 
     #[test]
     fn accelerators_are_well_formed() {
-        const MODIFIERS: [&str; 3] = ["cmd", "ctrl", "shift"];
+        const MODIFIERS: [&str; 4] = ["cmd", "ctrl", "alt", "shift"];
         assert!(!Keymap::default().bindings().is_empty());
-        for (id, accelerator) in Keymap::default().bindings() {
+        for KeyBinding { id, accel, .. } in Keymap::default().bindings() {
             assert_eq!(
-                *accelerator,
-                accelerator.to_lowercase(),
-                "{id}: {accelerator} is not lowercase"
+                *accel,
+                accel.to_lowercase(),
+                "{id}: {accel} is not lowercase"
             );
-            let segments: Vec<&str> = accelerator.split('-').collect();
+            let segments: Vec<&str> = accel.split('-').collect();
             assert!(
                 segments.iter().all(|s| !s.is_empty()),
-                "{id}: {accelerator} has an empty segment"
+                "{id}: {accel} has an empty segment"
             );
             let (key, modifiers) = segments.split_last().unwrap();
             assert!(
                 !MODIFIERS.contains(key),
-                "{id}: {accelerator} ends in a modifier, not a key"
+                "{id}: {accel} ends in a modifier, not a key"
             );
-            // Modifiers appear in the order cmd, ctrl, shift, each at most once.
+            // Modifiers appear in the order cmd, ctrl, alt, shift, each at most once.
             let ranks: Vec<usize> = modifiers
                 .iter()
                 .map(|m| {
                     MODIFIERS
                         .iter()
                         .position(|k| k == m)
-                        .unwrap_or_else(|| panic!("{id}: {accelerator}: {m} is not a modifier"))
+                        .unwrap_or_else(|| panic!("{id}: {accel}: {m} is not a modifier"))
                 })
                 .collect();
             assert!(
                 ranks.windows(2).all(|w| w[0] < w[1]),
-                "{id}: {accelerator} modifiers are out of order or repeated"
+                "{id}: {accel} modifiers are out of order or repeated"
             );
         }
     }
@@ -157,6 +236,7 @@ mod tests {
         let keymap = Keymap::default();
         assert_eq!(keymap.command_for("cmd-t"), Some("tab.new"));
         assert_eq!(keymap.command_for("cmd-7"), Some("tab.selectIndex"));
+        assert_eq!(keymap.command_for("cmd-y"), Some("page.open"));
         assert_eq!(keymap.command_for("cmd-z"), None);
     }
 }

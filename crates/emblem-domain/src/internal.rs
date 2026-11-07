@@ -1,0 +1,165 @@
+//! Internal pages (`emblem://…`): tabs that the window draws itself instead of a web view.
+//!
+//! `SiteUrl::parse` takes an `emblem:` URL only with one of the pages' hosts. This module reads
+//! which page a URL is (`InternalPage::from_url`) and writes a page's URL (`InternalPage::url`).
+//! A tab whose URL is internal has `Life::Internal`: it never gets a web view, and the lifecycle
+//! never wakes it or puts it to sleep (R1).
+
+use emblem_primitives::{SiteUrl, TabId};
+use serde::{Deserialize, Serialize};
+
+/// One internal page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InternalPage {
+    /// `emblem://history`
+    History,
+    /// `emblem://bookmarks`
+    Bookmarks,
+    /// `emblem://downloads`
+    Downloads,
+    /// `emblem://settings`
+    Settings,
+    /// `emblem://reader?tab=N`: the reading view of tab `N`. Tab ids belong to one run, so a
+    /// session does not keep it.
+    Reader { tab: TabId },
+}
+
+impl InternalPage {
+    /// The page `url` is, if it is one: `emblem://<host>` with an empty path (or `/`) for the
+    /// four pages, whatever the query; `emblem://reader?tab=N` with `N` a tab id for the reader.
+    /// `None` for anything else: a web page, a sub-path, a reader without its tab.
+    pub fn from_url(url: &SiteUrl) -> Option<InternalPage> {
+        if !url.is_internal() {
+            return None;
+        }
+        let text = url.as_str().strip_prefix("emblem://")?;
+        let text = text.split_once('#').map_or(text, |(before, _)| before);
+        let (rest, query) = text.split_once('?').unwrap_or((text, ""));
+        let host = rest.strip_suffix('/').unwrap_or(rest);
+        match host {
+            "history" => Some(InternalPage::History),
+            "bookmarks" => Some(InternalPage::Bookmarks),
+            "downloads" => Some(InternalPage::Downloads),
+            "settings" => Some(InternalPage::Settings),
+            "reader" => query
+                .split('&')
+                .find_map(|pair| pair.strip_prefix("tab="))
+                .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|n| n.parse::<u64>().ok())
+                .map(|n| InternalPage::Reader { tab: TabId(n) }),
+            _ => None,
+        }
+    }
+
+    /// The page's URL: `emblem://history`, ..., `emblem://reader?tab=N`.
+    ///
+    /// `None` is never the answer for these fixed texts (the unit tests parse each one); it is an
+    /// `Option` because `SiteUrl` can only be made by parsing, and nothing here may panic.
+    pub fn url(&self) -> Option<SiteUrl> {
+        let text = match self {
+            InternalPage::Reader { tab } => format!("emblem://reader?tab={}", tab.0),
+            other => format!("emblem://{}", other.host()),
+        };
+        SiteUrl::parse(&text).ok()
+    }
+
+    /// The host of the page's URL.
+    pub fn host(&self) -> &'static str {
+        match self {
+            InternalPage::History => "history",
+            InternalPage::Bookmarks => "bookmarks",
+            InternalPage::Downloads => "downloads",
+            InternalPage::Settings => "settings",
+            InternalPage::Reader { .. } => "reader",
+        }
+    }
+
+    /// The tab's title while it shows this page.
+    pub fn title(&self) -> &'static str {
+        match self {
+            InternalPage::History => "History",
+            InternalPage::Bookmarks => "Bookmarks",
+            InternalPage::Downloads => "Downloads",
+            InternalPage::Settings => "Settings",
+            InternalPage::Reader { .. } => "Reader",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use emblem_primitives::{SiteUrl, TabId};
+
+    fn url(s: &str) -> SiteUrl {
+        SiteUrl::parse(s).unwrap()
+    }
+
+    const PAGES: [InternalPage; 5] = [
+        InternalPage::History,
+        InternalPage::Bookmarks,
+        InternalPage::Downloads,
+        InternalPage::Settings,
+        InternalPage::Reader { tab: TabId(7) },
+    ];
+
+    #[test]
+    fn each_page_round_trips_its_url() {
+        let texts: Vec<String> = PAGES
+            .iter()
+            .map(|p| p.url().unwrap().as_str().to_owned())
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                "emblem://history",
+                "emblem://bookmarks",
+                "emblem://downloads",
+                "emblem://settings",
+                "emblem://reader?tab=7",
+            ]
+        );
+        for page in PAGES {
+            let u = page.url().unwrap();
+            assert!(u.is_internal());
+            assert_eq!(InternalPage::from_url(&u), Some(page), "{page:?}");
+        }
+    }
+
+    #[test]
+    fn from_url_reads_only_pages() {
+        assert_eq!(
+            InternalPage::from_url(&url("emblem://history/")),
+            Some(InternalPage::History)
+        );
+        assert_eq!(
+            InternalPage::from_url(&url("EMBLEM://Settings")),
+            Some(InternalPage::Settings)
+        );
+        for s in [
+            // The reader needs the tab it reads.
+            "emblem://reader",
+            "emblem://reader?tab=",
+            "emblem://reader?tab=x",
+            "emblem://reader?tab=-1",
+            // No sub-pages.
+            "emblem://history/today",
+            // Web pages are not internal pages.
+            "https://history/",
+            "https://example.com/",
+            "about:blank",
+        ] {
+            assert_eq!(InternalPage::from_url(&url(s)), None, "{s}");
+        }
+    }
+
+    #[test]
+    fn every_page_has_a_title() {
+        let titles: Vec<&str> = PAGES.iter().map(|p| p.title()).collect();
+        assert_eq!(
+            titles,
+            ["History", "Bookmarks", "Downloads", "Settings", "Reader"]
+        );
+    }
+}

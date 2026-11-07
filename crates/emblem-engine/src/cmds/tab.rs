@@ -8,11 +8,12 @@
 //! that names it by `id`, or by being selected, says `NotFound` (`target`), and the selection
 //! steps go over it (`visible_strip`). The window and test worlds see every tab.
 
-use emblem_domain::{Event, Life, Tab, TabOrigin, strip_click_ids};
+use emblem_domain::{Event, InternalPage, Life, Tab, TabOrigin, strip_click_ids};
 use emblem_primitives::{DisabledReason, ErrorCode, SiteUrl, TabId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use super::internal::{open_page, page_of, tab_of};
 use super::{
     MaybeTab, NoParams, OneTab, refuse_private_for_script, select_and_wake, target,
     test_world_only, visible_strip, wake, wake_effect,
@@ -62,12 +63,21 @@ pub(crate) struct Opened {
 /// tab, or a `Background` one: R1 lets both hold a view). Its `last_used` is now, so a tab opened
 /// in the background does not sleep at the next tick. From the script surface it is a bench tab
 /// and is never selected, whatever `background` says.
+///
+/// An internal page's URL (`emblem://history`, ...) opens no web view: it is `open_page`, which
+/// selects the page's tab if there is one (and ignores `private`: an internal page keeps nothing
+/// of its own). An `emblem:` URL that is no page is `BadParams`.
 pub(super) fn open_tab(
     ctx: &mut Ctx<'_>,
     url: Option<SiteUrl>,
     private: bool,
     background: bool,
-) -> Opened {
+) -> Result<Opened, CmdError> {
+    if let Some(page) = url.as_ref().map(page_of).transpose()?.flatten() {
+        return Ok(Opened {
+            id: open_page(ctx, page, background)?,
+        });
+    }
     let bench = ctx.surface() == Surface::Script;
     let id = ctx.next_tab_id();
     let mut tab = Tab::new(id, ctx.now());
@@ -85,7 +95,7 @@ pub(super) fn open_tab(
         url,
         private,
     });
-    Opened { id }
+    Ok(Opened { id })
 }
 
 // ---- tab.new, tab.newPrivate ------------------------------------------------------------------
@@ -149,7 +159,7 @@ impl Command for TabNew {
             refuse_private_for_script(ctx)?;
         }
         let url = p.url.as_deref().map(clean_url).transpose()?;
-        Ok(Outcome::Ready(open_tab(ctx, url, p.private, p.background)))
+        Ok(Outcome::Ready(open_tab(ctx, url, p.private, p.background)?))
     }
 }
 
@@ -171,7 +181,7 @@ impl Command for TabNewPrivate {
 
     fn run(ctx: &mut Ctx<'_>, _: NoParams) -> Result<Outcome<Opened>, CmdError> {
         refuse_private_for_script(ctx)?;
-        Ok(Outcome::Ready(open_tab(ctx, None, true, false)))
+        Ok(Outcome::Ready(open_tab(ctx, None, true, false)?))
     }
 }
 
@@ -544,7 +554,7 @@ impl Command for TabNavigate {
     fn run(ctx: &mut Ctx<'_>, p: NavigateParams) -> Result<Outcome<()>, CmdError> {
         let url = clean_url(&p.url)?;
         let tab = target(ctx, p.id)?;
-        navigate_tab(ctx, tab, url);
+        navigate_tab(ctx, tab, url)?;
         Ok(Outcome::Ready(()))
     }
 }
@@ -558,14 +568,36 @@ impl Command for TabNavigate {
 /// - any other tab without a view only takes the URL, which it loads when it is woken. For a
 ///   `Sleeping` one that needs more: its kept state is of the old page, and `RestoreView` would
 ///   bring the old page back. So the state is forgotten (`DestroyView {snapshot: false}`) and the
-///   tab becomes a `Record` at the new URL, which the next wake loads with a `CreateView`.
-pub(super) fn navigate_tab(ctx: &mut Ctx<'_>, tab: &Tab, url: SiteUrl) {
+///   tab becomes a `Record` at the new URL, which the next wake loads with a `CreateView`;
+/// - an `Internal` tab (an internal page) becomes a `Record` at the URL; the selected one gets
+///   its view at once, any other when it is woken.
+///
+/// An internal page's URL is `show_page_in`: the tab shows the page and gives up whatever it had
+/// in the web engine, or the page's own tab is selected if another tab has it. An `emblem:` URL
+/// that is no page is `BadParams`. Answers the tab that shows the URL now.
+pub(super) fn navigate_tab(ctx: &mut Ctx<'_>, tab: &Tab, url: SiteUrl) -> Result<TabId, CmdError> {
+    if let Some(page) = page_of(&url)? {
+        return Ok(show_page_in(ctx, tab, page, url));
+    }
     let selected = ctx.state().strip.selected == Some(tab.id);
     ctx.emit(Event::TabNavigated {
         id: tab.id,
         url: url.clone(),
     });
-    if tab.life.has_view() {
+    if tab.life == Life::Internal {
+        ctx.emit(Event::TabLife {
+            id: tab.id,
+            life: Life::Record,
+            surface: None,
+        });
+        if selected {
+            ctx.effect(Effect::CreateView {
+                tab: tab.id,
+                url: Some(url),
+                private: tab.private,
+            });
+        }
+    } else if tab.life.has_view() {
         ctx.effect(Effect::Navigate { tab: tab.id, url });
     } else if selected && tab.life == Life::Sleeping {
         // Its kept state first (the back list), then the new page.
@@ -588,6 +620,44 @@ pub(super) fn navigate_tab(ctx: &mut Ctx<'_>, tab: &Tab, url: SiteUrl) {
             snapshot: false,
         });
     }
+    Ok(tab.id)
+}
+
+/// `tab` goes to the internal page `page` (at `url`, its URL): `navigate_tab` for a page.
+///
+/// There is at most one tab per page, so if another tab shows `page` that tab is selected (not
+/// for a script, whose calls never take the selection) and `tab` keeps its page. Otherwise `tab`
+/// takes the URL and the page's title and becomes `Internal`; what it had in the web engine goes
+/// (`DestroyView {snapshot: false}`: a view, or the kept state of a sleeping page). Answers the
+/// tab that shows the page.
+fn show_page_in(ctx: &mut Ctx<'_>, tab: &Tab, page: InternalPage, url: SiteUrl) -> TabId {
+    if let Some(other) = tab_of(ctx, page)
+        && other.id != tab.id
+    {
+        if ctx.surface() != Surface::Script && ctx.state().strip.selected != Some(other.id) {
+            select_and_wake(ctx, other);
+        }
+        return other.id;
+    }
+    ctx.emit(Event::TabNavigated { id: tab.id, url });
+    ctx.emit(Event::TabTitle {
+        id: tab.id,
+        title: page.title().to_owned(),
+    });
+    if tab.life != Life::Internal {
+        ctx.emit(Event::TabLife {
+            id: tab.id,
+            life: Life::Internal,
+            surface: None,
+        });
+        if tab.life.has_view() || tab.life == Life::Sleeping {
+            ctx.effect(Effect::DestroyView {
+                tab: tab.id,
+                snapshot: false,
+            });
+        }
+    }
+    tab.id
 }
 
 /// `tab.reload {id?}`: a tab with a view reloads. The selected tab without one is woken (a
@@ -630,10 +700,16 @@ impl Command for TabReload {
     }
 }
 
-/// `tab` if it has a page loaded (a web view); else `Unavailable`.
+/// `tab` if it has a page loaded (a web view); else `Unavailable`. An internal page never has
+/// one: the window draws it, and a script cannot read it.
 pub(super) fn require_view(tab: &Tab) -> Result<&Tab, CmdError> {
     if tab.life.has_view() {
         Ok(tab)
+    } else if tab.life == Life::Internal {
+        Err(CmdError::new(
+            ErrorCode::Unavailable,
+            format!("tab {} is an internal page: it has no web page", tab.id.0),
+        ))
     } else {
         Err(CmdError::new(
             ErrorCode::Unavailable,
@@ -769,7 +845,17 @@ impl Command for TabWebEvent {
 
     fn run(ctx: &mut Ctx<'_>, p: WebEventParams) -> Result<Outcome<()>, CmdError> {
         let strip = &ctx.state().strip;
+        // An internal tab has no web view; a report about it is a late one from the view it had
+        // before it showed the page, and changes nothing.
+        if event_tab(&p.event)
+            .and_then(|t| strip.get(t))
+            .is_some_and(|t| t.life == Life::Internal)
+        {
+            return Ok(Outcome::Ready(()));
+        }
         match p.event {
+            // A web view never shows an internal page, whatever it says.
+            WebEvent::Committed { url, .. } if url.is_internal() => {}
             WebEvent::Committed { tab, url } => {
                 if let Some(t) = strip.get(tab) {
                     ctx.emit(Event::TabNavigated {
@@ -836,6 +922,19 @@ impl Command for TabWebEvent {
             | WebEvent::TimerFired { .. } => {}
         }
         Ok(Outcome::Ready(()))
+    }
+}
+
+/// The tab a web event is about, if it is about one.
+fn event_tab(e: &WebEvent) -> Option<TabId> {
+    match e {
+        WebEvent::Committed { tab, .. }
+        | WebEvent::Title { tab, .. }
+        | WebEvent::LoadFinished { tab }
+        | WebEvent::ContentCrashed { tab } => Some(*tab),
+        WebEvent::EvalResult { .. }
+        | WebEvent::ScreenshotDone { .. }
+        | WebEvent::TimerFired { .. } => None,
     }
 }
 

@@ -57,7 +57,12 @@ pub(crate) enum ProbeLife {
     Active,
     Background,
     Sleeping,
-    Crashed { auto_reloaded: bool },
+    Crashed {
+        auto_reloaded: bool,
+    },
+    /// An internal page (`emblem://…`): the window draws it; a script sees the tab, not its
+    /// content.
+    Internal,
 }
 
 impl From<Life> for ProbeLife {
@@ -68,6 +73,7 @@ impl From<Life> for ProbeLife {
             Life::Background => ProbeLife::Background,
             Life::Sleeping => ProbeLife::Sleeping,
             Life::Crashed { auto_reloaded } => ProbeLife::Crashed { auto_reloaded },
+            Life::Internal => ProbeLife::Internal,
         }
     }
 }
