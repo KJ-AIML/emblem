@@ -73,6 +73,8 @@ After you add, remove or upgrade a dependency, regenerate the table and commit t
 | autocfg | 1.5.1 | Apache-2.0, MIT |
 | backtrace | 0.3.77 | Apache-2.0, MIT |
 | base64 | 0.22.1 | Apache-2.0, MIT |
+| base64 | 0.23.1 | Apache-2.0, MIT |
+| base64ct | 1.8.3 | Apache-2.0, MIT |
 | bit-set | 0.11.1 | Apache-2.0, MIT |
 | bit-vec | 0.10.1 | Apache-2.0, MIT |
 | bit_field | 0.10.3 | Apache-2.0, MIT |
@@ -122,6 +124,7 @@ After you add, remove or upgrade a dependency, regenerate the table and commit t
 | crypto-common | 0.2.2 | Apache-2.0, MIT |
 | ctor | 1.0.13 | Apache-2.0, MIT |
 | data-url | 0.3.2 | Apache-2.0, MIT |
+| der | 0.8.3 | Apache-2.0, MIT |
 | deranged | 0.5.9 | Apache-2.0, MIT |
 | derive_more | 2.1.1 | MIT |
 | derive_more-impl | 2.1.1 | MIT |
@@ -164,8 +167,10 @@ After you add, remove or upgrade a dependency, regenerate the table and commit t
 | font-types | 0.12.7 | Apache-2.0, MIT |
 | fontconfig-parser | 0.5.8 | MIT |
 | fontdb | 0.23.0 | MIT |
+| foreign-types | 0.3.2 | Apache-2.0, MIT |
 | foreign-types | 0.5.0 | Apache-2.0, MIT |
 | foreign-types-macros | 0.2.4 | Apache-2.0, MIT |
+| foreign-types-shared | 0.1.1 | Apache-2.0, MIT |
 | foreign-types-shared | 0.3.1 | Apache-2.0, MIT |
 | form_urlencoded | 1.2.2 | Apache-2.0, MIT |
 | freetype-sys | 0.20.1 | MIT |
@@ -215,6 +220,7 @@ After you add, remove or upgrade a dependency, regenerate the table and commit t
 | http | 1.5.0 | Apache-2.0, MIT |
 | http-body | 1.1.0 | MIT |
 | http_client | 0.1.0 | Apache-2.0 |
+| httparse | 1.10.1 | Apache-2.0, MIT |
 | hybrid-array | 0.4.15 | Apache-2.0, MIT |
 | iana-time-zone | 0.1.65 | Apache-2.0, MIT |
 | iana-time-zone-haiku | 0.1.2 | Apache-2.0, MIT |
@@ -278,6 +284,7 @@ After you add, remove or upgrade a dependency, regenerate the table and commit t
 | moxcms | 0.8.1 | Apache-2.0, BSD-3-Clause |
 | naga | 30.0.0 | Apache-2.0, MIT |
 | naga-types | 30.0.0 | Apache-2.0, MIT |
+| native-tls | 0.2.18 | Apache-2.0, MIT |
 | ndk-sys | 0.6.0+11769913 | Apache-2.0, MIT |
 | nix | 0.31.3 | MIT |
 | notify-rust | 4.18.2 | Apache-2.0, MIT |
@@ -317,6 +324,10 @@ After you add, remove or upgrade a dependency, regenerate the table and commit t
 | object | 0.40.0 | Apache-2.0, MIT |
 | once_cell | 1.21.4 | Apache-2.0, MIT |
 | oo7 | 0.6.0 | MIT |
+| openssl | 0.10.82 | Apache-2.0 |
+| openssl-macros | 0.1.1 | Apache-2.0, MIT |
+| openssl-probe | 0.2.2 | Apache-2.0, MIT |
+| openssl-sys | 0.9.118 | MIT |
 | option-ext | 0.2.0 | MPL-2.0 |
 | ordered-float | 5.5.1 | MIT |
 | ordered-stream | 0.2.0 | Apache-2.0, MIT |
@@ -328,6 +339,7 @@ After you add, remove or upgrade a dependency, regenerate the table and commit t
 | pathfinder_geometry | 0.5.1 | Apache-2.0, MIT |
 | pathfinder_simd | 0.5.6 | Apache-2.0, MIT |
 | pbkdf2 | 0.12.2 | Apache-2.0, MIT |
+| pem-rfc7468 | 1.0.0 | Apache-2.0, MIT |
 | percent-encoding | 2.3.2 | Apache-2.0, MIT |
 | pico-args | 0.5.0 | MIT |
 | pin-project | 1.1.13 | Apache-2.0, MIT |
@@ -392,15 +404,19 @@ After you add, remove or upgrade a dependency, regenerate the table and commit t
 | rustc-hash | 2.1.3 | Apache-2.0, MIT |
 | rustc_version | 0.4.1 | Apache-2.0, MIT |
 | rustix | 1.1.6 | Apache-2.0, Apache-2.0 WITH LLVM-exception, MIT |
+| rustls-pki-types | 1.15.1 | Apache-2.0, MIT |
 | rustversion | 1.0.23 | Apache-2.0, MIT |
 | rustybuzz | 0.20.1 | MIT |
 | ryu | 1.0.23 | Apache-2.0, BSL-1.0 |
 | same-file | 1.0.6 | MIT, Unlicense |
+| schannel | 0.1.30 | MIT |
 | scheduler | 0.1.0 | Apache-2.0 |
 | schemars | 1.2.3 | MIT |
 | schemars_derive | 1.2.3 | MIT |
 | scopeguard | 1.2.0 | Apache-2.0, MIT |
 | seahash | 4.1.0 | MIT |
+| security-framework | 3.7.0 | Apache-2.0, MIT |
+| security-framework-sys | 2.17.0 | Apache-2.0, MIT |
 | self_cell | 1.3.0 | Apache-2.0, GPL-2.0-only |
 | semver | 1.0.28 | Apache-2.0, MIT |
 | serde | 1.0.229 | Apache-2.0, MIT |
@@ -484,11 +500,15 @@ After you add, remove or upgrade a dependency, regenerate the table and commit t
 | unicode-segmentation | 1.13.3 | Apache-2.0, MIT |
 | unicode-vo | 0.1.0 | Apache-2.0, MIT |
 | unicode-width | 0.2.3 | Apache-2.0, MIT |
+| ureq | 3.5.1 | Apache-2.0, MIT |
+| ureq-proto | 0.7.1 | Apache-2.0, MIT |
 | url | 2.5.8 | Apache-2.0, MIT |
 | usvg | 0.46.0 | Apache-2.0, MIT |
+| utf8-zero | 0.8.1 | Apache-2.0, MIT |
 | utf8_iter | 1.1.0 | Apache-2.0, MIT |
 | utf_types | 1.0.0 | Apache-2.0, MIT |
 | uuid | 1.29.0 | Apache-2.0, MIT |
+| vcpkg | 0.2.15 | Apache-2.0, MIT |
 | version_check | 0.9.5 | Apache-2.0, MIT |
 | vswhom | 0.1.0 | MIT |
 | vswhom-sys | 0.1.3 | MIT |

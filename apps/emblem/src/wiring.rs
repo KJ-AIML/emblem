@@ -4,16 +4,16 @@
 //!
 //! Nothing here touches GPUI: `app` turns what `AppWeb` collected into GPUI timers and focus.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use emblem_blueprint::Settings;
 use emblem_domain::shield::Rule;
-use emblem_domain::{History, SessionDoc};
+use emblem_domain::{History, IconKey, Png, SessionDoc};
 use emblem_engine::{Capabilities, Effect, EngineError, Host, WebEngine, WebError};
-use emblem_primitives::{Clock, Millis, ReplyId, SurfaceId, World};
+use emblem_primitives::{Clock, Millis, ReplyId, SiteUrl, SurfaceId, World};
 use emblem_store::{Persisted, Record, Store, StoreError, Writer, WriterHandle};
 use emblem_web_wk::WkEngine;
 use futures::channel::mpsc::UnboundedSender;
@@ -68,12 +68,12 @@ pub enum RecordKind {
 }
 
 impl RecordKind {
-    /// The kind of `record`, if it is a whole document (`Visit` is not).
+    /// The kind of `record`, if it is a whole document (`Visit` and `Icon` are not).
     pub fn of(record: &Record) -> Option<RecordKind> {
         match record {
             Record::Session(_) => Some(RecordKind::Session),
             Record::Settings(_) => Some(RecordKind::Settings),
-            Record::Visit { .. } => None,
+            Record::Visit { .. } | Record::Icon { .. } => None,
         }
     }
 
@@ -183,19 +183,29 @@ impl Host for AppHost {
 
 // ---- the web engine -------------------------------------------------------------------------
 
+/// One `Effect::FetchIcon`: the site, the URL, and every URL the page declared (R2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IconFetch {
+    pub key: IconKey,
+    pub url: SiteUrl,
+    pub declared: Vec<SiteUrl>,
+}
+
 /// What the app owes the engine after a call: the timers to start, whether the field asked
-/// for the keyboard, and (test worlds) a window size.
+/// for the keyboard, the icons to fetch, and (test worlds) a window size.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Owed {
     pub timers: Vec<(u64, ReplyId)>,
     pub focus_field: bool,
     /// Test worlds: the window content size `window.resizeForTest` asked for, in points.
     pub resize: Option<(u32, u32)>,
+    /// For the network bridge (`net::NetBridge`), never fetched here.
+    pub fetches: Vec<IconFetch>,
 }
 
-/// The `WebEngine` the engine runs: `Effect::Timer` and `Effect::FocusField` are the app's (they
-/// are kept for `app` to act on once `execute` returns), every other effect goes to the page
-/// side, `P` (WebKit in the app).
+/// The `WebEngine` the engine runs: `Effect::Timer`, `Effect::FocusField` and `Effect::FetchIcon`
+/// are the app's (they are kept for `app` to act on once `execute` returns), every other effect
+/// goes to the page side, `P` (WebKit in the app).
 pub struct AppWeb<P> {
     pub page: P,
     owed: Owed,
@@ -234,6 +244,14 @@ impl<P: WebEngine> WebEngine for AppWeb<P> {
                 self.owed.resize = Some((*width, *height));
                 Ok(None)
             }
+            Effect::FetchIcon { key, url, declared } => {
+                self.owed.fetches.push(IconFetch {
+                    key: key.clone(),
+                    url: url.clone(),
+                    declared: declared.clone(),
+                });
+                Ok(None)
+            }
             other => self.page.apply(other),
         }
     }
@@ -253,6 +271,8 @@ pub struct Profile {
     pub settings: Settings,
     pub session: Option<SessionDoc>,
     pub history: History,
+    /// The site icons (`Store::load_icons`).
+    pub icons: BTreeMap<IconKey, Png>,
     /// The kinds whose load failed (a store error, not a record set aside): `AppHost` writes
     /// none of them this run.
     pub read_only: BTreeSet<RecordKind>,
@@ -263,6 +283,11 @@ pub trait ProfileReads {
     fn load_settings(&self, clock: &dyn Clock) -> Result<Settings, StoreError>;
     fn load_session(&self, clock: &dyn Clock) -> Result<Option<SessionDoc>, StoreError>;
     fn load_history(&self, clock: &dyn Clock) -> Result<History, StoreError>;
+    fn load_icons(
+        &self,
+        clock: &dyn Clock,
+        history: &History,
+    ) -> Result<BTreeMap<IconKey, Png>, StoreError>;
 }
 
 impl ProfileReads for Store {
@@ -275,14 +300,23 @@ impl ProfileReads for Store {
     fn load_history(&self, clock: &dyn Clock) -> Result<History, StoreError> {
         Store::load_history(self, clock)
     }
+    fn load_icons(
+        &self,
+        clock: &dyn Clock,
+        history: &History,
+    ) -> Result<BTreeMap<IconKey, Png>, StoreError> {
+        Store::load_icons(self, clock, history)
+    }
 }
 
-/// The settings, session and history of a profile, and which of them must not be written.
+/// The settings, session, history and icons of a profile, and which of them must not be
+/// written.
 #[derive(Debug)]
 pub struct Loaded {
     pub settings: Settings,
     pub session: Option<SessionDoc>,
     pub history: History,
+    pub icons: BTreeMap<IconKey, Png>,
     pub read_only: BTreeSet<RecordKind>,
 }
 
@@ -290,7 +324,7 @@ pub struct Loaded {
 /// defaults). A record the store could read but not parse was set aside by the store and comes
 /// back `Ok` (empty), so its kind stays writable; a store *error* (`Err`) means what is on disk
 /// was not read at all, so the session or the settings become read-only for the run (I2).
-/// History is written per page, never as a whole document, so it stays writable.
+/// History and icons are written per row, never as a whole document, so they stay writable.
 pub fn load_parts(store: &impl ProfileReads, clock: &dyn Clock) -> Loaded {
     let mut read_only = BTreeSet::new();
     let settings = store.load_settings(clock).unwrap_or_else(|e| {
@@ -307,10 +341,15 @@ pub fn load_parts(store: &impl ProfileReads, clock: &dyn Clock) -> Loaded {
         log(&format!("history: {e}; starting empty"));
         History::default()
     });
+    let icons = store.load_icons(clock, &history).unwrap_or_else(|e| {
+        log(&format!("icons: {e}; starting without"));
+        BTreeMap::new()
+    });
     Loaded {
         settings,
         session,
         history,
+        icons,
         read_only,
     }
 }
@@ -351,6 +390,7 @@ pub fn open_profile(home: &Path, world: &World, clock: &dyn Clock) -> Result<Pro
         settings,
         session,
         history,
+        icons,
         read_only,
     } = load_parts(&store, clock);
     Ok(Profile {
@@ -360,6 +400,7 @@ pub fn open_profile(home: &Path, world: &World, clock: &dyn Clock) -> Result<Pro
         settings,
         session,
         history,
+        icons,
         read_only,
     })
 }
@@ -466,8 +507,16 @@ mod tests {
             height: 600,
         };
         assert_eq!(web.apply(&resize), Ok(None));
+        let page = SiteUrl::parse("https://a.test/favicon.ico").unwrap();
+        let fetch = Effect::FetchIcon {
+            key: IconKey::of(&page).unwrap(),
+            url: page.clone(),
+            declared: vec![page.clone()],
+        };
+        assert_eq!(web.apply(&fetch), Ok(None));
         let reload = Effect::Reload { tab: TabId(1) };
         assert_eq!(web.apply(&reload), Ok(Some(SurfaceId(7))));
+        // The page side never sees a fetch (R2: only the bridge's NetWorker does).
         assert_eq!(web.page.0, vec![reload]);
         assert_eq!(
             web.take_owed(),
@@ -475,6 +524,11 @@ mod tests {
                 timers: vec![(250, ReplyId(3))],
                 focus_field: true,
                 resize: Some((900, 600)),
+                fetches: vec![IconFetch {
+                    key: IconKey::of(&page).unwrap(),
+                    url: page.clone(),
+                    declared: vec![page],
+                }],
             }
         );
         assert_eq!(web.take_owed(), Owed::default());
@@ -541,6 +595,13 @@ mod tests {
         fn load_history(&self, clock: &dyn Clock) -> Result<History, StoreError> {
             self.0.load_history(clock)
         }
+        fn load_icons(
+            &self,
+            clock: &dyn Clock,
+            history: &History,
+        ) -> Result<BTreeMap<IconKey, Png>, StoreError> {
+            self.0.load_icons(clock, history)
+        }
     }
 
     /// One launch of the app over the profile in `dir`, as `main` wires it (the engine with the
@@ -564,6 +625,7 @@ mod tests {
         let state = BrowserState {
             settings: loaded.settings.clone(),
             history: loaded.history.clone(),
+            icons: loaded.icons.clone(),
             ..BrowserState::default()
         };
         let mut engine = Engine::new(Registry::build(cmds::all()).unwrap(), state, clock);

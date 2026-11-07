@@ -4,6 +4,8 @@
 //! - logs what the ports refused (`Engine::last_effect_errors`);
 //! - starts the timers the engine asked for (`timers::schedule`), whose `TimerFired` comes back
 //!   through `Browser::web_event`;
+//! - hands the icon fetches the engine asked for to the network bridge (`net::NetBridge`, R2),
+//!   whose `IconFetched` comes back through the same queue as WebKit's events;
 //! - tells the window to focus the field when `field.focus` asked (`BrowserEvent::FocusField`);
 //! - notifies its observers, so the window redraws from `engine.snapshot()`.
 //!
@@ -37,6 +39,7 @@ use gpui::{
 };
 use serde_json::{Value, json};
 
+use crate::net::NetBridge;
 use crate::script::{self, Router, Target};
 use crate::timers;
 use crate::wiring::{AppHost, Web, log};
@@ -55,6 +58,8 @@ pub struct Browser {
     engine: Engine,
     web: Web,
     host: AppHost,
+    /// The app's `NetWorker` (R2): the icon fetches.
+    net: NetBridge,
     /// The memory-pressure source; dropping it cancels it.
     pressure: Option<PressureSubscription>,
     /// The script socket, when R9 let it open; its file is removed on quit.
@@ -66,12 +71,13 @@ pub struct Browser {
 impl EventEmitter<BrowserEvent> for Browser {}
 
 impl Browser {
-    /// The browser over `engine`; `events` is the receiving end of `WkEngine`'s sink. Starts the
-    /// task that hands each queued web event to the engine.
+    /// The browser over `engine`; `events` is the receiving end of `WkEngine`'s sink (and of the
+    /// network bridge's `net`). Starts the task that hands each queued web event to the engine.
     pub fn new(
         engine: Engine,
         web: Web,
         host: AppHost,
+        net: NetBridge,
         events: UnboundedReceiver<WebEvent>,
         cx: &mut Context<Browser>,
     ) -> Browser {
@@ -96,6 +102,7 @@ impl Browser {
             engine,
             web,
             host,
+            net,
             pressure: None,
             script: None,
             quitting: Rc::new(Cell::new(false)),
@@ -169,13 +176,17 @@ impl Browser {
         self.settle("web event", cx);
     }
 
-    /// What a call left: the port errors, the timers, the field focus; then a redraw.
+    /// What a call left: the port errors, the timers, the icon fetches, the field focus; then a
+    /// redraw.
     fn settle(&mut self, what: &str, cx: &mut Context<Browser>) {
         for e in self.engine.last_effect_errors() {
             log(&format!("{what}: {e}"));
         }
         let owed = self.web.take_owed();
         timers::schedule(owed.timers, cx);
+        for fetch in owed.fetches {
+            self.net.fetch_icon(fetch.key, fetch.url, fetch.declared);
+        }
         if owed.focus_field {
             cx.emit(BrowserEvent::FocusField);
         }

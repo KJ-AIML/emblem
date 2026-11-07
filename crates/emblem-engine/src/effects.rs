@@ -2,6 +2,7 @@
 //! effects, and the engine runs them through the ports (`WebEngine::apply`) after the events
 //! are applied to the state and persisted.
 
+use emblem_domain::IconKey;
 use emblem_primitives::{ReplyId, SiteUrl, TabId};
 
 /// One request to the web engine (or the app). Run in the order the command returned them.
@@ -91,5 +92,15 @@ pub enum Effect {
     Timer {
         after_ms: u64,
         reply: ReplyId,
+    },
+    /// Fetch the icon of the site `key` from `url` (R2: through `emblem-net`, purpose `Favicon`,
+    /// which refuses any URL that is not in `declared`: the links the page declared, and its own
+    /// `/favicon.ico`). The app does it, off the main thread, and answers
+    /// `WebEvent::IconFetched { key, png }` (`png: None` when nothing usable came). Only for a tab
+    /// that is not private, and only for a site the state has no icon for (`tab.webEvent`).
+    FetchIcon {
+        key: IconKey,
+        url: SiteUrl,
+        declared: Vec<SiteUrl>,
     },
 }

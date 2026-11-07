@@ -4,6 +4,7 @@
 //!
 //! Traits only: nothing here does I/O.
 
+use emblem_domain::{IconKey, IconLink, Png};
 use emblem_primitives::{ErrorCode, ReplyId, SiteUrl, SurfaceId, TabId};
 use emblem_store::{Persisted, Record};
 use schemars::JsonSchema;
@@ -100,6 +101,13 @@ pub enum WebEvent {
     /// The delay of an `Effect::Timer` has passed. The app delivers it; it is not a page event,
     /// but it comes the same way so the engine has one entry point for what happens outside.
     TimerFired { reply: ReplyId },
+    /// The tab's page finished loading and declares these icons (`<link rel="…icon…">`, read by
+    /// a script in the isolated world; at most `icons::MAX_LINKS`). Not sent for a private tab.
+    IconLinks { tab: TabId, links: Vec<IconLink> },
+    /// The answer to an `Effect::FetchIcon`, from the app's network bridge: the icon as a PNG
+    /// (`icons::accept`), or `None` when the fetch was refused or failed or what came was not an
+    /// icon.
+    IconFetched { key: IconKey, png: Option<Png> },
 }
 
 #[cfg(test)]
@@ -137,6 +145,14 @@ mod tests {
                 ok: true,
             },
             WebEvent::TimerFired { reply: ReplyId(6) },
+            WebEvent::IconLinks {
+                tab: TabId(1),
+                links: vec![IconLink::new(url(), "icon")],
+            },
+            WebEvent::IconFetched {
+                key: IconKey::of(&url()).unwrap(),
+                png: None,
+            },
         ]
     }
 
@@ -190,6 +206,43 @@ mod tests {
             json!({ "tab": 1 }),
             // A scheme off the allow-list is not a SiteUrl, so it is not a Committed.
             json!({ "type": "committed", "tab": 1, "url": "javascript:alert(1)" }),
+        ] {
+            assert!(
+                serde_json::from_value::<WebEvent>(bad.clone()).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn icon_events_have_a_tagged_camel_case_wire_form() {
+        let e = WebEvent::IconFetched {
+            key: IconKey::of(&url()).unwrap(),
+            png: None,
+        };
+        assert_eq!(
+            serde_json::to_value(e).unwrap(),
+            json!({ "type": "iconFetched", "key": "https://example.com:443", "png": null })
+        );
+        let links: WebEvent = serde_json::from_value(json!({
+            "type": "iconLinks", "tab": 2,
+            "links": [{ "href": "https://example.com/i.png", "rel": "icon" }]
+        }))
+        .unwrap();
+        assert_eq!(
+            links,
+            WebEvent::IconLinks {
+                tab: TabId(2),
+                links: vec![IconLink::new(
+                    SiteUrl::parse("https://example.com/i.png").unwrap(),
+                    "icon"
+                )],
+            }
+        );
+        // A key without its port, or bytes that are not a PNG, are not an `IconFetched`.
+        for bad in [
+            json!({ "type": "iconFetched", "key": "https://example.com", "png": null }),
+            json!({ "type": "iconFetched", "key": "https://example.com:443", "png": "R0lGODlh" }),
         ] {
             assert!(
                 serde_json::from_value::<WebEvent>(bad.clone()).is_err(),

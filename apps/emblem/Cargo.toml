@@ -18,6 +18,7 @@ emblem-store.workspace = true
 emblem-engine.workspace = true
 emblem-sys-mac.workspace = true
 emblem-web-wk.workspace = true
+emblem-net.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
 serde.workspace = true

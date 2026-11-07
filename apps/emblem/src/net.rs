@@ -1,0 +1,233 @@
+//! The app's network bridge (R2): the `NetWorker` the app owns, and the way its answers come back.
+//!
+//! - `Effect::FetchIcon` (collected by `AppWeb`) becomes one `emblem-net` request with the purpose
+//!   `Favicon { page_declared }`: the net crate refuses any URL the page did not declare
+//!   (`EgressDenied`), before any connection.
+//! - The answer is read on the worker's thread: `icons::accept` keeps a PNG or an ICO (as a PNG)
+//!   within the limits, and `WebEvent::IconFetched { key, png }` goes into the same queue as
+//!   WebKit's events (`send`), which the browser's task hands to the engine. Nothing polls: an
+//!   idle bridge is threads asleep in a blocking receive.
+//! - A site is asked once at a time (a second `FetchIcon` while one is in flight is dropped),
+//!   and a site whose fetch gave nothing is not asked again this run (at most `MAX_FAILED`
+//!   remembered).
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+
+use emblem_domain::{IconKey, icons};
+use emblem_engine::WebEvent;
+use emblem_net::{NetDone, NetRequest, NetWorker, Purpose};
+use emblem_primitives::SiteUrl;
+
+/// The media types an icon request accepts.
+pub const ICON_TYPES: &[&str] = &[
+    "image/png",
+    "image/x-icon",
+    "image/vnd.microsoft.icon",
+    "image/*;q=0.5",
+];
+
+/// The most sites remembered as having no usable icon this run; past it the list starts over.
+pub const MAX_FAILED: usize = 1_024;
+
+/// What the bridge and its worker threads share.
+#[derive(Debug, Default)]
+struct Shared {
+    /// The site of each request in flight, by request id.
+    in_flight: HashMap<u64, IconKey>,
+    /// The sites whose fetch gave no icon this run.
+    failed: HashSet<IconKey>,
+}
+
+/// See the module docs.
+pub struct NetBridge {
+    worker: NetWorker,
+    shared: Arc<Mutex<Shared>>,
+    next_id: u64,
+}
+
+impl NetBridge {
+    /// Starts the worker; each answer goes to `send` (on a worker thread), as a `WebEvent`.
+    pub fn spawn(send: impl Fn(WebEvent) + Send + 'static) -> NetBridge {
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let theirs = Arc::clone(&shared);
+        let worker = NetWorker::spawn(move |done| {
+            if let Some(event) = answer(&theirs, done) {
+                send(event);
+            }
+        });
+        NetBridge {
+            worker,
+            shared,
+            next_id: 0,
+        }
+    }
+
+    /// `Effect::FetchIcon`: asks for `url`, which may only be one of `declared` (R2). Dropped when
+    /// the site is in flight already or gave nothing earlier this run.
+    pub fn fetch_icon(&mut self, key: IconKey, url: SiteUrl, declared: Vec<SiteUrl>) {
+        let Ok(mut shared) = self.shared.lock() else {
+            return;
+        };
+        if shared.failed.contains(&key) || shared.in_flight.values().any(|k| *k == key) {
+            return;
+        }
+        self.next_id = self.next_id.wrapping_add(1);
+        shared.in_flight.insert(self.next_id, key);
+        drop(shared);
+        self.worker.fetch(NetRequest {
+            id: self.next_id,
+            purpose: Purpose::Favicon {
+                page_declared: declared,
+            },
+            url,
+            max_bytes: icons::MAX_ICON_BYTES,
+            accept: ICON_TYPES,
+        });
+    }
+}
+
+/// The event for `done` (on a worker thread): `IconFetched` with the icon `accept` keeps, or
+/// `None`. `None` for a request the bridge does not know.
+fn answer(shared: &Mutex<Shared>, done: NetDone) -> Option<WebEvent> {
+    let png = done.result.ok().and_then(|bytes| icons::accept(&bytes));
+    let mut shared = shared.lock().ok()?;
+    let key = shared.in_flight.remove(&done.id)?;
+    if png.is_none() {
+        if shared.failed.len() >= MAX_FAILED {
+            shared.failed.clear();
+        }
+        shared.failed.insert(key.clone());
+    }
+    Some(WebEvent::IconFetched { key, png })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::mpsc::{Receiver, channel};
+    use std::time::Duration;
+
+    /// A fixture server on 127.0.0.1: `/icon.png` is a PNG, `/page.html` is HTML, anything else
+    /// is a 404. It counts the requests.
+    fn serve() -> (u16, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                reader.read_line(&mut first).unwrap();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                let path = first.split(' ').nth(1).unwrap_or("/").to_owned();
+                log.lock().unwrap().push(path.clone());
+                let (status, body): (&str, Vec<u8>) = match path.as_str() {
+                    "/icon.png" => ("200 OK", emblem_testkit::PNG_1X1.to_vec()),
+                    "/page.html" => ("200 OK", b"<!doctype html>".to_vec()),
+                    _ => ("404 Not Found", Vec::new()),
+                };
+                let mut stream = stream;
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&body);
+            }
+        });
+        (port, seen)
+    }
+
+    fn bridge() -> (NetBridge, Receiver<WebEvent>) {
+        let (tx, rx) = channel();
+        let b = NetBridge::spawn(move |e| {
+            let _ = tx.send(e);
+        });
+        (b, rx)
+    }
+
+    fn url(port: u16, path: &str) -> SiteUrl {
+        SiteUrl::parse(&format!("http://127.0.0.1:{port}{path}")).unwrap()
+    }
+
+    fn next(rx: &Receiver<WebEvent>) -> (String, Option<usize>) {
+        match rx.recv_timeout(Duration::from_secs(20)).unwrap() {
+            WebEvent::IconFetched { key, png } => {
+                (key.as_str().to_owned(), png.map(|p| p.bytes().len()))
+            }
+            other => panic!("not an IconFetched: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_declared_icon_comes_back_as_icon_fetched() {
+        let (port, seen) = serve();
+        let (mut b, rx) = bridge();
+        let page = url(port, "/");
+        let key = IconKey::of(&page).unwrap();
+        let icon = url(port, "/icon.png");
+        b.fetch_icon(key.clone(), icon.clone(), vec![icon]);
+        assert_eq!(
+            next(&rx),
+            (key.as_str().to_owned(), Some(emblem_testkit::PNG_1X1.len()))
+        );
+        assert_eq!(*seen.lock().unwrap(), ["/icon.png"]);
+    }
+
+    #[test]
+    fn an_undeclared_url_is_never_asked_and_a_site_that_failed_is_not_asked_again() {
+        let (port, seen) = serve();
+        let (mut b, rx) = bridge();
+        let key = IconKey::of(&url(port, "/")).unwrap();
+        // R2: not declared, so refused before any connection; the answer is "no icon".
+        b.fetch_icon(
+            key.clone(),
+            url(port, "/icon.png"),
+            vec![url(port, "/other.png")],
+        );
+        assert_eq!(next(&rx), (key.as_str().to_owned(), None));
+        assert!(seen.lock().unwrap().is_empty());
+        // The site gave nothing this run: not asked again.
+        let icon = url(port, "/icon.png");
+        b.fetch_icon(key, icon.clone(), vec![icon]);
+        assert!(rx.recv_timeout(Duration::from_millis(500)).is_err());
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn what_is_not_an_icon_is_none() {
+        let (port, _seen) = serve();
+        let (mut b, rx) = bridge();
+        for (n, path) in ["/page.html", "/missing.ico"].iter().enumerate() {
+            let site = SiteUrl::parse(&format!("http://site{n}.test/")).unwrap();
+            let key = IconKey::of(&site).unwrap();
+            let u = url(port, path);
+            b.fetch_icon(key.clone(), u.clone(), vec![u]);
+            assert_eq!(next(&rx), (key.as_str().to_owned(), None), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_site_in_flight_is_asked_once() {
+        let (mut b, _rx) = bridge();
+        let key = IconKey::of(&SiteUrl::parse("http://a.test/").unwrap()).unwrap();
+        // A request for the site is in flight (as if the worker had it): another is dropped.
+        {
+            let mut shared = b.shared.lock().unwrap();
+            shared.in_flight.insert(999, key.clone());
+        }
+        let u = SiteUrl::parse("http://a.test/favicon.ico").unwrap();
+        b.fetch_icon(key, u.clone(), vec![u]);
+        assert_eq!(b.shared.lock().unwrap().in_flight.len(), 1);
+        assert_eq!(b.next_id, 0);
+    }
+}

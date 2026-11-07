@@ -10,9 +10,12 @@
 //! `EvalResult`, `ScreenshotDone` and `TimerFired` by reply id, and matches `LoadFinished(tab)`
 //! against the pendings that hold `Wait::Loaded(tab)`.
 //!
-//! A reply that waits on a tab (`Loaded(tab)`, `Eval(tab)`) cannot outlive it: when the tab is
-//! closed (`Event::TabClosed`) the engine fails the reply with `NotFound`, and when its page
-//! crashes (`WebEvent::ContentCrashed`) with `WebEngine`, so no wait is left pending for ever.
+//! A reply that waits on a tab (`Loaded(tab)`, `Eval(tab)`) cannot outlive it or its page: when
+//! the tab is closed (`Event::TabClosed`) the engine fails the reply with `NotFound`, when its page
+//! crashes (`WebEvent::ContentCrashed`) with `WebEngine`, and when the tab becomes an internal
+//! page (`Event::TabLife` to `Life::Internal`) with `Unavailable`, so no wait is left pending for
+//! ever. An effect for such a reply that the engine refuses for an internal page (its error
+//! starts with `INTERNAL_PAGE_REFUSED`) fails the reply at once, like any refused effect.
 
 use emblem_primitives::{ReplyId, TabId};
 
@@ -33,8 +36,9 @@ pub enum Wait {
     /// `WebEvent::LoadFinished` of this tab.
     Loaded(TabId),
     /// `WebEvent::EvalResult` (or `ScreenshotDone`) carrying the reply's id; the tab is the one
-    /// whose page runs the script or is photographed. Closing that tab or a crash of its page
-    /// fails the reply (the page will never answer).
+    /// whose page runs the script or is photographed. Closing that tab, a crash of its page, or
+    /// the tab becoming an internal page fails the reply (the page will never answer); so does
+    /// the engine refusing the `Eval` or `Screenshot` (`INTERNAL_PAGE_REFUSED`).
     Eval(TabId),
     /// `WebEvent::TimerFired` carrying the reply's id, after the `Effect::Timer` delay.
     Timer,

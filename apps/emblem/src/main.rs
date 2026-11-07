@@ -9,11 +9,12 @@
 //! 4. `Store::open`, then our pid in `<profile>/emblem.pid` (removed on a clean quit). Another
 //!    Emblem on this world holds the store's lock (`StoreError::Locked`): bring the process its
 //!    pid file names to the front (`activate_pid`) and exit 0. Any other failure exits 1;
-//! 5. settings, session and history; a part that cannot be read is logged and starts at its
-//!    defaults. A session or settings the store failed to read (an error, not a record it set
+//! 5. settings, session, history and site icons; a part that cannot be read is logged and starts
+//!    at its defaults. A session or settings the store failed to read (an error, not a record it set
 //!    aside) is read-only for the run: `AppHost` drops its records, so the stored one survives;
 //! 6. the `BrowserState`, with `world_is_test` and `kill_for_test` from the web engine, and in a
-//!    test world the extra Shield domains of `EMBLEM_TEST_SHIELD_EXTRA` (`cargo xtask bench`);
+//!    test world the extra Shield domains of `EMBLEM_TEST_SHIELD_EXTRA` (`cargo xtask bench`); the
+//!    network bridge (`net`, R2), whose answers join WebKit's events in one queue;
 //! 7. the `Engine`, over `cmds::all()` and the system clock;
 //! 8. `shield.install`, then 9. `session.restore` (one blank tab when there is no session);
 //! 10. the menus and keys; 11. the memory-pressure source; 12. `tabs.tick` every 30 s;
@@ -22,6 +23,7 @@
 //! and then the window (`ui::window`).
 
 mod app;
+mod net;
 mod script;
 mod timers;
 mod ui;
@@ -123,6 +125,7 @@ fn start(world: &World, profile: Profile, cx: &mut App) -> Result<(), String> {
         settings,
         session,
         history,
+        icons,
         read_only,
     } = profile;
 
@@ -130,8 +133,14 @@ fn start(world: &World, profile: Profile, cx: &mut App) -> Result<(), String> {
     let script_on = script::allowed(world, settings.script_socket);
     let profile_dir = dir.clone();
 
-    // WebKit's events are queued here and handed to the engine by the browser's task.
+    // WebKit's events are queued here and handed to the engine by the browser's task. The network
+    // bridge's answers (from its own threads) join the same queue.
     let (events_in, events_out) = futures::channel::mpsc::unbounded::<WebEvent>();
+    let net_events = events_in.clone();
+    let net = net::NetBridge::spawn(move |e| {
+        // Err only once the browser (the receiver) is gone, at shutdown.
+        let _gone = net_events.unbounded_send(e);
+    });
     let sink: EventSink = Box::new(move |e| {
         // Err only once the browser (the receiver) is gone, at shutdown.
         let _gone = events_in.unbounded_send(e);
@@ -143,6 +152,7 @@ fn start(world: &World, profile: Profile, cx: &mut App) -> Result<(), String> {
     let state = BrowserState {
         settings,
         history,
+        icons,
         world_is_test: world.is_test(),
         kill_for_test: caps.kill_for_test,
         shield_test_extra: test_shield_extra(world),
@@ -151,7 +161,7 @@ fn start(world: &World, profile: Profile, cx: &mut App) -> Result<(), String> {
     let registry = Registry::build(cmds::all()).map_err(|e| e.to_string())?;
     let engine = Engine::new(registry, state, Arc::new(SystemClock));
     let host = AppHost::new(wiring::spawn_writer(store), pid_file, read_only);
-    let browser = cx.new(|cx| Browser::new(engine, AppWeb::new(wk), host, events_out, cx));
+    let browser = cx.new(|cx| Browser::new(engine, AppWeb::new(wk), host, net, events_out, cx));
 
     // 8, 9.
     app::with_browser(&browser, cx, |b, cx| {

@@ -6,6 +6,7 @@
 //! | `session`    | `current`                    | the session document                   |
 //! | `visits`     | the page (`History::key`)    | the history `Entry`                    |
 //! | `settings`   | `current`                    | the `Settings`                         |
+//! | `icons`      | the site (`IconKey`)         | `{png, at}`: the PNG in base64, millis |
 //! | `quarantine` | `<kind>.unreadable-<millis>` | the bytes of a record we could not use |
 //!
 //! Text keys and JSON values keep a profile readable with a dump helper and let a newer Emblem
@@ -23,6 +24,8 @@ pub(crate) type Table = TableDefinition<'static, &'static str, &'static [u8]>;
 pub(crate) const SESSION: Table = TableDefinition::new("session");
 /// The history: one row per page.
 pub(crate) const VISITS: Table = TableDefinition::new("visits");
+/// The site icons: one row per site.
+pub(crate) const ICONS: Table = TableDefinition::new("icons");
 /// The settings: one row, `CURRENT`.
 pub(crate) const SETTINGS: Table = TableDefinition::new("settings");
 /// Records that could not be read, set aside whole (see `quarantine`).
@@ -32,4 +35,4 @@ pub(crate) const QUARANTINE: Table = TableDefinition::new("quarantine");
 pub(crate) const CURRENT: &str = "current";
 
 /// Every table, so `Store::open` can create them all and a read never meets a missing one.
-pub(crate) const ALL: [Table; 4] = [SESSION, VISITS, SETTINGS, QUARANTINE];
+pub(crate) const ALL: [Table; 5] = [SESSION, VISITS, SETTINGS, ICONS, QUARANTINE];

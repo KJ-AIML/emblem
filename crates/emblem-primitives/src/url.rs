@@ -91,6 +91,30 @@ impl SiteUrl {
     pub fn host_str(&self) -> Option<&str> {
         self.0.host_str()
     }
+
+    /// The scheme, lower case (`https`, `about`, `emblem`).
+    pub fn scheme(&self) -> &str {
+        self.0.scheme()
+    }
+
+    /// The port: the one written in the URL, else the scheme's default (443 for `https`, 80 for
+    /// `http`); `None` for a scheme that has no default and a URL that names none.
+    pub fn port_or_known_default(&self) -> Option<u16> {
+        self.0.port_or_known_default()
+    }
+
+    /// Does the URL carry a user name or a password?
+    pub fn has_credentials(&self) -> bool {
+        !self.0.username().is_empty() || self.0.password().is_some()
+    }
+
+    /// `reference` read against this URL, as a link on this page would be (`/favicon.ico` on
+    /// `https://a.com/x/y` is `https://a.com/favicon.ico`); `None` when the result is not a
+    /// `SiteUrl` (not a URL, or a scheme off the allow-list).
+    pub fn join(&self, reference: &str) -> Option<SiteUrl> {
+        let joined = self.0.join(reference).ok()?;
+        SiteUrl::parse(joined.as_str()).ok()
+    }
 }
 
 /// Checks the host of an `emblem:` URL (see `SiteUrl::parse`) and puts it in lower case. The
@@ -191,6 +215,24 @@ mod tests {
             SiteUrl::parse("  JaVaScRiPt:alert(1)"),
             Err(UrlError::SchemeNotAllowed(_))
         ));
+    }
+
+    #[test]
+    fn scheme_port_credentials_and_join() {
+        let u = SiteUrl::parse("HTTPS://u:p@Example.com/a/b").unwrap();
+        assert_eq!(u.scheme(), "https");
+        assert_eq!(u.port_or_known_default(), Some(443));
+        assert!(u.has_credentials());
+        let plain = SiteUrl::parse("http://example.com:8080/").unwrap();
+        assert_eq!(plain.port_or_known_default(), Some(8080));
+        assert!(!plain.has_credentials());
+        assert_eq!(
+            plain.join("/favicon.ico").map(|j| j.as_str().to_owned()),
+            Some("http://example.com:8080/favicon.ico".to_owned())
+        );
+        assert_eq!(plain.join("javascript:alert(1)"), None);
+        let blank = SiteUrl::parse("about:blank").unwrap();
+        assert_eq!(blank.port_or_known_default(), None);
     }
 
     #[test]

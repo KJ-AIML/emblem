@@ -12,14 +12,14 @@ use std::sync::Arc;
 
 use emblem_blueprint::{SearchEngine, Settings};
 use emblem_domain::shield::{content_rules_hash, rule_list_id};
-use emblem_domain::{BrowserState, Life, Tab, TabOrigin};
+use emblem_domain::{BrowserState, IconKey, IconLink, Life, Tab, TabOrigin};
 use emblem_engine::{
     Call, Effect, Engine, EngineError, Expect, INTERNAL_PAGE_REFUSED, Kind, Outcome, Registry,
     Surface, WebError, WebEvent, cmds,
 };
 use emblem_primitives::{ErrorCode, Millis, ReplyId, SiteUrl, TabId};
 use emblem_store::Record;
-use emblem_testkit::{FakeClock, FakeHost, FakeWeb};
+use emblem_testkit::{FakeClock, FakeHost, FakeWeb, png_1x1};
 use serde_json::{Value, json};
 
 type Res<T> = Result<T, Box<dyn Error>>;
@@ -3591,5 +3591,199 @@ fn waits_end_when_a_tab_becomes_an_internal_page() -> Res<()> {
             "{reply:?}"
         );
     }
+    Ok(())
+}
+
+// ---- site icons (P3 Task 2, R2, R4) -------------------------------------------------------------
+
+fn is_fetch(e: &Effect) -> bool {
+    matches!(e, Effect::FetchIcon { .. })
+}
+
+/// The `FetchIcon` effects the web side got, as `(key, url, declared)` text.
+fn fetches(w: &World) -> Vec<(String, String, Vec<String>)> {
+    w.web
+        .applied
+        .iter()
+        .filter_map(|e| match e {
+            Effect::FetchIcon { key, url, declared } => Some((
+                key.as_str().to_owned(),
+                url.as_str().to_owned(),
+                declared.iter().map(|d| d.as_str().to_owned()).collect(),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+fn icon_key(page: &str) -> Res<IconKey> {
+    Ok(IconKey::of(&url(page)?).ok_or("no icon key")?)
+}
+
+fn icon_records(w: &World) -> Vec<String> {
+    w.host
+        .persisted
+        .iter()
+        .filter_map(|r| match r {
+            Record::Icon { site, .. } => Some(site.as_str().to_owned()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The page of `tab` committed `page` and finished loading, and its collector found `links`.
+fn loaded_with_icons(w: &mut World, tab: TabId, page: &str, links: Vec<IconLink>) -> Res<()> {
+    w.web_event(WebEvent::Committed {
+        tab,
+        url: url(page)?,
+    })?;
+    w.web_event(WebEvent::LoadFinished { tab })?;
+    w.web_event(WebEvent::IconLinks { tab, links })?;
+    Ok(())
+}
+
+#[test]
+fn private_tab_never_fetches_icons() -> Res<()> {
+    let mut w = World::new()?;
+    let private = w.open(json!({ "url": "https://secret.test/", "private": true }))?;
+    let declared = vec![IconLink::new(url("https://secret.test/i.png")?, "icon")];
+    loaded_with_icons(&mut w, private, "https://secret.test/", declared.clone())?;
+    assert_eq!(w.count(is_fetch), 0);
+
+    // An icon for that site that comes anyway (another tab asked for it, and has gone) is not
+    // kept for the private tab: not on disk, not in memory.
+    let png = png_1x1().ok_or("no png")?;
+    w.web_event(WebEvent::IconFetched {
+        key: icon_key("https://secret.test/")?,
+        png: Some(png),
+    })?;
+    assert!(w.state().icons.is_empty());
+    assert!(icon_records(&w).is_empty());
+
+    // A normal tab on the same site does fetch: the page's own link, with the page's declared
+    // links and its `/favicon.ico` as what it may fetch (R2).
+    let normal = w.open(json!({ "url": "https://secret.test/" }))?;
+    loaded_with_icons(&mut w, normal, "https://secret.test/", declared)?;
+    assert_eq!(
+        fetches(&w),
+        [(
+            "https://secret.test:443".to_owned(),
+            "https://secret.test/i.png".to_owned(),
+            vec![
+                "https://secret.test/i.png".to_owned(),
+                "https://secret.test/favicon.ico".to_owned()
+            ]
+        )]
+    );
+    Ok(())
+}
+
+#[test]
+fn window_probe_reports_icons() -> Res<()> {
+    let mut w = World::test_world()?;
+    let a = w.script("tab.new", json!({ "url": "https://a.test/" }))?;
+    let a: TabId = serde_json::from_value(a["id"].clone())?;
+    let b = w.open(json!({ "url": "http://b.test:8080/" }))?;
+    let icon_of = |w: &mut World, tab: TabId| -> Res<Value> {
+        let probe = w.script("window.probe", json!({}))?;
+        let tabs = probe["tabs"].as_array().ok_or("no tabs")?;
+        let t = tabs
+            .iter()
+            .find(|t| t["id"] == json!(tab.0))
+            .ok_or("tab not in the probe")?;
+        Ok(t["icon"].clone())
+    };
+    assert_eq!(icon_of(&mut w, a)?, json!(false));
+    assert_eq!(icon_of(&mut w, b)?, json!(false));
+
+    // The bench tab's page declares nothing: its `/favicon.ico` is fetched, and it arrives.
+    loaded_with_icons(&mut w, a, "https://a.test/", Vec::new())?;
+    assert_eq!(
+        fetches(&w),
+        [(
+            "https://a.test:443".to_owned(),
+            "https://a.test/favicon.ico".to_owned(),
+            vec!["https://a.test/favicon.ico".to_owned()]
+        )]
+    );
+    w.web_event(WebEvent::IconFetched {
+        key: icon_key("https://a.test/")?,
+        png: png_1x1(),
+    })?;
+    assert_eq!(icon_of(&mut w, a)?, json!(true));
+    assert_eq!(icon_of(&mut w, b)?, json!(false));
+
+    // A fetch that found nothing keeps nothing.
+    loaded_with_icons(&mut w, b, "http://b.test:8080/", Vec::new())?;
+    w.web_event(WebEvent::IconFetched {
+        key: icon_key("http://b.test:8080/")?,
+        png: None,
+    })?;
+    assert_eq!(icon_of(&mut w, b)?, json!(false));
+    Ok(())
+}
+
+#[test]
+fn bench_tab_icon_not_persisted() -> Res<()> {
+    let mut w = World::new()?;
+    let bench = w.script("tab.new", json!({ "url": "https://bench.test/" }))?;
+    let bench: TabId = serde_json::from_value(bench["id"].clone())?;
+    assert_eq!(w.tab(bench)?.origin, TabOrigin::Bench);
+    loaded_with_icons(&mut w, bench, "https://bench.test/", Vec::new())?;
+    assert_eq!(w.count(is_fetch), 1);
+    w.web_event(WebEvent::IconFetched {
+        key: icon_key("https://bench.test/")?,
+        png: png_1x1(),
+    })?;
+    // In memory for this run (the tab row and the probe show it), never on disk (R4).
+    assert!(
+        w.state()
+            .icons
+            .contains_key(&icon_key("https://bench.test/")?)
+    );
+    assert!(icon_records(&w).is_empty());
+
+    // A known site is not fetched again, from any tab.
+    loaded_with_icons(&mut w, bench, "https://bench.test/other", Vec::new())?;
+    assert_eq!(w.count(is_fetch), 1);
+
+    // A normal tab's icon is written.
+    let normal = w.open(json!({ "url": "https://normal.test/" }))?;
+    loaded_with_icons(&mut w, normal, "https://normal.test/", Vec::new())?;
+    assert_eq!(w.count(is_fetch), 2);
+    w.web_event(WebEvent::IconFetched {
+        key: icon_key("https://normal.test/")?,
+        png: png_1x1(),
+    })?;
+    assert_eq!(icon_records(&w), ["https://normal.test:443"]);
+    Ok(())
+}
+
+#[test]
+fn icon_links_of_an_internal_or_unknown_tab_fetch_nothing() -> Res<()> {
+    let mut w = World::new()?;
+    let h = open_page(&mut w, "history")?;
+    let links = vec![IconLink::new(url("https://a.test/i.png")?, "icon")];
+    w.web_event(WebEvent::IconLinks {
+        tab: h,
+        links: links.clone(),
+    })?;
+    w.web_event(WebEvent::IconLinks {
+        tab: TabId(99),
+        links,
+    })?;
+    // A blank tab has no site.
+    let blank = w.open(json!({}))?;
+    w.web_event(WebEvent::IconLinks {
+        tab: blank,
+        links: Vec::new(),
+    })?;
+    assert_eq!(w.count(is_fetch), 0);
+    // An icon nobody's tab is on is dropped.
+    w.web_event(WebEvent::IconFetched {
+        key: icon_key("https://nobody.test/")?,
+        png: png_1x1(),
+    })?;
+    assert!(w.state().icons.is_empty());
     Ok(())
 }

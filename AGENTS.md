@@ -21,11 +21,12 @@ crates/
   L4 emblem-engine      Command trait, Registry, Engine::execute, surfaces, ports (traits only)
   L5 emblem-sys-mac     NSView hosting in GPUI windows, overlays, memory pressure, keychain   (unsafe allowed)
   L5 emblem-web-wk      WebEngine for macOS: WKWebView, rule lists, user scripts              (unsafe allowed)
+  L5 emblem-net         the only crate that opens a connection: Purpose + host rule (R2), NetWorker
   T  emblem-testkit     fake engine, fake clock, fake vault, panic hunt (dev-dependency only)
 apps/  emblem (GPUI app: views only, every action is Engine::execute)   emblem-bench (script-socket CLI)
 xtask/ verify gates     docs/decisions/ ADRs     log/devlog/ work log     spikes/ (standalone, not in the workspace)
 ```
-A crate may use only the crates above it; L5 crates never depend on each other. `redb` is for emblem-store; `gpui` for apps/emblem and emblem-sys-mac; `objc2*` for emblem-sys-mac and emblem-web-wk; HTTP clients for emblem-net only (P3). L0-L2 use no `tokio`, `std::fs`/`net`/`process`/`thread`, `SystemTime`/`Instant`, `redb`, `gpui` or `objc2`.
+A crate may use only the crates above it; L5 crates never depend on each other. `redb` is for emblem-store; `gpui` for apps/emblem and emblem-sys-mac; `objc2*` for emblem-sys-mac and emblem-web-wk; HTTP clients and TLS stacks (`ureq`, `rustls*`, `native-tls`, ...) for emblem-net only. L0-L2 use no `tokio`, `std::fs`/`net`/`process`/`thread`, `SystemTime`/`Instant`, `redb`, `gpui` or `objc2`.
 
 ## 3. Golden rules (ADR-001 section 4)
 - **R1 Memory has a budget:** every tab is in exactly one `Lifecycle` state; only `emblem-engine` creates web views, and only for Active/Background tabs.

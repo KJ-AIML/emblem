@@ -127,6 +127,8 @@ struct Pending {
     settings: Option<Persisted<Record>>,
     /// The latest record of each page, by `History::key`.
     visits: BTreeMap<String, Persisted<Record>>,
+    /// The latest icon of each site, by its key.
+    icons: BTreeMap<String, Persisted<Record>>,
 }
 
 impl Pending {
@@ -138,6 +140,10 @@ impl Pending {
                 let key = key.clone();
                 self.visits.insert(key, record);
             }
+            Record::Icon { site, .. } => {
+                let key = site.as_str().to_owned();
+                self.icons.insert(key, record);
+            }
         }
     }
 
@@ -146,10 +152,14 @@ impl Pending {
             .iter()
             .chain(self.settings.iter())
             .chain(self.visits.values())
+            .chain(self.icons.values())
     }
 
     fn is_empty(&self) -> bool {
-        self.session.is_none() && self.settings.is_none() && self.visits.is_empty()
+        self.session.is_none()
+            && self.settings.is_none()
+            && self.visits.is_empty()
+            && self.icons.is_empty()
     }
 
     fn clear(&mut self) {

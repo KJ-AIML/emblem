@@ -44,6 +44,7 @@ pub const TABLE: &[(&str, Class)] = &[
     ("emblem-engine", Class::Layer(4)),
     ("emblem-sys-mac", Class::Layer(5)),
     ("emblem-web-wk", Class::Layer(5)),
+    ("emblem-net", Class::Layer(5)),
     ("emblem-testkit", Class::Testkit),
     ("emblem", Class::Binary),
     ("emblem-bench", Class::Binary),
@@ -55,14 +56,8 @@ pub const TABLE: &[(&str, Class)] = &[
 /// layers" rule already covers it.
 const SIBLING_FREE_LAYER: u8 = 5;
 
-/// Crates the plan names but that do not exist yet. They may appear in `RESTRICTED` allow-lists
-/// before they are in `TABLE` (the test `restricted_rows_name_registered_crates` knows them); the
-/// commit that creates one moves it into `TABLE`.
-#[cfg(test)]
-const PLANNED: &[(&str, &str)] = &[(
-    "emblem-net",
-    "P3: the only crate that opens connections (R2)",
-)];
+/// The reason of every HTTP-client and TLS row.
+const NET_ONLY: &str = "only emblem-net opens a connection, and every request names a purpose (R2). Send it through emblem-net (an app-owned NetWorker), never a client of your own.";
 
 /// Who may depend on a restricted crate: `(dependency, allowed crates, reason)`. A dependency
 /// name ending in `*` is a prefix (`objc2*` covers `objc2-foundation`). The rule holds for every
@@ -83,37 +78,20 @@ pub const RESTRICTED: &[(&str, &[&str], &str)] = &[
         &["emblem-sys-mac", "emblem-web-wk"],
         "the Objective-C bindings are unsafe territory: only the two unsafe crates use them (ADR-002, R8).",
     ),
-    (
-        "reqwest",
-        &["emblem-net"],
-        "only emblem-net opens a connection, and every request names a purpose (R2). That crate does not exist yet (P3).",
-    ),
-    (
-        "hyper",
-        &["emblem-net"],
-        "only emblem-net opens a connection, and every request names a purpose (R2). That crate does not exist yet (P3).",
-    ),
-    (
-        "ureq",
-        &["emblem-net"],
-        "only emblem-net opens a connection, and every request names a purpose (R2). That crate does not exist yet (P3).",
-    ),
-    (
-        "isahc",
-        &["emblem-net"],
-        "only emblem-net opens a connection, and every request names a purpose (R2). That crate does not exist yet (P3).",
-    ),
-    (
-        "curl",
-        &["emblem-net"],
-        "only emblem-net opens a connection, and every request names a purpose (R2). That crate does not exist yet (P3).",
-    ),
+    ("reqwest", &["emblem-net"], NET_ONLY),
+    ("hyper", &["emblem-net"], NET_ONLY),
+    ("ureq", &["emblem-net"], NET_ONLY),
+    ("isahc", &["emblem-net"], NET_ONLY),
+    ("curl", &["emblem-net"], NET_ONLY),
+    ("rustls*", &["emblem-net"], NET_ONLY),
+    ("native-tls", &["emblem-net"], NET_ONLY),
     (
         "tokio",
         &[
             "emblem-engine",
             "emblem-sys-mac",
             "emblem-web-wk",
+            "emblem-net",
             "emblem-testkit",
             "emblem",
             "emblem-bench",
@@ -420,6 +398,10 @@ mod tests {
                     ("objc2-web-kit", Normal, false),
                 ],
             ),
+            c(
+                "emblem-net",
+                &[("emblem-primitives", Normal, true), ("ureq", Normal, false)],
+            ),
             c("emblem-testkit", &[("emblem-engine", Normal, true)]),
             c(
                 "emblem",
@@ -427,6 +409,7 @@ mod tests {
                     ("emblem-engine", Normal, true),
                     ("emblem-sys-mac", Normal, true),
                     ("emblem-web-wk", Normal, true),
+                    ("emblem-net", Normal, true),
                     ("gpui", Normal, false),
                 ],
             ),
@@ -449,6 +432,7 @@ mod tests {
                 ("emblem-engine", Layer(4)),
                 ("emblem-sys-mac", Layer(5)),
                 ("emblem-web-wk", Layer(5)),
+                ("emblem-net", Layer(5)),
                 ("emblem-testkit", Testkit),
                 ("emblem", Binary),
                 ("emblem-bench", Binary),
@@ -613,13 +597,23 @@ mod tests {
         }
     }
 
-    /// `emblem-net` does not exist yet (P3), so an HTTP client is allowed nowhere. `xtask` is
-    /// exempt.
+    /// R2: an HTTP client (and the TLS stacks under one) is allowed in `emblem-net` only.
+    /// `xtask` is exempt.
     #[test]
-    fn layers_rejects_reqwest_anywhere() {
-        for dep in ["reqwest", "hyper", "ureq", "isahc", "curl"] {
+    fn layers_rejects_ureq_outside_net() {
+        for dep in [
+            "ureq",
+            "reqwest",
+            "hyper",
+            "isahc",
+            "curl",
+            "rustls",
+            "rustls-platform-verifier",
+            "native-tls",
+        ] {
             for k in [
                 "emblem-primitives",
+                "emblem-domain",
                 "emblem-store",
                 "emblem-engine",
                 "emblem-sys-mac",
@@ -630,15 +624,41 @@ mod tests {
             ] {
                 let v = check(&model(vec![c(k, &[(dep, Normal, false)])]));
                 assert!(
-                    matches!(&v[..], [Violation::Restricted { dep: d, .. }] if d == dep),
+                    matches!(&v[..], [Violation::Restricted { dep: d, allowed, .. }] if d == dep && *allowed == ["emblem-net"]),
                     "{k} -> {dep}: {v:?}"
                 );
+                // A dev-dependency counts too.
+                let v = check(&model(vec![c(k, &[(dep, Dev, false)])]));
+                assert!(
+                    matches!(&v[..], [Violation::Restricted { .. }]),
+                    "{k} -> {dep} (dev): {v:?}"
+                );
             }
+            assert!(
+                check(&model(vec![c("emblem-net", &[(dep, Normal, false)])])).is_empty(),
+                "emblem-net -> {dep}"
+            );
             assert!(
                 check(&model(vec![c("xtask", &[(dep, Normal, false)])])).is_empty(),
                 "xtask -> {dep}"
             );
         }
+        // emblem-net is an L5 crate like the others: no sibling, nothing above it.
+        let v = check(&model(vec![c(
+            "emblem-net",
+            &[("emblem-web-wk", Normal, true)],
+        )]));
+        assert!(matches!(&v[..], [Violation::L5Sibling { .. }]), "{v:?}");
+        let v = check(&model(vec![c(
+            "emblem-engine",
+            &[("emblem-net", Normal, true)],
+        )]));
+        assert!(
+            matches!(&v[..], [Violation::Upward { from: 4, to: 5, .. }]),
+            "{v:?}"
+        );
+        let s = render(&check(&model(vec![c("emblem", &[("ureq", Normal, false)])]))[0]);
+        assert!(s.contains("emblem-net") && s.contains("R2"), "{s}");
     }
 
     #[test]
@@ -685,10 +705,7 @@ mod tests {
         for (dep, allowed, reason) in RESTRICTED {
             assert!(!reason.is_empty(), "{dep}: a row needs a reason");
             for k in *allowed {
-                assert!(
-                    classify(k).is_some() || PLANNED.iter().any(|(p, _)| p == k),
-                    "{dep}: `{k}` is neither in TABLE nor in PLANNED"
-                );
+                assert!(classify(k).is_some(), "{dep}: `{k}` is not in TABLE");
             }
         }
     }

@@ -20,6 +20,7 @@ emblem-engine = { path = "crates/emblem-engine" }
 emblem-testkit = { path = "crates/emblem-testkit" }
 emblem-sys-mac = { path = "crates/emblem-sys-mac" }
 emblem-web-wk = { path = "crates/emblem-web-wk" }
+emblem-net = { path = "crates/emblem-net" }
 
 # external
 # Restricted dependencies (checked by `cargo xtask verify`, gate `layers`):
@@ -33,6 +34,11 @@ url = "2"
 serde_json = "1"
 # Params errors that name the field (`a.b[0]`): emblem-engine `spec::check_params`.
 serde_path_to_error = "0.1"
+# Site icons (emblem-domain `icons`): decode a fetched PNG or ICO from memory and turn an ICO into
+# a PNG. Pure Rust, no I/O; PNG and ICO only. Already in the tree through GPUI.
+image = { version = "0.25", default-features = false, features = ["png", "ico"] }
+# Site icons travel and are stored as base64 text (emblem-domain `icons::Png`). Already in the tree.
+base64 = "0.22"
 # Public suffix list, compiled in (pure Rust, no I/O): the address field asks it whether a typed
 # word ends in a real suffix (emblem-domain `address::interpret`).
 psl = "2"
@@ -70,6 +76,10 @@ libc = "0.2"
 # The app's main-thread queue of web events (`futures::channel::mpsc::unbounded`), awaited by a GPUI
 # task: no polling. apps/emblem only; already in the tree through GPUI.
 futures = { version = "0.3", default-features = false, features = ["std"] }
+# HTTP client: emblem-net only (gate `layers`, R2). Blocking (no async runtime), on emblem-net's own
+# worker threads. TLS is the system's (Security.framework, through `native-tls`) with the system's
+# trust store; no bundled root list, no cookies (the `cookies` feature is off), no gzip.
+ureq = { version = "3.5", default-features = false, features = ["native-tls-no-default"] }
 # The script socket's peer check (`getpeereid`, `getuid`) without `unsafe`: apps/emblem only
 # (R9, ADR-001 F13). `socket` + `user` are the two features `getpeereid` needs.
 nix = { version = "0.31", default-features = false, features = ["socket", "user"] }

@@ -238,9 +238,11 @@ impl Engine {
     /// What the ports got wrong during the latest `execute` or `on_web_event`, in the order it
     /// happened: an `ErrorCode::WebEngine` error for each effect the web engine refused, an
     /// `ErrorCode::Internal` one for each panic in `WebEngine::apply`, `Host::persist` or
-    /// `Host::reply` (committed, port failed: see the module docs). It is cleared at the start of
-    /// each of those calls, so it holds one call's errors; a call that failed before it got to
-    /// the ports leaves it empty.
+    /// `Host::reply` (committed, port failed: see the module docs), and an `ErrorCode::Internal`
+    /// one whose message starts with `INTERNAL_PAGE_REFUSED` for each effect the engine itself
+    /// refused because it would give an internal page a web view (a bug in a command; the test
+    /// harness fails on it). It is cleared at the start of each of those calls, so it holds one
+    /// call's errors; a call that failed before it got to the ports leaves it empty.
     ///
     /// The workspace has no logging crate, so the app reads this after each call and logs it.
     pub fn last_effect_errors(&self) -> &[EngineError] {
@@ -267,7 +269,9 @@ impl Engine {
     }
 
     /// The state changes first, then the store hears of it: the record is built from the state
-    /// after the event (`Persisted::from_event`). A tab that is closed takes its waits with it.
+    /// after the event (`Persisted::from_event`). A tab that is closed takes its waits with it
+    /// (`NotFound`), and so does a tab that became an internal page (`TabLife Internal`:
+    /// `Unavailable`, "the tab is an internal page now").
     fn apply_event(&mut self, e: &Event, host: &mut dyn Host) {
         self.state.apply(e);
         if let Some(record) = Persisted::from_event(e, &self.state)
@@ -339,14 +343,9 @@ impl Engine {
         }
     }
 
-    /// A `RestoreView` that did not happen leaves its tab `Sleeping`, with no view. When that tab
-    /// is the selected one it would sit on screen with nothing in it, so it loads its URL in a
-    /// fresh view instead (`CreateView`, which `run_effect` handles like any other: the surface
-    /// becomes `Event::TabLife`, so the state and the web engine still agree). Only once: a
-    /// refused `CreateView` is reported and the tab stays asleep.
-    /// `Some` (an `Internal` error) for an effect that would make, restore or drive a web view
-    /// for an internal page: a tab that is `Life::Internal` or whose URL is `emblem://…`, or a
-    /// load of an `emblem://` URL.
+    /// `Some` (an `Internal` error whose message starts with `INTERNAL_PAGE_REFUSED`) for an
+    /// effect that would make, restore or drive a web view for an internal page: a tab that is
+    /// `Life::Internal` or whose URL is `emblem://…`, or a load of an `emblem://` URL.
     fn refused_for_internal(&self, effect: &Effect) -> Option<EngineError> {
         let (tab, url) = match effect {
             Effect::CreateView { tab, url, .. } => (*tab, url.as_ref()),
@@ -371,6 +370,11 @@ impl Engine {
         })
     }
 
+    /// A `RestoreView` that did not happen leaves its tab `Sleeping`, with no view. When that tab
+    /// is the selected one it would sit on screen with nothing in it, so it loads its URL in a
+    /// fresh view instead (`CreateView`, which `run_effect` handles like any other: the surface
+    /// becomes `Event::TabLife`, so the state and the web engine still agree). Only once: a
+    /// refused `CreateView` is reported and the tab stays asleep.
     fn restore_refused(&mut self, effect: &Effect, web: &mut dyn WebEngine, host: &mut dyn Host) {
         let Effect::RestoreView { tab } = effect else {
             return;
@@ -494,7 +498,10 @@ impl Engine {
             WebEvent::ContentCrashed { tab } => {
                 self.fail_waits_of(*tab, ErrorCode::WebEngine, "page crashed", host);
             }
-            WebEvent::Committed { .. } | WebEvent::Title { .. } => {}
+            WebEvent::Committed { .. }
+            | WebEvent::Title { .. }
+            | WebEvent::IconLinks { .. }
+            | WebEvent::IconFetched { .. } => {}
         }
     }
 

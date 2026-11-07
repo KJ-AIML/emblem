@@ -5,7 +5,7 @@
 //! |----------------------------------------------------|--------------------------------------|
 //! | `webView:didCommitNavigation:`                     | `Committed {url}` (+ `Title`)        |
 //! | `title` (KVO), and read again at `didFinish`       | `Title` (only when it changed)       |
-//! | `webView:didFinishNavigation:`                     | `LoadFinished`                       |
+//! | `webView:didFinishNavigation:`                     | `LoadFinished`, then `IconLinks` (`collect`; not for a private view) |
 //! | `webView:didFail(Provisional)Navigation:withError:`| `LoadFinished`, or nothing (below)   |
 //! | `_webView:navigation:didSameDocumentNavigation:`   | `LoadFinished` for a load we started |
 //! | `webViewWebContentProcessDidTerminate:`            | `ContentCrashed`                     |
@@ -42,7 +42,7 @@ use objc2_foundation::{
 };
 use objc2_web_kit::{WKFrameInfo, WKNavigation, WKNavigationDelegate, WKUIDelegate, WKWebView};
 
-use crate::{dialog, wk};
+use crate::{collect, dialog, eval, wk};
 
 /// The key path observed for titles.
 const TITLE: &str = "title";
@@ -172,6 +172,9 @@ pub(crate) struct Ivars {
     /// The content process died and no page has committed since: WebKit clears the title then,
     /// which is not the page's doing, so it is not reported (the tab keeps its title).
     crashed: Cell<bool>,
+    /// Run the icon-link collector when a page has loaded (`collect`): every view but a private
+    /// tab's.
+    icons: bool,
 }
 
 define_class!(
@@ -222,6 +225,10 @@ define_class!(
             wk::guard(|| {
                 self.title_of(web);
                 self.ended(nav, false);
+                if self.ivars().icons {
+                    let world = eval::isolated_world(self.mtm());
+                    collect::icon_links(web, &world, self.ivars().tab, self.ivars().events.clone());
+                }
             });
         }
 
@@ -345,7 +352,14 @@ define_class!(
 );
 
 impl Delegate {
-    pub(crate) fn new(mtm: MainThreadMarker, tab: TabId, events: crate::Events) -> Retained<Self> {
+    /// The delegate of `tab`'s view; `icons` runs the icon-link collector after each load (off
+    /// for a private tab).
+    pub(crate) fn new(
+        mtm: MainThreadMarker,
+        tab: TabId,
+        events: crate::Events,
+        icons: bool,
+    ) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(Ivars {
             tab,
             events,
@@ -353,6 +367,7 @@ impl Delegate {
             title: RefCell::new(None),
             cover: RefCell::new(None),
             crashed: Cell::new(false),
+            icons,
         });
         // SAFETY: NSObject's `init` on a freshly allocated Delegate whose ivars are set.
         unsafe { msg_send![super(this), init] }

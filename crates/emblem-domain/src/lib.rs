@@ -7,7 +7,8 @@
 //! tabs back after a restart (`session`), the browsing `history` and the address field's rules
 //! (`address`: interpret what was typed, rank the suggestions), Shield (`shield`: the ad and
 //! tracker list and its WebKit content-blocker JSON), `clean_link` (click IDs out of a URL),
-//! `site_identity` (what the tab row shows of a site) and `user_agent` (the application name).
+//! `site_identity` (what the tab row shows of a site), `user_agent` (the application name) and
+//! `icons` (site icons: their key, which link to fetch, which bytes to keep).
 //!
 //! Layer rules: ADR-001 "Crate tree"; checked by `cargo xtask verify` (layers, purity).
 //! Pure crate: no IO, no wall clock, no threads, no tokio, no redb, no gpui, no objc2.
@@ -16,6 +17,7 @@ pub mod address;
 pub mod clean_link;
 pub mod events;
 pub mod history;
+pub mod icons;
 pub mod internal;
 mod persistence;
 pub mod session;
@@ -29,6 +31,7 @@ pub use address::{Intent, Suggestion, interpret, rank};
 pub use clean_link::strip_click_ids;
 pub use events::Event;
 pub use history::History;
+pub use icons::{IconKey, IconLink, Png};
 pub use internal::InternalPage;
 pub use persistence::Persistence;
 pub use session::{SessionDoc, SessionError, SessionTab};

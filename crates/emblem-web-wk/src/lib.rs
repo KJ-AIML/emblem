@@ -20,9 +20,10 @@
 //! | `Eval`                 | `evaluateJavaScript:inFrame:inContentWorld:` in the `"Emblem"` world (`eval`) |
 //! | `Screenshot`           | `takeSnapshotWithConfiguration:`, PNG, a new temp file renamed onto `<profile>/screenshots/<name>` (`snapshot`) |
 //! | `KillContentForTest`   | `SIGKILL` to the content process (`_webProcessIdentifier`, SPI, `spi`), test worlds only |
-//! | `FocusField`, `Timer`  | nothing: the app's, not the page's (`Ok(None)`)                 |
+//! | `FocusField`, `Timer`, `FetchIcon` | nothing: the app's, not the page's (`Ok(None)`)     |
 //!
-//! The events are listed in `delegates`. Every `WKWebView` call happens on the main thread:
+//! The events are listed in `delegates`; after each load of a view that is not private, the
+//! isolated-world collector (`collect`) reports the page's icon links (`WebEvent::IconLinks`). Every `WKWebView` call happens on the main thread:
 //! `WkEngine::new` refuses any other, and `WkEngine` is not `Send`.
 //!
 //! Layer rules: ADR-001 "Crate tree"; checked by `cargo xtask verify` (layers, unsafe).
@@ -30,6 +31,7 @@
 
 #![allow(unsafe_code)]
 
+mod collect;
 pub mod config;
 mod delegates;
 mod dialog;
@@ -409,9 +411,10 @@ impl WebEngine for WkEngine {
                 }
                 Ok(None)
             }
-            Effect::FocusField | Effect::Timer { .. } | Effect::ResizeWindowForTest { .. } => {
-                Ok(None)
-            }
+            Effect::FocusField
+            | Effect::Timer { .. }
+            | Effect::ResizeWindowForTest { .. }
+            | Effect::FetchIcon { .. } => Ok(None),
         }
     }
 }

@@ -14,10 +14,10 @@ use std::hash::{BuildHasher, Hasher};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use emblem_domain::{BrowserState, Event, Hold, Life, Tab, TabOrigin};
+use emblem_domain::{BrowserState, Event, Hold, IconKey, Life, Tab, TabOrigin};
 use emblem_primitives::{Millis, SiteUrl, SurfaceId, TabId};
 use emblem_store::{Persisted, Record, Store, Writer, WriterHandle, WriterStats};
-use emblem_testkit::FakeClock;
+use emblem_testkit::{FakeClock, png_1x1};
 
 type Res<T> = Result<T, Box<dyn Error>>;
 
@@ -39,6 +39,9 @@ fn on_disk_text(record: &Persisted<Record>) -> Res<String> {
         Record::Session(doc) => serde_json::to_string(doc)?,
         Record::Settings(settings) => serde_json::to_string(settings)?,
         Record::Visit { key, entry } => format!("{key} {}", serde_json::to_string(entry)?),
+        Record::Icon { site, png, at } => {
+            format!("{} {} {}", site.as_str(), serde_json::to_string(png)?, at.0)
+        }
     })
 }
 
@@ -256,6 +259,15 @@ fn private_urls_never_on_disk() -> Res<()> {
     engine.visit(2, &private_url, &private_title, 120)?;
     engine.visit(3, "https://example.com/", "Example", 130)?;
     engine.visit(4, &bench_url, "Bench", 140)?;
+    // Each of the three gets its site's icon: only the normal one may reach the disk.
+    for (tab, page) in [(1, &normal_url), (2, &private_url), (4, &bench_url)] {
+        engine.emit(Event::IconStored {
+            tab: TabId(tab),
+            key: IconKey::of(&url(page)?).ok_or("no icon key")?,
+            png: png_1x1().ok_or("no png")?,
+            at: Millis(145),
+        })?;
+    }
     // The private and the bench tabs go on living: navigated, selected, pinned, moved, held and
     // closed. All of it is `Never`; the sessions written around it must not mention them.
     engine.live(2, &format!("{private_url}after"), &private_title, 150)?;
@@ -291,6 +303,9 @@ fn private_urls_never_on_disk() -> Res<()> {
     assert!(history.get(&url(&normal_url)?).is_some());
     assert!(history.get(&url("https://example.com/")?).is_some());
     assert_eq!(history.len(), 3, "{history:?}");
+    let icons = store.load_icons(&FakeClock::new(0), &history)?;
+    let sites: Vec<&str> = icons.keys().map(IconKey::as_str).collect();
+    assert_eq!(sites, [format!("https://normal-marker-{id}.test:443")]);
     drop(store);
 
     // ...and the files hold no byte of the private ones. Every file, the redb file included.

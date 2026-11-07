@@ -4,7 +4,8 @@
 //! - `FakeClock`, a `Clock` that moves only when a test says so;
 //! - `FakeWeb`, a `WebEngine` that records the effects it gets and hands out surfaces;
 //! - `FakeHost`, a `Host` that keeps the records and the replies the engine hands it;
-//! - `PanicCmd`, the command `test.panic`, to show that `Engine::execute` survives a panic (R5).
+//! - `PanicCmd`, the command `test.panic`, to show that `Engine::execute` survives a panic (R5);
+//! - `png_1x1`, a tiny PNG for the tests that need a site icon.
 //!
 //! Layer rules: ADR-001 "Crate tree"; checked by `cargo xtask verify` (layers).
 
@@ -12,8 +13,10 @@ mod fake_clock;
 mod fake_host;
 mod fake_web;
 mod panic_cmd;
+mod png;
 
 pub use fake_clock::FakeClock;
 pub use fake_host::FakeHost;
 pub use fake_web::FakeWeb;
 pub use panic_cmd::PanicCmd;
+pub use png::{PNG_1X1, png_1x1};

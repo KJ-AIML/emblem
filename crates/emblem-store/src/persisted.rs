@@ -8,7 +8,8 @@
 //! the disk.
 
 use emblem_domain::history::Entry;
-use emblem_domain::{BrowserState, Event, History, Persistence, SessionDoc};
+use emblem_domain::{BrowserState, Event, History, IconKey, Persistence, Png, SessionDoc};
+use emblem_primitives::Millis;
 
 use emblem_blueprint::Settings;
 
@@ -26,6 +27,9 @@ pub enum Record {
     },
     /// The settings (the whole record; the latest one wins).
     Settings(Settings),
+    /// The icon of one site, fetched at `at`; a later record for the same `site` replaces an
+    /// earlier one.
+    Icon { site: IconKey, png: Png, at: Millis },
 }
 
 /// A value that may be written to disk. Only `Persisted::from_event` makes one.
@@ -75,6 +79,8 @@ impl Persisted<Record> {
     ///   page (an `about:` page, a key that is too long, a title for a page never visited).
     /// - `SettingsChanged` gives `Record::Settings`. So does `ShieldPaused`: the hosts where the
     ///   Shield is paused are part of `Settings`, so pausing is a settings change.
+    /// - `IconStored` gives `Record::Icon`, from the event itself (only for a tab that may
+    ///   persist: a bench tab's icon stays in memory, R4).
     /// - `TabLife` and `TabHold` give `None`: a session keeps neither (a restored tab is a
     ///   `Record` with no holds), so there is nothing to write. `PressureChanged`,
     ///   `TabCrashReloaded` and `TabLoading` give `None` (their persistence is `Never`: they belong
@@ -99,6 +105,11 @@ impl Persisted<Record> {
             Event::SettingsChanged(_) | Event::ShieldPaused { .. } => {
                 Record::Settings(state.settings.clone())
             }
+            Event::IconStored { key, png, at, .. } => Record::Icon {
+                site: key.clone(),
+                png: png.clone(),
+                at: *at,
+            },
             Event::TabLife { .. }
             | Event::TabHold { .. }
             | Event::PressureChanged(_)

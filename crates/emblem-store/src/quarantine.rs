@@ -5,7 +5,8 @@
 //! under `<kind>.unreadable-<millis>`, and the load answers as if there had been none: no
 //! session, default settings. A history row over 16 MiB is moved the same way, under
 //! `visit.oversized-<millis>` (a history row that is merely unreadable is not kept: the
-//! history is rebuilt from what can be read, see `Store::load_history`). The bytes stay in
+//! history is rebuilt from what can be read, see `Store::load_history`), and an icon row over
+//! 128 KiB under `icon.oversized-<millis>` (`Store::load_icons`). The bytes stay in
 //! `quarantine` until a person or a later tool decides what to do with them; nothing in the
 //! store reads or removes them.
 
@@ -18,6 +19,16 @@ use crate::{StoreError, redb_err};
 /// The largest record the store reads (and writes): 16 MiB. A bigger one is quarantined without
 /// being parsed, so a damaged or hostile file cannot make a load allocate without bound.
 pub(crate) const MAX_RECORD_BYTES: usize = 16 * 1024 * 1024;
+
+/// The largest row of `icons` the store reads: an icon is at most 64 KiB, 87,384 characters of
+/// base64, so a row past 128 KiB is not one and is set aside unparsed.
+pub(crate) const MAX_ICON_ROW_BYTES: usize = 128 * 1024;
+
+/// The quarantine key for an icon row over `MAX_ICON_ROW_BYTES` set aside at `at`:
+/// `icon.oversized-1234`.
+pub(crate) fn oversized_icon_key(at: Millis) -> String {
+    format!("icon.oversized-{}", at.0)
+}
 
 /// The quarantine key for a record of `kind` set aside at `at`: `session.unreadable-1234`.
 pub(crate) fn key(kind: &str, at: Millis) -> String {

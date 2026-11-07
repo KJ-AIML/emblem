@@ -1,7 +1,10 @@
 //! The tab row, at the top of the window or down its left side (`settings.tabs_position`).
 //!
-//! - A pinned tab is a letter tile.
-//! - Another tab is its letter and its title.
+//! - A pinned tab is its tile.
+//! - Another tab is its tile and its title.
+//! - The tile is the site's icon when the state has one for the tab's site (`BrowserState::icons`,
+//!   drawn by GPUI from the PNG's bytes, one image per site: `IconImages`), else the site's
+//!   letter.
 //! - The selected tab shows its site (`site_identity::of`): the registrable domain in strong ink,
 //!   the subdomain dimmed, and "Not secure" for a page that is not `https`.
 //!
@@ -9,13 +12,16 @@
 //! on another moves it there (`tab.move`), and + opens a tab (`tab.new`). Everything goes through
 //! `Browser::ui`.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use emblem_blueprint::TabsPosition;
-use emblem_domain::{BrowserState, Life, Tab, site_identity};
+use emblem_domain::{BrowserState, IconKey, Life, Tab, site_identity};
 use emblem_primitives::TabId;
 use emblem_sys_mac::trampoline;
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Entity, FontWeight, MouseButton, SharedString,
-    WeakEntity, Window, div, prelude::*, px,
+    AnyElement, App, AppContext as _, Context, Entity, FontWeight, Image, ImageFormat, MouseButton,
+    ObjectFit, SharedString, WeakEntity, Window, div, img, prelude::*, px,
 };
 use serde_json::{Value, json};
 
@@ -75,6 +81,38 @@ pub fn letter(tab: &Tab) -> String {
         .map_or_else(|| "\u{2022}".to_owned(), |c| c.to_uppercase().collect())
 }
 
+/// The site icons as GPUI images, one per site, made once from the state's PNG bytes (GPUI
+/// decodes an image once per image id, so a redraw costs nothing).
+#[derive(Default)]
+pub struct IconImages {
+    images: HashMap<IconKey, Arc<Image>>,
+}
+
+impl IconImages {
+    /// The image of `tab`'s site, if the state has an icon for it.
+    pub fn of(&mut self, state: &BrowserState, tab: &Tab) -> Option<Arc<Image>> {
+        let key = tab.url.as_ref().and_then(IconKey::of)?;
+        let png = state.icons.get(&key)?;
+        let image = self
+            .images
+            .entry(key)
+            .and_modify(|cached| {
+                if cached.bytes != png.bytes() {
+                    *cached = Arc::new(Image::from_bytes(ImageFormat::Png, png.bytes().to_vec()));
+                }
+            })
+            .or_insert_with(|| Arc::new(Image::from_bytes(ImageFormat::Png, png.bytes().to_vec())));
+        Some(Arc::clone(image))
+    }
+
+    /// Forgets the images of sites the state has no icon for any more.
+    pub fn prune(&mut self, state: &BrowserState) {
+        if self.images.len() > state.icons.len() {
+            self.images.retain(|key, _| state.icons.contains_key(key));
+        }
+    }
+}
+
 /// A tab being dragged.
 #[derive(Debug, Clone)]
 pub struct DraggedTab {
@@ -114,23 +152,31 @@ fn run(
     });
 }
 
-/// The row, for the state as it is now.
+/// The row, for the state as it is now; `icons` keeps the site icons' images between redraws.
 pub fn tab_row(
     state: &BrowserState,
     theme: Theme,
     browser: &Entity<Browser>,
     root: WeakEntity<WindowView>,
+    icons: &mut IconImages,
 ) -> AnyElement {
     let vertical = state.settings.tabs_position == TabsPosition::Left;
     let selected = state.strip.selected;
-    let tabs = state.strip.tabs.iter().enumerate().map(|(index, t)| {
-        let at = Place {
-            index,
-            selected: selected == Some(t.id),
-            vertical,
-        };
-        tab(t, at, theme, browser, &root)
-    });
+    icons.prune(state);
+    let tabs: Vec<AnyElement> = state
+        .strip
+        .tabs
+        .iter()
+        .enumerate()
+        .map(|(index, t)| {
+            let at = Place {
+                index,
+                selected: selected == Some(t.id),
+                vertical,
+            };
+            tab(t, at, theme, icons.of(state, t), browser, &root)
+        })
+        .collect();
     let new_tab = {
         let (browser, root) = (browser.clone(), root.clone());
         div()
@@ -188,13 +234,37 @@ struct Place {
     vertical: bool,
 }
 
+/// The tile of a tab: its site's `letter` on a rounded square of `size` points.
+fn letter_tile(
+    letter: String,
+    size: f32,
+    pinned: bool,
+    theme: Theme,
+    ink: gpui::Rgba,
+) -> AnyElement {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(size))
+        .rounded(px(5.))
+        .bg(theme.tile)
+        .text_size(px(if pinned { 12. } else { 10. }))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(ink)
+        .child(letter)
+        .into_any_element()
+}
+
 fn tab(
     t: &Tab,
     at: Place,
     theme: Theme,
+    icon: Option<Arc<Image>>,
     browser: &Entity<Browser>,
     root: &WeakEntity<WindowView>,
-) -> impl IntoElement {
+) -> AnyElement {
     let Place {
         index,
         selected,
@@ -209,18 +279,29 @@ fn tab(
         theme.ink
     };
     let tile_size = if t.pinned { 26. } else { 18. };
-    let tile = div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .size(px(tile_size))
-        .rounded(px(5.))
-        .bg(theme.tile)
-        .text_size(px(if t.pinned { 12. } else { 10. }))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(ink)
-        .child(letter(t));
+    let tile = match icon {
+        // The icon, 16 points (18 pinned) inside the tile's square; the letter if GPUI cannot
+        // decode it.
+        Some(image) => {
+            let (pinned, initial) = (t.pinned, letter(t));
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .size(px(tile_size))
+                .child(
+                    img(image)
+                        .size(px(if pinned { 18. } else { 16. }))
+                        .object_fit(ObjectFit::Contain)
+                        .with_fallback(move || {
+                            letter_tile(initial.clone(), tile_size, pinned, theme, ink)
+                        }),
+                )
+                .into_any_element()
+        }
+        None => letter_tile(letter(t), tile_size, t.pinned, theme, ink),
+    };
     let title: SharedString = match label(t, false) {
         Label::Title(s) | Label::Site { registrable: s, .. } => s.into(),
     };
@@ -389,6 +470,34 @@ mod tests {
             label(&tab_at(None, ""), true),
             Label::Title("New Tab".to_owned())
         );
+    }
+
+    #[test]
+    fn icons_are_made_once_per_site_and_forgotten_with_it() {
+        let mut state = BrowserState::default();
+        let key = IconKey::of(&SiteUrl::parse("https://a.test/").unwrap()).unwrap();
+        state
+            .icons
+            .insert(key.clone(), emblem_testkit::png_1x1().unwrap());
+        let mut images = IconImages::default();
+        let one = tab_at(Some("https://a.test/x"), "A");
+        let two = tab_at(Some("https://a.test/y"), "A again");
+        let first = images.of(&state, &one).unwrap();
+        assert_eq!(first.bytes, emblem_testkit::PNG_1X1);
+        // The same site, the same image (GPUI decodes it once).
+        assert!(Arc::ptr_eq(&first, &images.of(&state, &two).unwrap()));
+        // Another port is another site; a blank tab has none: the letter tile.
+        assert!(
+            images
+                .of(&state, &tab_at(Some("https://a.test:8443/"), ""))
+                .is_none()
+        );
+        assert!(images.of(&state, &tab_at(None, "")).is_none());
+        // The state forgets the icon: so does the cache.
+        state.icons.clear();
+        images.prune(&state);
+        assert!(images.images.is_empty());
+        assert!(images.of(&state, &one).is_none());
     }
 
     #[test]

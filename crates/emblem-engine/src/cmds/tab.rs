@@ -8,7 +8,10 @@
 //! that names it by `id`, or by being selected, says `NotFound` (`target`), and the selection
 //! steps go over it (`visible_strip`). The window and test worlds see every tab.
 
-use emblem_domain::{Event, InternalPage, Life, Tab, TabOrigin, strip_click_ids};
+use emblem_domain::{
+    Event, IconKey, IconLink, InternalPage, Life, Persistence, Png, Tab, TabOrigin, icons,
+    strip_click_ids,
+};
 use emblem_primitives::{DisabledReason, ErrorCode, SiteUrl, TabId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -816,6 +819,15 @@ pub(crate) struct WebEventParams {
 ///
 ///   The load the crash interrupted is over (`TabLoading` false); the reload, if the web engine
 ///   accepts it, is a new one.
+/// - `IconLinks {tab, links}` (F1, R2, R4): for a tab that is not private, on an `http` or
+///   `https` page whose site (`IconKey`) has no icon in the state yet, one `FetchIcon`: the link
+///   `icons::pick` chooses from the declared ones and the page's own `/favicon.ico`
+///   (`icons::with_fallback`), which are also all the fetch may go to (`declared`). A bench tab
+///   fetches too (its icon stays in memory). Nothing for a private tab, ever.
+/// - `IconFetched {key, png}`: with a `png`, `IconStored` for a tab that is on that site now and
+///   is not private, one that may persist first, so the icon is written when any tab on the site
+///   may write it, and only kept in memory when the only ones are bench tabs (R4). No such tab
+///   (they closed, or moved on), or no `png`: nothing.
 /// - `EvalResult`, `ScreenshotDone`, `TimerFired`: nothing (the engine has already resolved the
 ///   waits they answer).
 ///
@@ -924,12 +936,71 @@ impl Command for TabWebEvent {
                     on_crash(ctx, t, strip.selected == Some(tab));
                 }
             }
-            WebEvent::EvalResult { .. }
+            WebEvent::IconLinks { tab, links } => {
+                if let Some(t) = strip.get(tab) {
+                    icon_links(ctx, t, links);
+                }
+            }
+            WebEvent::IconFetched {
+                key,
+                png: Some(png),
+            } => icon_fetched(ctx, key, png),
+            WebEvent::IconFetched { png: None, .. }
+            | WebEvent::EvalResult { .. }
             | WebEvent::ScreenshotDone { .. }
             | WebEvent::TimerFired { .. } => {}
         }
         Ok(Outcome::Ready(()))
     }
+}
+
+/// `IconLinks` of `tab` (see `TabWebEvent`): at most one `FetchIcon`.
+fn icon_links(ctx: &mut Ctx<'_>, tab: &Tab, links: Vec<IconLink>) {
+    // R4: a private tab's site is never asked for anything.
+    if tab.private {
+        return;
+    }
+    let Some(page) = &tab.url else {
+        return;
+    };
+    let Some(key) = IconKey::of(page) else {
+        return;
+    };
+    if ctx.state().icons.contains_key(&key) {
+        return;
+    }
+    let links = icons::with_fallback(page, links);
+    let Some(url) = icons::pick(&links) else {
+        return;
+    };
+    let declared = links.into_iter().map(|l| l.href).collect();
+    ctx.effect(Effect::FetchIcon { key, url, declared });
+}
+
+/// `IconFetched` with an icon (see `TabWebEvent`): `IconStored` for a tab on that site.
+fn icon_fetched(ctx: &mut Ctx<'_>, key: IconKey, png: Png) {
+    let state = ctx.state();
+    if state.icons.get(&key) == Some(&png) {
+        return;
+    }
+    let on_site =
+        |t: &&Tab| !t.private && t.url.as_ref().and_then(IconKey::of).as_ref() == Some(&key);
+    // `false` sorts first: a tab that may persist is preferred.
+    let Some(tab) = state
+        .strip
+        .tabs
+        .iter()
+        .filter(on_site)
+        .min_by_key(|t| t.persistence() != Persistence::Always)
+    else {
+        return;
+    };
+    ctx.emit(Event::IconStored {
+        tab: tab.id,
+        key,
+        png,
+        at: ctx.now(),
+    });
 }
 
 /// The tab a web event is about, if it is about one.
@@ -938,10 +1009,12 @@ fn event_tab(e: &WebEvent) -> Option<TabId> {
         WebEvent::Committed { tab, .. }
         | WebEvent::Title { tab, .. }
         | WebEvent::LoadFinished { tab }
-        | WebEvent::ContentCrashed { tab } => Some(*tab),
+        | WebEvent::ContentCrashed { tab }
+        | WebEvent::IconLinks { tab, .. } => Some(*tab),
         WebEvent::EvalResult { .. }
         | WebEvent::ScreenshotDone { .. }
-        | WebEvent::TimerFired { .. } => None,
+        | WebEvent::TimerFired { .. }
+        | WebEvent::IconFetched { .. } => None,
     }
 }
 

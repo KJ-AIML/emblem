@@ -3,8 +3,8 @@
 //! (ADR-003).
 //!
 //! - `Store` opens one profile's file (`<profile folder>/emblem.redb`) and reads it back:
-//!   `load_session`, `load_history`, `load_settings`; the history load also prunes the table
-//!   to the history it rebuilds. A second open of the same folder is
+//!   `load_session`, `load_history`, `load_settings`, `load_icons`; the history and icon loads
+//!   also prune their tables to what they give back. A second open of the same folder is
 //!   `StoreError::Locked` (redb's file lock).
 //! - `Persisted<Record>` is the only thing the store writes, and `Persisted::from_event` is the
 //!   only way to make one: it says `None` to anything private (R4).
@@ -23,17 +23,19 @@ mod tables;
 mod tx;
 mod writer;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use emblem_blueprint::Settings;
 use emblem_domain::history::{Entry, HISTORY_CAP};
-use emblem_domain::{History, SessionDoc};
-use emblem_primitives::{Clock, World};
+use emblem_domain::icons::ICON_CAP;
+use emblem_domain::{History, IconKey, Png, SessionDoc};
+use emblem_primitives::{Clock, Millis, World};
 use redb::{Database, ReadableDatabase, ReadableTable};
 
 pub use persisted::{Persisted, Record};
+use tx::IconRow;
 pub use tx::ProfileTx;
 pub use writer::{Writer, WriterHandle, WriterStats};
 
@@ -279,6 +281,85 @@ impl Store {
         Ok(history)
     }
 
+    /// The site icons, and the `icons` table made to match them (as `load_history` does for the
+    /// visits).
+    ///
+    /// - A row is used when its key is an `IconKey` as `IconKey::of` writes it and its value is
+    ///   `{png, at}` with a PNG that passes `Png`'s check (64 KiB, 256 px a side). Any other row is
+    ///   deleted. A row over `MAX_ICON_ROW_BYTES` is not parsed: it is moved to the quarantine
+    ///   table under `icon.oversized-<millis>` (`millis` is `clock.now()`).
+    /// - At most `ICON_CAP` sites are kept, the most recent: a site's time is the later of its
+    ///   row's `at` and the last visit `history` has to a page on that site, so an icon fetched
+    ///   long ago for a site visited yesterday stays. On a tie the larger key stays. The others are
+    ///   deleted from the table.
+    ///
+    /// Call it after `load_history`, with the history it gave.
+    pub fn load_icons(
+        &self,
+        clock: &dyn Clock,
+        history: &History,
+    ) -> Result<BTreeMap<IconKey, Png>, StoreError> {
+        let now = clock.now();
+        let mut rows: Vec<(IconKey, IconRow)> = Vec::new();
+        let mut remove: Vec<String> = Vec::new();
+        let mut oversized: Vec<String> = Vec::new();
+        {
+            let txn = self.db.begin_read().map_err(redb_err)?;
+            let table = txn.open_table(tables::ICONS).map_err(redb_err)?;
+            for row in table.iter().map_err(redb_err)? {
+                let (key, value) = row.map_err(redb_err)?;
+                let text = key.value();
+                let bytes = value.value();
+                if bytes.len() > quarantine::MAX_ICON_ROW_BYTES {
+                    oversized.push(text.to_owned());
+                    continue;
+                }
+                let parsed =
+                    IconKey::parse(text).zip(serde_json::from_slice::<IconRow>(bytes).ok());
+                match parsed {
+                    Some(row) => rows.push(row),
+                    None => remove.push(text.to_owned()),
+                }
+            }
+        }
+
+        if rows.len() > ICON_CAP {
+            // The last visit to each site, from the history.
+            let mut visited: HashMap<IconKey, Millis> = HashMap::new();
+            for entry in history.entries.values() {
+                if let Some(key) = IconKey::of(&entry.url) {
+                    let last = visited.entry(key).or_insert(entry.last);
+                    *last = (*last).max(entry.last);
+                }
+            }
+            let recency = |(key, row): &(IconKey, IconRow)| {
+                visited.get(key).map_or(row.at, |v| (*v).max(row.at))
+            };
+            rows.sort_by(|a, b| recency(b).cmp(&recency(a)).then_with(|| b.0.cmp(&a.0)));
+            remove.extend(
+                rows.drain(ICON_CAP..)
+                    .map(|(key, _)| key.as_str().to_owned()),
+            );
+        }
+
+        if !remove.is_empty() || !oversized.is_empty() {
+            self.write(|tx| {
+                quarantine::set_aside_rows(
+                    &tx.txn,
+                    tables::ICONS,
+                    &oversized,
+                    &quarantine::oversized_icon_key(now),
+                )?;
+                let mut icons = tx.txn.open_table(tables::ICONS).map_err(redb_err)?;
+                for key in &remove {
+                    icons.remove(key.as_str()).map_err(redb_err)?;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(rows.into_iter().map(|(key, row)| (key, row.png)).collect())
+    }
+
     /// **Bench seam (`cargo xtask bench`), not for the app.** Writes a session of `tabs` (URL and
     /// title each, in order) with tab `selected` selected, as if a person had opened them and quit.
     /// It goes the one way a record is made: each tab's `TabOpened` (a user tab, not private) and
@@ -449,7 +530,8 @@ impl Store {
 mod tests {
     use super::*;
     use crate::persisted::fixtures::*;
-    use crate::tables::VISITS;
+    use crate::tables::{ICONS, VISITS};
+    use emblem_domain::{IconKey, Png};
     use emblem_primitives::{Millis, SiteUrl};
     use emblem_testkit::FakeClock;
     use std::time::Duration;
@@ -772,6 +854,121 @@ mod tests {
                 .raw_keys(VISITS)
                 .contains(&"https://site1.test/".to_owned())
         );
+    }
+
+    /// The icon record of `key` for a normal tab on that site, as the engine would build it.
+    fn icon_record(site: &str, at: u64) -> Persisted<Record> {
+        let mut b = Browser::new();
+        b.open(1, site, "", false).unwrap();
+        b.emit(emblem_domain::Event::IconStored {
+            tab: emblem_primitives::TabId(1),
+            key: IconKey::of(&url(site)).unwrap(),
+            png: emblem_testkit::png_1x1().unwrap(),
+            at: Millis(at),
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn icon_persisted_and_restored() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let store = Store::open(dir.path()).unwrap();
+            store
+                .write(|tx| {
+                    tx.put(&icon_record("https://a.test/x", 5))?;
+                    tx.put(&icon_record("http://a.test:8080/", 6))
+                })
+                .unwrap();
+        }
+        // A bench tab's icon has no record at all (R4).
+        let mut b = Browser::new();
+        let mut bench = emblem_domain::Tab::new(emblem_primitives::TabId(1), Millis(0));
+        bench.origin = emblem_domain::TabOrigin::Bench;
+        bench.url = Some(url("https://bench.test/"));
+        assert_eq!(b.emit(emblem_domain::Event::TabOpened(bench)), None);
+        let bench_icon = emblem_domain::Event::IconStored {
+            tab: emblem_primitives::TabId(1),
+            key: IconKey::of(&url("https://bench.test/")).unwrap(),
+            png: emblem_testkit::png_1x1().unwrap(),
+            at: Millis(1),
+        };
+        assert_eq!(b.emit(bench_icon), None);
+
+        // Reopened: both icons come back, each under its own key (the port is part of it).
+        let store = Store::open(dir.path()).unwrap();
+        let icons = store
+            .load_icons(&FakeClock::new(10), &History::default())
+            .unwrap();
+        let keys: Vec<&str> = icons.keys().map(IconKey::as_str).collect();
+        assert_eq!(keys, ["http://a.test:8080", "https://a.test:443"]);
+        assert_eq!(
+            icons.values().next().map(Png::bytes),
+            Some(&emblem_testkit::PNG_1X1[..])
+        );
+        assert_eq!(
+            store.raw_keys(ICONS),
+            ["http://a.test:8080", "https://a.test:443"]
+        );
+    }
+
+    #[test]
+    fn load_icons_drops_bad_rows_and_quarantines_oversized_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store
+            .write(|tx| tx.put(&icon_record("https://a.test/", 5)))
+            .unwrap();
+        let good = store.raw_get(ICONS, "https://a.test:443").unwrap();
+        // Not JSON; not a PNG; a key that is not the canonical one; one byte past the row limit.
+        store.raw_put(ICONS, "https://b.test:443", b"not json");
+        store.raw_put(ICONS, "https://c.test:443", br#"{"png":"R0lGODlh","at":1}"#);
+        store.raw_put(ICONS, "https://d.test", &good);
+        let mut big = good.clone();
+        big.resize(quarantine::MAX_ICON_ROW_BYTES + 1, b' ');
+        store.raw_put(ICONS, "https://e.test:443", &big);
+
+        let icons = store
+            .load_icons(&FakeClock::new(77), &History::default())
+            .unwrap();
+        let keys: Vec<&str> = icons.keys().map(IconKey::as_str).collect();
+        assert_eq!(keys, ["https://a.test:443"]);
+        assert_eq!(store.raw_keys(ICONS), ["https://a.test:443"]);
+        assert_eq!(store.raw_keys(tables::QUARANTINE), ["icon.oversized-77"]);
+    }
+
+    #[test]
+    fn load_icons_keeps_the_most_recent_sites_up_to_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let cap = emblem_domain::icons::ICON_CAP;
+        let png = serde_json::to_string(&emblem_testkit::png_1x1().unwrap()).unwrap();
+        {
+            let txn = store.db.begin_write().unwrap();
+            {
+                let mut t = txn.open_table(ICONS).unwrap();
+                for i in 0..cap + 5 {
+                    let key = format!("https://site{i}.test:443");
+                    let row = format!(r#"{{"png":{png},"at":{}}}"#, 100 + i);
+                    t.insert(key.as_str(), row.as_bytes()).unwrap();
+                }
+            }
+            txn.commit().unwrap();
+        }
+        // Sites 0 to 4 are the oldest by their row, but site 0 was visited last of all.
+        let mut history = History::default();
+        history.record(&url("https://site0.test/page"), "", Millis(1_000_000));
+        let icons = store.load_icons(&FakeClock::new(0), &history).unwrap();
+        assert_eq!(icons.len(), cap);
+        let gone: Vec<String> = (1..=5)
+            .map(|i| format!("https://site{i}.test:443"))
+            .collect();
+        for key in &gone {
+            assert!(!icons.keys().any(|k| k.as_str() == key), "{key} kept");
+        }
+        assert!(icons.keys().any(|k| k.as_str() == "https://site0.test:443"));
+        // The table was pruned to match.
+        assert_eq!(store.raw_keys(ICONS).len(), cap);
     }
 
     #[test]

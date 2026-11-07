@@ -55,6 +55,7 @@ const TESTS: &[&str] = &[
     "screenshot_does_not_write_through_hard_link",
     "destroy_during_load_emits_nothing_after",
     "rules_prune_to_one_list",
+    "icon_links_collected_not_for_private",
 ];
 
 const WORLD: &str = "wk-test";
@@ -99,8 +100,16 @@ fn answer(mut stream: TcpStream) {
         std::thread::sleep(Duration::from_millis(2500));
     }
     let title = path.trim_start_matches('/').replace('/', "-");
+    // `/icons…` declares two icons and a stylesheet (which the collector leaves out).
+    let links = if path.starts_with("/icons") {
+        "<link rel=\"icon\" href=\"/i.png\" sizes=\"32x32\" type=\"image/png\">\
+         <link rel=\"apple-touch-icon\" href=\"touch.png\">\
+         <link rel=\"stylesheet\" href=\"/s.css\">"
+    } else {
+        ""
+    };
     let body = format!(
-        "<!doctype html><html><head><title>{title}</title></head><body>\
+        "<!doctype html><html><head><title>{title}</title>{links}</head><body>\
          <p id=\"p\">hello {title}</p><div id=\"ad\">an ad</div>\
          <script>window.x = 1; document.body.setAttribute('data-x', typeof window.x);</script>\
          </body></html>"
@@ -1212,6 +1221,36 @@ fn dialogs_answer_once(mtm: MainThreadMarker, port: u16, r: &mut Report) {
     }
 }
 
+fn icon_links_collected_not_for_private(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    h.open(T1, "/icons/page", false);
+    let got = h.wait(
+        5000,
+        |e| matches!(e, WebEvent::IconLinks { tab, .. } if *tab == T1),
+    );
+    let hrefs: Vec<String> = match &got {
+        Some(WebEvent::IconLinks { links, .. }) => {
+            links.iter().map(|l| l.href.as_str().to_owned()).collect()
+        }
+        _ => Vec::new(),
+    };
+    let want = [h.url("/i.png"), h.url("/icons/touch.png")]
+        .map(|u| u.as_str().to_owned())
+        .to_vec();
+    r.check(
+        "after the load, the page's icon links (resolved), not its stylesheet",
+        hrefs == want,
+        format!("{got:?}"),
+    );
+    // A private tab's page is never asked.
+    h.open(T2, "/icons/private", true);
+    h.spin(1000);
+    let private = h.count(|e| matches!(e, WebEvent::IconLinks { tab, .. } if *tab == T2));
+    r.check("no IconLinks for a private tab", private == 0, private);
+}
+
 fn run(name: &str, mtm: MainThreadMarker, port: u16, r: &mut Report) {
     match name {
         "ua_contains_safari_token" => ua_contains_safari_token(mtm, port, r),
@@ -1240,6 +1279,9 @@ fn run(name: &str, mtm: MainThreadMarker, port: u16, r: &mut Report) {
             destroy_during_load_emits_nothing_after(mtm, port, r)
         }
         "rules_prune_to_one_list" => rules_prune_to_one_list(mtm, port, r),
+        "icon_links_collected_not_for_private" => {
+            icon_links_collected_not_for_private(mtm, port, r)
+        }
         _ => r.check(name, false, "unknown test"),
     }
 }

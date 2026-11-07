@@ -156,7 +156,8 @@ impl WebEngine for FakeWeb {
             | Effect::Screenshot { .. }
             | Effect::KillContentForTest { .. }
             | Effect::ResizeWindowForTest { .. }
-            | Effect::Timer { .. } => None,
+            | Effect::Timer { .. }
+            | Effect::FetchIcon { .. } => None,
         })
     }
 }

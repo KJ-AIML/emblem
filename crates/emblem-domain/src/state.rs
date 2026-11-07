@@ -1,11 +1,14 @@
 //! `BrowserState`: everything the domain knows right now, and how an `Event` changes it.
 
+use std::collections::BTreeMap;
+
 use emblem_blueprint::Settings;
 use emblem_primitives::IdGen;
 
 use crate::Persistence;
 use crate::events::Event;
 use crate::history::History;
+use crate::icons::{IconKey, Png};
 use crate::shield::Rule;
 use crate::tabs::{Life, Pressure, Strip};
 
@@ -29,6 +32,10 @@ pub struct BrowserState {
     /// The app sets it only in a test world, and the Shield commands ignore it unless
     /// `world_is_test` is set too.
     pub shield_test_extra: Vec<Rule>,
+    /// The site icons known this run, by site: the store's (loaded at start, at most
+    /// `icons::ICON_CAP` of them) and those fetched since, a bench tab's included (memory only).
+    /// Never a private tab's (R4).
+    pub icons: BTreeMap<IconKey, Png>,
 }
 
 impl Default for BrowserState {
@@ -42,6 +49,7 @@ impl Default for BrowserState {
             world_is_test: false,
             kill_for_test: false,
             shield_test_extra: Vec::new(),
+            icons: BTreeMap::new(),
         }
     }
 }
@@ -141,6 +149,13 @@ impl BrowserState {
                     tab.reload_spent = true;
                 }
             }
+            // A private tab's icon is never kept, not even in memory (R4); a bench tab's is, for
+            // this run. An icon for a tab that is not there changes nothing.
+            Event::IconStored { tab, key, png, .. } => {
+                if self.strip.find(*tab).is_some_and(|t| !t.private) {
+                    self.icons.insert(key.clone(), png.clone());
+                }
+            }
         }
     }
 }
@@ -234,6 +249,32 @@ mod tests {
         assert_eq!(ids(&st.strip), [3, 4, 1]);
         // The selected tab was closed: with no tab to its right, the one on its left is selected.
         assert_eq!(st.strip.selected, Some(TabId(1)));
+    }
+
+    #[test]
+    fn icons_are_kept_for_normal_and_bench_tabs_never_for_private_ones() {
+        use crate::icons::{IconKey, test_png};
+        use crate::tabs::TabOrigin;
+        let mut st = BrowserState::default();
+        open(&mut st, 1, Life::Record);
+        let mut private = tab(2, Life::Record, 0);
+        private.private = true;
+        st.apply(&Event::TabOpened(private));
+        let mut bench = tab(3, Life::Record, 0);
+        bench.origin = TabOrigin::Bench;
+        st.apply(&Event::TabOpened(bench));
+        let stored = |tab: u64, site: &str| Event::IconStored {
+            tab: TabId(tab),
+            key: IconKey::of(&url(site)).unwrap(),
+            png: test_png(),
+            at: Millis(1),
+        };
+        st.apply(&stored(1, "https://normal.test/"));
+        st.apply(&stored(2, "https://private.test/"));
+        st.apply(&stored(3, "https://bench.test/"));
+        st.apply(&stored(99, "https://ghost.test/"));
+        let keys: Vec<&str> = st.icons.keys().map(IconKey::as_str).collect();
+        assert_eq!(keys, ["https://bench.test:443", "https://normal.test:443"]);
     }
 
     #[test]

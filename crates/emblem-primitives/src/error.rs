@@ -31,6 +31,8 @@ pub enum ErrorCode {
     Timeout,
     /// A bug in Emblem.
     Internal,
+    /// R2: the request's purpose does not allow this URL (`emblem-net`'s allow-list).
+    EgressDenied,
 }
 
 impl ErrorCode {
@@ -47,6 +49,7 @@ impl ErrorCode {
             ErrorCode::WebEngine => "web-engine",
             ErrorCode::Timeout => "timeout",
             ErrorCode::Internal => "internal",
+            ErrorCode::EgressDenied => "egress-denied",
         }
     }
 }
@@ -69,7 +72,7 @@ pub struct DisabledReason {
 mod tests {
     use super::*;
 
-    const ALL: [ErrorCode; 10] = [
+    const ALL: [ErrorCode; 11] = [
         ErrorCode::BadParams,
         ErrorCode::NotFound,
         ErrorCode::SurfaceDenied,
@@ -80,6 +83,7 @@ mod tests {
         ErrorCode::WebEngine,
         ErrorCode::Timeout,
         ErrorCode::Internal,
+        ErrorCode::EgressDenied,
     ];
 
     #[test]
@@ -98,6 +102,7 @@ mod tests {
                 "web-engine",
                 "timeout",
                 "internal",
+                "egress-denied",
             ]
         );
     }

@@ -8,6 +8,7 @@ use emblem_primitives::{Millis, SiteUrl, SurfaceId, TabId};
 use serde::{Deserialize, Serialize};
 
 use crate::Persistence;
+use crate::icons::{IconKey, Png};
 use crate::state::BrowserState;
 use crate::tabs::{Hold, Life, Pressure, Tab};
 
@@ -87,11 +88,20 @@ pub enum Event {
         id: TabId,
         loading: bool,
     },
+    /// The site `key` has the icon `png`, fetched at `at` for the tab `tab` (a tab on that site).
+    /// Its persistence is the tab's: a normal tab's icon is written, a bench tab's stays in
+    /// memory (`BrowserState::icons`), and none is ever made for a private tab (R4).
+    IconStored {
+        tab: TabId,
+        key: IconKey,
+        png: Png,
+        at: Millis,
+    },
 }
 
 impl Event {
-    /// Whether the store may write this event (R4). An event about a tab takes the answer from
-    /// that tab; `SettingsChanged` and `ShieldPaused` are `Always`; `PressureChanged`,
+    /// Whether the store may write this event (R4). An event about a tab (`IconStored` too) takes
+    /// the answer from that tab; `SettingsChanged` and `ShieldPaused` are `Always`; `PressureChanged`,
     /// `TabCrashReloaded` and `TabLoading` are `Never` (they belong to this run). An event about a tab the
     /// state does not know is `Never`, so a mistake can only lose a write, not leak a private
     /// tab.
@@ -120,7 +130,8 @@ impl Event {
             | Event::TabLife { id, .. }
             | Event::TabHold { id, .. }
             | Event::Visited { tab: id, .. }
-            | Event::VisitTitled { tab: id, .. } => of_tab(id),
+            | Event::VisitTitled { tab: id, .. }
+            | Event::IconStored { tab: id, .. } => of_tab(id),
         }
     }
 }
@@ -178,6 +189,12 @@ mod tests {
                 tab: id,
                 url: url("https://example.com/"),
                 title: "t".to_owned(),
+            },
+            Event::IconStored {
+                tab: id,
+                key: crate::IconKey::of(&url("https://example.com/")).unwrap(),
+                png: crate::icons::test_png(),
+                at: Millis(5),
             },
         ]
     }

@@ -2,8 +2,10 @@
 //! type, as `TenantTx` was in Mesh). No store function takes anything else, and `redb` appears
 //! nowhere in its public surface.
 
+use emblem_domain::Png;
+use emblem_primitives::Millis;
 use redb::WriteTransaction;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::persisted::{Persisted, Record};
 use crate::quarantine::MAX_RECORD_BYTES;
@@ -27,11 +29,27 @@ impl ProfileTx {
             Record::Session(doc) => (tables::SESSION, tables::CURRENT, encode(doc)?),
             Record::Settings(settings) => (tables::SETTINGS, tables::CURRENT, encode(settings)?),
             Record::Visit { key, entry } => (tables::VISITS, key.as_str(), encode(entry)?),
+            Record::Icon { site, png, at } => (
+                tables::ICONS,
+                site.as_str(),
+                encode(&IconRow {
+                    png: png.clone(),
+                    at: *at,
+                })?,
+            ),
         };
         let mut table = self.txn.open_table(table).map_err(redb_err)?;
         table.insert(key, bytes.as_slice()).map_err(redb_err)?;
         Ok(())
     }
+}
+
+/// The value of a row of `icons`: the PNG (base64 on the wire, checked again when read) and when
+/// it was fetched.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct IconRow {
+    pub png: Png,
+    pub at: Millis,
 }
 
 /// `value` as the JSON bytes the store keeps, refused when over `MAX_RECORD_BYTES`.

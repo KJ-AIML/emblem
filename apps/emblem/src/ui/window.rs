@@ -35,7 +35,7 @@ use crate::ui::field::{Field, FieldEvent};
 use crate::ui::page_slot::{SharedHost, page_slot, prune_pages};
 use crate::ui::pages::selected_page;
 use crate::ui::suggestions::{self, Line, Suggestions};
-use crate::ui::tab_row::tab_row;
+use crate::ui::tab_row::{IconImages, tab_row};
 use crate::ui::theme::Theme;
 use crate::wiring::log;
 
@@ -80,6 +80,8 @@ pub struct WindowView {
     overlay_place: SharedPlace,
     lines: Vec<Line>,
     chosen: Option<usize>,
+    /// The site icons' images, kept between redraws of the tab row.
+    icons: IconImages,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -176,6 +178,7 @@ impl WindowView {
             overlay_place: SharedPlace::default(),
             lines: Vec::new(),
             chosen: None,
+            icons: IconImages::default(),
             _subscriptions: subscriptions,
         }
     }
@@ -500,7 +503,13 @@ impl Render for WindowView {
         let state = self.browser.read(cx).state();
         let vertical = state.settings.tabs_position == TabsPosition::Left;
         let loading = state.strip.selected_tab().is_some_and(|t| t.loading);
-        let tabs = tab_row(state, theme, &self.browser, cx.weak_entity());
+        let tabs = tab_row(
+            state,
+            theme,
+            &self.browser,
+            cx.weak_entity(),
+            &mut self.icons,
+        );
 
         let field_focused = self.field.read(cx).focus_handle().is_focused(window);
         let rows = if field_focused { self.lines.len() } else { 0 };

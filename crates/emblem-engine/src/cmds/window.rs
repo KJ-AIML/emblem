@@ -2,7 +2,7 @@
 //! a script sees of the tabs) and `window.resizeForTest` (test worlds: `cargo xtask bench`).
 
 use emblem_blueprint::TabsPosition;
-use emblem_domain::{BrowserState, Event, Life};
+use emblem_domain::{BrowserState, Event, IconKey, Life};
 use emblem_primitives::{DisabledReason, ErrorCode, TabId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -88,6 +88,9 @@ pub(crate) struct ProbeTab {
     pub life: ProbeLife,
     pub pinned: bool,
     pub private: bool,
+    /// The state has an icon for the tab's site (`BrowserState::icons`), so the tab row draws
+    /// it instead of the letter tile.
+    pub icon: bool,
 }
 
 /// What `window.probe` answers.
@@ -130,6 +133,11 @@ impl Command for WindowProbe {
                 life: t.life.into(),
                 pinned: t.pinned,
                 private: t.private,
+                icon: t
+                    .url
+                    .as_ref()
+                    .and_then(IconKey::of)
+                    .is_some_and(|k| st.icons.contains_key(&k)),
             })
             .collect();
         let selected = st
