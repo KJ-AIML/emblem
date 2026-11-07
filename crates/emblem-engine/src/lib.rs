@@ -43,7 +43,7 @@ pub use command::{
 };
 pub use ctx::{Ctx, CtxOutput};
 pub use effects::Effect;
-pub use engine::Engine;
+pub use engine::{Engine, INTERNAL_PAGE_REFUSED};
 pub use error::EngineError;
 pub use ports::{Capabilities, Host, WebEngine, WebError, WebEvent};
 pub use registry::{Registry, RegistryError};

@@ -5,8 +5,8 @@
 //! **Every wait has a timeout.** The command registers the reply with one `Wait` and puts a
 //! `Effect::Timer` on the same reply id; the first answer wins and the other is ignored (the
 //! engine forgets a reply once it is resolved). A timer that fires first resolves the reply with
-//! `ErrorCode::Timeout`. A tab that is closed or whose page crashes fails its waits at once
-//! (`NotFound`, `WebEngine`).
+//! `ErrorCode::Timeout`. A tab that is closed, whose page crashes, or that becomes an internal
+//! page fails its waits at once (`NotFound`, `WebEngine`, `Unavailable`).
 //!
 //! A tab without a web view has no page to read: `page.text` and `page.screenshot` are
 //! `Unavailable` at once and send nothing; so is `tab.wait`, which has no page to wait for. R4:

@@ -569,8 +569,9 @@ impl Command for TabNavigate {
 ///   `Sleeping` one that needs more: its kept state is of the old page, and `RestoreView` would
 ///   bring the old page back. So the state is forgotten (`DestroyView {snapshot: false}`) and the
 ///   tab becomes a `Record` at the new URL, which the next wake loads with a `CreateView`;
-/// - an `Internal` tab (an internal page) becomes a `Record` at the URL; the selected one gets
-///   its view at once, any other when it is woken.
+/// - an `Internal` tab (an internal page) becomes a `Record` at the URL, with a blank title (the
+///   page's own comes when it loads); the selected one gets its view at once, any other when it
+///   is woken.
 ///
 /// An internal page's URL is `show_page_in`: the tab shows the page and gives up whatever it had
 /// in the web engine, or the page's own tab is selected if another tab has it. An `emblem:` URL
@@ -589,6 +590,11 @@ pub(super) fn navigate_tab(ctx: &mut Ctx<'_>, tab: &Tab, url: SiteUrl) -> Result
             id: tab.id,
             life: Life::Record,
             surface: None,
+        });
+        // The page's title ("History") goes with the page; the web page brings its own.
+        ctx.emit(Event::TabTitle {
+            id: tab.id,
+            title: String::new(),
         });
         if selected {
             ctx.effect(Effect::CreateView {
@@ -628,8 +634,9 @@ pub(super) fn navigate_tab(ctx: &mut Ctx<'_>, tab: &Tab, url: SiteUrl) -> Result
 /// There is at most one tab per page, so if another tab shows `page` that tab is selected (not
 /// for a script, whose calls never take the selection) and `tab` keeps its page. Otherwise `tab`
 /// takes the URL and the page's title and becomes `Internal`; what it had in the web engine goes
-/// (`DestroyView {snapshot: false}`: a view, or the kept state of a sleeping page). Answers the
-/// tab that shows the page.
+/// (`DestroyView {snapshot: false}`: a view, or the kept state of a sleeping page), and the
+/// engine fails at once whatever waited on its page (`tab.wait`, `page.text`: `Unavailable`).
+/// Answers the tab that shows the page.
 fn show_page_in(ctx: &mut Ctx<'_>, tab: &Tab, page: InternalPage, url: SiteUrl) -> TabId {
     if let Some(other) = tab_of(ctx, page)
         && other.id != tab.id

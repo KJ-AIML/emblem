@@ -62,6 +62,12 @@ use crate::reply::{Outcome, Wait};
 /// The command that `on_web_event` hands every web event to, once the registry has it.
 const WEB_EVENT_COMMAND: &str = "tab.webEvent";
 
+/// The start of the message of every effect the engine refuses because it would give an
+/// internal page a web view (R1 backstop). The commands never ask for one, so a refusal is a
+/// bug in a command: a test harness looks for this text in `Engine::last_effect_errors` and
+/// fails, so the backstop cannot hide a regression.
+pub const INTERNAL_PAGE_REFUSED: &str = "refused: an internal page has no web view";
+
 /// The registry, the state and the replies still owed. See the module docs for what `execute`
 /// does.
 pub struct Engine {
@@ -272,6 +278,20 @@ impl Engine {
         if let Event::TabClosed(tab) = e {
             self.fail_waits_of(*tab, ErrorCode::NotFound, "tab closed", host);
         }
+        // A tab that becomes an internal page has no web page left to load or to read.
+        if let Event::TabLife {
+            id,
+            life: Life::Internal,
+            ..
+        } = e
+        {
+            self.fail_waits_of(
+                *id,
+                ErrorCode::Unavailable,
+                "the tab is an internal page now",
+                host,
+            );
+        }
     }
 
     fn run_effect(&mut self, effect: &Effect, web: &mut dyn WebEngine, host: &mut dyn Host) {
@@ -346,7 +366,7 @@ impl Engine {
         (internal_tab || url.is_some_and(SiteUrl::is_internal)).then(|| {
             EngineError::new(
                 ErrorCode::Internal,
-                format!("tab {} is an internal page: no web view for it", tab.0),
+                format!("{INTERNAL_PAGE_REFUSED}: tab {}", tab.0),
             )
         })
     }

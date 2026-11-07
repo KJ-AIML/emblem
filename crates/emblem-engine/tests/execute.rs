@@ -760,6 +760,12 @@ fn the_engine_makes_no_view_for_an_internal_page() -> Res<()> {
             .collect::<Vec<_>>(),
         [ErrorCode::Internal]
     );
+    // The refusal says what it is, so a test harness can fail on it.
+    assert!(
+        rig.engine.last_effect_errors()[0]
+            .message
+            .starts_with(emblem_engine::INTERNAL_PAGE_REFUSED)
+    );
     Ok(())
 }
 

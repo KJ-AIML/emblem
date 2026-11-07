@@ -102,6 +102,8 @@ mod tests {
             assert!(!view.empty.is_empty(), "{page:?}");
             titles.push(view.title);
         }
+        titles.sort_unstable();
+        titles.sort_unstable();
         titles.dedup();
         assert_eq!(titles.len(), PAGES.len());
     }

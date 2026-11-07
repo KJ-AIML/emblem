@@ -14,8 +14,8 @@ use emblem_blueprint::{SearchEngine, Settings};
 use emblem_domain::shield::{content_rules_hash, rule_list_id};
 use emblem_domain::{BrowserState, Life, Tab, TabOrigin};
 use emblem_engine::{
-    Call, Effect, Engine, EngineError, Expect, Kind, Outcome, Registry, Surface, WebError,
-    WebEvent, cmds,
+    Call, Effect, Engine, EngineError, Expect, INTERNAL_PAGE_REFUSED, Kind, Outcome, Registry,
+    Surface, WebError, WebEvent, cmds,
 };
 use emblem_primitives::{ErrorCode, Millis, ReplyId, SiteUrl, TabId};
 use emblem_store::Record;
@@ -164,6 +164,20 @@ impl World {
                 _ => false,
             })
             .collect();
+        // The engine's backstop refuses such an effect before the web engine sees it, so the
+        // checks above cannot; its refusals must be empty too, or a command regressed.
+        let refused: Vec<&EngineError> = self
+            .engine
+            .last_effect_errors()
+            .iter()
+            .filter(|e| e.message.starts_with(INTERNAL_PAGE_REFUSED))
+            .collect();
+        if !refused.is_empty() {
+            return Err(EngineError::new(
+                ErrorCode::Internal,
+                format!("the engine refused a view effect for an internal page: {refused:?}"),
+            ));
+        }
         if !misfiled.is_empty()
             || !bad.is_empty()
             || self.web.live().iter().any(|t| internal_now.contains(t))
@@ -3474,6 +3488,9 @@ fn navigating_into_and_out_of_an_internal_page() -> Res<()> {
         json!({ "id": b.0, "url": "https://d.example/" }),
     )?;
     assert_eq!(w.life(b)?, Life::Record);
+    // The page's title went with the page: the web page brings its own when it loads.
+    assert_eq!(w.tab(b)?.title, "");
+    assert_eq!(w.tab(a)?.title, "");
     w.ui("tab.select", json!({ "id": b.0 }))?;
     assert_eq!(w.life(b)?, Life::Active);
 
@@ -3548,5 +3565,31 @@ fn probe_shows_internal_tabs_but_page_text_refuses() -> Res<()> {
     assert_eq!(w.web.applied.len(), from);
     // The web tab still answers (later).
     w.pending("page.text", json!({ "id": a.0 }), Call::script())?;
+    Ok(())
+}
+
+#[test]
+fn waits_end_when_a_tab_becomes_an_internal_page() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    assert!(w.tab(a)?.loading);
+    let wait = w.pending(
+        "tab.wait",
+        json!({ "id": a.0, "timeout_ms": 5_000 }),
+        Call::script(),
+    )?;
+    let text = w.pending("page.text", json!({ "id": a.0 }), Call::script())?;
+
+    // The page goes, and with it whatever waited on it: answered now, not at the timeout.
+    w.ui("tab.navigate", json!({ "url": "emblem://history" }))?;
+    for reply in [wait, text] {
+        let answers = w.answers(reply);
+        assert_eq!(answers.len(), 1, "{reply:?}");
+        assert_eq!(
+            answers[0].as_ref().map_err(|e| e.code).err(),
+            Some(ErrorCode::Unavailable),
+            "{reply:?}"
+        );
+    }
     Ok(())
 }

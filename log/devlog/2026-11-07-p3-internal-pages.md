@@ -71,6 +71,18 @@ P3 Task 1. `emblem://history`, `bookmarks`, `downloads`, `settings` and `reader`
 
 - **Reader:** plan decision 5 makes the reader a locked-down web view (`Effect::CreateReaderView`). Today it is `Life::Internal` with no view, so Task 12 has to reconcile the two: either a new life or an exception in the backstop.
 - **Restore duplicates:** a hand-edited session with the same page twice restores both tabs. `page.open` then selects the first.
-- **Waits after conversion:** a `tab.wait` pending on a loading tab that is then navigated to a page ends by its timeout, not at once.
 - **Visual check:** page drawing was checked by one screenshot only. `cargo xtask bench demo-local` was not run (it needs `EMBLEM_CI_UI=1`).
 - Earlier items from `2026-11-07-web-wk.md` (`window.open`, which is Task 3) still stand.
+
+## Review round 1
+
+These are the controller's rulings, all applied in `fix: harness fails on internal-page refusals; page-title and wait fixes`.
+
+- **The backstop can no longer hide a regression.**
+  - The engine's refusal message starts with the new `emblem_engine::INTERNAL_PAGE_REFUSED` (`"refused: an internal page has no web view"`).
+  - The `World` harness (`views_agree`) fails on any such entry in `Engine::last_effect_errors()`, after every exec, pending call and web event.
+  - Proof: a temporary mutation made `tab.reload` emit `Reload` for an internal tab, and `internal_tab_never_gets_a_view` failed with the refusal. The mutation was reverted.
+- **Title:** an internal tab that goes back to the web gets a blank title (`TabTitle ""`), selected or not. The page brings its own when it loads.
+- **Waits:** a `TabLife Internal` makes the engine fail that tab's waits at once (`tab.wait`, `page.text`, `page.screenshot`: `Unavailable`). New test: `waits_end_when_a_tab_becomes_an_internal_page`.
+- **`pages_view_for_each_page`:** the titles are sorted before `dedup`.
+- **Totals:** `scripts/ci-local.sh` exits 0, with 765 `ok` test lines.
