@@ -56,16 +56,23 @@ pub fn is_emblem(bundle_id: Option<&str>, executable_name: Option<&str>) -> bool
 /// Opens `url` in the app macOS has for its scheme (`NSWorkspace openURL:`: Mail for `mailto:`,
 /// FaceTime for `tel:`). An `ExternalUrl` is never a web scheme or a file (`emblem-domain`
 /// `popups`), so this can only hand a link to another app, never open a file or a web page.
-/// `false` off the main thread, for a URL Foundation cannot read, or when no app took it. Synchronous:
-/// no callback.
+/// Only what may open without asking (`may_open_external`: `mailto:` and `tel:`); anything
+/// else is refused here too, whatever the engine asked. `false` for that, off the main thread,
+/// for a URL Foundation cannot read, or when no app took it. Synchronous: no callback.
 pub fn open_external(url: &ExternalUrl) -> bool {
-    if MainThreadMarker::new().is_none() {
+    if !may_open_external(url) || MainThreadMarker::new().is_none() {
         return false;
     }
     let Some(ns_url) = NSURL::URLWithString(&NSString::from_str(url.as_str())) else {
         return false;
     };
     NSWorkspace::sharedWorkspace().openURL(&ns_url)
+}
+
+/// May `open_external` open `url`? Only `mailto:` and `tel:` (`opens_without_asking`); every
+/// other app's scheme needs the person's yes first, which this function never has.
+pub fn may_open_external(url: &ExternalUrl) -> bool {
+    url.opens_without_asking()
 }
 
 /// An edit command for the first responder.
@@ -95,6 +102,22 @@ pub fn send_edit(edit: Edit) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_mailto_and_tel_may_open() {
+        for ok in ["mailto:a@b.test", "tel:+15551234"] {
+            assert!(may_open_external(&ExternalUrl::parse(ok).unwrap()), "{ok}");
+        }
+        for refused in [
+            "zoommtg://zoom.us/join",
+            "x-apple.systempreferences:",
+            "ssh://h",
+        ] {
+            let url = ExternalUrl::parse(refused).unwrap();
+            assert!(!may_open_external(&url), "{refused}");
+            assert!(!open_external(&url), "{refused}");
+        }
+    }
 
     #[test]
     fn open_external_is_main_thread_only() {

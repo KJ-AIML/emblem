@@ -28,6 +28,8 @@ define_ids! {
     SurfaceId,
     /// Pairs a reply with the request that asked for it.
     ReplyId,
+    /// One blocked pop-up on a tab's list (`popup.open` names it), for as long as it is listed.
+    PopupId,
 }
 
 /// Hands out ids. It keeps one counter per id type, and every counter starts at 1, so ids of one
@@ -38,6 +40,7 @@ pub struct IdGen {
     window: u64,
     surface: u64,
     reply: u64,
+    popup: u64,
 }
 
 /// Returns the counter's value and moves it on. At `u64::MAX` it stops moving instead of
@@ -56,6 +59,7 @@ impl IdGen {
             window: 1,
             surface: 1,
             reply: 1,
+            popup: 1,
         }
     }
 
@@ -73,6 +77,10 @@ impl IdGen {
 
     pub fn next_reply(&mut self) -> ReplyId {
         ReplyId(bump(&mut self.reply))
+    }
+
+    pub fn next_popup(&mut self) -> PopupId {
+        PopupId(bump(&mut self.popup))
     }
 }
 

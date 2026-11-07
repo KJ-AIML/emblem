@@ -110,12 +110,16 @@ impl World {
             .filter(|t| t.surface.is_some_and(|s| self.web.pending.contains(&s)))
             .map(|t| t.id)
             .collect();
-        if !self.web.pending.is_empty() || !pending_in_tabs.is_empty() {
+        if !self.web.pending.is_empty()
+            || !self.web.closed_by_page.is_empty()
+            || !pending_in_tabs.is_empty()
+        {
             return Err(EngineError::new(
                 ErrorCode::Internal,
                 format!(
-                    "pending views left over {:?}, held by tabs {pending_in_tabs:?}",
-                    self.web.pending
+                    "pending views left over {:?} (closed by their page {:?}), held by tabs \
+                     {pending_in_tabs:?}",
+                    self.web.pending, self.web.closed_by_page
                 ),
             ));
         }
@@ -4003,33 +4007,34 @@ fn popup_without_gesture_rejected_and_listed() -> Res<()> {
         [pending(1)],
         "its view is destroyed at once"
     );
-    assert_eq!(
-        w.tab(a)?.blocked,
-        [emblem_domain::BlockedPopup {
-            url: Some(url("https://ads.example/1")?)
-        }]
-    );
+    let urls: Vec<Option<SiteUrl>> = w.tab(a)?.blocked.iter().map(|b| b.url.clone()).collect();
+    assert_eq!(urls, [Some(url("https://ads.example/1")?)]);
     let probe = w.script("window.probe", json!({}))?;
     assert_eq!(probe["tabs"][0]["blocked"], json!(1), "{probe}");
     // Runtime only: nothing about it is written.
     let written = w.host.persisted.len();
     w.web_event(opened(a, 2, "https://ads.example/2", false)?)?;
     assert_eq!(w.host.persisted.len(), written);
-    // **Open** opens it in a new tab after the opener, selected, and takes it off the list.
-    let out = w.ui("popup.open", json!({ "tab": a.0, "index": 1 }))?;
+    // **Open** opens it in a new tab after the opener, selected, and takes it off the list. It
+    // is named by its id, which stays the same while the list moves.
+    let second = w.tab(a)?.blocked[1].id;
+    assert_ne!(second, w.tab(a)?.blocked[0].id);
+    let out = w.ui("popup.open", json!({ "tab": a.0, "id": second.0 }))?;
     let new: TabId = serde_json::from_value(out["id"].clone())?;
     assert_eq!(w.ids(), [a.0, new.0]);
     assert_eq!(w.selected(), Some(new));
     assert_eq!(w.tab(new)?.url, Some(url("https://ads.example/2")?));
     assert!(w.tab(new)?.life.has_view());
     assert_eq!(w.tab(a)?.blocked.len(), 1);
+    assert_eq!(w.tab(new)?.opener, Some(a));
     assert_eq!(
-        code(w.ui("popup.open", json!({ "tab": a.0, "index": 5 })))?,
-        ErrorCode::NotFound
+        code(w.ui("popup.open", json!({ "tab": a.0, "id": second.0 })))?,
+        ErrorCode::NotFound,
+        "taken already"
     );
     // UI only.
     assert_eq!(
-        code(w.script("popup.open", json!({ "tab": a.0, "index": 0 })))?,
+        code(w.script("popup.open", json!({ "tab": a.0, "id": 1 })))?,
         ErrorCode::SurfaceDenied
     );
     Ok(())
@@ -4076,6 +4081,22 @@ fn allowed_site_opens_without_gesture() -> Res<()> {
     w.web_event(opened(a, 2, "https://a.example/pop", false)?)?;
     assert_eq!(w.ids().len(), 2, "opened without a gesture");
     assert_eq!(w.web.adopted.len(), 1);
+    // The web engine makes no view for a pop-up without a gesture: the engine makes one, on the
+    // opener's store.
+    w.web_event(WebEvent::Opened {
+        opener: a,
+        surface: None,
+        url: Some(url("https://a.example/pop2")?),
+        gesture: false,
+        background: false,
+    })?;
+    let third = TabId(*w.ids().iter().max().ok_or("no tab")?);
+    assert!(w.web.applied.contains(&Effect::CreateView {
+        tab: third,
+        url: Some(url("https://a.example/pop2")?),
+        private: false,
+        share_store_with: Some(a),
+    }));
     // Another site is still blocked.
     let other = w.open(json!({ "url": "https://b.example/" }))?;
     w.web_event(opened(other, 3, "https://b.example/pop", false)?)?;
@@ -4219,6 +4240,13 @@ fn adopting_a_view_that_went_loads_a_fresh_one() -> Res<()> {
     let new = TabId(w.ids()[1]);
     assert!(w.tab(new)?.life.has_view());
     assert!(w.web.created.contains(&new));
+    // On its opener's store.
+    assert!(w.web.applied.contains(&Effect::CreateView {
+        tab: new,
+        url: Some(url("https://c.example/")?),
+        private: false,
+        share_store_with: Some(a),
+    }));
     Ok(())
 }
 
@@ -4279,6 +4307,79 @@ fn gesture_for_test_is_test_world_only() -> Res<()> {
     assert_eq!(
         code(test.script("tab.gestureForTest", json!({ "id": 99 })))?,
         ErrorCode::NotFound
+    );
+    Ok(())
+}
+
+#[test]
+fn page_opened_tab_closes_itself() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    w.web_event(opened(a, 1, "https://login.example/oauth", true)?)?;
+    let pop = TabId(w.ids()[1]);
+    assert_eq!(w.selected(), Some(pop));
+    assert_eq!(w.tab(pop)?.opener, Some(a));
+    // `window.close()` in the pop-up: its tab closes, its view goes, its opener is selected.
+    w.web_event(WebEvent::CloseRequested { tab: pop })?;
+    assert_eq!(w.ids(), [a.0]);
+    assert_eq!(w.selected(), Some(a));
+    assert!(w.web.destroyed.contains(&pop));
+    // A pending view its page closed before the engine got to it: no tab is left, and no fresh
+    // view is made for it (the fallback is for a view that went with its opener).
+    let creates = w.count(is_create);
+    w.web.open_pending(pending(2));
+    w.web.close_pending_by_page(pending(2));
+    let out = w.engine.on_web_event(
+        opened(a, 2, "https://login.example/again", true)?,
+        &mut w.web,
+        &mut w.host,
+    );
+    w.views_agree()?;
+    out?;
+    assert_eq!(w.ids(), [a.0], "the tab it would have had is gone");
+    assert_eq!(w.selected(), Some(a));
+    assert_eq!(w.count(is_create), creates);
+    assert!(w.engine.last_effect_errors().is_empty(), "not a failure");
+    Ok(())
+}
+
+#[test]
+fn user_tab_ignores_close_request() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    let b = w.open(json!({ "url": "https://b.example/" }))?;
+    w.web_event(WebEvent::CloseRequested { tab: b })?;
+    w.web_event(WebEvent::CloseRequested { tab: a })?;
+    assert_eq!(w.ids(), [a.0, b.0], "a tab the person opened stays");
+    // So does a reopened one, even if a page had opened it.
+    w.web_event(opened(a, 1, "https://c.example/", true)?)?;
+    let pop = TabId(w.ids()[1]);
+    w.ui("tab.close", json!({ "id": pop.0 }))?;
+    w.ui("tab.reopen", json!({}))?;
+    assert_eq!(w.tab(pop)?.opener, None);
+    w.web_event(WebEvent::CloseRequested { tab: pop })?;
+    assert!(w.tab(pop).is_ok());
+    // A tab that is not there: nothing.
+    w.web_event(WebEvent::CloseRequested { tab: TabId(99) })?;
+    Ok(())
+}
+
+#[test]
+fn bench_tab_cannot_allow_site() -> Res<()> {
+    let mut w = World::new()?;
+    let out = w.script("tab.new", json!({ "url": "https://bench.example/" }))?;
+    let bench: TabId = serde_json::from_value(out["id"].clone())?;
+    assert_eq!(w.tab(bench)?.origin, TabOrigin::Bench);
+    let written = w.host.persisted.len();
+    assert_eq!(
+        code(w.ui("popup.allowSite", json!({ "tab": bench.0 })))?,
+        ErrorCode::Unavailable
+    );
+    assert!(w.state().settings.popup_sites.is_empty());
+    assert_eq!(
+        w.host.persisted.len(),
+        written,
+        "a bench tab writes nothing (R4)"
     );
     Ok(())
 }

@@ -11,7 +11,9 @@
 //!   `page_cannot_post_to_gesture_handler`). The handler marks the view that posted
 //!   (`WKScriptMessage.webView`, whose navigation delegate is our `Delegate`): `Ledger::mark`.
 //! - `Delegate` keeps one `Ledger` per view: an `Opened` or `ExternalScheme` has `gesture` when
-//!   the opener's last mark is within `popups::GESTURE_WINDOW_MS`.
+//!   the opener's last mark is within `popups::GESTURE_WINDOW_MS`, and sending one with
+//!   `gesture: true` spends the mark (`Ledger::take`): one pop-up (or other app) per click or
+//!   key, as in Chrome, so a page cannot turn one click into a hundred windows.
 //!
 //! The handler's callback runs inside `wk::guard` (R5).
 
@@ -65,6 +67,16 @@ impl Ledger {
     /// The person clicked or pressed a key at `now`.
     pub(crate) fn mark(&self, now: Instant) {
         self.last.set(Some(now));
+    }
+
+    /// Was the last gesture within `GESTURE_WINDOW_MS` of `now`? If so it is spent: the next
+    /// call says no until the person clicks or presses a key again.
+    pub(crate) fn take(&self, now: Instant) -> bool {
+        let recent = self.recent(now);
+        if recent {
+            self.last.set(None);
+        }
+        recent
     }
 
     /// Was the last gesture within `GESTURE_WINDOW_MS` of `now`?
@@ -164,6 +176,24 @@ mod tests {
         assert!(ledger.recent(t0));
         assert!(ledger.recent(t0 + Duration::from_millis(GESTURE_WINDOW_MS)));
         assert!(!ledger.recent(t0 + Duration::from_millis(GESTURE_WINDOW_MS + 1)));
+    }
+
+    #[test]
+    fn a_gesture_is_taken_once() {
+        let ledger = Ledger::default();
+        let t0 = Instant::now();
+        ledger.mark(t0);
+        assert!(ledger.take(t0 + Duration::from_millis(10)));
+        assert!(!ledger.take(t0 + Duration::from_millis(20)), "spent");
+        assert!(!ledger.recent(t0 + Duration::from_millis(20)));
+        ledger.mark(t0 + Duration::from_millis(30));
+        assert!(
+            ledger.take(t0 + Duration::from_millis(40)),
+            "a new click, a new one"
+        );
+        // A stale mark is not taken, and stays stale.
+        ledger.mark(t0);
+        assert!(!ledger.take(t0 + Duration::from_millis(GESTURE_WINDOW_MS + 1)));
     }
 
     #[test]

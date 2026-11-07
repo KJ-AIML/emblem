@@ -117,6 +117,12 @@ pub struct Tab {
     /// navigates (`Event::TabNavigated`) and when it is closed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blocked: Vec<BlockedPopup>,
+    /// The tab whose page opened this one (a pop-up, a ⌘-click, a blocked pop-up opened from
+    /// the list); `None` for a tab the person or a script opened. Only such a tab may be closed
+    /// by its own page (`window.close()`, `WebEvent::CloseRequested`). Runtime only: the session
+    /// does not keep it, and a reopened tab is the person's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opener: Option<TabId>,
 }
 
 impl Tab {
@@ -137,6 +143,7 @@ impl Tab {
             reload_spent: false,
             loading: false,
             blocked: Vec::new(),
+            opener: None,
         }
     }
 

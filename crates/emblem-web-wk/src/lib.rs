@@ -20,7 +20,7 @@
 //! | `Eval`                 | `evaluateJavaScript:inFrame:inContentWorld:` in the `"Emblem"` world (`eval`) |
 //! | `Screenshot`           | `takeSnapshotWithConfiguration:`, PNG, a new temp file renamed onto `<profile>/screenshots/<name>` (`snapshot`) |
 //! | `KillContentForTest`   | `SIGKILL` to the content process (`_webProcessIdentifier`, SPI, `spi`), test worlds only |
-//! | `AdoptView`, `RejectView` | the pending view (a window a page opened, `popup`) becomes the tab's, its held events go out; or it is destroyed (also fine when it is gone) |
+//! | `AdoptView`, `RejectView` | the pending view (a window a page opened, `popup`) becomes the tab's, its held events go out; or it is destroyed (also fine when it is gone). `AdoptView` of one its page closed is `Err(WebError::closed_by_page)` |
 //! | `GestureForTest`       | a gesture on the tab's page now (`gesture::Ledger`), test worlds only |
 //! | `FocusField`, `Timer`, `FetchIcon`, `OpenExternal` | nothing: the app's, not the page's (`Ok(None)`) |
 //!
@@ -311,6 +311,12 @@ impl WkEngine {
 
     /// `AdoptView`: the pending view `surface` becomes `tab`'s, and what it held goes out.
     fn adopt(&mut self, tab: TabId, surface: SurfaceId) -> Result<SurfaceId, WebError> {
+        if self.popups.take_closed(surface) {
+            return Err(WebError::closed_by_page(format!(
+                "pending view {} was closed by its page",
+                surface.0
+            )));
+        }
         let view = self
             .popups
             .take(surface)
@@ -478,6 +484,7 @@ impl WebEngine for WkEngine {
             }
             Effect::AdoptView { tab, surface } => self.adopt(*tab, *surface).map(Some),
             Effect::RejectView { surface } => {
+                self.popups.take_closed(*surface);
                 if let Some(view) = self.popups.take(*surface) {
                     view.stop();
                 }

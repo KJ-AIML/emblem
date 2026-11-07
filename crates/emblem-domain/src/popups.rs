@@ -14,7 +14,7 @@
 use std::borrow::Cow;
 use std::fmt;
 
-use emblem_primitives::SiteUrl;
+use emblem_primitives::{PopupId, SiteUrl};
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -51,9 +51,12 @@ const WEB_SCHEMES: [&str; 10] = [
 /// The schemes that open in another app after a gesture, without asking.
 const OPEN_WITHOUT_ASKING: [&str; 2] = ["mailto", "tel"];
 
-/// A pop-up that was blocked: the page it would have loaded (`None`: a blank one).
+/// A pop-up that was blocked: its id on the list (`popup.open` names it, so an entry that
+/// another one pushed out of the list is never opened by mistake) and the page it would have
+/// loaded (`None`: a blank one).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockedPopup {
+    pub id: PopupId,
     pub url: Option<SiteUrl>,
 }
 
@@ -182,6 +185,7 @@ mod tests {
             push_blocked(
                 &mut list,
                 BlockedPopup {
+                    id: PopupId(n),
                     url: Some(url(&format!("https://ads.example/{n}"))),
                 },
             );

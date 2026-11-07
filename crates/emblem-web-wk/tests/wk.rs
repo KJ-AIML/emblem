@@ -61,6 +61,10 @@ const TESTS: &[&str] = &[
     "window_open_with_click_is_adopted",
     "page_cannot_post_to_gesture_handler",
     "private_popup_shares_opener_store",
+    "popup_flood_bounded",
+    "one_popup_per_gesture",
+    "window_open_mailto_is_external",
+    "popup_window_close_closes_tab",
 ];
 
 const WORLD: &str = "wk-test";
@@ -107,6 +111,9 @@ fn answer(mut stream: TcpStream) {
     if path.starts_with("/popup") {
         return reply(&mut stream, POPUP_HTML);
     }
+    if path.starts_with("/closer") {
+        return reply(&mut stream, CLOSER_HTML);
+    }
     let title = path.trim_start_matches('/').replace('/', "-");
     // `/icons…` declares two icons and a stylesheet (which the collector leaves out).
     let links = if path.starts_with("/icons") {
@@ -138,15 +145,26 @@ fn reply(stream: &mut TcpStream, body: &str) {
 /// - a button over the top 200 points that calls `window.open('/child-click')`;
 /// - a link to `/linked` at 250–350 points from the top (for a ⌘-click);
 /// - a `mailto:` link at 400–500 points from the top;
+/// - on the right half, four buttons 150 points high, from the top: 100 `window.open`s in a
+///   loop; two `window.open`s; `window.open('mailto:a@b.c')`; `window.open('/closer')` (a page
+///   that closes itself);
 /// - the page's own script (main world) writes whether it can see the gesture handler
-///   (`data-handlers`) and whether posting to it worked (`data-posted`), and with `?onload` it
-///   opens three windows at once, with no gesture.
+///   (`data-handlers`) and whether posting to it worked (`data-posted`); with `?onload` it
+///   opens three windows at once, with no gesture, and with `?flood` a hundred.
 const POPUP_HTML: &str = r#"<!doctype html><html><head><title>popup</title></head>
 <body style="margin:0">
 <button id="b" style="position:absolute;left:0;top:0;width:400px;height:200px"
   onclick="window.open('/child-click')">open</button>
 <a id="l" href="/linked" style="position:absolute;left:0;top:250px;width:400px;height:100px;display:block">link</a>
 <a id="m" href="mailto:someone@example.com" style="position:absolute;left:0;top:400px;width:400px;height:100px;display:block">mail</a>
+<button id="f" style="position:absolute;left:400px;top:0;width:400px;height:150px"
+  onclick="for (let i = 0; i < 100; i++) window.open('/flood-' + i)">flood</button>
+<button id="t" style="position:absolute;left:400px;top:150px;width:400px;height:150px"
+  onclick="window.open('/two-a'); window.open('/two-b')">two</button>
+<button id="w" style="position:absolute;left:400px;top:300px;width:400px;height:150px"
+  onclick="window.open('mailto:a@b.c')">mail window</button>
+<button id="c" style="position:absolute;left:400px;top:450px;width:400px;height:150px"
+  onclick="window.open('/closer')">closer</button>
 <script>
   const h = window.webkit && window.webkit.messageHandlers;
   document.body.setAttribute('data-handlers', String(typeof (h && h.emblemGesture)));
@@ -156,7 +174,20 @@ const POPUP_HTML: &str = r#"<!doctype html><html><head><title>popup</title></hea
   if (location.search === '?onload') {
     for (let i = 0; i < 3; i++) window.open('/onload-child-' + i);
   }
+  if (location.search === '?flood') {
+    for (let i = 0; i < 100; i++) window.open('/onload-flood-' + i);
+  }
 </script></body></html>"#;
+
+/// A page that closes its own window soon after it loads (an OAuth pop-up does that).
+const CLOSER_HTML: &str = r#"<!doctype html><html><head><title>closer</title></head><body>
+<p>done</p><script>setTimeout(() => window.close(), 300);</script></body></html>"#;
+
+/// The window points of the fixture's right-hand buttons (`POPUP_HTML`), in an 800 × 600 view.
+const FLOOD_BUTTON: (f64, f64) = (600.0, 525.0);
+const TWO_BUTTON: (f64, f64) = (600.0, 375.0);
+const MAIL_WINDOW_BUTTON: (f64, f64) = (600.0, 225.0);
+const CLOSER_BUTTON: (f64, f64) = (600.0, 75.0);
 
 // ---- the harness -------------------------------------------------------------------------------
 
@@ -1373,20 +1404,28 @@ fn window_open_on_load_is_rejected(mtm: MainThreadMarker, port: u16, r: &mut Rep
         .map(|i| Some(h.url(&format!("/onload-child-{i}")).as_str().to_owned()))
         .collect();
     r.check(
-        "three windows on load: Opened from T1, each a pending view, no gesture",
+        "three windows on load: Opened from T1, no gesture, and no view made for any",
         got.len() == 3
             && got
                 .iter()
-                .all(|(o, s, _, g, _)| *o == T1 && s.is_some() && !*g)
-            && got.iter().map(|p| p.2.clone()).collect::<Vec<_>>() == want_urls,
-        format!("{got:?}"),
+                .all(|(o, s, _, g, _)| *o == T1 && s.is_none() && !*g)
+            && got.iter().map(|p| p.2.clone()).collect::<Vec<_>>() == want_urls
+            && h.engine.pending_surfaces().is_empty(),
+        format!("{got:?}, pending {:?}", h.engine.pending_surfaces()),
     );
-    let surfaces: Vec<SurfaceId> = got.iter().filter_map(|p| p.1).collect();
+    // With a gesture each, two pending views; neither is any tab's.
+    let mut surfaces = Vec::new();
+    for n in 0..2 {
+        let _ = h.apply(Effect::GestureForTest { tab: T1 });
+        let _ = h.eval(T1, &format!("window.open('/gestured-{n}'); 1"));
+        surfaces.extend(h.opened(3000).as_ref().and_then(parts).and_then(|p| p.1));
+    }
     r.check(
         "pending views are no tab's",
-        h.engine.pending_surfaces() == surfaces
+        surfaces.len() == 2
+            && h.engine.pending_surfaces() == surfaces
             && surfaces.iter().all(|s| h.engine.ns_view(*s).is_none()),
-        format!("{:?}", h.engine.pending_surfaces()),
+        format!("{surfaces:?} {:?}", h.engine.pending_surfaces()),
     );
     // Rejected: the view goes, and nothing more comes from it.
     let first = surfaces.first().copied().unwrap_or(SurfaceId(0));
@@ -1407,7 +1446,7 @@ fn window_open_on_load_is_rejected(mtm: MainThreadMarker, port: u16, r: &mut Rep
         again == Ok(None) && adopt.is_err(),
         format!("{again:?} {adopt:?}"),
     );
-    // The opener closes before the rest are answered: web-wk drops them itself.
+    // The opener closes before the other is answered: web-wk drops it itself.
     let _ = h.apply(Effect::DestroyView {
         tab: T1,
         snapshot: false,
@@ -1611,6 +1650,190 @@ fn private_popup_shares_opener_store(mtm: MainThreadMarker, port: u16, r: &mut R
     );
 }
 
+/// Collects `Opened` events until `n` came or the run loop is quiet for `quiet_ms`.
+fn collect_opened(h: &mut H, n: usize, quiet_ms: u64) -> Vec<OpenedParts> {
+    let mut got = Vec::new();
+    while got.len() < n {
+        match h.opened(quiet_ms) {
+            Some(e) => got.extend(parts(&e)),
+            None => break,
+        }
+    }
+    got
+}
+
+fn popup_flood_bounded(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    h.open(T1, "/popup?flood", false);
+    let got = collect_opened(&mut h, 100, 2000);
+    r.check(
+        "100 window.open on load: 100 Opened, none with a view or a gesture, 0 pending",
+        got.len() == 100
+            && got.iter().all(|p| p.1.is_none() && !p.3)
+            && h.engine.pending_surfaces().is_empty(),
+        format!(
+            "{} Opened, {} with a view, pending {:?}",
+            got.len(),
+            got.iter().filter(|p| p.1.is_some()).count(),
+            h.engine.pending_surfaces()
+        ),
+    );
+    // One click, 100 window.open: one pending view (the gesture is spent on it), the rest none.
+    h.seen.clear();
+    h.click(
+        T1,
+        FLOOD_BUTTON.0,
+        FLOOD_BUTTON.1,
+        NSEventModifierFlags::empty(),
+    );
+    let got = collect_opened(&mut h, 100, 2000);
+    let with_view: Vec<&OpenedParts> = got.iter().filter(|p| p.1.is_some()).collect();
+    let pending = h.engine.pending_surfaces();
+    r.check(
+        "100 after one click: at most the cap pending, exactly one with the gesture and a view",
+        got.len() == 100
+            && with_view.len() == 1
+            && with_view.iter().all(|p| p.3)
+            && got.iter().filter(|p| p.3).count() == 1
+            && pending.len() <= emblem_web_wk::popup::MAX_PENDING_PER_OPENER,
+        format!(
+            "{} Opened, {} with a view, {} with a gesture, pending {pending:?}",
+            got.len(),
+            with_view.len(),
+            got.iter().filter(|p| p.3).count()
+        ),
+    );
+    let mut adopted = 0;
+    for p in &got {
+        if let Some(surface) = p.1
+            && h.apply(Effect::AdoptView { tab: T2, surface }).is_ok()
+        {
+            adopted += 1;
+        }
+    }
+    r.check("at most one is adopted", adopted <= 1, adopted);
+}
+
+fn one_popup_per_gesture(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    h.open(T1, "/popup", false);
+    h.click(
+        T1,
+        TWO_BUTTON.0,
+        TWO_BUTTON.1,
+        NSEventModifierFlags::empty(),
+    );
+    let got = collect_opened(&mut h, 2, 2000);
+    r.check(
+        "one click, two window.open: the first has the gesture and a view, the second neither",
+        got.len() == 2 && got[0].3 && got[0].1.is_some() && !got[1].3 && got[1].1.is_none(),
+        format!("{got:?}"),
+    );
+    for p in &got {
+        if let Some(surface) = p.1 {
+            let _ = h.apply(Effect::RejectView { surface });
+        }
+    }
+    // Each click is one more.
+    h.seen.clear();
+    h.spin(150);
+    h.click(T1, 200.0, 500.0, NSEventModifierFlags::empty());
+    let first = collect_opened(&mut h, 1, 2000);
+    h.spin(150);
+    h.click(T1, 200.0, 500.0, NSEventModifierFlags::empty());
+    let second = collect_opened(&mut h, 1, 2000);
+    r.check(
+        "two clicks, two pop-ups with a gesture",
+        first.len() == 1 && second.len() == 1 && first[0].3 && second[0].3,
+        format!("{first:?} {second:?}"),
+    );
+    for p in first.iter().chain(second.iter()) {
+        if let Some(surface) = p.1 {
+            let _ = h.apply(Effect::RejectView { surface });
+        }
+    }
+}
+
+fn window_open_mailto_is_external(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    h.open(T1, "/popup", false);
+    h.seen.clear();
+    h.click(
+        T1,
+        MAIL_WINDOW_BUTTON.0,
+        MAIL_WINDOW_BUTTON.1,
+        NSEventModifierFlags::empty(),
+    );
+    let mail = h.wait(5000, |e| matches!(e, WebEvent::ExternalScheme { .. }));
+    h.spin(500);
+    let opened = h.count(|e| matches!(e, WebEvent::Opened { .. }));
+    r.check(
+        "window.open('mailto:…') on a click: ExternalScheme with the gesture, no tab, no view",
+        matches!(&mail, Some(WebEvent::ExternalScheme { tab, url, gesture })
+            if *tab == T1 && url.as_str() == "mailto:a@b.c" && *gesture)
+            && opened == 0
+            && h.engine.pending_surfaces().is_empty(),
+        format!("{mail:?}, {opened} Opened"),
+    );
+}
+
+fn popup_window_close_closes_tab(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    h.open(T1, "/popup", false);
+    // Adopted, then its page closes it: CloseRequested for its tab.
+    h.click(
+        T1,
+        CLOSER_BUTTON.0,
+        CLOSER_BUTTON.1,
+        NSEventModifierFlags::empty(),
+    );
+    let surface = h.opened(5000).as_ref().and_then(parts).and_then(|p| p.1);
+    let adopted = surface.map(|surface| h.apply(Effect::AdoptView { tab: T2, surface }));
+    let close = h.wait(5000, |e| matches!(e, WebEvent::CloseRequested { .. }));
+    r.check(
+        "an adopted pop-up that calls window.close(): CloseRequested for its tab",
+        matches!(adopted, Some(Ok(Some(_)))) && close == Some(WebEvent::CloseRequested { tab: T2 }),
+        format!("{adopted:?} {close:?}"),
+    );
+    let _ = h.apply(Effect::DestroyView {
+        tab: T2,
+        snapshot: false,
+    });
+    // Still pending when its page closes it: the view goes, nothing is sent, and a later
+    // AdoptView is refused as closed by its page.
+    h.seen.clear();
+    h.spin(150);
+    h.click(
+        T1,
+        CLOSER_BUTTON.0,
+        CLOSER_BUTTON.1,
+        NSEventModifierFlags::empty(),
+    );
+    let surface = h
+        .opened(5000)
+        .as_ref()
+        .and_then(parts)
+        .and_then(|p| p.1)
+        .unwrap_or(SurfaceId(0));
+    let gone = h.until(5000, |h| h.engine.pending_surfaces().is_empty());
+    h.spin(300);
+    let sent = h.count(|e| matches!(e, WebEvent::CloseRequested { .. }));
+    let adopt = h.engine.apply(&Effect::AdoptView { tab: T3, surface });
+    r.check(
+        "a pending pop-up that closes itself: dropped, and its AdoptView refused as closed_by_page",
+        gone && sent == 0 && adopt.as_ref().is_err_and(|e| e.closed_by_page),
+        format!("gone {gone}, sent {sent}, {adopt:?}"),
+    );
+}
+
 fn run(name: &str, mtm: MainThreadMarker, port: u16, r: &mut Report) {
     match name {
         "ua_contains_safari_token" => ua_contains_safari_token(mtm, port, r),
@@ -1646,6 +1869,10 @@ fn run(name: &str, mtm: MainThreadMarker, port: u16, r: &mut Report) {
         "window_open_with_click_is_adopted" => window_open_with_click_is_adopted(mtm, port, r),
         "page_cannot_post_to_gesture_handler" => page_cannot_post_to_gesture_handler(mtm, port, r),
         "private_popup_shares_opener_store" => private_popup_shares_opener_store(mtm, port, r),
+        "popup_flood_bounded" => popup_flood_bounded(mtm, port, r),
+        "one_popup_per_gesture" => one_popup_per_gesture(mtm, port, r),
+        "window_open_mailto_is_external" => window_open_mailto_is_external(mtm, port, r),
+        "popup_window_close_closes_tab" => popup_window_close_closes_tab(mtm, port, r),
         _ => r.check(name, false, "unknown test"),
     }
 }

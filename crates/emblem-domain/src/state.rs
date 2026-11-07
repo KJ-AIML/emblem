@@ -156,11 +156,9 @@ impl BrowserState {
                     popups::push_blocked(&mut tab.blocked, popup.clone());
                 }
             }
-            Event::PopupTaken { tab, index } => {
-                if let Some(tab) = self.strip.get_mut(*tab)
-                    && *index < tab.blocked.len()
-                {
-                    tab.blocked.remove(*index);
+            Event::PopupTaken { tab, id } => {
+                if let Some(tab) = self.strip.get_mut(*tab) {
+                    tab.blocked.retain(|p| p.id != *id);
                 }
             }
             Event::PopupSiteAllowed { site } => {
@@ -788,6 +786,7 @@ mod tests {
         let mut st = BrowserState::default();
         open(&mut st, 1, Life::Active);
         let popup = |n: usize| BlockedPopup {
+            id: emblem_primitives::PopupId(u64::try_from(n).unwrap()),
             url: Some(url(&format!("https://ads.example/{n}"))),
         };
         for n in 0..BLOCKED_CAP + 3 {
@@ -801,13 +800,13 @@ mod tests {
         assert_eq!(blocked(&st)[0], popup(3));
         st.apply(&Event::PopupTaken {
             tab: TabId(1),
-            index: 0,
+            id: emblem_primitives::PopupId(3),
         });
         assert_eq!(blocked(&st)[0], popup(4));
-        // An index past the end changes nothing.
+        // An id that is not listed (pushed out, or never there) changes nothing.
         st.apply(&Event::PopupTaken {
             tab: TabId(1),
-            index: 99,
+            id: emblem_primitives::PopupId(0),
         });
         assert_eq!(blocked(&st).len(), BLOCKED_CAP - 1);
         // Both are runtime only.

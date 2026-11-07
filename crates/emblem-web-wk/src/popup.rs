@@ -12,6 +12,19 @@
 //!   held events go out under `tab`;
 //! - `Effect::RejectView {surface}`: the view is destroyed (`Popups::take`, then dropped).
 //!
+//! **Bounded.** A page gets a pending view only for a window opened with a gesture
+//! (`Delegate::open_window`, which spends the gesture), and at most `MAX_PENDING_PER_OPENER` per
+//! opener and `MAX_PENDING` in all (`has_room`). Any other window gets no view at all (WebKit
+//! gets nil, so nothing loads and no tracker in it runs): it is `Opened {surface: None}`, and the
+//! engine lists it as blocked, or makes its tab's view itself.
+//!
+//! **Closed by its page.** A pending view whose page calls `window.close()` before the engine
+//! answered (`webViewDidClose:`) is dropped (`close_by_page`), and its surface is remembered
+//! (`closed`, at most `MAX_CLOSED`): an `AdoptView` of it is then refused with
+//! `WebError::closed_by_page`, so the engine closes the tab instead of giving it a fresh view.
+//! The view itself goes to the graveyard and is released at the next `WebEngine::apply`
+//! (`prune`): not inside WebKit's own callback about it.
+//!
 //! A pending view never leaks:
 //! - when its opener's view goes (`DestroyView`, the tab closed or slept... a sleep keeps them:
 //!   only a close, `forget`) or its content process dies, its pending views are destroyed here
@@ -40,6 +53,16 @@ use crate::view::View;
 /// How long a pending view may wait for the engine's answer before it is destroyed anyway.
 pub const PENDING_TTL: Duration = Duration::from_secs(30);
 
+/// At most this many pending views per opener; past it a window gets no view
+/// (`Opened {surface: None}`), and the engine makes the tab's view itself if it opens one.
+pub const MAX_PENDING_PER_OPENER: usize = 4;
+
+/// At most this many pending views in all.
+pub const MAX_PENDING: usize = 16;
+
+/// At most this many surfaces closed by their page are remembered (the oldest forgotten).
+const MAX_CLOSED: usize = 64;
+
 struct Pending {
     view: View,
     opener: TabId,
@@ -53,6 +76,10 @@ pub(crate) struct Popups {
     events: crate::Events,
     last_surface: Cell<u64>,
     pending: RefCell<BTreeMap<SurfaceId, Pending>>,
+    /// Pending surfaces whose page closed them, oldest first (see the module docs).
+    closed: RefCell<Vec<SurfaceId>>,
+    /// Views closed by their page, released at the next `prune`.
+    graveyard: RefCell<Vec<View>>,
     me: Weak<Popups>,
 }
 
@@ -63,6 +90,8 @@ impl Popups {
             events,
             last_surface: Cell::new(0),
             pending: RefCell::new(BTreeMap::new()),
+            closed: RefCell::new(Vec::new()),
+            graveyard: RefCell::new(Vec::new()),
             me: me.clone(),
         })
     }
@@ -113,6 +142,56 @@ impl Popups {
         Some((surface, web))
     }
 
+    /// May `opener` have one more pending view (`MAX_PENDING_PER_OPENER`, `MAX_PENDING`)?
+    pub(crate) fn has_room(&self, opener: TabId) -> bool {
+        self.pending.try_borrow().is_ok_and(|p| {
+            p.len() < MAX_PENDING
+                && p.values().filter(|v| v.opener == opener).count() < MAX_PENDING_PER_OPENER
+        })
+    }
+
+    /// The page of the pending view showing `web` closed it: it leaves the pending views for the
+    /// graveyard, and its surface is remembered as closed by its page. `false` when `web` is no
+    /// pending view.
+    pub(crate) fn close_by_page(&self, web: &WKWebView) -> bool {
+        let Ok(mut pending) = self.pending.try_borrow_mut() else {
+            return false;
+        };
+        let Some(surface) = pending
+            .iter()
+            .find(|(_, p)| std::ptr::eq(&*p.view.web, web))
+            .map(|(s, _)| *s)
+        else {
+            return false;
+        };
+        let Some(gone) = pending.remove(&surface) else {
+            return false;
+        };
+        drop(pending);
+        gone.view.stop();
+        if let Ok(mut graveyard) = self.graveyard.try_borrow_mut() {
+            graveyard.push(gone.view);
+        }
+        if let Ok(mut closed) = self.closed.try_borrow_mut() {
+            closed.push(surface);
+            if closed.len() > MAX_CLOSED {
+                closed.remove(0);
+            }
+        }
+        true
+    }
+
+    /// Was `surface` a pending view its page closed? It is forgotten either way (the engine's
+    /// answer about it has come).
+    pub(crate) fn take_closed(&self, surface: SurfaceId) -> bool {
+        let Ok(mut closed) = self.closed.try_borrow_mut() else {
+            return false;
+        };
+        let was = closed.contains(&surface);
+        closed.retain(|s| *s != surface);
+        was
+    }
+
     /// Takes the pending view `surface` out (to adopt or to drop it), with its opener.
     pub(crate) fn take(&self, surface: SurfaceId) -> Option<View> {
         let mut pending = self.pending.try_borrow_mut().ok()?;
@@ -124,9 +203,16 @@ impl Popups {
         self.drop_where(|p| p.opener == opener);
     }
 
-    /// Destroys every pending view older than `PENDING_TTL` at `now`.
+    /// Destroys every pending view older than `PENDING_TTL` at `now`, and releases the views
+    /// their page closed.
     pub(crate) fn prune(&self, now: Instant) {
         self.drop_where(|p| now.saturating_duration_since(p.made) > PENDING_TTL);
+        let buried = self
+            .graveyard
+            .try_borrow_mut()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default();
+        drop(buried);
     }
 
     /// The pending surfaces, in order.

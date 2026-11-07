@@ -59,6 +59,9 @@ pub struct FakeWeb {
     pub overwritten: Vec<TabId>,
     /// The pending views (`open_pending`) not yet adopted or rejected.
     pub pending: BTreeSet<SurfaceId>,
+    /// Pending views their own page closed (`close_pending_by_page`) that the engine has not
+    /// answered yet: an `AdoptView` of one is refused with `WebError::closed_by_page`.
+    pub closed_by_page: BTreeSet<SurfaceId>,
     /// The `AdoptView` effects that succeeded: (tab, surface), in order.
     pub adopted: Vec<(TabId, SurfaceId)>,
     /// The surfaces of the `RejectView` effects, in order (also one that was not pending).
@@ -87,6 +90,7 @@ impl FakeWeb {
             live: BTreeSet::new(),
             overwritten: Vec::new(),
             pending: BTreeSet::new(),
+            closed_by_page: BTreeSet::new(),
             adopted: Vec::new(),
             rejected: Vec::new(),
             externals: Vec::new(),
@@ -97,6 +101,14 @@ impl FakeWeb {
     /// A page opened a window and the web engine made its view, pending (see the type's docs).
     pub fn open_pending(&mut self, surface: SurfaceId) {
         self.pending.insert(surface);
+    }
+
+    /// The page of the pending view `surface` closed it (`window.close()`) before the engine
+    /// adopted it, as the real engine records it.
+    pub fn close_pending_by_page(&mut self, surface: SurfaceId) {
+        if self.pending.remove(&surface) {
+            self.closed_by_page.insert(surface);
+        }
     }
 
     /// A web engine that reports `caps`.
@@ -167,6 +179,12 @@ impl WebEngine for FakeWeb {
                 None
             }
             Effect::AdoptView { tab, surface } => {
+                if self.closed_by_page.remove(surface) {
+                    return Err(WebError::closed_by_page(format!(
+                        "pending view {} was closed by its page",
+                        surface.0
+                    )));
+                }
                 if !self.pending.remove(surface) {
                     return Err(WebError::new(format!("no pending view {}", surface.0)));
                 }
@@ -176,6 +194,7 @@ impl WebEngine for FakeWeb {
             }
             Effect::RejectView { surface } => {
                 self.pending.remove(surface);
+                self.closed_by_page.remove(surface);
                 self.rejected.push(*surface);
                 None
             }

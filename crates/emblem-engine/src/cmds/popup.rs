@@ -7,26 +7,33 @@
 //!     site (its registrable domain) is in `Settings::popup_sites`. The tab goes right after its
 //!     opener and inherits its `private` and its origin (a bench tab's pop-up is a bench tab). It
 //!     is selected unless it was a ⌘-click (`background`), the opener is not the selected tab
-//!     (a page off screen never takes the screen), or it is a bench tab. Its view is the pending
-//!     one the web engine made (`AdoptView`), or, for a ⌘-click (`surface: None`), a new one on
-//!     the opener's store (`CreateView {share_store_with}`).
-//!   - Anything else is blocked: the pending view is destroyed (`RejectView`) and the pop-up is
-//!     listed on the opener (`Event::PopupBlocked`, runtime only, at most `BLOCKED_CAP`).
+//!     (a page off screen never takes the screen), or it is a bench tab. It remembers its opener
+//!     (`Tab::opener`), so its page may close it (`window.close()`). Its view is the pending one
+//!     the web engine made (`AdoptView`), or, when there is none (`surface: None`: a ⌘-click, a
+//!     pop-up past the web engine's cap, or one without a gesture from an allowed site), a new
+//!     one on the opener's store (`CreateView {share_store_with}`). A tab made that way has no
+//!     `window.opener` link back to the page that opened it: accepted, the price of never making
+//!     a view for a pop-up without a gesture.
+//!   - Anything else is blocked: the pop-up is listed on the opener (`Event::PopupBlocked`, with
+//!     a fresh `PopupId`, runtime only, at most `BLOCKED_CAP`). The web engine makes no view for
+//!     a pop-up without a gesture; should one come anyway, it is destroyed (`RejectView`).
 //!   - A pending view whose opener is gone, or shows an internal page now, or that would load an
 //!     internal page, is rejected and nothing is listed. Every pending view gets exactly one
 //!     answer.
 //! - `WebEvent::ExternalScheme` (`on_external`): `mailto:` and `tel:` after a gesture are
 //!   `OpenExternal`. Every other scheme, and anything without a gesture, is dropped (R3 of this
 //!   task: the confirmation for other schemes is Task 4's).
-//! - `popup.open {tab, index}`, UI: opens entry `index` of the tab's blocked list in a new tab
-//!   after it, selected, and takes it off the list.
+//! - `popup.open {tab, id}`, UI: opens the entry `id` of the tab's blocked list in a new tab
+//!   after it, selected, and takes it off the list. An id, not a position: the list moves as a
+//!   page keeps adding to it, and **Open** must open what the person saw.
 //! - `popup.allowSite {tab}`, UI: **Always allow**, the tab's registrable domain goes into
-//!   `Settings::popup_sites` (`Event::PopupSiteAllowed`, written). Refused for a private tab (R4:
-//!   a private tab leaves nothing behind, not even its site in the settings).
+//!   `Settings::popup_sites` (`Event::PopupSiteAllowed`, written). Refused for a tab that never
+//!   reaches the disk, a private or a bench tab (R4: such a tab leaves nothing behind, not even
+//!   its site in the settings).
 
 use emblem_domain::popups::{self, BlockedPopup};
-use emblem_domain::{Event, ExternalUrl, Life, Tab, TabOrigin};
-use emblem_primitives::{ErrorCode, SiteUrl, SurfaceId, TabId};
+use emblem_domain::{Event, ExternalUrl, Life, Persistence, Tab, TabOrigin};
+use emblem_primitives::{ErrorCode, PopupId, SiteUrl, SurfaceId, TabId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -71,9 +78,10 @@ pub(super) fn on_opened(ctx: &mut Ctx<'_>, r: Request) {
         .is_some_and(|site| ctx.state().settings.popup_sites.contains(&site));
     if !(r.gesture || allowed_site) {
         reject(ctx);
+        let id = ctx.next_popup_id();
         ctx.emit(Event::PopupBlocked {
             tab: opener.id,
-            popup: BlockedPopup { url: r.url },
+            popup: BlockedPopup { id, url: r.url },
         });
         return;
     }
@@ -105,6 +113,7 @@ fn open_from(
     tab.url = url.clone();
     tab.private = opener.private;
     tab.origin = opener.origin;
+    tab.opener = Some(opener.id);
     ctx.emit(Event::TabOpened(tab));
     if let Some(to) = belongs
         && to != lands
@@ -144,12 +153,12 @@ pub(super) fn on_external(ctx: &mut Ctx<'_>, tab: TabId, url: ExternalUrl, gestu
 pub(crate) struct OpenParams {
     /// The tab whose blocked list it is.
     pub tab: TabId,
-    /// The entry, 0 for the oldest (`Tab::blocked`).
-    pub index: usize,
+    /// The entry (`BlockedPopup::id`).
+    pub id: PopupId,
 }
 
-/// `popup.open {tab, index}`, UI: **Open** on a blocked pop-up (see the module docs). `NotFound`
-/// for a tab or an entry that is not there.
+/// `popup.open {tab, id}`, UI: **Open** on a blocked pop-up (see the module docs). `NotFound`
+/// for a tab or an entry that is not there (any more).
 pub(crate) struct PopupOpen;
 
 impl Command for PopupOpen {
@@ -165,14 +174,14 @@ impl Command for PopupOpen {
             Example::ok(
                 OpenParams {
                     tab: TabId(1),
-                    index: 0,
+                    id: PopupId(1),
                 },
-                "open tab 1's oldest blocked pop-up",
+                "open tab 1's blocked pop-up 1",
             ),
             Example::err(
                 OpenParams {
                     tab: TabId(1),
-                    index: 99,
+                    id: PopupId(99),
                 },
                 ErrorCode::NotFound,
                 "no such entry",
@@ -184,11 +193,12 @@ impl Command for PopupOpen {
         let opener = target(ctx, Some(p.tab))?;
         let popup = opener
             .blocked
-            .get(p.index)
-            .ok_or_else(|| CmdError::not_found(format!("no blocked pop-up {}", p.index)))?;
+            .iter()
+            .find(|b| b.id == p.id)
+            .ok_or_else(|| CmdError::not_found(format!("no blocked pop-up {}", p.id.0)))?;
         ctx.emit(Event::PopupTaken {
             tab: opener.id,
-            index: p.index,
+            id: p.id,
         });
         let id = open_from(ctx, opener, popup.url.clone(), None, true);
         Ok(Outcome::Ready(Opened { id }))
@@ -205,7 +215,8 @@ pub(crate) struct AllowParams {
 }
 
 /// `popup.allowSite {tab}`, UI: **Always allow** (see the module docs). `Unavailable` for a
-/// private tab (R4) and for a page with no site (`about:`, `file:`).
+/// private or a bench tab (R4: `Persistence::Never`) and for a page with no site (`about:`,
+/// `file:`).
 pub(crate) struct PopupAllowSite;
 
 impl Command for PopupAllowSite {
@@ -225,10 +236,10 @@ impl Command for PopupAllowSite {
 
     fn run(ctx: &mut Ctx<'_>, p: AllowParams) -> Result<Outcome<()>, CmdError> {
         let tab = target(ctx, Some(p.tab))?;
-        if tab.private {
+        if tab.persistence() == Persistence::Never {
             return Err(CmdError::new(
                 ErrorCode::Unavailable,
-                "a private tab cannot change the settings",
+                "a private or bench tab cannot change the settings",
             ));
         }
         let site = tab

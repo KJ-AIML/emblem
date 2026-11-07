@@ -335,6 +335,12 @@ impl Engine {
                     );
                 }
             }
+            Ok(Err(refused)) if refused.closed_by_page => {
+                // The pop-up closed itself before it was adopted: so does its tab.
+                if let Effect::AdoptView { tab, .. } = effect {
+                    self.closed_by_page(*tab, web, host);
+                }
+            }
             Ok(Err(refused)) => {
                 self.effect_failed(effect, EngineError::from(refused), host);
                 self.restore_refused(effect, web, host);
@@ -400,10 +406,27 @@ impl Engine {
         self.run_effect(&fresh, web, host);
     }
 
+    /// The pending view of `tab` was closed by its own page before the engine adopted it: the
+    /// tab goes too, exactly as if its page had closed it once adopted (`tab.webEvent` with
+    /// `CloseRequested`, which closes a tab a page opened, selects and wakes its neighbour).
+    fn closed_by_page(&mut self, tab: TabId, web: &mut dyn WebEngine, host: &mut dyn Host) {
+        if self.registry.get(WEB_EVENT_COMMAND).is_none() {
+            return;
+        }
+        let params = match serde_json::to_value(WebEvent::CloseRequested { tab }) {
+            Ok(event) => serde_json::json!({ "event": event }),
+            Err(_) => return,
+        };
+        if let Err(e) = self.run_command(WEB_EVENT_COMMAND, params, Call::internal(), web, host) {
+            self.effect_errors.push(e);
+        }
+    }
+
     /// An `AdoptView` that did not happen (the pending view went with its opener's crash or
     /// close before the engine got to it) leaves a new tab with no view. It loads its URL in a
-    /// fresh view instead (`CreateView`; a private tab gets a fresh private store, never the
-    /// world's). Only once, like `restore_refused`.
+    /// fresh view instead (`CreateView`, on its opener's store: `Tab::opener`; a private tab whose
+    /// opener has no store left gets a fresh private one, never the world's). Only once, like
+    /// `restore_refused`. Not for a pending view its own page closed: `closed_by_page`.
     fn adopt_refused(&mut self, effect: &Effect, web: &mut dyn WebEngine, host: &mut dyn Host) {
         let Effect::AdoptView { tab, .. } = effect else {
             return;
@@ -418,7 +441,7 @@ impl Engine {
             tab: t.id,
             url: t.url.clone(),
             private: t.private,
-            share_store_with: None,
+            share_store_with: t.opener,
         };
         self.run_effect(&fresh, web, host);
     }
@@ -533,7 +556,8 @@ impl Engine {
             | WebEvent::IconLinks { .. }
             | WebEvent::IconFetched { .. }
             | WebEvent::Opened { .. }
-            | WebEvent::ExternalScheme { .. } => {}
+            | WebEvent::ExternalScheme { .. }
+            | WebEvent::CloseRequested { .. } => {}
         }
     }
 

@@ -4,11 +4,14 @@
 //! - `badge`: beside a tab's title in the tab row, "⧉ N" when its page has blocked pop-ups.
 //! - `bar`: for the selected tab only, a strip under the toolbar (in the window's chrome, so no
 //!   page covers it): the newest `SHOWN` entries, each with **Open** (`popup.open`), and
-//!   **Always allow <site>** (`popup.allowSite`), which a private tab does not offer (R4).
+//!   **Always allow <site>** (`popup.allowSite`), which a private or a bench tab does not offer
+//!   (R4: such a tab never reaches the disk, so neither does its site). **Open** names the entry
+//!   by its id, so it opens what the person saw even if the page added more since.
 //!
 //! Everything goes through `Browser::ui`.
 
-use emblem_domain::{BrowserState, Tab, popups};
+use emblem_domain::{BrowserState, Persistence, Tab, popups};
+use emblem_primitives::PopupId;
 use gpui::{AnyElement, App, Entity, MouseButton, div, prelude::*, px};
 use serde_json::{Value, json};
 
@@ -18,29 +21,29 @@ use crate::ui::theme::Theme;
 /// How many entries the bar shows; the rest are counted ("+3 more").
 pub const SHOWN: usize = 3;
 
-/// The entries the bar shows for `tab`, newest first: (index in `Tab::blocked`, label). The
-/// label is the host (or "a blank page").
-pub fn entries(tab: &Tab) -> Vec<(usize, String)> {
+/// The entries the bar shows for `tab`, newest first: (id, label). The label is the host (or
+/// "a blank page").
+pub fn entries(tab: &Tab) -> Vec<(PopupId, String)> {
     tab.blocked
         .iter()
-        .enumerate()
         .rev()
         .take(SHOWN)
-        .map(|(i, p)| {
+        .map(|p| {
             let label = p
                 .url
                 .as_ref()
                 .and_then(|u| u.host_str().map(str::to_owned))
                 .unwrap_or_else(|| "a blank page".to_owned());
-            (i, label)
+            (p.id, label)
         })
         .collect()
 }
 
-/// The site **Always allow** names for `tab`; `None` for a private tab (R4) or a page with no
-/// site, so the bar does not offer it.
+/// The site **Always allow** names for `tab`; `None` for a tab that never reaches the disk (a
+/// private or a bench tab, R4: `popup.allowSite` refuses it too) or a page with no site, so the
+/// bar does not offer it.
 pub fn allow_site(tab: &Tab) -> Option<String> {
-    if tab.private {
+    if tab.persistence() == Persistence::Never {
         return None;
     }
     tab.url.as_ref().and_then(popups::site_of)
@@ -119,17 +122,16 @@ pub fn bar(state: &BrowserState, theme: Theme, browser: &Entity<Browser>) -> Opt
                 .text_color(theme.warn)
                 .child(format!("Pop-ups blocked ({})", tab.blocked.len())),
         );
-    for (index, label) in shown {
-        let key = u64::try_from(index).unwrap_or(u64::MAX);
+    for (popup, label) in shown {
         row = row
             .child(div().flex_none().text_color(theme.ink_dim).child(label))
             .child(button(
-                ("popup-open", key),
+                ("popup-open", popup.0),
                 "Open".to_owned(),
                 theme,
                 browser,
                 "popup.open",
-                json!({ "tab": id, "index": index }),
+                json!({ "tab": id, "id": popup.0 }),
             ));
     }
     if more > 0 {
@@ -158,18 +160,23 @@ pub fn bar(state: &BrowserState, theme: Theme, browser: &Entity<Browser>) -> Opt
 mod tests {
     use super::*;
     use emblem_domain::BlockedPopup;
+    use emblem_domain::TabOrigin;
     use emblem_primitives::{Millis, SiteUrl, TabId};
 
-    fn tab_with(n: usize, private: bool) -> Tab {
+    fn tab_with(n: u64, private: bool) -> Tab {
         let mut t = Tab::new(TabId(1), Millis(0));
         t.url = Some(SiteUrl::parse("https://www.news.example/a").unwrap());
         t.private = private;
         for i in 0..n {
             t.blocked.push(BlockedPopup {
+                id: PopupId(10 + i),
                 url: Some(SiteUrl::parse(&format!("https://ads{i}.example/")).unwrap()),
             });
         }
-        t.blocked.push(BlockedPopup { url: None });
+        t.blocked.push(BlockedPopup {
+            id: PopupId(99),
+            url: None,
+        });
         t
     }
 
@@ -179,19 +186,22 @@ mod tests {
         assert_eq!(
             entries(&t),
             [
-                (4, "a blank page".to_owned()),
-                (3, "ads3.example".to_owned()),
-                (2, "ads2.example".to_owned()),
+                (PopupId(99), "a blank page".to_owned()),
+                (PopupId(13), "ads3.example".to_owned()),
+                (PopupId(12), "ads2.example".to_owned()),
             ]
         );
     }
 
     #[test]
-    fn always_allow_names_the_site_but_never_for_a_private_tab() {
+    fn always_allow_names_the_site_but_never_for_a_private_or_bench_tab() {
         assert_eq!(
             allow_site(&tab_with(1, false)),
             Some("news.example".to_owned())
         );
         assert_eq!(allow_site(&tab_with(1, true)), None);
+        let mut bench = tab_with(1, false);
+        bench.origin = TabOrigin::Bench;
+        assert_eq!(allow_site(&bench), None);
     }
 }

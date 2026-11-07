@@ -4,7 +4,7 @@
 //! `BrowserState::apply` and then asks `Event::persistence` whether the store may write them.
 
 use emblem_blueprint::Settings;
-use emblem_primitives::{Millis, SiteUrl, SurfaceId, TabId};
+use emblem_primitives::{Millis, PopupId, SiteUrl, SurfaceId, TabId};
 use serde::{Deserialize, Serialize};
 
 use crate::Persistence;
@@ -105,11 +105,11 @@ pub enum Event {
         tab: TabId,
         popup: BlockedPopup,
     },
-    /// Entry `index` of `tab`'s blocked list was opened (`popup.open`): it leaves the list.
+    /// The entry `id` of `tab`'s blocked list was opened (`popup.open`): it leaves the list.
     /// Runtime only.
     PopupTaken {
         tab: TabId,
-        index: usize,
+        id: PopupId,
     },
     /// The site `site` (a registrable domain) may open tabs without a gesture from now on
     /// (`Settings::popup_sites`). A settings change, so it is written. `popup.allowSite` never

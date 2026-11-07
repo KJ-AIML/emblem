@@ -223,28 +223,34 @@ impl Command for TabClose {
 
     fn run(ctx: &mut Ctx<'_>, p: MaybeTab) -> Result<Outcome<()>, CmdError> {
         let tab = target(ctx, p.id)?;
-        let strip = &ctx.state().strip;
-        let was_selected = strip.selected == Some(tab.id);
-        ctx.emit(Event::TabClosed(tab.id));
-        if tab.life.has_view() || tab.life == Life::Sleeping {
-            ctx.effect(Effect::DestroyView {
-                tab: tab.id,
-                snapshot: false,
-            });
-        }
-        if was_selected {
-            // The strip picks the neighbour when the event is applied; work it out the same way.
-            let mut after = strip.clone();
-            after.close(tab.id);
-            if let Some(next) = after.selected_tab() {
-                ctx.emit(Event::TabSelected {
-                    id: next.id,
-                    at: ctx.now(),
-                });
-                wake(ctx, None, next);
-            }
-        }
+        close_tab(ctx, tab);
         Ok(Outcome::Ready(()))
+    }
+}
+
+/// Closes `tab` (`tab.close`, and a page that closes a tab it opened, `CloseRequested`): what
+/// the web engine keeps for it goes, and a selected tab's neighbour is selected and woken.
+pub(super) fn close_tab(ctx: &mut Ctx<'_>, tab: &Tab) {
+    let strip = &ctx.state().strip;
+    let was_selected = strip.selected == Some(tab.id);
+    ctx.emit(Event::TabClosed(tab.id));
+    if tab.life.has_view() || tab.life == Life::Sleeping {
+        ctx.effect(Effect::DestroyView {
+            tab: tab.id,
+            snapshot: false,
+        });
+    }
+    if was_selected {
+        // The strip picks the neighbour when the event is applied; work it out the same way.
+        let mut after = strip.clone();
+        after.close(tab.id);
+        if let Some(next) = after.selected_tab() {
+            ctx.emit(Event::TabSelected {
+                id: next.id,
+                at: ctx.now(),
+            });
+            wake(ctx, None, next);
+        }
     }
 }
 
@@ -836,6 +842,12 @@ pub(crate) struct WebEventParams {
 ///   is not private, one that may persist first, so the icon is written when any tab on the site
 ///   may write it, and only kept in memory when the only ones are bench tabs (R4). No such tab
 ///   (they closed, or moved on), or no `png`: nothing.
+/// - `Opened {opener, surface, url, gesture, background}`: a page opened a window (`popup::
+///   on_opened`, the pop-up ledger, inv #9). Handled first, whatever the opener is now, so a
+///   pending view is always adopted or rejected.
+/// - `ExternalScheme {tab, url, gesture}`: a link for another app (`popup::on_external`).
+/// - `CloseRequested {tab}`: the page closed its own window (`window.close()`). A tab a page
+///   opened (`Tab::opener`) closes as with `tab.close`; any other tab stays.
 /// - `EvalResult`, `ScreenshotDone`, `TimerFired`: nothing (the engine has already resolved the
 ///   waits they answer).
 ///
@@ -983,6 +995,12 @@ impl Command for TabWebEvent {
             WebEvent::ExternalScheme { tab, url, gesture } => {
                 popup::on_external(ctx, tab, url, gesture);
             }
+            // Only a tab a page opened may be closed by its page.
+            WebEvent::CloseRequested { tab } => {
+                if let Some(t) = strip.get(tab).filter(|t| t.opener.is_some()) {
+                    close_tab(ctx, t);
+                }
+            }
         }
         Ok(Outcome::Ready(()))
     }
@@ -1062,7 +1080,8 @@ fn event_tab(e: &WebEvent) -> Option<TabId> {
         | WebEvent::LoadFinished { tab }
         | WebEvent::ContentCrashed { tab }
         | WebEvent::IconLinks { tab, .. }
-        | WebEvent::ExternalScheme { tab, .. } => Some(*tab),
+        | WebEvent::ExternalScheme { tab, .. }
+        | WebEvent::CloseRequested { tab } => Some(*tab),
         // Handled before the internal-tab check: a pending view must be answered whatever the
         // opener is now.
         WebEvent::Opened { .. }

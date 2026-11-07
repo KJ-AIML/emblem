@@ -5,7 +5,7 @@
 //! read-only borrow of `BrowserState` instead.
 
 use emblem_domain::{BrowserState, Event};
-use emblem_primitives::{IdGen, Millis, ReplyId, TabId};
+use emblem_primitives::{IdGen, Millis, PopupId, ReplyId, TabId};
 
 use crate::command::Surface;
 use crate::effects::Effect;
@@ -74,6 +74,11 @@ impl<'a> Ctx<'a> {
     /// A fresh id for a tab the command is about to open (`Event::TabOpened`).
     pub fn next_tab_id(&mut self) -> TabId {
         self.ids.next_tab()
+    }
+
+    /// A fresh id for a pop-up the command is about to list (`Event::PopupBlocked`).
+    pub fn next_popup_id(&mut self) -> PopupId {
+        self.ids.next_popup()
     }
 
     /// The id generator itself, for a domain function that takes one (`SessionDoc::restore`

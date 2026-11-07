@@ -35,12 +35,25 @@ pub struct Capabilities {
 pub struct WebError {
     /// For developers and logs.
     pub message: String,
+    /// An `AdoptView` of a pending view whose own page closed it (`window.close()`) before the
+    /// engine adopted it. Not a failure: the engine closes the tab it opened for it instead of
+    /// giving that tab a fresh view.
+    pub closed_by_page: bool,
 }
 
 impl WebError {
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
+            closed_by_page: false,
+        }
+    }
+
+    /// The refusal of an `AdoptView` whose pending view its page closed (see `closed_by_page`).
+    pub fn closed_by_page(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            closed_by_page: true,
         }
     }
 
@@ -134,6 +147,10 @@ pub enum WebEvent {
         #[serde(default)]
         background: bool,
     },
+    /// The page of `tab` closed its own window (`window.close()`; WebKit allows it only for a
+    /// window a script opened). The engine closes the tab only if a page opened it
+    /// (`Tab::opener`); a tab the person opened stays.
+    CloseRequested { tab: TabId },
     /// A page of `tab` went to a link for another app (`mailto:`, `tel:`, `zoommtg:`): the web
     /// engine cancelled the navigation. `gesture` as for `Opened`.
     ExternalScheme {
@@ -206,6 +223,7 @@ mod tests {
                 url: ExternalUrl::parse("mailto:a@b.c").unwrap(),
                 gesture: true,
             },
+            WebEvent::CloseRequested { tab: TabId(3) },
         ]
     }
 

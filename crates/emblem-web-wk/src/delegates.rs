@@ -10,11 +10,15 @@
 //! | `_webView:navigation:didSameDocumentNavigation:`   | `LoadFinished` for a load we started |
 //! | `webViewWebContentProcessDidTerminate:`            | `ContentCrashed`                     |
 //! | `webView:decidePolicyForNavigationAction:decisionHandler:` | allow; a ⌘- or middle click on a link: cancel, `Opened {surface: None}`; a scheme for another app: cancel, `ExternalScheme` |
-//! | `webView:createWebViewWithConfiguration:…` (UI)    | a pending view (`popup`), `Opened {surface}` |
+//! | `webView:createWebViewWithConfiguration:…` (UI)    | with a gesture and room: a pending view (`popup`), `Opened {surface}`; else nil and `Opened {surface: None}`; a URL for another app: nil and `ExternalScheme` |
+//! | `webViewDidClose:` (UI, `window.close()`)          | `CloseRequested`; for a pending view: it is dropped (`Popups::close_by_page`) |
 //!
 //! **Pages that open tabs (inv #9).** `gesture` in `Opened` and `ExternalScheme` is the view's
 //! ledger (`gesture::Ledger`): a trusted click or key on the page within
-//! `popups::GESTURE_WINDOW_MS`. A ⌘-click (⇧⌘: in front) or a middle click on a link counts only
+//! `popups::GESTURE_WINDOW_MS`, spent by the event that uses it (one window per gesture). A
+//! window opened without one gets no view: WebKit gets nil, nothing loads, and the engine hears
+//! `Opened {surface: None}` (it lists the pop-up as blocked, or opens it itself for an allowed
+//! site, without the `window.opener` link). A ⌘-click (⇧⌘: in front) or a middle click on a link counts only
 //! with such a gesture: a page that dispatches its own click with `metaKey` set gets an ordinary
 //! navigation, not a background tab. Schemes a web view loads itself (`http`, `https`, `about`,
 //! `data`, `blob`, `file`, `javascript`) are allowed as before; `emblem:` is cancelled (no web
@@ -401,6 +405,19 @@ define_class!(
             wk::guard(|| self.open_window(configuration, action))
         }
 
+        // SAFETY: `- webViewDidClose:`.
+        #[unsafe(method(webViewDidClose:))]
+        fn did_close(&self, web: &WKWebView) {
+            wk::guard(|| match self.tab() {
+                Some(tab) => self.send(WebEvent::CloseRequested { tab }),
+                None => {
+                    if let Some(popups) = self.ivars().popups.upgrade() {
+                        popups.close_by_page(web);
+                    }
+                }
+            });
+        }
+
         // SAFETY: `- webView:runJavaScriptAlertPanelWithMessage:initiatedByFrame:completionHandler:`.
         #[unsafe(method(webView:runJavaScriptAlertPanelWithMessage:initiatedByFrame:completionHandler:))]
         fn alert(
@@ -657,12 +674,16 @@ impl Delegate {
         self.ivars().ledger.mark(Instant::now());
     }
 
-    /// Was there a gesture on the page within `popups::GESTURE_WINDOW_MS`?
-    fn gesture(&self) -> bool {
-        self.ivars().ledger.recent(Instant::now())
+    /// Was there a gesture on the page within `popups::GESTURE_WINDOW_MS`? If so it is spent
+    /// (`Ledger::take`): call it only for the event that uses it.
+    fn take_gesture(&self) -> bool {
+        self.ivars().ledger.take(Instant::now())
     }
 
-    /// `createWebView…`: the pending view for a window the page opened, and `Opened`.
+    /// `createWebView…`: a window the page opened (see the module docs). Only a window opened
+    /// with a gesture, while the opener has room for one more (`Popups::has_room`), gets a view,
+    /// pending; any other gets nil and `Opened {surface: None}`. A URL for another app
+    /// (`window.open('mailto:…')`) gets nil and `ExternalScheme`.
     fn open_window(
         &self,
         configuration: &WKWebViewConfiguration,
@@ -671,19 +692,30 @@ impl Delegate {
         // A pending view has no tab to be the opener: no window from it.
         let opener = self.tab()?;
         let popups = self.ivars().popups.upgrade()?;
-        let url = request_url(action)
+        let text = request_url(action);
+        let gesture = self.take_gesture();
+        if let Some(url) = text.as_deref().and_then(|t| ExternalUrl::parse(t).ok()) {
+            self.send(WebEvent::ExternalScheme {
+                tab: opener,
+                url,
+                gesture,
+            });
+            return None;
+        }
+        let url = text
             .and_then(|u| SiteUrl::parse(&u).ok())
             .filter(|u| !u.is_internal() && u.as_str() != "about:blank");
-        let gesture = self.gesture();
-        let (surface, web) = popups.open_pending(configuration, opener)?;
+        let made = (gesture && popups.has_room(opener))
+            .then(|| popups.open_pending(configuration, opener))
+            .flatten();
         self.send(WebEvent::Opened {
             opener,
-            surface: Some(surface),
+            surface: made.as_ref().map(|(surface, _)| *surface),
             url,
             gesture,
             background: false,
         });
-        Some(web)
+        made.map(|(_, web)| web)
     }
 
     /// The policy for a navigation (see the module docs).
@@ -718,7 +750,7 @@ impl Delegate {
                     self.send(WebEvent::ExternalScheme {
                         tab: self.tab_or_held(),
                         url,
-                        gesture: self.gesture(),
+                        gesture: self.take_gesture(),
                     });
                 }
                 WKNavigationActionPolicy::Cancel
@@ -727,7 +759,7 @@ impl Delegate {
     }
 
     /// `Some(background)` for a link the person ⌘-clicked (⇧⌘: `background` false) or
-    /// middle-clicked, with a real gesture on the page; `None` for anything else.
+    /// middle-clicked, with a real gesture on the page (spent here); `None` for anything else.
     fn new_tab_click(&self, action: &WKNavigationAction) -> Option<bool> {
         // SAFETY: property reads of a live navigation action on the main thread.
         let (kind, flags, button) = unsafe {
@@ -741,7 +773,8 @@ impl Delegate {
         (kind == WKNavigationType::LinkActivated
             && wants_tab
             && self.tab().is_some()
-            && self.gesture())
+            // Asked last, so only a ⌘- or middle click on a link spends the gesture.
+            && self.take_gesture())
         .then_some(!flags.contains(NSEventModifierFlags::Shift))
     }
 }
