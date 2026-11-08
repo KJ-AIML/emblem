@@ -58,8 +58,8 @@ impl View {
         let web = unsafe {
             WKWebView::initWithFrame_configuration(WKWebView::alloc(mtm), NSRect::ZERO, config)
         };
-        // R4: a private tab's page is never asked for its icons.
-        let delegate = Delegate::new(mtm, tab, surface, private_store.is_none(), links);
+        // R4: a private tab's page is never asked for its icons, and its bypasses are its own.
+        let delegate = Delegate::new(mtm, tab, surface, private_store.is_some(), links);
         delegate.attach(&web);
         View {
             surface,

@@ -129,10 +129,11 @@ pub enum Event {
         tab: TabId,
         id: DialogId,
     },
-    /// The person chose **Visit anyway** for the site `site` (a registrable domain): its
-    /// certificate errors are let through for the rest of this run (`BrowserState::cert_bypass`).
-    /// Never written (inv §5).
+    /// The person chose **Visit anyway** for the site `site` (a registrable domain) in a tab that
+    /// is `private` (or not): its certificate errors are let through for the rest of this run, in
+    /// tabs of the same kind only (`BrowserState::cert_bypass`). Never written (inv §5).
     CertBypassed {
+        private: bool,
         site: String,
     },
 }

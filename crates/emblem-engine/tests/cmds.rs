@@ -4668,7 +4668,11 @@ fn cert_bypass_not_persisted() -> Res<()> {
     assert_eq!(answers_to(&w, 1), [&DialogAnswer::Accept]);
     assert_eq!(answers_to(&w, 2), [&DialogAnswer::Accept]);
     assert!(w.tab(b)?.dialogs.is_empty());
-    assert!(w.state().cert_bypass.contains("bad.example"));
+    assert!(
+        w.state()
+            .cert_bypass
+            .contains(&(false, "bad.example".to_owned()))
+    );
     // A later warning of that site is let through without asking.
     w.web_event(cert_error_on(a, 4, "https://cdn.bad.example/")?)?;
     assert_eq!(answers_to(&w, 4), [&DialogAnswer::Accept]);
@@ -4908,5 +4912,62 @@ fn closing_popup_tab_returns_to_opener() -> Res<()> {
     w.ui("tab.select", json!({ "id": b.0 }))?;
     w.ui("tab.close", json!({ "id": bg.0 }))?;
     assert_eq!(w.selected(), Some(b));
+    Ok(())
+}
+
+#[test]
+fn private_bypass_does_not_apply_to_normal_tabs() -> Res<()> {
+    let mut w = World::new()?;
+    let normal = w.open(json!({ "url": "https://www.bad.example/" }))?;
+    let private = w.open(json!({ "url": "https://www.bad.example/", "private": true }))?;
+    let other_private = w.open(json!({
+        "url": "https://img.bad.example/", "private": true, "background": true
+    }))?;
+    w.web_event(cert_error_on(normal, 1, "https://www.bad.example/")?)?;
+    w.web_event(cert_error_on(private, 2, "https://www.bad.example/")?)?;
+    w.web_event(cert_error_on(other_private, 3, "https://img.bad.example/")?)?;
+    // **Visit anyway** in the private tab: the other private tab's warning goes with it, the
+    // normal tab's still waits.
+    w.ui("dialog.answer", json!({ "id": 2, "answer": "accept" }))?;
+    assert_eq!(answers_to(&w, 2), [&DialogAnswer::Accept]);
+    assert_eq!(answers_to(&w, 3), [&DialogAnswer::Accept]);
+    assert!(answers_to(&w, 1).is_empty(), "the normal tab still asks");
+    assert_eq!(w.tab(normal)?.dialogs.len(), 1);
+    assert!(
+        w.state()
+            .cert_bypass
+            .contains(&(true, "bad.example".to_owned()))
+    );
+    assert!(
+        !w.state()
+            .cert_bypass
+            .contains(&(false, "bad.example".to_owned()))
+    );
+    // A later warning in a normal tab asks; one in a private tab does not.
+    w.web_event(cert_error_on(normal, 4, "https://cdn.bad.example/")?)?;
+    assert!(answers_to(&w, 4).is_empty());
+    w.web_event(cert_error_on(private, 5, "https://cdn.bad.example/")?)?;
+    assert_eq!(answers_to(&w, 5), [&DialogAnswer::Accept]);
+    // And the reverse: the normal tab's own bypass never excuses a private tab.
+    w.ui("dialog.answer", json!({ "id": 1, "answer": "accept" }))?;
+    let fresh = w.open(json!({ "url": "https://new.bad.example/", "private": true }))?;
+    w.ui("tab.close", json!({ "id": private.0 }))?;
+    w.ui("tab.close", json!({ "id": other_private.0 }))?;
+    w.web_event(cert_error_on(fresh, 6, "https://new.bad.example/")?)?;
+    assert_eq!(
+        answers_to(&w, 6),
+        [&DialogAnswer::Accept],
+        "the private kind's bypass is still there this run"
+    );
+    let mut w2 = World::new()?;
+    let n = w2.open(json!({ "url": "https://www.bad.example/" }))?;
+    let p = w2.open(json!({ "url": "https://www.bad.example/", "private": true }))?;
+    w2.web_event(cert_error_on(n, 1, "https://www.bad.example/")?)?;
+    w2.ui("dialog.answer", json!({ "id": 1, "answer": "accept" }))?;
+    w2.web_event(cert_error_on(p, 2, "https://www.bad.example/")?)?;
+    assert!(
+        answers_to(&w2, 2).is_empty(),
+        "a normal tab's bypass never excuses a private tab"
+    );
     Ok(())
 }

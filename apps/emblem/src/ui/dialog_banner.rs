@@ -7,12 +7,20 @@
 //!   words as the browser's: "example.com says", "example.com asks you to sign in".
 //! - **Sign in** has a user name and a password field (`TextInput`, the password masked); the
 //!   password goes from its field to `dialog.answer` and nowhere else (never logged).
-//! - A certificate warning offers **Go back** and **Visit anyway (this site)**.
+//! - A certificate warning offers **Go back** and **Visit anyway (this site)**. Only the page's
+//!   own server asks (web-wk). **Go back** refuses it, and the tab stays on the page it was on,
+//!   because the bad page never committed.
 //! - "Open <app> to handle this link?" names the app macOS would use
 //!   (`emblem_sys_mac::app::app_name_for`), or the link's scheme.
 //!
+//! **No clickjacking.** A page can raise a dialog just under where the person is about to click.
+//! So a button acts on mouse-up, not mouse-down, and ignores clicks for `CLICK_GUARD` after a
+//! dialog appears (`click_counts`).
+//!
 //! A background tab's dialog is not drawn: it waits until its tab is selected. Every answer goes
 //! through `Browser::ui` (`dialog.answer`).
+
+use std::time::{Duration, Instant};
 
 use emblem_domain::dialogs::{Dialog, DialogKind};
 use emblem_domain::popups;
@@ -27,6 +35,15 @@ use serde_json::{Value, json};
 use crate::app::{Browser, with_browser};
 use crate::ui::text_input::{InputEvent, TextInput};
 use crate::ui::theme::Theme;
+
+/// How long after a dialog appears its buttons ignore clicks.
+pub const CLICK_GUARD: Duration = Duration::from_millis(500);
+
+/// Does a button click at `now` count, for a dialog shown at `shown_at`? Only once
+/// `CLICK_GUARD` has passed (a clock that went backwards counts as no time passed).
+pub fn click_counts(shown_at: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(shown_at) >= CLICK_GUARD
+}
 
 /// What a button (or Enter, Escape) does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,6 +187,8 @@ pub struct DialogBanner {
     second: Option<Entity<TextInput>>,
     _inputs: Vec<Subscription>,
     _browser: Subscription,
+    /// When the shown dialog appeared (`click_counts`).
+    shown_at: Instant,
 }
 
 impl EventEmitter<BannerEvent> for DialogBanner {}
@@ -185,6 +204,7 @@ impl DialogBanner {
             second: None,
             _inputs: Vec::new(),
             _browser: observed,
+            shown_at: Instant::now(),
         }
     }
 
@@ -231,6 +251,7 @@ impl DialogBanner {
             cx.emit(BannerEvent::WantsKeyboard(focus));
         }
         self.shown = dialog;
+        self.shown_at = Instant::now();
     }
 
     fn on_input(&mut self, n: usize, e: InputEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -295,10 +316,14 @@ impl DialogBanner {
             .border_color(if primary { theme.accent } else { theme.rule })
             .text_color(if primary { theme.accent } else { theme.ink })
             .hover(|s| s.bg(theme.tab_hover))
-            .on_mouse_down(
+            .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
-                    trampoline::guard(|| this.answer(choice, cx));
+                    trampoline::guard(|| {
+                        if click_counts(this.shown_at, Instant::now()) {
+                            this.answer(choice, cx);
+                        }
+                    });
                 }),
             )
             .child(label)
@@ -446,6 +471,17 @@ mod tests {
             None,
         );
         assert_eq!(prompt.inputs, Inputs::Text("Ann".to_owned()));
+    }
+
+    #[test]
+    fn a_click_counts_only_once_the_dialog_has_been_up_half_a_second() {
+        let t0 = Instant::now();
+        assert!(!click_counts(t0, t0));
+        assert!(!click_counts(t0, t0 + Duration::from_millis(499)));
+        assert!(click_counts(t0, t0 + CLICK_GUARD));
+        assert!(click_counts(t0, t0 + Duration::from_secs(5)));
+        // A `now` before it was shown (it cannot happen with `Instant`, but never panics).
+        assert!(!click_counts(t0 + Duration::from_secs(1), t0));
     }
 
     #[test]

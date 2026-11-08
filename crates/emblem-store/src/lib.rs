@@ -536,8 +536,17 @@ mod tests {
     use emblem_testkit::FakeClock;
     use std::time::Duration;
 
-    /// The bound of the timing test, in seconds.
-    const TIMING_BOUND_SECS: u64 = 1;
+    /// The bound of the timing test: 3 s in a debug build (where it takes about 1 s on a loaded
+    /// machine), 1 s in a release build.
+    const TIMING_BOUND: Duration = if cfg!(debug_assertions) {
+        Duration::from_secs(3)
+    } else {
+        Duration::from_secs(1)
+    };
+
+    /// How many times the 10_000-row load the 30_000-row one may take (about 3 to 4: three times
+    /// the rows, one sort, one prune). An O(rows x cap) load is thousands of times slower.
+    const TIMING_RATIO: u32 = 15;
 
     #[test]
     fn a_seeded_session_loads_back() {
@@ -1004,9 +1013,10 @@ mod tests {
         // A table that grew past the cap (before rows were pruned): 30_000 pages. Replaying
         // every row through `History::record` costs a pass over 10_000 entries for each row
         // past the cap, which was seconds in a release build. Taking the best 10_000 first and
-        // replaying only those makes it one sort, plus the one-time prune. The bound is on the
-        // debug build and is several times what it takes; it fails an O(rows x cap) load by an
-        // order of magnitude.
+        // replaying only those makes it one sort, plus the one-time prune. Two guards: an
+        // absolute bound (`TIMING_BOUND`, several times what it takes), and a ratio to the
+        // 10_000-row load that follows (`TIMING_RATIO`), which holds however fast or loaded the
+        // machine is. Either fails an O(rows x cap) load by orders of magnitude.
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
         put_visit_rows(&store, 30_000, 1_000);
@@ -1020,10 +1030,13 @@ mod tests {
         let again = store.load_history(&clock).unwrap();
         let second = start.elapsed();
         assert_eq!(again, h);
-        assert!(first < Duration::from_secs(TIMING_BOUND_SECS), "{first:?}");
+        assert!(first < TIMING_BOUND, "{first:?}");
+        assert!(second < TIMING_BOUND, "{second:?}");
+        // The 10 ms floor keeps a very fast second load from making the ratio meaningless.
+        let baseline = second.max(Duration::from_millis(10));
         assert!(
-            second < Duration::from_secs(TIMING_BOUND_SECS),
-            "{second:?}"
+            first < baseline * TIMING_RATIO,
+            "30k rows {first:?}, 10k rows {second:?}"
         );
     }
 

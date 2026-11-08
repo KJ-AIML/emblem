@@ -28,11 +28,22 @@
 //!
 //! **Certificates (inv §5).** A server-trust challenge (`Delegate::challenge`) is let through at
 //! once (`useCredential` with the server's trust) for `localhost`, `127.0.0.0/8` and `::1`
-//! (`dialogs::cert_excused`) and for a site the person let through this run (`Desk::bypass`).
-//! Any other is evaluated by the system, asynchronously (`evaluate_trust`, never blocking the main
-//! thread): a trusted one gets WebKit's default handling, an untrusted one becomes a `CertError`
-//! dialog. **Visit anyway** (`Accept`) lets the site's registrable domain through for the rest of
-//! the run, in memory only.
+//! (`dialogs::cert_excused`) and for a site the person let through this run in a view of the same
+//! privacy (`Desk::bypass`, keyed by private-or-not and site: a private tab's choice never excuses
+//! a normal tab, nor the reverse). Any other is evaluated by the system, asynchronously
+//! (`evaluate_trust`, never blocking the main thread). A trusted one gets WebKit's default
+//! handling. An untrusted one asks (`CertError`) only when its server is the one of the view's
+//! main-frame navigation in flight (`Loads::asks_about`); any other (a subresource, a frame, a
+//! fetch, anything after the page committed) is refused without a word, as Safari and Chrome do,
+//! so a page cannot raise "Visit anyway" for some other domain. **Visit anyway** (`Accept`) lets
+//! the site's registrable domain through for the rest of the run, in memory only. **Go back**
+//! (`Cancel`) refuses the server: the main-frame load fails before it commits, so the tab stays
+//! on the page it was on (a new tab stays blank). That is "back" as the person sees it;
+//! `goBack` would go one page further. `[decided-by-agent]`
+//!
+//! **Origins.** A dialog names the frame that asks (`Delegate::ask`'s `origin`). A sub-frame with
+//! an opaque origin (a sandboxed or `srcdoc` frame) has no site to name, so its dialog is answered
+//! with a cancel and never shown: it must not borrow the page's name.
 
 #![allow(unsafe_code)]
 
@@ -131,6 +142,13 @@ impl Once {
             }
         }
         true
+    }
+
+    /// A prompt's default text (what OK without a typed answer gives).
+    pub(crate) fn set_default(&mut self, text: String) {
+        if let Some(Handler::Prompt { default, .. }) = &mut self.0 {
+            *default = text;
+        }
     }
 
     /// The challenge an auth handler answers (`unwrap_challenge`'s).
@@ -260,8 +278,9 @@ struct Entry {
     /// Usually one; several for one server's certificate (each connection asks).
     handlers: Vec<Once>,
     /// For a certificate question: `host:port` (others about it join this one) and the site
-    /// **Visit anyway** lets through.
-    cert: Option<(String, Option<String>)>,
+    /// **Visit anyway** lets through, with whether the view is private (a private tab's bypass is
+    /// its own, and a normal tab's never applies to a private one).
+    cert: Option<(String, Option<(bool, String)>)>,
 }
 
 /// The handlers of every view of one engine, by `DialogId` (see the module docs). Shared with
@@ -271,8 +290,9 @@ struct Entry {
 pub(crate) struct Desk {
     last_id: Cell<u64>,
     held: RefCell<BTreeMap<DialogId, Entry>>,
-    /// The sites (registrable domains) whose certificate errors are let through this run.
-    bypass: RefCell<BTreeSet<String>>,
+    /// The sites (registrable domains) whose certificate errors are let through this run, each
+    /// for private views or for the others (`true` is private).
+    bypass: RefCell<BTreeSet<(bool, String)>>,
     /// How many handlers were called, for tests and diagnostics.
     answered: Cell<u64>,
 }
@@ -286,10 +306,11 @@ impl Desk {
         &self,
         surface: SurfaceId,
         once: Once,
-        cert: Option<(String, Option<String>)>,
+        cert: Option<(String, Option<(bool, String)>)>,
     ) -> Option<DialogId> {
         let Ok(mut held) = self.held.try_borrow_mut() else {
-            return self.cancel_now(once);
+            self.cancel(once);
+            return None;
         };
         if let Some((key, _)) = &cert
             && let Some(entry) = held
@@ -301,7 +322,8 @@ impl Desk {
         }
         if held.values().filter(|e| e.surface == surface).count() >= MAX_PER_VIEW {
             drop(held);
-            return self.cancel_now(once);
+            self.cancel(once);
+            return None;
         }
         let next = self.last_id.get().saturating_add(1);
         self.last_id.set(next);
@@ -317,9 +339,9 @@ impl Desk {
         Some(id)
     }
 
-    fn cancel_now(&self, once: Once) -> Option<DialogId> {
+    /// Answers `once` with a cancel now (it is never shown).
+    pub(crate) fn cancel(&self, once: Once) {
         self.settle(vec![once], &DialogAnswer::Cancel);
-        None
     }
 
     /// Answers the dialog `id` (`Effect::AnswerDialog`). An id it does not hold is fine: it was
@@ -369,9 +391,11 @@ impl Desk {
         }
     }
 
-    /// Is `site` let through this run (**Visit anyway**)?
-    pub(crate) fn bypassed(&self, site: &str) -> bool {
-        self.bypass.try_borrow().is_ok_and(|b| b.contains(site))
+    /// Is `site` let through this run (**Visit anyway**) for a view that is `private` (or not)?
+    pub(crate) fn bypassed(&self, private: bool, site: &str) -> bool {
+        self.bypass
+            .try_borrow()
+            .is_ok_and(|b| b.contains(&(private, site.to_owned())))
     }
 
     /// The dialogs held now, in order.
@@ -544,18 +568,27 @@ mod tests {
     #[test]
     fn certificate_questions_about_one_server_share_a_dialog() {
         let desk = Desk::default();
-        let key = || Some(("bad.example:443".to_owned(), Some("bad.example".to_owned())));
+        let key = || {
+            Some((
+                "bad.example:443".to_owned(),
+                Some((false, "bad.example".to_owned())),
+            ))
+        };
         let (a, a_calls) = counting_alert();
         let (b, b_calls) = counting_alert();
         let id = desk.hold(SurfaceId(1), a, key());
         assert!(id.is_some());
         assert_eq!(desk.hold(SurfaceId(1), b, key()), None, "joins the first");
-        assert!(!desk.bypassed("bad.example"));
+        assert!(!desk.bypassed(false, "bad.example"));
         desk.answer(id.unwrap(), &DialogAnswer::Accept);
         assert_eq!((a_calls.get(), b_calls.get()), (1, 1));
         assert!(
-            desk.bypassed("bad.example"),
+            desk.bypassed(false, "bad.example"),
             "Visit anyway lets the site through"
+        );
+        assert!(
+            !desk.bypassed(true, "bad.example"),
+            "a normal tab's bypass is never a private tab's"
         );
     }
 

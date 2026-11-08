@@ -54,6 +54,7 @@ const TESTS: &[&str] = &[
     "alert_in_background_tab_waits",
     "handlers_answered_on_view_destroy",
     "basic_auth_round_trip",
+    "opaque_frame_prompt_is_not_shown",
     "restore_blank_tab_ends_load_and_uncovers",
     "restore_after_failed_first_load_ends",
     "screenshot_does_not_write_through_hard_link",
@@ -115,6 +116,15 @@ fn answer(mut stream: TcpStream) {
         }
     }
     let path = first.split(' ').nth(1).unwrap_or("/").to_owned();
+    if path.starts_with("/sandboxed") {
+        return reply(&mut stream, &framed_prompt("allow-scripts allow-modals"));
+    }
+    if path.starts_with("/same-origin-frame") {
+        return reply(
+            &mut stream,
+            &framed_prompt("allow-scripts allow-modals allow-same-origin"),
+        );
+    }
     if path.starts_with("/auth") {
         // HTTP Basic, realm "Staff", user `ann`, password `pw`.
         return if authorization.as_deref() == Some(AUTH_OK) {
@@ -148,6 +158,17 @@ fn answer(mut stream: TcpStream) {
          </body></html>"
     );
     reply(&mut stream, &body);
+}
+
+/// A page whose `srcdoc` frame (sandboxed with `sandbox`) calls `prompt` and posts the answer up;
+/// the page puts it in its title (`got:<answer>`).
+fn framed_prompt(sandbox: &str) -> String {
+    format!(
+        "<!doctype html><html><head><title>framed</title></head><body>\
+         <script>window.addEventListener('message', e => {{ document.title = 'got:' + e.data; }});\
+         </script><iframe sandbox=\"{sandbox}\" srcdoc=\"<script>parent.postMessage(\
+         String(prompt('Re-enter your password', '')), '*')</script>\"></iframe></body></html>"
+    )
 }
 
 /// `Authorization` for user `ann`, password `pw`.
@@ -1579,6 +1600,77 @@ fn handlers_answered_on_view_destroy(mtm: MainThreadMarker, port: u16, r: &mut R
     );
 }
 
+fn opaque_frame_prompt_is_not_shown(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    let got = |h: &mut H, tab: TabId| {
+        h.wait(5000, |e| {
+            matches!(e, WebEvent::Title { tab: t, title } if *t == tab && title.starts_with("got:"))
+        })
+    };
+    // A sandboxed `srcdoc` frame has an opaque origin: its prompt is answered null, and nothing
+    // is shown in the page's name. (The handler was called: the count went up.)
+    let before = h.engine.dialogs_answered();
+    let url = h.url("/sandboxed");
+    let made = h.apply(Effect::CreateView {
+        tab: T1,
+        url: Some(url),
+        private: false,
+        share_store_with: None,
+    });
+    if let Ok(Some(surface)) = made {
+        h.show(surface);
+    }
+    let title = got(&mut h, T1);
+    let dialogs = h.count(|e| matches!(e, WebEvent::Dialog { .. }));
+    r.check(
+        "an opaque-origin frame's prompt: no Dialog, null, answered once",
+        title
+            == Some(WebEvent::Title {
+                tab: T1,
+                title: "got:null".to_owned(),
+            })
+            && dialogs == 0
+            && h.engine.dialogs_answered() == before + 1,
+        format!("{title:?}, dialogs {dialogs}"),
+    );
+    // The same frame with its parent's origin: the delegate is reached from a frame, and the
+    // dialog names the frame's (the page's) site.
+    let url = h.url("/same-origin-frame");
+    let made = h.apply(Effect::CreateView {
+        tab: T2,
+        url: Some(url),
+        private: false,
+        share_store_with: None,
+    });
+    if let Ok(Some(surface)) = made {
+        h.show(surface);
+    }
+    let asked = next_dialog(&mut h, 5000);
+    let id = asked
+        .as_ref()
+        .map(|(_, id, _, _)| *id)
+        .unwrap_or(DialogId(0));
+    let _ = h.apply(Effect::AnswerDialog {
+        id,
+        answer: DialogAnswer::Text("x".to_owned()),
+    });
+    let title = got(&mut h, T2);
+    r.check(
+        "a same-origin frame's prompt is a Dialog of its site",
+        asked
+            .as_ref()
+            .is_some_and(|(tab, _, _, origin)| *tab == T2 && *origin == h.url("/"))
+            && title
+                == Some(WebEvent::Title {
+                    tab: T2,
+                    title: "got:x".to_owned(),
+                }),
+        format!("{asked:?}, {title:?}"),
+    );
+}
+
 fn basic_auth_round_trip(mtm: MainThreadMarker, port: u16, r: &mut Report) {
     let Some(mut h) = H::new(mtm, port, r) else {
         return;
@@ -2172,6 +2264,7 @@ fn run(name: &str, mtm: MainThreadMarker, port: u16, r: &mut Report) {
         "alert_in_background_tab_waits" => alert_in_background_tab_waits(mtm, port, r),
         "handlers_answered_on_view_destroy" => handlers_answered_on_view_destroy(mtm, port, r),
         "basic_auth_round_trip" => basic_auth_round_trip(mtm, port, r),
+        "opaque_frame_prompt_is_not_shown" => opaque_frame_prompt_is_not_shown(mtm, port, r),
         "restore_blank_tab_ends_load_and_uncovers" => {
             restore_blank_tab_ends_load_and_uncovers(mtm, port, r)
         }

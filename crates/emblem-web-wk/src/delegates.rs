@@ -179,6 +179,10 @@ pub(crate) struct Loads<N> {
     /// load yet. One the engine asked for that never starts provisionally is same-document.
     latest: Option<(N, bool)>,
     dead: Vec<N>,
+    /// The server (`server_key`) of the main-frame navigation in flight, from its policy decision
+    /// (and its redirects) until it commits or ends: the only one a certificate question may be
+    /// about (`asks_about`).
+    main: Option<String>,
 }
 
 impl<N> Default for Loads<N> {
@@ -186,6 +190,7 @@ impl<N> Default for Loads<N> {
         Self {
             latest: None,
             dead: Vec::new(),
+            main: None,
         }
     }
 }
@@ -215,6 +220,14 @@ impl<N: PartialEq> Loads<N> {
     /// A navigation ended (finished, or failed; `cancelled` for `NSURLErrorCancelled`). Is that
     /// the end of the load, so `LoadFinished` goes out?
     pub(crate) fn ended(&mut self, nav: Option<N>, cancelled: bool) -> bool {
+        let over = self.ended_inner(nav, cancelled);
+        if over {
+            self.main = None;
+        }
+        over
+    }
+
+    fn ended_inner(&mut self, nav: Option<N>, cancelled: bool) -> bool {
         if let Some(nav) = &nav
             && let Some(at) = self.dead.iter().position(|d| d == nav)
         {
@@ -263,9 +276,29 @@ impl<N: PartialEq> Loads<N> {
 
     /// The content process died: the load in flight is over.
     pub(crate) fn crashed(&mut self) {
+        self.main = None;
         if let Some((nav, _)) = self.latest.take() {
             self.dead.push(nav);
         }
+    }
+
+    /// A main-frame navigation to the server `key` (`server_key`) was allowed, or redirected
+    /// there: it is the one in flight.
+    pub(crate) fn main_target(&mut self, key: Option<String>) {
+        self.main = key;
+    }
+
+    /// The main frame committed its page, or its load ended: no main-frame load is in flight.
+    pub(crate) fn main_done(&mut self) {
+        self.main = None;
+    }
+
+    /// May a bad certificate of the server `key` ask the person? Only when it is the server of
+    /// the main-frame navigation in flight: a subresource, a frame or a fetch on another server
+    /// (or after the page committed) just fails, as in Safari and Chrome. Otherwise any page
+    /// could raise "Visit anyway" for any domain.
+    pub(crate) fn asks_about(&self, key: &str) -> bool {
+        self.main.as_deref() == Some(key)
     }
 }
 
@@ -283,6 +316,25 @@ impl PartialEq for Nav {
     fn eq(&self, other: &Self) -> bool {
         std::ptr::eq(&*self.0, &*other.0)
     }
+}
+
+/// `host:port` of a server, as certificate questions compare them: the host in lower case and
+/// without brackets or a trailing dot, the port the scheme's default when there is none (443 for
+/// `https`, 80 for `http`). `None` for a scheme with no default and no port.
+pub(crate) fn server_key(scheme: &str, host: &str, port: Option<u16>) -> Option<String> {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let host = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
+    let port = port.or(match scheme.to_ascii_lowercase().as_str() {
+        "https" | "wss" => Some(443),
+        "http" | "ws" => Some(80),
+        _ => None,
+    })?;
+    (!host.is_empty()).then(|| format!("{host}:{port}"))
+}
+
+/// The server of `url` (`server_key`).
+fn server_of(url: &SiteUrl) -> Option<String> {
+    server_key(url.scheme(), url.host_str()?, url.port_or_known_default())
 }
 
 /// The delegate's state.
@@ -312,6 +364,9 @@ pub(crate) struct Ivars {
     /// Run the icon-link collector when a page has loaded (`collect`): every view but a private
     /// tab's.
     icons: bool,
+    /// A private tab's view (its own data store): its certificate bypasses are its own
+    /// (`Desk::bypassed`).
+    private: bool,
 }
 
 define_class!(
@@ -359,8 +414,12 @@ define_class!(
         #[unsafe(method(webView:didCommitNavigation:))]
         fn did_commit(&self, web: &WKWebView, _nav: Option<&WKNavigation>) {
             wk::guard(|| {
-                // A new page: what the page before waited on is answered with a cancel.
+                // A new page: what the page before waited on is answered with a cancel, and no
+                // main-frame load is in flight any more.
                 self.answer_dialogs();
+                if let Ok(mut loads) = self.ivars().loads.try_borrow_mut() {
+                    loads.main_done();
+                }
                 self.ivars().crashed.set(false);
                 // SAFETY: a property read of a live view on the main thread.
                 let url = unsafe { web.URL() }.and_then(|u| u.absoluteString());
@@ -391,6 +450,24 @@ define_class!(
         #[unsafe(method(webView:didFailProvisionalNavigation:withError:))]
         fn did_fail_provisional(&self, _web: &WKWebView, nav: Option<&WKNavigation>, error: &NSError) {
             wk::guard(|| self.ended(nav, is_cancelled(error)));
+        }
+
+        // SAFETY: `- webView:didReceiveServerRedirectForProvisionalNavigation:`.
+        #[unsafe(method(webView:didReceiveServerRedirectForProvisionalNavigation:))]
+        fn did_redirect(&self, web: &WKWebView, _nav: Option<&WKNavigation>) {
+            wk::guard(|| {
+                // The main frame's load goes to another server now: that is the one a
+                // certificate question may be about.
+                // SAFETY: a property read of a live view on the main thread.
+                let url = unsafe { web.URL() }.and_then(|u| u.absoluteString());
+                let server = url
+                    .and_then(|u| SiteUrl::parse(&u.to_string()).ok())
+                    .as_ref()
+                    .and_then(server_of);
+                if let Ok(mut loads) = self.ivars().loads.try_borrow_mut() {
+                    loads.main_target(server);
+                }
+            });
         }
 
         // SAFETY: `- webView:didFailNavigation:withError:`.
@@ -529,12 +606,14 @@ define_class!(
             frame: &WKFrameInfo,
             done: &block2::DynBlock<dyn Fn(*mut NSString)>,
         ) {
-            let default = default_text.map(|t| t.to_string()).unwrap_or_default();
-            let once = Once::new(Handler::Prompt {
+            // Copied first, with its default text filled in under the guard.
+            let mut once = Once::new(Handler::Prompt {
                 done: done.copy(),
-                default: default.clone(),
+                default: String::new(),
             });
             wk::guard(|| {
+                let default = default_text.map(|t| t.to_string()).unwrap_or_default();
+                once.set_default(default.clone());
                 let kind = DialogKind::Prompt {
                     message: prompt.to_string(),
                     default,
@@ -584,13 +663,14 @@ define_class!(
 );
 
 impl Delegate {
-    /// The delegate of `tab`'s view (`None`: a pending one); `icons` runs the icon-link collector after each load (off
+    /// The delegate of `tab`'s view (`None`: a pending one), `private` for a private tab's (no
+    /// icon-link collector after its loads, R4, and bypasses of its own; was `icons`, off
     /// for a private tab).
     pub(crate) fn new(
         mtm: MainThreadMarker,
         tab: Option<TabId>,
         surface: SurfaceId,
-        icons: bool,
+        private: bool,
         links: crate::view::Links,
     ) -> Retained<Self> {
         let crate::view::Links {
@@ -611,7 +691,8 @@ impl Delegate {
             title: RefCell::new(None),
             cover: RefCell::new(None),
             crashed: Cell::new(false),
-            icons,
+            icons: !private,
+            private,
         });
         // SAFETY: NSObject's `init` on a freshly allocated Delegate whose ivars are set.
         unsafe { msg_send![super(this), init] }
@@ -744,14 +825,16 @@ impl Delegate {
         once: Once,
         kind: DialogKind,
         origin: Option<SiteUrl>,
-        cert: Option<(String, Option<String>)>,
+        cert: Option<(String, Option<(bool, String)>)>,
     ) {
-        let (Some(desk), Some(origin)) = (self.ivars().desk.upgrade(), origin) else {
+        let Some(desk) = self.ivars().desk.upgrade() else {
             return; // `once` answers on drop
         };
-        if self.ivars().gone.get() {
+        // No site to name (an opaque sub-frame), or the view is going: a cancel now.
+        let Some(origin) = origin.filter(|_| !self.ivars().gone.get()) else {
+            desk.cancel(once);
             return;
-        }
+        };
         let Some(id) = desk.hold(self.ivars().surface, once, cert) else {
             return;
         };
@@ -807,24 +890,38 @@ impl Delegate {
         let Some(trust) = dialog::server_trust(challenge) else {
             return once.finish(NSURLSessionAuthChallengeDisposition::PerformDefaultHandling);
         };
-        let site = dialog::site_of_host(&host);
-        let bypassed = site.as_deref().is_some_and(|s| {
+        let private = self.ivars().private;
+        let site = dialog::site_of_host(&host).map(|s| (private, s));
+        let bypassed = site.as_ref().is_some_and(|(private, s)| {
             self.ivars()
                 .desk
                 .upgrade()
-                .is_some_and(|desk| desk.bypassed(s))
+                .is_some_and(|desk| desk.bypassed(*private, s))
         });
         if cert_excused(&host) || bypassed {
             return once.trust_server();
         }
-        // The system's verdict, without blocking: a trusted server is handled by default, an
-        // untrusted one asks. The block keeps this delegate (and the challenge, in `once`).
+        let Some(key) = server_key(&scheme, &host, port) else {
+            return once
+                .finish(NSURLSessionAuthChallengeDisposition::CancelAuthenticationChallenge);
+        };
+        // The system's verdict, without blocking: a trusted server is handled by default; an
+        // untrusted one asks only when it is the main frame's (`Loads::asks_about`), else it is
+        // refused without a word. The block keeps this delegate (and the challenge, in `once`).
         let me = self.retain();
-        let key = format!("{host}:{}", port.unwrap_or(443));
         dialog::evaluate_trust(trust, move |trusted, error| {
             let mut once = once;
             if trusted {
                 return once.finish(NSURLSessionAuthChallengeDisposition::PerformDefaultHandling);
+            }
+            let main = me
+                .ivars()
+                .loads
+                .try_borrow()
+                .is_ok_and(|loads| loads.asks_about(&key));
+            if !main {
+                return once
+                    .finish(NSURLSessionAuthChallengeDisposition::CancelAuthenticationChallenge);
             }
             let kind = DialogKind::CertError {
                 summary: dialog::cert_summary(error),
@@ -930,7 +1027,15 @@ impl Delegate {
                     }
                     WKNavigationActionPolicy::Cancel
                 }
-                None => WKNavigationActionPolicy::Allow,
+                None => {
+                    if is_main_frame(action) {
+                        let server = SiteUrl::parse(&text).ok().as_ref().and_then(server_of);
+                        if let Ok(mut loads) = self.ivars().loads.try_borrow_mut() {
+                            loads.main_target(server);
+                        }
+                    }
+                    WKNavigationActionPolicy::Allow
+                }
             },
             Scheme::Ours => WKNavigationActionPolicy::Cancel,
             Scheme::Other => {
@@ -967,20 +1072,30 @@ impl Delegate {
     }
 }
 
-/// The site that asks a page's dialog: the frame's security origin (`scheme://host[:port]/`), or
-/// the view's page when the origin has no host (a `file:` page, an opaque origin), or
-/// `about:blank`.
+/// The site that asks a page's dialog: the frame's security origin (`scheme://host[:port]/`).
+/// When the origin has no host (a `file:` page, an opaque origin): for the main frame, the
+/// view's page, else `about:blank`; for a sub-frame, `None`, and the dialog is answered with a
+/// cancel and never shown. A sandboxed or `srcdoc` ad frame on `bank.example` must never get
+/// "bank.example says: re-enter your password".
 fn origin_of(web: &WKWebView, frame: &WKFrameInfo) -> Option<SiteUrl> {
     // SAFETY: property reads of live objects on the main thread.
-    let (scheme, host, port) = unsafe {
+    let (scheme, host, port, main) = unsafe {
         let o = frame.securityOrigin();
-        (o.protocol().to_string(), o.host().to_string(), o.port())
+        (
+            o.protocol().to_string(),
+            o.host().to_string(),
+            o.port(),
+            frame.isMainFrame(),
+        )
     };
     let port = u16::try_from(port).ok().filter(|p| *p != 0);
     if !host.is_empty()
         && let Some(url) = origin_for(&scheme, &host, port)
     {
         return Some(url);
+    }
+    if !main {
+        return None;
     }
     // SAFETY: a property read of a live view on the main thread.
     let page = unsafe { web.URL() }.and_then(|u| u.absoluteString());
@@ -997,6 +1112,12 @@ fn origin_for(scheme: &str, host: &str, port: Option<u16>) -> Option<SiteUrl> {
     };
     let port = port.map(|p| format!(":{p}")).unwrap_or_default();
     SiteUrl::parse(&format!("{scheme}://{host}{port}/")).ok()
+}
+
+/// Is `action` a navigation of the view's main frame?
+fn is_main_frame(action: &WKNavigationAction) -> bool {
+    // SAFETY: property reads of a live navigation action and its frame on the main thread.
+    unsafe { action.targetFrame() }.is_some_and(|f| unsafe { f.isMainFrame() })
 }
 
 /// The URL a navigation action asks for, as text.
@@ -1131,6 +1252,65 @@ mod tests {
         let name = std::ffi::CString::new(crate::spi::SAME_DOCUMENT).unwrap();
         let sel = objc2::runtime::Sel::register(&name);
         assert!(<Delegate as objc2::ClassType>::class().responds_to(sel));
+    }
+
+    #[test]
+    fn servers_compare_by_host_and_port() {
+        let key = |scheme, host, port| server_key(scheme, host, port);
+        assert_eq!(
+            key("https", "Bank.Example.", None),
+            Some("bank.example:443".to_owned())
+        );
+        assert_eq!(
+            key("HTTP", "a.example", None),
+            Some("a.example:80".to_owned())
+        );
+        assert_eq!(
+            key("https", "a.example", Some(8443)),
+            Some("a.example:8443".to_owned())
+        );
+        assert_eq!(key("https", "[::1]", None), key("https", "::1", Some(443)));
+        assert_eq!(key("ftp", "a.example", None), None);
+        assert_eq!(key("https", "", None), None);
+        let url = |s: &str| SiteUrl::parse(s).unwrap();
+        assert_eq!(
+            server_of(&url("https://www.bank.example/login")),
+            key("https", "www.bank.example", Some(443))
+        );
+        assert_eq!(server_of(&url("about:blank")), None);
+    }
+
+    #[test]
+    fn only_the_main_frames_server_may_ask_about_a_certificate() {
+        let mut l: Loads<u32> = Loads::default();
+        let bank = "bank.example:443";
+        assert!(!l.asks_about(bank), "nothing in flight");
+        l.main_target(Some(bank.to_owned()));
+        l.requested(1);
+        assert!(l.asks_about(bank));
+        // A subresource or a frame on another server, or another port, never asks.
+        assert!(!l.asks_about("ads.example:443"));
+        assert!(!l.asks_about("bank.example:8443"));
+        // A redirect moves it.
+        l.main_target(Some("login.bank.example:443".to_owned()));
+        assert!(!l.asks_about(bank) && l.asks_about("login.bank.example:443"));
+        // Once the page committed, nothing asks.
+        l.main_done();
+        assert!(!l.asks_about("login.bank.example:443"));
+        // A load that ends, or a crash, ends it too.
+        l.main_target(Some(bank.to_owned()));
+        l.started(Some(1));
+        assert!(l.ended(Some(1), true));
+        assert!(!l.asks_about(bank));
+        l.main_target(Some(bank.to_owned()));
+        l.crashed();
+        assert!(!l.asks_about(bank));
+        // An older navigation's end does not end the one in flight.
+        l.requested(2);
+        l.main_target(Some(bank.to_owned()));
+        l.requested(3);
+        assert!(!l.ended(Some(2), true));
+        assert!(l.asks_about(bank));
     }
 
     #[test]

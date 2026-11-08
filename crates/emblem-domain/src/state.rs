@@ -43,8 +43,9 @@ pub struct BrowserState {
     /// and not here (a bench tab fetched it) is written when a normal tab visits it.
     pub icons_persisted: BTreeSet<IconKey>,
     /// The sites (registrable domains) whose certificate errors the person let through this run
-    /// (**Visit anyway**, `Event::CertBypassed`). Never written (inv §5).
-    pub cert_bypass: BTreeSet<String>,
+    /// (**Visit anyway**, `Event::CertBypassed`), each for private tabs (`true`) or for the others:
+    /// a private tab's bypass never excuses a normal tab, nor the reverse. Never written (inv §5).
+    pub cert_bypass: BTreeSet<(bool, String)>,
 }
 
 impl Default for BrowserState {
@@ -187,8 +188,8 @@ impl BrowserState {
                     tab.dialogs.retain(|d| d.id != *id);
                 }
             }
-            Event::CertBypassed { site } => {
-                self.cert_bypass.insert(site.clone());
+            Event::CertBypassed { private, site } => {
+                self.cert_bypass.insert((*private, site.clone()));
             }
             Event::PressureChanged(pressure) => self.pressure = *pressure,
             Event::TabCrashReloaded(id) => {
