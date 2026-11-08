@@ -59,6 +59,7 @@ tab.forward
 tab.wait
 tab.crashForTest
 tab.gestureForTest
+dialog.answerForTest
 tabs.pressureForTest
 window.probe
 window.resizeForTest

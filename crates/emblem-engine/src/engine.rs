@@ -557,7 +557,8 @@ impl Engine {
             | WebEvent::IconFetched { .. }
             | WebEvent::Opened { .. }
             | WebEvent::ExternalScheme { .. }
-            | WebEvent::CloseRequested { .. } => {}
+            | WebEvent::CloseRequested { .. }
+            | WebEvent::Dialog { .. } => {}
         }
     }
 

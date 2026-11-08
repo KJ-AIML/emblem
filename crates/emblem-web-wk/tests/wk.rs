@@ -23,15 +23,15 @@ use std::time::{Duration, Instant};
 
 use block2::RcBlock;
 use emblem_domain::shield::{self, RuleSet};
+use emblem_domain::{DialogAnswer, DialogKind, Secret};
 use emblem_engine::{Effect, WebEngine, WebEvent};
-use emblem_primitives::{ReplyId, SiteUrl, SurfaceId, TabId, World};
+use emblem_primitives::{DialogId, ReplyId, SiteUrl, SurfaceId, TabId, World};
 use emblem_web_wk::{WkEngine, config, wk};
 use objc2::rc::Retained;
 use objc2::{MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSApplication,
-    NSApplicationActivationPolicy, NSBackingStoreType, NSEvent, NSEventModifierFlags, NSEventType,
-    NSImageView, NSTextField, NSView, NSWindow, NSWindowStyleMask,
+    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSEvent,
+    NSEventModifierFlags, NSEventType, NSImageView, NSView, NSWindow, NSWindowStyleMask,
 };
 use objc2_foundation::{
     NSArray, NSDate, NSDefaultRunLoopMode, NSPoint, NSProcessInfo, NSRect, NSRunLoop, NSSize,
@@ -51,6 +51,9 @@ const TESTS: &[&str] = &[
     "screenshot_refuses_symlink",
     "sleep_and_restore",
     "dialogs_answer_once",
+    "alert_in_background_tab_waits",
+    "handlers_answered_on_view_destroy",
+    "basic_auth_round_trip",
     "restore_blank_tab_ends_load_and_uncovers",
     "restore_after_failed_first_load_ends",
     "screenshot_does_not_write_through_hard_link",
@@ -96,15 +99,30 @@ fn answer(mut stream: TcpStream) {
     if reader.read_line(&mut first).is_err() {
         return;
     }
+    let mut authorization = None;
     loop {
         let mut line = String::new();
         match reader.read_line(&mut line) {
             Ok(0) | Err(_) => break,
             Ok(_) if line == "\r\n" => break,
-            Ok(_) => {}
+            Ok(_) => {
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("authorization")
+                {
+                    authorization = Some(value.trim().to_owned());
+                }
+            }
         }
     }
     let path = first.split(' ').nth(1).unwrap_or("/").to_owned();
+    if path.starts_with("/auth") {
+        // HTTP Basic, realm "Staff", user `ann`, password `pw`.
+        return if authorization.as_deref() == Some(AUTH_OK) {
+            reply(&mut stream, "<!doctype html><title>authed</title><p>in</p>")
+        } else {
+            reply_401(&mut stream)
+        };
+    }
     if path.starts_with("/slow") {
         std::thread::sleep(Duration::from_millis(2500));
     }
@@ -130,6 +148,20 @@ fn answer(mut stream: TcpStream) {
          </body></html>"
     );
     reply(&mut stream, &body);
+}
+
+/// `Authorization` for user `ann`, password `pw`.
+const AUTH_OK: &str = "Basic YW5uOnB3";
+
+fn reply_401(stream: &mut TcpStream) {
+    let body = "<!doctype html><title>unauthorized</title><p>no</p>";
+    let _ = write!(
+        stream,
+        "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"Staff\"\r\n\
+         Content-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n\
+         Cache-Control: no-store\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
 }
 
 fn reply(stream: &mut TcpStream, body: &str) {
@@ -1246,13 +1278,36 @@ fn rules_prune_to_one_list(mtm: MainThreadMarker, port: u16, r: &mut Report) {
     );
 }
 
-/// Every text of the text fields under `view`.
-fn texts(view: &NSView, out: &mut Vec<String>) {
-    if let Some(field) = view.downcast_ref::<NSTextField>() {
-        out.push(field.stringValue().to_string());
+/// The next `WebEvent::Dialog` (taken out of `seen`) within `ms`: its tab, id, kind and origin.
+fn next_dialog(h: &mut H, ms: u64) -> Option<(TabId, DialogId, DialogKind, SiteUrl)> {
+    match h.wait(ms, |e| matches!(e, WebEvent::Dialog { .. }))? {
+        WebEvent::Dialog {
+            tab,
+            id,
+            kind,
+            origin,
+        } => Some((tab, id, kind, origin)),
+        _ => None,
     }
-    for sub in view.subviews() {
-        texts(&sub, out);
+}
+
+/// Starts `script` in `tab`'s isolated world, answered under `reply` (no waiting).
+fn start_eval(h: &mut H, tab: TabId, script: &str, reply: ReplyId) -> bool {
+    h.apply(Effect::Eval {
+        tab,
+        script: script.to_owned(),
+        reply,
+    })
+    .is_ok()
+}
+
+fn eval_result(h: &mut H, reply: ReplyId, ms: u64) -> Option<Result<String, String>> {
+    match h.wait(
+        ms,
+        |e| matches!(e, WebEvent::EvalResult { reply: r, .. } if *r == reply),
+    )? {
+        WebEvent::EvalResult { value, .. } => Some(value),
+        _ => None,
     }
 }
 
@@ -1261,71 +1316,336 @@ fn dialogs_answer_once(mtm: MainThreadMarker, port: u16, r: &mut Report) {
         return;
     };
     h.open(T1, "/dlg", false);
+    let origin = h.url("/");
+    let alert = DialogKind::Alert {
+        message: "hi".to_owned(),
+    };
+    let confirm = DialogKind::Confirm {
+        message: "sure?".to_owned(),
+    };
+    let prompt = DialogKind::Prompt {
+        message: "name?".to_owned(),
+        default: "abc".to_owned(),
+    };
     let cases = [
         (
             "alert('hi'); 'after'",
-            NSAlertFirstButtonReturn,
+            &alert,
+            DialogAnswer::Accept,
             "after",
-            "hi",
         ),
         (
-            "confirm('sure?')",
-            NSAlertFirstButtonReturn,
-            "true",
-            "sure?",
+            "alert('hi'); 'after'",
+            &alert,
+            DialogAnswer::Cancel,
+            "after",
         ),
-        (
-            "confirm('sure?')",
-            NSAlertSecondButtonReturn,
-            "false",
-            "sure?",
-        ),
+        ("confirm('sure?')", &confirm, DialogAnswer::Accept, "true"),
+        ("confirm('sure?')", &confirm, DialogAnswer::Cancel, "false"),
         (
             "prompt('name?', 'abc')",
-            NSAlertFirstButtonReturn,
+            &prompt,
+            DialogAnswer::Accept,
             "abc",
-            "name?",
         ),
         (
             "prompt('name?', 'abc')",
-            NSAlertSecondButtonReturn,
+            &prompt,
+            DialogAnswer::Text("Ann".to_owned()),
+            "Ann",
+        ),
+        (
+            "prompt('name?', 'abc')",
+            &prompt,
+            DialogAnswer::Cancel,
             "null",
-            "name?",
         ),
     ];
-    for (n, (script, button, want, message)) in cases.into_iter().enumerate() {
+    for (n, (script, kind, answer, want)) in cases.into_iter().enumerate() {
         let reply = ReplyId(500 + u64::try_from(n).unwrap_or(0));
-        let applied = h.apply(Effect::Eval {
-            tab: T1,
-            script: script.to_owned(),
-            reply,
+        let started = start_eval(&mut h, T1, script, reply);
+        let asked = next_dialog(&mut h, 3000);
+        // Nothing is shown by the web engine, and the page waits for the answer.
+        h.spin(200);
+        let sheet = h.window.attachedSheet().is_some();
+        let early = h.count(|e| matches!(e, WebEvent::EvalResult { reply: r, .. } if *r == reply));
+        let before = h.engine.dialogs_answered();
+        let id = asked
+            .as_ref()
+            .map(|(_, id, _, _)| *id)
+            .unwrap_or(DialogId(0));
+        let answered = h.apply(Effect::AnswerDialog {
+            id,
+            answer: answer.clone(),
         });
-        let shown = h.until(3000, |h| h.window.attachedSheet().is_some());
-        let mut seen = Vec::new();
-        if let Some(sheet) = h.window.attachedSheet() {
-            if let Some(content) = sheet.contentView() {
-                texts(&content, &mut seen);
-            }
-            h.window.endSheet_returnCode(&sheet, button);
-        }
-        let answer = h.wait(
-            3000,
-            |e| matches!(e, WebEvent::EvalResult { reply: r, .. } if *r == reply),
-        );
-        let named = seen.iter().any(|t| t == "127.0.0.1 says") && seen.iter().any(|t| t == message);
+        let got = eval_result(&mut h, reply, 3000);
+        // A second answer to the same id does nothing.
+        let again = h.apply(Effect::AnswerDialog {
+            id,
+            answer: answer.clone(),
+        });
+        h.spin(200);
+        let once = h.engine.dialogs_answered() == before + 1;
+        let well_asked = asked
+            .as_ref()
+            .is_some_and(|(tab, _, k, o)| *tab == T1 && k == kind && *o == origin);
         r.check(
-            &format!("{script}: a sheet naming the site, answered once"),
-            applied == Ok(None)
-                && shown
-                && named
-                && answer
-                    == Some(WebEvent::EvalResult {
-                        reply,
-                        value: Ok(want.to_owned()),
-                    }),
-            format!("{answer:?}, texts {seen:?}"),
+            &format!(
+                "{script} answered {answer:?}: one Dialog, no sheet, the page got {want}, once"
+            ),
+            started
+                && well_asked
+                && !sheet
+                && early == 0
+                && answered == Ok(None)
+                && again == Ok(None)
+                && once
+                && got == Some(Ok(want.to_owned()))
+                && h.engine.pending_dialogs().is_empty(),
+            format!("{asked:?}, sheet {sheet}, early {early}, {got:?}, once {once}"),
         );
     }
+}
+
+fn alert_in_background_tab_waits(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    h.open(T1, "/front", false);
+    h.open(T2, "/back", false);
+    let waiting = ReplyId(600);
+    let asked_at = Instant::now();
+    let started = start_eval(&mut h, T2, "alert('wait for me'); 'after'", waiting);
+    let asked = next_dialog(&mut h, 2000);
+    let quick = asked_at.elapsed() < Duration::from_millis(2000);
+    // The delegate returned at once: the main thread and the other tab go on while T2 waits.
+    let other = h.eval(T1, "1 + 1");
+    h.spin(1000);
+    let early = h.count(|e| matches!(e, WebEvent::EvalResult { reply, .. } if *reply == waiting));
+    let held = h.engine.pending_dialogs();
+    let id = asked.as_ref().map(|(_, id, _, _)| *id);
+    r.check(
+        "a background tab's alert is a Dialog for that tab and waits, nothing blocks",
+        started
+            && quick
+            && asked.as_ref().is_some_and(|(tab, _, kind, _)| {
+                *tab == T2
+                    && *kind
+                        == DialogKind::Alert {
+                            message: "wait for me".to_owned(),
+                        }
+            })
+            && other == Ok("2".to_owned())
+            && early == 0
+            && h.window.attachedSheet().is_none()
+            && id.is_some_and(|id| held == [id]),
+        format!("{asked:?}, other tab {other:?}, early {early}, held {held:?}"),
+    );
+    // Its tab is selected and the person answers: the page goes on.
+    let answered = id.map(|id| {
+        h.apply(Effect::AnswerDialog {
+            id,
+            answer: DialogAnswer::Accept,
+        })
+    });
+    let got = eval_result(&mut h, waiting, 3000);
+    r.check(
+        "answered later, the page goes on",
+        answered == Some(Ok(None))
+            && got == Some(Ok("after".to_owned()))
+            && h.engine.pending_dialogs().is_empty(),
+        format!("{got:?}"),
+    );
+}
+
+/// Starts an alert in `tab` and waits for its `Dialog`; its id.
+fn raise_alert(h: &mut H, tab: TabId, reply: u64) -> Option<DialogId> {
+    if !start_eval(h, tab, "alert('x'); 'after'", ReplyId(reply)) {
+        return None;
+    }
+    next_dialog(h, 3000).map(|(_, id, _, _)| id)
+}
+
+fn handlers_answered_on_view_destroy(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    let mut checks: Vec<(&str, bool, String)> = Vec::new();
+    // The view goes (a tab closed).
+    h.open(T1, "/closing", false);
+    let id = raise_alert(&mut h, T1, 700);
+    let before = h.engine.dialogs_answered();
+    let destroyed = h.apply(Effect::DestroyView {
+        tab: T1,
+        snapshot: false,
+    });
+    checks.push((
+        "close",
+        id.is_some()
+            && destroyed == Ok(None)
+            && h.engine.pending_dialogs().is_empty()
+            && h.engine.dialogs_answered() == before + 1,
+        format!("{id:?}"),
+    ));
+    // The view goes to sleep (a snapshot is kept, the view is not).
+    h.open(T2, "/sleeping", false);
+    let id = raise_alert(&mut h, T2, 701);
+    let before = h.engine.dialogs_answered();
+    let slept = h.apply(Effect::DestroyView {
+        tab: T2,
+        snapshot: true,
+    });
+    h.spin(300);
+    checks.push((
+        "sleep",
+        id.is_some()
+            && slept == Ok(None)
+            && h.engine.pending_dialogs().is_empty()
+            && h.engine.dialogs_answered() == before + 1,
+        format!("{id:?}"),
+    ));
+    // The page crashes.
+    h.open(T3, "/crashing", false);
+    let id = raise_alert(&mut h, T3, 702);
+    let before = h.engine.dialogs_answered();
+    let killed = h.apply(Effect::KillContentForTest { tab: T3 });
+    let crashed = h.wait(5000, |e| *e == WebEvent::ContentCrashed { tab: T3 });
+    checks.push((
+        "crash",
+        id.is_some()
+            && killed == Ok(None)
+            && crashed.is_some()
+            && h.engine.pending_dialogs().is_empty()
+            && h.engine.dialogs_answered() == before + 1,
+        format!("{id:?}, {killed:?}, crashed {}", crashed.is_some()),
+    ));
+    // The page navigates (the engine's load commits a new page).
+    h.open(T1, "/nav-a", false);
+    let id = raise_alert(&mut h, T1, 703);
+    let before = h.engine.dialogs_answered();
+    let to = h.url("/nav-b");
+    let navigated = h.apply(Effect::Navigate {
+        tab: T1,
+        url: to.clone(),
+    });
+    let committed = h.wait(5000, |e| {
+        *e == WebEvent::Committed {
+            tab: T1,
+            url: to.clone(),
+        }
+    });
+    checks.push((
+        "navigate",
+        id.is_some()
+            && navigated == Ok(None)
+            && committed.is_some()
+            && h.engine.pending_dialogs().is_empty()
+            && h.engine.dialogs_answered() == before + 1,
+        format!("{id:?}, committed {}", committed.is_some()),
+    ));
+    for (what, ok, detail) in checks {
+        r.check(
+            &format!("{what}: the page's alert is answered by the web engine, once"),
+            ok,
+            detail,
+        );
+    }
+    // A late answer to any of them does nothing.
+    let before = h.engine.dialogs_answered();
+    for n in 1..=8 {
+        let _ = h.apply(Effect::AnswerDialog {
+            id: DialogId(n),
+            answer: DialogAnswer::Accept,
+        });
+    }
+    r.check(
+        "late answers do nothing",
+        h.engine.dialogs_answered() == before,
+        h.engine.dialogs_answered(),
+    );
+    // The whole engine goes while a page waits: its handler is answered on the way out (a
+    // handler released uncalled is a WebKit assertion, which would end this process here).
+    let Some(mut other) = H::new(mtm, port, r) else {
+        return;
+    };
+    other.open(T1, "/engine-goes", false);
+    let id = raise_alert(&mut other, T1, 704);
+    drop(other);
+    h.spin(500);
+    r.check(
+        "the engine's end answers what it held (the process is still here)",
+        id.is_some(),
+        format!("{id:?}"),
+    );
+}
+
+fn basic_auth_round_trip(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    let sign_in = |h: &mut H, tab: TabId, path: &str, private: bool, answer: DialogAnswer| {
+        let url = h.url(path);
+        let made = h.apply(Effect::CreateView {
+            tab,
+            url: Some(url),
+            private,
+            share_store_with: None,
+        });
+        if let Ok(Some(surface)) = made {
+            h.show(surface);
+        }
+        let asked = next_dialog(h, 5000);
+        let id = asked
+            .as_ref()
+            .map(|(_, id, _, _)| *id)
+            .unwrap_or(DialogId(0));
+        let answered = h.apply(Effect::AnswerDialog { id, answer });
+        let title = h.wait(
+            5000,
+            |e| matches!(e, WebEvent::Title { tab: t, title } if *t == tab && !title.is_empty()),
+        );
+        (asked, answered, title)
+    };
+    let want_kind = DialogKind::BasicAuth {
+        realm: "Staff".to_owned(),
+        host: "127.0.0.1".to_owned(),
+    };
+    let (asked, answered, title) = sign_in(
+        &mut h,
+        T1,
+        "/auth",
+        false,
+        DialogAnswer::Credentials {
+            user: "ann".to_owned(),
+            password: Secret::new("pw"),
+        },
+    );
+    r.check(
+        "a 401 asks for a sign-in (realm, host), and the answer signs in",
+        asked.as_ref().is_some_and(|(tab, _, kind, origin)| {
+            *tab == T1 && *kind == want_kind && *origin == h.url("/")
+        }) && answered == Ok(None)
+            && title
+                == Some(WebEvent::Title {
+                    tab: T1,
+                    title: "authed".to_owned(),
+                }),
+        format!("{asked:?}, {title:?}"),
+    );
+    // Cancel (a private tab, so nothing the first sign-in left counts): the server's own page.
+    let (asked, answered, title) = sign_in(&mut h, T2, "/auth-again", true, DialogAnswer::Cancel);
+    r.check(
+        "Cancel shows what the server sends to someone who did not sign in",
+        asked.is_some()
+            && answered == Ok(None)
+            && title
+                == Some(WebEvent::Title {
+                    tab: T2,
+                    title: "unauthorized".to_owned(),
+                })
+            && h.engine.pending_dialogs().is_empty(),
+        format!("{asked:?}, {title:?}"),
+    );
 }
 
 fn icon_links_collected_not_for_private(mtm: MainThreadMarker, port: u16, r: &mut Report) {
@@ -1849,6 +2169,9 @@ fn run(name: &str, mtm: MainThreadMarker, port: u16, r: &mut Report) {
         "screenshot_refuses_symlink" => screenshot_refuses_symlink(mtm, port, r),
         "sleep_and_restore" => sleep_and_restore(mtm, port, r),
         "dialogs_answer_once" => dialogs_answer_once(mtm, port, r),
+        "alert_in_background_tab_waits" => alert_in_background_tab_waits(mtm, port, r),
+        "handlers_answered_on_view_destroy" => handlers_answered_on_view_destroy(mtm, port, r),
+        "basic_auth_round_trip" => basic_auth_round_trip(mtm, port, r),
         "restore_blank_tab_ends_load_and_uncovers" => {
             restore_blank_tab_ends_load_and_uncovers(mtm, port, r)
         }

@@ -22,7 +22,16 @@ use objc2_web_kit::{
 };
 
 use crate::delegates::Delegate;
+use crate::dialog::Desk;
 use crate::popup::Popups;
+
+/// What every view's delegate shares with the engine: the event sink, the pending views, and
+/// where dialog handlers wait (the last two weakly: the engine owns them).
+pub(crate) struct Links {
+    pub(crate) events: crate::Events,
+    pub(crate) popups: Weak<Popups>,
+    pub(crate) desk: Weak<Desk>,
+}
 
 pub(crate) struct View {
     pub(crate) surface: SurfaceId,
@@ -42,8 +51,7 @@ impl View {
         surface: SurfaceId,
         config: &WKWebViewConfiguration,
         private_store: Option<Retained<WKWebsiteDataStore>>,
-        events: crate::Events,
-        popups: Weak<Popups>,
+        links: Links,
     ) -> View {
         // SAFETY: WKWebView's designated initializer on a fresh allocation, with a live
         // configuration, on the main thread.
@@ -51,7 +59,7 @@ impl View {
             WKWebView::initWithFrame_configuration(WKWebView::alloc(mtm), NSRect::ZERO, config)
         };
         // R4: a private tab's page is never asked for its icons.
-        let delegate = Delegate::new(mtm, tab, events, private_store.is_none(), popups);
+        let delegate = Delegate::new(mtm, tab, surface, private_store.is_none(), links);
         delegate.attach(&web);
         View {
             surface,
@@ -139,7 +147,8 @@ impl View {
         unsafe { self.web.stopLoading() };
     }
 
-    /// No more callbacks from this view, and it leaves the window. Called once, by drop.
+    /// No more callbacks from this view (and every dialog its page waits on is answered with a
+    /// cancel, `Delegate::detach`), and it leaves the window. Called once, by drop.
     fn detach(&self) {
         if self.attached.replace(false) {
             self.delegate.detach(&self.web);

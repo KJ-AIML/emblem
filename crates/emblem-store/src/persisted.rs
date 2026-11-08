@@ -84,8 +84,9 @@ impl Persisted<Record> {
     ///   persist: a bench tab's icon stays in memory, R4).
     /// - `TabLife` and `TabHold` give `None`: a session keeps neither (a restored tab is a
     ///   `Record` with no holds), so there is nothing to write. `PressureChanged`,
-    ///   `TabCrashReloaded`, `TabLoading`, `PopupBlocked` and `PopupTaken` give `None` (their
-    ///   persistence is `Never`: they belong to this run).
+    ///   `TabCrashReloaded`, `TabLoading`, `PopupBlocked`, `PopupTaken`, `DialogQueued`,
+    ///   `DialogClosed` and `CertBypassed` give `None` (their persistence is `Never`: they belong
+    ///   to this run; a certificate bypass is never written, inv §5).
     pub fn from_event(event: &Event, state: &BrowserState) -> Option<Persisted<Record>> {
         if event.persistence(state) == Persistence::Never {
             return None;
@@ -117,7 +118,10 @@ impl Persisted<Record> {
             | Event::TabCrashReloaded(_)
             | Event::TabLoading { .. }
             | Event::PopupBlocked { .. }
-            | Event::PopupTaken { .. } => {
+            | Event::PopupTaken { .. }
+            | Event::DialogQueued { .. }
+            | Event::DialogClosed { .. }
+            | Event::CertBypassed { .. } => {
                 return None;
             }
         };

@@ -1,0 +1,482 @@
+//! The dialog banner: the selected tab's first waiting dialog (`BrowserState::shown_dialog`,
+//! `emblem_domain::dialogs`), drawn by GPUI over the top of the page slot, under the toolbar.
+//! It is in the window's chrome, as the blocked pop-up bar is, because a page covers anything GPUI
+//! paints over it.
+//!
+//! - It names the site that asks (its registrable domain, `site_name`), never the page's own
+//!   words as the browser's: "example.com says", "example.com asks you to sign in".
+//! - **Sign in** has a user name and a password field (`TextInput`, the password masked); the
+//!   password goes from its field to `dialog.answer` and nowhere else (never logged).
+//! - A certificate warning offers **Go back** and **Visit anyway (this site)**.
+//! - "Open <app> to handle this link?" names the app macOS would use
+//!   (`emblem_sys_mac::app::app_name_for`), or the link's scheme.
+//!
+//! A background tab's dialog is not drawn: it waits until its tab is selected. Every answer goes
+//! through `Browser::ui` (`dialog.answer`).
+
+use emblem_domain::dialogs::{Dialog, DialogKind};
+use emblem_domain::popups;
+use emblem_primitives::{DialogId, SiteUrl};
+use emblem_sys_mac::trampoline;
+use gpui::{
+    AnyElement, Context, Entity, EventEmitter, FocusHandle, MouseButton, Subscription, Window, div,
+    prelude::*, px,
+};
+use serde_json::{Value, json};
+
+use crate::app::{Browser, with_browser};
+use crate::ui::text_input::{InputEvent, TextInput};
+use crate::ui::theme::Theme;
+
+/// What a button (or Enter, Escape) does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Choice {
+    Accept,
+    Cancel,
+    /// OK with what was typed: a prompt's text, or a sign-in.
+    Submit,
+}
+
+/// The fields a dialog has.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Inputs {
+    None,
+    /// A prompt: one line, starting with its default.
+    Text(String),
+    /// A sign-in: a user name and a password.
+    Credentials,
+}
+
+/// What the banner says for one dialog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Look {
+    pub title: String,
+    pub detail: Option<String>,
+    pub inputs: Inputs,
+    /// Left to right; the last one is what Enter does.
+    pub buttons: Vec<(&'static str, Choice)>,
+    /// A warning (a certificate error): drawn in the warning colour.
+    pub warning: bool,
+}
+
+/// The site a dialog names: the registrable domain of `origin`, its host when it has none, or
+/// "This page" (a `file:` or `about:` page).
+pub fn site_name(origin: &SiteUrl) -> String {
+    popups::site_of(origin)
+        .or_else(|| origin.host_str().map(str::to_owned))
+        .unwrap_or_else(|| "This page".to_owned())
+}
+
+/// What the banner shows for `dialog`; `app` is the name of the app for an `External` one.
+pub fn look(dialog: &Dialog, app: Option<&str>) -> Look {
+    let site = site_name(&dialog.origin);
+    let says = format!("{site} says");
+    let ok_cancel = vec![("Cancel", Choice::Cancel), ("OK", Choice::Accept)];
+    match &dialog.kind {
+        DialogKind::Alert { message } => Look {
+            title: says,
+            detail: Some(message.clone()),
+            inputs: Inputs::None,
+            buttons: vec![("OK", Choice::Accept)],
+            warning: false,
+        },
+        DialogKind::Confirm { message } => Look {
+            title: says,
+            detail: Some(message.clone()),
+            inputs: Inputs::None,
+            buttons: ok_cancel,
+            warning: false,
+        },
+        DialogKind::Prompt { message, default } => Look {
+            title: says,
+            detail: Some(message.clone()),
+            inputs: Inputs::Text(default.clone()),
+            buttons: vec![("Cancel", Choice::Cancel), ("OK", Choice::Submit)],
+            warning: false,
+        },
+        DialogKind::BasicAuth { realm, host } => Look {
+            title: format!("{site} asks you to sign in"),
+            detail: Some(if realm.is_empty() {
+                host.clone()
+            } else {
+                format!("\u{201c}{realm}\u{201d} on {host}")
+            }),
+            inputs: Inputs::Credentials,
+            buttons: vec![("Cancel", Choice::Cancel), ("Sign In", Choice::Submit)],
+            warning: false,
+        },
+        DialogKind::CertError { summary } => Look {
+            title: format!("{site}: this connection is not private"),
+            detail: Some(summary.clone()),
+            inputs: Inputs::None,
+            buttons: vec![
+                ("Visit anyway (this site)", Choice::Accept),
+                ("Go back", Choice::Cancel),
+            ],
+            warning: true,
+        },
+        DialogKind::External { url } => {
+            let app = app.map_or_else(
+                || format!("\u{201c}{}\u{201d}", url.scheme()),
+                str::to_owned,
+            );
+            Look {
+                title: format!("Open {app} to handle this link?"),
+                detail: Some(format!("{site} wants to open another app.")),
+                inputs: Inputs::None,
+                buttons: vec![("Cancel", Choice::Cancel), ("Open", Choice::Accept)],
+                warning: false,
+            }
+        }
+    }
+}
+
+/// The params of `dialog.answer` for `choice` on dialog `id` of `kind`; `first` and `second` are
+/// what the fields hold (a prompt's text; a user name and a password).
+pub fn answer_params(
+    id: DialogId,
+    kind: &DialogKind,
+    choice: Choice,
+    first: &str,
+    second: &str,
+) -> Value {
+    let answer = match (choice, kind) {
+        (Choice::Cancel, _) => json!("cancel"),
+        (Choice::Submit, DialogKind::Prompt { .. }) => json!({ "text": first }),
+        (Choice::Submit, DialogKind::BasicAuth { .. }) => {
+            json!({ "credentials": { "user": first, "password": second } })
+        }
+        (Choice::Accept | Choice::Submit, _) => json!("accept"),
+    };
+    json!({ "id": id.0, "answer": answer })
+}
+
+/// What the banner tells the window.
+#[derive(Clone)]
+pub enum BannerEvent {
+    /// A dialog with fields is shown: its first field wants the keyboard.
+    WantsKeyboard(FocusHandle),
+    /// The person answered: the page may have the keyboard back.
+    Answered,
+}
+
+/// The banner (see the module docs). It redraws whenever the browser changes.
+pub struct DialogBanner {
+    browser: Entity<Browser>,
+    /// The dialog its fields belong to.
+    shown: Option<Dialog>,
+    app: Option<String>,
+    first: Option<Entity<TextInput>>,
+    second: Option<Entity<TextInput>>,
+    _inputs: Vec<Subscription>,
+    _browser: Subscription,
+}
+
+impl EventEmitter<BannerEvent> for DialogBanner {}
+
+impl DialogBanner {
+    pub fn new(browser: Entity<Browser>, cx: &mut Context<DialogBanner>) -> DialogBanner {
+        let observed = cx.observe(&browser, |_, _, cx| cx.notify());
+        DialogBanner {
+            browser,
+            shown: None,
+            app: None,
+            first: None,
+            second: None,
+            _inputs: Vec::new(),
+            _browser: observed,
+        }
+    }
+
+    /// A new dialog is shown (or none): fresh fields, so nothing typed for one goes to another.
+    fn show(&mut self, dialog: Option<Dialog>, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_fields(cx);
+        self.first = None;
+        self.second = None;
+        self._inputs.clear();
+        self.app = match dialog.as_ref().map(|d| &d.kind) {
+            Some(DialogKind::External { url }) => emblem_sys_mac::app::app_name_for(url),
+            _ => None,
+        };
+        let inputs = dialog.as_ref().map(|d| look(d, None).inputs);
+        match inputs {
+            Some(Inputs::Text(default)) => {
+                self.first = Some(cx.new(|cx| TextInput::new(default, false, "", cx)));
+            }
+            Some(Inputs::Credentials) => {
+                self.first =
+                    Some(cx.new(|cx| TextInput::new(String::new(), false, "User name", cx)));
+                self.second =
+                    Some(cx.new(|cx| TextInput::new(String::new(), true, "Password", cx)));
+            }
+            Some(Inputs::None) | None => {}
+        }
+        for (n, input) in [self.first.clone(), self.second.clone()]
+            .into_iter()
+            .enumerate()
+        {
+            if let Some(input) = input {
+                let sub = cx.subscribe_in(
+                    &input,
+                    window,
+                    move |this, _, e: &InputEvent, window, cx| {
+                        trampoline::guard(|| this.on_input(n, *e, window, cx));
+                    },
+                );
+                self._inputs.push(sub);
+            }
+        }
+        if let Some(first) = &self.first {
+            let focus = first.read(cx).focus_handle().clone();
+            cx.emit(BannerEvent::WantsKeyboard(focus));
+        }
+        self.shown = dialog;
+    }
+
+    fn on_input(&mut self, n: usize, e: InputEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match e {
+            InputEvent::Submit => self.answer(Choice::Submit, cx),
+            InputEvent::Cancel => self.answer(Choice::Cancel, cx),
+            InputEvent::Next => {
+                let next = if n == 0 { &self.second } else { &self.first };
+                if let Some(next) = next.as_ref().or(self.first.as_ref()) {
+                    let focus = next.read(cx).focus_handle().clone();
+                    window.focus(&focus, cx);
+                }
+            }
+        }
+    }
+
+    fn text_of(&self, input: &Option<Entity<TextInput>>, cx: &Context<Self>) -> String {
+        input
+            .as_ref()
+            .map(|i| i.read(cx).text().to_owned())
+            .unwrap_or_default()
+    }
+
+    fn clear_fields(&mut self, cx: &mut Context<Self>) {
+        for input in [&self.first, &self.second].into_iter().flatten() {
+            input.update(cx, |i, cx| i.clear(cx));
+        }
+    }
+
+    /// The person answered the shown dialog with `choice`.
+    fn answer(&mut self, choice: Choice, cx: &mut Context<Self>) {
+        let Some(dialog) = &self.shown else {
+            return;
+        };
+        let (first, second) = (
+            self.text_of(&self.first, cx),
+            self.text_of(&self.second, cx),
+        );
+        let params = answer_params(dialog.id, &dialog.kind, choice, &first, &second);
+        drop((first, second));
+        self.clear_fields(cx);
+        with_browser(&self.browser, cx, |b, cx| b.ui("dialog.answer", params, cx));
+        cx.emit(BannerEvent::Answered);
+    }
+
+    fn button(
+        &self,
+        n: usize,
+        label: &'static str,
+        choice: Choice,
+        primary: bool,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .id(("dialog-button", n))
+            .flex_none()
+            .px(px(10.))
+            .py(px(3.))
+            .rounded(px(5.))
+            .border_1()
+            .border_color(if primary { theme.accent } else { theme.rule })
+            .text_color(if primary { theme.accent } else { theme.ink })
+            .hover(|s| s.bg(theme.tab_hover))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    trampoline::guard(|| this.answer(choice, cx));
+                }),
+            )
+            .child(label)
+            .into_any_element()
+    }
+}
+
+impl Render for DialogBanner {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::for_appearance(window.appearance());
+        let now = self.browser.read(cx).state().shown_dialog().cloned();
+        if now.as_ref().map(|d| d.id) != self.shown.as_ref().map(|d| d.id) {
+            self.show(now, window, cx);
+        }
+        let Some(dialog) = self.shown.clone() else {
+            return div().into_any_element();
+        };
+        let look = look(&dialog, self.app.as_deref());
+        let mut text = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.))
+            .gap(px(2.))
+            .child(
+                div()
+                    .text_color(if look.warning { theme.warn } else { theme.ink })
+                    .child(look.title.clone()),
+            );
+        if let Some(detail) = look.detail.clone() {
+            text = text.child(div().text_color(theme.ink_dim).child(detail));
+        }
+        let mut row = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(8.))
+            .min_h(px(44.))
+            .px(px(12.))
+            .py(px(6.))
+            .bg(theme.panel)
+            .border_b_1()
+            .border_color(if look.warning { theme.warn } else { theme.rule })
+            .text_size(px(12.))
+            .child(text);
+        for input in [&self.first, &self.second].into_iter().flatten() {
+            row = row.child(input.clone());
+        }
+        let last = look.buttons.len().saturating_sub(1);
+        for (n, (label, choice)) in look.buttons.iter().enumerate() {
+            row = row.child(self.button(n, label, *choice, n == last, theme, cx));
+        }
+        row.into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use emblem_domain::ExternalUrl;
+
+    fn dialog(kind: DialogKind, origin: &str) -> Dialog {
+        Dialog {
+            id: DialogId(7),
+            kind,
+            origin: SiteUrl::parse(origin).unwrap(),
+        }
+    }
+
+    #[test]
+    fn the_banner_names_the_site_not_the_page() {
+        let d = dialog(
+            DialogKind::Alert {
+                message: "Your Mac is infected".to_owned(),
+            },
+            "https://ads.news.example.co.uk/x",
+        );
+        let l = look(&d, None);
+        assert_eq!(l.title, "example.co.uk says");
+        assert_eq!(l.detail.as_deref(), Some("Your Mac is infected"));
+        assert_eq!(l.buttons, [("OK", Choice::Accept)]);
+        assert_eq!(
+            site_name(&SiteUrl::parse("http://127.0.0.1:8080/").unwrap()),
+            "127.0.0.1"
+        );
+        assert_eq!(
+            site_name(&SiteUrl::parse("about:blank").unwrap()),
+            "This page"
+        );
+    }
+
+    #[test]
+    fn each_kind_has_its_buttons() {
+        let cert = look(
+            &dialog(
+                DialogKind::CertError {
+                    summary: "Not private.".to_owned(),
+                },
+                "https://www.bad.example/",
+            ),
+            None,
+        );
+        assert!(cert.warning);
+        assert_eq!(
+            cert.buttons,
+            [
+                ("Visit anyway (this site)", Choice::Accept),
+                ("Go back", Choice::Cancel)
+            ]
+        );
+        let auth = look(
+            &dialog(
+                DialogKind::BasicAuth {
+                    realm: "Staff".to_owned(),
+                    host: "intranet.example".to_owned(),
+                },
+                "https://intranet.example/",
+            ),
+            None,
+        );
+        assert_eq!(auth.inputs, Inputs::Credentials);
+        assert_eq!(auth.title, "intranet.example asks you to sign in");
+        let ext = dialog(
+            DialogKind::External {
+                url: ExternalUrl::parse("zoommtg://zoom.us/join").unwrap(),
+            },
+            "https://meet.example/",
+        );
+        assert_eq!(
+            look(&ext, Some("zoom.us")).title,
+            "Open zoom.us to handle this link?"
+        );
+        assert_eq!(
+            look(&ext, None).title,
+            "Open \u{201c}zoommtg\u{201d} to handle this link?"
+        );
+        let prompt = look(
+            &dialog(
+                DialogKind::Prompt {
+                    message: "Name?".to_owned(),
+                    default: "Ann".to_owned(),
+                },
+                "https://a.example/",
+            ),
+            None,
+        );
+        assert_eq!(prompt.inputs, Inputs::Text("Ann".to_owned()));
+    }
+
+    #[test]
+    fn answers_are_what_dialog_answer_takes() {
+        let auth = DialogKind::BasicAuth {
+            realm: String::new(),
+            host: "h".to_owned(),
+        };
+        let prompt = DialogKind::Prompt {
+            message: String::new(),
+            default: String::new(),
+        };
+        assert_eq!(
+            answer_params(DialogId(3), &auth, Choice::Submit, "ann", "pw"),
+            json!({ "id": 3, "answer": { "credentials": { "user": "ann", "password": "pw" } } })
+        );
+        assert_eq!(
+            answer_params(DialogId(3), &prompt, Choice::Submit, "x", ""),
+            json!({ "id": 3, "answer": { "text": "x" } })
+        );
+        assert_eq!(
+            answer_params(DialogId(3), &auth, Choice::Cancel, "ann", "pw"),
+            json!({ "id": 3, "answer": "cancel" })
+        );
+        let registry = emblem_engine::Registry::build(emblem_engine::cmds::all()).unwrap();
+        let spec = registry.get("dialog.answer").unwrap();
+        for choice in [Choice::Accept, Choice::Cancel, Choice::Submit] {
+            for kind in [&auth, &prompt] {
+                let params = answer_params(DialogId(1), kind, choice, "a", "b");
+                assert!(spec.check_params(&params).is_ok(), "{params}");
+            }
+        }
+    }
+}

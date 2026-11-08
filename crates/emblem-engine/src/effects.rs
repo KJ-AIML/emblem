@@ -2,8 +2,8 @@
 //! effects, and the engine runs them through the ports (`WebEngine::apply`) after the events
 //! are applied to the state and persisted.
 
-use emblem_domain::{ExternalUrl, IconKey};
-use emblem_primitives::{ReplyId, SiteUrl, SurfaceId, TabId};
+use emblem_domain::{DialogAnswer, ExternalUrl, IconKey};
+use emblem_primitives::{DialogId, ReplyId, SiteUrl, SurfaceId, TabId};
 
 /// One request to the web engine (or the app). Run in the order the command returned them.
 ///
@@ -45,9 +45,21 @@ pub enum Effect {
         surface: SurfaceId,
     },
     /// Open `url` in the app macOS chooses for its scheme (`mailto:` in Mail). The app does it
-    /// (`emblem-sys-mac`, `NSWorkspace`); the web engine has nothing to do.
+    /// (`emblem-sys-mac`, `NSWorkspace`); the web engine has nothing to do. `confirmed`: the
+    /// person said **Open** to "Open <app> to handle this link?" (`DialogKind::External`); only
+    /// then may a scheme other than `mailto:` and `tel:` open.
     OpenExternal {
         url: ExternalUrl,
+        confirmed: bool,
+    },
+    /// Answer the page's dialog `id` (`WebEvent::Dialog`): the web engine calls the completion
+    /// handler it kept, once. An id it no longer holds (answered already: the tab closed,
+    /// crashed or navigated, or its view went) is fine and does nothing. **Visit anyway** on a
+    /// certificate error (`Accept`) also lets that site's certificate through for the rest of
+    /// the run, in the web engine too. The `Debug` of a password in `answer` is redacted.
+    AnswerDialog {
+        id: DialogId,
+        answer: DialogAnswer,
     },
     /// Test worlds only (`tab.gestureForTest`): the web engine records a click on `tab`'s page
     /// now, in the pop-up ledger, as if the person had clicked.

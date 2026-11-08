@@ -21,8 +21,9 @@
 //!     internal page, is rejected and nothing is listed. Every pending view gets exactly one
 //!     answer.
 //! - `WebEvent::ExternalScheme` (`on_external`): `mailto:` and `tel:` after a gesture are
-//!   `OpenExternal`. Every other scheme, and anything without a gesture, is dropped (R3 of this
-//!   task: the confirmation for other schemes is Task 4's).
+//!   `OpenExternal`. Any other scheme after a gesture asks first: "Open <app> to handle this
+//!   link?" waits on the tab (`dialog::queue_external`), and only **Open** sends it
+//!   (`OpenExternal {confirmed: true}`). Without a gesture nothing opens and nothing asks.
 //! - `popup.open {tab, id}`, UI: opens the entry `id` of the tab's blocked list in a new tab
 //!   after it, selected, and takes it off the list. An id, not a position: the list moves as a
 //!   page keeps adding to it, and **Open** must open what the person saw.
@@ -138,11 +139,19 @@ fn open_from(
 
 /// `WebEvent::ExternalScheme` of `tab` (see the module docs).
 pub(super) fn on_external(ctx: &mut Ctx<'_>, tab: TabId, url: ExternalUrl, gesture: bool) {
-    if ctx.state().strip.get(tab).is_none() {
+    let Some(tab) = ctx.state().strip.get(tab) else {
+        return;
+    };
+    if !gesture {
         return;
     }
-    if gesture && url.opens_without_asking() {
-        ctx.effect(Effect::OpenExternal { url });
+    if url.opens_without_asking() {
+        ctx.effect(Effect::OpenExternal {
+            url,
+            confirmed: false,
+        });
+    } else {
+        super::dialog::queue_external(ctx, tab, url);
     }
 }
 

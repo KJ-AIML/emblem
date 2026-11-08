@@ -3,6 +3,9 @@
 //!
 //! - `blocked_popups`: the pop-ups a page tried to open without a gesture: a badge in the tab
 //!   row and a bar under the toolbar, with **Open** and **Always allow**;
+//! - `dialog_banner`: the selected tab's waiting dialog (a page's `alert`, a sign-in, a
+//!   certificate warning, "open this app?"), over the top of the page slot; `text_input` its
+//!   fields;
 //! - `window`: the root view; the tab row, the field and the page slot, the focus moves;
 //! - `tab_row`: the tabs, at the top or on the left (`settings.tabs_position`);
 //! - `field`: the address field, a single-line text input; `field_text` its text and caret maths;
@@ -14,11 +17,13 @@
 //! - `theme`: the colours, light and dark.
 
 pub mod blocked_popups;
+pub mod dialog_banner;
 pub mod field;
 pub mod field_text;
 pub mod page_slot;
 pub mod pages;
 pub mod suggestions;
 pub mod tab_row;
+pub mod text_input;
 pub mod theme;
 pub mod window;

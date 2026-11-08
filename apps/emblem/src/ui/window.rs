@@ -32,6 +32,7 @@ use serde_json::json;
 
 use crate::app::{Browser, BrowserEvent, with_browser};
 use crate::ui::blocked_popups;
+use crate::ui::dialog_banner::{BannerEvent, DialogBanner};
 use crate::ui::field::{Field, FieldEvent};
 use crate::ui::page_slot::{SharedHost, page_slot, prune_pages};
 use crate::ui::pages::selected_page;
@@ -75,6 +76,8 @@ pub const DRAWABLES: usize = 2;
 pub struct WindowView {
     browser: Entity<Browser>,
     field: Entity<Field>,
+    /// The selected tab's waiting dialog, over the top of the page slot.
+    banner: Entity<DialogBanner>,
     slot_focus: FocusHandle,
     host: SharedHost,
     overlay: SharedOverlay,
@@ -142,7 +145,19 @@ impl WindowView {
         cx: &mut Context<WindowView>,
     ) -> WindowView {
         let field = cx.new(|cx| Field::new(browser.clone(), cx));
+        let banner = cx.new(|cx| DialogBanner::new(browser.clone(), cx));
         let subscriptions = vec![
+            cx.subscribe_in(&banner, window, |this, _, e: &BannerEvent, window, cx| {
+                trampoline::guard(|| match e {
+                    // A prompt or a sign-in: its field takes the keyboard from the page.
+                    BannerEvent::WantsKeyboard(focus) => {
+                        this.leave_field(cx);
+                        window.focus(focus, cx);
+                        this.with_host(|host| host.focus_gpui());
+                    }
+                    BannerEvent::Answered => this.focus_page(window, cx),
+                });
+            }),
             // Every engine notify (a command, a web event, a timer, the pressure, the tick):
             // pages the engine dropped leave the window now, not at the next paint, which a
             // hidden window never gets (I1).
@@ -173,6 +188,7 @@ impl WindowView {
         WindowView {
             browser,
             field,
+            banner,
             slot_focus: cx.focus_handle(),
             host,
             overlay,
@@ -547,6 +563,7 @@ impl Render for WindowView {
             .child(self.nav_button("\u{21bb}", "tab.reload", theme))
             .child(field);
         let blocked = blocked_popups::bar(state, theme, &self.browser);
+        let banner = self.banner.clone();
         let page = page_slot(
             &self.browser,
             &self.host,
@@ -569,6 +586,7 @@ impl Render for WindowView {
                     .h_full()
                     .child(toolbar)
                     .children(blocked)
+                    .child(banner)
                     .child(page),
             )
         } else {
@@ -576,6 +594,7 @@ impl Render for WindowView {
                 .child(div().border_b_1().border_color(theme.rule).child(tabs))
                 .child(toolbar)
                 .children(blocked)
+                .child(banner)
                 .child(page)
         }
     }

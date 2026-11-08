@@ -1,10 +1,10 @@
 //! `FakeWeb`: a `WebEngine` that keeps a record of what it was asked and makes no web views.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use emblem_domain::ExternalUrl;
+use emblem_domain::{DialogAnswer, ExternalUrl};
 use emblem_engine::{Capabilities, Effect, WebEngine, WebError};
-use emblem_primitives::{SurfaceId, TabId};
+use emblem_primitives::{DialogId, SurfaceId, TabId};
 
 /// A web engine for tests. `apply` pushes every effect onto `applied` (in the order received,
 /// including one it then fails) and answers the way a real engine does: `CreateView` and
@@ -66,8 +66,17 @@ pub struct FakeWeb {
     pub adopted: Vec<(TabId, SurfaceId)>,
     /// The surfaces of the `RejectView` effects, in order (also one that was not pending).
     pub rejected: Vec<SurfaceId>,
-    /// The URLs of the `OpenExternal` effects, in order.
-    pub externals: Vec<ExternalUrl>,
+    /// The `OpenExternal` effects, in order: the URL, and whether the person confirmed it.
+    pub externals: Vec<(ExternalUrl, bool)>,
+    /// The page dialogs the web engine holds a completion handler for (`raise_dialog`), by id,
+    /// with their tab: not answered yet.
+    pub dialogs_open: BTreeMap<DialogId, TabId>,
+    /// Every answer a held dialog got, in order (`AnswerDialog`, or a cancel when its tab's view
+    /// went, its page committed or crashed: what the real engine does). Each id at most once.
+    pub dialog_answers: Vec<(DialogId, DialogAnswer)>,
+    /// `AnswerDialog` effects for an id that was not held (answered already, or never raised):
+    /// harmless, as in the real engine.
+    pub stale_answers: Vec<DialogId>,
     /// The tabs of the `GestureForTest` effects, in order.
     pub gestures: Vec<TabId>,
 }
@@ -95,6 +104,30 @@ impl FakeWeb {
             rejected: Vec::new(),
             externals: Vec::new(),
             gestures: Vec::new(),
+            dialogs_open: BTreeMap::new(),
+            dialog_answers: Vec::new(),
+            stale_answers: Vec::new(),
+        }
+    }
+
+    /// A page of `tab` asked something and the web engine kept the handler as `id` (a test does
+    /// this before it sends `WebEvent::Dialog`, as the real engine does).
+    pub fn raise_dialog(&mut self, tab: TabId, id: DialogId) {
+        self.dialogs_open.insert(id, tab);
+    }
+
+    /// What the real engine does when `tab`'s page commits a new page or crashes, or its view
+    /// goes: every handler it holds for the tab is answered with a cancel.
+    pub fn cancel_dialogs_of(&mut self, tab: TabId) {
+        let held: Vec<DialogId> = self
+            .dialogs_open
+            .iter()
+            .filter(|(_, t)| **t == tab)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in held {
+            self.dialogs_open.remove(&id);
+            self.dialog_answers.push((id, DialogAnswer::Cancel));
         }
     }
 
@@ -176,6 +209,15 @@ impl WebEngine for FakeWeb {
             Effect::DestroyView { tab, .. } => {
                 self.destroyed.push(*tab);
                 self.live.remove(tab);
+                self.cancel_dialogs_of(*tab);
+                None
+            }
+            Effect::AnswerDialog { id, answer } => {
+                if self.dialogs_open.remove(id).is_some() {
+                    self.dialog_answers.push((*id, answer.clone()));
+                } else {
+                    self.stale_answers.push(*id);
+                }
                 None
             }
             Effect::AdoptView { tab, surface } => {
@@ -198,8 +240,8 @@ impl WebEngine for FakeWeb {
                 self.rejected.push(*surface);
                 None
             }
-            Effect::OpenExternal { url } => {
-                self.externals.push(url.clone());
+            Effect::OpenExternal { url, confirmed } => {
+                self.externals.push((url.clone(), *confirmed));
                 None
             }
             Effect::GestureForTest { tab } => {

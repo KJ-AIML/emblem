@@ -30,10 +30,23 @@ define_ids! {
     ReplyId,
     /// One blocked pop-up on a tab's list (`popup.open` names it), for as long as it is listed.
     PopupId,
+    /// One dialog waiting on a tab (`dialog.answer` names it): a page's `alert`, `confirm`,
+    /// `prompt`, a sign-in or certificate question (the web engine makes these ids, below
+    /// `DialogId::ENGINE_FIRST`), or the engine's own "open this app?" (`IdGen::next_dialog`,
+    /// from `DialogId::ENGINE_FIRST` up), so the two never meet.
+    DialogId,
 }
 
-/// Hands out ids. It keeps one counter per id type, and every counter starts at 1, so ids of one
-/// type are strictly increasing and 0 is never issued.
+impl DialogId {
+    /// The first id the engine hands out itself (`IdGen::next_dialog`). The web engine numbers
+    /// the page's dialogs from 1 and stays below this (2^40: more than a million a second for a
+    /// decade). Small enough to be exact in a JSON number.
+    pub const ENGINE_FIRST: u64 = 1 << 40;
+}
+
+/// Hands out ids. It keeps one counter per id type, and every counter starts at 1 (the dialog
+/// counter at `DialogId::ENGINE_FIRST`), so ids of one type are strictly increasing and 0 is
+/// never issued.
 #[derive(Debug, Clone)]
 pub struct IdGen {
     tab: u64,
@@ -41,6 +54,7 @@ pub struct IdGen {
     surface: u64,
     reply: u64,
     popup: u64,
+    dialog: u64,
 }
 
 /// Returns the counter's value and moves it on. At `u64::MAX` it stops moving instead of
@@ -60,6 +74,7 @@ impl IdGen {
             surface: 1,
             reply: 1,
             popup: 1,
+            dialog: DialogId::ENGINE_FIRST,
         }
     }
 
@@ -81,6 +96,11 @@ impl IdGen {
 
     pub fn next_popup(&mut self) -> PopupId {
         PopupId(bump(&mut self.popup))
+    }
+
+    /// A dialog id of the engine's own (from `DialogId::ENGINE_FIRST`).
+    pub fn next_dialog(&mut self) -> DialogId {
+        DialogId(bump(&mut self.dialog))
     }
 }
 
@@ -112,6 +132,13 @@ mod tests {
         assert_eq!(g.next_reply(), ReplyId(1));
         assert_eq!(g.next_window(), WindowId(2));
         assert_eq!(g.next_tab(), TabId(3));
+    }
+
+    #[test]
+    fn engine_dialog_ids_start_above_the_web_engines() {
+        let mut g = IdGen::new();
+        assert_eq!(g.next_dialog(), DialogId(DialogId::ENGINE_FIRST));
+        assert_eq!(g.next_dialog(), DialogId(DialogId::ENGINE_FIRST + 1));
     }
 
     #[test]

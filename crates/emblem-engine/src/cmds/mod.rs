@@ -15,6 +15,9 @@
 //!   `RemoveRules`);
 //! - `page`: what a script reads of a page and waits for (`page.text`, `page.screenshot`,
 //!   `tab.wait`), each `Pending` with a timeout;
+//! - `dialog`: dialogs held per tab (`dialog.answer`, UI only; `dialog.answerForTest`, test
+//!   worlds), and what a page's `alert`, a sign-in, a certificate error or a link for another app
+//!   puts on its tab;
 //! - `internal`: the internal pages (`page.open`, UI only: `emblem://history`, `bookmarks`,
 //!   `downloads`, `settings`), tabs the window draws with `Life::Internal` and no web view.
 //!
@@ -24,6 +27,7 @@
 //! does not sleep at the next tick; nothing else wakes a tab that is off screen. An internal
 //! page (`Life::Internal`) never holds one: no opener, wake, tick or restore makes it a view.
 
+mod dialog;
 mod field;
 mod internal;
 mod page;
@@ -57,6 +61,7 @@ pub fn all() -> Vec<Vec<CommandSpec>> {
         page::all(),
         internal::all(),
         popup::all(),
+        dialog::all(),
     ]
 }
 

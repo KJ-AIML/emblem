@@ -1,6 +1,7 @@
 //! The application as AppKit sees it: bring an Emblem that is already running (by pid) to the
-//! front, send an edit command (undo, redo) to whatever has the keyboard, and hand a link for
-//! another app (`mailto:`, `tel:`) to macOS (`open_external`).
+//! front, send an edit command (undo, redo) to whatever has the keyboard, hand a link for
+//! another app to macOS (`open_external`), and name the app that would take it (`app_name_for`,
+//! for "Open <app> to handle this link?").
 //!
 //! GPUI builds the menu bar (`set_menus`). Its `OsAction` items send `cut:`, `copy:`, `paste:` and
 //! `selectAll:` down the responder chain, so a page that has the keyboard gets them. Undo and redo
@@ -15,7 +16,7 @@ use objc2::sel;
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationOptions, NSRunningApplication, NSWorkspace,
 };
-use objc2_foundation::{NSString, NSURL};
+use objc2_foundation::{NSFileManager, NSString, NSURL};
 
 /// The bundle identifier of Emblem's app bundle.
 pub const BUNDLE_ID: &str = "app.emblem.Emblem";
@@ -56,11 +57,13 @@ pub fn is_emblem(bundle_id: Option<&str>, executable_name: Option<&str>) -> bool
 /// Opens `url` in the app macOS has for its scheme (`NSWorkspace openURL:`: Mail for `mailto:`,
 /// FaceTime for `tel:`). An `ExternalUrl` is never a web scheme or a file (`emblem-domain`
 /// `popups`), so this can only hand a link to another app, never open a file or a web page.
-/// Only what may open without asking (`may_open_external`: `mailto:` and `tel:`); anything
-/// else is refused here too, whatever the engine asked. `false` for that, off the main thread,
-/// for a URL Foundation cannot read, or when no app took it. Synchronous: no callback.
-pub fn open_external(url: &ExternalUrl) -> bool {
-    if !may_open_external(url) || MainThreadMarker::new().is_none() {
+/// Only `mailto:` and `tel:`, or another scheme the person said **Open** to (`confirmed`, from
+/// `Effect::OpenExternal`: the app passes it only after "Open <app> to handle this link?";
+/// `may_open_external`); anything else is refused here too, whatever the engine asked. `false`
+/// for that, off the main thread, for a URL Foundation cannot read, or when no app took it.
+/// Synchronous: no callback.
+pub fn open_external(url: &ExternalUrl, confirmed: bool) -> bool {
+    if !may_open_external(url, confirmed) || MainThreadMarker::new().is_none() {
         return false;
     }
     let Some(ns_url) = NSURL::URLWithString(&NSString::from_str(url.as_str())) else {
@@ -69,10 +72,25 @@ pub fn open_external(url: &ExternalUrl) -> bool {
     NSWorkspace::sharedWorkspace().openURL(&ns_url)
 }
 
-/// May `open_external` open `url`? Only `mailto:` and `tel:` (`opens_without_asking`); every
-/// other app's scheme needs the person's yes first, which this function never has.
-pub fn may_open_external(url: &ExternalUrl) -> bool {
-    url.opens_without_asking()
+/// May `open_external` open `url`? `mailto:` and `tel:` (`opens_without_asking`); every other
+/// app's scheme only with the person's yes (`confirmed`).
+pub fn may_open_external(url: &ExternalUrl, confirmed: bool) -> bool {
+    confirmed || url.opens_without_asking()
+}
+
+/// The name of the app macOS would open `url` with ("zoom.us" for `zoommtg:`), for "Open <app>
+/// to handle this link?". `None` off the main thread, for a URL Foundation cannot read, or when
+/// no app takes its scheme (the window names the scheme then). It opens nothing.
+pub fn app_name_for(url: &ExternalUrl) -> Option<String> {
+    MainThreadMarker::new()?;
+    let ns_url = NSURL::URLWithString(&NSString::from_str(url.as_str()))?;
+    let app = NSWorkspace::sharedWorkspace().URLForApplicationToOpenURL(&ns_url)?;
+    let path = app.path()?;
+    let name = NSFileManager::defaultManager()
+        .displayNameAtPath(&path)
+        .to_string();
+    let name = name.strip_suffix(".app").unwrap_or(&name).trim().to_owned();
+    (!name.is_empty()).then_some(name)
 }
 
 /// An edit command for the first responder.
@@ -104,26 +122,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_mailto_and_tel_may_open() {
+    fn only_mailto_and_tel_may_open_unless_confirmed() {
         for ok in ["mailto:a@b.test", "tel:+15551234"] {
-            assert!(may_open_external(&ExternalUrl::parse(ok).unwrap()), "{ok}");
+            let url = ExternalUrl::parse(ok).unwrap();
+            assert!(may_open_external(&url, false), "{ok}");
+            assert!(may_open_external(&url, true), "{ok}");
         }
-        for refused in [
+        for asks in [
             "zoommtg://zoom.us/join",
             "x-apple.systempreferences:",
             "ssh://h",
         ] {
-            let url = ExternalUrl::parse(refused).unwrap();
-            assert!(!may_open_external(&url), "{refused}");
-            assert!(!open_external(&url), "{refused}");
+            let url = ExternalUrl::parse(asks).unwrap();
+            assert!(!may_open_external(&url, false), "{asks}");
+            assert!(!open_external(&url, false), "{asks}");
+            // The person said Open.
+            assert!(may_open_external(&url, true), "{asks}");
         }
+    }
+
+    #[test]
+    fn app_names_are_main_thread_only() {
+        // libtest runs this on a worker thread: no answer, and nothing opens.
+        let url = ExternalUrl::parse("mailto:nobody@example.invalid").unwrap();
+        assert_eq!(app_name_for(&url), None);
     }
 
     #[test]
     fn open_external_is_main_thread_only() {
         // libtest runs this on a worker thread: refused, and no Mail opens.
         let url = ExternalUrl::parse("mailto:nobody@example.invalid").unwrap();
-        assert!(!open_external(&url));
+        assert!(!open_external(&url, false));
     }
 
     #[test]

@@ -12,12 +12,14 @@ use std::sync::Arc;
 
 use emblem_blueprint::{SearchEngine, Settings};
 use emblem_domain::shield::{content_rules_hash, rule_list_id};
-use emblem_domain::{BrowserState, IconKey, IconLink, Life, Tab, TabOrigin};
+use emblem_domain::{
+    BrowserState, DialogAnswer, DialogKind, IconKey, IconLink, Life, Tab, TabOrigin,
+};
 use emblem_engine::{
     Call, Effect, Engine, EngineError, Expect, INTERNAL_PAGE_REFUSED, Kind, Outcome, Registry,
     Surface, WebError, WebEvent, cmds,
 };
-use emblem_primitives::{ErrorCode, Millis, ReplyId, SiteUrl, TabId};
+use emblem_primitives::{DialogId, ErrorCode, Millis, ReplyId, SiteUrl, TabId};
 use emblem_store::Record;
 use emblem_testkit::{FakeClock, FakeHost, FakeWeb, png_1x1};
 use serde_json::{Value, json};
@@ -110,6 +112,34 @@ impl World {
             .filter(|t| t.surface.is_some_and(|s| self.web.pending.contains(&s)))
             .map(|t| t.id)
             .collect();
+        // Every page dialog the web engine holds waits on its tab's queue (or the page waits for
+        // ever), and none was answered twice.
+        let stranded: Vec<(DialogId, TabId)> = self
+            .web
+            .dialogs_open
+            .iter()
+            .filter(|(id, tab)| {
+                !self
+                    .state()
+                    .strip
+                    .get(**tab)
+                    .is_some_and(|t| t.dialogs.iter().any(|d| d.id == **id))
+            })
+            .map(|(id, tab)| (*id, *tab))
+            .collect();
+        let mut answered: Vec<DialogId> =
+            self.web.dialog_answers.iter().map(|(id, _)| *id).collect();
+        answered.sort();
+        let twice = answered.windows(2).any(|w| w[0] == w[1]);
+        if !stranded.is_empty() || twice {
+            return Err(EngineError::new(
+                ErrorCode::Internal,
+                format!(
+                    "page dialogs stranded (id, tab) {stranded:?}, or answered twice {:?}",
+                    self.web.dialog_answers
+                ),
+            ));
+        }
         if !self.web.pending.is_empty()
             || !self.web.closed_by_page.is_empty()
             || !pending_in_tabs.is_empty()
@@ -262,6 +292,15 @@ impl World {
         } = &e
         {
             self.web.open_pending(*s);
+        }
+        // It keeps a page's dialog before it reports it, and answers what a page held when the
+        // page commits a new one or crashes.
+        match &e {
+            WebEvent::Dialog { tab, id, .. } => self.web.raise_dialog(*tab, *id),
+            WebEvent::Committed { tab, .. } | WebEvent::ContentCrashed { tab } => {
+                self.web.cancel_dialogs_of(*tab);
+            }
+            _ => {}
         }
         let out = self.engine.on_web_event(e, &mut self.web, &mut self.host);
         self.views_agree()?;
@@ -3285,6 +3324,9 @@ const EXPECTED: &[(&str, &[Surface])] = &[
     ("tab.gestureForTest", &[Surface::Script]),
     ("popup.open", &[Surface::Ui]),
     ("popup.allowSite", &[Surface::Ui]),
+    // P3 Task 4.
+    ("dialog.answer", &[Surface::Ui]),
+    ("dialog.answerForTest", &[Surface::Script]),
 ];
 
 #[test]
@@ -3318,6 +3360,19 @@ fn example_world(id: &str) -> Res<World> {
     if id.starts_with("popup.") {
         // Tab 1 has a blocked pop-up.
         w.web_event(opened(TabId(1), 0, "https://ads.example/", false)?)?;
+    }
+    if id.starts_with("dialog.") {
+        // Tab 1's page waits on an alert (1) and a prompt (2).
+        w.web_event(alert_on(TabId(1), 1, "hi")?)?;
+        w.web_event(WebEvent::Dialog {
+            tab: TabId(1),
+            id: DialogId(2),
+            kind: DialogKind::Prompt {
+                message: "name?".to_owned(),
+                default: String::new(),
+            },
+            origin: url("https://site-1.example/")?,
+        })?;
     }
     Ok(w)
 }
@@ -4174,10 +4229,15 @@ fn mailto_with_gesture_opens_external() -> Res<()> {
         })
     };
     w.web_event(ext("mailto:someone@example.com", true)?)?;
-    assert_eq!(w.web.externals, [external("mailto:someone@example.com")?]);
+    assert_eq!(
+        w.web.externals,
+        [(external("mailto:someone@example.com")?, false)],
+        "opens without asking: not a confirmed one"
+    );
     w.web_event(ext("tel:+15551234", true)?)?;
     assert_eq!(w.web.externals.len(), 2);
-    // Without a gesture nothing opens; another app's scheme is dropped for now (R3).
+    // Without a gesture nothing opens; another app's scheme asks first
+    // (`unknown_scheme_needs_confirmation`).
     w.web_event(ext("mailto:spam@example.com", false)?)?;
     w.web_event(ext("zoommtg://zoom.us/join", true)?)?;
     assert_eq!(w.web.externals.len(), 2);
@@ -4381,5 +4441,472 @@ fn bench_tab_cannot_allow_site() -> Res<()> {
         written,
         "a bench tab writes nothing (R4)"
     );
+    Ok(())
+}
+
+// ---- dialogs held per tab, sign-ins, certificate warnings (P3 Task 4) --------------------------
+
+fn alert_on(tab: TabId, id: u64, message: &str) -> Res<WebEvent> {
+    Ok(WebEvent::Dialog {
+        tab,
+        id: DialogId(id),
+        kind: DialogKind::Alert {
+            message: message.to_owned(),
+        },
+        origin: url("https://a.example/")?,
+    })
+}
+
+fn cert_error_on(tab: TabId, id: u64, origin: &str) -> Res<WebEvent> {
+    Ok(WebEvent::Dialog {
+        tab,
+        id: DialogId(id),
+        kind: DialogKind::CertError {
+            summary: "The certificate is not trusted.".to_owned(),
+        },
+        origin: url(origin)?,
+    })
+}
+
+/// The kinds `window.probe` lists for each tab, in strip order.
+fn probe_dialogs(w: &mut World) -> Res<Vec<Value>> {
+    let probe = w.script("window.probe", json!({}))?;
+    Ok(probe["tabs"]
+        .as_array()
+        .ok_or("no tabs")?
+        .iter()
+        .map(|t| t["dialogs"].clone())
+        .collect())
+}
+
+fn answers_to(w: &World, id: u64) -> Vec<&DialogAnswer> {
+    w.web
+        .dialog_answers
+        .iter()
+        .filter(|(d, _)| *d == DialogId(id))
+        .map(|(_, a)| a)
+        .collect()
+}
+
+#[test]
+fn background_dialog_held_until_selected() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    let b = w.open(json!({ "url": "https://b.example/", "background": true }))?;
+    assert_eq!(w.selected(), Some(a));
+    // B's page calls alert while the person looks at A: it waits on B, and A shows nothing.
+    w.web_event(alert_on(b, 1, "from b")?)?;
+    assert_eq!(w.tab(b)?.dialogs.len(), 1);
+    assert!(
+        w.state().shown_dialog().is_none(),
+        "never over another tab's page"
+    );
+    assert!(w.web.dialog_answers.is_empty(), "held, not answered");
+    assert_eq!(probe_dialogs(&mut w)?, [json!([]), json!(["alert"])]);
+    // B is held awake while its page waits (a sleep would answer it unseen).
+    w.clock.set(SLEEP_AFTER * 2);
+    w.internal("tabs.tick", json!({}))?;
+    assert_eq!(w.life(b)?, Life::Background);
+    // Selecting B shows its first dialog.
+    w.ui("tab.select", json!({ "id": b.0 }))?;
+    let shown = w.state().shown_dialog().ok_or("nothing shown")?;
+    assert_eq!(shown.id, DialogId(1));
+    // A's own dialog now waits on A.
+    w.web_event(alert_on(a, 2, "from a")?)?;
+    assert_eq!(w.state().shown_dialog().map(|d| d.id), Some(DialogId(1)));
+    // The person answers what is shown: the page gets it, once, and the queue moves on.
+    w.ui("dialog.answer", json!({ "id": 1, "answer": "accept" }))?;
+    assert_eq!(answers_to(&w, 1), [&DialogAnswer::Accept]);
+    assert!(w.tab(b)?.dialogs.is_empty());
+    assert!(w.state().shown_dialog().is_none());
+    w.ui("tab.select", json!({ "id": a.0 }))?;
+    assert_eq!(w.state().shown_dialog().map(|d| d.id), Some(DialogId(2)));
+    // A dialog that is not waiting any more.
+    assert_eq!(
+        code(w.ui("dialog.answer", json!({ "id": 1, "answer": "accept" })))?,
+        ErrorCode::NotFound
+    );
+    // Nothing about dialogs reaches the disk.
+    assert!(!format!("{:?}", w.host.persisted).contains("from"));
+    Ok(())
+}
+
+#[test]
+fn dialog_answered_once_on_close() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    let b = w.open(json!({ "url": "https://b.example/", "background": true }))?;
+    w.web_event(alert_on(b, 1, "one")?)?;
+    w.web_event(WebEvent::Dialog {
+        tab: b,
+        id: DialogId(2),
+        kind: DialogKind::Confirm {
+            message: "two".to_owned(),
+        },
+        origin: url("https://b.example/")?,
+    })?;
+    // Closing B answers both with a cancel, each exactly once (the harness fails on a second).
+    w.ui("tab.close", json!({ "id": b.0 }))?;
+    assert_eq!(answers_to(&w, 1), [&DialogAnswer::Cancel]);
+    assert_eq!(answers_to(&w, 2), [&DialogAnswer::Cancel]);
+    assert!(w.web.dialogs_open.is_empty());
+    // The person navigates A away from a waiting dialog: cancelled, even if the load never
+    // commits; the commit that follows changes nothing.
+    w.web_event(alert_on(a, 3, "three")?)?;
+    w.ui(
+        "tab.navigate",
+        json!({ "id": a.0, "url": "https://elsewhere.example/" }),
+    )?;
+    assert_eq!(answers_to(&w, 3), [&DialogAnswer::Cancel]);
+    assert!(w.tab(a)?.dialogs.is_empty());
+    // A page that navigates itself: the web engine answered at the commit, and the queue goes.
+    w.web_event(alert_on(a, 4, "four")?)?;
+    w.web_event(WebEvent::Committed {
+        tab: a,
+        url: url("https://next.example/")?,
+    })?;
+    assert_eq!(answers_to(&w, 4), [&DialogAnswer::Cancel]);
+    assert!(w.tab(a)?.dialogs.is_empty());
+    // A reload, and a crash of the page on screen (its one automatic reload keeps the view).
+    w.web_event(alert_on(a, 5, "five")?)?;
+    w.ui("tab.reload", json!({ "id": a.0 }))?;
+    assert_eq!(answers_to(&w, 5), [&DialogAnswer::Cancel]);
+    w.web_event(alert_on(a, 6, "six")?)?;
+    w.crash(a)?;
+    assert_eq!(answers_to(&w, 6), [&DialogAnswer::Cancel]);
+    assert!(w.tab(a)?.dialogs.is_empty());
+    // A dialog for a tab that is gone, or that shows an internal page, is answered at once.
+    w.web_event(alert_on(b, 7, "late")?)?;
+    assert_eq!(answers_to(&w, 7), [&DialogAnswer::Cancel]);
+    w.ui(
+        "tab.navigate",
+        json!({ "id": a.0, "url": "emblem://settings" }),
+    )?;
+    w.web_event(alert_on(a, 8, "late")?)?;
+    assert_eq!(answers_to(&w, 8), [&DialogAnswer::Cancel]);
+    assert!(w.tab(a)?.dialogs.is_empty());
+    Ok(())
+}
+
+#[test]
+fn dialog_queue_capped() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    let b = w.open(json!({ "url": "https://loop.example/", "background": true }))?;
+    // A page that calls alert in a loop (from frames that each wait on their own).
+    for n in 1..=50 {
+        w.web_event(alert_on(b, n, "again")?)?;
+    }
+    let cap = emblem_domain::dialogs::DIALOG_CAP;
+    assert_eq!(w.tab(b)?.dialogs.len(), cap);
+    // The first five wait; every other one was cancelled at once.
+    let waiting: Vec<u64> = w.tab(b)?.dialogs.iter().map(|d| d.id.0).collect();
+    assert_eq!(waiting, [1, 2, 3, 4, 5]);
+    assert_eq!(w.web.dialog_answers.len(), 45);
+    assert!(
+        w.web
+            .dialog_answers
+            .iter()
+            .all(|(id, a)| id.0 > 5 && *a == DialogAnswer::Cancel)
+    );
+    assert_eq!(w.web.dialogs_open.len(), cap);
+    // The person's tab is untouched.
+    assert!(w.tab(a)?.dialogs.is_empty());
+    Ok(())
+}
+
+#[test]
+fn localhost_cert_error_excused() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://localhost:8443/" }))?;
+    for (n, origin) in [
+        "https://localhost:8443/",
+        "https://127.0.0.1:8443/",
+        "https://127.3.4.5/",
+        "https://[::1]:8443/",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let id = u64::try_from(n)? + 1;
+        w.web_event(cert_error_on(a, id, origin)?)?;
+        assert_eq!(answers_to(&w, id), [&DialogAnswer::Accept], "{origin}");
+    }
+    assert!(w.tab(a)?.dialogs.is_empty(), "nothing asked");
+    assert!(w.state().cert_bypass.is_empty(), "nothing remembered");
+    // Anything else asks.
+    for (id, origin) in [
+        (10, "https://127.0.0.1.nip.io/"),
+        (11, "https://sub.localhost/"),
+        (12, "https://10.0.0.1/"),
+    ] {
+        w.web_event(cert_error_on(a, id, origin)?)?;
+        assert!(answers_to(&w, id).is_empty(), "{origin}");
+    }
+    assert_eq!(w.tab(a)?.dialogs.len(), 3);
+    Ok(())
+}
+
+#[test]
+fn cert_bypass_not_persisted() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://www.bad.example/" }))?;
+    let b = w.open(json!({ "url": "https://img.bad.example/", "background": true }))?;
+    w.web_event(cert_error_on(a, 1, "https://www.bad.example/")?)?;
+    w.web_event(cert_error_on(b, 2, "https://img.bad.example/")?)?;
+    w.web_event(cert_error_on(b, 3, "https://other.example/")?)?;
+    // **Go back** on another site's warning: rejected, nothing let through.
+    w.ui("tab.select", json!({ "id": b.0 }))?;
+    w.ui("dialog.answer", json!({ "id": 3, "answer": "cancel" }))?;
+    assert_eq!(answers_to(&w, 3), [&DialogAnswer::Cancel]);
+    assert!(w.state().cert_bypass.is_empty());
+    // **Visit anyway (this site)**: the registrable domain is let through for this run, and the
+    // other warning of that site that waits is accepted with it.
+    w.ui("tab.select", json!({ "id": a.0 }))?;
+    let written = w.host.persisted.len();
+    w.ui("dialog.answer", json!({ "id": 1, "answer": "accept" }))?;
+    assert_eq!(answers_to(&w, 1), [&DialogAnswer::Accept]);
+    assert_eq!(answers_to(&w, 2), [&DialogAnswer::Accept]);
+    assert!(w.tab(b)?.dialogs.is_empty());
+    assert!(w.state().cert_bypass.contains("bad.example"));
+    // A later warning of that site is let through without asking.
+    w.web_event(cert_error_on(a, 4, "https://cdn.bad.example/")?)?;
+    assert_eq!(answers_to(&w, 4), [&DialogAnswer::Accept]);
+    assert!(w.tab(a)?.dialogs.is_empty());
+    // Never written: no record at all came of it (the settings and the session are untouched).
+    assert_eq!(w.host.persisted.len(), written, "{:?}", w.host.persisted);
+    assert!(
+        !w.host
+            .persisted
+            .iter()
+            .any(|r| matches!(r, Record::Settings(_))),
+        "the settings were never written"
+    );
+    assert!(
+        !w.state()
+            .settings
+            .shield_paused_hosts
+            .contains("bad.example")
+    );
+    let settings = serde_json::to_string(&w.state().settings)?;
+    assert!(!settings.contains("bad.example"), "{settings}");
+    // Accept is not an answer to a sign-in, and an answer must fit its dialog.
+    w.web_event(WebEvent::Dialog {
+        tab: a,
+        id: DialogId(5),
+        kind: DialogKind::BasicAuth {
+            realm: "r".to_owned(),
+            host: "www.bad.example".to_owned(),
+        },
+        origin: url("https://www.bad.example/")?,
+    })?;
+    assert_eq!(
+        code(w.ui("dialog.answer", json!({ "id": 5, "answer": "accept" })))?,
+        ErrorCode::BadParams
+    );
+    assert_eq!(w.tab(a)?.dialogs.len(), 1, "still waiting");
+    Ok(())
+}
+
+#[test]
+fn script_cannot_answer_dialogs_on_real_world() -> Res<()> {
+    let mut real = World::new()?;
+    let a = real.open(json!({ "url": "https://a.example/" }))?;
+    real.web_event(alert_on(a, 1, "hi")?)?;
+    // A script sees that something waits, not what it says, and cannot answer it.
+    assert_eq!(probe_dialogs(&mut real)?, [json!(["alert"])]);
+    let probe = real.script("window.probe", json!({}))?;
+    assert!(!probe.to_string().contains("hi\""), "{probe}");
+    assert_eq!(
+        code(real.script("dialog.answer", json!({ "id": 1, "answer": "accept" })))?,
+        ErrorCode::SurfaceDenied
+    );
+    assert_eq!(
+        code(real.script(
+            "dialog.answerForTest",
+            json!({ "id": 1, "answer": "accept" })
+        ))?,
+        ErrorCode::Unavailable
+    );
+    assert_eq!(real.tab(a)?.dialogs.len(), 1);
+    assert!(real.web.dialog_answers.is_empty());
+    // A test world's script may, and only there; the window never through the test command.
+    let mut test = World::test_world()?;
+    let a = test.open(json!({ "url": "https://a.example/" }))?;
+    test.web_event(WebEvent::Dialog {
+        tab: a,
+        id: DialogId(1),
+        kind: DialogKind::Prompt {
+            message: "name?".to_owned(),
+            default: "x".to_owned(),
+        },
+        origin: url("https://a.example/")?,
+    })?;
+    assert_eq!(
+        code(test.ui(
+            "dialog.answerForTest",
+            json!({ "id": 1, "answer": { "text": "Ann" } })
+        ))?,
+        ErrorCode::SurfaceDenied
+    );
+    test.script(
+        "dialog.answerForTest",
+        json!({ "id": 1, "answer": { "text": "Ann" } }),
+    )?;
+    assert_eq!(
+        answers_to(&test, 1),
+        [&DialogAnswer::Text("Ann".to_owned())]
+    );
+    Ok(())
+}
+
+#[test]
+fn unknown_scheme_needs_confirmation() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://meet.example/" }))?;
+    let ext = |u: &str, gesture: bool| -> Res<WebEvent> {
+        Ok(WebEvent::ExternalScheme {
+            tab: a,
+            url: external(u)?,
+            gesture,
+        })
+    };
+    // Without a gesture: dropped, nothing asks.
+    w.web_event(ext("zoommtg://zoom.us/join?confno=1", false)?)?;
+    assert!(w.tab(a)?.dialogs.is_empty());
+    // With one: "Open <app> to handle this link?" waits on the tab, and nothing opens yet.
+    w.web_event(ext("zoommtg://zoom.us/join?confno=2", true)?)?;
+    assert!(w.web.externals.is_empty());
+    let dialog = w.tab(a)?.dialogs.first().cloned().ok_or("no dialog")?;
+    assert_eq!(
+        dialog.kind,
+        DialogKind::External {
+            url: external("zoommtg://zoom.us/join?confno=2")?
+        }
+    );
+    assert!(dialog.id.0 >= DialogId::ENGINE_FIRST, "the engine's own id");
+    assert_eq!(probe_dialogs(&mut w)?, [json!(["external"])]);
+    // **Open**: the link goes to its app, confirmed. No page waited on it.
+    w.ui(
+        "dialog.answer",
+        json!({ "id": dialog.id.0, "answer": "accept" }),
+    )?;
+    assert_eq!(
+        w.web.externals,
+        [(external("zoommtg://zoom.us/join?confno=2")?, true)]
+    );
+    assert!(w.web.dialog_answers.is_empty() && w.web.stale_answers.is_empty());
+    // Cancel opens nothing.
+    w.web_event(ext("slack://open", true)?)?;
+    let id = w
+        .tab(a)?
+        .dialogs
+        .first()
+        .map(|d| d.id.0)
+        .ok_or("no dialog")?;
+    w.ui("dialog.answer", json!({ "id": id, "answer": "cancel" }))?;
+    assert_eq!(w.web.externals.len(), 1);
+    assert!(w.tab(a)?.dialogs.is_empty());
+    // mailto: still opens without asking, not as a confirmed one.
+    w.web_event(ext("mailto:a@b.example", true)?)?;
+    assert_eq!(w.web.externals.len(), 2);
+    assert!(w.tab(a)?.dialogs.is_empty());
+    assert_eq!(
+        w.web.externals.last(),
+        Some(&(external("mailto:a@b.example")?, false))
+    );
+    Ok(())
+}
+
+#[test]
+fn basic_auth_password_never_logged() -> Res<()> {
+    const PASSWORD: &str = "correct-horse-battery-staple";
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://intranet.example/" }))?;
+    w.web_event(WebEvent::Dialog {
+        tab: a,
+        id: DialogId(1),
+        kind: DialogKind::BasicAuth {
+            realm: "Staff".to_owned(),
+            host: "intranet.example".to_owned(),
+        },
+        origin: url("https://intranet.example/")?,
+    })?;
+    // An answer that does not fit (a password for an alert) is refused without repeating it.
+    w.web_event(alert_on(a, 2, "hi")?)?;
+    let refused = w.ui(
+        "dialog.answer",
+        json!({ "id": 2, "answer": { "credentials": { "user": "ann", "password": PASSWORD } } }),
+    );
+    let refused = refused.err().ok_or("accepted a password for an alert")?;
+    assert_eq!(refused.code, ErrorCode::BadParams);
+    assert!(!format!("{refused:?} {refused}").contains(PASSWORD));
+    w.ui(
+        "dialog.answer",
+        json!({ "id": 1, "answer": { "credentials": { "user": "ann", "password": PASSWORD } } }),
+    )?;
+    // The web engine got it, to build its credential...
+    let got = answers_to(&w, 1);
+    let Some(DialogAnswer::Credentials { user, password }) = got.first() else {
+        return Err(format!("{got:?}").into());
+    };
+    assert_eq!((user.as_str(), password.expose()), ("ann", PASSWORD));
+    // ...and it is nowhere else: not in what any Debug shows, the state, the store's records or
+    // the engine's errors.
+    let shown = format!(
+        "{:?} {:?} {:?} {:?} {:?}",
+        w.web.applied,
+        w.web.dialog_answers,
+        w.state(),
+        w.host.persisted,
+        w.engine.last_effect_errors()
+    );
+    assert!(!shown.contains(PASSWORD), "the password was shown");
+    assert!(shown.contains("<redacted>"));
+    Ok(())
+}
+
+#[test]
+fn closing_popup_tab_returns_to_opener() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://app.example/" }))?;
+    let b = w.open(json!({ "url": "https://b.example/" }))?;
+    w.ui("tab.select", json!({ "id": a.0 }))?;
+    // The sign-in pop-up opens right after A, and the person moves the tab to the end.
+    w.web_event(opened(a, 1, "https://login.example/oauth", true)?)?;
+    let pop = TabId(w.ids()[1]);
+    assert_eq!(w.selected(), Some(pop));
+    w.ui("tab.move", json!({ "id": pop.0, "to": 2 }))?;
+    assert_eq!(w.ids(), [a.0, b.0, pop.0]);
+    // Its page closes it: back to A, not to the strip neighbour B.
+    w.web_event(WebEvent::CloseRequested { tab: pop })?;
+    assert_eq!(w.selected(), Some(a));
+    // The person closes one: the same.
+    w.web_event(opened(a, 2, "https://login.example/again", true)?)?;
+    let pop2 = TabId(*w.ids().iter().max().ok_or("no tab")?);
+    w.ui("tab.move", json!({ "id": pop2.0, "to": 2 }))?;
+    w.ui("tab.close", json!({ "id": pop2.0 }))?;
+    assert_eq!(w.selected(), Some(a));
+    // An opener that went: the strip neighbour, as for any tab.
+    w.web_event(opened(a, 3, "https://login.example/third", true)?)?;
+    let pop3 = TabId(*w.ids().iter().max().ok_or("no tab")?);
+    w.ui("tab.move", json!({ "id": pop3.0, "to": 0 }))?;
+    w.ui("tab.close", json!({ "id": a.0 }))?;
+    w.ui("tab.select", json!({ "id": pop3.0 }))?;
+    w.ui("tab.close", json!({ "id": pop3.0 }))?;
+    assert_eq!(w.selected(), Some(b));
+    // A pop-up that is not selected closes without moving the selection.
+    let c = w.open(json!({ "url": "https://c.example/" }))?;
+    w.web_event(WebEvent::Opened {
+        opener: c,
+        surface: None,
+        url: Some(url("https://c.example/linked")?),
+        gesture: true,
+        background: true,
+    })?;
+    let bg = TabId(*w.ids().iter().max().ok_or("no tab")?);
+    w.ui("tab.select", json!({ "id": b.0 }))?;
+    w.ui("tab.close", json!({ "id": bg.0 }))?;
+    assert_eq!(w.selected(), Some(b));
     Ok(())
 }

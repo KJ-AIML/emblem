@@ -9,13 +9,15 @@
 //! tracker list and its WebKit content-blocker JSON), `clean_link` (click IDs out of a URL),
 //! `site_identity` (what the tab row shows of a site), `user_agent` (the application name) and
 //! `icons` (site icons: their key, which link to fetch, which bytes to keep) and `popups` (pages
-//! that open tabs: the gesture window, the blocked list, links for other apps).
+//! that open tabs: the gesture window, the blocked list, links for other apps) and `dialogs`
+//! (dialogs held per tab, sign-ins, certificate warnings).
 //!
 //! Layer rules: ADR-001 "Crate tree"; checked by `cargo xtask verify` (layers, purity).
 //! Pure crate: no IO, no wall clock, no threads, no tokio, no redb, no gpui, no objc2.
 
 pub mod address;
 pub mod clean_link;
+pub mod dialogs;
 pub mod events;
 pub mod history;
 pub mod icons;
@@ -31,6 +33,7 @@ pub mod user_agent;
 
 pub use address::{Intent, Suggestion, interpret, rank};
 pub use clean_link::strip_click_ids;
+pub use dialogs::{Dialog, DialogAnswer, DialogKind, Secret};
 pub use events::Event;
 pub use history::History;
 pub use icons::{IconKey, IconLink, Png};

@@ -6,7 +6,9 @@
 //! nothing here reads a clock.
 //!
 //! A tab never sleeps while it is selected, while it has a hold (audio, unsent form text, "keep
-//! awake") or while its host is in `Settings::keep_awake_hosts`. Only a `Background` tab sleeps:
+//! awake") or while its host is in `Settings::keep_awake_hosts`; nor, unless memory is critical,
+//! while its page waits on a dialog (`Tab::dialogs`: sleeping would answer it with a cancel
+//! before the person saw it). Only a `Background` tab sleeps:
 //! a `Record`, `Crashed` or `Internal` tab has no web view to give up.
 
 use emblem_blueprint::Settings;
@@ -73,6 +75,7 @@ pub fn tick(strip: &Strip, now: Millis, s: &Settings, pressure: Pressure) -> Vec
     candidates
         .into_iter()
         .filter(|t| strip.selected != Some(t.id) && !is_held(t, s))
+        .filter(|t| pressure == Pressure::Critical || !t.dialogs.iter().any(|d| d.kind.from_page()))
         .filter(|t| {
             // `None` is a clock that went backwards: no reading says the tab is idle.
             now.0
@@ -139,6 +142,36 @@ mod tests {
 
     fn sleeps(ids: &[u64]) -> Vec<Transition> {
         ids.iter().map(|i| Transition::Sleep(TabId(*i))).collect()
+    }
+
+    #[test]
+    fn a_page_waiting_on_a_dialog_stays_awake_unless_memory_is_critical() {
+        use crate::dialogs::{Dialog, DialogKind};
+        use crate::popups::ExternalUrl;
+        use emblem_primitives::DialogId;
+        let mut s = with_background(&[0, 0]);
+        s.tabs[1].dialogs.push(Dialog {
+            id: DialogId(1),
+            kind: DialogKind::Alert {
+                message: "wait".to_owned(),
+            },
+            origin: url("https://a.example/"),
+        });
+        // The engine's own "open this app?" holds nothing: no page waits on it.
+        s.tabs[2].dialogs.push(Dialog {
+            id: DialogId(DialogId::ENGINE_FIRST),
+            kind: DialogKind::External {
+                url: ExternalUrl::parse("zoommtg://x").unwrap(),
+            },
+            origin: url("https://b.example/"),
+        });
+        let now = Millis(100 * HOUR);
+        assert_eq!(tick(&s, now, &defaults(), Pressure::Normal), sleeps(&[3]));
+        assert_eq!(tick(&s, now, &defaults(), Pressure::Warning), sleeps(&[3]));
+        assert_eq!(
+            tick(&s, now, &defaults(), Pressure::Critical),
+            sleeps(&[2, 3])
+        );
     }
 
     #[test]

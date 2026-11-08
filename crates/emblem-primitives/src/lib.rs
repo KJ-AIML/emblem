@@ -13,6 +13,6 @@ mod world;
 
 pub use clock::{Clock, Millis};
 pub use error::{DisabledReason, ErrorCode};
-pub use ids::{IdGen, PopupId, ReplyId, SurfaceId, TabId, WindowId};
+pub use ids::{DialogId, IdGen, PopupId, ReplyId, SurfaceId, TabId, WindowId};
 pub use url::{SiteUrl, UrlError};
 pub use world::{World, WorldError, WorldName};

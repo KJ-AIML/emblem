@@ -12,6 +12,12 @@
 //! | `webView:decidePolicyForNavigationAction:decisionHandler:` | allow; a ⌘- or middle click on a link: cancel, `Opened {surface: None}`; a scheme for another app: cancel, `ExternalScheme` |
 //! | `webView:createWebViewWithConfiguration:…` (UI)    | with a gesture and room: a pending view (`popup`), `Opened {surface}`; else nil and `Opened {surface: None}`; a URL for another app: nil and `ExternalScheme` |
 //! | `webViewDidClose:` (UI, `window.close()`)          | `CloseRequested`; for a pending view: it is dropped (`Popups::close_by_page`) |
+//! | `webView:runJavaScript{Alert,Confirm,TextInput}Panel…` (UI) | `Dialog` (`Alert`, `Confirm`, `Prompt`): the handler is kept (`dialog::Desk`), the delegate returns at once |
+//! | `webView:didReceiveAuthenticationChallenge:completionHandler:` | HTTP Basic or Digest: `Dialog {BasicAuth}`; a server trust: let through (this machine, a site let through this run), default handling (trusted), or `Dialog {CertError}` (`dialog`); anything else: default handling |
+//!
+//! **Dialogs never block** (`dialog`). Every handler is answered exactly once: by
+//! `Effect::AnswerDialog`, or with a cancel when the page commits a new page (`didCommit`), its
+//! process dies, or the view goes (`detach`).
 //!
 //! **Pages that open tabs (inv #9).** `gesture` in `Opened` and `ExternalScheme` is the view's
 //! ledger (`gesture::Ledger`): a trusted click or key on the page within
@@ -53,8 +59,11 @@ use std::rc::Weak;
 use std::time::Instant;
 
 use block2::RcBlock;
+use emblem_domain::DialogKind;
 use emblem_domain::ExternalUrl;
+use emblem_domain::dialogs::cert_excused;
 use emblem_engine::WebEvent;
+use emblem_primitives::SurfaceId;
 use emblem_primitives::{SiteUrl, TabId};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol};
@@ -62,13 +71,16 @@ use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_clas
 use objc2_app_kit::{NSEventModifierFlags, NSView};
 use objc2_foundation::{
     NSDictionary, NSError, NSInteger, NSKeyValueObservingOptions,
-    NSObjectNSKeyValueObserverRegistration, NSString, NSURLErrorCancelled, NSURLErrorDomain,
+    NSObjectNSKeyValueObserverRegistration, NSString, NSURLAuthenticationChallenge,
+    NSURLAuthenticationMethodHTTPBasic, NSURLAuthenticationMethodHTTPDigest, NSURLCredential,
+    NSURLErrorCancelled, NSURLErrorDomain, NSURLSessionAuthChallengeDisposition,
 };
 use objc2_web_kit::{
     WKFrameInfo, WKNavigation, WKNavigationAction, WKNavigationActionPolicy, WKNavigationDelegate,
     WKNavigationType, WKUIDelegate, WKWebView, WKWebViewConfiguration, WKWindowFeatures,
 };
 
+use crate::dialog::{Desk, Handler, Once};
 use crate::gesture::Ledger;
 use crate::popup::Popups;
 use crate::{collect, dialog, eval, wk};
@@ -113,19 +125,29 @@ pub(crate) fn retarget(e: WebEvent, tab: TabId) -> WebEvent {
         WebEvent::ExternalScheme { url, gesture, .. } => {
             WebEvent::ExternalScheme { tab, url, gesture }
         }
+        WebEvent::Dialog {
+            id, kind, origin, ..
+        } => WebEvent::Dialog {
+            tab,
+            id,
+            kind,
+            origin,
+        },
         other => other,
     }
 }
 
 /// Holds `e` for a pending view: a title replaces the one held before it; past `HELD_CAP` a new
-/// event is dropped.
-pub(crate) fn hold(held: &mut Vec<WebEvent>, e: WebEvent) {
+/// event is dropped (`false`).
+pub(crate) fn hold(held: &mut Vec<WebEvent>, e: WebEvent) -> bool {
     if matches!(e, WebEvent::Title { .. }) {
         held.retain(|h| !matches!(h, WebEvent::Title { .. }));
     }
-    if held.len() < HELD_CAP {
+    let room = held.len() < HELD_CAP;
+    if room {
         held.push(e);
     }
+    room
 }
 
 /// WebKit's decision handler for one navigation: answered once, `Allow` on drop if nothing
@@ -267,6 +289,12 @@ impl PartialEq for Nav {
 pub(crate) struct Ivars {
     /// `None` while the view is pending (`popup`).
     tab: Cell<Option<TabId>>,
+    /// The view's surface: its dialogs are kept under it (`dialog::Desk`).
+    surface: SurfaceId,
+    /// Where the view's dialog handlers wait (`dialog`).
+    desk: Weak<Desk>,
+    /// The view went (`detach`): a handler that comes after is answered at once.
+    gone: Cell<bool>,
     /// What a pending view reported, sent under its tab on adoption.
     held: RefCell<Vec<WebEvent>>,
     /// When the person last clicked or pressed a key on the page (`gesture`).
@@ -331,6 +359,8 @@ define_class!(
         #[unsafe(method(webView:didCommitNavigation:))]
         fn did_commit(&self, web: &WKWebView, _nav: Option<&WKNavigation>) {
             wk::guard(|| {
+                // A new page: what the page before waited on is answered with a cancel.
+                self.answer_dialogs();
                 self.ivars().crashed.set(false);
                 // SAFETY: a property read of a live view on the main thread.
                 let url = unsafe { web.URL() }.and_then(|u| u.absoluteString());
@@ -369,10 +399,41 @@ define_class!(
             wk::guard(|| self.ended(nav, is_cancelled(error)));
         }
 
+        // SAFETY: `- webView:didReceiveAuthenticationChallenge:completionHandler:`.
+        #[unsafe(method(webView:didReceiveAuthenticationChallenge:completionHandler:))]
+        fn auth_challenge(
+            &self,
+            _web: &WKWebView,
+            challenge: &NSURLAuthenticationChallenge,
+            done: &block2::DynBlock<
+                dyn Fn(NSURLSessionAuthChallengeDisposition, *mut NSURLCredential),
+            >,
+        ) {
+            // Copied first: whatever happens after, the `Once` answers WebKit once (with default
+            // handling while it has no challenge to read).
+            let mut once = Once::new(Handler::Auth {
+                done: done.copy(),
+                challenge: None,
+            });
+            wk::guard(|| {
+                // WebKit hands over a proxy (`WKNSURLAuthenticationChallenge`, an `NSProxy`);
+                // everything is read from the challenge it stands for.
+                match dialog::unwrap_challenge(challenge) {
+                    Some(real) => {
+                        once.set_challenge(real.clone());
+                        self.challenge(&real, once);
+                    }
+                    None => once.finish(NSURLSessionAuthChallengeDisposition::PerformDefaultHandling),
+                }
+            });
+        }
+
         // SAFETY: `- webViewWebContentProcessDidTerminate:`.
         #[unsafe(method(webViewWebContentProcessDidTerminate:))]
         fn did_terminate(&self, _web: &WKWebView) {
             wk::guard(|| {
+                // The page that waited on them is gone.
+                self.answer_dialogs();
                 self.ivars().crashed.set(true);
                 if let Ok(mut loads) = self.ivars().loads.try_borrow_mut() {
                     loads.crashed();
@@ -409,7 +470,9 @@ define_class!(
         #[unsafe(method(webViewDidClose:))]
         fn did_close(&self, web: &WKWebView) {
             wk::guard(|| match self.tab() {
-                Some(tab) => self.send(WebEvent::CloseRequested { tab }),
+                Some(tab) => {
+                    self.send(WebEvent::CloseRequested { tab });
+                }
                 None => {
                     if let Some(popups) = self.ivars().popups.upgrade() {
                         popups.close_by_page(web);
@@ -428,10 +491,13 @@ define_class!(
             done: &block2::DynBlock<dyn Fn()>,
         ) {
             // The handler is copied first: if anything after it panics, the copy's drop still
-            // answers WebKit (`dialog::Answer`), so it is called exactly once.
+            // answers WebKit (`dialog::Once`), so it is called exactly once.
+            let once = Once::new(Handler::Alert(done.copy()));
             wk::guard(|| {
-                let answer = dialog::Answer::Alert(done.copy());
-                dialog::show(web, frame, message, None, answer);
+                let kind = DialogKind::Alert {
+                    message: message.to_string(),
+                };
+                self.ask(once, kind, origin_of(web, frame), None);
             });
         }
 
@@ -444,9 +510,12 @@ define_class!(
             frame: &WKFrameInfo,
             done: &block2::DynBlock<dyn Fn(objc2::runtime::Bool)>,
         ) {
+            let once = Once::new(Handler::Confirm(done.copy()));
             wk::guard(|| {
-                let answer = dialog::Answer::Confirm(done.copy());
-                dialog::show(web, frame, message, None, answer);
+                let kind = DialogKind::Confirm {
+                    message: message.to_string(),
+                };
+                self.ask(once, kind, origin_of(web, frame), None);
             });
         }
 
@@ -460,10 +529,17 @@ define_class!(
             frame: &WKFrameInfo,
             done: &block2::DynBlock<dyn Fn(*mut NSString)>,
         ) {
+            let default = default_text.map(|t| t.to_string()).unwrap_or_default();
+            let once = Once::new(Handler::Prompt {
+                done: done.copy(),
+                default: default.clone(),
+            });
             wk::guard(|| {
-                let answer = dialog::Answer::Prompt(done.copy());
-                let text = default_text.map(|t| t.to_string()).unwrap_or_default();
-                dialog::show(web, frame, prompt, Some(text), answer);
+                let kind = DialogKind::Prompt {
+                    message: prompt.to_string(),
+                    default,
+                };
+                self.ask(once, kind, origin_of(web, frame), None);
             });
         }
     }
@@ -513,12 +589,20 @@ impl Delegate {
     pub(crate) fn new(
         mtm: MainThreadMarker,
         tab: Option<TabId>,
-        events: crate::Events,
+        surface: SurfaceId,
         icons: bool,
-        popups: Weak<Popups>,
+        links: crate::view::Links,
     ) -> Retained<Self> {
+        let crate::view::Links {
+            events,
+            popups,
+            desk,
+        } = links;
         let this = Self::alloc(mtm).set_ivars(Ivars {
             tab: Cell::new(tab),
+            surface,
+            desk,
+            gone: Cell::new(false),
             held: RefCell::new(Vec::new()),
             ledger: Ledger::default(),
             popups,
@@ -551,8 +635,11 @@ impl Delegate {
         }
     }
 
-    /// Undoes `attach`: no more callbacks from `web`.
+    /// Undoes `attach`: no more callbacks from `web`, and every dialog its page waits on is
+    /// answered with a cancel (the view is going).
     pub(crate) fn detach(&self, web: &WKWebView) {
+        self.ivars().gone.set(true);
+        self.answer_dialogs();
         // SAFETY: `attach` added exactly this observer for this key path, once; the setters take
         // nil.
         unsafe {
@@ -633,16 +720,117 @@ impl Delegate {
         }
     }
 
-    /// Sends `event`, or holds it while the view is pending.
-    pub(crate) fn send(&self, event: WebEvent) {
+    /// Sends `event`, or holds it while the view is pending. `false` when it was dropped (a
+    /// pending view's held events are full).
+    pub(crate) fn send(&self, event: WebEvent) -> bool {
         if self.tab().is_none() {
-            if let Ok(mut held) = self.ivars().held.try_borrow_mut() {
-                hold(&mut held, event);
-            }
-            return;
+            return self
+                .ivars()
+                .held
+                .try_borrow_mut()
+                .is_ok_and(|mut held| hold(&mut held, event));
         }
         // The app's sink only queues it (see `EventSink`).
         (self.ivars().events)(event);
+        true
+    }
+
+    /// Keeps `once` (a page's dialog, a sign-in, a certificate question, `kind`, asked by
+    /// `origin`) and tells the engine (`WebEvent::Dialog`). It is answered with a cancel at once
+    /// when the view is going or the event cannot be sent; `cert` joins it to a certificate
+    /// question about the same server (`Desk::hold`).
+    fn ask(
+        &self,
+        once: Once,
+        kind: DialogKind,
+        origin: Option<SiteUrl>,
+        cert: Option<(String, Option<String>)>,
+    ) {
+        let (Some(desk), Some(origin)) = (self.ivars().desk.upgrade(), origin) else {
+            return; // `once` answers on drop
+        };
+        if self.ivars().gone.get() {
+            return;
+        }
+        let Some(id) = desk.hold(self.ivars().surface, once, cert) else {
+            return;
+        };
+        let sent = self.send(WebEvent::Dialog {
+            tab: self.tab_or_held(),
+            id,
+            kind,
+            origin,
+        });
+        if !sent {
+            desk.answer(id, &emblem_domain::DialogAnswer::Cancel);
+        }
+    }
+
+    /// Answers every dialog of this view with a cancel (`Desk::answer_all_of`).
+    fn answer_dialogs(&self) {
+        if let Some(desk) = self.ivars().desk.upgrade() {
+            desk.answer_all_of(self.ivars().surface);
+        }
+    }
+
+    /// An authentication challenge (see the module docs): a sign-in asks; a server trust is let
+    /// through, handled by default, or asks; anything else is handled by default.
+    fn challenge(&self, challenge: &NSURLAuthenticationChallenge, mut once: Once) {
+        let space = challenge.protectionSpace();
+        let method = space.authenticationMethod();
+        let host = space.host().to_string();
+        let port = u16::try_from(space.port()).ok().filter(|p| *p != 0);
+        let scheme = space
+            .protocol()
+            .map(|p| p.to_string().to_ascii_lowercase())
+            .filter(|p| p == "http" || p == "https")
+            .unwrap_or_else(|| "https".to_owned());
+        let origin = origin_for(&scheme, &host, port);
+        // SAFETY: reading immutable framework constants.
+        let (basic, digest) = unsafe {
+            (
+                NSURLAuthenticationMethodHTTPBasic,
+                NSURLAuthenticationMethodHTTPDigest,
+            )
+        };
+        if *method == *basic || *method == *digest {
+            let realm = space.realm().map(|r| r.to_string()).unwrap_or_default();
+            let kind = DialogKind::BasicAuth {
+                realm,
+                host: host.clone(),
+            };
+            return self.ask(once, kind, origin, None);
+        }
+        if !dialog::is_server_trust(challenge) {
+            return once.finish(NSURLSessionAuthChallengeDisposition::PerformDefaultHandling);
+        }
+        let Some(trust) = dialog::server_trust(challenge) else {
+            return once.finish(NSURLSessionAuthChallengeDisposition::PerformDefaultHandling);
+        };
+        let site = dialog::site_of_host(&host);
+        let bypassed = site.as_deref().is_some_and(|s| {
+            self.ivars()
+                .desk
+                .upgrade()
+                .is_some_and(|desk| desk.bypassed(s))
+        });
+        if cert_excused(&host) || bypassed {
+            return once.trust_server();
+        }
+        // The system's verdict, without blocking: a trusted server is handled by default, an
+        // untrusted one asks. The block keeps this delegate (and the challenge, in `once`).
+        let me = self.retain();
+        let key = format!("{host}:{}", port.unwrap_or(443));
+        dialog::evaluate_trust(trust, move |trusted, error| {
+            let mut once = once;
+            if trusted {
+                return once.finish(NSURLSessionAuthChallengeDisposition::PerformDefaultHandling);
+            }
+            let kind = DialogKind::CertError {
+                summary: dialog::cert_summary(error),
+            };
+            me.ask(once, kind, origin, Some((key, site)));
+        });
     }
 
     /// The view's tab; `None` while it is pending.
@@ -777,6 +965,38 @@ impl Delegate {
             && self.take_gesture())
         .then_some(!flags.contains(NSEventModifierFlags::Shift))
     }
+}
+
+/// The site that asks a page's dialog: the frame's security origin (`scheme://host[:port]/`), or
+/// the view's page when the origin has no host (a `file:` page, an opaque origin), or
+/// `about:blank`.
+fn origin_of(web: &WKWebView, frame: &WKFrameInfo) -> Option<SiteUrl> {
+    // SAFETY: property reads of live objects on the main thread.
+    let (scheme, host, port) = unsafe {
+        let o = frame.securityOrigin();
+        (o.protocol().to_string(), o.host().to_string(), o.port())
+    };
+    let port = u16::try_from(port).ok().filter(|p| *p != 0);
+    if !host.is_empty()
+        && let Some(url) = origin_for(&scheme, &host, port)
+    {
+        return Some(url);
+    }
+    // SAFETY: a property read of a live view on the main thread.
+    let page = unsafe { web.URL() }.and_then(|u| u.absoluteString());
+    page.and_then(|u| SiteUrl::parse(&u.to_string()).ok())
+        .or_else(|| SiteUrl::parse("about:blank").ok())
+}
+
+/// `scheme://host[:port]/` as a `SiteUrl` (an IPv6 host in brackets).
+fn origin_for(scheme: &str, host: &str, port: Option<u16>) -> Option<SiteUrl> {
+    let host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    };
+    let port = port.map(|p| format!(":{p}")).unwrap_or_default();
+    SiteUrl::parse(&format!("{scheme}://{host}{port}/")).ok()
 }
 
 /// The URL a navigation action asks for, as text.

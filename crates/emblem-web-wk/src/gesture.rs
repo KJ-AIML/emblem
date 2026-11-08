@@ -1,10 +1,13 @@
 //! The pop-up gesture ledger (inv #9): when did the person last click or press a key on a page?
 //!
 //! - A user script in the isolated world (`eval::WORLD_NAME`, every frame, from document start)
-//!   listens on `window`, in the capture phase, to `pointerdown`, `mousedown`, `keydown` and
-//!   `click`. For a trusted event only (`event.isTrusted`: the person's, not one a page
-//!   dispatched), it posts to the script message handler `HANDLER_NAME`, at most once per
-//!   `POST_EVERY_MS`.
+//!   listens on `window`, in the capture phase, to `pointerdown`, `mousedown` and `keydown`. For a
+//!   trusted event only (`event.isTrusted`: the person's, not one a page dispatched), and not a
+//!   key held down (`keydown` with `repeat`: one press is one gesture, however long it is held),
+//!   it posts to the script message handler `HANDLER_NAME`, at most once per `POST_EVERY_MS`.
+//!   `click` is not one: it follows the `mousedown` (or the Enter or Space `keydown`) of the same
+//!   press, which already counted, and counting it again would give one press a second gesture
+//!   once the throttle's 100 ms are over (a slow click).
 //! - The handler is added to the isolated world only (`addScriptMessageHandler:contentWorld:
 //!   name:`), so the page's own scripts do not see it: `window.webkit.messageHandlers` has no
 //!   `emblemGesture` there, and a post throws (WindowServer test
@@ -47,12 +50,13 @@ pub(crate) const GESTURE_SCRIPT: &str = r#"(() => {
   let last = 0;
   const post = (e) => {
     if (!e.isTrusted) return;
+    if (e.type === 'keydown' && e.repeat) return;
     const now = Date.now();
     if (now - last < 100) return;
     last = now;
     try { window.webkit.messageHandlers.emblemGesture.postMessage(1); } catch (_) {}
   };
-  for (const type of ['pointerdown', 'mousedown', 'keydown', 'click']) {
+  for (const type of ['pointerdown', 'mousedown', 'keydown']) {
     window.addEventListener(type, post, { capture: true, passive: true });
   }
 })();"#;
@@ -199,11 +203,14 @@ mod tests {
     #[test]
     fn the_script_checks_trust_throttles_and_posts_only_to_its_handler() {
         assert!(GESTURE_SCRIPT.contains("if (!e.isTrusted) return;"));
+        assert!(GESTURE_SCRIPT.contains("if (e.type === 'keydown' && e.repeat) return;"));
         assert!(GESTURE_SCRIPT.contains(&format!("now - last < {POST_EVERY_MS}")));
         assert!(GESTURE_SCRIPT.contains(&format!("messageHandlers.{HANDLER_NAME}.postMessage")));
-        for event in ["'pointerdown'", "'mousedown'", "'keydown'", "'click'"] {
+        for event in ["'pointerdown'", "'mousedown'", "'keydown'"] {
             assert!(GESTURE_SCRIPT.contains(event), "{event}");
         }
+        // A click is not a gesture of its own: it follows the press that already counted.
+        assert!(!GESTURE_SCRIPT.contains("'click'"));
         for forbidden in ["fetch(", "XMLHttpRequest", "document.", "e.target", "e.key"] {
             assert!(!GESTURE_SCRIPT.contains(forbidden), "{forbidden}");
         }

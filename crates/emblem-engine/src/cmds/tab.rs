@@ -16,6 +16,7 @@ use emblem_primitives::{DisabledReason, ErrorCode, SiteUrl, TabId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use super::dialog;
 use super::internal::{open_page, page_of, tab_of};
 use super::popup;
 use super::{
@@ -195,8 +196,9 @@ impl Command for TabNewPrivate {
 
 /// `tab.close {id?}`: closes the tab (the selected one by default). Whatever the web engine keeps
 /// for it goes: the view, or the saved state of a sleeping page (`DestroyView` without a
-/// snapshot). A record or a crashed tab has nothing there. When it was the selected tab, its neighbour (right, else left) is
-/// selected and woken (`lifecycle::on_select`).
+/// snapshot), and the dialogs its page waits on (answered with a cancel). A record or a crashed
+/// tab has nothing there. When it was the selected tab, the tab whose page opened it is selected
+/// if it is still there, else its neighbour (right, else left), and woken (`close_tab`).
 pub(crate) struct TabClose;
 
 impl Command for TabClose {
@@ -229,10 +231,13 @@ impl Command for TabClose {
 }
 
 /// Closes `tab` (`tab.close`, and a page that closes a tab it opened, `CloseRequested`): what
-/// the web engine keeps for it goes, and a selected tab's neighbour is selected and woken.
+/// the web engine keeps for it goes (the dialogs its page waits on are answered with a cancel),
+/// and when it was selected, the tab whose page opened it (`Tab::opener`) is selected and woken
+/// if it is still there (a sign-in pop-up returns to its page), else the strip's neighbour.
 pub(super) fn close_tab(ctx: &mut Ctx<'_>, tab: &Tab) {
     let strip = &ctx.state().strip;
     let was_selected = strip.selected == Some(tab.id);
+    dialog::drop_dialogs(ctx, tab);
     ctx.emit(Event::TabClosed(tab.id));
     if tab.life.has_view() || tab.life == Life::Sleeping {
         ctx.effect(Effect::DestroyView {
@@ -244,7 +249,8 @@ pub(super) fn close_tab(ctx: &mut Ctx<'_>, tab: &Tab) {
         // The strip picks the neighbour when the event is applied; work it out the same way.
         let mut after = strip.clone();
         after.close(tab.id);
-        if let Some(next) = after.selected_tab() {
+        let opener = tab.opener.and_then(|o| after.get(o));
+        if let Some(next) = opener.or_else(|| after.selected_tab()) {
             ctx.emit(Event::TabSelected {
                 id: next.id,
                 at: ctx.now(),
@@ -592,6 +598,8 @@ pub(super) fn navigate_tab(ctx: &mut Ctx<'_>, tab: &Tab, url: SiteUrl) -> Result
     if let Some(page) = page_of(&url)? {
         return Ok(show_page_in(ctx, tab, page, url));
     }
+    // What the page waits on is answered now: the new load may never commit.
+    dialog::drop_dialogs(ctx, tab);
     let selected = ctx.state().strip.selected == Some(tab.id);
     ctx.emit(Event::TabNavigated {
         id: tab.id,
@@ -660,6 +668,7 @@ fn show_page_in(ctx: &mut Ctx<'_>, tab: &Tab, page: InternalPage, url: SiteUrl) 
         }
         return other.id;
     }
+    dialog::drop_dialogs(ctx, tab);
     ctx.emit(Event::TabNavigated { id: tab.id, url });
     ctx.emit(Event::TabTitle {
         id: tab.id,
@@ -711,6 +720,7 @@ impl Command for TabReload {
     fn run(ctx: &mut Ctx<'_>, p: MaybeTab) -> Result<Outcome<()>, CmdError> {
         let tab = target(ctx, p.id)?;
         if tab.life.has_view() {
+            dialog::drop_dialogs(ctx, tab);
             ctx.effect(Effect::Reload { tab: tab.id });
         } else if ctx.state().strip.selected == Some(tab.id)
             && let Some(effect) = wake_effect(tab)
@@ -764,6 +774,7 @@ impl Command for TabBack {
 
     fn run(ctx: &mut Ctx<'_>, p: MaybeTab) -> Result<Outcome<()>, CmdError> {
         let tab = with_view(ctx, p.id)?;
+        dialog::drop_dialogs(ctx, tab);
         ctx.effect(Effect::Back { tab: tab.id });
         Ok(Outcome::Ready(()))
     }
@@ -790,6 +801,7 @@ impl Command for TabForward {
 
     fn run(ctx: &mut Ctx<'_>, p: MaybeTab) -> Result<Outcome<()>, CmdError> {
         let tab = with_view(ctx, p.id)?;
+        dialog::drop_dialogs(ctx, tab);
         ctx.effect(Effect::Forward { tab: tab.id });
         Ok(Outcome::Ready(()))
     }
@@ -846,6 +858,8 @@ pub(crate) struct WebEventParams {
 ///   on_opened`, the pop-up ledger, inv #9). Handled first, whatever the opener is now, so a
 ///   pending view is always adopted or rejected.
 /// - `ExternalScheme {tab, url, gesture}`: a link for another app (`popup::on_external`).
+/// - `Dialog {tab, id, kind, origin}`: a page asks something, or a site wants a sign-in or has a
+///   bad certificate (`dialog::on_dialog`). Handled first too, so every one is answered.
 /// - `CloseRequested {tab}`: the page closed its own window (`window.close()`). A tab a page
 ///   opened (`Tab::opener`) closes as with `tab.close`; any other tab stays.
 /// - `EvalResult`, `ScreenshotDone`, `TimerFired`: nothing (the engine has already resolved the
@@ -903,6 +917,18 @@ impl Command for TabWebEvent {
                     background,
                 },
             );
+            return Ok(Outcome::Ready(()));
+        }
+        // Also before it: a page that waits on a dialog must be answered whatever its tab is now
+        // (`dialog::on_dialog` answers with a cancel for a tab that cannot show it).
+        if let WebEvent::Dialog {
+            tab,
+            id,
+            kind,
+            origin,
+        } = p.event
+        {
+            dialog::on_dialog(ctx, tab, id, kind, origin);
             return Ok(Outcome::Ready(()));
         }
         let strip = &ctx.state().strip;
@@ -991,7 +1017,8 @@ impl Command for TabWebEvent {
             | WebEvent::EvalResult { .. }
             | WebEvent::ScreenshotDone { .. }
             | WebEvent::TimerFired { .. }
-            | WebEvent::Opened { .. } => {}
+            | WebEvent::Opened { .. }
+            | WebEvent::Dialog { .. } => {}
             WebEvent::ExternalScheme { tab, url, gesture } => {
                 popup::on_external(ctx, tab, url, gesture);
             }
@@ -1082,9 +1109,10 @@ fn event_tab(e: &WebEvent) -> Option<TabId> {
         | WebEvent::IconLinks { tab, .. }
         | WebEvent::ExternalScheme { tab, .. }
         | WebEvent::CloseRequested { tab } => Some(*tab),
-        // Handled before the internal-tab check: a pending view must be answered whatever the
-        // opener is now.
+        // Handled before the internal-tab check: a pending view and a page's dialog must be
+        // answered whatever the tab is now.
         WebEvent::Opened { .. }
+        | WebEvent::Dialog { .. }
         | WebEvent::EvalResult { .. }
         | WebEvent::ScreenshotDone { .. }
         | WebEvent::TimerFired { .. }
@@ -1106,6 +1134,8 @@ fn on_crash(ctx: &mut Ctx<'_>, tab: &Tab, selected: bool) {
         // report.
         return;
     }
+    // The page that waited on them is gone (the web engine answered them too).
+    dialog::drop_dialogs(ctx, tab);
     if tab.loading {
         // The load the crash interrupted is over. (The reload below, if the web engine accepts
         // it, is a new one; a view that goes takes the bit with it.)

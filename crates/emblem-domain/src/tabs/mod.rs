@@ -8,6 +8,7 @@ use emblem_primitives::{Millis, SiteUrl, SurfaceId, TabId};
 use serde::{Deserialize, Serialize};
 
 use crate::Persistence;
+use crate::dialogs::Dialog;
 use crate::popups::BlockedPopup;
 
 pub use lifecycle::{Pressure, Transition, on_select, tick};
@@ -123,6 +124,12 @@ pub struct Tab {
     /// does not keep it, and a reopened tab is the person's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opener: Option<TabId>,
+    /// The dialogs waiting on this tab, oldest first, at most `dialogs::DIALOG_CAP` (`dialogs`).
+    /// Only the selected tab's first one is shown. Runtime only: never in the session; cleared
+    /// when the tab navigates, loses its view or is closed (the web engine answers what a page
+    /// waits on then).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dialogs: Vec<Dialog>,
 }
 
 impl Tab {
@@ -144,6 +151,7 @@ impl Tab {
             loading: false,
             blocked: Vec::new(),
             opener: None,
+            dialogs: Vec::new(),
         }
     }
 

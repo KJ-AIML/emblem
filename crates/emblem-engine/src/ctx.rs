@@ -5,7 +5,7 @@
 //! read-only borrow of `BrowserState` instead.
 
 use emblem_domain::{BrowserState, Event};
-use emblem_primitives::{IdGen, Millis, PopupId, ReplyId, TabId};
+use emblem_primitives::{DialogId, IdGen, Millis, PopupId, ReplyId, TabId};
 
 use crate::command::Surface;
 use crate::effects::Effect;
@@ -79,6 +79,12 @@ impl<'a> Ctx<'a> {
     /// A fresh id for a pop-up the command is about to list (`Event::PopupBlocked`).
     pub fn next_popup_id(&mut self) -> PopupId {
         self.ids.next_popup()
+    }
+
+    /// A fresh id for a dialog of the engine's own (`DialogKind::External`), from
+    /// `DialogId::ENGINE_FIRST` up, so it never meets one the web engine made.
+    pub fn next_dialog_id(&mut self) -> DialogId {
+        self.ids.next_dialog()
     }
 
     /// The id generator itself, for a domain function that takes one (`SessionDoc::restore`

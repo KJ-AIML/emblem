@@ -15,14 +15,18 @@
 //! | `CreateView`           | a new `WKWebView` (its own configuration, `config`); `loadRequest` with a URL. A view already there for the tab is destroyed first. Answers `Some(SurfaceId)` |
 //! | `DestroyView`          | the view goes, and everything kept for the tab; with `snapshot`, `interactionState` and `takeSnapshot` are kept (memory only) first. Never fails |
 //! | `RestoreView`          | a new view, `setInteractionState` (or the URL) from what was kept, the snapshot shown until it has loaded. A restored history with no current page (a blank tab, a failed first load) or no kept URL loads nothing: `LoadFinished` at once, cover removed. `Err` when nothing was kept |
-//! | `Navigate`, `Reload`, `Back`, `Forward` | `loadRequest`, `reload`, `goBack`, `goForward`; one that starts nothing (`nil`) is a `LoadFinished` at once |
+//! | `Navigate`, `Reload`, `Back`, `Forward` | the dialogs the page waits on are answered with a cancel, then `loadRequest`, `reload`, `goBack`, `goForward`; one that starts nothing (`nil`) is a `LoadFinished` at once |
 //! | `InstallRules`, `RemoveRules` | `WKContentRuleListStore` look-up, compile on a miss, add to every view (`rules`) |
 //! | `Eval`                 | `evaluateJavaScript:inFrame:inContentWorld:` in the `"Emblem"` world (`eval`) |
 //! | `Screenshot`           | `takeSnapshotWithConfiguration:`, PNG, a new temp file renamed onto `<profile>/screenshots/<name>` (`snapshot`) |
 //! | `KillContentForTest`   | `SIGKILL` to the content process (`_webProcessIdentifier`, SPI, `spi`), test worlds only |
 //! | `AdoptView`, `RejectView` | the pending view (a window a page opened, `popup`) becomes the tab's, its held events go out; or it is destroyed (also fine when it is gone). `AdoptView` of one its page closed is `Err(WebError::closed_by_page)` |
 //! | `GestureForTest`       | a gesture on the tab's page now (`gesture::Ledger`), test worlds only |
+//! | `AnswerDialog`         | the completion handler kept for that dialog (`dialog::Desk`) is called, once; an id no longer held does nothing. **Visit anyway** lets the site's certificate through for the run |
 //! | `FocusField`, `Timer`, `FetchIcon`, `OpenExternal` | nothing: the app's, not the page's (`Ok(None)`) |
+//!
+//! No page dialog, sign-in or certificate question is shown here, and none blocks: each becomes
+//! `WebEvent::Dialog` and waits for `AnswerDialog` (`dialog`).
 //!
 //! Every view's user content controller has the pop-up gesture ledger (`gesture`: an
 //! isolated-world script and its message handler). The events are listed in `delegates`; after each load of a view that is not private, the
@@ -61,6 +65,7 @@ use objc2_app_kit::{NSImage, NSView};
 use objc2_foundation::{NSError, NSString, NSURL, NSURLRequest};
 use objc2_web_kit::{WKContentRuleListStore, WKContentWorld, WKWebView, WKWebsiteDataStore};
 
+use crate::dialog::Desk;
 use crate::gesture::GestureHandler;
 use crate::popup::Popups;
 use crate::rules::{Rules, SharedRules};
@@ -97,6 +102,9 @@ pub struct WkEngine {
     popups: Rc<Popups>,
     /// The gesture ledger's message handler, in every view's controller (`gesture`).
     gestures: Retained<GestureHandler>,
+    /// The dialog handlers of every view, until they are answered (`dialog`). Declared last, so
+    /// it outlives the views when the engine goes (they answer theirs as they go).
+    desk: Rc<Desk>,
     last_nap: u64,
 }
 
@@ -126,10 +134,12 @@ impl WkEngine {
             kill_for_test: world.is_test() && spi::can_kill_content(),
         };
         let events: Events = Rc::from(events);
+        let desk = Rc::new(Desk::default());
         Ok(WkEngine {
             mtm,
             world: world.clone(),
-            popups: Popups::new(mtm, Rc::clone(&events)),
+            popups: Popups::new(mtm, Rc::clone(&events), Rc::downgrade(&desk)),
+            desk,
             gestures: GestureHandler::new(mtm),
             events,
             profile_dir,
@@ -157,6 +167,18 @@ impl WkEngine {
     /// rejected), in order. For tests and diagnostics: the app never places one.
     pub fn pending_surfaces(&self) -> Vec<SurfaceId> {
         self.popups.surfaces()
+    }
+
+    /// The dialogs whose completion handler is still held (not answered yet), in id order. For
+    /// tests and diagnostics.
+    pub fn pending_dialogs(&self) -> Vec<emblem_primitives::DialogId> {
+        self.desk.ids()
+    }
+
+    /// How many dialog completion handlers were called so far (each exactly once). For tests and
+    /// diagnostics.
+    pub fn dialogs_answered(&self) -> u64 {
+        self.desk.answered()
     }
 
     /// The surface of `tab`'s view, if it has one.
@@ -197,6 +219,14 @@ impl WkEngine {
             .ok_or_else(|| WebError::new(format!("tab {} has no view", tab.0)))
     }
 
+    /// `tab`'s view for a load the engine asks for. What its page waits on is answered with a
+    /// cancel first: a page held by an `alert` cannot go anywhere, so the load would never commit.
+    fn view_for_load(&self, tab: TabId) -> Result<&View, WebError> {
+        let view = self.view(tab)?;
+        self.desk.answer_all_of(view.surface);
+        Ok(view)
+    }
+
     /// Makes and registers a view for `tab`. `private_store` is the private tab's own store
     /// (`None`: the world's).
     fn make_view(
@@ -217,8 +247,11 @@ impl WkEngine {
             surface,
             &config,
             private_store,
-            Rc::clone(&self.events),
-            self.popups.weak(),
+            view::Links {
+                events: Rc::clone(&self.events),
+                popups: self.popups.weak(),
+                desk: Rc::downgrade(&self.desk),
+            },
         );
         if let Ok(mut rules) = self.rules.try_borrow_mut() {
             rules.add_view(tab, view.controller());
@@ -396,7 +429,7 @@ impl WkEngine {
     }
 
     fn history_move(&self, tab: TabId, back: bool) -> Result<(), WebError> {
-        let view = self.view(tab)?;
+        let view = self.view_for_load(tab)?;
         // SAFETY: history moves on a live view on the main thread; `nil` when there is nowhere
         // to go, which `started` turns into an immediate `LoadFinished`.
         let nav = unsafe {
@@ -437,9 +470,9 @@ impl WebEngine for WkEngine {
                 Ok(None)
             }
             Effect::RestoreView { tab } => self.restore(*tab).map(Some),
-            Effect::Navigate { tab, url } => self.view(*tab)?.load(url).map(|()| None),
+            Effect::Navigate { tab, url } => self.view_for_load(*tab)?.load(url).map(|()| None),
             Effect::Reload { tab } => {
-                let view = self.view(*tab)?;
+                let view = self.view_for_load(*tab)?;
                 // SAFETY: reloading a live view on the main thread (`nil`: nothing to reload).
                 let nav = unsafe { view.web.reload() };
                 view.started(nav);
@@ -488,6 +521,10 @@ impl WebEngine for WkEngine {
                 if let Some(view) = self.popups.take(*surface) {
                     view.stop();
                 }
+                Ok(None)
+            }
+            Effect::AnswerDialog { id, answer } => {
+                self.desk.answer(*id, answer);
                 Ok(None)
             }
             Effect::GestureForTest { tab } => {

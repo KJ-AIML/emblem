@@ -97,6 +97,7 @@ impl Strip {
             kept.loading = false;
             kept.blocked.clear();
             kept.opener = None;
+            kept.dialogs.clear();
             self.closed.push(ClosedTab { tab: kept, index });
             if self.closed.len() > CLOSED_CAP {
                 self.closed.remove(0);

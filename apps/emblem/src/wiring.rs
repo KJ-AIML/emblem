@@ -202,8 +202,9 @@ pub struct Owed {
     pub resize: Option<(u32, u32)>,
     /// For the network bridge (`net::NetBridge`), never fetched here.
     pub fetches: Vec<IconFetch>,
-    /// `Effect::OpenExternal`: links for other apps (`emblem_sys_mac::app::open_external`).
-    pub externals: Vec<ExternalUrl>,
+    /// `Effect::OpenExternal`: links for other apps, and whether the person said **Open**
+    /// (`emblem_sys_mac::app::open_external`).
+    pub externals: Vec<(ExternalUrl, bool)>,
 }
 
 /// The `WebEngine` the engine runs: `Effect::Timer`, `Effect::FocusField`, `Effect::FetchIcon`
@@ -255,8 +256,8 @@ impl<P: WebEngine> WebEngine for AppWeb<P> {
                 });
                 Ok(None)
             }
-            Effect::OpenExternal { url } => {
-                self.owed.externals.push(url.clone());
+            Effect::OpenExternal { url, confirmed } => {
+                self.owed.externals.push((url.clone(), *confirmed));
                 Ok(None)
             }
             other => self.page.apply(other),
@@ -522,7 +523,10 @@ mod tests {
         };
         assert_eq!(web.apply(&fetch), Ok(None));
         let mail = emblem_domain::ExternalUrl::parse("mailto:a@b.test").unwrap();
-        let open = Effect::OpenExternal { url: mail.clone() };
+        let open = Effect::OpenExternal {
+            url: mail.clone(),
+            confirmed: false,
+        };
         assert_eq!(web.apply(&open), Ok(None));
         let reload = Effect::Reload { tab: TabId(1) };
         assert_eq!(web.apply(&reload), Ok(Some(SurfaceId(7))));
@@ -539,7 +543,7 @@ mod tests {
                     url: page.clone(),
                     declared: vec![page],
                 }],
-                externals: vec![mail],
+                externals: vec![(mail, false)],
             }
         );
         assert_eq!(web.take_owed(), Owed::default());

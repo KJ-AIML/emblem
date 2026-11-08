@@ -6,6 +6,7 @@ use emblem_blueprint::Settings;
 use emblem_primitives::IdGen;
 
 use crate::Persistence;
+use crate::dialogs::{self, Dialog};
 use crate::events::Event;
 use crate::history::History;
 use crate::icons::{IconKey, Png};
@@ -41,6 +42,9 @@ pub struct BrowserState {
     /// it with `icons`), or stored this run for a tab that may persist. A site that is in `icons`
     /// and not here (a bench tab fetched it) is written when a normal tab visits it.
     pub icons_persisted: BTreeSet<IconKey>,
+    /// The sites (registrable domains) whose certificate errors the person let through this run
+    /// (**Visit anyway**, `Event::CertBypassed`). Never written (inv §5).
+    pub cert_bypass: BTreeSet<String>,
 }
 
 impl Default for BrowserState {
@@ -56,11 +60,18 @@ impl Default for BrowserState {
             shield_test_extra: Vec::new(),
             icons: BTreeMap::new(),
             icons_persisted: BTreeSet::new(),
+            cert_bypass: BTreeSet::new(),
         }
     }
 }
 
 impl BrowserState {
+    /// The dialog the window shows now: the selected tab's first one (`dialogs`). A dialog of a
+    /// tab that is not selected waits until it is.
+    pub fn shown_dialog(&self) -> Option<&Dialog> {
+        self.strip.selected_tab()?.dialogs.first()
+    }
+
     /// Changes the state as `e` says. An event about a tab that is not there changes nothing.
     pub fn apply(&mut self, e: &Event) {
         match e {
@@ -85,8 +96,9 @@ impl BrowserState {
             Event::TabNavigated { id, url } => {
                 if let Some(tab) = self.strip.get_mut(*id) {
                     tab.url = Some(url.clone());
-                    // The blocked pop-ups were the page before's.
+                    // The blocked pop-ups and the dialogs were the page before's.
                     tab.blocked.clear();
+                    tab.dialogs.clear();
                 }
             }
             Event::TabTitle { id, title } => {
@@ -107,8 +119,9 @@ impl BrowserState {
                     };
                     if !life.has_view() {
                         tab.surface = None;
-                        // No view, no page that could be loading.
+                        // No view, no page that could be loading, or waiting on a dialog.
                         tab.loading = false;
+                        tab.dialogs.clear();
                     } else if surface.is_some() {
                         // A new view (`CreateView`, `RestoreView`): a fresh page, so its one
                         // automatic crash reload (R5) is there again.
@@ -163,6 +176,19 @@ impl BrowserState {
             }
             Event::PopupSiteAllowed { site } => {
                 self.settings.popup_sites.insert(site.clone());
+            }
+            Event::DialogQueued { tab, dialog } => {
+                if let Some(tab) = self.strip.get_mut(*tab) {
+                    dialogs::push_dialog(&mut tab.dialogs, dialog.clone());
+                }
+            }
+            Event::DialogClosed { tab, id } => {
+                if let Some(tab) = self.strip.get_mut(*tab) {
+                    tab.dialogs.retain(|d| d.id != *id);
+                }
+            }
+            Event::CertBypassed { site } => {
+                self.cert_bypass.insert(site.clone());
             }
             Event::PressureChanged(pressure) => self.pressure = *pressure,
             Event::TabCrashReloaded(id) => {

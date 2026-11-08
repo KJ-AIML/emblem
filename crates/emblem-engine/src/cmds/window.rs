@@ -94,6 +94,10 @@ pub(crate) struct ProbeTab {
     /// How many pop-ups the tab's page tried to open without a gesture and were blocked
     /// (`Tab::blocked`; the URLs are not shown).
     pub blocked: usize,
+    /// The kinds of the dialogs waiting on the tab, oldest first (`"alert"`, `"confirm"`,
+    /// `"prompt"`, `"basicAuth"`, `"certError"`, `"external"`): not their text. Only the selected
+    /// tab's first one is on screen.
+    pub dialogs: Vec<&'static str>,
 }
 
 /// What `window.probe` answers.
@@ -142,6 +146,7 @@ impl Command for WindowProbe {
                     .and_then(IconKey::of)
                     .is_some_and(|k| st.icons.contains_key(&k)),
                 blocked: t.blocked.len(),
+                dialogs: t.dialogs.iter().map(|d| d.kind.name()).collect(),
             })
             .collect();
         let selected = st

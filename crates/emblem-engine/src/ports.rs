@@ -4,8 +4,8 @@
 //!
 //! Traits only: nothing here does I/O.
 
-use emblem_domain::{ExternalUrl, IconKey, IconLink, Png};
-use emblem_primitives::{ErrorCode, ReplyId, SiteUrl, SurfaceId, TabId};
+use emblem_domain::{DialogKind, ExternalUrl, IconKey, IconLink, Png};
+use emblem_primitives::{DialogId, ErrorCode, ReplyId, SiteUrl, SurfaceId, TabId};
 use emblem_store::{Persisted, Record};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -158,6 +158,18 @@ pub enum WebEvent {
         url: ExternalUrl,
         gesture: bool,
     },
+    /// A page of `tab` asks something (`alert`, `confirm`, `prompt`), or a site it loads asks for
+    /// a sign-in or has a certificate the system does not trust. The web engine returned from
+    /// WebKit's delegate at once and keeps the completion handler under `id` (an id it made, below
+    /// `DialogId::ENGINE_FIRST`) until `Effect::AnswerDialog`; it answers with a cancel itself
+    /// when the tab closes, crashes or navigates, or the view goes. `origin` is the site that
+    /// asks. Never `DialogKind::External` (that is the engine's own).
+    Dialog {
+        tab: TabId,
+        id: DialogId,
+        kind: DialogKind,
+        origin: SiteUrl,
+    },
 }
 
 #[cfg(test)]
@@ -224,6 +236,15 @@ mod tests {
                 gesture: true,
             },
             WebEvent::CloseRequested { tab: TabId(3) },
+            WebEvent::Dialog {
+                tab: TabId(1),
+                id: DialogId(4),
+                kind: DialogKind::Prompt {
+                    message: "name?".to_owned(),
+                    default: "abc".to_owned(),
+                },
+                origin: url(),
+            },
         ]
     }
 

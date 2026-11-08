@@ -188,8 +188,8 @@ impl Browser {
         for fetch in owed.fetches {
             self.net.fetch_icon(fetch.key, fetch.url, fetch.declared);
         }
-        for url in owed.externals {
-            open_external(&url, self.engine.snapshot().world_is_test);
+        for (url, confirmed) in owed.externals {
+            open_external(&url, confirmed, self.engine.snapshot().world_is_test);
         }
         if owed.focus_field {
             cx.emit(BrowserEvent::FocusField);
@@ -280,13 +280,14 @@ impl Browser {
 
 /// `Effect::OpenExternal`: the app macOS has for the scheme opens `url`. A test world only logs
 /// it (`[decided-by-agent]`): a test run never opens Mail or FaceTime on the person's Mac (R9).
-fn open_external(url: &emblem_domain::ExternalUrl, world_is_test: bool) {
+/// `confirmed`: the person said **Open** to "Open <app> to handle this link?".
+fn open_external(url: &emblem_domain::ExternalUrl, confirmed: bool, world_is_test: bool) {
     if world_is_test {
         log(&format!(
-            "open external (test world, not opened): {}",
+            "open external (test world, not opened, confirmed {confirmed}): {}",
             url.as_str()
         ));
-    } else if !emblem_sys_mac::app::open_external(url) {
+    } else if !emblem_sys_mac::app::open_external(url, confirmed) {
         log(&format!("open external: no app took {}", url.scheme()));
     }
 }
@@ -439,6 +440,20 @@ pub fn install_keys_and_menus(browser: &Entity<Browser>, cx: &mut App) {
             }
         }
         Err(e) => log(&format!("the field's key context: {e}")),
+    }
+    // A dialog's fields (a prompt, a sign-in) take the field's keys, but Up, Down and the
+    // suggestions are the address field's only.
+    match KeyBindingContextPredicate::parse(crate::ui::text_input::INPUT_CONTEXT) {
+        Ok(input) => {
+            let input = Rc::new(input);
+            for (accelerator, action) in crate::ui::field::bindings() {
+                if matches!(accelerator, "up" | "down") {
+                    continue;
+                }
+                push_binding(&mut bindings, accelerator, action, Some(input.clone()), cx);
+            }
+        }
+        Err(e) => log(&format!("the dialog fields' key context: {e}")),
     }
     cx.bind_keys(bindings);
 

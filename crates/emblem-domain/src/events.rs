@@ -4,10 +4,11 @@
 //! `BrowserState::apply` and then asks `Event::persistence` whether the store may write them.
 
 use emblem_blueprint::Settings;
-use emblem_primitives::{Millis, PopupId, SiteUrl, SurfaceId, TabId};
+use emblem_primitives::{DialogId, Millis, PopupId, SiteUrl, SurfaceId, TabId};
 use serde::{Deserialize, Serialize};
 
 use crate::Persistence;
+use crate::dialogs::Dialog;
 use crate::icons::{IconKey, Png};
 use crate::popups::BlockedPopup;
 use crate::state::BrowserState;
@@ -117,13 +118,31 @@ pub enum Event {
     PopupSiteAllowed {
         site: String,
     },
+    /// `dialog` waits on `tab` now (`Tab::dialogs`; `dialogs::push_dialog` keeps at most
+    /// `DIALOG_CAP`). Runtime only, so never written, whatever the tab.
+    DialogQueued {
+        tab: TabId,
+        dialog: Dialog,
+    },
+    /// The dialog `id` of `tab` was answered: it leaves the queue. Runtime only.
+    DialogClosed {
+        tab: TabId,
+        id: DialogId,
+    },
+    /// The person chose **Visit anyway** for the site `site` (a registrable domain): its
+    /// certificate errors are let through for the rest of this run (`BrowserState::cert_bypass`).
+    /// Never written (inv §5).
+    CertBypassed {
+        site: String,
+    },
 }
 
 impl Event {
     /// Whether the store may write this event (R4). An event about a tab (`IconStored` too) takes
     /// the answer from that tab; `SettingsChanged`, `ShieldPaused` and `PopupSiteAllowed` are
     /// `Always`; `PressureChanged`, `TabCrashReloaded`, `TabLoading`, `PopupBlocked` and
-    /// `PopupTaken` are `Never` (they belong to this run). An event about a tab the
+    /// `PopupTaken`, `DialogQueued`, `DialogClosed` and `CertBypassed` are `Never` (they belong
+    /// to this run). An event about a tab the
     /// state does not know is `Never`, so a mistake can only lose a write, not leak a private
     /// tab.
     ///
@@ -145,7 +164,10 @@ impl Event {
             | Event::TabCrashReloaded(_)
             | Event::TabLoading { .. }
             | Event::PopupBlocked { .. }
-            | Event::PopupTaken { .. } => Persistence::Never,
+            | Event::PopupTaken { .. }
+            | Event::DialogQueued { .. }
+            | Event::DialogClosed { .. }
+            | Event::CertBypassed { .. } => Persistence::Never,
             Event::TabClosed(id)
             | Event::TabSelected { id, .. }
             | Event::TabMoved { id, .. }

@@ -48,7 +48,8 @@ use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2_web_kit::{WKWebView, WKWebViewConfiguration};
 
-use crate::view::View;
+use crate::dialog::Desk;
+use crate::view::{Links, View};
 
 /// How long a pending view may wait for the engine's answer before it is destroyed anyway.
 pub const PENDING_TTL: Duration = Duration::from_secs(30);
@@ -74,6 +75,8 @@ struct Pending {
 pub(crate) struct Popups {
     mtm: MainThreadMarker,
     events: crate::Events,
+    /// Where every view's dialog handlers wait (`dialog`).
+    desk: Weak<Desk>,
     last_surface: Cell<u64>,
     pending: RefCell<BTreeMap<SurfaceId, Pending>>,
     /// Pending surfaces whose page closed them, oldest first (see the module docs).
@@ -84,10 +87,15 @@ pub(crate) struct Popups {
 }
 
 impl Popups {
-    pub(crate) fn new(mtm: MainThreadMarker, events: crate::Events) -> Rc<Popups> {
+    pub(crate) fn new(
+        mtm: MainThreadMarker,
+        events: crate::Events,
+        desk: Weak<Desk>,
+    ) -> Rc<Popups> {
         Rc::new_cyclic(|me| Popups {
             mtm,
             events,
+            desk,
             last_surface: Cell::new(0),
             pending: RefCell::new(BTreeMap::new()),
             closed: RefCell::new(Vec::new()),
@@ -126,8 +134,11 @@ impl Popups {
             surface,
             config,
             private_store,
-            Rc::clone(&self.events),
-            self.weak(),
+            Links {
+                events: Rc::clone(&self.events),
+                popups: self.weak(),
+                desk: self.desk.clone(),
+            },
         );
         let web = view.web.clone();
         let mut pending = self.pending.try_borrow_mut().ok()?;
