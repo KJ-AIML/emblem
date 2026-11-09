@@ -864,8 +864,14 @@ mod tests {
             b"https://q-download-marker.test/f.bin",
         );
         // Rows of other tables: not history, so not for a clear to take.
-        store.raw_put(QUARANTINE, "settings.unreadable-5000", b"not history");
-        store.raw_put(QUARANTINE, "icon.oversized-5000", b"not history either");
+        // An icon is a picture of a site that was visited: it goes with everything, not with a
+        // range. A settings row is not history: it stays.
+        store.raw_put(
+            QUARANTINE,
+            "icon.oversized-5000",
+            b"\x89PNG q-icon-marker.test",
+        );
+        store.raw_put(QUARANTINE, "settings.unreadable-5000", b"q-settings-marker");
         let writer = Writer::spawn(store, Duration::from_secs(60));
         let mut b = Browser::new();
         b.open(1, "https://a.test/", "A", false).unwrap();
@@ -880,9 +886,17 @@ mod tests {
         writer.shutdown().unwrap();
         let before = std::fs::metadata(file_of(dir.path())).unwrap().len();
         assert!(before > 500_000, "{before}");
-        // The scan below means something only if the file held these first.
+        // The scan below means something only if the file held every marker first.
         let held = std::fs::read(file_of(dir.path())).unwrap();
-        for marker in ["q-old-marker", "q-session-marker", "big.example"] {
+        for marker in [
+            "q-old-marker",
+            "q-new-marker",
+            "q-session-marker",
+            "q-download-marker",
+            "q-icon-marker",
+            "q-settings-marker",
+            "big.example",
+        ] {
             assert!(contains(&held, marker), "{marker} was never in the file");
         }
 
@@ -902,7 +916,8 @@ mod tests {
             ]
         );
 
-        // All of it: the rest of the history rows and of the quarantine rows that held addresses.
+        // All of it: the rest of the history rows, and the quarantine rows that held addresses or
+        // images of sites.
         let writer = Writer::spawn(store, Duration::from_secs(60));
         let stats = writer.stats();
         writer.submit(cleared(&mut b, 0, 30_000));
@@ -918,18 +933,18 @@ mod tests {
             "q-new-marker",
             "q-session-marker",
             "q-download-marker",
+            "q-icon-marker",
             "big.example",
         ] {
             assert!(!contains(&bytes, marker), "{marker} is still in the file");
         }
+        // What is not history is still there (so the scan does not pass by finding nothing).
+        assert!(contains(&bytes, "q-settings-marker"));
         assert_eq!(stats.failed_writes(), 0);
         writer.shutdown().unwrap();
         let store = Store::open(dir.path()).unwrap();
         assert!(store.raw_keys(VISITS).is_empty());
-        assert_eq!(
-            store.raw_keys(QUARANTINE),
-            ["icon.oversized-5000", "settings.unreadable-5000"]
-        );
+        assert_eq!(store.raw_keys(QUARANTINE), ["settings.unreadable-5000"]);
     }
 
     #[test]

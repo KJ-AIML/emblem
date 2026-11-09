@@ -77,6 +77,8 @@ const TESTS: &[&str] = &[
     "popup_download_lands_under_its_tab",
     "gestureless_download_asks_first",
     "blank_popup_delayed_download_asks",
+    "stalled_popup_script_navigation_asks",
+    "gestured_download_and_redirect_need_no_question",
     "pending_popup_download_dies_with_its_opener",
     "pause_races_keep_or_drop_resume_data",
 ];
@@ -180,6 +182,53 @@ fn answer(mut stream: TcpStream) {
              <button style=\"position:absolute;left:0;top:0;width:800px;height:600px\" \
              onclick=\"window.open('/slow-file')\">get</button></body>",
         );
+    }
+    if path.starts_with("/stalledopen") {
+        // A click opens a window whose first page never finishes loading; 1.5 s later the page
+        // sends it to a file by script.
+        return reply(
+            &mut stream,
+            "<!doctype html><title>stalledopen</title><body style=\"margin:0\">\
+             <button style=\"position:absolute;left:0;top:0;width:800px;height:600px\" \
+             onclick=\"var w = window.open('/stalledpage'); \
+             setTimeout(function () { w.location = '/attach'; }, 1500);\">get</button></body>",
+        );
+    }
+    if path.starts_with("/stalledpage") {
+        return reply(
+            &mut stream,
+            "<!doctype html><title>stalledpage</title><p>loading</p><img src=\"/hang\">",
+        );
+    }
+    if path.starts_with("/hang") {
+        // The connection stays open and nothing is sent: the load of the page that asked never
+        // ends. (The thread ends with the test run.)
+        std::thread::sleep(Duration::from_secs(60));
+        return;
+    }
+    if path.starts_with("/dllink") {
+        return reply(
+            &mut stream,
+            "<!doctype html><title>dllink</title><body style=\"margin:0\">\
+             <a href=\"/attach\" style=\"position:absolute;left:0;top:0;width:800px;height:600px;\
+             display:block\">get</a></body>",
+        );
+    }
+    if path.starts_with("/redirbtn") {
+        return reply(
+            &mut stream,
+            "<!doctype html><title>redirbtn</title><body style=\"margin:0\">\
+             <button style=\"position:absolute;left:0;top:0;width:800px;height:600px\" \
+             onclick=\"location = '/redir'\">get</button></body>",
+        );
+    }
+    if path.starts_with("/redir") {
+        let _ = write!(
+            stream,
+            "HTTP/1.1 302 Found\r\nLocation: /attach\r\nContent-Length: 0\r\n\
+             Cache-Control: no-store\r\nConnection: close\r\n\r\n"
+        );
+        return;
     }
     if path.starts_with("/autodl") {
         return reply(
@@ -2440,6 +2489,12 @@ fn run(name: &str, mtm: MainThreadMarker, port: u16, r: &mut Report) {
         "popup_download_lands_under_its_tab" => popup_download_lands_under_its_tab(mtm, port, r),
         "gestureless_download_asks_first" => gestureless_download_asks_first(mtm, port, r),
         "blank_popup_delayed_download_asks" => blank_popup_delayed_download_asks(mtm, port, r),
+        "stalled_popup_script_navigation_asks" => {
+            stalled_popup_script_navigation_asks(mtm, port, r)
+        }
+        "gestured_download_and_redirect_need_no_question" => {
+            gestured_download_and_redirect_need_no_question(mtm, port, r)
+        }
         "pending_popup_download_dies_with_its_opener" => {
             pending_popup_download_dies_with_its_opener(mtm, port, r)
         }
@@ -2925,79 +2980,151 @@ fn gestureless_download_asks_first(mtm: MainThreadMarker, port: u16, r: &mut Rep
     );
 }
 
-/// A click opens a window and the page sends it to an attachment 1.5 s later: the click vouched
-/// for the window, not for what a script does with it afterwards, so it asks. Two windows: a
-/// blank one (WebKit commits `about:blank` at once, measured), and one whose first page failed
-/// to load, so that it never committed anything.
+/// A click opens the window `path` makes (`window.open`) and, 1.5 s later, the page sends it to
+/// the attachment by script (`w.location = '/attach'`). The click vouched for the window, not
+/// for what a script does with it afterwards: the download asks first, naming the file, under the
+/// window's tab `tab`, and nothing is started or closed while it asks. Cancelling leaves no file.
+/// `false` when the window did not open (the test cannot go on).
+fn script_sends_window_to_file(
+    h: &mut H,
+    r: &mut Report,
+    path: &str,
+    tab: TabId,
+    what: &str,
+) -> bool {
+    let file = h.dir.join("Downloads").join("x.bin");
+    h.seen.clear();
+    h.open(T1, path, false);
+    let clicked = h.click(T1, 400.0, 300.0, NSEventModifierFlags::empty());
+    let surface = match h.opened(5000) {
+        Some(WebEvent::Opened {
+            surface: Some(s), ..
+        }) => Some(s),
+        _ => None,
+    };
+    r.check(
+        &format!("{what}: a click opens a pending window"),
+        clicked && surface.is_some(),
+        format!("{surface:?}"),
+    );
+    let Some(surface) = surface else {
+        return false;
+    };
+    let adopted = h.apply(Effect::AdoptView { tab, surface });
+    r.check(
+        &format!("{what}: adopted"),
+        adopted == Ok(Some(surface)),
+        format!("{adopted:?}"),
+    );
+    // Before the script's navigation: nothing. After it: the question, under the window's tab.
+    let asked = h.wait(6000, |e| {
+        matches!(
+            e,
+            WebEvent::Dialog {
+                kind: DialogKind::Download { .. },
+                ..
+            }
+        )
+    });
+    let named = matches!(&asked, Some(WebEvent::Dialog { tab: t, kind: DialogKind::Download { name, .. }, .. })
+        if *t == tab && name == "x.bin");
+    r.check(
+        &format!("{what}: a later script navigation to a file asks first"),
+        named,
+        format!("{asked:?} {:?}", h.seen),
+    );
+    h.spin(500);
+    r.check(
+        &format!("{what}: nothing starts while it asks, and the tab is not asked to close"),
+        h.count(|e| started_id(e).is_some()) == 0
+            && !file.exists()
+            && h.count(|e| *e == WebEvent::CloseRequested { tab }) == 0,
+        format!("{:?}", h.seen),
+    );
+    if let Some(WebEvent::Dialog { id, .. }) = &asked {
+        h.apply(Effect::AnswerDialog {
+            id: *id,
+            answer: DialogAnswer::Cancel,
+        })
+        .ok();
+    }
+    h.spin(500);
+    r.check(
+        &format!("{what}: cancelled, no file, nothing held"),
+        !file.exists() && h.engine.downloads_held() == 0,
+        format!("held {}", h.engine.downloads_held()),
+    );
+    true
+}
+
+/// Two windows a click opened, each sent to a file by script 1.5 s later: a blank one (WebKit
+/// commits `about:blank` at once, measured), and one whose first page failed to load, so that it
+/// never committed anything.
 fn blank_popup_delayed_download_asks(mtm: MainThreadMarker, port: u16, r: &mut Report) {
     let Some(mut h) = H::new(mtm, port, r) else {
         return;
     };
+    let _ = script_sends_window_to_file(&mut h, r, "/blankpopup", T2, "a blank window")
+        && script_sends_window_to_file(
+            &mut h,
+            r,
+            "/failpopup",
+            T3,
+            "a window whose first page failed",
+        );
+}
+
+/// A window a click opened shows its first page, but the load never ends (a subresource hangs),
+/// so WebKit still has a navigation in flight; a script sends the window to a file 1.5 s later.
+/// The click's word was for the first navigation, not for this one: it asks.
+fn stalled_popup_script_navigation_asks(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    let _ = script_sends_window_to_file(
+        &mut h,
+        r,
+        "/stalledopen",
+        T2,
+        "a window that is still loading",
+    );
+}
+
+/// The person's own downloads, on a normal tab, need no question: a click on a link to a file,
+/// and a click whose script sends the page to an address that redirects to the file (the redirect
+/// belongs to the navigation the click started).
+fn gestured_download_and_redirect_need_no_question(
+    mtm: MainThreadMarker,
+    port: u16,
+    r: &mut Report,
+) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
     let file = h.dir.join("Downloads").join("x.bin");
-    for (path, tab, what) in [
-        ("/blankpopup", T2, "a blank window"),
-        ("/failpopup", T3, "a window whose first page failed"),
+    for (path, name, what) in [
+        ("/dllink", "x.bin", "a click on a link to a file"),
+        (
+            "/redirbtn",
+            "x (2).bin",
+            "a click whose script goes to a redirect to a file",
+        ),
     ] {
         h.seen.clear();
         h.open(T1, path, false);
         let clicked = h.click(T1, 400.0, 300.0, NSEventModifierFlags::empty());
-        let surface = match h.opened(5000) {
-            Some(WebEvent::Opened {
-                surface: Some(s), ..
-            }) => Some(s),
-            _ => None,
-        };
+        let started = h.wait(5000, |e| started_id(e).is_some());
+        let done = h.wait(5000, |e| matches!(e, WebEvent::DownloadFinished { .. }));
+        let right = matches!(&started, Some(WebEvent::DownloadStarted { tab, name: n, .. })
+            if *tab == T1 && n == name);
         r.check(
-            &format!("{what}: a click opens a pending window"),
-            clicked && surface.is_some(),
-            format!("{surface:?}"),
-        );
-        let Some(surface) = surface else {
-            return;
-        };
-        let adopted = h.apply(Effect::AdoptView { tab, surface });
-        r.check(
-            &format!("{what}: adopted"),
-            adopted == Ok(Some(surface)),
-            format!("{adopted:?}"),
-        );
-        // Before the script's navigation: nothing. After it: the question, under the window's tab.
-        let asked = h.wait(6000, |e| {
-            matches!(
-                e,
-                WebEvent::Dialog {
-                    kind: DialogKind::Download { .. },
-                    ..
-                }
-            )
-        });
-        let named = matches!(&asked, Some(WebEvent::Dialog { tab: t, kind: DialogKind::Download { name, .. }, .. })
-            if *t == tab && name == "x.bin");
-        r.check(
-            &format!("{what}: a later script navigation to a file asks first"),
-            named,
-            format!("{asked:?} {:?}", h.seen),
-        );
-        h.spin(500);
-        r.check(
-            &format!("{what}: nothing starts while it asks, and the tab is not asked to close"),
-            h.count(|e| started_id(e).is_some()) == 0
-                && !file.exists()
-                && h.count(|e| *e == WebEvent::CloseRequested { tab }) == 0,
-            format!("{:?}", h.seen),
-        );
-        if let Some(WebEvent::Dialog { id, .. }) = &asked {
-            h.apply(Effect::AnswerDialog {
-                id: *id,
-                answer: DialogAnswer::Cancel,
-            })
-            .ok();
-        }
-        h.spin(500);
-        r.check(
-            &format!("{what}: cancelled, no file, nothing held"),
-            !file.exists() && h.engine.downloads_held() == 0,
-            format!("held {}", h.engine.downloads_held()),
+            &format!("{what}: downloads as {name}, with no question"),
+            clicked
+                && right
+                && done.is_some()
+                && h.count(|e| matches!(e, WebEvent::Dialog { .. })) == 0
+                && file.exists(),
+            format!("{started:?} {:?}", h.seen),
         );
     }
 }

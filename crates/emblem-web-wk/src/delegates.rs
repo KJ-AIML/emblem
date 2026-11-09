@@ -227,6 +227,13 @@ pub(crate) struct Loads<N> {
     /// (and its redirects) until it commits or ends: the only one a certificate question may be
     /// about (`asks_about`).
     main: Option<String>,
+    /// The next navigation to start follows a gesture on the page (its policy decision said so,
+    /// `will_start`).
+    pending_gesture: bool,
+    /// The latest navigation followed a gesture on the page. It is the navigation's own, fixed
+    /// when it starts: a redirect is the same navigation and keeps it, and a navigation the page
+    /// starts later is another one that has to earn its own (`gesture_load`).
+    gesture: bool,
 }
 
 impl<N> Default for Loads<N> {
@@ -236,6 +243,8 @@ impl<N> Default for Loads<N> {
             ours: false,
             dead: Vec::new(),
             main: None,
+            pending_gesture: false,
+            gesture: false,
         }
     }
 }
@@ -247,6 +256,28 @@ impl<N: PartialEq> Loads<N> {
         self.dead.clear();
         self.latest = Some((nav, false));
         self.ours = true;
+        self.gesture = false;
+    }
+
+    /// The policy decision of a main-frame navigation says whether a gesture on the page came
+    /// just before it: the navigation that starts next has it (`started`). A redirect's own
+    /// decision comes after its navigation started, and no other starts for it, so it changes
+    /// nothing that matters.
+    pub(crate) fn will_start(&mut self, gesture: bool) {
+        self.pending_gesture = gesture;
+    }
+
+    /// Does the load in flight follow a gesture on the page? Its redirects count, since they are
+    /// the same navigation; a navigation a script starts later is not it (it starts on its own,
+    /// with the gesture it has then), whether or not this one has finished loading.
+    pub(crate) fn gesture_load(&self) -> bool {
+        self.latest.is_some() && self.gesture
+    }
+
+    /// The load in flight is the first of a window a click opened (`Delegate::opening_navigation`):
+    /// the click's gesture was checked when the window was made.
+    pub(crate) fn trust_latest(&mut self) {
+        self.gesture = self.latest.is_some();
     }
 
     /// Is the load in flight the one the engine asked for (the address bar, a reload)?
@@ -254,20 +285,21 @@ impl<N: PartialEq> Loads<N> {
         self.latest.is_some() && self.ours
     }
 
-    /// Has the latest navigation started as a provisional load (it may be redirected)?
-    pub(crate) fn in_flight(&self) -> bool {
-        matches!(self.latest, Some((_, true)))
-    }
-
     /// A provisional (cross-document) navigation started: it is the latest (an unnamed one
     /// changes nothing).
     pub(crate) fn started(&mut self, nav: Option<N>) {
+        // Whatever the policy decision said is for this navigation and no later one.
+        let gesture = std::mem::take(&mut self.pending_gesture);
         if let Some(nav) = nav {
             // A new load: what the last crash ended is history (keeps `dead` bounded).
             self.dead.clear();
             // The engine's own if it is the one it asked for; any other is the page's.
             self.ours = self.ours && self.is_latest(&nav);
             self.latest = Some((nav, true));
+            self.gesture = gesture;
+        } else {
+            // An unnamed start cannot be told from the load in flight: it earns nothing.
+            self.gesture = false;
         }
     }
 
@@ -445,11 +477,9 @@ pub(crate) struct Ivars {
     opened_by_page: bool,
     /// The view has committed a page.
     committed: Cell<bool>,
-    /// The main-frame navigation in flight followed a gesture on the page.
-    nav_gesture: Cell<bool>,
     /// When a window a page opened was made: the click that opened it vouches for the window's
-    /// first navigation only, and for no later one (`opening_navigation`). Taken by that
-    /// navigation or the first commit; a window whose first page has not even started a second
+    /// first navigation only, and for no later one (`opening_navigation`). Taken when that
+    /// navigation starts or at the first commit; a window whose first page has not even started a second
     /// after (`GESTURE_WINDOW_MS`) never uses it.
     opener_gesture: Cell<Option<Instant>>,
     /// The page the view committed last (a download question names its site).
@@ -548,7 +578,12 @@ define_class!(
                     .loads
                     .try_borrow()
                     .is_ok_and(|loads| loads.engine_load());
-                let trusted = engine || self.ivars().nav_gesture.get();
+                let trusted = engine
+                    || self
+                        .ivars()
+                        .loads
+                        .try_borrow()
+                        .is_ok_and(|loads| loads.gesture_load());
                 self.adopt_download(download, trusted);
                 // The main frame's load became the download: it ends here, once (`Loads`).
                 let ended = self
@@ -575,7 +610,13 @@ define_class!(
         fn did_start(&self, _web: &WKWebView, nav: Option<&WKNavigation>) {
             wk::guard(|| {
                 if let Ok(mut loads) = self.ivars().loads.try_borrow_mut() {
-                    loads.started(Nav::of(nav));
+                    let nav = Nav::of(nav);
+                    let named = nav.is_some();
+                    loads.started(nav);
+                    // The first navigation of a window a click opened has that click's word.
+                    if named && self.opening_navigation() {
+                        loads.trust_latest();
+                    }
                 }
             });
         }
@@ -874,7 +915,6 @@ impl Delegate {
             downloads,
             opened_by_page: tab.is_none(),
             committed: Cell::new(false),
-            nav_gesture: Cell::new(false),
             opener_gesture: Cell::new(tab.is_none().then(Instant::now)),
             page: RefCell::new(None),
         });
@@ -1171,10 +1211,10 @@ impl Delegate {
         self.ivars().opened_by_page && !self.ivars().committed.get()
     }
 
-    /// Is the main-frame navigation now being decided the first of a window a page opened, soon
+    /// Is the main-frame navigation that just started the first of a window a page opened, soon
     /// enough after the click that opened it (the opener's gesture was checked when the window
     /// was made, `open_window`)? It is spent here: no later navigation of the window (a script's
-    /// `w.location = …` after a blank or failed first page) has it.
+    /// `w.location = …` after a blank, failed or still loading first page) has it.
     fn opening_navigation(&self) -> bool {
         self.ivars()
             .opener_gesture
@@ -1264,11 +1304,13 @@ impl Delegate {
                     if is_main_frame(action) {
                         let server = SiteUrl::parse(&text).ok().as_ref().and_then(server_of);
                         if let Ok(mut loads) = self.ivars().loads.try_borrow_mut() {
-                            // A redirect of a navigation that followed a gesture still does.
-                            let carried = loads.in_flight() && self.ivars().nav_gesture.get();
+                            // The navigation that starts from this decision follows a gesture
+                            // if the person clicked or typed on the page just before. Nothing is
+                            // inherited from the load in flight: a script's `location = …`
+                            // while a page is still loading is a navigation of its own (a
+                            // redirect is the same navigation as its start: `Loads::gesture`).
                             let recent = self.ivars().ledger.recent(Instant::now());
-                            let opening = self.opening_navigation();
-                            self.ivars().nav_gesture.set(recent || carried || opening);
+                            loads.will_start(recent);
                             loads.main_target(server);
                         }
                     }
@@ -1424,13 +1466,66 @@ mod tests {
     }
 
     #[test]
+    fn a_gesture_belongs_to_the_navigation_it_started_and_never_to_the_next() {
+        let mut l = Loads::default();
+        assert!(!l.gesture_load());
+        // A click, then its navigation: it has the gesture, and so do its redirects (the same
+        // navigation: their decisions come with no new start).
+        l.will_start(true);
+        l.started(Some(1));
+        assert!(l.gesture_load());
+        l.will_start(false);
+        assert!(l.gesture_load(), "a redirect of it");
+        // The page committed and goes on loading (a subresource hangs): it is still in flight,
+        // and a navigation a script starts now is another one, with no gesture of its own.
+        l.main_done();
+        assert!(l.gesture_load());
+        l.will_start(false);
+        l.started(Some(2));
+        assert!(
+            !l.gesture_load(),
+            "a script's navigation does not inherit it"
+        );
+        // What was decided for one navigation is not kept for the next.
+        l.will_start(true);
+        l.started(Some(3));
+        assert!(l.gesture_load());
+        l.will_start(false);
+        l.started(Some(4));
+        assert!(!l.gesture_load());
+        // A start that cannot be named earns nothing, and an end leaves nothing.
+        l.will_start(true);
+        l.started(Some(5));
+        l.started(None);
+        assert!(!l.gesture_load());
+        l.will_start(true);
+        l.started(Some(6));
+        assert!(l.ended(Some(6), false));
+        assert!(!l.gesture_load());
+        // The first navigation of a window a click opened is trusted by name, and only it.
+        l.started(Some(7));
+        assert!(!l.gesture_load());
+        l.trust_latest();
+        assert!(l.gesture_load());
+        l.started(Some(8));
+        assert!(!l.gesture_load());
+        // The engine's own load is the engine's (`engine_load`), not a gesture's.
+        l.requested(9);
+        assert!(!l.gesture_load() && l.engine_load());
+        // With nothing in flight there is nothing to trust.
+        l.crashed();
+        l.trust_latest();
+        assert!(!l.gesture_load());
+    }
+
+    #[test]
     fn only_the_engines_own_load_is_the_engines() {
         let mut l = Loads::default();
         assert!(!l.engine_load());
         l.requested(1);
         assert!(l.engine_load());
         l.started(Some(1));
-        assert!(l.engine_load() && l.in_flight());
+        assert!(l.engine_load());
         // The page starts its own navigation: not the engine's.
         l.started(Some(2));
         assert!(!l.engine_load());

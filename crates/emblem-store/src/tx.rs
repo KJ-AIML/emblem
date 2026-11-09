@@ -75,9 +75,10 @@ impl ProfileTx {
     ///   or drop anyway.
     /// - `quarantine`: the rows of kind `visit.*`, `session.*` and `download.*` (their bytes hold
     ///   addresses) set aside at or after `since` (the number in the key; a key with none counts
-    ///   only for a clear of everything).
-    /// - `since` 0 (everything): `icons` (no page is left to have a site) and the `from` of the
-    ///   rows of `downloads` (a row that cannot be read is deleted: it may hold the address).
+    ///   only for a clear of everything). `settings.*` rows stay.
+    /// - `since` 0 (everything): `icons` (no page is left to have a site), the `icon.*` rows of
+    ///   the quarantine (images of sites visited, whatever their age) and the `from` of the rows
+    ///   of `downloads` (a row that cannot be read is deleted: it may hold the address).
     pub(crate) fn clear_history(&mut self, since: Millis) -> Result<(), StoreError> {
         let all = since == Millis(0);
         let mut doomed: Vec<String> = Vec::new();
@@ -168,14 +169,19 @@ impl ProfileTx {
     }
 }
 
-/// Does the quarantine row `key` hold addresses (`visit.*`, `session.*`, `download.*`) and was it
-/// set aside at or after `since`? The time is the number after the first `-` (`visit.oversized-
+/// Does the quarantine row `key` hold addresses (`visit.*`, `session.*`, `download.*`; `icon.*`,
+/// the pictures of sites, for a clear of everything) and was it set aside at or after `since`? The time is the number after the first `-` (`visit.oversized-
 /// 1234`, `session.unreadable-1234-2`); a key without one counts only for `since` 0.
 fn quarantined_since(key: &str, since: Millis) -> bool {
     let Some((kind, rest)) = key.split_once('.') else {
         return false;
     };
-    if !matches!(kind, "visit" | "session" | "download") {
+    // `icon.*` rows are pictures of sites the person visited: they go only with everything, as
+    // the icons themselves do. `settings.*` rows are not history.
+    let only_with_everything = kind == "icon";
+    if !matches!(kind, "visit" | "session" | "download" | "icon")
+        || (only_with_everything && since != Millis(0))
+    {
         return false;
     }
     let at = rest

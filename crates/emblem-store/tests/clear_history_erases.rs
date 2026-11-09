@@ -148,8 +148,10 @@ fn cleared_pages_are_nowhere_in_the_profile_folder() -> Res<()> {
         },
     });
     e.settle()?;
-    // Before the clear the scan finds them (so a scan that finds nothing means something).
-    for marker in [&host, &title, &"secret-query".to_owned()] {
+    // Before the clear the scan finds every marker it looks for after it (so a scan that finds
+    // nothing means something): the page, its title, its query, and its icon's site key.
+    let site_key = format!("{host}:443");
+    for marker in [&host, &title, &"secret-query".to_owned(), &site_key] {
         assert!(
             !found_in(dir.path(), marker)?.is_empty(),
             "{marker} should be on disk before the clear"
@@ -201,5 +203,97 @@ fn cleared_pages_are_nowhere_in_the_profile_folder() -> Res<()> {
     assert_eq!(downloads.len(), 1);
     assert_eq!(downloads[&DownloadId(1)].from, None);
     assert_eq!(downloads[&DownloadId(1)].name, "report.pdf");
+    Ok(())
+}
+
+#[test]
+fn a_range_clear_takes_what_is_in_the_range_and_leaves_the_rest() -> Res<()> {
+    let dir = tempfile::tempdir()?;
+    let id = random_hex();
+    let old_host = format!("old-marker-{id}.test");
+    let old_title = format!("Old title {id}");
+    let new_host = format!("new-marker-{id}.test");
+    let new_title = format!("New title {id}");
+    let new_query = format!("new-query-{id}");
+    let mut e = Engine::new(dir.path())?;
+
+    let mut tab = Tab::new(TabId(1), Millis(0));
+    tab.url = Some(url("https://example.com/")?);
+    e.emit(Event::TabOpened(tab));
+    // A page from before the range, with its icon and a download from it; a page inside it.
+    e.emit(Event::Visited {
+        tab: TabId(1),
+        url: url(&format!("https://{old_host}/page"))?,
+        title: old_title.clone(),
+        at: Millis(100),
+    });
+    e.emit(Event::IconStored {
+        tab: TabId(1),
+        key: IconKey::of(&url(&format!("https://{old_host}/"))?).ok_or("no icon key")?,
+        png: png_1x1().ok_or("no png")?,
+        at: Millis(110),
+    });
+    e.emit(Event::DownloadStarted {
+        tab: TabId(1),
+        id: DownloadId(1),
+        entry: DownloadEntry {
+            name: "old.pdf".to_owned(),
+            from: Some(url(&format!("https://{old_host}/old.pdf"))?),
+            path: "/Downloads/old.pdf".to_owned(),
+            at: Millis(120),
+            state: DownloadState::Finished,
+            done: 10,
+            total: Some(10),
+            private: false,
+        },
+    });
+    e.emit(Event::Visited {
+        tab: TabId(1),
+        url: url(&format!("https://{new_host}/page?q={new_query}"))?,
+        title: new_title.clone(),
+        at: Millis(5_000),
+    });
+    e.settle()?;
+    // Every marker is on disk before the clear, so a scan that finds one gone means something.
+    for marker in [&old_host, &old_title, &new_host, &new_title, &new_query] {
+        assert!(
+            !found_in(dir.path(), marker)?.is_empty(),
+            "{marker} should be on disk before the clear"
+        );
+    }
+
+    // The last hour, for a clock that reads 6_000: everything since 1_000.
+    e.emit(Event::HistoryCleared {
+        since: Millis(1_000),
+        at: Millis(6_000),
+    });
+    assert_eq!(e.state.history.len(), 1);
+    e.writer.shutdown()?;
+
+    for marker in [&new_host, &new_title, &new_query] {
+        assert_eq!(
+            found_in(dir.path(), marker)?,
+            Vec::<String>::new(),
+            "{marker} is still on disk"
+        );
+    }
+    // What is before the range is still there: the page, its icon and the download's origin.
+    for marker in [&old_host, &old_title] {
+        assert!(
+            !found_in(dir.path(), marker)?.is_empty(),
+            "{marker} went with a clear that did not reach it"
+        );
+    }
+    let store = Store::open(dir.path())?;
+    let clock = FakeClock::new(0);
+    let history = store.load_history(&clock)?;
+    assert_eq!(history.len(), 1);
+    assert!(
+        history
+            .get(&url(&format!("https://{old_host}/page"))?)
+            .is_some()
+    );
+    assert_eq!(store.load_icons(&clock, &history)?.len(), 1);
+    assert!(store.load_downloads(&clock)?[&DownloadId(1)].from.is_some());
     Ok(())
 }

@@ -203,6 +203,9 @@ impl BrowserState {
             }
             Event::HistoryCleared { since, at } => {
                 self.history.clear_since(*since);
+                // The tabs that were closed (⇧⌘T) hold addresses of pages visited: gone with any
+                // clear, whatever the range (they carry no date to cut by).
+                self.strip.closed.clear();
                 self.history_rev = self.history_rev.wrapping_add(1);
                 self.cleared_at = self.cleared_at.max(*at);
                 // Everything: what the person did not want kept goes with it. An icon stays only
@@ -843,6 +846,31 @@ mod tests {
             st.history.entries.keys().collect::<Vec<_>>(),
             ["https://a.example/"]
         );
+    }
+
+    #[test]
+    fn clear_history_drops_reopen_list() {
+        // A tab closed a minute ago can be reopened (⇧⌘T) until the history is cleared: the
+        // closed list holds addresses, and a clear of any range forgets all of it (the entries
+        // have no date to cut by).
+        for since in [Millis(900), Millis(0)] {
+            let mut st = visit_state();
+            st.apply(&Event::TabClosed(TabId(1)));
+            assert_eq!(st.strip.closed.len(), 1, "a closed tab can be reopened");
+            st.apply(&Event::HistoryCleared {
+                since,
+                at: Millis(1_000),
+            });
+            assert!(st.strip.closed.is_empty(), "{since:?}");
+            assert_eq!(st.strip.reopen(), None, "{since:?}");
+        }
+        // A clear takes the open tabs' own state nowhere: they stay.
+        let mut st = visit_state();
+        st.apply(&Event::HistoryCleared {
+            since: Millis(0),
+            at: Millis(1_000),
+        });
+        assert_eq!(st.strip.tabs.len(), 3);
     }
 
     #[test]

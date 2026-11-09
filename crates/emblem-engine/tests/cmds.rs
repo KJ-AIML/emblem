@@ -5800,3 +5800,23 @@ fn clear_all_forgets_where_downloads_came_from() -> Res<()> {
     assert_eq!((d.from.clone(), d.name.as_str()), (None, "f.bin"));
     Ok(())
 }
+
+#[test]
+fn clear_forgets_the_tabs_that_could_be_reopened() -> Res<()> {
+    for range in ["hour", "day", "all"] {
+        let mut w = World::new()?;
+        w.open(json!({ "url": "https://a.example/" }))?;
+        let b = w.open(json!({ "url": "https://b.example/" }))?;
+        w.ui("tab.close", json!({ "id": b.0 }))?;
+        w.clock.set(10 * DAY);
+        w.ui("history.clear", json!({ "range": range }))?;
+        // The closed tab's address is not kept for a reopen.
+        assert_eq!(
+            code(w.ui("tab.reopen", json!({})))?,
+            ErrorCode::Unavailable,
+            "{range}"
+        );
+        assert_eq!(w.ids().len(), 1, "{range}");
+    }
+    Ok(())
+}
