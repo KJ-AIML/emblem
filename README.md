@@ -43,12 +43,25 @@ cargo run -- --selftest
 
 GPUI's shaders compile at launch in the spike because the Metal Toolchain component is not installed on the build machine (`xcodebuild -downloadComponent MetalToolchain` installs it). A release build needs it.
 
+## Install
+
+```sh
+cargo xtask bundle          # builds the release app and writes dist/Emblem.app, signed
+cp -R dist/Emblem.app /Applications/
+```
+
+`cargo xtask bundle` checks the signature and that the bundle is within the 20 MB size budget, and fails if it is not. Add `--smoke` to also start the bundle once in a throwaway test world and check that it answers; it never touches your real profile.
+
+Emblem is not notarised, so the first launch needs a right-click: in Finder, right-click `Emblem.app`, choose Open, then Open again in the dialog. After that it opens like any app. An app started from `/Applications` uses your real profile; one started from `target/` or with `--world NAME` uses a test profile of its own.
+
+By default the app is signed ad-hoc, which changes with every build, so macOS asks again for keychain access after a rebuild. `cargo xtask sign-setup` prints the steps to make a local code-signing identity in Keychain Access, once; then `cargo xtask bundle --identity "Emblem Local Signing"` signs with it and the keychain items stay readable across builds. It only prints: it runs nothing and touches no keychain.
+
 ## Layout
 
 ```text
 crates/   emblem-primitives, -blueprint, -domain (pure) < -store < -engine < -sys-mac, -web-wk;  emblem-testkit
 apps/     emblem (the GPUI app), emblem-bench (script-socket CLI)
-xtask/    the gates
+xtask/    the gates, the bench, the app bundle (`cargo xtask bundle`)
 spikes/   throwaway experiments, not workspace members
 ```
 

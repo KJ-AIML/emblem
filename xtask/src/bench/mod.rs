@@ -195,66 +195,12 @@ pub fn bench_dir(root: &Path) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-/// The bundle's `Info.plist`. `NSAllowsArbitraryLoadsInWebContent`: a browser's pages load
-/// `http://` sites, and without the key App Transport Security drops every cleartext load to a
-/// named host from a bundled app's web views (IP addresses and `localhost` are exempt,
-/// `ok.localhost` is not: the Shield control script never loaded). The key lifts ATS for web
-/// content only; the app's own connections stay under it. (Search ships the broader
-/// `NSAllowsArbitraryLoads`; Safari's bundle has neither key.)
-pub fn info_plist() -> String {
-    format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-	<key>CFBundleIdentifier</key>
-	<string>{BUNDLE_ID}</string>
-	<key>CFBundleExecutable</key>
-	<string>emblem</string>
-	<key>CFBundleName</key>
-	<string>Emblem</string>
-	<key>CFBundlePackageType</key>
-	<string>APPL</string>
-	<key>CFBundleShortVersionString</key>
-	<string>{version}</string>
-	<key>CFBundleVersion</key>
-	<string>{version}</string>
-	<key>LSMinimumSystemVersion</key>
-	<string>14.0</string>
-	<key>NSHighResolutionCapable</key>
-	<true/>
-	<key>NSAppTransportSecurity</key>
-	<dict>
-		<key>NSAllowsArbitraryLoadsInWebContent</key>
-		<true/>
-	</dict>
-</dict>
-</plist>
-"#,
-        version = env!("CARGO_PKG_VERSION"),
-    )
-}
-
-/// `target/bench/Emblem.app`: `Contents/MacOS/emblem` (the release binary, copied) and
-/// `Contents/Info.plist`. A bundle under `target/` is never the real world (apps/emblem
-/// `world_args`), and the bench names its world anyway.
+/// `target/bench/Emblem.app`: the same bundle `cargo xtask bundle` writes (`bundle::assemble`:
+/// the release binary, `Info.plist`, the icon), unsigned. A bundle under `target/` is never the
+/// real world (apps/emblem `world_args`), and the bench names its world anyway.
 pub fn assemble_bundle(root: &Path) -> Result<PathBuf, String> {
-    let binary = root.join("target").join("release").join("emblem");
-    if !binary.is_file() {
-        return Err(format!(
-            "{} is missing: run without --no-build",
-            binary.display()
-        ));
-    }
     let app = bench_dir(root)?.join("Emblem.app");
-    let macos = app.join("Contents").join("MacOS");
-    std::fs::create_dir_all(&macos).map_err(|e| format!("{}: {e}", macos.display()))?;
-    let exe = macos.join("emblem");
-    // Replace, not overwrite in place: a running copy keeps its own inode.
-    let _old = std::fs::remove_file(&exe);
-    std::fs::copy(&binary, &exe).map_err(|e| format!("copy to {}: {e}", exe.display()))?;
-    let plist = app.join("Contents").join("Info.plist");
-    std::fs::write(&plist, info_plist()).map_err(|e| format!("{}: {e}", plist.display()))?;
+    crate::bundle::assemble(root, &app)?;
     Ok(app)
 }
 
@@ -316,18 +262,26 @@ impl BenchWorld {
         if !name.starts_with("bench-") {
             return Err(format!("{name}: a bench world's name starts with `bench-`"));
         }
+        let world = BenchWorld::named(home, name)?;
+        if world.profile.exists() {
+            return Err(format!(
+                "{} exists already; the bench wants a fresh world",
+                world.profile.display()
+            ));
+        }
+        Ok(world)
+    }
+
+    /// The test world `name` under `home` and where its folders are, whatever is on disk there
+    /// (`fresh_named` adds the checks of a world made for one run; `cargo xtask bundle --smoke`
+    /// reuses one name and clears what an interrupted run left).
+    pub fn named(home: &Path, name: &str) -> Result<BenchWorld, String> {
         let name = name.to_owned();
         let world = World::parse(&name).map_err(|e| format!("world {name}: {e}"))?;
         if !world.is_test() {
             return Err(format!("{name} is not a test world"));
         }
         let profile = emblem_store::profile_dir(home, &world);
-        if profile.exists() {
-            return Err(format!(
-                "{} exists already; the bench wants a fresh world",
-                profile.display()
-            ));
-        }
         let socket = emblem_store::script_socket_path(&profile, &world, &std::env::temp_dir())
             .ok_or_else(|| format!("no socket path fits for {}", profile.display()))?;
         let webkit_store = home
@@ -637,29 +591,6 @@ pub fn life_of(probe: &Value, id: u64) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn bundle_info_plist_has_id() {
-        let plist = info_plist();
-        for (key, value) in [
-            ("CFBundleIdentifier", "<string>app.emblem.Emblem</string>"),
-            ("CFBundleExecutable", "<string>emblem</string>"),
-            ("CFBundleName", "<string>Emblem</string>"),
-            ("LSMinimumSystemVersion", "<string>14.0</string>"),
-            ("NSHighResolutionCapable", "<true/>"),
-            ("NSAllowsArbitraryLoadsInWebContent", "<true/>"),
-        ] {
-            let at = plist
-                .find(&format!("<key>{key}</key>"))
-                .unwrap_or_else(|| panic!("{key}"));
-            let next = plist[at..].lines().nth(1).unwrap().trim();
-            assert_eq!(next, value, "{key}");
-        }
-        // Web content only: the app-wide switch is not set.
-        assert!(!plist.contains("<key>NSAllowsArbitraryLoads</key>"));
-        assert!(plist.starts_with("<?xml"));
-        assert!(plist.trim_end().ends_with("</plist>"));
-    }
 
     #[test]
     fn uuid_matches_the_web_engine() {

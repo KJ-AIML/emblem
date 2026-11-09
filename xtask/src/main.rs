@@ -12,6 +12,14 @@
 //!   cargo xtask bench <demo-local | demo> [options]
 //!       the memory bench (`bench`): the P2 memory demo on local fixtures (`demo-local`, an
 //!       automated test) or on 50 real sites against Safari and Search (`demo`, manual).
+//!   cargo xtask bundle [--identity NAME] [--out DIR] [--smoke]
+//!       the installable `dist/Emblem.app` (`bundle`): release build of `-p emblem` only, the
+//!       icon, Info.plist, a code signature (ad-hoc, or the owner's identity), a size check
+//!       against the 20 MB budget, and with `--smoke` a launch in a test world.
+//!   cargo xtask sign-setup
+//!       prints the owner's steps to make a local code-signing identity (`sign_setup`).
+//!   cargo xtask icon
+//!       redraws the placeholder icon and rebuilds `assets/Emblem.icns` (`icon`).
 //!   cargo xtask help
 //!
 //! `xtask/**` is a gate file: never edit it to make a change pass.
@@ -20,11 +28,16 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 mod bench;
+mod bundle;
 mod commands_complete;
+mod icon;
 mod layers;
 mod lex;
 mod never_abort;
 mod purity;
+mod sign_setup;
+#[cfg(test)]
+mod testdir;
 mod unsafe_gate;
 mod verify;
 
@@ -37,6 +50,10 @@ commands:
   verify [--only <gate>]   run the gates: layers, never-abort, purity, unsafe, tests,
                            commands-complete
   bench <demo-local|demo>  the memory bench (`cargo xtask bench help`)
+  bundle [--identity NAME] [--out DIR] [--smoke]
+                           build, sign and size-check dist/Emblem.app (`cargo xtask bundle --help`)
+  sign-setup               print the steps to make a local code-signing identity
+  icon                     redraw the placeholder icon and rebuild assets/Emblem.icns
   help                     print this text
 
 exit status: 0 all gates pass, 1 a gate failed, 2 bad usage.";
@@ -313,6 +330,12 @@ fn main() -> ExitCode {
         }
         Some("verify") => run_verify(&repo_root(), args.get(1..).unwrap_or_default()),
         Some("bench") => bench::run(&repo_root(), args.get(1..).unwrap_or_default()),
+        Some("bundle") => bundle::run(&repo_root(), args.get(1..).unwrap_or_default()),
+        Some("sign-setup") => {
+            sign_setup::run();
+            ExitCode::SUCCESS
+        }
+        Some("icon") => icon::run(&repo_root(), args.get(1..).unwrap_or_default()),
         Some(other) => {
             eprintln!("xtask: unknown command `{other}`\n\n{USAGE}");
             ExitCode::from(2)

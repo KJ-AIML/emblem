@@ -6200,6 +6200,7 @@ dependencies = [
  "emblem-primitives",
  "emblem-store",
  "emblem-sys-mac",
+ "image",
  "schemars",
  "serde",
  "serde_json",

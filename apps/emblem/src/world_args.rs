@@ -131,6 +131,36 @@ mod tests {
         )));
     }
 
+    /// The installable bundle (`cargo xtask bundle` writes `dist/Emblem.app`, copied to
+    /// `/Applications`) runs the real profile when no `--world` is given; the throwaway bundle
+    /// the bench writes under `target/` never does.
+    #[test]
+    fn installed_bundle_resolves_the_real_world() {
+        for exe in [
+            "/Applications/Emblem.app/Contents/MacOS/emblem",
+            "/Users/me/src/emblem/dist/Emblem.app/Contents/MacOS/emblem",
+        ] {
+            assert_eq!(world_of(false, exe), World::Real, "{exe}");
+        }
+        assert_eq!(
+            world_of(
+                false,
+                "/Users/me/src/emblem/target/bench/Emblem.app/Contents/MacOS/emblem"
+            ),
+            World::parse("dev").unwrap()
+        );
+        // Named, the same bundle is a test world (what `cargo xtask bundle --smoke` runs).
+        let named = parse(
+            ["--world".to_owned(), "bundle-smoke".to_owned()],
+            false,
+            Some(Path::new(
+                "/Users/me/src/emblem/dist/Emblem.app/Contents/MacOS/emblem",
+            )),
+        )
+        .unwrap();
+        assert_eq!(named.world, World::parse("bundle-smoke").unwrap());
+    }
+
     #[test]
     fn world_args_parse() {
         // `--world t1`, in either build.

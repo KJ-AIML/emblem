@@ -2,6 +2,9 @@
 /target
 spikes/*/target
 
+# `cargo xtask bundle` output (the installable Emblem.app)
+/dist
+
 # Coverage / profiling output
 *.profraw
 
