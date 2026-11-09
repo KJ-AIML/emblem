@@ -23,12 +23,14 @@
 //! - `download`: downloads (`download.pause`, `resume`, `cancel`, `reveal`, `remove`, `clear`,
 //!   UI only; `download.startForTest`, test worlds), and what the web engine reports of them;
 //! - `history`: the history page (`history.search`, `remove`, `clear`, UI only; clearing is erased
-//!   and compacted on disk);
+//!   and compacted on disk; `history.clearForTest`, test worlds, is `history.clear` for the bench);
 //! - `bookmark`: the person's bookmarks (`bookmark.add`, `move`, `rename`, `remove`, `newFolder`,
-//!   `import`, `export`, UI only; the app does the file pickers);
+//!   `import`, `export`, UI only; the app does the file pickers; `bookmark.addForTest`, test
+//!   worlds, is `bookmark.add` for the bench);
 //! - `settings`: the Settings page's one command (`settings.set {key, value}`, UI only; it checks
 //!   the value against the field's kind in the blueprint's schema, refuses a change that would
-//!   break a safety rule, and saves the whole settings);
+//!   break a safety rule, and saves the whole settings; `settings.setForTest`, test worlds, is the
+//!   same for the bench: a script on a real world still cannot change a setting);
 //! - `internal`: the internal pages (`page.open`, UI only: `emblem://history`, `bookmarks`,
 //!   `downloads`, `settings`), tabs the window draws with `Life::Internal` and no web view.
 //!

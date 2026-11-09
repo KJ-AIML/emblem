@@ -4570,6 +4570,51 @@ fn settings_set_for_test_is_test_world_only() -> Res<()> {
     Ok(())
 }
 
+/// Every command whose id ends in `ForTest` is refused in a real world by its own `available`, so
+/// a future one written without `test_world_only` fails here, not in someone's real profile.
+#[test]
+fn every_for_test_command_is_refused_in_a_real_world() -> Res<()> {
+    let registry = Registry::build(cmds::all())?;
+    let real = BrowserState::default();
+    assert!(!real.world_is_test);
+    let test = BrowserState {
+        world_is_test: true,
+        kill_for_test: true,
+        ..BrowserState::default()
+    };
+    let mut seen = Vec::new();
+    for spec in registry.iter().filter(|s| s.id().ends_with("ForTest")) {
+        let id = spec.id();
+        assert!(
+            spec.is_available(&real).is_err(),
+            "{id} is available in a real world"
+        );
+        assert!(
+            spec.is_available(&test).is_ok(),
+            "{id} is not available in a test world"
+        );
+        seen.push(id);
+    }
+    // Not vacuous: the nine there are today.
+    assert!(seen.len() >= 9, "{seen:?}");
+    for id in [
+        "bookmark.addForTest",
+        "history.clearForTest",
+        "settings.setForTest",
+    ] {
+        assert!(seen.contains(&id), "{id} not among {seen:?}");
+    }
+    // None is on the window's surface.
+    for spec in registry.iter().filter(|s| s.id().ends_with("ForTest")) {
+        assert!(
+            !spec.surfaces().contains(Surface::Ui),
+            "{} is on the window's surface",
+            spec.id()
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn page_opened_tab_closes_itself() -> Res<()> {
     let mut w = World::new()?;

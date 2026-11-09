@@ -68,9 +68,10 @@ usage: cargo xtask bench <demo-local | demo | footprint | daily> [options]
       window and scrolls a page on the first run, with screenshots in target/bench/.
   daily [--no-build] [--keep-world]
       the P3a acceptance run: nine checks (pop-ups, download, dialog, find, bookmark, history,
-      settings across a relaunch, icon, and demo-local re-run against P2's numbers) through the
-      script socket on a fresh test world; writes target/bench/daily.json. Exit 0 when every
-      check passes, 1 otherwise.
+      settings across a relaunch, icon, and demo-local run three times against P2's numbers)
+      through the script socket on a fresh test world; writes target/bench/daily.json. Exit 0
+      when every check passes, 1 otherwise. --keep-world keeps daily's own world only: the three
+      demo-local runs of check 9 always remove theirs.
 
 All need a logged-in GUI session. They use fresh test worlds `bench-<pid>[-N]` and remove them
 at the end, and stop the app they launched. Ctrl-C skips that cleanup: the app keeps running and

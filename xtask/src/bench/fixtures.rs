@@ -505,22 +505,34 @@ mod tests {
         assert!(no_longer_answers(port));
     }
 
+    /// How long a stopped server's port gets to answer: a server that is gone answers nothing, so
+    /// this only bounds the wait for a listener nobody serves.
+    const STOPPED_WAIT: Duration = Duration::from_millis(400);
+    /// How long a live server gets to answer in the positive control. An answer arrives as soon
+    /// as it is written (the read returns then), so this is only the room a loaded machine needs.
+    const LIVE_WAIT: Duration = Duration::from_secs(10);
+
+    /// Does `port` answer a request within `wait`? A connection that is refused, reset, or that
+    /// stays silent does not; HTTP bytes back do.
+    fn answers_within(port: u16, wait: Duration) -> bool {
+        let Ok(mut s) = TcpStream::connect((Ipv4Addr::LOCALHOST, port)) else {
+            return false;
+        };
+        let _timeout = s.set_read_timeout(Some(wait));
+        if write!(s, "GET {PAGE_A} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").is_err() {
+            return false;
+        }
+        let mut head = [0_u8; 8];
+        matches!(s.read(&mut head), Ok(n) if n > 0)
+    }
+
     /// Does nothing answer a request on `port`? A refused connection is the usual proof, but not
     /// the only one: a child process that another test spawned while the server was binding can
     /// hold a copy of the listening socket (macOS std sets close-on-exec after `socket()`, not
     /// with it), and the kernel then completes connections nobody accepts. So a connection that is
     /// made is asked something, and what counts is that no HTTP answer comes back.
     fn no_longer_answers(port: u16) -> bool {
-        let Ok(mut s) = TcpStream::connect((Ipv4Addr::LOCALHOST, port)) else {
-            return true;
-        };
-        let _timeout = s.set_read_timeout(Some(Duration::from_millis(400)));
-        if write!(s, "GET {PAGE_A} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").is_err() {
-            return true;
-        }
-        let mut head = [0_u8; 8];
-        // An error (reset, timeout) or an end of stream is no answer; bytes are.
-        !matches!(s.read(&mut head), Ok(n) if n > 0)
+        !answers_within(port, STOPPED_WAIT)
     }
 
     /// `no_longer_answers` tells a server that answers from one that does not, and from a
@@ -530,7 +542,8 @@ mod tests {
     fn a_port_that_answers_is_told_from_one_that_does_not() {
         let server = Server::start().unwrap();
         let port = server.port();
-        assert!(!no_longer_answers(port));
+        // The positive control waits long: a slow answer under load is still an answer.
+        assert!(answers_within(port, LIVE_WAIT));
         drop(server);
         // A listener that takes connections into its backlog and never serves them: they connect,
         // nothing answers. (A port with no listener at all is the refused connection above.)

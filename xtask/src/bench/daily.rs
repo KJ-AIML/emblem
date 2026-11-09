@@ -6,7 +6,8 @@
 //! the fixture server (`fixtures`) serves every page on loopback, and the world is removed at the
 //! end by `BenchWorld::remove` whether the checks passed or not. Checks 1 to 8 run in order against
 //! one app, which is then quit and launched again on the same world (checks 6 and 7 need a
-//! relaunch), and check 9 runs `demo-local` three times afterwards.
+//! relaunch), and check 9 runs `demo-local` three times afterwards (`--keep-world` keeps only this
+//! run's world: the three runs share one name, so they never keep theirs).
 //!
 //! The checks, and what makes each of them fail:
 //! 1. **pop-ups.** A page with a `target=_blank` link is sent to `#go-N` and clicks its own link.
@@ -37,9 +38,15 @@
 //!    nor the article (visited earlier) is offered after the clear, after a relaunch, or found in the
 //!    store read from disk. *Fails* if the visit is not offered, the clear is refused, or a page
 //!    comes back.
-//! 7. **settings.** `settings.setForTest` of the search engine, the app quit and launched again on
-//!    the same world; the store holds the new engine after the quit and again after the relaunch.
-//!    *Fails* if the set is refused or the store does not hold it.
+//! 7. **settings.** `settings.setForTest` of the search engine, the app quit (the store holds the new
+//!    engine: the write was durable) and launched again on the same world. The relaunched app is
+//!    then asked for a second, harmless setting (`keep_awake_hosts`) and quit again. The store must
+//!    hold that second setting (the write was not withheld, as a read-only kind's would be) and the
+//!    new engine still: the settings document is rewritten whole from the app's memory, so the engine
+//!    can only still be there if the relaunched app loaded what was stored. (A read of a store that
+//!    the relaunched app wrote nothing to would show the same bytes whether it loaded them or not.)
+//!    *Fails* if either set is refused, the first write is not in the store, the second never
+//!    arrives, or the engine is back to the default.
 //! 8. **icon.** A page on the fixture site that declares no icon has none (`icon: false`); the user
 //!    tab then loads the article, which declares `/icon.png`, the app fetches it and the tab has an
 //!    icon (`icon: true`). *Fails* if the control already has an icon, the icon is never requested,
@@ -181,9 +188,11 @@ pub struct FindAnswer {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Disk {
-    /// `"after the first quit"`, `"after the relaunch"`.
+    /// `"after the first quit"`, `"after the relaunch and its own write"`.
     pub when: String,
     pub search_engine: String,
+    /// The hosts of `keep_awake_hosts` (check 7's second setting).
+    pub keep_awake_hosts: Vec<String>,
     pub history_pages: Vec<String>,
     pub bookmarks: Vec<String>,
 }
@@ -613,7 +622,9 @@ pub fn judge_demo_local(runs: &[demo_local::Report]) -> Verdict {
             shown(&c.median)
         ));
         if !c.ok {
-            problems.push(if c.rule == "budget" {
+            problems.push(if c.median.is_none() {
+                format!("{} not read in every run", c.name)
+            } else if c.rule == "budget" {
                 format!("{} over its budget {}", c.name, c.limit)
             } else {
                 format!("{} median past P2 + {REGRESSION_LIMIT_PERCENT} %", c.name)
@@ -687,17 +698,24 @@ fn read_disk(world: &BenchWorld, when: &str) -> Result<Disk, String> {
     let bookmarks = store
         .load_bookmarks(&WallClock)
         .map_err(|e| format!("bookmarks: {e}"))?;
-    let engine = serde_json::to_value(&settings)
-        .ok()
-        .and_then(|v| {
-            v.get("search_engine")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
+    let json = serde_json::to_value(&settings).unwrap_or(Value::Null);
+    let engine = json
+        .get("search_engine")
+        .and_then(Value::as_str)
+        .map_or_else(|| "?".to_owned(), str::to_owned);
+    let awake = json
+        .get("keep_awake_hosts")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|h| h.as_str().map(str::to_owned))
+                .collect()
         })
-        .unwrap_or_else(|| "?".to_owned());
+        .unwrap_or_default();
     Ok(Disk {
         when: when.to_owned(),
         search_engine: engine,
+        keep_awake_hosts: awake,
         history_pages: history.entries.keys().cloned().collect(),
         bookmarks: bookmarks
             .links()
@@ -1196,34 +1214,91 @@ fn judge_history(
     }
 }
 
-/// Check 7's verdict: the set was accepted, and the store holds the engine after the first quit and
-/// again after the relaunch.
-fn judge_settings(set: &Result<Value, String>, disks: &[Disk], want: &str) -> (bool, String) {
-    let held: Vec<String> = disks
-        .iter()
-        .map(|d| format!("{}: {}", d.when, d.search_engine))
-        .collect();
-    match set {
-        Err(e) => (
-            false,
-            format!(
-                "{}; the store held ({}) -- the default is untouched",
-                failed(SETTINGS_SET, e),
-                held.join(", ")
-            ),
-        ),
-        Ok(_) => (
-            disks.len() == 2 && disks.iter().all(|d| d.search_engine == want),
-            format!(
-                "{SETTINGS_SET} search_engine={want}; the store held ({}), want `{want}` both times",
-                held.join(", ")
-            ),
-        ),
+/// Check 7's verdict. `set` is the first `settings.setForTest` (the search engine), `again` the one
+/// the relaunched app was asked for (`SECOND_SETTING`; `None`: the relaunch did not happen), and
+/// `disks` what the store held after the first quit and after the relaunch and that second write.
+///
+/// What it proves: the store holds `want` after the first quit (the write was durable); the second
+/// write, by the relaunched app, is in the store (it was not withheld, as a read-only kind's would
+/// be); and that write still has `want` in it. The settings document is rewritten whole from the
+/// app's memory, so `want` can only still be there if the relaunched app loaded it at start.
+/// (A store read after a relaunch that wrote nothing would show the same bytes whether the app
+/// loaded them or not.)
+fn judge_settings(
+    set: &Result<Value, String>,
+    again: Option<&Result<Value, String>>,
+    disks: &[Disk],
+    want: &str,
+) -> (bool, String) {
+    let host = SECOND_SETTING.1;
+    let shown = |d: &Disk| {
+        format!(
+            "{}: search_engine {}, keep_awake_hosts {:?}",
+            d.when, d.search_engine, d.keep_awake_hosts
+        )
+    };
+    let held = disks.iter().map(shown).collect::<Vec<_>>().join("; ");
+    let mut problems: Vec<String> = Vec::new();
+    if let Err(e) = set {
+        problems.push(failed(SETTINGS_SET, e));
     }
+    match again {
+        None => problems.push("the relaunched app was not asked for a second setting".to_owned()),
+        Some(Err(e)) => problems.push(format!("the second setting: {}", failed(SETTINGS_SET, e))),
+        Some(Ok(_)) => {}
+    }
+    match disks {
+        [first, last] => {
+            if first.search_engine != want {
+                problems.push(format!(
+                    "the store held `{}` after the first quit, not `{want}`",
+                    first.search_engine
+                ));
+            }
+            if first.keep_awake_hosts.iter().any(|h| h == host) {
+                problems
+                    .push("the second setting was in the store before it was written".to_owned());
+            }
+            if !last.keep_awake_hosts.iter().any(|h| h == host) {
+                problems.push(format!(
+                    "the relaunched app's write of `{host}` never reached the store (withheld?)"
+                ));
+            }
+            if last.search_engine != want {
+                problems.push(format!(
+                    "after the relaunched app's own write the store held `{}`, not `{want}`: it did \
+                     not load what was stored",
+                    last.search_engine
+                ));
+            }
+        }
+        other => problems.push(format!("{} store read(s), want 2", other.len())),
+    }
+    let verdict = if problems.is_empty() {
+        String::new()
+    } else {
+        format!(" -- PROBLEMS: {}", problems.join("; "))
+    };
+    (
+        problems.is_empty(),
+        format!(
+            "{SETTINGS_SET} search_engine={want}, quit, relaunch; the relaunched app was then asked \
+             for {}={host:?}, which it writes into the store as the whole settings document from \
+             its memory; the store held [{held}]. Proves: the first write was durable, the \
+             relaunched app's own write was not withheld, and it still had `{want}`, so it loaded \
+             what was stored{verdict}",
+            SECOND_SETTING.0
+        ),
+    )
 }
 
 /// The key and value check 7 sets: a picker's value that is not the default.
 const SETTING: (&str, &str) = ("search_engine", "kagi");
+
+/// The harmless second setting the relaunched app is asked for: a host set no page or window
+/// reads, so changing it shows nothing. Its write proves the app can write, and carries the whole
+/// settings document.
+const SECOND_SETTING: (&str, &str) = ("keep_awake_hosts", "daily.example");
 
 /// Quits the app (after the writer's debounce) and reads the store. The file's lock goes a moment
 /// after the process does (a read straight after the exit is refused as `already open`), so a
@@ -1281,7 +1356,8 @@ fn daily_world(
         numbers: Numbers::default(),
     };
 
-    // 8 first: its control needs the fixture site to have no icon yet.
+    // 8 first: the article is the user tab's first page, before anything else touched its site (the
+    // control is on a site of its own, `control.localhost`).
     record(report, 8, env.icon_check());
     record(report, 1, env.popups_check());
     record(report, 2, env.download_check());
@@ -1298,6 +1374,7 @@ fn daily_world(
     // The relaunch: quit, read the disk, start the same world again.
     let mut disks = Vec::new();
     let mut after_reload = None;
+    let mut second_setting = None;
     let mut relaunch_error = None;
     match quit_and_read(&mut live, &world, "after the first quit") {
         Ok(d) => disks.push(d),
@@ -1313,7 +1390,13 @@ fn daily_world(
                     Ok(left) => after_reload = Some(left),
                     Err(e) => relaunch_error = Some(e),
                 }
-                match quit_and_read(&mut live, &world, "after the relaunch") {
+                // The relaunched app writes a setting of its own: its settings document comes from
+                // its memory, which is what check 7 reads back.
+                second_setting = Some(env.call(
+                    SETTINGS_SET,
+                    json!({ "key": SECOND_SETTING.0, "value": [SECOND_SETTING.1] }),
+                ));
+                match quit_and_read(&mut live, &world, "after the relaunch and its own write") {
                     Ok(d) => disks.push(d),
                     Err(e) => relaunch_error = Some(e),
                 }
@@ -1333,15 +1416,16 @@ fn daily_world(
         }
         Err(e) => report.check(6, false, format!("error: {e}")),
     }
-    let (ok, detail) = judge_settings(&setting, &disks, SETTING.1);
+    let (ok, detail) = judge_settings(&setting, second_setting.as_ref(), &disks, SETTING.1);
     let detail = relaunch_error
         .as_ref()
         .map_or(detail.clone(), |e| format!("{detail}; relaunch: {e}"));
     report.check(7, ok && relaunch_error.is_none(), detail);
     report.notes.push(
-        "check 7 reads the engine from the store after the quit and again after the relaunch: a \
-         script cannot see a setting, and a search through `field.submit` would make the page load \
-         the engine's real site"
+        "check 7 reads the settings from the store, not from the app: a script cannot see a \
+         setting, and a search through `field.submit` would make the page load the engine's real \
+         site. The relaunched app writes a second setting first, so the store shows what it held \
+         in memory"
             .to_owned(),
     );
     report.numbers = Numbers {
@@ -1361,11 +1445,21 @@ fn record(report: &mut Report, id: u8, result: Result<(bool, String), String>) {
     }
 }
 
+/// The options of check 9's `demo-local` runs. The release build and the bundle are this run's
+/// already (`no_build`). `--keep-world` is for `daily`'s own world only: the three runs share the
+/// name `bench-<pid>`, so the first one keeping its folder would make `BenchWorld::fresh` refuse
+/// the second and the third.
+fn demo_local_options(opts: &Options) -> Options {
+    Options {
+        no_build: true,
+        keep_world: false,
+        ..opts.clone()
+    }
+}
+
 /// Check 9: `demo-local`, `DEMO_LOCAL_RUNS` times, each in its own world, after this one is gone.
 fn demo_local_check(root: &Path, opts: &Options, report: &mut Report) {
-    let mut options = opts.clone();
-    // The release build and the bundle are this run's already.
-    options.no_build = true;
+    let options = demo_local_options(opts);
     let runs: Vec<demo_local::Report> = (0..DEMO_LOCAL_RUNS)
         .map(|_| demo_local::run_and_save(root, &options))
         .collect();
@@ -1709,6 +1803,7 @@ mod tests {
         Disk {
             when: "after the relaunch".to_owned(),
             search_engine: engine.to_owned(),
+            keep_awake_hosts: Vec::new(),
             history_pages: pages.iter().map(|p| (*p).to_owned()).collect(),
             bookmarks: Vec::new(),
         }
@@ -1755,27 +1850,77 @@ mod tests {
         );
     }
 
-    #[test]
-    fn settings_pass_only_when_the_store_holds_the_engine_twice() {
-        let kagi = |when: &str| Disk {
+    /// What the store held: the engine, and the second setting if it is written.
+    fn held(when: &str, engine: &str, awake: &[&str]) -> Disk {
+        Disk {
             when: when.to_owned(),
-            search_engine: "kagi".to_owned(),
+            search_engine: engine.to_owned(),
+            keep_awake_hosts: awake.iter().map(|h| (*h).to_owned()).collect(),
             ..Disk::default()
-        };
-        let both = [kagi("after the first quit"), kagi("after the relaunch")];
-        assert!(judge_settings(&Ok(json!(null)), &both, "kagi").0);
-        // The default came back after the relaunch.
-        let lost = [kagi("after the first quit"), disk("duckduckgo", &[])];
-        assert!(!judge_settings(&Ok(json!(null)), &lost, "kagi").0);
-        // The relaunch never read the store.
-        assert!(!judge_settings(&Ok(json!(null)), &both[..1], "kagi").0);
-        // The set was refused: it fails, whatever the store holds.
-        let (pass, why) = judge_settings(
-            &Err("settings.setForTest: bad-params: no".to_owned()),
-            &both,
-            "kagi",
+        }
+    }
+
+    #[test]
+    fn settings_pass_only_when_the_relaunched_apps_own_write_still_holds_the_engine() {
+        let set = Ok(json!(null));
+        let again = Ok(json!(null));
+        let host = SECOND_SETTING.1;
+        let first = held("after the first quit", "kagi", &[]);
+        let good = [
+            first.clone(),
+            held("after the relaunch and its own write", "kagi", &[host]),
+        ];
+        assert!(judge_settings(&set, Some(&again), &good, "kagi").0);
+        // The relaunched app wrote, and its document is back to the default: it did not load
+        // what was stored (or its load failed).
+        let reverted = [
+            first.clone(),
+            held(
+                "after the relaunch and its own write",
+                "duckduckgo",
+                &[host],
+            ),
+        ];
+        let (pass, why) = judge_settings(&set, Some(&again), &reverted, "kagi");
+        assert!(
+            !pass && why.contains("did not load what was stored"),
+            "{why}"
         );
+        // Its write never reached the store (a read-only kind withholds it): the same bytes as
+        // after the first quit would pass a bare read-back, and must not pass here.
+        let withheld = [
+            first.clone(),
+            held("after the relaunch and its own write", "kagi", &[]),
+        ];
+        let (pass, why) = judge_settings(&set, Some(&again), &withheld, "kagi");
+        assert!(!pass && why.contains("never reached the store"), "{why}");
+        // The first write was not durable.
+        let lost = [
+            held("after the first quit", "duckduckgo", &[]),
+            held("after the relaunch and its own write", "kagi", &[host]),
+        ];
+        assert!(!judge_settings(&set, Some(&again), &lost, "kagi").0);
+        // The second setting was in the store before the app wrote it: no control.
+        let early = [
+            held("after the first quit", "kagi", &[host]),
+            held("after the relaunch and its own write", "kagi", &[host]),
+        ];
+        assert!(!judge_settings(&set, Some(&again), &early, "kagi").0);
+        // The relaunch never happened, or a store read is missing.
+        assert!(!judge_settings(&set, None, &good[..1], "kagi").0);
+        assert!(!judge_settings(&set, Some(&again), &good[..1], "kagi").0);
+        // Either set refused: it fails, with the engine's word for it.
+        let refused = Err("settings.setForTest: bad-params: no".to_owned());
+        let (pass, why) = judge_settings(&refused, Some(&again), &good, "kagi");
         assert!(!pass && why.contains("settings.setForTest failed"), "{why}");
+        let (pass, why) = judge_settings(&set, Some(&refused), &good, "kagi");
+        assert!(!pass && why.contains("the second setting"), "{why}");
+        // What it says it proves.
+        let (_, why) = judge_settings(&set, Some(&again), &good, "kagi");
+        assert!(
+            why.contains("not withheld") && why.contains("loaded"),
+            "{why}"
+        );
     }
 
     /// A `demo-local` run: checks 2 and 7 over budget (as since P2), the rest passing, with these
@@ -1921,15 +2066,31 @@ mod tests {
     }
 
     #[test]
+    fn check_nine_runs_demo_local_without_building_and_never_keeping_its_world() {
+        let kept = Options::parse(&["--keep-world".to_owned()]).unwrap();
+        assert!(kept.keep_world && !kept.no_build);
+        let o = demo_local_options(&kept);
+        assert!(!o.keep_world && o.no_build);
+        // Nothing else of `daily`'s options is changed.
+        assert_eq!(
+            (o.idle_secs, o.runs, o.smoke),
+            (kept.idle_secs, kept.runs, kept.smoke)
+        );
+        let plain = demo_local_options(&Options::parse(&[]).unwrap());
+        assert!(!plain.keep_world && plain.no_build);
+    }
+
+    #[test]
     fn a_number_a_run_did_not_read_has_no_median_and_fails() {
         let mut rs = runs([LIKE_P2; 3]);
         rs[1].numbers.own_mb = None;
         let v = judge_demo_local(&rs);
         assert!(
-            !v.ok && v.detail.contains("own_mb median past P2"),
+            !v.ok && v.detail.contains("own_mb not read in every run"),
             "{}",
             v.detail
         );
+        assert!(!v.detail.contains("own_mb median past"), "{}", v.detail);
         assert_eq!(v.compared[1].median, None);
         assert_eq!(v.compared[1].runs, [Some(75.9), None, Some(75.9)]);
     }
