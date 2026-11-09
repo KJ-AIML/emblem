@@ -11,10 +11,15 @@
 //! - What a UI command's answer says is a pure function of the command id and what it returned
 //!   (`for_result`): a success that deserves a word (`bookmark.add`, `bookmark.import`) and every
 //!   error, by `ErrorCode` (`generic`), with a few commands whose own messages are short reasons
-//!   written for a person (`bookmark.*`: see `emblem_engine::cmds`) put in their own sentence.
+//!   written for a person (`bookmark.*`, `settings.set`: see `emblem_engine::cmds`) put in their
+//!   own sentence.
 //!   Only commands the window ran get one (`Browser::ui`): never an internal, script or timer
 //!   command. Two queries that run on every keystroke (`field.suggest`, `history.search`) never
 //!   say anything.
+//! - When a record is dropped because its kind is read-only, `withheld` says "Changes to your
+//!   <bookmarks/tabs/settings> aren't being saved this session." once per kind per run (`AppHost`
+//!   signals it, `Browser` shows it), and it wins over the command's own notice for that call: a
+//!   "Bookmarked" must not be shown over a write that was dropped.
 //! - At launch, `startup` words what could not be read (the saved tabs, settings or bookmarks:
 //!   their kind is read-only for the run, so nothing of them is saved) and what was repaired or set
 //!   aside (the bookmarks, with a copy of the original kept).
@@ -118,6 +123,8 @@ pub fn error_text(command: &str, code: ErrorCode, message: &str) -> Option<Strin
         id if id.starts_with("bookmark.") && id != "bookmark.import" => {
             format!("Can't change your bookmarks: {}.", reason(message))
         }
+        // `settings.set`'s messages are short reasons written for a person too.
+        "settings.set" => format!("Can't change that setting: {}.", reason(message)),
         _ => generic(code).to_owned(),
     })
 }
@@ -142,6 +149,31 @@ pub fn for_result(command: &str, result: &Result<Value, EngineError>) -> Option<
     }
 }
 
+/// What is said when a record is dropped for the first time in a run: `kinds` are the read-only
+/// kinds it was the first of. `None` for none.
+pub fn withheld(kinds: &[RecordKind]) -> Option<Notice> {
+    let mut sorted = kinds.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let words: Vec<&str> = sorted.into_iter().map(kind_word).collect();
+    (!words.is_empty()).then(|| {
+        Notice::problem(format!(
+            "Changes to your {} aren't being saved this session.",
+            list(&words)
+        ))
+        .held_for(STARTUP_HOLD)
+    })
+}
+
+/// What a kind of saved record is called to a person.
+fn kind_word(kind: RecordKind) -> &'static str {
+    match kind {
+        RecordKind::Session => "tabs",
+        RecordKind::Settings => "settings",
+        RecordKind::Bookmarks => "bookmarks",
+    }
+}
+
 /// "tabs", "tabs and settings", "tabs, settings and bookmarks".
 fn list(words: &[&str]) -> String {
     match words {
@@ -154,16 +186,8 @@ fn list(words: &[&str]) -> String {
 /// What is said at launch: the kinds that could not be read (read-only for the run), and what the
 /// bookmarks' reader did. `None` when everything read as it was.
 pub fn startup(read_only: &BTreeSet<RecordKind>, bookmarks: BookmarksOutcome) -> Option<Notice> {
-    let mut words = Vec::new();
-    for (kind, word) in [
-        (RecordKind::Session, "tabs"),
-        (RecordKind::Settings, "settings"),
-        (RecordKind::Bookmarks, "bookmarks"),
-    ] {
-        if read_only.contains(&kind) {
-            words.push(word);
-        }
-    }
+    // `RecordKind` is ordered tabs, settings, bookmarks: the order the sentence lists them in.
+    let words: Vec<&str> = read_only.iter().copied().map(kind_word).collect();
     let mut parts = Vec::new();
     if !words.is_empty() {
         parts.push(format!(
@@ -238,6 +262,53 @@ pub fn bar(notice: &Notice, theme: Theme, browser: &Entity<Browser>) -> AnyEleme
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_withheld_record_says_changes_are_not_saved() {
+        let said = withheld(&[RecordKind::Bookmarks]).unwrap();
+        assert_eq!(
+            said.text,
+            "Changes to your bookmarks aren't being saved this session."
+        );
+        assert_eq!(said.kind, NoticeKind::Problem);
+        // It stays long enough to be read: it says the session's work is not kept.
+        assert_eq!(said.hold, STARTUP_HOLD);
+        assert_eq!(
+            withheld(&[RecordKind::Session]).unwrap().text,
+            "Changes to your tabs aren't being saved this session."
+        );
+        assert_eq!(
+            withheld(&[RecordKind::Settings]).unwrap().text,
+            "Changes to your settings aren't being saved this session."
+        );
+        // Several at once make one sentence, in the order of the launch notice.
+        assert_eq!(
+            withheld(&[RecordKind::Bookmarks, RecordKind::Session])
+                .unwrap()
+                .text,
+            "Changes to your tabs and bookmarks aren't being saved this session."
+        );
+        assert_eq!(withheld(&[]), None);
+    }
+
+    #[test]
+    fn a_failed_settings_change_says_why_in_a_sentence() {
+        let said = for_result(
+            "settings.set",
+            &err(
+                ErrorCode::BadParams,
+                "the low-memory wait (30 minutes) can't be longer than the normal wait (15 minutes)",
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            said.text,
+            "Can't change that setting: the low-memory wait (30 minutes) can't be longer than the normal wait (15 minutes)."
+        );
+        assert_eq!(said.kind, NoticeKind::Problem);
+        // A success has nothing to add: the control shows it.
+        assert_eq!(for_result("settings.set", &Ok(json!(null))), None);
+    }
 
     fn err(code: ErrorCode, message: &str) -> Result<Value, EngineError> {
         Err(EngineError::new(code, message))

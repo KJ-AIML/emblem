@@ -2,6 +2,7 @@
 //! (ADR-001 F11), so a setting cannot exist without a switch.
 
 use crate::Flags;
+use crate::fields::{FieldKind, FieldMeta, Section};
 use schemars::JsonSchema;
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{IgnoredAny, MapAccess, Visitor};
@@ -105,6 +106,109 @@ impl Default for Settings {
             popup_sites: BTreeSet::new(),
             flags: Flags::default(),
         }
+    }
+}
+
+impl Settings {
+    /// What the Settings page shows of each setting, in the page's order. `flags` is not listed:
+    /// its entries are `Flags::fields()`. Tests tie the list to the struct.
+    pub fn fields() -> &'static [FieldMeta] {
+        const ONE_MINUTE: u64 = 60_000;
+        const ONE_HOUR: u64 = 60 * ONE_MINUTE;
+        const FIELDS: &[FieldMeta] = &[
+            FieldMeta::new(
+                "tabs_position",
+                Section::Tabs,
+                "Tab strip position",
+                "Where the tabs sit: along the top of the window or down its left side.",
+                FieldKind::Choice(&[("top", "Top"), ("left", "Left")]),
+            ),
+            FieldMeta::new(
+                "sleep_after_ms",
+                Section::Tabs,
+                "Put unused tabs to sleep after",
+                "A tab in the background gives its memory back after this long unused, and reloads when you return to it.",
+                FieldKind::Duration {
+                    min_ms: ONE_MINUTE,
+                    max_ms: 24 * ONE_HOUR,
+                    step_ms: 5 * ONE_MINUTE,
+                },
+            ),
+            FieldMeta::new(
+                "pressure_warning_ms",
+                Section::Tabs,
+                "Sleep sooner when memory is low",
+                "While the Mac is short of memory, unused tabs sleep after this long. It cannot be longer than the time above.",
+                FieldKind::Duration {
+                    min_ms: ONE_MINUTE,
+                    max_ms: ONE_HOUR,
+                    step_ms: ONE_MINUTE,
+                },
+            ),
+            FieldMeta::new(
+                "keep_awake_hosts",
+                Section::Tabs,
+                "Never put these sites to sleep",
+                "Tabs on these sites stay loaded in the background, for a call or a live page.",
+                FieldKind::HostSet,
+            ),
+            FieldMeta::new(
+                "shield",
+                Section::Privacy,
+                "Block ads and trackers",
+                "The Shield stops requests to known ad and tracker sites before they load.",
+                FieldKind::Bool,
+            ),
+            FieldMeta::new(
+                "shield_paused_hosts",
+                Section::Privacy,
+                "Sites where the Shield is paused",
+                "Nothing is blocked on these sites or their subdomains.",
+                FieldKind::HostSet,
+            ),
+            FieldMeta::new(
+                "popup_sites",
+                Section::Privacy,
+                "Sites that may open pop-ups",
+                "These sites may open a tab without a click first. Pop-ups from any other site are blocked until you allow them.",
+                FieldKind::HostSet,
+            ),
+            FieldMeta::new(
+                "search_engine",
+                Section::Search,
+                "Search engine",
+                "Where text typed in the address field is searched.",
+                FieldKind::Choice(&[
+                    ("duckduckgo", "DuckDuckGo"),
+                    ("google", "Google"),
+                    ("bing", "Bing"),
+                    ("kagi", "Kagi"),
+                    ("brave", "Brave"),
+                    ("ecosia", "Ecosia"),
+                    ("startpage", "Startpage"),
+                ]),
+            ),
+            FieldMeta::new(
+                "script_socket",
+                Section::Advanced,
+                "Script socket",
+                "Opens a local socket so a tool such as emblem-bench can run Emblem's commands.",
+                FieldKind::Bool,
+            )
+            .restart()
+            .warns("Lets programs on this Mac drive Emblem."),
+        ];
+        FIELDS
+    }
+
+    /// Every field of the page, settings first, then the flags.
+    pub fn every_field() -> impl Iterator<Item = &'static FieldMeta> {
+        Settings::fields().iter().chain(Flags::fields())
+    }
+
+    /// The field at `key`: a setting's name (`shield`) or a flag's path (`flags.easylist`).
+    pub fn field(key: &str) -> Option<&'static FieldMeta> {
+        Settings::every_field().find(|f| f.key == key)
     }
 }
 
@@ -469,5 +573,240 @@ mod tests {
         for (engine, url) in cases {
             assert_eq!(engine.query_url("x"), url);
         }
+    }
+
+    // ---- the schema the Settings page is generated from ---------------------------------------
+
+    use crate::fields::{FLAG_PREFIX, FieldKind, Section, Status};
+
+    /// The path of a field's default value in the serialised `Settings`.
+    fn default_at(path: &str) -> serde_json::Value {
+        let json = serde_json::to_value(Settings::default()).unwrap();
+        path.split('.')
+            .try_fold(&json, |at, part| at.get(part))
+            .cloned()
+            .unwrap_or(serde_json::Value::Null)
+    }
+
+    #[test]
+    fn every_setting_has_field_meta() {
+        let json = serde_json::to_value(Settings::default()).unwrap();
+        // Every top-level key but `flags` (a container: its keys are the flags), and every flag.
+        let mut keys: BTreeSet<String> = json
+            .as_object()
+            .unwrap()
+            .keys()
+            .filter(|k| *k != "flags")
+            .cloned()
+            .collect();
+        keys.extend(
+            json["flags"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(|k| format!("{FLAG_PREFIX}{k}")),
+        );
+        let listed: Vec<&str> = Settings::every_field().map(|f| f.key).collect();
+        let listed_set: BTreeSet<String> = listed.iter().map(|k| (*k).to_owned()).collect();
+        assert_eq!(listed.len(), listed_set.len(), "a key has two entries");
+        assert_eq!(
+            listed_set, keys,
+            "a serialised setting has no FieldMeta, or a FieldMeta names no setting"
+        );
+        // The split between the two lists is the one the keys say.
+        assert!(Settings::fields().iter().all(|f| !f.is_flag()));
+        assert!(Flags::fields().iter().all(|f| f.is_flag()));
+        assert!(Settings::fields().iter().all(|f| f.key != "flags"));
+        // `field` finds each by its key, and nothing else.
+        for f in Settings::every_field() {
+            assert_eq!(Settings::field(f.key), Some(f));
+        }
+        assert_eq!(Settings::field("flags"), None);
+        assert_eq!(Settings::field("nope"), None);
+        assert_eq!(
+            Settings::field("easylist"),
+            None,
+            "a flag's key has its prefix"
+        );
+    }
+
+    #[test]
+    fn every_field_has_its_words_and_a_section_with_a_heading() {
+        let mut labels = BTreeSet::new();
+        for f in Settings::every_field() {
+            assert!(!f.label.trim().is_empty(), "{}", f.key);
+            assert!(!f.help.trim().is_empty(), "{}", f.key);
+            assert!(f.label.len() <= 60, "{}: a label is short", f.key);
+            assert!(
+                labels.insert(f.label),
+                "{}: another field has this label",
+                f.key
+            );
+            assert!(f.help.ends_with('.'), "{}: help is a sentence", f.key);
+        }
+        // No heading with nothing under it.
+        for section in Section::ALL {
+            assert!(
+                Settings::every_field().any(|f| f.section == section),
+                "{section:?} has no field"
+            );
+            assert!(!section.title().is_empty());
+        }
+    }
+
+    #[test]
+    fn each_kind_fits_the_value_its_default_serialises_to() {
+        for f in Settings::every_field() {
+            let value = default_at(f.key);
+            match f.kind {
+                FieldKind::Bool => assert!(value.is_boolean(), "{}: {value}", f.key),
+                FieldKind::Choice(options) => {
+                    assert!(options.len() >= 2, "{}", f.key);
+                    let value = value.as_str().unwrap_or_default();
+                    assert!(
+                        options.iter().any(|(v, _)| *v == value),
+                        "{}: {value}",
+                        f.key
+                    );
+                    let mut seen = BTreeSet::new();
+                    for (v, label) in options {
+                        assert!(!label.is_empty() && seen.insert(*v), "{}: {v}", f.key);
+                    }
+                }
+                FieldKind::Duration {
+                    min_ms,
+                    max_ms,
+                    step_ms,
+                } => {
+                    let ms = value.as_u64().unwrap_or(u64::MAX);
+                    assert!(min_ms < max_ms && step_ms > 0, "{}", f.key);
+                    assert!((min_ms..=max_ms).contains(&ms), "{}: {ms}", f.key);
+                }
+                FieldKind::HostSet => {
+                    assert!(value.as_array().is_some_and(Vec::is_empty), "{}", f.key);
+                }
+            }
+            if f.is_flag() {
+                assert_eq!(f.kind, FieldKind::Bool, "{}: a flag is a switch", f.key);
+            }
+        }
+    }
+
+    #[test]
+    fn the_pickers_offer_every_variant_and_only_those() {
+        // An exhaustive match: a new variant does not compile until it is listed here, and then
+        // the picker test below fails until its choice list has it too.
+        fn engine_value(e: SearchEngine) -> &'static str {
+            match e {
+                SearchEngine::DuckDuckGo => "duckduckgo",
+                SearchEngine::Google => "google",
+                SearchEngine::Bing => "bing",
+                SearchEngine::Kagi => "kagi",
+                SearchEngine::Brave => "brave",
+                SearchEngine::Ecosia => "ecosia",
+                SearchEngine::Startpage => "startpage",
+            }
+        }
+        fn position_value(p: TabsPosition) -> &'static str {
+            match p {
+                TabsPosition::Top => "top",
+                TabsPosition::Left => "left",
+            }
+        }
+        let values = |key: &str| -> Vec<&'static str> {
+            match Settings::field(key).map(|f| f.kind) {
+                Some(FieldKind::Choice(options)) => options.iter().map(|(v, _)| *v).collect(),
+                other => panic!("{key} is not a picker: {other:?}"),
+            }
+        };
+        let engines = [
+            SearchEngine::DuckDuckGo,
+            SearchEngine::Google,
+            SearchEngine::Bing,
+            SearchEngine::Kagi,
+            SearchEngine::Brave,
+            SearchEngine::Ecosia,
+            SearchEngine::Startpage,
+        ];
+        assert_eq!(
+            values("search_engine"),
+            engines.map(engine_value).to_vec(),
+            "the picker lists the engines, in the order of the enum"
+        );
+        // And each listed value is one serde reads back as that variant.
+        for e in engines {
+            let back: SearchEngine = serde_json::from_value(engine_value(e).into()).unwrap();
+            assert_eq!(back, e);
+        }
+        let positions = [TabsPosition::Top, TabsPosition::Left];
+        assert_eq!(
+            values("tabs_position"),
+            positions.map(position_value).to_vec()
+        );
+        for p in positions {
+            let back: TabsPosition = serde_json::from_value(position_value(p).into()).unwrap();
+            assert_eq!(back, p);
+        }
+    }
+
+    #[test]
+    fn script_socket_needs_restart_flag() {
+        // R9: the socket is opened once, at launch, so a change is saved at once and takes effect
+        // after a restart. The page says so, and says what turning it on lets happen.
+        let f = Settings::field("script_socket").unwrap();
+        assert!(f.needs_restart);
+        assert_eq!(f.kind, FieldKind::Bool);
+        assert_eq!(f.section, Section::Advanced);
+        assert_eq!(f.status, Status::Available);
+        assert_eq!(f.warning, Some("Lets programs on this Mac drive Emblem."));
+        // Nothing else is read only at launch, and no other field warns.
+        for other in Settings::every_field().filter(|o| o.key != "script_socket") {
+            assert!(!other.needs_restart, "{}", other.key);
+            assert!(other.warning.is_none(), "{}", other.key);
+        }
+    }
+
+    #[test]
+    fn only_features_that_are_not_built_are_marked_not_yet() {
+        let not_yet: Vec<&str> = Settings::every_field()
+            .filter(|f| f.status == Status::NotYet)
+            .map(|f| f.key)
+            .collect();
+        assert_eq!(
+            not_yet,
+            ["flags.search_suggest", "flags.easylist", "flags.lite_tabs"]
+        );
+        for key in [
+            "shield",
+            "script_socket",
+            "tabs_position",
+            "search_engine",
+            "flags.bookmarks_bar",
+        ] {
+            assert_eq!(
+                Settings::field(key).unwrap().status,
+                Status::Available,
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_sleep_times_are_bounded_by_the_safety_rule() {
+        // A background tab never sleeps sooner than a minute after its last use, and the memory
+        // warning shortens the wait but never past that either (`settings.set` also keeps the
+        // warning from being longer than the wait).
+        let Some(FieldKind::Duration { min_ms, .. }) =
+            Settings::field("sleep_after_ms").map(|f| f.kind)
+        else {
+            panic!("sleep_after_ms is not a duration");
+        };
+        assert_eq!(min_ms, 60_000);
+        let Some(FieldKind::Duration { min_ms, .. }) =
+            Settings::field("pressure_warning_ms").map(|f| f.kind)
+        else {
+            panic!("pressure_warning_ms is not a duration");
+        };
+        assert!(min_ms >= 60_000);
     }
 }

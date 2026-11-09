@@ -5,6 +5,7 @@
 
 use std::fmt;
 
+use crate::fields::{FieldKind, FieldMeta, Section};
 use schemars::JsonSchema;
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{IgnoredAny, MapAccess, Visitor};
@@ -110,11 +111,52 @@ impl Flags {
         ];
         ALL
     }
+
+    /// What the Settings page shows of each flag, in field order: a switch for each (R6). A test
+    /// ties this list to the struct, and the `commands-complete` gate to `all()`, so a flag that
+    /// has no entry here fails both.
+    pub fn fields() -> &'static [FieldMeta] {
+        const FIELDS: &[FieldMeta] = &[
+            FieldMeta::new(
+                "flags.search_suggest",
+                Section::Search,
+                "Search suggestions",
+                "Suggest searches as you type in the address field.",
+                FieldKind::Bool,
+            )
+            .not_yet(),
+            FieldMeta::new(
+                "flags.bookmarks_bar",
+                Section::General,
+                "Bookmarks bar",
+                "Show the Bookmarks Bar folder in a strip under the toolbar.",
+                FieldKind::Bool,
+            ),
+            FieldMeta::new(
+                "flags.easylist",
+                Section::Privacy,
+                "EasyList rules",
+                "Block more ads with the EasyList filter lists.",
+                FieldKind::Bool,
+            )
+            .not_yet(),
+            FieldMeta::new(
+                "flags.lite_tabs",
+                Section::Tabs,
+                "Lite tab style",
+                "Draw the tab row with less chrome.",
+                FieldKind::Bool,
+            )
+            .not_yet(),
+        ];
+        FIELDS
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fields::{FLAG_PREFIX, FieldKind};
     use std::collections::BTreeSet;
 
     #[test]
@@ -204,6 +246,27 @@ mod tests {
             for (other, get_other) in Flags::all().iter().filter(|(n, _)| n != name) {
                 assert!(!get_other(&only_this), "getter for {other} reads {name}");
             }
+        }
+    }
+
+    #[test]
+    fn every_flag_has_a_field_with_a_switch() {
+        // The Settings page shows one switch per flag (R6): `fields()` has one entry for each
+        // flag of `all()`, under `flags.<name>`, in the same order, as a bool.
+        let keys: Vec<String> = Flags::all()
+            .iter()
+            .map(|(name, _)| format!("{FLAG_PREFIX}{name}"))
+            .collect();
+        let listed: Vec<&str> = Flags::fields().iter().map(|f| f.key).collect();
+        assert_eq!(
+            listed, keys,
+            "a flag has no FieldMeta, or one names no flag"
+        );
+        for f in Flags::fields() {
+            assert_eq!(f.kind, FieldKind::Bool, "{}", f.key);
+            assert!(!f.label.trim().is_empty(), "{}", f.key);
+            assert!(!f.help.trim().is_empty(), "{}", f.key);
+            assert!(!f.needs_restart && f.warning.is_none(), "{}", f.key);
         }
     }
 }

@@ -12,8 +12,11 @@
 //! - tells the window to focus the field when `field.focus` asked (`BrowserEvent::FocusField`);
 //! - for a command the window ran (`ui`), puts what it did in the notice bar when there is
 //!   something to say (`notice::for_result`: "Bookmarked", why a bookmark was refused, what an
-//!   import found). One notice at a time, taken down after its time by one GPUI timer that exists
-//!   only while it is showing;
+//!   import found, why a setting was refused). One notice at a time, taken down after its time by
+//!   one GPUI timer that exists only while it is showing;
+//! - tells the person, once per kind per run, that what they change is not being saved when the
+//!   host dropped a record because its kind is read-only (`AppHost::take_withheld`,
+//!   `notice::withheld`); that notice wins over the command's own for the call;
 //! - notifies its observers, so the window redraws from `engine.snapshot()`.
 //!
 //! WebKit's events reach the engine through a queue: the sink given to `WkEngine` only pushes
@@ -202,13 +205,18 @@ impl Browser {
     /// (`notice::for_result`): a refusal or a failure, and the few successes that deserve a word.
     /// (A command from the wiring, a script or a timer says nothing to the person.)
     pub fn ui(&mut self, id: &str, params: Value, cx: &mut Context<Browser>) -> Option<Value> {
+        let before = self.notice_serial;
         let out = self.run(id, params, Call::ui(), cx);
         let shown = match out {
             Ok(Outcome::Ready(v)) => Ok(v),
             Ok(Outcome::Pending(_)) => return None,
             Err(e) => Err(e),
         };
-        if let Some(notice) = notice::for_result(id, &shown) {
+        // A notice that `run` put up (a change that is not being saved, `settle`) is the more
+        // important one: "Bookmarked" must not replace it, over a write that was dropped.
+        if self.notice_serial == before
+            && let Some(notice) = notice::for_result(id, &shown)
+        {
             self.show_notice(notice, cx);
         }
         match shown {
@@ -284,6 +292,11 @@ impl Browser {
         }
         if let Some((width, height)) = owed.resize {
             cx.emit(BrowserEvent::ResizeWindow { width, height });
+        }
+        // A record the host dropped because its kind is read-only (a failed read at launch): the
+        // person hears it once per kind, since what they just changed is not being saved.
+        if let Some(notice) = notice::withheld(&self.host.take_withheld()) {
+            self.show_notice(notice, cx);
         }
         cx.notify();
     }

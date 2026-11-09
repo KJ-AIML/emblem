@@ -24,6 +24,9 @@
 //!   and compacted on disk);
 //! - `bookmark`: the person's bookmarks (`bookmark.add`, `move`, `rename`, `remove`, `newFolder`,
 //!   `import`, `export`, UI only; the app does the file pickers);
+//! - `settings`: the Settings page's one command (`settings.set {key, value}`, UI only; it checks
+//!   the value against the field's kind in the blueprint's schema, refuses a change that would
+//!   break a safety rule, and saves the whole settings);
 //! - `internal`: the internal pages (`page.open`, UI only: `emblem://history`, `bookmarks`,
 //!   `downloads`, `settings`), tabs the window draws with `Life::Internal` and no web view.
 //!
@@ -42,6 +45,7 @@ mod internal;
 mod page;
 mod popup;
 mod session;
+mod settings;
 mod shield;
 mod tab;
 mod tabs;
@@ -74,6 +78,7 @@ pub fn all() -> Vec<Vec<CommandSpec>> {
         download::all(),
         history::all(),
         bookmark::all(),
+        settings::all(),
     ]
 }
 

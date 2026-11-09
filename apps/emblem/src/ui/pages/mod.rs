@@ -1,15 +1,16 @@
 //! The internal pages (`emblem://…`): what the page slot draws, with GPUI, for a tab whose life
 //! is `Life::Internal`. No web view is involved: the engine never makes one for these tabs.
 //!
-//! The downloads page (`downloads`), the history page (`history`) and the bookmarks page
-//! (`bookmarks`) are their own. The others are placeholders for now, a title and an empty state;
-//! their own tasks fill them in (settings, the reader).
+//! The downloads page (`downloads`), the history page (`history`), the bookmarks page
+//! (`bookmarks`) and the settings page (`settings`) are their own. The reader is a placeholder for
+//! now, a title and an empty state; its own task fills it in.
 //! `view_for` picks the view of a page, `selected_page` the view the slot draws for the selected
 //! tab, `slot_page` the element it draws.
 
 pub mod bookmarks;
 pub mod downloads;
 pub mod history;
+pub mod settings;
 
 use emblem_domain::{BrowserState, InternalPage, Life, Strip};
 use gpui::{
@@ -33,7 +34,7 @@ pub fn view_for(page: InternalPage) -> PageView {
         InternalPage::History => history::EMPTY,
         InternalPage::Bookmarks => bookmarks::EMPTY,
         InternalPage::Downloads => downloads::EMPTY,
-        InternalPage::Settings => "Emblem's settings will be here.",
+        InternalPage::Settings => settings::EMPTY,
         InternalPage::Reader { .. } => "The article will be shown here.",
     };
     PageView {
@@ -61,15 +62,16 @@ pub fn selected_page(strip: &Strip) -> Option<PageView> {
     )
 }
 
-/// The element the slot draws for the selected tab: the downloads page, the history page and the
-/// bookmarks page (the window's own views of them, which keep their search), another page's view,
-/// or `None` for a web page.
+/// The element the slot draws for the selected tab: the downloads page, the history page, the
+/// bookmarks page and the settings page (the window's own views of them, which keep their
+/// search), another page's view, or `None` for a web page.
 pub fn slot_page(
     state: &BrowserState,
     theme: Theme,
     browser: &Entity<Browser>,
     history: &Entity<history::HistoryPage>,
     bookmarks: &Entity<bookmarks::BookmarksPage>,
+    settings: &Entity<settings::SettingsPage>,
 ) -> Option<AnyElement> {
     let view = selected_page(&state.strip)?;
     if view.title == InternalPage::Downloads.title() {
@@ -80,6 +82,9 @@ pub fn slot_page(
     }
     if view.title == InternalPage::Bookmarks.title() {
         return Some(bookmarks.clone().into_any_element());
+    }
+    if view.title == InternalPage::Settings.title() {
+        return Some(settings.clone().into_any_element());
     }
     Some(view.into_any_element())
 }

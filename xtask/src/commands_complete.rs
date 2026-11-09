@@ -9,8 +9,10 @@
 //!   `apps/emblem-bench/src/main.rs` (the text a person sees when they ask `emblem-bench` what a
 //!   script may call);
 //!
-//! and, for the flags: every entry of `Flags::all()` defaults to `false`, and `Settings` carries
-//! it (`Settings.flags`), so the Settings page, which is generated from the schema, lists it.
+//! and, for the flags: every entry of `Flags::all()` defaults to `false`, `Settings` carries it
+//! (`Settings.flags`), and `Flags::fields()` has an entry for it (a label and a switch), so the
+//! Settings page, which is generated from the schema, shows a switch for it (R6). An entry that
+//! names no flag is a finding too.
 //!
 //! A registry that does not build (a duplicate or malformed id) is one finding, since there is
 //! nothing to check beyond it. Zero commands is fine: the gate prints
@@ -18,7 +20,7 @@
 
 use std::path::Path;
 
-use emblem_blueprint::{FlagGetter, Flags, Settings};
+use emblem_blueprint::{FLAG_PREFIX, FieldKind, FieldMeta, FlagGetter, Flags, Settings};
 use emblem_engine::{Registry, Surface, cmds};
 use serde_json::Value;
 
@@ -66,6 +68,7 @@ pub fn gate(root: &Path) -> Result<Outcome, String> {
         &Settings::default().flags,
         &settings,
     ));
+    findings.extend(check_flag_switches(Flags::all(), Flags::fields()));
 
     Ok(if findings.is_empty() {
         Outcome::PassWith(format!("{count} commands"))
@@ -145,6 +148,61 @@ pub fn check_flags(all: &[(&str, FlagGetter)], defaults: &Flags, settings: &Valu
                 FLAGS_FILE,
                 &format!("flag `{name}` has no entry in the default Settings"),
                 "list the flag in `Flags` (and in `Flags::all`) so `Settings.flags` carries it",
+            ));
+        }
+    }
+    out
+}
+
+/// The switch rule (R6): each flag of `all` has an entry in `fields` (`Flags::fields()`, keyed
+/// `flags.<name>`) with a label and a bool control, and no entry names a flag that is not in `all`.
+/// The Settings page lists the entries, so a flag without one would be a feature nobody can turn
+/// on, or one that is on with no way to see it.
+pub fn check_flag_switches(all: &[(&str, FlagGetter)], fields: &[FieldMeta]) -> Vec<String> {
+    let mut out = Vec::new();
+    for (name, _) in all {
+        let key = format!("{FLAG_PREFIX}{name}");
+        let mut entries = fields.iter().filter(|f| f.key == key);
+        let Some(entry) = entries.next() else {
+            out.push(finding(
+                FLAGS_FILE,
+                &format!("flag `{name}` has no switch: `Flags::fields()` has no `{key}` entry"),
+                "add a `FieldMeta` for the flag to `Flags::fields()` (a label, a help line, `FieldKind::Bool`), so the Settings page shows its switch",
+            ));
+            continue;
+        };
+        if entries.next().is_some() {
+            out.push(finding(
+                FLAGS_FILE,
+                &format!("flag `{name}` has two entries in `Flags::fields()`"),
+                "keep one `FieldMeta` per flag",
+            ));
+        }
+        if entry.label.trim().is_empty() {
+            out.push(finding(
+                FLAGS_FILE,
+                &format!("flag `{name}` has a switch with no label"),
+                "give the flag's `FieldMeta` a label the person can read",
+            ));
+        }
+        if entry.kind != FieldKind::Bool {
+            out.push(finding(
+                FLAGS_FILE,
+                &format!("flag `{name}` is not a switch: its `FieldMeta` is not `FieldKind::Bool`"),
+                "a flag is on or off: make its `FieldMeta` a `FieldKind::Bool`",
+            ));
+        }
+    }
+    for f in fields {
+        let known = f
+            .key
+            .strip_prefix(FLAG_PREFIX)
+            .is_some_and(|name| all.iter().any(|(n, _)| *n == name));
+        if !known {
+            out.push(finding(
+                FLAGS_FILE,
+                &format!("`Flags::fields()` has `{}`, which is no flag", f.key),
+                "name the entry `flags.<flag>` for a flag listed in `Flags::all()`, or remove it",
             ));
         }
     }
@@ -477,6 +535,80 @@ mod tests {
         assert!(f[0].contains("Settings has no `flags` object"), "{}", f[0]);
         let f = check_flags(all, &Flags::default(), &serde_json::json!({ "flags": 3 }));
         assert_eq!(f.len(), 1, "{f:?}");
+    }
+
+    // ---- every flag has a switch (R6) ----------------------------------------------------------
+
+    use emblem_blueprint::Section;
+
+    const fn switch(key: &'static str, label: &'static str) -> FieldMeta {
+        FieldMeta::new(key, Section::General, label, "help.", FieldKind::Bool)
+    }
+
+    #[test]
+    fn every_flag_has_a_switch() {
+        // The real flags, against the real entries.
+        let f = check_flag_switches(Flags::all(), Flags::fields());
+        assert!(f.is_empty(), "{f:?}");
+        assert!(!Flags::fields().is_empty());
+        // The gate as a whole says so too.
+        assert!(gate(&crate::repo_root()).unwrap().passed());
+    }
+
+    #[test]
+    fn a_flag_without_a_field_is_a_finding() {
+        let all: &[(&str, FlagGetter)] = &[("listed", |_| false), ("lost", |_| false)];
+        let fields = [switch("flags.listed", "Listed")];
+        let f = check_flag_switches(all, &fields);
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert!(f[0].contains("flag `lost` has no switch"), "{}", f[0]);
+        assert!(f[0].contains("flags.lost"), "{}", f[0]);
+        assert!(f[0].contains("\n  fix: "), "{}", f[0]);
+        // No entries at all: one finding per flag.
+        assert_eq!(check_flag_switches(all, &[]).len(), 2);
+        // The entry has to carry the prefix: the bare name is the wrong key.
+        let f = check_flag_switches(&all[..1], &[switch("listed", "Listed")]);
+        assert_eq!(
+            f.len(),
+            2,
+            "no `flags.listed`, and `listed` names no flag: {f:?}"
+        );
+    }
+
+    #[test]
+    fn a_flag_with_a_blank_label_or_no_bool_control_is_a_finding() {
+        let all: &[(&str, FlagGetter)] = &[("a", |_| false)];
+        let f = check_flag_switches(all, &[switch("flags.a", "  ")]);
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert!(
+            f[0].contains("flag `a` has a switch with no label"),
+            "{}",
+            f[0]
+        );
+        let picker = FieldMeta::new(
+            "flags.a",
+            Section::General,
+            "A",
+            "help.",
+            FieldKind::HostSet,
+        );
+        let f = check_flag_switches(all, &[picker]);
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert!(f[0].contains("flag `a` is not a switch"), "{}", f[0]);
+    }
+
+    #[test]
+    fn a_field_for_no_flag_and_a_doubled_field_are_findings() {
+        let all: &[(&str, FlagGetter)] = &[("a", |_| false)];
+        let f = check_flag_switches(all, &[switch("flags.a", "A"), switch("flags.ghost", "G")]);
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert!(f[0].contains("`flags.ghost`, which is no flag"), "{}", f[0]);
+        // A setting that is not a flag does not belong to `Flags::fields()`.
+        let f = check_flag_switches(all, &[switch("flags.a", "A"), switch("shield", "S")]);
+        assert_eq!(f.len(), 1, "{f:?}");
+        let f = check_flag_switches(all, &[switch("flags.a", "A"), switch("flags.a", "A again")]);
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert!(f[0].contains("flag `a` has two entries"), "{}", f[0]);
     }
 
     #[test]

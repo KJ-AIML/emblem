@@ -1,0 +1,951 @@
+//! The settings page (`emblem://settings`, ⌘,), generated from the blueprint's schema
+//! (`Settings::fields()` and `Flags::fields()`, F11, R6): one row per field, under the headings
+//! General, Tabs, Privacy, Search and Advanced, in one scroll, with a search over labels and help.
+//!
+//! - Each row has the control its kind needs: a switch (`Bool`), a picker (`Choice`), a stepper
+//!   (`Duration`) or a list of sites with a field to add one (`HostSet`).
+//! - A field whose feature is not built yet is dimmed, says "Not available yet" and has no
+//!   control. A field that is read once at launch says "Takes effect after you restart Emblem";
+//!   one with a warning (the script socket) shows it in the warning colour.
+//! - A change is `settings.set` at once (`Browser::ui`), which checks it against the same schema.
+//!   A value it refuses, or a change that would break a safety rule, shows in the notice bar and
+//!   the row keeps what the state has: the page draws only from the state.
+//!
+//! Chrome as the history and downloads pages: a column of at most 720 points, a 22 point title,
+//! hairline rules. What the page decides (which rows a search keeps, what a row's control shows,
+//! where a stepper goes next) is plain functions of the schema and the settings, unit tested here;
+//! the view only draws it.
+
+use emblem_blueprint::{
+    FLAG_PREFIX, FieldKind, FieldMeta, Section, Settings, Status, duration_text,
+};
+use emblem_domain::InternalPage;
+use gpui::{
+    AnyElement, App, Context, Entity, FontWeight, IntoElement, MouseButton, Render, Subscription,
+    Window, div, prelude::*, px,
+};
+use serde_json::{Value, json};
+
+use crate::app::{Browser, with_browser};
+use crate::ui::text_input::{InputEvent, TextInput};
+use crate::ui::theme::Theme;
+
+/// What the page says when a search keeps no field.
+pub const EMPTY: &str = "No settings match.";
+
+/// What a field that is not built yet says in place of its control.
+pub const NOT_YET: &str = "Not available yet";
+
+/// What a field that is read once at launch says.
+pub const RESTART: &str = "Takes effect after you restart Emblem";
+
+// ---- which rows a search keeps ----------------------------------------------------------------
+
+/// Does `field` match `query`? Every word of the query must be in the label or the help, in either
+/// case; an empty query matches every field.
+pub fn matches(field: &FieldMeta, query: &str) -> bool {
+    let label = field.label.to_lowercase();
+    let help = field.help.to_lowercase();
+    query
+        .to_lowercase()
+        .split_whitespace()
+        .all(|word| label.contains(word) || help.contains(word))
+}
+
+/// The fields `query` keeps, under their headings: the sections in the page's order
+/// (`Section::ALL`), the fields in the schema's order, and no heading without a field.
+pub fn visible(query: &str) -> Vec<(Section, Vec<&'static FieldMeta>)> {
+    Section::ALL
+        .into_iter()
+        .filter_map(|section| {
+            let fields: Vec<&'static FieldMeta> = Settings::every_field()
+                .filter(|f| f.section == section && matches(f, query))
+                .collect();
+            (!fields.is_empty()).then_some((section, fields))
+        })
+        .collect()
+}
+
+// ---- what a row shows -------------------------------------------------------------------------
+
+/// The control of one row, with what it shows now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Control {
+    /// A switch, on or off.
+    Switch { on: bool },
+    /// A picker: the label of the value now, and the `(value, label)` options.
+    Picker {
+        current: String,
+        value: String,
+        options: &'static [(&'static str, &'static str)],
+    },
+    /// A stepper: the time now as words, and the value each button would set (`None` at its
+    /// bound: that button is dim and does nothing).
+    Stepper {
+        text: String,
+        down: Option<u64>,
+        up: Option<u64>,
+    },
+    /// The sites listed now (a field to add one comes with it).
+    Hosts { hosts: Vec<String> },
+    /// No control: the feature is not built yet.
+    NotYet,
+}
+
+/// A line under a row's help.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Note {
+    /// In the warning colour: what turning it on lets happen.
+    Warning(&'static str),
+    /// Dim: the change is saved now and used after a restart.
+    Restart,
+}
+
+impl Note {
+    pub fn text(self) -> &'static str {
+        match self {
+            Note::Warning(text) => text,
+            Note::Restart => RESTART,
+        }
+    }
+}
+
+/// One field as the page draws it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Row {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub help: &'static str,
+    pub control: Control,
+    /// Drawn faint (a feature that is not built yet).
+    pub dimmed: bool,
+    pub notes: Vec<Note>,
+}
+
+/// The value at `key` (`shield`, `flags.bookmarks_bar`) in the serialised settings.
+pub fn value_at<'a>(settings: &'a Value, key: &str) -> Option<&'a Value> {
+    match key.strip_prefix(FLAG_PREFIX) {
+        Some(flag) => settings.get("flags")?.get(flag),
+        None => settings.get(key),
+    }
+}
+
+/// The time a stepper goes to from `current`: the next multiple of `step_ms` above (`up`) or
+/// below it, kept inside `min_ms..=max_ms`. A stepper that is at its bound stays there.
+pub fn step(current: u64, min_ms: u64, max_ms: u64, step_ms: u64, up: bool) -> u64 {
+    let next = if step_ms == 0 {
+        current
+    } else if up {
+        (current / step_ms)
+            .saturating_add(1)
+            .saturating_mul(step_ms)
+    } else if current.is_multiple_of(step_ms) {
+        current.saturating_sub(step_ms)
+    } else {
+        current / step_ms * step_ms
+    };
+    // Not `clamp`: it panics for a `min` above a `max`, and a bad schema must not crash the page.
+    next.max(min_ms).min(max_ms)
+}
+
+/// `field` as the page draws it, with the values in `settings` (the serialised `Settings`).
+pub fn row(field: &'static FieldMeta, settings: &Value) -> Row {
+    let value = value_at(settings, field.key);
+    let not_yet = field.status == Status::NotYet;
+    let control = if not_yet {
+        Control::NotYet
+    } else {
+        match field.kind {
+            FieldKind::Bool => Control::Switch {
+                on: value.and_then(Value::as_bool).unwrap_or(false),
+            },
+            FieldKind::Choice(options) => {
+                let chosen = value.and_then(Value::as_str).unwrap_or_default();
+                let current = options
+                    .iter()
+                    .find(|(v, _)| *v == chosen)
+                    .map_or(chosen, |(_, label)| *label);
+                Control::Picker {
+                    current: current.to_owned(),
+                    value: chosen.to_owned(),
+                    options,
+                }
+            }
+            FieldKind::Duration {
+                min_ms,
+                max_ms,
+                step_ms,
+            } => {
+                let now = value.and_then(Value::as_u64).unwrap_or(min_ms);
+                let toward = |up: bool| {
+                    let to = step(now, min_ms, max_ms, step_ms, up);
+                    (to != now).then_some(to)
+                };
+                Control::Stepper {
+                    text: duration_text(now),
+                    down: toward(false),
+                    up: toward(true),
+                }
+            }
+            FieldKind::HostSet => Control::Hosts {
+                hosts: hosts_in(settings, field.key),
+            },
+        }
+    };
+    let mut notes = Vec::new();
+    if !not_yet {
+        notes.extend(field.warning.map(Note::Warning));
+        if field.needs_restart {
+            notes.push(Note::Restart);
+        }
+    }
+    Row {
+        key: field.key,
+        label: field.label,
+        help: field.help,
+        control,
+        dimmed: not_yet,
+        notes,
+    }
+}
+
+/// The sites listed at `key` in the serialised settings.
+pub fn hosts_in(settings: &Value, key: &str) -> Vec<String> {
+    value_at(settings, key)
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The sites of the list `hosts` with `typed` added, as the whole list `settings.set` takes;
+/// `None` for text that is blank. The command normalises and checks it.
+pub fn with_host(hosts: &[String], typed: &str) -> Option<Vec<String>> {
+    let typed = typed.trim();
+    (!typed.is_empty()).then(|| {
+        let mut list = hosts.to_vec();
+        list.push(typed.to_owned());
+        list
+    })
+}
+
+/// The list `hosts` without `host`.
+pub fn without_host(hosts: &[String], host: &str) -> Vec<String> {
+    hosts.iter().filter(|h| *h != host).cloned().collect()
+}
+
+// ---- the view ---------------------------------------------------------------------------------
+
+/// How a button looks, and whether it works.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Look {
+    Plain,
+    /// The option chosen now.
+    Chosen,
+    /// Dim, and it does nothing (a stepper at its bound).
+    Off,
+}
+
+/// The page's view: it keeps the search field, the field that adds a site to each list, and which
+/// picker is open. What it draws comes from the browser's state, never from its own copy of a
+/// value: a change the command refused leaves the row as it was.
+pub struct SettingsPage {
+    browser: Entity<Browser>,
+    search: Entity<TextInput>,
+    /// The field that adds a site to a host set, by the set's key.
+    adders: Vec<(&'static str, Entity<TextInput>)>,
+    /// The picker whose options are showing.
+    open_picker: Option<&'static str>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl SettingsPage {
+    pub fn new(browser: Entity<Browser>, cx: &mut Context<SettingsPage>) -> SettingsPage {
+        let search = cx
+            .new(|cx| TextInput::new(String::new(), false, "Search settings", cx).width(px(360.)));
+        let mut subscriptions = vec![
+            // A key in the search, or a click in it: the rows it keeps may have changed.
+            cx.observe(&search, |_, _, cx| cx.notify()),
+            cx.subscribe(&search, |_, input, e: &InputEvent, cx| {
+                // Escape empties the field.
+                if matches!(e, InputEvent::Cancel) {
+                    input.update(cx, |i, cx| i.clear(cx));
+                }
+            }),
+            // A setting changed (this page's, or the tab strip's own toggle), or the page was
+            // selected: draw again.
+            cx.observe(&browser, |this, _, cx| {
+                if this.on_screen(cx) {
+                    cx.notify();
+                }
+            }),
+        ];
+        let mut adders = Vec::new();
+        for field in Settings::every_field().filter(|f| f.kind == FieldKind::HostSet) {
+            let key = field.key;
+            let input = cx.new(|cx| {
+                TextInput::new(String::new(), false, "Add a site, such as example.com", cx)
+                    .width(px(300.))
+            });
+            subscriptions.push(cx.subscribe(
+                &input,
+                move |this, input, e: &InputEvent, cx| match e {
+                    InputEvent::Submit => this.add_site(key, &input, cx),
+                    InputEvent::Cancel => input.update(cx, |i, cx| i.clear(cx)),
+                    InputEvent::Next => {}
+                },
+            ));
+            adders.push((key, input));
+        }
+        SettingsPage {
+            browser,
+            search,
+            adders,
+            open_picker: None,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    /// Is the settings page the selected tab? Nothing is drawn again while it is not on screen.
+    fn on_screen(&self, cx: &App) -> bool {
+        self.browser
+            .read(cx)
+            .state()
+            .strip
+            .selected_tab()
+            .and_then(|t| t.url.as_ref())
+            .and_then(InternalPage::from_url)
+            == Some(InternalPage::Settings)
+    }
+
+    /// The settings as JSON, as the rows read them.
+    fn settings(&self, cx: &App) -> Value {
+        serde_json::to_value(&self.browser.read(cx).state().settings).unwrap_or_default()
+    }
+
+    /// `settings.set {key, value}`: the answer when it took, `None` when it was refused (the
+    /// notice bar says why).
+    fn set(&mut self, key: &str, value: Value, cx: &mut Context<SettingsPage>) -> Option<Value> {
+        let params = json!({ "key": key, "value": value });
+        with_browser(&self.browser, cx, |b, cx| b.ui("settings.set", params, cx))
+    }
+
+    /// Adds what was typed in `input` to the host set `key`; the field empties when it took.
+    fn add_site(
+        &mut self,
+        key: &'static str,
+        input: &Entity<TextInput>,
+        cx: &mut Context<SettingsPage>,
+    ) {
+        let typed = input.read(cx).text().to_owned();
+        let current = hosts_in(&self.settings(cx), key);
+        let Some(list) = with_host(&current, &typed) else {
+            return;
+        };
+        if self.set(key, json!(list), cx).is_some() {
+            input.update(cx, |i, cx| i.clear(cx));
+        }
+    }
+
+    /// A small bordered button; one that is `Look::Off` is dim and does nothing.
+    fn button(
+        &self,
+        id: (&'static str, usize),
+        label: impl Into<gpui::SharedString>,
+        theme: Theme,
+        look: Look,
+        cx: &mut Context<SettingsPage>,
+        on: impl Fn(&mut SettingsPage, &mut Context<SettingsPage>) + 'static,
+    ) -> AnyElement {
+        let button = div()
+            .id(id)
+            .flex_none()
+            .px(px(8.))
+            .py(px(2.))
+            .rounded(px(5.))
+            .border_1()
+            .border_color(if look == Look::Chosen {
+                theme.accent
+            } else {
+                theme.rule
+            })
+            .text_size(px(12.))
+            .text_color(theme.ink)
+            .child(label.into());
+        if look != Look::Off {
+            button
+                .hover(|s| s.bg(theme.tab_hover))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        emblem_sys_mac::trampoline::guard(|| on(this, cx));
+                    }),
+                )
+                .into_any_element()
+        } else {
+            button.opacity(0.4).into_any_element()
+        }
+    }
+
+    /// The on/off switch of a bool field.
+    fn switch(
+        &self,
+        id: usize,
+        key: &'static str,
+        on: bool,
+        theme: Theme,
+        cx: &mut Context<SettingsPage>,
+    ) -> AnyElement {
+        div()
+            .id(("settings-switch", id))
+            .relative()
+            .flex_none()
+            .w(px(36.))
+            .h(px(20.))
+            .rounded(px(10.))
+            .bg(if on { theme.accent } else { theme.tile })
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    emblem_sys_mac::trampoline::guard(|| {
+                        this.set(key, json!(!on), cx);
+                    });
+                }),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(2.))
+                    .left(px(if on { 18. } else { 2. }))
+                    .size(px(16.))
+                    .rounded(px(8.))
+                    .bg(theme.page),
+            )
+            .into_any_element()
+    }
+
+    /// The row of `row`: its words on the left, its control on the right (a host set's list goes
+    /// under the words), and a picker's options under the row while it is open.
+    fn row_view(
+        &self,
+        id: &mut usize,
+        row: &Row,
+        theme: Theme,
+        cx: &mut Context<SettingsPage>,
+    ) -> AnyElement {
+        let mut next = || {
+            *id += 1;
+            *id
+        };
+        let key = row.key;
+        let mut words = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .gap(px(2.))
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(theme.ink)
+                    .child(row.label),
+            )
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(theme.ink_dim)
+                    .child(row.help),
+            );
+        for note in &row.notes {
+            words = words.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(match note {
+                        Note::Warning(_) => theme.warn,
+                        Note::Restart => theme.ink_dim,
+                    })
+                    .child(note.text()),
+            );
+        }
+        let mut top = div().flex().items_start().gap(px(12.)).child(words);
+        let mut below: Option<AnyElement> = None;
+        match &row.control {
+            Control::NotYet => {
+                top = top.child(
+                    div()
+                        .flex_none()
+                        .text_size(px(12.))
+                        .text_color(theme.ink_dim)
+                        .child(NOT_YET),
+                );
+            }
+            Control::Switch { on } => {
+                top = top.child(self.switch(next(), key, *on, theme, cx));
+            }
+            Control::Picker {
+                current,
+                value,
+                options,
+            } => {
+                let open = self.open_picker == Some(key);
+                top = top.child(self.button(
+                    ("settings-pick", next()),
+                    format!("{current} \u{25be}"),
+                    theme,
+                    if open { Look::Chosen } else { Look::Plain },
+                    cx,
+                    move |this, cx| {
+                        this.open_picker = if this.open_picker == Some(key) {
+                            None
+                        } else {
+                            Some(key)
+                        };
+                        cx.notify();
+                    },
+                ));
+                if open {
+                    let mut choices = div().flex().flex_wrap().gap(px(6.)).pt(px(8.));
+                    for (option, label) in options.iter().copied() {
+                        choices = choices.child(self.button(
+                            ("settings-option", next()),
+                            label,
+                            theme,
+                            if option == value {
+                                Look::Chosen
+                            } else {
+                                Look::Plain
+                            },
+                            cx,
+                            move |this, cx| {
+                                this.open_picker = None;
+                                this.set(key, json!(option), cx);
+                                cx.notify();
+                            },
+                        ));
+                    }
+                    below = Some(choices.into_any_element());
+                }
+            }
+            Control::Stepper { text, down, up } => {
+                let go = |to: Option<u64>| {
+                    move |this: &mut SettingsPage, cx: &mut Context<SettingsPage>| {
+                        if let Some(to) = to {
+                            this.set(key, json!(to), cx);
+                        }
+                    }
+                };
+                top = top.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(self.button(
+                            ("settings-down", next()),
+                            "\u{2212}",
+                            theme,
+                            if down.is_some() {
+                                Look::Plain
+                            } else {
+                                Look::Off
+                            },
+                            cx,
+                            go(*down),
+                        ))
+                        .child(
+                            div()
+                                .min_w(px(110.))
+                                .flex()
+                                .justify_center()
+                                .text_size(px(12.))
+                                .text_color(theme.ink)
+                                .child(text.clone()),
+                        )
+                        .child(self.button(
+                            ("settings-up", next()),
+                            "+",
+                            theme,
+                            if up.is_some() { Look::Plain } else { Look::Off },
+                            cx,
+                            go(*up),
+                        )),
+                );
+            }
+            Control::Hosts { hosts } => {
+                let mut list = div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.))
+                    .pt(px(8.));
+                if hosts.is_empty() {
+                    list = list.child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(theme.ink_dim)
+                            .child("No sites"),
+                    );
+                }
+                for host in hosts {
+                    let (all, gone) = (hosts.clone(), host.clone());
+                    list = list.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .pl(px(8.))
+                            .rounded(px(5.))
+                            .border_1()
+                            .border_color(theme.rule)
+                            .text_size(px(12.))
+                            .text_color(theme.ink)
+                            .child(host.clone())
+                            .child(self.button(
+                                ("settings-remove-site", next()),
+                                "\u{00d7}",
+                                theme,
+                                Look::Plain,
+                                cx,
+                                move |this, cx| {
+                                    this.set(key, json!(without_host(&all, &gone)), cx);
+                                },
+                            )),
+                    );
+                }
+                if let Some((_, input)) = self.adders.iter().find(|(k, _)| *k == key) {
+                    list = list.child(input.clone());
+                }
+                below = Some(list.into_any_element());
+            }
+        }
+        let mut row_div = div()
+            .id(("settings-row", next()))
+            .flex()
+            .flex_col()
+            .py(px(10.))
+            .border_b_1()
+            .border_color(theme.rule)
+            .child(top)
+            .children(below);
+        if row.dimmed {
+            row_div = row_div.opacity(0.5);
+        }
+        row_div.into_any_element()
+    }
+}
+
+impl Render for SettingsPage {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::for_appearance(window.appearance());
+        let settings = self.settings(cx);
+        let query = self.search.read(cx).text().to_owned();
+        let sections = visible(&query);
+        let mut list = div().flex().flex_col().w_full();
+        if sections.is_empty() {
+            list = list.child(
+                div()
+                    .py(px(24.))
+                    .text_size(px(13.))
+                    .text_color(theme.ink_dim)
+                    .child(EMPTY),
+            );
+        }
+        let mut id = 0;
+        for (section, fields) in sections {
+            list = list.child(
+                div()
+                    .pt(px(20.))
+                    .pb(px(2.))
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.ink_dim)
+                    .child(section.title()),
+            );
+            for field in fields {
+                list = list.child(self.row_view(&mut id, &row(field, &settings), theme, cx));
+            }
+        }
+        div()
+            .id("settings-page")
+            .size_full()
+            .overflow_y_scroll()
+            .bg(theme.page)
+            .flex()
+            .flex_col()
+            .items_center()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .max_w(px(720.))
+                    .px(px(24.))
+                    .py(px(28.))
+                    .child(
+                        div()
+                            .pb(px(12.))
+                            .text_size(px(22.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.ink)
+                            .child("Settings"),
+                    )
+                    .child(div().pb(px(4.)).child(self.search.clone()))
+                    .child(list),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    fn default_json() -> Value {
+        serde_json::to_value(Settings::default()).unwrap_or_default()
+    }
+
+    fn keys(query: &str) -> Vec<&'static str> {
+        visible(query)
+            .into_iter()
+            .flat_map(|(_, fields)| fields.into_iter().map(|f| f.key))
+            .collect()
+    }
+
+    fn field(key: &str) -> &'static FieldMeta {
+        Settings::field(key).unwrap()
+    }
+
+    #[test]
+    fn settings_page_search_filters_labels() {
+        // No query: every field, once, under the headings in the page's order.
+        let all = visible("");
+        let order: Vec<Section> = all.iter().map(|(s, _)| *s).collect();
+        let mut want: Vec<Section> = Section::ALL.to_vec();
+        want.retain(|s| Settings::every_field().any(|f| f.section == *s));
+        assert_eq!(order, want);
+        let listed = keys("");
+        assert_eq!(listed.len(), Settings::every_field().count());
+        let unique: BTreeSet<&str> = listed.iter().copied().collect();
+        assert_eq!(unique.len(), listed.len(), "a field is listed twice");
+        // A word of a label keeps that field, in any case, and drops the others.
+        assert_eq!(keys("trackers"), ["shield"]);
+        assert_eq!(keys("TRACKERS"), ["shield"]);
+        // A word in the label of two fields keeps both, in the schema's order.
+        assert_eq!(keys("shield"), ["shield", "shield_paused_hosts"]);
+        assert_eq!(keys("  engine  "), ["search_engine"]);
+        assert_eq!(keys("Script socket"), ["script_socket"]);
+        // A field whose label has none of the words is not listed.
+        assert!(!keys("search").contains(&"shield"));
+        // Only the headings that still have a field stay.
+        let found = visible("engine");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].0, Section::Search);
+        // Nothing matches: no heading, no field.
+        assert!(visible("zzzzzz").is_empty());
+    }
+
+    #[test]
+    fn a_search_reads_the_help_and_wants_every_word() {
+        // `emblem-bench` is in the help of the script socket, not in its label.
+        assert_eq!(keys("emblem-bench"), ["script_socket"]);
+        // Words may come from the label and the help together; all of them must be found.
+        assert_eq!(
+            keys("sleep memory"),
+            ["sleep_after_ms", "pressure_warning_ms"]
+        );
+        assert!(keys("sleep zzzzzz").is_empty());
+        // The key is not searched: it is not what the person reads.
+        assert!(keys("pressure_warning_ms").is_empty());
+        assert!(matches(field("shield"), ""));
+        assert!(matches(field("shield"), "   "));
+    }
+
+    #[test]
+    fn a_row_has_the_control_its_kind_needs() {
+        let json = default_json();
+        for f in Settings::every_field() {
+            let r = row(f, &json);
+            assert_eq!((r.key, r.label, r.help), (f.key, f.label, f.help));
+            if f.status == Status::NotYet {
+                continue;
+            }
+            let fits = matches!(
+                (&r.control, f.kind),
+                (Control::Switch { .. }, FieldKind::Bool)
+                    | (Control::Picker { .. }, FieldKind::Choice(_))
+                    | (Control::Stepper { .. }, FieldKind::Duration { .. })
+                    | (Control::Hosts { .. }, FieldKind::HostSet)
+            );
+            assert!(fits, "{}: {:?}", f.key, r.control);
+            assert!(!r.dimmed, "{}", f.key);
+        }
+    }
+
+    #[test]
+    fn a_row_shows_the_value_the_settings_hold() {
+        let s = Settings {
+            shield: false,
+            flags: emblem_blueprint::Flags {
+                bookmarks_bar: true,
+                ..emblem_blueprint::Flags::default()
+            },
+            tabs_position: emblem_blueprint::TabsPosition::Left,
+            search_engine: emblem_blueprint::SearchEngine::Kagi,
+            keep_awake_hosts: ["b.example".to_owned(), "a.example".to_owned()].into(),
+            ..Settings::default()
+        };
+        let json = serde_json::to_value(&s).unwrap_or_default();
+        assert_eq!(
+            row(field("shield"), &json).control,
+            Control::Switch { on: false }
+        );
+        assert_eq!(
+            row(field("flags.bookmarks_bar"), &json).control,
+            Control::Switch { on: true }
+        );
+        let Control::Picker {
+            current,
+            value,
+            options,
+        } = row(field("search_engine"), &json).control
+        else {
+            panic!("a picker");
+        };
+        assert_eq!((current.as_str(), value.as_str()), ("Kagi", "kagi"));
+        assert_eq!(options.len(), 7);
+        let Control::Picker { current, .. } = row(field("tabs_position"), &json).control else {
+            panic!("a picker");
+        };
+        assert_eq!(current, "Left");
+        assert_eq!(
+            row(field("keep_awake_hosts"), &json).control,
+            Control::Hosts {
+                hosts: vec!["a.example".to_owned(), "b.example".to_owned()]
+            }
+        );
+        let Control::Stepper { text, .. } = row(field("sleep_after_ms"), &json).control else {
+            panic!("a stepper");
+        };
+        assert_eq!(text, "15 minutes");
+    }
+
+    #[test]
+    fn not_yet_row_is_dimmed_with_no_control() {
+        let json = default_json();
+        for key in ["flags.search_suggest", "flags.easylist", "flags.lite_tabs"] {
+            let r = row(field(key), &json);
+            assert!(r.dimmed, "{key}");
+            assert_eq!(r.control, Control::NotYet, "{key}");
+        }
+        assert_eq!(NOT_YET, "Not available yet");
+        // The built ones are not.
+        assert!(!row(field("flags.bookmarks_bar"), &json).dimmed);
+    }
+
+    #[test]
+    fn script_socket_row_says_restart_and_warns() {
+        let json = default_json();
+        let r = row(field("script_socket"), &json);
+        assert_eq!(r.control, Control::Switch { on: false });
+        assert_eq!(
+            r.notes,
+            [
+                Note::Warning("Lets programs on this Mac drive Emblem."),
+                Note::Restart
+            ]
+        );
+        assert_eq!(
+            Note::Restart.text(),
+            "Takes effect after you restart Emblem"
+        );
+        // No other row carries a note.
+        for f in Settings::every_field().filter(|f| f.key != "script_socket") {
+            assert!(row(f, &json).notes.is_empty(), "{}", f.key);
+        }
+    }
+
+    #[test]
+    fn stepper_snaps_to_its_step_and_stops_at_the_bounds() {
+        const MIN: u64 = 60_000;
+        const MAX: u64 = 86_400_000;
+        const FIVE: u64 = 300_000;
+        // From a multiple of the step: the next one.
+        assert_eq!(step(900_000, MIN, MAX, FIVE, true), 1_200_000);
+        assert_eq!(step(900_000, MIN, MAX, FIVE, false), 600_000);
+        // From a value between two: the one that lies that way.
+        assert_eq!(step(960_000, MIN, MAX, FIVE, true), 1_200_000);
+        assert_eq!(step(960_000, MIN, MAX, FIVE, false), 900_000);
+        // The floor is the minimum, even when it is no multiple of the step.
+        assert_eq!(step(300_000, MIN, MAX, FIVE, false), MIN);
+        assert_eq!(step(MIN, MIN, MAX, FIVE, true), FIVE);
+        assert_eq!(step(MIN, MIN, MAX, FIVE, false), MIN);
+        // The ceiling.
+        assert_eq!(step(MAX, MIN, MAX, FIVE, true), MAX);
+        assert_eq!(step(MAX - 1, MIN, MAX, FIVE, true), MAX);
+        // A stored value outside the bounds is brought in, never further out.
+        assert_eq!(step(10, MIN, MAX, FIVE, false), MIN);
+        assert_eq!(step(10, MIN, MAX, FIVE, true), FIVE);
+        assert_eq!(step(MAX + 5, MIN, MAX, FIVE, true), MAX);
+        // A step of 0 cannot loop or divide.
+        assert_eq!(step(900_000, MIN, MAX, 0, true), 900_000);
+    }
+
+    #[test]
+    fn a_stepper_has_no_button_at_its_bound() {
+        let s = Settings {
+            sleep_after_ms: 60_000,
+            ..Settings::default()
+        };
+        let json = serde_json::to_value(&s).unwrap_or_default();
+        let Control::Stepper { text, down, up } = row(field("sleep_after_ms"), &json).control
+        else {
+            panic!("a stepper");
+        };
+        assert_eq!(text, duration_text(60_000));
+        assert_eq!(down, None);
+        assert_eq!(up, Some(300_000));
+        let json = default_json();
+        let Control::Stepper { down, up, .. } = row(field("sleep_after_ms"), &json).control else {
+            panic!("a stepper");
+        };
+        assert_eq!((down, up), (Some(600_000), Some(1_200_000)));
+    }
+
+    #[test]
+    fn a_site_is_added_and_removed_as_a_whole_list() {
+        let hosts = vec!["a.example".to_owned()];
+        assert_eq!(
+            with_host(&hosts, "  B.example ").as_deref(),
+            Some(&["a.example".to_owned(), "B.example".to_owned()][..])
+        );
+        // The command normalises; the page sends what was typed, trimmed.
+        assert_eq!(with_host(&hosts, "   "), None);
+        assert_eq!(with_host(&hosts, ""), None);
+        assert_eq!(
+            with_host(&[], "x.example"),
+            Some(vec!["x.example".to_owned()])
+        );
+        assert_eq!(without_host(&hosts, "a.example"), Vec::<String>::new());
+        assert_eq!(without_host(&hosts, "other.example"), hosts);
+    }
+
+    #[test]
+    fn values_are_read_by_their_path() {
+        let json = default_json();
+        assert_eq!(value_at(&json, "shield"), Some(&json!(true)));
+        assert_eq!(value_at(&json, "flags.bookmarks_bar"), Some(&json!(false)));
+        assert_eq!(value_at(&json, "flags"), json.get("flags"));
+        assert_eq!(value_at(&json, "flags.nope"), None);
+        assert_eq!(value_at(&json, "nope"), None);
+    }
+
+    #[test]
+    fn the_page_is_the_settings_internal_page() {
+        assert_eq!(InternalPage::Settings.title(), "Settings");
+        assert!(!EMPTY.is_empty());
+    }
+}

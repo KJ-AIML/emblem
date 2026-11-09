@@ -40,11 +40,17 @@ fn rules_effect(set: &RuleSet, paused: &BTreeSet<String>) -> Effect {
     Effect::InstallRules { json, hash }
 }
 
-/// The effect for the shipped list: `RemoveRules` while the Shield is off, else `rules_effect`.
-/// `paused` is the set of paused hosts to build the rules for. In a test world (`world_is_test`)
-/// the app's `shield_test_extra` rules come after the shipped ones (R9: never in a real world).
-fn shield_effect(state: &BrowserState, paused: &BTreeSet<String>) -> Result<Effect, CmdError> {
-    if !state.settings.shield {
+/// The effect for the shipped list: `RemoveRules` while the Shield is off (`shield_on` is false),
+/// else `rules_effect`. `shield_on` and `paused` are the switch and the paused hosts to build the
+/// rules for, which are the state's own except for a command that changes them
+/// (`settings.set`). In a test world (`world_is_test`) the app's `shield_test_extra` rules come
+/// after the shipped ones (R9: never in a real world).
+pub(super) fn shield_effect(
+    state: &BrowserState,
+    shield_on: bool,
+    paused: &BTreeSet<String>,
+) -> Result<Effect, CmdError> {
+    if !shield_on {
         return Ok(Effect::RemoveRules);
     }
     // The list is compiled into the binary and a test parses it, so this is a bug if it fails.
@@ -82,7 +88,11 @@ impl Command for ShieldInstall {
 
     fn run(ctx: &mut Ctx<'_>, _: NoParams) -> Result<Outcome<()>, CmdError> {
         let state = ctx.state();
-        let effect = shield_effect(state, &state.settings.shield_paused_hosts)?;
+        let effect = shield_effect(
+            state,
+            state.settings.shield,
+            &state.settings.shield_paused_hosts,
+        )?;
         ctx.effect(effect);
         Ok(Outcome::Ready(()))
     }
@@ -168,7 +178,7 @@ impl Command for ShieldPause {
         } else {
             paused.remove(&host);
         }
-        let effect = shield_effect(state, &paused)?;
+        let effect = shield_effect(state, state.settings.shield, &paused)?;
         ctx.emit(Event::ShieldPaused {
             host,
             paused: p.paused,
@@ -226,15 +236,24 @@ mod tests {
         let paused = BTreeSet::new();
         let mut state = BrowserState::default();
         assert!(matches!(
-            shield_effect(&state, &paused),
+            shield_effect(&state, state.settings.shield, &paused),
             Ok(Effect::InstallRules { .. })
         ));
         state.settings.shield = false;
-        assert_eq!(shield_effect(&state, &paused), Ok(Effect::RemoveRules));
+        assert_eq!(
+            shield_effect(&state, state.settings.shield, &paused),
+            Ok(Effect::RemoveRules)
+        );
+        // The switch asked about is the one given, not the state's: `settings.set` asks about
+        // the value it is about to write.
+        assert!(matches!(
+            shield_effect(&state, true, &paused),
+            Ok(Effect::InstallRules { .. })
+        ));
     }
 
     fn installed_json(state: &BrowserState) -> String {
-        match shield_effect(state, &BTreeSet::new()) {
+        match shield_effect(state, state.settings.shield, &BTreeSet::new()) {
             Ok(Effect::InstallRules { json, .. }) => json,
             other => panic!("expected InstallRules, got {other:?}"),
         }

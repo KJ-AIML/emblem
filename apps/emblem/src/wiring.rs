@@ -102,13 +102,17 @@ impl RecordKind {
 ///
 /// A kind in `read_only` (its load at launch failed with a store error, so what is on disk was
 /// not read and may well be good) is never written this run: each such record is dropped, and
-/// the first one is logged. Without this, the blank tab the app opens in place of an unreadable
-/// session would overwrite the stored session within a second (I2).
+/// the first one of each kind is logged and signalled (`take_withheld`: the browser says so in the
+/// notice bar, once per kind per run). Without this, the blank tab the app opens in place of an
+/// unreadable session would overwrite the stored session within a second (I2).
 pub struct AppHost {
     writer: Option<WriterHandle>,
     read_only: BTreeSet<RecordKind>,
     /// The read-only kinds whose first dropped record was logged.
     told: BTreeSet<RecordKind>,
+    /// The kinds that were told for the first time since `take_withheld`: the signal the browser
+    /// turns into a notice.
+    withheld: Vec<RecordKind>,
     /// The answers, oldest first, at most `MAX_REPLIES`.
     replies: VecDeque<(ReplyId, Result<Value, EngineError>)>,
     pid_file: Option<PathBuf>,
@@ -126,6 +130,7 @@ impl AppHost {
             writer: Some(writer),
             read_only,
             told: BTreeSet::new(),
+            withheld: Vec::new(),
             replies: VecDeque::new(),
             pid_file,
             notify: None,
@@ -135,6 +140,13 @@ impl AppHost {
     /// From now on, each reply that lands also sends `()` on `notify`.
     pub fn notify_replies(&mut self, notify: UnboundedSender<()>) {
         self.notify = Some(notify);
+    }
+
+    /// The kinds whose first record was dropped since the last call (`persist`), taken out. Each
+    /// kind comes once per run: the app turns them into a notice, so the person hears that what
+    /// they change is not being saved (`notice::withheld`).
+    pub fn take_withheld(&mut self) -> Vec<RecordKind> {
+        std::mem::take(&mut self.withheld)
     }
 
     /// The reply for `id`, taken out of the map.
@@ -167,6 +179,7 @@ impl Host for AppHost {
             && self.read_only.contains(&kind)
         {
             if self.told.insert(kind) {
+                self.withheld.push(kind);
                 log(&format!(
                     "{0}: not saved this run (the stored {0} could not be read at launch and is \
                      kept as it was)",
@@ -939,6 +952,61 @@ mod tests {
             .load_bookmarks(&clock)
             .unwrap();
         assert_eq!(end.links().count(), 2);
+    }
+
+    /// The record `event` gives, as the engine hands it to the host.
+    fn record_of(event: &emblem_domain::Event) -> Persisted<Record> {
+        Persisted::from_event(event, &emblem_domain::BrowserState::default()).unwrap()
+    }
+
+    #[test]
+    fn a_withheld_record_is_signalled_once_per_kind() {
+        use emblem_domain::Event;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let read_only = BTreeSet::from([RecordKind::Settings, RecordKind::Bookmarks]);
+        let mut host = AppHost::new(spawn_writer(store), None, read_only);
+        // Nothing was dropped yet: nothing to tell.
+        assert!(host.take_withheld().is_empty());
+
+        let settings = || record_of(&Event::SettingsChanged(Settings::default()));
+        let bookmarks = || record_of(&Event::BookmarksChanged(Box::new(BookmarkTree::new())));
+        host.persist(settings());
+        // The first dropped record of a kind is signalled; more of the same kind are not.
+        assert_eq!(host.take_withheld(), [RecordKind::Settings]);
+        host.persist(settings());
+        host.persist(settings());
+        assert!(
+            host.take_withheld().is_empty(),
+            "a kind is told once per run"
+        );
+        // Another kind is told when its first record is dropped, and several at once come
+        // together, in order.
+        host.persist(bookmarks());
+        host.persist(settings());
+        assert_eq!(host.take_withheld(), [RecordKind::Bookmarks]);
+        assert!(host.take_withheld().is_empty(), "taking empties the signal");
+        host.shutdown();
+    }
+
+    #[test]
+    fn a_kind_that_can_be_written_gives_no_signal() {
+        use emblem_domain::Event;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        // Only the bookmarks are read-only: the settings are written and say nothing.
+        let mut host = AppHost::new(
+            spawn_writer(store),
+            None,
+            BTreeSet::from([RecordKind::Bookmarks]),
+        );
+        host.persist(record_of(&Event::SettingsChanged(Settings::default())));
+        assert!(host.take_withheld().is_empty());
+        assert!(host.told.is_empty());
+        host.shutdown();
+        let store = Store::open(dir.path()).unwrap();
+        let clock = emblem_testkit::FakeClock::new(0);
+        assert_eq!(store.load_settings(&clock).unwrap(), Settings::default());
     }
 
     #[test]

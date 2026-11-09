@@ -39,6 +39,7 @@ use crate::ui::notice;
 use crate::ui::page_slot::{SharedHost, page_slot, prune_pages};
 use crate::ui::pages::bookmarks::BookmarksPage;
 use crate::ui::pages::history::HistoryPage;
+use crate::ui::pages::settings::SettingsPage;
 use crate::ui::pages::slot_page;
 use crate::ui::suggestions::{self, Line, Suggestions};
 use crate::ui::tab_row::{IconImages, tab_row};
@@ -86,6 +87,8 @@ pub struct WindowView {
     history: Entity<HistoryPage>,
     /// The bookmarks page's view (`emblem://bookmarks`), as the history's.
     bookmarks: Entity<BookmarksPage>,
+    /// The settings page's view (`emblem://settings`): it keeps its search and its open picker.
+    settings: Entity<SettingsPage>,
     /// The bookmarks bar under the toolbar, drawn only while its flag is on.
     bar: Entity<BookmarksBar>,
     slot_focus: FocusHandle,
@@ -158,6 +161,7 @@ impl WindowView {
         let banner = cx.new(|cx| DialogBanner::new(browser.clone(), cx));
         let history = cx.new(|cx| HistoryPage::new(browser.clone(), cx));
         let bookmarks = cx.new(|cx| BookmarksPage::new(browser.clone(), cx));
+        let settings = cx.new(|cx| SettingsPage::new(browser.clone(), cx));
         let bar = cx.new(|cx| BookmarksBar::new(browser.clone(), cx));
         let subscriptions = vec![
             cx.subscribe_in(&banner, window, |this, _, e: &BannerEvent, window, cx| {
@@ -204,6 +208,7 @@ impl WindowView {
             banner,
             history,
             bookmarks,
+            settings,
             bar,
             slot_focus: cx.focus_handle(),
             host,
@@ -591,7 +596,14 @@ impl Render for WindowView {
             &self.host,
             &self.slot_focus,
             theme.page,
-            slot_page(state, theme, &self.browser, &self.history, &self.bookmarks),
+            slot_page(
+                state,
+                theme,
+                &self.browser,
+                &self.history,
+                &self.bookmarks,
+                &self.settings,
+            ),
         );
 
         let root = div()

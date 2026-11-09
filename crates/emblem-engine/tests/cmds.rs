@@ -3347,6 +3347,8 @@ const EXPECTED: &[(&str, &[Surface])] = &[
     ("bookmark.newFolder", &[Surface::Ui]),
     ("bookmark.import", &[Surface::Ui]),
     ("bookmark.export", &[Surface::Ui]),
+    // P3 Task 8.
+    ("settings.set", &[Surface::Ui]),
 ];
 
 #[test]
@@ -6504,5 +6506,546 @@ fn clear_history_keeps_bookmarks() -> Res<()> {
     assert_eq!(w.state().bookmarks, tree);
     // And what the host was told keeps the bookmarks as they were: no write of an empty tree.
     assert!(bookmark_records(&w).iter().all(|t| !t.is_empty()));
+    Ok(())
+}
+
+// ---- the Settings page's command (P3 Task 8, F11, R6) -----------------------------------------
+
+/// The settings records the host got, in order.
+fn settings_records(w: &World) -> Vec<&Settings> {
+    w.host
+        .persisted
+        .iter()
+        .filter_map(|r| match r {
+            Record::Settings(s) => Some(s),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The value at `path` (`shield`, `flags.bookmarks_bar`) in the state's settings, as JSON.
+fn setting_at(w: &World, path: &str) -> Res<Value> {
+    let json = serde_json::to_value(&w.state().settings)?;
+    let found = path
+        .split('.')
+        .try_fold(&json, |at, part| at.get(part))
+        .ok_or_else(|| format!("no `{path}` in the settings"))?;
+    Ok(found.clone())
+}
+
+/// `settings.set` from the window.
+fn set(w: &mut World, key: &str, value: Value) -> Result<Value, EngineError> {
+    w.ui("settings.set", json!({ "key": key, "value": value }))
+}
+
+/// A world whose settings are `settings`, with a tab open.
+fn world_with(settings: Settings) -> Res<World> {
+    let mut w = World::with_state(BrowserState {
+        settings,
+        ..BrowserState::default()
+    })?;
+    w.open(json!({ "url": "https://a.example/" }))?;
+    Ok(w)
+}
+
+#[test]
+fn settings_set_validates_kind() -> Res<()> {
+    use ErrorCode::BadParams;
+    let mut w = World::new()?;
+    w.open(json!({ "url": "https://a.example/" }))?;
+    let host_list: Vec<String> = (0..3).map(|i| format!("h{i}.example")).collect();
+
+    // (key, value, what it must do): a value of the wrong kind is `BadParams`, whichever kind
+    // the field is, and nothing changes or is written.
+    let refused: Vec<(&str, Value, ErrorCode)> = vec![
+        // A switch takes a bool, and nothing that only looks like one.
+        ("shield", json!("no"), BadParams),
+        ("shield", json!(0), BadParams),
+        ("shield", json!(null), BadParams),
+        ("shield", json!(["x"]), BadParams),
+        ("flags.bookmarks_bar", json!("true"), BadParams),
+        ("script_socket", json!(1), BadParams),
+        // A picker takes one of its listed values: not another word, not another case, not a
+        // number.
+        ("tabs_position", json!("bottom"), BadParams),
+        ("tabs_position", json!("Left"), BadParams),
+        ("tabs_position", json!(1), BadParams),
+        ("search_engine", json!("yandex"), BadParams),
+        ("search_engine", json!(true), BadParams),
+        // A stepper takes a whole number of milliseconds inside its bounds.
+        ("sleep_after_ms", json!("soon"), BadParams),
+        ("sleep_after_ms", json!(-1), BadParams),
+        ("sleep_after_ms", json!(1_800_000.5), BadParams),
+        ("sleep_after_ms", json!(86_400_001_u64), BadParams),
+        ("sleep_after_ms", json!(u64::MAX), BadParams),
+        ("sleep_after_ms", json!(null), BadParams),
+        ("pressure_warning_ms", json!(3_600_001_u64), BadParams),
+        // A host set takes a list of host names.
+        ("keep_awake_hosts", json!("a.example"), BadParams),
+        ("keep_awake_hosts", json!(true), BadParams),
+        ("keep_awake_hosts", json!([1]), BadParams),
+        ("keep_awake_hosts", json!(["a b"]), BadParams),
+        ("keep_awake_hosts", json!([""]), BadParams),
+        ("keep_awake_hosts", json!(["https://a.example"]), BadParams),
+        ("shield_paused_hosts", json!([null]), BadParams),
+        ("popup_sites", json!({ "a.example": true }), BadParams),
+        // Keys that are no setting: a typo, the container, a flag without its prefix, a flag that
+        // does not exist, an empty key.
+        ("nope", json!(true), BadParams),
+        ("flags", json!({ "bookmarks_bar": true }), BadParams),
+        ("bookmarks_bar", json!(true), BadParams),
+        ("flags.nope", json!(true), BadParams),
+        ("flags.", json!(true), BadParams),
+        ("", json!(true), BadParams),
+    ];
+    let before = w.state().settings.clone();
+    let written = w.host.persisted.len();
+    for (key, value, want) in refused {
+        assert_eq!(
+            code(set(&mut w, key, value.clone()))?,
+            want,
+            "{key} = {value}"
+        );
+    }
+    // None of it did anything.
+    assert_eq!(w.state().settings, before);
+    assert_eq!(w.host.persisted.len(), written);
+    // The params themselves are checked too: a missing value, a stray field.
+    for params in [
+        json!({ "key": "shield" }),
+        json!({ "value": true }),
+        json!({ "key": "shield", "value": true, "extra": 1 }),
+        json!({}),
+    ] {
+        assert_eq!(code(w.ui("settings.set", params))?, BadParams);
+    }
+
+    // And a right value of each kind is taken, and saved as the whole settings.
+    let accepted: Vec<(&str, Value)> = vec![
+        ("shield", json!(false)),
+        ("flags.bookmarks_bar", json!(true)),
+        ("script_socket", json!(true)),
+        ("tabs_position", json!("left")),
+        ("search_engine", json!("kagi")),
+        ("sleep_after_ms", json!(1_800_000)),
+        ("pressure_warning_ms", json!(600_000)),
+        ("keep_awake_hosts", json!(host_list)),
+        ("shield_paused_hosts", json!(["b.example"])),
+        ("popup_sites", json!(["c.example"])),
+    ];
+    for (key, value) in accepted {
+        set(&mut w, key, value.clone())?;
+        assert_eq!(setting_at(&w, key)?, value, "{key}");
+        let Some(Record::Settings(saved)) = w.host.persisted.last() else {
+            return Err(format!("{key}: no settings record").into());
+        };
+        // The record is the whole new settings (the persistence the other commands use).
+        assert_eq!(*saved, w.state().settings, "{key}");
+    }
+    // The bounds themselves are in.
+    set(&mut w, "sleep_after_ms", json!(86_400_000_u64))?;
+    set(&mut w, "pressure_warning_ms", json!(3_600_000_u64))?;
+    set(&mut w, "pressure_warning_ms", json!(60_000))?;
+    set(&mut w, "sleep_after_ms", json!(60_000))?;
+    // Everything the person changed is still what they changed.
+    assert_eq!(
+        w.state().settings.tabs_position,
+        emblem_blueprint::TabsPosition::Left
+    );
+    assert_eq!(w.state().settings.search_engine, SearchEngine::Kagi);
+    Ok(())
+}
+
+#[test]
+fn settings_set_script_surface_denied() -> Res<()> {
+    // The settings are the person's: a script cannot change one, in a real world or a test
+    // world, and neither can the engine's own wiring.
+    for mut w in [World::new()?, World::test_world()?] {
+        w.open(json!({ "url": "https://a.example/" }))?;
+        let before = w.state().settings.clone();
+        let written = w.host.persisted.len();
+        let applied = w.web.applied.len();
+        for (key, value) in [
+            ("script_socket", json!(true)),
+            ("shield", json!(false)),
+            ("flags.bookmarks_bar", json!(true)),
+            ("popup_sites", json!(["ads.example"])),
+        ] {
+            let params = json!({ "key": key, "value": value });
+            assert_eq!(
+                code(w.script("settings.set", params.clone()))?,
+                ErrorCode::SurfaceDenied,
+                "{key} from a script"
+            );
+            assert_eq!(
+                code(w.internal("settings.set", params))?,
+                ErrorCode::SurfaceDenied,
+                "{key} from the wiring"
+            );
+        }
+        assert_eq!(w.state().settings, before);
+        assert_eq!(w.host.persisted.len(), written);
+        assert_eq!(w.web.applied.len(), applied);
+    }
+    // It is on the window's surface, and only there.
+    let registry = Registry::build(cmds::all())?;
+    let spec = registry.get("settings.set").ok_or("no settings.set")?;
+    assert!(spec.surfaces().contains(Surface::Ui));
+    assert!(!spec.surfaces().contains(Surface::Script));
+    assert!(!spec.surfaces().contains(Surface::Internal));
+    Ok(())
+}
+
+#[test]
+fn settings_set_refuses_unsafe_sleep_values() -> Res<()> {
+    let mut w = World::new()?;
+    w.open(json!({ "url": "https://a.example/" }))?;
+    // Tabs never sleep sooner than a minute after their last use.
+    for ms in [0_u64, 1, 59_999] {
+        let e = set(&mut w, "sleep_after_ms", json!(ms)).unwrap_err();
+        assert_eq!(e.code, ErrorCode::BadParams, "{ms}");
+    }
+    // The memory warning shortens the wait; it never makes it longer. Defaults are 15 min and
+    // 5 min.
+    let e = set(&mut w, "pressure_warning_ms", json!(1_800_000)).unwrap_err();
+    assert_eq!(e.code, ErrorCode::BadParams);
+    assert!(e.message.contains("longer"), "{}", e.message);
+    // The other way round: a wait shorter than the warning that is already set.
+    let e = set(&mut w, "sleep_after_ms", json!(120_000)).unwrap_err();
+    assert_eq!(e.code, ErrorCode::BadParams);
+    assert!(e.message.contains("longer"), "{}", e.message);
+    // The warning itself has a floor too.
+    assert_eq!(
+        code(set(&mut w, "pressure_warning_ms", json!(59_999)))?,
+        ErrorCode::BadParams
+    );
+    assert_eq!(w.state().settings, Settings::default());
+    assert!(settings_records(&w).is_empty());
+
+    // Equal is safe; lowering the warning first makes room to lower the wait.
+    set(&mut w, "pressure_warning_ms", json!(900_000))?;
+    set(&mut w, "pressure_warning_ms", json!(120_000))?;
+    set(&mut w, "sleep_after_ms", json!(120_000))?;
+    assert_eq!(w.state().settings.sleep_after_ms, 120_000);
+    assert_eq!(w.state().settings.pressure_warning_ms, 120_000);
+
+    // The wait is what the lifecycle reads: the new value is in force at the next tick.
+    let mut w = World::new()?;
+    w.open(json!({ "url": "https://a.example/" }))?;
+    let b = w.open(json!({ "url": "https://b.example/", "background": true }))?;
+    set(&mut w, "pressure_warning_ms", json!(120_000))?;
+    set(&mut w, "sleep_after_ms", json!(300_000))?;
+    w.clock.set(300_000 - 1);
+    w.internal("tabs.tick", json!({}))?;
+    assert_eq!(w.life(b)?, Life::Background, "too soon");
+    w.clock.set(300_000);
+    w.internal("tabs.tick", json!({}))?;
+    assert_eq!(w.life(b)?, Life::Sleeping);
+    Ok(())
+}
+
+#[test]
+fn a_stored_value_that_breaks_a_rule_does_not_lock_the_page() -> Res<()> {
+    // A hand-edited file: tabs sleeping after a second. Only a change that touches the sleep
+    // times is judged by them, so the person can still change anything else, and fix these.
+    let mut w = world_with(Settings {
+        sleep_after_ms: 1_000,
+        pressure_warning_ms: 5_000,
+        ..Settings::default()
+    })?;
+    set(&mut w, "shield", json!(false))?;
+    set(&mut w, "tabs_position", json!("left"))?;
+    assert_eq!(
+        code(set(&mut w, "pressure_warning_ms", json!(60_000)))?,
+        ErrorCode::BadParams,
+        "still longer than the wait"
+    );
+    set(&mut w, "sleep_after_ms", json!(900_000))?;
+    set(&mut w, "pressure_warning_ms", json!(300_000))?;
+    assert_eq!(w.state().settings.sleep_after_ms, 900_000);
+    Ok(())
+}
+
+#[test]
+fn not_yet_field_is_unavailable() -> Res<()> {
+    let mut w = World::new()?;
+    w.open(json!({ "url": "https://a.example/" }))?;
+    let not_yet: Vec<&str> = Settings::every_field()
+        .filter(|f| f.status == emblem_blueprint::Status::NotYet)
+        .map(|f| f.key)
+        .collect();
+    assert!(!not_yet.is_empty());
+    for key in not_yet {
+        // Even a right value: the feature is not built.
+        let e = set(&mut w, key, json!(true)).unwrap_err();
+        assert_eq!(e.code, ErrorCode::Unavailable, "{key}");
+        assert!(
+            e.message.contains("not available yet"),
+            "{key}: {}",
+            e.message
+        );
+        // And so is a wrong one: "not available" is the answer, not a complaint about the value.
+        assert_eq!(
+            code(set(&mut w, key, json!("whatever")))?,
+            ErrorCode::Unavailable,
+            "{key}"
+        );
+        assert_eq!(setting_at(&w, key)?, json!(false), "{key} stayed off (R6)");
+    }
+    assert_eq!(w.state().settings, Settings::default());
+    assert!(settings_records(&w).is_empty());
+    // A flag that is built is a switch that works.
+    set(&mut w, "flags.bookmarks_bar", json!(true))?;
+    assert!(w.state().settings.flags.bookmarks_bar);
+    Ok(())
+}
+
+#[test]
+fn host_set_is_normalised_and_capped() -> Res<()> {
+    let mut w = World::new()?;
+    w.open(json!({ "url": "https://a.example/" }))?;
+    let strs = |w: &World, key: &str| -> Res<Vec<String>> {
+        Ok(serde_json::from_value(setting_at(w, key)?)?)
+    };
+    // The same normal form `shield.pause` makes: lower case, one trailing dot dropped, spaces
+    // around trimmed; two spellings of a host are one entry.
+    set(
+        &mut w,
+        "shield_paused_hosts",
+        json!(["Example.COM.", " b.example ", "example.com", "localhost."]),
+    )?;
+    assert_eq!(
+        strs(&w, "shield_paused_hosts")?,
+        ["b.example", "example.com", "localhost"]
+    );
+    set(&mut w, "keep_awake_hosts", json!(["Meet.Example.com."]))?;
+    assert_eq!(strs(&w, "keep_awake_hosts")?, ["meet.example.com"]);
+    // A pop-up allow list holds registrable domains, as the ledger looks them up
+    // (`popups::site_of`): a subdomain is the site it belongs to.
+    set(
+        &mut w,
+        "popup_sites",
+        json!(["WWW.Example.com.", "shop.bbc.co.uk"]),
+    )?;
+    assert_eq!(strs(&w, "popup_sites")?, ["bbc.co.uk", "example.com"]);
+    // The same text `shield.pause` made of a host is the text this makes (one normal form).
+    w.ui(
+        "shield.pause",
+        json!({ "host": "Paused.Example.", "paused": true }),
+    )?;
+    assert!(strs(&w, "shield_paused_hosts")?.contains(&"paused.example".to_owned()));
+    set(&mut w, "shield_paused_hosts", json!(["Paused.Example."]))?;
+    assert_eq!(strs(&w, "shield_paused_hosts")?, ["paused.example"]);
+    // An empty list empties the set.
+    set(&mut w, "keep_awake_hosts", json!([]))?;
+    assert!(strs(&w, "keep_awake_hosts")?.is_empty());
+
+    // A bad entry refuses the whole list, and says which one.
+    let before = w.state().settings.clone();
+    let e = set(
+        &mut w,
+        "keep_awake_hosts",
+        json!(["good.example", "not a host"]),
+    )
+    .unwrap_err();
+    assert_eq!(e.code, ErrorCode::BadParams);
+    assert!(e.message.contains("not a host"), "{}", e.message);
+    assert_eq!(w.state().settings, before);
+
+    // At most 200: 200 are taken, 201 are not, however they are spelled.
+    let many = |n: usize| -> Value {
+        json!(
+            (0..n)
+                .map(|i| format!("site-{i}.example"))
+                .collect::<Vec<_>>()
+        )
+    };
+    set(&mut w, "keep_awake_hosts", many(200))?;
+    assert_eq!(strs(&w, "keep_awake_hosts")?.len(), 200);
+    let written = w.host.persisted.len();
+    for key in ["keep_awake_hosts", "shield_paused_hosts", "popup_sites"] {
+        let e = set(&mut w, key, many(201)).unwrap_err();
+        assert_eq!(e.code, ErrorCode::BadParams, "{key}");
+        assert!(e.message.contains("200"), "{}", e.message);
+    }
+    // 201 spellings of one host are still 201 entries: the list is cut before it is read.
+    let doubled = json!(vec!["same.example"; 201]);
+    assert_eq!(
+        code(set(&mut w, "keep_awake_hosts", doubled))?,
+        ErrorCode::BadParams
+    );
+    // A host over the DNS limit of 253 bytes is no host.
+    let long = format!("{}.example", "a".repeat(250));
+    assert_eq!(
+        code(set(&mut w, "keep_awake_hosts", json!([long])))?,
+        ErrorCode::BadParams
+    );
+    assert_eq!(
+        strs(&w, "keep_awake_hosts")?.len(),
+        200,
+        "the 200 are still there"
+    );
+    assert_eq!(w.host.persisted.len(), written);
+    Ok(())
+}
+
+#[test]
+fn settings_set_applies_the_shield_it_changes() -> Res<()> {
+    let mut w = World::new()?;
+    w.open(json!({ "url": "https://a.example/" }))?;
+    let installs = |w: &World| w.web.rules_installed;
+    // The switch off removes the rules (WebKit holds the list until told otherwise); on installs
+    // them again.
+    set(&mut w, "shield", json!(false))?;
+    assert_eq!(w.web.applied.last(), Some(&Effect::RemoveRules));
+    assert_eq!(w.web.rules_removed, 1);
+    let before = installs(&w);
+    set(&mut w, "shield", json!(true))?;
+    assert!(matches!(
+        w.web.applied.last(),
+        Some(Effect::InstallRules { .. })
+    ));
+    assert_eq!(installs(&w), before + 1);
+    // A paused host is an "ignore the rest" rule in the list.
+    set(&mut w, "shield_paused_hosts", json!(["Example.com."]))?;
+    let (rules, _, _) = installed(&w)?;
+    let last = rules.last().ok_or("no rules")?;
+    assert_eq!(last["action"]["type"], json!("ignore-previous-rules"));
+    // While the Shield is off, a paused host changes nothing in WebKit: still no rules.
+    set(&mut w, "shield", json!(false))?;
+    let removed = w.web.rules_removed;
+    set(
+        &mut w,
+        "shield_paused_hosts",
+        json!(["example.com", "b.example"]),
+    )?;
+    assert_eq!(w.web.applied.last(), Some(&Effect::RemoveRules));
+    assert_eq!(w.web.rules_removed, removed + 1);
+    // A setting that is not the Shield's leaves WebKit alone, and so does a value that is already
+    // there.
+    let applied = w.web.applied.len();
+    set(&mut w, "tabs_position", json!("left"))?;
+    set(&mut w, "search_engine", json!("google"))?;
+    set(&mut w, "keep_awake_hosts", json!(["x.example"]))?;
+    set(&mut w, "shield", json!(false))?;
+    assert_eq!(w.web.applied.len(), applied);
+    Ok(())
+}
+
+#[test]
+fn script_socket_change_is_saved_and_has_no_live_effect() -> Res<()> {
+    // R9: the socket is read once, at launch. The switch saves the choice for the next launch; it
+    // opens nothing and asks nothing of the web engine now.
+    let mut w = World::new()?;
+    w.open(json!({ "url": "https://a.example/" }))?;
+    let applied = w.web.applied.len();
+    set(&mut w, "script_socket", json!(true))?;
+    assert!(w.state().settings.script_socket);
+    assert_eq!(w.web.applied.len(), applied);
+    let Some(Record::Settings(saved)) = w.host.persisted.last() else {
+        return Err("no settings record".into());
+    };
+    assert!(saved.script_socket);
+    set(&mut w, "script_socket", json!(false))?;
+    assert!(!w.state().settings.script_socket);
+    // The field says so (the page reads this).
+    assert!(Settings::field("script_socket").is_some_and(|f| f.needs_restart));
+    Ok(())
+}
+
+#[test]
+fn settings_set_changes_nothing_when_the_value_is_already_there() -> Res<()> {
+    let mut w = World::new()?;
+    w.open(json!({ "url": "https://a.example/" }))?;
+    let written = w.host.persisted.len();
+    set(&mut w, "shield", json!(true))?;
+    set(&mut w, "tabs_position", json!("top"))?;
+    set(&mut w, "keep_awake_hosts", json!([]))?;
+    assert_eq!(
+        w.host.persisted.len(),
+        written,
+        "an unchanged value writes nothing"
+    );
+    set(&mut w, "tabs_position", json!("left"))?;
+    assert_eq!(w.host.persisted.len(), written + 1);
+    set(&mut w, "tabs_position", json!("left"))?;
+    assert_eq!(w.host.persisted.len(), written + 1);
+    Ok(())
+}
+
+#[test]
+fn settings_are_global_a_private_tab_changes_no_rule() -> Res<()> {
+    // The settings do not depend on the tab in front: from a private tab the switches work as
+    // from any other, and are saved like any other change (`Record::Settings`).
+    let mut w = World::new()?;
+    w.open(json!({ "url": "https://a.example/" }))?;
+    let p = w.open(json!({ "url": "https://p.example/", "private": true }))?;
+    assert_eq!(w.selected(), Some(p));
+    set(&mut w, "tabs_position", json!("left"))?;
+    set(&mut w, "keep_awake_hosts", json!(["typed.example"]))?;
+    assert_eq!(settings_records(&w).len(), 2);
+    assert_eq!(settings_records(&w)[1], &w.state().settings);
+    // What the person typed is saved; nothing about the private tab is.
+    let json = serde_json::to_string(&w.state().settings)?;
+    assert!(!json.contains("p.example"), "{json}");
+    Ok(())
+}
+
+#[test]
+fn every_available_field_can_be_set_and_read_back() -> Res<()> {
+    // The schema and the struct agree: for each field the page shows, a right value of its kind
+    // is taken and is the value in the settings afterwards. A field added with the wrong kind (or
+    // a flag with no `Flags` member behind its entry) fails here.
+    use emblem_blueprint::{FieldKind, Status};
+    let mut seen = [false; 4];
+    for f in Settings::every_field().filter(|f| f.status == Status::Available) {
+        let mut w = World::new()?;
+        w.open(json!({ "url": "https://a.example/" }))?;
+        let now = setting_at(&w, f.key)?;
+        let kind_index = match f.kind {
+            FieldKind::Bool => 0,
+            FieldKind::Choice(_) => 1,
+            FieldKind::Duration { .. } => 2,
+            FieldKind::HostSet => 3,
+        };
+        seen[kind_index] = true;
+        let want = match f.kind {
+            FieldKind::Bool => json!(!now.as_bool().ok_or(f.key)?),
+            FieldKind::Choice(options) => {
+                let other = options.iter().find(|(v, _)| json!(v) != now).ok_or(f.key)?;
+                json!(other.0)
+            }
+            FieldKind::Duration {
+                min_ms,
+                max_ms,
+                step_ms,
+            } => {
+                let ms = now.as_u64().ok_or(f.key)?;
+                json!(if ms + step_ms <= max_ms {
+                    ms + step_ms
+                } else {
+                    (ms - step_ms).max(min_ms)
+                })
+            }
+            FieldKind::HostSet => json!(["one.example", "two.example"]),
+        };
+        set(&mut w, f.key, want.clone())?;
+        assert_eq!(setting_at(&w, f.key)?, want, "{}", f.key);
+        // And only that field moved.
+        let mut expected = serde_json::to_value(Settings::default())?;
+        let mut at = &mut expected;
+        for part in f.key.split('.') {
+            at = at.get_mut(part).ok_or(f.key)?;
+        }
+        *at = want;
+        assert_eq!(
+            serde_json::to_value(&w.state().settings)?,
+            expected,
+            "{}",
+            f.key
+        );
+    }
+    // Each kind of control was tried, so the loop was not an empty one.
+    assert_eq!(seen, [true; 4]);
     Ok(())
 }
