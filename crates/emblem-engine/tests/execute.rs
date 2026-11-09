@@ -713,6 +713,8 @@ fn private_events_not_persisted() -> Res<()> {
             Record::Settings(_) => "settings",
             Record::Icon { .. } => "icon",
             Record::Download { .. } => "download",
+            Record::VisitRemoved { .. } => "visit-removed",
+            Record::HistoryCleared { .. } => "history-cleared",
         })
         .collect();
     assert_eq!(kinds, ["session", "session", "visit"]);

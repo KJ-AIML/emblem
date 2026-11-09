@@ -68,12 +68,17 @@ pub enum RecordKind {
 }
 
 impl RecordKind {
-    /// The kind of `record`, if it is a whole document (`Visit`, `Icon` and `Download` are not).
+    /// The kind of `record`, if it is a whole document (the history, icon and download records are
+    /// not).
     pub fn of(record: &Record) -> Option<RecordKind> {
         match record {
             Record::Session(_) => Some(RecordKind::Session),
             Record::Settings(_) => Some(RecordKind::Settings),
-            Record::Visit { .. } | Record::Icon { .. } | Record::Download { .. } => None,
+            Record::Visit { .. }
+            | Record::VisitRemoved { .. }
+            | Record::HistoryCleared { .. }
+            | Record::Icon { .. }
+            | Record::Download { .. } => None,
         }
     }
 

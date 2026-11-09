@@ -25,6 +25,9 @@ use serde::{Deserialize, Serialize};
 /// (redb) makes more cheap [plan call].
 pub const HISTORY_CAP: usize = 10_000;
 
+/// The most pages the history page lists at once (`address::search`'s cap).
+pub const SEARCH_CAP: usize = 200;
+
 /// A visit loses half its weight every 7 days.
 pub const HALF_LIFE_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
@@ -250,6 +253,42 @@ mod tests {
                 .chars()
                 .count(),
             MAX_TITLE_CHARS
+        );
+    }
+
+    #[test]
+    fn remove_and_clear_since_take_whole_pages() {
+        let mut h = History::default();
+        h.record(&url("https://a.com/"), "A", Millis(10));
+        h.record(&url("https://b.com/"), "B", Millis(20));
+        h.record(&url("https://c.com/"), "C", Millis(30));
+        // A page visited before `since` and again after it goes whole: the entry keeps a count
+        // and a last visit, not each visit.
+        h.record(&url("https://a.com/"), "A", Millis(40));
+        assert!(h.remove("https://b.com/"));
+        assert!(!h.remove("https://b.com/"));
+        assert_eq!(h.clear_since(Millis(30)), 2);
+        assert_eq!(h.entries.keys().collect::<Vec<_>>(), Vec::<&String>::new());
+        h.record(&url("https://d.com/"), "D", Millis(5));
+        assert_eq!(h.clear_since(Millis(6)), 0);
+        assert_eq!(h.clear_since(Millis(0)), 1);
+        assert!(h.is_empty());
+    }
+
+    #[test]
+    fn day_of_counts_days_on_the_persons_clock() {
+        let day = DAY_MS;
+        assert_eq!(day_of(Millis(0), 0), 0);
+        assert_eq!(day_of(Millis(day - 1), 0), 0);
+        assert_eq!(day_of(Millis(day), 0), 1);
+        // An hour ahead of UTC: the last hour of day 0 is already day 1.
+        assert_eq!(day_of(Millis(day - 3_600_000), 60), 1);
+        assert_eq!(day_of(Millis(day - 3_600_001), 60), 0);
+        // Behind UTC (or before the epoch on the person's clock): floor, not truncation.
+        assert_eq!(day_of(Millis(3_600_000), -120), -1);
+        assert_eq!(
+            day_of(Millis(u64::MAX), 840),
+            i64::MAX / i64::try_from(DAY_MS).unwrap()
         );
     }
 

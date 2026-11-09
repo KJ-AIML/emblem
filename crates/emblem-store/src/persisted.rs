@@ -39,6 +39,17 @@ pub enum Record {
         id: DownloadId,
         entry: Option<DownloadEntry>,
     },
+    /// The page `key` (`History::key`) left the history (`history.remove`): its row is deleted. It
+    /// replaces any earlier record of the page and is replaced by a later one (the page was
+    /// visited again).
+    VisitRemoved { key: String },
+    /// The history was cleared from `since` on (`history.clear`; 0 is everything): the rows of the
+    /// pages last visited at or after `since` are deleted, and so are the quarantined records that
+    /// held addresses and were set aside since (`visit.*`, `session.*`, `download.*`). Clearing
+    /// everything also deletes the icons (no page is left to have a site) and the `from` of the
+    /// download rows. The writer does it on its own thread, in order with the records around it,
+    /// and then compacts the file (`Store::clear_history`): the deleted bytes do not stay in it.
+    HistoryCleared { since: Millis },
 }
 
 /// A value that may be written to disk. Only `Persisted::from_event` makes one.
@@ -96,6 +107,9 @@ impl Persisted<Record> {
     ///   row); `DownloadRemoved` gives `Record::Download {entry: None}`; `DownloadProgress` gives
     ///   `None` (runtime only). Only for a download whose row may be written
     ///   (`Downloads::written`, a tab that may persist, R4).
+    /// - `HistoryRemoved` gives `Record::VisitRemoved`; `HistoryCleared` gives
+    ///   `Record::HistoryCleared {since}` (neither names a tab: the history is the person's).
+    ///   `TabLoadBegan` gives `None` (this run only).
     /// - `TabLife` and `TabHold` give `None`: a session keeps neither (a restored tab is a
     ///   `Record` with no holds), so there is nothing to write. `PressureChanged`,
     ///   `TabCrashReloaded`, `TabLoading`, `PopupBlocked`, `PopupTaken`, `DialogQueued`,
@@ -136,6 +150,8 @@ impl Persisted<Record> {
                 id: *id,
                 entry: None,
             },
+            Event::HistoryRemoved { key } => Record::VisitRemoved { key: key.clone() },
+            Event::HistoryCleared { since, .. } => Record::HistoryCleared { since: *since },
             Event::DownloadProgress { .. }
             | Event::TabLife { .. }
             | Event::TabHold { .. }
@@ -147,7 +163,8 @@ impl Persisted<Record> {
             | Event::DialogQueued { .. }
             | Event::DialogClosed { .. }
             | Event::CertBypassed { .. }
-            | Event::DownloadSiteAllowed { .. } => {
+            | Event::DownloadSiteAllowed { .. }
+            | Event::TabLoadBegan { .. } => {
                 return None;
             }
         };
@@ -482,6 +499,39 @@ mod tests {
         // credentials are gone from the key and from the URL.
         expect(&second, 2, 20, "Two");
         assert!(!format!("{second:?}").contains("s3cret"));
+    }
+
+    #[test]
+    fn history_removed_and_cleared_make_their_records() {
+        let mut b = Browser::new();
+        b.open(1, "https://a.test/", "A", false).unwrap();
+        b.visit(1, "https://example.com/x", "X", 10).unwrap();
+        let removed = b
+            .emit(Event::HistoryRemoved {
+                key: "https://example.com/x".to_owned(),
+            })
+            .unwrap();
+        assert_eq!(
+            *removed.get(),
+            Record::VisitRemoved {
+                key: "https://example.com/x".to_owned()
+            }
+        );
+        let cleared = b
+            .emit(Event::HistoryCleared {
+                since: Millis(7),
+                at: Millis(9),
+            })
+            .unwrap();
+        assert_eq!(*cleared.get(), Record::HistoryCleared { since: Millis(7) });
+        // The stamp of a load is about this run: nothing to write.
+        assert_eq!(
+            b.emit(Event::TabLoadBegan {
+                id: TabId(1),
+                at: Millis(1)
+            }),
+            None
+        );
     }
 
     #[test]

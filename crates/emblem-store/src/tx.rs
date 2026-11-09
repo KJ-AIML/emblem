@@ -3,8 +3,9 @@
 //! nowhere in its public surface.
 
 use emblem_domain::Png;
+use emblem_domain::history::Entry;
 use emblem_primitives::Millis;
-use redb::WriteTransaction;
+use redb::{ReadableTable, WriteTransaction};
 use serde::{Deserialize, Serialize};
 
 use crate::persisted::{Persisted, Record};
@@ -41,6 +42,12 @@ impl ProfileTx {
                 }
                 (tables::DOWNLOADS, download_key.as_str(), bytes)
             }
+            Record::VisitRemoved { key } => {
+                let mut table = self.txn.open_table(tables::VISITS).map_err(redb_err)?;
+                table.remove(key.as_str()).map_err(redb_err)?;
+                return Ok(());
+            }
+            Record::HistoryCleared { since } => return self.clear_history(*since),
             Record::Session(doc) => (tables::SESSION, tables::CURRENT, encode(doc)?),
             Record::Settings(settings) => (tables::SETTINGS, tables::CURRENT, encode(settings)?),
             Record::Visit { key, entry } => (tables::VISITS, key.as_str(), encode(entry)?),
@@ -56,6 +63,128 @@ impl ProfileTx {
         let mut table = self.txn.open_table(table).map_err(redb_err)?;
         table.insert(key, bytes.as_slice()).map_err(redb_err)?;
         Ok(())
+    }
+}
+
+impl ProfileTx {
+    /// Deletes what a clear of the history from `since` on (`Record::HistoryCleared`) takes, in
+    /// this transaction; the file is compacted afterwards (`Store::clear_history`).
+    ///
+    /// - `visits`: the rows of the pages last visited at or after `since`, and the rows that are
+    ///   not a history entry (unreadable, or over 16 MiB), which the next load would set aside
+    ///   or drop anyway.
+    /// - `quarantine`: the rows of kind `visit.*`, `session.*` and `download.*` (their bytes hold
+    ///   addresses) set aside at or after `since` (the number in the key; a key with none counts
+    ///   only for a clear of everything).
+    /// - `since` 0 (everything): `icons` (no page is left to have a site) and the `from` of the
+    ///   rows of `downloads` (a row that cannot be read is deleted: it may hold the address).
+    pub(crate) fn clear_history(&mut self, since: Millis) -> Result<(), StoreError> {
+        let all = since == Millis(0);
+        let mut doomed: Vec<String> = Vec::new();
+        {
+            let mut visits = self.txn.open_table(tables::VISITS).map_err(redb_err)?;
+            for row in visits.iter().map_err(redb_err)? {
+                let (key, value) = row.map_err(redb_err)?;
+                let bytes = value.value();
+                let goes = all
+                    || bytes.len() > MAX_RECORD_BYTES
+                    || serde_json::from_slice::<Entry>(bytes).map_or(true, |e| e.last >= since);
+                if goes {
+                    doomed.push(key.value().to_owned());
+                }
+            }
+            for key in &doomed {
+                visits.remove(key.as_str()).map_err(redb_err)?;
+            }
+        }
+        doomed.clear();
+        {
+            let mut quarantine = self.txn.open_table(tables::QUARANTINE).map_err(redb_err)?;
+            for row in quarantine.iter().map_err(redb_err)? {
+                let (key, _) = row.map_err(redb_err)?;
+                if quarantined_since(key.value(), since) {
+                    doomed.push(key.value().to_owned());
+                }
+            }
+            for key in &doomed {
+                quarantine.remove(key.as_str()).map_err(redb_err)?;
+            }
+        }
+        if all {
+            self.drop_icons()?;
+            self.forget_download_origins()?;
+        }
+        Ok(())
+    }
+
+    fn drop_icons(&mut self) -> Result<(), StoreError> {
+        let mut icons = self.txn.open_table(tables::ICONS).map_err(redb_err)?;
+        let keys: Vec<String> = icons
+            .iter()
+            .map_err(redb_err)?
+            .filter_map(|row| row.ok().map(|(key, _)| key.value().to_owned()))
+            .collect();
+        for key in keys {
+            icons.remove(key.as_str()).map_err(redb_err)?;
+        }
+        Ok(())
+    }
+
+    /// Every row of `downloads` with `from` null; a row that is not a JSON object is deleted.
+    fn forget_download_origins(&mut self) -> Result<(), StoreError> {
+        let mut table = self.txn.open_table(tables::DOWNLOADS).map_err(redb_err)?;
+        let mut rewrite: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut delete: Vec<String> = Vec::new();
+        for row in table.iter().map_err(redb_err)? {
+            let (key, value) = row.map_err(redb_err)?;
+            let key = key.value().to_owned();
+            let bytes = value.value();
+            let parsed = (bytes.len() <= MAX_RECORD_BYTES)
+                .then(|| serde_json::from_slice::<serde_json::Value>(bytes).ok())
+                .flatten();
+            match parsed {
+                Some(mut row) if row.is_object() => {
+                    if let Some(from) = row.get_mut("from")
+                        && !from.is_null()
+                    {
+                        *from = serde_json::Value::Null;
+                        let bytes = serde_json::to_vec(&row)
+                            .map_err(|e| StoreError::Io(format!("encode: {e}")))?;
+                        rewrite.push((key, bytes));
+                    }
+                }
+                _ => delete.push(key),
+            }
+        }
+        for (key, bytes) in &rewrite {
+            table
+                .insert(key.as_str(), bytes.as_slice())
+                .map_err(redb_err)?;
+        }
+        for key in &delete {
+            table.remove(key.as_str()).map_err(redb_err)?;
+        }
+        Ok(())
+    }
+}
+
+/// Does the quarantine row `key` hold addresses (`visit.*`, `session.*`, `download.*`) and was it
+/// set aside at or after `since`? The time is the number after the first `-` (`visit.oversized-
+/// 1234`, `session.unreadable-1234-2`); a key without one counts only for `since` 0.
+fn quarantined_since(key: &str, since: Millis) -> bool {
+    let Some((kind, rest)) = key.split_once('.') else {
+        return false;
+    };
+    if !matches!(kind, "visit" | "session" | "download") {
+        return false;
+    }
+    let at = rest
+        .split_once('-')
+        .and_then(|(_, tail)| tail.split('-').next())
+        .and_then(|digits| digits.parse::<u64>().ok());
+    match at {
+        Some(at) => at >= since.0,
+        None => since == Millis(0),
     }
 }
 

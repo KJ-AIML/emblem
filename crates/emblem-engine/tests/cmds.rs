@@ -3335,6 +3335,10 @@ const EXPECTED: &[(&str, &[Surface])] = &[
     ("download.remove", &[Surface::Ui]),
     ("download.clear", &[Surface::Ui]),
     ("download.startForTest", &[Surface::Script]),
+    // P3 Task 6.
+    ("history.search", &[Surface::Ui]),
+    ("history.remove", &[Surface::Ui]),
+    ("history.clear", &[Surface::Ui]),
 ];
 
 #[test]
@@ -3380,6 +3384,13 @@ fn example_world(id: &str) -> Res<World> {
                 default: String::new(),
             },
             origin: url("https://site-1.example/")?,
+        })?;
+    }
+    if id.starts_with("history.") {
+        // Tab 1 has visited a page the examples name.
+        w.web_event(WebEvent::Committed {
+            tab: TabId(1),
+            url: url("https://history.example/page")?,
         })?;
     }
     if id.starts_with("download.") {
@@ -5405,5 +5416,387 @@ fn remove_lets_resume_data_go_and_long_fields_are_cut() -> Res<()> {
     let before = w.web.download_effects.len();
     w.ui("download.remove", json!({ "id": 2 }))?;
     assert_eq!(w.web.download_effects.len(), before);
+    Ok(())
+}
+
+// ---- the history page and Clear History (P3 Task 6) ---------------------------------------------
+
+const DAY: u64 = 86_400_000;
+const HOUR: u64 = 3_600_000;
+
+/// Tab `tab` commits `page` at `at` (the clock is set to it), finishes loading and gets its title.
+fn visit_at(w: &mut World, tab: TabId, at: u64, page: &str, title: &str) -> Res<()> {
+    w.clock.set(at);
+    w.web_event(WebEvent::Committed {
+        tab,
+        url: url(page)?,
+    })?;
+    w.web_event(WebEvent::LoadFinished { tab })?;
+    w.web_event(WebEvent::Title {
+        tab,
+        title: title.to_owned(),
+    })?;
+    Ok(())
+}
+
+/// What `history.search` answered, as `(day, titles)` in the order given.
+fn days_of(answer: &Value) -> Res<Vec<(i64, Vec<String>)>> {
+    answer["days"]
+        .as_array()
+        .ok_or("no days")?
+        .iter()
+        .map(|d| {
+            let day = d["day"].as_i64().ok_or("no day")?;
+            let titles = d["rows"]
+                .as_array()
+                .ok_or("no rows")?
+                .iter()
+                .map(|r| r["title"].as_str().unwrap_or_default().to_owned())
+                .collect();
+            Ok((day, titles))
+        })
+        .collect()
+}
+
+fn rows_in(answer: &Value) -> usize {
+    answer["days"].as_array().map_or(0, |days| {
+        days.iter()
+            .filter_map(|d| d["rows"].as_array())
+            .map(Vec::len)
+            .sum()
+    })
+}
+
+#[test]
+fn search_groups_by_day() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://start.example/" }))?;
+    visit_at(
+        &mut w,
+        a,
+        10 * DAY + HOUR,
+        "https://news.example/a",
+        "Alpha",
+    )?;
+    visit_at(
+        &mut w,
+        a,
+        10 * DAY + 7 * HOUR,
+        "https://news.example/b",
+        "Beta",
+    )?;
+    visit_at(&mut w, a, 11 * DAY + 1_000, "https://shop.example/", "Shop")?;
+    visit_at(
+        &mut w,
+        a,
+        13 * DAY,
+        "https://www.news.example/c?x=1#top",
+        "Gamma",
+    )?;
+    w.clock.set(13 * DAY + 5_000);
+
+    // Newest day first, newest page first within a day; `today` is the day of the clock.
+    let all = w.ui("history.search", json!({ "text": "" }))?;
+    assert_eq!(all["today"], json!(13));
+    assert_eq!(all["matched"], json!(4));
+    assert_eq!(
+        days_of(&all)?,
+        [
+            (13, vec!["Gamma".to_owned()]),
+            (11, vec!["Shop".to_owned()]),
+            (10, vec!["Beta".to_owned(), "Alpha".to_owned()]),
+        ]
+    );
+    // A row says what the page is and where it is: no credentials, no fragment, no `www.`.
+    let row = &all["days"][0]["rows"][0];
+    assert_eq!(row["key"], json!("https://www.news.example/c?x=1"));
+    assert_eq!(row["url"], json!("https://www.news.example/c?x=1"));
+    assert_eq!(row["site"], json!("news.example"));
+    assert_eq!(row["at"], json!(13 * DAY));
+    assert_eq!(row["count"], json!(1));
+
+    // The person's own clock, an hour behind UTC: the visit a second into day 11 is still day
+    // 10 for them, the one at midnight of day 13 is day 12, and so is now.
+    let behind = w.ui(
+        "history.search",
+        json!({ "text": "", "tz_offset_min": -60 }),
+    )?;
+    assert_eq!(behind["today"], json!(12));
+    assert_eq!(
+        days_of(&behind)?,
+        [
+            (12, vec!["Gamma".to_owned()]),
+            (
+                10,
+                vec!["Shop".to_owned(), "Beta".to_owned(), "Alpha".to_owned()]
+            ),
+        ]
+    );
+
+    // The fuzzy ranker picks what is shown (a title or an address, a typo forgiven).
+    let news = w.ui("history.search", json!({ "text": "news" }))?;
+    assert_eq!(news["matched"], json!(3));
+    assert_eq!(
+        days_of(&news)?,
+        [
+            (13, vec!["Gamma".to_owned()]),
+            (10, vec!["Beta".to_owned(), "Alpha".to_owned()]),
+        ]
+    );
+    let by_title = w.ui("history.search", json!({ "text": "shop" }))?;
+    assert_eq!(days_of(&by_title)?, [(11, vec!["Shop".to_owned()])]);
+    let none = w.ui("history.search", json!({ "text": "zzzzqq" }))?;
+    assert_eq!((none["matched"].clone(), rows_in(&none)), (json!(0), 0));
+
+    // UI only: a script cannot read the history.
+    assert_eq!(
+        code(w.script("history.search", json!({ "text": "" })))?,
+        ErrorCode::SurfaceDenied
+    );
+    Ok(())
+}
+
+#[test]
+fn search_caps_at_200() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://start.example/" }))?;
+    for i in 0..250_u64 {
+        visit_at(
+            &mut w,
+            a,
+            DAY + i * 1_000,
+            &format!("https://pages.example/page-{i}"),
+            &format!("Page {i}"),
+        )?;
+    }
+    for text in ["", "page"] {
+        let out = w.ui("history.search", json!({ "text": text }))?;
+        assert_eq!(rows_in(&out), 200, "{text:?}");
+        assert_eq!(out["matched"], json!(250), "{text:?}");
+        // The 200 shown are the newest ones, newest first.
+        let titles = &days_of(&out)?[0].1;
+        assert_eq!(
+            titles.first().map(String::as_str),
+            Some("Page 249"),
+            "{text:?}"
+        );
+        assert_eq!(
+            titles.last().map(String::as_str),
+            Some("Page 50"),
+            "{text:?}"
+        );
+    }
+    Ok(())
+}
+
+/// The records the host got, in order, as short words (`visit`, `removed`, `cleared`).
+fn history_records(w: &World) -> Vec<String> {
+    w.host
+        .persisted
+        .iter()
+        .filter_map(|r| match r {
+            Record::Visit { key, .. } => Some(format!("visit {key}")),
+            Record::VisitRemoved { key } => Some(format!("removed {key}")),
+            Record::HistoryCleared { since } => Some(format!("cleared {}", since.0)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn history_remove_persists() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://start.example/" }))?;
+    visit_at(&mut w, a, 5_000, "https://a.example/x", "A")?;
+    visit_at(&mut w, a, 6_000, "https://b.example/", "B")?;
+    let before = history_records(&w).len();
+
+    w.ui("history.remove", json!({ "key": "https://a.example/x" }))?;
+    let keys: Vec<&String> = w.state().history.entries.keys().collect();
+    assert_eq!(keys, ["https://b.example/"]);
+    // The store is told, after the visits it follows, and only about that page.
+    assert_eq!(
+        history_records(&w)[before..],
+        ["removed https://a.example/x".to_owned()]
+    );
+
+    // A page that is not there, a script, and a bench tab's page: nothing.
+    assert_eq!(
+        code(w.ui("history.remove", json!({ "key": "https://nope.example/" })))?,
+        ErrorCode::NotFound
+    );
+    assert_eq!(
+        code(w.script("history.remove", json!({ "key": "https://b.example/" })))?,
+        ErrorCode::SurfaceDenied
+    );
+    assert_eq!(history_records(&w).len(), before + 1);
+    assert_eq!(w.state().history.len(), 1);
+
+    // It stays out until the page is visited again.
+    visit_at(&mut w, a, 7_000, "https://a.example/x", "A again")?;
+    let entry = w
+        .state()
+        .history
+        .entries
+        .get("https://a.example/x")
+        .ok_or("not back")?;
+    assert_eq!((entry.count, entry.title.as_str()), (1, "A again"));
+    Ok(())
+}
+
+#[test]
+fn clear_history_wins_over_in_flight_visits() -> Res<()> {
+    let mut w = World::new()?;
+    // Tab a has a page; tab b has asked for one (its load began at 0) and has not got it yet.
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    let b = w.open(json!({ "url": "https://slow.example/" }))?;
+    visit_at(&mut w, a, 1_000, "https://a.example/", "A")?;
+    assert_eq!(w.state().history.len(), 1);
+
+    // The person clears everything at 2_000, then the load of b commits at 3_000.
+    w.clock.set(2_000);
+    let out = w.ui("history.clear", json!({ "range": "all" }))?;
+    assert_eq!(out["removed"], json!(1));
+    assert!(w.state().history.is_empty());
+    assert_eq!(w.state().cleared_at, Millis(2_000));
+    visit_at(&mut w, b, 3_000, "https://slow.example/", "Slow")?;
+    assert!(
+        w.state().history.is_empty(),
+        "an in-flight load is not a visit after the clear"
+    );
+    assert_eq!(
+        w.tab(b)?.url,
+        Some(url("https://slow.example/")?),
+        "the tab still shows it"
+    );
+    // The store hears of the clear and of nothing that comes back from the load.
+    let records = history_records(&w);
+    let at = records
+        .iter()
+        .position(|r| r == "cleared 0")
+        .ok_or("no clear record")?;
+    assert!(
+        records[at + 1..].iter().all(|r| !r.starts_with("visit ")),
+        "{records:?}"
+    );
+
+    // A newer load is a visit again: one the person asked for after the clear (the engine
+    // stamps its start), and a page that navigates itself later.
+    w.clock.set(4_000);
+    w.ui(
+        "tab.navigate",
+        json!({ "id": b.0, "url": "https://after.example/" }),
+    )?;
+    visit_at(&mut w, b, 5_000, "https://after.example/", "After")?;
+    visit_at(&mut w, b, 6_000, "https://link.example/", "Link")?;
+    let keys: Vec<&String> = w.state().history.entries.keys().collect();
+    assert_eq!(keys, ["https://after.example/", "https://link.example/"]);
+
+    // A title that comes for a page the clear took does not bring it back either.
+    w.clock.set(7_000);
+    w.ui("history.clear", json!({ "range": "all" }))?;
+    w.web_event(WebEvent::Title {
+        tab: b,
+        title: "Late title".to_owned(),
+    })?;
+    assert!(w.state().history.is_empty());
+    Ok(())
+}
+
+#[test]
+fn clear_ranges_take_the_pages_of_that_time() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://start.example/" }))?;
+    visit_at(&mut w, a, 100, "https://old.example/", "Old")?;
+    visit_at(&mut w, a, 5 * DAY, "https://week.example/", "Week")?;
+    visit_at(
+        &mut w,
+        a,
+        10 * DAY - 3 * HOUR,
+        "https://today.example/",
+        "Today",
+    )?;
+    visit_at(
+        &mut w,
+        a,
+        10 * DAY - 10 * 60_000,
+        "https://recent.example/",
+        "Recent",
+    )?;
+    w.clock.set(10 * DAY);
+
+    let hour = w.ui("history.clear", json!({ "range": "hour" }))?;
+    assert_eq!(hour["removed"], json!(1));
+    assert_eq!(w.state().history.len(), 3);
+    assert!(history_records(&w).contains(&format!("cleared {}", 10 * DAY - HOUR)));
+    let day = w.ui("history.clear", json!({ "range": "day" }))?;
+    assert_eq!(day["removed"], json!(1));
+    assert_eq!(w.state().history.len(), 2);
+    assert_eq!(w.state().cleared_at, Millis(10 * DAY));
+    let all = w.ui("history.clear", json!({ "range": "all" }))?;
+    assert_eq!(all["removed"], json!(2));
+    assert!(w.state().history.is_empty());
+    assert_eq!(
+        code(w.ui("history.clear", json!({ "range": "week" })))?,
+        ErrorCode::BadParams
+    );
+    assert_eq!(
+        code(w.script("history.clear", json!({ "range": "all" })))?,
+        ErrorCode::SurfaceDenied
+    );
+    Ok(())
+}
+
+#[test]
+fn clear_all_drops_orphan_icons() -> Res<()> {
+    let png = png_1x1().ok_or("no png")?;
+    let (a_site, b_site) = (
+        icon_key("https://a.example/")?,
+        icon_key("https://b.example/")?,
+    );
+    let mut w = World::with_state(BrowserState {
+        icons: [(a_site.clone(), png.clone()), (b_site.clone(), png)].into(),
+        icons_persisted: [a_site.clone(), b_site.clone()].into(),
+        ..BrowserState::default()
+    })?;
+    let t = w.open(json!({ "url": "https://start.example/" }))?;
+    visit_at(&mut w, t, 100, "https://a.example/", "A")?;
+    visit_at(&mut w, t, 10 * DAY - 60_000, "https://b.example/", "B")?;
+    w.clock.set(10 * DAY);
+
+    // A part of the history: the icons stay (the sites may still be visited and open).
+    w.ui("history.clear", json!({ "range": "hour" }))?;
+    assert_eq!(w.state().icons.len(), 2);
+    // All of it: no site has a page left, so no icon stays, in memory or on disk (the store is
+    // told by the same record).
+    visit_at(
+        &mut w,
+        t,
+        10 * DAY + 10,
+        "https://a.example/again",
+        "A again",
+    )?;
+    w.clock.set(10 * DAY + 20);
+    w.ui("history.clear", json!({ "range": "all" }))?;
+    assert!(w.state().icons.is_empty());
+    assert!(w.state().icons_persisted.is_empty());
+    Ok(())
+}
+
+#[test]
+fn clear_all_forgets_where_downloads_came_from() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://start.example/" }))?;
+    w.web_event(started(a, 1, "f.bin")?)?;
+    w.web_event(WebEvent::DownloadFinished { id: DownloadId(1) })?;
+    assert!(w.state().downloads.entries[&DownloadId(1)].from.is_some());
+    w.clock.set(10 * DAY);
+    // A part of the history leaves the downloads alone.
+    w.ui("history.clear", json!({ "range": "day" }))?;
+    assert!(w.state().downloads.entries[&DownloadId(1)].from.is_some());
+    // All of it takes their addresses (the file and its row stay).
+    w.ui("history.clear", json!({ "range": "all" }))?;
+    let d = &w.state().downloads.entries[&DownloadId(1)];
+    assert_eq!((d.from.clone(), d.name.as_str()), (None, "f.bin"));
     Ok(())
 }

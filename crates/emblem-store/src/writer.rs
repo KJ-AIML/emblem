@@ -12,6 +12,12 @@
 //!   more than one write per `debounce`, and a record waits at most `debounce`. The engine
 //!   passes 1_000 ms (ADR-001 F5: the session is written once a second at most, so a crash
 //!   loses at most a second).
+//! - **A clear of the history is a message of its own** (`WriterMsg::ClearHistory`, made from
+//!   `Record::HistoryCleared`). The writer writes what is pending first, so everything before the
+//!   clear is on disk (or dropped, if the write failed: what the clear takes is not kept for a
+//!   retry), then deletes the rows (`Store::clear_history`) and compacts the file, on this
+//!   thread, which owns the store. Records that come after it are pending again. A clear that
+//!   fails is tried again at the start of each window, before any record, until it works.
 //! - `WriterHandle::shutdown` (and dropping the handle) writes what is pending at once, joins
 //!   the thread and reports the first write error.
 //! - **A failed write never panics the thread.** A record that is over 16 MiB can never be
@@ -26,6 +32,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+use emblem_primitives::Millis;
 
 use crate::persisted::{Persisted, Record};
 use crate::tx::ProfileTx;
@@ -43,6 +51,7 @@ struct Counters {
     writes: AtomicU64,
     records: AtomicU64,
     failed: AtomicU64,
+    clears: AtomicU64,
 }
 
 impl WriterStats {
@@ -59,14 +68,24 @@ impl WriterStats {
     }
 
     /// How many write errors the writer has met: a transaction that failed, or a record that
-    /// was refused for its size.
+    /// was refused for its size, or a clear of the history that failed.
     pub fn failed_writes(&self) -> u64 {
         self.inner.failed.load(Ordering::Relaxed)
     }
+
+    /// How many clears of the history the writer has done (rows deleted and the file compacted).
+    pub fn clears(&self) -> u64 {
+        self.inner.clears.load(Ordering::Relaxed)
+    }
 }
 
-enum Msg {
+/// What the handle sends to the thread.
+enum WriterMsg {
+    /// A record to write in the next window.
     Record(Persisted<Record>),
+    /// Clear the history from `since` on, and compact (see the module docs).
+    ClearHistory { since: Millis },
+    /// Write what is pending and end.
     Shutdown,
 }
 
@@ -85,6 +104,7 @@ impl Writer {
             pending: Pending::default(),
             stats: stats.clone(),
             first_error: None,
+            owed_clear: None,
         };
         let spawned = std::thread::Builder::new()
             .name("emblem-store-writer".to_owned())
@@ -116,6 +136,9 @@ struct Core {
     pending: Pending,
     stats: WriterStats,
     first_error: Option<StoreError>,
+    /// A clear of the history that failed, and must be done before anything else is written: the
+    /// earliest `since` of those that failed.
+    owed_clear: Option<Millis>,
 }
 
 /// The records that wait for the window to close.
@@ -138,7 +161,9 @@ impl Pending {
         match record.get() {
             Record::Session(_) => self.session = Some(record),
             Record::Settings(_) => self.settings = Some(record),
-            Record::Visit { key, .. } => {
+            // A removal and a visit of one page replace each other: the later one is the page's
+            // state.
+            Record::Visit { key, .. } | Record::VisitRemoved { key } => {
                 let key = key.clone();
                 self.visits.insert(key, record);
             }
@@ -150,6 +175,25 @@ impl Pending {
                 let id = *id;
                 self.downloads.insert(id, record);
             }
+            // `WriterHandle::submit` sends a clear as `WriterMsg::ClearHistory`, never as a
+            // record to wait in a window: it is done in order, at once (`Core::clear`).
+            Record::HistoryCleared { .. } => {}
+        }
+    }
+
+    /// Drops what a clear from `since` on takes from the records that wait: the visits of the
+    /// pages last visited at or after it, and for everything the icons and the download rows
+    /// that name their origin. (They are only still here when their write failed.)
+    fn forget_cleared(&mut self, since: Millis) {
+        self.visits.retain(|_, record| match record.get() {
+            Record::Visit { entry, .. } => entry.last < since,
+            _ => true,
+        });
+        if since == Millis(0) {
+            self.icons.clear();
+            self.downloads.retain(|_, record| {
+                !matches!(record.get(), Record::Download { entry: Some(e), .. } if e.from.is_some())
+            });
         }
     }
 
@@ -177,7 +221,7 @@ impl Pending {
 
 impl Core {
     /// The thread body: collect records, close the window, write, until told to stop.
-    fn run(mut self, rx: &Receiver<Msg>) -> Result<(), StoreError> {
+    fn run(mut self, rx: &Receiver<WriterMsg>) -> Result<(), StoreError> {
         // When the open window closes. `None` while nothing waits (and, for a debounce too long
         // to add to the clock, for ever: such a writer writes at shutdown only).
         let mut window_end: Option<Instant> = None;
@@ -202,14 +246,19 @@ impl Core {
                 },
             };
             match msg {
-                Some(Msg::Record(record)) => {
+                Some(WriterMsg::Record(record)) => {
                     self.pending.add(record);
                     if window_end.is_none() {
                         window_end = self.next_window();
                     }
                 }
+                Some(WriterMsg::ClearHistory { since }) => {
+                    self.clear(since);
+                    // What a failed clear or write left waits for a window of its own.
+                    window_end = self.next_window();
+                }
                 // Told to stop, or every sender is gone: write what waits and end.
-                Some(Msg::Shutdown) | None => {
+                Some(WriterMsg::Shutdown) | None => {
                     self.flush();
                     break;
                 }
@@ -220,16 +269,48 @@ impl Core {
 
     /// The end of a window that opens now, if anything is pending.
     fn next_window(&self) -> Option<Instant> {
-        if self.pending.is_empty() {
+        if self.pending.is_empty() && self.owed_clear.is_none() {
             None
         } else {
             Instant::now().checked_add(self.debounce)
         }
     }
 
+    /// Clears the history from `since` on, in order: what is pending is written first; then the
+    /// rows go and the file is compacted. A failure is counted, and the clear is tried again
+    /// (`owed_clear`) before anything else is written.
+    fn clear(&mut self, since: Millis) {
+        self.flush();
+        // Whatever is still pending is from before the clear (its write failed): what the clear
+        // takes must not come back with a retry.
+        self.pending.forget_cleared(since);
+        let since = self.owed_clear.map_or(since, |owed| owed.min(since));
+        self.owed_clear = Some(since);
+        self.try_owed_clear();
+    }
+
+    /// Does the clear that is owed, if any. Did it work (or was none owed)?
+    fn try_owed_clear(&mut self) -> bool {
+        let Some(since) = self.owed_clear else {
+            return true;
+        };
+        match self.store.clear_history(since) {
+            Ok(()) => {
+                self.owed_clear = None;
+                self.stats.inner.clears.fetch_add(1, Ordering::Relaxed);
+                true
+            }
+            Err(e) => {
+                self.note(e);
+                false
+            }
+        }
+    }
+
     /// Writes everything pending in one transaction.
     fn flush(&mut self) {
-        if self.pending.is_empty() {
+        // A clear that failed comes first: nothing is written past it until it is done.
+        if !self.try_owed_clear() || self.pending.is_empty() {
             return;
         }
         let mut wrote = 0_usize;
@@ -273,7 +354,7 @@ impl Core {
 
 /// The sending end of a running writer.
 pub struct WriterHandle {
-    tx: Sender<Msg>,
+    tx: Sender<WriterMsg>,
     join: Option<JoinHandle<Result<(), StoreError>>>,
     stats: WriterStats,
     start_error: Option<StoreError>,
@@ -284,8 +365,13 @@ impl WriterHandle {
     /// closes. If the thread is gone there is nobody to hand it to and the record is dropped;
     /// `shutdown` says why.
     pub fn submit(&self, record: Persisted<Record>) {
+        let msg = match record.get() {
+            // A clear is not coalesced with the records around it: it is done in order.
+            Record::HistoryCleared { since } => WriterMsg::ClearHistory { since: *since },
+            _ => WriterMsg::Record(record),
+        };
         // `Err` only when the thread is gone, and then there is nobody to give it to.
-        let _ = self.tx.send(Msg::Record(record));
+        let _ = self.tx.send(msg);
     }
 
     /// The counters of this writer (see `WriterStats`).
@@ -306,7 +392,7 @@ impl WriterHandle {
             return self.start_error.take().map_or(Ok(()), Err);
         };
         // If the send fails the thread is already gone; the join says how it ended.
-        let _ = self.tx.send(Msg::Shutdown);
+        let _ = self.tx.send(WriterMsg::Shutdown);
         match join.join() {
             Ok(result) => result,
             Err(_) => Err(StoreError::Io("the writer thread panicked".to_owned())),
@@ -564,12 +650,13 @@ mod tests {
             pending: Pending::default(),
             stats: stats.clone(),
             first_error: None,
+            owed_clear: None,
         };
         let record = session_record("flood");
         for _ in 0..100_000 {
-            tx.send(Msg::Record(record.clone())).unwrap();
+            tx.send(WriterMsg::Record(record.clone())).unwrap();
         }
-        tx.send(Msg::Shutdown).unwrap();
+        tx.send(WriterMsg::Shutdown).unwrap();
         core.run(&rx).unwrap();
         assert!(
             stats.writes() >= 2,
@@ -658,5 +745,326 @@ mod tests {
             StoreError::Io("injected failure".to_owned())
         );
         assert_eq!((stats.writes(), stats.failed_writes()), (0, 1));
+    }
+    // ---- Clear History (P3 Task 6) -------------------------------------------------------------
+
+    use crate::tables::{DOWNLOADS, ICONS};
+    use emblem_domain::{DownloadEntry, DownloadState, IconKey};
+    use emblem_primitives::DownloadId;
+    use emblem_testkit::png_1x1;
+
+    fn file_of(dir: &std::path::Path) -> std::path::PathBuf {
+        dir.join(crate::tables::FILE_NAME)
+    }
+
+    fn contains(haystack: &[u8], needle: &str) -> bool {
+        haystack
+            .windows(needle.len())
+            .any(|w| w == needle.as_bytes())
+    }
+
+    fn cleared(b: &mut Browser, since: u64, at: u64) -> Persisted<Record> {
+        b.emit(Event::HistoryCleared {
+            since: Millis(since),
+            at: Millis(at),
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn remove_one_row_persists() {
+        let (dir, store) = temp_store();
+        let writer = Writer::spawn(store, Duration::from_secs(60));
+        let mut b = Browser::new();
+        b.open(1, "https://a.test/", "A", false).unwrap();
+        writer.submit(b.visit(1, "https://example.com/one", "One", 10).unwrap());
+        writer.submit(b.visit(1, "https://example.com/two", "Two", 20).unwrap());
+        writer.submit(
+            b.emit(Event::HistoryRemoved {
+                key: "https://example.com/one".to_owned(),
+            })
+            .unwrap(),
+        );
+        // A page that is removed and then visited again is there: the records apply in order.
+        writer.submit(
+            b.visit(1, "https://example.com/three", "Three", 30)
+                .unwrap(),
+        );
+        writer.submit(
+            b.emit(Event::HistoryRemoved {
+                key: "https://example.com/three".to_owned(),
+            })
+            .unwrap(),
+        );
+        writer.submit(
+            b.visit(1, "https://example.com/three", "Three again", 40)
+                .unwrap(),
+        );
+        writer.shutdown().unwrap();
+
+        let store = Store::open(dir.path()).unwrap();
+        assert_eq!(
+            store.raw_keys(VISITS),
+            ["https://example.com/three", "https://example.com/two"]
+        );
+        let h = store.load_history(&FakeClock::new(0)).unwrap();
+        let three = h.get(&url("https://example.com/three")).unwrap();
+        assert_eq!((three.count, three.title.as_str()), (1, "Three again"));
+        // A removal is one row, written once: the earlier visit and the removal of a page that
+        // was never written leave nothing behind.
+        assert!(store.raw_get(VISITS, "https://example.com/one").is_none());
+    }
+
+    #[test]
+    fn a_clear_applies_in_order_with_the_visits_around_it() {
+        let (dir, store) = temp_store();
+        // A minute's debounce: every record below is still pending when the clear arrives.
+        let writer = Writer::spawn(store, Duration::from_secs(60));
+        let mut b = Browser::new();
+        b.open(1, "https://a.test/", "A", false).unwrap();
+        writer.submit(b.visit(1, "https://example.com/old", "Old", 100).unwrap());
+        writer.submit(
+            b.visit(1, "https://example.com/older", "Older", 10)
+                .unwrap(),
+        );
+        writer.submit(cleared(&mut b, 50, 500));
+        writer.submit(b.visit(1, "https://example.com/new", "New", 600).unwrap());
+        writer.shutdown().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        // The visit before the clear and in its range went; the older one stayed; the one after
+        // the clear is there.
+        assert_eq!(
+            store.raw_keys(VISITS),
+            ["https://example.com/new", "https://example.com/older"]
+        );
+    }
+
+    #[test]
+    fn clear_compacts_and_drops_quarantine() {
+        let (dir, store) = temp_store();
+        // Set aside at 100 and at 5_000: the clear of everything since 4_000 takes the second.
+        store.raw_put(
+            QUARANTINE,
+            "visit.oversized-100",
+            b"https://q-old-marker.test/",
+        );
+        store.raw_put(
+            QUARANTINE,
+            "visit.oversized-5000",
+            b"https://q-new-marker.test/",
+        );
+        store.raw_put(
+            QUARANTINE,
+            "session.unreadable-5000",
+            br#"{"tabs":[{"url":"https://q-session-marker.test/"}]}"#,
+        );
+        store.raw_put(
+            QUARANTINE,
+            "download.oversized-5000-2",
+            b"https://q-download-marker.test/f.bin",
+        );
+        // Rows of other tables: not history, so not for a clear to take.
+        store.raw_put(QUARANTINE, "settings.unreadable-5000", b"not history");
+        store.raw_put(QUARANTINE, "icon.oversized-5000", b"not history either");
+        let writer = Writer::spawn(store, Duration::from_secs(60));
+        let mut b = Browser::new();
+        b.open(1, "https://a.test/", "A", false).unwrap();
+        // 1_000 old pages and 1_000 new ones, with titles long enough to give the file some size.
+        let title = "t".repeat(280);
+        for i in 0..1_000_u64 {
+            let old = format!("https://big.example/old-{i}");
+            writer.submit(b.visit(1, &old, &title, 1 + i).unwrap());
+            let new = format!("https://big.example/new-{i}");
+            writer.submit(b.visit(1, &new, &title, 10_000 + i).unwrap());
+        }
+        writer.shutdown().unwrap();
+        let before = std::fs::metadata(file_of(dir.path())).unwrap().len();
+        assert!(before > 500_000, "{before}");
+        // The scan below means something only if the file held these first.
+        let held = std::fs::read(file_of(dir.path())).unwrap();
+        for marker in ["q-old-marker", "q-session-marker", "big.example"] {
+            assert!(contains(&held, marker), "{marker} was never in the file");
+        }
+
+        // Part of the history: the new pages and the quarantine rows set aside since.
+        let store = Store::open(dir.path()).unwrap();
+        let writer = Writer::spawn(store, Duration::from_secs(60));
+        writer.submit(cleared(&mut b, 4_000, 20_000));
+        writer.shutdown().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        assert_eq!(store.raw_keys(VISITS).len(), 1_000);
+        assert_eq!(
+            store.raw_keys(QUARANTINE),
+            [
+                "icon.oversized-5000",
+                "settings.unreadable-5000",
+                "visit.oversized-100"
+            ]
+        );
+
+        // All of it: the rest of the history rows and of the quarantine rows that held addresses.
+        let writer = Writer::spawn(store, Duration::from_secs(60));
+        let stats = writer.stats();
+        writer.submit(cleared(&mut b, 0, 30_000));
+        wait_until(|| stats.clears() == 1);
+        // The writer's own thread has compacted the file by now (it still holds it open): the
+        // file gave its pages back, and nothing of the pages or of the quarantined addresses is
+        // left in it.
+        let after = std::fs::metadata(file_of(dir.path())).unwrap().len();
+        assert!(after < before / 4, "before {before}, after {after}");
+        let bytes = std::fs::read(file_of(dir.path())).unwrap();
+        for marker in [
+            "q-old-marker",
+            "q-new-marker",
+            "q-session-marker",
+            "q-download-marker",
+            "big.example",
+        ] {
+            assert!(!contains(&bytes, marker), "{marker} is still in the file");
+        }
+        assert_eq!(stats.failed_writes(), 0);
+        writer.shutdown().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        assert!(store.raw_keys(VISITS).is_empty());
+        assert_eq!(
+            store.raw_keys(QUARANTINE),
+            ["icon.oversized-5000", "settings.unreadable-5000"]
+        );
+    }
+
+    #[test]
+    fn clear_all_drops_orphan_icons() {
+        let (dir, store) = temp_store();
+        let writer = Writer::spawn(store, Duration::from_secs(60));
+        let mut b = Browser::new();
+        b.open(1, "https://a.test/", "A", false).unwrap();
+        let icon = |b: &mut Browser, page: &str| {
+            b.emit(Event::IconStored {
+                tab: emblem_primitives::TabId(1),
+                key: IconKey::of(&url(page)).unwrap(),
+                png: png_1x1().unwrap(),
+                at: Millis(5),
+            })
+            .unwrap()
+        };
+        writer.submit(b.visit(1, "https://one.test/page", "One", 10).unwrap());
+        writer.submit(b.visit(1, "https://two.test/page", "Two", 20).unwrap());
+        writer.submit(icon(&mut b, "https://one.test/"));
+        writer.submit(icon(&mut b, "https://two.test/"));
+        writer.shutdown().unwrap();
+        let one = IconKey::of(&url("https://one.test/")).unwrap();
+        let two = IconKey::of(&url("https://two.test/")).unwrap();
+
+        // Part of the history: the page of `two` went (visited at 20, since 15); the icons stay.
+        let store = Store::open(dir.path()).unwrap();
+        let writer = Writer::spawn(store, Duration::from_secs(60));
+        writer.submit(cleared(&mut b, 15, 100));
+        writer.shutdown().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        assert_eq!(store.raw_keys(VISITS), ["https://one.test/page"]);
+        assert_eq!(store.raw_keys(ICONS), [one.as_str(), two.as_str()]);
+
+        // All of it: no page of either site is left, so no icon is.
+        let writer = Writer::spawn(store, Duration::from_secs(60));
+        writer.submit(cleared(&mut b, 0, 200));
+        writer.shutdown().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        assert!(store.raw_keys(VISITS).is_empty());
+        assert!(store.raw_keys(ICONS).is_empty());
+    }
+
+    #[test]
+    fn clear_all_forgets_where_downloads_came_from() {
+        let (dir, store) = temp_store();
+        let writer = Writer::spawn(store, Duration::from_secs(60));
+        let mut b = Browser::new();
+        b.open(1, "https://a.test/", "A", false).unwrap();
+        let entry = DownloadEntry {
+            name: "f.bin".to_owned(),
+            from: Some(url("https://dl-marker.test/f.bin")),
+            path: "/Downloads/f.bin".to_owned(),
+            at: Millis(5),
+            state: DownloadState::Finished,
+            done: 10,
+            total: Some(10),
+            private: false,
+        };
+        writer.submit(
+            b.emit(Event::DownloadStarted {
+                tab: emblem_primitives::TabId(1),
+                id: DownloadId(1),
+                entry,
+            })
+            .unwrap(),
+        );
+        writer.shutdown().unwrap();
+        let from_of = |dir: &std::path::Path| {
+            let store = Store::open(dir).unwrap();
+            let rows = store.load_downloads(&FakeClock::new(0)).unwrap();
+            rows.get(&DownloadId(1))
+                .map(|e| (e.from.clone(), e.name.clone()))
+        };
+        assert_eq!(
+            from_of(dir.path()),
+            Some((
+                Some(url("https://dl-marker.test/f.bin")),
+                "f.bin".to_owned()
+            ))
+        );
+
+        // Part of the history leaves the row alone.
+        let writer = Writer::spawn(Store::open(dir.path()).unwrap(), Duration::from_secs(60));
+        writer.submit(cleared(&mut b, 1_000, 2_000));
+        writer.shutdown().unwrap();
+        assert!(from_of(dir.path()).is_some_and(|(from, _)| from.is_some()));
+
+        // All of it takes the address; the row, the name and the file stay.
+        let writer = Writer::spawn(Store::open(dir.path()).unwrap(), Duration::from_secs(60));
+        writer.submit(cleared(&mut b, 0, 3_000));
+        writer.shutdown().unwrap();
+        assert_eq!(from_of(dir.path()), Some((None, "f.bin".to_owned())));
+        let store = Store::open(dir.path()).unwrap();
+        assert_eq!(store.raw_keys(DOWNLOADS).len(), 1);
+        drop(store);
+        let bytes = std::fs::read(file_of(dir.path())).unwrap();
+        assert!(!contains(&bytes, "dl-marker"));
+    }
+
+    #[test]
+    fn a_failed_clear_is_tried_again_before_anything_else_and_nothing_cleared_comes_back() {
+        let (dir, store) = temp_store();
+        let mut b = Browser::new();
+        b.open(1, "https://a.test/", "A", false).unwrap();
+        // A page that is on disk already.
+        let writer = Writer::spawn(store, Duration::from_secs(60));
+        writer.submit(
+            b.visit(1, "https://example.com/on-disk", "On disk", 100)
+                .unwrap(),
+        );
+        writer.shutdown().unwrap();
+
+        // The disk fails twice: the write of what waits, and the clear itself.
+        let store = Store::open(dir.path()).unwrap();
+        store.fail_writes.store(2, Ordering::Relaxed);
+        let writer = Writer::spawn(store, Duration::from_millis(30));
+        let stats = writer.stats();
+        writer.submit(
+            b.visit(1, "https://example.com/waiting", "Waiting", 150)
+                .unwrap(),
+        );
+        writer.submit(cleared(&mut b, 50, 400));
+        // A page visited after the clear.
+        writer.submit(
+            b.visit(1, "https://example.com/after", "After", 500)
+                .unwrap(),
+        );
+        wait_until(|| stats.clears() == 1);
+        let err = writer.shutdown().unwrap_err();
+        assert_eq!(err, StoreError::Io("injected failure".to_owned()));
+        assert_eq!(stats.failed_writes(), 2);
+        // The clear was done (the second window), before the page after it was written, and the
+        // page that waited when the disk failed did not come back with the retry.
+        let store = Store::open(dir.path()).unwrap();
+        assert_eq!(store.raw_keys(VISITS), ["https://example.com/after"]);
     }
 }

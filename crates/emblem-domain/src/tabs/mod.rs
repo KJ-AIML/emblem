@@ -113,6 +113,11 @@ pub struct Tab {
     /// tab starts with it clear.
     #[serde(default)]
     pub loading: bool,
+    /// When the engine started the load in flight (`Event::TabLoadBegan`), until the page commits
+    /// (`Event::Visited`) or the load ends. A clear of the history after it wins over that load's
+    /// visit (`BrowserState::cleared_at`). Runtime only, like `loading`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_began: Option<Millis>,
     /// The pop-ups this tab's pages tried to open without a gesture (inv #9), oldest first, at
     /// most `popups::BLOCKED_CAP`. Runtime only: never in the session, cleared when the tab
     /// navigates (`Event::TabNavigated`) and when it is closed.
@@ -149,6 +154,7 @@ impl Tab {
             hold: Hold::default(),
             reload_spent: false,
             loading: false,
+            load_began: None,
             blocked: Vec::new(),
             opener: None,
             dialogs: Vec::new(),

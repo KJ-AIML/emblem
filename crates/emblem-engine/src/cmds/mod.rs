@@ -20,6 +20,8 @@
 //!   puts on its tab;
 //! - `download`: downloads (`download.pause`, `resume`, `cancel`, `reveal`, `remove`, `clear`,
 //!   UI only; `download.startForTest`, test worlds), and what the web engine reports of them;
+//! - `history`: the history page (`history.search`, `remove`, `clear`, UI only; clearing is erased
+//!   and compacted on disk);
 //! - `internal`: the internal pages (`page.open`, UI only: `emblem://history`, `bookmarks`,
 //!   `downloads`, `settings`), tabs the window draws with `Life::Internal` and no web view.
 //!
@@ -32,6 +34,7 @@
 mod dialog;
 mod download;
 mod field;
+mod history;
 mod internal;
 mod page;
 mod popup;
@@ -66,6 +69,7 @@ pub fn all() -> Vec<Vec<CommandSpec>> {
         popup::all(),
         dialog::all(),
         download::all(),
+        history::all(),
     ]
 }
 

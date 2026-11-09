@@ -10,4 +10,4 @@ mod interpret;
 mod rank;
 
 pub use interpret::{Intent, interpret};
-pub use rank::{MAX_SUGGESTIONS, Suggestion, inline_completion, rank};
+pub use rank::{MAX_SUGGESTIONS, Search, Suggestion, inline_completion, rank, search};

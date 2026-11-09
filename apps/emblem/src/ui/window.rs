@@ -35,6 +35,7 @@ use crate::ui::blocked_popups;
 use crate::ui::dialog_banner::{BannerEvent, DialogBanner};
 use crate::ui::field::{Field, FieldEvent};
 use crate::ui::page_slot::{SharedHost, page_slot, prune_pages};
+use crate::ui::pages::history::HistoryPage;
 use crate::ui::pages::slot_page;
 use crate::ui::suggestions::{self, Line, Suggestions};
 use crate::ui::tab_row::{IconImages, tab_row};
@@ -78,6 +79,8 @@ pub struct WindowView {
     field: Entity<Field>,
     /// The selected tab's waiting dialog, over the top of the page slot.
     banner: Entity<DialogBanner>,
+    /// The history page's view (`emblem://history`): it keeps its search between redraws.
+    history: Entity<HistoryPage>,
     slot_focus: FocusHandle,
     host: SharedHost,
     overlay: SharedOverlay,
@@ -146,6 +149,7 @@ impl WindowView {
     ) -> WindowView {
         let field = cx.new(|cx| Field::new(browser.clone(), cx));
         let banner = cx.new(|cx| DialogBanner::new(browser.clone(), cx));
+        let history = cx.new(|cx| HistoryPage::new(browser.clone(), cx));
         let subscriptions = vec![
             cx.subscribe_in(&banner, window, |this, _, e: &BannerEvent, window, cx| {
                 trampoline::guard(|| match e {
@@ -189,6 +193,7 @@ impl WindowView {
             browser,
             field,
             banner,
+            history,
             slot_focus: cx.focus_handle(),
             host,
             overlay,
@@ -569,7 +574,7 @@ impl Render for WindowView {
             &self.host,
             &self.slot_focus,
             theme.page,
-            slot_page(state, theme, &self.browser),
+            slot_page(state, theme, &self.browser, &self.history),
         );
 
         let root = div()

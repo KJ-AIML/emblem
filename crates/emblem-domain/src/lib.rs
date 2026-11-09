@@ -32,7 +32,7 @@ pub mod state;
 pub mod tabs;
 pub mod user_agent;
 
-pub use address::{Intent, Suggestion, interpret, rank};
+pub use address::{Intent, Search, Suggestion, interpret, rank, search};
 pub use clean_link::strip_click_ids;
 pub use dialogs::{Dialog, DialogAnswer, DialogKind, Secret};
 pub use downloads::{DownloadEntry, DownloadState, Downloads};

@@ -361,6 +361,10 @@ impl Engine {
                         },
                         host,
                     );
+                    // When it began: a clear of the history after this and before the page
+                    // commits wins over the visit (`BrowserState::cleared_at`).
+                    let at = self.clock.now();
+                    self.apply_event(&Event::TabLoadBegan { id: tab, at }, host);
                 }
             }
             Ok(Err(refused)) if refused.closed_by_page => {

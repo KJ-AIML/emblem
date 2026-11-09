@@ -171,14 +171,40 @@ pub enum Event {
         private: bool,
         site: String,
     },
+    /// The person took one page out of the history (`history.remove`); `key` is its
+    /// `History::key`. Written (`Record::VisitRemoved`). It belongs to no tab: the command is UI
+    /// only, and a private or bench tab's page is never in the history to be removed.
+    HistoryRemoved {
+        key: String,
+    },
+    /// The person cleared the history from `since` on (`history.clear`: the last hour, the last
+    /// day, or everything, `since` 0) at time `at`. Every page last visited at or after `since`
+    /// goes; clearing everything also takes the icons of sites no page is left on and the
+    /// addresses of the downloads (`BrowserState::apply`). `at` is when it happened:
+    /// `BrowserState::cleared_at` keeps it, and the visit of a load that began before it is not
+    /// recorded. Written (`Record::HistoryCleared`: the store erases and compacts). It belongs to
+    /// no tab (see `HistoryRemoved`).
+    HistoryCleared {
+        since: Millis,
+        at: Millis,
+    },
+    /// The engine started a load in the tab `id` (a navigation, reload, history move or restore
+    /// that the web engine accepted) at `at`: the tab remembers it (`Tab::load_began`) until the
+    /// page commits or the load ends, so a clear of the history that comes in between wins over
+    /// the visit that load makes. Runtime only, so never written.
+    TabLoadBegan {
+        id: TabId,
+        at: Millis,
+    },
 }
 
 impl Event {
     /// Whether the store may write this event (R4). An event about a tab (`IconStored` too) takes
-    /// the answer from that tab; `SettingsChanged`, `ShieldPaused` and `PopupSiteAllowed` are
-    /// `Always`; `PressureChanged`, `TabCrashReloaded`, `TabLoading`, `PopupBlocked` and
-    /// `PopupTaken`, `DialogQueued`, `DialogClosed` and `CertBypassed` are `Never` (they belong
-    /// to this run). An event about a tab the
+    /// the answer from that tab; `SettingsChanged`, `ShieldPaused`, `PopupSiteAllowed`,
+    /// `HistoryRemoved` and `HistoryCleared` are `Always` (the last two belong to the person, not
+    /// to a tab); `PressureChanged`, `TabCrashReloaded`, `TabLoading`, `TabLoadBegan`,
+    /// `PopupBlocked` and `PopupTaken`, `DialogQueued`, `DialogClosed` and `CertBypassed` are
+    /// `Never` (they belong to this run). An event about a tab the
     /// state does not know is `Never`, so a mistake can only lose a write, not leak a private
     /// tab.
     ///
@@ -195,7 +221,9 @@ impl Event {
             Event::TabOpened(tab) => tab.persistence(),
             Event::SettingsChanged(_)
             | Event::ShieldPaused { .. }
-            | Event::PopupSiteAllowed { .. } => Persistence::Always,
+            | Event::PopupSiteAllowed { .. }
+            | Event::HistoryRemoved { .. }
+            | Event::HistoryCleared { .. } => Persistence::Always,
             Event::PressureChanged(_)
             | Event::TabCrashReloaded(_)
             | Event::TabLoading { .. }
@@ -204,7 +232,8 @@ impl Event {
             | Event::DialogQueued { .. }
             | Event::DialogClosed { .. }
             | Event::CertBypassed { .. }
-            | Event::DownloadSiteAllowed { .. } => Persistence::Never,
+            | Event::DownloadSiteAllowed { .. }
+            | Event::TabLoadBegan { .. } => Persistence::Never,
             Event::TabClosed(id)
             | Event::TabSelected { id, .. }
             | Event::TabMoved { id, .. }
@@ -351,6 +380,32 @@ mod tests {
             Event::DownloadRemoved { id: DownloadId(1) }.persistence(&st),
             Persistence::Always
         );
+    }
+
+    #[test]
+    fn history_events_are_always_written_and_belong_to_no_tab() {
+        // The history is the person's, not a tab's: the commands are UI only, and nothing from a
+        // private or bench tab is in it to remove.
+        let st = state();
+        let removed = Event::HistoryRemoved {
+            key: "https://example.com/".to_owned(),
+        };
+        let cleared = Event::HistoryCleared {
+            since: Millis(0),
+            at: Millis(5),
+        };
+        for e in [removed, cleared] {
+            assert_eq!(e.persistence(&st), Persistence::Always, "{e:?}");
+            assert_eq!(e.persistence(&BrowserState::default()), Persistence::Always);
+        }
+        // The stamp of a load is about this run only.
+        for tab in [1, 2, 3, 99] {
+            let began = Event::TabLoadBegan {
+                id: TabId(tab),
+                at: Millis(5),
+            };
+            assert_eq!(began.persistence(&st), Persistence::Never, "{tab}");
+        }
     }
 
     #[test]

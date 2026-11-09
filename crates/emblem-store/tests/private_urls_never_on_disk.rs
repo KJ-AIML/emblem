@@ -45,6 +45,8 @@ fn on_disk_text(record: &Persisted<Record>) -> Res<String> {
             format!("{} {} {}", site.as_str(), serde_json::to_string(png)?, at.0)
         }
         Record::Download { id, entry } => format!("{} {}", id.0, serde_json::to_string(entry)?),
+        Record::VisitRemoved { key } => key.clone(),
+        Record::HistoryCleared { since } => since.0.to_string(),
     })
 }
 

@@ -42,9 +42,14 @@ pub struct TextInput {
     buf: FieldText,
     masked: bool,
     placeholder: &'static str,
+    /// How wide the box is drawn (a dialog's inputs: `DEFAULT_WIDTH`).
+    width: Pixels,
     layout: Option<ShapedLine>,
     bounds: Option<Bounds<Pixels>>,
 }
+
+/// The width of an input, unless `TextInput::width` says another.
+pub const DEFAULT_WIDTH: f32 = 200.;
 
 impl EventEmitter<InputEvent> for TextInput {}
 
@@ -61,9 +66,16 @@ impl TextInput {
             buf: FieldText::with_all_selected(text),
             masked,
             placeholder,
+            width: px(DEFAULT_WIDTH),
             layout: None,
             bounds: None,
         }
+    }
+
+    /// The same input, drawn `width` wide (the history page's search).
+    pub fn width(mut self, width: Pixels) -> TextInput {
+        self.width = width;
+        self
     }
 
     pub fn focus_handle(&self) -> &FocusHandle {
@@ -316,7 +328,7 @@ impl Render for TextInput {
             )
             .flex()
             .items_center()
-            .w(px(200.))
+            .w(self.width)
             .h(px(24.))
             .px(px(8.))
             .rounded(px(5.))

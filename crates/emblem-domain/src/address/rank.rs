@@ -21,6 +21,9 @@
 //! has the `www.`). The URL's query string and the scheme are not part of it: typing `hub`, a
 //! fuzzy match in the middle of the host, never completes. `inline_completion` gives the text the
 //! field should append.
+//!
+//! `search` is the history page's use of the same scorer: every page that matches (a blank query
+//! matches all), the best `cap` of them by the same score, listed newest visit first.
 
 use std::cmp::Ordering;
 
@@ -146,6 +149,58 @@ pub fn rank(
         query: query.to_owned(),
     });
     out
+}
+
+/// What `search` found: how many pages matched, and the best of them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Search<'a> {
+    /// How many pages matched in all (`pages` has at most `cap` of them).
+    pub matched: usize,
+    /// The pages kept, the most recent visit first (ties by key), as `(key, entry)`.
+    pub pages: Vec<(&'a str, &'a Entry)>,
+}
+
+/// The pages of `history` that match `query` (what the address field's `rank` matches on: the
+/// page's address without its scheme and `www.`, or its title, a letter wrong forgiven). A blank
+/// query, or one that is only a scheme or `www.`, matches every page. When more than `cap`
+/// match, the `cap` with the best score are kept (`fuzzy score x frecency`, as `rank` scores
+/// them; a blank query has no fuzzy score, so the newest are kept). The kept pages come back
+/// newest visit first.
+pub fn search<'a>(query: &str, history: &'a History, now: Millis, cap: usize) -> Search<'a> {
+    let needle = without_www(without_scheme(query.trim())).as_bytes();
+    let mut hits: Vec<(f64, &str, &Entry)> = Vec::new();
+    for (key, entry) in &history.entries {
+        let fuzzy = if needle.is_empty() {
+            Some(1)
+        } else {
+            page_score(needle, bare(key), &entry.title)
+        };
+        if let Some(fuzzy) = fuzzy {
+            let score = if needle.is_empty() {
+                0.0
+            } else {
+                f64::from(fuzzy) * entry.frecency(now)
+            };
+            hits.push((score, key.as_str(), entry));
+        }
+    }
+    let matched = hits.len();
+    // Best first: higher score, then the more recent visit, then the smaller key.
+    hits.sort_by(|a, b| {
+        b.0.total_cmp(&a.0)
+            .then_with(|| b.2.last.cmp(&a.2.last))
+            .then_with(|| a.1.cmp(b.1))
+    });
+    hits.truncate(cap);
+    // Shown newest first.
+    hits.sort_by(|a, b| b.2.last.cmp(&a.2.last).then_with(|| a.1.cmp(b.1)));
+    Search {
+        matched,
+        pages: hits
+            .into_iter()
+            .map(|(_, key, entry)| (key, entry))
+            .collect(),
+    }
 }
 
 /// One candidate with its score.
@@ -285,6 +340,101 @@ mod tests {
 
     fn first_is_inline(s: &[Suggestion]) -> bool {
         matches!(s.first(), Some(Suggestion::Url { inline: true, .. }))
+    }
+
+    #[test]
+    fn search_matches_with_the_fuzzy_scorer_and_lists_newest_first() {
+        let mut h = History::default();
+        visit(
+            &mut h,
+            "https://github.com/rust",
+            "Rust on GitHub",
+            3,
+            Millis(5 * DAY),
+        );
+        visit(
+            &mut h,
+            "https://news.example/",
+            "Daily news",
+            1,
+            Millis(9 * DAY),
+        );
+        visit(
+            &mut h,
+            "https://shop.example/gethub",
+            "Not it",
+            1,
+            Millis(7 * DAY),
+        );
+        // A blank query lists every page, the newest first (ties by key).
+        let all = search("", &h, NOW, 10);
+        assert_eq!(all.matched, 3);
+        let keys: Vec<&str> = all.pages.iter().map(|(k, _)| *k).collect();
+        assert_eq!(
+            keys,
+            [
+                "https://news.example/",
+                "https://shop.example/gethub",
+                "https://github.com/rust"
+            ]
+        );
+        // The scorer of the address field: a subsequence of the address or the title, a wrong
+        // letter forgiven, a typed scheme and `www.` ignored.
+        let hits = |q: &str| -> Vec<&str> {
+            search(q, &h, NOW, 10)
+                .pages
+                .iter()
+                .map(|(k, _)| *k)
+                .collect()
+        };
+        assert_eq!(
+            hits("github"),
+            ["https://shop.example/gethub", "https://github.com/rust"]
+        );
+        assert_eq!(hits("https://www.news"), ["https://news.example/"]);
+        assert_eq!(hits("daily"), ["https://news.example/"]);
+        assert_eq!(hits("zzzzqq"), Vec::<&str>::new());
+        // Only a scheme: nothing to look for, so everything.
+        assert_eq!(search("https://", &h, NOW, 10).matched, 3);
+    }
+
+    #[test]
+    fn search_keeps_the_best_matches_when_there_are_more_than_the_cap() {
+        let mut h = History::default();
+        // Ten pages match; the three that match best (visited often and just now) are shown, in
+        // the order of their last visit.
+        for i in 0..10_u64 {
+            let count = if i == 2 || i == 5 || i == 7 { 50 } else { 1 };
+            visit(
+                &mut h,
+                &format!("https://exa-{i}.test/"),
+                "",
+                count,
+                Millis(NOW.0 - (10 - i) * 1000),
+            );
+        }
+        let found = search("exa-", &h, NOW, 3);
+        assert_eq!(found.matched, 10);
+        let keys: Vec<&str> = found.pages.iter().map(|(k, _)| *k).collect();
+        assert_eq!(
+            keys,
+            [
+                "https://exa-7.test/",
+                "https://exa-5.test/",
+                "https://exa-2.test/"
+            ]
+        );
+        // A blank query keeps the newest.
+        let newest = search("", &h, NOW, 3);
+        let keys: Vec<&str> = newest.pages.iter().map(|(k, _)| *k).collect();
+        assert_eq!(
+            keys,
+            [
+                "https://exa-9.test/",
+                "https://exa-8.test/",
+                "https://exa-7.test/"
+            ]
+        );
     }
 
     #[test]

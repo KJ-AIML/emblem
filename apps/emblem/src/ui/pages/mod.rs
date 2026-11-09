@@ -1,12 +1,14 @@
 //! The internal pages (`emblem://…`): what the page slot draws, with GPUI, for a tab whose life
 //! is `Life::Internal`. No web view is involved: the engine never makes one for these tabs.
 //!
-//! The downloads page is its own (`downloads`). The others are placeholders for now, a title and
-//! an empty state; their own tasks fill them in (history, bookmarks, settings, the reader).
+//! The downloads page (`downloads`) and the history page (`history`) are their own. The others
+//! are placeholders for now, a title and an empty state; their own tasks fill them in (bookmarks,
+//! settings, the reader).
 //! `view_for` picks the view of a page, `selected_page` the view the slot draws for the selected
 //! tab, `slot_page` the element it draws.
 
 pub mod downloads;
+pub mod history;
 
 use emblem_domain::{BrowserState, InternalPage, Life, Strip};
 use gpui::{
@@ -27,7 +29,7 @@ pub struct PageView {
 /// The view of `page`.
 pub fn view_for(page: InternalPage) -> PageView {
     let empty = match page {
-        InternalPage::History => "The pages you visit will be listed here.",
+        InternalPage::History => history::EMPTY,
         InternalPage::Bookmarks => "The pages you bookmark will be listed here.",
         InternalPage::Downloads => downloads::EMPTY,
         InternalPage::Settings => "Emblem's settings will be here.",
@@ -58,16 +60,21 @@ pub fn selected_page(strip: &Strip) -> Option<PageView> {
     )
 }
 
-/// The element the slot draws for the selected tab: the downloads page, another page's view, or
-/// `None` for a web page.
+/// The element the slot draws for the selected tab: the downloads page, the history page (the
+/// window's own view of it, which keeps its search), another page's view, or `None` for a web
+/// page.
 pub fn slot_page(
     state: &BrowserState,
     theme: Theme,
     browser: &Entity<Browser>,
+    history: &Entity<history::HistoryPage>,
 ) -> Option<AnyElement> {
     let view = selected_page(&state.strip)?;
     if view.title == InternalPage::Downloads.title() {
         return Some(downloads::page(state, theme, browser));
+    }
+    if view.title == InternalPage::History.title() {
+        return Some(history.clone().into_any_element());
     }
     Some(view.into_any_element())
 }

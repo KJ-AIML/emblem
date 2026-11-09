@@ -473,6 +473,14 @@ impl Store {
         self.write(|tx| tx.put(&record))
     }
 
+    /// Clears the history from `since` on (`Record::HistoryCleared`; `Millis(0)` is everything)
+    /// and compacts the file, so what was deleted is not left in it (ADR-003: after every clear).
+    /// The writer calls this on its own thread (`WriterMsg::ClearHistory`), which owns the store.
+    pub fn clear_history(&mut self, since: Millis) -> Result<(), StoreError> {
+        self.write(|tx| tx.clear_history(since))?;
+        self.compact()
+    }
+
     /// Compacts the file: the pages that deleted data left behind are given back. ADR-003: it
     /// runs after every clear, never on a timer. It needs `&mut self`, so no transaction is
     /// open while it runs.

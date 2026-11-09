@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use emblem_blueprint::Settings;
-use emblem_primitives::IdGen;
+use emblem_primitives::{IdGen, Millis};
 
 use crate::Persistence;
 use crate::dialogs::{self, Dialog};
@@ -24,6 +24,13 @@ pub struct BrowserState {
     pub pressure: Pressure,
     /// The pages visited. Only a visit from a tab that may persist (R4) is recorded here.
     pub history: History,
+    /// When the history was last cleared (`Event::HistoryCleared`, its `at`); `Millis(0)` before
+    /// any clear. A visit stamped before it, or of a load that began before it (`Tab::load_began`),
+    /// is not recorded: a clear wins over the pages that were still loading. Runtime only.
+    pub cleared_at: Millis,
+    /// How many times the history changed this run (a page recorded or retitled, removed or
+    /// cleared). A view that shows the history asks again only when this moved. Runtime only.
+    pub history_rev: u64,
     /// True when the run is in a test world (R9). The app sets it before the engine starts;
     /// the test-only commands read it.
     pub world_is_test: bool,
@@ -64,6 +71,8 @@ impl Default for BrowserState {
             ids: IdGen::new(),
             pressure: Pressure::Normal,
             history: History::default(),
+            cleared_at: Millis(0),
+            history_rev: 0,
             world_is_test: false,
             kill_for_test: false,
             shield_test_extra: Vec::new(),
@@ -132,6 +141,7 @@ impl BrowserState {
                         tab.surface = None;
                         // No view, no page that could be loading, or waiting on a dialog.
                         tab.loading = false;
+                        tab.load_began = None;
                         tab.dialogs.clear();
                     } else if surface.is_some() {
                         // A new view (`CreateView`, `RestoreView`): a fresh page, so its one
@@ -148,9 +158,22 @@ impl BrowserState {
             }
             // A private or bench tab's visit never enters the history, not even in memory (R4):
             // `history` is what the field suggests from, and what the store writes.
-            Event::Visited { url, title, at, .. } => {
-                if e.persistence(self) == Persistence::Always {
+            Event::Visited {
+                tab,
+                url,
+                title,
+                at,
+            } => {
+                // The load that made this commit is over, whatever becomes of its visit.
+                let began = self.strip.get_mut(*tab).and_then(|t| t.load_began.take());
+                // A clear wins over what was in flight: a stamp before it, or a load that
+                // began before it, is not a visit (a newer commit, one that began or happened
+                // since, is).
+                let before_clear =
+                    *at < self.cleared_at || began.is_some_and(|b| b < self.cleared_at);
+                if !before_clear && e.persistence(self) == Persistence::Always {
                     self.history.record(url, title, *at);
+                    self.history_rev = self.history_rev.wrapping_add(1);
                 }
             }
             // The title of a page whose visit was recorded when it was committed. Kept out of the
@@ -158,11 +181,43 @@ impl BrowserState {
             Event::VisitTitled { url, title, .. } => {
                 if e.persistence(self) == Persistence::Always {
                     self.history.retitle(url, title);
+                    self.history_rev = self.history_rev.wrapping_add(1);
                 }
             }
             Event::TabLoading { id, loading } => {
                 if let Some(tab) = self.strip.get_mut(*id) {
                     tab.loading = *loading && tab.life.has_view();
+                    if !tab.loading {
+                        tab.load_began = None;
+                    }
+                }
+            }
+            Event::TabLoadBegan { id, at } => {
+                if let Some(tab) = self.strip.get_mut(*id) {
+                    tab.load_began = Some(*at);
+                }
+            }
+            Event::HistoryRemoved { key } => {
+                self.history.remove(key);
+                self.history_rev = self.history_rev.wrapping_add(1);
+            }
+            Event::HistoryCleared { since, at } => {
+                self.history.clear_since(*since);
+                self.history_rev = self.history_rev.wrapping_add(1);
+                self.cleared_at = self.cleared_at.max(*at);
+                // Everything: what the person did not want kept goes with it. An icon stays only
+                // for a site a page of the history is still on (none, after this), and a
+                // download no longer says where it came from.
+                if *since == Millis(0) {
+                    let sites: BTreeSet<IconKey> = self
+                        .history
+                        .entries
+                        .values()
+                        .filter_map(|e| IconKey::of(&e.url))
+                        .collect();
+                    self.icons.retain(|key, _| sites.contains(key));
+                    self.icons_persisted.retain(|key| sites.contains(key));
+                    self.downloads.forget_origins();
                 }
             }
             Event::ShieldPaused { host, paused: true } => {
@@ -674,6 +729,173 @@ mod tests {
             st.apply(&titled(tab, "https://example.com/a", "Changed"));
         }
         assert_eq!(st.history, before);
+    }
+
+    #[test]
+    fn clear_history_wins_over_in_flight_visits() {
+        let mut st = visit_state();
+        st.apply(&visited(1, "https://example.com/old", "Old", 50));
+        st.apply(&visited(1, "https://example.com/older", "Older", 5));
+        // Tab 1's load began at 100; the person clears everything since 20 at 500.
+        st.apply(&Event::TabLoadBegan {
+            id: TabId(1),
+            at: Millis(100),
+        });
+        st.apply(&Event::HistoryCleared {
+            since: Millis(20),
+            at: Millis(500),
+        });
+        let keys = |st: &BrowserState| st.history.entries.keys().cloned().collect::<Vec<_>>();
+        assert_eq!(keys(&st), ["https://example.com/older"]);
+        assert_eq!(st.cleared_at, Millis(500));
+        // A view of the history can tell it changed: the count moves with every change, and not
+        // for a visit that was not recorded.
+        let rev = st.history_rev;
+        st.apply(&visited(3, "https://example.com/ignored", "No", 100));
+        assert_eq!(st.history_rev, rev);
+
+        // The load that was in flight commits at 900: not a visit. A visit stamped before the
+        // clear is not one either, whoever made it.
+        st.apply(&visited(1, "https://example.com/slow", "Slow", 900));
+        st.apply(&visited(2, "https://example.com/x", "X", 400));
+        st.apply(&visited(1, "https://example.com/stamped", "Stamped", 499));
+        assert_eq!(keys(&st), ["https://example.com/older"]);
+        // Its title is for a page the history does not have: nothing comes back.
+        st.apply(&titled(1, "https://example.com/slow", "Slow title"));
+        assert_eq!(keys(&st), ["https://example.com/older"]);
+
+        // A newer commit is a visit again: from a load that began after the clear, or from a
+        // page that navigates itself (the one before has been taken; nothing is in flight).
+        st.apply(&Event::TabLoadBegan {
+            id: TabId(1),
+            at: Millis(600),
+        });
+        st.apply(&visited(1, "https://example.com/new", "New", 700));
+        st.apply(&visited(1, "https://example.com/link", "Link", 800));
+        st.apply(&visited(1, "https://example.com/same-ms", "Same", 500));
+        assert_eq!(
+            keys(&st),
+            [
+                "https://example.com/link",
+                "https://example.com/new",
+                "https://example.com/older",
+                "https://example.com/same-ms"
+            ]
+        );
+        // The clear moves forward only: an older clear (a clock that went back) does not let an
+        // in-flight visit through.
+        st.apply(&Event::HistoryCleared {
+            since: Millis(0),
+            at: Millis(300),
+        });
+        assert_eq!(st.cleared_at, Millis(500));
+        assert!(st.history.is_empty());
+    }
+
+    #[test]
+    fn a_load_that_ends_without_a_commit_leaves_no_stamp() {
+        let mut st = visit_state();
+        st.apply(&Event::TabSelected {
+            id: TabId(1),
+            at: Millis(0),
+        });
+        st.apply(&Event::TabLife {
+            id: TabId(1),
+            life: Life::Active,
+            surface: Some(SurfaceId(1)),
+        });
+        st.apply(&Event::TabLoadBegan {
+            id: TabId(1),
+            at: Millis(10),
+        });
+        assert_eq!(st.strip.get(TabId(1)).unwrap().load_began, Some(Millis(10)));
+        st.apply(&Event::TabLoading {
+            id: TabId(1),
+            loading: false,
+        });
+        assert_eq!(st.strip.get(TabId(1)).unwrap().load_began, None);
+        // A stamp for a tab that is not there changes nothing.
+        st.apply(&Event::TabLoadBegan {
+            id: TabId(99),
+            at: Millis(10),
+        });
+    }
+
+    #[test]
+    fn history_removed_takes_one_page_and_cleared_takes_the_range() {
+        let mut st = visit_state();
+        st.apply(&visited(1, "https://a.example/", "A", 10));
+        st.apply(&visited(1, "https://b.example/", "B", 20));
+        st.apply(&visited(1, "https://c.example/", "C", 30));
+        st.apply(&Event::HistoryRemoved {
+            key: "https://b.example/".to_owned(),
+        });
+        st.apply(&Event::HistoryRemoved {
+            key: "https://never.example/".to_owned(),
+        });
+        assert_eq!(st.history.len(), 2);
+        // Last visited at or after `since` goes.
+        st.apply(&Event::HistoryCleared {
+            since: Millis(30),
+            at: Millis(100),
+        });
+        assert_eq!(
+            st.history.entries.keys().collect::<Vec<_>>(),
+            ["https://a.example/"]
+        );
+    }
+
+    #[test]
+    fn clearing_everything_drops_icons_of_unvisited_sites_and_download_origins() {
+        use crate::downloads::{DownloadEntry, DownloadState};
+        use crate::icons::IconKey;
+        let mut st = visit_state();
+        let png = crate::icons::test_png();
+        let (a, b) = (
+            IconKey::of(&url("https://a.example/")).unwrap(),
+            IconKey::of(&url("https://b.example/")).unwrap(),
+        );
+        st.icons.insert(a.clone(), png.clone());
+        st.icons.insert(b.clone(), png);
+        st.icons_persisted.extend([a.clone(), b.clone()]);
+        st.downloads.entries.insert(
+            emblem_primitives::DownloadId(1),
+            DownloadEntry {
+                name: "f".to_owned(),
+                from: Some(url("https://a.example/f")),
+                path: "/d/f".to_owned(),
+                at: Millis(1),
+                state: DownloadState::Finished,
+                done: 1,
+                total: Some(1),
+                private: false,
+            },
+        );
+        st.apply(&visited(1, "https://a.example/", "A", 10));
+        st.apply(&visited(1, "https://b.example/", "B", 20));
+        // A part of the history changes neither.
+        st.apply(&Event::HistoryCleared {
+            since: Millis(15),
+            at: Millis(100),
+        });
+        assert_eq!(st.icons.len(), 2);
+        assert!(
+            st.downloads.entries[&emblem_primitives::DownloadId(1)]
+                .from
+                .is_some()
+        );
+        // Everything: no site is in the history, so no icon is kept, and no download knows
+        // where it came from.
+        st.apply(&Event::HistoryCleared {
+            since: Millis(0),
+            at: Millis(200),
+        });
+        assert!(st.icons.is_empty() && st.icons_persisted.is_empty());
+        assert!(
+            st.downloads.entries[&emblem_primitives::DownloadId(1)]
+                .from
+                .is_none()
+        );
     }
 
     #[test]
