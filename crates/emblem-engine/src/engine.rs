@@ -59,7 +59,7 @@ use crate::command::{Access, Call, Surface};
 use crate::ctx::{Ctx, CtxOutput};
 use crate::effects::Effect;
 use crate::error::EngineError;
-use crate::ports::{Host, WebEngine, WebEvent};
+use crate::ports::{Host, Stopwatch, WebEngine, WebEvent};
 use crate::registry::Registry;
 use crate::reply::{Outcome, Wait};
 
@@ -116,6 +116,9 @@ pub struct Engine {
     effect_errors: Vec<EngineError>,
     /// The last `Effect::WatchDownloads` sent: is the downloads page on screen?
     watching_downloads: bool,
+    /// The clock that bounds the work a page decides the size of (reading mode), if the app gave
+    /// one (`with_stopwatch`).
+    stopwatch: Option<Arc<dyn Stopwatch>>,
 }
 
 impl Engine {
@@ -129,7 +132,16 @@ impl Engine {
             waits: BTreeMap::new(),
             effect_errors: Vec::new(),
             watching_downloads: false,
+            stopwatch: None,
         }
+    }
+
+    /// The engine with `stopwatch` as the clock for the work a page decides the size of: reading
+    /// mode's extraction is given a quarter of a second by it (`Ctx::budget`). The app passes one
+    /// backed by a real `Instant`; without it only the size caps bound that work.
+    pub fn with_stopwatch(mut self, stopwatch: Arc<dyn Stopwatch>) -> Engine {
+        self.stopwatch = Some(stopwatch);
+        self
     }
 
     /// Runs the command `id` for `call` and returns its answer, or why it did not run (see the
@@ -188,7 +200,8 @@ impl Engine {
                 stage.set("check_params");
                 spec.check_params(&params)?;
                 stage.set("run");
-                let mut ctx = Ctx::new(&self.state, now, call.surface(), self.state.ids.clone());
+                let mut ctx = Ctx::new(&self.state, now, call.surface(), self.state.ids.clone())
+                    .with_stopwatch(self.stopwatch.clone());
                 let outcome = (spec.run)(&mut ctx, params)?;
                 Ok((outcome, ctx.finish()))
             },

@@ -11,10 +11,11 @@
 #[cfg(test)]
 mod reader_tests {
     use emblem_domain::reader::{
-        self, ARTICLE_MIN_CHARS, ARTICLE_MIN_PARAGRAPHS, Article, Block, MAX_BLOCK_CHARS,
-        MAX_BLOCKS, MAX_DEPTH, MAX_HTML_CHARS, MAX_RENDERED_BYTES, ReaderTheme,
+        self, ARTICLE_MIN_CHARS, ARTICLE_MIN_PARAGRAPHS, Article, Block, Budget, MAX_BLOCK_CHARS,
+        MAX_BLOCKS, MAX_DEPTH, MAX_HTML_CHARS, MAX_RENDERED_BYTES, ReaderTheme, Unlimited,
     };
     use emblem_primitives::SiteUrl;
+    use std::time::{Duration, Instant};
 
     const CLEAN: &str = include_str!("reader/clean.html");
     const NOISY: &str = include_str!("reader/noisy.html");
@@ -27,7 +28,28 @@ mod reader_tests {
     }
 
     fn extract(html: &str) -> Option<Article> {
-        reader::extract(html, &base())
+        reader::extract(html, &base(), &Unlimited)
+    }
+
+    /// A budget on the real clock, as the engine's is: spent `limit` after it was made.
+    struct Within {
+        start: Instant,
+        limit: Duration,
+    }
+
+    impl Within {
+        fn new(limit: Duration) -> Within {
+            Within {
+                start: Instant::now(),
+                limit,
+            }
+        }
+    }
+
+    impl Budget for Within {
+        fn spent(&self) -> bool {
+            self.start.elapsed() >= self.limit
+        }
     }
 
     /// Runs `f` on a thread whose stack is 256 KiB: far too small for a walk that recurses once per
@@ -553,6 +575,172 @@ mod reader_tests {
         }
         let _ = extract(&format!("<p {}>", "a=\"b\" ".repeat(50_000)));
         let _ = extract(&format!("<p>{}</p>", "&amp;".repeat(100_000)));
+    }
+
+    // ---- hostile pages: the time and the memory they may take -----------------------------------
+
+    const PARA: &str =
+        "A paragraph of enough characters to be counted as prose by the extractor, yes.";
+
+    /// The shapes a reviewer found that cost a quadratic amount of work, each of about 1.9 million
+    /// characters (the cap is 2 million), as `(name, page)`. Each ends with a small article, so a
+    /// page that is cut early can still be told from one that was never read.
+    fn hostile_shapes() -> Vec<(&'static str, String)> {
+        let article = format!("<p>{PARA}</p><p>{PARA}</p><p>{PARA}</p>");
+        let n = 1_900_000;
+        let mut shapes = Vec::new();
+        // One start tag with a hundred thousand distinct attributes: `html5ever` compares each new
+        // attribute with every one before it, and no node is made inside a tag.
+        let mut s = String::from("<html><body><article><div ");
+        let mut i = 0;
+        while s.len() < n {
+            s.push_str(&format!("a{i}=1 "));
+            i += 1;
+        }
+        s.push_str(&format!(">x</div>{article}</article></body></html>"));
+        shapes.push(("one tag with many distinct attributes", s));
+        // A hundred thousand inline siblings in one paragraph: one long run of text nodes.
+        let mut s = String::from("<html><body><article><p>");
+        while s.len() < n {
+            s.push_str("<i>aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</i>");
+        }
+        s.push_str(&format!("</p>{article}</article></body></html>"));
+        shapes.push(("inline siblings in one run", s));
+        shapes.push((
+            "spans in one run",
+            format!(
+                "<html><body><article>{}{article}</article></body></html>",
+                "<span>a</span>".repeat(n / 14)
+            ),
+        ));
+        shapes.push((
+            "links in one paragraph",
+            format!(
+                "<html><body><article><p>{}</p>{article}</article></body></html>",
+                "<a>x</a>".repeat(n / 8)
+            ),
+        ));
+        shapes.push((
+            "bold text in a pre",
+            format!(
+                "<html><body><article><pre>{}</pre>{article}</article></body></html>",
+                "<b>x</b>\n".repeat(n / 9)
+            ),
+        ));
+        // Paragraphs under 500 nested `blockquote`s: none is a container, so each leaf's way up to
+        // one is 500 long.
+        let mut s = String::from("<html><body>");
+        s.push_str(&"<blockquote>".repeat(500));
+        while s.len() < n {
+            s.push_str("<p>Twenty five or more chars here ok.</p>");
+        }
+        shapes.push(("leaves under 500 nested blockquotes", s));
+        // Text between table rows is foster-parented in front of the table.
+        let mut s = String::from("<html><body><article><table>");
+        while s.len() < n {
+            s.push_str("<b>x</b><i a=1>y</i>");
+        }
+        shapes.push(("foster parenting", s));
+        shapes
+    }
+
+    #[test]
+    fn the_hostile_shapes_are_read_in_linear_time_with_no_clock_but_one() {
+        // The shapes that are the parser's own, not ours, are in the next test: one costs it the
+        // square of the tag and only a clock stops it, one costs it the depth of the page for each
+        // of its 46,000 tags, in a debug build seconds. These cost *us* the square, and no clock
+        // is given: they must be linear by themselves. (Before: 0.3 to 1.1 seconds in a release
+        // build, a second to ten in this one.)
+        for (name, page) in hostile_shapes() {
+            // The shapes that cost the parser itself a square or a depth's worth are the clock's.
+            if name == "one tag with many distinct attributes"
+                || name == "leaves under 500 nested blockquotes"
+            {
+                continue;
+            }
+            let start = Instant::now();
+            let _ = extract(&page);
+            let took = start.elapsed();
+            assert!(took < Duration::from_secs(4), "{name}: {took:?}");
+        }
+    }
+
+    #[test]
+    fn every_hostile_shape_is_cut_by_a_real_clock_and_still_gives_the_article_it_can() {
+        let limit = Duration::from_millis(250);
+        for (name, page) in hostile_shapes() {
+            let budget = Within::new(limit);
+            let article = reader::extract(&page, &base(), &budget);
+            let took = budget.start.elapsed();
+            // The limit, and what a debug build takes to notice it (a chunk of the parse is the most
+            // it is ever late by): far under the seconds the page costs without one.
+            assert!(took < Duration::from_secs(4), "{name}: {took:?}");
+            // Where the page has an article after the junk, the junk was either read through (and
+            // the article is there) or the clock cut it first (and it is not): never a panic, never
+            // a block that is not the page's.
+            if let Some(a) = article {
+                assert!(a.blocks.len() <= MAX_BLOCKS, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn one_tag_with_a_hundred_thousand_attributes_is_cut_by_the_clock() {
+        // The reviewer's measure: 1.0 MB of distinct attributes in one tag took 1.96 seconds in a
+        // release build, 1.9 MB took 6.5; the tokenizer's duplicate check is linear in the tag's
+        // attributes so far. A clock is the only thing that can stop it, and it must be able to:
+        // after the first chunk the budget is asked before each 4 KB.
+        let mut page = String::from("<html><body><article><div ");
+        let mut i = 0;
+        while page.len() < 1_000_000 {
+            page.push_str(&format!("a{i}=1 "));
+            i += 1;
+        }
+        page.push_str(">x</div></article></body></html>");
+        // A budget that is spent at once: the parse reads one chunk of 4 KB and stops.
+        let start = Instant::now();
+        assert_eq!(
+            reader::extract(&page, &base(), &Within::new(Duration::ZERO)),
+            None
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn many_distinct_attributes_on_many_tags_are_read_and_the_junk_never_panics() {
+        // The junk test above repeats one attribute name; these are all different.
+        let mut page = String::from("<html><body><article>");
+        for i in 0..2_000 {
+            page.push_str(&format!("<div a{i}=1 b{i}=2 c{i}=3 class=x{i}>"));
+        }
+        page.push_str(&"</div>".repeat(2_000));
+        let _ = extract(&page);
+        let tag: String = (0..5_000).map(|i| format!(" z{i}=\"v{i}\"")).collect();
+        let _ = extract(&format!("<html><body><p{tag}>text</p></body></html>"));
+    }
+
+    #[test]
+    fn a_page_whose_attributes_are_huge_is_read_in_bounded_memory() {
+        // The memory side of the reviewer's repro, on the public API: 40,000 blocks after an
+        // unclosed `<b>` with fifteen 2,048-character attributes made 1.27 GB of copies. The count
+        // that bounds it is tested on the arena (`dom`); here the page is read and the article
+        // above the blocks comes out (it is the first three: the page's blocks are capped).
+        let big = "x".repeat(2_048);
+        let attrs = format!(
+            "id=\"{big}\" class=\"{big}\" rel=\"{big}\" name=\"{big}\" property=\"{big}\" \
+             content=\"{big}\" src=\"{big}\" data-src=\"{big}\" alt=\"{big}\" style=\"{big}\" \
+             role=\"{big}\" type=\"{big}\" itemprop=\"{big}\" aria-hidden=\"{big}\" hidden=\"{big}\""
+        );
+        let page = format!(
+            "<html><body><article><p>{PARA}</p><p>{PARA}</p><p>{PARA}</p><p><b {attrs}>x</p>{}</article></body></html>",
+            "<p>x</p>".repeat(40_000)
+        );
+        let article = extract(&page).expect("the article before the blocks");
+        assert!(article.blocks.len() >= 3);
     }
 
     // ---- rendering --------------------------------------------------------------------------------

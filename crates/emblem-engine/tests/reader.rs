@@ -17,7 +17,7 @@ use emblem_engine::{
 };
 use emblem_primitives::{ErrorCode, ReplyId, SiteUrl, TabId};
 use emblem_store::Record;
-use emblem_testkit::{FakeClock, FakeHost, FakeWeb};
+use emblem_testkit::{FakeClock, FakeHost, FakeStopwatch, FakeWeb};
 use serde_json::{Value, json};
 
 type Res<T> = Result<T, Box<dyn Error>>;
@@ -42,6 +42,21 @@ impl W {
             world_is_test: true,
             ..BrowserState::default()
         })
+    }
+
+    /// A world whose extractions are bounded by `stopwatch` (budgets spent by a count, not time).
+    fn with_stopwatch(stopwatch: Arc<FakeStopwatch>) -> Res<W> {
+        let mut w = W::new()?;
+        let engine = std::mem::replace(
+            &mut w.engine,
+            Engine::new(
+                Registry::build(cmds::all())?,
+                BrowserState::default(),
+                w.clock.clone(),
+            ),
+        );
+        w.engine = engine.with_stopwatch(stopwatch);
+        Ok(w)
     }
 
     fn with_state(state: BrowserState) -> Res<W> {
@@ -1047,5 +1062,85 @@ fn the_reading_views_base_has_no_credentials() -> Res<()> {
     let kept = w.state().readers.of_tab(reader).ok_or("kept")?;
     assert!(!kept.url.has_credentials());
     assert!(!kept.html.contains("secret"));
+    Ok(())
+}
+
+// ---- fix round 1: the address and the text are capped, the extraction has a time --------------
+
+#[test]
+fn an_over_long_address_or_text_is_refused_before_it_is_parsed() -> Res<()> {
+    let mut w = W::new()?;
+    let source = w.open(PAGE_URL, false)?;
+    let html = article_html("Lighthouse");
+    // An address of 2,048 characters is the longest taken; 2,049 is refused, whatever follows it.
+    let long = |n: usize| {
+        format!(
+            "https://harbor.example/{}",
+            "a".repeat(n - "https://harbor.example/".len())
+        )
+    };
+    let at_cap = long(2_048);
+    assert_eq!(at_cap.len(), 2_048);
+    let ans = w.toggle_with(source, &page(&at_cap, &html))?;
+    assert!(ans.is_ok(), "{ans:?}");
+    let _ = w.ui("tab.close", json!({}))?;
+    for n in [2_049, 100_000, 3_000_000] {
+        let ans = w.toggle_with(source, &page(&long(n), &html))?;
+        assert_eq!(error_code(&ans), Some(ErrorCode::Unavailable), "{n}");
+    }
+    // The same text with no line break at all (an address as long as the text): refused too.
+    let ans = w.toggle_with(source, &"h".repeat(5_000))?;
+    assert_eq!(error_code(&ans), Some(ErrorCode::Unavailable));
+    // And a text over the most the script can send (an address and `MAX_HTML_CHARS` characters of
+    // up to four bytes) is refused whole.
+    let huge = format!(
+        "{PAGE_URL}\n{}",
+        "\u{1f600}".repeat(emblem_domain::reader::MAX_HTML_CHARS + 1)
+    );
+    let ans = w.toggle_with(source, &huge)?;
+    assert_eq!(error_code(&ans), Some(ErrorCode::Unavailable));
+    Ok(())
+}
+
+#[test]
+fn the_extraction_is_given_a_quarter_of_a_second() -> Res<()> {
+    let stopwatch = Arc::new(FakeStopwatch::after(usize::MAX));
+    let mut w = W::with_stopwatch(Arc::clone(&stopwatch))?;
+    let source = w.open(PAGE_URL, false)?;
+    assert_eq!(
+        stopwatch.limits(),
+        Vec::<u64>::new(),
+        "nothing is started until a page answers"
+    );
+    let ans = w.toggle_with(source, &page(PAGE_URL, &article_html("Lighthouse")))?;
+    assert!(ans.is_ok(), "{ans:?}");
+    assert_eq!(stopwatch.limits(), [250]);
+    // A page with no article starts one too (the time is for the reading, not for the result).
+    let w2_source = w.open("https://other.example/", false)?;
+    let _ = w.toggle_with(
+        w2_source,
+        &page("https://other.example/", "<html><body>x</body></html>"),
+    )?;
+    assert_eq!(stopwatch.limits(), [250, 250]);
+    Ok(())
+}
+
+#[test]
+fn a_page_read_out_of_time_still_gives_what_was_read() -> Res<()> {
+    // A budget that is spent before the first question: the parse reads its first chunk, the walk
+    // and the scoring their first slices. The article at the top of a page with 600 KB of junk
+    // after it is what comes out; the junk is not read.
+    let stopwatch = Arc::new(FakeStopwatch::after(0));
+    let mut w = W::with_stopwatch(Arc::clone(&stopwatch))?;
+    let source = w.open(PAGE_URL, false)?;
+    let html = article_html("Top Of The Page").replace(
+        "</body>",
+        &format!("{}</body>", "<div><i></i></div>".repeat(35_000)),
+    );
+    assert!(html.len() > 600_000);
+    let reader = opened_id(&w.toggle_with(source, &page(PAGE_URL, &html))?)?;
+    assert_eq!(w.tab(reader)?.title, "Top Of The Page");
+    let kept = w.state().readers.of_tab(reader).ok_or("kept")?;
+    assert!(kept.html.contains("Paragraph number 4"));
     Ok(())
 }

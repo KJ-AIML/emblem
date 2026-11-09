@@ -62,6 +62,8 @@ mod tab;
 mod tabs;
 mod window;
 
+pub use reader::page_script as reader_page_script;
+
 use emblem_domain::tabs::lifecycle;
 use std::borrow::Cow;
 

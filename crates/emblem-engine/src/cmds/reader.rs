@@ -8,7 +8,7 @@
 //!   already has a reader open it selects that reader (one per page: a second toggle opens no
 //!   second tab). Otherwise it asks the page for its HTML (`Effect::Eval` in the isolated world,
 //!   which caps the page: a page of more than `MAX_HTML_CHARS` characters, or `MAX_NODES` elements,
-//!   answers `!too-large` instead of its text) and answers `Pending` with a 5 s timer on the same
+//!   or an address of more than `MAX_HREF_CHARS`, answers `!too-large` instead of its text) and answers `Pending` with a 5 s timer on the same
 //!   reply, as `page.find` does. Nothing is asked of a tab that has no article to give:
 //!   `Unavailable` for an internal page, a blank tab, an address that is not `http(s)`, and a tab
 //!   with no page loaded (no view).
@@ -16,7 +16,11 @@
 //!   answer is the toggle's. A reply that is out of date is dropped (`NotFound`: the tab is not
 //!   there, or was given another page since the toggle, `Tab::navs`, or lost its view). A page with
 //!   no article, too large, or not a web page is `Unavailable` (the window says "Reading mode is not
-//!   available on this page"; a timeout and a page error say it too). Otherwise the reader tab
+//!   available on this page"; a timeout and a page error say it too).
+//!   The answer is not taken on trust: a text over `MAX_TEXT_BYTES` or an address over
+//!   `MAX_HREF_CHARS` is `Unavailable` before either is parsed (the script caps both too), and the
+//!   extraction is given `EXTRACT_MS` (250 ms) by the engine's `Stopwatch` (`Ctx::budget`): past
+//!   it the parse, the walk and the scoring stop and what was read is used. On success the reader tab
 //!   opens right after the page's tab and is selected (a script's call never takes the selection),
 //!   as a web view (`Effect::CreateReaderView`).
 //! - **`reader.toggleForTest {id?}`, SCRIPT, test worlds only.** `reader.toggle` for the bench: the
@@ -62,6 +66,18 @@ const TOGGLE_TIMEOUT_MS: u64 = 5_000;
 /// What the page answers instead of its text when it is too large to read.
 const TOO_LARGE: &str = "!too-large";
 
+/// The longest page address the script sends, in characters (`SiteUrl`s are read from it): a page
+/// can `pushState` a megabyte of address, and it would travel as the first line of the answer.
+const MAX_HREF_CHARS: usize = 2_048;
+
+/// The most the script's answer can be: the address, a line break and `MAX_HTML_CHARS` characters
+/// of HTML, at four bytes a character. A longer text is refused before anything is read from it.
+const MAX_TEXT_BYTES: usize = MAX_HREF_CHARS + 1 + 4 * MAX_HTML_CHARS;
+
+/// How long the extraction of a page may take (`Ctx::budget`): the parse, the walk and the
+/// scoring stop then, and what was read is used.
+const EXTRACT_MS: u64 = 250;
+
 /// The answer of the toggle: the tab that shows what was asked for. A reader opened or selected:
 /// the reader tab. A reader closed: the tab it was made from, when that is still there (`null`
 /// when it is not).
@@ -71,13 +87,15 @@ pub(crate) struct Toggled {
 }
 
 /// What `reader.toggle` runs in the page's isolated world: the page's address, a line break and the
-/// page's HTML (`document.documentElement.outerHTML`), or `!too-large` when the page has more than
-/// `MAX_NODES` elements or more than `MAX_HTML_CHARS` characters (nothing of it is copied across
-/// then), or `!empty` when there is no document.
-fn page_script() -> String {
+/// page's HTML (`document.documentElement.outerHTML`), or `!too-large` when the address is longer
+/// than `MAX_HREF_CHARS`, or the page has more than `MAX_NODES` elements or more than
+/// `MAX_HTML_CHARS` characters (nothing of it is copied across then), or `!empty` when there is no
+/// document. (Public so the web engine's window test can run the very script.)
+pub fn page_script() -> String {
     format!(
         "(function () {{ \
          if (!document.documentElement) {{ return \"!empty\"; }} \
+         if (location.href.length > {MAX_HREF_CHARS}) {{ return \"{TOO_LARGE}\"; }} \
          if (document.getElementsByTagName(\"*\").length > {MAX_NODES}) {{ return \"{TOO_LARGE}\"; }} \
          var h = document.documentElement.outerHTML; \
          if (h.length > {MAX_HTML_CHARS}) {{ return \"{TOO_LARGE}\"; }} \
@@ -309,10 +327,18 @@ impl Command for ReaderFinish {
         if p.text.starts_with('!') {
             return Err(unavailable("the page is too large, or empty"));
         }
+        // The script caps what it sends; this is the engine not taking its word for it (a text
+        // that is too long, an address that is, are refused before either is read).
+        if p.text.len() > MAX_TEXT_BYTES {
+            return Err(unavailable("the page's text is too long"));
+        }
         let (href, html) = p
             .text
             .split_once('\n')
             .ok_or_else(|| unavailable("the page gave no HTML"))?;
+        if href.len() > MAX_HREF_CHARS {
+            return Err(unavailable("the page's address is too long"));
+        }
         // The page's address, without any user name or password it was opened with: it is the
         // reading view's base, and nothing of a sign-in belongs there.
         let base = SiteUrl::parse(href.trim())
@@ -320,8 +346,10 @@ impl Command for ReaderFinish {
             .filter(|u| matches!(u.scheme(), "http" | "https"))
             .and_then(|u| SiteUrl::parse(&u.display_without_credentials()).ok())
             .ok_or_else(|| unavailable("the page's address is not a web address"))?;
-        let article =
-            reader::extract(html, &base).ok_or_else(|| unavailable("the page has no article"))?;
+        // The time the reading may take: the engine's stopwatch, or none (the caps still hold).
+        let budget = ctx.budget(EXTRACT_MS);
+        let article = reader::extract(html, &base, budget.as_ref())
+            .ok_or_else(|| unavailable("the page has no article"))?;
         let page = reader::render(&article, ReaderTheme::Auto);
         let id = open_reader(ctx, source, &base, &article.title, page, p.select)?;
         Ok(Outcome::Ready(Toggled { id: Some(id) }))
@@ -390,4 +418,43 @@ fn open_reader(
         html: page,
     });
     Ok(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_page_script_is_one_line_with_every_cap_in_it() {
+        let script = page_script();
+        // A line continuation in the source, not a line break in the script, and no backslash but
+        // the one in the script's own `"\n"`.
+        assert!(!script.contains('\n'));
+        let backslashes: Vec<char> = script
+            .char_indices()
+            .filter(|(_, c)| *c == '\\')
+            .filter_map(|(i, _)| script[i + 1..].chars().next())
+            .collect();
+        assert_eq!(backslashes, ['n']);
+        for want in [
+            "document.documentElement.outerHTML",
+            "location.href.length > 2048",
+            "getElementsByTagName(\"*\").length > 200000",
+            "h.length > 2000000",
+            "return \"!too-large\"",
+            "return location.href + \"\\n\" + h",
+        ] {
+            assert!(script.contains(want), "{want}: {script}");
+        }
+        // Three answers are markers, and none of them can be an address.
+        assert_eq!(script.matches("!too-large").count(), 3);
+        assert!(!SiteUrl::parse(TOO_LARGE).is_ok_and(|u| u.scheme() == "http"));
+    }
+
+    #[test]
+    fn what_the_script_can_send_fits_in_the_text_cap() {
+        // An address of the longest length, a line break, and a page of the most characters at
+        // four bytes each.
+        assert_eq!(MAX_TEXT_BYTES, 2_048 + 1 + 8_000_000);
+    }
 }

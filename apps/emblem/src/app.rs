@@ -64,14 +64,14 @@ use gpui::{
 use serde_json::{Value, json};
 
 use crate::net::NetBridge;
-
-/// The command ⇧⌘R runs: pending while the page is asked for its HTML (`Browser::reap_reader`).
-const READER_TOGGLE: &str = "reader.toggle";
 use crate::script::{self, Router, Target};
 use crate::timers;
 use crate::ui::find_bar::{self, Anchor, FindEdit, FindModel, Search};
 use crate::ui::notice::{self, Board, Down, Notice};
 use crate::wiring::{AppHost, RecordKind, Web, log};
+
+/// The command ⇧⌘R runs: pending while the page is asked for its HTML (`Browser::reap_reader`).
+const READER_TOGGLE: &str = "reader.toggle";
 
 /// What the window hears from the browser.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

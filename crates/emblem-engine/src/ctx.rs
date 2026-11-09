@@ -4,11 +4,15 @@
 //! `talvyn-mesh`'s `mesh-engine/src/ctx.rs`, which held a database transaction; this holds a
 //! read-only borrow of `BrowserState` instead.
 
+use std::sync::Arc;
+
+use emblem_domain::reader::{Budget, Unlimited};
 use emblem_domain::{BrowserState, Event};
 use emblem_primitives::{DialogId, IdGen, Millis, PopupId, ReplyId, TabId};
 
 use crate::command::Surface;
 use crate::effects::Effect;
+use crate::ports::Stopwatch;
 use crate::reply::Wait;
 
 /// What a command's `run` sees. Built by `Engine::execute` for one call.
@@ -21,6 +25,7 @@ pub struct Ctx<'a> {
     events: Vec<Event>,
     effects: Vec<Effect>,
     pendings: Vec<(ReplyId, Wait)>,
+    stopwatch: Option<Arc<dyn Stopwatch>>,
 }
 
 /// Everything a command collected, in order, for the engine to apply: events first (to the state,
@@ -53,6 +58,22 @@ impl<'a> Ctx<'a> {
             events: Vec::new(),
             effects: Vec::new(),
             pendings: Vec::new(),
+            stopwatch: None,
+        }
+    }
+
+    /// The call can ask for a time budget (`budget`) from `stopwatch` (the engine's, if it has one).
+    pub(crate) fn with_stopwatch(mut self, stopwatch: Option<Arc<dyn Stopwatch>>) -> Self {
+        self.stopwatch = stopwatch;
+        self
+    }
+
+    /// A budget of `limit_ms` milliseconds for work whose size the page decides (`Stopwatch`); one
+    /// that is never spent when the engine has no stopwatch (the work's size caps still hold).
+    pub fn budget(&self, limit_ms: u64) -> Box<dyn Budget> {
+        match &self.stopwatch {
+            Some(stopwatch) => stopwatch.start(limit_ms),
+            None => Box::new(Unlimited),
         }
     }
 

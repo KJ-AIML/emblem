@@ -80,6 +80,15 @@ pub trait WebEngine {
     fn apply(&mut self, e: &Effect) -> Result<Option<SurfaceId>, WebError>;
 }
 
+/// The time a command may spend on work that the page, not the person, decides the size of: reading
+/// mode's extraction of a hostile page. The layers below the app read no clock, so the app supplies
+/// one backed by a monotonic `Instant`: `start(limit_ms)` gives a `Budget` that is spent `limit_ms`
+/// after it was made. An engine with none (`Engine::with_stopwatch` not called) gives such work no
+/// time limit, only its size caps.
+pub trait Stopwatch: std::fmt::Debug + Send + Sync {
+    fn start(&self, limit_ms: u64) -> Box<dyn emblem_domain::reader::Budget>;
+}
+
 /// The app side of the browser.
 pub trait Host {
     /// Hands a record to the profile writer. `Persisted` can only be built from an event that

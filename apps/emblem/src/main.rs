@@ -179,7 +179,8 @@ fn start(world: &World, profile: Profile, cx: &mut App) -> Result<(), String> {
         ..BrowserState::default()
     };
     let registry = Registry::build(cmds::all()).map_err(|e| e.to_string())?;
-    let engine = Engine::new(registry, state, Arc::new(SystemClock));
+    let engine = Engine::new(registry, state, Arc::new(SystemClock))
+        .with_stopwatch(Arc::new(wiring::InstantStopwatch));
     let mut host = AppHost::new(wiring::spawn_writer(store), pid_file, read_only);
     // The launch notice says these kinds are not saved: a dropped record of one is no news.
     host.announce(&announced);

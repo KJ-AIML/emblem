@@ -12,12 +12,28 @@
 //!   page carries a `Content-Security-Policy` of `default-src 'none'; img-src http: https:;
 //!   style-src 'unsafe-inline'` and a no-referrer policy as a second line of defence.
 //!
-//! **Bounded work (R5).** The page's HTML is capped (`MAX_HTML_CHARS`), the parse stops at
-//! `MAX_NODES` nodes and ignores what is nested deeper than `MAX_DEPTH` (a browser's own limit),
-//! every walk keeps its own stack (nothing recurses: a stack overflow aborts, no `catch_unwind`
-//! sees it), and the article is cut at `MAX_BLOCKS` blocks, `MAX_BLOCK_CHARS` characters a block,
-//! `MAX_TEXT_CHARS` in all, and `MAX_RENDERED_BYTES` of output. Nothing here indexes a slice or
-//! unwraps.
+//! **Bounded work (R5).** A hostile page of up to `MAX_HTML_CHARS` characters is read in bounded
+//! memory and in bounded time. What bounds what:
+//! - *Memory.* The HTML is capped (`MAX_HTML_CHARS`). The parse keeps at most `MAX_NODES` nodes and
+//!   ignores what is nested deeper than `MAX_DEPTH` (a browser's own limit). It keeps an attribute
+//!   only where reading mode reads it (a per-tag allowlist, `dom`), cut to a few hundred characters
+//!   a value, and at most `MAX_ATTR_BYTES` of attribute text in all (counted in the arena:
+//!   `html5ever` re-creates an unclosed formatting element, with its attributes, for every block
+//!   that follows, so the page's size does not bound them). The article is cut at `MAX_BLOCKS`
+//!   blocks, `MAX_BLOCK_CHARS` characters a block, `MAX_TEXT_CHARS` in all, `MAX_IMAGES` images,
+//!   and `MAX_RENDERED_BYTES` of output.
+//! - *Time.* The caller passes a `Budget` (the domain reads no clock: the engine supplies one backed
+//!   by a real `Instant`, about 250 ms for a whole extraction). It is asked between the 4 KB chunks
+//!   the parse is fed in (one tag with a hundred thousand attributes costs the tokenizer the square
+//!   of that, and makes no node to stop at), and every few hundred steps of the walk and of the
+//!   scoring. When it is spent the parse stops, the walk stops, the scoring stops, and what was
+//!   read is what is used (the first chunk, the first slice of each stage, always is: a page whose
+//!   article is at the top is read however hostile the rest). Every stage is linear in what it was
+//!   given; none is quadratic in the size of the page, its nesting or the length of a run.
+//! - *Stack.* Every walk keeps its own stack: nothing recurses (a stack overflow aborts, no
+//!   `catch_unwind` sees it), and the arena has a flat drop.
+//!
+//! Nothing here indexes a slice or unwraps.
 //!
 //! **Is it an article?** `extract` answers `None` ("reading mode is not available on this page")
 //! unless the article has at least `ARTICLE_MIN_CHARS` characters of prose in at least
@@ -35,12 +51,63 @@ use emblem_primitives::{SiteUrl, TabId};
 pub use extract::extract;
 pub use render::render;
 
+/// Whether the time `extract` was given is spent. The domain reads no clock (it is pure): the caller
+/// passes one that does, and `extract` asks it between chunks of the parse and every few hundred
+/// steps of what follows. Once it answers `true` it should go on answering `true`.
+pub trait Budget {
+    fn spent(&self) -> bool;
+}
+
+/// A `Budget` that is never spent: for a caller with no clock (a test, a page already known small).
+/// The caps still hold; only the time is not bounded.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Unlimited;
+
+impl Budget for Unlimited {
+    fn spent(&self) -> bool {
+        false
+    }
+}
+
+/// Budgets for the tests of this module: deterministic, no clock.
+#[cfg(test)]
+pub(crate) mod testing {
+    use std::cell::Cell;
+
+    use super::Budget;
+
+    /// Not spent for the first `n` questions, spent from then on.
+    pub(crate) struct After(pub Cell<usize>);
+
+    impl After {
+        pub(crate) fn new(n: usize) -> After {
+            After(Cell::new(n))
+        }
+    }
+
+    impl Budget for After {
+        fn spent(&self) -> bool {
+            match self.0.get() {
+                0 => true,
+                n => {
+                    self.0.set(n - 1);
+                    false
+                }
+            }
+        }
+    }
+}
+
 /// The longest page `extract` reads, in characters. The script that reads the page's HTML refuses
 /// a longer one too (`engine`'s `reader.toggle`), so a huge page is never copied across.
 pub const MAX_HTML_CHARS: usize = 2_000_000;
 
 /// The most nodes the parse keeps: past it the parse stops (what was read so far is still read).
 pub const MAX_NODES: usize = 200_000;
+
+/// The most attribute text the parse keeps, in bytes, all elements together: past it elements get
+/// no attributes (the page is read as if it had none).
+pub const MAX_ATTR_BYTES: usize = 8 * 1024 * 1024;
 
 /// How deep the parse nests. A browser flattens at 512 too; deeper content is ignored.
 pub const MAX_DEPTH: usize = 512;

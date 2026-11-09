@@ -49,6 +49,9 @@ pub enum Label {
     Title(String),
 }
 
+/// What a reader tab's title starts with, so a page's own `h1` cannot pass as another site.
+const READER_PREFIX: &str = "Reader: ";
+
 /// The tile of a reader tab: a pilcrow.
 const READER_TILE: &str = "\u{b6}";
 
@@ -66,6 +69,11 @@ pub fn label(tab: &Tab, selected: bool) -> Label {
     }
     let title = tab.title.trim();
     if !title.is_empty() {
+        // A reader's title is the page's own words (a page can call itself anything, and the
+        // address field shows `emblem://reader?tab=N`, not a site): "Reader: " says what it is.
+        if tab.is_reader() {
+            return Label::Title(format!("{READER_PREFIX}{title}"));
+        }
         return Label::Title(title.to_owned());
     }
     match tab.url.as_ref().and_then(|u| u.host_str()) {
@@ -459,10 +467,22 @@ mod tests {
         // `reader`.
         assert_eq!(
             label(&reader, true),
-            Label::Title("The Quiet Lighthouse".to_owned())
+            Label::Title("Reader: The Quiet Lighthouse".to_owned())
         );
         assert_eq!(
             label(&reader, false),
+            Label::Title("Reader: The Quiet Lighthouse".to_owned())
+        );
+        // A page cannot make its reader read as a site or as another tab.
+        let spoof = tab_at(Some("emblem://reader?tab=4"), "github.com");
+        assert_eq!(
+            label(&spoof, false),
+            Label::Title("Reader: github.com".to_owned())
+        );
+        // The page it reads is not prefixed.
+        let page = tab_at(Some("https://harbor.example/a"), "The Quiet Lighthouse");
+        assert_eq!(
+            label(&page, false),
             Label::Title("The Quiet Lighthouse".to_owned())
         );
         // The page it reads has its own letter, the reader has the pilcrow.

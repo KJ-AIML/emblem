@@ -22,14 +22,18 @@
 //!    read again without the class and id filter, so a site that calls its content `comment-body`
 //!    is not given up on.
 //!
-//! Every walk uses its own stack. The page is data: nothing but text and `http(s)` image
-//! addresses leaves this module.
+//! Every walk uses its own stack, and every stage is linear in what it is given: a run of text is
+//! counted as it grows, and the container above a leaf is found through a memo (`nearest`), however
+//! deep the page nests. The caller's `Budget` is asked every `WALK_SLICE` steps of the walk and every
+//! `SCORE_SLICE` leaves of the scoring (never before the first slice, so the top of a page is always
+//! read): when it is spent they stop and what they have decides. The page is data: nothing but text
+//! and `http(s)` image addresses leaves this module.
 
 use emblem_primitives::SiteUrl;
 
 use super::dom::{Attr, Dom, Element, Kind, NONE, ROOT, parse};
 use super::{
-    ARTICLE_MIN_CHARS, ARTICLE_MIN_PARAGRAPHS, Article, Block, MAX_BLOCK_CHARS, MAX_BLOCKS,
+    ARTICLE_MIN_CHARS, ARTICLE_MIN_PARAGRAPHS, Article, Block, Budget, MAX_BLOCK_CHARS, MAX_BLOCKS,
     MAX_HTML_CHARS, MAX_IMAGES, MAX_TEXT_CHARS,
 };
 
@@ -45,6 +49,11 @@ const WEIGHTS: [usize; 4] = [12, 6, 4, 3];
 /// The flatten stops past this many characters of leaves (memory stays bounded; the page is
 /// already capped at `MAX_HTML_CHARS`).
 const MAX_FLAT_CHARS: usize = 2 * MAX_HTML_CHARS;
+
+/// The walk asks the `Budget` every this many steps, and the scoring every `SCORE_SLICE` leaves;
+/// the first slice of each is always done, so a spent budget still reads the top of the page.
+const WALK_SLICE: usize = 1_024;
+const SCORE_SLICE: usize = 256;
 
 /// The longest title, byline and alt text kept, in characters.
 const SHORT_CHARS: usize = 300;
@@ -263,6 +272,9 @@ struct Walker<'a> {
     dom: &'a Dom,
     base: &'a SiteUrl,
     strict: bool,
+    budget: &'a dyn Budget,
+    /// Loop passes so far, for the budget's question every `WALK_SLICE`.
+    steps: usize,
     out: Flat,
     run: String,
     run_links: usize,
@@ -299,6 +311,12 @@ fn tidy(s: &str) -> String {
     out.trim_end_matches('\n').to_owned()
 }
 
+/// `s` as one line: every run of white space (a line break too) one blank, the ends trimmed. For
+/// what is one line wherever it is shown: a title, a byline, an image's `alt`.
+fn one_line(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// `s` cut to `max` characters, with an ellipsis where it was cut.
 fn cut(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
@@ -317,11 +335,6 @@ fn is_block(tag: &str) -> bool {
 /// Is the element hidden from a person looking at the page?
 fn hidden(e: &Element) -> bool {
     if e.attr(Attr::Hidden).is_some() || e.attr(Attr::AriaHidden) == Some("true") {
-        return true;
-    }
-    if e.attr(Attr::Type)
-        .is_some_and(|t| t.eq_ignore_ascii_case("hidden"))
-    {
         return true;
     }
     e.attr(Attr::Style).is_some_and(|style| {
@@ -367,12 +380,14 @@ fn byline(e: &Element) -> Option<bool> {
 }
 
 impl<'a> Walker<'a> {
-    fn new(dom: &'a Dom, base: &'a SiteUrl, strict: bool) -> Walker<'a> {
+    fn new(dom: &'a Dom, base: &'a SiteUrl, strict: bool, budget: &'a dyn Budget) -> Walker<'a> {
         let n = dom.nodes.len();
         Walker {
             dom,
             base,
             strict,
+            budget,
+            steps: 0,
             out: Flat {
                 leaves: Vec::new(),
                 enter: vec![NONE; n],
@@ -387,22 +402,27 @@ impl<'a> Walker<'a> {
     }
 
     /// Adds `text` (a text node of the page) to the run being collected: every kind of white
-    /// space is a blank (the page's line ends are no line breaks), except in `pre`.
+    /// space is a blank (the page's line ends are no line breaks), except in `pre`. The characters
+    /// added are counted as they are added, never the run again: a run of a hundred thousand text
+    /// nodes is linear.
     fn push_text(&mut self, text: &str, ctx: Ctx, owner: usize) {
         if self.run.is_empty() {
             self.run_owner = owner;
         }
-        let before = self.run.chars().count();
-        if ctx.pre {
-            self.run.push_str(&text.replace("\r\n", "\n"));
+        let added = if ctx.pre {
+            let text = text.replace("\r\n", "\n");
+            self.run.push_str(&text);
+            text.chars().count()
         } else {
-            self.run.extend(
-                text.chars()
-                    .map(|c| if c.is_whitespace() { ' ' } else { c }),
-            );
-        }
+            let mut n = 0;
+            for c in text.chars() {
+                self.run.push(if c.is_whitespace() { ' ' } else { c });
+                n += 1;
+            }
+            n
+        };
         if ctx.in_link {
-            self.run_links += self.run.chars().count().saturating_sub(before);
+            self.run_links += added;
         }
     }
 
@@ -461,7 +481,10 @@ impl<'a> Walker<'a> {
         let Some(src) = src else {
             return;
         };
-        let alt = cut(&tidy(e.attr(Attr::Alt).unwrap_or_default()), SHORT_CHARS);
+        let alt = cut(
+            &one_line(e.attr(Attr::Alt).unwrap_or_default()),
+            SHORT_CHARS,
+        );
         self.out.leaves.push(Leaf::Image { src, alt, owner });
     }
 
@@ -483,6 +506,11 @@ impl<'a> Walker<'a> {
         }
         while let Some(frame) = stack.last_mut() {
             if self.chars > MAX_FLAT_CHARS {
+                break;
+            }
+            // The time: asked every slice, never before the first one is done.
+            self.steps += 1;
+            if self.steps.is_multiple_of(WALK_SLICE) && self.budget.spent() {
                 break;
             }
             let node = frame.node;
@@ -633,10 +661,52 @@ fn is_candidate(tag: &str) -> bool {
     CANDIDATES.contains(&tag)
 }
 
-/// The container with the most prose around it, if there is any.
-fn choose(dom: &Dom, flat: &Flat) -> Option<usize> {
+/// "Not worked out yet", in `nearest`'s memo.
+const UNSET: usize = usize::MAX - 1;
+
+/// The nearest container (`CANDIDATES`) at or above `start`, or `NONE`. `memo` remembers the answer
+/// of every node the climb passed, so over all the calls of one scoring each node is climbed past
+/// once: a leaf under five hundred nested `blockquote`s costs no more than one under none.
+fn nearest(dom: &Dom, memo: &mut [usize], path: &mut Vec<usize>, start: usize) -> usize {
+    path.clear();
+    let mut at = start;
+    let found = loop {
+        if at == NONE {
+            break NONE;
+        }
+        match memo.get(at) {
+            Some(&known) if known != UNSET => break known,
+            Some(_) => {}
+            None => break NONE,
+        }
+        if dom.element(at).is_some_and(|e| is_candidate(e.tag())) {
+            break at;
+        }
+        path.push(at);
+        at = dom.parent(at).unwrap_or(NONE);
+    };
+    if let Some(slot) = memo.get_mut(found) {
+        *slot = found;
+    }
+    for node in path.iter() {
+        if let Some(slot) = memo.get_mut(*node) {
+            *slot = found;
+        }
+    }
+    found
+}
+
+/// The container with the most prose around it, if there is any. Linear in the leaves: the
+/// containers above a leaf are found through `nearest`'s memo, and `budget` is asked every
+/// `SCORE_SLICE` leaves (what was scored by then decides).
+fn choose(dom: &Dom, flat: &Flat, budget: &dyn Budget) -> Option<usize> {
     let mut scores = vec![0_usize; dom.nodes.len()];
-    for leaf in &flat.leaves {
+    let mut memo = vec![UNSET; dom.nodes.len()];
+    let mut path = Vec::new();
+    for (i, leaf) in flat.leaves.iter().enumerate() {
+        if i > 0 && i.is_multiple_of(SCORE_SLICE) && budget.spent() {
+            break;
+        }
         let Leaf::Text {
             role,
             chars,
@@ -655,16 +725,17 @@ fn choose(dom: &Dom, flat: &Flat) -> Option<usize> {
             continue;
         }
         let gain = chars.saturating_sub(*links);
-        let mut weights = WEIGHTS.iter();
-        let mut at = Some(*owner);
-        while let Some(id) = at {
-            if dom.element(id).is_some_and(|e| is_candidate(e.tag())) {
-                let Some(w) = weights.next() else { break };
-                if let Some(s) = scores.get_mut(id) {
-                    *s += gain * w;
-                }
+        // The nearest container gets the most, the next above it less (`WEIGHTS`).
+        let mut container = nearest(dom, &mut memo, &mut path, *owner);
+        for weight in WEIGHTS {
+            if container == NONE {
+                break;
             }
-            at = dom.parent(id);
+            if let Some(score) = scores.get_mut(container) {
+                *score += gain * weight;
+            }
+            let above = dom.parent(container).unwrap_or(NONE);
+            container = nearest(dom, &mut memo, &mut path, above);
         }
     }
     // The most prose; of two the same, the later (deeper) one.
@@ -729,7 +800,7 @@ fn head_of(dom: &Dom) -> Head {
             continue;
         }
         let short = |s: &str| {
-            let s = cut(&tidy(s), SHORT_CHARS);
+            let s = cut(&one_line(s), SHORT_CHARS);
             (!s.is_empty()).then_some(s)
         };
         match e.tag() {
@@ -777,7 +848,7 @@ fn assemble(dom: &Dom, flat: &Flat, winner: usize, base: &SiteUrl) -> Option<Art
     }
     let title = title_at
         .and_then(|at| match flat.leaves.get(at) {
-            Some(Leaf::Text { text, .. }) => Some(cut(&tidy(text), SHORT_CHARS)),
+            Some(Leaf::Text { text, .. }) => Some(cut(&one_line(text), SHORT_CHARS)),
             _ => None,
         })
         .or(head.social_title)
@@ -806,7 +877,7 @@ fn assemble(dom: &Dom, flat: &Flat, winner: usize, base: &SiteUrl) -> Option<Art
                     &mut class_author
                 };
                 if slot.is_none() {
-                    *slot = Some(cut(text, SHORT_CHARS));
+                    *slot = Some(cut(&one_line(text), SHORT_CHARS));
                 }
             }
             // Only what the winner holds is the article; the scope's other leaves gave the title
@@ -880,9 +951,9 @@ fn assemble(dom: &Dom, flat: &Flat, winner: usize, base: &SiteUrl) -> Option<Art
 }
 
 /// The article of one reading of the page (`strict`: with the class and id filter).
-fn read(dom: &Dom, base: &SiteUrl, strict: bool) -> Option<Article> {
-    let flat = Walker::new(dom, base, strict).run();
-    let winner = choose(dom, &flat)?;
+fn read(dom: &Dom, base: &SiteUrl, strict: bool, budget: &dyn Budget) -> Option<Article> {
+    let flat = Walker::new(dom, base, strict, budget).run();
+    let winner = choose(dom, &flat, budget)?;
     assemble(dom, &flat, winner, base)
 }
 
@@ -892,21 +963,186 @@ fn too_long(html: &str) -> bool {
 }
 
 /// The article of the page `html` (at `base`, which its relative addresses are read against), or
-/// `None` when it has none (see the module docs).
-pub fn extract(html: &str, base: &SiteUrl) -> Option<Article> {
+/// `None` when it has none (see the module docs). `budget` is the time it may take: when it is
+/// spent the parse, the walk and the scoring stop and what was read is used; a second reading
+/// (without the class and id filter) is not started.
+pub fn extract(html: &str, base: &SiteUrl, budget: &dyn Budget) -> Option<Article> {
     if too_long(html) || html.trim().is_empty() {
         return None;
     }
-    let dom = parse(html);
-    read(&dom, base, true).or_else(|| read(&dom, base, false))
+    let dom = parse(html, budget);
+    read(&dom, base, true, budget).or_else(|| {
+        if budget.spent() {
+            None
+        } else {
+            read(&dom, base, false, budget)
+        }
+    })
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::Unlimited;
+    use super::super::testing::After;
     use super::*;
 
     fn base() -> SiteUrl {
         SiteUrl::parse("https://a.example/dir/page").unwrap()
+    }
+
+    /// `extract` with no time limit: what these tests are about is the page.
+    fn extract(html: &str, base: &SiteUrl) -> Option<Article> {
+        super::extract(html, base, &Unlimited)
+    }
+
+    const PARA: &str = "A paragraph of enough characters to be counted as prose by the extractor.";
+
+    fn paragraphs(n: usize) -> String {
+        format!("<p>{PARA}</p>").repeat(n)
+    }
+
+    #[test]
+    fn a_title_a_byline_and_an_alt_are_one_line() {
+        // A line break inside them (a `<br>`, a multi-line `<title>`, a meta's value) is a blank.
+        let page = format!(
+            "<html><head><title>Two\n   line\ttitle</title><meta name=author content=\"By\nMe\r\nAgain\">\
+             </head><body><article>{}<img src=/i.png alt=\"a\nlong   alt\"></article></body></html>",
+            paragraphs(3)
+        );
+        let a = extract(&page, &base()).unwrap();
+        assert_eq!(a.title, "Two line title");
+        assert_eq!(a.byline.as_deref(), Some("By Me Again"));
+        assert!(a.blocks.contains(&Block::Image {
+            src: SiteUrl::parse("https://a.example/i.png").unwrap(),
+            alt: "a long alt".to_owned()
+        }));
+        // The same for the social title, an `h1` with a `<br>` in it, and a byline element.
+        let page = format!(
+            "<html><head><meta property=og:title content=\"Social\n  Title\"></head><body><article>{}</article></body></html>",
+            paragraphs(3)
+        );
+        assert_eq!(extract(&page, &base()).unwrap().title, "Social Title");
+        let page = format!(
+            "<html><body><article><h1>Head<br>line</h1><span class=byline>By<br>Someone</span>{}</article></body></html>",
+            paragraphs(3)
+        );
+        let a = extract(&page, &base()).unwrap();
+        assert_eq!(a.title, "Head line");
+        assert_eq!(a.byline.as_deref(), Some("By Someone"));
+    }
+
+    #[test]
+    fn the_walk_stops_when_the_budget_is_spent_after_its_first_slice() {
+        // 20,000 paragraphs. With time, every one is a leaf; with none left, the first slice only.
+        let page = format!(
+            "<html><body><article>{}</article></body></html>",
+            paragraphs(20_000)
+        );
+        let dom = parse(&page, &Unlimited);
+        let all = Walker::new(&dom, &base(), true, &Unlimited).run();
+        assert_eq!(all.leaves.len(), 20_000);
+        let spent = After::new(0);
+        let cut = Walker::new(&dom, &base(), true, &spent).run();
+        // A pass is a child visited or an element left: about a slice of paragraphs, 2 or 3 a paragraph.
+        assert!(
+            cut.leaves.len() > 100 && cut.leaves.len() <= WALK_SLICE,
+            "{}",
+            cut.leaves.len()
+        );
+        // Asked once per slice: with two questions left it goes on for two more slices.
+        let two = After::new(2);
+        let more = Walker::new(&dom, &base(), true, &two).run();
+        assert!(more.leaves.len() > 2 * cut.leaves.len());
+    }
+
+    #[test]
+    fn the_scoring_stops_when_the_budget_is_spent_after_its_first_slice() {
+        // 300 paragraphs in the first container, 600 in the second, which wins with time.
+        let page = format!(
+            "<html><body><div id=a>{}</div><div id=b>{}</div></body></html>",
+            paragraphs(300),
+            paragraphs(600)
+        );
+        let dom = parse(&page, &Unlimited);
+        let flat = Walker::new(&dom, &base(), false, &Unlimited).run();
+        let id_of = |winner: usize| {
+            dom.element(winner)
+                .and_then(|e| e.attr(Attr::Id).map(str::to_owned))
+        };
+        let winner = choose(&dom, &flat, &Unlimited).unwrap();
+        assert_eq!(id_of(winner).as_deref(), Some("b"));
+        // Spent from the start, only the first `SCORE_SLICE` leaves count: all of them in `a`.
+        let winner = choose(&dom, &flat, &After::new(0)).unwrap();
+        assert_eq!(id_of(winner).as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn a_page_read_with_no_time_left_still_gives_the_article_at_its_top() {
+        // The article, then a megabyte of junk: the parse stops after its first chunk and the
+        // article, which was in it, is what is read.
+        let page = format!(
+            "<html><head><title>Top</title></head><body><article><h1>Top</h1>{}</article>{}</body></html>",
+            paragraphs(4),
+            "<div><i></i></div>".repeat(60_000)
+        );
+        let a = super::extract(&page, &base(), &After::new(0)).expect("the top of the page");
+        assert_eq!(a.title, "Top");
+        assert_eq!(a.blocks.len(), 4);
+        // And a spent budget starts no second reading: a page with nothing in its first pass is None.
+        let junk = "<div class=comments><p>A paragraph long enough to count, in a blocked class, yes.</p></div>"
+            .repeat(10);
+        assert!(super::extract(&junk, &base(), &Unlimited).is_some());
+        assert!(super::extract(&junk, &base(), &After::new(0)).is_none());
+    }
+
+    #[test]
+    fn the_container_above_a_leaf_is_found_once_however_deep_it_is() {
+        let depth = 400;
+        let page = format!(
+            "<html><body><div id=top>{}{}{}</div></body></html>",
+            "<blockquote>".repeat(depth),
+            paragraphs(3),
+            "</blockquote>".repeat(depth)
+        );
+        let dom = parse(&page, &Unlimited);
+        let mut memo = vec![UNSET; dom.nodes.len()];
+        let mut path = Vec::new();
+        let paragraph = dom
+            .nodes
+            .iter()
+            .position(|n| matches!(&n.kind, Kind::Element(e) if e.tag() == "p"))
+            .unwrap();
+        let top = nearest(&dom, &mut memo, &mut path, paragraph);
+        assert_eq!(dom.element(top).and_then(|e| e.attr(Attr::Id)), Some("top"));
+        // The climb passed 400 `blockquote`s and the `p`: each now knows its answer, so the next
+        // paragraph under them asks nobody above it.
+        assert!(path.len() > depth);
+        assert!(path.iter().all(|n| memo[*n] == top));
+        let again = nearest(&dom, &mut memo, &mut path, paragraph);
+        assert_eq!((again, path.len()), (top, 0));
+        // A node with no container above is `NONE`, and says so for good.
+        assert_eq!(nearest(&dom, &mut memo, &mut path, ROOT), NONE);
+        assert_eq!(nearest(&dom, &mut memo, &mut path, ROOT), NONE);
+    }
+
+    #[test]
+    fn a_run_of_many_inline_siblings_counts_each_character_once() {
+        // 20,000 `<a>` in one paragraph: every character of the run is a link character, counted
+        // as it was added.
+        let links: String = (0..20_000).map(|_| "<a href=/x>word </a>").collect();
+        let dom = parse(
+            &format!("<html><body><p>{links}</p></body></html>"),
+            &Unlimited,
+        );
+        let flat = Walker::new(&dom, &base(), true, &Unlimited).run();
+        match flat.leaves.as_slice() {
+            [Leaf::Text { chars, links, .. }] => {
+                // "word word ... word": 20,000 words and the blanks between them.
+                assert_eq!(*chars, 20_000 * 5 - 1);
+                assert!(*links >= *chars, "{links} of {chars}");
+            }
+            other => panic!("{} leaves", other.len()),
+        }
     }
 
     #[test]
@@ -963,6 +1199,7 @@ mod tests {
         let dom = parse(
             "<div class=\"Site-Sidebar\"></div><div id=comments></div><div class=story></div>\
              <article class=comment-thread></article><body class=\"has-sidebar\">",
+            &Unlimited,
         );
         let unlikely_tags: Vec<&str> = dom
             .nodes
@@ -981,6 +1218,7 @@ mod tests {
         let dom = parse(
             "<p hidden>a</p><p aria-hidden=true>b</p><p style=\"color:red; DISPLAY : none\">c</p>\
              <p style='visibility:hidden'>d</p><p aria-hidden=false>e</p><p style=\"display:block\">f</p>",
+            &Unlimited,
         );
         let hidden_count = dom
             .nodes

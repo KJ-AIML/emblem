@@ -2,16 +2,22 @@
 //!
 //! `html5ever` (the HTML5 parser of Servo) builds the tree through `Sink`, which keeps only what
 //! reading mode looks at and bounds what the page can make of it:
-//! - **attributes** are kept only if reading mode reads them (`Attr`), each cut at `ATTR_CHARS`;
-//!   every other attribute (event handlers, `style` aside, `href`, `srcset`, `data-*`) is dropped
-//!   as the element is made, so nothing downstream can pass one on;
+//! - **attributes** are kept only where reading mode reads them: a per-tag allowlist with a cap on
+//!   each value (`attr_cap`: `class`, `id`, `style` 256 characters, `src` 2,048 on an `img`, `alt`
+//!   and a `meta`'s `content` 512, ...), and at most `MAX_ATTR_BYTES` of them in all (counted in
+//!   `Dom::attr_bytes`; past it elements get none). `html5ever` re-creates an unclosed formatting
+//!   element, attributes and all, for every block after it, so a page's size does not bound what
+//!   the sink is asked to keep: the allowlist and the budget do. Every other attribute (event
+//!   handlers, `href`, `srcset`, `data-*`) is gone when the element is made, so nothing downstream
+//!   can pass one on, and a namespaced one (`xlink:role`) is not the HTML attribute of that name;
 //! - **depth.** A node whose parent is `MAX_DEPTH` deep is not linked into the tree, and once
 //!   `MAX_REFUSED` of them were refused the parse stops after the chunk it is in (the parser's own
 //!   stack of open elements, and the checks it makes against it, grow with the nesting: a page
 //!   nested 100,000 deep would take minutes);
 //! - **size.** The parse stops once there are `MAX_NODES` nodes.
 //!
-//! The input is fed in chunks of `CHUNK_BYTES`, which is what lets the parse stop early. Nothing
+//! The input is fed in chunks of `CHUNK_BYTES`, which is what lets the parse stop early: for the node
+//! caps above, and for the caller's time (`Budget`, asked before every chunk but the first). Nothing
 //! is recursive: the arena holds indices, so a deep tree has no deep drop and no deep walk.
 
 use std::borrow::Cow;
@@ -22,13 +28,14 @@ use html5ever::tendril::{StrTendril, TendrilSink};
 use html5ever::tree_builder::{ElemName, ElementFlags, NodeOrText, QuirksMode, TreeSink};
 use html5ever::{Attribute, LocalName, Namespace, ParseOpts, QualName, parse_document};
 
-use super::{MAX_DEPTH, MAX_NODES};
+use super::{Budget, MAX_ATTR_BYTES, MAX_DEPTH, MAX_NODES};
 
 /// The parse is fed this many bytes at a time (cut at a character boundary).
 const CHUNK_BYTES: usize = 4 * 1024;
 
-/// The most characters of one attribute value that is kept.
-const ATTR_CHARS: usize = 2_048;
+/// What a kept attribute costs beyond its value, in `Dom::attr_bytes`: its slot (`Attr` and the
+/// `String`'s header), so even a value-less `hidden` is counted.
+const ATTR_OVERHEAD: usize = 32;
 
 /// How many nodes may be refused for being too deep before the parse stops.
 const MAX_REFUSED: usize = 256;
@@ -56,7 +63,24 @@ pub(super) enum Attr {
     AriaHidden,
     ItemProp,
     Role,
-    Type,
+}
+
+/// The most characters of the value of `attr` that an element named `tag` keeps; `None` when it
+/// keeps none (reading mode does not read it there). A `hidden` is kept for its presence only.
+fn attr_cap(tag: &str, attr: Attr) -> Option<usize> {
+    Some(match (attr, tag) {
+        (Attr::Id | Attr::Class | Attr::Style, _) => 256,
+        (Attr::Hidden, _) => 0,
+        (Attr::AriaHidden, _) => 8,
+        (Attr::Role, _) => 64,
+        (Attr::ItemProp, _) => 32,
+        (Attr::Rel, "a") => 64,
+        (Attr::Src | Attr::DataSrc, "img") => 2_048,
+        (Attr::Alt, "img") => 512,
+        (Attr::Name | Attr::Property, "meta") => 64,
+        (Attr::Content, "meta") => 512,
+        _ => return None,
+    })
 }
 
 impl Attr {
@@ -76,7 +100,6 @@ impl Attr {
             "aria-hidden" => Attr::AriaHidden,
             "itemprop" => Attr::ItemProp,
             "role" => Attr::Role,
-            "type" => Attr::Type,
             _ => return None,
         })
     }
@@ -135,6 +158,9 @@ pub(super) struct Dom {
     pub cut: bool,
     /// How many nodes were not linked for being deeper than `MAX_DEPTH`.
     refused: usize,
+    /// The attribute text kept so far, in bytes (values and `ATTR_OVERHEAD` for each): at most
+    /// `MAX_ATTR_BYTES`, and never more than the elements hold.
+    attr_bytes: usize,
 }
 
 impl Default for Dom {
@@ -148,11 +174,44 @@ impl Default for Dom {
             }],
             cut: false,
             refused: 0,
+            attr_bytes: 0,
         }
     }
 }
 
 impl Dom {
+    /// The attribute text the elements hold, in bytes, as counted (`MAX_ATTR_BYTES` at most).
+    #[cfg(test)]
+    pub fn attr_bytes(&self) -> usize {
+        self.attr_bytes
+    }
+
+    /// The attributes of an element named `tag` that are kept, from the `attrs` the parser made it
+    /// with: the ones `attr_cap` allows, no namespaced one, each value cut, and none at all once
+    /// `MAX_ATTR_BYTES` are kept. What is kept is counted.
+    fn keep_attrs(&mut self, tag: &str, attrs: &[Attribute]) -> Vec<(Attr, String)> {
+        let mut kept = Vec::new();
+        for a in attrs {
+            if self.attr_bytes >= MAX_ATTR_BYTES {
+                break;
+            }
+            // Only an attribute with no namespace: `xlink:role` is not `role`.
+            if !a.name.ns.is_empty() {
+                continue;
+            }
+            let Some(attr) = Attr::named(&a.name.local) else {
+                continue;
+            };
+            let Some(cap) = attr_cap(tag, attr) else {
+                continue;
+            };
+            let value: String = a.value.chars().take(cap).collect();
+            self.attr_bytes += value.len() + ATTR_OVERHEAD;
+            kept.push((attr, value));
+        }
+        kept
+    }
+
     /// A node was refused for being too deep.
     fn refuse(&mut self) {
         self.refused += 1;
@@ -347,25 +406,6 @@ struct Sink(Rc<RefCell<Dom>>);
 
 const XHTML: &str = "http://www.w3.org/1999/xhtml";
 
-/// `text` cut to `ATTR_CHARS` characters.
-fn capped(text: &str) -> String {
-    text.chars().take(ATTR_CHARS).collect()
-}
-
-impl Sink {
-    /// The attributes of an element, reduced to the ones that are kept.
-    fn kept(attrs: &[Attribute]) -> Vec<(Attr, String)> {
-        attrs
-            .iter()
-            .filter_map(|a| {
-                // Only an attribute with no namespace (`xlink:href` and friends are not ours).
-                let attr = Attr::named(&a.name.local)?;
-                Some((attr, capped(&a.value)))
-            })
-            .collect()
-    }
-}
-
 impl TreeSink for Sink {
     type Handle = usize;
     type Output = ();
@@ -400,10 +440,11 @@ impl TreeSink for Sink {
         } else {
             NONE
         };
+        let attrs = dom.keep_attrs(&name.local, &attrs);
         dom.make(Kind::Element(Element {
             html: &*name.ns == XHTML,
             name: name.local,
-            attrs: Sink::kept(&attrs),
+            attrs,
             contents,
         }))
     }
@@ -475,12 +516,16 @@ impl TreeSink for Sink {
 
     fn add_attrs_if_missing(&self, target: &usize, attrs: Vec<Attribute>) {
         let mut dom = self.0.borrow_mut();
+        let Some(tag) = dom.element(*target).map(|e| e.name.clone()) else {
+            return;
+        };
+        let kept = dom.keep_attrs(&tag, &attrs);
         if let Some(Node {
             kind: Kind::Element(e),
             ..
         }) = dom.nodes.get_mut(*target)
         {
-            for (attr, value) in Sink::kept(&attrs) {
+            for (attr, value) in kept {
                 if e.attr(attr).is_none() {
                     e.attrs.push((attr, value));
                 }
@@ -526,12 +571,20 @@ fn chunk_end(text: &str) -> usize {
     end
 }
 
-/// Parses `html`. The tree is whatever was read before the parse was cut (`Dom::cut`).
-pub(super) fn parse(html: &str) -> Dom {
+/// Parses `html`. The tree is whatever was read before the parse was cut (`Dom::cut`): by its own
+/// caps, or because `budget` is spent. The budget is asked before every chunk but the first, so the
+/// first chunk is always read, whatever the time.
+pub(super) fn parse(html: &str, budget: &dyn Budget) -> Dom {
     let shared = Rc::new(RefCell::new(Dom::default()));
     let mut parser = parse_document(Sink(Rc::clone(&shared)), ParseOpts::default());
     let mut rest = html;
+    let mut first = true;
     while !rest.is_empty() {
+        if !first && budget.spent() {
+            shared.borrow_mut().cut = true;
+            break;
+        }
+        first = false;
         let end = chunk_end(rest);
         let (chunk, tail) = (
             rest.get(..end).unwrap_or(rest),
@@ -540,18 +593,43 @@ pub(super) fn parse(html: &str) -> Dom {
         parser.process(StrTendril::from_slice(chunk));
         rest = tail;
         if shared.borrow().cut {
-            // Dropped, not finished: what is left of a page this deep or this big is not read.
-            drop(parser);
-            return std::mem::take(&mut *shared.borrow_mut());
+            break;
         }
     }
-    parser.finish();
+    if rest.is_empty() && !shared.borrow().cut {
+        parser.finish();
+    } else {
+        // Dropped, not finished: what is left of a page this deep, this big or this slow is not
+        // read.
+        drop(parser);
+    }
     std::mem::take(&mut *shared.borrow_mut())
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::Unlimited;
+    use super::super::testing::After;
     use super::*;
+
+    /// `parse` with no time limit: the caps are what these tests are about.
+    fn parse(html: &str) -> Dom {
+        super::parse(html, &Unlimited)
+    }
+
+    fn element<'a>(dom: &'a Dom, tag: &str) -> &'a Element {
+        dom.nodes
+            .iter()
+            .find_map(|n| match &n.kind {
+                Kind::Element(e) if e.tag() == tag => Some(e),
+                _ => None,
+            })
+            .unwrap()
+    }
+
+    fn names(e: &Element) -> Vec<Attr> {
+        e.attrs.iter().map(|(a, _)| *a).collect()
+    }
 
     fn tags_of(dom: &Dom, id: usize) -> Vec<String> {
         dom.get(id)
@@ -596,17 +674,164 @@ mod tests {
     }
 
     #[test]
-    fn an_attribute_value_is_cut() {
-        let dom = parse(&format!("<p class=\"{}\">", "x".repeat(10_000)));
-        let p = dom
+    fn an_attribute_value_is_cut_to_its_tags_cap() {
+        let big = "x".repeat(10_000);
+        let dom = parse(&format!(
+            "<p class=\"{big}\" id=\"{big}\" style=\"{big}\" role=\"{big}\" itemprop=\"{big}\" aria-hidden=\"{big}\">\
+             <img src=\"{big}\" data-src=\"{big}\" alt=\"{big}\" id=\"{big}\">\
+             <meta name=\"{big}\" property=\"{big}\" content=\"{big}\"><a rel=\"{big}\">"
+        ));
+        let len = |e: &Element, a| e.attr(a).map(|v| v.chars().count());
+        let p = element(&dom, "p");
+        assert_eq!(
+            [
+                Attr::Class,
+                Attr::Id,
+                Attr::Style,
+                Attr::Role,
+                Attr::ItemProp,
+                Attr::AriaHidden
+            ]
+            .map(|a| len(p, a)),
+            [Some(256), Some(256), Some(256), Some(64), Some(32), Some(8)]
+        );
+        let img = element(&dom, "img");
+        assert_eq!(
+            [Attr::Src, Attr::DataSrc, Attr::Alt, Attr::Id].map(|a| len(img, a)),
+            [Some(2_048), Some(2_048), Some(512), Some(256)]
+        );
+        let meta = element(&dom, "meta");
+        assert_eq!(
+            [Attr::Name, Attr::Property, Attr::Content].map(|a| len(meta, a)),
+            [Some(64), Some(64), Some(512)]
+        );
+        assert_eq!(len(element(&dom, "a"), Attr::Rel), Some(64));
+    }
+
+    #[test]
+    fn an_attribute_is_kept_only_on_the_tags_that_need_it() {
+        // `src`, `alt`, `content`, `name`, `property`, `rel` and `data-src` are read on an `img`, a
+        // `meta` or an `a` and nowhere else; the rest of this list is read on any element.
+        let dom = parse(
+            "<div src=a alt=b content=c name=d property=e rel=f data-src=g type=h \
+             id=i class=j style=k role=l itemprop=m aria-hidden=true hidden>",
+        );
+        assert_eq!(
+            names(element(&dom, "div")),
+            [
+                Attr::Id,
+                Attr::Class,
+                Attr::Style,
+                Attr::Role,
+                Attr::ItemProp,
+                Attr::AriaHidden,
+                Attr::Hidden
+            ]
+        );
+        let dom = parse("<img src=a alt=b content=c name=d rel=e>");
+        assert_eq!(names(element(&dom, "img")), [Attr::Src, Attr::Alt]);
+        let dom = parse("<meta name=a property=b content=c src=d alt=e>");
+        assert_eq!(
+            names(element(&dom, "meta")),
+            [Attr::Name, Attr::Property, Attr::Content]
+        );
+        let dom = parse("<a rel=author src=x name=y>");
+        assert_eq!(names(element(&dom, "a")), [Attr::Rel]);
+        // A `hidden` is kept for being there.
+        let dom = parse("<p hidden=\"a very long value that is not kept\">");
+        assert_eq!(element(&dom, "p").attr(Attr::Hidden), Some(""));
+    }
+
+    #[test]
+    fn a_namespaced_attribute_is_not_the_html_one_of_that_name() {
+        // `xlink:role` is in the XLink namespace; the `role` that hides landmarks is HTML's.
+        let dom = parse("<svg><a xlink:role=\"navigation\" role=\"img\"></a></svg>");
+        let a = element(&dom, "a");
+        assert_eq!(a.attr(Attr::Role), Some("img"));
+        assert_eq!(a.attrs.len(), 1);
+    }
+
+    /// The reviewer's repro: an unclosed `<b>` with fifteen 2,048-character attributes, then the same
+    /// block over and over. `html5ever` makes the `b` again inside every block, with its attributes,
+    /// and used to have them copied for each: about 30 KB a block.
+    fn recon_shape(blocks: usize) -> String {
+        let big = "x".repeat(2_048);
+        let attrs = format!(
+            "id=\"{big}\" class=\"{big}\" rel=\"{big}\" name=\"{big}\" property=\"{big}\" \
+             content=\"{big}\" src=\"{big}\" data-src=\"{big}\" alt=\"{big}\" style=\"{big}\" \
+             role=\"{big}\" type=\"{big}\" itemprop=\"{big}\" aria-hidden=\"{big}\" hidden=\"{big}\""
+        );
+        let mut page = format!("<html><body><article><p><b {attrs}>x</p>");
+        page.push_str(&"<p>x</p>".repeat(blocks));
+        page
+    }
+
+    /// What the elements of `dom` hold, counted from the elements themselves.
+    fn held(dom: &Dom) -> usize {
+        dom.nodes
+            .iter()
+            .filter_map(|n| match &n.kind {
+                Kind::Element(e) => Some(e),
+                _ => None,
+            })
+            .flat_map(|e| e.attrs.iter())
+            .map(|(_, v)| v.len() + ATTR_OVERHEAD)
+            .sum()
+    }
+
+    #[test]
+    fn attribute_text_is_bounded_by_the_allowlist_and_then_by_the_budget() {
+        // 40,000 blocks used to hold 1.27 GB. Each `b` now keeps about 0.9 KB (the allowlist), and
+        // the budget stops the keeping at `MAX_ATTR_BYTES`: the count is what is tested, not the
+        // process's memory.
+        let dom = parse(&recon_shape(40_000));
+        let counted = dom.attr_bytes();
+        assert!(counted <= MAX_ATTR_BYTES + 1_024, "{counted}");
+        assert!(
+            counted >= MAX_ATTR_BYTES,
+            "the budget was reached, so the test is a real one: {counted}"
+        );
+        // What was counted is what the elements hold.
+        assert_eq!(held(&dom), counted);
+        // The first `b` has its (cut) attributes; the elements made after the budget ran out have none.
+        let b = element(&dom, "b");
+        assert_eq!(b.attr(Attr::Id).map(str::len), Some(256));
+        let bare = dom
             .nodes
             .iter()
+            .rev()
             .find_map(|n| match &n.kind {
-                Kind::Element(e) if e.tag() == "p" => Some(e),
+                Kind::Element(e) if e.tag() == "b" => Some(e),
                 _ => None,
             })
             .unwrap();
-        assert_eq!(p.attr(Attr::Class).unwrap().chars().count(), ATTR_CHARS);
+        assert!(bare.attrs.is_empty());
+        // And a smaller page of the same shape is kept whole, under the budget.
+        let small = parse(&recon_shape(100));
+        assert!(small.attr_bytes() < MAX_ATTR_BYTES);
+        assert_eq!(held(&small), small.attr_bytes());
+        assert!(element(&small, "b").attr(Attr::Id).is_some());
+    }
+
+    #[test]
+    fn a_spent_budget_stops_the_parse_after_its_first_chunk() {
+        let page = "<p>x</p>".repeat(100_000);
+        // Not spent for two questions: three chunks are read (the first is read without asking).
+        let dom = super::parse(&page, &After::new(2));
+        assert!(dom.cut);
+        let per_chunk = 2 * CHUNK_BYTES / "<p>x</p>".len();
+        assert!(
+            dom.nodes.len() > 2 * per_chunk && dom.nodes.len() <= 4 * per_chunk,
+            "{} nodes, {per_chunk} a chunk",
+            dom.nodes.len()
+        );
+        // Spent from the start: the first chunk is still read.
+        let dom = super::parse(&page, &After::new(0));
+        assert!(dom.cut);
+        assert!(dom.nodes.len() > per_chunk / 2 && dom.nodes.len() <= 2 * per_chunk);
+        // A page that is one chunk is never asked about, and is whole.
+        let small = super::parse("<p>one chunk</p>", &After::new(0));
+        assert!(!small.cut);
     }
 
     #[test]

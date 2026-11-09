@@ -45,7 +45,7 @@ pub use ctx::{Ctx, CtxOutput};
 pub use effects::Effect;
 pub use engine::{Engine, INTERNAL_PAGE_REFUSED, READER_VIEW_REFUSED};
 pub use error::EngineError;
-pub use ports::{Capabilities, Host, WebEngine, WebError, WebEvent};
+pub use ports::{Capabilities, Host, Stopwatch, WebEngine, WebError, WebEvent};
 pub use registry::{Registry, RegistryError};
 pub use reply::{Outcome, Wait};
 pub use spec::{CheckFn, CommandSpec, RunFn, spec};

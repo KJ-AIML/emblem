@@ -7,12 +7,13 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use emblem_blueprint::Settings;
+use emblem_domain::reader::Budget;
 use emblem_domain::shield::Rule;
 use emblem_domain::{BookmarkTree, DownloadEntry, ExternalUrl, History, IconKey, Png, SessionDoc};
-use emblem_engine::{Capabilities, Effect, EngineError, Host, WebEngine, WebError};
+use emblem_engine::{Capabilities, Effect, EngineError, Host, Stopwatch, WebEngine, WebError};
 use emblem_primitives::{Clock, DownloadId, Millis, ReplyId, SiteUrl, SurfaceId, World};
 use emblem_store::{
     BookmarksLoad, BookmarksOutcome, Persisted, Record, Store, StoreError, Writer, WriterHandle,
@@ -57,6 +58,33 @@ impl Clock for SystemClock {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default();
         Millis(u64::try_from(since.as_millis()).unwrap_or(u64::MAX))
+    }
+}
+
+/// The stopwatch of the engine (`Engine::with_stopwatch`): budgets on the monotonic clock. The
+/// layers below read no clock, so what a page decides the size of (reading mode's extraction, 250
+/// ms) is bounded by this one, which does not go backwards when the person sets the date.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct InstantStopwatch;
+
+/// A budget that is spent at `deadline`.
+struct InstantBudget {
+    deadline: Instant,
+}
+
+impl Budget for InstantBudget {
+    fn spent(&self) -> bool {
+        Instant::now() >= self.deadline
+    }
+}
+
+impl Stopwatch for InstantStopwatch {
+    fn start(&self, limit_ms: u64) -> Box<dyn Budget> {
+        Box::new(InstantBudget {
+            deadline: Instant::now()
+                .checked_add(Duration::from_millis(limit_ms))
+                .unwrap_or_else(Instant::now),
+        })
     }
 }
 
@@ -580,6 +608,22 @@ pub fn spawn_writer(store: Store) -> WriterHandle {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_stopwatch_hands_out_budgets_on_the_monotonic_clock() {
+        use emblem_engine::Stopwatch as _;
+        let watch = super::InstantStopwatch;
+        // Spent at once for no time, never for ten minutes, and spent for good once it is.
+        let none = watch.start(0);
+        assert!(none.spent() && none.spent());
+        let long = watch.start(600_000);
+        assert!(!long.spent());
+        // A budget is spent by waiting, not by asking.
+        let short = watch.start(30);
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        assert!(short.spent());
+        // A limit that overflows the clock is no limit that panics.
+        let _ = watch.start(u64::MAX);
+    }
     use super::*;
     use emblem_primitives::TabId;
 

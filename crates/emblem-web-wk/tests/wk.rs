@@ -101,6 +101,7 @@ const TESTS: &[&str] = &[
     "reader_view_keeps_its_own_cookies_and_gets_the_rules",
     "reader_view_sleeps_without_a_nap_and_wakes_from_its_page",
     "reader_view_can_be_searched",
+    "reader_page_script_stops_at_its_caps",
 ];
 
 const WORLD: &str = "wk-test";
@@ -291,6 +292,9 @@ fn answer(mut stream: TcpStream) {
     }
     if path.starts_with("/reader-link") {
         return reply(&mut stream, READER_LINK_HTML);
+    }
+    if path.starts_with("/reader-script") {
+        return reply(&mut stream, &reader_script_page(&path));
     }
     if path.starts_with("/tiny.png") {
         return reply_png(&mut stream);
@@ -2894,6 +2898,108 @@ fn reader_view_can_be_searched(mtm: MainThreadMarker, port: u16, r: &mut Report)
     );
 }
 
+/// The pages of `reader_page_script_stops_at_its_caps`: `/reader-script?<case>` is a small page whose
+/// own script, as it loads, brings the page to the edge of one of the script's caps (the page's
+/// elements, its characters, its address) or over it. The cases are exact: the script's caps are
+/// `getElementsByTagName("*").length > 200000`, `outerHTML.length > 2000000` and
+/// `location.href.length > 2048`.
+fn reader_script_page(path: &str) -> String {
+    let case = path.split_once('?').map_or("", |(_, q)| q);
+    let script = match case {
+        "dom-at-cap" | "dom-over" => {
+            let total = if case == "dom-at-cap" {
+                200_000
+            } else {
+                200_001
+            };
+            format!(
+                "var n = {total} - document.getElementsByTagName('*').length; \
+                 for (var i = 0; i < n; i++) document.body.appendChild(document.createElement('i'));"
+            )
+        }
+        "text-at-cap" | "text-over" => {
+            let total = if case == "text-at-cap" {
+                2_000_000
+            } else {
+                2_000_001
+            };
+            format!(
+                "var h = document.documentElement.outerHTML.length; \
+                 document.body.appendChild(document.createTextNode('x'.repeat({total} - h)));"
+            )
+        }
+        "url-at-cap" | "url-over" => {
+            let total = if case == "url-at-cap" { 2_048 } else { 2_049 };
+            format!(
+                "history.pushState(null, '', '/' + 'a'.repeat({total} - location.origin.length - 1));"
+            )
+        }
+        _ => String::new(),
+    };
+    format!(
+        "<!doctype html><html><head><title>reader-script</title></head><body>\
+         <p>hello reader script</p><script>{script}</script></body></html>"
+    )
+}
+
+fn reader_page_script_stops_at_its_caps(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    // The script the engine sends, as it is (`reader.toggle`): never executed by a test before.
+    let script = emblem_engine::cmds::reader_page_script();
+    let answer = |h: &mut H, case: &str| -> Result<String, String> {
+        h.open(T1, &format!("/reader-script?{case}"), false)
+            .ok_or_else(|| format!("{case}: the page did not load"))?;
+        h.eval(T1, &script)
+    };
+    // A small page: the address, a line break, the page's HTML.
+    let small = answer(&mut h, "small");
+    let want = format!("{}\n<html", h.url("/reader-script?small").as_str());
+    r.check(
+        "a small page answers its address, a line break and its HTML",
+        small
+            .as_ref()
+            .is_ok_and(|t| t.starts_with(&want) && t.contains("hello reader script")),
+        format!(
+            "{:?}",
+            small
+                .as_ref()
+                .map(|t| t.chars().take(80).collect::<String>())
+        ),
+    );
+    // Each cap, at the cap (the text is sent) and one over (the marker is).
+    for (what, at, over) in [
+        ("elements (200,000)", "dom-at-cap", "dom-over"),
+        ("characters (2,000,000)", "text-at-cap", "text-over"),
+        ("address (2,048 characters)", "url-at-cap", "url-over"),
+    ] {
+        let at_cap = answer(&mut h, at);
+        r.check(
+            &format!("exactly at the cap of {what} the page's text is sent"),
+            at_cap
+                .as_ref()
+                .is_ok_and(|t| t.starts_with("http://127.0.0.1:") && t.contains("\n<html")),
+            format!(
+                "{:?}",
+                at_cap
+                    .as_ref()
+                    .map(|t| (t.len(), t.chars().take(40).collect::<String>()))
+            ),
+        );
+        let past = answer(&mut h, over);
+        r.check(
+            &format!("one over the cap of {what} the answer is `!too-large`, nothing of the page"),
+            past.as_deref() == Ok("!too-large"),
+            format!(
+                "{:?}",
+                past.as_ref()
+                    .map(|t| t.chars().take(40).collect::<String>())
+            ),
+        );
+    }
+}
+
 fn run(name: &str, mtm: MainThreadMarker, port: u16, r: &mut Report) {
     match name {
         "ua_contains_safari_token" => ua_contains_safari_token(mtm, port, r),
@@ -2997,6 +3103,9 @@ fn run(name: &str, mtm: MainThreadMarker, port: u16, r: &mut Report) {
             reader_view_sleeps_without_a_nap_and_wakes_from_its_page(mtm, port, r)
         }
         "reader_view_can_be_searched" => reader_view_can_be_searched(mtm, port, r),
+        "reader_page_script_stops_at_its_caps" => {
+            reader_page_script_stops_at_its_caps(mtm, port, r)
+        }
         _ => r.check(name, false, "unknown test"),
     }
 }
