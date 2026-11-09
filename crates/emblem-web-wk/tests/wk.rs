@@ -90,6 +90,12 @@ const TESTS: &[&str] = &[
     "find_state_resets_on_navigation",
     "find_highlights_are_painted",
     "find_without_highlight_api_or_segmenter_still_works",
+    "find_scrolls_to_match_inside_tall_block",
+    "find_white_space_is_javascripts",
+    "find_query_with_quotes_and_line_separators",
+    "find_whole_words_with_pattern_characters",
+    "find_without_the_style_sheet_spi_still_counts",
+    "find_on_a_popup_tab",
 ];
 
 const WORLD: &str = "wk-test";
@@ -146,6 +152,9 @@ fn answer(mut stream: TcpStream) {
         }
     }
     let path = first.split(' ').nth(1).unwrap_or("/").to_owned();
+    if path.starts_with("/find-plain") {
+        return reply_plain(&mut stream, &find_long_text());
+    }
     if path.starts_with("/find") {
         return reply(&mut stream, &find_page(&path));
     }
@@ -372,6 +381,15 @@ fn reply(stream: &mut TcpStream, body: &str) {
     let _ = write!(
         stream,
         "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n\
+         Cache-Control: no-store\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+}
+
+fn reply_plain(stream: &mut TcpStream, body: &str) {
+    let _ = write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\n\
          Cache-Control: no-store\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
@@ -2527,6 +2545,20 @@ fn run(name: &str, mtm: MainThreadMarker, port: u16, r: &mut Report) {
         "find_without_highlight_api_or_segmenter_still_works" => {
             find_without_highlight_api_or_segmenter_still_works(mtm, port, r)
         }
+        "find_scrolls_to_match_inside_tall_block" => {
+            find_scrolls_to_match_inside_tall_block(mtm, port, r)
+        }
+        "find_white_space_is_javascripts" => find_white_space_is_javascripts(mtm, port, r),
+        "find_query_with_quotes_and_line_separators" => {
+            find_query_with_quotes_and_line_separators(mtm, port, r)
+        }
+        "find_whole_words_with_pattern_characters" => {
+            find_whole_words_with_pattern_characters(mtm, port, r)
+        }
+        "find_without_the_style_sheet_spi_still_counts" => {
+            find_without_the_style_sheet_spi_still_counts(mtm, port, r)
+        }
+        "find_on_a_popup_tab" => find_on_a_popup_tab(mtm, port, r),
         _ => r.check(name, false, "unknown test"),
     }
 }
@@ -3264,14 +3296,29 @@ fn pause_races_keep_or_drop_resume_data(mtm: MainThreadMarker, port: u16, r: &mu
 /// children of its `<head>`.
 const FIND_HOSTILE: &str = r#"<script>
 (function () {
+  // Copies taken before anything is replaced: what the peek below reads the page with.
+  var lower = String.prototype.toLowerCase, index = String.prototype.indexOf;
+  var join = Array.prototype.join, realPush = Array.prototype.push;
+  var realNext = TreeWalker.prototype.nextNode;
+  window.emblemDecoy = 1; // a name the detector must see: so "none found" means something
   var peek = function () {
     var names = 0;
-    for (var k in window) { if (String(k).toLowerCase().indexOf('emblem') >= 0) names++; }
-    var hl = (typeof CSS !== 'undefined' && CSS.highlights) ? CSS.highlights.size : -1;
-    document.body.setAttribute('data-peek', [typeof window.__emblemFind, names,
+    for (var k in window) { if (index.call(lower.call(String(k)), 'emblem') >= 0) names++; }
+    var registry = (typeof CSS !== 'undefined' && CSS.highlights) ? CSS.highlights : null;
+    var ovr = [], add = function (x) { realPush.call(ovr, x); };
+    try { new window.RegExp('a'); add('regexp:ok'); } catch (e) { add('regexp:threw'); }
+    add('indexOf:' + String(String.prototype.indexOf.call('abc', 'a')));
+    add('toLowerCase:' + (String.prototype.toLowerCase.call('AB') === '' ? 'empty' : 'ok'));
+    try { [].push(1); add('push:ok'); } catch (e) { add('push:threw'); }
+    add('walker:' + (TreeWalker.prototype.nextNode === realNext ? 'real' : 'replaced'));
+    try { document.createTreeWalker(document.body); add('create:ok'); }
+    catch (e) { add('create:threw'); }
+    document.body.setAttribute('data-peek', join.call([typeof window.__emblemFind, names,
       document.styleSheets.length, document.head.children.length,
-      document.adoptedStyleSheets ? document.adoptedStyleSheets.length : 0].join('|'));
-    document.body.setAttribute('data-hl', String(hl));
+      document.adoptedStyleSheets ? document.adoptedStyleSheets.length : 0], '|'));
+    document.body.setAttribute('data-hl', registry ? String(registry.size) : '-1');
+    document.body.setAttribute('data-has', registry ? String(registry.has('emblem-find')) : 'none');
+    document.body.setAttribute('data-ovr', join.call(ovr, ','));
   };
   document.addEventListener('emblem-peek', peek);
   window.RegExp = function () { throw new Error('page RegExp'); };
@@ -3354,11 +3401,48 @@ fn find_page(path: &str) -> String {
              <div>end</div><div>start</div>\
              <p>\u{dc}n\u{ef} Stra\u{df}e \u{c4}\u{d6}</p>",
         ),
+        "/find-pre" => page(&format!(
+            "<pre style=\"margin:0\">{}</pre>",
+            find_long_text()
+        )),
+        "/find-scroller" => page(&format!(
+            "<div style=\"height:300px;overflow:auto;margin:0\"><pre style=\"margin:0\">{}</pre></div>\
+             <p>after the box</p>",
+            find_long_text()
+        )),
+        "/find-quotes" => page(
+            "<p>say \"hi\" and 'there' with a \\ backslash</p>\
+             <p>x&#x2028;y&#x2029;z</p>\
+             <p>a `tick` and {{ braces }} and ${dollar} and &lt;/script&gt; and %s</p>",
+        ),
+        "/find-space" => {
+            // `a<c>b` for each white space character, then for some that are not: "a b" is the
+            // query, and only the first set may match.
+            let mut body = String::new();
+            for cp in emblem_domain::find::SPACE_CODE_POINTS {
+                body.push_str(&format!("<p>a&#x{cp:x};b</p>"));
+            }
+            for cp in [0x200b_u32, 0x180e, 0x2060, 0xad] {
+                body.push_str(&format!("<p>a&#x{cp:x};b</p>"));
+            }
+            page(&body)
+        }
         "/find-literal" => page("<p>a.*b aXXb a(b) [x] \\d 1 $5.00 ^up+ x|y</p>"),
         "/find-many" => page(&"<i>x </i>".repeat(n)),
         "/find-nodes" => page(&"<i>.</i>".repeat(n)),
         _ => find_fixture(""),
     }
+}
+
+/// 4,000 lines of filler with a match on every 500th, from the 250th: 8 matches of `needle`, the
+/// first about 4,000 points down. One text node: what a `<pre>` or a `text/plain` page is.
+fn find_long_text() -> String {
+    let mut text = String::new();
+    for i in 0..4000 {
+        let extra = if i % 500 == 250 { " needle here" } else { "" };
+        text.push_str(&format!("line {i} lorem ipsum dolor sit amet{extra}\n"));
+    }
+    text
 }
 
 /// Searches `tab`'s page and waits for the answer.
@@ -3552,24 +3636,40 @@ fn find_isolated_from_page(mtm: MainThreadMarker, port: u16, r: &mut Report) {
         return;
     };
     h.open(T1, "/find-iso", false);
+    // What the page's own world says of itself, read by the page's own listener with copies of
+    // the functions it took before it replaced them: `peek|registry size|has|overrides`.
     let peek = |h: &mut H| {
         h.eval(
             T1,
             "document.dispatchEvent(new Event('emblem-peek')); \
-             document.body.getAttribute('data-peek') + '/' + document.body.getAttribute('data-hl')",
+             ['data-peek', 'data-hl', 'data-has', 'data-ovr'] \
+               .map((a) => document.body.getAttribute(a)).join('/')",
         )
     };
-    // The control: the page's script ran, and its overrides are in force in its own world.
+    let before = peek(&mut h);
+    // The control: the page's overrides are in force in its own world (the peek proves it
+    // there), and the isolated world has its own RegExp and Highlight.
+    let overridden =
+        "regexp:threw,indexOf:-1,toLowerCase:empty,push:threw,walker:replaced,create:threw";
+    let ovr = before
+        .as_ref()
+        .ok()
+        .and_then(|b| b.rsplit('/').next())
+        .map(str::to_owned);
+    r.check(
+        "the page's replacements are in force in its own world",
+        ovr.as_deref() == Some(overridden),
+        format!("{before:?}"),
+    );
     let hostile = h.eval(
         T1,
         "String(typeof Highlight === 'function') + ',' + String(new RegExp('a').test('a'))",
     );
     r.check(
-        "the isolated world has its own RegExp and Highlight (the page replaced them)",
+        "the isolated world has its own RegExp and Highlight",
         hostile.as_deref() == Ok("true,true"),
         format!("{hostile:?}"),
     );
-    let before = peek(&mut h);
     let first = find_start(&mut h, T1, "needle");
     r.check(
         "the page replaced RegExp, the tree walker, Range, indexOf: the count is still 17",
@@ -3582,41 +3682,48 @@ fn find_isolated_from_page(mtm: MainThreadMarker, port: u16, r: &mut Report) {
         next == status(2, 17, false),
         format!("{next:?}"),
     );
-    let after = peek(&mut h);
-    // The page sees the same of itself as before: no `__emblemFind`, no name that mentions
-    // Emblem, no new style sheet or `<style>`, no adopted sheet.
-    let same = |a: &Result<String, String>, b: &Result<String, String>| {
-        let (Ok(a), Ok(b)) = (a, b) else {
-            return false;
-        };
-        a.split('/').next() == b.split('/').next()
-    };
+    // The search is on: the isolated world's registry holds both highlights...
+    let mine = h.eval(
+        T1,
+        "String(CSS.highlights.size) + ',' + String(CSS.highlights.has('emblem-find'))",
+    );
     r.check(
-        "the page sees no state, no name, no style sheet of Emblem's",
-        same(&before, &after) && after.as_ref().is_ok_and(|a| a.starts_with("undefined|0|")),
+        "(control) the isolated world's registry has the two highlights",
+        mine.as_deref() == Ok("2,true"),
+        format!("{mine:?}"),
+    );
+    let after = peek(&mut h);
+    // ... and the page sees the same of itself as before: no `__emblemFind`, the one name with
+    // "emblem" in it that it made itself (so the detector works), no new style sheet or
+    // `<style>`, no adopted sheet, and an EMPTY highlight registry: nothing of the search is
+    // readable. Measured on this machine's WebKit; another version is not promised the same.
+    let parts: Vec<String> = after
+        .as_ref()
+        .map(|a| a.split('/').map(str::to_owned).collect())
+        .unwrap_or_default();
+    let page_side = |at: usize| parts.get(at).map(String::as_str);
+    r.check(
+        "the page sees no state, one name (its own), no style sheet of Emblem's",
+        before == after && page_side(0).is_some_and(|p| p.starts_with("undefined|1|")),
         format!("before {before:?}, after {after:?}"),
     );
-    // The one thing it can see, if it looks: the highlight registry is the document's.
-    let hl = after
-        .as_ref()
-        .ok()
-        .and_then(|a| a.rsplit('/').next())
-        .map(str::to_owned);
     r.check(
-        "documented limit: a page that reads CSS.highlights sees the two registered names",
-        hl.as_deref() == Some("2") || hl.as_deref() == Some("-1") || hl.as_deref() == Some("0"),
-        format!("CSS.highlights.size in the page: {hl:?}"),
+        "the page's CSS.highlights is empty: nothing of the search can be read",
+        matches!(page_side(1), Some("0" | "-1")) && matches!(page_side(2), Some("false" | "none")),
+        format!(
+            "size {:?}, has emblem-find {:?}",
+            page_side(1),
+            page_side(2)
+        ),
     );
     let ended = h.apply(Effect::FindEnd { tab: T1 });
     h.spin(100);
     let cleared = peek(&mut h);
+    let mine = h.eval(T1, "String(CSS.highlights.size)");
     r.check(
-        "after FindEnd the page's registry is empty again",
-        ended == Ok(None)
-            && cleared
-                .as_ref()
-                .is_ok_and(|c| c.ends_with("/0") || c.ends_with("/-1")),
-        format!("{ended:?} {cleared:?}"),
+        "after FindEnd the registry is empty and the page sees the same",
+        ended == Ok(None) && mine.as_deref() == Ok("0") && cleared == before,
+        format!("{ended:?} {mine:?} {cleared:?}"),
     );
 }
 
@@ -3739,20 +3846,36 @@ fn find_caps_report_capped(mtm: MainThreadMarker, port: u16, r: &mut Report) {
         return;
     };
     h.open(T1, "/find-many?n=10500", false);
+    let started = Instant::now();
     let many = find_start(&mut h, T1, "x");
+    let start_took = started.elapsed();
     r.check(
         "10,500 matches: 10,000 counted, capped",
         many.as_ref()
             .is_ok_and(|s| s.total == 10_000 && s.capped && s.index >= 1),
-        format!("{many:?}"),
+        format!("{many:?} in {} ms", start_took.as_millis()),
     );
-    // Stepping on a capped page works and stays capped.
+    // Stepping on a capped page works and stays capped, and does not stall the page: WebKit
+    // took about 5 s to paint 10,000 highlights (a search with a search already on), so no more
+    // than 1,000 are registered, round the current match.
+    let started = Instant::now();
     let next = find(&mut h, T1, "x", false, false, FindStep::Next);
+    let step_took = started.elapsed();
     r.check(
-        "Next on a capped page goes on",
+        "Next on a capped page goes on, in under 2 s",
         next.as_ref()
-            .is_ok_and(|s| s.total == 10_000 && s.capped && s.index >= 1),
-        format!("{next:?}"),
+            .is_ok_and(|s| s.total == 10_000 && s.capped && s.index >= 1)
+            && step_took < Duration::from_secs(2),
+        format!("{next:?} in {} ms", step_took.as_millis()),
+    );
+    let painted = h.eval(
+        T1,
+        "CSS.highlights.get('emblem-find').size + ',' + CSS.highlights.get('emblem-find-current').size",
+    );
+    r.check(
+        "10,000 matches are counted, 1,000 of them highlighted, and one is current",
+        painted.as_deref() == Ok("1000,1"),
+        format!("{painted:?}"),
     );
     h.open(T1, "/find-many?n=10000", false);
     let exact = find_start(&mut h, T1, "x");
@@ -3956,6 +4079,282 @@ fn find_highlights_are_painted(mtm: MainThreadMarker, port: u16, r: &mut Report)
         "the current match is orange and the other matches are yellow",
         orange > 0 && yellow > 0,
         format!("{orange} orange pixels, {yellow} yellow pixels"),
+    );
+}
+
+/// Where the current match is: its top and bottom in the view, and the view's height.
+fn current_rect(h: &mut H, tab: TabId) -> Option<(f64, f64, f64)> {
+    let got = h
+        .eval(
+            tab,
+            "(() => { const hl = CSS.highlights.get('emblem-find-current'); if (!hl) return ''; \
+             const r = [...hl][0].getBoundingClientRect(); \
+             return [r.top, r.bottom, window.innerHeight].join(',') })()",
+        )
+        .ok()?;
+    let mut numbers = got.split(',').map(|n| n.parse::<f64>().ok());
+    Some((numbers.next()??, numbers.next()??, numbers.next()??))
+}
+
+/// A page that is one very tall text node (a `<pre>`, a `text/plain` page) or has a scrolling
+/// box: after each step the current match is in view, near the middle, whatever the size of the
+/// block it is in.
+fn find_scrolls_to_match_inside_tall_block(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    for (path, what, scroller) in [
+        ("/find-pre", "a tall <pre>", None),
+        ("/find-plain", "a text/plain page", None),
+        ("/find-scroller", "a scrolling box", Some((0.0, 300.0))),
+    ] {
+        let Some(mut h) = H::new(mtm, port, r) else {
+            return;
+        };
+        h.open(T1, path, false);
+        let mut steps = vec![FindStep::Start];
+        steps.extend([FindStep::Next; 7]);
+        steps.extend([FindStep::Next, FindStep::Prev]);
+        let want = [1, 2, 3, 4, 5, 6, 7, 8, 1, 8];
+        let mut seen = Vec::new();
+        let mut bad = Vec::new();
+        for (n, step) in steps.iter().enumerate() {
+            let got = find(&mut h, T1, "needle", false, false, *step);
+            seen.push(got.as_ref().map(|s| s.index).unwrap_or(0));
+            let Some((top, bottom, view)) = current_rect(&mut h, T1) else {
+                bad.push(format!("step {n}: no rect"));
+                continue;
+            };
+            let (low, high) = scroller.unwrap_or((0.0, view));
+            let centre = (top + bottom) / 2.0;
+            let middle = (low + high) / 2.0;
+            let inside =
+                top >= low && bottom <= high && (centre - middle).abs() <= (high - low) / 4.0;
+            if !inside {
+                bad.push(format!(
+                    "step {n}: {top:.0}..{bottom:.0} of {low:.0}..{high:.0}"
+                ));
+            }
+        }
+        r.check(
+            &format!("{what}: Start, Next x8, Prev visit 1..8, round to 1, back to 8"),
+            seen == want,
+            format!("{seen:?}"),
+        );
+        r.check(
+            &format!("{what}: after every step the match is in view, near the middle"),
+            bad.is_empty(),
+            format!("{bad:?}"),
+        );
+    }
+}
+
+/// The white space a search collapses is exactly what JavaScript's `\s` calls white space
+/// (`emblem_domain::find::SPACE_CODE_POINTS` is the list): the script and `FindQuery` agree.
+fn find_white_space_is_javascripts(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    h.open(T1, "/find-space", false);
+    let ours: Vec<String> = emblem_domain::find::SPACE_CODE_POINTS
+        .iter()
+        .map(u32::to_string)
+        .collect();
+    let theirs = h.eval(
+        T1,
+        "(() => { const out = []; \
+         for (let c = 0; c <= 0xffff; c++) { if (/\\s/.test(String.fromCharCode(c))) out.push(c); } \
+         return out.join(',') })()",
+    );
+    r.check(
+        "the list is what \\s matches on this WebKit",
+        theirs.as_deref() == Ok(ours.join(",").as_str()),
+        format!("{theirs:?} vs {}", ours.join(",")),
+    );
+    let found = find_start(&mut h, T1, "a b");
+    r.check(
+        "`a b` finds `a<c>b` for each of them and for no other character",
+        found.as_ref().map(|s| s.total)
+            == Ok(emblem_domain::find::SPACE_CODE_POINTS
+                .len()
+                .try_into()
+                .unwrap_or(0)),
+        format!("{found:?} for {} white space characters", ours.len()),
+    );
+    let not_space = find_start(&mut h, T1, "a\u{200b}b");
+    r.check(
+        "a zero-width space is a character of its own",
+        not_space.as_ref().map(|s| s.total) == Ok(1),
+        format!("{not_space:?}"),
+    );
+}
+
+/// Quotes, backslashes, line and paragraph separators, a `</script>`, a template literal and a
+/// try at code in the query are only text: the query travels as an argument.
+fn find_query_with_quotes_and_line_separators(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    h.open(T1, "/find-quotes", false);
+    for (query, want, what) in [
+        ("\"hi\"", 1, "double quotes"),
+        ("'there'", 1, "single quotes"),
+        ("a \\ b", 1, "a backslash"),
+        ("x\u{2028}y", 1, "a line separator (white space: one space)"),
+        ("y\u{2029}z", 1, "a paragraph separator"),
+        ("x\u{2028}y\u{2029}z", 1, "both"),
+        ("`tick`", 1, "backticks"),
+        ("{{ braces }}", 1, "braces"),
+        ("${dollar}", 1, "a template placeholder"),
+        ("</script>", 1, "a closing script tag"),
+        (
+            "\"); window.hacked = 1; (\"",
+            0,
+            "code that closes the string",
+        ),
+        ("'); throw new Error('x'); ('", 0, "code that throws"),
+        ("\\u0041", 0, "a unicode escape is not a character"),
+    ] {
+        let got = find_start(&mut h, T1, query);
+        r.check(
+            &format!("{what}: {want}"),
+            got.as_ref().map(|s| s.total) == Ok(want),
+            format!("{query:?} {got:?}"),
+        );
+    }
+    let hacked = h.eval(T1, "typeof window.hacked");
+    r.check(
+        "no code of the query ran",
+        hacked.as_deref() == Ok("undefined"),
+        format!("{hacked:?}"),
+    );
+}
+
+/// Whole-word search with pattern characters: still plain text, by the word boundaries.
+fn find_whole_words_with_pattern_characters(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    h.open(T1, "/find-literal", false);
+    // `a.*b aXXb a(b) [x] \d 1 $5.00 ^up+ x|y`
+    for (query, want) in [
+        ("a.*b", 1),
+        ("a.b", 0),
+        ("(", 1),
+        (")", 1),
+        ("[x]", 1),
+        ("x|y", 1),
+        ("\\d", 1),
+        ("$5.00", 1),
+        ("(?:", 0),
+        // `a.*` ends between `*` and `b`: a word boundary (`\\b` would say the same).
+        ("a.*", 1),
+    ] {
+        let got = find(&mut h, T1, query, false, true, FindStep::Start);
+        r.check(
+            &format!("{query:?} as a whole word is matched as text: {want}"),
+            got.as_ref().map(|s| s.total) == Ok(want),
+            format!("{got:?}"),
+        );
+    }
+}
+
+/// As on a WebKit without `_WKUserStyleSheet`: the search counts, steps, scrolls and answers; the
+/// matches are just not coloured.
+fn find_without_the_style_sheet_spi_still_counts(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    h.engine.set_style_sheet_spi(false);
+    h.open(T1, "/find.html", false);
+    let first = find_start(&mut h, T1, "needle");
+    let next = find(&mut h, T1, "needle", false, false, FindStep::Next);
+    r.check(
+        "it counts and steps: 1 of 17, then 2",
+        first == status(1, 17, false) && next == status(2, 17, false),
+        format!("{first:?} {next:?}"),
+    );
+    let sizes = h.eval(
+        T1,
+        "CSS.highlights.get('emblem-find').size + ',' + CSS.highlights.get('emblem-find-current').size",
+    );
+    r.check(
+        "the highlights are registered (nothing paints them)",
+        sizes.as_deref() == Ok("17,1"),
+        format!("{sizes:?}"),
+    );
+    let last = (0..15).fold(next, |_, _| {
+        find(&mut h, T1, "needle", false, false, FindStep::Next)
+    });
+    let rect = current_rect(&mut h, T1);
+    r.check(
+        "it scrolls: the 17th is in view",
+        last == status(17, 17, false)
+            && rect.is_some_and(|(top, bottom, view)| top >= 0.0 && bottom <= view),
+        format!("{last:?} {rect:?}"),
+    );
+    h.spin(400);
+    let shot = h.apply(Effect::Screenshot {
+        tab: T1,
+        name: "find-plain.png".to_owned(),
+        reply: ReplyId(778),
+    });
+    let done = h.wait(
+        8000,
+        |e| matches!(e, WebEvent::ScreenshotDone { reply, .. } if *reply == ReplyId(778)),
+    );
+    let png = std::fs::read(h.dir.join("screenshots").join("find-plain.png")).unwrap_or_default();
+    let (orange, yellow) = png_has_colors(&png);
+    r.check(
+        "and nothing is coloured",
+        shot == Ok(None)
+            && matches!(done, Some(WebEvent::ScreenshotDone { ok: true, .. }))
+            && orange == 0
+            && yellow == 0,
+        format!("{orange} orange, {yellow} yellow pixels"),
+    );
+}
+
+/// A tab made from a page's pop-up (a view the engine adopted) is searched like any other, and
+/// its matches are coloured: the user style sheet came with the opener's configuration.
+fn find_on_a_popup_tab(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    h.open(T1, "/popup", false);
+    let clicked = h.click(T1, 200.0, 500.0, NSEventModifierFlags::empty());
+    let got = h.opened(5000).as_ref().and_then(parts);
+    let surface = got.and_then(|p| p.1).unwrap_or(SurfaceId(0));
+    let adopted = h.apply(Effect::AdoptView { tab: T2, surface });
+    let finished = h.wait(5000, |e| *e == WebEvent::LoadFinished { tab: T2 });
+    r.check(
+        "a pop-up was opened and adopted as a tab",
+        clicked && adopted == Ok(Some(surface)) && finished.is_some(),
+        format!("{adopted:?} {finished:?}"),
+    );
+    h.show(surface);
+    let found = find_start(&mut h, T2, "hello");
+    let size = h.eval(T2, "String(CSS.highlights.size)");
+    r.check(
+        "the pop-up's page is searched: 1 of 1, both highlights registered",
+        found == status(1, 1, false) && size.as_deref() == Ok("2"),
+        format!("{found:?} {size:?}"),
+    );
+    h.spin(400);
+    let shot = h.apply(Effect::Screenshot {
+        tab: T2,
+        name: "find-popup.png".to_owned(),
+        reply: ReplyId(779),
+    });
+    let done = h.wait(
+        8000,
+        |e| matches!(e, WebEvent::ScreenshotDone { reply, .. } if *reply == ReplyId(779)),
+    );
+    let png = std::fs::read(h.dir.join("screenshots").join("find-popup.png")).unwrap_or_default();
+    let (orange, _yellow) = png_has_colors(&png);
+    r.check(
+        "and its match is coloured (the current one, orange)",
+        shot == Ok(None)
+            && matches!(done, Some(WebEvent::ScreenshotDone { ok: true, .. }))
+            && orange > 0,
+        format!("{orange} orange pixels"),
     );
 }
 

@@ -18,10 +18,14 @@
 //!   when the selected tab changes, the tab navigates or starts a load (a reload, a link, back
 //!   and forward), or the tab goes (`FindModel::sync`).
 //! - **R4.** The text is in this model and in the field only: never persisted, never logged,
-//!   never in an event. It goes to the page as the `query` of `page.find`.
+//!   never in an event. It goes to the page as the `query` of `page.find`. The `Debug` of `Search`
+//!   and of `FindModel` shows none of it, and **a closing bar takes its text with it** (the model's
+//!   and the field's: `FindBar::browser_changed`), so what was typed for one page, in a private
+//!   tab above all, is never in the bar when it opens on another.
 //! - **Not on every page.** An internal page, a blank tab and a tab with no page loaded cannot be
 //!   searched: ⌘F says so in the notice bar and does not open (`Browser::find_open`).
 
+use std::fmt;
 use std::time::Duration;
 
 use emblem_domain::find::MAX_QUERY_CHARS;
@@ -60,14 +64,26 @@ impl Anchor {
     }
 }
 
-/// One `page.find` to run.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One `page.find` to run. R4: its `Debug` never shows the query (as `FindQuery`'s).
+#[derive(Clone, PartialEq, Eq)]
 pub struct Search {
     pub tab: TabId,
     pub query: String,
     pub case: bool,
     pub word: bool,
     pub step: FindStep,
+}
+
+impl fmt::Debug for Search {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Search")
+            .field("tab", &self.tab)
+            .field("query", &format_args!("<redacted>"))
+            .field("case", &self.case)
+            .field("word", &self.word)
+            .field("step", &self.step)
+            .finish()
+    }
 }
 
 impl Search {
@@ -112,12 +128,13 @@ pub struct Closed {
 /// as it lands).
 const MAX_STALE: usize = 16;
 
-/// The bar's state (see the module docs).
-#[derive(Debug, Default)]
+/// The bar's state (see the module docs). R4: its `Debug` never shows the query or the address.
+#[derive(Default)]
 pub struct FindModel {
     /// Where the bar is open; `None` while it is closed.
     anchor: Option<Anchor>,
-    /// The field's text. It stays when the bar closes, so ⌘F again finds it there.
+    /// The field's text. Gone when the bar closes (`close`): a query never carries over to the
+    /// next page, least of all from a private tab to another.
     query: String,
     case: bool,
     word: bool,
@@ -133,6 +150,26 @@ pub struct FindModel {
     waiting: bool,
     /// A search went out on this page: its highlights are there until `page.findEnd`.
     searched: bool,
+}
+
+impl fmt::Debug for FindModel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FindModel")
+            .field("open", &self.anchor.is_some())
+            .field(
+                "query",
+                &format_args!("<redacted: {} chars>", self.query.chars().count()),
+            )
+            .field("case", &self.case)
+            .field("word", &self.word)
+            .field("result", &self.result)
+            .field("pending", &self.pending)
+            .field("stale", &self.stale)
+            .field("serial", &self.serial)
+            .field("waiting", &self.waiting)
+            .field("searched", &self.searched)
+            .finish()
+    }
 }
 
 /// `n` with a comma between thousands: 10,000.
@@ -210,28 +247,34 @@ impl FindModel {
         })
     }
 
-    /// Opens the bar on `anchor` (⌘F). A bar already open on that page stays as it is. A text
-    /// still in the field is searched again, from the viewport.
-    pub fn open(&mut self, anchor: Anchor) -> Option<Search> {
+    /// Opens the bar on `anchor` (⌘F). A bar already open on that page stays as it is. A bar
+    /// opens empty: the text of an earlier one is gone (`close`), so nothing is searched until
+    /// something is typed.
+    pub fn open(&mut self, anchor: Anchor) {
         if let Some(open) = &self.anchor
             && open.tab == anchor.tab
             && open.url == anchor.url
         {
-            return None;
+            return;
+        }
+        if self.anchor.is_some() {
+            // Another page than the one the text was typed for.
+            self.query.clear();
         }
         self.drop_pending();
         self.anchor = Some(anchor);
         self.result = None;
         self.waiting = false;
         self.searched = false;
-        self.search(FindStep::Start)
     }
 
-    /// Closes the bar: the search on its page ends (`Closed::end`).
+    /// Closes the bar: the search on its page ends (`Closed::end`), and the text goes (the field
+    /// is emptied by the view).
     pub fn close(&mut self) -> Closed {
         let Some(anchor) = self.anchor.take() else {
             return Closed::default();
         };
+        self.query.clear();
         self.drop_pending();
         self.result = None;
         self.waiting = false;
@@ -455,8 +498,14 @@ impl FindBar {
 
     fn browser_changed(&mut self, window: &mut Window, cx: &mut Context<FindBar>) {
         let open = self.browser.read(cx).find().is_open();
-        if self.was_open && !open && self.input.read(cx).focus_handle().is_focused(window) {
-            cx.emit(FindEvent::FocusPage);
+        if self.was_open && !open {
+            // The bar closed (Escape, ×, another tab, a load): its text goes with it.
+            let focused = self.input.read(cx).focus_handle().is_focused(window);
+            self.told.clear();
+            self.input.update(cx, |input, cx| input.clear(cx));
+            if focused {
+                cx.emit(FindEvent::FocusPage);
+            }
         }
         self.was_open = open;
         cx.notify();
@@ -600,7 +649,7 @@ mod tests {
     /// A bar open on tab 1 at `https://a.example/`.
     fn open_bar() -> FindModel {
         let mut m = FindModel::default();
-        assert_eq!(m.open(anchor(T1, "https://a.example/")), None);
+        m.open(anchor(T1, "https://a.example/"));
         assert!(m.is_open());
         m
     }
@@ -906,19 +955,54 @@ mod tests {
     // ---- opening, closing, and the page the bar belongs to -------------------------------------
 
     #[test]
-    fn reopening_with_a_query_still_in_the_field_searches_it_again() {
+    fn closing_forgets_the_query_so_it_reaches_no_other_page() {
         let mut m = open_bar();
         typed(&mut m, "needle");
         let closed = m.close();
         assert!(!m.is_open());
         assert_eq!(closed.end, Some(T1), "a search was made: its highlights go");
-        // The field kept its text; on the same tab the search is back, from the viewport.
+        assert_eq!(m.query(), "", "the text is not kept");
+        // Opened again, on the same page or on another, the bar is empty and searches nothing.
+        m.open(anchor(T1, "https://a.example/"));
+        assert_eq!(m.label(), "");
+        assert_eq!(m.step(FindStep::Next), None);
+        assert_eq!(m.close().end, None, "nothing was searched this time");
+        m.open(anchor(T2, "https://b.example/"));
+        assert_eq!(m.query(), "");
+        assert_eq!(m.step(FindStep::Start), None);
+        // Opening again on an open bar changes nothing; on another page it empties the bar.
+        typed(&mut m, "x");
+        m.open(anchor(T2, "https://b.example/"));
+        assert_eq!(m.query(), "x");
+        m.open(anchor(T1, "https://a.example/"));
+        assert_eq!(m.query(), "", "a bar moved to another page starts empty");
+    }
+
+    #[test]
+    fn a_bar_that_closes_under_a_tab_change_takes_its_query_with_it() {
+        // Typed in a private tab; the person goes to a normal tab and opens the bar there.
+        let mut m = open_bar();
+        typed(&mut m, "private thing");
+        assert!(m.sync(Some(&anchor(T2, "https://news.example/"))).is_some());
+        assert_eq!(m.query(), "");
+        m.open(anchor(T2, "https://news.example/"));
         assert_eq!(
-            m.open(anchor(T1, "https://a.example/")),
-            Some(search("needle", false, false, FindStep::Start))
+            m.edit("private thing"),
+            FindEdit::Wait(2),
+            "only what is typed there"
         );
-        // Opening again on an open bar changes nothing and searches nothing.
-        assert_eq!(m.open(anchor(T1, "https://a.example/")), None);
+        assert_eq!(m.label(), "");
+    }
+
+    #[test]
+    fn the_debug_of_a_search_and_of_the_model_never_shows_the_query() {
+        let mut m = open_bar();
+        let s = typed(&mut m, "my secret search");
+        let shown = format!("{s:?} {m:?} {:?}", Some(&s));
+        assert!(!shown.contains("secret"), "{shown}");
+        assert!(shown.contains("redacted"), "{shown}");
+        // What is not secret is still shown, so a failing test says something.
+        assert!(shown.contains("case") && shown.contains("step"), "{shown}");
     }
 
     #[test]

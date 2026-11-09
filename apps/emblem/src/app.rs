@@ -232,11 +232,8 @@ impl Browser {
             self.show_notice(Notice::info(find_bar::UNAVAILABLE), cx);
             return;
         };
-        let search = self.find.open(anchor);
+        self.find.open(anchor);
         cx.emit(BrowserEvent::FocusFind);
-        if let Some(search) = search {
-            self.find_run(search, cx);
-        }
         cx.notify();
     }
 

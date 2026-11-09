@@ -24,6 +24,25 @@ pub const MAX_QUERY_CHARS: usize = 200;
 /// The most matches the page's script counts; past it the answer says `capped`.
 pub const MAX_MATCHES: u32 = 10_000;
 
+/// The characters that count as white space in a search, as code points: exactly what
+/// JavaScript's `\s` matches (ECMAScript's WhiteSpace and LineTerminator: tab, line feed, line
+/// tab, form feed, carriage return, space, no-break space, Ogham space mark, the spaces
+/// U+2000 to U+200A, line and paragraph separators, narrow no-break space, medium mathematical
+/// space, ideographic space and the byte order mark). One list for both sides: `FindQuery::parse`
+/// collapses a run of these to one space, and the page's script collapses the same ones in the
+/// text it searches (WindowServer test `find_white_space_is_javascripts` checks the list against
+/// `\s` in WebKit). Not in it: U+0085 (a control character, dropped from a query), U+200B and
+/// U+180E (not white space to JavaScript).
+pub const SPACE_CODE_POINTS: [u32; 25] = [
+    0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x20, 0xa0, 0x1680, 0x2000, 0x2001, 0x2002, 0x2003, 0x2004,
+    0x2005, 0x2006, 0x2007, 0x2008, 0x2009, 0x200a, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000, 0xfeff,
+];
+
+/// Is `c` white space to a search (`SPACE_CODE_POINTS`)?
+pub fn is_space(c: char) -> bool {
+    SPACE_CODE_POINTS.contains(&u32::from(c))
+}
+
 /// Why a query was refused. The text never says what the query was.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FindError {
@@ -49,8 +68,8 @@ impl FindQuery {
     /// The query for `text`: `Ok(None)` for no text at all (which ends a search), `Err` past
     /// `MAX_QUERY_CHARS` characters (counted before anything is changed).
     ///
-    /// Normalising: a run of white space (a space, a tab, a line break, a no-break space) becomes
-    /// one space, because the page's text is searched with its white space collapsed; any other
+    /// Normalising: a run of white space (`SPACE_CODE_POINTS`: a space, a tab, a line break, a
+    /// no-break space, U+2009 ...) becomes one space, because the page's text is searched with its white space collapsed; any other
     /// control character is dropped. Nothing else changes: a leading or trailing space stays, and
     /// the query is matched as plain text (the web engine never makes a pattern of it).
     pub fn parse(text: &str) -> Result<Option<FindQuery>, FindError> {
@@ -60,7 +79,7 @@ impl FindQuery {
         let mut out = String::with_capacity(text.len());
         let mut spaced = false;
         for c in text.chars() {
-            if c.is_whitespace() {
+            if is_space(c) {
                 if !spaced {
                     out.push(' ');
                 }
@@ -169,6 +188,51 @@ mod tests {
         assert_eq!(text(" "), Some(" ".to_owned()));
         // Pattern characters are only characters.
         assert_eq!(text("a.*b(["), Some("a.*b([".to_owned()));
+    }
+
+    #[test]
+    fn the_white_space_list_is_pinned() {
+        // The code points JavaScript's `\s` matches (ECMAScript 2024), written out again here so a
+        // change of the list is a change of this test too.
+        let mut want: Vec<u32> = vec![0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x20, 0xa0, 0x1680];
+        want.extend(0x2000..=0x200a);
+        want.extend([0x2028, 0x2029, 0x202f, 0x205f, 0x3000, 0xfeff]);
+        assert_eq!(SPACE_CODE_POINTS.to_vec(), want);
+        // `is_space` is that list and nothing else, over the whole basic plane.
+        for c in 0..=0xffff_u32 {
+            let Some(ch) = char::from_u32(c) else {
+                continue;
+            };
+            assert_eq!(is_space(ch), want.contains(&c), "U+{c:04X}");
+        }
+        // And every one of them, between two letters, is one space; a run of them too.
+        for c in SPACE_CODE_POINTS {
+            let ch = char::from_u32(c).unwrap();
+            assert_eq!(q(&format!("a{ch}b")).unwrap().as_str(), "a b", "U+{c:04X}");
+            assert_eq!(
+                q(&format!("a{ch}{ch} {ch}b")).unwrap().as_str(),
+                "a b",
+                "U+{c:04X}"
+            );
+        }
+    }
+
+    #[test]
+    fn white_space_is_what_javascripts_backslash_s_says() {
+        // The script collapses what JavaScript's `\s` does; the query must collapse the same,
+        // or a query could never match the text it was copied from. Rust's `is_whitespace`
+        // differs in two places: U+FEFF is white space to JavaScript and not to Rust, and U+0085
+        // is white space to Rust and not to JavaScript (here a control character: dropped).
+        let text = |t: &str| q(t).map(|q| q.as_str().to_owned());
+        assert_eq!(text("a\u{feff}b"), Some("a b".to_owned()));
+        assert_eq!(text("a\u{85}b"), Some("ab".to_owned()));
+        assert_eq!(text("a\u{2009}\u{202f}\u{3000}b"), Some("a b".to_owned()));
+        assert_eq!(text("a\u{2028}\u{2029}b"), Some("a b".to_owned()));
+        // Not white space to JavaScript either: kept as they are.
+        for kept in ["\u{200b}", "\u{180e}", "\u{2060}", "\u{ad}"] {
+            let typed = format!("a{kept}b");
+            assert_eq!(text(&typed), Some(typed.clone()), "{kept:?}");
+        }
     }
 
     #[test]

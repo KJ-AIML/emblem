@@ -17,24 +17,40 @@
 //!   with its white space collapsed (a no-break space is a space), so "brown fox" finds "brown" and
 //!   "fox" over a line break and "foobar" finds `foo<b>bar</b>`. A block, a `br` and a shadow root
 //!   end a run. The match is a plain `indexOf` over that string: the query is never made into a
-//!   pattern (`a.*b` and `(` are only characters). Case is folded one UTF-16 unit at a time when
-//!   `cs` is off, so an offset in the folded text is an offset in the page's. `word` asks for
+//!   pattern (`a.*b` and `(` are only characters). Case is folded with `toLowerCase` (one code
+//!   point at a time where that would change the length), so an offset in the folded text is an
+//!   offset in the page's. White space is what JavaScript's `\s` is
+//!   (`emblem_domain::find::SPACE_CODE_POINTS`, the list `FindQuery::parse` collapses too). `word` asks for
 //!   whole words by Unicode word boundaries (`Intl.Segmenter`, UAX #29: `cat's` is one word,
 //!   `cat-like` is two); with no `Intl.Segmenter` it asks that no letter, digit, mark or `_`
 //!   touches the match.
 //! - **Limits** (the answer says `capped`): 200,000 text nodes, 10,000 matches (a 10,001st one
 //!   stops the scan; exactly 10,000 is not capped) and about 250 ms of scanning, whichever comes
 //!   first: a huge page gets the partial count, never a long stall.
-//! - **Highlights.** The CSS Custom Highlight API: `CSS.highlights` has `emblem-find` (every match)
+//! - **Highlights.** The CSS Custom Highlight API: `CSS.highlights` has `emblem-find` (the matches:
+//!   every one, up to `HIGHLIGHT_LIMIT` = 1,000 round the current one; the count is all of them)
 //!   and `emblem-find-current` (the current one, higher priority). The colours come from a user
 //!   style sheet (`HIGHLIGHT_CSS`, `spi::add_user_style_sheet`), so no `<style>` is added to the
 //!   page's DOM and `document.styleSheets` does not change. Without `CSS.highlights` (an old
-//!   WebKit) the search still counts, scrolls and answers; the matches are just not coloured. The
-//!   registry is the document's: a page that reads `CSS.highlights` sees two names with ranges in
-//!   them (so it could tell a search is open and read the matched text). That is the one thing the
-//!   page can see; it cannot see the query, the options or the state.
-//! - **Scrolling.** The current match is scrolled to the centre (`scrollIntoView`, on the range's
-//!   start element) unless it is fully on screen already.
+//!   WebKit) the search still counts, scrolls and answers; the matches are just not coloured.
+//!   **Whether a page can read the highlights.** The ranges are registered from the isolated world.
+//!   Measured on this machine's WebKit (macOS 27), with the page's own listener asking from the
+//!   page's world: `CSS.highlights.size` is 0 and `CSS.highlights.has('emblem-find')` is false
+//!   while the isolated world's own registry holds both (WindowServer test
+//!   `find_isolated_from_page`, which fails on anything else). The registry is per content world
+//!   in this WebKit, so a page cannot read the matches, their text or that a search is open. That
+//!   is a property of this WebKit version, not a promise of the API: the Custom Highlight API
+//!   specifies one registry per document, and another WebKit may share it, in which case a page
+//!   could see the two names and read the matched text. The page never sees the query, the
+//!   options or the state, which are plain variables of the isolated world.
+//! - **Scrolling.** A match that is not well inside the viewport (a margin of 48 points, less in
+//!   a small window) is first scrolled to the centre with `scrollIntoView` on the range's start
+//!   element. That aligns the *element's* box, which is wrong inside a block taller than the
+//!   viewport (a `<pre>`, a `text/plain` page: one text node), so the script then corrects with the
+//!   range's own `getBoundingClientRect()`: every scrolling ancestor (`overflow-y` auto, scroll or
+//!   overlay, shadow hosts crossed) and then the window are moved with `scrollBy` until the match
+//!   sits near their vertical centre (`find_scrolls_to_match_inside_tall_block`). A match that is
+//!   well inside the viewport and every scrolling box is left where it is.
 //! - **State.** `{q, cs, word, index}` is kept on the isolated world's global, so `next` and
 //!   `prev` go on from it. A new document is a new global: a navigation resets it. A `next` or
 //!   `prev` whose query or options differ from the stored ones starts a new search.
@@ -76,14 +92,14 @@ pub(crate) const HIGHLIGHT_CSS: &str = "\
 /// The search: a function body for `callAsyncJavaScript` (arguments `q`, `cs`, `word`, `step`),
 /// answering JSON text (see the module docs).
 pub(crate) const FIND_SCRIPT: &str = r#"
-const NODE_LIMIT = 200000, MATCH_LIMIT = 10000, BUDGET_MS = 250;
+const NODE_LIMIT = 200000, MATCH_LIMIT = 10000, BUDGET_MS = 250, HIGHLIGHT_LIMIT = 1000;
 const t0 = performance.now();
 const ALL = 'emblem-find', CURRENT = 'emblem-find-current';
 const registry = (typeof CSS !== 'undefined' && CSS.highlights && typeof Highlight === 'function')
   ? CSS.highlights : null;
 const SKIP = { script: 1, style: 1, noscript: 1, template: 1 };
 
-// Case is folded one UTF-16 unit at a time where lower-casing would change the length, so an
+// Case is folded one code point at a time where lower-casing would change the length, so an
 // offset in the folded text is an offset in the original.
 const fold = (s) => {
   if (cs) return s;
@@ -122,6 +138,12 @@ const whole = (hay, a, b) => {
   return !(before && WORD_CHAR.test(before)) && !(after && WORD_CHAR.test(after));
 };
 
+// What JavaScript's `\s` calls white space: `emblem_domain::find::SPACE_CODE_POINTS`, the list the
+// query is normalised with (WindowServer test `find_white_space_is_javascripts` compares the two).
+const isSpace = (c) => (c >= 9 && c <= 13) || c === 32 || c === 160 || c === 5760
+  || (c >= 8192 && c <= 8202) || c === 8232 || c === 8233 || c === 8239 || c === 8287
+  || c === 12288 || c === 65279;
+
 const flush = () => {
   const segs = run ? run.segs : null;
   run = null;
@@ -133,7 +155,7 @@ const flush = () => {
     const d = segs[k].text;
     for (let o = 0; o < d.length; o++) {
       const c = d.charCodeAt(o);
-      if (c === 32 || c === 9 || c === 10 || c === 13 || c === 12 || c === 160) {
+      if (isSpace(c)) {
         if (lastSpace) continue;
         parts.push(' '); lastSpace = true;
       } else {
@@ -230,8 +252,12 @@ if (registry) {
   registry.delete(ALL);
   registry.delete(CURRENT);
   if (total > 0) {
+    // At most HIGHLIGHT_LIMIT matches are painted, those round the current one: WebKit's cost of
+    // painting highlights grows with their number times the text nodes (10,000 matches took the
+    // page about 5 s per search), and a person sees a screenful at a time.
+    const from = Math.max(0, Math.min(index - 1 - HIGHLIGHT_LIMIT / 2, total - HIGHLIGHT_LIMIT));
     const every = new Highlight();
-    for (const r of matches) every.add(r);
+    for (let i = from; i < Math.min(total, from + HIGHLIGHT_LIMIT); i++) every.add(matches[i]);
     every.priority = 0;
     registry.set(ALL, every);
     const now = new Highlight(matches[index - 1]);
@@ -242,15 +268,39 @@ if (registry) {
 
 if (total > 0) {
   const r = matches[index - 1];
-  const rect = r.getBoundingClientRect();
   const vh = window.innerHeight || document.documentElement.clientHeight;
   const vw = window.innerWidth || document.documentElement.clientWidth;
-  const onScreen = rect.top >= 0 && rect.bottom <= vh && rect.left >= 0 && rect.right <= vw;
+  const jump = (box, top, behavior) => {
+    try { box.scrollBy({ top, left: 0, behavior }); } catch (_) { box.scrollBy(0, top); }
+  };
+  // Moves `box` (an element or the window) until the match is near the middle of the part of it
+  // that shows, [top, top + height]; a match well inside it is left where it is.
+  const keep = (box, top, height) => {
+    const rect = r.getBoundingClientRect();
+    const margin = Math.min(48, height / 4);
+    if (rect.top >= top + margin && rect.bottom <= top + height - margin) return;
+    jump(box, (rect.top + rect.bottom) / 2 - (top + height / 2), 'instant');
+  };
   let el = r.startContainer;
   if (el.nodeType !== 1) el = el.parentElement || (el.getRootNode() && el.getRootNode().host);
-  if (el && el.scrollIntoView) {
-    el.scrollIntoView({ block: onScreen ? 'nearest' : 'center', inline: 'nearest', behavior: 'auto' });
+  const at = r.getBoundingClientRect();
+  const margin = Math.min(48, vh / 4);
+  const inView = at.top >= margin && at.bottom <= vh - margin && at.left >= 0 && at.right <= vw;
+  if (!inView && el && el.scrollIntoView) {
+    try { el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' }); }
+    catch (_) { el.scrollIntoView({ block: 'center', inline: 'nearest' }); }
   }
+  // `scrollIntoView` aligns the element's box, not the match: inside a block taller than the view
+  // the match can be anywhere. Correct with the range's own rectangle, innermost box first.
+  for (let p = el; p && p.nodeType === 1; p = p.parentElement || (p.getRootNode() && p.getRootNode().host)) {
+    if (p === document.documentElement || p === document.body) continue;
+    const overflow = getComputedStyle(p).overflowY;
+    if (!(overflow === 'auto' || overflow === 'scroll' || overflow === 'overlay')) continue;
+    if (p.scrollHeight <= p.clientHeight) continue;
+    const box = p.getBoundingClientRect();
+    keep(p, box.top + p.clientTop, p.clientHeight);
+  }
+  keep(window, 0, vh);
 }
 return JSON.stringify({ index, total, capped });
 "#;

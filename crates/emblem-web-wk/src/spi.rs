@@ -71,6 +71,13 @@ pub(crate) fn has_interaction_state() -> bool {
         && WKWebView::class().responds_to(sel!(setInteractionState:))
 }
 
+/// Does this WebKit have the user style sheet SPI (`add_user_style_sheet`)?
+pub(crate) fn has_user_style_sheets() -> bool {
+    AnyClass::get(c"_WKUserStyleSheet")
+        .is_some_and(|class| class.responds_to(sel!(initWithSource:forMainFrameOnly:)))
+        && WKUserContentController::class().responds_to(sel!(_addUserStyleSheet:))
+}
+
 /// Adds `css` to `controller` as a user style sheet (main frame only), through the SPI
 /// `_WKUserStyleSheet` and `-[WKUserContentController _addUserStyleSheet:]`. It applies to every
 /// page the controller's views load from now on, and is not in the page's DOM or

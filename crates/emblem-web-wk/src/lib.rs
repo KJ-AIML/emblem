@@ -116,6 +116,9 @@ pub struct WkEngine {
     /// Every download, its resume data and the progress timer (`download`).
     downloads: Rc<Downloads>,
     last_nap: u64,
+    /// Does this WebKit have the user style sheet SPI (`spi::has_user_style_sheets`)? A view gets
+    /// find's colours only if so. A test can say it does not (`set_style_sheet_spi`).
+    style_sheet_spi: bool,
 }
 
 impl WkEngine {
@@ -172,7 +175,16 @@ impl WkEngine {
             naps: Rc::new(RefCell::new(HashMap::new())),
             caps,
             last_nap: 0,
+            style_sheet_spi: spi::has_user_style_sheets(),
         })
+    }
+
+    /// Says whether views get find's colours (the user style sheet SPI). `new` found out whether
+    /// this WebKit has it; `false` makes every view made from now on as on a WebKit without it:
+    /// the search still counts, steps, scrolls and answers, and nothing is coloured. For tests
+    /// and diagnostics (`true` cannot give what the WebKit does not have).
+    pub fn set_style_sheet_spi(&mut self, present: bool) {
+        self.style_sheet_spi = present && spi::has_user_style_sheets();
     }
 
     /// The view of `surface`, for the app to place (`HostView::place`). `None` once it is gone.
@@ -352,7 +364,9 @@ impl WkEngine {
         let controller = unsafe { config.userContentController() };
         gesture::install(self.mtm, &controller, &self.gestures, &self.content_world);
         // The colours of find's highlights (a user style sheet: nothing is added to the page).
-        spi::add_user_style_sheet(&controller, find::HIGHLIGHT_CSS);
+        if self.style_sheet_spi {
+            spi::add_user_style_sheet(&controller, find::HIGHLIGHT_CSS);
+        }
         let view = View::new(
             self.mtm,
             Some(tab),
