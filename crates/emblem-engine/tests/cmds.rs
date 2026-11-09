@@ -3327,6 +3327,14 @@ const EXPECTED: &[(&str, &[Surface])] = &[
     // P3 Task 4.
     ("dialog.answer", &[Surface::Ui]),
     ("dialog.answerForTest", &[Surface::Script]),
+    // P3 Task 5.
+    ("download.pause", &[Surface::Ui]),
+    ("download.resume", &[Surface::Ui]),
+    ("download.cancel", &[Surface::Ui]),
+    ("download.reveal", &[Surface::Ui]),
+    ("download.remove", &[Surface::Ui]),
+    ("download.clear", &[Surface::Ui]),
+    ("download.startForTest", &[Surface::Script]),
 ];
 
 #[test]
@@ -3373,6 +3381,13 @@ fn example_world(id: &str) -> Res<World> {
             },
             origin: url("https://site-1.example/")?,
         })?;
+    }
+    if id.starts_with("download.") {
+        // Tab 1 downloads file 1: running, or paused for `download.resume`.
+        w.web_event(started(TabId(1), 1, "f.bin")?)?;
+        if id == "download.resume" {
+            w.ui("download.pause", json!({ "id": 1 }))?;
+        }
     }
     Ok(w)
 }
@@ -4969,5 +4984,321 @@ fn private_bypass_does_not_apply_to_normal_tabs() -> Res<()> {
         answers_to(&w2, 2).is_empty(),
         "a normal tab's bypass never excuses a private tab"
     );
+    Ok(())
+}
+
+// ---- downloads (P3 Task 5) ---------------------------------------------------------------------
+
+use emblem_domain::DownloadState;
+use emblem_primitives::DownloadId;
+
+/// `DownloadStarted` of download `id` on `tab`, a file `name` from `https://files.example/`.
+fn started(tab: TabId, id: u64, name: &str) -> Res<WebEvent> {
+    Ok(WebEvent::DownloadStarted {
+        tab,
+        id: DownloadId(id),
+        url: Some(url(&format!("https://u:pw@files.example/{name}"))?),
+        name: name.to_owned(),
+        path: format!("/Downloads/{name}"),
+    })
+}
+
+fn download_state(w: &World, id: u64) -> Option<DownloadState> {
+    w.state()
+        .downloads
+        .entries
+        .get(&DownloadId(id))
+        .map(|d| d.state)
+}
+
+/// The download records the host was given, by id.
+fn download_records(w: &World) -> Vec<(u64, bool)> {
+    w.host
+        .persisted
+        .iter()
+        .filter_map(|r| match r {
+            Record::Download { id, entry } => Some((id.0, entry.is_some())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn private_download_never_persisted() -> Res<()> {
+    let mut w = World::new()?;
+    let normal = w.open(json!({ "url": "https://a.example/" }))?;
+    let private: TabId = serde_json::from_value(w.ui("tab.newPrivate", json!({}))?["id"].clone())?;
+    let mut bench = Tab::new(TabId(0), Millis(0));
+    bench.origin = TabOrigin::Bench;
+    w.web_event(started(normal, 1, "normal.bin")?)?;
+    w.web_event(started(private, 2, "private-marker.bin")?)?;
+    // A tab the state does not know (closed, or a pending view's): taken as private.
+    w.web_event(started(TabId(99), 3, "ghost.bin")?)?;
+    for id in 1..=3 {
+        w.web_event(WebEvent::DownloadProgress {
+            id: DownloadId(id),
+            done: 5,
+            total: Some(10),
+        })?;
+    }
+    w.ui("download.pause", json!({ "id": 2 }))?;
+    w.ui("download.resume", json!({ "id": 2 }))?;
+    for id in 1..=3 {
+        w.web_event(WebEvent::DownloadFinished { id: DownloadId(id) })?;
+    }
+    // Only the normal tab's download was written: started, then finished. Never its progress.
+    assert_eq!(download_records(&w), [(1, true), (1, true)]);
+    let text = format!("{:?}", w.host.persisted);
+    assert!(
+        !text.contains("private-marker") && !text.contains("ghost"),
+        "{text}"
+    );
+    // The URL lost its credentials.
+    assert!(!text.contains("pw@"), "{text}");
+    assert_eq!(download_state(&w, 1), Some(DownloadState::Finished));
+    let _ = bench;
+    Ok(())
+}
+
+#[test]
+fn private_download_vanishes_after_finish() -> Res<()> {
+    let mut w = World::new()?;
+    let private: TabId = serde_json::from_value(w.ui("tab.newPrivate", json!({}))?["id"].clone())?;
+    w.web_event(started(private, 1, "a.bin")?)?;
+    w.web_event(started(private, 2, "b.bin")?)?;
+    w.web_event(started(private, 3, "c.bin")?)?;
+    let entry = &w.state().downloads.entries[&DownloadId(1)];
+    assert!(entry.private);
+    // A script on a real world does not see it; a test world's would.
+    let probe = w.script("window.probe", json!({}))?;
+    assert_eq!(probe["downloads"], json!([]));
+    // Paused, it is still listed.
+    w.ui("download.pause", json!({ "id": 1 }))?;
+    assert_eq!(download_state(&w, 1), Some(DownloadState::Paused));
+    // Finished, failed or cancelled: gone.
+    w.web_event(WebEvent::DownloadFinished { id: DownloadId(2) })?;
+    w.web_event(WebEvent::DownloadFailed {
+        id: DownloadId(3),
+        resumable: false,
+    })?;
+    w.ui("download.cancel", json!({ "id": 1 }))?;
+    assert!(w.state().downloads.entries.is_empty());
+    assert!(download_records(&w).is_empty());
+
+    // In a test world a script sees a private download while it runs.
+    let mut t = World::test_world()?;
+    let private: TabId = serde_json::from_value(t.ui("tab.newPrivate", json!({}))?["id"].clone())?;
+    t.web_event(started(private, 7, "p.bin")?)?;
+    let probe = t.script("window.probe", json!({}))?;
+    assert_eq!(
+        probe["downloads"],
+        json!([{ "id": 7, "name": "p.bin", "state": "running" }])
+    );
+    Ok(())
+}
+
+#[test]
+fn progress_only_watched_while_page_visible() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    w.web_event(started(a, 1, "a.bin")?)?;
+    assert!(w.web.watch_downloads.is_empty());
+    // The page comes on screen: watched. Opening it again (it is shown already): nothing new.
+    let page = open_page(&mut w, "downloads")?;
+    assert_eq!(w.web.watch_downloads, [true]);
+    open_page(&mut w, "downloads")?;
+    assert_eq!(w.web.watch_downloads, [true]);
+    w.web_event(WebEvent::DownloadProgress {
+        id: DownloadId(1),
+        done: 3,
+        total: Some(9),
+    })?;
+    // Another tab: not watched. Back: watched again. Closed: not.
+    w.ui("tab.select", json!({ "id": a.0 }))?;
+    assert_eq!(w.web.watch_downloads, [true, false]);
+    w.ui("tab.select", json!({ "id": page.0 }))?;
+    w.ui("tab.close", json!({ "id": page.0 }))?;
+    assert_eq!(w.web.watch_downloads, [true, false, true, false]);
+    // Another internal page is not the downloads page.
+    open_page(&mut w, "history")?;
+    assert_eq!(w.web.watch_downloads, [true, false, true, false]);
+    // The progress it was sent shows; the same values again change nothing.
+    let d = &w.state().downloads.entries[&DownloadId(1)];
+    assert_eq!((d.done, d.total), (3, Some(9)));
+    let before = w.state().downloads.clone();
+    w.web_event(WebEvent::DownloadProgress {
+        id: DownloadId(1),
+        done: 3,
+        total: Some(9),
+    })?;
+    assert_eq!(w.state().downloads, before);
+    Ok(())
+}
+
+#[test]
+fn pause_resume_cancel_states() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    w.web_event(started(a, 1, "a.bin")?)?;
+    let id = DownloadId(1);
+    // Resume or cancel what is not paused or live: refused.
+    assert_eq!(
+        code(w.ui("download.resume", json!({ "id": 1 })))?,
+        ErrorCode::Unavailable
+    );
+    assert_eq!(
+        code(w.ui("download.pause", json!({ "id": 9 })))?,
+        ErrorCode::NotFound
+    );
+    w.ui("download.pause", json!({ "id": 1 }))?;
+    assert_eq!(download_state(&w, 1), Some(DownloadState::Paused));
+    assert_eq!(
+        code(w.ui("download.pause", json!({ "id": 1 })))?,
+        ErrorCode::Unavailable
+    );
+    // The web engine kept resume data: its "failure" is the pause itself.
+    w.web_event(WebEvent::DownloadFailed {
+        id,
+        resumable: true,
+    })?;
+    assert_eq!(download_state(&w, 1), Some(DownloadState::Paused));
+    w.ui("download.resume", json!({ "id": 1 }))?;
+    assert_eq!(download_state(&w, 1), Some(DownloadState::Running));
+    // A network failure with resume data: resumable.
+    w.web_event(WebEvent::DownloadFailed {
+        id,
+        resumable: true,
+    })?;
+    assert_eq!(
+        download_state(&w, 1),
+        Some(DownloadState::Failed { resumable: true })
+    );
+    w.ui("download.resume", json!({ "id": 1 }))?;
+    // A pause that left no resume data: failed, not resumable.
+    w.ui("download.pause", json!({ "id": 1 }))?;
+    w.web_event(WebEvent::DownloadFailed {
+        id,
+        resumable: false,
+    })?;
+    assert_eq!(
+        download_state(&w, 1),
+        Some(DownloadState::Failed { resumable: false })
+    );
+    assert_eq!(
+        code(w.ui("download.resume", json!({ "id": 1 })))?,
+        ErrorCode::Unavailable
+    );
+    // Cancel: for good; the web engine's report of it changes nothing.
+    w.web_event(started(a, 2, "b.bin")?)?;
+    w.ui("download.cancel", json!({ "id": 2 }))?;
+    w.web_event(WebEvent::DownloadFailed {
+        id: DownloadId(2),
+        resumable: false,
+    })?;
+    w.web_event(WebEvent::DownloadFinished { id: DownloadId(2) })?;
+    assert_eq!(download_state(&w, 2), Some(DownloadState::Cancelled));
+    assert_eq!(
+        code(w.ui("download.cancel", json!({ "id": 2 })))?,
+        ErrorCode::Unavailable
+    );
+    assert_eq!(
+        w.web.download_effects,
+        [
+            Effect::PauseDownload { id },
+            Effect::ResumeDownload { id },
+            Effect::ResumeDownload { id },
+            Effect::PauseDownload { id },
+            Effect::CancelDownload { id: DownloadId(2) },
+        ]
+    );
+    // Reveal, remove (a live one is cancelled first), clear (never a live one).
+    w.ui("download.reveal", json!({ "id": 2 }))?;
+    assert_eq!(
+        w.web.applied.last(),
+        Some(&Effect::RevealInFinder {
+            path: "/Downloads/b.bin".to_owned()
+        })
+    );
+    w.web_event(started(a, 3, "c.bin")?)?;
+    w.web_event(started(a, 4, "d.bin")?)?;
+    w.ui("download.remove", json!({ "id": 3 }))?;
+    assert_eq!(
+        w.web.download_effects.last(),
+        Some(&Effect::CancelDownload { id: DownloadId(3) })
+    );
+    let cleared = w.ui("download.clear", json!({}))?;
+    assert_eq!(cleared, json!({ "removed": 2 }));
+    let left: Vec<u64> = w.state().downloads.entries.keys().map(|d| d.0).collect();
+    assert_eq!(left, [4]);
+    // Removals are written as removals.
+    let removed: Vec<u64> = download_records(&w)
+        .into_iter()
+        .filter(|(_, kept)| !kept)
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(removed, [3, 1, 2]);
+    Ok(())
+}
+
+#[test]
+fn download_start_for_test_is_test_world_only() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    let params = json!({ "id": a.0, "url": "https://files.example/x.bin" });
+    assert_eq!(
+        code(w.script("download.startForTest", params.clone()))?,
+        ErrorCode::Unavailable
+    );
+    assert!(w.web.download_effects.is_empty());
+    let mut t = World::test_world()?;
+    let a = t.open(json!({ "url": "https://a.example/" }))?;
+    let params = json!({ "id": a.0, "url": "https://files.example/x.bin" });
+    t.script("download.startForTest", params)?;
+    assert_eq!(
+        t.web.download_effects,
+        [Effect::StartDownload {
+            tab: a,
+            url: url("https://files.example/x.bin")?
+        }]
+    );
+    // Not from the window, and not for an internal page.
+    assert_eq!(
+        code(t.ui(
+            "download.startForTest",
+            json!({ "id": a.0, "url": "https://f.example/" })
+        ))?,
+        ErrorCode::SurfaceDenied
+    );
+    let page = open_page(&mut t, "downloads")?;
+    let params = json!({ "id": page.0, "url": "https://files.example/x.bin" });
+    assert_eq!(
+        code(t.script("download.startForTest", params))?,
+        ErrorCode::Unavailable
+    );
+    Ok(())
+}
+
+#[test]
+fn a_download_does_not_hold_up_its_tabs_load() -> Res<()> {
+    // The web engine ends a load that became a download (`LoadFinished`): the tab is not
+    // loading any more and `tab.wait` answers.
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    w.web_event(WebEvent::LoadFinished { tab: a })?;
+    w.ui(
+        "tab.navigate",
+        json!({ "id": a.0, "url": "https://files.example/x.bin" }),
+    )?;
+    assert!(w.tab(a)?.loading);
+    let reply = w.pending(
+        "tab.wait",
+        json!({ "id": a.0, "timeout_ms": 60_000 }),
+        Call::script(),
+    )?;
+    w.web_event(started(a, 1, "x.bin")?)?;
+    w.web_event(WebEvent::LoadFinished { tab: a })?;
+    assert_eq!(w.answers(reply), [&Ok(Value::Null)]);
+    assert!(!w.tab(a)?.loading);
+    assert_eq!(download_state(&w, 1), Some(DownloadState::Running));
     Ok(())
 }

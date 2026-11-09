@@ -7,6 +7,7 @@ use emblem_primitives::IdGen;
 
 use crate::Persistence;
 use crate::dialogs::{self, Dialog};
+use crate::downloads::{DownloadState, Downloads};
 use crate::events::Event;
 use crate::history::History;
 use crate::icons::{IconKey, Png};
@@ -46,6 +47,9 @@ pub struct BrowserState {
     /// (**Visit anyway**, `Event::CertBypassed`), each for private tabs (`true`) or for the others:
     /// a private tab's bypass never excuses a normal tab, nor the reverse. Never written (inv §5).
     pub cert_bypass: BTreeSet<(bool, String)>,
+    /// The downloads (F8): the store's rows (loaded at start, `Downloads::restored`) and those
+    /// started since. A private tab's is here only while it runs or is paused (R4).
+    pub downloads: Downloads,
 }
 
 impl Default for BrowserState {
@@ -62,6 +66,7 @@ impl Default for BrowserState {
             icons: BTreeMap::new(),
             icons_persisted: BTreeSet::new(),
             cert_bypass: BTreeSet::new(),
+            downloads: Downloads::default(),
         }
     }
 }
@@ -190,6 +195,43 @@ impl BrowserState {
             }
             Event::CertBypassed { private, site } => {
                 self.cert_bypass.insert((*private, site.clone()));
+            }
+            Event::DownloadStarted { id, entry, .. } => {
+                if !self.downloads.entries.contains_key(id) {
+                    self.downloads.entries.insert(*id, entry.clone());
+                    if e.persistence(self) == Persistence::Always {
+                        self.downloads.written.insert(*id);
+                    }
+                }
+            }
+            Event::DownloadProgress { id, done, total } => {
+                if let Some(d) = self.downloads.entries.get_mut(id)
+                    && d.state == DownloadState::Running
+                {
+                    d.done = *done;
+                    d.total = *total;
+                }
+            }
+            Event::DownloadChanged { id, state } => {
+                let gone = match self.downloads.entries.get_mut(id) {
+                    Some(d) => {
+                        d.state = *state;
+                        if *state == DownloadState::Finished
+                            && let Some(total) = d.total
+                        {
+                            d.done = total;
+                        }
+                        // R4: a private download is listed only while it is not over.
+                        d.private && !state.is_live()
+                    }
+                    None => false,
+                };
+                if gone {
+                    self.downloads.entries.remove(id);
+                }
+            }
+            Event::DownloadRemoved { id } => {
+                self.downloads.entries.remove(id);
             }
             Event::PressureChanged(pressure) => self.pressure = *pressure,
             Event::TabCrashReloaded(id) => {

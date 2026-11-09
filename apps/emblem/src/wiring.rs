@@ -11,9 +11,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use emblem_blueprint::Settings;
 use emblem_domain::shield::Rule;
-use emblem_domain::{ExternalUrl, History, IconKey, Png, SessionDoc};
+use emblem_domain::{DownloadEntry, ExternalUrl, History, IconKey, Png, SessionDoc};
 use emblem_engine::{Capabilities, Effect, EngineError, Host, WebEngine, WebError};
-use emblem_primitives::{Clock, Millis, ReplyId, SiteUrl, SurfaceId, World};
+use emblem_primitives::{Clock, DownloadId, Millis, ReplyId, SiteUrl, SurfaceId, World};
 use emblem_store::{Persisted, Record, Store, StoreError, Writer, WriterHandle};
 use emblem_web_wk::WkEngine;
 use futures::channel::mpsc::UnboundedSender;
@@ -68,12 +68,12 @@ pub enum RecordKind {
 }
 
 impl RecordKind {
-    /// The kind of `record`, if it is a whole document (`Visit` and `Icon` are not).
+    /// The kind of `record`, if it is a whole document (`Visit`, `Icon` and `Download` are not).
     pub fn of(record: &Record) -> Option<RecordKind> {
         match record {
             Record::Session(_) => Some(RecordKind::Session),
             Record::Settings(_) => Some(RecordKind::Settings),
-            Record::Visit { .. } | Record::Icon { .. } => None,
+            Record::Visit { .. } | Record::Icon { .. } | Record::Download { .. } => None,
         }
     }
 
@@ -205,10 +205,12 @@ pub struct Owed {
     /// `Effect::OpenExternal`: links for other apps, and whether the person said **Open**
     /// (`emblem_sys_mac::app::open_external`).
     pub externals: Vec<(ExternalUrl, bool)>,
+    /// `Effect::RevealInFinder`: files to show in the Finder (`emblem_sys_mac::reveal_in_finder`).
+    pub reveals: Vec<PathBuf>,
 }
 
-/// The `WebEngine` the engine runs: `Effect::Timer`, `Effect::FocusField`, `Effect::FetchIcon`
-/// and `Effect::OpenExternal` are the app's (they are kept for `app` to act on once `execute` returns), every other effect
+/// The `WebEngine` the engine runs: `Effect::Timer`, `Effect::FocusField`, `Effect::FetchIcon`,
+/// `Effect::OpenExternal` and `Effect::RevealInFinder` are the app's (they are kept for `app` to act on once `execute` returns), every other effect
 /// goes to the page side, `P` (WebKit in the app).
 pub struct AppWeb<P> {
     pub page: P,
@@ -260,6 +262,10 @@ impl<P: WebEngine> WebEngine for AppWeb<P> {
                 self.owed.externals.push((url.clone(), *confirmed));
                 Ok(None)
             }
+            Effect::RevealInFinder { path } => {
+                self.owed.reveals.push(PathBuf::from(path));
+                Ok(None)
+            }
             other => self.page.apply(other),
         }
     }
@@ -281,6 +287,8 @@ pub struct Profile {
     pub history: History,
     /// The site icons (`Store::load_icons`).
     pub icons: BTreeMap<IconKey, Png>,
+    /// The downloads list (`Store::load_downloads`).
+    pub downloads: BTreeMap<DownloadId, DownloadEntry>,
     /// The kinds whose load failed (a store error, not a record set aside): `AppHost` writes
     /// none of them this run.
     pub read_only: BTreeSet<RecordKind>,
@@ -296,6 +304,10 @@ pub trait ProfileReads {
         clock: &dyn Clock,
         history: &History,
     ) -> Result<BTreeMap<IconKey, Png>, StoreError>;
+    fn load_downloads(
+        &self,
+        clock: &dyn Clock,
+    ) -> Result<BTreeMap<DownloadId, DownloadEntry>, StoreError>;
 }
 
 impl ProfileReads for Store {
@@ -315,6 +327,12 @@ impl ProfileReads for Store {
     ) -> Result<BTreeMap<IconKey, Png>, StoreError> {
         Store::load_icons(self, clock, history)
     }
+    fn load_downloads(
+        &self,
+        clock: &dyn Clock,
+    ) -> Result<BTreeMap<DownloadId, DownloadEntry>, StoreError> {
+        Store::load_downloads(self, clock)
+    }
 }
 
 /// The settings, session, history and icons of a profile, and which of them must not be
@@ -325,6 +343,7 @@ pub struct Loaded {
     pub session: Option<SessionDoc>,
     pub history: History,
     pub icons: BTreeMap<IconKey, Png>,
+    pub downloads: BTreeMap<DownloadId, DownloadEntry>,
     pub read_only: BTreeSet<RecordKind>,
 }
 
@@ -353,11 +372,16 @@ pub fn load_parts(store: &impl ProfileReads, clock: &dyn Clock) -> Loaded {
         log(&format!("icons: {e}; starting without"));
         BTreeMap::new()
     });
+    let downloads = store.load_downloads(clock).unwrap_or_else(|e| {
+        log(&format!("downloads: {e}; starting with an empty list"));
+        BTreeMap::new()
+    });
     Loaded {
         settings,
         session,
         history,
         icons,
+        downloads,
         read_only,
     }
 }
@@ -399,6 +423,7 @@ pub fn open_profile(home: &Path, world: &World, clock: &dyn Clock) -> Result<Pro
         session,
         history,
         icons,
+        downloads,
         read_only,
     } = load_parts(&store, clock);
     Ok(Profile {
@@ -409,6 +434,7 @@ pub fn open_profile(home: &Path, world: &World, clock: &dyn Clock) -> Result<Pro
         session,
         history,
         icons,
+        downloads,
         read_only,
     })
 }
@@ -460,6 +486,16 @@ pub fn restore_params(session: Option<&SessionDoc>) -> Value {
     serde_json::json!({ "doc": doc })
 }
 
+/// Where downloads go (R9): `~/Downloads` in the real world; a test world's own
+/// `<profile>/Downloads`, so a test run never writes into the person's folder.
+pub fn downloads_dir(home: &Path, world: &World, profile_dir: &Path) -> PathBuf {
+    if world.is_test() {
+        profile_dir.join("Downloads")
+    } else {
+        home.join("Downloads")
+    }
+}
+
 /// Starts the writer over the profile's store.
 pub fn spawn_writer(store: Store) -> WriterHandle {
     Writer::spawn(store, WRITE_DEBOUNCE)
@@ -469,6 +505,29 @@ pub fn spawn_writer(store: Store) -> WriterHandle {
 mod tests {
     use super::*;
     use emblem_primitives::TabId;
+
+    #[test]
+    fn test_worlds_download_into_their_profile() {
+        let home = Path::new("/Users/me");
+        let profile = Path::new("/Users/me/Library/Application Support/Emblem (t1)");
+        let t1 = World::parse("t1").unwrap();
+        assert_eq!(downloads_dir(home, &t1, profile), profile.join("Downloads"));
+        assert_eq!(
+            downloads_dir(home, &World::Real, profile),
+            home.join("Downloads")
+        );
+    }
+
+    #[test]
+    fn app_web_keeps_reveals() {
+        let mut web = AppWeb::new(Page(Vec::new()));
+        let reveal = Effect::RevealInFinder {
+            path: "/d/x.bin".to_owned(),
+        };
+        assert_eq!(web.apply(&reveal), Ok(None));
+        assert!(web.page.0.is_empty());
+        assert_eq!(web.take_owed().reveals, [PathBuf::from("/d/x.bin")]);
+    }
 
     #[test]
     fn system_clock_reads_the_wall_clock() {
@@ -544,6 +603,7 @@ mod tests {
                     declared: vec![page],
                 }],
                 externals: vec![(mail, false)],
+                reveals: vec![],
             }
         );
         assert_eq!(web.take_owed(), Owed::default());
@@ -616,6 +676,12 @@ mod tests {
             history: &History,
         ) -> Result<BTreeMap<IconKey, Png>, StoreError> {
             self.0.load_icons(clock, history)
+        }
+        fn load_downloads(
+            &self,
+            clock: &dyn Clock,
+        ) -> Result<BTreeMap<DownloadId, DownloadEntry>, StoreError> {
+            self.0.load_downloads(clock)
         }
     }
 

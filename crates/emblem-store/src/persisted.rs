@@ -8,8 +8,10 @@
 //! the disk.
 
 use emblem_domain::history::Entry;
-use emblem_domain::{BrowserState, Event, History, IconKey, Persistence, Png, SessionDoc};
-use emblem_primitives::Millis;
+use emblem_domain::{
+    BrowserState, DownloadEntry, Event, History, IconKey, Persistence, Png, SessionDoc,
+};
+use emblem_primitives::{DownloadId, Millis};
 
 use emblem_blueprint::Settings;
 
@@ -30,6 +32,13 @@ pub enum Record {
     /// The icon of one site, fetched at `at`; a later record for the same `site` replaces an
     /// earlier one.
     Icon { site: IconKey, png: Png, at: Millis },
+    /// One download's row as the list holds it after the event; `entry: None` removes the row
+    /// (`download.remove`, `download.clear`). A later record for the same `id` replaces an
+    /// earlier one. Never made for a private or bench tab's download (R4).
+    Download {
+        id: DownloadId,
+        entry: Option<DownloadEntry>,
+    },
 }
 
 /// A value that may be written to disk. Only `Persisted::from_event` makes one.
@@ -82,6 +91,11 @@ impl Persisted<Record> {
     ///   `Settings`.
     /// - `IconStored` gives `Record::Icon`, from the event itself (only for a tab that may
     ///   persist: a bench tab's icon stays in memory, R4).
+    /// - `DownloadStarted` and `DownloadChanged` give `Record::Download` with the row as the list
+    ///   holds it now (`None` when the list does not have it: a late report about a removed
+    ///   row); `DownloadRemoved` gives `Record::Download {entry: None}`; `DownloadProgress` gives
+    ///   `None` (runtime only). Only for a download whose row may be written
+    ///   (`Downloads::written`, a tab that may persist, R4).
     /// - `TabLife` and `TabHold` give `None`: a session keeps neither (a restored tab is a
     ///   `Record` with no holds), so there is nothing to write. `PressureChanged`,
     ///   `TabCrashReloaded`, `TabLoading`, `PopupBlocked`, `PopupTaken`, `DialogQueued`,
@@ -112,7 +126,18 @@ impl Persisted<Record> {
                 png: png.clone(),
                 at: *at,
             },
-            Event::TabLife { .. }
+            Event::DownloadStarted { id, .. } | Event::DownloadChanged { id, .. } => {
+                Record::Download {
+                    id: *id,
+                    entry: Some(state.downloads.entries.get(id)?.clone()),
+                }
+            }
+            Event::DownloadRemoved { id } => Record::Download {
+                id: *id,
+                entry: None,
+            },
+            Event::DownloadProgress { .. }
+            | Event::TabLife { .. }
             | Event::TabHold { .. }
             | Event::PressureChanged(_)
             | Event::TabCrashReloaded(_)

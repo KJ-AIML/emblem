@@ -9,7 +9,9 @@
 //! | `webView:didFail(Provisional)Navigation:withError:`| `LoadFinished`, or nothing (below)   |
 //! | `_webView:navigation:didSameDocumentNavigation:`   | `LoadFinished` for a load we started |
 //! | `webViewWebContentProcessDidTerminate:`            | `ContentCrashed`                     |
-//! | `webView:decidePolicyForNavigationAction:decisionHandler:` | allow; a ⌘- or middle click on a link: cancel, `Opened {surface: None}`; a scheme for another app: cancel, `ExternalScheme` |
+//! | `webView:decidePolicyForNavigationAction:decisionHandler:` | allow; `shouldPerformDownload` (`<a download>`): `.download`; a ⌘- or middle click on a link: cancel, `Opened {surface: None}`; a scheme for another app: cancel, `ExternalScheme` |
+//! | `webView:decidePolicyForNavigationResponse:decisionHandler:` | a main-frame response the page cannot show, or `Content-Disposition: attachment`: `.download`; else allow |
+//! | `webView:navigation{Action,Response}:didBecomeDownload:` | the download is `download`'s (`DownloadStarted` when its file is chosen); a response's load ends there (`LoadFinished`, once) |
 //! | `webView:createWebViewWithConfiguration:…` (UI)    | with a gesture and room: a pending view (`popup`), `Opened {surface}`; else nil and `Opened {surface: None}`; a URL for another app: nil and `ExternalScheme` |
 //! | `webViewDidClose:` (UI, `window.close()`)          | `CloseRequested`; for a pending view: it is dropped (`Popups::close_by_page`) |
 //! | `webView:runJavaScript{Alert,Confirm,TextInput}Panel…` (UI) | `Dialog` (`Alert`, `Confirm`, `Prompt`): the handler is kept (`dialog::Desk`), the delegate returns at once |
@@ -70,14 +72,15 @@ use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send};
 use objc2_app_kit::{NSEventModifierFlags, NSView};
 use objc2_foundation::{
-    NSDictionary, NSError, NSInteger, NSKeyValueObservingOptions,
+    NSDictionary, NSError, NSHTTPURLResponse, NSInteger, NSKeyValueObservingOptions,
     NSObjectNSKeyValueObserverRegistration, NSString, NSURLAuthenticationChallenge,
     NSURLAuthenticationMethodHTTPBasic, NSURLAuthenticationMethodHTTPDigest, NSURLCredential,
     NSURLErrorCancelled, NSURLErrorDomain, NSURLSessionAuthChallengeDisposition,
 };
 use objc2_web_kit::{
-    WKFrameInfo, WKNavigation, WKNavigationAction, WKNavigationActionPolicy, WKNavigationDelegate,
-    WKNavigationType, WKUIDelegate, WKWebView, WKWebViewConfiguration, WKWindowFeatures,
+    WKDownload, WKFrameInfo, WKNavigation, WKNavigationAction, WKNavigationActionPolicy,
+    WKNavigationDelegate, WKNavigationResponse, WKNavigationResponsePolicy, WKNavigationType,
+    WKUIDelegate, WKWebView, WKWebViewConfiguration, WKWindowFeatures,
 };
 
 use crate::dialog::{Desk, Handler, Once};
@@ -166,6 +169,29 @@ impl Drop for Decide {
     fn drop(&mut self) {
         wk::guard(|| self.answer(WKNavigationActionPolicy::Allow));
     }
+}
+
+/// WebKit's decision handler for one navigation response: answered once, `Allow` on drop.
+struct DecideResponse(Option<RcBlock<dyn Fn(WKNavigationResponsePolicy)>>);
+
+impl DecideResponse {
+    fn answer(&mut self, policy: WKNavigationResponsePolicy) {
+        if let Some(handler) = self.0.take() {
+            handler.call((policy,));
+        }
+    }
+}
+
+impl Drop for DecideResponse {
+    fn drop(&mut self) {
+        wk::guard(|| self.answer(WKNavigationResponsePolicy::Allow));
+    }
+}
+
+/// Is a main-frame response a download? One the page cannot show, or one that asks to be saved
+/// (`Content-Disposition: attachment`).
+pub(crate) fn response_is_download(main_frame: bool, can_show: bool, attachment: bool) -> bool {
+    main_frame && (!can_show || attachment)
 }
 
 /// The key path observed for titles.
@@ -274,6 +300,20 @@ impl<N: PartialEq> Loads<N> {
         ours
     }
 
+    /// The main frame's response became a download: the load in flight is over now, and WebKit's
+    /// later report of that navigation (a failed provisional load) sends nothing (`dead`). Is
+    /// there a load to end?
+    pub(crate) fn became_download(&mut self) -> bool {
+        self.main = None;
+        match self.latest.take() {
+            Some((nav, _)) => {
+                self.dead.push(nav);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// The content process died: the load in flight is over.
     pub(crate) fn crashed(&mut self) {
         self.main = None;
@@ -367,6 +407,8 @@ pub(crate) struct Ivars {
     /// A private tab's view (its own data store): its certificate bypasses are its own
     /// (`Desk::bypassed`).
     private: bool,
+    /// Where a navigation that becomes a download goes (`download`).
+    downloads: Weak<crate::download::Downloads>,
 }
 
 define_class!(
@@ -397,6 +439,68 @@ define_class!(
             wk::guard(|| {
                 let policy = self.policy(action);
                 decide.answer(policy);
+            });
+        }
+
+        // SAFETY: `- webView:decidePolicyForNavigationResponse:decisionHandler:`.
+        #[unsafe(method(webView:decidePolicyForNavigationResponse:decisionHandler:))]
+        fn decide_response(
+            &self,
+            _web: &WKWebView,
+            response: &WKNavigationResponse,
+            handler: &block2::DynBlock<dyn Fn(WKNavigationResponsePolicy)>,
+        ) {
+            let mut decide = DecideResponse(Some(handler.copy()));
+            wk::guard(|| {
+                // SAFETY: property reads of a live navigation response on the main thread.
+                let (main, can_show, answer) = unsafe {
+                    (response.isForMainFrame(), response.canShowMIMEType(), response.response())
+                };
+                let disposition = answer
+                    .downcast_ref::<NSHTTPURLResponse>()
+                    .and_then(|h| h.valueForHTTPHeaderField(&NSString::from_str("Content-Disposition")))
+                    .map(|d| d.to_string());
+                let attachment = crate::download::is_attachment(disposition.as_deref());
+                let policy = if response_is_download(main, can_show, attachment) {
+                    WKNavigationResponsePolicy::Download
+                } else {
+                    WKNavigationResponsePolicy::Allow
+                };
+                decide.answer(policy);
+            });
+        }
+
+        // SAFETY: `- webView:navigationAction:didBecomeDownload:`.
+        #[unsafe(method(webView:navigationAction:didBecomeDownload:))]
+        fn action_became_download(
+            &self,
+            _web: &WKWebView,
+            _action: &WKNavigationAction,
+            download: &WKDownload,
+        ) {
+            // A click on `<a download>`: the page's own load (if one is in flight) goes on.
+            wk::guard(|| self.adopt_download(download));
+        }
+
+        // SAFETY: `- webView:navigationResponse:didBecomeDownload:`.
+        #[unsafe(method(webView:navigationResponse:didBecomeDownload:))]
+        fn response_became_download(
+            &self,
+            _web: &WKWebView,
+            _response: &WKNavigationResponse,
+            download: &WKDownload,
+        ) {
+            wk::guard(|| {
+                self.adopt_download(download);
+                // The main frame's load became the download: it ends here, once (`Loads`).
+                let ended = self
+                    .ivars()
+                    .loads
+                    .try_borrow_mut()
+                    .is_ok_and(|mut loads| loads.became_download());
+                if ended {
+                    self.load_over();
+                }
             });
         }
 
@@ -677,6 +781,7 @@ impl Delegate {
             events,
             popups,
             desk,
+            downloads,
         } = links;
         let this = Self::alloc(mtm).set_ivars(Ivars {
             tab: Cell::new(tab),
@@ -693,6 +798,7 @@ impl Delegate {
             crashed: Cell::new(false),
             icons: !private,
             private,
+            downloads,
         });
         // SAFETY: NSObject's `init` on a freshly allocated Delegate whose ivars are set.
         unsafe { msg_send![super(this), init] }
@@ -954,6 +1060,13 @@ impl Delegate {
         }
     }
 
+    /// `download` is ours now (`download::Downloads::adopt`), under this view's tab.
+    fn adopt_download(&self, download: &WKDownload) {
+        if let Some(downloads) = self.ivars().downloads.upgrade() {
+            downloads.adopt(download, self.tab_or_held());
+        }
+    }
+
     /// The person clicked or pressed a key on the page now (`gesture`, or `GestureForTest`).
     pub(crate) fn mark_gesture(&self) {
         self.ivars().ledger.mark(Instant::now());
@@ -1013,6 +1126,11 @@ impl Delegate {
             .map(|(s, _)| s.to_ascii_lowercase())
             .unwrap_or_default();
         match classify(&scheme) {
+            // `<a download>`, or a click that asks for one: a download, not a navigation.
+            // SAFETY: a property read of a live navigation action on the main thread.
+            Scheme::Web if unsafe { action.shouldPerformDownload() } => {
+                WKNavigationActionPolicy::Download
+            }
             Scheme::Web => match self.new_tab_click(action) {
                 Some(background) => {
                     if let Some(opener) = self.tab() {
@@ -1183,6 +1301,32 @@ mod tests {
             l.ended(Some(1), false),
             "an unknown late report still reports (no latest)"
         );
+    }
+
+    #[test]
+    fn a_load_that_becomes_a_download_ends_once() {
+        let mut l = Loads::default();
+        l.requested(1);
+        l.started(Some(1));
+        l.main_target(Some("a.test:80".to_owned()));
+        // The response became a download: the load ends now, once.
+        assert!(l.became_download());
+        assert!(!l.asks_about("a.test:80"));
+        // WebKit's later report of that navigation sends nothing.
+        assert!(!l.ended(Some(1), false));
+        // Nothing in flight: nothing to end.
+        assert!(!l.became_download());
+        // The next load ends as usual.
+        l.requested(2);
+        assert!(l.ended(Some(2), false));
+    }
+
+    #[test]
+    fn only_a_main_frame_response_becomes_a_download() {
+        assert!(response_is_download(true, false, false));
+        assert!(response_is_download(true, true, true));
+        assert!(!response_is_download(true, true, false));
+        assert!(!response_is_download(false, false, true));
     }
 
     #[test]

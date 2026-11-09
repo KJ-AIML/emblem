@@ -6,7 +6,9 @@
 //!   through `Browser::web_event`;
 //! - hands the icon fetches the engine asked for to the network bridge (`net::NetBridge`, R2),
 //!   whose `IconFetched` comes back through the same queue as WebKit's events;
-//! - hands the links for other apps (`mailto:`, `tel:`) to macOS (`open_external`);
+//! - hands the links for other apps (`mailto:`, `tel:`) to macOS (`open_external`), and the files
+//!   to show to the Finder (`reveal`);
+//! - shows the downloads on the Dock tile (`emblem_sys_mac::Dock`), from the state;
 //! - tells the window to focus the field when `field.focus` asked (`BrowserEvent::FocusField`);
 //! - notifies its observers, so the window redraws from `engine.snapshot()`.
 //!
@@ -65,6 +67,8 @@ pub struct Browser {
     pressure: Option<PressureSubscription>,
     /// The script socket, when R9 let it open; its file is removed on quit.
     script: Option<script::Server>,
+    /// The Dock tile: a badge and a bar while downloads run, redrawn from the state only.
+    dock: emblem_sys_mac::Dock,
     /// The writer is shut down once (on quit), and the app quits once.
     quitting: Rc<Cell<bool>>,
 }
@@ -106,6 +110,7 @@ impl Browser {
             net,
             pressure: None,
             script: None,
+            dock: emblem_sys_mac::Dock::default(),
             quitting: Rc::new(Cell::new(false)),
         }
     }
@@ -191,6 +196,12 @@ impl Browser {
         for (url, confirmed) in owed.externals {
             open_external(&url, confirmed, self.engine.snapshot().world_is_test);
         }
+        for path in owed.reveals {
+            reveal(&path, self.engine.snapshot().world_is_test);
+        }
+        // The Dock follows the downloads list (no timer: only after a call or an event).
+        let downloads = &self.engine.snapshot().downloads;
+        self.dock.show(downloads.running(), downloads.progress());
         if owed.focus_field {
             cx.emit(BrowserEvent::FocusField);
         }
@@ -289,6 +300,19 @@ fn open_external(url: &emblem_domain::ExternalUrl, confirmed: bool, world_is_tes
         ));
     } else if !emblem_sys_mac::app::open_external(url, confirmed) {
         log(&format!("open external: no app took {}", url.scheme()));
+    }
+}
+
+/// `Effect::RevealInFinder`: the Finder shows the file. A test world only logs it
+/// (`[decided-by-agent]`, as for `open_external`): a test run never brings the Finder up (R9).
+fn reveal(path: &std::path::Path, world_is_test: bool) {
+    if world_is_test {
+        log(&format!(
+            "reveal in Finder (test world, not shown): {}",
+            path.display()
+        ));
+    } else if !emblem_sys_mac::reveal_in_finder(path) {
+        log(&format!("reveal in Finder: cannot show {}", path.display()));
     }
 }
 

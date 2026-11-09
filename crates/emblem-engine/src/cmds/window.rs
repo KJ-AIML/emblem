@@ -3,7 +3,7 @@
 
 use emblem_blueprint::TabsPosition;
 use emblem_domain::{BrowserState, Event, IconKey, Life};
-use emblem_primitives::{DisabledReason, ErrorCode, TabId};
+use emblem_primitives::{DisabledReason, DownloadId, ErrorCode, TabId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -100,6 +100,16 @@ pub(crate) struct ProbeTab {
     pub dialogs: Vec<&'static str>,
 }
 
+/// One download as a script sees it: not where it came from, nor where it is.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub(crate) struct ProbeDownload {
+    pub id: DownloadId,
+    /// The file's name.
+    pub name: String,
+    /// `running`, `paused`, `finished`, `failed`, `cancelled`.
+    pub state: &'static str,
+}
+
 /// What `window.probe` answers.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub(crate) struct Probe {
@@ -107,10 +117,14 @@ pub(crate) struct Probe {
     pub tabs: Vec<ProbeTab>,
     /// `null` when nothing is selected, or the selected tab is not shown.
     pub selected: Option<TabId>,
+    /// The downloads list, newest first. A private tab's download is left out unless the world
+    /// is a test world (R4).
+    pub downloads: Vec<ProbeDownload>,
 }
 
-/// `window.probe {}`, SCRIPT, a query: the tabs, in order, and which one is selected. R4: a
-/// private tab is left out (and is not named as the selection) unless the world is a test world.
+/// `window.probe {}`, SCRIPT, a query: the tabs, in order, which one is selected, and the
+/// downloads (`{id, name, state}`). R4: a private tab is left out (and is not named as the
+/// selection), and so is its download, unless the world is a test world.
 pub(crate) struct WindowProbe;
 
 impl Command for WindowProbe {
@@ -154,7 +168,22 @@ impl Command for WindowProbe {
             .selected_tab()
             .filter(|t| shown(t.private))
             .map(|t| t.id);
-        Ok(Outcome::Ready(Probe { tabs, selected }))
+        let downloads = st
+            .downloads
+            .newest_first()
+            .into_iter()
+            .filter(|(_, d)| shown(d.private))
+            .map(|(id, d)| ProbeDownload {
+                id,
+                name: d.name.clone(),
+                state: d.state.name(),
+            })
+            .collect();
+        Ok(Outcome::Ready(Probe {
+            tabs,
+            selected,
+            downloads,
+        }))
     }
 }
 

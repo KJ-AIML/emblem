@@ -29,6 +29,9 @@
 //!    `RestoreView` of the selected tab that the web engine refuses is followed by a
 //!    `CreateView` of its URL, so the tab on screen loads fresh instead of staying asleep.
 //!
+//! 10. when the call changed whether the downloads page is the selected tab, one
+//!     `Effect::WatchDownloads {on}` (progress is read only while it is on screen).
+//!
 //! What `run` collected (events, effects, pendings, the advanced id generator) is applied only
 //! after it returned `Ok`: on an error or a panic all of it is dropped, so a failed command
 //! consumes no ids either.
@@ -69,6 +72,17 @@ const WEB_EVENT_COMMAND: &str = "tab.webEvent";
 /// fails, so the backstop cannot hide a regression.
 pub const INTERNAL_PAGE_REFUSED: &str = "refused: an internal page has no web view";
 
+/// Is the selected tab the downloads page?
+fn downloads_page_shown(state: &BrowserState) -> bool {
+    state.strip.selected_tab().is_some_and(|t| {
+        t.life == Life::Internal
+            && t.url
+                .as_ref()
+                .and_then(emblem_domain::InternalPage::from_url)
+                == Some(emblem_domain::InternalPage::Downloads)
+    })
+}
+
 /// The registry, the state and the replies still owed. See the module docs for what `execute`
 /// does.
 pub struct Engine {
@@ -80,6 +94,8 @@ pub struct Engine {
     waits: BTreeMap<ReplyId, Wait>,
     /// What the web engine refused during the latest `execute`.
     effect_errors: Vec<EngineError>,
+    /// The last `Effect::WatchDownloads` sent: is the downloads page on screen?
+    watching_downloads: bool,
 }
 
 impl Engine {
@@ -92,6 +108,7 @@ impl Engine {
             clock,
             waits: BTreeMap::new(),
             effect_errors: Vec::new(),
+            watching_downloads: false,
         }
     }
 
@@ -267,6 +284,17 @@ impl Engine {
         for effect in &effects {
             self.run_effect(effect, web, host);
         }
+        self.watch_downloads(web, host);
+    }
+
+    /// Sends `Effect::WatchDownloads` when the downloads page came on screen (it is the selected
+    /// tab) or left it, since the last one: progress is read only while it is shown.
+    fn watch_downloads(&mut self, web: &mut dyn WebEngine, host: &mut dyn Host) {
+        let on = downloads_page_shown(&self.state);
+        if on != self.watching_downloads {
+            self.watching_downloads = on;
+            self.run_effect(&Effect::WatchDownloads { on }, web, host);
+        }
     }
 
     /// The state changes first, then the store hears of it: the record is built from the state
@@ -368,6 +396,7 @@ impl Engine {
             | Effect::Forward { tab }
             | Effect::Eval { tab, .. }
             | Effect::Screenshot { tab, .. }
+            | Effect::StartDownload { tab, .. }
             | Effect::KillContentForTest { tab } => (*tab, None),
             _ => return None,
         };
@@ -558,6 +587,10 @@ impl Engine {
             | WebEvent::Opened { .. }
             | WebEvent::ExternalScheme { .. }
             | WebEvent::CloseRequested { .. }
+            | WebEvent::DownloadStarted { .. }
+            | WebEvent::DownloadProgress { .. }
+            | WebEvent::DownloadFinished { .. }
+            | WebEvent::DownloadFailed { .. }
             | WebEvent::Dialog { .. } => {}
         }
     }

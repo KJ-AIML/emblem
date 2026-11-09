@@ -14,8 +14,10 @@ use std::hash::{BuildHasher, Hasher};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use emblem_domain::{BrowserState, Event, Hold, IconKey, Life, Tab, TabOrigin};
-use emblem_primitives::{Millis, SiteUrl, SurfaceId, TabId};
+use emblem_domain::{
+    BrowserState, DownloadEntry, DownloadState, Event, Hold, IconKey, Life, Tab, TabOrigin,
+};
+use emblem_primitives::{DownloadId, Millis, SiteUrl, SurfaceId, TabId};
 use emblem_store::{Persisted, Record, Store, Writer, WriterHandle, WriterStats};
 use emblem_testkit::{FakeClock, png_1x1};
 
@@ -42,6 +44,7 @@ fn on_disk_text(record: &Persisted<Record>) -> Res<String> {
         Record::Icon { site, png, at } => {
             format!("{} {} {}", site.as_str(), serde_json::to_string(png)?, at.0)
         }
+        Record::Download { id, entry } => format!("{} {}", id.0, serde_json::to_string(entry)?),
     })
 }
 
@@ -268,6 +271,50 @@ fn private_urls_never_on_disk() -> Res<()> {
             at: Millis(145),
         })?;
     }
+    // Each of the three downloads a file, named after its site (the private one with the private
+    // download marker): it starts, makes progress and finishes. Only the normal one's row may be
+    // written (R4).
+    for (tab, page, private) in [
+        (1, &normal_url, false),
+        (2, &private_url, true),
+        (4, &bench_url, false),
+    ] {
+        let file = format!("{page}file.bin");
+        let name = format!("{}-dl.bin", url(page)?.host_str().unwrap_or("x"));
+        let download = DownloadId(tab);
+        engine.emit(Event::DownloadStarted {
+            tab: TabId(tab),
+            id: download,
+            entry: DownloadEntry {
+                name: name.clone(),
+                from: Some(url(&file)?),
+                path: format!("/Downloads/{name}"),
+                at: Millis(146),
+                state: DownloadState::Running,
+                done: 0,
+                total: Some(10),
+                private,
+            },
+        })?;
+        engine.emit(Event::DownloadProgress {
+            id: download,
+            done: 5,
+            total: Some(10),
+        })?;
+        engine.emit(Event::DownloadChanged {
+            id: download,
+            state: DownloadState::Paused,
+        })?;
+        engine.emit(Event::DownloadChanged {
+            id: download,
+            state: DownloadState::Finished,
+        })?;
+        engine.tick()?;
+    }
+    // The private download left the list when it finished; the bench one stays in memory.
+    assert!(!engine.state.downloads.entries.contains_key(&DownloadId(2)));
+    assert!(engine.state.downloads.entries.contains_key(&DownloadId(4)));
+
     // The private and the bench tabs go on living: navigated, selected, pinned, moved, held and
     // closed. All of it is `Never`; the sessions written around it must not mention them.
     engine.live(2, &format!("{private_url}after"), &private_title, 150)?;
@@ -306,6 +353,9 @@ fn private_urls_never_on_disk() -> Res<()> {
     let icons = store.load_icons(&FakeClock::new(0), &history)?;
     let sites: Vec<&str> = icons.keys().map(IconKey::as_str).collect();
     assert_eq!(sites, [format!("https://normal-marker-{id}.test:443")]);
+    let downloads = store.load_downloads(&FakeClock::new(0))?;
+    let names: Vec<&str> = downloads.values().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, [format!("normal-marker-{id}.test-dl.bin")]);
     drop(store);
 
     // ...and the files hold no byte of the private ones. Every file, the redb file included.

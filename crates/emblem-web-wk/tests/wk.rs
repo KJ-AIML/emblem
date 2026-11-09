@@ -25,8 +25,8 @@ use block2::RcBlock;
 use emblem_domain::shield::{self, RuleSet};
 use emblem_domain::{DialogAnswer, DialogKind, Secret};
 use emblem_engine::{Effect, WebEngine, WebEvent};
-use emblem_primitives::{DialogId, ReplyId, SiteUrl, SurfaceId, TabId, World};
-use emblem_web_wk::{WkEngine, config, wk};
+use emblem_primitives::{DialogId, DownloadId, ReplyId, SiteUrl, SurfaceId, TabId, World};
+use emblem_web_wk::{DownloadSetup, WkEngine, config, wk};
 use objc2::rc::Retained;
 use objc2::{MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
@@ -69,6 +69,9 @@ const TESTS: &[&str] = &[
     "one_popup_per_gesture",
     "window_open_mailto_is_external",
     "popup_window_close_closes_tab",
+    "download_fixture_file_lands_in_dir",
+    "navigation_that_becomes_download_ends_its_load",
+    "download_progress_pause_resume",
 ];
 
 const WORLD: &str = "wk-test";
@@ -101,6 +104,7 @@ fn answer(mut stream: TcpStream) {
         return;
     }
     let mut authorization = None;
+    let mut range: Option<usize> = None;
     loop {
         let mut line = String::new();
         match reader.read_line(&mut line) {
@@ -112,10 +116,24 @@ fn answer(mut stream: TcpStream) {
                 {
                     authorization = Some(value.trim().to_owned());
                 }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("range")
+                {
+                    range = value
+                        .trim()
+                        .strip_prefix("bytes=")
+                        .and_then(|r| r.trim_end_matches('-').parse().ok());
+                }
             }
         }
     }
     let path = first.split(' ').nth(1).unwrap_or("/").to_owned();
+    if path.starts_with("/attach") {
+        return reply_attachment(&mut stream);
+    }
+    if path.starts_with("/slow-file") {
+        return reply_slow_file(&mut stream, range.unwrap_or(0));
+    }
     if path.starts_with("/sandboxed") {
         return reply(&mut stream, &framed_prompt("allow-scripts allow-modals"));
     }
@@ -183,6 +201,56 @@ fn reply_401(stream: &mut TcpStream) {
          Cache-Control: no-store\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
+}
+
+/// The bytes of the fixture file `/attach…` serves.
+const ATTACHMENT: &[u8] = b"emblem fixture download\n";
+
+/// `/attach…`: a file the page cannot show, saved under a name a hostile server chose.
+fn reply_attachment(stream: &mut TcpStream) {
+    let _ = write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\
+         Content-Disposition: attachment; filename=\"../../x.bin\"\r\n\
+         Content-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        ATTACHMENT.len()
+    );
+    let _ = stream.write_all(ATTACHMENT);
+}
+
+/// The size of `/slow-file`, sent in `SLOW_CHUNK`s 100 ms apart (about 4 s whole).
+const SLOW_SIZE: usize = 40 * SLOW_CHUNK;
+const SLOW_CHUNK: usize = 16 * 1024;
+
+/// `/slow-file`: a download that takes a while, with ranges (so it can resume from `from`).
+fn reply_slow_file(stream: &mut TcpStream, from: usize) {
+    let from = from.min(SLOW_SIZE);
+    let status = if from > 0 {
+        format!(
+            "206 Partial Content\r\nContent-Range: bytes {from}-{}/{SLOW_SIZE}",
+            SLOW_SIZE - 1
+        )
+    } else {
+        "200 OK".to_owned()
+    };
+    let _ = write!(
+        stream,
+        "HTTP/1.1 {status}\r\nContent-Type: application/octet-stream\r\n\
+         Content-Disposition: attachment; filename=\"slow.bin\"\r\nAccept-Ranges: bytes\r\n\
+         ETag: \"emblem-slow-1\"\r\nLast-Modified: Mon, 02 Nov 2026 10:00:00 GMT\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n",
+        SLOW_SIZE - from
+    );
+    let chunk = vec![b'z'; SLOW_CHUNK];
+    let mut sent = from;
+    while sent < SLOW_SIZE {
+        let n = SLOW_CHUNK.min(SLOW_SIZE - sent);
+        if stream.write_all(&chunk[..n]).is_err() {
+            return;
+        }
+        sent += n;
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 fn reply(stream: &mut TcpStream, body: &str) {
@@ -299,7 +367,17 @@ impl H {
         let sink = Box::new(move |e| {
             let _gone = tx.send(e);
         });
-        let engine = match WkEngine::new(&world, dir.clone(), Some("26.1".to_owned()), sink) {
+        let downloads = DownloadSetup {
+            dir: dir.join("Downloads"),
+            first_id: DownloadId(1),
+        };
+        let engine = match WkEngine::new(
+            &world,
+            dir.clone(),
+            Some("26.1".to_owned()),
+            sink,
+            downloads,
+        ) {
             Ok(e) => e,
             Err(e) => {
                 r.check("WkEngine::new", false, e);
@@ -707,7 +785,17 @@ fn rules_compile_once_then_cache_hit(mtm: MainThreadMarker, port: u16, r: &mut R
         let sink = Box::new(move |e| {
             let _gone = tx.send(e);
         });
-        WkEngine::new(&w, profile.clone(), None, sink).ok()
+        WkEngine::new(
+            &w,
+            profile.clone(),
+            None,
+            sink,
+            DownloadSetup {
+                dir: profile.join("Downloads"),
+                first_id: DownloadId(1),
+            },
+        )
+        .ok()
     });
     let Some(mut second) = second else {
         r.check("second engine", false, "");
@@ -2286,11 +2374,232 @@ fn run(name: &str, mtm: MainThreadMarker, port: u16, r: &mut Report) {
         "page_cannot_post_to_gesture_handler" => page_cannot_post_to_gesture_handler(mtm, port, r),
         "private_popup_shares_opener_store" => private_popup_shares_opener_store(mtm, port, r),
         "popup_flood_bounded" => popup_flood_bounded(mtm, port, r),
+        "download_fixture_file_lands_in_dir" => download_fixture_file_lands_in_dir(mtm, port, r),
+        "navigation_that_becomes_download_ends_its_load" => {
+            navigation_that_becomes_download_ends_its_load(mtm, port, r)
+        }
+        "download_progress_pause_resume" => download_progress_pause_resume(mtm, port, r),
         "one_popup_per_gesture" => one_popup_per_gesture(mtm, port, r),
         "window_open_mailto_is_external" => window_open_mailto_is_external(mtm, port, r),
         "popup_window_close_closes_tab" => popup_window_close_closes_tab(mtm, port, r),
         _ => r.check(name, false, "unknown test"),
     }
+}
+
+// ---- downloads (P3 Task 5) ---------------------------------------------------------------------
+
+fn started_id(e: &WebEvent) -> Option<DownloadId> {
+    match e {
+        WebEvent::DownloadStarted { id, .. } => Some(*id),
+        _ => None,
+    }
+}
+
+fn download_fixture_file_lands_in_dir(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    let downloads = h.dir.join("Downloads");
+    h.open(T1, "/page", false);
+    // A navigation to the attachment: the server says `filename="../../x.bin"`.
+    let url = h.url("/attach");
+    let nav = h.apply(Effect::Navigate { tab: T1, url });
+    r.check("navigate accepted", nav.is_ok(), format!("{nav:?}"));
+    let first = h.wait(5000, |e| started_id(e).is_some());
+    let path_ok = matches!(&first, Some(WebEvent::DownloadStarted { tab, name, path, .. })
+        if *tab == T1 && name == "x.bin" && *path == downloads.join("x.bin").to_string_lossy());
+    r.check(
+        "the first lands as x.bin in the test downloads dir",
+        path_ok,
+        format!("{first:?}"),
+    );
+    let id1 = first.as_ref().and_then(started_id);
+    let done1 = h.wait(5000, |e| {
+        id1.is_some_and(|id| *e == WebEvent::DownloadFinished { id })
+    });
+    r.check("the first finishes", done1.is_some(), format!("{done1:?}"));
+    let bytes = std::fs::read(downloads.join("x.bin"));
+    r.check(
+        "x.bin holds the fixture's bytes",
+        bytes.as_deref().ok() == Some(ATTACHMENT),
+        format!("{:?}", bytes.map(|b| b.len())),
+    );
+    // Nothing was written outside the folder the name pointed at.
+    for outside in [h.dir.join("x.bin"), h.dir.join("..").join("x.bin")] {
+        r.check(
+            "nothing outside the downloads dir",
+            !outside.exists(),
+            outside.display(),
+        );
+    }
+    // The same name again (a download the engine starts): x (2).bin, x.bin untouched.
+    h.apply(Effect::WatchDownloads { on: true }).ok();
+    let url = h.url("/attach");
+    let start = h.apply(Effect::StartDownload { tab: T1, url });
+    r.check(
+        "startDownload accepted",
+        start.is_ok(),
+        format!("{start:?}"),
+    );
+    let second = h.wait(5000, |e| started_id(e).is_some());
+    let second_ok =
+        matches!(&second, Some(WebEvent::DownloadStarted { name, .. }) if name == "x (2).bin");
+    r.check(
+        "the second lands as x (2).bin",
+        second_ok,
+        format!("{second:?}"),
+    );
+    let id2 = second.as_ref().and_then(started_id);
+    r.check(
+        "a new id",
+        id2.is_some() && id2 != id1,
+        format!("{id1:?} {id2:?}"),
+    );
+    let done2 = h.wait(5000, |e| {
+        id2.is_some_and(|id| *e == WebEvent::DownloadFinished { id })
+    });
+    r.check("the second finishes", done2.is_some(), format!("{done2:?}"));
+    r.check(
+        "both files are there",
+        downloads.join("x.bin").exists() && downloads.join("x (2).bin").exists(),
+        downloads.display(),
+    );
+    // no_timer_when_idle: watched, but nothing runs: no timer, and none fires.
+    h.spin(200);
+    let polls = h.engine.download_polls();
+    h.spin(1500);
+    r.check(
+        "no progress timer once every download is over",
+        !h.engine.download_polling() && h.engine.download_polls() == polls,
+        format!(
+            "polling {} polls {polls} -> {}",
+            h.engine.download_polling(),
+            h.engine.download_polls()
+        ),
+    );
+}
+
+fn navigation_that_becomes_download_ends_its_load(
+    mtm: MainThreadMarker,
+    port: u16,
+    r: &mut Report,
+) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    h.open(T1, "/page", false);
+    h.seen.clear();
+    let url = h.url("/attach");
+    let nav = h.apply(Effect::Navigate { tab: T1, url });
+    r.check("navigate accepted", nav.is_ok(), format!("{nav:?}"));
+    let ended = h.wait(5000, |e| *e == WebEvent::LoadFinished { tab: T1 });
+    r.check(
+        "the load that became a download ends",
+        ended.is_some(),
+        format!("{ended:?}"),
+    );
+    h.spin(1500);
+    let again = h.count(|e| *e == WebEvent::LoadFinished { tab: T1 });
+    r.check(
+        "and ends once",
+        again == 0,
+        format!("{again} more LoadFinished"),
+    );
+    let started = h.count(|e| started_id(e).is_some());
+    r.check("it is a download", started == 1, format!("{:?}", h.seen));
+    let committed = h.count(|e| matches!(e, WebEvent::Committed { .. }));
+    r.check(
+        "the tab stays on its page (no commit)",
+        committed == 0,
+        format!("{:?}", h.seen),
+    );
+    // The page is still there and loads again.
+    let url = h.url("/after");
+    h.apply(Effect::Navigate { tab: T1, url }).ok();
+    let next = h.wait(5000, |e| *e == WebEvent::LoadFinished { tab: T1 });
+    r.check(
+        "the next load ends as usual",
+        next.is_some(),
+        format!("{next:?}"),
+    );
+}
+
+fn download_progress_pause_resume(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    h.open(T1, "/page", false);
+    r.check(
+        "no timer before anything runs",
+        !h.engine.download_polling(),
+        "idle",
+    );
+    let url = h.url("/slow-file");
+    h.apply(Effect::StartDownload { tab: T1, url }).ok();
+    let started = h.wait(5000, |e| started_id(e).is_some());
+    let Some(id) = started.as_ref().and_then(started_id) else {
+        r.check("the slow download starts", false, format!("{:?}", h.seen));
+        return;
+    };
+    // Not watched: no timer, no progress.
+    h.spin(800);
+    let unwatched = h.count(|e| matches!(e, WebEvent::DownloadProgress { .. }));
+    r.check(
+        "no progress and no timer while not watched",
+        unwatched == 0 && !h.engine.download_polling(),
+        format!("{unwatched} progress events"),
+    );
+    h.apply(Effect::WatchDownloads { on: true }).ok();
+    r.check(
+        "watched and running: the timer runs",
+        h.engine.download_polling(),
+        "polling",
+    );
+    let progress = h.wait(
+        3000,
+        |e| matches!(e, WebEvent::DownloadProgress { id: i, .. } if *i == id),
+    );
+    r.check(
+        "progress arrives while watched",
+        progress.is_some(),
+        format!("{progress:?}"),
+    );
+    // Pause: the timer stops (nothing runs), and either resume data is kept (no event) or the
+    // pause says it cannot resume.
+    h.apply(Effect::PauseDownload { id }).ok();
+    h.spin(800);
+    r.check("paused: no timer", !h.engine.download_polling(), "paused");
+    let failed = h
+        .seen
+        .iter()
+        .find(|e| matches!(e, WebEvent::DownloadFailed { id: i, .. } if *i == id))
+        .cloned();
+    match failed {
+        Some(WebEvent::DownloadFailed { resumable, .. }) => {
+            r.check(
+                "a pause without resume data says so",
+                !resumable,
+                format!("{failed:?}"),
+            );
+        }
+        _ => {
+            h.apply(Effect::ResumeDownload { id }).ok();
+            let done = h.wait(15_000, |e| *e == WebEvent::DownloadFinished { id });
+            r.check(
+                "resumed, it finishes",
+                done.is_some(),
+                format!("{:?}", h.seen),
+            );
+            let size = std::fs::metadata(h.dir.join("Downloads").join("slow.bin")).map(|m| m.len());
+            r.check(
+                "the whole file is there, once",
+                size.as_ref().ok() == u64::try_from(SLOW_SIZE).ok().as_ref(),
+                format!("{size:?}"),
+            );
+        }
+    }
+    h.spin(300);
+    r.check("over: no timer", !h.engine.download_polling(), "over");
 }
 
 fn main() {

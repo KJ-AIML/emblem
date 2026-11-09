@@ -18,6 +18,7 @@
 pub mod address;
 pub mod clean_link;
 pub mod dialogs;
+pub mod downloads;
 pub mod events;
 pub mod history;
 pub mod icons;
@@ -34,6 +35,7 @@ pub mod user_agent;
 pub use address::{Intent, Suggestion, interpret, rank};
 pub use clean_link::strip_click_ids;
 pub use dialogs::{Dialog, DialogAnswer, DialogKind, Secret};
+pub use downloads::{DownloadEntry, DownloadState, Downloads};
 pub use events::Event;
 pub use history::History;
 pub use icons::{IconKey, IconLink, Png};

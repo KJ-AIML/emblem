@@ -4,11 +4,12 @@
 //! `BrowserState::apply` and then asks `Event::persistence` whether the store may write them.
 
 use emblem_blueprint::Settings;
-use emblem_primitives::{DialogId, Millis, PopupId, SiteUrl, SurfaceId, TabId};
+use emblem_primitives::{DialogId, DownloadId, Millis, PopupId, SiteUrl, SurfaceId, TabId};
 use serde::{Deserialize, Serialize};
 
 use crate::Persistence;
 use crate::dialogs::Dialog;
+use crate::downloads::{DownloadEntry, DownloadState};
 use crate::icons::{IconKey, Png};
 use crate::popups::BlockedPopup;
 use crate::state::BrowserState;
@@ -136,6 +137,32 @@ pub enum Event {
         private: bool,
         site: String,
     },
+    /// A page of `tab` started the download `id` (`Downloads`). Its persistence is the tab's: a
+    /// normal tab's row is written, a bench tab's stays in memory, and a private tab's is never
+    /// written and goes from the list when it is over (R4). The id is remembered as written
+    /// (`Downloads::written`) only for a tab that may persist.
+    DownloadStarted {
+        tab: TabId,
+        id: DownloadId,
+        entry: DownloadEntry,
+    },
+    /// Bytes received so far by the running download `id`. Runtime only: the row is written at
+    /// its next change of state.
+    DownloadProgress {
+        id: DownloadId,
+        done: u64,
+        total: Option<u64>,
+    },
+    /// The download `id` paused, resumed, finished, failed or was cancelled. Written when its row
+    /// is (`Downloads::written`); a private one leaves the list when it is over.
+    DownloadChanged {
+        id: DownloadId,
+        state: DownloadState,
+    },
+    /// The row `id` left the list (`download.remove`, `download.clear`); the file stays.
+    DownloadRemoved {
+        id: DownloadId,
+    },
 }
 
 impl Event {
@@ -179,7 +206,16 @@ impl Event {
             | Event::TabHold { id, .. }
             | Event::Visited { tab: id, .. }
             | Event::VisitTitled { tab: id, .. }
-            | Event::IconStored { tab: id, .. } => of_tab(id),
+            | Event::IconStored { tab: id, .. }
+            | Event::DownloadStarted { tab: id, .. } => of_tab(id),
+            Event::DownloadProgress { .. } => Persistence::Never,
+            Event::DownloadChanged { id, .. } | Event::DownloadRemoved { id } => {
+                if state.downloads.written.contains(id) {
+                    Persistence::Always
+                } else {
+                    Persistence::Never
+                }
+            }
         }
     }
 }
@@ -244,7 +280,68 @@ mod tests {
                 png: crate::icons::test_png(),
                 at: Millis(5),
             },
+            Event::DownloadStarted {
+                tab: id,
+                id: emblem_primitives::DownloadId(id.0),
+                entry: download_entry(),
+            },
         ]
+    }
+
+    fn download_entry() -> DownloadEntry {
+        DownloadEntry {
+            name: "f.bin".to_owned(),
+            from: Some(url("https://example.com/f.bin")),
+            path: "/d/f.bin".to_owned(),
+            at: Millis(5),
+            state: DownloadState::Running,
+            done: 0,
+            total: Some(10),
+            private: false,
+        }
+    }
+
+    #[test]
+    fn download_events_are_written_only_for_a_download_of_a_tab_that_persists() {
+        use emblem_primitives::DownloadId;
+        let mut st = state();
+        for tab in [1, 2, 3] {
+            st.apply(&Event::DownloadStarted {
+                tab: TabId(tab),
+                id: DownloadId(tab),
+                entry: download_entry(),
+            });
+        }
+        assert_eq!(
+            st.downloads.written.iter().map(|d| d.0).collect::<Vec<_>>(),
+            [1]
+        );
+        for id in [1, 2, 3, 99] {
+            let want = if id == 1 {
+                Persistence::Always
+            } else {
+                Persistence::Never
+            };
+            let changed = Event::DownloadChanged {
+                id: DownloadId(id),
+                state: DownloadState::Paused,
+            };
+            assert_eq!(changed.persistence(&st), want, "{id}");
+            let removed = Event::DownloadRemoved { id: DownloadId(id) };
+            assert_eq!(removed.persistence(&st), want, "{id}");
+            let progress = Event::DownloadProgress {
+                id: DownloadId(id),
+                done: 1,
+                total: None,
+            };
+            assert_eq!(progress.persistence(&st), Persistence::Never, "{id}");
+        }
+        // Removed: still written as a removal.
+        st.apply(&Event::DownloadRemoved { id: DownloadId(1) });
+        assert_eq!(
+            Event::DownloadRemoved { id: DownloadId(1) }.persistence(&st),
+            Persistence::Always
+        );
     }
 
     #[test]

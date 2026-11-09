@@ -23,7 +23,10 @@
 //! | `AdoptView`, `RejectView` | the pending view (a window a page opened, `popup`) becomes the tab's, its held events go out; or it is destroyed (also fine when it is gone). `AdoptView` of one its page closed is `Err(WebError::closed_by_page)` |
 //! | `GestureForTest`       | a gesture on the tab's page now (`gesture::Ledger`), test worlds only |
 //! | `AnswerDialog`         | the completion handler kept for that dialog (`dialog::Desk`) is called, once; an id no longer held does nothing. **Visit anyway** lets the site's certificate through for the run |
-//! | `FocusField`, `Timer`, `FetchIcon`, `OpenExternal` | nothing: the app's, not the page's (`Ok(None)`) |
+//! | `WatchDownloads`       | the progress timer may run (only while a download runs too, `download`) |
+//! | `StartDownload`        | `startDownloadUsingRequest` on the tab's view, test worlds only |
+//! | `PauseDownload`, `ResumeDownload`, `CancelDownload` | `cancel:` with a resume-data handler (memory only); `resumeDownloadFromResumeData:` on the tab's view or a hidden one on its store; `cancel:` (`download`) |
+//! | `FocusField`, `Timer`, `FetchIcon`, `OpenExternal`, `RevealInFinder` | nothing: the app's, not the page's (`Ok(None)`) |
 //!
 //! No page dialog, sign-in or certificate question is shown here, and none blocks: each becomes
 //! `WebEvent::Dialog` and waits for `AnswerDialog` (`dialog`).
@@ -42,6 +45,7 @@ mod collect;
 pub mod config;
 mod delegates;
 mod dialog;
+pub mod download;
 pub mod eval;
 pub mod gesture;
 pub mod popup;
@@ -59,13 +63,15 @@ use std::rc::{Rc, Weak};
 use block2::RcBlock;
 use emblem_engine::{Capabilities, Effect, WebEngine, WebError, WebEvent};
 use emblem_primitives::{ReplyId, SiteUrl, SurfaceId, TabId, World};
-use objc2::MainThreadMarker;
 use objc2::rc::Retained;
+use objc2::{MainThreadMarker, MainThreadOnly as _};
 use objc2_app_kit::{NSImage, NSView};
 use objc2_foundation::{NSError, NSString, NSURL, NSURLRequest};
 use objc2_web_kit::{WKContentRuleListStore, WKContentWorld, WKWebView, WKWebsiteDataStore};
 
 use crate::dialog::Desk;
+pub use crate::download::DownloadSetup;
+use crate::download::Downloads;
 use crate::gesture::GestureHandler;
 use crate::popup::Popups;
 use crate::rules::{Rules, SharedRules};
@@ -105,6 +111,8 @@ pub struct WkEngine {
     /// The dialog handlers of every view, until they are answered (`dialog`). Declared last, so
     /// it outlives the views when the engine goes (they answer theirs as they go).
     desk: Rc<Desk>,
+    /// Every download, its resume data and the progress timer (`download`).
+    downloads: Rc<Downloads>,
     last_nap: u64,
 }
 
@@ -112,7 +120,8 @@ impl WkEngine {
     /// The engine for `world`, whose profile folder is `profile_dir`
     /// (`~/Library/Application Support/<World::folder_name()>`; the app computes it as the store
     /// does). `safari_version` is the installed Safari's (`emblem_sys_mac::safari::version()`),
-    /// for the user agent. Events go to `events` (see [`EventSink`]).
+    /// for the user agent. Events go to `events` (see [`EventSink`]). Downloads go to
+    /// `downloads.dir`, numbered from `downloads.first_id` (`download`).
     ///
     /// Fails off the main thread, for a test world on a WebKit that cannot give it a data store
     /// of its own, and when the rule list store cannot be opened.
@@ -121,6 +130,7 @@ impl WkEngine {
         profile_dir: PathBuf,
         safari_version: Option<String>,
         events: EventSink,
+        downloads: DownloadSetup,
     ) -> Result<WkEngine, WebError> {
         let mtm = MainThreadMarker::new()
             .ok_or_else(|| WebError::new("WkEngine must be made on the main thread"))?;
@@ -135,10 +145,18 @@ impl WkEngine {
         };
         let events: Events = Rc::from(events);
         let desk = Rc::new(Desk::default());
+        let downloads = Downloads::new(mtm, downloads, Rc::clone(&events));
+        let popups = Popups::new(
+            mtm,
+            Rc::clone(&events),
+            Rc::downgrade(&desk),
+            Rc::downgrade(&downloads),
+        );
         Ok(WkEngine {
+            downloads,
             mtm,
             world: world.clone(),
-            popups: Popups::new(mtm, Rc::clone(&events), Rc::downgrade(&desk)),
+            popups,
             desk,
             gestures: GestureHandler::new(mtm),
             events,
@@ -179,6 +197,76 @@ impl WkEngine {
     /// diagnostics.
     pub fn dialogs_answered(&self) -> u64 {
         self.desk.answered()
+    }
+
+    /// Is the download progress timer running? Only while the downloads page watches and a
+    /// download runs (`download`). For tests and diagnostics.
+    pub fn download_polling(&self) -> bool {
+        self.downloads.polling()
+    }
+
+    /// How many times the progress timer fired so far. For tests and diagnostics.
+    pub fn download_polls(&self) -> u64 {
+        self.downloads.polls()
+    }
+
+    /// The downloads folder.
+    pub fn downloads_dir(&self) -> &Path {
+        self.downloads.dir()
+    }
+
+    /// `ResumeDownload`: in the tab's view, or a hidden one on the download's data store.
+    fn resume_download(&self, id: emblem_primitives::DownloadId) {
+        let Some((data, tab, store)) = self.downloads.take_resume(id) else {
+            return;
+        };
+        if let Some(view) = self.views.get(&tab) {
+            self.downloads.resume_in(id, &view.web, &data, None);
+            return;
+        }
+        let store = store.unwrap_or_else(|| self.store.clone());
+        let config = config::configuration(self.mtm, &self.app_name, &store);
+        // SAFETY: WKWebView's designated initializer on a fresh allocation, with a live
+        // configuration, on the main thread. It is never shown; the download item keeps it.
+        let helper = unsafe {
+            WKWebView::initWithFrame_configuration(
+                WKWebView::alloc(self.mtm),
+                objc2_foundation::NSRect::ZERO,
+                &config,
+            )
+        };
+        self.downloads
+            .resume_in(id, &helper.clone(), &data, Some(helper));
+    }
+
+    /// `StartDownload`: `tab`'s view downloads `url` (test worlds).
+    fn start_download(&self, tab: TabId, url: &SiteUrl) -> Result<(), WebError> {
+        if !self.world.is_test() {
+            return Err(WebError::new("a test download is for test worlds only"));
+        }
+        let view = self.view(tab)?;
+        let ns_url = NSURL::URLWithString(&NSString::from_str(url.as_str()))
+            .ok_or_else(|| WebError::new("WebKit cannot read this URL"))?;
+        let request = NSURLRequest::requestWithURL(&ns_url);
+        let downloads = Rc::downgrade(&self.downloads);
+        let done = RcBlock::new(
+            move |download: std::ptr::NonNull<objc2_web_kit::WKDownload>| {
+                wk::guard(|| {
+                    // SAFETY: WebKit passes a live download, alive for the call.
+                    let download = unsafe { download.as_ref() };
+                    if let Some(downloads) = downloads.upgrade() {
+                        downloads.adopt(download, tab);
+                    }
+                })
+            },
+        );
+        // SAFETY: a live view and request on the main thread; WebKit copies the handler and
+        // calls it once.
+        unsafe {
+            view.web
+                .startDownloadUsingRequest_completionHandler(&request, &done)
+        };
+        Ok(())
     }
 
     /// The surface of `tab`'s view, if it has one.
@@ -251,6 +339,7 @@ impl WkEngine {
                 events: Rc::clone(&self.events),
                 popups: self.popups.weak(),
                 desk: Rc::downgrade(&self.desk),
+                downloads: Rc::downgrade(&self.downloads),
             },
         );
         if let Ok(mut rules) = self.rules.try_borrow_mut() {
@@ -534,11 +623,29 @@ impl WebEngine for WkEngine {
                 self.view(*tab)?.delegate.mark_gesture();
                 Ok(None)
             }
+            Effect::WatchDownloads { on } => {
+                self.downloads.watch(*on);
+                Ok(None)
+            }
+            Effect::StartDownload { tab, url } => self.start_download(*tab, url).map(|()| None),
+            Effect::PauseDownload { id } => {
+                self.downloads.pause(*id);
+                Ok(None)
+            }
+            Effect::ResumeDownload { id } => {
+                self.resume_download(*id);
+                Ok(None)
+            }
+            Effect::CancelDownload { id } => {
+                self.downloads.cancel(*id);
+                Ok(None)
+            }
             Effect::FocusField
             | Effect::Timer { .. }
             | Effect::ResizeWindowForTest { .. }
             | Effect::FetchIcon { .. }
-            | Effect::OpenExternal { .. } => Ok(None),
+            | Effect::OpenExternal { .. }
+            | Effect::RevealInFinder { .. } => Ok(None),
         }
     }
 }

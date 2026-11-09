@@ -3,8 +3,8 @@
 //! (ADR-003).
 //!
 //! - `Store` opens one profile's file (`<profile folder>/emblem.redb`) and reads it back:
-//!   `load_session`, `load_history`, `load_settings`, `load_icons`; the history and icon loads
-//!   also prune their tables to what they give back. A second open of the same folder is
+//!   `load_session`, `load_history`, `load_settings`, `load_icons`, `load_downloads`; the
+//!   history, icon and download loads also prune their tables to what they give back. A second open of the same folder is
 //!   `StoreError::Locked` (redb's file lock).
 //! - `Persisted<Record>` is the only thing the store writes, and `Persisted::from_event` is the
 //!   only way to make one: it says `None` to anything private (R4).
@@ -30,8 +30,8 @@ use std::path::{Path, PathBuf};
 use emblem_blueprint::Settings;
 use emblem_domain::history::{Entry, HISTORY_CAP};
 use emblem_domain::icons::ICON_CAP;
-use emblem_domain::{History, IconKey, Png, SessionDoc};
-use emblem_primitives::{Clock, Millis, World};
+use emblem_domain::{DownloadEntry, History, IconKey, Png, SessionDoc};
+use emblem_primitives::{Clock, DownloadId, Millis, World};
 use redb::{Database, ReadableDatabase, ReadableTable};
 
 pub use persisted::{Persisted, Record};
@@ -358,6 +358,69 @@ impl Store {
             })?;
         }
         Ok(rows.into_iter().map(|(key, row)| (key, row.png)).collect())
+    }
+
+    /// The downloads list, and the `downloads` table made to match it (as `load_icons` does).
+    ///
+    /// - A row is used when its key is a download id (`tables::download_key`) and its value a
+    ///   `DownloadEntry`; any other row is deleted. A row over `MAX_DOWNLOAD_ROW_BYTES` (64 KiB)
+    ///   is not parsed: it is moved to the quarantine table under
+    ///   `download.oversized-<millis>` (`millis` is `clock.now()`).
+    /// - At most `downloads::DOWNLOAD_CAP` rows are kept: the oldest (`at`, then the smaller id)
+    ///   are deleted (`downloads::prune`).
+    pub fn load_downloads(
+        &self,
+        clock: &dyn Clock,
+    ) -> Result<BTreeMap<DownloadId, DownloadEntry>, StoreError> {
+        let now = clock.now();
+        let mut rows: BTreeMap<DownloadId, DownloadEntry> = BTreeMap::new();
+        let mut remove: Vec<String> = Vec::new();
+        let mut oversized: Vec<String> = Vec::new();
+        {
+            let txn = self.db.begin_read().map_err(redb_err)?;
+            let table = txn.open_table(tables::DOWNLOADS).map_err(redb_err)?;
+            for row in table.iter().map_err(redb_err)? {
+                let (key, value) = row.map_err(redb_err)?;
+                let text = key.value();
+                let bytes = value.value();
+                if bytes.len() > quarantine::MAX_DOWNLOAD_ROW_BYTES {
+                    oversized.push(text.to_owned());
+                    continue;
+                }
+                let id = text
+                    .parse::<u64>()
+                    .ok()
+                    .map(DownloadId)
+                    .filter(|id| tables::download_key(*id) == text);
+                match id.zip(serde_json::from_slice::<DownloadEntry>(bytes).ok()) {
+                    Some((id, entry)) => {
+                        rows.insert(id, entry);
+                    }
+                    None => remove.push(text.to_owned()),
+                }
+            }
+        }
+        let ages: Vec<(DownloadId, Millis)> = rows.iter().map(|(id, e)| (*id, e.at)).collect();
+        for id in emblem_domain::downloads::prune(&ages) {
+            rows.remove(&id);
+            remove.push(tables::download_key(id));
+        }
+        if !remove.is_empty() || !oversized.is_empty() {
+            self.write(|tx| {
+                quarantine::set_aside_rows(
+                    &tx.txn,
+                    tables::DOWNLOADS,
+                    &oversized,
+                    &quarantine::oversized_download_key(now),
+                )?;
+                let mut table = tx.txn.open_table(tables::DOWNLOADS).map_err(redb_err)?;
+                for key in &remove {
+                    table.remove(key.as_str()).map_err(redb_err)?;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(rows)
     }
 
     /// **Bench seam (`cargo xtask bench`), not for the app.** Writes a session of `tabs` (URL and
@@ -978,6 +1041,108 @@ mod tests {
         assert!(icons.keys().any(|k| k.as_str() == "https://site0.test:443"));
         // The table was pruned to match.
         assert_eq!(store.raw_keys(ICONS).len(), cap);
+    }
+
+    fn download_row(at: u64) -> Vec<u8> {
+        serde_json::to_vec(&DownloadEntry {
+            name: format!("f{at}.bin"),
+            from: SiteUrl::parse("https://a.test/f.bin").ok(),
+            path: format!("/d/f{at}.bin"),
+            at: Millis(at),
+            state: emblem_domain::DownloadState::Finished,
+            done: 1,
+            total: Some(1),
+            private: false,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn downloads_table_prunes_to_1000() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let cap = emblem_domain::downloads::DOWNLOAD_CAP;
+        // Id n started at 10_000 - n: the largest ids are the oldest.
+        for n in 1..=(u64::try_from(cap).unwrap() + 5) {
+            let key = tables::download_key(DownloadId(n));
+            store.raw_put(tables::DOWNLOADS, &key, &download_row(10_000 - n));
+        }
+        let rows = store.load_downloads(&FakeClock::new(0)).unwrap();
+        assert_eq!(rows.len(), cap);
+        assert!(rows.keys().all(|id| id.0 <= u64::try_from(cap).unwrap()));
+        // The table was pruned to match, and stays so on the next load.
+        assert_eq!(store.raw_keys(tables::DOWNLOADS).len(), cap);
+        assert_eq!(store.load_downloads(&FakeClock::new(0)).unwrap().len(), cap);
+    }
+
+    #[test]
+    fn load_downloads_drops_bad_rows_and_quarantines_oversized_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let good = tables::download_key(DownloadId(1));
+        store.raw_put(tables::DOWNLOADS, &good, &download_row(5));
+        store.raw_put(tables::DOWNLOADS, "00000000000000000002", b"not json");
+        store.raw_put(tables::DOWNLOADS, "x", &download_row(6));
+        let mut big = download_row(7);
+        big.resize(quarantine::MAX_DOWNLOAD_ROW_BYTES + 1, b' ');
+        store.raw_put(tables::DOWNLOADS, "00000000000000000003", &big);
+        let rows = store.load_downloads(&FakeClock::new(77)).unwrap();
+        assert_eq!(rows.keys().map(|id| id.0).collect::<Vec<_>>(), [1]);
+        assert_eq!(store.raw_keys(tables::DOWNLOADS), [good]);
+        assert_eq!(
+            store.raw_keys(tables::QUARANTINE),
+            ["download.oversized-77"]
+        );
+    }
+
+    #[test]
+    fn a_download_row_is_written_replaced_and_removed() {
+        use emblem_domain::{DownloadState, Event};
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let mut b = Browser::new();
+        b.open(1, "https://a.test/", "A", false).unwrap();
+        b.open(2, "https://private-marker.test/", "P", true);
+        let entry: DownloadEntry = serde_json::from_slice(&download_row(5)).unwrap();
+        let started = b
+            .emit(Event::DownloadStarted {
+                tab: emblem_primitives::TabId(1),
+                id: DownloadId(4),
+                entry: DownloadEntry {
+                    state: DownloadState::Running,
+                    ..entry.clone()
+                },
+            })
+            .unwrap();
+        // R4: a private tab's download has no record at all.
+        let private = b.emit(Event::DownloadStarted {
+            tab: emblem_primitives::TabId(2),
+            id: DownloadId(5),
+            entry: DownloadEntry {
+                private: true,
+                ..entry
+            },
+        });
+        assert_eq!(private, None);
+        let finished = b
+            .emit(Event::DownloadChanged {
+                id: DownloadId(4),
+                state: DownloadState::Finished,
+            })
+            .unwrap();
+        store
+            .write(|tx| {
+                tx.put(&started)?;
+                tx.put(&finished)
+            })
+            .unwrap();
+        let rows = store.load_downloads(&FakeClock::new(0)).unwrap();
+        assert_eq!(rows[&DownloadId(4)].state, DownloadState::Finished);
+        let removed = b
+            .emit(Event::DownloadRemoved { id: DownloadId(4) })
+            .unwrap();
+        store.write(|tx| tx.put(&removed)).unwrap();
+        assert!(store.load_downloads(&FakeClock::new(0)).unwrap().is_empty());
     }
 
     #[test]

@@ -77,6 +77,7 @@ pub(crate) struct Popups {
     events: crate::Events,
     /// Where every view's dialog handlers wait (`dialog`).
     desk: Weak<Desk>,
+    downloads: Weak<crate::download::Downloads>,
     last_surface: Cell<u64>,
     pending: RefCell<BTreeMap<SurfaceId, Pending>>,
     /// Pending surfaces whose page closed them, oldest first (see the module docs).
@@ -91,11 +92,13 @@ impl Popups {
         mtm: MainThreadMarker,
         events: crate::Events,
         desk: Weak<Desk>,
+        downloads: Weak<crate::download::Downloads>,
     ) -> Rc<Popups> {
         Rc::new_cyclic(|me| Popups {
             mtm,
             events,
             desk,
+            downloads,
             last_surface: Cell::new(0),
             pending: RefCell::new(BTreeMap::new()),
             closed: RefCell::new(Vec::new()),
@@ -138,6 +141,7 @@ impl Popups {
                 events: Rc::clone(&self.events),
                 popups: self.weak(),
                 desk: self.desk.clone(),
+                downloads: self.downloads.clone(),
             },
         );
         let web = view.web.clone();

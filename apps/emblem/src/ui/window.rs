@@ -35,7 +35,7 @@ use crate::ui::blocked_popups;
 use crate::ui::dialog_banner::{BannerEvent, DialogBanner};
 use crate::ui::field::{Field, FieldEvent};
 use crate::ui::page_slot::{SharedHost, page_slot, prune_pages};
-use crate::ui::pages::selected_page;
+use crate::ui::pages::slot_page;
 use crate::ui::suggestions::{self, Line, Suggestions};
 use crate::ui::tab_row::{IconImages, tab_row};
 use crate::ui::theme::Theme;
@@ -569,7 +569,7 @@ impl Render for WindowView {
             &self.host,
             &self.slot_focus,
             theme.page,
-            selected_page(&state.strip),
+            slot_page(state, theme, &self.browser),
         );
 
         let root = div()

@@ -5,7 +5,7 @@
 //! Traits only: nothing here does I/O.
 
 use emblem_domain::{DialogKind, ExternalUrl, IconKey, IconLink, Png};
-use emblem_primitives::{DialogId, ErrorCode, ReplyId, SiteUrl, SurfaceId, TabId};
+use emblem_primitives::{DialogId, DownloadId, ErrorCode, ReplyId, SiteUrl, SurfaceId, TabId};
 use emblem_store::{Persisted, Record};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -170,6 +170,32 @@ pub enum WebEvent {
         kind: DialogKind,
         origin: SiteUrl,
     },
+    /// A page of `tab` started the download `id` (a response the page cannot show, an
+    /// `attachment`, an `<a download>`, or `Effect::StartDownload`). The web engine picked its
+    /// file at once (`downloads::destination`: never one that exists, never outside the downloads
+    /// folder): `name` is the file's name, `path` where it goes. `url` is where it comes from
+    /// (`None` for an address that is not a `SiteUrl`, a `blob:`). Its ids are the web engine's,
+    /// from the first one the app gave it. Not for a pending view's page (`tab` 0 then).
+    DownloadStarted {
+        tab: TabId,
+        id: DownloadId,
+        url: Option<SiteUrl>,
+        name: String,
+        path: String,
+    },
+    /// Bytes received by the download `id` (`total`: the size, when known). Only while
+    /// `Effect::WatchDownloads {on: true}` holds, and only when they changed.
+    DownloadProgress {
+        id: DownloadId,
+        done: u64,
+        total: Option<u64>,
+    },
+    /// The download `id` is complete on disk.
+    DownloadFinished { id: DownloadId },
+    /// The download `id` stopped on an error (also: a file that appeared at its path before it
+    /// was written, which is never overwritten), or a pause that left no resume data.
+    /// `resumable`: the web engine kept resume data (memory only), so `download.resume` can go on.
+    DownloadFailed { id: DownloadId, resumable: bool },
 }
 
 #[cfg(test)]
@@ -244,6 +270,23 @@ mod tests {
                     default: "abc".to_owned(),
                 },
                 origin: url(),
+            },
+            WebEvent::DownloadStarted {
+                tab: TabId(1),
+                id: DownloadId(3),
+                url: Some(url()),
+                name: "a.bin".to_owned(),
+                path: "/d/a.bin".to_owned(),
+            },
+            WebEvent::DownloadProgress {
+                id: DownloadId(3),
+                done: 5,
+                total: None,
+            },
+            WebEvent::DownloadFinished { id: DownloadId(3) },
+            WebEvent::DownloadFailed {
+                id: DownloadId(3),
+                resumable: true,
             },
         ]
     }

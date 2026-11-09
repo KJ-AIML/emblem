@@ -1,6 +1,7 @@
 //! `emblem-sys-mac` (L5): the macOS system layer: NSView hosting in GPUI windows, overlay windows,
 //! memory pressure, process memory and CPU time, the GPUI window's drawable count (`window`), the
-//! Safari version, and the running app (`app`: activate another instance, edit commands for the
+//! Safari version, the Dock tile while downloads run (`dock`), and the running app (`app`:
+//! activate another instance, edit commands for the
 //! first responder). `unsafe` is allowed here and in
 //! `emblem-web-wk` only (ADR-002, R8): each `unsafe` block has a `// SAFETY:` line directly above
 //! it, and every FFI callback goes through `trampoline::guard` (R5).
@@ -9,6 +10,7 @@
 //! L5 crates never depend on each other.
 
 pub mod app;
+pub mod dock;
 mod error;
 pub mod host_view;
 pub mod overlay;
@@ -18,6 +20,7 @@ pub mod safari;
 pub mod trampoline;
 pub mod window;
 pub use app::{Edit, activate_pid, send_edit};
+pub use dock::{Dock, reveal_in_finder};
 pub use error::SysError;
 pub use host_view::HostView;
 pub use overlay::Overlay;

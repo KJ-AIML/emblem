@@ -1,13 +1,19 @@
 //! The internal pages (`emblem://…`): what the page slot draws, with GPUI, for a tab whose life
 //! is `Life::Internal`. No web view is involved: the engine never makes one for these tabs.
 //!
-//! Each page is a placeholder for now, a title and an empty state; its own task fills it in
-//! (history, bookmarks, downloads, settings, the reader). `view_for` picks the view of a page,
-//! `selected_page` the view the slot draws for the selected tab.
+//! The downloads page is its own (`downloads`). The others are placeholders for now, a title and
+//! an empty state; their own tasks fill them in (history, bookmarks, settings, the reader).
+//! `view_for` picks the view of a page, `selected_page` the view the slot draws for the selected
+//! tab, `slot_page` the element it draws.
 
-use emblem_domain::{InternalPage, Life, Strip};
-use gpui::{App, FontWeight, IntoElement, RenderOnce, Window, div, prelude::*, px};
+pub mod downloads;
 
+use emblem_domain::{BrowserState, InternalPage, Life, Strip};
+use gpui::{
+    AnyElement, App, Entity, FontWeight, IntoElement, RenderOnce, Window, div, prelude::*, px,
+};
+
+use crate::app::Browser;
 use crate::ui::theme::Theme;
 
 /// One internal page, as the slot draws it: its title and what it says while it has nothing to
@@ -23,7 +29,7 @@ pub fn view_for(page: InternalPage) -> PageView {
     let empty = match page {
         InternalPage::History => "The pages you visit will be listed here.",
         InternalPage::Bookmarks => "The pages you bookmark will be listed here.",
-        InternalPage::Downloads => "The files you download will be listed here.",
+        InternalPage::Downloads => downloads::EMPTY,
         InternalPage::Settings => "Emblem's settings will be here.",
         InternalPage::Reader { .. } => "The article will be shown here.",
     };
@@ -50,6 +56,20 @@ pub fn selected_page(strip: &Strip) -> Option<PageView> {
             .and_then(InternalPage::from_url)
             .map_or(UNKNOWN, view_for),
     )
+}
+
+/// The element the slot draws for the selected tab: the downloads page, another page's view, or
+/// `None` for a web page.
+pub fn slot_page(
+    state: &BrowserState,
+    theme: Theme,
+    browser: &Entity<Browser>,
+) -> Option<AnyElement> {
+    let view = selected_page(&state.strip)?;
+    if view.title == InternalPage::Downloads.title() {
+        return Some(downloads::page(state, theme, browser));
+    }
+    Some(view.into_any_element())
 }
 
 impl RenderOnce for PageView {

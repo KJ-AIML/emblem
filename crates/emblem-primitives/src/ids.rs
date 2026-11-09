@@ -35,6 +35,10 @@ define_ids! {
     /// `DialogId::ENGINE_FIRST`), or the engine's own "open this app?" (`IdGen::next_dialog`,
     /// from `DialogId::ENGINE_FIRST` up), so the two never meet.
     DialogId,
+    /// One download (`download.pause` names it). The web engine makes these ids, as it does a
+    /// page's dialog ids, from the first one the app gives it at start (one past the largest the
+    /// store has), so a download of this run never takes the id of a row kept from an earlier one.
+    DownloadId,
 }
 
 impl DialogId {

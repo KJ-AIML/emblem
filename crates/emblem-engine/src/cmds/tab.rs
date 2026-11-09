@@ -17,6 +17,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::dialog;
+use super::download;
 use super::internal::{open_page, page_of, tab_of};
 use super::popup;
 use super::{
@@ -860,6 +861,8 @@ pub(crate) struct WebEventParams {
 /// - `ExternalScheme {tab, url, gesture}`: a link for another app (`popup::on_external`).
 /// - `Dialog {tab, id, kind, origin}`: a page asks something, or a site wants a sign-in or has a
 ///   bad certificate (`dialog::on_dialog`). Handled first too, so every one is answered.
+/// - `DownloadStarted`, `DownloadProgress`, `DownloadFinished`, `DownloadFailed`: the downloads
+///   list (`download::on_event`). Handled first too, whatever the tab is now.
 /// - `CloseRequested {tab}`: the page closed its own window (`window.close()`). A tab a page
 ///   opened (`Tab::opener`) closes as with `tab.close`; any other tab stays.
 /// - `EvalResult`, `ScreenshotDone`, `TimerFired`: nothing (the engine has already resolved the
@@ -929,6 +932,11 @@ impl Command for TabWebEvent {
         } = p.event
         {
             dialog::on_dialog(ctx, tab, id, kind, origin);
+            return Ok(Outcome::Ready(()));
+        }
+        // A download is listed whatever its tab is now (`download::on_event`).
+        if download::is_download_event(&p.event) {
+            download::on_event(ctx, p.event);
             return Ok(Outcome::Ready(()));
         }
         let strip = &ctx.state().strip;
@@ -1018,7 +1026,11 @@ impl Command for TabWebEvent {
             | WebEvent::ScreenshotDone { .. }
             | WebEvent::TimerFired { .. }
             | WebEvent::Opened { .. }
-            | WebEvent::Dialog { .. } => {}
+            | WebEvent::Dialog { .. }
+            | WebEvent::DownloadStarted { .. }
+            | WebEvent::DownloadProgress { .. }
+            | WebEvent::DownloadFinished { .. }
+            | WebEvent::DownloadFailed { .. } => {}
             WebEvent::ExternalScheme { tab, url, gesture } => {
                 popup::on_external(ctx, tab, url, gesture);
             }
@@ -1113,6 +1125,10 @@ fn event_tab(e: &WebEvent) -> Option<TabId> {
         // answered whatever the tab is now.
         WebEvent::Opened { .. }
         | WebEvent::Dialog { .. }
+        | WebEvent::DownloadStarted { .. }
+        | WebEvent::DownloadProgress { .. }
+        | WebEvent::DownloadFinished { .. }
+        | WebEvent::DownloadFailed { .. }
         | WebEvent::EvalResult { .. }
         | WebEvent::ScreenshotDone { .. }
         | WebEvent::TimerFired { .. }

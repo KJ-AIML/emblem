@@ -23,14 +23,16 @@ use objc2_web_kit::{
 
 use crate::delegates::Delegate;
 use crate::dialog::Desk;
+use crate::download::Downloads;
 use crate::popup::Popups;
 
-/// What every view's delegate shares with the engine: the event sink, the pending views, and
-/// where dialog handlers wait (the last two weakly: the engine owns them).
+/// What every view's delegate shares with the engine: the event sink, the pending views, where
+/// dialog handlers wait, and the downloads (the last three weakly: the engine owns them).
 pub(crate) struct Links {
     pub(crate) events: crate::Events,
     pub(crate) popups: Weak<Popups>,
     pub(crate) desk: Weak<Desk>,
+    pub(crate) downloads: Weak<Downloads>,
 }
 
 pub(crate) struct View {

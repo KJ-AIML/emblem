@@ -9,7 +9,8 @@
 //! 4. `Store::open`, then our pid in `<profile>/emblem.pid` (removed on a clean quit). Another
 //!    Emblem on this world holds the store's lock (`StoreError::Locked`): bring the process its
 //!    pid file names to the front (`activate_pid`) and exit 0. Any other failure exits 1;
-//! 5. settings, session, history and site icons; a part that cannot be read is logged and starts
+//! 5. settings, session, history, site icons and downloads; a part that cannot be read is logged
+//!    and starts
 //!    at its defaults. A session or settings the store failed to read (an error, not a record it set
 //!    aside) is read-only for the run: `AppHost` drops its records, so the stored one survives;
 //! 6. the `BrowserState`, with `world_is_test` and `kill_for_test` from the web engine, and in a
@@ -126,6 +127,7 @@ fn start(world: &World, profile: Profile, cx: &mut App) -> Result<(), String> {
         session,
         history,
         icons,
+        downloads,
         read_only,
     } = profile;
 
@@ -148,7 +150,14 @@ fn start(world: &World, profile: Profile, cx: &mut App) -> Result<(), String> {
         // Err only once the browser (the receiver) is gone, at shutdown.
         let _gone = events_in.unbounded_send(e);
     });
-    let wk = WkEngine::new(world, dir, safari_version, sink).map_err(|e| e.to_string())?;
+    let downloads = emblem_domain::Downloads::restored(downloads);
+    let home = wiring::home().map_err(|_| "HOME is not set".to_owned())?;
+    let download_setup = emblem_web_wk::DownloadSetup {
+        dir: wiring::downloads_dir(&home, world, &dir),
+        first_id: downloads.next_id(),
+    };
+    let wk = WkEngine::new(world, dir, safari_version, sink, download_setup)
+        .map_err(|e| e.to_string())?;
     let caps = wk.capabilities();
 
     // 6, 7.
@@ -158,6 +167,7 @@ fn start(world: &World, profile: Profile, cx: &mut App) -> Result<(), String> {
         // What the store gave back is on disk already.
         icons_persisted: icons.keys().cloned().collect(),
         icons,
+        downloads,
         world_is_test: world.is_test(),
         kill_for_test: caps.kill_for_test,
         shield_test_extra: test_shield_extra(world),

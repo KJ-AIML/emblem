@@ -19,13 +19,23 @@ pub struct ProfileTx {
 
 impl ProfileTx {
     /// Writes `record`: a session or the settings replace the one that was there, a visit
-    /// replaces the row of its page. The value is JSON.
+    /// replaces the row of its page, a download its row (or removes it). The value is JSON.
     ///
     /// It takes a `Persisted<Record>` and nothing else (R4). A record that would be over 16 MiB
     /// is refused with `StoreError::TooLarge` and nothing is written: the store does not write
     /// what it would set aside on the next read.
     pub fn put(&mut self, record: &Persisted<Record>) -> Result<(), StoreError> {
+        let download_key;
         let (table, key, bytes) = match record.get() {
+            Record::Download { id, entry } => {
+                download_key = tables::download_key(*id);
+                let Some(entry) = entry else {
+                    let mut table = self.txn.open_table(tables::DOWNLOADS).map_err(redb_err)?;
+                    table.remove(download_key.as_str()).map_err(redb_err)?;
+                    return Ok(());
+                };
+                (tables::DOWNLOADS, download_key.as_str(), encode(entry)?)
+            }
             Record::Session(doc) => (tables::SESSION, tables::CURRENT, encode(doc)?),
             Record::Settings(settings) => (tables::SETTINGS, tables::CURRENT, encode(settings)?),
             Record::Visit { key, entry } => (tables::VISITS, key.as_str(), encode(entry)?),

@@ -30,19 +30,18 @@ use emblem_sys_mac::{HostView, trampoline};
 use gpui::{App, Bounds, Entity, FocusHandle, Pixels, Rgba, canvas, div, prelude::*};
 
 use crate::app::Browser;
-use crate::ui::pages::PageView;
 
 /// The window's `HostView`, shared by the window and the slot's canvas.
 pub type SharedHost = Rc<RefCell<Option<HostView>>>;
 
-/// The slot element. `page` is the internal page to draw (`pages::selected_page`), `None` when
+/// The slot element. `page` is the internal page to draw (`pages::slot_page`), `None` when
 /// the selected tab is a web page (or there is none).
 pub fn page_slot(
     browser: &Entity<Browser>,
     host: &SharedHost,
     focus: &FocusHandle,
     background: Rgba,
-    page: Option<PageView>,
+    page: Option<gpui::AnyElement>,
 ) -> impl IntoElement {
     let browser = browser.clone();
     let host = host.clone();

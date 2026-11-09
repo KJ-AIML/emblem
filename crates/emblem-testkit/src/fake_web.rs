@@ -79,6 +79,11 @@ pub struct FakeWeb {
     pub stale_answers: Vec<DialogId>,
     /// The tabs of the `GestureForTest` effects, in order.
     pub gestures: Vec<TabId>,
+    /// Every `Effect::WatchDownloads`, in order.
+    pub watch_downloads: Vec<bool>,
+    /// The download effects (`StartDownload`, `PauseDownload`, `ResumeDownload`,
+    /// `CancelDownload`), in order.
+    pub download_effects: Vec<Effect>,
 }
 
 impl FakeWeb {
@@ -107,6 +112,8 @@ impl FakeWeb {
             dialogs_open: BTreeMap::new(),
             dialog_answers: Vec::new(),
             stale_answers: Vec::new(),
+            watch_downloads: Vec::new(),
+            download_effects: Vec::new(),
         }
     }
 
@@ -256,7 +263,19 @@ impl WebEngine for FakeWeb {
                 self.rules_removed += 1;
                 None
             }
-            Effect::Navigate { .. }
+            Effect::WatchDownloads { on } => {
+                self.watch_downloads.push(*on);
+                None
+            }
+            Effect::StartDownload { .. }
+            | Effect::PauseDownload { .. }
+            | Effect::ResumeDownload { .. }
+            | Effect::CancelDownload { .. } => {
+                self.download_effects.push(e.clone());
+                None
+            }
+            Effect::RevealInFinder { .. }
+            | Effect::Navigate { .. }
             | Effect::Reload { .. }
             | Effect::Back { .. }
             | Effect::Forward { .. }

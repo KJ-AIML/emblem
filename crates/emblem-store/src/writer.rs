@@ -129,6 +129,8 @@ struct Pending {
     visits: BTreeMap<String, Persisted<Record>>,
     /// The latest icon of each site, by its key.
     icons: BTreeMap<String, Persisted<Record>>,
+    /// The latest record of each download, by its id.
+    downloads: BTreeMap<emblem_primitives::DownloadId, Persisted<Record>>,
 }
 
 impl Pending {
@@ -144,6 +146,10 @@ impl Pending {
                 let key = site.as_str().to_owned();
                 self.icons.insert(key, record);
             }
+            Record::Download { id, .. } => {
+                let id = *id;
+                self.downloads.insert(id, record);
+            }
         }
     }
 
@@ -153,6 +159,7 @@ impl Pending {
             .chain(self.settings.iter())
             .chain(self.visits.values())
             .chain(self.icons.values())
+            .chain(self.downloads.values())
     }
 
     fn is_empty(&self) -> bool {
@@ -160,6 +167,7 @@ impl Pending {
             && self.settings.is_none()
             && self.visits.is_empty()
             && self.icons.is_empty()
+            && self.downloads.is_empty()
     }
 
     fn clear(&mut self) {

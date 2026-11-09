@@ -18,6 +18,8 @@
 //! - `dialog`: dialogs held per tab (`dialog.answer`, UI only; `dialog.answerForTest`, test
 //!   worlds), and what a page's `alert`, a sign-in, a certificate error or a link for another app
 //!   puts on its tab;
+//! - `download`: downloads (`download.pause`, `resume`, `cancel`, `reveal`, `remove`, `clear`,
+//!   UI only; `download.startForTest`, test worlds), and what the web engine reports of them;
 //! - `internal`: the internal pages (`page.open`, UI only: `emblem://history`, `bookmarks`,
 //!   `downloads`, `settings`), tabs the window draws with `Life::Internal` and no web view.
 //!
@@ -28,6 +30,7 @@
 //! page (`Life::Internal`) never holds one: no opener, wake, tick or restore makes it a view.
 
 mod dialog;
+mod download;
 mod field;
 mod internal;
 mod page;
@@ -62,6 +65,7 @@ pub fn all() -> Vec<Vec<CommandSpec>> {
         internal::all(),
         popup::all(),
         dialog::all(),
+        download::all(),
     ]
 }
 

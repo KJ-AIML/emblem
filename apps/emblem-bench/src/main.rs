@@ -60,6 +60,7 @@ tab.wait
 tab.crashForTest
 tab.gestureForTest
 dialog.answerForTest
+download.startForTest
 tabs.pressureForTest
 window.probe
 window.resizeForTest

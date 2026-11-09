@@ -24,6 +24,15 @@ pub(crate) const MAX_RECORD_BYTES: usize = 16 * 1024 * 1024;
 /// base64, so a row past 128 KiB is not one and is set aside unparsed.
 pub(crate) const MAX_ICON_ROW_BYTES: usize = 128 * 1024;
 
+/// The largest row of `downloads` the store reads: 64 KiB. A bigger one is set aside unparsed.
+pub(crate) const MAX_DOWNLOAD_ROW_BYTES: usize = 64 * 1024;
+
+/// The quarantine key for a download row over `MAX_DOWNLOAD_ROW_BYTES` set aside at `at`:
+/// `download.oversized-1234`.
+pub(crate) fn oversized_download_key(at: Millis) -> String {
+    format!("download.oversized-{}", at.0)
+}
+
 /// The quarantine key for an icon row over `MAX_ICON_ROW_BYTES` set aside at `at`:
 /// `icon.oversized-1234`.
 pub(crate) fn oversized_icon_key(at: Millis) -> String {

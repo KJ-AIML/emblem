@@ -3,7 +3,7 @@
 //! are applied to the state and persisted.
 
 use emblem_domain::{DialogAnswer, ExternalUrl, IconKey};
-use emblem_primitives::{DialogId, ReplyId, SiteUrl, SurfaceId, TabId};
+use emblem_primitives::{DialogId, DownloadId, ReplyId, SiteUrl, SurfaceId, TabId};
 
 /// One request to the web engine (or the app). Run in the order the command returned them.
 ///
@@ -147,5 +147,38 @@ pub enum Effect {
         key: IconKey,
         url: SiteUrl,
         declared: Vec<SiteUrl>,
+    },
+    /// The downloads page came on screen (`on`) or left it. While on, and while a download
+    /// runs, the web engine reads the progress of each running download twice a second and sends
+    /// `WebEvent::DownloadProgress` when it changed; off, it sends only started, finished and
+    /// failed, and no timer runs (idle CPU stays at 0). The engine sends it itself, after a call
+    /// that changed whether the selected tab is the downloads page.
+    WatchDownloads {
+        on: bool,
+    },
+    /// Test worlds only (`download.startForTest`): `tab`'s view downloads `url`
+    /// (`startDownloadUsingRequest`), as if a page had asked.
+    StartDownload {
+        tab: TabId,
+        url: SiteUrl,
+    },
+    /// Pause the running download `id`: the web engine cancels it and keeps its resume data in
+    /// memory. No resume data: `WebEvent::DownloadFailed {resumable: false}`.
+    PauseDownload {
+        id: DownloadId,
+    },
+    /// Go on with the download `id` from its resume data, in its tab's view, or in a hidden view
+    /// on the same data store when the tab is gone. No resume data:
+    /// `WebEvent::DownloadFailed {resumable: false}`.
+    ResumeDownload {
+        id: DownloadId,
+    },
+    /// Stop the download `id` for good and drop its resume data. One that is over does nothing.
+    CancelDownload {
+        id: DownloadId,
+    },
+    /// Show the file at `path` in the Finder (the app does it, `emblem-sys-mac`).
+    RevealInFinder {
+        path: String,
     },
 }
