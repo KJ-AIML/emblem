@@ -15,7 +15,8 @@
 //!    failure fails the task. Prints the `codesign -dv` summary.
 //! 4. Measures the whole bundle and checks it against `Budgets::DEFAULT.app_size_mb`. Over the
 //!    budget is a failure with the line `app size N MB > budget 20 MB`; the budget is never
-//!    relaxed here.
+//!    relaxed here. Sizes are megabytes of 2^20 bytes, as `bench::measure::MB` counts (about
+//!    4.9% looser than the decimal megabyte the Finder shows).
 //! 5. `--smoke`: runs the bundle's binary as `<bundle>/Contents/MacOS/emblem --world
 //!    bundle-smoke` (never without `--world`: an installed bundle without it opens the real
 //!    profile, R9), waits for its pid file and script socket, asks `window.probe` once, stops
@@ -56,7 +57,8 @@ usage: cargo xtask bundle [--identity NAME] [--out DIR] [--smoke]
   builds the release app (`cargo build --release -p emblem`) and writes DIR/Emblem.app
   (DIR defaults to `dist`; a relative DIR is under the repo root), signed ad-hoc, or with the
   code-signing identity NAME (`cargo xtask sign-setup` says how to make one). Verifies the
-  signature and checks the bundle size against the 20 MB budget.
+  signature and checks the bundle size against the 20 MB budget (megabytes of 2^20 bytes).
+  --out replaces DIR/Emblem.app: an Emblem.app already there is removed first.
   --smoke   then runs the bundle with `--world bundle-smoke`, asks it `window.probe` over the
             script socket, stops it and removes that test world.
 
@@ -126,6 +128,10 @@ fn xml_escape(s: &str) -> String {
 /// person has let use one.
 pub fn info_plist(version: &str) -> String {
     let text = |v: &str| Plist::Str(v.to_owned());
+    // These sentences rest on WebKit's default behaviour: Emblem implements no media-capture or
+    // geolocation delegate yet, so WebKit's own prompt and its default decide what a page gets.
+    // They stay true, and they claim no Emblem permission UI. (A deny-by-default handler is
+    // carried to Task 17.)
     let usage = |what: &str| {
         Plist::Str(format!(
             "Websites you visit can ask to use your {what}. Emblem only gives access when you allow it."
@@ -306,7 +312,8 @@ pub fn dir_size(dir: &Path) -> Result<u64, String> {
 
 /// The size against the budget: `Ok` when `bytes` is at most `budget_mb` megabytes, `Err` above
 /// it, each with the line to print. The size is rounded up to a tenth of a megabyte, so an
-/// over-budget bundle never reads as the budget itself.
+/// over-budget bundle never reads as the budget itself. A megabyte is 2^20 bytes (`MB`, the same
+/// as `bench::measure::MB`), about 4.9% more than the decimal megabyte the Finder shows.
 pub fn check_size(bytes: u64, budget_mb: u32) -> Result<String, String> {
     let limit = u64::from(budget_mb).saturating_mul(MB);
     let size = format!("app size {}", mb_text(bytes));
@@ -1083,6 +1090,14 @@ mod tests {
         for bad in ["", "Upper", "has space", "../escape", &"a".repeat(33)] {
             assert!(smoke_command(exe, bad).is_err(), "{bad:?}");
         }
+    }
+
+    /// `--help` says what `--out` does to a bundle that is already there, and which megabyte the
+    /// budget is in.
+    #[test]
+    fn usage_says_out_replaces_the_old_bundle_and_the_megabyte() {
+        assert!(USAGE.contains("--out replaces DIR/Emblem.app"), "{USAGE}");
+        assert!(USAGE.contains("2^20"), "{USAGE}");
     }
 
     // ---- options -------------------------------------------------------------------------------

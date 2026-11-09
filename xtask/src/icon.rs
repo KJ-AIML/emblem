@@ -177,6 +177,21 @@ pub fn run(root: &Path, args: &[String]) -> ExitCode {
     }
 }
 
+/// `iconutil -c icns -o <icns> <set>`.
+pub fn run_iconutil(set: &Path, icns: &Path) -> Result<(), String> {
+    let status = Command::new("/usr/bin/iconutil")
+        .args(["-c", "icns", "-o"])
+        .arg(icns)
+        .arg(set)
+        .status()
+        .map_err(|e| format!("iconutil: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("iconutil failed ({status})"))
+    }
+}
+
 fn make_icns(root: &Path) -> Result<String, String> {
     let set = iconset_dir(root);
     write_iconset(&set)?;
@@ -184,15 +199,7 @@ fn make_icns(root: &Path) -> Result<String, String> {
     if let Some(dir) = icns.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
-    let status = Command::new("/usr/bin/iconutil")
-        .args(["-c", "icns", "-o"])
-        .arg(&icns)
-        .arg(&set)
-        .status()
-        .map_err(|e| format!("iconutil: {e}"))?;
-    if !status.success() {
-        return Err(format!("iconutil failed ({status})"));
-    }
+    run_iconutil(&set, &icns)?;
     let bytes = std::fs::metadata(&icns)
         .map_err(|e| format!("{}: {e}", icns.display()))?
         .len();
@@ -298,6 +305,31 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    /// The committed `.icns` is what the generator and `iconutil` make today: the iconset is
+    /// drawn again, `iconutil` builds an `.icns` in a temp folder, and the bytes are the
+    /// committed file's. (A different `iconutil` would show here: run `cargo xtask icon` and
+    /// commit the result.)
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn committed_icns_is_what_the_generator_makes() {
+        let committed = std::fs::read(crate::repo_root().join(crate::bundle::ICON_REL)).unwrap();
+        let dir = TempDir::new("icns-regen");
+        let set = dir.path().join("Emblem.iconset");
+        let icns = dir.path().join("Emblem.icns");
+        write_iconset(&set).unwrap();
+        run_iconutil(&set, &icns).unwrap();
+        let made = std::fs::read(&icns).unwrap();
+        assert_eq!(
+            made.len(),
+            committed.len(),
+            "the .icns is not what `cargo xtask icon` makes now: rebuild and commit it"
+        );
+        assert!(
+            made == committed,
+            "the .icns has the same size but other bytes than `cargo xtask icon` makes now"
+        );
     }
 
     /// The committed file is an `icns` container with the sizes the Dock and Finder ask for.

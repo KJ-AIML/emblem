@@ -47,12 +47,19 @@ GPUI's shaders compile at launch in the spike because the Metal Toolchain compon
 
 ```sh
 cargo xtask bundle          # builds the release app and writes dist/Emblem.app, signed
-cp -R dist/Emblem.app /Applications/
 ```
 
-`cargo xtask bundle` checks the signature and that the bundle is within the 20 MB size budget, and fails if it is not. Add `--smoke` to also start the bundle once in a throwaway test world and check that it answers; it never touches your real profile.
+To install it, quit Emblem if it is running, move the old `/Applications/Emblem.app` to the Trash, then copy the new one with `ditto` (not `cp -R` over an app that may be running):
 
-Emblem is not notarised, so the first launch needs a right-click: in Finder, right-click `Emblem.app`, choose Open, then Open again in the dialog. After that it opens like any app. An app started from `/Applications` uses your real profile; one started from `target/` or with `--world NAME` uses a test profile of its own.
+```sh
+ditto dist/Emblem.app /Applications/Emblem.app
+```
+
+`cargo xtask bundle` checks the signature and that the bundle is within the 20 MB size budget (megabytes of 2^20 bytes, about 5% looser than the Finder's), and fails if it is not. Add `--smoke` to also start the bundle once in a throwaway test world and check that it answers; it never touches your real profile.
+
+An app started from `/Applications` uses your real profile, and so does `dist/Emblem.app` opened in place: neither is under `target/`. An app started from `target/`, or with `--world NAME`, uses a test profile of its own. To try the bundle without touching your profile, run `dist/Emblem.app/Contents/MacOS/emblem --world NAME`.
+
+Emblem is not notarised. A copy you built yourself has no quarantine flag and opens directly. A copy that came from somewhere else (downloaded, AirDropped) is blocked on its first launch, and on macOS 15 and later right-click > Open no longer gets past that: open System Settings > Privacy & Security, scroll to the message about Emblem, click Open Anyway and confirm.
 
 By default the app is signed ad-hoc, which changes with every build, so macOS asks again for keychain access after a rebuild. `cargo xtask sign-setup` prints the steps to make a local code-signing identity in Keychain Access, once; then `cargo xtask bundle --identity "Emblem Local Signing"` signs with it and the keychain items stay readable across builds. It only prints: it runs nothing and touches no keychain.
 

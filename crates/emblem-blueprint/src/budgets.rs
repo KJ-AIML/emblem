@@ -13,7 +13,8 @@ pub struct Budgets {
     pub cold_start_ms: u32,
     /// From the new-tab command to a tab on screen (a warm spare web view is taken).
     pub new_tab_ms: u32,
-    /// The installed app bundle.
+    /// The installed app bundle. Megabytes of 2^20 bytes, as `bench::measure::MB` in xtask counts
+    /// them (about 4.9% more bytes than the decimal megabyte the Finder shows).
     pub app_size_mb: u32,
 }
 
