@@ -9,7 +9,8 @@
 //!   60 s timer on the same reply (`PICK_TIMEOUT_MS`, `Wait::Pick`): the reply is the pick. It is
 //!   `Unavailable` (nothing is started) for an internal page, a reader tab, a blank tab, an address
 //!   that is not `http(s)`, a host with no name (an IPv6 page), a tab with no view, and for a site
-//!   that already has all the hidden items it can keep (200 rules, or 1,000 sites). One pick per
+//!   that already has all the hidden items it can keep (200 rules, or 1,000 sites), and everywhere
+//!   when the web engine cannot hide by sheet (`BrowserState::sheets_missing`). One pick per
 //!   tab: ⇧⌘H during a pick **cancels** it (the old reply answers `cancelled`, the picker is taken
 //!   out of the page, and this call answers `cancelled` too). The pick lives in
 //!   `BrowserState::picks`, with the host and `Tab::navs` the page had.
@@ -73,6 +74,12 @@ pub(super) fn all() -> Vec<CommandSpec> {
         spec::<CurtainHideForTest>(),
     ]
 }
+
+/// Why `curtain.pick` is off when the web engine cannot hide by sheet.
+const NO_SHEETS: DisabledReason = DisabledReason {
+    code: ErrorCode::Unavailable,
+    message: "this version of macOS cannot hide parts of a page",
+};
 
 /// How long a pick waits for a click: a minute. The timer exists only while a pick is pending.
 pub(crate) const PICK_TIMEOUT_MS: u64 = 60_000;
@@ -254,6 +261,16 @@ impl Command for CurtainPick {
     const SURFACES: Surfaces = Surfaces::UI;
     type Params = MaybeTab;
     type Output = PickAnswer;
+
+    /// Off when the web engine cannot hide by sheet (`Capabilities::host_style_sheets`, copied into
+    /// `BrowserState::sheets_missing` by the app): a pick would end with "Hidden." and nothing hidden.
+    fn available(s: &BrowserState) -> Result<(), DisabledReason> {
+        if s.sheets_missing {
+            Err(NO_SHEETS)
+        } else {
+            Ok(())
+        }
+    }
 
     fn examples() -> Vec<Example<MaybeTab>> {
         vec![

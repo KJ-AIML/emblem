@@ -27,8 +27,14 @@
 //!   the old page's sheet back), when a window is adopted by its tab, and when the engine sends a
 //!   `SetHidden` that concerns the view (a live page takes the new sheet at once: no reload).
 //!   Main frame only (`forMainFrameOnly`).
-//! - **Without the SPI** (`spi::has_host_sheets` false) nothing is hidden by sheet. The picker
-//!   still runs and rules are still kept; this is reported by `WkEngine::curtain_sheets` for a test.
+//!   **The sheet is the same only for the same host *and* the same text** (`is_current`): its match
+//!   pattern is its host's, so two hosts with equal text of sheet (`#cookie-banner` hidden on
+//!   `example.com` and on `www.example.com`) need a sheet each, and a tab that goes from one to the
+//!   other gets the second's (WindowServer test `hidden_follows_between_hosts_with_the_same_sheet`).
+//! - **Without the SPI** (`spi::has_host_sheets` false) nothing is hidden by sheet. That is the
+//!   capability `Capabilities::host_style_sheets`; the app copies it into the state and
+//!   `curtain.pick` is refused ("this version of macOS cannot hide parts of a page") rather than
+//!   ending with "Hidden." and nothing hidden.
 //!
 //! # The picker (`Effect::StartPick`, `Effect::EndPick`)
 //!
@@ -56,7 +62,11 @@
 //! **Bounded input.** The handler length-checks every string the page's text can reach before it is
 //! copied (`NSString::length` counts UTF-16 units, a read of a number): the selector at most
 //! `MAX_SELECTOR_UNITS`, the label at most `MAX_LABEL_UNITS`, the dictionary at most `MAX_KEYS`
-//! entries. An answer that is not that shape ends the pick as `PickEnd::Failed`.
+//! entries. An answer that is not that shape ends the pick as `PickEnd::Failed`. A string is read
+//! from its UTF-16 units (`text::text_of`), never with `NSString::to_string()`: a page's text can
+//! hold half a surrogate pair, `UTF8String` answers NULL for it and a debug build of objc2 0.6.5
+//! aborts on that (R5); the half becomes U+FFFD. The picker itself cuts a label by code point, so it
+//! never makes such a string out of an emoji across the cut.
 //!
 //! The message handler runs inside `wk::guard` (R5).
 
@@ -159,10 +169,24 @@ impl Curtain {
     }
 }
 
-/// The sheet a view's controller has now.
+/// The sheet a view's controller has now: for which host (its match pattern is that host's), with
+/// what text.
 struct Installed {
+    host: String,
     css: String,
     sheet: Retained<AnyObject>,
+}
+
+/// Is the sheet a view has (`installed`: its host and text) the one it should have for a page on
+/// `host` with the sheet text `css`? The sheet is matched to its host (`*://host/*`), so it is the
+/// same only when the host is the same **and** the text is: two hosts with equal text of sheet need
+/// a sheet each (the one left from the first matches nothing on the second). No sheet is wanted
+/// for no text.
+fn is_current(installed: Option<(&str, &str)>, host: Option<&str>, css: &str) -> bool {
+    match installed {
+        Some((on_host, on_css)) => host == Some(on_host) && on_css == css,
+        None => css.is_empty(),
+    }
 }
 
 /// One view's curtain: the host its page is on (or going to), and the sheet that is on its
@@ -186,7 +210,8 @@ impl Slot {
 
     /// The view is on `host` (`None`: a page with no host the Curtain keeps rules for): its
     /// controller gets the sheet `curtain` has for it, in place of the one it had. Nothing happens
-    /// when the sheet is the same, and a host with no rules leaves no sheet.
+    /// when the sheet is the same (the same host and the same text: `is_current`), and a host with no
+    /// rules leaves no sheet.
     pub(crate) fn arm(
         &mut self,
         mtm: MainThreadMarker,
@@ -197,11 +222,11 @@ impl Slot {
     ) {
         let css = host.map(|h| curtain.css_for(tab, h)).unwrap_or_default();
         self.host = host.map(str::to_owned);
-        let same = match &self.installed {
-            Some(on) => on.css == css,
-            None => css.is_empty(),
-        };
-        if same {
+        let on = self
+            .installed
+            .as_ref()
+            .map(|on| (on.host.as_str(), on.css.as_str()));
+        if is_current(on, host, &css) {
             return;
         }
         // SAFETY: property reads of a live view on the main thread.
@@ -214,7 +239,11 @@ impl Slot {
         };
         if let Some(sheet) = spi::host_sheet(mtm, &css, host) {
             spi::add_sheet(&controller, &sheet);
-            self.installed = Some(Installed { css, sheet });
+            self.installed = Some(Installed {
+                host: host.to_owned(),
+                css,
+                sheet,
+            });
         }
     }
 
@@ -324,11 +353,20 @@ pub(crate) const PICKER_SCRIPT: &str = r#"(function (token) {
       if (!anchor) { return null; }
       sel = anchor + '>' + parts.join('>');
     }
-    if (sel.length > MAX_SELECTOR || !GRAMMAR.test(sel) || sel.split(/[ >]/).length > MAX_COMPOUNDS) { return null; }
-    var last = sel.split(/[ >]/).pop().match(/^[A-Za-z][A-Za-z0-9-]*/);
+    var compounds = sel.split(/[ >]/);
+    if (sel.length > MAX_SELECTOR || !GRAMMAR.test(sel) || compounds.length > MAX_COMPOUNDS) { return null; }
+    // The Rust grammar's other rule: every compound names something (a tag, an id or a class), never
+    // `:nth-of-type(N)` alone, which WebKit matches on html, head and body too.
+    for (var c = 0; c < compounds.length; c++) {
+      if (!/^[A-Za-z]|[#.]/.test(compounds[c])) { return null; }
+    }
+    var last = compounds[compounds.length - 1].match(/^[A-Za-z][A-Za-z0-9-]*/);
     if (last && /^(html|body|head)$/i.test(last[0])) { return null; }
     return onlyIs(sel, el) ? sel : null;
   }
+  // The first `n` code points of `s`, never half of a pair of UTF-16 units (a page's text can have an
+  // emoji across the cut; half a pair is not a string the app can read).
+  function cut(s, n) { return Array.from(s).slice(0, n).join(''); }
   function labelOf(el) {
     var text = '', n = 0, node, w = doc.createTreeWalker(el, 4);
     while (text.length < MAX_LABEL && n++ < MAX_LABEL_NODES && (node = w.nextNode())) {
@@ -337,13 +375,13 @@ pub(crate) const PICKER_SCRIPT: &str = r#"(function (token) {
       var v = node.nodeValue;
       if (v) { text += ' ' + v.slice(0, 200); }
     }
-    text = text.replace(/\s+/g, ' ').trim().slice(0, MAX_LABEL);
+    text = cut(text.replace(/\s+/g, ' ').trim(), MAX_LABEL);
     if (!text) {
-      text = (el.getAttribute('aria-label') || el.getAttribute('alt') || el.getAttribute('title') || '')
-        .slice(0, 200).replace(/\s+/g, ' ').trim().slice(0, MAX_LABEL);
+      text = cut((el.getAttribute('aria-label') || el.getAttribute('alt') || el.getAttribute('title') || '')
+        .slice(0, 200).replace(/\s+/g, ' ').trim(), MAX_LABEL);
     }
     var tag = el.localName || 'element';
-    return (text ? tag + ' ' + text : tag).slice(0, 80);
+    return cut(text ? tag + ' ' + text : tag, 80);
   }
   function ensureBox() {
     if (box) { return box; }
@@ -499,8 +537,9 @@ pub(crate) fn read_answer(body: &AnyObject) -> Result<(ReplyId, Answer), Option<
     let text = |key: &str, max: usize| -> Option<String> {
         let value = field(key)?;
         let string = value.downcast_ref::<NSString>()?;
-        // The length of the object, before anything of it is copied.
-        (string.length() <= max).then(|| string.to_string())
+        // The length of the object is checked before anything of it is copied, and its UTF-16 units
+        // are read, not `to_string()` (which aborts a debug build on half a surrogate pair): see `text`.
+        crate::text::text_of(string, max)
     };
     let kind = text("k", 16).ok_or(Some(token))?;
     match kind.as_str() {
@@ -613,6 +652,29 @@ mod tests {
     }
 
     #[test]
+    fn a_sheet_is_current_only_for_its_own_host_and_text() {
+        let css = "#a{display:none!important}\n";
+        // Nothing installed: nothing is wanted for no text, a sheet for any.
+        assert!(is_current(None, Some("a.test"), ""));
+        assert!(is_current(None, None, ""));
+        assert!(!is_current(None, Some("a.test"), css));
+        // Installed for a host with this text.
+        let on = Some(("a.test", css));
+        assert!(is_current(on, Some("a.test"), css));
+        // The same text on another host is NOT the same sheet (its pattern is the first host's).
+        assert!(!is_current(on, Some("b.test"), css));
+        assert!(!is_current(on, Some("www.a.test"), css));
+        // The same host with other text, no text, and no host at all.
+        assert!(!is_current(
+            on,
+            Some("a.test"),
+            "#b{display:none!important}\n"
+        ));
+        assert!(!is_current(on, Some("a.test"), ""));
+        assert!(!is_current(on, None, ""));
+    }
+
+    #[test]
     fn a_page_s_host_is_the_curtain_s_host() {
         assert_eq!(
             host_of_text("https://News.Example:8443/a?b#c").as_deref(),
@@ -692,6 +754,18 @@ mod tests {
     }
 
     #[test]
+    fn the_picker_refuses_a_compound_that_names_nothing_as_the_grammar_does() {
+        // Every compound of what it answers has a tag, an id or a class: the check is in the script,
+        // and the path it builds gives each piece a tag first (`piece` answers null for an element
+        // whose name is not a plain tag, so no piece is `:nth-of-type(N)` alone).
+        assert!(
+            PICKER_SCRIPT.contains("if (!/^[A-Za-z]|[#.]/.test(compounds[c])) { return null; }")
+        );
+        assert!(PICKER_SCRIPT.contains("if (!tag || !p) { return null; }"));
+        assert!(PICKER_SCRIPT.contains("same === 1 ? tag : tag + ':nth-of-type(' + at + ')'"));
+    }
+
+    #[test]
     fn the_picker_s_limits_are_the_rust_grammar_s() {
         assert!(PICKER_SCRIPT.contains(&format!("MAX_SELECTOR = {MAX_SELECTOR_CHARS}")));
         assert!(PICKER_SCRIPT.contains(&format!(
@@ -700,7 +774,16 @@ mod tests {
         )));
         assert!(PICKER_SCRIPT.contains(&format!("MAX_NTH = {}", emblem_domain::curtain::MAX_NTH)));
         // The label is at most 80 characters, as the domain keeps it.
-        assert!(PICKER_SCRIPT.contains(&format!(".slice(0, {MAX_LABEL_CHARS})")));
+        assert!(PICKER_SCRIPT.contains(&format!("MAX_LABEL = {}", 40)));
+        assert!(PICKER_SCRIPT.contains(&format!(
+            "cut(text ? tag + ' ' + text : tag, {MAX_LABEL_CHARS})"
+        )));
+        // Cut by code point, never by UTF-16 unit: no label is made with `.slice` on the page's text.
+        assert!(
+            PICKER_SCRIPT
+                .contains("function cut(s, n) { return Array.from(s).slice(0, n).join(''); }")
+        );
+        assert!(!PICKER_SCRIPT.contains(".trim().slice(0,"));
         // What the handler copies is bounded above what the script can send.
         const { assert!(MAX_LABEL_UNITS >= MAX_LABEL_CHARS) };
         assert_eq!(MAX_SELECTOR_UNITS, 512);

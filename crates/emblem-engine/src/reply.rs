@@ -56,8 +56,9 @@ pub enum Wait {
     /// It is answered by what the page reports (`WebEvent::Picked`, `WebEvent::PickEnded`, run
     /// through the internal command `curtain.finish`, whose answer is the reply's), by the timeout
     /// (`WebEvent::TimerFired` on the same reply), or when the pick ends otherwise (a second
-    /// ⇧⌘H: `cancelled`; the page navigating, the tab closing, its page crashing or its view
-    /// going: an error).
+    /// ⇧⌘H: `cancelled`; the page navigating, the tab closing or its view going: `NotFound`, a
+    /// stale pick the window says nothing of; its page crashing: `WebEngine`; a picker that could
+    /// not start: the web engine's error).
     Pick(TabId),
     /// `WebEvent::TimerFired` carrying the reply's id, after the `Effect::Timer` delay.
     Timer,

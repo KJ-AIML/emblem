@@ -9,7 +9,7 @@
 //!   ```text
 //!   selector := compound ( sep compound )*        at most 12 compounds, 512 bytes
 //!   sep      := " " | ">"                          one space, or a bare `>`
-//!   compound := tag? ( "#" ident | "." ident | ":nth-of-type(" N ")" )*   (not empty)
+//!   compound := tag? ( "#" ident | "." ident | ":nth-of-type(" N ")" )*   (names something)
 //!   tag      := [A-Za-z][A-Za-z0-9-]*
 //!   ident    := "-"? [A-Za-z_] [A-Za-z0-9_-]*      ASCII only
 //!   N        := 1 .. 999, no leading zero
@@ -18,8 +18,11 @@
 //!   No backslash escape, quote, attribute selector, comma, `{ } ; @ ( )` (except in
 //!   `:nth-of-type(N)`), `*`, `+`, `~`, `/*`, `url(`, control character or non-ASCII letter can
 //!   be in a selector that passes, so nothing a page, a store row or a script says can end the
-//!   rule early, add a rule of its own or pull in a resource. A selector whose last compound is
-//!   `html`, `body` or `head` is refused too: hiding the page itself would blank it for good.
+//!   rule early, add a rule of its own or pull in a resource. Every compound must name something
+//!   (a tag, an id or a class): `:nth-of-type(1)` alone is refused wherever it is, since WebKit
+//!   matches it on `html`, `head` and `body` as well as on every first of its kind. A selector
+//!   whose last compound has the tag `html`, `body` or `head` is refused too: hiding the page
+//!   itself would blank it for good.
 //!   The validator is one linear pass over the bytes (no recursion, no allocation) and looks at
 //!   the length first, so a huge input costs nothing.
 //!   The one function is used on every path a selector enters: the picker's answer, a row read
@@ -209,7 +212,10 @@ pub fn validate_selector(selector: &str) -> Result<(), SelectorError> {
 }
 
 /// Reads one compound at `at`: an optional tag, then any of `#ident`, `.ident`,
-/// `:nth-of-type(N)`; at least one thing. `Some((end, tag_span))` or `None` when it is not one.
+/// `:nth-of-type(N)`, and it must **name** something: a tag, an id or a class. A compound that is
+/// only `:nth-of-type(N)` is not one (WebKit matches `:nth-of-type(1)` on `html`, `head`, `body` and
+/// every first of its kind, so it would hide the page). `Some((end, tag_span))` or `None` when it is
+/// not one.
 fn compound(bytes: &[u8], at: usize) -> Option<(usize, Option<(usize, usize)>)> {
     let mut i = at;
     let mut tag = None;
@@ -223,20 +229,20 @@ fn compound(bytes: &[u8], at: usize) -> Option<(usize, Option<(usize, usize)>)> 
         }
         tag = Some((start, i));
     }
-    let mut parts = usize::from(tag.is_some());
+    let mut named = tag.is_some();
     loop {
         match bytes.get(i) {
             Some(b'#' | b'.') => {
                 i = ident(bytes, i.saturating_add(1))?;
+                named = true;
             }
             Some(b':') => {
                 i = nth_of_type(bytes, i)?;
             }
             _ => break,
         }
-        parts = parts.saturating_add(1);
     }
-    (parts > 0).then_some((i, tag))
+    named.then_some((i, tag))
 }
 
 /// Reads an identifier at `at`: an optional `-`, a letter or `_`, then letters, digits, `_` and
@@ -597,6 +603,19 @@ mod tests {
             "a:nth-of-type()",
             "a:nth-of-type(2",
             "a:nth-of-type(2))",
+            // A compound that names nothing (no tag, id or class) is `:nth-of-type(N)` alone, which
+            // WebKit matches on html, head, body and every first of its kind: refused anywhere.
+            ":nth-of-type(1)",
+            ":nth-of-type(2)",
+            ":nth-of-type(1):nth-of-type(2)",
+            "div>:nth-of-type(1)",
+            "div > :nth-of-type(1)",
+            ".a :nth-of-type(2)",
+            "p :nth-of-type(1)",
+            ":nth-of-type(1)>div",
+            ":nth-of-type(1)>:nth-of-type(1)",
+            "html>:nth-of-type(1)",
+            "body>:nth-of-type(3)",
             ".",
             "#",
             ".9a",
@@ -636,8 +655,12 @@ mod tests {
             "#_x",
             "div:nth-of-type(1)",
             "div:nth-of-type(999)",
-            ":nth-of-type(2)",
             "svg>foreignObject",
+            "div>p:nth-of-type(2)",
+            ".a:nth-of-type(2)",
+            "#a:nth-of-type(1)",
+            ".a :nth-of-type(2).b",
+            ":nth-of-type(1).a",
             "DIV.Ad",
         ] {
             assert_eq!(validate_selector(s), Ok(()), "{s:?}");
@@ -743,7 +766,7 @@ mod tests {
     }
 
     #[test]
-    fn rules_are_capped_per_host() {
+    fn rules_capped_per_host() {
         let mut c = Curtain::default();
         for n in 0..MAX_RULES_PER_HOST {
             assert_eq!(c.add("a.test", rule(&format!("#r{n}"))), Ok(()), "{n}");
@@ -1021,9 +1044,85 @@ mod tests {
                 assert_eq!(opens, s.matches(":nth-of-type(").count(), "{s:?}");
                 assert_eq!(opens, s.matches(')').count(), "{s:?}");
                 assert!(!s.contains("url("), "{s:?}");
+                // Every compound names something: starts with a tag, or holds an id or a class.
+                for compound in s.split([' ', '>']) {
+                    assert!(
+                        compound.starts_with(|c: char| c.is_ascii_alphabetic())
+                            || compound.contains(['#', '.']),
+                        "{s:?}: `{compound}` names nothing"
+                    );
+                }
             }
         }
         // The spread does reach accepted selectors (the test is not vacuous).
         assert!(accepted > 100, "{accepted}");
+    }
+
+    #[test]
+    fn no_spelling_of_tokens_makes_a_compound_that_names_nothing() {
+        // Strings made of the grammar's own pieces, in every order the generator likes: whatever is
+        // accepted has a tag, an id or a class in every compound, and never hides the page itself.
+        let tokens = [
+            "div",
+            "p",
+            "html",
+            "body",
+            "head",
+            ".a",
+            ".b-c",
+            "#x",
+            "#y_1",
+            ":nth-of-type(1)",
+            ":nth-of-type(2)",
+            ":nth-of-type(999)",
+            " ",
+            ">",
+            "a",
+            "-",
+        ];
+        let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let (mut accepted, mut nameless_refused) = (0_u32, 0_u32);
+        for _ in 0..200_000 {
+            let len = usize::try_from(next() % 8).unwrap_or(0) + 1;
+            let s: String = (0..len)
+                .map(|_| tokens[usize::try_from(next()).unwrap_or(0) % tokens.len()])
+                .collect();
+            match validate_selector(&s) {
+                Ok(()) => {
+                    accepted += 1;
+                    for compound in s.split([' ', '>']) {
+                        assert!(
+                            compound.starts_with(|c: char| c.is_ascii_alphabetic())
+                                || compound.contains(['#', '.']),
+                            "{s:?}: `{compound}` names nothing"
+                        );
+                    }
+                    let last = s.split([' ', '>']).next_back().unwrap_or("");
+                    let tag: String = last
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+                        .collect();
+                    assert!(
+                        !["html", "body", "head"]
+                            .iter()
+                            .any(|p| tag.eq_ignore_ascii_case(p)),
+                        "{s:?}"
+                    );
+                }
+                Err(_) if s.contains(":nth-of-type(") => nameless_refused += 1,
+                Err(_) => {}
+            }
+        }
+        // Neither side is vacuous.
+        assert!(
+            accepted > 1_000 && nameless_refused > 1_000,
+            "{accepted} {nameless_refused}"
+        );
     }
 }

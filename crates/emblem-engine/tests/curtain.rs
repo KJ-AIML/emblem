@@ -695,6 +695,8 @@ fn the_answer_checks_the_selector_again() -> Res<()> {
         "html>body",
         "a,b",
         "x[href]",
+        ":nth-of-type(1)",
+        "div>:nth-of-type(1)",
         "",
         "a\\62",
         "div ",
@@ -751,8 +753,9 @@ fn an_answer_for_a_page_that_moved_on_is_dropped() -> Res<()> {
         tab,
         url: url("https://other.example/")?,
     })?;
-    // The pick failed with the page: its reply is answered once, and the state forgot it.
-    assert_eq!(error_code(&w.answer(token)?), Some(ErrorCode::Unavailable));
+    // The pick failed with the page: its reply is answered once, and the state forgot it. A stale
+    // pick is `NotFound` (the window says nothing of it), not a refusal.
+    assert_eq!(error_code(&w.answer(token)?), Some(ErrorCode::NotFound));
     assert!(w.state().picks.is_empty());
     // The late answer from the old page changes nothing, under either host.
     w.chosen(tab, token, "#late", "div late")?;
@@ -843,6 +846,102 @@ fn finish_refuses_an_answer_that_is_not_the_pick_it_names() -> Res<()> {
         );
         assert_eq!(out.err().map(|e| e.code), Some(ErrorCode::SurfaceDenied));
     }
+    Ok(())
+}
+
+#[test]
+fn a_pick_whose_view_goes_is_dropped_the_same_way() -> Res<()> {
+    // The tab with a pick goes to the background and the lifecycle puts it to sleep: its view, and the
+    // picker in it, are gone. The pick is stale like one whose page moved on: `NotFound`, no word.
+    let mut w = W::new()?;
+    let picking = w.open("https://asleep.example/")?;
+    let token = w.pick(picking)?;
+    let other = w.open(SITE)?;
+    assert_eq!(w.state().strip.selected, Some(other));
+    w.clock.advance(16 * 60_000);
+    w.ready("tabs.tick", json!({}), Call::internal())?;
+    assert_eq!(w.tab(picking)?.life, Life::Sleeping);
+    assert_eq!(error_code(&w.answer(token)?), Some(ErrorCode::NotFound));
+    assert!(w.state().picks.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_late_timer_of_an_old_pick_does_not_end_a_newer_one() -> Res<()> {
+    let mut w = W::new()?;
+    let tab = w.open(SITE)?;
+    let old = w.pick(tab)?;
+    // Esc ends it; the person picks again.
+    w.web_event(WebEvent::PickEnded {
+        tab,
+        token: old,
+        why: PickEnd::Cancelled,
+    })?;
+    let new = w.pick(tab)?;
+    assert_ne!(old, new);
+    // The old pick's 60 s timer fires now, late: it answers nothing and ends nothing.
+    w.web_event(WebEvent::TimerFired { reply: old })?;
+    assert_eq!(
+        w.answers_to(old),
+        1,
+        "the old pick was answered once, by Esc"
+    );
+    assert_eq!(w.answers_to(new), 0, "the new pick still waits");
+    assert_eq!(w.state().picks.get(&tab).map(|p| p.token), Some(new));
+    assert_eq!(w.ended(), [], "no picker was taken out of the page");
+    // And the new pick still works.
+    w.chosen(tab, new, "#fine", "")?;
+    assert_eq!(outcome(&w.answer(new)?).as_deref(), Some("hidden"));
+    // Its own timer is moot now.
+    w.web_event(WebEvent::TimerFired { reply: new })?;
+    assert_eq!(w.answers_to(new), 1);
+    Ok(())
+}
+
+#[test]
+fn a_picker_that_could_not_start_leaves_no_pick_behind() -> Res<()> {
+    let mut w = W::new()?;
+    let tab = w.open(SITE)?;
+    // The web engine refuses to start the picker (the view went between the check and the effect).
+    w.web.refuse = Some(|e| matches!(e, Effect::StartPick { .. }));
+    let failed = w.pick(tab)?;
+    assert_eq!(error_code(&w.answer(failed)?), Some(ErrorCode::WebEngine));
+    // The state kept no pick: the next press starts one, it does not "cancel" a ghost.
+    assert!(w.state().picks.is_empty());
+    w.web.refuse = None;
+    let next = w.pick(tab)?;
+    assert_ne!(next, failed);
+    assert_eq!(w.state().picks.get(&tab).map(|p| p.token), Some(next));
+    assert_eq!(w.started().last(), Some(&(tab, next)));
+    // The refused one's timer, when it fires, changes nothing.
+    w.web_event(WebEvent::TimerFired { reply: failed })?;
+    assert_eq!(w.state().picks.get(&tab).map(|p| p.token), Some(next));
+    assert_eq!(w.answers_to(next), 0);
+    Ok(())
+}
+
+#[test]
+fn without_sheets_nothing_is_picked_and_the_reason_is_honest() -> Res<()> {
+    // A web engine that cannot hide by sheet (`Capabilities::host_style_sheets` false, which the app
+    // copies into the state): a pick would end with "Hidden." and nothing hidden, so it is refused
+    // up front.
+    let mut w = W::with_state(BrowserState {
+        sheets_missing: true,
+        ..BrowserState::default()
+    })?;
+    let tab = w.open(SITE)?;
+    let err = w
+        .exec("curtain.pick", json!({ "id": tab.0 }), Call::ui())
+        .err()
+        .ok_or("a pick with no sheets must be refused")?;
+    assert_eq!(err.code, ErrorCode::Unavailable);
+    assert!(err.message.contains("cannot hide"), "{}", err.message);
+    assert_eq!(w.started(), []);
+    assert!(w.state().picks.is_empty());
+    // The same engine with sheets picks as before.
+    let mut ok = W::new()?;
+    let tab = ok.open(SITE)?;
+    assert!(ok.pick(tab).is_ok());
     Ok(())
 }
 

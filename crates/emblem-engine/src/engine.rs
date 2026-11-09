@@ -379,7 +379,7 @@ impl Engine {
         if let Event::TabLife { id, life, .. } = e
             && !life.has_view()
         {
-            self.fail_pick_waits_of(*id, ErrorCode::Unavailable, "the page's view is gone", host);
+            self.fail_pick_waits_of(*id, ErrorCode::NotFound, "the page's view is gone", host);
         }
         // A tab that becomes an internal page has no web page left to load or to read.
         if let Event::TabLife {
@@ -579,6 +579,17 @@ impl Engine {
         if let Some(reply) = self.unanswerable_reply(effect) {
             self.waits.remove(&reply);
             self.deliver(host, reply, Err(error));
+        }
+        // A picker that could not start leaves no pick behind: its reply is failed above, and the
+        // state must not keep it, or the next ⇧⌘H would "cancel" a pick that never ran.
+        if let Effect::StartPick { tab, token } = effect
+            && self
+                .state
+                .picks
+                .get(tab)
+                .is_some_and(|pick| pick.token == *token)
+        {
+            self.apply_event(&Event::PickEnded { tab: *tab }, host);
         }
     }
 
@@ -828,7 +839,7 @@ impl Engine {
             // The page went to another document: a search of the one that went has no answer.
             WebEvent::Committed { tab, .. } => {
                 self.fail_find_waits_of(*tab, "the page navigated", host);
-                self.fail_pick_waits_of(*tab, ErrorCode::Unavailable, "the page navigated", host);
+                self.fail_pick_waits_of(*tab, ErrorCode::NotFound, "the page navigated", host);
             }
             WebEvent::Title { .. }
             | WebEvent::IconLinks { .. }

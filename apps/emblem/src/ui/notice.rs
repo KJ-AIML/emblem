@@ -992,6 +992,114 @@ mod tests {
         );
     }
 
+    /// What the window says of a pick that ended the way the real engine ended it: a stale pick (the
+    /// page navigated, the tab went) says nothing; a refusal says why, in the engine's own words.
+    #[test]
+    fn a_stale_pick_is_silent_and_a_refusal_speaks_with_the_engines_own_words() {
+        use emblem_domain::BrowserState;
+        use emblem_engine::{Call, Engine, Outcome, Registry, WebEvent, cmds};
+        use emblem_primitives::SiteUrl;
+        use emblem_testkit::{FakeClock, FakeHost, FakeWeb};
+        use std::sync::Arc;
+
+        let engine_with = |state: BrowserState| {
+            Engine::new(
+                Registry::build(cmds::all()).unwrap(),
+                state,
+                Arc::new(FakeClock::new(0)),
+            )
+        };
+        let (mut web, mut host) = (FakeWeb::new(), FakeHost::new());
+        let mut engine = engine_with(BrowserState::default());
+        let ui = |engine: &mut Engine, web: &mut FakeWeb, host: &mut FakeHost, id, params| {
+            engine.execute(id, params, Call::ui(), web, host)
+        };
+        let opened = ui(
+            &mut engine,
+            &mut web,
+            &mut host,
+            "tab.new",
+            json!({ "url": "https://a.example/" }),
+        )
+        .unwrap();
+        let Outcome::Ready(opened) = opened else {
+            panic!("tab.new is ready");
+        };
+        let tab = opened["id"].as_u64().unwrap();
+        let reply_of = |host: &FakeHost, reply| {
+            host.replies
+                .iter()
+                .find(|(r, _)| *r == reply)
+                .map(|(_, v)| v.clone())
+        };
+
+        // The page navigates during a pick: the reply says nothing to the person.
+        let Ok(Outcome::Pending(reply)) = ui(
+            &mut engine,
+            &mut web,
+            &mut host,
+            "curtain.pick",
+            json!({ "id": tab }),
+        ) else {
+            panic!("a pick is pending");
+        };
+        engine
+            .on_web_event(
+                WebEvent::Committed {
+                    tab: emblem_primitives::TabId(tab),
+                    url: SiteUrl::parse("https://b.example/").unwrap(),
+                },
+                &mut web,
+                &mut host,
+            )
+            .unwrap();
+        let answer = reply_of(&host, reply).expect("the pick was answered");
+        assert!(answer.is_err(), "{answer:?}");
+        assert_eq!(for_result("curtain.pick", &answer), None, "{answer:?}");
+
+        // The tab closes during a pick: the same.
+        let Ok(Outcome::Pending(reply)) = ui(
+            &mut engine,
+            &mut web,
+            &mut host,
+            "curtain.pick",
+            json!({ "id": tab }),
+        ) else {
+            panic!("a pick is pending");
+        };
+        ui(
+            &mut engine,
+            &mut web,
+            &mut host,
+            "tab.close",
+            json!({ "id": tab }),
+        )
+        .unwrap();
+        let answer = reply_of(&host, reply).expect("the pick was answered");
+        assert_eq!(for_result("curtain.pick", &answer), None, "{answer:?}");
+
+        // A refusal speaks, in the words the engine gave: here, no way to hide by sheet.
+        let mut engine = engine_with(BrowserState {
+            sheets_missing: true,
+            ..BrowserState::default()
+        });
+        ui(
+            &mut engine,
+            &mut web,
+            &mut host,
+            "tab.new",
+            json!({ "url": "https://a.example/" }),
+        )
+        .unwrap();
+        let refused = ui(&mut engine, &mut web, &mut host, "curtain.pick", json!({})).unwrap_err();
+        let said = for_result("curtain.pick", &Err(refused)).unwrap();
+        assert_eq!(said.kind, NoticeKind::Problem);
+        assert_eq!(
+            said.text,
+            "Can't hide that: this version of macOS cannot hide parts of a page."
+        );
+    }
+
     #[test]
     fn a_notice_is_held_for_five_seconds_unless_it_says_otherwise() {
         assert_eq!(Notice::info("x").hold, Duration::from_secs(5));

@@ -59,6 +59,7 @@ mod reader_view;
 mod rules;
 pub mod snapshot;
 pub mod spi;
+mod text;
 mod view;
 pub mod wk;
 
@@ -157,6 +158,7 @@ impl WkEngine {
             isolated_world: true,
             session_state: spi::has_interaction_state(),
             kill_for_test: world.is_test() && spi::can_kill_content(),
+            host_style_sheets: spi::has_host_sheets(),
         };
         let events: Events = Rc::from(events);
         let desk = Rc::new(Desk::default());

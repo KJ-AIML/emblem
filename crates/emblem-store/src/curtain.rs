@@ -395,4 +395,47 @@ mod tests {
         assert!(store.raw_get(CURTAIN, "a.test").is_none());
         store.write(|tx| tx.put(&ok)).unwrap();
     }
+
+    #[test]
+    fn a_rule_that_names_nothing_is_dropped_on_load_and_the_original_kept() {
+        // `:nth-of-type(1)` alone matches html, head, body and every first of its kind in WebKit: a
+        // hand-edited or newer-version row with it must not blank the site's pages every launch.
+        let (_dir, store) = store();
+        let original = br##"{"rules":[
+            {"selector":"#good","label":"ok","at":1},
+            {"selector":":nth-of-type(1)","label":"every first","at":2},
+            {"selector":"div>:nth-of-type(2)","label":"nested","at":3},
+            {"selector":"p:nth-of-type(2)","label":"fine","at":4}]}"##;
+        store.raw_put(CURTAIN, "a.test", original);
+        let load = store.load_curtain(&FakeClock::new(12)).unwrap();
+        assert_eq!(
+            load.curtain
+                .rules("a.test")
+                .iter()
+                .map(|r| &*r.selector)
+                .collect::<Vec<_>>(),
+            ["#good", "p:nth-of-type(2)"]
+        );
+        assert_eq!((load.repaired, load.set_aside), (1, 0));
+        // The sheet that would reach the page has no tag-less rule.
+        let css = emblem_domain::curtain::css_of(load.curtain.rules("a.test"));
+        assert!(
+            !css.contains("\n:nth-of-type") && !css.starts_with(":nth"),
+            "{css}"
+        );
+        // The row on disk is the mended one; the original is the quarantine copy.
+        let mended = String::from_utf8(store.raw_get(CURTAIN, "a.test").unwrap()).unwrap();
+        assert!(
+            !mended.contains("every first") && !mended.contains("nested"),
+            "{mended}"
+        );
+        assert_eq!(
+            store.raw_get(QUARANTINE, "curtain.repaired-12").as_deref(),
+            Some(&original[..])
+        );
+        // Read again: clean, no second copy.
+        let again = store.load_curtain(&FakeClock::new(13)).unwrap();
+        assert_eq!((again.repaired, again.set_aside), (0, 0));
+        assert_eq!(store.raw_keys(QUARANTINE), ["curtain.repaired-12"]);
+    }
 }

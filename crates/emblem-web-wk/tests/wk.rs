@@ -108,11 +108,13 @@ const TESTS: &[&str] = &[
     "hidden_beats_the_pages_own_important",
     "hidden_follows_the_host",
     "hidden_follows_a_redirect",
+    "hidden_follows_between_hosts_with_the_same_sheet",
     "hidden_for_a_tab_is_its_own",
     "hidden_in_a_popup_leaves_its_opener_alone",
     "hidden_survives_sleep_and_wake",
     "picker_returns_unique_in_grammar_selectors",
     "picker_ignores_the_pages_synthetic_events_and_the_page_never_sees_the_click",
+    "picker_labels_never_split_a_character",
     "picker_esc_cancels_and_leaves_nothing",
     "picker_outlines_what_is_under_the_pointer",
     "picker_is_taken_out_by_end_pick",
@@ -3136,6 +3138,9 @@ fn run(name: &str, mtm: MainThreadMarker, port: u16, r: &mut Report) {
         }
         "hidden_follows_the_host" => hidden_follows_the_host(mtm, port, r),
         "hidden_follows_a_redirect" => hidden_follows_a_redirect(mtm, port, r),
+        "hidden_follows_between_hosts_with_the_same_sheet" => {
+            hidden_follows_between_hosts_with_the_same_sheet(mtm, port, r)
+        }
         "hidden_for_a_tab_is_its_own" => hidden_for_a_tab_is_its_own(mtm, port, r),
         "hidden_in_a_popup_leaves_its_opener_alone" => {
             hidden_in_a_popup_leaves_its_opener_alone(mtm, port, r)
@@ -3148,6 +3153,9 @@ fn run(name: &str, mtm: MainThreadMarker, port: u16, r: &mut Report) {
             picker_ignores_the_pages_synthetic_events_and_the_page_never_sees_the_click(
                 mtm, port, r,
             )
+        }
+        "picker_labels_never_split_a_character" => {
+            picker_labels_never_split_a_character(mtm, port, r)
         }
         "picker_esc_cancels_and_leaves_nothing" => {
             picker_esc_cancels_and_leaves_nothing(mtm, port, r)
@@ -5011,6 +5019,11 @@ fn curtain_page(path: &str) -> String {
             } else {
                 ""
             };
+            // Text whose emoji (two UTF-16 units) falls across each place the picker cuts a label:
+            // unit 40 of the text, unit 80 of the label, and the same for an aria-label.
+            let emoji40 = format!("{}\u{1f600} tail", "a".repeat(39));
+            let longtag = "b".repeat(43);
+            let emoji80 = format!("{}\u{1f600}dddddd", "c".repeat(33));
             format!(
                 "{head}<style>body {{ margin: 0 }} main, section {{ display: block }}\
                  #hero, .promo {{ position: absolute; left: 0; width: 300px; height: 60px }}\
@@ -5026,6 +5039,10 @@ fn curtain_page(path: &str) -> String {
                  <main><section><div class=\"md:flex w-1/2\" style=\"position:absolute;left:0;top:280px;\
                  width:300px;height:60px;background:#ccf\">Tailwind box</div></section></main>\
                  <p class=\"twin\" style=\"top:0\">twin a</p><p class=\"twin\" style=\"top:50px\">twin b</p>\
+                 <x_y style=\"position:absolute;left:400px;top:100px;width:100px;height:40px\">odd tag</x_y>\
+                 <div id=\"emoji40\" style=\"position:absolute;left:400px;top:150px;width:300px;height:30px\">{emoji40}</div>\
+                 <x-{longtag} id=\"emoji80\" style=\"position:absolute;left:400px;top:190px;width:300px;height:30px\">{emoji80}</x-{longtag}>\
+                 <div id=\"emojiaria\" aria-label=\"{emoji40}\" style=\"position:absolute;left:400px;top:230px;width:300px;height:30px\"></div>\
                  <script>var seen = {{}};\
                  ['click','mousedown','mouseup','pointerdown','pointerup'].forEach(function (t) {{\
                    seen[t] = 0;\
@@ -5178,9 +5195,10 @@ fn hidden_before_first_paint(mtm: MainThreadMarker, port: u16, r: &mut Report) {
         return;
     };
     r.check(
-        "this WebKit has the per-host user style sheet SPI",
-        h.engine.curtain_sheets_supported(),
-        "",
+        "this WebKit has the per-host user style sheet SPI, and says so as a capability (what \
+         `curtain.pick` is gated on)",
+        h.engine.curtain_sheets_supported() && h.engine.capabilities().host_style_sheets,
+        format!("{:?}", h.engine.capabilities()),
     );
     // CONTROL: the same page with no rule has a layout box when the document is ready, and was
     // already laid out while it was parsed.
@@ -5410,6 +5428,77 @@ fn hidden_follows_the_host(mtm: MainThreadMarker, port: u16, r: &mut Report) {
     );
 }
 
+/// Two hosts with the same text of sheet (the same `#target` hidden on both): a tab that goes from
+/// one to the other must get the second host's own sheet. The sheet is matched to its host
+/// (`*://host/*`), so one that is left on the tab from the first host matches nothing on the second,
+/// whatever its text says. (The review's real-app case: `#cookie-banner` hidden on `example.com`
+/// and `www.example.com`.)
+fn hidden_follows_between_hosts_with_the_same_sheet(
+    mtm: MainThreadMarker,
+    port: u16,
+    r: &mut Report,
+) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    hide(&mut h, None, "127.0.0.1", HIDE_TARGET);
+    hide(&mut h, None, "localhost", HIDE_TARGET);
+    // CONTROL: a fresh tab straight onto the second host is hidden at first paint.
+    let fresh = open_probed(&mut h, mtm, T2, "localhost", "/curtain/basic");
+    let fresh_early = early_of(&mut h, T2);
+    r.check(
+        "control: a tab opened on the second host is hidden at first paint",
+        fresh && fresh_early.as_deref() == Ok("none|0"),
+        format!("{fresh_early:?}"),
+    );
+    // The tab goes from the first host to the second: the same sheet text, another host.
+    let first = open_probed(&mut h, mtm, T1, "127.0.0.1", "/curtain/basic");
+    let first_early = early_of(&mut h, T1);
+    let nav = h.apply(Effect::Navigate {
+        tab: T1,
+        url: url_on(&h, "localhost", "/curtain/basic"),
+    });
+    let done = h.wait(5000, |e| *e == WebEvent::LoadFinished { tab: T1 });
+    let early = early_of(&mut h, T1);
+    let probe = probe_of(&mut h, T1);
+    let now = display_of(&mut h, T1, "target");
+    r.check(
+        "from the first host to the second, with equal sheets: hidden at first paint, at \
+         DOMContentLoaded and after",
+        first
+            && first_early.as_deref() == Ok("none|0")
+            && nav.is_ok()
+            && done.is_some()
+            && early.as_deref() == Ok("none|0")
+            && probe.as_deref() == Ok("none|0|0")
+            && now.as_deref() == Ok("none|0"),
+        format!("{first_early:?} then early {early:?} probe {probe:?} now {now:?}"),
+    );
+    // A reload keeps it, and the view says it carries a sheet for the second host.
+    h.apply(Effect::Reload { tab: T1 }).ok();
+    h.wait(5000, |e| *e == WebEvent::LoadFinished { tab: T1 });
+    let reloaded = early_of(&mut h, T1);
+    r.check(
+        "and after a reload; the slot is on the second host with a sheet",
+        reloaded.as_deref() == Ok("none|0")
+            && h.engine.curtain_state(T1) == Some((Some("localhost".to_owned()), true)),
+        format!("{reloaded:?} {:?}", h.engine.curtain_state(T1)),
+    );
+    // And back again, the other way round.
+    h.apply(Effect::Navigate {
+        tab: T1,
+        url: url_on(&h, "127.0.0.1", "/curtain/basic"),
+    })
+    .ok();
+    h.wait(5000, |e| *e == WebEvent::LoadFinished { tab: T1 });
+    let back = early_of(&mut h, T1);
+    r.check(
+        "and back to the first host the same way",
+        back.as_deref() == Ok("none|0"),
+        format!("{back:?}"),
+    );
+}
+
 fn hidden_follows_a_redirect(mtm: MainThreadMarker, port: u16, r: &mut Report) {
     let Some(mut h) = H::new(mtm, port, r) else {
         return;
@@ -5599,6 +5688,12 @@ const PICK_LI_TWO: (f64, f64) = (150.0, 400.0);
 const PICK_TAILWIND: (f64, f64) = (150.0, 290.0);
 const PICK_TWIN: (f64, f64) = (500.0, 580.0);
 const PICK_NOTHING: (f64, f64) = (700.0, 300.0);
+/// An element whose name is not a plain tag (`x_y`), with no id and no class.
+const PICK_ODD_TAG: (f64, f64) = (450.0, 480.0);
+/// The three elements whose label has an emoji across a cut (see `picker_labels_never_split_a_character`).
+const PICK_EMOJI_40: (f64, f64) = (450.0, 435.0);
+const PICK_EMOJI_80: (f64, f64) = (450.0, 395.0);
+const PICK_EMOJI_ARIA: (f64, f64) = (450.0, 355.0);
 
 fn start_pick(h: &mut H, tab: TabId, token: u64) -> bool {
     h.apply(Effect::StartPick {
@@ -5762,6 +5857,35 @@ fn picker_returns_unique_in_grammar_selectors(mtm: MainThreadMarker, port: u16, 
             );
         }
     }
+    // An element with no id, no class and a name that is not a plain tag has no selector in the
+    // grammar: the path would need a tag for it, so the answer is "no selector", never a
+    // compound that is only `:nth-of-type(N)`.
+    // CONTROL: the point really is on that element (a miss would be `body`, also "no selector").
+    let under = h.eval(
+        T1,
+        "(function () { var e = document.elementFromPoint(450, 120); \
+         return e.localName + '|' + e.getAttribute('id') + '|' + e.getAttribute('class'); })()",
+    );
+    r.check(
+        "control: the point is on the `x_y` element, which has no id and no class",
+        under.as_deref() == Ok("x_y|null|null"),
+        format!("{under:?}"),
+    );
+    let started = start_pick(&mut h, T1, 98);
+    let clicked = h.click(
+        T1,
+        PICK_ODD_TAG.0,
+        PICK_ODD_TAG.1,
+        NSEventModifierFlags::empty(),
+    );
+    let got = picked_or_ended(&mut h, 3000);
+    r.check(
+        "an element that is not a plain tag, with no id or class, is `no selector` (a path piece always has a tag)",
+        started
+            && clicked
+            && matches!(got, Some(WebEvent::PickEnded { token, why: emblem_engine::PickEnd::NoSelector, .. }) if token == ReplyId(98)),
+        format!("{got:?}"),
+    );
     // The page itself cannot be picked: `html` and `body` are refused, never a broad selector.
     let started = start_pick(&mut h, T1, 99);
     let clicked = h.click(
@@ -5833,6 +5957,56 @@ fn picker_ignores_the_pages_synthetic_events_and_the_page_never_sees_the_click(
                 .is_ok_and(|s| s.contains("\"click\":4") && s.contains("\"mousedown\":2")),
         format!("{seen:?}"),
     );
+}
+
+/// A page controls its own text, so it can put an emoji (two UTF-16 units) across the place the
+/// picker cuts a label (unit 40 of the text, unit 80 of the label, the same for an aria-label). Cut
+/// by unit that leaves half a surrogate pair, which `NSString.UTF8String` answers NULL for and which
+/// aborts a debug build of objc2 0.6.5 (not catchable). The picker cuts by code point, and the
+/// handler reads every string from its UTF-16 units: in a debug build (as the tests run) the old code
+/// aborts this test.
+fn picker_labels_never_split_a_character(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    h.open(T1, "/curtain/picker", false);
+    let a = "a".repeat(39);
+    let longtag = "b".repeat(43);
+    let c = "c".repeat(33);
+    let cases = [
+        (
+            PICK_EMOJI_40,
+            format!("div {a}\u{1f600}"),
+            "an emoji across unit 40 of the text",
+        ),
+        (
+            PICK_EMOJI_80,
+            format!("x-{longtag} {c}\u{1f600}"),
+            "an emoji across unit 80 of the label (a long tag name)",
+        ),
+        (
+            PICK_EMOJI_ARIA,
+            format!("div {a}\u{1f600}"),
+            "an emoji across unit 40 of an aria-label",
+        ),
+    ];
+    for (n, ((x, y), want, what)) in cases.into_iter().enumerate() {
+        let token = 70 + u64::try_from(n).unwrap_or(0);
+        let started = start_pick(&mut h, T1, token);
+        let clicked = h.click(T1, x, y, NSEventModifierFlags::empty());
+        let got = picked_or_ended(&mut h, 3000);
+        let label = match &got {
+            Some(WebEvent::Picked {
+                token: t, label, ..
+            }) if *t == ReplyId(token) => Some(label.clone()),
+            _ => None,
+        };
+        r.check(
+            &format!("{what}: the label is whole, the emoji kept"),
+            started && clicked && label.as_deref() == Some(want.as_str()),
+            format!("{label:?} (want {want:?}), event {got:?}"),
+        );
+    }
 }
 
 fn picker_esc_cancels_and_leaves_nothing(mtm: MainThreadMarker, port: u16, r: &mut Report) {
@@ -6051,6 +6225,31 @@ fn curtain_handler_checks_lengths(mtm: MainThreadMarker, port: u16, r: &mut Repo
             ev.as_ref()
                 .map(|e| format!("{e:?}").chars().take(60).collect::<String>())
         ),
+    );
+    // A string with half a surrogate pair in it (a page's text can have one; so can a script's): it
+    // is read from its UTF-16 units and the half becomes U+FFFD. It never aborts (`NSString`'s own
+    // UTF-8 view answers NULL for it and a debug build of objc2 0.6.5 aborts on that).
+    let lone = post(&mut h, "{t: 64, k: 'picked', s: '#ok', l: 'ab\\uD83D'}");
+    let ev = picked_or_ended(&mut h, 3000);
+    r.check(
+        "a label with a lone high surrogate arrives as a string with U+FFFD in its place",
+        lone.as_deref() == Ok("sent")
+            && matches!(&ev, Some(WebEvent::Picked { token, label, .. })
+                if *token == ReplyId(64) && label == "ab\u{fffd}"),
+        format!("{ev:?}"),
+    );
+    let lone = post(
+        &mut h,
+        "{t: 65, k: 'picked', s: '#a\\uDE00b', l: '\\uDC00'}",
+    );
+    let ev = picked_or_ended(&mut h, 3000);
+    r.check(
+        "and so do a lone low surrogate in the selector (the engine refuses that selector: not ASCII) \
+         and one alone as the label",
+        lone.as_deref() == Ok("sent")
+            && matches!(&ev, Some(WebEvent::Picked { token, selector, label, .. })
+                if *token == ReplyId(65) && selector == "#a\u{fffd}b" && label == "\u{fffd}"),
+        format!("{ev:?}"),
     );
     // One over, and enormous: refused before they are copied, and the pick ends as failed.
     for (what, body) in [

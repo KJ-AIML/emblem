@@ -28,6 +28,9 @@ pub struct Capabilities {
     pub session_state: bool,
     /// The content process can be killed on request (`tab.crashForTest`).
     pub kill_for_test: bool,
+    /// A page can be given a user style sheet for its host (the Curtain's way of hiding: WebKit's
+    /// SPI, `curtain.pick`). Without it nothing can be hidden.
+    pub host_style_sheets: bool,
 }
 
 /// Why an element pick ended without a choice (`WebEvent::PickEnded`).
@@ -524,6 +527,7 @@ mod tests {
                 && !c.isolated_world
                 && !c.session_state
                 && !c.kill_for_test
+                && !c.host_style_sheets
         );
     }
 

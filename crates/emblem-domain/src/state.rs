@@ -46,6 +46,11 @@ pub struct BrowserState {
     /// True when the web engine can kill a page's process on request. The app sets it before
     /// the engine starts; `tab.crashForTest` reads it.
     pub kill_for_test: bool,
+    /// True when the web engine cannot hide parts of a page with a user style sheet
+    /// (`Capabilities::host_style_sheets` is false: a WebKit without the SPI). The app sets it before
+    /// the engine starts; `curtain.pick` reads it, so a pick is refused up front instead of ending
+    /// with "Hidden." and nothing hidden. False by default.
+    pub sheets_missing: bool,
     /// Test worlds only (R9): rules the app adds to the shipped Shield list, from
     /// `EMBLEM_TEST_SHIELD_EXTRA`, so `cargo xtask bench demo-local` can block a fixture ad host.
     /// The app sets it only in a test world, and the Shield commands ignore it unless
@@ -100,6 +105,7 @@ impl Default for BrowserState {
             bookmarks_rev: 0,
             world_is_test: false,
             kill_for_test: false,
+            sheets_missing: false,
             shield_test_extra: Vec::new(),
             icons: BTreeMap::new(),
             icons_persisted: BTreeSet::new(),
@@ -516,6 +522,7 @@ mod tests {
         assert_eq!(st.pressure, Pressure::Normal);
         assert!(!st.world_is_test);
         assert!(!st.kill_for_test);
+        assert!(!st.sheets_missing);
         assert!(st.shield_test_extra.is_empty());
         let mut st = st;
         assert_eq!(st.ids.next_tab(), TabId(1));
