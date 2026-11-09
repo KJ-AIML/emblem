@@ -6,6 +6,7 @@ use emblem_blueprint::Settings;
 use emblem_primitives::{IdGen, Millis};
 
 use crate::Persistence;
+use crate::bookmarks::BookmarkTree;
 use crate::dialogs::{self, Dialog};
 use crate::downloads::{DownloadState, Downloads};
 use crate::events::Event;
@@ -31,6 +32,12 @@ pub struct BrowserState {
     /// How many times the history changed this run (a page recorded or retitled, removed or
     /// cleared). A view that shows the history asks again only when this moved. Runtime only.
     pub history_rev: u64,
+    /// The person's bookmarks (F8): what the store gave back at start, as changed since.
+    /// `history.clear` never touches them.
+    pub bookmarks: BookmarkTree,
+    /// How many times the bookmarks changed this run. A view that shows them asks again only when
+    /// this moved. Runtime only.
+    pub bookmarks_rev: u64,
     /// True when the run is in a test world (R9). The app sets it before the engine starts;
     /// the test-only commands read it.
     pub world_is_test: bool,
@@ -73,6 +80,8 @@ impl Default for BrowserState {
             history: History::default(),
             cleared_at: Millis(0),
             history_rev: 0,
+            bookmarks: BookmarkTree::new(),
+            bookmarks_rev: 0,
             world_is_test: false,
             kill_for_test: false,
             shield_test_extra: Vec::new(),
@@ -222,6 +231,10 @@ impl BrowserState {
                     self.icons_persisted.retain(|key| sites.contains(key));
                     self.downloads.forget_origins();
                 }
+            }
+            Event::BookmarksChanged(tree) => {
+                self.bookmarks = (**tree).clone();
+                self.bookmarks_rev = self.bookmarks_rev.wrapping_add(1);
             }
             Event::ShieldPaused { host, paused: true } => {
                 self.settings.shield_paused_hosts.insert(host.clone());
@@ -1165,5 +1178,41 @@ mod tests {
         st.apply(&e);
         assert!(st.settings.popup_sites.contains("example.com"));
         assert_eq!(e.persistence(&st), Persistence::Always);
+    }
+
+    #[test]
+    fn bookmarks_changed_replaces_the_tree_and_moves_the_revision() {
+        use crate::BookmarkTree;
+        let mut st = BrowserState::default();
+        assert!(st.bookmarks.is_empty());
+        let rev = st.bookmarks_rev;
+        let mut tree = BookmarkTree::new();
+        tree.add(BookmarkTree::BAR, "A", &url("https://a.example/"))
+            .unwrap();
+        st.apply(&Event::BookmarksChanged(Box::new(tree.clone())));
+        assert_eq!(st.bookmarks, tree);
+        assert_ne!(st.bookmarks_rev, rev);
+    }
+
+    #[test]
+    fn clearing_history_leaves_the_bookmarks_alone() {
+        // Bookmarks are not history: a clear takes pages, icons and download origins, and the
+        // person's bookmarks (and the reopen list's pages are another matter) stay.
+        use crate::BookmarkTree;
+        let mut st = BrowserState::default();
+        let mut tree = BookmarkTree::new();
+        tree.add(BookmarkTree::BAR, "A", &url("https://a.example/"))
+            .unwrap();
+        st.apply(&Event::BookmarksChanged(Box::new(tree.clone())));
+        st.history
+            .record(&url("https://a.example/"), "A", Millis(10));
+        let rev = st.bookmarks_rev;
+        st.apply(&Event::HistoryCleared {
+            since: Millis(0),
+            at: Millis(20),
+        });
+        assert!(st.history.is_empty());
+        assert_eq!(st.bookmarks, tree);
+        assert_eq!(st.bookmarks_rev, rev);
     }
 }

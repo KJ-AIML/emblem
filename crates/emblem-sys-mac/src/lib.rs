@@ -1,7 +1,8 @@
 //! `emblem-sys-mac` (L5): the macOS system layer: NSView hosting in GPUI windows, overlay windows,
 //! memory pressure, process memory and CPU time, the GPUI window's drawable count (`window`), the
 //! Safari version, the time zone (`time_zone`), the Dock tile while downloads run (`dock`), and
-//! the running app (`app`: activate another instance, edit commands for the first responder). `unsafe` is allowed here and in
+//! the running app (`app`: activate another instance, edit commands for the first responder), and
+//! the open and save panels for the bookmarks file (`panels`). `unsafe` is allowed here and in
 //! `emblem-web-wk` only (ADR-002, R8): each `unsafe` block has a `// SAFETY:` line directly above
 //! it, and every FFI callback goes through `trampoline::guard` (R5).
 //!
@@ -13,6 +14,7 @@ pub mod dock;
 mod error;
 pub mod host_view;
 pub mod overlay;
+pub mod panels;
 pub mod pressure;
 pub mod proc;
 pub mod safari;

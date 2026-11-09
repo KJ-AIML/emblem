@@ -9,7 +9,8 @@
 
 use emblem_domain::history::Entry;
 use emblem_domain::{
-    BrowserState, DownloadEntry, Event, History, IconKey, Persistence, Png, SessionDoc,
+    BookmarkTree, BrowserState, DownloadEntry, Event, History, IconKey, Persistence, Png,
+    SessionDoc,
 };
 use emblem_primitives::{DownloadId, Millis};
 
@@ -39,6 +40,9 @@ pub enum Record {
         id: DownloadId,
         entry: Option<DownloadEntry>,
     },
+    /// The person's bookmarks, the whole tree (the latest one wins). A document of more than 4 MiB
+    /// is refused on write (`StoreError::TooLarge`): the next read would set it aside.
+    Bookmarks(BookmarkTree),
     /// The page `key` (`History::key`) left the history (`history.remove`): its row is deleted. It
     /// replaces any earlier record of the page and is replaced by a later one (the page was
     /// visited again).
@@ -107,6 +111,8 @@ impl Persisted<Record> {
     ///   row); `DownloadRemoved` gives `Record::Download {entry: None}`; `DownloadProgress` gives
     ///   `None` (runtime only). Only for a download whose row may be written
     ///   (`Downloads::written`, a tab that may persist, R4).
+    /// - `BookmarksChanged` gives `Record::Bookmarks` of the state's tree (the person's own: no tab
+    ///   is involved, and `history.clear` never touches it).
     /// - `HistoryRemoved` gives `Record::VisitRemoved`; `HistoryCleared` gives
     ///   `Record::HistoryCleared {since}` (neither names a tab: the history is the person's).
     ///   `TabLoadBegan` gives `None` (this run only).
@@ -150,6 +156,7 @@ impl Persisted<Record> {
                 id: *id,
                 entry: None,
             },
+            Event::BookmarksChanged(_) => Record::Bookmarks(state.bookmarks.clone()),
             Event::HistoryRemoved { key } => Record::VisitRemoved { key: key.clone() },
             Event::HistoryCleared { since, .. } => Record::HistoryCleared { since: *since },
             Event::DownloadProgress { .. }
@@ -245,6 +252,20 @@ pub(crate) mod fixtures {
         let mut b = Browser::new();
         b.open(1, "https://example.com/", "", false).unwrap();
         b.visit(1, page, title, at).unwrap()
+    }
+
+    /// A bookmarks record: the Bar holds one link, titled `title`.
+    pub fn bookmarks_record(title: &str) -> Persisted<Record> {
+        let mut tree = emblem_domain::BookmarkTree::new();
+        tree.add(
+            emblem_domain::BookmarkTree::BAR,
+            title,
+            &url("https://bookmark.example/"),
+        )
+        .unwrap();
+        Browser::new()
+            .emit(Event::BookmarksChanged(Box::new(tree)))
+            .unwrap()
     }
 
     /// A settings record with the shield switched to `shield`.
@@ -633,6 +654,29 @@ mod tests {
             Record::Settings(s) => assert!(s.shield_paused_hosts.is_empty()),
             other => panic!("settings were expected, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_bookmarks_change_becomes_the_whole_document_of_the_state() {
+        let mut b = Browser::new();
+        // Whatever tabs are open (a private one too), the record is the tree and nothing else.
+        b.open(1, "https://a.test/", "A", false).unwrap();
+        assert_eq!(
+            b.open(2, "https://private-marker.test/", "secret", true),
+            None
+        );
+        let mut tree = emblem_domain::BookmarkTree::new();
+        tree.add(
+            emblem_domain::BookmarkTree::ROOT,
+            "Saved",
+            &url("https://saved.test/"),
+        )
+        .unwrap();
+        let p = b
+            .emit(Event::BookmarksChanged(Box::new(tree.clone())))
+            .unwrap();
+        assert_eq!(*p.get(), Record::Bookmarks(tree));
+        assert_eq!(*p.get(), Record::Bookmarks(b.state.bookmarks.clone()));
     }
 
     #[test]

@@ -10,12 +10,14 @@
 //! `site_identity` (what the tab row shows of a site), `user_agent` (the application name) and
 //! `icons` (site icons: their key, which link to fetch, which bytes to keep) and `popups` (pages
 //! that open tabs: the gesture window, the blocked list, links for other apps) and `dialogs`
-//! (dialogs held per tab, sign-ins, certificate warnings).
+//! (dialogs held per tab, sign-ins, certificate warnings), `downloads`, and `bookmarks` (the tree
+//! of folders and links, the Bar behind the bookmarks bar, the Netscape file other browsers read).
 //!
 //! Layer rules: ADR-001 "Crate tree"; checked by `cargo xtask verify` (layers, purity).
 //! Pure crate: no IO, no wall clock, no threads, no tokio, no redb, no gpui, no objc2.
 
 pub mod address;
+pub mod bookmarks;
 pub mod clean_link;
 pub mod dialogs;
 pub mod downloads;
@@ -33,6 +35,7 @@ pub mod tabs;
 pub mod user_agent;
 
 pub use address::{Intent, Search, Suggestion, interpret, rank, search};
+pub use bookmarks::{BookmarkError, BookmarkTree};
 pub use clean_link::strip_click_ids;
 pub use dialogs::{Dialog, DialogAnswer, DialogKind, Secret};
 pub use downloads::{DownloadEntry, DownloadState, Downloads};

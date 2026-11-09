@@ -1,0 +1,225 @@
+//! File panels (`NSOpenPanel`, `NSSavePanel`) for the bookmarks page: **Import…** reads one text
+//! file the person picks, **Export…** writes one text file where the person says.
+//!
+//! Both panels are shown without blocking (`beginWithCompletionHandler`): the call returns at once
+//! and `done` runs later, on the main thread, from AppKit's run loop, outside any GPUI update. So a
+//! click handler can start a panel and the answer comes back through a task, never inside the
+//! handler. The completion block goes through `trampoline::guard` (R5): a panic in `done` is
+//! reported and does not unwind into AppKit.
+//!
+//! The person picks the file, so nothing here chooses a path, and nothing is read or written
+//! until the panel is closed with a file:
+//! - `open_text_file` reads at most `max_bytes` (`PanelError::TooLarge` for a bigger file: it is
+//!   read only as far as `max_bytes + 1`), as UTF-8 with bad bytes replaced;
+//! - `save_text_file` writes the text to the chosen path (the panel itself asks before replacing
+//!   an existing file).
+//!
+//! Off the main thread no panel is shown and `done` gets `PanelError::OffMainThread` at once.
+//! A cancelled panel is `Ok(None)` / `Ok(false)`, not an error.
+
+use std::cell::RefCell;
+use std::io::Read as _;
+use std::path::Path;
+
+use block2::RcBlock;
+use objc2::MainThreadMarker;
+use objc2::rc::Retained;
+use objc2_app_kit::{NSModalResponse, NSModalResponseOK, NSOpenPanel, NSSavePanel};
+use objc2_foundation::NSString;
+
+use crate::trampoline;
+
+/// Why a panel did not give or take a file.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PanelError {
+    /// Panels belong to the main thread.
+    #[error("a file panel can only be shown from the main thread")]
+    OffMainThread,
+    /// The file is bigger than the most that is read.
+    #[error("the file is bigger than {0} bytes")]
+    TooLarge(usize),
+    /// The file could not be read or written; the text is the system's reason.
+    #[error("{0}")]
+    Io(String),
+}
+
+/// The text of the file at `path`, at most `max_bytes` of it (more is `TooLarge`, and the file is
+/// not read past `max_bytes + 1`). Bytes that are not UTF-8 become U+FFFD.
+pub fn read_text_limited(path: &Path, max_bytes: usize) -> Result<String, PanelError> {
+    let file = std::fs::File::open(path).map_err(|e| PanelError::Io(e.to_string()))?;
+    let limit = u64::try_from(max_bytes)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    let mut bytes = Vec::new();
+    file.take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(|e| PanelError::Io(e.to_string()))?;
+    if bytes.len() > max_bytes {
+        return Err(PanelError::TooLarge(max_bytes));
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Writes `text` to the file at `path`, replacing it.
+pub fn write_text(path: &Path, text: &str) -> Result<(), PanelError> {
+    std::fs::write(path, text).map_err(|e| PanelError::Io(e.to_string()))
+}
+
+/// The path the panel's URL names.
+fn path_of(url: &objc2_foundation::NSURL) -> Option<std::path::PathBuf> {
+    url.path().map(|p| std::path::PathBuf::from(p.to_string()))
+}
+
+/// Shows an open panel with `message`; when the person picks a file, `done` gets its text (at most
+/// `max_bytes`). `Ok(None)` when the panel is cancelled. See the module docs.
+pub fn open_text_file(
+    message: &str,
+    max_bytes: usize,
+    done: impl FnOnce(Result<Option<String>, PanelError>) + 'static,
+) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        trampoline::guard(|| done(Err(PanelError::OffMainThread)));
+        return;
+    };
+    let panel = NSOpenPanel::openPanel(mtm);
+    panel.setCanChooseFiles(true);
+    panel.setCanChooseDirectories(false);
+    panel.setAllowsMultipleSelection(false);
+    panel.setMessage(Some(&NSString::from_str(message)));
+    panel.setPrompt(Some(&NSString::from_str("Import")));
+    let shown: Retained<NSOpenPanel> = panel.clone();
+    let done = RefCell::new(Some(done));
+    let handler = RcBlock::new(move |response: NSModalResponse| {
+        trampoline::guard(|| {
+            let Some(done) = done.borrow_mut().take() else {
+                return;
+            };
+            if response != NSModalResponseOK {
+                done(Ok(None));
+                return;
+            }
+            let chosen = shown.URL().as_deref().and_then(path_of);
+            match chosen {
+                Some(path) => done(read_text_limited(&path, max_bytes).map(Some)),
+                None => done(Ok(None)),
+            }
+        });
+    });
+    panel.beginWithCompletionHandler(&handler);
+}
+
+/// Shows a save panel with `message` and `suggested_name` filled in; when the person picks a place,
+/// `text` is written there and `done` gets `Ok(true)`. `Ok(false)` when the panel is cancelled.
+/// See the module docs.
+pub fn save_text_file(
+    message: &str,
+    suggested_name: &str,
+    text: String,
+    done: impl FnOnce(Result<bool, PanelError>) + 'static,
+) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        trampoline::guard(|| done(Err(PanelError::OffMainThread)));
+        return;
+    };
+    let panel = NSSavePanel::savePanel(mtm);
+    panel.setMessage(Some(&NSString::from_str(message)));
+    panel.setPrompt(Some(&NSString::from_str("Export")));
+    panel.setNameFieldStringValue(&NSString::from_str(suggested_name));
+    panel.setCanCreateDirectories(true);
+    let shown: Retained<NSSavePanel> = panel.clone();
+    let done = RefCell::new(Some(done));
+    let handler = RcBlock::new(move |response: NSModalResponse| {
+        trampoline::guard(|| {
+            let Some(done) = done.borrow_mut().take() else {
+                return;
+            };
+            if response != NSModalResponseOK {
+                done(Ok(false));
+                return;
+            }
+            let chosen = shown.URL().as_deref().and_then(path_of);
+            match chosen {
+                Some(path) => done(write_text(&path, &text).map(|()| true)),
+                None => done(Ok(false)),
+            }
+        });
+    });
+    panel.beginWithCompletionHandler(&handler);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    #[test]
+    fn a_file_is_read_up_to_the_limit_and_no_further() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("bookmarks.html");
+        std::fs::write(&file, "<DL></DL>").unwrap();
+        assert_eq!(read_text_limited(&file, 9).unwrap(), "<DL></DL>");
+        assert_eq!(read_text_limited(&file, 100).unwrap(), "<DL></DL>");
+        assert_eq!(read_text_limited(&file, 8), Err(PanelError::TooLarge(8)));
+        assert_eq!(read_text_limited(&file, 0), Err(PanelError::TooLarge(0)));
+        // An empty file is a file with no text.
+        let empty = dir.path().join("empty.html");
+        std::fs::write(&empty, "").unwrap();
+        assert_eq!(read_text_limited(&empty, 0).unwrap(), "");
+        // Not UTF-8: read, with U+FFFD where the bytes are bad.
+        let bad = dir.path().join("bad.html");
+        std::fs::write(&bad, b"caf\xe9").unwrap();
+        assert_eq!(read_text_limited(&bad, 100).unwrap(), "caf\u{fffd}");
+        // A file that is not there, and a folder.
+        assert!(matches!(
+            read_text_limited(&dir.path().join("nope"), 10),
+            Err(PanelError::Io(_))
+        ));
+        assert!(matches!(
+            read_text_limited(dir.path(), 10),
+            Err(PanelError::Io(_))
+        ));
+    }
+
+    #[test]
+    fn a_big_file_is_not_read_whole() {
+        // 3 MiB with a limit of 1 KiB: refused after reading 1 KiB and a byte, not 3 MiB.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("big.html");
+        std::fs::write(&file, vec![b'x'; 3 * 1024 * 1024]).unwrap();
+        assert_eq!(
+            read_text_limited(&file, 1024),
+            Err(PanelError::TooLarge(1024))
+        );
+    }
+
+    #[test]
+    fn text_is_written_and_replaces_what_was_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("out.html");
+        write_text(&file, "one").unwrap();
+        write_text(&file, "two").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "two");
+        assert!(matches!(
+            write_text(&dir.path().join("missing").join("out.html"), "x"),
+            Err(PanelError::Io(_))
+        ));
+    }
+
+    #[test]
+    fn off_the_main_thread_no_panel_is_shown_and_done_hears_why() {
+        // libtest runs this on a worker thread: no panel, and `done` runs at once.
+        let heard = Rc::new(Cell::new(0_u8));
+        let h = heard.clone();
+        open_text_file("m", 10, move |r| {
+            assert_eq!(r, Err(PanelError::OffMainThread));
+            h.set(h.get() + 1);
+        });
+        let h = heard.clone();
+        save_text_file("m", "n.html", "text".to_owned(), move |r| {
+            assert_eq!(r, Err(PanelError::OffMainThread));
+            h.set(h.get() + 1);
+        });
+        assert_eq!(heard.get(), 2);
+    }
+}

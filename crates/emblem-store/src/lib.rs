@@ -3,8 +3,9 @@
 //! (ADR-003).
 //!
 //! - `Store` opens one profile's file (`<profile folder>/emblem.redb`) and reads it back:
-//!   `load_session`, `load_history`, `load_settings`, `load_icons`, `load_downloads`; the
-//!   history, icon and download loads also prune their tables to what they give back. A second open of the same folder is
+//!   `load_session`, `load_history`, `load_settings`, `load_icons`, `load_downloads`,
+//!   `load_bookmarks`; the history, icon and download loads also prune their tables to what they
+//!   give back. A second open of the same folder is
 //!   `StoreError::Locked` (redb's file lock).
 //! - `Persisted<Record>` is the only thing the store writes, and `Persisted::from_event` is the
 //!   only way to make one: it says `None` to anything private (R4).
@@ -30,7 +31,7 @@ use std::path::{Path, PathBuf};
 use emblem_blueprint::Settings;
 use emblem_domain::history::{Entry, HISTORY_CAP};
 use emblem_domain::icons::ICON_CAP;
-use emblem_domain::{DownloadEntry, History, IconKey, Png, SessionDoc};
+use emblem_domain::{BookmarkTree, DownloadEntry, History, IconKey, Png, SessionDoc};
 use emblem_primitives::{Clock, DownloadId, Millis, World};
 use redb::{Database, ReadableDatabase, ReadableTable};
 
@@ -146,9 +147,13 @@ impl Store {
     /// from a newer version, or over 16 MiB) is moved to the quarantine table under
     /// `session.unreadable-<millis>` (`millis` is `clock.now()`) and the answer is `Ok(None)`.
     pub fn load_session(&self, clock: &dyn Clock) -> Result<Option<SessionDoc>, StoreError> {
-        self.load_current(tables::SESSION, "session", clock, |bytes| {
-            SessionDoc::from_json(bytes).ok()
-        })
+        self.load_current(
+            tables::SESSION,
+            "session",
+            quarantine::MAX_RECORD_BYTES,
+            clock,
+            |bytes| SessionDoc::from_json(bytes).ok(),
+        )
     }
 
     /// The settings that were stored, or `Settings::default()` when there are none. A record
@@ -156,9 +161,32 @@ impl Store {
     /// under `settings.unreadable-<millis>` and stays there. The defaults come back but are
     /// not written: the `settings` table has no row until a new `Settings` record is written.
     pub fn load_settings(&self, clock: &dyn Clock) -> Result<Settings, StoreError> {
-        let stored = self.load_current(tables::SETTINGS, "settings", clock, |bytes| {
-            serde_json::from_slice::<Settings>(bytes).ok()
-        })?;
+        let stored = self.load_current(
+            tables::SETTINGS,
+            "settings",
+            quarantine::MAX_RECORD_BYTES,
+            clock,
+            |bytes| serde_json::from_slice::<Settings>(bytes).ok(),
+        )?;
+        Ok(stored.unwrap_or_default())
+    }
+
+    /// The bookmarks that were stored, or a tree with the root and the Bar and nothing else. A
+    /// document that cannot be read (not JSON, a version this one does not know, a rule of the tree
+    /// broken: `BookmarkTree::from_json`) or is over 4 MiB (`MAX_BOOKMARKS_BYTES`, not parsed) is
+    /// moved to the quarantine table under `bookmarks.unreadable-<millis>` (`millis` is
+    /// `clock.now()`) and stays there: the answer is the empty tree, and nothing is written until a
+    /// new `Bookmarks` record is. A *store error* (`Err`: the file could not be read at all) is not
+    /// that: nothing was set aside and what is on disk may be good, so the caller must not write the
+    /// bookmarks that run (the app makes the kind read-only).
+    pub fn load_bookmarks(&self, clock: &dyn Clock) -> Result<BookmarkTree, StoreError> {
+        let stored = self.load_current(
+            tables::BOOKMARKS,
+            "bookmarks",
+            quarantine::MAX_BOOKMARKS_BYTES,
+            clock,
+            |bytes| BookmarkTree::from_json(bytes).ok(),
+        )?;
         Ok(stored.unwrap_or_default())
     }
 
@@ -501,11 +529,12 @@ impl Store {
         &self,
         table: tables::Table,
         kind: &str,
+        max_bytes: usize,
         clock: &dyn Clock,
         parse: impl FnOnce(&[u8]) -> Option<T>,
     ) -> Result<Option<T>, StoreError> {
         let txn = self.db.begin_write().map_err(redb_err)?;
-        match quarantine::load_current(&txn, table, kind, clock.now(), parse) {
+        match quarantine::load_current(&txn, table, kind, max_bytes, clock.now(), parse) {
             Ok((value, true)) => {
                 txn.commit().map_err(redb_err)?;
                 Ok(value)

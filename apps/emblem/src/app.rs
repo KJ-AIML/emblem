@@ -589,7 +589,11 @@ fn menus() -> Vec<Menu> {
             MenuItem::separator(),
             bound("Show All History", "page.open", "cmd-y"),
         ]),
-        Menu::new("Bookmarks").items([bound("Show Bookmarks", "page.open", "cmd-alt-b")]),
+        Menu::new("Bookmarks").items([
+            bound("Add Bookmark", "bookmark.add", "cmd-shift-b"),
+            MenuItem::separator(),
+            bound("Show Bookmarks", "page.open", "cmd-alt-b"),
+        ]),
         Menu::new("Tabs").items([
             command("Open Location…", "field.focus"),
             MenuItem::separator(),
@@ -668,6 +672,7 @@ mod tests {
             params("cmd-alt-b"),
             ("page.open", json!({ "page": "bookmarks" }))
         );
+        assert_eq!(params("cmd-shift-b"), ("bookmark.add", json!({})));
         assert_eq!(params("cmd-t"), ("tab.new", json!({})));
     }
 

@@ -22,6 +22,8 @@
 //!   UI only; `download.startForTest`, test worlds), and what the web engine reports of them;
 //! - `history`: the history page (`history.search`, `remove`, `clear`, UI only; clearing is erased
 //!   and compacted on disk);
+//! - `bookmark`: the person's bookmarks (`bookmark.add`, `move`, `rename`, `remove`, `newFolder`,
+//!   `import`, `export`, UI only; the app does the file pickers);
 //! - `internal`: the internal pages (`page.open`, UI only: `emblem://history`, `bookmarks`,
 //!   `downloads`, `settings`), tabs the window draws with `Life::Internal` and no web view.
 //!
@@ -31,6 +33,7 @@
 //! does not sleep at the next tick; nothing else wakes a tab that is off screen. An internal
 //! page (`Life::Internal`) never holds one: no opener, wake, tick or restore makes it a view.
 
+mod bookmark;
 mod dialog;
 mod download;
 mod field;
@@ -70,6 +73,7 @@ pub fn all() -> Vec<Vec<CommandSpec>> {
         dialog::all(),
         download::all(),
         history::all(),
+        bookmark::all(),
     ]
 }
 

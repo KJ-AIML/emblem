@@ -128,6 +128,7 @@ fn start(world: &World, profile: Profile, cx: &mut App) -> Result<(), String> {
         history,
         icons,
         downloads,
+        bookmarks,
         read_only,
     } = profile;
 
@@ -168,6 +169,7 @@ fn start(world: &World, profile: Profile, cx: &mut App) -> Result<(), String> {
         icons_persisted: icons.keys().cloned().collect(),
         icons,
         downloads,
+        bookmarks,
         world_is_test: world.is_test(),
         kill_for_test: caps.kill_for_test,
         shield_test_extra: test_shield_extra(world),

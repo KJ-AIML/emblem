@@ -297,3 +297,49 @@ fn a_range_clear_takes_what_is_in_the_range_and_leaves_the_rest() -> Res<()> {
     assert!(store.load_downloads(&clock)?[&DownloadId(1)].from.is_some());
     Ok(())
 }
+
+#[test]
+fn clear_history_keeps_bookmarks() -> Res<()> {
+    // Bookmarks are not history: clearing everything erases the pages visited, and the person's
+    // bookmarks (even of a page they also visited) are on disk afterwards and load back whole.
+    let dir = tempfile::tempdir()?;
+    let id = random_hex();
+    let host = format!("kept-marker-{id}.test");
+    let mut e = Engine::new(dir.path())?;
+    let mut tab = Tab::new(TabId(1), Millis(0));
+    tab.url = Some(url("https://example.com/")?);
+    e.emit(Event::TabOpened(tab));
+    e.emit(Event::Visited {
+        tab: TabId(1),
+        url: url(&format!("https://{host}/page"))?,
+        title: "Visited".to_owned(),
+        at: Millis(10),
+    });
+    let mut tree = emblem_domain::BookmarkTree::new();
+    tree.add(
+        emblem_domain::BookmarkTree::BAR,
+        &format!("Saved {id}"),
+        &url(&format!("https://{host}/page"))?,
+    )?;
+    let folder = tree.new_folder(emblem_domain::BookmarkTree::ROOT, "Reading")?;
+    tree.add(folder, "Other", &url("https://other.test/")?)?;
+    e.emit(Event::BookmarksChanged(Box::new(tree.clone())));
+    e.settle()?;
+    assert!(
+        !found_in(dir.path(), &host)?.is_empty(),
+        "the marker must be on disk before the clear"
+    );
+
+    e.emit(Event::HistoryCleared {
+        since: Millis(0),
+        at: Millis(100),
+    });
+    e.writer.shutdown()?;
+
+    // The visit is gone, the bookmark (which names the same page) is not.
+    let store = Store::open(dir.path())?;
+    assert_eq!(store.load_history(&FakeClock::new(0))?.len(), 0);
+    assert_eq!(store.load_bookmarks(&FakeClock::new(0))?, tree);
+    assert!(!found_in(dir.path(), &host)?.is_empty());
+    Ok(())
+}

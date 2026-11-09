@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use emblem_blueprint::Settings;
 use emblem_domain::shield::Rule;
-use emblem_domain::{DownloadEntry, ExternalUrl, History, IconKey, Png, SessionDoc};
+use emblem_domain::{BookmarkTree, DownloadEntry, ExternalUrl, History, IconKey, Png, SessionDoc};
 use emblem_engine::{Capabilities, Effect, EngineError, Host, WebEngine, WebError};
 use emblem_primitives::{Clock, DownloadId, Millis, ReplyId, SiteUrl, SurfaceId, World};
 use emblem_store::{Persisted, Record, Store, StoreError, Writer, WriterHandle};
@@ -60,11 +60,13 @@ impl Clock for SystemClock {
 
 // ---- the host -------------------------------------------------------------------------------
 
-/// A kind of whole-document record that a failed read makes read-only for the run.
+/// A kind of whole-document record (the session, the settings, the bookmarks) that a failed read
+/// makes read-only for the run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RecordKind {
     Session,
     Settings,
+    Bookmarks,
 }
 
 impl RecordKind {
@@ -74,6 +76,7 @@ impl RecordKind {
         match record {
             Record::Session(_) => Some(RecordKind::Session),
             Record::Settings(_) => Some(RecordKind::Settings),
+            Record::Bookmarks(_) => Some(RecordKind::Bookmarks),
             Record::Visit { .. }
             | Record::VisitRemoved { .. }
             | Record::HistoryCleared { .. }
@@ -86,6 +89,7 @@ impl RecordKind {
         match self {
             RecordKind::Session => "session",
             RecordKind::Settings => "settings",
+            RecordKind::Bookmarks => "bookmarks",
         }
     }
 }
@@ -294,6 +298,8 @@ pub struct Profile {
     pub icons: BTreeMap<IconKey, Png>,
     /// The downloads list (`Store::load_downloads`).
     pub downloads: BTreeMap<DownloadId, DownloadEntry>,
+    /// The bookmarks (`Store::load_bookmarks`).
+    pub bookmarks: BookmarkTree,
     /// The kinds whose load failed (a store error, not a record set aside): `AppHost` writes
     /// none of them this run.
     pub read_only: BTreeSet<RecordKind>,
@@ -313,6 +319,7 @@ pub trait ProfileReads {
         &self,
         clock: &dyn Clock,
     ) -> Result<BTreeMap<DownloadId, DownloadEntry>, StoreError>;
+    fn load_bookmarks(&self, clock: &dyn Clock) -> Result<BookmarkTree, StoreError>;
 }
 
 impl ProfileReads for Store {
@@ -338,10 +345,13 @@ impl ProfileReads for Store {
     ) -> Result<BTreeMap<DownloadId, DownloadEntry>, StoreError> {
         Store::load_downloads(self, clock)
     }
+    fn load_bookmarks(&self, clock: &dyn Clock) -> Result<BookmarkTree, StoreError> {
+        Store::load_bookmarks(self, clock)
+    }
 }
 
-/// The settings, session, history and icons of a profile, and which of them must not be
-/// written.
+/// The settings, session, history, icons, downloads and bookmarks of a profile, and which of them
+/// must not be written.
 #[derive(Debug)]
 pub struct Loaded {
     pub settings: Settings,
@@ -349,14 +359,17 @@ pub struct Loaded {
     pub history: History,
     pub icons: BTreeMap<IconKey, Png>,
     pub downloads: BTreeMap<DownloadId, DownloadEntry>,
+    pub bookmarks: BookmarkTree,
     pub read_only: BTreeSet<RecordKind>,
 }
 
-/// Loads the three parts. A part that cannot be read is logged and starts empty (or at its
-/// defaults). A record the store could read but not parse was set aside by the store and comes
-/// back `Ok` (empty), so its kind stays writable; a store *error* (`Err`) means what is on disk
-/// was not read at all, so the session or the settings become read-only for the run (I2).
-/// History and icons are written per row, never as a whole document, so they stay writable.
+/// Loads the parts. A part that cannot be read is logged and starts empty (or at its defaults). A
+/// record the store could read but not parse was set aside by the store and comes back `Ok`
+/// (empty), so its kind stays writable; a store *error* (`Err`) means what is on disk was not read
+/// at all, so the session, the settings or the bookmarks become read-only for the run (I2): the
+/// empty tree the app starts with must never overwrite the person's bookmarks.
+/// History, icons and downloads are written per row, never as a whole document, so they stay
+/// writable.
 pub fn load_parts(store: &impl ProfileReads, clock: &dyn Clock) -> Loaded {
     let mut read_only = BTreeSet::new();
     let settings = store.load_settings(clock).unwrap_or_else(|e| {
@@ -381,12 +394,18 @@ pub fn load_parts(store: &impl ProfileReads, clock: &dyn Clock) -> Loaded {
         log(&format!("downloads: {e}; starting with an empty list"));
         BTreeMap::new()
     });
+    let bookmarks = store.load_bookmarks(clock).unwrap_or_else(|e| {
+        log(&format!("bookmarks: {e}; starting with none"));
+        read_only.insert(RecordKind::Bookmarks);
+        BookmarkTree::new()
+    });
     Loaded {
         settings,
         session,
         history,
         icons,
         downloads,
+        bookmarks,
         read_only,
     }
 }
@@ -429,6 +448,7 @@ pub fn open_profile(home: &Path, world: &World, clock: &dyn Clock) -> Result<Pro
         history,
         icons,
         downloads,
+        bookmarks,
         read_only,
     } = load_parts(&store, clock);
     Ok(Profile {
@@ -440,6 +460,7 @@ pub fn open_profile(home: &Path, world: &World, clock: &dyn Clock) -> Result<Pro
         history,
         icons,
         downloads,
+        bookmarks,
         read_only,
     })
 }
@@ -688,6 +709,9 @@ mod tests {
         ) -> Result<BTreeMap<DownloadId, DownloadEntry>, StoreError> {
             self.0.load_downloads(clock)
         }
+        fn load_bookmarks(&self, clock: &dyn Clock) -> Result<BookmarkTree, StoreError> {
+            self.0.load_bookmarks(clock)
+        }
     }
 
     /// One launch of the app over the profile in `dir`, as `main` wires it (the engine with the
@@ -783,6 +807,119 @@ mod tests {
         assert_eq!(host.told, second.read_only);
     }
 
+    /// The bookmarks read fails as a disk error would; everything else reads through.
+    struct FailingBookmarks<'a>(&'a Store);
+
+    impl ProfileReads for FailingBookmarks<'_> {
+        fn load_settings(&self, clock: &dyn Clock) -> Result<Settings, StoreError> {
+            self.0.load_settings(clock)
+        }
+        fn load_session(&self, clock: &dyn Clock) -> Result<Option<SessionDoc>, StoreError> {
+            self.0.load_session(clock)
+        }
+        fn load_history(&self, clock: &dyn Clock) -> Result<History, StoreError> {
+            self.0.load_history(clock)
+        }
+        fn load_icons(
+            &self,
+            clock: &dyn Clock,
+            history: &History,
+        ) -> Result<BTreeMap<IconKey, Png>, StoreError> {
+            self.0.load_icons(clock, history)
+        }
+        fn load_downloads(
+            &self,
+            clock: &dyn Clock,
+        ) -> Result<BTreeMap<DownloadId, DownloadEntry>, StoreError> {
+            self.0.load_downloads(clock)
+        }
+        fn load_bookmarks(&self, _: &dyn Clock) -> Result<BookmarkTree, StoreError> {
+            Err(StoreError::Io("injected read failure".to_owned()))
+        }
+    }
+
+    /// One launch as `launch` makes it, for the bookmarks: the profile in `dir` is loaded (the
+    /// bookmarks read fails when `fail`), a tab at `page` is opened and bookmarked, and the
+    /// writer is flushed and stopped.
+    fn launch_and_bookmark(dir: &Path, fail: bool, page: &str) -> (Loaded, AppHost) {
+        use emblem_domain::BrowserState;
+        use emblem_engine::{Call, Engine, Registry, cmds};
+        use emblem_testkit::{FakeClock, FakeWeb};
+        use std::sync::Arc;
+
+        let clock = Arc::new(FakeClock::new(0));
+        let store = Store::open(dir).unwrap();
+        let loaded = if fail {
+            load_parts(&FailingBookmarks(&store), clock.as_ref())
+        } else {
+            load_parts(&store, clock.as_ref())
+        };
+        let mut host = AppHost::new(spawn_writer(store), None, loaded.read_only.clone());
+        let state = BrowserState {
+            settings: loaded.settings.clone(),
+            history: loaded.history.clone(),
+            bookmarks: loaded.bookmarks.clone(),
+            ..BrowserState::default()
+        };
+        let mut engine = Engine::new(Registry::build(cmds::all()).unwrap(), state, clock);
+        let mut web = FakeWeb::new();
+        let open = serde_json::json!({ "url": page });
+        engine
+            .execute("tab.new", open, Call::ui(), &mut web, &mut host)
+            .unwrap();
+        engine
+            .execute(
+                "bookmark.add",
+                serde_json::json!({}),
+                Call::ui(),
+                &mut web,
+                &mut host,
+            )
+            .unwrap();
+        host.shutdown();
+        (loaded, host)
+    }
+
+    /// I2 for the bookmarks: a document the store failed to read is not overwritten by the empty
+    /// tree the app starts with instead, whatever the person bookmarks that run.
+    #[test]
+    fn bookmarks_read_error_never_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = emblem_testkit::FakeClock::new(0);
+        // A first run keeps a bookmark.
+        let (first, _) = launch_and_bookmark(dir.path(), false, "https://first.example/");
+        assert!(first.read_only.is_empty());
+        assert!(first.bookmarks.is_empty());
+        let stored = Store::open(dir.path())
+            .unwrap()
+            .load_bookmarks(&clock)
+            .unwrap();
+        assert_eq!(stored.links().count(), 1);
+
+        // The next run cannot read them: it starts with none, and the person bookmarks another
+        // page. Neither reaches the disk, and the first run's bookmark is still there.
+        let (second, host) = launch_and_bookmark(dir.path(), true, "https://second.example/");
+        assert_eq!(second.read_only, BTreeSet::from([RecordKind::Bookmarks]));
+        assert!(second.bookmarks.is_empty());
+        let after = Store::open(dir.path())
+            .unwrap()
+            .load_bookmarks(&clock)
+            .unwrap();
+        assert_eq!(after, stored);
+        // It was told once, and nothing else was held back: the session of that run was written.
+        assert_eq!(host.told, BTreeSet::from([RecordKind::Bookmarks]));
+
+        // A later run that can read them again keeps working with them.
+        let (third, _) = launch_and_bookmark(dir.path(), false, "https://third.example/");
+        assert!(third.read_only.is_empty());
+        assert_eq!(third.bookmarks, stored);
+        let end = Store::open(dir.path())
+            .unwrap()
+            .load_bookmarks(&clock)
+            .unwrap();
+        assert_eq!(end.links().count(), 2);
+    }
+
     #[test]
     fn only_a_store_error_makes_a_kind_read_only() {
         let dir = tempfile::tempdir().unwrap();
@@ -793,6 +930,10 @@ mod tests {
         assert_eq!(
             RecordKind::of(&Record::Settings(Settings::default())),
             Some(RecordKind::Settings)
+        );
+        assert_eq!(
+            RecordKind::of(&Record::Bookmarks(BookmarkTree::new())),
+            Some(RecordKind::Bookmarks)
         );
     }
 

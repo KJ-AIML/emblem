@@ -67,6 +67,9 @@ impl Default for Keymap {
                 key("tab.back", "cmd-["),
                 key("tab.forward", "cmd-]"),
                 key("window.toggleTabsPosition", "cmd-shift-s"),
+                // Bookmarks: shift-cmd-B adds the selected tab; alt-cmd-B (with the pages, below)
+                // shows the bookmarks page.
+                key("bookmark.add", "cmd-shift-b"),
                 // The internal pages: each opens its page's tab, or selects it.
                 with("page.open", "cmd-y", r#"{"page":"history"}"#),
                 with("page.open", "cmd-shift-j", r#"{"page":"downloads"}"#),
@@ -128,6 +131,7 @@ mod tests {
         assert_eq!(accel("tab.back"), ["cmd-["]);
         assert_eq!(accel("tab.forward"), ["cmd-]"]);
         assert_eq!(accel("window.toggleTabsPosition"), ["cmd-shift-s"]);
+        assert_eq!(accel("bookmark.add"), ["cmd-shift-b"]);
     }
 
     #[test]
@@ -170,8 +174,8 @@ mod tests {
 
     #[test]
     fn exactly_the_designed_bindings_exist() {
-        // Eleven single bindings, the nine `tab.selectIndex` ones and the four pages.
-        assert_eq!(Keymap::default().bindings().len(), 11 + 9 + 4);
+        // Twelve single bindings, the nine `tab.selectIndex` ones and the four pages.
+        assert_eq!(Keymap::default().bindings().len(), 12 + 9 + 4);
     }
 
     #[test]

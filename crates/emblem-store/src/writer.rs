@@ -2,8 +2,8 @@
 //! at most once per debounce interval.
 //!
 //! - It runs on one `std::thread`, fed through a `std::sync::mpsc` channel.
-//! - **A session and a settings record coalesce**: only the latest of each is kept while it
-//!   waits. **A visit is kept per page**: a visit record holds the page's whole history entry,
+//! - **A session, a settings and a bookmarks record coalesce**: only the latest of each is kept
+//!   while it waits (each is a whole document). **A visit is kept per page**: a visit record holds the page's whole history entry,
 //!   so the later record of a page says everything the earlier one did, and the disk gets the
 //!   same rows as if each had been written in turn. That bounds what waits (the pages visited,
 //!   not the visits made), also while writes keep failing.
@@ -20,8 +20,8 @@
 //!   fails is tried again at the start of each window, before any record, until it works.
 //! - `WriterHandle::shutdown` (and dropping the handle) writes what is pending at once, joins
 //!   the thread and reports the first write error.
-//! - **A failed write never panics the thread.** A record that is over 16 MiB can never be
-//!   written, so it is dropped (the rest of its window is still written). Any other failure
+//! - **A failed write never panics the thread.** A record that is over its cap (16 MiB; a bookmarks
+//!   document 4 MiB; a download row 64 KiB) can never be written, so it is dropped (the rest of its window is still written). Any other failure
 //!   keeps the pending records, and they are tried again in the next window (a newer session or
 //!   settings record replaces the old one on the way). The first error is kept and comes back
 //!   from `shutdown`.
@@ -148,6 +148,8 @@ struct Pending {
     session: Option<Persisted<Record>>,
     /// Only the latest settings.
     settings: Option<Persisted<Record>>,
+    /// Only the latest bookmarks.
+    bookmarks: Option<Persisted<Record>>,
     /// The latest record of each page, by `History::key`.
     visits: BTreeMap<String, Persisted<Record>>,
     /// The latest icon of each site, by its key.
@@ -161,6 +163,7 @@ impl Pending {
         match record.get() {
             Record::Session(_) => self.session = Some(record),
             Record::Settings(_) => self.settings = Some(record),
+            Record::Bookmarks(_) => self.bookmarks = Some(record),
             // A removal and a visit of one page replace each other: the later one is the page's
             // state.
             Record::Visit { key, .. } | Record::VisitRemoved { key } => {
@@ -201,6 +204,7 @@ impl Pending {
         self.session
             .iter()
             .chain(self.settings.iter())
+            .chain(self.bookmarks.iter())
             .chain(self.visits.values())
             .chain(self.icons.values())
             .chain(self.downloads.values())
@@ -209,6 +213,7 @@ impl Pending {
     fn is_empty(&self) -> bool {
         self.session.is_none()
             && self.settings.is_none()
+            && self.bookmarks.is_none()
             && self.visits.is_empty()
             && self.icons.is_empty()
             && self.downloads.is_empty()
@@ -464,6 +469,61 @@ mod tests {
         assert_eq!((stats.writes(), stats.records()), (1, 1));
         let store = Store::open(dir.path()).unwrap();
         assert!(store.load_settings(&FakeClock::new(0)).unwrap().shield);
+    }
+
+    #[test]
+    fn bookmarks_coalesce_as_a_whole_document_and_the_latest_wins() {
+        let (dir, store) = temp_store();
+        let writer = Writer::spawn(store, Duration::from_secs(60));
+        let stats = writer.stats();
+        for title in ["one", "two", "three"] {
+            writer.submit(bookmarks_record(title));
+        }
+        // Bookmarks wait next to the session and the settings, each once.
+        writer.submit(session_record("s"));
+        writer.submit(settings_record(true));
+        writer.shutdown().unwrap();
+        assert_eq!((stats.writes(), stats.records()), (1, 3));
+        assert_eq!(stats.failed_writes(), 0);
+        let store = Store::open(dir.path()).unwrap();
+        let tree = store.load_bookmarks(&FakeClock::new(0)).unwrap();
+        let titles: Vec<&str> = tree.links().map(|(_, t, _)| t).collect();
+        assert_eq!(titles, ["three"]);
+    }
+
+    #[test]
+    fn a_bookmarks_record_over_the_cap_is_dropped_and_the_others_are_still_written() {
+        let (dir, store) = temp_store();
+        let writer = Writer::spawn(store, Duration::from_secs(60));
+        let stats = writer.stats();
+        let mut tree = emblem_domain::BookmarkTree::new();
+        let mut n = 0_usize;
+        while tree.encoded_len() <= crate::quarantine::MAX_BOOKMARKS_BYTES {
+            let page = format!("https://big.example/{n}/{}", "p".repeat(1_900));
+            tree.add(
+                emblem_domain::BookmarkTree::BAR,
+                &"t".repeat(300),
+                &emblem_primitives::SiteUrl::parse(&page).unwrap(),
+            )
+            .unwrap();
+            n += 1;
+        }
+        let mut b = Browser::new();
+        writer.submit(b.emit(Event::BookmarksChanged(Box::new(tree))).unwrap());
+        writer.submit(session_record("still written"));
+        writer.shutdown().unwrap_err();
+        assert_eq!(stats.failed_writes(), 1);
+        let store = Store::open(dir.path()).unwrap();
+        assert_eq!(
+            store
+                .load_session(&FakeClock::new(0))
+                .unwrap()
+                .unwrap()
+                .tabs[0]
+                .title,
+            "still written"
+        );
+        assert!(store.load_bookmarks(&FakeClock::new(0)).unwrap().is_empty());
     }
 
     #[test]

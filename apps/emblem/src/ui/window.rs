@@ -32,9 +32,11 @@ use serde_json::json;
 
 use crate::app::{Browser, BrowserEvent, with_browser};
 use crate::ui::blocked_popups;
+use crate::ui::bookmarks_bar::{self, BookmarksBar};
 use crate::ui::dialog_banner::{BannerEvent, DialogBanner};
 use crate::ui::field::{Field, FieldEvent};
 use crate::ui::page_slot::{SharedHost, page_slot, prune_pages};
+use crate::ui::pages::bookmarks::BookmarksPage;
 use crate::ui::pages::history::HistoryPage;
 use crate::ui::pages::slot_page;
 use crate::ui::suggestions::{self, Line, Suggestions};
@@ -81,6 +83,10 @@ pub struct WindowView {
     banner: Entity<DialogBanner>,
     /// The history page's view (`emblem://history`): it keeps its search between redraws.
     history: Entity<HistoryPage>,
+    /// The bookmarks page's view (`emblem://bookmarks`), as the history's.
+    bookmarks: Entity<BookmarksPage>,
+    /// The bookmarks bar under the toolbar, drawn only while its flag is on.
+    bar: Entity<BookmarksBar>,
     slot_focus: FocusHandle,
     host: SharedHost,
     overlay: SharedOverlay,
@@ -150,6 +156,8 @@ impl WindowView {
         let field = cx.new(|cx| Field::new(browser.clone(), cx));
         let banner = cx.new(|cx| DialogBanner::new(browser.clone(), cx));
         let history = cx.new(|cx| HistoryPage::new(browser.clone(), cx));
+        let bookmarks = cx.new(|cx| BookmarksPage::new(browser.clone(), cx));
+        let bar = cx.new(|cx| BookmarksBar::new(browser.clone(), cx));
         let subscriptions = vec![
             cx.subscribe_in(&banner, window, |this, _, e: &BannerEvent, window, cx| {
                 trampoline::guard(|| match e {
@@ -194,6 +202,8 @@ impl WindowView {
             field,
             banner,
             history,
+            bookmarks,
+            bar,
             slot_focus: cx.focus_handle(),
             host,
             overlay,
@@ -567,6 +577,7 @@ impl Render for WindowView {
             .child(self.nav_button("\u{203a}", "tab.forward", theme))
             .child(self.nav_button("\u{21bb}", "tab.reload", theme))
             .child(field);
+        let bookmarks_bar = bookmarks_bar::visible(state).then(|| self.bar.clone());
         let blocked = blocked_popups::bar(state, theme, &self.browser);
         let banner = self.banner.clone();
         let page = page_slot(
@@ -574,7 +585,7 @@ impl Render for WindowView {
             &self.host,
             &self.slot_focus,
             theme.page,
-            slot_page(state, theme, &self.browser, &self.history),
+            slot_page(state, theme, &self.browser, &self.history, &self.bookmarks),
         );
 
         let root = div()
@@ -590,6 +601,7 @@ impl Render for WindowView {
                     .flex_1()
                     .h_full()
                     .child(toolbar)
+                    .children(bookmarks_bar)
                     .children(blocked)
                     .child(banner)
                     .child(page),
@@ -598,6 +610,7 @@ impl Render for WindowView {
             root.flex_col()
                 .child(div().border_b_1().border_color(theme.rule).child(tabs))
                 .child(toolbar)
+                .children(bookmarks_bar)
                 .children(blocked)
                 .child(banner)
                 .child(page)

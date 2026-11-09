@@ -1,6 +1,7 @@
 //! The window's views. They render `engine.snapshot()` and never change state themselves: what a
 //! person does becomes a command through `Browser::ui`.
 //!
+//! - `bookmarks_bar`: the Bar folder's links under the toolbar, behind the `bookmarks_bar` flag;
 //! - `blocked_popups`: the pop-ups a page tried to open without a gesture: a badge in the tab
 //!   row and a bar under the toolbar, with **Open** and **Always allow**;
 //! - `dialog_banner`: the selected tab's waiting dialog (a page's `alert`, a sign-in, a
@@ -17,6 +18,7 @@
 //! - `theme`: the colours, light and dark.
 
 pub mod blocked_popups;
+pub mod bookmarks_bar;
 pub mod dialog_banner;
 pub mod field;
 pub mod field_text;

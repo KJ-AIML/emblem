@@ -3,7 +3,9 @@
 //! A session or a settings record that is unreadable (not JSON, not the right shape, from a
 //! newer version) or over 16 MiB is moved, in one transaction, from its table to `quarantine`
 //! under `<kind>.unreadable-<millis>`, and the load answers as if there had been none: no
-//! session, default settings. A history row over 16 MiB is moved the same way, under
+//! session, default settings. The bookmarks document is the same with a cap of 4 MiB
+//! (`bookmarks.unreadable-<millis>`, an empty tree). A clear of the history never takes these rows:
+//! bookmarks are not history. A history row over 16 MiB is moved the same way, under
 //! `visit.oversized-<millis>` (a history row that is merely unreadable is not kept: the
 //! history is rebuilt from what can be read, see `Store::load_history`), and an icon row over
 //! 128 KiB under `icon.oversized-<millis>` (`Store::load_icons`). The bytes stay in
@@ -19,6 +21,10 @@ use crate::{StoreError, redb_err};
 /// The largest record the store reads (and writes): 16 MiB. A bigger one is quarantined without
 /// being parsed, so a damaged or hostile file cannot make a load allocate without bound.
 pub(crate) const MAX_RECORD_BYTES: usize = 16 * 1024 * 1024;
+
+/// The largest bookmarks document the store reads and writes: 4 MiB. A bigger one is set aside
+/// unparsed (`bookmarks.unreadable-<millis>`), and the writer refuses to write one.
+pub(crate) const MAX_BOOKMARKS_BYTES: usize = emblem_domain::bookmarks::MAX_DOC_BYTES;
 
 /// The largest row of `icons` the store reads: an icon is at most 64 KiB, 87,384 characters of
 /// base64, so a row past 128 KiB is not one and is set aside unparsed.
@@ -92,13 +98,14 @@ pub(crate) fn set_aside_rows(
 }
 
 /// Reads the one row of `table` (`tables::CURRENT`) inside `txn`. A record that `parse` accepts
-/// comes back as `Some`. One that is over `MAX_RECORD_BYTES` (`parse` is not run) or that
-/// `parse` rejects is moved to the quarantine table under `key(kind, now)` and the answer is
-/// `None`. The flag says whether a record was moved, so the caller knows to commit.
+/// comes back as `Some`. One that is over `max_bytes` (`parse` is not run) or that `parse` rejects
+/// is moved to the quarantine table under `key(kind, now)` and the answer is `None`. The flag says
+/// whether a record was moved, so the caller knows to commit.
 pub(crate) fn load_current<T>(
     txn: &WriteTransaction,
     table: Table,
     kind: &str,
+    max_bytes: usize,
     now: Millis,
     parse: impl FnOnce(&[u8]) -> Option<T>,
 ) -> Result<(Option<T>, bool), StoreError> {
@@ -109,7 +116,7 @@ pub(crate) fn load_current<T>(
             return Ok((None, false));
         };
         let bytes = stored.value();
-        if bytes.len() <= MAX_RECORD_BYTES
+        if bytes.len() <= max_bytes
             && let Some(value) = parse(bytes)
         {
             return Ok((Some(value), false));
@@ -127,7 +134,7 @@ mod tests {
     use super::*;
     use crate::Store;
     use crate::persisted::fixtures::*;
-    use crate::tables::{CURRENT, QUARANTINE, SESSION, SETTINGS};
+    use crate::tables::{BOOKMARKS, CURRENT, QUARANTINE, SESSION, SETTINGS};
     use emblem_blueprint::Settings;
     use emblem_domain::Event;
     use emblem_testkit::FakeClock;
@@ -166,6 +173,71 @@ mod tests {
         clock.advance(5);
         assert_eq!(store.load_session(&clock).unwrap(), None);
         assert_eq!(store.raw_keys(QUARANTINE), ["session.unreadable-1234"]);
+    }
+
+    #[test]
+    fn an_unreadable_bookmarks_document_is_quarantined_and_the_tree_starts_empty() {
+        let (_dir, store) = store();
+        let clock = FakeClock::new(4_321);
+        for (garbage, what) in [
+            (&b"{ this is not bookmarks"[..], "not json"),
+            (&br#"{"version":2,"next":3,"nodes":[]}"#[..], "a newer version"),
+            (&br#"{"version":1,"next":3,"nodes":[]}"#[..], "no root"),
+            (
+                &br#"{"version":1,"next":9,"nodes":[{"id":1,"title":"Bookmarks"},{"id":2,"parent":1,"title":"Bar"},{"id":3,"parent":1,"title":"x","url":"javascript:alert(1)"}]}"#[..],
+                "a script link",
+            ),
+        ] {
+            store.raw_put(BOOKMARKS, CURRENT, garbage);
+            let tree = store.load_bookmarks(&clock).unwrap();
+            assert!(tree.is_empty(), "{what}");
+            // Gone from the table, so the next start does not meet it again; the bytes are kept.
+            assert_eq!(store.raw_get(BOOKMARKS, CURRENT), None, "{what}");
+            let keys = store.raw_keys(QUARANTINE);
+            let last = keys.last().unwrap();
+            assert!(last.starts_with("bookmarks.unreadable-4321"), "{what}: {last}");
+            assert_eq!(store.raw_get(QUARANTINE, last).as_deref(), Some(garbage), "{what}");
+        }
+        // Each was set aside under a name of its own, none over another.
+        assert_eq!(store.raw_keys(QUARANTINE).len(), 4);
+    }
+
+    #[test]
+    fn an_oversized_bookmarks_document_is_quarantined_without_being_parsed() {
+        let (_dir, store) = store();
+        // Valid JSON of the right shape, one byte over 4 MiB: set aside, not read.
+        let head = br#"{"version":1,"next":3,"nodes":[{"id":1,"title":"Bookmarks"},{"id":2,"parent":1,"title":"Bar"}],"pad":""#;
+        let mut big = head.to_vec();
+        big.resize(MAX_BOOKMARKS_BYTES - 1, b'x');
+        big.extend_from_slice(b"\"}");
+        assert!(big.len() > MAX_BOOKMARKS_BYTES);
+        store.raw_put(BOOKMARKS, CURRENT, &big);
+        let tree = store.load_bookmarks(&FakeClock::new(9)).unwrap();
+        assert!(tree.is_empty());
+        assert_eq!(store.raw_keys(QUARANTINE), ["bookmarks.unreadable-9"]);
+        assert_eq!(
+            store.raw_get(QUARANTINE, "bookmarks.unreadable-9"),
+            Some(big)
+        );
+        assert_eq!(store.raw_get(BOOKMARKS, CURRENT), None);
+        // Exactly 4 MiB of a good document is not oversized.
+        let mut ok = br#"{"version":1,"next":3,"nodes":[{"id":1,"title":"Bookmarks"},{"id":2,"parent":1,"title":"Bar"}],"pad":""#.to_vec();
+        ok.resize(MAX_BOOKMARKS_BYTES - 2, b'x');
+        ok.extend_from_slice(b"\"}");
+        assert_eq!(ok.len(), MAX_BOOKMARKS_BYTES);
+        store.raw_put(BOOKMARKS, CURRENT, &ok);
+        assert!(store.load_bookmarks(&FakeClock::new(10)).is_ok());
+        assert_eq!(store.raw_keys(QUARANTINE), ["bookmarks.unreadable-9"]);
+    }
+
+    #[test]
+    fn no_bookmarks_is_a_new_tree_and_not_an_error() {
+        let (_dir, store) = store();
+        let tree = store.load_bookmarks(&FakeClock::new(1)).unwrap();
+        assert!(tree.is_empty());
+        assert!(store.raw_keys(QUARANTINE).is_empty());
+        // Nothing was written by loading: the table has no row until a record is written.
+        assert_eq!(store.raw_get(BOOKMARKS, CURRENT), None);
     }
 
     #[test]

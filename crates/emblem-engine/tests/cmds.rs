@@ -3339,6 +3339,14 @@ const EXPECTED: &[(&str, &[Surface])] = &[
     ("history.search", &[Surface::Ui]),
     ("history.remove", &[Surface::Ui]),
     ("history.clear", &[Surface::Ui]),
+    // P3 Task 7.
+    ("bookmark.add", &[Surface::Ui]),
+    ("bookmark.move", &[Surface::Ui]),
+    ("bookmark.rename", &[Surface::Ui]),
+    ("bookmark.remove", &[Surface::Ui]),
+    ("bookmark.newFolder", &[Surface::Ui]),
+    ("bookmark.import", &[Surface::Ui]),
+    ("bookmark.export", &[Surface::Ui]),
 ];
 
 #[test]
@@ -3392,6 +3400,12 @@ fn example_world(id: &str) -> Res<World> {
             tab: TabId(1),
             url: url("https://history.example/page")?,
         })?;
+    }
+    if id.starts_with("bookmark.") {
+        // Tab 2 is bookmarked (id 3), and an empty folder "Reading" (id 4) waits beside it, so
+        // the examples that name an id have something to act on. Tab 1 is not bookmarked.
+        w.ui("bookmark.add", json!({ "tab": 2 }))?;
+        w.ui("bookmark.newFolder", json!({ "title": "Reading" }))?;
     }
     if id.starts_with("download.") {
         // Tab 1 downloads file 1: running, or paused for `download.resume`.
@@ -5818,5 +5832,674 @@ fn clear_forgets_the_tabs_that_could_be_reopened() -> Res<()> {
         );
         assert_eq!(w.ids().len(), 1, "{range}");
     }
+    Ok(())
+}
+
+// ---- bookmarks (P3 Task 7) -----------------------------------------------------------------------
+
+use emblem_domain::BookmarkTree;
+use emblem_primitives::BookmarkId;
+
+const ROOT: BookmarkId = BookmarkTree::ROOT;
+const BAR: BookmarkId = BookmarkTree::BAR;
+
+/// The bookmarks records the host got, in order.
+fn bookmark_records(w: &World) -> Vec<&BookmarkTree> {
+    w.host
+        .persisted
+        .iter()
+        .filter_map(|r| match r {
+            Record::Bookmarks(tree) => Some(tree),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A tab on `page` titled `title`: opened, committed and titled, as a page that loaded.
+fn page_tab(w: &mut World, page: &str, title: &str) -> Res<TabId> {
+    let tab = w.open(json!({ "url": page }))?;
+    w.web_event(WebEvent::Committed {
+        tab,
+        url: url(page)?,
+    })?;
+    w.web_event(WebEvent::LoadFinished { tab })?;
+    w.web_event(WebEvent::Title {
+        tab,
+        title: title.to_owned(),
+    })?;
+    Ok(tab)
+}
+
+/// The id `bookmark.add` / `bookmark.newFolder` answered.
+fn answered_id(out: &Value) -> Res<BookmarkId> {
+    Ok(serde_json::from_value(out["id"].clone())?)
+}
+
+/// `(title, url)` of the links in `folder`, in order.
+fn links_in(w: &World, folder: BookmarkId) -> Vec<(String, String)> {
+    let tree = &w.state().bookmarks;
+    tree.children(folder)
+        .iter()
+        .filter_map(|id| match tree.get(*id).map(|i| (&i.title, &i.kind)) {
+            Some((title, emblem_domain::bookmarks::Kind::Link(u))) => {
+                Some((title.clone(), u.as_str().to_owned()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn bookmark_adds_the_selected_tab() -> Res<()> {
+    let mut w = World::new()?;
+    page_tab(&mut w, "https://rust-lang.org/", "Rust")?;
+    let out = w.ui("bookmark.add", json!({}))?;
+    let id = answered_id(&out)?;
+    assert_eq!(out["created"], json!(true));
+    // The flag is off: it goes into the root, with the tab's title and address.
+    assert_eq!(
+        links_in(&w, ROOT),
+        [("Rust".to_owned(), "https://rust-lang.org/".to_owned())]
+    );
+    assert!(links_in(&w, BAR).is_empty());
+    assert!(w.state().bookmarks.get(id).is_some());
+    // It is written once, as the whole document.
+    let written = bookmark_records(&w);
+    assert_eq!(written.len(), 1);
+    assert_eq!(*written[0], w.state().bookmarks);
+    // A tab that has no title yet is called by its address.
+    let bare = w.open(json!({ "url": "https://untitled.example/page" }))?;
+    let out = w.ui("bookmark.add", json!({ "tab": bare.0 }))?;
+    let bare_id = answered_id(&out)?;
+    assert_eq!(
+        w.state().bookmarks.get(bare_id).map(|i| i.title.as_str()),
+        Some("https://untitled.example/page")
+    );
+    Ok(())
+}
+
+#[test]
+fn bookmark_goes_to_the_bar_when_the_flag_is_on() -> Res<()> {
+    let mut settings = Settings::default();
+    settings.flags.bookmarks_bar = true;
+    let mut w = World::with_state(BrowserState {
+        settings,
+        ..BrowserState::default()
+    })?;
+    page_tab(&mut w, "https://rust-lang.org/", "Rust")?;
+    w.ui("bookmark.add", json!({}))?;
+    assert_eq!(
+        links_in(&w, BAR),
+        [("Rust".to_owned(), "https://rust-lang.org/".to_owned())]
+    );
+    assert!(links_in(&w, ROOT).is_empty());
+    Ok(())
+}
+
+#[test]
+fn bookmark_from_private_tab_refused() -> Res<()> {
+    let mut w = World::new()?;
+    // The private tab is the selected one: the default target.
+    let p = w.open(json!({ "url": "https://private-marker.example/secret", "private": true }))?;
+    w.web_event(WebEvent::Committed {
+        tab: p,
+        url: url("https://private-marker.example/secret")?,
+    })?;
+    assert_eq!(w.selected(), Some(p));
+    let written = w.host.persisted.len();
+    assert_eq!(
+        code(w.ui("bookmark.add", json!({})))?,
+        ErrorCode::Unavailable
+    );
+    assert_eq!(
+        code(w.ui("bookmark.add", json!({ "tab": p.0 })))?,
+        ErrorCode::Unavailable
+    );
+    // R4: nothing was kept, in memory or on disk.
+    assert!(w.state().bookmarks.is_empty());
+    assert_eq!(w.host.persisted.len(), written);
+    assert!(
+        !serde_json::to_string(&w.state().bookmarks)?.contains("private-marker"),
+        "the address is nowhere in the tree"
+    );
+    // A normal tab still works next to it.
+    let n = page_tab(&mut w, "https://plain.example/", "Plain")?;
+    w.ui("bookmark.add", json!({ "tab": n.0 }))?;
+    w.ui("tab.select", json!({ "id": p.0 }))?;
+    assert_eq!(
+        code(w.ui("bookmark.add", json!({})))?,
+        ErrorCode::Unavailable
+    );
+    assert_eq!(links_in(&w, ROOT).len(), 1);
+    Ok(())
+}
+
+#[test]
+fn bookmark_from_bench_tab_refused() -> Res<()> {
+    let mut w = World::new()?;
+    w.open(json!({ "url": "https://a.example/" }))?;
+    // A script's tab is a bench tab: it never reaches the disk, and so is not bookmarked either.
+    let out = w.script(
+        "tab.new",
+        json!({ "url": "https://bench-marker.example/", "background": false }),
+    )?;
+    let b: TabId = serde_json::from_value(out["id"].clone())?;
+    assert_eq!(w.tab(b)?.origin, TabOrigin::Bench);
+    let written = w.host.persisted.len();
+    assert_eq!(
+        code(w.ui("bookmark.add", json!({ "tab": b.0 })))?,
+        ErrorCode::Unavailable
+    );
+    // The window may select it; the default target is then refused too.
+    w.ui("tab.select", json!({ "id": b.0 }))?;
+    assert_eq!(
+        code(w.ui("bookmark.add", json!({})))?,
+        ErrorCode::Unavailable
+    );
+    assert!(w.state().bookmarks.is_empty());
+    assert_eq!(w.host.persisted.len(), written);
+    Ok(())
+}
+
+#[test]
+fn only_a_web_page_can_be_bookmarked() -> Res<()> {
+    let mut w = World::new()?;
+    // No tab at all, a blank tab, an internal page, about:blank and a file.
+    assert_eq!(code(w.ui("bookmark.add", json!({})))?, ErrorCode::NotFound);
+    let blank = w.open(json!({}))?;
+    assert_eq!(
+        code(w.ui("bookmark.add", json!({})))?,
+        ErrorCode::Unavailable
+    );
+    assert_eq!(
+        code(w.ui("bookmark.add", json!({ "tab": 999 })))?,
+        ErrorCode::NotFound
+    );
+    let history = open_page(&mut w, "history")?;
+    assert_eq!(
+        code(w.ui("bookmark.add", json!({})))?,
+        ErrorCode::Unavailable
+    );
+    assert_eq!(
+        code(w.ui("bookmark.add", json!({ "tab": history.0 })))?,
+        ErrorCode::Unavailable
+    );
+    for page in ["about:blank", "file:///etc/hosts"] {
+        w.ui("tab.select", json!({ "id": blank.0 }))?;
+        w.ui("tab.navigate", json!({ "url": page }))?;
+        assert_eq!(
+            code(w.ui("bookmark.add", json!({})))?,
+            ErrorCode::Unavailable,
+            "{page}"
+        );
+    }
+    assert!(w.state().bookmarks.is_empty());
+    assert!(bookmark_records(&w).is_empty());
+    Ok(())
+}
+
+#[test]
+fn duplicate_add_returns_existing() -> Res<()> {
+    let mut w = World::new()?;
+    page_tab(&mut w, "https://rust-lang.org/", "Rust")?;
+    let first = w.ui("bookmark.add", json!({}))?;
+    let written = bookmark_records(&w).len();
+    // The same page again: the same bookmark, and nothing new is made or written.
+    let again = w.ui("bookmark.add", json!({}))?;
+    assert_eq!(answered_id(&again)?, answered_id(&first)?);
+    assert_eq!(again["created"], json!(false));
+    assert_eq!(links_in(&w, ROOT).len(), 1);
+    assert_eq!(bookmark_records(&w).len(), written);
+    Ok(())
+}
+
+#[test]
+fn bookmark_tree_commands_move_rename_remove_and_make_folders() -> Res<()> {
+    let mut w = World::new()?;
+    page_tab(&mut w, "https://a.example/", "A")?;
+    let a = answered_id(&w.ui("bookmark.add", json!({}))?)?;
+    let folder = answered_id(&w.ui("bookmark.newFolder", json!({ "title": "Reading" }))?)?;
+    assert_eq!(
+        w.state().bookmarks.get(folder).and_then(|i| i.parent),
+        Some(ROOT)
+    );
+    let inner = answered_id(&w.ui(
+        "bookmark.newFolder",
+        json!({ "title": "Inner", "parent": folder.0 }),
+    )?)?;
+    assert_eq!(
+        w.state().bookmarks.get(inner).and_then(|i| i.parent),
+        Some(folder)
+    );
+
+    w.ui("bookmark.move", json!({ "id": a.0, "parent": inner.0 }))?;
+    assert_eq!(
+        w.state().bookmarks.get(a).and_then(|i| i.parent),
+        Some(inner)
+    );
+    w.ui(
+        "bookmark.move",
+        json!({ "id": a.0, "parent": BAR.0, "index": 0 }),
+    )?;
+    assert_eq!(links_in(&w, BAR).len(), 1);
+    w.ui("bookmark.rename", json!({ "id": a.0, "title": "Alpha" }))?;
+    assert_eq!(
+        links_in(&w, BAR),
+        [("Alpha".to_owned(), "https://a.example/".to_owned())]
+    );
+    w.ui(
+        "bookmark.rename",
+        json!({ "id": folder.0, "title": "Later" }),
+    )?;
+    let removed = w.ui("bookmark.remove", json!({ "id": folder.0 }))?;
+    assert_eq!(removed["removed"], json!(2));
+    assert!(w.state().bookmarks.get(inner).is_none());
+
+    // Every change is the whole document, written; the last one is what the state holds.
+    assert_eq!(bookmark_records(&w).len(), 8);
+    assert_eq!(
+        bookmark_records(&w).last().copied(),
+        Some(&w.state().bookmarks)
+    );
+
+    // What is refused.
+    for (cmd, params, want) in [
+        (
+            "bookmark.move",
+            json!({ "id": 999, "parent": ROOT.0 }),
+            ErrorCode::NotFound,
+        ),
+        (
+            "bookmark.move",
+            json!({ "id": a.0, "parent": 999 }),
+            ErrorCode::NotFound,
+        ),
+        (
+            "bookmark.move",
+            json!({ "id": BAR.0, "parent": ROOT.0 }),
+            ErrorCode::BadParams,
+        ),
+        (
+            "bookmark.move",
+            json!({ "id": a.0, "parent": a.0 }),
+            ErrorCode::BadParams,
+        ),
+        (
+            "bookmark.rename",
+            json!({ "id": ROOT.0, "title": "x" }),
+            ErrorCode::BadParams,
+        ),
+        (
+            "bookmark.rename",
+            json!({ "id": 999, "title": "x" }),
+            ErrorCode::NotFound,
+        ),
+        (
+            "bookmark.remove",
+            json!({ "id": BAR.0 }),
+            ErrorCode::BadParams,
+        ),
+        ("bookmark.remove", json!({ "id": 999 }), ErrorCode::NotFound),
+        (
+            "bookmark.newFolder",
+            json!({ "title": "  " }),
+            ErrorCode::BadParams,
+        ),
+        (
+            "bookmark.newFolder",
+            json!({ "title": "x", "parent": a.0 }),
+            ErrorCode::BadParams,
+        ),
+        (
+            "bookmark.newFolder",
+            json!({ "title": "x", "parent": 999 }),
+            ErrorCode::NotFound,
+        ),
+    ] {
+        let before = bookmark_records(&w).len();
+        assert_eq!(code(w.ui(cmd, params.clone()))?, want, "{cmd} {params}");
+        assert_eq!(
+            bookmark_records(&w).len(),
+            before,
+            "{cmd} {params}: nothing is written"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn move_into_own_descendant_refused() -> Res<()> {
+    let mut w = World::new()?;
+    let a = answered_id(&w.ui("bookmark.newFolder", json!({ "title": "A" }))?)?;
+    let b = answered_id(&w.ui("bookmark.newFolder", json!({ "title": "B", "parent": a.0 }))?)?;
+    let c = answered_id(&w.ui("bookmark.newFolder", json!({ "title": "C", "parent": b.0 }))?)?;
+    let before = w.state().bookmarks.clone();
+    let written = bookmark_records(&w).len();
+    for into in [a, b, c] {
+        assert_eq!(
+            code(w.ui("bookmark.move", json!({ "id": a.0, "parent": into.0 })))?,
+            ErrorCode::BadParams,
+            "{into:?}"
+        );
+    }
+    assert_eq!(w.state().bookmarks, before);
+    assert_eq!(bookmark_records(&w).len(), written);
+    // Too deep is refused the same way.
+    let mut deepest = c;
+    while w.state().bookmarks.depth(deepest).is_some_and(|d| d < 32) {
+        deepest = answered_id(&w.ui(
+            "bookmark.newFolder",
+            json!({ "title": "d", "parent": deepest.0 }),
+        )?)?;
+    }
+    assert_eq!(
+        code(w.ui(
+            "bookmark.newFolder",
+            json!({ "title": "d", "parent": deepest.0 })
+        ))?,
+        ErrorCode::BadParams
+    );
+    let loose = answered_id(&w.ui("bookmark.newFolder", json!({ "title": "loose" }))?)?;
+    w.ui(
+        "bookmark.newFolder",
+        json!({ "title": "in", "parent": loose.0 }),
+    )?;
+    assert_eq!(
+        code(w.ui(
+            "bookmark.move",
+            json!({ "id": loose.0, "parent": deepest.0 })
+        ))?,
+        ErrorCode::BadParams
+    );
+    Ok(())
+}
+
+#[test]
+fn the_bookmark_commands_are_for_the_window_only() -> Res<()> {
+    let mut w = World::test_world()?;
+    page_tab(&mut w, "https://a.example/", "A")?;
+    let id = answered_id(&w.ui("bookmark.add", json!({}))?)?;
+    let written = bookmark_records(&w).len();
+    for (cmd, params) in [
+        ("bookmark.add", json!({})),
+        ("bookmark.move", json!({ "id": id.0, "parent": BAR.0 })),
+        ("bookmark.rename", json!({ "id": id.0, "title": "x" })),
+        ("bookmark.remove", json!({ "id": id.0 })),
+        ("bookmark.newFolder", json!({ "title": "x" })),
+        ("bookmark.import", json!({ "html": "<DL></DL>" })),
+        ("bookmark.export", json!({})),
+    ] {
+        // A script, even in a test world, cannot read or change the person's bookmarks.
+        assert_eq!(
+            code(w.script(cmd, params.clone()))?,
+            ErrorCode::SurfaceDenied,
+            "{cmd}"
+        );
+        assert_eq!(
+            code(w.internal(cmd, params))?,
+            ErrorCode::SurfaceDenied,
+            "{cmd}"
+        );
+    }
+    assert_eq!(bookmark_records(&w).len(), written);
+    let registry = Registry::build(cmds::all())?;
+    assert_eq!(
+        registry.get("bookmark.export").ok_or("no export")?.kind(),
+        Kind::Query
+    );
+    Ok(())
+}
+
+#[test]
+fn bookmark_export_and_import_round_trip_through_the_commands() -> Res<()> {
+    let mut w = World::new()?;
+    page_tab(&mut w, "https://a.example/?x=1&y=2", "A & B <i>")?;
+    w.ui("bookmark.add", json!({}))?;
+    let f = answered_id(&w.ui("bookmark.newFolder", json!({ "title": "Reading" }))?)?;
+    page_tab(&mut w, "https://b.example/", "B")?;
+    let b = answered_id(&w.ui("bookmark.add", json!({}))?)?;
+    w.ui("bookmark.move", json!({ "id": b.0, "parent": f.0 }))?;
+    let applied = w.web.applied.len();
+    let written = bookmark_records(&w).len();
+    let exported = w.ui("bookmark.export", json!({}))?;
+    let html = exported["html"].as_str().ok_or("no html")?.to_owned();
+    assert!(
+        html.starts_with("<!DOCTYPE NETSCAPE-Bookmark-file-1>"),
+        "{html}"
+    );
+    assert!(html.contains("A &amp; B &lt;i&gt;"), "{html}");
+    // A query: it changes and writes nothing, and does no I/O.
+    assert_eq!(bookmark_records(&w).len(), written);
+    assert_eq!(w.web.applied.len(), applied);
+
+    // Into another profile: under one folder, so the file's own Bar does not meet this one's.
+    let mut other = World::new()?;
+    let out = other.ui("bookmark.import", json!({ "html": html }))?;
+    // What the file held: the Bar, A, the folder and B. The folder they land in is the command's.
+    assert_eq!(out["added"], json!(4), "{out}");
+    assert_eq!(out["skipped"], json!(0));
+    let tree = &other.state().bookmarks;
+    let imported = tree
+        .children(ROOT)
+        .iter()
+        .find(|id| tree.get(**id).is_some_and(|i| i.title == "Imported"))
+        .copied()
+        .ok_or("no Imported folder")?;
+    let titles: Vec<String> = tree
+        .links()
+        .map(|(_, title, u)| format!("{title} {}", u.as_str()))
+        .collect();
+    assert_eq!(
+        titles,
+        [
+            "A & B <i> https://a.example/?x=1&y=2",
+            "B https://b.example/"
+        ]
+    );
+    assert!(tree.depth(imported) == Some(1));
+    assert_eq!(bookmark_records(&other).len(), 1);
+    // Importing the same file again adds another Imported folder, whose links are all new
+    // there: nothing is merged away that the person might want.
+    let again = other.ui("bookmark.import", json!({ "html": exported["html"] }))?;
+    assert_eq!(again["added"], json!(4));
+    Ok(())
+}
+
+#[test]
+fn import_drops_javascript_links() -> Res<()> {
+    let mut w = World::new()?;
+    let html = r#"<DL><p>
+        <DT><A HREF="javascript:alert(document.cookie)">Bookmarklet</A>
+        <DT><A HREF="data:text/html,<script>alert(1)</script>">Data</A>
+        <DT><A HREF="file:///etc/passwd">File</A>
+        <DT><A HREF="emblem://history">Internal</A>
+        <DT><H3>Folder</H3><DL><p>
+            <DT><A HREF="https://kept.example/">Kept</A>
+            <DT><A HREF="javascript:void(0)">Nope</A>
+        </DL></DL>"#;
+    let out = w.ui("bookmark.import", json!({ "html": html }))?;
+    assert_eq!(out["skipped"], json!(5), "{out}");
+    let links: Vec<(String, String)> = w
+        .state()
+        .bookmarks
+        .links()
+        .map(|(_, t, u)| (t.to_owned(), u.as_str().to_owned()))
+        .collect();
+    assert_eq!(
+        links,
+        [("Kept".to_owned(), "https://kept.example/".to_owned())]
+    );
+    assert!(!serde_json::to_string(&w.state().bookmarks)?.contains("javascript"));
+    assert!(!serde_json::to_string(&bookmark_records(&w))?.contains("javascript"));
+    Ok(())
+}
+
+#[test]
+fn import_refuses_a_file_that_is_too_big_too_deep_or_too_full() -> Res<()> {
+    let mut w = World::new()?;
+    let links: String = (0..20_001)
+        .map(|n| format!(r#"<DT><A HREF="https://a.example/{n}">x</A>"#))
+        .collect();
+    let deep = "<DL><DT><H3>f</H3>".repeat(1_000);
+    let huge = " ".repeat(4 * 1024 * 1024 + 1);
+    for (what, html) in [
+        ("too many", format!("<DL>{links}</DL>")),
+        ("too deep", deep),
+        ("too big", huge),
+    ] {
+        assert_eq!(
+            code(w.ui("bookmark.import", json!({ "html": html })))?,
+            ErrorCode::BadParams,
+            "{what}"
+        );
+    }
+    assert!(w.state().bookmarks.is_empty());
+    assert!(bookmark_records(&w).is_empty());
+    // A file that fits the file's limit but not what is left in the tree is `Unavailable`.
+    let fill: String = (0..19_990)
+        .map(|n| format!(r#"<DT><A HREF="https://f.example/{n}">x</A>"#))
+        .collect();
+    w.ui(
+        "bookmark.import",
+        json!({ "html": format!("<DL>{fill}</DL>") }),
+    )?;
+    let more: String = (0..100)
+        .map(|n| format!(r#"<DT><A HREF="https://g.example/{n}">x</A>"#))
+        .collect();
+    let before = w.state().bookmarks.clone();
+    assert_eq!(
+        code(w.ui(
+            "bookmark.import",
+            json!({ "html": format!("<DL>{more}</DL>") })
+        ))?,
+        ErrorCode::Unavailable
+    );
+    assert_eq!(w.state().bookmarks, before);
+    Ok(())
+}
+
+#[test]
+fn a_document_that_would_pass_four_mib_is_refused() -> Res<()> {
+    // 20,000 titles of 300 characters and addresses of 2,000: more than a document may hold
+    // (4 MiB), so the store would set it aside. The command says no before it is kept.
+    let mut w = World::new()?;
+    let filler = "p".repeat(1_900);
+    let mut refused = None;
+    for chunk in 0..40 {
+        let links: String = (0..100)
+            .map(|n| {
+                format!(
+                    r#"<DT><A HREF="https://big.example/{chunk}/{n}/{filler}">{}</A>"#,
+                    "t".repeat(300)
+                )
+            })
+            .collect();
+        match w.ui(
+            "bookmark.import",
+            json!({ "html": format!("<DL>{links}</DL>") }),
+        ) {
+            Ok(_) => {}
+            Err(e) => {
+                refused = Some(e.code);
+                break;
+            }
+        }
+    }
+    assert_eq!(refused, Some(ErrorCode::Unavailable));
+    assert!(w.state().bookmarks.encoded_len() <= emblem_domain::bookmarks::MAX_DOC_BYTES);
+    for tree in bookmark_records(&w) {
+        assert!(tree.encoded_len() <= emblem_domain::bookmarks::MAX_DOC_BYTES);
+    }
+    Ok(())
+}
+
+#[test]
+fn suggest_includes_bookmarks() -> Res<()> {
+    let mut w = World::new()?;
+    let tab = page_tab(&mut w, "https://doc.rust-lang.org/book/", "The Rust Book")?;
+    w.ui("bookmark.add", json!({}))?;
+    // The page is open, bookmarked and in the history: it is shown once, as the open tab.
+    let out = w.ui("field.suggest", json!({ "text": "rust book" }))?;
+    assert_eq!(kinds(&out)?, ["openTab", "search"], "{out}");
+
+    // Left for another page, it is bookmarked and visited: shown once, as the bookmark.
+    visit_at(
+        &mut w,
+        tab,
+        5_000,
+        "https://elsewhere.example/",
+        "Elsewhere",
+    )?;
+    assert!(
+        w.state()
+            .history
+            .get(&url("https://doc.rust-lang.org/book/")?)
+            .is_some()
+    );
+    let out = w.ui("field.suggest", json!({ "text": "rust book" }))?;
+    assert_eq!(kinds(&out)?, ["bookmark", "search"], "{out}");
+    assert_eq!(out[0]["url"], json!("https://doc.rust-lang.org/book/"));
+    assert_eq!(out[0]["title"], json!("The Rust Book"));
+    assert_eq!(out[1]["query"], json!("rust book"));
+
+    // A bookmark that was never visited is offered too (a file's links are).
+    w.ui(
+        "bookmark.import",
+        json!({ "html": r#"<DL><DT><A HREF="https://never-visited.example/guide">Field guide</A></DL>"# }),
+    )?;
+    let out = w.ui("field.suggest", json!({ "text": "field guide" }))?;
+    assert_eq!(kinds(&out)?, ["bookmark", "search"], "{out}");
+    assert_eq!(out[0]["url"], json!("https://never-visited.example/guide"));
+
+    // A query: nothing written, no effect.
+    let written = w.host.persisted.len();
+    let applied = w.web.applied.len();
+    w.ui("field.suggest", json!({ "text": "rust" }))?;
+    assert_eq!(
+        (w.host.persisted.len(), w.web.applied.len()),
+        (written, applied)
+    );
+    Ok(())
+}
+
+#[test]
+fn suggest_hides_bookmarks_from_a_script_outside_a_test_world() -> Res<()> {
+    for (world_is_test, script_sees_it) in [(false, false), (true, true)] {
+        let mut w = World::with_state(BrowserState {
+            world_is_test,
+            ..BrowserState::default()
+        })?;
+        w.ui(
+            "bookmark.import",
+            json!({ "html": r#"<DL><DT><A HREF="https://bookmark-marker.example/">Marker page</A></DL>"# }),
+        )?;
+        // The window sees it, whatever the world.
+        let ui = w.ui("field.suggest", json!({ "text": "bookmark-marker" }))?;
+        assert_eq!(kinds(&ui)?, ["bookmark", "search"], "{ui}");
+        // A script is told nothing of the person's bookmarks, except in a test world (R9).
+        let script = w.script("field.suggest", json!({ "text": "bookmark-marker" }))?;
+        if script_sees_it {
+            assert_eq!(kinds(&script)?, ["bookmark", "search"], "{script}");
+        } else {
+            assert_eq!(kinds(&script)?, ["search"], "{script}");
+            assert!(!script.to_string().contains("bookmark-marker.example"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn clear_history_keeps_bookmarks() -> Res<()> {
+    let mut w = World::new()?;
+    let a = page_tab(&mut w, "https://a.example/", "A")?;
+    w.ui("bookmark.add", json!({}))?;
+    let tree = w.state().bookmarks.clone();
+    visit_at(&mut w, a, 5_000, "https://a.example/other", "Other")?;
+    assert!(!w.state().history.is_empty());
+    w.ui("history.clear", json!({ "range": "all" }))?;
+    assert!(w.state().history.is_empty());
+    assert_eq!(w.state().bookmarks, tree);
+    // And what the host was told keeps the bookmarks as they were: no write of an empty tree.
+    assert!(bookmark_records(&w).iter().all(|t| !t.is_empty()));
     Ok(())
 }

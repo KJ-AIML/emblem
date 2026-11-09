@@ -5,7 +5,7 @@
 //! tabs (`rank`), the search text becomes a URL (`interpret`), and the only thing that ever goes
 //! out is the page the person asked for, loaded by their own tab.
 
-use emblem_domain::{Intent, Tab, interpret, rank, strip_click_ids};
+use emblem_domain::{BookmarkTree, Intent, Tab, interpret, rank, strip_click_ids};
 use emblem_primitives::{ErrorCode, TabId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -70,6 +70,8 @@ pub(crate) enum SuggestionLine {
         title: String,
         inline: bool,
     },
+    /// A page the person bookmarked (its address without credentials).
+    Bookmark { url: String, title: String },
     /// A tab that is open: switch to it.
     OpenTab { id: TabId, title: String },
     /// Search for this text.
@@ -84,6 +86,10 @@ impl From<emblem_domain::Suggestion> for SuggestionLine {
                 title,
                 inline,
             },
+            emblem_domain::Suggestion::Bookmark { url, title } => SuggestionLine::Bookmark {
+                url: url.display_without_credentials(),
+                title,
+            },
             emblem_domain::Suggestion::OpenTab { id, title } => {
                 SuggestionLine::OpenTab { id, title }
             }
@@ -93,11 +99,15 @@ impl From<emblem_domain::Suggestion> for SuggestionLine {
 }
 
 /// `field.suggest {text}`, a query on the UI and the script surface: up to 8 lines, best first,
-/// with the search line last (`rank`). It reads the history and the open tabs and emits nothing:
-/// no event, no effect, no network (R2). A blank `text` has no suggestions.
+/// with the search line last (`rank`). It reads the history, the bookmarks and the open tabs and
+/// emits nothing: no event, no effect, no network (R2). A blank `text` has no suggestions.
 ///
 /// R4: a private tab is offered ("switch to it") to the window, which shows it anyway, and to a
 /// script only in a test world, like `window.probe`. Its page is never in the history.
+///
+/// The bookmarks are the person's own and no script may read them (the `bookmark.*` commands are
+/// UI only): a script on a real world is offered none, as it is offered no private tab. The window
+/// always is, and a test world's script is too (R9). A private tab makes no difference to them.
 pub(crate) struct FieldSuggest;
 
 impl Command for FieldSuggest {
@@ -144,7 +154,13 @@ impl Command for FieldSuggest {
             .iter()
             .map(|(id, title, url)| (*id, *title, url.as_str()))
             .collect();
-        let lines = rank(&p.text, &st.history, &open, ctx.now())
+        let none = BookmarkTree::new();
+        let bookmarks = if may_see_private {
+            &st.bookmarks
+        } else {
+            &none
+        };
+        let lines = rank(&p.text, &st.history, &open, bookmarks, ctx.now())
             .into_iter()
             .map(SuggestionLine::from)
             .collect();

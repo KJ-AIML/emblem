@@ -8,6 +8,7 @@
 //! | `settings`   | `current`                    | the `Settings`                         |
 //! | `icons`      | the site (`IconKey`)         | `{png, at}`: the PNG in base64, millis |
 //! | `downloads`  | the id, 20 digits            | the `DownloadEntry`                    |
+//! | `bookmarks`  | `current`                    | the bookmarks document (`BookmarkTree`) |
 //! | `quarantine` | `<kind>.unreadable-<millis>` | the bytes of a record we could not use |
 //!
 //! Text keys and JSON values keep a profile readable with a dump helper and let a newer Emblem
@@ -31,14 +32,18 @@ pub(crate) const ICONS: Table = TableDefinition::new("icons");
 pub(crate) const DOWNLOADS: Table = TableDefinition::new("downloads");
 /// The settings: one row, `CURRENT`.
 pub(crate) const SETTINGS: Table = TableDefinition::new("settings");
+/// The bookmarks: one row, `CURRENT`, the whole tree.
+pub(crate) const BOOKMARKS: Table = TableDefinition::new("bookmarks");
 /// Records that could not be read, set aside whole (see `quarantine`).
 pub(crate) const QUARANTINE: Table = TableDefinition::new("quarantine");
 
-/// The key of the one row in `SESSION` and in `SETTINGS`.
+/// The key of the one row in `SESSION`, `SETTINGS` and `BOOKMARKS`.
 pub(crate) const CURRENT: &str = "current";
 
 /// Every table, so `Store::open` can create them all and a read never meets a missing one.
-pub(crate) const ALL: [Table; 6] = [SESSION, VISITS, SETTINGS, ICONS, DOWNLOADS, QUARANTINE];
+pub(crate) const ALL: [Table; 7] = [
+    SESSION, VISITS, SETTINGS, ICONS, DOWNLOADS, BOOKMARKS, QUARANTINE,
+];
 
 /// The key of download `id`'s row: its number with 20 digits, so the rows sort by id.
 pub(crate) fn download_key(id: emblem_primitives::DownloadId) -> String {

@@ -1,21 +1,29 @@
 //! `rank`: the suggestions under the address field for what has been typed so far.
 //!
-//! Where they come from: the pages in the history, the tabs that are open (passed in by the
-//! caller, which decides which tabs may be shown), and one "search for what you typed" line.
+//! Where they come from: the pages in the history, the person's bookmarks, the tabs that are open
+//! (passed in by the caller, which decides which tabs may be shown), and one "search for what you
+//! typed" line.
 //!
 //! The score of a page is `fuzzy score x ln(count + 1) x recency decay` (`Entry::frecency`): how
 //! well the typed text matches, how often the page was visited, and how recently (the weight
 //! halves every 7 days). The fuzzy score is the better of the page's URL (without scheme and
 //! `www.`, credentials already gone) and its title, with the title counting three quarters. An
 //! open tab scores its fuzzy score times 2, as if it had been visited about 7 times just now,
-//! and hides the history entry for the same page so it is offered once, as "switch to tab".
+//! and hides the history entry for the same page so it is offered once, as "switch to tab". A
+//! bookmark scores its fuzzy score times 1.5 (as if the page had been visited about 3.5 times just
+//! now: above a page seen once, below an open tab), and a page that is bookmarked and was visited
+//! keeps the better of the two scores. It is offered once, as the bookmark, and hides the history
+//! entry for the same page; an open tab hides the bookmark too. So a page that is in all three is
+//! shown as the tab, then the bookmark, then the history entry. The same page in two folders is
+//! one bookmark here (the first one made).
 //!
 //! The result has at most 8 suggestions: up to 7 pages and tabs, best first, then the search line
 //! (always last, so it is always there to pick). A blank query has no suggestions. Ties break the
 //! same way every time (tabs first, then the more recent visit, then the URL), so the list does not
-//! flicker.
+//! flicker. Bookmarks are the person's own: a private tab makes no difference to them.
 //!
-//! Inline completion: the first suggestion carries `inline: true` only when it is a page and what
+//! Inline completion: the first suggestion carries `inline: true` only when it is a history page (a
+//! bookmark has no such flag: the field completes from the history) and what
 //! was typed is a prefix of its host and path, ignoring ASCII case and the page's leading `www.`
 //! (typing `git` completes `github.com/`, and `www.git` completes `www.github.com/` for a page that
 //! has the `www.`). The URL's query string and the scheme are not part of it: typing `hub`, a
@@ -29,7 +37,10 @@ use std::cmp::Ordering;
 
 use emblem_primitives::{Millis, SiteUrl, TabId};
 
+use std::collections::HashSet;
+
 use super::fuzzy;
+use crate::bookmarks::BookmarkTree;
 use crate::history::{Entry, History};
 
 /// The most suggestions `rank` returns.
@@ -37,6 +48,10 @@ pub const MAX_SUGGESTIONS: usize = 8;
 
 /// An open tab counts as if it had been visited about 7 times just now (`ln 8` is 2.08).
 const OPEN_TAB_WEIGHT: f64 = 2.0;
+
+/// A bookmark counts as if it had been visited about 3.5 times just now (`ln 4.5` is 1.5): above a
+/// page seen once or twice, below an open tab (2.0).
+const BOOKMARK_WEIGHT: f64 = 1.5;
 
 /// A title match counts three quarters of a URL match: the URL is what the person types.
 const TITLE_WEIGHT_NUM: u32 = 3;
@@ -52,6 +67,8 @@ pub enum Suggestion {
         title: String,
         inline: bool,
     },
+    /// A page the person bookmarked (its address as the bookmark keeps it, without credentials).
+    Bookmark { url: SiteUrl, title: String },
     /// A tab that is already open: switch to it.
     OpenTab { id: TabId, title: String },
     /// Search for this text.
@@ -62,11 +79,13 @@ pub enum Suggestion {
 ///
 /// `open` is the tabs to offer as `(id, title, url)`; the url is whatever text the tab shows
 /// (it is parsed to tell which history entry it duplicates, and matched without its credentials).
-/// `now` is the time the recency decay counts from.
+/// `bookmarks` is the person's bookmarks, which the caller passes as they are (an empty tree
+/// offers none). `now` is the time the recency decay counts from.
 pub fn rank(
     query: &str,
     history: &History,
     open: &[(TabId, &str, &str)],
+    bookmarks: &BookmarkTree,
     now: Millis,
 ) -> Vec<Suggestion> {
     let typed = query;
@@ -105,6 +124,39 @@ pub fn rank(
     }
     shown.sort_unstable();
 
+    // The bookmarks next: a page in a tab is not offered again, and one that was visited keeps the
+    // better of its two scores. The pages offered are not offered a second time from the history.
+    let mut marked: HashSet<String> = HashSet::new();
+    for (_, title, url) in bookmarks.links() {
+        let Some(fuzzy) = page_score(needle, bare(url.as_str()), title) else {
+            continue;
+        };
+        let base = f64::from(fuzzy) * BOOKMARK_WEIGHT;
+        // Not good enough to be shown, and not offered, so the history entry of the page (which
+        // may score better) is still its own candidate below.
+        if best.len() == room && best.last().is_some_and(|worst| base < worst.score) {
+            continue;
+        }
+        let key = History::key(url);
+        if shown.binary_search(&key).is_ok() || marked.contains(&key) {
+            continue;
+        }
+        let visited = history.entries.get(&key).and_then(|entry| {
+            page_score(needle, bare(&key), &entry.title)
+                .map(|fuzzy| f64::from(fuzzy) * entry.frecency(now))
+        });
+        let score = visited.map_or(base, |v| base.max(v));
+        marked.insert(key.clone());
+        offer(
+            &mut best,
+            Hit {
+                score,
+                what: What::Bookmark(title, url, key),
+            },
+            room,
+        );
+    }
+
     for (key, entry) in &history.entries {
         let Some(fuzzy) = page_score(needle, bare(key), &entry.title) else {
             continue;
@@ -113,7 +165,7 @@ pub fn rank(
         if best.len() == room && best.last().is_some_and(|worst| score < worst.score) {
             continue;
         }
-        if shown.binary_search_by(|k| k.as_str().cmp(key)).is_ok() {
+        if shown.binary_search_by(|k| k.as_str().cmp(key)).is_ok() || marked.contains(key) {
             continue;
         }
         offer(
@@ -135,6 +187,10 @@ pub fn rank(
                     title: (*title).to_owned(),
                 },
                 None => continue,
+            },
+            What::Bookmark(title, url, _) => Suggestion::Bookmark {
+                url: (*url).clone(),
+                title: (*title).to_owned(),
             },
             What::Page(key, entry) => Suggestion::Url {
                 url: entry.url.clone(),
@@ -212,22 +268,34 @@ struct Hit<'a> {
 enum What<'a> {
     /// The index into `open`.
     Tab(usize),
+    /// A bookmark: its title, its address, and its `History::key`.
+    Bookmark(&'a str, &'a SiteUrl, String),
     /// A history entry and its key.
     Page(&'a str, &'a Entry),
 }
 
-/// Best first: higher score, then a tab before a page, then (tabs) the earlier one in `open`,
-/// (pages) the more recent visit and then the smaller key.
+/// Best first: higher score, then a tab before a bookmark before a page, then (tabs) the earlier one
+/// in `open`, (bookmarks) the smaller key, (pages) the more recent visit and then the smaller key.
 fn order(a: &Hit<'_>, b: &Hit<'_>) -> Ordering {
+    /// A tab, a bookmark, a page.
+    fn kind(what: &What<'_>) -> u8 {
+        match what {
+            What::Tab(_) => 0,
+            What::Bookmark(..) => 1,
+            What::Page(..) => 2,
+        }
+    }
     b.score
         .total_cmp(&a.score)
+        .then_with(|| kind(&a.what).cmp(&kind(&b.what)))
         .then_with(|| match (&a.what, &b.what) {
             (What::Tab(x), What::Tab(y)) => x.cmp(y),
-            (What::Tab(_), What::Page(..)) => Ordering::Less,
-            (What::Page(..), What::Tab(_)) => Ordering::Greater,
+            (What::Bookmark(_, _, ka), What::Bookmark(_, _, kb)) => ka.cmp(kb),
             (What::Page(ka, ea), What::Page(kb, eb)) => {
                 eb.last.cmp(&ea.last).then_with(|| ka.cmp(kb))
             }
+            // Different kinds were told apart above.
+            _ => Ordering::Equal,
         })
 }
 
@@ -308,10 +376,21 @@ pub fn inline_completion(typed: &str, url: &SiteUrl) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bookmarks::BookmarkTree;
     use crate::history::{Entry, HALF_LIFE_MS};
 
     const DAY: u64 = 24 * 60 * 60 * 1000;
     const NOW: Millis = Millis(100 * DAY);
+
+    /// `rank` with no bookmarks: what most of these tests are about.
+    fn rank(
+        query: &str,
+        history: &History,
+        open: &[(TabId, &str, &str)],
+        now: Millis,
+    ) -> Vec<Suggestion> {
+        super::rank(query, history, open, &BookmarkTree::new(), now)
+    }
 
     fn url(s: &str) -> SiteUrl {
         SiteUrl::parse(s).unwrap()
@@ -332,6 +411,7 @@ mod tests {
         s.iter()
             .map(|s| match s {
                 Suggestion::Url { url, .. } => url.as_str(),
+                Suggestion::Bookmark { url, .. } => url.as_str(),
                 Suggestion::OpenTab { title, .. } => title.as_str(),
                 Suggestion::Search { query } => query.as_str(),
             })
@@ -827,5 +907,159 @@ mod tests {
             assert!(!format!("{s:?}").contains("s3cret"));
         }
         assert!(rank("s3cret", &h, &[], Millis(6)).len() == 1);
+    }
+
+    // ---- bookmarks ------------------------------------------------------------------------
+
+    fn marks(pages: &[(&str, &str)]) -> BookmarkTree {
+        let mut t = BookmarkTree::new();
+        for (title, page) in pages {
+            t.add(BookmarkTree::BAR, title, &url(page)).unwrap();
+        }
+        t
+    }
+
+    fn kinds(s: &[Suggestion]) -> Vec<&'static str> {
+        s.iter()
+            .map(|s| match s {
+                Suggestion::Url { .. } => "url",
+                Suggestion::Bookmark { .. } => "bookmark",
+                Suggestion::OpenTab { .. } => "tab",
+                Suggestion::Search { .. } => "search",
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_bookmark_is_suggested_with_its_title_and_address() {
+        let t = marks(&[("The Rust Book", "https://doc.rust-lang.org/book/")]);
+        // By its address, and by its title.
+        for q in ["rust-lang", "rust book"] {
+            let got = super::rank(q, &History::default(), &[], &t, NOW);
+            assert_eq!(
+                got,
+                [
+                    Suggestion::Bookmark {
+                        url: url("https://doc.rust-lang.org/book/"),
+                        title: "The Rust Book".to_owned()
+                    },
+                    Suggestion::Search {
+                        query: q.to_owned()
+                    },
+                ],
+                "{q}"
+            );
+        }
+        assert_eq!(
+            kinds(&super::rank("zzzzz", &History::default(), &[], &t, NOW)),
+            ["search"]
+        );
+    }
+
+    #[test]
+    fn a_page_in_every_source_is_shown_once_as_the_tab_then_the_bookmark_then_history() {
+        let mut h = History::default();
+        let page = "https://github.com/rust";
+        visit(&mut h, page, "GitHub Rust", 3, NOW);
+        let t = marks(&[("GitHub Rust", page)]);
+        let open = [(TabId(4), "GitHub Rust", page)];
+        // All three: the tab.
+        let got = super::rank("github", &h, &open, &t, NOW);
+        assert_eq!(kinds(&got), ["tab", "search"], "{got:?}");
+        // Bookmarked and visited: the bookmark.
+        let got = super::rank("github", &h, &[], &t, NOW);
+        assert_eq!(kinds(&got), ["bookmark", "search"], "{got:?}");
+        // Only visited: history.
+        let got = super::rank("github", &h, &[], &BookmarkTree::new(), NOW);
+        assert_eq!(kinds(&got), ["url", "search"], "{got:?}");
+        // The fragment and the credentials do not make it another page.
+        let t = marks(&[("GitHub Rust", "https://u:p@github.com/rust#readme")]);
+        let got = super::rank("github", &h, &[], &t, NOW);
+        assert_eq!(kinds(&got), ["bookmark", "search"], "{got:?}");
+        let got = super::rank("github", &h, &open, &t, NOW);
+        assert_eq!(kinds(&got), ["tab", "search"], "{got:?}");
+    }
+
+    #[test]
+    fn a_bookmark_in_two_folders_is_shown_once() {
+        let mut t = marks(&[("Docs", "https://docs.test/")]);
+        let f = t.new_folder(BookmarkTree::ROOT, "F").unwrap();
+        t.add(f, "Docs", &url("https://docs.test/")).unwrap();
+        let got = super::rank("docs", &History::default(), &[], &t, NOW);
+        assert_eq!(kinds(&got), ["bookmark", "search"], "{got:?}");
+    }
+
+    #[test]
+    fn a_bookmark_outranks_a_page_seen_once_but_not_an_open_tab() {
+        let mut h = History::default();
+        visit(&mut h, "https://seen.test/docs", "Docs once", 1, NOW);
+        let t = marks(&[("Docs saved", "https://saved.test/docs")]);
+        let got = super::rank("docs", &h, &[], &t, NOW);
+        assert_eq!(kinds(&got), ["bookmark", "url", "search"], "{got:?}");
+        let open = [(TabId(1), "Docs open", "https://open.test/docs")];
+        let got = super::rank("docs", &h, &open, &t, NOW);
+        assert_eq!(kinds(&got), ["tab", "bookmark", "url", "search"], "{got:?}");
+        // A page visited again and again still wins over a bookmark nobody opens.
+        let mut busy = History::default();
+        visit(&mut busy, "https://busy.test/docs", "Docs busy", 400, NOW);
+        let got = super::rank("docs", &busy, &[], &t, NOW);
+        assert_eq!(kinds(&got), ["url", "bookmark", "search"], "{got:?}");
+    }
+
+    #[test]
+    fn a_bookmark_keeps_the_better_of_its_own_and_its_visits_score() {
+        // A page visited a lot, and bookmarked too: it is shown as the bookmark, but it does not
+        // fall below a page that was visited less.
+        let mut h = History::default();
+        visit(&mut h, "https://busy.test/docs", "Docs busy", 400, NOW);
+        visit(&mut h, "https://other.test/docs", "Docs other", 30, NOW);
+        let t = marks(&[("Docs busy", "https://busy.test/docs")]);
+        let got = super::rank("docs", &h, &[], &t, NOW);
+        assert_eq!(
+            urls(&got),
+            ["https://busy.test/docs", "https://other.test/docs", "docs"],
+            "{got:?}"
+        );
+        assert_eq!(kinds(&got), ["bookmark", "url", "search"]);
+    }
+
+    #[test]
+    fn bookmarks_keep_the_cap_of_eight() {
+        let pages: Vec<(String, String)> = (0..30)
+            .map(|i| (format!("Site {i}"), format!("https://site{i}.test/")))
+            .collect();
+        let refs: Vec<(&str, &str)> = pages
+            .iter()
+            .map(|(t, u)| (t.as_str(), u.as_str()))
+            .collect();
+        let t = marks(&refs);
+        let mut h = History::default();
+        for i in 0..30 {
+            visit(
+                &mut h,
+                &format!("https://hist{i}.test/site"),
+                "Site",
+                2,
+                NOW,
+            );
+        }
+        let got = super::rank("site", &h, &[], &t, NOW);
+        assert_eq!(got.len(), MAX_SUGGESTIONS);
+        assert!(matches!(got.last(), Some(Suggestion::Search { .. })));
+        // Best first, the search line last, and never a page twice.
+        let mut seen: Vec<&str> = urls(&got);
+        let n = seen.len();
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen.len(), n);
+    }
+
+    #[test]
+    fn a_bookmark_is_never_the_inline_completion() {
+        // The inline text is for pages of the history, which the field completes in place.
+        let t = marks(&[("GitHub", "https://github.com/")]);
+        let got = super::rank("git", &History::default(), &[], &t, NOW);
+        assert_eq!(kinds(&got), ["bookmark", "search"]);
+        assert!(!first_is_inline(&got));
     }
 }

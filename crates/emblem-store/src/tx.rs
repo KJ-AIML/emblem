@@ -19,12 +19,13 @@ pub struct ProfileTx {
 }
 
 impl ProfileTx {
-    /// Writes `record`: a session or the settings replace the one that was there, a visit
+    /// Writes `record`: a session, the settings or the bookmarks replace the one that was there, a visit
     /// replaces the row of its page, a download its row (or removes it). The value is JSON.
     ///
     /// It takes a `Persisted<Record>` and nothing else (R4). A record that would be over 16 MiB
     /// is refused with `StoreError::TooLarge` and nothing is written: the store does not write
-    /// what it would set aside on the next read.
+    /// what it would set aside on the next read (a download row's cap is 64 KiB, the bookmarks
+    /// document's 4 MiB).
     pub fn put(&mut self, record: &Persisted<Record>) -> Result<(), StoreError> {
         let download_key;
         let (table, key, bytes) = match record.get() {
@@ -48,6 +49,14 @@ impl ProfileTx {
                 return Ok(());
             }
             Record::HistoryCleared { since } => return self.clear_history(*since),
+            Record::Bookmarks(tree) => {
+                let bytes = encode(tree)?;
+                // What the load would set aside is never written.
+                if bytes.len() > crate::quarantine::MAX_BOOKMARKS_BYTES {
+                    return Err(StoreError::TooLarge(bytes.len()));
+                }
+                (tables::BOOKMARKS, tables::CURRENT, bytes)
+            }
             Record::Session(doc) => (tables::SESSION, tables::CURRENT, encode(doc)?),
             Record::Settings(settings) => (tables::SETTINGS, tables::CURRENT, encode(settings)?),
             Record::Visit { key, entry } => (tables::VISITS, key.as_str(), encode(entry)?),
@@ -217,6 +226,7 @@ mod tests {
     use crate::Store;
     use crate::persisted::fixtures::*;
     use emblem_domain::{Event, SessionDoc};
+    use emblem_primitives::Millis;
     use emblem_testkit::FakeClock;
 
     fn store() -> (tempfile::TempDir, Store) {
@@ -284,6 +294,93 @@ mod tests {
         assert_eq!(
             (e.count, e.last, e.title.as_str()),
             (2, emblem_primitives::Millis(20), "Two")
+        );
+    }
+
+    #[test]
+    fn bookmarks_round_trip_and_the_latest_replaces_the_one_before() {
+        let (_dir, store) = store();
+        store
+            .write(|tx| {
+                tx.put(&bookmarks_record("first"))?;
+                tx.put(&bookmarks_record("second"))
+            })
+            .unwrap();
+        let tree = store.load_bookmarks(&FakeClock::new(0)).unwrap();
+        let titles: Vec<&str> = tree.links().map(|(_, title, _)| title).collect();
+        assert_eq!(titles, ["second"]);
+        // Written under the `current` key of its own table, as JSON.
+        let bytes = store.raw_get(crate::tables::BOOKMARKS, "current").unwrap();
+        assert_eq!(
+            serde_json::from_slice::<emblem_domain::BookmarkTree>(&bytes).unwrap(),
+            tree
+        );
+    }
+
+    #[test]
+    fn a_bookmarks_document_over_4_mib_is_refused_and_the_old_one_stays() {
+        let (_dir, store) = store();
+        store.write(|tx| tx.put(&bookmarks_record("kept"))).unwrap();
+        // 20 titles of 300 characters are a few KB; many folders with long addresses are not.
+        let mut tree = emblem_domain::BookmarkTree::new();
+        let mut n = 0_usize;
+        while tree.encoded_len() <= crate::quarantine::MAX_BOOKMARKS_BYTES {
+            let page = format!("https://big.example/{n}/{}", "p".repeat(1_900));
+            tree.add(
+                emblem_domain::BookmarkTree::BAR,
+                &"t".repeat(300),
+                &emblem_primitives::SiteUrl::parse(&page).unwrap(),
+            )
+            .unwrap();
+            n += 1;
+        }
+        let mut b = Browser::new();
+        let p = b.emit(Event::BookmarksChanged(Box::new(tree))).unwrap();
+        let err = store.write(|tx| tx.put(&p)).unwrap_err();
+        assert!(
+            matches!(err, StoreError::TooLarge(n) if n > crate::quarantine::MAX_BOOKMARKS_BYTES),
+            "{err:?}"
+        );
+        // What was there is still there, and nothing was set aside.
+        let tree = store.load_bookmarks(&FakeClock::new(0)).unwrap();
+        assert_eq!(tree.links().count(), 1);
+        assert!(store.raw_keys(crate::tables::QUARANTINE).is_empty());
+    }
+
+    #[test]
+    fn clear_history_keeps_bookmarks_and_their_quarantine_rows() {
+        let (_dir, mut store) = store();
+        store.write(|tx| tx.put(&bookmarks_record("mine"))).unwrap();
+        // Rows a clear takes, and the one it must not: an unreadable bookmarks document is the
+        // person's, not history.
+        let q = crate::tables::QUARANTINE;
+        store.raw_put(q, "bookmarks.unreadable-5", b"{ kept }");
+        store.raw_put(q, "bookmarks.unreadable-5-2", b"{ kept too }");
+        store.raw_put(q, "session.unreadable-5", b"{ gone }");
+        store.raw_put(q, "visit.oversized-5", b"gone");
+        store
+            .write(|tx| tx.put(&visit_record("https://a.test/", "A", 10)))
+            .unwrap();
+
+        store.clear_history(Millis(0)).unwrap();
+
+        assert_eq!(store.load_history(&FakeClock::new(0)).unwrap().len(), 0);
+        let tree = store.load_bookmarks(&FakeClock::new(0)).unwrap();
+        assert_eq!(tree.links().count(), 1);
+        assert_eq!(
+            store.raw_keys(q),
+            ["bookmarks.unreadable-5", "bookmarks.unreadable-5-2"]
+        );
+        // A clear from a time on is the same.
+        store.clear_history(Millis(3)).unwrap();
+        assert_eq!(store.raw_keys(q).len(), 2);
+        assert_eq!(
+            store
+                .load_bookmarks(&FakeClock::new(0))
+                .unwrap()
+                .links()
+                .count(),
+            1
         );
     }
 

@@ -23,6 +23,8 @@ pub enum Line {
         title: String,
         inline: bool,
     },
+    /// A page the person bookmarked.
+    Bookmark { url: String, title: String },
     /// An open tab: switch to it.
     OpenTab { id: TabId, title: String },
     /// Search for this.
@@ -33,7 +35,9 @@ impl Line {
     /// The command that picking this line runs, with its params.
     pub fn command(&self) -> (&'static str, Value) {
         match self {
-            Line::Url { url, .. } => ("field.submit", json!({ "text": url })),
+            Line::Url { url, .. } | Line::Bookmark { url, .. } => {
+                ("field.submit", json!({ "text": url }))
+            }
             Line::OpenTab { id, .. } => ("tab.select", json!({ "id": id.0 })),
             Line::Search { query } => ("field.submit", json!({ "text": query })),
         }
@@ -82,8 +86,16 @@ impl Render for Suggestions {
         let rows = self.lines.iter().enumerate().map(|(i, line)| {
             let chosen = self.chosen == Some(i);
             let (strong, weak): (SharedString, SharedString) = match line {
-                Line::Url { url, title, .. } if title.is_empty() => (url.clone().into(), "".into()),
+                Line::Url { url, title, .. } | Line::Bookmark { url, title }
+                    if title.is_empty() =>
+                {
+                    (url.clone().into(), "".into())
+                }
                 Line::Url { url, title, .. } => (title.clone().into(), url.clone().into()),
+                // A star before the title says the page is a bookmark.
+                Line::Bookmark { url, title } => {
+                    (format!("\u{2605} {title}").into(), url.clone().into())
+                }
                 Line::OpenTab { title, .. } => ("Switch to tab".into(), title.clone().into()),
                 Line::Search { query } => (
                     format!("Search for \u{201c}{query}\u{201d}").into(),

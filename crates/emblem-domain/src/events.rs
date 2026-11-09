@@ -8,6 +8,7 @@ use emblem_primitives::{DialogId, DownloadId, Millis, PopupId, SiteUrl, SurfaceI
 use serde::{Deserialize, Serialize};
 
 use crate::Persistence;
+use crate::bookmarks::BookmarkTree;
 use crate::dialogs::Dialog;
 use crate::downloads::{DownloadEntry, DownloadState};
 use crate::icons::{IconKey, Png};
@@ -188,6 +189,12 @@ pub enum Event {
         since: Millis,
         at: Millis,
     },
+    /// The person's bookmarks are now `tree` (`bookmark.add`, `move`, `rename`, `remove`,
+    /// `newFolder`, `import`): the whole document, as the state will hold it. Written
+    /// (`Record::Bookmarks`, the whole document again, the latest one wins). It belongs to no tab:
+    /// the commands are UI only and refuse a private or bench tab's page (R4), so everything that
+    /// reaches it is the person's own.
+    BookmarksChanged(Box<BookmarkTree>),
     /// The engine started a load in the tab `id` (a navigation, reload, history move or restore
     /// that the web engine accepted) at `at`: the tab remembers it (`Tab::load_began`) until the
     /// page commits or the load ends, so a clear of the history that comes in between wins over
@@ -223,7 +230,8 @@ impl Event {
             | Event::ShieldPaused { .. }
             | Event::PopupSiteAllowed { .. }
             | Event::HistoryRemoved { .. }
-            | Event::HistoryCleared { .. } => Persistence::Always,
+            | Event::HistoryCleared { .. }
+            | Event::BookmarksChanged(_) => Persistence::Always,
             Event::PressureChanged(_)
             | Event::TabCrashReloaded(_)
             | Event::TabLoading { .. }
@@ -406,6 +414,20 @@ mod tests {
             };
             assert_eq!(began.persistence(&st), Persistence::Never, "{tab}");
         }
+    }
+
+    #[test]
+    fn bookmark_changes_are_always_written_and_belong_to_no_tab() {
+        // Bookmarks are the person's own, not a tab's: the commands are UI only and refuse a
+        // private or bench tab's page, so whatever reaches this event may be kept.
+        let mut tree = crate::BookmarkTree::new();
+        tree.add(crate::BookmarkTree::BAR, "A", &url("https://a.example/"))
+            .unwrap();
+        let e = Event::BookmarksChanged(Box::new(tree));
+        assert_eq!(e.persistence(&state()), Persistence::Always);
+        assert_eq!(e.persistence(&BrowserState::default()), Persistence::Always);
+        let json = serde_json::to_string(&e).unwrap();
+        assert_eq!(serde_json::from_str::<Event>(&json).unwrap(), e, "{json}");
     }
 
     #[test]

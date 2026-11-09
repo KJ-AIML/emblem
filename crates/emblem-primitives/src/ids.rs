@@ -39,6 +39,10 @@ define_ids! {
     /// page's dialog ids, from the first one the app gives it at start (one past the largest the
     /// store has), so a download of this run never takes the id of a row kept from an earlier one.
     DownloadId,
+    /// One bookmark or bookmark folder (`bookmark.move` names it). The bookmark tree makes these
+    /// itself, from a counter it keeps and stores (`emblem_domain::BookmarkTree`), so an id never
+    /// changes and is never given to another node.
+    BookmarkId,
 }
 
 impl DialogId {
