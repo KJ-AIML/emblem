@@ -2,8 +2,9 @@
 //!
 //! `SiteUrl::parse` takes an `emblem:` URL only with one of the pages' hosts. This module reads
 //! which page a URL is (`InternalPage::from_url`) and writes a page's URL (`InternalPage::url`).
-//! A tab whose URL is internal has `Life::Internal`: it never gets a web view, and the lifecycle
-//! never wakes it or puts it to sleep (R1).
+//! A tab whose URL is one of the four pages (`is_drawn`) has `Life::Internal`: it never gets a web
+//! view, and the lifecycle never wakes it or puts it to sleep (R1). The fifth, the reader, is the
+//! exception: it is a web view of static HTML (`reader`), a tab with a view like any other.
 
 use emblem_primitives::{SiteUrl, TabId};
 use serde::{Deserialize, Serialize};
@@ -20,8 +21,10 @@ pub enum InternalPage {
     Downloads,
     /// `emblem://settings`
     Settings,
-    /// `emblem://reader?tab=N`: the reading view of tab `N`. Tab ids belong to one run, so a
-    /// session does not keep it.
+    /// `emblem://reader?tab=N`: the reading view of tab `N`. Unlike the four pages above it is
+    /// not drawn by the window: it is a web view of static HTML (JavaScript off, a data store of
+    /// its own), a tab with a view like any other. Tab ids belong to one run, so a session does
+    /// not keep it.
     Reader { tab: TabId },
 }
 
@@ -62,6 +65,12 @@ impl InternalPage {
             other => format!("emblem://{}", other.host()),
         };
         SiteUrl::parse(&text).ok()
+    }
+
+    /// Does the window draw this page itself (`Life::Internal`, no web view)? Every page but the
+    /// reader, which is a web view.
+    pub fn is_drawn(&self) -> bool {
+        !matches!(self, InternalPage::Reader { .. })
     }
 
     /// The host of the page's URL.
@@ -152,6 +161,13 @@ mod tests {
         ] {
             assert_eq!(InternalPage::from_url(&url(s)), None, "{s}");
         }
+    }
+
+    #[test]
+    fn only_the_reader_is_not_drawn_by_the_window() {
+        // The reader is a web view showing static HTML; the four pages are the window's own.
+        let drawn: Vec<bool> = PAGES.iter().map(|p| p.is_drawn()).collect();
+        assert_eq!(drawn, [true, true, true, true, false]);
     }
 
     #[test]

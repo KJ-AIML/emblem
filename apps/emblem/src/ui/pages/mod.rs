@@ -2,8 +2,9 @@
 //! is `Life::Internal`. No web view is involved: the engine never makes one for these tabs.
 //!
 //! The downloads page (`downloads`), the history page (`history`), the bookmarks page
-//! (`bookmarks`) and the settings page (`settings`) are their own. The reader is a placeholder for
-//! now, a title and an empty state; its own task fills it in.
+//! (`bookmarks`) and the settings page (`settings`) are their own. The reader is not one of them:
+//! it is a web view of static HTML (`emblem-web-wk`'s reading view), a tab with a view like any
+//! other, so the slot hosts it as it does a page (`InternalPage::is_drawn`).
 //! `view_for` picks the view of a page, `selected_page` the view the slot draws for the selected
 //! tab, `slot_page` the element it draws.
 
@@ -28,19 +29,19 @@ pub struct PageView {
     pub empty: &'static str,
 }
 
-/// The view of `page`.
-pub fn view_for(page: InternalPage) -> PageView {
+/// The view of `page`; `None` for the reader, which the window does not draw.
+pub fn view_for(page: InternalPage) -> Option<PageView> {
     let empty = match page {
         InternalPage::History => history::EMPTY,
         InternalPage::Bookmarks => bookmarks::EMPTY,
         InternalPage::Downloads => downloads::EMPTY,
         InternalPage::Settings => settings::EMPTY,
-        InternalPage::Reader { .. } => "The article will be shown here.",
+        InternalPage::Reader { .. } => return None,
     };
-    PageView {
+    Some(PageView {
         title: page.title(),
         empty,
-    }
+    })
 }
 
 /// What the slot draws for an internal tab whose URL is no page (a session written by hand):
@@ -58,7 +59,8 @@ pub fn selected_page(strip: &Strip) -> Option<PageView> {
         tab.url
             .as_ref()
             .and_then(InternalPage::from_url)
-            .map_or(UNKNOWN, view_for),
+            .and_then(view_for)
+            .unwrap_or(UNKNOWN),
     )
 }
 
@@ -122,19 +124,18 @@ mod tests {
     use emblem_domain::{InternalPage, Life, Strip, Tab};
     use emblem_primitives::{Millis, SiteUrl, SurfaceId, TabId};
 
-    const PAGES: [InternalPage; 5] = [
+    const PAGES: [InternalPage; 4] = [
         InternalPage::History,
         InternalPage::Bookmarks,
         InternalPage::Downloads,
         InternalPage::Settings,
-        InternalPage::Reader { tab: TabId(1) },
     ];
 
     #[test]
     fn pages_view_for_each_page() {
         let mut titles = Vec::new();
         for page in PAGES {
-            let view = view_for(page);
+            let view = view_for(page).unwrap();
             assert_eq!(view.title, page.title(), "{page:?}");
             assert!(!view.empty.is_empty(), "{page:?}");
             titles.push(view.title);
@@ -142,6 +143,22 @@ mod tests {
         titles.sort_unstable();
         titles.dedup();
         assert_eq!(titles.len(), PAGES.len());
+    }
+
+    #[test]
+    fn the_reader_has_no_view_to_draw() {
+        // It is a web view of static HTML, hosted like any page: the window draws nothing for it.
+        assert!(view_for(InternalPage::Reader { tab: TabId(1) }).is_none());
+        let mut strip = Strip {
+            tabs: vec![tab(1, "emblem://reader?tab=9", Life::Active)],
+            selected: Some(TabId(1)),
+            ..Strip::default()
+        };
+        assert!(selected_page(&strip).is_none(), "a reader tab with a view");
+        // And an `Internal` tab that somehow has a reader address is "not found", not an article.
+        strip.tabs[0].life = Life::Internal;
+        strip.tabs[0].surface = None;
+        assert_eq!(selected_page(&strip).map(|v| v.title), Some(UNKNOWN.title));
     }
 
     fn tab(id: u64, url: &str, life: Life) -> Tab {

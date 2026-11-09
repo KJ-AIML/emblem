@@ -32,13 +32,18 @@
 //!   break a safety rule, and saves the whole settings; `settings.setForTest`, test worlds, is the
 //!   same for the bench: a script on a real world still cannot change a setting);
 //! - `internal`: the internal pages (`page.open`, UI only: `emblem://history`, `bookmarks`,
-//!   `downloads`, `settings`), tabs the window draws with `Life::Internal` and no web view.
+//!   `downloads`, `settings`), tabs the window draws with `Life::Internal` and no web view;
+//! - `reader`: reading mode (`reader.toggle` {id?}, UI only, ⇧⌘R; `reader.toggleForTest`, test
+//!   worlds; the engine's own `reader.finish`): a reader tab (`emblem://reader?tab=N`) that is a
+//!   web view of the article, never an internal page, `Pending` with a 5 s timeout while the
+//!   page's HTML is asked for.
 //!
 //! **Who holds a web view (R1).** Only the selected tab and `Background` tabs. A command that
 //! selects a tab asks `lifecycle::on_select` and carries out its `Wake` (`wake_effect`); a tab
 //! opened in the background gets its view at once and `last_used = now` (its `TabOpened`), so it
 //! does not sleep at the next tick; nothing else wakes a tab that is off screen. An internal
-//! page (`Life::Internal`) never holds one: no opener, wake, tick or restore makes it a view.
+//! page (`Life::Internal`) never holds one: no opener, wake, tick or restore makes it a view. A
+//! reader tab does, and wakes from the page the state keeps for it (`Effect::CreateReaderView`).
 
 mod bookmark;
 mod dialog;
@@ -49,6 +54,7 @@ mod history;
 mod internal;
 mod page;
 mod popup;
+mod reader;
 mod session;
 mod settings;
 mod shield;
@@ -59,7 +65,7 @@ mod window;
 use emblem_domain::tabs::lifecycle;
 use std::borrow::Cow;
 
-use emblem_domain::{Event, Life, Strip, Tab};
+use emblem_domain::{BrowserState, Event, Life, Strip, Tab};
 use emblem_primitives::{DisabledReason, ErrorCode, TabId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -79,6 +85,7 @@ pub fn all() -> Vec<Vec<CommandSpec>> {
         page::all(),
         find::all(),
         internal::all(),
+        reader::all(),
         popup::all(),
         dialog::all(),
         download::all(),
@@ -179,9 +186,23 @@ pub(crate) fn visible_strip<'a>(ctx: &Ctx<'a>) -> Cow<'a, Strip> {
 /// - `Crashed`: a new view at its URL. A crashed tab has no view, in the state or in the web
 ///   engine (its view was destroyed with the crash), so the new one is clean; it takes the tab
 ///   back to `Active` and clears `reload_spent` (R5);
+/// - a reader tab (`Record`, `Sleeping` or `Crashed`): a new reading view from the page the state
+///   keeps for it (`CreateReaderView`), never a restored interaction state (that would load the
+///   page's address from the network) and never a view of its `emblem://reader` URL; nothing when
+///   the state has no page for it;
 /// - `Active`, `Background`: nothing, it has one;
 /// - `Internal`: nothing, ever: the window draws an internal page, and it never has a view.
-pub(crate) fn wake_effect(tab: &Tab) -> Option<Effect> {
+pub(crate) fn wake_effect(state: &BrowserState, tab: &Tab) -> Option<Effect> {
+    if tab.is_reader() && !tab.life.has_view() && tab.life != Life::Internal {
+        return state
+            .readers
+            .of_tab(tab.id)
+            .map(|page| Effect::CreateReaderView {
+                tab: tab.id,
+                source: page.url.clone(),
+                html: page.html.clone(),
+            });
+    }
     match tab.life {
         Life::Record | Life::Crashed { .. } => Some(Effect::CreateView {
             tab: tab.id,
@@ -211,7 +232,7 @@ pub(crate) fn wake(ctx: &mut Ctx<'_>, prev: Option<&Tab>, next: &Tab) {
     for t in lifecycle::on_select(prev, next) {
         if let lifecycle::Transition::Wake(id) = t
             && id == next.id
-            && let Some(effect) = wake_effect(next)
+            && let Some(effect) = wake_effect(ctx.state(), next)
         {
             ctx.effect(effect);
         }
@@ -289,7 +310,7 @@ mod tests {
             (Life::Background, None),
         ] {
             t.life = life;
-            assert_eq!(wake_effect(&t), want, "{life:?}");
+            assert_eq!(wake_effect(&BrowserState::default(), &t), want, "{life:?}");
         }
     }
 }

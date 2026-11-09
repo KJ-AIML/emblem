@@ -7,8 +7,8 @@ use emblem_engine::{Capabilities, Effect, WebEngine, WebError};
 use emblem_primitives::{DialogId, SurfaceId, TabId};
 
 /// A web engine for tests. `apply` pushes every effect onto `applied` (in the order received,
-/// including one it then fails) and answers the way a real engine does: `CreateView` and
-/// `RestoreView` give back a new `SurfaceId`, every other effect `None`.
+/// including one it then fails) and answers the way a real engine does: `CreateView`,
+/// `CreateReaderView` and `RestoreView` give back a new `SurfaceId`, every other effect `None`.
 ///
 /// The fields are public: a test reads them, and sets `caps`, `next_surface` or `fail_next`
 /// before the call it wants to shape.
@@ -29,6 +29,9 @@ pub struct FakeWeb {
     pub applied: Vec<Effect>,
     /// The tabs of the `CreateView` effects that succeeded, in order.
     pub created: Vec<TabId>,
+    /// The tabs of the `CreateReaderView` effects that succeeded, in order (a reader tab's view is
+    /// made from its kept page, so it is never in `created` or `restored`).
+    pub reader_views: Vec<TabId>,
     /// The tabs of the `RestoreView` effects that succeeded, in order.
     pub restored: Vec<TabId>,
     /// The tabs of the `DestroyView` effects that succeeded, in order.
@@ -92,6 +95,7 @@ impl FakeWeb {
         FakeWeb {
             applied: Vec::new(),
             created: Vec::new(),
+            reader_views: Vec::new(),
             restored: Vec::new(),
             destroyed: Vec::new(),
             rules_installed: 0,
@@ -210,6 +214,11 @@ impl WebEngine for FakeWeb {
             }
             Effect::RestoreView { tab } => {
                 self.restored.push(*tab);
+                self.made_view(*tab);
+                Some(self.new_surface())
+            }
+            Effect::CreateReaderView { tab, .. } => {
+                self.reader_views.push(*tab);
                 self.made_view(*tab);
                 Some(self.new_surface())
             }

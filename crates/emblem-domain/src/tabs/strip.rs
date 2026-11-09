@@ -82,13 +82,13 @@ impl Strip {
         self.insert_at(tab, after)
     }
 
-    /// Closes the tab and returns it as it was. A private or bench tab is gone; any other one
-    /// goes to `closed` for `reopen`. When the selected tab is closed, the tab that takes its
+    /// Closes the tab and returns it as it was. A private or bench tab is gone, and so is a reader
+    /// (its page is runtime state that goes with it); any other one goes to `closed` for `reopen`. When the selected tab is closed, the tab that takes its
     /// place is selected (the one to its right, else the one to its left).
     pub fn close(&mut self, id: TabId) -> Option<Tab> {
         let index = self.position(id)?;
         let tab = self.tabs.remove(index);
-        if tab.persistence() == Persistence::Always {
+        if tab.persistence() == Persistence::Always && !tab.is_reader() {
             let mut kept = tab.clone();
             kept.life = Life::dormant(kept.url.as_ref());
             kept.surface = None;
@@ -584,6 +584,18 @@ mod tests {
         s.reopen();
         assert_eq!(s.get(TabId(2)).unwrap().life, Life::Internal);
         assert_eq!(s.get(TabId(2)).unwrap().surface, None);
+    }
+
+    #[test]
+    fn a_closed_reader_is_not_kept_for_reopen() {
+        // Its page is runtime state (the kept HTML goes with the tab): coming back as an empty
+        // page, or as an internal page the window cannot draw, would be worse than staying closed.
+        let mut reader = tab(2, Life::Background, 0);
+        reader.url = Some(url("emblem://reader?tab=1"));
+        let mut s = strip(vec![tab(1, Life::Active, 0), reader], Some(1));
+        assert!(s.close(TabId(2)).is_some());
+        assert!(s.closed.is_empty());
+        assert_eq!(s.reopen(), None);
     }
 
     #[test]

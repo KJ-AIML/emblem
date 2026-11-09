@@ -71,15 +71,20 @@ pub struct SessionDoc {
 impl SessionDoc {
     /// The session of `strip`: every tab whose `persistence()` is `Always`, in order, with its
     /// URL (credentials removed), title and pin. `selected` is the selected tab's place among
-    /// them, or `None` when the selected tab is not kept.
+    /// them, or `None` when the selected tab is not kept; a selected reader tab (not kept) stands
+    /// for the tab it reads, when that is kept.
     pub fn capture(strip: &Strip) -> SessionDoc {
         let mut tabs = Vec::new();
         let mut selected = None;
+        // The tab whose place is `selected`: the selected one, or the one a selected reader reads.
+        let shown = strip
+            .selected_tab()
+            .map(|t| t.reader_source().unwrap_or(t.id));
         for tab in &strip.tabs {
             if tab.persistence() == Persistence::Never || !keeps(tab.url.as_ref()) {
                 continue;
             }
-            if strip.selected == Some(tab.id) {
+            if shown == Some(tab.id) {
                 selected = Some(tabs.len());
             }
             tabs.push(SessionTab {
@@ -368,12 +373,48 @@ mod tests {
     }
 
     #[test]
+    fn a_selected_reader_stands_for_the_page_it_reads() {
+        // The reader is not kept, but quitting with it on screen should bring back the page it
+        // reads, not whichever tab is first.
+        let s = strip(
+            vec![
+                with_url(tab(1, Life::Background, 0), "https://one.example/"),
+                with_url(tab(2, Life::Background, 0), "https://two.example/"),
+                with_url(tab(3, Life::Active, 0), "emblem://reader?tab=2"),
+            ],
+            Some(3),
+        );
+        let doc = SessionDoc::capture(&s);
+        assert_eq!(
+            urls(&doc),
+            [some("https://one.example/"), some("https://two.example/")]
+        );
+        assert_eq!(doc.selected, Some(1));
+        // A reader of a tab that is gone, or private, selects nothing.
+        let gone = strip(
+            vec![
+                with_url(tab(1, Life::Background, 0), "https://one.example/"),
+                with_url(tab(3, Life::Active, 0), "emblem://reader?tab=9"),
+            ],
+            Some(3),
+        );
+        assert_eq!(SessionDoc::capture(&gone).selected, None);
+        let mut private = with_url(tab(2, Life::Background, 0), "https://private.example/");
+        private.private = true;
+        let mut reader = with_url(tab(3, Life::Active, 0), "emblem://reader?tab=2");
+        reader.private = true;
+        let s = strip(vec![private, reader], Some(3));
+        assert_eq!(SessionDoc::capture(&s).selected, None);
+    }
+
+    #[test]
     fn session_restores_internal_tabs() {
         let mut history = with_url(tab(2, Life::Internal, 0), "emblem://history");
         history.title = "History".to_owned();
         let settings = with_url(tab(3, Life::Internal, 0), "emblem://settings");
-        // A reader names a tab by its id, which a restart does not keep: it is left out.
-        let reader = with_url(tab(4, Life::Internal, 0), "emblem://reader?tab=1");
+        // A reader names a tab by its id, which a restart does not keep: it is left out. (It is a
+        // web-view tab, not an internal page: it has a view while it is open.)
+        let reader = with_url(tab(4, Life::Background, 0), "emblem://reader?tab=1");
         let s = strip(
             vec![
                 with_url(tab(1, Life::Background, 0), "https://one.example/"),

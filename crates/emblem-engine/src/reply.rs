@@ -45,6 +45,13 @@ pub enum Wait {
     /// fails it; so does the page navigating (`WebEvent::Committed`): the answer would be about
     /// the page that went.
     Find(TabId),
+    /// Reading mode (`reader.toggle`): the `Eval` of the page's HTML in `tab`, asked when the tab
+    /// had been given `navs` pages (`Tab::navs`). It is resolved as an `Eval` is (a closed tab, a
+    /// crash, a refused effect and the timer fail it), except that the answer is not the reply's:
+    /// the engine runs the internal command `reader.finish` on the page's text, and the reply's
+    /// answer is that command's (`select`: the reader tab takes the selection, as it does when
+    /// the window asked). So the page's HTML never reaches the host.
+    Reader { tab: TabId, navs: u32, select: bool },
     /// `WebEvent::TimerFired` carrying the reply's id, after the `Effect::Timer` delay.
     Timer,
 }

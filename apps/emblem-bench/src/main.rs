@@ -64,6 +64,7 @@ download.startForTest
 bookmark.addForTest
 history.clearForTest
 settings.setForTest
+reader.toggleForTest
 tabs.pressureForTest
 window.probe
 window.resizeForTest

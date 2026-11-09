@@ -72,6 +72,26 @@ const WEB_EVENT_COMMAND: &str = "tab.webEvent";
 /// fails, so the backstop cannot hide a regression.
 pub const INTERNAL_PAGE_REFUSED: &str = "refused: an internal page has no web view";
 
+/// The start of the message of every effect the engine refuses because a reading view
+/// (`Effect::CreateReaderView`) would be made for a tab that is not a reader tab, or for one that
+/// is `Life::Internal`. The commands never ask; a test harness looks for this text like it does for
+/// `INTERNAL_PAGE_REFUSED`.
+pub const READER_VIEW_REFUSED: &str = "refused: a reading view is for a reader tab only";
+
+/// The internal command that `on_web_event` runs on the page's text when it answers a
+/// `Wait::Reader`, and whose answer is the reply's.
+const READER_FINISH_COMMAND: &str = "reader.finish";
+
+/// A reply that waits for reading mode's page text, now answered with `text`: `reader.finish` is
+/// run on it and its answer is the reply's.
+struct ReaderAnswer {
+    reply: ReplyId,
+    tab: TabId,
+    navs: u32,
+    select: bool,
+    text: String,
+}
+
 /// Is the selected tab the downloads page?
 fn downloads_page_shown(state: &BrowserState) -> bool {
     state.strip.selected_tab().is_some_and(|t| {
@@ -208,7 +228,9 @@ impl Engine {
     /// Something happened outside the engine (the web engine sent it, or the app, for a timer).
     ///
     /// First the pending replies it answers are resolved through `Host::reply` and forgotten:
-    /// `EvalResult` and `ScreenshotDone` answer the `Wait::Eval` reply they name, `FindResult` the
+    /// `EvalResult` and `ScreenshotDone` answer the `Wait::Eval` reply they name (an `EvalResult` for
+    /// a `Wait::Reader` runs `reader.finish` on the page's text, and its answer is the reply's:
+    /// `finish_reader`), `FindResult` the
     /// `Wait::Find` one, `LoadFinished` every `Wait::Loaded` for that tab, `Committed` every
     /// `Wait::Find` for that tab with `Err(Unavailable)` (the page went), `ContentCrashed` every
     /// wait on that tab (`Loaded`, `Eval` or `Find`) with `Err(WebEngine, "page crashed")`, and `TimerFired` the reply it names (`Err`
@@ -226,7 +248,9 @@ impl Engine {
         host: &mut dyn Host,
     ) -> Result<(), EngineError> {
         self.effect_errors.clear();
-        self.resolve_waits(&e, host);
+        if let Some(answer) = self.resolve_waits(&e, host) {
+            self.finish_reader(answer, web, host);
+        }
         if self.registry.get(WEB_EVENT_COMMAND).is_none() {
             return Ok(());
         }
@@ -339,6 +363,7 @@ impl Engine {
             Ok(Ok(made)) => {
                 if let Some(surface) = made
                     && let Effect::CreateView { tab, .. }
+                    | Effect::CreateReaderView { tab, .. }
                     | Effect::RestoreView { tab }
                     | Effect::AdoptView { tab, .. } = effect
                 {
@@ -389,8 +414,24 @@ impl Engine {
 
     /// `Some` (an `Internal` error whose message starts with `INTERNAL_PAGE_REFUSED`) for an
     /// effect that would make, restore or drive a web view for an internal page: a tab that is
-    /// `Life::Internal` or whose URL is `emblem://…`, or a load of an `emblem://` URL.
+    /// `Life::Internal` or whose URL is `emblem://…`, or a load of an `emblem://` URL. A reader tab
+    /// (`emblem://reader?tab=N`) is the one `emblem://` tab that has a web view: what drives its
+    /// view is allowed, and `CreateReaderView` is refused (`READER_VIEW_REFUSED`) for any other
+    /// tab.
     fn refused_for_internal(&self, effect: &Effect) -> Option<EngineError> {
+        if let Effect::CreateReaderView { tab, .. } = effect {
+            let reader = self
+                .state
+                .strip
+                .get(*tab)
+                .is_some_and(|t| t.is_reader() && t.life != Life::Internal);
+            return (!reader).then(|| {
+                EngineError::new(
+                    ErrorCode::Internal,
+                    format!("{READER_VIEW_REFUSED}: tab {}", tab.0),
+                )
+            });
+        }
         let (tab, url) = match effect {
             Effect::CreateView { tab, url, .. } => (*tab, url.as_ref()),
             Effect::Navigate { tab, url } => (*tab, Some(url)),
@@ -408,7 +449,8 @@ impl Engine {
             _ => return None,
         };
         let internal_tab = self.state.strip.get(tab).is_some_and(|t| {
-            t.life == Life::Internal || t.url.as_ref().is_some_and(SiteUrl::is_internal)
+            t.life == Life::Internal
+                || (t.url.as_ref().is_some_and(SiteUrl::is_internal) && !t.is_reader())
         });
         (internal_tab || url.is_some_and(SiteUrl::is_internal)).then(|| {
             EngineError::new(
@@ -516,15 +558,19 @@ impl Engine {
         }
     }
 
-    /// Resolves every wait on `tab` (`Loaded`, `Eval` or `Find`) with an error: the tab is gone,
+    /// Resolves every wait on `tab` (`Loaded`, `Eval`, `Find` or `Reader`) with an error: the tab is gone,
     /// or its page is, and nothing will answer them.
     fn fail_waits_of(&mut self, tab: TabId, code: ErrorCode, why: &str, host: &mut dyn Host) {
         let doomed: Vec<ReplyId> = self
             .waits
             .iter()
-            .filter(
-                |(_, w)| matches!(w, Wait::Loaded(t) | Wait::Eval(t) | Wait::Find(t) if *t == tab),
-            )
+            .filter(|(_, w)| {
+                matches!(
+                    w,
+                    Wait::Loaded(t) | Wait::Eval(t) | Wait::Find(t) | Wait::Reader { tab: t, .. }
+                        if *t == tab
+                )
+            })
             .map(|(reply, _)| *reply)
             .collect();
         for reply in doomed {
@@ -551,10 +597,30 @@ impl Engine {
         }
     }
 
-    /// Resolves the pending replies that `e` answers (see `on_web_event`).
-    fn resolve_waits(&mut self, e: &WebEvent, host: &mut dyn Host) {
+    /// Resolves the pending replies that `e` answers (see `on_web_event`). A `Wait::Reader` that
+    /// the page answered with its text is not resolved here: it comes back as a `ReaderAnswer`
+    /// for `finish_reader` (the page's text is not the reply's answer).
+    fn resolve_waits(&mut self, e: &WebEvent, host: &mut dyn Host) -> Option<ReaderAnswer> {
         match e {
             WebEvent::EvalResult { reply, value } => {
+                if let Some(Wait::Reader { tab, navs, select }) =
+                    self.take_wait(*reply, |w| matches!(w, Wait::Reader { .. }))
+                {
+                    return match value {
+                        Ok(text) => Some(ReaderAnswer {
+                            reply: *reply,
+                            tab,
+                            navs,
+                            select,
+                            text: text.clone(),
+                        }),
+                        Err(page_error) => {
+                            let error = EngineError::new(ErrorCode::WebEngine, page_error.clone());
+                            self.deliver(host, *reply, Err(error));
+                            None
+                        }
+                    };
+                }
                 if self
                     .take_wait(*reply, |w| matches!(w, Wait::Eval(_)))
                     .is_some()
@@ -602,7 +668,7 @@ impl Engine {
                 if let Some(wait) = self.take_wait(*reply, |_| true) {
                     let answer = match wait {
                         Wait::Timer => Ok(Value::Null),
-                        Wait::Loaded(_) | Wait::Eval(_) | Wait::Find(_) => {
+                        Wait::Loaded(_) | Wait::Eval(_) | Wait::Find(_) | Wait::Reader { .. } => {
                             Err(EngineError::new(ErrorCode::Timeout, "timed out"))
                         }
                     };
@@ -640,6 +706,38 @@ impl Engine {
             | WebEvent::DownloadFailed { .. }
             | WebEvent::Dialog { .. } => {}
         }
+        None
+    }
+
+    /// Runs `reader.finish` on the page's text and gives its answer to the reply (`Wait::Reader`).
+    /// The command opens the reader tab or says why not (`Unavailable`: no article, too large; a
+    /// stale page is `NotFound`), and its events and effects are applied like any command's.
+    fn finish_reader(&mut self, a: ReaderAnswer, web: &mut dyn WebEngine, host: &mut dyn Host) {
+        let ReaderAnswer {
+            reply,
+            tab,
+            navs,
+            select,
+            text,
+        } = a;
+        let params =
+            serde_json::json!({ "tab": tab, "navs": navs, "select": select, "text": text });
+        let answer = if self.registry.get(READER_FINISH_COMMAND).is_none() {
+            Err(EngineError::new(
+                ErrorCode::Internal,
+                format!("no command `{READER_FINISH_COMMAND}`"),
+            ))
+        } else {
+            match self.run_command(READER_FINISH_COMMAND, params, Call::internal(), web, host) {
+                Ok(Outcome::Ready(v)) => Ok(v),
+                Ok(Outcome::Pending(_)) => Err(EngineError::new(
+                    ErrorCode::Internal,
+                    "reader.finish does not wait",
+                )),
+                Err(e) => Err(e),
+            }
+        };
+        self.deliver(host, reply, answer);
     }
 
     /// Removes and returns the wait of `reply` if there is one and `wanted` accepts it.
@@ -660,6 +758,7 @@ fn starts_load(effect: &Effect) -> Option<TabId> {
         | Effect::Back { tab }
         | Effect::Forward { tab }
         | Effect::RestoreView { tab }
+        | Effect::CreateReaderView { tab, .. }
         | Effect::CreateView {
             tab, url: Some(_), ..
         } => Some(*tab),

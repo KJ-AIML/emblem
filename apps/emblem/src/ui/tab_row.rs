@@ -49,6 +49,9 @@ pub enum Label {
     Title(String),
 }
 
+/// The tile of a reader tab: a pilcrow.
+const READER_TILE: &str = "\u{b6}";
+
 /// The label of `tab`; `selected` shows the site.
 pub fn label(tab: &Tab, selected: bool) -> Label {
     if selected && let Some(url) = &tab.url {
@@ -71,8 +74,13 @@ pub fn label(tab: &Tab, selected: bool) -> Label {
     }
 }
 
-/// The letter of `tab`'s tile: the first letter or digit of its site, else of its title.
+/// The letter of `tab`'s tile: the first letter or digit of its site, else of its title. A reader
+/// tab (reading mode) has a pilcrow, so it is not taken for the page it reads (whose tile is that
+/// page's letter, and whose title may be the same).
 pub fn letter(tab: &Tab) -> String {
+    if tab.is_reader() {
+        return READER_TILE.to_owned();
+    }
     let site = tab
         .url
         .as_ref()
@@ -442,6 +450,30 @@ mod tests {
         t.url = url.map(|u| SiteUrl::parse(u).unwrap());
         t.title = title.to_owned();
         t
+    }
+
+    #[test]
+    fn a_reader_tab_has_the_article_title_and_a_pilcrow_tile() {
+        let reader = tab_at(Some("emblem://reader?tab=4"), "The Quiet Lighthouse");
+        // Selected, it shows its title (it has no site: its address is the window's), not
+        // `reader`.
+        assert_eq!(
+            label(&reader, true),
+            Label::Title("The Quiet Lighthouse".to_owned())
+        );
+        assert_eq!(
+            label(&reader, false),
+            Label::Title("The Quiet Lighthouse".to_owned())
+        );
+        // The page it reads has its own letter, the reader has the pilcrow.
+        assert_eq!(letter(&reader), "\u{b6}");
+        let page = tab_at(Some("https://harbor.example/a"), "The Quiet Lighthouse");
+        assert_eq!(letter(&page), "H");
+        // A settings page is not a reader.
+        assert_ne!(
+            letter(&tab_at(Some("emblem://settings"), "Settings")),
+            "\u{b6}"
+        );
     }
 
     #[test]

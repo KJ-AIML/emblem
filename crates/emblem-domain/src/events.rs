@@ -203,6 +203,17 @@ pub enum Event {
         id: TabId,
         at: Millis,
     },
+    /// The tab `tab` (a reader tab, `emblem://reader?tab=<source>`) shows the reading page `html`
+    /// of the page `url` that tab `source` was on: the state keeps it (`BrowserState::readers`)
+    /// so the tab can sleep and wake. Runtime only, so never written, whatever the tab (R4: the
+    /// page's text is in memory only, a private tab's above all). A page for a tab that is not
+    /// there, or over `reader::MAX_RENDERED_BYTES`, is not kept.
+    ReaderOpened {
+        source: TabId,
+        tab: TabId,
+        url: SiteUrl,
+        html: String,
+    },
 }
 
 impl Event {
@@ -210,7 +221,8 @@ impl Event {
     /// the answer from that tab; `SettingsChanged`, `ShieldPaused`, `PopupSiteAllowed`,
     /// `HistoryRemoved` and `HistoryCleared` are `Always` (the last two belong to the person, not
     /// to a tab); `PressureChanged`, `TabCrashReloaded`, `TabLoading`, `TabLoadBegan`,
-    /// `PopupBlocked` and `PopupTaken`, `DialogQueued`, `DialogClosed` and `CertBypassed` are
+    /// `PopupBlocked` and `PopupTaken`, `DialogQueued`, `DialogClosed`, `ReaderOpened` and
+    /// `CertBypassed` are
     /// `Never` (they belong to this run). An event about a tab the
     /// state does not know is `Never`, so a mistake can only lose a write, not leak a private
     /// tab.
@@ -241,6 +253,7 @@ impl Event {
             | Event::DialogClosed { .. }
             | Event::CertBypassed { .. }
             | Event::DownloadSiteAllowed { .. }
+            | Event::ReaderOpened { .. }
             | Event::TabLoadBegan { .. } => Persistence::Never,
             Event::TabClosed(id)
             | Event::TabSelected { id, .. }
@@ -585,6 +598,20 @@ mod tests {
             let json = serde_json::to_string(&e).unwrap();
             let back: Event = serde_json::from_str(&json).unwrap();
             assert_eq!(back, e, "{json}");
+        }
+    }
+
+    #[test]
+    fn a_readers_page_is_never_written_whatever_the_tab() {
+        let st = state();
+        for tab in [1, 2, 3, 99] {
+            let e = Event::ReaderOpened {
+                source: TabId(1),
+                tab: TabId(tab),
+                url: url("https://example.com/"),
+                html: "<p>x</p>".to_owned(),
+            };
+            assert_eq!(e.persistence(&st), Persistence::Never, "{tab}");
         }
     }
 }

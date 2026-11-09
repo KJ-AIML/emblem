@@ -8,7 +8,7 @@ use emblem_primitives::{DialogId, DownloadId, ReplyId, SiteUrl, SurfaceId, TabId
 /// One request to the web engine (or the app). Run in the order the command returned them.
 ///
 /// **Loads.** `Navigate`, `Reload`, `Back`, `Forward`, `CreateView` with a URL and `RestoreView`
-/// start a page load. When the web engine accepts one, the engine marks the tab loading
+/// start a page load (so does `CreateReaderView`). When the web engine accepts one, the engine marks the tab loading
 /// (`Event::TabLoading`, `Tab::loading`), and the web engine must end it: `WebEvent::LoadFinished`
 /// when the page has loaded (also for a load that fails, or a history move that goes nowhere), or
 /// `ContentCrashed`. Until then `tab.wait` waits for it.
@@ -27,6 +27,21 @@ pub enum Effect {
         url: Option<SiteUrl>,
         private: bool,
         share_store_with: Option<TabId>,
+    },
+    /// Make the reading view of the reader tab `tab` (reading mode): a web view that shows `html`
+    /// (the page `domain::reader::render` wrote) as the page at `source` (its base URL), locked
+    /// down: JavaScript off, a data store of its own that keeps nothing (never the world's, a
+    /// private source's included), the content rules applied, and after that first load every
+    /// navigation, download and window refused. Its page's reports (address, title, icons) are not
+    /// sent: they are the source page's, not the tab's. A view already there for the tab is
+    /// destroyed first. R1: only the engine does this, for a reader tab that is `Active` or
+    /// `Background`. Answers `Some(SurfaceId)` like `CreateView`, and starts a load that
+    /// `WebEvent::LoadFinished` ends. A reader tab sleeps with `DestroyView` and wakes with this
+    /// again, from the page the state keeps (`BrowserState::readers`): never `RestoreView`.
+    CreateReaderView {
+        tab: TabId,
+        source: SiteUrl,
+        html: String,
     },
     /// Give the pending view `surface` (one the web engine made for a page that opened a window,
     /// `WebEvent::Opened`) to `tab`: from now on it is that tab's view, and the web engine sends

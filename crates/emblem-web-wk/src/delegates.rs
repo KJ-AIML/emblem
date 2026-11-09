@@ -17,6 +17,14 @@
 //! | `webView:runJavaScript{Alert,Confirm,TextInput}Panel…` (UI) | `Dialog` (`Alert`, `Confirm`, `Prompt`): the handler is kept (`dialog::Desk`), the delegate returns at once |
 //! | `webView:didReceiveAuthenticationChallenge:completionHandler:` | HTTP Basic or Digest: `Dialog {BasicAuth}`; a server trust: let through (this machine, a site let through this run), default handling (trusted), or `Dialog {CertError}` (`dialog`); anything else: default handling |
 //!
+//! **A reading view** (`reader_view`) has the same delegate with `reader` set, and lets almost
+//! nothing through: its one first load (the generated page) is allowed and every other navigation
+//! of any frame is cancelled (`reader_view::Gate`), a response is allowed only for the main frame,
+//! no window opens (`webView:createWebView…` answers nil, no `Opened`), a sign-in is cancelled, no
+//! icon is collected, and what it reports about its page is not sent: no `Committed` (the page's
+//! base address is the source's, not the tab's) and no `Title`. `LoadFinished` and `ContentCrashed`
+//! are.
+//!
 //! **Dialogs never block** (`dialog`). Every handler is answered exactly once: by
 //! `Effect::AnswerDialog`, or with a cancel when the page commits a new page (`didCommit`), its
 //! process dies, or the view goes (`detach`).
@@ -87,6 +95,7 @@ use objc2_web_kit::{
 use crate::dialog::{Desk, Handler, Once};
 use crate::gesture::Ledger;
 use crate::popup::Popups;
+use crate::reader_view::Gate;
 use crate::{collect, dialog, eval, wk};
 
 /// At most this many events are held for a pending view (titles are coalesced first).
@@ -484,6 +493,10 @@ pub(crate) struct Ivars {
     opener_gesture: Cell<Option<Instant>>,
     /// The page the view committed last (a download question names its site).
     page: RefCell<Option<SiteUrl>>,
+    /// A reading view (`reader_view`): locked down, and silent about its page.
+    reader: bool,
+    /// What a reading view lets through (`Gate`).
+    gate: RefCell<Gate>,
 }
 
 define_class!(
@@ -536,7 +549,14 @@ define_class!(
                     .and_then(|h| h.valueForHTTPHeaderField(&NSString::from_str("Content-Disposition")))
                     .map(|d| d.to_string());
                 let attachment = crate::download::is_attachment(disposition.as_deref());
-                let policy = if response_is_download(main, can_show, attachment) {
+                let policy = if self.ivars().reader {
+                    // A reading view shows its one page and downloads nothing.
+                    if main {
+                        WKNavigationResponsePolicy::Allow
+                    } else {
+                        WKNavigationResponsePolicy::Cancel
+                    }
+                } else if response_is_download(main, can_show, attachment) {
                     WKNavigationResponsePolicy::Download
                 } else {
                     WKNavigationResponsePolicy::Allow
@@ -640,6 +660,14 @@ define_class!(
                 let url = url.and_then(|u| SiteUrl::parse(&u.to_string()).ok());
                 if let Ok(mut page) = self.ivars().page.try_borrow_mut() {
                     page.clone_from(&url);
+                }
+                if self.ivars().reader {
+                    // Its page is committed: nothing else gets in, whether or not WebKit asked
+                    // about the first load. And the page's address is the source's: not reported.
+                    if let Ok(mut gate) = self.ivars().gate.try_borrow_mut() {
+                        gate.spent();
+                    }
+                    return;
                 }
                 if let Some(url) = url {
                     self.send(WebEvent::Committed {
@@ -883,12 +911,13 @@ define_class!(
 impl Delegate {
     /// The delegate of `tab`'s view (`None`: a pending one), `private` for a private tab's (no
     /// icon-link collector after its loads, R4, and bypasses of its own; was `icons`, off
-    /// for a private tab).
+    /// for a private tab), `reader` for a reading view's (see the module docs).
     pub(crate) fn new(
         mtm: MainThreadMarker,
         tab: Option<TabId>,
         surface: SurfaceId,
         private: bool,
+        reader: bool,
         links: crate::view::Links,
     ) -> Retained<Self> {
         let crate::view::Links {
@@ -910,13 +939,15 @@ impl Delegate {
             title: RefCell::new(None),
             cover: RefCell::new(None),
             crashed: Cell::new(false),
-            icons: !private,
+            icons: !private && !reader,
             private,
             downloads,
             opened_by_page: tab.is_none(),
             committed: Cell::new(false),
             opener_gesture: Cell::new(tab.is_none().then(Instant::now)),
             page: RefCell::new(None),
+            reader,
+            gate: RefCell::new(Gate::expecting_first()),
         });
         // SAFETY: NSObject's `init` on a freshly allocated Delegate whose ivars are set.
         unsafe { msg_send![super(this), init] }
@@ -1003,7 +1034,8 @@ impl Delegate {
 
     /// Sends `Title` if the view's title is not the one sent last.
     fn title_of(&self, web: &WKWebView) {
-        if self.ivars().crashed.get() {
+        // A crash clears the title, and a reading view's is the article's, which the engine set.
+        if self.ivars().crashed.get() || self.ivars().reader {
             return;
         }
         // SAFETY: a property read of a live view on the main thread.
@@ -1101,6 +1133,11 @@ impl Delegate {
             )
         };
         if *method == *basic || *method == *digest {
+            // An image of a reading view that wants a sign-in is left out, not asked about.
+            if self.ivars().reader {
+                return once
+                    .finish(NSURLSessionAuthChallengeDisposition::CancelAuthenticationChallenge);
+            }
             let realm = space.realm().map(|r| r.to_string()).unwrap_or_default();
             let kind = DialogKind::BasicAuth {
                 realm,
@@ -1242,7 +1279,10 @@ impl Delegate {
         configuration: &WKWebViewConfiguration,
         action: &WKNavigationAction,
     ) -> Option<Retained<WKWebView>> {
-        // A pending view has no tab to be the opener: no window from it.
+        // A reading view opens no window; a pending view has no tab to be the opener.
+        if self.ivars().reader {
+            return None;
+        }
         let opener = self.tab()?;
         let popups = self.ivars().popups.upgrade()?;
         let text = request_url(action);
@@ -1273,6 +1313,19 @@ impl Delegate {
 
     /// The policy for a navigation (see the module docs).
     fn policy(&self, action: &WKNavigationAction) -> WKNavigationActionPolicy {
+        // A reading view lets its first load in and nothing else (`Gate`), in any frame.
+        if self.ivars().reader {
+            let allowed = self
+                .ivars()
+                .gate
+                .try_borrow_mut()
+                .is_ok_and(|mut gate| gate.allows(is_main_frame(action)));
+            return if allowed {
+                WKNavigationActionPolicy::Allow
+            } else {
+                WKNavigationActionPolicy::Cancel
+            };
+        }
         let Some(text) = request_url(action) else {
             return WKNavigationActionPolicy::Allow;
         };

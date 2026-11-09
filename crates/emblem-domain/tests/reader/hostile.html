@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html>
+<head>
+<title>Hostile &lt;script&gt;alert(1)&lt;/script&gt; Page</title>
+<base href="https://evil.example/hijack/">
+<meta name="author" content="Eve &quot;onmouseover=alert(1)&quot; Mallory">
+<script>document.write("<p>injected by script</p>");</script>
+<style>
+  body { background: url("https://tracker.example/pixel.gif?css=1"); }
+  p::before { content: url(javascript:alert(2)); }
+  @import url("https://tracker.example/more.css");
+</style>
+</head>
+<body onload="alert('body-onload')">
+<article onclick="alert('article-click')">
+<h1 onmouseover="alert('h1')">A Perfectly <i>Normal</i> Article</h1>
+<p onclick="alert('p1')">This paragraph contains an <a href="javascript:alert('anchor')">anchor with a javascript link</a> and some <b onmouseover="alert('b')">bold text</b> that should survive as plain text, and nothing else in it may be a link or an event handler at all.</p>
+<p>Entity tricks: &lt;script&gt;alert('entity')&lt;/script&gt; and &#60;img src=x onerror=alert(1)&#62; and &amp;lt;b&amp;gt; and a quote &quot; and an apostrophe &#39; and an ampersand &amp; in the text of the page.</p>
+<p>Images below: one is a javascript URL, one is a data URL, one is relative, one is protocol-relative, one is ftp and one is a good absolute address, and only the good ones may come out the other side of the extractor.</p>
+<img src="javascript:alert('img')" alt="js image">
+<img src="data:image/svg+xml;base64,PHN2ZyBvbmxvYWQ9YWxlcnQoMSk+" alt="data image">
+<img src="ftp://files.example/a.png" alt="ftp image">
+<img src="pics/relative.png" alt="relative &amp; &quot;quoted&quot; alt">
+<img src="//cdn.example/protocol-relative.png" alt="protocol relative">
+<img src="https://img.example/absolute.png?a=1&amp;b=2" alt="absolute">
+<img src="https://img.example/with-quote.png&quot; onerror=&quot;alert(1)" alt="attribute breakout">
+<iframe src="https://evil.example/frame"></iframe>
+<form action="https://evil.example/post"><input name="q" value="a form that must not appear"></form>
+<p style="background:url(https://tracker.example/inline.gif)" class="x" id="y" data-evil="1">A last paragraph with style, class, id and data attributes that must not come through, and more text so that the article is long enough to count as one.</p>
+<script>alert("late script")</script>
+<noscript><p>noscript text must be dropped</p></noscript>
+<svg><title>svg title</title><text>svg text must be dropped</text></svg>
+<p hidden>A hidden paragraph that a reader must not show, even though it is long enough to be counted as prose if it were visible.</p>
+<p style="display: none">A display none paragraph that a reader must not show either, written with enough words to look like real prose to a counter.</p>
+<p aria-hidden="true">An aria hidden paragraph, which is also not shown to a reader of the page, with enough words to matter if it were.</p>
+</article>
+</body>
+</html>

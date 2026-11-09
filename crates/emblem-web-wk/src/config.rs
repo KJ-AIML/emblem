@@ -130,6 +130,30 @@ pub(crate) fn configuration(
     }
 }
 
+/// A new configuration for a reading view (`reader_view`): `configuration`, then locked down.
+/// JavaScript is off for the page (`WKWebpagePreferences.allowsContentJavaScript = false` in the
+/// configuration's default preferences, which every navigation of the view uses: its page's own
+/// scripts do not run, and nor do the handlers of an inline `onclick`), and nothing opens a window
+/// by itself or goes full screen. (The app's own scripts in the isolated world, `eval`, still
+/// run: that is how find reads the page.) `store` is the view's own non-persistent store.
+pub(crate) fn reader_configuration(
+    mtm: MainThreadMarker,
+    application_name: &NSString,
+    store: &WKWebsiteDataStore,
+) -> Retained<WKWebViewConfiguration> {
+    let config = configuration(mtm, application_name, store);
+    // SAFETY: plain WebKit property setters on live objects, on the main thread.
+    unsafe {
+        let prefs = config.preferences();
+        prefs.setElementFullscreenEnabled(false);
+        prefs.setJavaScriptCanOpenWindowsAutomatically(false);
+        config
+            .defaultWebpagePreferences()
+            .setAllowsContentJavaScript(false);
+    }
+    config
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

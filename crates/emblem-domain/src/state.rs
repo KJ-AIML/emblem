@@ -13,6 +13,7 @@ use crate::events::Event;
 use crate::history::History;
 use crate::icons::{IconKey, Png};
 use crate::popups;
+use crate::reader::Readers;
 use crate::shield::Rule;
 use crate::tabs::{Life, Pressure, Strip};
 
@@ -68,6 +69,10 @@ pub struct BrowserState {
     /// (`Event::DownloadSiteAllowed`), each for private tabs (`true`) or for the others. Never
     /// written.
     pub download_allow: BTreeSet<(bool, String)>,
+    /// The reading pages (reading mode): the HTML each reader tab shows, kept so the tab can sleep
+    /// (its view is destroyed) and wake (rebuilt from this) under R1. Runtime only: never written,
+    /// private tabs' included (R4); gone with the tab.
+    pub readers: Readers,
 }
 
 impl Default for BrowserState {
@@ -90,6 +95,7 @@ impl Default for BrowserState {
             cert_bypass: BTreeSet::new(),
             downloads: Downloads::default(),
             download_allow: BTreeSet::new(),
+            readers: Readers::default(),
         }
     }
 }
@@ -109,6 +115,7 @@ impl BrowserState {
             }
             Event::TabClosed(id) => {
                 self.strip.close(*id);
+                self.readers.drop_tab(*id);
             }
             Event::TabSelected { id, at } => {
                 let before = self.strip.selected;
@@ -125,9 +132,15 @@ impl BrowserState {
             Event::TabNavigated { id, url } => {
                 if let Some(tab) = self.strip.get_mut(*id) {
                     tab.url = Some(url.clone());
+                    tab.navs = tab.navs.wrapping_add(1);
                     // The blocked pop-ups and the dialogs were the page before's.
                     tab.blocked.clear();
                     tab.dialogs.clear();
+                }
+                // A reader tab that goes to another page is a tab like any other: its kept page
+                // goes (the engine gives it a view of the new page).
+                if !self.strip.get(*id).is_some_and(|t| t.is_reader()) {
+                    self.readers.drop_tab(*id);
                 }
             }
             Event::TabTitle { id, title } => {
@@ -311,6 +324,16 @@ impl BrowserState {
             }
             Event::DownloadSiteAllowed { private, site } => {
                 self.download_allow.insert((*private, site.clone()));
+            }
+            Event::ReaderOpened {
+                source,
+                tab,
+                url,
+                html,
+            } => {
+                if self.strip.get(*tab).is_some() {
+                    self.readers.keep(*source, *tab, url, html);
+                }
             }
             Event::PressureChanged(pressure) => self.pressure = *pressure,
             Event::TabCrashReloaded(id) => {
@@ -1214,5 +1237,126 @@ mod tests {
         assert!(st.history.is_empty());
         assert_eq!(st.bookmarks, tree);
         assert_eq!(st.bookmarks_rev, rev);
+    }
+
+    // ---- reading mode (the kept pages) -----------------------------------------------------------
+
+    fn reader_tab(n: u64, source: u64) -> crate::tabs::Tab {
+        let mut t = tab(n, Life::Record, 0);
+        t.url = Some(url(&format!("emblem://reader?tab={source}")));
+        t
+    }
+
+    fn opened_reader(st: &mut BrowserState, tab_id: u64, source: u64, html: &str) {
+        st.apply(&Event::TabOpened(reader_tab(tab_id, source)));
+        st.apply(&Event::ReaderOpened {
+            source: TabId(source),
+            tab: TabId(tab_id),
+            url: url("https://a.example/post"),
+            html: html.to_owned(),
+        });
+    }
+
+    #[test]
+    fn a_reader_keeps_its_page_in_memory_until_the_tab_closes() {
+        let mut st = BrowserState::default();
+        open(&mut st, 1, Life::Active);
+        opened_reader(&mut st, 2, 1, "<p>page</p>");
+        let page = st.readers.of_source(TabId(1)).unwrap();
+        assert_eq!((page.tab, page.html.as_str()), (TabId(2), "<p>page</p>"));
+        assert_eq!(page.url, url("https://a.example/post"));
+        assert_eq!(st.readers.of_tab(TabId(2)).unwrap().source, TabId(1));
+        // The source going does not take the reader with it: it is an article of its own now.
+        st.apply(&Event::TabClosed(TabId(1)));
+        assert!(st.readers.of_tab(TabId(2)).is_some());
+        // The reader's own tab closing frees the page.
+        st.apply(&Event::TabClosed(TabId(2)));
+        assert!(st.readers.of_tab(TabId(2)).is_none());
+        assert!(st.readers.of_source(TabId(1)).is_none());
+        assert_eq!(st.readers.len(), 0);
+    }
+
+    #[test]
+    fn a_reader_of_the_same_source_replaces_the_page() {
+        let mut st = BrowserState::default();
+        open(&mut st, 1, Life::Active);
+        opened_reader(&mut st, 2, 1, "one");
+        st.apply(&Event::TabClosed(TabId(2)));
+        opened_reader(&mut st, 3, 1, "two");
+        assert_eq!(st.readers.len(), 1);
+        assert_eq!(st.readers.of_source(TabId(1)).unwrap().html, "two");
+    }
+
+    #[test]
+    fn a_page_for_a_tab_that_is_not_there_is_not_kept() {
+        let mut st = BrowserState::default();
+        st.apply(&Event::ReaderOpened {
+            source: TabId(1),
+            tab: TabId(9),
+            url: url("https://a.example/"),
+            html: "x".to_owned(),
+        });
+        assert_eq!(st.readers.len(), 0);
+    }
+
+    #[test]
+    fn a_page_over_the_cap_is_not_kept() {
+        let mut st = BrowserState::default();
+        open(&mut st, 1, Life::Active);
+        st.apply(&Event::TabOpened(reader_tab(2, 1)));
+        st.apply(&Event::ReaderOpened {
+            source: TabId(1),
+            tab: TabId(2),
+            url: url("https://a.example/"),
+            html: "x".repeat(crate::reader::MAX_RENDERED_BYTES + 1),
+        });
+        assert_eq!(st.readers.len(), 0);
+    }
+
+    #[test]
+    fn a_reader_tab_that_goes_to_another_page_is_a_tab_again() {
+        let mut st = BrowserState::default();
+        open(&mut st, 1, Life::Active);
+        opened_reader(&mut st, 2, 1, "page");
+        st.apply(&Event::TabNavigated {
+            id: TabId(2),
+            url: url("https://other.example/"),
+        });
+        assert_eq!(st.readers.len(), 0);
+        assert!(!st.strip.get(TabId(2)).unwrap().is_reader());
+        // A reader tab that "navigates" to its own address keeps its page.
+        opened_reader(&mut st, 3, 1, "again");
+        st.apply(&Event::TabNavigated {
+            id: TabId(3),
+            url: url("emblem://reader?tab=1"),
+        });
+        assert_eq!(st.readers.len(), 1);
+    }
+
+    #[test]
+    fn each_navigation_of_a_tab_is_counted() {
+        let mut st = BrowserState::default();
+        open(&mut st, 1, Life::Active);
+        let navs = |st: &BrowserState| st.strip.get(TabId(1)).unwrap().navs;
+        assert_eq!(navs(&st), 0);
+        for n in 1..=3 {
+            st.apply(&Event::TabNavigated {
+                id: TabId(1),
+                url: url(&format!("https://a.example/{n}")),
+            });
+            assert_eq!(navs(&st), n);
+        }
+        // The same address again is another navigation: a reload that committed is a new document.
+        st.apply(&Event::TabNavigated {
+            id: TabId(1),
+            url: url("https://a.example/3"),
+        });
+        assert_eq!(navs(&st), 4);
+        // A title or a life changing is not.
+        st.apply(&Event::TabTitle {
+            id: TabId(1),
+            title: "t".to_owned(),
+        });
+        assert_eq!(navs(&st), 4);
     }
 }

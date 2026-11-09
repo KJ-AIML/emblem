@@ -25,6 +25,12 @@
 //!   the `Pending` answer is taken out of the host after each call (`reap_find`; "3 of 17"), and
 //!   the bar closes with `page.findEnd` when the selected tab or its page changes (`sync_find`).
 //!   The query is never logged or stored (R4);
+//! - reading mode (⇧⌘R, `reader.toggle`): the command is `Pending` while the page is asked for its
+//!   HTML, so `ui` keeps its reply (`reader_wait`, one at a time: a repeat of the key while one is
+//!   out is dropped) and takes the answer out of the host after each call (`reap_reader`). The
+//!   engine opens or closes the reader tab by itself; what is left for the window is the notice
+//!   "Reading mode is not available on this page" when the page cannot be read. No timer of its
+//!   own: the engine's 5 s timeout bounds the wait;
 //! - notifies its observers, so the window redraws from `engine.snapshot()`.
 //!
 //! WebKit's events reach the engine through a queue: the sink given to `WkEngine` only pushes
@@ -58,6 +64,9 @@ use gpui::{
 use serde_json::{Value, json};
 
 use crate::net::NetBridge;
+
+/// The command ⇧⌘R runs: pending while the page is asked for its HTML (`Browser::reap_reader`).
+const READER_TOGGLE: &str = "reader.toggle";
 use crate::script::{self, Router, Target};
 use crate::timers;
 use crate::ui::find_bar::{self, Anchor, FindEdit, FindModel, Search};
@@ -103,6 +112,8 @@ pub struct Browser {
     /// The debounce timer of the find field: it exists only while a typed change waits to be
     /// searched (dropping it cancels it), so an idle browser has no timer for this.
     find_timer: Option<Task<()>>,
+    /// The reply of the `reader.toggle` that is out, until its answer is taken (`reap_reader`).
+    reader_wait: Option<ReplyId>,
 }
 
 impl EventEmitter<BrowserEvent> for Browser {}
@@ -149,6 +160,7 @@ impl Browser {
             dropped: Vec::new(),
             find: FindModel::default(),
             find_timer: None,
+            reader_wait: None,
         }
     }
 
@@ -407,10 +419,21 @@ impl Browser {
     /// (`notice::for_result`): a refusal or a failure, and the few successes that deserve a word.
     /// (A command from the wiring, a script or a timer says nothing to the person.)
     pub fn ui(&mut self, id: &str, params: Value, cx: &mut Context<Browser>) -> Option<Value> {
+        // One reading-mode toggle at a time: a repeat of the key while the page is being asked is
+        // dropped, so no pile of replies waits in the host.
+        if id == READER_TOGGLE && self.reader_wait.is_some() {
+            return None;
+        }
         let out = self.run(id, params, Call::ui(), cx);
         let shown = match out {
             Ok(Outcome::Ready(v)) => Ok(v),
-            Ok(Outcome::Pending(_)) => return None,
+            Ok(Outcome::Pending(reply)) => {
+                if id == READER_TOGGLE {
+                    self.reader_wait = Some(reply);
+                    self.reap_reader(cx);
+                }
+                return None;
+            }
             Err(e) => Err(e),
         };
         // A success is not said over a write that was dropped ("Bookmarked" while nothing was
@@ -455,6 +478,24 @@ impl Browser {
                 log(&format!("{id}: {e}"));
                 None
             }
+        }
+    }
+
+    /// The answer of the `reader.toggle` that is out, if it has come: the engine has opened (or
+    /// closed, or selected) the reader tab by then, so only a failure is the window's to say.
+    fn reap_reader(&mut self, cx: &mut Context<Browser>) {
+        let Some(reply) = self.reader_wait else {
+            return;
+        };
+        let Some(answer) = self.host.take_reply(reply) else {
+            return;
+        };
+        self.reader_wait = None;
+        if let Err(e) = &answer {
+            log(&format!("{READER_TOGGLE}: {e}"));
+        }
+        if let Some(notice) = notice::for_result(READER_TOGGLE, &answer) {
+            self.show_notice(notice, cx);
         }
     }
 
@@ -505,6 +546,7 @@ impl Browser {
         // Find: the bar leaves a page that is not the one it opened on, and takes its answers.
         self.sync_find();
         self.reap_find();
+        self.reap_reader(cx);
         cx.notify();
     }
 
@@ -922,6 +964,7 @@ fn menus() -> Vec<Menu> {
         ]),
         Menu::new("View").items([
             command("Reload Page", "tab.reload"),
+            bound("Show Reader", READER_TOGGLE, "cmd-shift-r"),
             MenuItem::separator(),
             command("Move Tabs to the Side or Top", "window.toggleTabsPosition"),
             MenuItem::separator(),
@@ -1063,6 +1106,29 @@ mod tests {
             }
         }
         assert_eq!(found, ["Find\u{2026}", "Find Next", "Find Previous"]);
+    }
+
+    #[test]
+    fn the_view_menu_has_the_reader_with_its_shortcut() {
+        let mut found = Vec::new();
+        for menu in menus() {
+            for item in menu.items {
+                if let MenuItem::Action { action, name, .. } = item
+                    && let Some(command) = action.as_any().downcast_ref::<RunCommand>()
+                    && command.id == "reader.toggle"
+                {
+                    found.push((name.to_string(), command.params()));
+                }
+            }
+        }
+        assert_eq!(found, [("Show Reader".to_owned(), json!({}))]);
+        // ⇧⌘R is the one key for it, and it is the toggle with no params (the selected tab).
+        let keys: Vec<_> = keymap_commands(&Keymap::default())
+            .into_iter()
+            .filter(|(_, c)| c.id == "reader.toggle")
+            .map(|(a, _)| a)
+            .collect();
+        assert_eq!(keys, ["cmd-shift-r"]);
     }
 
     #[test]

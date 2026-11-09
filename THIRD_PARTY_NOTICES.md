@@ -217,6 +217,7 @@ After you add, remove or upgrade a dependency, regenerate the table and commit t
 | hex | 0.4.3 | Apache-2.0, MIT |
 | hkdf | 0.12.4 | Apache-2.0, MIT |
 | hmac | 0.12.1 | Apache-2.0, MIT |
+| html5ever | 0.40.1 | Apache-2.0, MIT |
 | http | 1.5.0 | Apache-2.0, MIT |
 | http-body | 1.1.0 | MIT |
 | http_client | 0.1.0 | Apache-2.0 |
@@ -275,6 +276,7 @@ After you add, remove or upgrade a dependency, regenerate the table and commit t
 | mach2 | 0.6.0 | Apache-2.0, BSD-2-Clause, MIT |
 | macro_rules_attribute | 0.2.3 | Apache-2.0, MIT, Zlib |
 | macro_rules_attribute-proc_macro | 0.2.3 | Apache-2.0, MIT, Zlib |
+| markup5ever | 0.40.0 | Apache-2.0, MIT |
 | md-5 | 0.10.6 | Apache-2.0, MIT |
 | memchr | 2.8.3 | MIT, Unlicense |
 | memmap2 | 0.9.12 | Apache-2.0, MIT |
@@ -286,6 +288,7 @@ After you add, remove or upgrade a dependency, regenerate the table and commit t
 | naga-types | 30.0.0 | Apache-2.0, MIT |
 | native-tls | 0.2.18 | Apache-2.0, MIT |
 | ndk-sys | 0.6.0+11769913 | Apache-2.0, MIT |
+| new_debug_unreachable | 1.0.6 | MIT |
 | nix | 0.31.3 | MIT |
 | notify-rust | 4.18.2 | Apache-2.0, MIT |
 | num | 0.4.3 | Apache-2.0, MIT |
@@ -341,6 +344,10 @@ After you add, remove or upgrade a dependency, regenerate the table and commit t
 | pbkdf2 | 0.12.2 | Apache-2.0, MIT |
 | pem-rfc7468 | 1.0.0 | Apache-2.0, MIT |
 | percent-encoding | 2.3.2 | Apache-2.0, MIT |
+| phf | 0.14.0 | MIT |
+| phf_codegen | 0.14.0 | MIT |
+| phf_generator | 0.14.0 | MIT |
+| phf_shared | 0.14.0 | MIT |
 | pico-args | 0.5.0 | MIT |
 | pin-project | 1.1.13 | Apache-2.0, MIT |
 | pin-project-internal | 1.1.13 | Apache-2.0, MIT |
@@ -357,6 +364,7 @@ After you add, remove or upgrade a dependency, regenerate the table and commit t
 | potential_utf | 0.1.6 | Unicode-3.0 |
 | powerfmt | 0.2.1 | Apache-2.0, MIT |
 | ppv-lite86 | 0.2.21 | Apache-2.0, MIT |
+| precomputed-hash | 0.1.1 | MIT |
 | presser | 0.3.1 | Apache-2.0, MIT |
 | proc-macro-crate | 3.5.0 | Apache-2.0, MIT |
 | proc-macro2 | 1.0.107 | Apache-2.0, MIT |
@@ -451,6 +459,8 @@ After you add, remove or upgrade a dependency, regenerate the table and commit t
 | stable_deref_trait | 1.2.1 | Apache-2.0, MIT |
 | static_assertions | 1.1.0 | Apache-2.0, MIT |
 | strict-num | 0.1.1 | MIT |
+| string_cache | 0.11.0 | Apache-2.0, MIT |
+| string_cache_codegen | 0.11.2 | Apache-2.0, MIT |
 | strum | 0.28.0 | MIT |
 | strum_macros | 0.28.0 | MIT |
 | subtle | 2.6.1 | BSD-3-Clause |
@@ -465,6 +475,7 @@ After you add, remove or upgrade a dependency, regenerate the table and commit t
 | taffy | 0.15.0 | MIT |
 | tauri-winrt-notification | 0.8.1 | Apache-2.0, MIT |
 | tempfile | 3.27.0 | Apache-2.0, MIT |
+| tendril | 0.5.1 | Apache-2.0, MIT |
 | thiserror | 2.0.21 | Apache-2.0, MIT |
 | thiserror-impl | 2.0.21 | Apache-2.0, MIT |
 | tiff | 0.11.3 | MIT |
@@ -524,6 +535,7 @@ After you add, remove or upgrade a dependency, regenerate the table and commit t
 | wayland-sys | 0.31.11 | MIT |
 | web-sys | 0.3.107 | Apache-2.0, MIT |
 | web-time | 1.1.0 | Apache-2.0, MIT |
+| web_atoms | 0.3.0 | Apache-2.0, MIT |
 | weezl | 0.1.12 | Apache-2.0, MIT |
 | wgpu | 30.0.0 | Apache-2.0, MIT |
 | wgpu-core | 30.0.0 | Apache-2.0, MIT |

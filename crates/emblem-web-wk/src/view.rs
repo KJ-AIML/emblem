@@ -36,6 +36,9 @@ pub(crate) struct Links {
 }
 
 pub(crate) struct View {
+    /// A reading view (`reader_view`): it loads nothing but its generated page, and keeps nothing
+    /// to restore from (it is made again from the page the engine keeps).
+    pub(crate) reader: bool,
     pub(crate) surface: SurfaceId,
     pub(crate) web: Retained<WKWebView>,
     pub(crate) delegate: Retained<Delegate>,
@@ -53,6 +56,7 @@ impl View {
         surface: SurfaceId,
         config: &WKWebViewConfiguration,
         private_store: Option<Retained<WKWebsiteDataStore>>,
+        reader: bool,
         links: Links,
     ) -> View {
         // SAFETY: WKWebView's designated initializer on a fresh allocation, with a live
@@ -61,9 +65,10 @@ impl View {
             WKWebView::initWithFrame_configuration(WKWebView::alloc(mtm), NSRect::ZERO, config)
         };
         // R4: a private tab's page is never asked for its icons, and its bypasses are its own.
-        let delegate = Delegate::new(mtm, tab, surface, private_store.is_some(), links);
+        let delegate = Delegate::new(mtm, tab, surface, private_store.is_some(), reader, links);
         delegate.attach(&web);
         View {
+            reader,
             surface,
             web,
             delegate,
@@ -90,6 +95,21 @@ impl View {
         let request = NSURLRequest::requestWithURL(&ns_url);
         // SAFETY: loading a request in a live view on the main thread.
         let nav = unsafe { self.web.loadRequest(&request) };
+        self.started(nav);
+        Ok(())
+    }
+
+    /// Starts loading `html` as the page at `base` (a reading view's one load): relative things in
+    /// it read against `base`, and the page is that site's as far as the content rules and the
+    /// referrer are concerned. `Err` when WebKit cannot read `base`.
+    pub(crate) fn load_html(&self, html: &str, base: &SiteUrl) -> Result<(), WebError> {
+        let base = NSURL::URLWithString(&NSString::from_str(base.as_str()))
+            .ok_or_else(|| WebError::new("WebKit cannot read this URL"))?;
+        // SAFETY: loading a string in a live view on the main thread, with a live base URL.
+        let nav = unsafe {
+            self.web
+                .loadHTMLString_baseURL(&NSString::from_str(html), Some(&base))
+        };
         self.started(nav);
         Ok(())
     }

@@ -106,6 +106,9 @@ impl Default for Keymap {
                 // Bookmarks: shift-cmd-B adds the selected tab; alt-cmd-B (with the pages, below)
                 // shows the bookmarks page.
                 key("bookmark.add", "cmd-shift-b"),
+                // Reading mode: shift-cmd-R opens the reader tab of the selected page, or closes
+                // the reader tab it is in.
+                key("reader.toggle", "cmd-shift-r"),
                 // The internal pages: each opens its page's tab, or selects it.
                 with("page.open", "cmd-y", r#"{"page":"history"}"#),
                 with("page.open", "cmd-shift-j", r#"{"page":"downloads"}"#),
@@ -214,9 +217,27 @@ mod tests {
     }
 
     #[test]
+    fn reading_mode_is_shift_cmd_r() {
+        // Safari's key for the reader; no other binding or window key uses it.
+        assert_eq!(accel("reader.toggle"), ["cmd-shift-r"]);
+        let b = bound("cmd-shift-r");
+        assert_eq!((b.id, b.params), ("reader.toggle", None));
+        assert_eq!(
+            Keymap::default().command_for("cmd-shift-r"),
+            Some("reader.toggle")
+        );
+        assert!(
+            Keymap::default()
+                .window_keys()
+                .iter()
+                .all(|k| k.accel != "cmd-shift-r")
+        );
+    }
+
+    #[test]
     fn exactly_the_designed_bindings_exist() {
-        // Twelve single bindings, the nine `tab.selectIndex` ones and the four pages.
-        assert_eq!(Keymap::default().bindings().len(), 12 + 9 + 4);
+        // Thirteen single bindings, the nine `tab.selectIndex` ones and the four pages.
+        assert_eq!(Keymap::default().bindings().len(), 13 + 9 + 4);
     }
 
     #[test]

@@ -42,6 +42,9 @@ base64 = "0.22"
 # Public suffix list, compiled in (pure Rust, no I/O): the address field asks it whether a typed
 # word ends in a real suffix (emblem-domain `address::interpret`).
 psl = "2"
+# The HTML5 parser, pure Rust, no I/O (reading mode, emblem-domain `reader`): the page's HTML becomes
+# a tree through our own `TreeSink`, which caps the depth and the node count. Servo's; MIT or Apache-2.0.
+html5ever = "0.40"
 # SHA-256, pure Rust, no I/O: the Shield list's hash (emblem-domain `shield::ir`), which names the
 # compiled WebKit rule list so a changed list is recompiled and an unchanged one is not.
 sha2 = "0.11"

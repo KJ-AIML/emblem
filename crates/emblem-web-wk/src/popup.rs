@@ -137,6 +137,7 @@ impl Popups {
             surface,
             config,
             private_store,
+            false,
             Links {
                 events: Rc::clone(&self.events),
                 popups: self.weak(),

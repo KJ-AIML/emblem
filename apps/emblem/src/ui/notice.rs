@@ -84,6 +84,14 @@ impl Notice {
     }
 }
 
+/// What reading mode says when it cannot read the page (no article, too large, a page error, a
+/// timeout): in the notice bar, not a dialog.
+pub const READER_UNAVAILABLE: &str = "Reading mode is not available on this page";
+
+/// What is said when a reader address (`emblem://reader?tab=N`) is typed or opened: a reader comes
+/// from its page.
+pub const READER_BY_ADDRESS: &str = "A reading page opens from its page: press \u{21e7}\u{2318}R.";
+
 /// The commands that run on every keystroke and say nothing, whatever they return.
 const QUIET: [&str; 2] = ["field.suggest", "history.search"];
 
@@ -115,6 +123,20 @@ fn reason(message: &str) -> &str {
 pub fn error_text(command: &str, code: ErrorCode, message: &str) -> Option<String> {
     if QUIET.contains(&command) {
         return None;
+    }
+    if command == "reader.toggle" {
+        return match code {
+            // The page moved on, or went, before it answered: the person is elsewhere already.
+            ErrorCode::NotFound => None,
+            _ => Some(READER_UNAVAILABLE.to_owned()),
+        };
+    }
+    // A reader address typed in the field, or sent to a tab (`cmds::internal::page_of`).
+    if matches!(command, "field.submit" | "tab.new" | "tab.navigate")
+        && code == ErrorCode::Unavailable
+        && message.starts_with("reader:")
+    {
+        return Some(READER_BY_ADDRESS.to_owned());
     }
     Some(match command {
         // The bookmark commands' messages are short reasons written for a person.
@@ -363,6 +385,56 @@ pub fn bar(notice: &Notice, theme: Theme, browser: &Entity<Browser>) -> AnyEleme
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn failed(code: ErrorCode) -> Result<Value, EngineError> {
+        Err(EngineError::new(code, "for developers"))
+    }
+
+    #[test]
+    fn reading_mode_that_cannot_read_the_page_says_so() {
+        // No article, too large, a page error and a timeout are all "not available".
+        for code in [
+            ErrorCode::Unavailable,
+            ErrorCode::WebEngine,
+            ErrorCode::Timeout,
+        ] {
+            let said = for_result("reader.toggle", &failed(code)).unwrap();
+            assert_eq!(said.text, READER_UNAVAILABLE, "{code:?}");
+            assert_eq!(said.kind, NoticeKind::Problem);
+        }
+        assert_eq!(
+            READER_UNAVAILABLE,
+            "Reading mode is not available on this page"
+        );
+        // A page that moved on or went before it answered: the person is elsewhere already, and
+        // a notice about the page they left would be noise. A reader opened or closed is shown.
+        assert_eq!(
+            for_result("reader.toggle", &failed(ErrorCode::NotFound)),
+            None
+        );
+        assert_eq!(for_result("reader.toggle", &Ok(json!({ "id": 3 }))), None);
+    }
+
+    #[test]
+    fn a_reader_address_typed_says_where_a_reader_comes_from() {
+        let typed = |id: &str| {
+            for_result(
+                id,
+                &Err(EngineError::new(
+                    ErrorCode::Unavailable,
+                    "reader: a reading page opens from its page (shift-cmd-r), not from an address",
+                )),
+            )
+            .unwrap()
+            .text
+        };
+        for id in ["field.submit", "tab.new", "tab.navigate"] {
+            assert_eq!(typed(id), READER_BY_ADDRESS, "{id}");
+        }
+        // Any other Unavailable is the generic words.
+        let other = for_result("tab.back", &failed(ErrorCode::Unavailable)).unwrap();
+        assert_eq!(other.text, generic(ErrorCode::Unavailable));
+    }
 
     #[test]
     fn a_withheld_record_says_changes_are_not_saved() {

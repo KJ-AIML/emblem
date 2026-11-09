@@ -171,6 +171,7 @@ impl Persisted<Record> {
             | Event::DialogClosed { .. }
             | Event::CertBypassed { .. }
             | Event::DownloadSiteAllowed { .. }
+            | Event::ReaderOpened { .. }
             | Event::TabLoadBegan { .. } => {
                 return None;
             }

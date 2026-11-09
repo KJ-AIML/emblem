@@ -17,8 +17,8 @@ use emblem_domain::{
     Life, Tab, TabOrigin,
 };
 use emblem_engine::{
-    Call, Effect, Engine, EngineError, Expect, INTERNAL_PAGE_REFUSED, Kind, Outcome, Registry,
-    Surface, WebError, WebEvent, cmds,
+    Call, Effect, Engine, EngineError, Expect, INTERNAL_PAGE_REFUSED, Kind, Outcome,
+    READER_VIEW_REFUSED, Registry, Surface, WebError, WebEvent, cmds,
 };
 use emblem_primitives::{DialogId, ErrorCode, Millis, ReplyId, SiteUrl, TabId};
 use emblem_store::Record;
@@ -191,7 +191,10 @@ impl World {
             .tabs
             .iter()
             .filter(|t| {
-                t.url.as_ref().is_some_and(SiteUrl::is_internal) != (t.life == Life::Internal)
+                // A reader (`emblem://reader?tab=N`) is a web-view tab: the one `emblem:` URL
+                // whose tab is not `Internal`.
+                t.url.as_ref().is_some_and(SiteUrl::is_internal)
+                    != (t.life == Life::Internal || t.is_reader())
             })
             .map(|t| t.id)
             .collect();
@@ -225,7 +228,10 @@ impl World {
             .engine
             .last_effect_errors()
             .iter()
-            .filter(|e| e.message.starts_with(INTERNAL_PAGE_REFUSED))
+            .filter(|e| {
+                e.message.starts_with(INTERNAL_PAGE_REFUSED)
+                    || e.message.starts_with(READER_VIEW_REFUSED)
+            })
             .collect();
         if !refused.is_empty() {
             return Err(EngineError::new(
@@ -3357,6 +3363,10 @@ const EXPECTED: &[(&str, &[Surface])] = &[
     ("bookmark.addForTest", &[Surface::Script]),
     ("history.clearForTest", &[Surface::Script]),
     ("settings.setForTest", &[Surface::Script]),
+    // P3 Task 12: reading mode. `reader.finish` is the engine's own, run on the page's answer.
+    ("reader.toggle", &[Surface::Ui]),
+    ("reader.toggleForTest", &[Surface::Script]),
+    ("reader.finish", &[Surface::Internal]),
 ];
 
 #[test]

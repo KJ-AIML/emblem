@@ -96,6 +96,11 @@ const TESTS: &[&str] = &[
     "find_whole_words_with_pattern_characters",
     "find_without_the_style_sheet_spi_still_counts",
     "find_on_a_popup_tab",
+    "reader_view_has_js_off",
+    "reader_view_is_locked_down_and_silent",
+    "reader_view_keeps_its_own_cookies_and_gets_the_rules",
+    "reader_view_sleeps_without_a_nap_and_wakes_from_its_page",
+    "reader_view_can_be_searched",
 ];
 
 const WORLD: &str = "wk-test";
@@ -281,6 +286,15 @@ fn answer(mut stream: TcpStream) {
     if path.starts_with("/popup") {
         return reply(&mut stream, POPUP_HTML);
     }
+    if path.starts_with("/reader-js") {
+        return reply(&mut stream, READER_JS_HTML);
+    }
+    if path.starts_with("/reader-link") {
+        return reply(&mut stream, READER_LINK_HTML);
+    }
+    if path.starts_with("/tiny.png") {
+        return reply_png(&mut stream);
+    }
     if path.starts_with("/closer") {
         return reply(&mut stream, CLOSER_HTML);
     }
@@ -384,6 +398,25 @@ fn reply(stream: &mut TcpStream, body: &str) {
          Cache-Control: no-store\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
+}
+
+/// A 1 x 1 PNG (a reading view's image).
+const TINY_PNG: [u8; 67] = [
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+    0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00,
+    0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae,
+    0x42, 0x60, 0x82,
+];
+
+fn reply_png(stream: &mut TcpStream) {
+    let _ = write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\n\
+         Cache-Control: no-store\r\nConnection: close\r\n\r\n",
+        TINY_PNG.len()
+    );
+    let _ = stream.write_all(&TINY_PNG);
 }
 
 fn reply_plain(stream: &mut TcpStream, body: &str) {
@@ -2467,6 +2500,400 @@ fn popup_window_close_closes_tab(mtm: MainThreadMarker, port: u16, r: &mut Repor
     );
 }
 
+// ---- reading mode (P3 Task 12) ------------------------------------------------------------------
+
+/// The page the reading view is given in the JS-off test, and that `/reader-js` serves as a normal
+/// page (the control: the same bytes with JavaScript on). Its inline script, its inline handlers and
+/// its `onerror` all set the title; a link and a form point away from it.
+const READER_JS_HTML: &str = r#"<!doctype html><html><head><title>before</title></head><body>
+<p id="p">hello reader</p>
+<button id="b" onclick="document.title = 'clicked'" style="position:absolute;left:0;top:300px;width:200px;height:100px">b</button>
+<a id="a" href="/reader-away" style="position:absolute;left:0;top:100px;width:300px;height:100px">go away</a>
+<img id="i" src="/tiny.png" alt="tiny" onload="document.title = 'img-loaded'">
+<img id="bad" src="/nope-image-that-is-html" onerror="document.title = 'img-error'">
+<script>document.title = 'after'; document.getElementById('p').setAttribute('data-ran', 'yes');</script>
+</body></html>"#;
+
+/// `CreateReaderView` of `html` as the page at `/reader-source` on the test server, shown, and
+/// waited for.
+fn open_reader(h: &mut H, tab: TabId, html: &str) -> Option<SurfaceId> {
+    let source = h.url("/reader-source");
+    let surface = h
+        .apply(Effect::CreateReaderView {
+            tab,
+            source,
+            html: html.to_owned(),
+        })
+        .ok()??;
+    h.show(surface);
+    h.wait(5000, |e| *e == WebEvent::LoadFinished { tab })?;
+    Some(surface)
+}
+
+fn reader_view_has_js_off(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    // The control: the same page as an ordinary tab. Its scripts, its inline handler and its image
+    // events all run, so a script that changes the title is a real test of "JavaScript is off".
+    let opened = h.open(T1, "/reader-js", false);
+    r.check("the control loads", opened.is_some(), format!("{opened:?}"));
+    let on_title = h.eval(T1, "document.title");
+    let on_ran = h.eval(T1, "document.getElementById('p').getAttribute('data-ran')");
+    r.check(
+        "JavaScript ON (control): the page's script ran, the title changed",
+        on_ran.as_deref() == Ok("yes") && on_title.as_deref() != Ok("before"),
+        format!("title {on_title:?}, data-ran {on_ran:?}"),
+    );
+    let _ = h.eval(T1, "document.getElementById('b').click()");
+    let clicked = h.eval(T1, "document.title");
+    r.check(
+        "JavaScript ON (control): an inline onclick ran",
+        clicked.as_deref() == Ok("clicked"),
+        format!("{clicked:?}"),
+    );
+
+    // The reading view with the same HTML.
+    let reader = open_reader(&mut h, T2, READER_JS_HTML);
+    r.check(
+        "the reading view loads",
+        reader.is_some(),
+        format!("{reader:?}"),
+    );
+    h.spin(600);
+    let title = h.eval(T2, "document.title");
+    let ran = h.eval(T2, "document.getElementById('p').getAttribute('data-ran')");
+    r.check(
+        "JavaScript OFF: the page's inline script did not run (title is still `before`)",
+        title.as_deref() == Ok("before") && ran.as_deref() == Ok("null"),
+        format!("title {title:?}, data-ran {ran:?}"),
+    );
+    let _ = h.eval(T2, "document.getElementById('b').click()");
+    h.spin(200);
+    let clicked = h.eval(T2, "document.title");
+    r.check(
+        "JavaScript OFF: an inline onclick did not run, nor did the image's onload or onerror",
+        clicked.as_deref() == Ok("before"),
+        format!("{clicked:?}"),
+    );
+    // The images are loaded all the same (img-src http: is what the reading page allows).
+    let tiny = h.eval(
+        T2,
+        "document.getElementById('i').complete && document.getElementById('i').naturalWidth",
+    );
+    r.check(
+        "the page's image still loads (it is not script)",
+        tiny.as_deref() == Ok("1"),
+        format!("{tiny:?}"),
+    );
+    // The plan's wording: `typeof window` refused or blocked. It is neither: an `evaluateJavaScript`
+    // in the app's isolated world runs with the page's JavaScript off, so it proves nothing about
+    // the page. This records that, so the title test above is the real one.
+    let window = h.eval(T2, "typeof window");
+    r.check(
+        "(`typeof window` still answers `object` in the isolated world: it cannot prove JavaScript is off)",
+        window.as_deref() == Ok("object"),
+        format!("{window:?}"),
+    );
+}
+
+/// A page with a link over its top 100 points, a form, and a paragraph: the page of the lock-down
+/// test, served as `/reader-link` for the controls.
+const READER_LINK_HTML: &str = "<!doctype html><html><head><title>Article</title></head><body>\
+    <a id=\"a\" href=\"/reader-away\" style=\"display:block;position:absolute;left:0;top:0;width:300px;height:100px\">away</a>\
+    <form id=\"f\" action=\"/reader-away\"><input name=\"q\" value=\"x\"></form>\
+    <p id=\"p\">the article</p></body></html>";
+
+/// The link's centre in the window (800 x 600, origin bottom left).
+const LINK_AT: (f64, f64) = (150.0, 550.0);
+
+fn reader_view_is_locked_down_and_silent(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    // Controls first: the same page as an ordinary tab. A click on its link, a script's navigation
+    // and a window it opens all happen, so what the reading view refuses is a refusal, not a miss.
+    h.open(T2, "/reader-link", false);
+    h.seen.clear();
+    let clicked = h.click(T2, LINK_AT.0, LINK_AT.1, NSEventModifierFlags::empty());
+    h.wait(5000, |e| matches!(e, WebEvent::Committed { .. }));
+    h.spin(300);
+    let went = h.eval(T2, "location.pathname");
+    r.check(
+        "control: a click on the link navigates an ordinary view",
+        clicked && went.as_deref() == Ok("/reader-away"),
+        format!("{went:?}"),
+    );
+    for (what, script) in [
+        ("location.href", "location.href = '/reader-away'"),
+        ("form submit", "document.getElementById('f').submit()"),
+        ("location.replace", "location.replace('/reader-away')"),
+    ] {
+        // A fresh load each time, with nothing left over from the one before.
+        h.seen.clear();
+        h.open(T2, "/reader-link", false);
+        h.spin(300);
+        h.seen.clear();
+        let _ = h.eval(T2, script);
+        h.wait(5000, |e| matches!(e, WebEvent::Committed { .. }));
+        h.spin(300);
+        let went = h.eval(T2, "location.pathname");
+        r.check(
+            &format!("control: {what} navigates an ordinary view"),
+            went.as_deref() == Ok("/reader-away"),
+            format!("{went:?}"),
+        );
+    }
+    h.seen.clear();
+    let _ = h.eval(T2, "String(window.open('/reader-window'))");
+    h.spin(400);
+    r.check(
+        "control: window.open in an ordinary view is reported (a blocked pop-up, Opened)",
+        h.count(|e| matches!(e, WebEvent::Opened { .. })) > 0,
+        format!("{:?}", h.seen),
+    );
+    let _ = h.apply(Effect::DestroyView {
+        tab: T2,
+        snapshot: false,
+    });
+    h.seen.clear();
+
+    let reader = open_reader(&mut h, T1, READER_LINK_HTML);
+    r.check(
+        "the reading view loads",
+        reader.is_some(),
+        format!("{reader:?}"),
+    );
+    h.spin(300);
+    let reported = h
+        .seen
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                WebEvent::Committed { .. } | WebEvent::Title { .. } | WebEvent::IconLinks { .. }
+            )
+        })
+        .count();
+    r.check(
+        "it reports no address, title or icon links of its page (the source's are not the tab's)",
+        reported == 0,
+        format!("{reported} events: {:?}", h.seen),
+    );
+    let base = h.url("/reader-source");
+    let here = h.eval(T1, "location.href");
+    r.check(
+        "its base is the source's address",
+        here.as_deref() == Ok(base.as_str()),
+        format!("{here:?}"),
+    );
+
+    // The same click on the same link: cancelled, the view stays on its page.
+    let clicked = h.click(T1, LINK_AT.0, LINK_AT.1, NSEventModifierFlags::empty());
+    h.spin(800);
+    let stay = format!("{}|the article", base.as_str());
+    let after = h.eval(
+        T1,
+        "location.href + '|' + document.getElementById('p').textContent",
+    );
+    r.check(
+        "a click on the link goes nowhere",
+        clicked && after.as_deref() == Ok(stay.as_str()),
+        format!("{after:?}"),
+    );
+    // Script navigations of every kind (the isolated world is the app's, but WebKit decides the
+    // same way): a location change, a form submit, a replace, a reload, a history step.
+    for (what, script) in [
+        ("location.href", "location.href = '/reader-away'"),
+        ("form submit", "document.getElementById('f').submit()"),
+        ("location.replace", "location.replace('/reader-away')"),
+        ("location.reload", "location.reload()"),
+        ("history.back", "history.back()"),
+    ] {
+        let _ = h.eval(T1, script);
+        h.spin(500);
+        let still = h.eval(
+            T1,
+            "location.href + '|' + document.getElementById('p').textContent",
+        );
+        r.check(
+            &format!("{what} is refused: the page stays as it was"),
+            still.as_deref() == Ok(stay.as_str()),
+            format!("{still:?}"),
+        );
+    }
+    // No window: `window.open` gives nothing and no `Opened` event is sent.
+    let opened = h.eval(T1, "String(window.open('/reader-window'))");
+    h.spin(400);
+    r.check(
+        "window.open opens nothing and is not reported",
+        opened.as_deref() == Ok("null")
+            && h.count(|e| matches!(e, WebEvent::Opened { .. })) == 0
+            && h.engine.pending_surfaces().is_empty(),
+        format!("{opened:?}, {:?}", h.seen),
+    );
+    // The engine's own loads are refused for a reading view: it loads nothing after its page.
+    let nav = h.apply(Effect::Navigate {
+        tab: T1,
+        url: h.url("/reader-away"),
+    });
+    let reload = h.apply(Effect::Reload { tab: T1 });
+    let back = h.apply(Effect::Back { tab: T1 });
+    r.check(
+        "Navigate, Reload and Back are errors for a reading view",
+        nav.is_err() && reload.is_err() && back.is_err(),
+        format!("{nav:?} {reload:?} {back:?}"),
+    );
+    // Nothing about any of it reached the engine as a page event.
+    let loud = h.count(|e| {
+        matches!(
+            e,
+            WebEvent::Committed { .. } | WebEvent::Title { .. } | WebEvent::Dialog { .. }
+        )
+    });
+    r.check(
+        "and none of it was reported",
+        loud == 0,
+        format!("{:?}", h.seen),
+    );
+    // A crash: the engine hears of it, and the tab can be given a new view from its page.
+    let crashed = h.apply(Effect::KillContentForTest { tab: T1 });
+    let heard = h.wait(5000, |e| *e == WebEvent::ContentCrashed { tab: T1 });
+    r.check(
+        "a crash is reported (ContentCrashed)",
+        crashed.is_ok() && heard.is_some(),
+        format!("{crashed:?}"),
+    );
+}
+
+fn reader_view_keeps_its_own_cookies_and_gets_the_rules(
+    mtm: MainThreadMarker,
+    port: u16,
+    r: &mut Report,
+) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    // A page of the same origin as an ordinary tab in the world's store.
+    h.open(T1, "/", false);
+    let _ = h.eval(T1, "document.cookie = 'world=1'");
+    let world = h.eval(T1, "document.cookie");
+
+    let page = "<!doctype html><html><head><title>A</title></head><body>\
+        <p id=\"p\">text</p><div id=\"ad\">an ad</div></body></html>";
+    let (json, hash) = hide_ad_rules();
+    let id = shield::rule_list_id(&hash);
+    let _ = h.apply(Effect::InstallRules { json, hash });
+    let installed = h.until(15000, |h| {
+        h.engine.rules_installed().as_deref() == Some(id.as_str())
+    });
+    r.check(
+        "the Shield list is installed",
+        installed,
+        format!("{:?}", h.engine.rules_error()),
+    );
+
+    let reader = open_reader(&mut h, T2, page);
+    r.check(
+        "the reading view loads",
+        reader.is_some(),
+        format!("{reader:?}"),
+    );
+    // Its own, empty store: the world's cookie is not there, and its own does not reach the world.
+    let seen = h.eval(T2, "document.cookie");
+    let _ = h.eval(T2, "document.cookie = 'reader=1'");
+    let own = h.eval(T2, "document.cookie");
+    let world_after = h.eval(T1, "document.cookie");
+    r.check(
+        "it has a data store of its own: the world's cookie is not there, its own stays out of the world",
+        world.as_deref() == Ok("world=1")
+            && seen.as_deref() == Ok("")
+            && own.as_deref() == Ok("reader=1")
+            && world_after.as_deref() == Ok("world=1"),
+        format!("world {world:?}, reader sees {seen:?} then {own:?}, world after {world_after:?}"),
+    );
+    // The content rules are applied to it: the ad is hidden.
+    let ad = ad_display(&mut h, T2);
+    r.check(
+        "the content rules apply to the reading view (the ad is hidden)",
+        ad.as_deref() == Ok("none"),
+        format!("{ad:?}"),
+    );
+    // A second reading view does not share the first one's cookies either.
+    let second = open_reader(&mut h, T3, page);
+    let other = h.eval(T3, "document.cookie");
+    r.check(
+        "two reading views share nothing",
+        second.is_some() && other.as_deref() == Ok(""),
+        format!("{other:?}"),
+    );
+}
+
+fn reader_view_sleeps_without_a_nap_and_wakes_from_its_page(
+    mtm: MainThreadMarker,
+    port: u16,
+    r: &mut Report,
+) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    let page = "<!doctype html><html><head><title>A</title></head><body>\
+        <p id=\"p\">kept text</p></body></html>";
+    let first = open_reader(&mut h, T1, page);
+    r.check(
+        "the reading view loads",
+        first.is_some(),
+        format!("{first:?}"),
+    );
+    // Sleeping destroys the view and keeps no interaction state (it would load the source's
+    // address from the network when restored).
+    let slept = h.apply(Effect::DestroyView {
+        tab: T1,
+        snapshot: true,
+    });
+    h.spin(300);
+    let restore = h.apply(Effect::RestoreView { tab: T1 });
+    r.check(
+        "it sleeps with no nap: the view is gone and RestoreView finds nothing",
+        slept == Ok(None)
+            && h.engine.surface_of(T1).is_none()
+            && restore.is_err()
+            && h.engine.sleep_snapshot(T1).is_none(),
+        format!("{slept:?} {restore:?}"),
+    );
+    // Waking is `CreateReaderView` again, from the page the engine kept.
+    let woke = open_reader(&mut h, T1, page);
+    let text = h.eval(T1, "document.getElementById('p').textContent");
+    r.check(
+        "it wakes from its page",
+        woke.is_some() && text.as_deref() == Ok("kept text"),
+        format!("{text:?}"),
+    );
+    // A view made over a live one replaces it (no two views for a tab).
+    let again = open_reader(&mut h, T1, page);
+    r.check(
+        "a second CreateReaderView for the tab replaces the first",
+        again.is_some() && again != woke,
+        format!("{again:?} vs {woke:?}"),
+    );
+}
+
+fn reader_view_can_be_searched(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    let page = "<!doctype html><html><head><title>A</title></head><body>\
+        <p>a reading page, that a reader reads, and reads on</p></body></html>";
+    open_reader(&mut h, T1, page);
+    // Find is the app's own script in the isolated world: it works with the page's JavaScript off.
+    let found = find_start(&mut h, T1, "read");
+    r.check(
+        "find works in a reading view (JavaScript off)",
+        found == status(1, 4, false),
+        format!("{found:?}"),
+    );
+}
+
 fn run(name: &str, mtm: MainThreadMarker, port: u16, r: &mut Report) {
     match name {
         "ua_contains_safari_token" => ua_contains_safari_token(mtm, port, r),
@@ -2559,6 +2986,17 @@ fn run(name: &str, mtm: MainThreadMarker, port: u16, r: &mut Report) {
             find_without_the_style_sheet_spi_still_counts(mtm, port, r)
         }
         "find_on_a_popup_tab" => find_on_a_popup_tab(mtm, port, r),
+        "reader_view_has_js_off" => reader_view_has_js_off(mtm, port, r),
+        "reader_view_is_locked_down_and_silent" => {
+            reader_view_is_locked_down_and_silent(mtm, port, r)
+        }
+        "reader_view_keeps_its_own_cookies_and_gets_the_rules" => {
+            reader_view_keeps_its_own_cookies_and_gets_the_rules(mtm, port, r)
+        }
+        "reader_view_sleeps_without_a_nap_and_wakes_from_its_page" => {
+            reader_view_sleeps_without_a_nap_and_wakes_from_its_page(mtm, port, r)
+        }
+        "reader_view_can_be_searched" => reader_view_can_be_searched(mtm, port, r),
         _ => r.check(name, false, "unknown test"),
     }
 }

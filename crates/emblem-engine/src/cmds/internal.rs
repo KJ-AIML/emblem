@@ -7,7 +7,9 @@
 //!   do with a page's URL. There is at most one tab per page: an opener finds the page's tab
 //!   before it makes one.
 //! - `page_of`: the page a URL is, or `BadParams` for an `emblem:` URL that is no page (a reader
-//!   without its tab, a sub-path).
+//!   without its tab, a sub-path). A reader address (`emblem://reader?tab=N`) is `Unavailable`: the
+//!   reader is a web-view tab that opens from its page (`reader.toggle`), never from an address
+//!   (`reader`).
 //!
 //! A script sees an internal tab (`window.probe`) but not its content: `page.text`,
 //! `page.screenshot` and `tab.wait` are `Unavailable` for it (`tab::require_view`).
@@ -27,7 +29,7 @@ pub(super) fn all() -> Vec<CommandSpec> {
     vec![spec::<PageOpen>()]
 }
 
-/// The pages `page.open` opens. The reader is opened from the tab it reads (Task 12).
+/// The pages `page.open` opens. The reader is opened from the tab it reads (`reader.toggle`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum PageName {
@@ -96,12 +98,19 @@ pub(super) fn page_of(url: &SiteUrl) -> Result<Option<InternalPage>, CmdError> {
     if !url.is_internal() {
         return Ok(None);
     }
-    InternalPage::from_url(url).map(Some).ok_or_else(|| {
-        CmdError::bad_params(format!(
+    match InternalPage::from_url(url) {
+        // Its page is made by `reader.toggle` and kept for the tab: an address cannot make one, so
+        // none is ever empty.
+        Some(InternalPage::Reader { .. }) => Err(CmdError::new(
+            ErrorCode::Unavailable,
+            "reader: a reading page opens from its page (shift-cmd-r), not from an address",
+        )),
+        Some(page) => Ok(Some(page)),
+        None => Err(CmdError::bad_params(format!(
             "url: `{}` is not an internal page",
             url.display_without_credentials()
-        ))
-    })
+        ))),
+    }
 }
 
 /// The tab that shows `page`, as the caller may see it (a script on a real world does not see a

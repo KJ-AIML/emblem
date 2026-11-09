@@ -13,6 +13,7 @@
 //! | `Effect`               | WebKit                                                          |
 //! |------------------------|-----------------------------------------------------------------|
 //! | `CreateView`           | a new `WKWebView` (its own configuration, `config`); `loadRequest` with a URL. A view already there for the tab is destroyed first. Answers `Some(SurfaceId)` |
+//! | `CreateReaderView`     | the reading view of a reader tab (`reader_view`): a `WKWebView` with JavaScript off, a data store of its own that keeps nothing, the content rules applied, `loadHTMLString(html, baseURL: source)`, then every other navigation, download and window refused. It reports no address, title or icon of its page. Answers `Some(SurfaceId)` |
 //! | `DestroyView`          | the view goes, and everything kept for the tab; with `snapshot`, `interactionState` and `takeSnapshot` are kept (memory only) first. Never fails |
 //! | `RestoreView`          | a new view, `setInteractionState` (or the URL) from what was kept, the snapshot shown until it has loaded. A restored history with no current page (a blank tab, a failed first load) or no kept URL loads nothing: `LoadFinished` at once, cover removed. `Err` when nothing was kept |
 //! | `Navigate`, `Reload`, `Back`, `Forward` | the dialogs the page waits on are answered with a cancel, then `loadRequest`, `reload`, `goBack`, `goForward`; one that starts nothing (`nil`) is a `LoadFinished` at once |
@@ -51,6 +52,7 @@ pub mod eval;
 pub mod find;
 pub mod gesture;
 pub mod popup;
+mod reader_view;
 mod rules;
 pub mod snapshot;
 pub mod spi;
@@ -271,6 +273,9 @@ impl WkEngine {
             return Err(WebError::new("a test download is for test worlds only"));
         }
         let view = self.view(tab)?;
+        if view.reader {
+            return Err(WebError::new("a reading view downloads nothing"));
+        }
         let ns_url = NSURL::URLWithString(&NSString::from_str(url.as_str()))
             .ok_or_else(|| WebError::new("WebKit cannot read this URL"))?;
         let request = NSURLRequest::requestWithURL(&ns_url);
@@ -345,6 +350,14 @@ impl WkEngine {
     /// cancel first: a page held by an `alert` cannot go anywhere, so the load would never commit.
     fn view_for_load(&self, tab: TabId) -> Result<&View, WebError> {
         let view = self.view(tab)?;
+        if view.reader {
+            // A reading view loads its one page and refuses every load after it; the engine's
+            // commands never ask (`reload`, `back` and `forward` are no-ops for a reader tab).
+            return Err(WebError::new(format!(
+                "tab {} is a reading view: it loads nothing after its page",
+                tab.0
+            )));
+        }
         self.desk.answer_all_of(view.surface);
         Ok(view)
     }
@@ -373,6 +386,7 @@ impl WkEngine {
             surface,
             &config,
             private_store,
+            false,
             view::Links {
                 events: Rc::clone(&self.events),
                 popups: self.popups.weak(),
@@ -447,6 +461,12 @@ impl WkEngine {
     /// `DestroyView {snapshot: true}`: keep the interaction state and a picture, then drop the
     /// view.
     fn sleep(&mut self, tab: TabId) {
+        // A reading view keeps no nap: its interaction state would load the source's address from
+        // the network when restored. The engine wakes the tab with `CreateReaderView`.
+        if self.views.get(&tab).is_some_and(|v| v.reader) {
+            self.forget(tab);
+            return;
+        }
         let Some(view) = self.take_view(tab) else {
             return; // nothing to keep; what was kept (an earlier nap) stays
         };
@@ -590,6 +610,9 @@ impl WebEngine for WkEngine {
             } => self
                 .create(*tab, url.as_ref(), *private, *share_store_with)
                 .map(Some),
+            Effect::CreateReaderView { tab, source, html } => {
+                reader_view::create(self, *tab, source, html).map(Some)
+            }
             Effect::DestroyView { tab, snapshot } => {
                 if *snapshot {
                     self.sleep(*tab);

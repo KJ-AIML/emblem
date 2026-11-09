@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::Persistence;
 use crate::dialogs::Dialog;
+use crate::internal::InternalPage;
 use crate::popups::BlockedPopup;
 
 pub use lifecycle::{Pressure, Transition, on_select, tick};
@@ -25,7 +26,9 @@ pub enum TabOrigin {
 }
 
 /// Where a tab is in its life. Every tab is in exactly one state (R1), and only `Active` and
-/// `Background` have a web view. A tab whose URL is `emblem://…` is `Internal`, and only it.
+/// `Background` have a web view. A tab whose URL is one of the four internal pages
+/// (`emblem://history`, `bookmarks`, `downloads`, `settings`) is `Internal`, and only it: a reader
+/// (`emblem://reader?tab=N`) is a web view's tab (`Tab::is_reader`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Life {
@@ -40,8 +43,8 @@ pub enum Life {
     /// The page's process died. `auto_reloaded` is true once the one automatic reload (R5) has
     /// been spent.
     Crashed { auto_reloaded: bool },
-    /// An internal page (`emblem://…`, `InternalPage`), which the window draws. It never has a
-    /// web view: the lifecycle never wakes it or puts it to sleep, selected or not.
+    /// An internal page the window draws (`emblem://history`, ...: `InternalPage::is_drawn`). It
+    /// never has a web view: the lifecycle never wakes it or puts it to sleep, selected or not.
     Internal,
 }
 
@@ -52,12 +55,17 @@ impl Life {
     }
 
     /// The life of a tab at `url` that has no web view and is not asleep or crashed: a new,
-    /// restored or reopened tab. `Internal` for an internal page, `Record` for anything else.
+    /// restored or reopened tab. `Internal` for an internal page the window draws, `Record` for
+    /// anything else, a reader (`emblem://reader?tab=N`) included: it is a web view's tab.
     pub fn dormant(url: Option<&SiteUrl>) -> Life {
-        if url.is_some_and(SiteUrl::is_internal) {
-            Life::Internal
-        } else {
-            Life::Record
+        match url {
+            Some(u) if u.is_internal() => match InternalPage::from_url(u) {
+                Some(InternalPage::Reader { .. }) => Life::Record,
+                // The four pages, and an `emblem:` URL that is no page at all (the window says
+                // "Page Not Found"): drawn, never a web view.
+                _ => Life::Internal,
+            },
+            _ => Life::Record,
         }
     }
 }
@@ -135,6 +143,12 @@ pub struct Tab {
     /// waits on then).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dialogs: Vec<Dialog>,
+    /// How many times the tab was given a page (`Event::TabNavigated`: the person's navigation
+    /// and each commit of the page itself). A reply that waits on the tab's page (reading mode)
+    /// remembers it, and is stale when it has moved. Runtime only, like `loading`: the session
+    /// does not keep it, and a new, restored or reopened tab starts at 0.
+    #[serde(default)]
+    pub navs: u32,
 }
 
 impl Tab {
@@ -158,7 +172,23 @@ impl Tab {
             blocked: Vec::new(),
             opener: None,
             dialogs: Vec::new(),
+            navs: 0,
         }
+    }
+
+    /// The tab a reader tab reads: the `N` of `emblem://reader?tab=N`; `None` for any other tab.
+    pub fn reader_source(&self) -> Option<TabId> {
+        match self.url.as_ref().and_then(InternalPage::from_url) {
+            Some(InternalPage::Reader { tab }) => Some(tab),
+            _ => None,
+        }
+    }
+
+    /// Is this a reader tab (`emblem://reader?tab=N`)? It shows the reading page of tab `N` in a
+    /// web view: it has a view, is put to sleep and woken like any tab, and keeps its page in
+    /// `BrowserState::readers`. It is never `Life::Internal`.
+    pub fn is_reader(&self) -> bool {
+        self.reader_source().is_some()
     }
 
     /// `Never` for a private tab and for a bench tab (R4), else `Always`.
@@ -300,6 +330,42 @@ mod tests {
             Life::dormant(Some(&url("emblem://settings"))),
             Life::Internal
         );
+    }
+
+    #[test]
+    fn a_reader_is_a_web_view_tab_and_never_an_internal_page() {
+        // `emblem://reader?tab=N` is a tab that shows the reading page of tab N in a web view: it
+        // rests as a record (no kept page to restore), never as `Internal`.
+        let reader = url("emblem://reader?tab=3");
+        assert_eq!(Life::dormant(Some(&reader)), Life::Record);
+        let mut t = tab(4, Life::Active, 0);
+        assert!(!t.is_reader());
+        t.url = Some(reader);
+        assert!(t.is_reader());
+        // The four drawn pages are not readers, and a reader without its tab is no page at all.
+        for u in [
+            "emblem://history",
+            "emblem://settings",
+            "https://a.example/",
+        ] {
+            t.url = Some(url(u));
+            assert!(!t.is_reader(), "{u}");
+        }
+        t.url = None;
+        assert!(!t.is_reader());
+    }
+
+    #[test]
+    fn navs_counts_the_pages_a_tab_has_been_given() {
+        let mut t = tab(1, Life::Active, 0);
+        assert_eq!(t.navs, 0);
+        t.navs = 5;
+        let back: Tab = serde_json::from_str(&serde_json::to_string(&t).unwrap()).unwrap();
+        assert_eq!(back, t);
+        // A tab from before the field existed reads as 0.
+        let mut v = serde_json::to_value(tab(1, Life::Record, 0)).unwrap();
+        v.as_object_mut().unwrap().remove("navs");
+        assert_eq!(serde_json::from_value::<Tab>(v).unwrap().navs, 0);
     }
 
     #[test]
