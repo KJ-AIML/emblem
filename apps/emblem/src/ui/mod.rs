@@ -7,6 +7,9 @@
 //! - `notice`: one line under the address field for what a command the person ran did ("Bookmarked",
 //!   "Can't bookmark this page: ...") and for what could not be read at launch; it goes after 5
 //!   seconds;
+//! - `find_bar`: the find bar (⌘F), between the dialog banner and the page: a text field, "3 of 17",
+//!   a case toggle and a whole-word toggle, previous and next; its model (`FindModel`) is pure and
+//!   `Browser` holds it;
 //! - `dialog_banner`: the selected tab's waiting dialog (a page's `alert`, a sign-in, a
 //!   certificate warning, "open this app?"), over the top of the page slot; `text_input` its
 //!   fields;
@@ -25,6 +28,7 @@ pub mod bookmarks_bar;
 pub mod dialog_banner;
 pub mod field;
 pub mod field_text;
+pub mod find_bar;
 pub mod notice;
 pub mod page_slot;
 pub mod pages;

@@ -11,7 +11,8 @@
 //! `icons` (site icons: their key, which link to fetch, which bytes to keep) and `popups` (pages
 //! that open tabs: the gesture window, the blocked list, links for other apps) and `dialogs`
 //! (dialogs held per tab, sign-ins, certificate warnings), `downloads`, and `bookmarks` (the tree
-//! of folders and links, the Bar behind the bookmarks bar, the Netscape file other browsers read).
+//! of folders and links, the Bar behind the bookmarks bar, the Netscape file other browsers read),
+//! and `find` (the words of a find-on-page search: the query, its step, the page's answer).
 //!
 //! Layer rules: ADR-001 "Crate tree"; checked by `cargo xtask verify` (layers, purity).
 //! Pure crate: no IO, no wall clock, no threads, no tokio, no redb, no gpui, no objc2.
@@ -22,6 +23,7 @@ pub mod clean_link;
 pub mod dialogs;
 pub mod downloads;
 pub mod events;
+pub mod find;
 pub mod history;
 pub mod icons;
 pub mod internal;
@@ -40,6 +42,7 @@ pub use clean_link::strip_click_ids;
 pub use dialogs::{Dialog, DialogAnswer, DialogKind, Secret};
 pub use downloads::{DownloadEntry, DownloadState, Downloads};
 pub use events::Event;
+pub use find::{FindError, FindQuery, FindStatus, FindStep};
 pub use history::History;
 pub use icons::{IconKey, IconLink, Png};
 pub use internal::InternalPage;

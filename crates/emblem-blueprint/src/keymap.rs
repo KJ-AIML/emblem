@@ -35,15 +35,51 @@ const fn with(id: &'static str, accel: &'static str, params: &'static str) -> Ke
     }
 }
 
+/// What a window key does. Not a command: it is the window's own business (the find bar is window
+/// state, and what it searches for is typed in it), so the engine never sees the key. The
+/// searches themselves are the commands `page.find` and `page.findEnd`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowAction {
+    /// Open the find bar and put the keyboard in it.
+    FindOpen,
+    /// Go to the next match.
+    FindNext,
+    /// Go to the previous match.
+    FindPrev,
+}
+
+/// A shortcut for a `WindowAction`; `accel` is written as in `KeyBinding`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowKey {
+    pub action: WindowAction,
+    pub accel: &'static str,
+}
+
 /// The default bindings (`Keymap::default()`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Keymap {
     bindings: Vec<KeyBinding>,
+    window_keys: Vec<WindowKey>,
 }
 
 impl Default for Keymap {
     fn default() -> Self {
         Keymap {
+            window_keys: vec![
+                // Find on page: ⌘F opens the bar, ⌘G and ⇧⌘G go on (Esc and Enter are the bar's own).
+                WindowKey {
+                    action: WindowAction::FindOpen,
+                    accel: "cmd-f",
+                },
+                WindowKey {
+                    action: WindowAction::FindNext,
+                    accel: "cmd-g",
+                },
+                WindowKey {
+                    action: WindowAction::FindPrev,
+                    accel: "cmd-shift-g",
+                },
+            ],
             bindings: vec![
                 key("tab.new", "cmd-t"),
                 key("tab.close", "cmd-w"),
@@ -84,6 +120,11 @@ impl Keymap {
     /// Every binding, in the order they are listed in the design.
     pub fn bindings(&self) -> &[KeyBinding] {
         &self.bindings
+    }
+
+    /// The window's own shortcuts (`WindowAction`), which are not commands.
+    pub fn window_keys(&self) -> &[WindowKey] {
+        &self.window_keys
     }
 
     /// The command an accelerator runs, if it is bound.
@@ -187,6 +228,33 @@ mod tests {
     }
 
     #[test]
+    fn find_has_its_window_keys() {
+        let keymap = Keymap::default();
+        let key = |action| {
+            keymap
+                .window_keys()
+                .iter()
+                .filter(|k| k.action == action)
+                .map(|k| k.accel)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(key(WindowAction::FindOpen), ["cmd-f"]);
+        assert_eq!(key(WindowAction::FindNext), ["cmd-g"]);
+        assert_eq!(key(WindowAction::FindPrev), ["cmd-shift-g"]);
+        assert_eq!(keymap.window_keys().len(), 3);
+    }
+
+    #[test]
+    fn a_window_key_never_shares_an_accelerator_with_a_command() {
+        let keymap = Keymap::default();
+        for key in keymap.window_keys() {
+            assert_eq!(keymap.command_for(key.accel), None, "{}", key.accel);
+        }
+        let own: BTreeSet<&str> = keymap.window_keys().iter().map(|k| k.accel).collect();
+        assert_eq!(own.len(), keymap.window_keys().len());
+    }
+
+    #[test]
     fn command_ids_are_entity_dot_camel_case_verb() {
         assert!(!Keymap::default().bindings().is_empty());
         for KeyBinding { id, .. } in Keymap::default().bindings() {
@@ -202,7 +270,13 @@ mod tests {
     fn accelerators_are_well_formed() {
         const MODIFIERS: [&str; 4] = ["cmd", "ctrl", "alt", "shift"];
         assert!(!Keymap::default().bindings().is_empty());
-        for KeyBinding { id, accel, .. } in Keymap::default().bindings() {
+        let keymap = Keymap::default();
+        let window = keymap
+            .window_keys()
+            .iter()
+            .map(|k| (format!("{:?}", k.action), k.accel));
+        let commands = keymap.bindings().iter().map(|b| (b.id.to_owned(), b.accel));
+        for (id, accel) in commands.chain(window) {
             assert_eq!(
                 *accel,
                 accel.to_lowercase(),

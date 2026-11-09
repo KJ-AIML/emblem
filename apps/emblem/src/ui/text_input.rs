@@ -87,6 +87,12 @@ impl TextInput {
         self.buf.text()
     }
 
+    /// Selects all of the text, so the next key replaces it (the find bar, on ⌘F).
+    pub fn select_all_text(&mut self, cx: &mut Context<TextInput>) {
+        self.buf.select_all();
+        cx.notify();
+    }
+
     /// Forgets what is typed (after it was sent).
     pub fn clear(&mut self, cx: &mut Context<TextInput>) {
         self.buf = FieldText::default();

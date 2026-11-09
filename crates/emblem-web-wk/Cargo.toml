@@ -42,6 +42,8 @@ sha1_smol.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+# `find_highlights_are_painted` reads the colours of a snapshot.
+image.workspace = true
 
 # WebKit needs the main thread and its run loop, which libtest's worker threads are not; this
 # target has its own `main` and runs only with `-- --ignored` (it needs a WindowServer session).

@@ -13,7 +13,8 @@ use std::sync::Arc;
 use emblem_blueprint::{SearchEngine, Settings};
 use emblem_domain::shield::{content_rules_hash, rule_list_id};
 use emblem_domain::{
-    BrowserState, DialogAnswer, DialogKind, IconKey, IconLink, Life, Tab, TabOrigin,
+    BrowserState, DialogAnswer, DialogKind, FindQuery, FindStatus, FindStep, IconKey, IconLink,
+    Life, Tab, TabOrigin,
 };
 use emblem_engine::{
     Call, Effect, Engine, EngineError, Expect, INTERNAL_PAGE_REFUSED, Kind, Outcome, Registry,
@@ -3349,6 +3350,9 @@ const EXPECTED: &[(&str, &[Surface])] = &[
     ("bookmark.export", &[Surface::Ui]),
     // P3 Task 8.
     ("settings.set", &[Surface::Ui]),
+    // P3 Task 9.
+    ("page.find", &[Surface::Ui, Surface::Script]),
+    ("page.findEnd", &[Surface::Ui, Surface::Script]),
 ];
 
 #[test]
@@ -7083,5 +7087,368 @@ fn every_available_field_can_be_set_and_read_back() -> Res<()> {
     }
     // Each kind of control was tried, so the loop was not an empty one.
     assert_eq!(seen, [true; 4]);
+    Ok(())
+}
+
+// ---- find on page (P3 Task 9) ------------------------------------------------------------------
+
+fn find_query(text: &str) -> Res<FindQuery> {
+    FindQuery::parse(text)?.ok_or_else(|| "an empty query".into())
+}
+
+/// `page.find` params for `tab`: a plain search, case does not matter, any part of a word.
+fn find_params(tab: TabId, query: &str, step: &str) -> Value {
+    json!({ "id": tab.0, "query": query, "case": false, "word": false, "step": step })
+}
+
+/// A call from a script, or from the window.
+fn from(script: bool) -> Call {
+    if script { Call::script() } else { Call::ui() }
+}
+
+fn find_effects(w: &World) -> usize {
+    w.count(|e| matches!(e, Effect::Find { .. } | Effect::FindEnd { .. }))
+}
+
+#[test]
+fn find_asks_the_page_and_answers_index_total_capped() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    let reply = w.pending(
+        "page.find",
+        json!({ "id": a.0, "query": "needle", "case": true, "word": true, "step": "next" }),
+        Call::script(),
+    )?;
+    let n = w.web.applied.len();
+    assert_eq!(
+        w.web.applied.get(n - 2..),
+        Some(
+            &[
+                Effect::Find {
+                    tab: a,
+                    query: find_query("needle")?,
+                    case: true,
+                    word: true,
+                    step: FindStep::Next,
+                    reply
+                },
+                Effect::Timer {
+                    after_ms: 5_000,
+                    reply
+                },
+            ][..]
+        )
+    );
+    w.web_event(WebEvent::FindResult {
+        reply,
+        value: Ok(FindStatus {
+            index: 3,
+            total: 17,
+            capped: false,
+        }),
+    })?;
+    assert_eq!(
+        w.answers(reply),
+        [&Ok(json!({ "index": 3, "total": 17, "capped": false }))]
+    );
+    // The timer comes later and finds nothing waiting: the first answer won.
+    w.web_event(WebEvent::TimerFired { reply })?;
+    assert_eq!(w.answers(reply).len(), 1);
+
+    // The window may ask too; `case`, `word` and `step` have their defaults.
+    let reply = w.pending("page.find", json!({ "id": a.0, "query": "x" }), Call::ui())?;
+    assert!(w.web.applied.contains(&Effect::Find {
+        tab: a,
+        query: find_query("x")?,
+        case: false,
+        word: false,
+        step: FindStep::Start,
+        reply
+    }));
+    // The page's own failure is a web engine error.
+    w.web_event(WebEvent::FindResult {
+        reply,
+        value: Err("TypeError".to_owned()),
+    })?;
+    let [Err(e)] = w.answers(reply)[..] else {
+        return Err("expected one error".into());
+    };
+    assert_eq!(e.code, ErrorCode::WebEngine);
+    // A query is normalised before it is sent (one space for a run of white space).
+    let reply = w.pending(
+        "page.find",
+        find_params(a, "two   words", "start"),
+        Call::script(),
+    )?;
+    assert!(w.web.applied.iter().any(|e| matches!(
+        e,
+        Effect::Find { query, reply: r, .. } if *r == reply && query.as_str() == "two words"
+    )));
+    Ok(())
+}
+
+#[test]
+fn find_times_out() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    let reply = w.pending("page.find", find_params(a, "x", "start"), Call::ui())?;
+    w.web_event(WebEvent::TimerFired { reply })?;
+    let [Err(e)] = w.answers(reply)[..] else {
+        return Err("expected one error".into());
+    };
+    assert_eq!(e.code, ErrorCode::Timeout);
+    // The page answers too late: ignored.
+    w.web_event(WebEvent::FindResult {
+        reply,
+        value: Ok(FindStatus::NONE),
+    })?;
+    assert_eq!(w.answers(reply).len(), 1);
+    Ok(())
+}
+
+#[test]
+fn find_on_internal_tab_unavailable() -> Res<()> {
+    let mut w = World::new()?;
+    w.open(json!({ "url": "https://a.example/" }))?;
+    let h = open_page(&mut w, "history")?;
+    assert_eq!(w.life(h)?, Life::Internal);
+    let before = w.web.applied.len();
+    for script in [false, true] {
+        for (id, params) in [
+            ("page.find", find_params(h, "x", "start")),
+            ("page.findEnd", json!({ "id": h.0 })),
+        ] {
+            let got = w.exec(id, params, from(script));
+            assert_eq!(code(got)?, ErrorCode::Unavailable, "{id}");
+        }
+    }
+    // Nothing was sent to the web engine, and no wait was left open.
+    assert_eq!(w.web.applied.len(), before);
+    Ok(())
+}
+
+/// `page.find` and `page.findEnd` on a tab with no view answer `Unavailable` at once.
+fn assert_unavailable_find(w: &mut World, tab: TabId) -> Res<()> {
+    for (id, params) in [
+        ("page.find", find_params(tab, "x", "start")),
+        ("page.findEnd", json!({ "id": tab.0 })),
+    ] {
+        for script in [false, true] {
+            assert_eq!(
+                code(w.exec(id, params.clone(), from(script)))?,
+                ErrorCode::Unavailable,
+                "{id} {tab:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn find_on_sleeping_tab_unavailable() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    let b = w.open(json!({ "url": "https://b.example/", "background": true }))?;
+    let c = w.open(json!({ "url": "https://c.example/", "background": true }))?;
+    w.crash(c)?;
+    w.clock.set(SLEEP_AFTER);
+    w.internal("tabs.tick", json!({}))?;
+    assert_eq!(w.life(b)?, Life::Sleeping);
+    assert_eq!(
+        w.life(c)?,
+        Life::Crashed {
+            auto_reloaded: false
+        }
+    );
+    let applied = w.web.applied.len();
+    for tab in [b, c] {
+        assert_unavailable_find(&mut w, tab)?;
+    }
+    // A restored tab that was never opened is a record: no view either.
+    let mut r = World::new()?;
+    let urls = pages(2);
+    r.restore(&unpinned(&urls), Some(0))?;
+    assert_eq!(r.life(TabId(2))?, Life::Record);
+    assert_unavailable_find(&mut r, TabId(2))?;
+    assert_eq!(find_effects(&r), 0);
+    assert_eq!(w.web.applied.len(), applied);
+    // A tab that does not exist is not found; the tab with a view works.
+    assert_eq!(
+        code(w.script("page.find", find_params(TabId(99), "x", "start")))?,
+        ErrorCode::NotFound
+    );
+    w.pending("page.find", find_params(a, "x", "start"), Call::script())?;
+    Ok(())
+}
+
+#[test]
+fn find_query_too_long_refused() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    let long = "needle ".repeat(40);
+    assert!(long.chars().count() > 200);
+    for script in [false, true] {
+        let err = w
+            .exec("page.find", find_params(a, &long, "start"), from(script))
+            .err()
+            .ok_or("a long query was taken")?;
+        assert_eq!(err.code, ErrorCode::BadParams);
+        // R4: no word of the query in the error.
+        assert!(!err.message.contains("needle"), "{}", err.message);
+    }
+    assert_eq!(find_effects(&w), 0);
+    // 200 characters is the longest (counted as characters, not bytes).
+    let edge: String = "\u{e9}".repeat(200);
+    w.pending("page.find", find_params(a, &edge, "start"), Call::ui())?;
+    let over: String = "\u{e9}".repeat(201);
+    assert_eq!(
+        code(w.ui("page.find", find_params(a, &over, "start")))?,
+        ErrorCode::BadParams
+    );
+    // A step that is not one, and a missing query, are refused too.
+    assert_eq!(
+        code(w.ui("page.find", find_params(a, "x", "first")))?,
+        ErrorCode::BadParams
+    );
+    assert_eq!(
+        code(w.ui("page.find", json!({ "id": a.0 })))?,
+        ErrorCode::BadParams
+    );
+    Ok(())
+}
+
+#[test]
+fn find_end_clears() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    // `page.findEnd` answers at once and asks the page to drop its highlights.
+    let out = w.ui("page.findEnd", json!({ "id": a.0 }))?;
+    assert_eq!(out, Value::Null);
+    assert_eq!(w.web.applied.last(), Some(&Effect::FindEnd { tab: a }));
+    // An empty query is the same thing: no search, no wait, no timer; the answer is "nothing".
+    let before = w.web.applied.len();
+    let out = w.ui("page.find", find_params(a, "", "start"))?;
+    assert_eq!(out, json!({ "index": 0, "total": 0, "capped": false }));
+    assert_eq!(w.web.applied[before..], [Effect::FindEnd { tab: a }]);
+    // A query that is only control characters is empty too.
+    let out = w.script("page.find", find_params(a, "\u{1}", "next"))?;
+    assert_eq!(out, json!({ "index": 0, "total": 0, "capped": false }));
+    // A script may end a search too, and a tab that does not exist is not found.
+    w.script("page.findEnd", json!({ "id": a.0 }))?;
+    assert_eq!(
+        code(w.script("page.findEnd", json!({ "id": 99 })))?,
+        ErrorCode::NotFound
+    );
+    // A wait on the search that was open is not touched by it (it has its own answer).
+    let reply = w.pending("page.find", find_params(a, "x", "start"), Call::ui())?;
+    w.ui("page.findEnd", json!({ "id": a.0 }))?;
+    assert!(w.answers(reply).is_empty());
+    Ok(())
+}
+
+#[test]
+fn find_script_hidden_for_private_tab_on_real_world() -> Res<()> {
+    for (world_is_test, allowed) in [(false, false), (true, true)] {
+        let mut w = World::with_state(BrowserState {
+            world_is_test,
+            ..BrowserState::default()
+        })?;
+        let p = w.open(json!({ "url": "https://p.example/", "private": true }))?;
+        let find = w.pending("page.find", find_params(p, "x", "start"), Call::script());
+        let end = w.exec("page.findEnd", json!({ "id": p.0 }), Call::script());
+        if allowed {
+            find?;
+            end?;
+        } else {
+            // R4: the script surface cannot search a private page, and is not told it exists.
+            for r in [find.map(drop), end.map(drop)] {
+                assert_eq!(r.err().map(|e| e.code), Some(ErrorCode::NotFound));
+            }
+            assert_eq!(find_effects(&w), 0);
+        }
+        // The window searches a private tab as any other (find works normally there).
+        let reply = w.pending("page.find", find_params(p, "x", "start"), Call::ui())?;
+        assert!(w.web.applied.iter().any(|e| matches!(
+            e,
+            Effect::Find { tab, reply: r, .. } if *tab == p && *r == reply
+        )));
+    }
+    Ok(())
+}
+
+#[test]
+fn find_wait_fails_when_the_tab_closes_navigates_or_crashes() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    let b = w.open(json!({ "url": "https://b.example/", "background": true }))?;
+    let first_code = |w: &World, reply| {
+        w.answers(reply)
+            .first()
+            .and_then(|r| r.as_ref().err().map(|e| e.code))
+    };
+
+    // The tab closes.
+    let closing = w.pending("page.find", find_params(b, "x", "start"), Call::ui())?;
+    w.ui("tab.close", json!({ "id": b.0 }))?;
+    assert_eq!(first_code(&w, closing), Some(ErrorCode::NotFound));
+
+    // The page navigates (it commits another page): what it would have answered is about the
+    // page that went.
+    let navigating = w.pending("page.find", find_params(a, "x", "start"), Call::ui())?;
+    w.web_event(WebEvent::Committed {
+        tab: a,
+        url: url("https://a.example/next")?,
+    })?;
+    assert_eq!(first_code(&w, navigating), Some(ErrorCode::Unavailable));
+    // The answer of the page that went comes late: ignored.
+    w.web_event(WebEvent::FindResult {
+        reply: navigating,
+        value: Ok(FindStatus::NONE),
+    })?;
+    assert_eq!(w.answers(navigating).len(), 1);
+
+    // The page crashes.
+    let crashing = w.pending("page.find", find_params(a, "x", "start"), Call::ui())?;
+    w.web_event(WebEvent::ContentCrashed { tab: a })?;
+    assert_eq!(first_code(&w, crashing), Some(ErrorCode::WebEngine));
+    Ok(())
+}
+
+#[test]
+fn find_wait_fails_when_the_tab_becomes_an_internal_page() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    let reply = w.pending("page.find", find_params(a, "x", "start"), Call::ui())?;
+    w.ui(
+        "tab.navigate",
+        json!({ "id": a.0, "url": "emblem://history" }),
+    )?;
+    assert_eq!(w.life(a)?, Life::Internal);
+    assert_eq!(
+        w.answers(reply)
+            .first()
+            .and_then(|r| r.as_ref().err().map(|e| e.code)),
+        Some(ErrorCode::Unavailable)
+    );
+    Ok(())
+}
+
+#[test]
+fn find_commands_are_for_the_window_and_scripts_only() -> Res<()> {
+    let registry = Registry::build(cmds::all())?;
+    for id in ["page.find", "page.findEnd"] {
+        let spec = registry.get(id).ok_or(id)?;
+        assert!(spec.surfaces().contains(Surface::Ui), "{id}");
+        assert!(spec.surfaces().contains(Surface::Script), "{id}");
+        assert!(!spec.surfaces().contains(Surface::Internal), "{id}");
+    }
+    // A search leaves no event behind: nothing of it can reach the store or the state.
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    let (before, rev) = (w.host.persisted.len(), w.state().history_rev);
+    w.pending("page.find", find_params(a, "secret", "start"), Call::ui())?;
+    w.ui("page.findEnd", json!({ "id": a.0 }))?;
+    assert_eq!(w.host.persisted.len(), before);
+    assert_eq!(w.state().history_rev, rev);
     Ok(())
 }

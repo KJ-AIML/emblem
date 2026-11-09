@@ -108,7 +108,7 @@ fn json_text(value: &AnyObject) -> Option<String> {
 }
 
 /// The page's exception message (`WKJavaScriptExceptionMessage`), or the error's description.
-fn error_text(error: &NSError) -> String {
+pub(crate) fn error_text(error: &NSError) -> String {
     let key = NSString::from_str("WKJavaScriptExceptionMessage");
     let message = error
         .userInfo()

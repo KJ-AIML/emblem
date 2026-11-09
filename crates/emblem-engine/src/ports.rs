@@ -4,7 +4,7 @@
 //!
 //! Traits only: nothing here does I/O.
 
-use emblem_domain::{DialogKind, ExternalUrl, IconKey, IconLink, Png};
+use emblem_domain::{DialogKind, ExternalUrl, FindStatus, IconKey, IconLink, Png};
 use emblem_primitives::{DialogId, DownloadId, ErrorCode, ReplyId, SiteUrl, SurfaceId, TabId};
 use emblem_store::{Persisted, Record};
 use schemars::JsonSchema;
@@ -111,6 +111,12 @@ pub enum WebEvent {
     },
     /// The answer to an `Effect::Screenshot`.
     ScreenshotDone { reply: ReplyId, ok: bool },
+    /// The answer to an `Effect::Find`: the page's `FindStatus`, or the page's error text (the
+    /// text never has the query in it). R4: nothing of a search is in any other event.
+    FindResult {
+        reply: ReplyId,
+        value: Result<FindStatus, String>,
+    },
     /// The delay of an `Effect::Timer` has passed. The app delivers it; it is not a page event,
     /// but it comes the same way so the engine has one entry point for what happens outside.
     TimerFired { reply: ReplyId },
@@ -233,6 +239,18 @@ mod tests {
                 ok: true,
             },
             WebEvent::TimerFired { reply: ReplyId(6) },
+            WebEvent::FindResult {
+                reply: ReplyId(7),
+                value: Ok(FindStatus {
+                    index: 3,
+                    total: 17,
+                    capped: false,
+                }),
+            },
+            WebEvent::FindResult {
+                reply: ReplyId(8),
+                value: Err("TypeError".to_owned()),
+            },
             WebEvent::IconLinks {
                 tab: TabId(1),
                 page: url(),
@@ -317,6 +335,19 @@ mod tests {
             serde_json::to_value(WebEvent::TimerFired { reply: ReplyId(8) }).unwrap(),
             json!({ "type": "timerFired", "reply": 8 })
         );
+        assert_eq!(
+            serde_json::to_value(WebEvent::FindResult {
+                reply: ReplyId(9),
+                value: Ok(FindStatus {
+                    index: 1,
+                    total: 2,
+                    capped: true
+                })
+            })
+            .unwrap(),
+            json!({ "type": "findResult", "reply": 9,
+                    "value": { "Ok": { "index": 1, "total": 2, "capped": true } } })
+        );
         let eval: WebEvent = serde_json::from_value(
             json!({ "type": "evalResult", "reply": 2, "value": { "Ok": "x" } }),
         )
@@ -338,6 +369,8 @@ mod tests {
             json!({ "type": "loadFinished" }),
             json!({ "type": "timerFired" }),
             json!({ "type": "timerFired", "reply": 1, "after": 5 }),
+            // An answer to a search that is not three sound numbers is not a result.
+            json!({ "type": "findResult", "reply": 1, "value": { "Ok": { "index": 1 } } }),
             json!({ "tab": 1 }),
             // A scheme off the allow-list is not a SiteUrl, so it is not a Committed.
             json!({ "type": "committed", "tab": 1, "url": "javascript:alert(1)" }),

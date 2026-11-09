@@ -2,7 +2,7 @@
 //! effects, and the engine runs them through the ports (`WebEngine::apply`) after the events
 //! are applied to the state and persisted.
 
-use emblem_domain::{DialogAnswer, ExternalUrl, IconKey};
+use emblem_domain::{DialogAnswer, ExternalUrl, FindQuery, FindStep, IconKey};
 use emblem_primitives::{DialogId, DownloadId, ReplyId, SiteUrl, SurfaceId, TabId};
 
 /// One request to the web engine (or the app). Run in the order the command returned them.
@@ -108,6 +108,29 @@ pub enum Effect {
         tab: TabId,
         script: String,
         reply: ReplyId,
+    },
+    /// Search the page of `tab` for `query` in the isolated world (find on page, `page.find`)
+    /// and answer `WebEvent::FindResult` with `reply`: which match is current, how many there
+    /// are, and whether the script stopped at a limit. The query is matched as plain text, never
+    /// as a pattern; `case` makes the case count and `word` wants whole words. `step` says where
+    /// the current match is: `Start` the first at or after the viewport, `Next` and `Prev` the one
+    /// after or before the one the page kept (round the ends). The matches are highlighted and
+    /// the current one is scrolled into view. The page keeps the search for `Next` and `Prev`
+    /// until it navigates or `FindEnd`.
+    ///
+    /// R4: `query` is a `FindQuery`, whose `Debug` shows nothing, and the effect is never stored.
+    Find {
+        tab: TabId,
+        query: FindQuery,
+        case: bool,
+        word: bool,
+        step: FindStep,
+        reply: ReplyId,
+    },
+    /// Take the highlights of a search off the page of `tab` and forget the search
+    /// (`page.findEnd`). A page with none does nothing; no answer.
+    FindEnd {
+        tab: TabId,
     },
     /// Write a picture of the page to the file `name` and answer `WebEvent::ScreenshotDone` with
     /// `reply`. `name` is a file name only (`page.screenshot` checks it: 1 to 64 of

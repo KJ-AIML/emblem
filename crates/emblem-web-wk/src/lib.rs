@@ -19,6 +19,7 @@
 //! | `InstallRules`, `RemoveRules` | `WKContentRuleListStore` look-up, compile on a miss, add to every view (`rules`) |
 //! | `Eval`                 | `evaluateJavaScript:inFrame:inContentWorld:` in the `"Emblem"` world (`eval`) |
 //! | `Screenshot`           | `takeSnapshotWithConfiguration:`, PNG, a new temp file renamed onto `<profile>/screenshots/<name>` (`snapshot`) |
+//! | `Find`, `FindEnd`      | find on page: `callAsyncJavaScript:arguments:inFrame:inContentWorld:` in the `"Emblem"` world, the query as an argument, never in the script; `FindResult`. The colours are a user style sheet (SPI, `spi`) (`find`) |
 //! | `KillContentForTest`   | `SIGKILL` to the content process (`_webProcessIdentifier`, SPI, `spi`), test worlds only |
 //! | `AdoptView`, `RejectView` | the pending view (a window a page opened, `popup`) becomes the tab's, its held events go out; or it is destroyed (also fine when it is gone). `AdoptView` of one its page closed is `Err(WebError::closed_by_page)` |
 //! | `GestureForTest`       | a gesture on the tab's page now (`gesture::Ledger`), test worlds only |
@@ -47,6 +48,7 @@ mod delegates;
 mod dialog;
 pub mod download;
 pub mod eval;
+pub mod find;
 pub mod gesture;
 pub mod popup;
 mod rules;
@@ -349,6 +351,8 @@ impl WkEngine {
         // SAFETY: a property read of a live configuration on the main thread.
         let controller = unsafe { config.userContentController() };
         gesture::install(self.mtm, &controller, &self.gestures, &self.content_world);
+        // The colours of find's highlights (a user style sheet: nothing is added to the page).
+        spi::add_user_style_sheet(&controller, find::HIGHLIGHT_CSS);
         let view = View::new(
             self.mtm,
             Some(tab),
@@ -661,6 +665,34 @@ impl WebEngine for WkEngine {
             }
             Effect::CancelDownload { id } => {
                 self.downloads.cancel(*id);
+                Ok(None)
+            }
+            Effect::Find {
+                tab,
+                query,
+                case,
+                word,
+                step,
+                reply,
+            } => {
+                let view = self.view(*tab)?;
+                let search = find::Search {
+                    query,
+                    case: *case,
+                    word: *word,
+                    step: *step,
+                };
+                find::find(
+                    &view.web,
+                    &self.content_world,
+                    &search,
+                    *reply,
+                    Rc::clone(&self.events),
+                );
+                Ok(None)
+            }
+            Effect::FindEnd { tab } => {
+                find::end(&self.view(*tab)?.web, &self.content_world);
                 Ok(None)
             }
             Effect::FocusField

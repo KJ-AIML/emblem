@@ -208,9 +208,10 @@ impl Engine {
     /// Something happened outside the engine (the web engine sent it, or the app, for a timer).
     ///
     /// First the pending replies it answers are resolved through `Host::reply` and forgotten:
-    /// `EvalResult` and `ScreenshotDone` answer the `Wait::Eval` reply they name, `LoadFinished`
-    /// every `Wait::Loaded` for that tab, `ContentCrashed` every wait on that tab (`Loaded` or
-    /// `Eval`) with `Err(WebEngine, "page crashed")`, and `TimerFired` the reply it names (`Err`
+    /// `EvalResult` and `ScreenshotDone` answer the `Wait::Eval` reply they name, `FindResult` the
+    /// `Wait::Find` one, `LoadFinished` every `Wait::Loaded` for that tab, `Committed` every
+    /// `Wait::Find` for that tab with `Err(Unavailable)` (the page went), `ContentCrashed` every
+    /// wait on that tab (`Loaded`, `Eval` or `Find`) with `Err(WebEngine, "page crashed")`, and `TimerFired` the reply it names (`Err`
     /// with `ErrorCode::Timeout` if it waited for something else, `Ok` if it was a
     /// `Wait::Timer`). An answer for a reply that is no longer pending (it came twice, or the
     /// other half of a load-or-timeout pair came second) is ignored.
@@ -400,6 +401,8 @@ impl Engine {
             | Effect::Forward { tab }
             | Effect::Eval { tab, .. }
             | Effect::Screenshot { tab, .. }
+            | Effect::Find { tab, .. }
+            | Effect::FindEnd { tab }
             | Effect::StartDownload { tab, .. }
             | Effect::KillContentForTest { tab } => (*tab, None),
             _ => return None,
@@ -491,12 +494,13 @@ impl Engine {
     }
 
     /// The pending reply that a failed `effect` leaves without an answer, if there is one: an
-    /// `Eval` or a `Screenshot` is answered by its page only, and a `Timer` is the reply's whole
+    /// `Eval`, a `Screenshot` or a `Find` is answered by its page only, and a `Timer` is the reply's whole
     /// answer (`Wait::Timer`) or its timeout (`Wait::Loaded`), so a wait with no timer could
     /// hang.
     fn unanswerable_reply(&self, effect: &Effect) -> Option<ReplyId> {
         let (Effect::Eval { reply, .. }
         | Effect::Screenshot { reply, .. }
+        | Effect::Find { reply, .. }
         | Effect::Timer { reply, .. }) = effect
         else {
             return None;
@@ -512,18 +516,38 @@ impl Engine {
         }
     }
 
-    /// Resolves every wait on `tab` (`Loaded` or `Eval`) with an error: the tab is gone, or its
-    /// page is, and nothing will answer them.
+    /// Resolves every wait on `tab` (`Loaded`, `Eval` or `Find`) with an error: the tab is gone,
+    /// or its page is, and nothing will answer them.
     fn fail_waits_of(&mut self, tab: TabId, code: ErrorCode, why: &str, host: &mut dyn Host) {
         let doomed: Vec<ReplyId> = self
             .waits
             .iter()
-            .filter(|(_, w)| matches!(w, Wait::Loaded(t) | Wait::Eval(t) if *t == tab))
+            .filter(
+                |(_, w)| matches!(w, Wait::Loaded(t) | Wait::Eval(t) | Wait::Find(t) if *t == tab),
+            )
             .map(|(reply, _)| *reply)
             .collect();
         for reply in doomed {
             self.waits.remove(&reply);
             self.deliver(host, reply, Err(EngineError::new(code, why)));
+        }
+    }
+
+    /// Resolves every `Find` wait on `tab` with `Unavailable` (`why`): its page navigated.
+    fn fail_find_waits_of(&mut self, tab: TabId, why: &str, host: &mut dyn Host) {
+        let doomed: Vec<ReplyId> = self
+            .waits
+            .iter()
+            .filter(|(_, w)| **w == Wait::Find(tab))
+            .map(|(reply, _)| *reply)
+            .collect();
+        for reply in doomed {
+            self.waits.remove(&reply);
+            self.deliver(
+                host,
+                reply,
+                Err(EngineError::new(ErrorCode::Unavailable, why)),
+            );
         }
     }
 
@@ -537,6 +561,22 @@ impl Engine {
                 {
                     let answer = match value {
                         Ok(text) => Ok(Value::String(text.clone())),
+                        Err(page_error) => {
+                            Err(EngineError::new(ErrorCode::WebEngine, page_error.clone()))
+                        }
+                    };
+                    self.deliver(host, *reply, answer);
+                }
+            }
+            WebEvent::FindResult { reply, value } => {
+                if self
+                    .take_wait(*reply, |w| matches!(w, Wait::Find(_)))
+                    .is_some()
+                {
+                    let answer = match value {
+                        Ok(status) => serde_json::to_value(status).map_err(|e| {
+                            EngineError::new(ErrorCode::Internal, format!("find answer: {e}"))
+                        }),
                         Err(page_error) => {
                             Err(EngineError::new(ErrorCode::WebEngine, page_error.clone()))
                         }
@@ -562,7 +602,7 @@ impl Engine {
                 if let Some(wait) = self.take_wait(*reply, |_| true) {
                     let answer = match wait {
                         Wait::Timer => Ok(Value::Null),
-                        Wait::Loaded(_) | Wait::Eval(_) => {
+                        Wait::Loaded(_) | Wait::Eval(_) | Wait::Find(_) => {
                             Err(EngineError::new(ErrorCode::Timeout, "timed out"))
                         }
                     };
@@ -584,8 +624,11 @@ impl Engine {
             WebEvent::ContentCrashed { tab } => {
                 self.fail_waits_of(*tab, ErrorCode::WebEngine, "page crashed", host);
             }
-            WebEvent::Committed { .. }
-            | WebEvent::Title { .. }
+            // The page went to another document: a search of the one that went has no answer.
+            WebEvent::Committed { tab, .. } => {
+                self.fail_find_waits_of(*tab, "the page navigated", host);
+            }
+            WebEvent::Title { .. }
             | WebEvent::IconLinks { .. }
             | WebEvent::IconFetched { .. }
             | WebEvent::Opened { .. }

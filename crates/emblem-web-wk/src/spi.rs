@@ -9,6 +9,12 @@
 //!   no `ContentCrashed`, no `LoadFinished` in 5 s). Without the pid SPI `caps.kill_for_test` is
 //!   false. A content process WebKit shares between views (a page and the window it opened) takes
 //!   those views down too: fine for a test hook, which is all this is.
+//! - `+[_WKUserStyleSheet initWithSource:forMainFrameOnly:]` and `-[WKUserContentController
+//!   _addUserStyleSheet:]`: a user style sheet. WebKit's public API has user scripts but no user
+//!   style sheet (`WKUserStyleSheet` is not there; only the SPI is), and find on page needs one: the
+//!   colours of its highlights (`::highlight(emblem-find)`) must not be a `<style>` in the page's
+//!   own DOM. Without it find still counts, scrolls and answers; the matches are not coloured
+//!   (`find`).
 //! - `-[WKNavigationDelegate _webView:navigation:didSameDocumentNavigation:]`: not a call but a
 //!   private delegate method WebKit calls when it has one (`delegates.rs`). A same-document
 //!   navigation (a fragment, `pushState`) gets no `didFinishNavigation:`, so this is how a
@@ -17,9 +23,11 @@
 
 #![allow(unsafe_code)]
 
-use objc2::runtime::NSObjectProtocol;
+use objc2::rc::{Allocated, Retained};
+use objc2::runtime::{AnyClass, AnyObject, NSObjectProtocol};
 use objc2::{ClassType, msg_send, sel};
-use objc2_web_kit::WKWebView;
+use objc2_foundation::NSString;
+use objc2_web_kit::{WKUserContentController, WKWebView};
 
 /// The content-process pid SPI's selector name.
 pub const CONTENT_PID: &str = "_webProcessIdentifier";
@@ -61,4 +69,35 @@ pub(crate) fn kill_content(web: &WKWebView) -> bool {
 pub(crate) fn has_interaction_state() -> bool {
     WKWebView::class().responds_to(sel!(interactionState))
         && WKWebView::class().responds_to(sel!(setInteractionState:))
+}
+
+/// Adds `css` to `controller` as a user style sheet (main frame only), through the SPI
+/// `_WKUserStyleSheet` and `-[WKUserContentController _addUserStyleSheet:]`. It applies to every
+/// page the controller's views load from now on, and is not in the page's DOM or
+/// `document.styleSheets`. `false` when this WebKit lacks either (nothing is added).
+pub(crate) fn add_user_style_sheet(controller: &WKUserContentController, css: &str) -> bool {
+    let Some(class) = AnyClass::get(c"_WKUserStyleSheet") else {
+        return false;
+    };
+    if !class.responds_to(sel!(initWithSource:forMainFrameOnly:))
+        || !controller.respondsToSelector(sel!(_addUserStyleSheet:))
+    {
+        return false;
+    }
+    let source = NSString::from_str(css);
+    // SAFETY: `alloc` on a class that exists, then the initializer it answers to (checked above),
+    // which takes an `NSString` and a `BOOL` and returns the new object (or nil); main thread.
+    let sheet: Option<Retained<AnyObject>> = unsafe {
+        let fresh: Allocated<AnyObject> = msg_send![class, alloc];
+        msg_send![fresh, initWithSource: &*source, forMainFrameOnly: true]
+    };
+    let Some(sheet) = sheet else {
+        return false;
+    };
+    // SAFETY: the controller answers the selector (checked above); it takes the sheet object and
+    // returns nothing, and keeps the sheet; main thread like every WebKit call here.
+    unsafe {
+        let () = msg_send![controller, _addUserStyleSheet: &*sheet];
+    }
+    true
 }

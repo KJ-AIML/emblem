@@ -865,7 +865,7 @@ pub(crate) struct WebEventParams {
 ///   list (`download::on_event`). Handled first too, whatever the tab is now.
 /// - `CloseRequested {tab}`: the page closed its own window (`window.close()`). A tab a page
 ///   opened (`Tab::opener`) closes as with `tab.close`; any other tab stays.
-/// - `EvalResult`, `ScreenshotDone`, `TimerFired`: nothing (the engine has already resolved the
+/// - `EvalResult`, `ScreenshotDone`, `FindResult`, `TimerFired`: nothing (the engine has already resolved the
 ///   waits they answer).
 ///
 /// An event about a tab that is not there changes nothing.
@@ -1024,6 +1024,7 @@ impl Command for TabWebEvent {
             WebEvent::IconFetched { png: None, .. }
             | WebEvent::EvalResult { .. }
             | WebEvent::ScreenshotDone { .. }
+            | WebEvent::FindResult { .. }
             | WebEvent::TimerFired { .. }
             | WebEvent::Opened { .. }
             | WebEvent::Dialog { .. }
@@ -1131,6 +1132,7 @@ fn event_tab(e: &WebEvent) -> Option<TabId> {
         | WebEvent::DownloadFailed { .. }
         | WebEvent::EvalResult { .. }
         | WebEvent::ScreenshotDone { .. }
+        | WebEvent::FindResult { .. }
         | WebEvent::TimerFired { .. }
         | WebEvent::IconFetched { .. } => None,
     }

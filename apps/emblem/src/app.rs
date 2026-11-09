@@ -20,6 +20,11 @@
 //!   (`AppHost::announce`). It never replaces a notice that is showing: it waits (`Board::offer`).
 //!   A success a window command would say ("Bookmarked") is not said over a write that was dropped
 //!   (`Board::after_ui`);
+//! - holds the find bar's model (`find_bar::FindModel`, ⌘F): what the person types becomes
+//!   `page.find` after a 150 ms debounce (one GPUI timer that exists only while a change waits),
+//!   the `Pending` answer is taken out of the host after each call (`reap_find`; "3 of 17"), and
+//!   the bar closes with `page.findEnd` when the selected tab or its page changes (`sync_find`).
+//!   The query is never logged or stored (R4);
 //! - notifies its observers, so the window redraws from `engine.snapshot()`.
 //!
 //! WebKit's events reach the engine through a queue: the sink given to `WkEngine` only pushes
@@ -38,8 +43,8 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use emblem_blueprint::Keymap;
-use emblem_domain::{BrowserState, Pressure};
+use emblem_blueprint::{Keymap, WindowAction};
+use emblem_domain::{BrowserState, FindStatus, FindStep, Pressure};
 use emblem_engine::{Call, Engine, EngineError, Outcome, WebEvent};
 use emblem_primitives::ReplyId;
 use emblem_sys_mac::{Edit, PressureSubscription, pressure, trampoline};
@@ -55,6 +60,7 @@ use serde_json::{Value, json};
 use crate::net::NetBridge;
 use crate::script::{self, Router, Target};
 use crate::timers;
+use crate::ui::find_bar::{self, Anchor, FindEdit, FindModel, Search};
 use crate::ui::notice::{self, Board, Down, Notice};
 use crate::wiring::{AppHost, RecordKind, Web, log};
 
@@ -63,6 +69,8 @@ use crate::wiring::{AppHost, RecordKind, Web, log};
 pub enum BrowserEvent {
     /// `Effect::FocusField`: put the keyboard in the address field.
     FocusField,
+    /// ⌘F opened the find bar (or it was open): put the keyboard in its field.
+    FocusFind,
     /// `Effect::ResizeWindowForTest` (test worlds): resize the window to this many points.
     ResizeWindow { width: u32, height: u32 },
 }
@@ -89,6 +97,12 @@ pub struct Browser {
     notice_timer: Option<Task<()>>,
     /// The kinds the last call dropped a record for (`AppHost::take_dropped`), for `ui`.
     dropped: Vec<RecordKind>,
+    /// The find bar (⌘F): what it searches, its text, its answer (`find_bar::FindModel`). R4: only
+    /// here and in its field, never stored or logged.
+    find: FindModel,
+    /// The debounce timer of the find field: it exists only while a typed change waits to be
+    /// searched (dropping it cancels it), so an idle browser has no timer for this.
+    find_timer: Option<Task<()>>,
 }
 
 impl EventEmitter<BrowserEvent> for Browser {}
@@ -133,6 +147,8 @@ impl Browser {
             board: Board::default(),
             notice_timer: None,
             dropped: Vec::new(),
+            find: FindModel::default(),
+            find_timer: None,
         }
     }
 
@@ -192,6 +208,175 @@ impl Browser {
             self.start_notice_timer(next, cx);
         }
         cx.notify();
+    }
+
+    // ---- find on page (the bar's model is `find_bar::FindModel`) -----------------------------------
+
+    /// The find bar's state, for the bar to draw.
+    pub fn find(&self) -> &FindModel {
+        &self.find
+    }
+
+    /// ⌘F: opens the find bar on the selected tab's page and gives its field the keyboard. A page
+    /// that cannot be searched (an internal page, a blank or sleeping tab) says so in the notice
+    /// bar and opens nothing.
+    pub fn find_open(&mut self, cx: &mut Context<Browser>) {
+        let anchor = self
+            .engine
+            .snapshot()
+            .strip
+            .selected_tab()
+            .filter(|t| t.life.has_view())
+            .map(Anchor::of);
+        let Some(anchor) = anchor else {
+            self.show_notice(Notice::info(find_bar::UNAVAILABLE), cx);
+            return;
+        };
+        let search = self.find.open(anchor);
+        cx.emit(BrowserEvent::FocusFind);
+        if let Some(search) = search {
+            self.find_run(search, cx);
+        }
+        cx.notify();
+    }
+
+    /// The field now holds `text`: a search after the debounce, or the end of it for no text.
+    pub fn find_edited(&mut self, text: &str, cx: &mut Context<Browser>) {
+        match self.find.edit(text) {
+            FindEdit::Same => {}
+            FindEdit::Wait(serial) => self.start_find_timer(serial, cx),
+            FindEdit::Cleared => {
+                self.find_timer = None;
+                if let Some(tab) = self.find.tab() {
+                    self.find_end_page(tab);
+                }
+                self.reap_find();
+                cx.notify();
+            }
+        }
+    }
+
+    /// The case toggle: the text is searched again at once.
+    pub fn find_toggle_case(&mut self, cx: &mut Context<Browser>) {
+        if let Some(search) = self.find.toggle_case() {
+            self.find_run(search, cx);
+        }
+        cx.notify();
+    }
+
+    /// The whole-word toggle: the text is searched again at once.
+    pub fn find_toggle_word(&mut self, cx: &mut Context<Browser>) {
+        if let Some(search) = self.find.toggle_word() {
+            self.find_run(search, cx);
+        }
+        cx.notify();
+    }
+
+    /// Enter, ⌘G or the arrow (next), ⇧Enter, ⇧⌘G (previous). Nothing with the bar closed.
+    pub fn find_step(&mut self, step: FindStep, cx: &mut Context<Browser>) {
+        if let Some(search) = self.find.step(step) {
+            self.find_run(search, cx);
+        }
+        cx.notify();
+    }
+
+    /// Escape or **×**: the bar closes and the page's highlights go.
+    pub fn find_close(&mut self, cx: &mut Context<Browser>) {
+        let closed = self.find.close();
+        self.find_timer = None;
+        if let Some(tab) = closed.end {
+            self.find_end_page(tab);
+        }
+        self.reap_find();
+        cx.notify();
+    }
+
+    /// Starts the one debounce timer, in place of any other (which is cancelled).
+    fn start_find_timer(&mut self, serial: u64, cx: &mut Context<Browser>) {
+        self.find_timer = Some(cx.spawn(
+            async move |this: WeakEntity<Browser>, cx: &mut AsyncApp| {
+                cx.background_executor().timer(find_bar::DEBOUNCE).await;
+                with_weak_browser(&this, cx, |browser, cx| browser.find_due(serial, cx));
+            },
+        ));
+    }
+
+    /// The debounce of edit `serial` ran out.
+    fn find_due(&mut self, serial: u64, cx: &mut Context<Browser>) {
+        // This is the timer's own task, running: let it finish rather than cancel it.
+        if let Some(timer) = self.find_timer.take() {
+            timer.detach();
+        }
+        if let Some(search) = self.find.due(serial) {
+            self.find_run(search, cx);
+        }
+        cx.notify();
+    }
+
+    /// Runs `page.find` for `search` from the window and waits for its answer (`reap_find`).
+    /// R4: nothing of the query is logged, not even by a failure (only its code).
+    fn find_run(&mut self, search: Search, cx: &mut Context<Browser>) {
+        match self.run("page.find", search.params(), Call::ui(), cx) {
+            Ok(Outcome::Pending(reply)) => {
+                self.find.began(reply);
+                self.reap_find();
+            }
+            Ok(Outcome::Ready(_)) => {}
+            Err(e) => {
+                log(&format!("page.find: {}", e.code));
+                self.find.failed();
+            }
+        }
+    }
+
+    /// `page.findEnd` for the page of `tab`, which the bar leaves. Best effort: a tab that is
+    /// gone or asleep has no highlights to take off. It does not settle (the bar is closed).
+    fn find_end_page(&mut self, tab: emblem_primitives::TabId) {
+        let ended = self.engine.execute(
+            "page.findEnd",
+            json!({ "id": tab.0 }),
+            Call::ui(),
+            &mut self.web,
+            &mut self.host,
+        );
+        if let Err(e) = ended {
+            log(&format!("page.findEnd: {}", e.code));
+        }
+    }
+
+    /// Takes the answers the bar waits for out of the host: the latest one shows, the ones it
+    /// stopped waiting for are dropped (so none sits in the host for ever).
+    fn reap_find(&mut self) {
+        for reply in self.find.stale().to_vec() {
+            if self.host.take_reply(reply).is_some() {
+                self.find.forget(reply);
+            }
+        }
+        let Some(reply) = self.find.pending() else {
+            return;
+        };
+        let Some(answer) = self.host.take_reply(reply) else {
+            return;
+        };
+        let status: Option<FindStatus> = answer
+            .ok()
+            .and_then(|value| serde_json::from_value(value).ok());
+        self.find.answered(reply, status);
+    }
+
+    /// The bar closes when the selected tab is not the page it opened on (another tab, another
+    /// address, a load that began, a tab that went).
+    fn sync_find(&mut self) {
+        if !self.find.is_open() {
+            return;
+        }
+        let now = self.engine.snapshot().strip.selected_tab().map(Anchor::of);
+        if let Some(closed) = self.find.sync(now.as_ref()) {
+            self.find_timer = None;
+            if let Some(tab) = closed.end {
+                self.find_end_page(tab);
+            }
+        }
     }
 
     /// The state the views render. Read-only: only `run` changes it.
@@ -320,6 +505,9 @@ impl Browser {
         if let Some(serial) = self.board.after_call(&self.host.take_withheld()) {
             self.start_notice_timer(serial, cx);
         }
+        // Find: the bar leaves a page that is not the one it opened on, and takes its answers.
+        self.sync_find();
+        self.reap_find();
         cx.notify();
     }
 
@@ -539,9 +727,28 @@ actions!(
         EditSelectAll,
         EditUndo,
         EditRedo,
-        Quit
+        Quit,
+        FindOpen,
+        FindNext,
+        FindPrev
     ]
 );
+
+/// The window's own shortcuts (`Keymap::window_keys`) as GPUI actions.
+pub fn window_actions(keymap: &Keymap) -> Vec<(&'static str, Box<dyn gpui::Action>)> {
+    keymap
+        .window_keys()
+        .iter()
+        .map(|key| {
+            let action: Box<dyn gpui::Action> = match key.action {
+                WindowAction::FindOpen => Box::new(FindOpen),
+                WindowAction::FindNext => Box::new(FindNext),
+                WindowAction::FindPrev => Box::new(FindPrev),
+            };
+            (key.accel, action)
+        })
+        .collect()
+}
 
 /// The keymap's `(accelerator, command)` pairs; each command carries its binding's params.
 pub fn keymap_commands(keymap: &Keymap) -> Vec<(&'static str, RunCommand)> {
@@ -583,6 +790,22 @@ pub fn install_keys_and_menus(browser: &Entity<Browser>, cx: &mut App) {
     for (accelerator, action) in edits {
         push_binding(&mut bindings, accelerator, action, None, cx);
     }
+    for (accelerator, action) in window_actions(&Keymap::default()) {
+        push_binding(&mut bindings, accelerator, action, None, cx);
+    }
+    // ⇧Enter in the find bar goes to the previous match (Enter, Escape and Tab are its field's).
+    match KeyBindingContextPredicate::parse(crate::ui::find_bar::FIND_CONTEXT) {
+        Ok(find) => {
+            push_binding(
+                &mut bindings,
+                "shift-enter",
+                Box::new(FindPrev),
+                Some(Rc::new(find)),
+                cx,
+            );
+        }
+        Err(e) => log(&format!("the find bar's key context: {e}")),
+    }
     match KeyBindingContextPredicate::parse(FIELD_CONTEXT) {
         Ok(field) => {
             let field = Rc::new(field);
@@ -611,6 +834,18 @@ pub fn install_keys_and_menus(browser: &Entity<Browser>, cx: &mut App) {
     let runner = browser.clone();
     cx.on_action(move |command: &RunCommand, cx: &mut App| {
         with_browser(&runner, cx, |b, cx| b.ui(command.id, command.params(), cx));
+    });
+    let finder = browser.clone();
+    cx.on_action(move |_: &FindOpen, cx: &mut App| {
+        with_browser(&finder, cx, |b, cx| b.find_open(cx));
+    });
+    let finder = browser.clone();
+    cx.on_action(move |_: &FindNext, cx: &mut App| {
+        with_browser(&finder, cx, |b, cx| b.find_step(FindStep::Next, cx));
+    });
+    let finder = browser.clone();
+    cx.on_action(move |_: &FindPrev, cx: &mut App| {
+        with_browser(&finder, cx, |b, cx| b.find_step(FindStep::Prev, cx));
     });
     let quitter = browser.clone();
     cx.on_action(move |_: &Quit, cx: &mut App| {
@@ -683,6 +918,10 @@ fn menus() -> Vec<Menu> {
             MenuItem::os_action("Copy", EditCopy, OsAction::Copy),
             MenuItem::os_action("Paste", EditPaste, OsAction::Paste),
             MenuItem::os_action("Select All", EditSelectAll, OsAction::SelectAll),
+            MenuItem::separator(),
+            MenuItem::action("Find\u{2026}", FindOpen),
+            MenuItem::action("Find Next", FindNext),
+            MenuItem::action("Find Previous", FindPrev),
         ]),
         Menu::new("View").items([
             command("Reload Page", "tab.reload"),
@@ -782,6 +1021,51 @@ mod tests {
         );
         assert_eq!(params("cmd-shift-b"), ("bookmark.add", json!({})));
         assert_eq!(params("cmd-t"), ("tab.new", json!({})));
+    }
+
+    #[test]
+    fn find_keys_are_window_actions_gpui_can_bind() {
+        let keymap = Keymap::default();
+        let actions = window_actions(&keymap);
+        assert_eq!(actions.len(), keymap.window_keys().len());
+        let names: Vec<(&str, &str)> = actions
+            .iter()
+            .map(|(accelerator, action)| (*accelerator, action.name()))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("cmd-f", "emblem::FindOpen"),
+                ("cmd-g", "emblem::FindNext"),
+                ("cmd-shift-g", "emblem::FindPrev")
+            ]
+        );
+        for (accelerator, _) in &actions {
+            assert!(
+                gpui::Keystroke::parse(accelerator).is_ok(),
+                "{accelerator} is not a GPUI keystroke"
+            );
+        }
+        // ⇧Enter, bound in the find bar's context, is one too.
+        assert!(gpui::Keystroke::parse("shift-enter").is_ok());
+        assert!(KeyBindingContextPredicate::parse(crate::ui::find_bar::FIND_CONTEXT).is_ok());
+    }
+
+    #[test]
+    fn the_edit_menu_has_find() {
+        let mut found = Vec::new();
+        for menu in menus() {
+            for item in menu.items {
+                if let MenuItem::Action { action, name, .. } = item
+                    && (action.as_any().is::<FindOpen>()
+                        || action.as_any().is::<FindNext>()
+                        || action.as_any().is::<FindPrev>())
+                {
+                    found.push(name.to_string());
+                }
+            }
+        }
+        assert_eq!(found, ["Find\u{2026}", "Find Next", "Find Previous"]);
     }
 
     #[test]

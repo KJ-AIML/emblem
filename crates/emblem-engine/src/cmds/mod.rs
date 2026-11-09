@@ -15,6 +15,8 @@
 //!   `RemoveRules`);
 //! - `page`: what a script reads of a page and waits for (`page.text`, `page.screenshot`,
 //!   `tab.wait`), each `Pending` with a timeout;
+//! - `find`: find on page (`page.find {id, query, case, word, step}`, `page.findEnd {id}`; UI and
+//!   SCRIPT), `Pending` with a 5 s timeout: the answer is `{index, total, capped}`;
 //! - `dialog`: dialogs held per tab (`dialog.answer`, UI only; `dialog.answerForTest`, test
 //!   worlds), and what a page's `alert`, a sign-in, a certificate error or a link for another app
 //!   puts on its tab;
@@ -40,6 +42,7 @@ mod bookmark;
 mod dialog;
 mod download;
 mod field;
+mod find;
 mod history;
 mod internal;
 mod page;
@@ -72,6 +75,7 @@ pub fn all() -> Vec<Vec<CommandSpec>> {
         field::all(),
         shield::all(),
         page::all(),
+        find::all(),
         internal::all(),
         popup::all(),
         dialog::all(),

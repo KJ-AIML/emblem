@@ -7,7 +7,7 @@
 //! the reply through `Host::reply`.
 //!
 //! Pending replies are resolved by the engine, not by commands: `Engine::on_web_event` matches
-//! `EvalResult`, `ScreenshotDone` and `TimerFired` by reply id, and matches `LoadFinished(tab)`
+//! `EvalResult`, `ScreenshotDone`, `FindResult` and `TimerFired` by reply id, and matches `LoadFinished(tab)`
 //! against the pendings that hold `Wait::Loaded(tab)`.
 //!
 //! A reply that waits on a tab (`Loaded(tab)`, `Eval(tab)`) cannot outlive it or its page: when
@@ -40,6 +40,11 @@ pub enum Wait {
     /// the tab becoming an internal page fails the reply (the page will never answer); so does
     /// the engine refusing the `Eval` or `Screenshot` (`INTERNAL_PAGE_REFUSED`).
     Eval(TabId),
+    /// `WebEvent::FindResult` carrying the reply's id (a search of the tab's page, `page.find`).
+    /// As `Eval`, closing the tab, a crash of its page or the tab becoming an internal page
+    /// fails it; so does the page navigating (`WebEvent::Committed`): the answer would be about
+    /// the page that went.
+    Find(TabId),
     /// `WebEvent::TimerFired` carrying the reply's id, after the `Effect::Timer` delay.
     Timer,
 }

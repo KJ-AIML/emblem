@@ -35,6 +35,7 @@ use crate::ui::blocked_popups;
 use crate::ui::bookmarks_bar::{self, BookmarksBar};
 use crate::ui::dialog_banner::{BannerEvent, DialogBanner};
 use crate::ui::field::{Field, FieldEvent};
+use crate::ui::find_bar::{FindBar, FindEvent};
 use crate::ui::notice;
 use crate::ui::page_slot::{SharedHost, page_slot, prune_pages};
 use crate::ui::pages::bookmarks::BookmarksPage;
@@ -83,6 +84,8 @@ pub struct WindowView {
     field: Entity<Field>,
     /// The selected tab's waiting dialog, over the top of the page slot.
     banner: Entity<DialogBanner>,
+    /// The find bar (⌘F), between the dialog banner and the page slot while it is open.
+    find: Entity<FindBar>,
     /// The history page's view (`emblem://history`): it keeps its search between redraws.
     history: Entity<HistoryPage>,
     /// The bookmarks page's view (`emblem://bookmarks`), as the history's.
@@ -159,6 +162,7 @@ impl WindowView {
     ) -> WindowView {
         let field = cx.new(|cx| Field::new(browser.clone(), cx));
         let banner = cx.new(|cx| DialogBanner::new(browser.clone(), cx));
+        let find = cx.new(|cx| FindBar::new(browser.clone(), window, cx));
         let history = cx.new(|cx| HistoryPage::new(browser.clone(), cx));
         let bookmarks = cx.new(|cx| BookmarksPage::new(browser.clone(), cx));
         let settings = cx.new(|cx| SettingsPage::new(browser.clone(), cx));
@@ -185,10 +189,16 @@ impl WindowView {
             cx.subscribe_in(&browser, window, |this, _, e: &BrowserEvent, window, cx| {
                 trampoline::guard(|| match e {
                     BrowserEvent::FocusField => this.focus_field(window, cx),
+                    BrowserEvent::FocusFind => this.focus_find(window, cx),
                     BrowserEvent::ResizeWindow { width, height } => {
                         let to = size(px(f32_of(*width)), px(f32_of(*height)));
                         window.resize(to);
                     }
+                });
+            }),
+            cx.subscribe_in(&find, window, |this, _, e: &FindEvent, window, cx| {
+                trampoline::guard(|| match e {
+                    FindEvent::FocusPage => this.focus_page(window, cx),
                 });
             }),
             cx.subscribe_in(&field, window, |this, _, e: &FieldEvent, window, cx| {
@@ -206,6 +216,7 @@ impl WindowView {
             browser,
             field,
             banner,
+            find,
             history,
             bookmarks,
             settings,
@@ -283,6 +294,24 @@ impl WindowView {
         let focus = self.field.read(cx).focus_handle().clone();
         window.focus(&focus, cx);
         self.with_host(|host| host.focus_gpui());
+    }
+
+    /// The find bar's field takes the keyboard from the page or the address field (⌘F), with its
+    /// text selected. Done again on the next frame: the bar is drawn from this frame on.
+    fn focus_find(&mut self, window: &mut Window, cx: &mut Context<WindowView>) {
+        self.leave_field(cx);
+        self.find.update(cx, |find, cx| find.select_all(cx));
+        let focus = self.find.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        self.with_host(|host| host.focus_gpui());
+        cx.on_next_frame(window, |this, window, cx| {
+            trampoline::guard(|| {
+                let focus = this.find.read(cx).focus_handle(cx);
+                if this.browser.read(cx).find().is_open() {
+                    window.focus(&focus, cx);
+                }
+            });
+        });
     }
 
     /// The page gets the keyboard: GPUI focus on the slot, the selected page first responder (on
@@ -623,6 +652,7 @@ impl Render for WindowView {
                     .children(bookmarks_bar)
                     .children(blocked)
                     .child(banner)
+                    .child(self.find.clone())
                     .child(page),
             )
         } else {
@@ -633,6 +663,7 @@ impl Render for WindowView {
                 .children(bookmarks_bar)
                 .children(blocked)
                 .child(banner)
+                .child(self.find.clone())
                 .child(page)
         }
     }

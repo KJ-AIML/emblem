@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use block2::RcBlock;
 use emblem_domain::shield::{self, RuleSet};
-use emblem_domain::{DialogAnswer, DialogKind, Secret};
+use emblem_domain::{DialogAnswer, DialogKind, FindQuery, FindStatus, FindStep, Secret};
 use emblem_engine::{Effect, WebEngine, WebEvent};
 use emblem_primitives::{DialogId, DownloadId, ReplyId, SiteUrl, SurfaceId, TabId, World};
 use emblem_web_wk::{DownloadSetup, WkEngine, config, wk};
@@ -81,6 +81,15 @@ const TESTS: &[&str] = &[
     "gestured_download_and_redirect_need_no_question",
     "pending_popup_download_dies_with_its_opener",
     "pause_races_keep_or_drop_resume_data",
+    "find_counts_and_steps",
+    "find_isolated_from_page",
+    "find_skips_hidden_and_script_text",
+    "find_word_and_case_modes",
+    "find_caps_report_capped",
+    "find_query_is_not_a_pattern",
+    "find_state_resets_on_navigation",
+    "find_highlights_are_painted",
+    "find_without_highlight_api_or_segmenter_still_works",
 ];
 
 const WORLD: &str = "wk-test";
@@ -137,6 +146,9 @@ fn answer(mut stream: TcpStream) {
         }
     }
     let path = first.split(' ').nth(1).unwrap_or("/").to_owned();
+    if path.starts_with("/find") {
+        return reply(&mut stream, &find_page(&path));
+    }
     if path.starts_with("/attach") {
         return reply_attachment(&mut stream);
     }
@@ -2504,6 +2516,17 @@ fn run(name: &str, mtm: MainThreadMarker, port: u16, r: &mut Report) {
         "one_popup_per_gesture" => one_popup_per_gesture(mtm, port, r),
         "window_open_mailto_is_external" => window_open_mailto_is_external(mtm, port, r),
         "popup_window_close_closes_tab" => popup_window_close_closes_tab(mtm, port, r),
+        "find_counts_and_steps" => find_counts_and_steps(mtm, port, r),
+        "find_isolated_from_page" => find_isolated_from_page(mtm, port, r),
+        "find_skips_hidden_and_script_text" => find_skips_hidden_and_script_text(mtm, port, r),
+        "find_word_and_case_modes" => find_word_and_case_modes(mtm, port, r),
+        "find_caps_report_capped" => find_caps_report_capped(mtm, port, r),
+        "find_query_is_not_a_pattern" => find_query_is_not_a_pattern(mtm, port, r),
+        "find_state_resets_on_navigation" => find_state_resets_on_navigation(mtm, port, r),
+        "find_highlights_are_painted" => find_highlights_are_painted(mtm, port, r),
+        "find_without_highlight_api_or_segmenter_still_works" => {
+            find_without_highlight_api_or_segmenter_still_works(mtm, port, r)
+        }
         _ => r.check(name, false, "unknown test"),
     }
 }
@@ -3228,6 +3251,711 @@ fn pause_races_keep_or_drop_resume_data(mtm: MainThreadMarker, port: u16, r: &mu
         "and the next resume finishes the whole file",
         done.is_some() && size == u64::try_from(SLOW_SIZE).ok(),
         format!("{done:?} {size:?}"),
+    );
+}
+
+// ---- find on page (P3 Task 9) ------------------------------------------------------------------
+
+/// What the hostile page runs first: it replaces what a search written in the page's own world
+/// would use (`RegExp`, the tree walker, `Range`, `indexOf`, `toLowerCase`, `push`, `Map`, `Set`,
+/// `getComputedStyle`, `Highlight`), and answers an `emblem-peek` event (which the isolated world
+/// sends) by writing into the DOM what the page can see of Emblem: whether a `__emblemFind` is
+/// on its `window`, how many `window` names mention Emblem, the style sheets it has and the
+/// children of its `<head>`.
+const FIND_HOSTILE: &str = r#"<script>
+(function () {
+  var peek = function () {
+    var names = 0;
+    for (var k in window) { if (String(k).toLowerCase().indexOf('emblem') >= 0) names++; }
+    var hl = (typeof CSS !== 'undefined' && CSS.highlights) ? CSS.highlights.size : -1;
+    document.body.setAttribute('data-peek', [typeof window.__emblemFind, names,
+      document.styleSheets.length, document.head.children.length,
+      document.adoptedStyleSheets ? document.adoptedStyleSheets.length : 0].join('|'));
+    document.body.setAttribute('data-hl', String(hl));
+  };
+  document.addEventListener('emblem-peek', peek);
+  window.RegExp = function () { throw new Error('page RegExp'); };
+  TreeWalker.prototype.nextNode = function () { return null; };
+  TreeWalker.prototype.nextSibling = function () { return null; };
+  Document.prototype.createTreeWalker = function () { throw new Error('page createTreeWalker'); };
+  Document.prototype.createRange = function () { throw new Error('page createRange'); };
+  window.Range = function () { throw new Error('page Range'); };
+  window.Highlight = function () { throw new Error('page Highlight'); };
+  window.getComputedStyle = function () { throw new Error('page getComputedStyle'); };
+  String.prototype.indexOf = function () { return -1; };
+  String.prototype.toLowerCase = function () { return ''; };
+  Array.prototype.push = function () { throw new Error('page push'); };
+  window.Map = function () { throw new Error('page Map'); };
+  window.Set = function () { throw new Error('page Set'); };
+})();
+</script>"#;
+
+/// The fixture `find.html`: 17 paragraphs of 300 points, each with one match of `needle`, 12 of
+/// them `needle` and 5 `Needle` (every third from the third).
+fn find_fixture(head: &str) -> String {
+    let mut body = String::new();
+    for i in 0..17 {
+        let word = if i % 3 == 2 { "Needle" } else { "needle" };
+        body.push_str(&format!(
+            "<p style=\"margin:0;height:300px\">row {i}: a {word} in a line</p>"
+        ));
+    }
+    format!(
+        "<!doctype html><html><head><title>find</title>{head}</head>\
+         <body style=\"margin:0\">{body}</body></html>"
+    )
+}
+
+/// `/find…`: the pages of the find tests.
+/// - `/find.html`: `find_fixture`; `/find-iso`: the same under `FIND_HOSTILE`;
+/// - `/find-hidden`: matches in text a search must skip (a script, a style, a `noscript`, hidden
+///   boxes, a closed shadow root, a `template`) and in text it must find (two lines, a visible
+///   child of a hidden one, an open shadow root): 4 in all for `needle`;
+/// - `/find-modes`: case, whole words, white space, inline elements, block ends, Unicode case;
+/// - `/find-literal`: text full of pattern characters;
+/// - `/find-many?n=N`: `N` times `<i>x </i>`; `/find-nodes?n=N`: `N` times `<i>.</i>`.
+fn find_page(path: &str) -> String {
+    let (name, query) = path.split_once('?').unwrap_or((path, ""));
+    let n: usize = query
+        .strip_prefix("n=")
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0);
+    let page = |body: &str| {
+        format!(
+            "<!doctype html><html><head><title>find</title></head>\
+             <body style=\"margin:0\">{body}</body></html>"
+        )
+    };
+    match name {
+        "/find-iso" => find_fixture(FIND_HOSTILE),
+        "/find-hidden" => page(
+            "<p>visible one needle</p>\
+             <script>var s = 'needle in a script';</script>\
+             <style>.needle { color: red }</style>\
+             <noscript>needle in a noscript</noscript>\
+             <div style=\"display:none\">needle in a hidden box <span>needle inside</span></div>\
+             <p style=\"visibility:hidden\">needle invisible</p>\
+             <p style=\"visibility:hidden\">x <span style=\"visibility:visible\">needle shown</span></p>\
+             <template><p>needle in a template</p></template>\
+             <div hidden>needle in a hidden attribute</div>\
+             <p>visible two NEEDLE</p>\
+             <div id=\"open\"></div><div id=\"closed\"></div>\
+             <script>\
+             document.getElementById('open').attachShadow({mode:'open'}).innerHTML = \
+               '<p>needle in an open shadow root</p><style>p { color: blue }</style>';\
+             document.getElementById('closed').attachShadow({mode:'closed'}).innerHTML = \
+               '<p>needle in a closed shadow root</p>';\
+             </script>",
+        ),
+        "/find-modes" => page(
+            "<p>cat Cat CAT concat cats cat's cat-like cat.</p>\
+             <p>the quick brown\n     fox jumps</p>\
+             <p>foo<b>bar</b> baz</p>\
+             <div>end</div><div>start</div>\
+             <p>\u{dc}n\u{ef} Stra\u{df}e \u{c4}\u{d6}</p>",
+        ),
+        "/find-literal" => page("<p>a.*b aXXb a(b) [x] \\d 1 $5.00 ^up+ x|y</p>"),
+        "/find-many" => page(&"<i>x </i>".repeat(n)),
+        "/find-nodes" => page(&"<i>.</i>".repeat(n)),
+        _ => find_fixture(""),
+    }
+}
+
+/// Searches `tab`'s page and waits for the answer.
+fn find(
+    h: &mut H,
+    tab: TabId,
+    query: &str,
+    case: bool,
+    word: bool,
+    step: FindStep,
+) -> Result<FindStatus, String> {
+    h.next_reply += 1;
+    let reply = ReplyId(h.next_reply);
+    let query = FindQuery::parse(query)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "an empty query".to_owned())?;
+    h.apply(Effect::Find {
+        tab,
+        query,
+        case,
+        word,
+        step,
+        reply,
+    })?;
+    match h.wait(
+        6000,
+        |e| matches!(e, WebEvent::FindResult { reply: r, .. } if *r == reply),
+    ) {
+        Some(WebEvent::FindResult { value, .. }) => value,
+        _ => Err("no FindResult in 6 s".to_owned()),
+    }
+}
+
+/// A new search for `query` (case does not count, any part of a word).
+fn find_start(h: &mut H, tab: TabId, query: &str) -> Result<FindStatus, String> {
+    find(h, tab, query, false, false, FindStep::Start)
+}
+
+fn status(index: u32, total: u32, capped: bool) -> Result<FindStatus, String> {
+    Ok(FindStatus {
+        index,
+        total,
+        capped,
+    })
+}
+
+fn find_counts_and_steps(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    h.open(T1, "/find.html", false);
+    let first = find_start(&mut h, T1, "needle");
+    r.check(
+        "a new search: the first of 17",
+        first == status(1, 17, false),
+        format!("{first:?}"),
+    );
+    let mut walked = Vec::new();
+    for _ in 0..16 {
+        walked.push(find(&mut h, T1, "needle", false, false, FindStep::Next).map(|s| s.index));
+    }
+    r.check(
+        "Next goes 2, 3, ... 17",
+        walked == (2..=17).map(Ok).collect::<Vec<_>>(),
+        format!("{walked:?}"),
+    );
+    let wrap = find(&mut h, T1, "needle", false, false, FindStep::Next);
+    r.check(
+        "Next after the last goes round to 1",
+        wrap == status(1, 17, false),
+        format!("{wrap:?}"),
+    );
+    let back = find(&mut h, T1, "needle", false, false, FindStep::Prev);
+    r.check(
+        "Prev before the first goes round to 17",
+        back == status(17, 17, false),
+        format!("{back:?}"),
+    );
+    let back = find(&mut h, T1, "needle", false, false, FindStep::Prev);
+    r.check(
+        "Prev goes 16",
+        back == status(16, 17, false),
+        format!("{back:?}"),
+    );
+
+    // The current match is in view (it was scrolled to), and the highlights are the document's.
+    let in_view = h.eval(
+        T1,
+        "(() => { const h = CSS.highlights.get('emblem-find-current'); \
+         if (!h) return 'no highlight'; const rect = [...h][0].getBoundingClientRect(); \
+         return String(rect.top >= 0 && rect.bottom <= window.innerHeight && window.scrollY > 0) })()",
+    );
+    r.check(
+        "the current match is scrolled into view",
+        in_view.as_deref() == Ok("true"),
+        format!("{in_view:?}"),
+    );
+    let sizes = h.eval(
+        T1,
+        "CSS.highlights.get('emblem-find').size + ',' + CSS.highlights.get('emblem-find-current').size",
+    );
+    r.check(
+        "17 matches are highlighted and one is current",
+        sizes.as_deref() == Ok("17,1"),
+        format!("{sizes:?}"),
+    );
+
+    // Case counts only when asked.
+    let lower = find(&mut h, T1, "needle", true, false, FindStep::Start);
+    let upper = find(&mut h, T1, "Needle", true, false, FindStep::Start);
+    r.check(
+        "case on: 12 `needle`, 5 `Needle`",
+        lower.as_ref().map(|s| s.total) == Ok(12) && upper.as_ref().map(|s| s.total) == Ok(5),
+        format!("{lower:?} {upper:?}"),
+    );
+
+    // A new search starts at the first match at or after the viewport: scrolled to 1000 points,
+    // the rows 0 to 3 are above it and the row 4 is the fifth match.
+    let _scrolled = h.eval(T1, "window.scrollTo(0, 1000); window.scrollY");
+    let from_view = find_start(&mut h, T1, "needle");
+    r.check(
+        "Start begins at the viewport: 5 of 17",
+        from_view == status(5, 17, false),
+        format!("{from_view:?}"),
+    );
+    // And at the very end of the page there is nothing after it: it goes round to 1.
+    let _scrolled = h.eval(
+        T1,
+        "window.scrollTo(0, document.body.scrollHeight); window.scrollY",
+    );
+    let past_all = find_start(&mut h, T1, "needle");
+    r.check(
+        "a viewport past the last match: round to 1",
+        past_all.as_ref().map(|s| (s.total, s.index >= 1)) == Ok((17, true)),
+        format!("{past_all:?}"),
+    );
+
+    // No match: 0 of 0, and no highlights.
+    let none = find_start(&mut h, T1, "absent");
+    let hl = h.eval(T1, "String(CSS.highlights.size)");
+    r.check(
+        "no match: index 0, total 0, no highlights",
+        none == status(0, 0, false) && hl.as_deref() == Ok("0"),
+        format!("{none:?} {hl:?}"),
+    );
+    // A next after no match is a new search (there is nothing to go on from).
+    let again = find(&mut h, T1, "needle", false, false, FindStep::Next);
+    r.check(
+        "Next with a different query is a new search",
+        again.as_ref().map(|s| s.total) == Ok(17),
+        format!("{again:?}"),
+    );
+
+    // The end: the highlights go, and the page forgets the search.
+    let ended = h.apply(Effect::FindEnd { tab: T1 });
+    h.spin(200);
+    let gone = h.eval(
+        T1,
+        "String(CSS.highlights.size) + ',' + typeof globalThis.__emblemFind",
+    );
+    r.check(
+        "FindEnd clears the highlights and the stored search",
+        ended == Ok(None) && gone.as_deref() == Ok("0,undefined"),
+        format!("{ended:?} {gone:?}"),
+    );
+    // Next after the end starts again, from the viewport.
+    let restart = find(&mut h, T1, "needle", false, false, FindStep::Next);
+    r.check(
+        "Next after FindEnd is a new search",
+        restart.as_ref().map(|s| s.total) == Ok(17),
+        format!("{restart:?}"),
+    );
+
+    // A tab with no view cannot be searched or cleared.
+    let no_view = h.apply(Effect::FindEnd { tab: T2 });
+    r.check(
+        "no view: FindEnd is an error",
+        no_view.is_err(),
+        format!("{no_view:?}"),
+    );
+    let no_view = find_start(&mut h, T2, "needle");
+    r.check(
+        "no view: Find is an error",
+        no_view.is_err(),
+        format!("{no_view:?}"),
+    );
+}
+
+fn find_isolated_from_page(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    h.open(T1, "/find-iso", false);
+    let peek = |h: &mut H| {
+        h.eval(
+            T1,
+            "document.dispatchEvent(new Event('emblem-peek')); \
+             document.body.getAttribute('data-peek') + '/' + document.body.getAttribute('data-hl')",
+        )
+    };
+    // The control: the page's script ran, and its overrides are in force in its own world.
+    let hostile = h.eval(
+        T1,
+        "String(typeof Highlight === 'function') + ',' + String(new RegExp('a').test('a'))",
+    );
+    r.check(
+        "the isolated world has its own RegExp and Highlight (the page replaced them)",
+        hostile.as_deref() == Ok("true,true"),
+        format!("{hostile:?}"),
+    );
+    let before = peek(&mut h);
+    let first = find_start(&mut h, T1, "needle");
+    r.check(
+        "the page replaced RegExp, the tree walker, Range, indexOf: the count is still 17",
+        first == status(1, 17, false),
+        format!("{first:?}"),
+    );
+    let next = find(&mut h, T1, "needle", false, false, FindStep::Next);
+    r.check(
+        "and it steps",
+        next == status(2, 17, false),
+        format!("{next:?}"),
+    );
+    let after = peek(&mut h);
+    // The page sees the same of itself as before: no `__emblemFind`, no name that mentions
+    // Emblem, no new style sheet or `<style>`, no adopted sheet.
+    let same = |a: &Result<String, String>, b: &Result<String, String>| {
+        let (Ok(a), Ok(b)) = (a, b) else {
+            return false;
+        };
+        a.split('/').next() == b.split('/').next()
+    };
+    r.check(
+        "the page sees no state, no name, no style sheet of Emblem's",
+        same(&before, &after) && after.as_ref().is_ok_and(|a| a.starts_with("undefined|0|")),
+        format!("before {before:?}, after {after:?}"),
+    );
+    // The one thing it can see, if it looks: the highlight registry is the document's.
+    let hl = after
+        .as_ref()
+        .ok()
+        .and_then(|a| a.rsplit('/').next())
+        .map(str::to_owned);
+    r.check(
+        "documented limit: a page that reads CSS.highlights sees the two registered names",
+        hl.as_deref() == Some("2") || hl.as_deref() == Some("-1") || hl.as_deref() == Some("0"),
+        format!("CSS.highlights.size in the page: {hl:?}"),
+    );
+    let ended = h.apply(Effect::FindEnd { tab: T1 });
+    h.spin(100);
+    let cleared = peek(&mut h);
+    r.check(
+        "after FindEnd the page's registry is empty again",
+        ended == Ok(None)
+            && cleared
+                .as_ref()
+                .is_ok_and(|c| c.ends_with("/0") || c.ends_with("/-1")),
+        format!("{ended:?} {cleared:?}"),
+    );
+}
+
+fn find_skips_hidden_and_script_text(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    h.open(T1, "/find-hidden", false);
+    let found = find_start(&mut h, T1, "needle");
+    r.check(
+        "4 matches: two lines, a visible child of a hidden one, an open shadow root",
+        found.as_ref().map(|s| s.total) == Ok(4),
+        format!("{found:?}"),
+    );
+    let sizes = h.eval(T1, "String(CSS.highlights.get('emblem-find').size)");
+    r.check(
+        "the same four are highlighted",
+        sizes.as_deref() == Ok("4"),
+        format!("{sizes:?}"),
+    );
+    for (query, want, what) in [
+        ("in a script", 0, "script text"),
+        ("in a noscript", 0, "noscript text"),
+        ("hidden box", 0, "display:none"),
+        ("invisible", 0, "visibility:hidden"),
+        ("a template", 0, "a template's content"),
+        ("hidden attribute", 0, "the hidden attribute"),
+        ("closed shadow", 0, "a closed shadow root"),
+        ("needle shown", 1, "a visible child of a hidden box"),
+        ("open shadow", 1, "an open shadow root"),
+        ("color: red", 0, "style text"),
+    ] {
+        let got = find_start(&mut h, T1, query);
+        r.check(
+            &format!("{what}: {want}"),
+            got.as_ref().map(|s| s.total) == Ok(want),
+            format!("{query:?} {got:?}"),
+        );
+    }
+}
+
+fn find_word_and_case_modes(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    h.open(T1, "/find-modes", false);
+    let total = |h: &mut H, query: &str, case: bool, word: bool| {
+        find(h, T1, query, case, word, FindStep::Start).map(|s| s.total)
+    };
+    // `cat Cat CAT concat cats cat's cat-like cat.`
+    for (query, case, word, want, what) in [
+        ("cat", false, false, 8, "case off, any part of a word"),
+        ("cat", true, false, 6, "case on"),
+        (
+            "cat",
+            false,
+            true,
+            5,
+            "whole words (cat's is one word, cat-like is two)",
+        ),
+        ("cat", true, true, 3, "case on and whole words"),
+        (
+            "brown fox",
+            false,
+            false,
+            1,
+            "white space collapses (a line break and spaces)",
+        ),
+        (
+            "foobar",
+            false,
+            false,
+            1,
+            "a match across an inline element",
+        ),
+        (
+            "obar b",
+            false,
+            false,
+            1,
+            "a match across an inline element and a space",
+        ),
+        (
+            "endstart",
+            false,
+            false,
+            0,
+            "no match across the end of a block",
+        ),
+        ("end start", false, false, 0, "no match across two blocks"),
+        (
+            "\u{fc}n\u{ef}",
+            false,
+            false,
+            1,
+            "Unicode case folds (\u{dc}n\u{ef})",
+        ),
+        ("\u{fc}n\u{ef}", true, false, 0, "Unicode case on"),
+        ("\u{c4}\u{d6}", true, false, 1, "Unicode case on, exact"),
+        (
+            "\u{e4}\u{f6}",
+            false,
+            false,
+            1,
+            "Unicode case folds (\u{c4}\u{d6})",
+        ),
+        ("stra\u{df}e", false, true, 1, "a whole word with a sharp s"),
+    ] {
+        let got = total(&mut h, query, case, word);
+        r.check(
+            &format!("{what}: {want}"),
+            got == Ok(want),
+            format!("{query:?} case {case} word {word}: {got:?}"),
+        );
+    }
+}
+
+fn find_caps_report_capped(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    h.open(T1, "/find-many?n=10500", false);
+    let many = find_start(&mut h, T1, "x");
+    r.check(
+        "10,500 matches: 10,000 counted, capped",
+        many.as_ref()
+            .is_ok_and(|s| s.total == 10_000 && s.capped && s.index >= 1),
+        format!("{many:?}"),
+    );
+    // Stepping on a capped page works and stays capped.
+    let next = find(&mut h, T1, "x", false, false, FindStep::Next);
+    r.check(
+        "Next on a capped page goes on",
+        next.as_ref()
+            .is_ok_and(|s| s.total == 10_000 && s.capped && s.index >= 1),
+        format!("{next:?}"),
+    );
+    h.open(T1, "/find-many?n=10000", false);
+    let exact = find_start(&mut h, T1, "x");
+    r.check(
+        "exactly 10,000 matches is not capped",
+        exact.as_ref().is_ok_and(|s| s.total == 10_000 && !s.capped),
+        format!("{exact:?}"),
+    );
+    // 210,000 text nodes and no match: the scan stops at its limit (or its time) and says so.
+    h.open(T1, "/find-nodes?n=210000", false);
+    let started = Instant::now();
+    let huge = find_start(&mut h, T1, "zzz");
+    let took = started.elapsed();
+    r.check(
+        "210,000 text nodes: capped, nothing found",
+        huge.as_ref().is_ok_and(|s| s.total == 0 && s.capped),
+        format!("{huge:?}"),
+    );
+    r.check(
+        "and the answer does not stall the page for long (under 3 s)",
+        took < Duration::from_secs(3),
+        format!("{} ms", took.as_millis()),
+    );
+}
+
+fn find_query_is_not_a_pattern(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    h.open(T1, "/find-literal", false);
+    // `a.*b aXXb a(b) [x] \d 1 $5.00 ^up+ x|y`
+    for (query, want) in [
+        ("a.*b", 1),
+        ("a.b", 0),
+        ("(", 1),
+        (")", 1),
+        ("[x]", 1),
+        ("[", 1),
+        ("\\d", 1),
+        ("\\", 1),
+        ("$5.00", 1),
+        ("^up+", 1),
+        ("x|y", 1),
+        (".*", 1),
+        ("+", 1),
+        ("?", 0),
+        ("(?:", 0),
+    ] {
+        let got = find_start(&mut h, T1, query);
+        r.check(
+            &format!("{query:?} is matched as text: {want}"),
+            got.as_ref().map(|s| s.total) == Ok(want),
+            format!("{got:?}"),
+        );
+    }
+}
+
+fn find_state_resets_on_navigation(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    h.open(T1, "/find.html", false);
+    let first = find_start(&mut h, T1, "needle");
+    r.check(
+        "a search on the first page",
+        first == status(1, 17, false),
+        format!("{first:?}"),
+    );
+    let url = h.url("/other-page");
+    let _nav = h.apply(Effect::Navigate { tab: T1, url });
+    let loaded = h.wait(5000, |e| *e == WebEvent::LoadFinished { tab: T1 });
+    r.check(
+        "the next page loads",
+        loaded.is_some(),
+        format!("{loaded:?}"),
+    );
+    let gone = h.eval(
+        T1,
+        "String(CSS.highlights.size) + ',' + typeof globalThis.__emblemFind",
+    );
+    r.check(
+        "a new page has no highlights and no stored search",
+        gone.as_deref() == Ok("0,undefined"),
+        format!("{gone:?}"),
+    );
+    // A Next with nothing stored is a new search (and finds nothing on this page).
+    let next = find(&mut h, T1, "needle", false, false, FindStep::Next);
+    r.check(
+        "and a Next there is a new search",
+        next == status(0, 0, false),
+        format!("{next:?}"),
+    );
+}
+
+/// An old WebKit has no `CSS.highlights` (and may have no `Intl.Segmenter`): the search still
+/// counts, scrolls and answers, only the colours are missing. Both are taken away from the
+/// isolated world here (its own `CSS` and `Intl`, which the page cannot see), so the script finds
+/// the way an old WebKit would.
+fn find_without_highlight_api_or_segmenter_still_works(
+    mtm: MainThreadMarker,
+    port: u16,
+    r: &mut Report,
+) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    h.open(T1, "/find.html", false);
+    let removed = h.eval(
+        T1,
+        "Object.defineProperty(CSS, 'highlights', { value: undefined, configurable: true }); \
+         Object.defineProperty(Intl, 'Segmenter', { value: undefined, configurable: true }); \
+         String(CSS.highlights) + ',' + String(Intl.Segmenter)",
+    );
+    r.check(
+        "the isolated world has neither the registry nor the segmenter now",
+        removed.as_deref() == Ok("undefined,undefined"),
+        format!("{removed:?}"),
+    );
+    let first = find_start(&mut h, T1, "needle");
+    r.check(
+        "it still counts: 1 of 17",
+        first == status(1, 17, false),
+        format!("{first:?}"),
+    );
+    let mut last = Ok(FindStatus::NONE);
+    for _ in 0..16 {
+        last = find(&mut h, T1, "needle", false, false, FindStep::Next);
+    }
+    let scrolled = h.eval(T1, "String(window.scrollY > 4000)");
+    r.check(
+        "it still steps and scrolls to the 17th",
+        last == status(17, 17, false) && scrolled.as_deref() == Ok("true"),
+        format!("{last:?} scrollY>4000: {scrolled:?}"),
+    );
+    // Whole words without the segmenter: no letter, digit or mark touches the match, so `cat's`
+    // counts (the segmenter would call it one word).
+    h.open(T1, "/find-modes", false);
+    let _gone = h.eval(
+        T1,
+        "Object.defineProperty(Intl, 'Segmenter', { value: undefined, configurable: true }); 1",
+    );
+    let words = find(&mut h, T1, "cat", false, true, FindStep::Start);
+    r.check(
+        "whole words by the fallback rule: 6 (cat's counts)",
+        words.as_ref().map(|s| s.total) == Ok(6),
+        format!("{words:?}"),
+    );
+}
+
+/// How many pixels of the PNG are close to the orange of the current match and to the yellow of
+/// the other matches (`find::HIGHLIGHT_CSS`).
+fn png_has_colors(png: &[u8]) -> (usize, usize) {
+    let Ok(img) = image::load_from_memory(png) else {
+        return (0, 0);
+    };
+    let rgba = img.to_rgba8();
+    let near = |p: &image::Rgba<u8>, c: [u8; 3]| (0..3).all(|i| p.0[i].abs_diff(c[i]) <= 24);
+    let (mut orange, mut yellow) = (0, 0);
+    for p in rgba.pixels() {
+        if near(p, [0xff, 0x9a, 0x1f]) {
+            orange += 1;
+        } else if near(p, [0xff, 0xe1, 0x4a]) {
+            yellow += 1;
+        }
+    }
+    (orange, yellow)
+}
+
+/// The colours: yellow for every match and orange for the current one, painted by the user style
+/// sheet (no `<style>` in the page). The page is snapshotted by the engine's own `Screenshot`.
+fn find_highlights_are_painted(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    h.open(T1, "/find.html", false);
+    let found = find(&mut h, T1, "needle", false, false, FindStep::Start);
+    r.check(
+        "a search",
+        found == status(1, 17, false),
+        format!("{found:?}"),
+    );
+    // The next frame paints the highlights.
+    h.spin(400);
+    let shot = h.apply(Effect::Screenshot {
+        tab: T1,
+        name: "find-painted.png".to_owned(),
+        reply: ReplyId(777),
+    });
+    let done = h.wait(
+        8000,
+        |e| matches!(e, WebEvent::ScreenshotDone { reply, .. } if *reply == ReplyId(777)),
+    );
+    let png = std::fs::read(h.dir.join("screenshots").join("find-painted.png")).unwrap_or_default();
+    r.check(
+        "a picture of the page",
+        shot == Ok(None) && matches!(done, Some(WebEvent::ScreenshotDone { ok: true, .. })),
+        format!("{shot:?} {done:?} {} bytes", png.len()),
+    );
+    let (orange, yellow) = png_has_colors(&png);
+    r.check(
+        "the current match is orange and the other matches are yellow",
+        orange > 0 && yellow > 0,
+        format!("{orange} orange pixels, {yellow} yellow pixels"),
     );
 }
 

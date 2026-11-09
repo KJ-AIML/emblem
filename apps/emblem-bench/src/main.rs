@@ -68,6 +68,8 @@ field.suggest
 field.submit
 page.text
 page.screenshot
+page.find
+page.findEnd
 ";
 
 /// `wait`'s timeout when none is given, in milliseconds.

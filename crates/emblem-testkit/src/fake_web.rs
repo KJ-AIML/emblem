@@ -282,6 +282,8 @@ impl WebEngine for FakeWeb {
             | Effect::FocusField
             | Effect::Eval { .. }
             | Effect::Screenshot { .. }
+            | Effect::Find { .. }
+            | Effect::FindEnd { .. }
             | Effect::KillContentForTest { .. }
             | Effect::ResizeWindowForTest { .. }
             | Effect::Timer { .. }
