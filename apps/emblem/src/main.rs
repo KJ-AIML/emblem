@@ -9,7 +9,7 @@
 //! 4. `Store::open`, then our pid in `<profile>/emblem.pid` (removed on a clean quit). Another
 //!    Emblem on this world holds the store's lock (`StoreError::Locked`): bring the process its
 //!    pid file names to the front (`activate_pid`) and exit 0. Any other failure exits 1;
-//! 5. settings, session, history, site icons and downloads; a part that cannot be read is logged
+//! 5. settings, session, history, site icons, downloads, bookmarks and hidden items; a part that cannot be read is logged
 //!    and starts
 //!    at its defaults. A session or settings the store failed to read (an error, not a record it set
 //!    aside) is read-only for the run: `AppHost` drops its records, so the stored one survives;
@@ -17,7 +17,8 @@
 //!    test world the extra Shield domains of `EMBLEM_TEST_SHIELD_EXTRA` (`cargo xtask bench`); the
 //!    network bridge (`net`, R2), whose answers join WebKit's events in one queue;
 //! 7. the `Engine`, over `cmds::all()` and the system clock;
-//! 8. `shield.install`, then 9. `session.restore` (one blank tab when there is no session);
+//! 8. `shield.install` and `curtain.sync` (what the person hid, told to the web engine before any
+//!    page loads), then 9. `session.restore` (one blank tab when there is no session);
 //! 10. the menus and keys; 11. the memory-pressure source; 12. `tabs.tick` every 30 s;
 //! 13. the script socket, in a test world or when `settings.script_socket` is on (R9, `script`);
 //!
@@ -130,11 +131,12 @@ fn start(world: &World, profile: Profile, cx: &mut App) -> Result<(), String> {
         downloads,
         bookmarks,
         bookmarks_outcome,
+        curtain,
         read_only,
     } = profile;
 
     // Read before the settings move into the state.
-    let startup_notice = ui::notice::startup(&read_only, bookmarks_outcome);
+    let startup_notice = ui::notice::startup_with_curtain(&read_only, bookmarks_outcome, &curtain);
     let announced = ui::notice::announced(&read_only);
     let script_on = script::allowed(world, settings.script_socket);
     let profile_dir = dir.clone();
@@ -173,6 +175,7 @@ fn start(world: &World, profile: Profile, cx: &mut App) -> Result<(), String> {
         icons,
         downloads,
         bookmarks,
+        curtain: curtain.curtain,
         world_is_test: world.is_test(),
         kill_for_test: caps.kill_for_test,
         shield_test_extra: test_shield_extra(world),
@@ -191,9 +194,11 @@ fn start(world: &World, profile: Profile, cx: &mut App) -> Result<(), String> {
         app::with_browser(&browser, cx, |b, cx| b.show_notice(notice, cx));
     }
 
-    // 8, 9.
+    // 8, 9. The hidden items go to the web engine before the first page loads (`curtain.sync`), so
+    // a restored page is hidden at its first paint.
     app::with_browser(&browser, cx, |b, cx| {
         b.internal("shield.install", json!({}), cx);
+        b.internal("curtain.sync", json!({}), cx);
         let restored = b.internal(
             "session.restore",
             wiring::restore_params(session.as_ref()),

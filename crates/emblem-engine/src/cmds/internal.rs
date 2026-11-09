@@ -1,4 +1,4 @@
-//! The internal pages (`emblem://history`, `bookmarks`, `downloads`, `settings`, `reader`): tabs
+//! The internal pages (`emblem://history`, `bookmarks`, `downloads`, `settings`, `hidden`, `reader`): tabs
 //! the window draws itself, with `Life::Internal` and never a web view (R1).
 //!
 //! - `page.open {page}`, UI only: the page's tab, selected, or a new one after the selected tab.
@@ -37,6 +37,7 @@ pub(crate) enum PageName {
     Bookmarks,
     Downloads,
     Settings,
+    Hidden,
 }
 
 impl From<PageName> for InternalPage {
@@ -46,6 +47,7 @@ impl From<PageName> for InternalPage {
             PageName::Bookmarks => InternalPage::Bookmarks,
             PageName::Downloads => InternalPage::Downloads,
             PageName::Settings => InternalPage::Settings,
+            PageName::Hidden => InternalPage::Hidden,
         }
     }
 }

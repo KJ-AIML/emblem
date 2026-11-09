@@ -190,6 +190,11 @@ impl WindowView {
                 trampoline::guard(|| match e {
                     BrowserEvent::FocusField => this.focus_field(window, cx),
                     BrowserEvent::FocusFind => this.focus_find(window, cx),
+                    // A pick began: Esc must reach the page's picker.
+                    BrowserEvent::FocusPage => {
+                        this.leave_field(cx);
+                        this.focus_page(window, cx);
+                    }
                     BrowserEvent::ResizeWindow { width, height } => {
                         let to = size(px(f32_of(*width)), px(f32_of(*height)));
                         window.resize(to);

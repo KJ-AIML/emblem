@@ -27,12 +27,14 @@ use crate::download::Downloads;
 use crate::popup::Popups;
 
 /// What every view's delegate shares with the engine: the event sink, the pending views, where
-/// dialog handlers wait, and the downloads (the last three weakly: the engine owns them).
+/// dialog handlers wait, the downloads and what to hide (the last four weakly: the engine owns them).
 pub(crate) struct Links {
     pub(crate) events: crate::Events,
     pub(crate) popups: Weak<Popups>,
     pub(crate) desk: Weak<Desk>,
     pub(crate) downloads: Weak<Downloads>,
+    /// What to hide (`curtain`).
+    pub(crate) curtain: Weak<crate::curtain::Curtain>,
 }
 
 pub(crate) struct View {

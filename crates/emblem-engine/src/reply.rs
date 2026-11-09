@@ -52,6 +52,13 @@ pub enum Wait {
     /// answer is that command's (`select`: the reader tab takes the selection, as it does when
     /// the window asked). So the page's HTML never reaches the host.
     Reader { tab: TabId, navs: u32, select: bool },
+    /// An element pick in `tab`'s page (`curtain.pick`, the Curtain): the reply is the pick's token.
+    /// It is answered by what the page reports (`WebEvent::Picked`, `WebEvent::PickEnded`, run
+    /// through the internal command `curtain.finish`, whose answer is the reply's), by the timeout
+    /// (`WebEvent::TimerFired` on the same reply), or when the pick ends otherwise (a second
+    /// ⇧⌘H: `cancelled`; the page navigating, the tab closing, its page crashing or its view
+    /// going: an error).
+    Pick(TabId),
     /// `WebEvent::TimerFired` carrying the reply's id, after the `Effect::Timer` delay.
     Timer,
 }

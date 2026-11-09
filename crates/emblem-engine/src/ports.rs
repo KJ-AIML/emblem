@@ -30,6 +30,20 @@ pub struct Capabilities {
     pub kill_for_test: bool,
 }
 
+/// Why an element pick ended without a choice (`WebEvent::PickEnded`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum PickEnd {
+    /// The person pressed Esc.
+    Cancelled,
+    /// The person clicked an element that has no selector Emblem can use that matches that element
+    /// and nothing else (the picker never answers with a broad one).
+    NoSelector,
+    /// The picker could not start in the page, or its answer was not one the web engine could
+    /// take (too long, not the right shape).
+    Failed,
+}
+
 /// The web engine refused or failed an effect. Its code is always `ErrorCode::WebEngine`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebError {
@@ -211,6 +225,25 @@ pub enum WebEvent {
     /// was written, which is never overwritten), or a pause that left no resume data.
     /// `resumable`: the web engine kept resume data (memory only), so `download.resume` can go on.
     DownloadFailed { id: DownloadId, resumable: bool },
+    /// The person clicked an element while the picker of the pick `token` ran in `tab`'s page
+    /// (`Effect::StartPick`): the selector that names it (the page checked it names that element
+    /// alone) and a label, both text from the page. The web engine has length-checked both before
+    /// copying them; the engine checks the selector against the grammar again
+    /// (`curtain::validate_selector`) and the pick against the page it began on. The picker is
+    /// gone from the page by then.
+    Picked {
+        tab: TabId,
+        token: ReplyId,
+        selector: String,
+        label: String,
+    },
+    /// The pick `token` ended in `tab`'s page with no choice (`PickEnd`). The picker is gone from
+    /// the page by then.
+    PickEnded {
+        tab: TabId,
+        token: ReplyId,
+        why: PickEnd,
+    },
 }
 
 #[cfg(test)]
@@ -314,6 +347,17 @@ mod tests {
             WebEvent::DownloadFailed {
                 id: DownloadId(3),
                 resumable: true,
+            },
+            WebEvent::Picked {
+                tab: TabId(1),
+                token: ReplyId(9),
+                selector: "#ad".to_owned(),
+                label: "div Ad".to_owned(),
+            },
+            WebEvent::PickEnded {
+                tab: TabId(1),
+                token: ReplyId(9),
+                why: PickEnd::NoSelector,
             },
         ]
     }
@@ -421,6 +465,42 @@ mod tests {
         for bad in [
             json!({ "type": "iconFetched", "key": "https://example.com", "png": null }),
             json!({ "type": "iconFetched", "key": "https://example.com:443", "png": "R0lGODlh" }),
+        ] {
+            assert!(
+                serde_json::from_value::<WebEvent>(bad.clone()).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn pick_events_have_a_tagged_camel_case_wire_form() {
+        let e = WebEvent::PickEnded {
+            tab: TabId(2),
+            token: ReplyId(5),
+            why: PickEnd::Cancelled,
+        };
+        assert_eq!(
+            serde_json::to_value(e).unwrap(),
+            json!({ "type": "pickEnded", "tab": 2, "token": 5, "why": "cancelled" })
+        );
+        let picked: WebEvent = serde_json::from_value(json!({
+            "type": "picked", "tab": 2, "token": 5, "selector": "#a", "label": "div A"
+        }))
+        .unwrap();
+        assert_eq!(
+            picked,
+            WebEvent::Picked {
+                tab: TabId(2),
+                token: ReplyId(5),
+                selector: "#a".to_owned(),
+                label: "div A".to_owned()
+            }
+        );
+        for bad in [
+            json!({ "type": "picked", "tab": 2, "token": 5, "selector": "#a" }),
+            json!({ "type": "pickEnded", "tab": 2, "token": 5, "why": "bored" }),
+            json!({ "type": "pickEnded", "tab": 2, "token": 5, "why": "cancelled", "x": 1 }),
         ] {
             assert!(
                 serde_json::from_value::<WebEvent>(bad.clone()).is_err(),

@@ -2,7 +2,7 @@
 //! is `Life::Internal`. No web view is involved: the engine never makes one for these tabs.
 //!
 //! The downloads page (`downloads`), the history page (`history`), the bookmarks page
-//! (`bookmarks`) and the settings page (`settings`) are their own. The reader is not one of them:
+//! (`bookmarks`), the settings page (`settings`) and the hidden-items page (`hidden`) are their own. The reader is not one of them:
 //! it is a web view of static HTML (`emblem-web-wk`'s reading view), a tab with a view like any
 //! other, so the slot hosts it as it does a page (`InternalPage::is_drawn`).
 //! `view_for` picks the view of a page, `selected_page` the view the slot draws for the selected
@@ -10,6 +10,7 @@
 
 pub mod bookmarks;
 pub mod downloads;
+pub mod hidden;
 pub mod history;
 pub mod settings;
 
@@ -36,6 +37,7 @@ pub fn view_for(page: InternalPage) -> Option<PageView> {
         InternalPage::Bookmarks => bookmarks::EMPTY,
         InternalPage::Downloads => downloads::EMPTY,
         InternalPage::Settings => settings::EMPTY,
+        InternalPage::Hidden => hidden::EMPTY,
         InternalPage::Reader { .. } => return None,
     };
     Some(PageView {
@@ -64,9 +66,9 @@ pub fn selected_page(strip: &Strip) -> Option<PageView> {
     )
 }
 
-/// The element the slot draws for the selected tab: the downloads page, the history page, the
-/// bookmarks page and the settings page (the window's own views of them, which keep their
-/// search), another page's view, or `None` for a web page.
+/// The element the slot draws for the selected tab: the downloads page, the hidden-items page, the
+/// history page, the bookmarks page and the settings page (the window's own views of them, which
+/// keep their search), another page's view, or `None` for a web page.
 pub fn slot_page(
     state: &BrowserState,
     theme: Theme,
@@ -78,6 +80,9 @@ pub fn slot_page(
     let view = selected_page(&state.strip)?;
     if view.title == InternalPage::Downloads.title() {
         return Some(downloads::page(state, theme, browser));
+    }
+    if view.title == InternalPage::Hidden.title() {
+        return Some(hidden::page(state, theme, browser));
     }
     if view.title == InternalPage::History.title() {
         return Some(history.clone().into_any_element());
@@ -124,11 +129,12 @@ mod tests {
     use emblem_domain::{InternalPage, Life, Strip, Tab};
     use emblem_primitives::{Millis, SiteUrl, SurfaceId, TabId};
 
-    const PAGES: [InternalPage; 4] = [
+    const PAGES: [InternalPage; 5] = [
         InternalPage::History,
         InternalPage::Bookmarks,
         InternalPage::Downloads,
         InternalPage::Settings,
+        InternalPage::Hidden,
     ];
 
     #[test]

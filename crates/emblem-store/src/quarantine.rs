@@ -41,6 +41,37 @@ pub(crate) fn repaired_key(at: Millis) -> String {
     format!("bookmarks.repaired-{at}", at = at.0)
 }
 
+/// The quarantine key for a Curtain row that could not be used (not a host, over
+/// `curtain::MAX_ROW_BYTES`, not the right JSON), set aside alone at `at`: `curtain.unreadable-1234`.
+pub(crate) fn curtain_unreadable_key(at: Millis) -> String {
+    format!("curtain.unreadable-{}", at.0)
+}
+
+/// The quarantine key for a Curtain row that read after mending (a copy of what was on disk, kept
+/// at `at`): `curtain.repaired-1234`.
+pub(crate) fn curtain_repaired_key(at: Millis) -> String {
+    format!("curtain.repaired-{}", at.0)
+}
+
+/// The quarantine key for the Curtain rows past `curtain::MAX_HOSTS`, left out at `at`:
+/// `curtain.overflow-1234`.
+pub(crate) fn curtain_overflow_key(at: Millis) -> String {
+    format!("curtain.overflow-{}", at.0)
+}
+
+/// Keeps `bytes` in the quarantine table under `base` (with a counter when the name is taken),
+/// inside `txn`: a copy of a row that was mended and rewritten.
+pub(crate) fn keep_copy(
+    txn: &WriteTransaction,
+    base: &str,
+    bytes: &[u8],
+) -> Result<(), StoreError> {
+    let mut quarantine = txn.open_table(tables::QUARANTINE).map_err(redb_err)?;
+    let name = free_name(&quarantine, base)?;
+    quarantine.insert(name.as_str(), bytes).map_err(redb_err)?;
+    Ok(())
+}
+
 /// The quarantine key for a download row over `MAX_DOWNLOAD_ROW_BYTES` set aside at `at`:
 /// `download.oversized-1234`.
 pub(crate) fn oversized_download_key(at: Millis) -> String {

@@ -156,6 +156,8 @@ struct Pending {
     icons: BTreeMap<String, Persisted<Record>>,
     /// The latest record of each download, by its id.
     downloads: BTreeMap<emblem_primitives::DownloadId, Persisted<Record>>,
+    /// The latest row of each host of the Curtain.
+    curtain: BTreeMap<String, Persisted<Record>>,
 }
 
 impl Pending {
@@ -177,6 +179,10 @@ impl Pending {
             Record::Download { id, .. } => {
                 let id = *id;
                 self.downloads.insert(id, record);
+            }
+            Record::CurtainHost { host, .. } => {
+                let host = host.clone();
+                self.curtain.insert(host, record);
             }
             // `WriterHandle::submit` sends a clear as `WriterMsg::ClearHistory`, never as a
             // record to wait in a window: it is done in order, at once (`Core::clear`).
@@ -208,6 +214,7 @@ impl Pending {
             .chain(self.visits.values())
             .chain(self.icons.values())
             .chain(self.downloads.values())
+            .chain(self.curtain.values())
     }
 
     fn is_empty(&self) -> bool {
@@ -217,6 +224,7 @@ impl Pending {
             && self.visits.is_empty()
             && self.icons.is_empty()
             && self.downloads.is_empty()
+            && self.curtain.is_empty()
     }
 
     fn clear(&mut self) {

@@ -201,7 +201,7 @@ impl SessionDoc {
 }
 
 /// Does a session keep a tab at `url`? Every web page and blank tab, and the internal pages
-/// that stand on their own (`emblem://history`, `bookmarks`, `downloads`, `settings`). Not a
+/// that stand on their own (`emblem://history`, `bookmarks`, `downloads`, `settings`, `hidden`). Not a
 /// reader (`emblem://reader?tab=N`), which names a tab by an id that a restart does not keep, nor
 /// an `emblem:` URL that is no page at all.
 fn keeps(url: Option<&SiteUrl>) -> bool {
@@ -213,6 +213,7 @@ fn keeps(url: Option<&SiteUrl>) -> bool {
                     | InternalPage::Bookmarks
                     | InternalPage::Downloads
                     | InternalPage::Settings
+                    | InternalPage::Hidden
             )
         ),
         _ => true,
@@ -412,6 +413,7 @@ mod tests {
         let mut history = with_url(tab(2, Life::Internal, 0), "emblem://history");
         history.title = "History".to_owned();
         let settings = with_url(tab(3, Life::Internal, 0), "emblem://settings");
+        let hidden = with_url(tab(5, Life::Internal, 0), "emblem://hidden");
         // A reader names a tab by its id, which a restart does not keep: it is left out. (It is a
         // web-view tab, not an internal page: it has a view while it is open.)
         let reader = with_url(tab(4, Life::Background, 0), "emblem://reader?tab=1");
@@ -421,6 +423,7 @@ mod tests {
                 history,
                 settings,
                 reader,
+                hidden,
             ],
             Some(2),
         );
@@ -432,6 +435,7 @@ mod tests {
                 some("https://one.example/"),
                 some("emblem://history"),
                 some("emblem://settings"),
+                some("emblem://hidden"),
             ]
         );
         assert_eq!(doc.selected, Some(1));
@@ -445,7 +449,7 @@ mod tests {
         let lives: Vec<Life> = restored.tabs.iter().map(|t| t.life).collect();
         assert_eq!(
             lives,
-            [Life::Record, Life::Internal, Life::Internal],
+            [Life::Record, Life::Internal, Life::Internal, Life::Internal],
             "an emblem:// tab comes back as Internal"
         );
         assert!(restored.tabs.iter().all(|t| t.surface.is_none()));

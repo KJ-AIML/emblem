@@ -2,8 +2,8 @@
 //!
 //! `SiteUrl::parse` takes an `emblem:` URL only with one of the pages' hosts. This module reads
 //! which page a URL is (`InternalPage::from_url`) and writes a page's URL (`InternalPage::url`).
-//! A tab whose URL is one of the four pages (`is_drawn`) has `Life::Internal`: it never gets a web
-//! view, and the lifecycle never wakes it or puts it to sleep (R1). The fifth, the reader, is the
+//! A tab whose URL is one of the five pages (`is_drawn`) has `Life::Internal`: it never gets a web
+//! view, and the lifecycle never wakes it or puts it to sleep (R1). The sixth, the reader, is the
 //! exception: it is a web view of static HTML (`reader`), a tab with a view like any other.
 
 use emblem_primitives::{SiteUrl, TabId};
@@ -21,7 +21,9 @@ pub enum InternalPage {
     Downloads,
     /// `emblem://settings`
     Settings,
-    /// `emblem://reader?tab=N`: the reading view of tab `N`. Unlike the four pages above it is
+    /// `emblem://hidden`: what the person hid on sites (the Curtain), with a way to bring it back.
+    Hidden,
+    /// `emblem://reader?tab=N`: the reading view of tab `N`. Unlike the five pages above it is
     /// not drawn by the window: it is a web view of static HTML (JavaScript off, a data store of
     /// its own), a tab with a view like any other. Tab ids belong to one run, so a session does
     /// not keep it.
@@ -30,7 +32,7 @@ pub enum InternalPage {
 
 impl InternalPage {
     /// The page `url` is, if it is one: `emblem://<host>` with an empty path (or `/`) for the
-    /// four pages, whatever the query; `emblem://reader?tab=N` with `N` a tab id for the reader.
+    /// five pages, whatever the query; `emblem://reader?tab=N` with `N` a tab id for the reader.
     /// `None` for anything else: a web page, a sub-path, a reader without its tab.
     pub fn from_url(url: &SiteUrl) -> Option<InternalPage> {
         if !url.is_internal() {
@@ -45,6 +47,7 @@ impl InternalPage {
             "bookmarks" => Some(InternalPage::Bookmarks),
             "downloads" => Some(InternalPage::Downloads),
             "settings" => Some(InternalPage::Settings),
+            "hidden" => Some(InternalPage::Hidden),
             "reader" => query
                 .split('&')
                 .find_map(|pair| pair.strip_prefix("tab="))
@@ -80,6 +83,7 @@ impl InternalPage {
             InternalPage::Bookmarks => "bookmarks",
             InternalPage::Downloads => "downloads",
             InternalPage::Settings => "settings",
+            InternalPage::Hidden => "hidden",
             InternalPage::Reader { .. } => "reader",
         }
     }
@@ -91,6 +95,7 @@ impl InternalPage {
             InternalPage::Bookmarks => "Bookmarks",
             InternalPage::Downloads => "Downloads",
             InternalPage::Settings => "Settings",
+            InternalPage::Hidden => "Hidden",
             InternalPage::Reader { .. } => "Reader",
         }
     }
@@ -105,11 +110,12 @@ mod tests {
         SiteUrl::parse(s).unwrap()
     }
 
-    const PAGES: [InternalPage; 5] = [
+    const PAGES: [InternalPage; 6] = [
         InternalPage::History,
         InternalPage::Bookmarks,
         InternalPage::Downloads,
         InternalPage::Settings,
+        InternalPage::Hidden,
         InternalPage::Reader { tab: TabId(7) },
     ];
 
@@ -126,6 +132,7 @@ mod tests {
                 "emblem://bookmarks",
                 "emblem://downloads",
                 "emblem://settings",
+                "emblem://hidden",
                 "emblem://reader?tab=7",
             ]
         );
@@ -146,6 +153,10 @@ mod tests {
             InternalPage::from_url(&url("EMBLEM://Settings")),
             Some(InternalPage::Settings)
         );
+        assert_eq!(
+            InternalPage::from_url(&url("emblem://hidden/")),
+            Some(InternalPage::Hidden)
+        );
         for s in [
             // The reader needs the tab it reads.
             "emblem://reader",
@@ -165,9 +176,9 @@ mod tests {
 
     #[test]
     fn only_the_reader_is_not_drawn_by_the_window() {
-        // The reader is a web view showing static HTML; the four pages are the window's own.
+        // The reader is a web view showing static HTML; the five pages are the window's own.
         let drawn: Vec<bool> = PAGES.iter().map(|p| p.is_drawn()).collect();
-        assert_eq!(drawn, [true, true, true, true, false]);
+        assert_eq!(drawn, [true, true, true, true, true, false]);
     }
 
     #[test]
@@ -175,7 +186,14 @@ mod tests {
         let titles: Vec<&str> = PAGES.iter().map(|p| p.title()).collect();
         assert_eq!(
             titles,
-            ["History", "Bookmarks", "Downloads", "Settings", "Reader"]
+            [
+                "History",
+                "Bookmarks",
+                "Downloads",
+                "Settings",
+                "Hidden",
+                "Reader"
+            ]
         );
     }
 }

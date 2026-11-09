@@ -4,7 +4,7 @@
 //!
 //! - `Store` opens one profile's file (`<profile folder>/emblem.redb`) and reads it back:
 //!   `load_session`, `load_history`, `load_settings`, `load_icons`, `load_downloads`,
-//!   `load_bookmarks`; the history, icon and download loads also prune their tables to what they
+//!   `load_bookmarks`, `load_curtain`; the history, icon and download loads also prune their tables to what they
 //!   give back. A second open of the same folder is
 //!   `StoreError::Locked` (redb's file lock).
 //! - `Persisted<Record>` is the only thing the store writes, and `Persisted::from_event` is the
@@ -18,6 +18,7 @@
 //!
 //! Layer rules: ADR-001 "Crate tree"; checked by `cargo xtask verify` (layers).
 
+mod curtain;
 mod persisted;
 mod quarantine;
 mod tables;
@@ -35,6 +36,7 @@ use emblem_domain::{BookmarkTree, DownloadEntry, History, IconKey, Png, SessionD
 use emblem_primitives::{Clock, DownloadId, Millis, World};
 use redb::{Database, ReadableDatabase, ReadableTable};
 
+pub use curtain::CurtainLoad;
 pub use persisted::{Persisted, Record};
 use tx::IconRow;
 pub use tx::ProfileTx;

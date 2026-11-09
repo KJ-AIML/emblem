@@ -31,6 +31,12 @@
 //!   engine opens or closes the reader tab by itself; what is left for the window is the notice
 //!   "Reading mode is not available on this page" when the page cannot be read. No timer of its
 //!   own: the engine's 5 s timeout bounds the wait;
+//! - hide anything (⇧⌘H, `curtain.pick`): the command is `Pending` for as long as the person is
+//!   choosing (the engine's 60 s timeout, Esc, a second ⇧⌘H, the page moving on all end it), so `ui`
+//!   keeps its reply (`pick_wait`), puts "Click what you want to hide. Esc cancels." in the notice
+//!   bar, gives the page the keyboard (`BrowserEvent::FocusPage`), and takes the answer out of the
+//!   host after each call (`reap_pick`): the notice goes down, or says "Hidden" or why it could not
+//!   hide that. No timer of its own;
 //! - notifies its observers, so the window redraws from `engine.snapshot()`.
 //!
 //! WebKit's events reach the engine through a queue: the sink given to `WkEngine` only pushes
@@ -73,6 +79,9 @@ use crate::wiring::{AppHost, RecordKind, Web, log};
 /// The command ⇧⌘R runs: pending while the page is asked for its HTML (`Browser::reap_reader`).
 const READER_TOGGLE: &str = "reader.toggle";
 
+/// The command ⇧⌘H runs: pending while the person chooses an element (`Browser::reap_pick`).
+const CURTAIN_PICK: &str = "curtain.pick";
+
 /// What the window hears from the browser.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BrowserEvent {
@@ -80,6 +89,8 @@ pub enum BrowserEvent {
     FocusField,
     /// ⌘F opened the find bar (or it was open): put the keyboard in its field.
     FocusFind,
+    /// ⇧⌘H started a pick: the page takes the keyboard, so Esc reaches its picker.
+    FocusPage,
     /// `Effect::ResizeWindowForTest` (test worlds): resize the window to this many points.
     ResizeWindow { width: u32, height: u32 },
 }
@@ -114,6 +125,9 @@ pub struct Browser {
     find_timer: Option<Task<()>>,
     /// The reply of the `reader.toggle` that is out, until its answer is taken (`reap_reader`).
     reader_wait: Option<ReplyId>,
+    /// The reply of the `curtain.pick` that is out (the pick the person is making), until its answer
+    /// is taken (`reap_pick`).
+    pick_wait: Option<ReplyId>,
 }
 
 impl EventEmitter<BrowserEvent> for Browser {}
@@ -161,6 +175,7 @@ impl Browser {
             find: FindModel::default(),
             find_timer: None,
             reader_wait: None,
+            pick_wait: None,
         }
     }
 
@@ -432,6 +447,13 @@ impl Browser {
                     self.reader_wait = Some(reply);
                     self.reap_reader(cx);
                 }
+                if id == CURTAIN_PICK {
+                    // The person is choosing: say how, and give the page the keyboard for Esc.
+                    self.pick_wait = Some(reply);
+                    self.show_notice(notice::picking(), cx);
+                    cx.emit(BrowserEvent::FocusPage);
+                    self.reap_pick(cx);
+                }
                 return None;
             }
             Err(e) => Err(e),
@@ -499,6 +521,31 @@ impl Browser {
         }
     }
 
+    /// The answer of the `curtain.pick` that is out, if it has come: the picking notice goes down
+    /// (or is replaced by the pick's own: "Hidden", or why it could not hide that). Esc, the
+    /// timeout, a second ⇧⌘H and the page moving on say nothing.
+    fn reap_pick(&mut self, cx: &mut Context<Browser>) {
+        let Some(reply) = self.pick_wait else {
+            return;
+        };
+        let Some(answer) = self.host.take_reply(reply) else {
+            return;
+        };
+        self.pick_wait = None;
+        if let Err(e) = &answer {
+            log(&format!("{CURTAIN_PICK}: {e}"));
+        }
+        let picking = self
+            .board
+            .showing()
+            .is_some_and(|n| n.text == notice::PICKING);
+        match notice::for_result(CURTAIN_PICK, &answer) {
+            Some(next) => self.show_notice(next, cx),
+            None if picking => self.dismiss_notice(cx),
+            None => {}
+        }
+    }
+
     /// A web event (from WebKit, or a timer of ours) through `Engine::on_web_event`.
     pub fn web_event(&mut self, e: WebEvent, cx: &mut Context<Browser>) {
         if let Err(err) = self.engine.on_web_event(e, &mut self.web, &mut self.host) {
@@ -547,6 +594,7 @@ impl Browser {
         self.sync_find();
         self.reap_find();
         self.reap_reader(cx);
+        self.reap_pick(cx);
         cx.notify();
     }
 
@@ -966,6 +1014,9 @@ fn menus() -> Vec<Menu> {
             command("Reload Page", "tab.reload"),
             bound("Show Reader", READER_TOGGLE, "cmd-shift-r"),
             MenuItem::separator(),
+            bound("Hide Part of the Page\u{2026}", CURTAIN_PICK, "cmd-shift-h"),
+            bound("Show What I Hid", "curtain.list", "cmd-shift-u"),
+            MenuItem::separator(),
             command("Move Tabs to the Side or Top", "window.toggleTabsPosition"),
             MenuItem::separator(),
             bound("Show Downloads", "page.open", "cmd-shift-j"),
@@ -1159,6 +1210,38 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_view_menu_hides_and_shows_what_was_hidden_with_their_shortcuts() {
+        let mut found: Vec<(String, String)> = Vec::new();
+        for menu in menus() {
+            for item in menu.items {
+                if let MenuItem::Action { action, name, .. } = item
+                    && let Some(command) = action.as_any().downcast_ref::<RunCommand>()
+                    && command.id.starts_with("curtain.")
+                {
+                    found.push((name.to_string(), command.id.to_owned()));
+                }
+            }
+        }
+        assert_eq!(
+            found,
+            [
+                (
+                    "Hide Part of the Page\u{2026}".to_owned(),
+                    "curtain.pick".to_owned()
+                ),
+                ("Show What I Hid".to_owned(), "curtain.list".to_owned())
+            ]
+        );
+        // The keys are the keymap's: ⇧⌘H and ⇧⌘U.
+        let keys: Vec<&str> = keymap_commands(&Keymap::default())
+            .iter()
+            .filter(|(_, c)| c.id.starts_with("curtain."))
+            .map(|(a, _)| *a)
+            .collect();
+        assert_eq!(keys, ["cmd-shift-h", "cmd-shift-u"]);
     }
 
     #[test]

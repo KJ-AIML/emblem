@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::Persistence;
 use crate::bookmarks::BookmarkTree;
+use crate::curtain::{HiddenRule, PendingPick};
 use crate::dialogs::Dialog;
 use crate::downloads::{DownloadEntry, DownloadState};
 use crate::icons::{IconKey, Png};
@@ -214,6 +215,34 @@ pub enum Event {
         url: SiteUrl,
         html: String,
     },
+    /// The person hid something on `tab`'s page, whose host is `host` (the Curtain): `rule` joins
+    /// the rules of that host. Its persistence is the tab's: a normal tab's rule is the person's
+    /// own and is written (`Record::CurtainHost`, the whole row of the host); a private or bench
+    /// tab's stays in that tab's memory (`BrowserState::curtain_tabs`), is applied to its pages on
+    /// that host and goes with the tab, never written and never listed (R4).
+    HiddenAdded {
+        tab: TabId,
+        host: String,
+        rule: HiddenRule,
+    },
+    /// The person took the rule with `selector` off `host`'s list (`curtain.remove`). Written
+    /// (`Record::CurtainHost` again; the last rule of a host deletes its row). The list shows the
+    /// persisted rules only, so it belongs to no tab.
+    HiddenRemoved {
+        host: String,
+        selector: String,
+    },
+    /// An element pick began on `tab` (`curtain.pick`): `BrowserState::picks` keeps it until the
+    /// pick ends. Runtime only, so never written.
+    PickBegan {
+        tab: TabId,
+        pick: PendingPick,
+    },
+    /// The pick on `tab` ended (an answer, Esc, a timeout, a second ⇧⌘H). One that is not there
+    /// changes nothing. Runtime only.
+    PickEnded {
+        tab: TabId,
+    },
 }
 
 impl Event {
@@ -221,8 +250,8 @@ impl Event {
     /// the answer from that tab; `SettingsChanged`, `ShieldPaused`, `PopupSiteAllowed`,
     /// `HistoryRemoved` and `HistoryCleared` are `Always` (the last two belong to the person, not
     /// to a tab); `PressureChanged`, `TabCrashReloaded`, `TabLoading`, `TabLoadBegan`,
-    /// `PopupBlocked` and `PopupTaken`, `DialogQueued`, `DialogClosed`, `ReaderOpened` and
-    /// `CertBypassed` are
+    /// `PopupBlocked` and `PopupTaken`, `DialogQueued`, `DialogClosed`, `ReaderOpened`, `PickBegan`,
+    /// `PickEnded` and `CertBypassed` are
     /// `Never` (they belong to this run). An event about a tab the
     /// state does not know is `Never`, so a mistake can only lose a write, not leak a private
     /// tab.
@@ -243,7 +272,8 @@ impl Event {
             | Event::PopupSiteAllowed { .. }
             | Event::HistoryRemoved { .. }
             | Event::HistoryCleared { .. }
-            | Event::BookmarksChanged(_) => Persistence::Always,
+            | Event::BookmarksChanged(_)
+            | Event::HiddenRemoved { .. } => Persistence::Always,
             Event::PressureChanged(_)
             | Event::TabCrashReloaded(_)
             | Event::TabLoading { .. }
@@ -254,6 +284,8 @@ impl Event {
             | Event::CertBypassed { .. }
             | Event::DownloadSiteAllowed { .. }
             | Event::ReaderOpened { .. }
+            | Event::PickBegan { .. }
+            | Event::PickEnded { .. }
             | Event::TabLoadBegan { .. } => Persistence::Never,
             Event::TabClosed(id)
             | Event::TabSelected { id, .. }
@@ -266,6 +298,7 @@ impl Event {
             | Event::Visited { tab: id, .. }
             | Event::VisitTitled { tab: id, .. }
             | Event::IconStored { tab: id, .. }
+            | Event::HiddenAdded { tab: id, .. }
             | Event::DownloadStarted { tab: id, .. } => of_tab(id),
             Event::DownloadProgress { .. } => Persistence::Never,
             Event::DownloadChanged { id, .. } | Event::DownloadRemoved { id } => {
@@ -344,7 +377,59 @@ mod tests {
                 id: emblem_primitives::DownloadId(id.0),
                 entry: download_entry(),
             },
+            Event::HiddenAdded {
+                tab: id,
+                host: "example.com".to_owned(),
+                rule: crate::curtain::HiddenRule {
+                    selector: "#ad".to_owned(),
+                    label: "div Ad".to_owned(),
+                    at: Millis(5),
+                },
+            },
         ]
+    }
+
+    #[test]
+    fn curtain_events_are_written_by_the_tab_or_never() {
+        use crate::curtain::PendingPick;
+        let st = state();
+        // A removal is the person's own: the list shows persisted rules only, so there is no tab.
+        let removed = Event::HiddenRemoved {
+            host: "example.com".to_owned(),
+            selector: "#ad".to_owned(),
+        };
+        assert_eq!(removed.persistence(&st), Persistence::Always);
+        assert_eq!(
+            removed.persistence(&BrowserState::default()),
+            Persistence::Always
+        );
+        // A pick in progress is this run's only, whatever the tab.
+        for tab in [1, 2, 3, 99] {
+            let began = Event::PickBegan {
+                tab: TabId(tab),
+                pick: PendingPick {
+                    token: emblem_primitives::ReplyId(7),
+                    host: "example.com".to_owned(),
+                    navs: 0,
+                },
+            };
+            assert_eq!(began.persistence(&st), Persistence::Never, "{tab}");
+            let ended = Event::PickEnded { tab: TabId(tab) };
+            assert_eq!(ended.persistence(&st), Persistence::Never, "{tab}");
+        }
+        // A rule from a tab the state does not know is never written.
+        let unknown = about(99);
+        assert!(
+            unknown
+                .iter()
+                .all(|e| e.persistence(&st) == Persistence::Never)
+        );
+        let json = serde_json::to_string(&removed).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Event>(&json).unwrap(),
+            removed,
+            "{json}"
+        );
     }
 
     fn download_entry() -> DownloadEntry {

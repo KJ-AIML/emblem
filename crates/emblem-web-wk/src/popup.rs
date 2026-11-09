@@ -78,6 +78,8 @@ pub(crate) struct Popups {
     /// Where every view's dialog handlers wait (`dialog`).
     desk: Weak<Desk>,
     downloads: Weak<crate::download::Downloads>,
+    /// What to hide: a pending view gets the person's sheet of its page's host (`curtain`).
+    curtain: Weak<crate::curtain::Curtain>,
     last_surface: Cell<u64>,
     pending: RefCell<BTreeMap<SurfaceId, Pending>>,
     /// Pending surfaces whose page closed them, oldest first (see the module docs).
@@ -93,12 +95,14 @@ impl Popups {
         events: crate::Events,
         desk: Weak<Desk>,
         downloads: Weak<crate::download::Downloads>,
+        curtain: Weak<crate::curtain::Curtain>,
     ) -> Rc<Popups> {
         Rc::new_cyclic(|me| Popups {
             mtm,
             events,
             desk,
             downloads,
+            curtain,
             last_surface: Cell::new(0),
             pending: RefCell::new(BTreeMap::new()),
             closed: RefCell::new(Vec::new()),
@@ -143,6 +147,7 @@ impl Popups {
                 popups: self.weak(),
                 desk: self.desk.clone(),
                 downloads: self.downloads.clone(),
+                curtain: self.curtain.clone(),
             },
         );
         let web = view.web.clone();

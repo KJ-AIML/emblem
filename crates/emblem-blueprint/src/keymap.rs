@@ -109,6 +109,10 @@ impl Default for Keymap {
                 // Reading mode: shift-cmd-R opens the reader tab of the selected page, or closes
                 // the reader tab it is in.
                 key("reader.toggle", "cmd-shift-r"),
+                // Hide anything (the Curtain): shift-cmd-H picks an element of the page to hide for
+                // good on that site (again, or Esc, cancels); shift-cmd-U shows what was hidden.
+                key("curtain.pick", "cmd-shift-h"),
+                key("curtain.list", "cmd-shift-u"),
                 // The internal pages: each opens its page's tab, or selects it.
                 with("page.open", "cmd-y", r#"{"page":"history"}"#),
                 with("page.open", "cmd-shift-j", r#"{"page":"downloads"}"#),
@@ -235,9 +239,39 @@ mod tests {
     }
 
     #[test]
+    fn hide_anything_is_shift_cmd_h_and_shift_cmd_u() {
+        // ⇧⌘H picks, ⇧⌘U lists. Neither is bound to anything else, and neither is a window key
+        // (macOS's own ⌘H, Hide, is a different chord).
+        assert_eq!(accel("curtain.pick"), ["cmd-shift-h"]);
+        assert_eq!(accel("curtain.list"), ["cmd-shift-u"]);
+        for accelerator in ["cmd-shift-h", "cmd-shift-u"] {
+            let b = bound(accelerator);
+            assert_eq!(b.params, None, "{accelerator}");
+            assert!(
+                Keymap::default()
+                    .window_keys()
+                    .iter()
+                    .all(|k| k.accel != accelerator)
+            );
+            assert_eq!(
+                Keymap::default()
+                    .bindings()
+                    .iter()
+                    .filter(|b| b.accel == accelerator)
+                    .count(),
+                1
+            );
+        }
+        // Not ⌘H (Hide Emblem), ⌥⌘H (Hide Others) or ⌘U.
+        for taken in ["cmd-h", "cmd-alt-h", "cmd-u"] {
+            assert_eq!(Keymap::default().command_for(taken), None, "{taken}");
+        }
+    }
+
+    #[test]
     fn exactly_the_designed_bindings_exist() {
-        // Thirteen single bindings, the nine `tab.selectIndex` ones and the four pages.
-        assert_eq!(Keymap::default().bindings().len(), 13 + 9 + 4);
+        // Fifteen single bindings, the nine `tab.selectIndex` ones and the four pages.
+        assert_eq!(Keymap::default().bindings().len(), 15 + 9 + 4);
     }
 
     #[test]

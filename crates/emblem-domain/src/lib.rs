@@ -12,8 +12,9 @@
 //! that open tabs: the gesture window, the blocked list, links for other apps) and `dialogs`
 //! (dialogs held per tab, sign-ins, certificate warnings), `downloads`, and `bookmarks` (the tree
 //! of folders and links, the Bar behind the bookmarks bar, the Netscape file other browsers read),
-//! and `find` (the words of a find-on-page search: the query, its step, the page's answer), and
-//! `reader` (reading mode: the article of a page's HTML, and the page that shows it).
+//! and `find` (the words of a find-on-page search: the query, its step, the page's answer),
+//! `reader` (reading mode: the article of a page's HTML, and the page that shows it), and `curtain`
+//! (hide anything: the selector grammar, the rules per site, the sheet and the stored row).
 //!
 //! Layer rules: ADR-001 "Crate tree"; checked by `cargo xtask verify` (layers, purity).
 //! Pure crate: no IO, no wall clock, no threads, no tokio, no redb, no gpui, no objc2.
@@ -21,6 +22,7 @@
 pub mod address;
 pub mod bookmarks;
 pub mod clean_link;
+pub mod curtain;
 pub mod dialogs;
 pub mod downloads;
 pub mod events;

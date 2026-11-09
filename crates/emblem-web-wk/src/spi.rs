@@ -15,6 +15,16 @@
 //!   colours of its highlights (`::highlight(emblem-find)`) must not be a `<style>` in the page's
 //!   own DOM. Without it find still counts, scrolls and answers; the matches are not coloured
 //!   (`find`).
+//! - `-[_WKUserStyleSheet initWithSource:forWKWebView:forMainFrameOnly:includeMatchPatternStrings:
+//!   excludeMatchPatternStrings:baseURL:level:contentWorld:]` and `-[WKUserContentController
+//!   _removeUserStyleSheet:]`: a user style sheet **for one host**, added to and taken off one view's
+//!   controller (the Curtain, `curtain`). The match pattern (`*://host/*`) is what makes it safe to
+//!   share: a window a page opens shares its opener's controller, so a sheet without a pattern
+//!   would hide the opener's things in the pop-up's page and the other way round. The level is the
+//!   user's (`_WKUserStyleLevelUser`), so its `!important` beats a page's own `!important`
+//!   (measured: WindowServer test `hidden_beats_the_pages_own_important`). Without the three
+//!   selectors nothing is hidden by sheet and the Curtain says so (`curtain::Sheets`), and the
+//!   picker still runs.
 //! - `-[WKNavigationDelegate _webView:navigation:didSameDocumentNavigation:]`: not a call but a
 //!   private delegate method WebKit calls when it has one (`delegates.rs`). A same-document
 //!   navigation (a fragment, `pushState`) gets no `didFinishNavigation:`, so this is how a
@@ -24,10 +34,10 @@
 #![allow(unsafe_code)]
 
 use objc2::rc::{Allocated, Retained};
-use objc2::runtime::{AnyClass, AnyObject, NSObjectProtocol};
+use objc2::runtime::{AnyClass, AnyObject, Bool, NSObjectProtocol};
 use objc2::{ClassType, msg_send, sel};
-use objc2_foundation::NSString;
-use objc2_web_kit::{WKUserContentController, WKWebView};
+use objc2_foundation::{NSArray, NSString};
+use objc2_web_kit::{WKContentWorld, WKUserContentController, WKWebView};
 
 /// The content-process pid SPI's selector name.
 pub const CONTENT_PID: &str = "_webProcessIdentifier";
@@ -107,4 +117,89 @@ pub(crate) fn add_user_style_sheet(controller: &WKUserContentController, css: &s
         let () = msg_send![controller, _addUserStyleSheet: &*sheet];
     }
     true
+}
+
+/// The user's cascade level for a user style sheet (`_WKUserStyleLevelUser`): the person's own
+/// rules, which beat the page's even when both say `!important`.
+const STYLE_LEVEL_USER: isize = 0;
+
+/// Does this WebKit have what a per-host user style sheet needs (`host_sheet`, `remove_sheet`)?
+pub(crate) fn has_host_sheets() -> bool {
+    AnyClass::get(c"_WKUserStyleSheet").is_some_and(|class| {
+        class.responds_to(sel!(
+            initWithSource:forWKWebView:forMainFrameOnly:includeMatchPatternStrings:excludeMatchPatternStrings:baseURL:level:contentWorld:
+        ))
+    }) && WKUserContentController::class().responds_to(sel!(_addUserStyleSheet:))
+        && WKUserContentController::class().responds_to(sel!(_removeUserStyleSheet:))
+}
+
+/// The match pattern of the pages of `host`: any `http` or `https` page on exactly that host (any
+/// port, any path; `www.` is another host). `None` for a host that is not letters, digits, dots
+/// and hyphens (the Curtain keeps no other).
+pub(crate) fn host_pattern(host: &str) -> Option<String> {
+    emblem_domain::curtain::valid_host(host).then(|| format!("*://{host}/*"))
+}
+
+/// A user style sheet of `css` for the main frame of the pages of `host` (not yet on any
+/// controller). `None` when this WebKit lacks the SPI or WebKit refuses it.
+///
+/// **The web view argument of the initializer is nil, on purpose.** Measured on this WebKit
+/// (WindowServer tests `hidden_*`): a sheet made `forWKWebView: web` is on the controller but never
+/// applies to the pages of a view whose process was set up with it (added before the view's first
+/// load, or carried to a new content process by a navigation that swaps processes: the page is
+/// shown with the element), while one made with nil applies to every page that matches its pattern,
+/// early or late. The pattern, not the view, is what scopes it.
+pub(crate) fn host_sheet(
+    mtm: objc2::MainThreadMarker,
+    css: &str,
+    host: &str,
+) -> Option<Retained<AnyObject>> {
+    let class = AnyClass::get(c"_WKUserStyleSheet")?;
+    if !has_host_sheets() {
+        return None;
+    }
+    let pattern = NSString::from_str(&host_pattern(host)?);
+    let includes = NSArray::from_slice(&[&*pattern]);
+    let excludes: Retained<NSArray<NSString>> = NSArray::new();
+    let source = NSString::from_str(css);
+    // SAFETY: a live class method on the main thread.
+    let world = unsafe { WKContentWorld::pageWorld(mtm) };
+    // SAFETY: `alloc` on a class that exists, then the initializer it answers to (checked by
+    // `has_host_sheets`): an `NSString`, a nil `WKWebView`, a `BOOL`, two `NSArray`s of `NSString`, a
+    // nil base URL, an `NSInteger` level and a `WKContentWorld`; it returns the new object or nil.
+    unsafe {
+        let fresh: Allocated<AnyObject> = msg_send![class, alloc];
+        msg_send![
+            fresh,
+            initWithSource: &*source,
+            forWKWebView: std::ptr::null::<AnyObject>(),
+            forMainFrameOnly: Bool::YES,
+            includeMatchPatternStrings: &*includes,
+            excludeMatchPatternStrings: &*excludes,
+            baseURL: std::ptr::null::<AnyObject>(),
+            level: STYLE_LEVEL_USER,
+            contentWorld: &*world
+        ]
+    }
+}
+
+/// Adds `sheet` (from `host_sheet`) to `controller`.
+pub(crate) fn add_sheet(controller: &WKUserContentController, sheet: &AnyObject) {
+    // SAFETY: the controller answers the selector (`has_host_sheets` was true when the sheet was
+    // made); it takes the sheet object and returns nothing; main thread.
+    unsafe {
+        let () = msg_send![controller, _addUserStyleSheet: sheet];
+    }
+}
+
+/// Takes `sheet` off `controller` (one that is not on it is a no-op).
+pub(crate) fn remove_sheet(controller: &WKUserContentController, sheet: &AnyObject) {
+    if !controller.respondsToSelector(sel!(_removeUserStyleSheet:)) {
+        return;
+    }
+    // SAFETY: the controller answers the selector (checked just above); it takes the sheet object
+    // and returns nothing; main thread.
+    unsafe {
+        let () = msg_send![controller, _removeUserStyleSheet: sheet];
+    }
 }

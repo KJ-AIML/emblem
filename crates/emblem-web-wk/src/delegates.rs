@@ -10,6 +10,7 @@
 //! | `_webView:navigation:didSameDocumentNavigation:`   | `LoadFinished` for a load we started |
 //! | `webViewWebContentProcessDidTerminate:`            | `ContentCrashed`                     |
 //! | `webView:decidePolicyForNavigationAction:decisionHandler:` | allow; `shouldPerformDownload` (`<a download>`): `.download`; a ⌘- or middle click on a link: cancel, `Opened {surface: None}`; a scheme for another app: cancel, `ExternalScheme` |
+//! | (every main-frame navigation and its end)           | the Curtain's sheet for the page's host (`curtain`): put on at the policy decision of an allowed `http(s)` navigation, checked again at commit, at the end of a load and after a failed one |
 //! | `webView:decidePolicyForNavigationResponse:decisionHandler:` | a main-frame response the page cannot show, or `Content-Disposition: attachment`: `.download`; else allow |
 //! | `webView:navigation{Action,Response}:didBecomeDownload:` | the download is `download`'s (`DownloadStarted` when its file is chosen); a response's load ends there (`LoadFinished`, once) |
 //! | `webView:createWebViewWithConfiguration:…` (UI)    | with a gesture and room: a pending view (`popup`), `Opened {surface}`; else nil and `Opened {surface: None}`; a URL for another app: nil and `ExternalScheme` |
@@ -92,6 +93,7 @@ use objc2_web_kit::{
     WKUIDelegate, WKWebView, WKWebViewConfiguration, WKWindowFeatures,
 };
 
+use crate::curtain::{self, Answer, Curtain, Slot};
 use crate::dialog::{Desk, Handler, Once};
 use crate::gesture::Ledger;
 use crate::popup::Popups;
@@ -497,6 +499,9 @@ pub(crate) struct Ivars {
     reader: bool,
     /// What a reading view lets through (`Gate`).
     gate: RefCell<Gate>,
+    /// What the engine told us to hide (`curtain`), and the sheet this view has on its controller.
+    curtain: Weak<Curtain>,
+    slot: RefCell<Slot>,
 }
 
 define_class!(
@@ -518,14 +523,14 @@ define_class!(
         #[unsafe(method(webView:decidePolicyForNavigationAction:decisionHandler:))]
         fn decide_policy(
             &self,
-            _web: &WKWebView,
+            web: &WKWebView,
             action: &WKNavigationAction,
             handler: &block2::DynBlock<dyn Fn(WKNavigationActionPolicy)>,
         ) {
             // Copied first: whatever happens after, `Decide`'s drop answers WebKit once.
             let mut decide = Decide(Some(handler.copy()));
             wk::guard(|| {
-                let policy = self.policy(action);
+                let policy = self.policy(web, action);
                 decide.answer(policy);
             });
         }
@@ -585,11 +590,14 @@ define_class!(
         #[unsafe(method(webView:navigationResponse:didBecomeDownload:))]
         fn response_became_download(
             &self,
-            _web: &WKWebView,
+            web: &WKWebView,
             _response: &WKNavigationResponse,
             download: &WKDownload,
         ) {
             wk::guard(|| {
+                // The navigation that was heading elsewhere is a download: the page is still the
+                // one the view was on, with its own sheet.
+                self.curtain_settle(web);
                 // The person's own: a load the engine started (the address bar, a reload), or one
                 // after a gesture on the page: for a window a click opened, its first navigation
                 // (`opening_navigation`). A later script navigation of that window is not.
@@ -645,6 +653,10 @@ define_class!(
         #[unsafe(method(webView:didCommitNavigation:))]
         fn did_commit(&self, web: &WKWebView, _nav: Option<&WKNavigation>) {
             wk::guard(|| {
+                // The sheet of the page that is there now (the policy decision put it on before
+                // the page existed; this is the check, and the one for a load that had no policy
+                // decision of ours, a restored page).
+                self.curtain_settle(web);
                 // A new page: what the page before waited on is answered with a cancel, and no
                 // main-frame load is in flight any more.
                 self.answer_dialogs();
@@ -683,6 +695,7 @@ define_class!(
         #[unsafe(method(webView:didFinishNavigation:))]
         fn did_finish(&self, web: &WKWebView, nav: Option<&WKNavigation>) {
             wk::guard(|| {
+                self.curtain_settle(web);
                 self.title_of(web);
                 self.ended(nav, false);
                 if let (true, Some(tab)) = (self.ivars().icons, self.tab()) {
@@ -694,8 +707,13 @@ define_class!(
 
         // SAFETY: `- webView:didFailProvisionalNavigation:withError:`.
         #[unsafe(method(webView:didFailProvisionalNavigation:withError:))]
-        fn did_fail_provisional(&self, _web: &WKWebView, nav: Option<&WKNavigation>, error: &NSError) {
-            wk::guard(|| self.ended(nav, is_cancelled(error)));
+        fn did_fail_provisional(&self, web: &WKWebView, nav: Option<&WKNavigation>, error: &NSError) {
+            wk::guard(|| {
+                // The navigation never became a page: the view is still on the one it had, with
+                // its sheet (the policy decision may have put the destination's on).
+                self.curtain_settle(web);
+                self.ended(nav, is_cancelled(error));
+            });
         }
 
         // SAFETY: `- webView:didReceiveServerRedirectForProvisionalNavigation:`.
@@ -718,8 +736,11 @@ define_class!(
 
         // SAFETY: `- webView:didFailNavigation:withError:`.
         #[unsafe(method(webView:didFailNavigation:withError:))]
-        fn did_fail(&self, _web: &WKWebView, nav: Option<&WKNavigation>, error: &NSError) {
-            wk::guard(|| self.ended(nav, is_cancelled(error)));
+        fn did_fail(&self, web: &WKWebView, nav: Option<&WKNavigation>, error: &NSError) {
+            wk::guard(|| {
+                self.curtain_settle(web);
+                self.ended(nav, is_cancelled(error));
+            });
         }
 
         // SAFETY: `- webView:didReceiveAuthenticationChallenge:completionHandler:`.
@@ -925,6 +946,7 @@ impl Delegate {
             popups,
             desk,
             downloads,
+            curtain,
         } = links;
         let this = Self::alloc(mtm).set_ivars(Ivars {
             tab: Cell::new(tab),
@@ -948,6 +970,8 @@ impl Delegate {
             page: RefCell::new(None),
             reader,
             gate: RefCell::new(Gate::expecting_first()),
+            curtain,
+            slot: RefCell::new(Slot::default()),
         });
         // SAFETY: NSObject's `init` on a freshly allocated Delegate whose ivars are set.
         unsafe { msg_send![super(this), init] }
@@ -976,6 +1000,10 @@ impl Delegate {
     pub(crate) fn detach(&self, web: &WKWebView) {
         self.ivars().gone.set(true);
         self.answer_dialogs();
+        // Its sheet comes off the controller (a window's is its opener's too).
+        if let Ok(mut slot) = self.ivars().slot.try_borrow_mut() {
+            slot.clear(web);
+        }
         // SAFETY: `attach` added exactly this observer for this key path, once; the setters take
         // nil.
         unsafe {
@@ -1201,6 +1229,90 @@ impl Delegate {
         self.tab().unwrap_or(NO_TAB)
     }
 
+    // ---- the Curtain (`curtain`) ---------------------------------------------------------------
+
+    /// The view's page is on `host` (`None`: a page the Curtain keeps nothing for) or is going to
+    /// be: its controller gets the sheet for it. A reading view has none.
+    pub(crate) fn curtain_arm(&self, web: &WKWebView, host: Option<&str>) {
+        if self.ivars().reader {
+            return;
+        }
+        let Some(curtain) = self.ivars().curtain.upgrade() else {
+            return;
+        };
+        let tab = self.tab();
+        if let Ok(mut slot) = self.ivars().slot.try_borrow_mut() {
+            slot.arm(self.mtm(), web, &curtain, tab, host);
+        }
+    }
+
+    /// The view is on the page it shows now: the sheet for that page's host (the committed URL's).
+    pub(crate) fn curtain_settle(&self, web: &WKWebView) {
+        // SAFETY: a property read of a live view on the main thread.
+        let url = unsafe { web.URL() }.and_then(|u| u.absoluteString());
+        let host = url.and_then(|u| curtain::host_of_text(&u.to_string()));
+        self.curtain_arm(web, host.as_deref());
+    }
+
+    /// The sheet for the host the view is on, made again (the engine changed what to hide).
+    pub(crate) fn curtain_refresh(&self, web: &WKWebView) {
+        let host = self.curtain_host();
+        self.curtain_arm(web, host.as_deref());
+    }
+
+    /// The host the view's page is on, or is going to be on.
+    pub(crate) fn curtain_host(&self) -> Option<String> {
+        self.ivars()
+            .slot
+            .try_borrow()
+            .ok()
+            .and_then(|slot| slot.host().map(str::to_owned))
+    }
+
+    /// Does the view have a sheet on its controller now? For tests.
+    pub(crate) fn curtain_has_sheet(&self) -> bool {
+        self.ivars()
+            .slot
+            .try_borrow()
+            .is_ok_and(|slot| slot.has_sheet())
+    }
+
+    /// The picker's answer (`curtain::read_answer`): the event for the engine. A view that is not a
+    /// tab's (a pending window) has no pick. An answer that names no pick is dropped.
+    pub(crate) fn picked(
+        &self,
+        answer: Result<(emblem_primitives::ReplyId, Answer), Option<emblem_primitives::ReplyId>>,
+    ) {
+        let Some(tab) = self.tab() else {
+            return;
+        };
+        let event = match answer {
+            Ok((token, Answer::Picked { selector, label })) => WebEvent::Picked {
+                tab,
+                token,
+                selector,
+                label,
+            },
+            Ok((token, Answer::Cancelled)) => WebEvent::PickEnded {
+                tab,
+                token,
+                why: emblem_engine::PickEnd::Cancelled,
+            },
+            Ok((token, Answer::NoSelector)) => WebEvent::PickEnded {
+                tab,
+                token,
+                why: emblem_engine::PickEnd::NoSelector,
+            },
+            Err(Some(token)) => WebEvent::PickEnded {
+                tab,
+                token,
+                why: emblem_engine::PickEnd::Failed,
+            },
+            Err(None) => return,
+        };
+        self.send(event);
+    }
+
     /// The pending view became `tab`'s: what it held goes out under `tab`, in order.
     pub(crate) fn adopt(&self, tab: TabId) {
         self.ivars().tab.set(Some(tab));
@@ -1312,7 +1424,7 @@ impl Delegate {
     }
 
     /// The policy for a navigation (see the module docs).
-    fn policy(&self, action: &WKNavigationAction) -> WKNavigationActionPolicy {
+    fn policy(&self, web: &WKWebView, action: &WKNavigationAction) -> WKNavigationActionPolicy {
         // A reading view lets its first load in and nothing else (`Gate`), in any frame.
         if self.ivars().reader {
             let allowed = self
@@ -1355,6 +1467,13 @@ impl Delegate {
                 }
                 None => {
                     if is_main_frame(action) {
+                        // The page this navigation makes is on the destination's host: its sheet
+                        // goes on now, before the document exists, so what the person hid there
+                        // never paints. (Only for a web address: a `javascript:` or `about:` URL
+                        // is not a new page on another host.)
+                        if matches!(scheme.as_str(), "http" | "https") {
+                            self.curtain_arm(web, curtain::host_of_text(&text).as_deref());
+                        }
                         let server = SiteUrl::parse(&text).ok().as_ref().and_then(server_of);
                         if let Ok(mut loads) = self.ivars().loads.try_borrow_mut() {
                             // The navigation that starts from this decision follows a gesture

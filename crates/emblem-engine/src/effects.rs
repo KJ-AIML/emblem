@@ -219,4 +219,37 @@ pub enum Effect {
     RevealInFinder {
         path: String,
     },
+    /// What to hide on the pages of `host` (the Curtain): `css` is the whole sheet for it
+    /// (`curtain::css_of`, one `SEL{display:none!important}` per rule), or empty for nothing. It
+    /// replaces what the web engine had for that scope.
+    ///
+    /// `tab: None` is the person's own rules for the host: they apply to every tab, private ones
+    /// included, now (a live page takes the new sheet without a reload) and on every later page on
+    /// that host. `tab: Some(t)` is what a private or bench tab hid for itself (never written):
+    /// it applies to that tab's pages on `host` only, and an empty `css` forgets it (the tab
+    /// closed). A tab's sheet is the person's sheet and the tab's own together.
+    ///
+    /// The web engine puts the sheet of the host a tab is on (or is going to: its main-frame
+    /// navigation decides) on that tab's page before the page paints, and takes it off when the tab
+    /// goes to a host with no rules. A tab on a host with no rules carries nothing. The engine
+    /// sends one for each host with rules (`curtain.sync`) before the first page of a run loads.
+    SetHidden {
+        tab: Option<TabId>,
+        host: String,
+        css: String,
+    },
+    /// Start the element picker in `tab`'s page (`curtain.pick`): a script in the isolated world
+    /// outlines the element under the pointer and reports a click as `WebEvent::Picked` (or an Esc,
+    /// or an element it cannot name, as `WebEvent::PickEnded`), carrying `token`, which is the
+    /// pick's reply. It installs nothing else in the page and takes itself away when it ends. A
+    /// picker already there is replaced. `Err` when the tab has no view or the script cannot run.
+    StartPick {
+        tab: TabId,
+        token: ReplyId,
+    },
+    /// Take the picker out of `tab`'s page (the pick ended by a timeout or a second ⇧⌘H): its
+    /// overlay and listeners go. A page with none does nothing; no answer.
+    EndPick {
+        tab: TabId,
+    },
 }

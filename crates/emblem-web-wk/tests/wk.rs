@@ -37,7 +37,9 @@ use objc2_foundation::{
     NSArray, NSDate, NSDefaultRunLoopMode, NSPoint, NSProcessInfo, NSRect, NSRunLoop, NSSize,
     NSString, NSURL,
 };
-use objc2_web_kit::{WKContentRuleListStore, WKWebView};
+use objc2_web_kit::{
+    WKContentRuleListStore, WKContentWorld, WKUserScript, WKUserScriptInjectionTime, WKWebView,
+};
 
 const TESTS: &[&str] = &[
     "ua_contains_safari_token",
@@ -102,6 +104,20 @@ const TESTS: &[&str] = &[
     "reader_view_sleeps_without_a_nap_and_wakes_from_its_page",
     "reader_view_can_be_searched",
     "reader_page_script_stops_at_its_caps",
+    "hidden_before_first_paint",
+    "hidden_beats_the_pages_own_important",
+    "hidden_follows_the_host",
+    "hidden_follows_a_redirect",
+    "hidden_for_a_tab_is_its_own",
+    "hidden_in_a_popup_leaves_its_opener_alone",
+    "hidden_survives_sleep_and_wake",
+    "picker_returns_unique_in_grammar_selectors",
+    "picker_ignores_the_pages_synthetic_events_and_the_page_never_sees_the_click",
+    "picker_esc_cancels_and_leaves_nothing",
+    "picker_outlines_what_is_under_the_pointer",
+    "picker_is_taken_out_by_end_pick",
+    "page_cannot_post_to_curtain_handler",
+    "curtain_handler_checks_lengths",
 ];
 
 const WORLD: &str = "wk-test";
@@ -113,9 +129,14 @@ const T3: TabId = TabId(3);
 
 /// Serves every path with a small page. `/slow/…` answers after 2.5 s. The page's own script
 /// sets `window.x = 1` and writes `typeof window.x` (as the page sees it) into `data-x`.
+/// The port the page server listens on (the Curtain's redirect page sends a browser to
+/// `localhost` on it).
+static SERVER_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+
 fn serve() -> std::io::Result<u16> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let port = listener.local_addr()?.port();
+    SERVER_PORT.store(port, std::sync::atomic::Ordering::Relaxed);
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             std::thread::spawn(move || answer(stream));
@@ -158,6 +179,9 @@ fn answer(mut stream: TcpStream) {
         }
     }
     let path = first.split(' ').nth(1).unwrap_or("/").to_owned();
+    if path.starts_with("/curtain") {
+        return reply_curtain(&mut stream, &path);
+    }
     if path.starts_with("/find-plain") {
         return reply_plain(&mut stream, &find_long_text());
     }
@@ -3106,6 +3130,34 @@ fn run(name: &str, mtm: MainThreadMarker, port: u16, r: &mut Report) {
         "reader_page_script_stops_at_its_caps" => {
             reader_page_script_stops_at_its_caps(mtm, port, r)
         }
+        "hidden_before_first_paint" => hidden_before_first_paint(mtm, port, r),
+        "hidden_beats_the_pages_own_important" => {
+            hidden_beats_the_pages_own_important(mtm, port, r)
+        }
+        "hidden_follows_the_host" => hidden_follows_the_host(mtm, port, r),
+        "hidden_follows_a_redirect" => hidden_follows_a_redirect(mtm, port, r),
+        "hidden_for_a_tab_is_its_own" => hidden_for_a_tab_is_its_own(mtm, port, r),
+        "hidden_in_a_popup_leaves_its_opener_alone" => {
+            hidden_in_a_popup_leaves_its_opener_alone(mtm, port, r)
+        }
+        "hidden_survives_sleep_and_wake" => hidden_survives_sleep_and_wake(mtm, port, r),
+        "picker_returns_unique_in_grammar_selectors" => {
+            picker_returns_unique_in_grammar_selectors(mtm, port, r)
+        }
+        "picker_ignores_the_pages_synthetic_events_and_the_page_never_sees_the_click" => {
+            picker_ignores_the_pages_synthetic_events_and_the_page_never_sees_the_click(
+                mtm, port, r,
+            )
+        }
+        "picker_esc_cancels_and_leaves_nothing" => {
+            picker_esc_cancels_and_leaves_nothing(mtm, port, r)
+        }
+        "picker_outlines_what_is_under_the_pointer" => {
+            picker_outlines_what_is_under_the_pointer(mtm, port, r)
+        }
+        "picker_is_taken_out_by_end_pick" => picker_is_taken_out_by_end_pick(mtm, port, r),
+        "page_cannot_post_to_curtain_handler" => page_cannot_post_to_curtain_handler(mtm, port, r),
+        "curtain_handler_checks_lengths" => curtain_handler_checks_lengths(mtm, port, r),
         _ => r.check(name, false, "unknown test"),
     }
 }
@@ -4903,6 +4955,1159 @@ fn find_on_a_popup_tab(mtm: MainThreadMarker, port: u16, r: &mut Report) {
             && orange > 0,
         format!("{orange} orange pixels"),
     );
+}
+
+// ---- hide anything (the Curtain) ----------------------------------------------------------------
+
+/// What the sheet says for `#target`.
+const HIDE_TARGET: &str = "#target{display:none!important}\n";
+
+/// The pages of the Curtain's tests, `/curtain/<name>`:
+/// - `basic`: a paragraph, `#target` (300 × 40), a script that records `#target`'s computed display
+///   and layout boxes while the page is parsed (`data-early`, before any paint), and a same-host
+///   frame with a `#target` of its own;
+/// - `important`: `#target` that forces `display: block !important` three ways (a style rule, its
+///   `style` attribute, and a script that sets it again at DOMContentLoaded, on a timer and
+///   whenever the element changes);
+/// - `picker`: the elements the picker's tests click (see `PICK_*`), and listeners that count what
+///   the page sees (`data-seen`); with `?fake` the page dispatches its own click and Esc after
+///   600 ms; and a main-world attempt to reach the picker's handler (`data-handlers`, `data-posted`);
+/// - `opener`: a button that opens `basic` on `localhost` (another host) in a window.
+fn curtain_page(path: &str) -> String {
+    let rest = path.trim_start_matches("/curtain");
+    let (name, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let head = "<!doctype html><html><head><title>curtain</title>";
+    match name {
+        "/basic" => format!(
+            "{head}</head><body style=\"margin:0\"><p id=\"before\">before</p>\
+             <div id=\"target\" style=\"width:300px;height:40px;background:#c00\">TARGET</div>\
+             <script>var el = document.getElementById('target'); \
+             document.body.setAttribute('data-early', \
+             getComputedStyle(el).display + '|' + el.getClientRects().length);</script>\
+             <iframe id=\"frame\" src=\"/curtain/frame\" style=\"width:300px;height:40px;border:0\">\
+             </iframe><p id=\"after\">after</p></body></html>"
+        ),
+        "/frame" => format!(
+            "{head}</head><body style=\"margin:0\">\
+             <div id=\"target\" style=\"width:100px;height:20px\">FRAME TARGET</div></body></html>"
+        ),
+        "/important" => format!(
+            "{head}<style>#target {{ display: block !important; width: 300px; height: 40px }}\
+             </style></head><body style=\"margin:0\">\
+             <div id=\"target\" style=\"display: block !important\">TARGET</div>\
+             <script>var el = document.getElementById('target');\
+             document.body.setAttribute('data-early', \
+             getComputedStyle(el).display + '|' + el.getClientRects().length);\
+             function force() {{ el.style.setProperty('display', 'block', 'important'); }}\
+             force(); document.addEventListener('DOMContentLoaded', force); setInterval(force, 50);\
+             new MutationObserver(force).observe(el, {{ attributes: true }});</script></body></html>"
+        ),
+        "/picker" => {
+            let fake = if query.contains("fake") {
+                "setTimeout(function () {\
+                 document.getElementById('hero').dispatchEvent(new MouseEvent('click', {bubbles: true}));\
+                 window.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles: true}));\
+                 document.body.setAttribute('data-fake', 'sent'); }, 600);"
+            } else {
+                ""
+            };
+            format!(
+                "{head}<style>body {{ margin: 0 }} main, section {{ display: block }}\
+                 #hero, .promo {{ position: absolute; left: 0; width: 300px; height: 60px }}\
+                 #hero {{ top: 0; background: #fcc }} .promo {{ top: 70px; background: #cfc; margin: 0 }}\
+                 ul#list {{ position: absolute; left: 0; top: 140px; margin: 0; padding: 0; \
+                 list-style: none; width: 300px }}\
+                 ul#list li {{ height: 40px; box-sizing: border-box; border-bottom: 1px solid #999 }}\
+                 .twin {{ position: absolute; left: 400px; width: 200px; height: 40px; margin: 0 }}\
+                 </style></head><body>\
+                 <div id=\"hero\">Hero banner</div>\
+                 <p class=\"promo\">Buy <b>now</b>\n  and   save</p>\
+                 <ul id=\"list\"><li>one</li><li>two</li><li>three</li></ul>\
+                 <main><section><div class=\"md:flex w-1/2\" style=\"position:absolute;left:0;top:280px;\
+                 width:300px;height:60px;background:#ccf\">Tailwind box</div></section></main>\
+                 <p class=\"twin\" style=\"top:0\">twin a</p><p class=\"twin\" style=\"top:50px\">twin b</p>\
+                 <script>var seen = {{}};\
+                 ['click','mousedown','mouseup','pointerdown','pointerup'].forEach(function (t) {{\
+                   seen[t] = 0;\
+                   var note = function () {{ seen[t]++; \
+                     document.body.setAttribute('data-seen', JSON.stringify(seen)); }};\
+                   document.addEventListener(t, note, true);\
+                   document.getElementById('hero').addEventListener(t, note);\
+                 }});\
+                 try {{ document.body.setAttribute('data-handlers', \
+                   Object.keys((window.webkit && window.webkit.messageHandlers) || {{}}).join(','));\
+                   window.webkit.messageHandlers.emblemCurtain.postMessage({{t: 1, k: 'picked', s: '#x', l: 'x'}});\
+                   document.body.setAttribute('data-posted', 'yes'); }}\
+                 catch (e) {{ document.body.setAttribute('data-posted', 'threw'); }}\
+                 window.addEventListener('mousemove', function () {{ \
+                   document.body.setAttribute('data-moves', String(Number(document.body.getAttribute('data-moves') || 0) + 1)); }}, true);\
+                 {fake}</script></body></html>"
+            )
+        }
+        "/opener" => format!(
+            "{head}</head><body style=\"margin:0\">\
+             <div id=\"target\" style=\"width:300px;height:40px\">OPENER TARGET</div>\
+             <button style=\"position:absolute;left:0;top:100px;width:800px;height:500px\" \
+             onclick=\"window.open(location.href.replace('127.0.0.1', 'localhost')\
+             .replace('/curtain/opener', '/curtain/basic'))\">open</button></body></html>"
+        ),
+        _ => format!("{head}</head><body>no such curtain page</body></html>"),
+    }
+}
+
+fn reply_curtain(stream: &mut TcpStream, path: &str) {
+    if path.starts_with("/curtain-redirect") {
+        // To the same page on another host (`localhost`): a server redirect across hosts.
+        let port = SERVER_PORT.load(std::sync::atomic::Ordering::Relaxed);
+        let _ = write!(
+            stream,
+            "HTTP/1.1 302 Found\r\nLocation: http://localhost:{port}/curtain/basic\r\n\
+             Content-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+        );
+        return;
+    }
+    reply(stream, &curtain_page(path));
+}
+
+/// The same page, on the host `host` (`127.0.0.1` or `localhost`: the page server answers both).
+fn url_on(h: &H, host: &str, path: &str) -> SiteUrl {
+    SiteUrl::parse(&format!("http://{host}:{}{path}", h.port))
+        .or_else(|_| SiteUrl::parse("about:blank"))
+        .unwrap_or_else(|_| std::process::exit(2))
+}
+
+fn hide(h: &mut H, tab: Option<TabId>, host: &str, css: &str) -> bool {
+    h.apply(Effect::SetHidden {
+        tab,
+        host: host.to_owned(),
+        css: css.to_owned(),
+    })
+    .is_ok()
+}
+
+/// `getComputedStyle(#id).display` and the number of layout boxes, as `display|boxes`.
+fn display_of(h: &mut H, tab: TabId, id: &str) -> Result<String, String> {
+    h.eval(
+        tab,
+        &format!(
+            "(function () {{ var el = document.getElementById('{id}'); \
+             return el ? getComputedStyle(el).display + '|' + el.getClientRects().length : 'missing'; }})()"
+        ),
+    )
+}
+
+/// How many user style sheets the controller of `tab`'s view has (WebKit's own count, through the
+/// SPI): find's colours are always one.
+fn sheet_count(h: &H, tab: TabId) -> Option<usize> {
+    let web = h.web(tab)?;
+    // SAFETY: a property read of a live view on the main thread.
+    let controller = unsafe { web.configuration().userContentController() };
+    // SAFETY: `_userStyleSheets` is the SPI property of the controller (the engine's own code
+    // asks for the selector with `respondsToSelector:` too); it answers an array.
+    let sheets: Option<Retained<NSArray<objc2::runtime::AnyObject>>> =
+        unsafe { objc2::msg_send![&*controller, _userStyleSheets] };
+    sheets.map(|a| a.count())
+}
+
+/// How many user scripts the controller of `tab`'s view has: the gesture ledger's is the only one
+/// the engine puts there (the Curtain adds none).
+fn user_script_count(h: &H, tab: TabId) -> Option<usize> {
+    let web = h.web(tab)?;
+    // SAFETY: a property read of a live view on the main thread.
+    let controller = unsafe { web.configuration().userContentController() };
+    // SAFETY: a property read of a live controller on the main thread.
+    Some(unsafe { controller.userScripts() }.count())
+}
+
+/// Makes the view of `tab` with no page, adds an isolated-world user script that records
+/// `#target`'s computed display, layout boxes and width at DOMContentLoaded (`window.__probe`), and
+/// loads `url`. The probe is the test's, not the engine's: it is how a layout box is looked for at
+/// the moment the document is ready, before it is shown.
+fn open_probed(h: &mut H, mtm: MainThreadMarker, tab: TabId, host: &str, path: &str) -> bool {
+    let url = url_on(h, host, path);
+    let Ok(Some(surface)) = h.apply(Effect::CreateView {
+        tab,
+        url: None,
+        private: false,
+        share_store_with: None,
+    }) else {
+        return false;
+    };
+    h.show(surface);
+    let Some(web) = h.web(tab) else {
+        return false;
+    };
+    // SAFETY: a property read of a live view on the main thread.
+    let controller = unsafe { web.configuration().userContentController() };
+    // SAFETY: a class method on the main thread with a live name: the engine's own world.
+    let world = unsafe {
+        WKContentWorld::worldWithName(&NSString::from_str(emblem_web_wk::eval::WORLD_NAME), mtm)
+    };
+    let source = "window.__probe = null; \
+        document.addEventListener('DOMContentLoaded', function () { \
+          var el = document.getElementById('target'); \
+          window.__probe = el ? [getComputedStyle(el).display, el.getClientRects().length, el.offsetWidth].join('|') : 'missing'; });";
+    // SAFETY: WKUserScript's initializer on a fresh allocation with live arguments, on the main
+    // thread.
+    let script = unsafe {
+        WKUserScript::initWithSource_injectionTime_forMainFrameOnly_inContentWorld(
+            WKUserScript::alloc(mtm),
+            &NSString::from_str(source),
+            WKUserScriptInjectionTime::AtDocumentStart,
+            true,
+            &world,
+        )
+    };
+    // SAFETY: live objects on the main thread.
+    unsafe { controller.addUserScript(&script) };
+    h.apply(Effect::Navigate { tab, url }).is_ok()
+        && h.wait(5000, |e| *e == WebEvent::LoadFinished { tab })
+            .is_some()
+}
+
+fn probe_of(h: &mut H, tab: TabId) -> Result<String, String> {
+    h.eval(tab, "String(window.__probe)")
+}
+
+fn early_of(h: &mut H, tab: TabId) -> Result<String, String> {
+    h.eval(tab, "String(document.body.getAttribute('data-early'))")
+}
+
+fn hidden_before_first_paint(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    r.check(
+        "this WebKit has the per-host user style sheet SPI",
+        h.engine.curtain_sheets_supported(),
+        "",
+    );
+    // CONTROL: the same page with no rule has a layout box when the document is ready, and was
+    // already laid out while it was parsed.
+    let control = open_probed(&mut h, mtm, T1, "127.0.0.1", "/curtain/basic");
+    let control_early = early_of(&mut h, T1);
+    let control_probe = probe_of(&mut h, T1);
+    r.check(
+        "control: with no rule the element has a layout box (while parsed, and at DOMContentLoaded)",
+        control
+            && control_early.as_deref() == Ok("block|1")
+            && control_probe.as_deref() == Ok("block|1|300"),
+        format!("{control_early:?} {control_probe:?}"),
+    );
+
+    // What the control's controller holds with nothing hidden: find's colours (one user style sheet)
+    // and the gesture ledger and this test's probe (two user scripts).
+    let (base_sheets, base_scripts) = (sheet_count(&h, T1), user_script_count(&h, T1));
+    r.check(
+        "control: no Curtain sheet and no Curtain script on a tab whose host has no rules",
+        base_sheets == Some(1)
+            && base_scripts == Some(2)
+            && h.engine.curtain_state(T1) == Some((Some("127.0.0.1".to_owned()), false)),
+        format!(
+            "sheets {base_sheets:?}, scripts {base_scripts:?}, {:?}",
+            h.engine.curtain_state(T1)
+        ),
+    );
+
+    // The same page with a rule for its host, set before the page loads: no box, ever.
+    r.check(
+        "SetHidden is accepted",
+        hide(&mut h, None, "127.0.0.1", HIDE_TARGET),
+        "",
+    );
+    let hidden = open_probed(&mut h, mtm, T2, "127.0.0.1", "/curtain/basic");
+    let early = early_of(&mut h, T2);
+    let probe = probe_of(&mut h, T2);
+    r.check(
+        "with the rule the element never has a layout box: not while the page is parsed (before \
+         any paint), not at DOMContentLoaded (isolated eval)",
+        hidden && early.as_deref() == Ok("none|0") && probe.as_deref() == Ok("none|0|0"),
+        format!("{early:?} {probe:?}"),
+    );
+    let now = display_of(&mut h, T2, "target");
+    let others = (
+        display_of(&mut h, T2, "before"),
+        display_of(&mut h, T2, "after"),
+    );
+    r.check(
+        "and it stays hidden after the load; the rest of the page is untouched",
+        now.as_deref() == Ok("none|0")
+            && others.0.as_deref() == Ok("block|1")
+            && others.1.as_deref() == Ok("block|1"),
+        format!("{now:?} {others:?}"),
+    );
+    // Main frame only: a frame of the same host with its own #target keeps it.
+    let frame = h.eval(
+        T2,
+        "(function () { var f = document.getElementById('frame'); \
+         var t = f.contentDocument.getElementById('target'); \
+         return f.contentWindow.getComputedStyle(t).display + '|' + t.getClientRects().length; })()",
+    );
+    r.check(
+        "main frame only: the same host's frame is not hidden",
+        frame.as_deref() == Ok("block|1"),
+        format!("{frame:?}"),
+    );
+    // Not in the page's DOM or its style sheets, and no script is added for it.
+    let dom = h.eval(
+        T2,
+        "document.querySelectorAll('style').length + '|' + document.styleSheets.length + '|' + \
+         document.querySelectorAll('[data-curtain]').length",
+    );
+    r.check(
+        "nothing is in the page's DOM: no <style>, no styleSheets entry",
+        dom.as_deref() == Ok("0|0|0"),
+        format!("{dom:?}"),
+    );
+    let (sheets, scripts) = (sheet_count(&h, T2), user_script_count(&h, T2));
+    r.check(
+        "WebKit's own counts: the tab with rules has exactly one more user style sheet than the \
+         control had, and exactly as many user scripts (the Curtain adds none)",
+        sheets == base_sheets.map(|n| n + 1) && scripts == base_scripts && scripts.is_some(),
+        format!(
+            "sheets {sheets:?} (was {base_sheets:?}), scripts {scripts:?} (was {base_scripts:?})"
+        ),
+    );
+    // The control tab is on the same host: the rule reached its live page too, with no reload.
+    let live = display_of(&mut h, T1, "target");
+    r.check(
+        "the control tab, on the same host, took the new rule live (the sheet is replaced; no reload)",
+        live.as_deref() == Ok("none|0")
+            && h.engine.curtain_state(T1) == Some((Some("127.0.0.1".to_owned()), true))
+            && h.engine.curtain_state(T2) == Some((Some("127.0.0.1".to_owned()), true)),
+        format!("{live:?} {:?} {:?}", h.engine.curtain_state(T1), h.engine.curtain_state(T2)),
+    );
+}
+
+fn hidden_beats_the_pages_own_important(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    // CONTROL: with no rule the page's `!important` (rule, attribute and script) shows the element.
+    let control = open_probed(&mut h, mtm, T1, "127.0.0.1", "/curtain/important");
+    h.spin(300);
+    let shown = display_of(&mut h, T1, "target");
+    r.check(
+        "control: the page forces `display: block !important` and the element shows",
+        control && shown.as_deref() == Ok("block|1"),
+        format!("{shown:?}"),
+    );
+    // With the rule it stays hidden although the page keeps forcing it, three ways.
+    hide(&mut h, None, "127.0.0.1", HIDE_TARGET);
+    let hidden = open_probed(&mut h, mtm, T2, "127.0.0.1", "/curtain/important");
+    let early = early_of(&mut h, T2);
+    let probe = probe_of(&mut h, T2);
+    h.spin(400);
+    let later = display_of(&mut h, T2, "target");
+    r.check(
+        "FINDING: the user-level `!important` beats the page's own `!important` (a style rule, the \
+         style attribute, and a script that re-forces it on a timer and on every change): the \
+         element is hidden while parsed, at DOMContentLoaded and 400 ms later",
+        hidden
+            && early.as_deref() == Ok("none|0")
+            && probe.as_deref() == Ok("none|0|0")
+            && later.as_deref() == Ok("none|0"),
+        format!("{early:?} {probe:?} {later:?}"),
+    );
+    // The page's own value is still what it set: the sheet won the cascade, nothing was rewritten.
+    let inline = h.eval(
+        T2,
+        "document.getElementById('target').style.getPropertyValue('display') + '|' + \
+         document.getElementById('target').style.getPropertyPriority('display')",
+    );
+    r.check(
+        "the page's own inline value is untouched (the element is hidden by the cascade)",
+        inline.as_deref() == Ok("block|important"),
+        format!("{inline:?}"),
+    );
+}
+
+fn hidden_follows_the_host(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    hide(&mut h, None, "127.0.0.1", HIDE_TARGET);
+    let opened = open_probed(&mut h, mtm, T1, "127.0.0.1", "/curtain/basic");
+    let base = sheet_count(&h, T1).unwrap_or(0);
+    let first = early_of(&mut h, T1);
+    r.check(
+        "a page on a host with rules is hidden at first paint",
+        opened
+            && first.as_deref() == Ok("none|0")
+            && h.engine.curtain_state(T1) == Some((Some("127.0.0.1".to_owned()), true)),
+        format!("{first:?}"),
+    );
+
+    // To another host that has no rules (the same page on `localhost`): the old host's sheet goes
+    // before the new document starts, and the tab carries nothing.
+    let nav = h.apply(Effect::Navigate {
+        tab: T1,
+        url: url_on(&h, "localhost", "/curtain/basic"),
+    });
+    let done = h.wait(5000, |e| *e == WebEvent::LoadFinished { tab: T1 });
+    let early = early_of(&mut h, T1);
+    let probe = probe_of(&mut h, T1);
+    let on_new = display_of(&mut h, T1, "target");
+    r.check(
+        "another host with no rules: the page's element shows (the old sheet is gone before the new \
+         document starts), at first paint and after",
+        nav.is_ok() && done.is_some() && early.as_deref() == Ok("block|1") && on_new.as_deref() == Ok("block|1"),
+        format!("{nav:?} early {early:?} now {on_new:?} probe {probe:?}"),
+    );
+    r.check(
+        "a tab on a host with no rules carries nothing: no sheet on its controller, none in its slot",
+        h.engine.curtain_state(T1) == Some((Some("localhost".to_owned()), false))
+            && sheet_count(&h, T1) == Some(base.saturating_sub(1)),
+        format!("{:?} sheets {:?} (was {base})", h.engine.curtain_state(T1), sheet_count(&h, T1)),
+    );
+
+    // A rule arrives for this host while its page is up: the live page takes it, with no reload.
+    let before_loads = h.count(|e| matches!(e, WebEvent::LoadFinished { .. }));
+    hide(&mut h, None, "localhost", HIDE_TARGET);
+    let live = display_of(&mut h, T1, "target");
+    r.check(
+        "a rule added for the page's host hides it live (the sheet is replaced; no reload)",
+        live.as_deref() == Ok("none|0")
+            && h.count(|e| matches!(e, WebEvent::LoadFinished { .. })) == before_loads
+            && h.engine.curtain_state(T1) == Some((Some("localhost".to_owned()), true)),
+        format!("{live:?}"),
+    );
+    // Taking it off (the last rule of the host) shows the element again, live.
+    hide(&mut h, None, "localhost", "");
+    let shown = display_of(&mut h, T1, "target");
+    r.check(
+        "removing the host's rules shows it again, live, and the view carries nothing again",
+        shown.as_deref() == Ok("block|1")
+            && h.engine.curtain_state(T1) == Some((Some("localhost".to_owned()), false)),
+        format!("{shown:?}"),
+    );
+
+    // Back to the host with rules: hidden at first paint again.
+    let nav = h.apply(Effect::Navigate {
+        tab: T1,
+        url: url_on(&h, "127.0.0.1", "/curtain/basic"),
+    });
+    let done = h.wait(5000, |e| *e == WebEvent::LoadFinished { tab: T1 });
+    let early = early_of(&mut h, T1);
+    r.check(
+        "and back to the host with rules: hidden at first paint again",
+        nav.is_ok() && done.is_some() && early.as_deref() == Ok("none|0"),
+        format!("{early:?}"),
+    );
+    // A navigation that never commits (nothing listens on port 1) leaves the page as it was, with
+    // its sheet: the destination's sheet must not stay on it.
+    let bad = SiteUrl::parse("http://localhost:1/x").unwrap_or_else(|_| std::process::exit(2));
+    hide(&mut h, None, "localhost", HIDE_TARGET);
+    let nav = h.apply(Effect::Navigate { tab: T1, url: bad });
+    let _failed = h.wait(8000, |e| *e == WebEvent::LoadFinished { tab: T1 });
+    let still = display_of(&mut h, T1, "target");
+    r.check(
+        "a navigation that fails leaves the old page with its own sheet (the destination's is off)",
+        nav.is_ok()
+            && still.as_deref() == Ok("none|0")
+            && h.engine.curtain_state(T1) == Some((Some("127.0.0.1".to_owned()), true)),
+        format!("{still:?} {:?}", h.engine.curtain_state(T1)),
+    );
+}
+
+fn hidden_follows_a_redirect(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    // The person's rules are for `localhost` only; the tab starts on `127.0.0.1` (none) and is sent
+    // to `localhost` by the server: the sheet must be on before the new document.
+    hide(&mut h, None, "localhost", HIDE_TARGET);
+    let opened = open_probed(&mut h, mtm, T1, "127.0.0.1", "/curtain/basic");
+    let plain = early_of(&mut h, T1);
+    r.check(
+        "control: a page on a host with no rules is shown",
+        opened && plain.as_deref() == Ok("block|1"),
+        format!("{plain:?}"),
+    );
+    let nav = h.apply(Effect::Navigate {
+        tab: T1,
+        url: h.url("/curtain-redirect"),
+    });
+    let done = h.wait(5000, |e| *e == WebEvent::LoadFinished { tab: T1 });
+    let early = early_of(&mut h, T1);
+    let probe = probe_of(&mut h, T1);
+    let url = h.eval(T1, "location.hostname");
+    r.check(
+        "a server redirect to another host: the destination's rules apply at first paint",
+        nav.is_ok()
+            && done.is_some()
+            && url.as_deref() == Ok("localhost")
+            && early.as_deref() == Ok("none|0")
+            && probe.as_deref() == Ok("none|0|0"),
+        format!("{url:?} {early:?} {probe:?}"),
+    );
+}
+
+fn hidden_for_a_tab_is_its_own(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    // A private tab's own rule applies to that tab only; the person's rule for the host applies to
+    // both; the two together make the tab's sheet.
+    let both = open_probed(&mut h, mtm, T1, "127.0.0.1", "/curtain/basic");
+    let private = h.open(T2, "/curtain/basic", true).is_some();
+    r.check(
+        "a normal and a private tab are on the same host",
+        both && private,
+        "",
+    );
+    hide(&mut h, Some(T2), "127.0.0.1", HIDE_TARGET);
+    let t1 = display_of(&mut h, T1, "target");
+    let t2 = display_of(&mut h, T2, "target");
+    r.check(
+        "a rule of the private tab's own hides there and only there (live)",
+        t1.as_deref() == Ok("block|1") && t2.as_deref() == Ok("none|0"),
+        format!("{t1:?} {t2:?}"),
+    );
+    r.check(
+        "the person's list holds nothing of it",
+        h.engine.curtain_counts() == (0, 1),
+        format!("{:?}", h.engine.curtain_counts()),
+    );
+    // The person's rule for the host reaches both, and the private tab keeps its own as well.
+    hide(
+        &mut h,
+        None,
+        "127.0.0.1",
+        "#before{display:none!important}\n",
+    );
+    let after = (
+        display_of(&mut h, T1, "before"),
+        display_of(&mut h, T2, "before"),
+        display_of(&mut h, T2, "target"),
+    );
+    r.check(
+        "the person's rule hides in both tabs; the private tab still has its own",
+        after.0.as_deref() == Ok("none|0")
+            && after.1.as_deref() == Ok("none|0")
+            && after.2.as_deref() == Ok("none|0"),
+        format!("{after:?}"),
+    );
+    // Closing the tab's rules (the engine sends an empty sheet when the tab closes) shows it again,
+    // and the entry goes: nothing is left for a tab that is gone.
+    hide(&mut h, Some(T2), "127.0.0.1", "");
+    let back = display_of(&mut h, T2, "target");
+    r.check(
+        "an empty sheet for the tab forgets its own rules, and the table is empty of tabs again",
+        back.as_deref() == Ok("block|1") && h.engine.curtain_counts() == (1, 0),
+        format!("{back:?} {:?}", h.engine.curtain_counts()),
+    );
+}
+
+fn hidden_in_a_popup_leaves_its_opener_alone(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    // The opener's host has rules; the window it opens is on another host (no rules). A window shares
+    // its opener's user content controller: its page must not take the opener's sheet away, and the
+    // opener's sheet must not hide anything in the window's page.
+    hide(&mut h, None, "127.0.0.1", HIDE_TARGET);
+    let opened = h.open(T1, "/curtain/opener", false).is_some();
+    let hidden_first = display_of(&mut h, T1, "target");
+    let clicked = h.click(T1, 200.0, 300.0, NSEventModifierFlags::empty());
+    let got = h.opened(5000).as_ref().and_then(parts);
+    let surface = got.and_then(|p| p.1).unwrap_or(SurfaceId(0));
+    let adopted = h.apply(Effect::AdoptView { tab: T2, surface });
+    let loaded = h.wait(5000, |e| *e == WebEvent::LoadFinished { tab: T2 });
+    h.show(surface);
+    r.check(
+        "a window on another host was opened and adopted as a tab",
+        opened && clicked && adopted == Ok(Some(surface)) && loaded.is_some(),
+        format!("{adopted:?} {loaded:?}"),
+    );
+    let (t1, t2) = (
+        display_of(&mut h, T1, "target"),
+        display_of(&mut h, T2, "target"),
+    );
+    r.check(
+        "the opener is still hidden and the window's page (no rules) is shown",
+        hidden_first.as_deref() == Ok("none|0")
+            && t1.as_deref() == Ok("none|0")
+            && t2.as_deref() == Ok("block|1"),
+        format!("{hidden_first:?} {t1:?} {t2:?}"),
+    );
+    // Rules for the window's host: it is hidden there, the opener is as it was.
+    hide(&mut h, None, "localhost", HIDE_TARGET);
+    let (t1, t2) = (
+        display_of(&mut h, T1, "target"),
+        display_of(&mut h, T2, "target"),
+    );
+    r.check(
+        "rules for the window's host hide its page live; the opener is unaffected",
+        t1.as_deref() == Ok("none|0") && t2.as_deref() == Ok("none|0"),
+        format!("{t1:?} {t2:?}"),
+    );
+    // The window's tab closes: its sheet leaves the shared controller; the opener keeps its own.
+    let _ = h.apply(Effect::DestroyView {
+        tab: T2,
+        snapshot: false,
+    });
+    h.spin(200);
+    let t1 = display_of(&mut h, T1, "target");
+    r.check(
+        "closing the window's tab takes its sheet off the controller it shared; the opener is still hidden",
+        t1.as_deref() == Ok("none|0") && sheet_count(&h, T1) == Some(2),
+        format!("{t1:?} sheets {:?}", sheet_count(&h, T1)),
+    );
+}
+
+fn hidden_survives_sleep_and_wake(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    hide(&mut h, None, "127.0.0.1", HIDE_TARGET);
+    let opened = h.open(T1, "/curtain/basic", false).is_some();
+    let before = display_of(&mut h, T1, "target");
+    // Sleep (the view goes, its page's state is kept) and wake (a new view from that state).
+    let slept = h.apply(Effect::DestroyView {
+        tab: T1,
+        snapshot: true,
+    });
+    h.spin(200);
+    let woke = h.apply(Effect::RestoreView { tab: T1 });
+    let surface = woke.clone().ok().flatten();
+    if let Some(surface) = surface {
+        h.show(surface);
+    }
+    let loaded = h.wait(8000, |e| *e == WebEvent::LoadFinished { tab: T1 });
+    let after = display_of(&mut h, T1, "target");
+    r.check(
+        "a tab that slept and woke has its page hidden again",
+        opened
+            && before.as_deref() == Ok("none|0")
+            && slept.is_ok()
+            && woke.is_ok()
+            && loaded.is_some()
+            && after.as_deref() == Ok("none|0")
+            && h.engine.curtain_state(T1) == Some((Some("127.0.0.1".to_owned()), true)),
+        format!("{before:?} {woke:?} {after:?}"),
+    );
+}
+
+// ---- the picker ---------------------------------------------------------------------------------
+
+/// Where the picker's test elements are, in window points from the bottom left (the window is
+/// 800 × 600 and the page has no margin): the centre of each.
+const PICK_HERO: (f64, f64) = (150.0, 570.0);
+const PICK_PROMO: (f64, f64) = (150.0, 500.0);
+const PICK_LI_TWO: (f64, f64) = (150.0, 400.0);
+const PICK_TAILWIND: (f64, f64) = (150.0, 290.0);
+const PICK_TWIN: (f64, f64) = (500.0, 580.0);
+const PICK_NOTHING: (f64, f64) = (700.0, 300.0);
+
+fn start_pick(h: &mut H, tab: TabId, token: u64) -> bool {
+    h.apply(Effect::StartPick {
+        tab,
+        token: ReplyId(token),
+    })
+    .is_ok()
+}
+
+fn picked_or_ended(h: &mut H, ms: u64) -> Option<WebEvent> {
+    h.wait(ms, |e| {
+        matches!(e, WebEvent::Picked { .. } | WebEvent::PickEnded { .. })
+    })
+}
+
+/// A real mouse move to `(x, y)` (window points from the bottom left) over `tab`'s view, with the
+/// left button held: AppKit's `mouseMoved:` called on a `WKWebView` directly reaches no page (it needs
+/// the tracking areas of a live window), but `mouseDragged:` does, and the page sees an ordinary
+/// trusted `mousemove` (with `buttons` 1). The picker's hover is the same for any trusted
+/// `mousemove`. Call `release` to let the button go.
+fn mouse_move(h: &mut H, tab: TabId, x: f64, y: f64) -> bool {
+    let Some(web) = h.web(tab) else {
+        return false;
+    };
+    let number = h.window.windowNumber();
+    let uptime = NSProcessInfo::processInfo().systemUptime();
+    let event = |kind| {
+        NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+            kind,
+            NSPoint::new(x, y),
+            NSEventModifierFlags::empty(),
+            uptime,
+            number,
+            None,
+            0,
+            1,
+            1.0,
+        )
+    };
+    let (Some(down), Some(drag)) = (
+        event(NSEventType::LeftMouseDown),
+        event(NSEventType::LeftMouseDragged),
+    ) else {
+        return false;
+    };
+    web.mouseDown(&down);
+    web.mouseDragged(&drag);
+    true
+}
+
+/// Lets go of the button `mouse_move` held, at `(x, y)`.
+fn release(h: &mut H, tab: TabId, x: f64, y: f64) {
+    let Some(web) = h.web(tab) else {
+        return;
+    };
+    let number = h.window.windowNumber();
+    let uptime = NSProcessInfo::processInfo().systemUptime();
+    if let Some(up) = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+        NSEventType::LeftMouseUp,
+        NSPoint::new(x, y),
+        NSEventModifierFlags::empty(),
+        uptime,
+        number,
+        None,
+        0,
+        1,
+        1.0,
+    ) {
+        web.mouseUp(&up);
+    }
+}
+
+/// A real Esc key press on `tab`'s view (the view is made the window's first responder first).
+fn press_escape(h: &mut H, tab: TabId) -> bool {
+    let Some(web) = h.web(tab) else {
+        return false;
+    };
+    h.window.makeKeyAndOrderFront(None);
+    h.window.makeFirstResponder(Some(&web));
+    let number = h.window.windowNumber();
+    let uptime = NSProcessInfo::processInfo().systemUptime();
+    let esc = NSString::from_str("\u{1b}");
+    let Some(down) = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+        NSEventType::KeyDown,
+        NSPoint::new(0.0, 0.0),
+        NSEventModifierFlags::empty(),
+        uptime,
+        number,
+        None,
+        &esc,
+        &esc,
+        false,
+        53,
+    ) else {
+        return false;
+    };
+    web.keyDown(&down);
+    true
+}
+
+/// The page's own record of the events it saw (`data-seen`).
+fn seen_of(h: &mut H, tab: TabId) -> Result<String, String> {
+    h.eval(tab, "String(document.body.getAttribute('data-seen'))")
+}
+
+fn picker_returns_unique_in_grammar_selectors(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    h.open(T1, "/curtain/picker", false);
+    // (what the person clicks, the selector the picker must answer, what it is)
+    let cases = [
+        (PICK_HERO, "#hero", "an id that is unique"),
+        (PICK_PROMO, ".promo", "a class that selects it alone"),
+        (
+            PICK_LI_TWO,
+            "#list>li:nth-of-type(2)",
+            "no id or class: an nth-of-type path from the nearest ancestor with a unique id",
+        ),
+        (
+            PICK_TWIN,
+            "body>p:nth-of-type(2)",
+            "a class two elements share: the path from body",
+        ),
+        (
+            PICK_TAILWIND,
+            "body>main>section>div",
+            "Tailwind-style classes (`md:flex`, `w-1/2`) are not plain: the path from body",
+        ),
+    ];
+    for (n, ((x, y), want, what)) in cases.into_iter().enumerate() {
+        let token = 10 + u64::try_from(n).unwrap_or(0);
+        let started = start_pick(&mut h, T1, token);
+        let clicked = h.click(T1, x, y, NSEventModifierFlags::empty());
+        let got = picked_or_ended(&mut h, 3000);
+        let (selector, label) = match &got {
+            Some(WebEvent::Picked {
+                tab,
+                token: t,
+                selector,
+                label,
+            }) if *tab == T1 && *t == ReplyId(token) => (selector.clone(), label.clone()),
+            _ => (String::new(), String::new()),
+        };
+        // The selector is in the Rust grammar, and in the page it matches exactly that element.
+        let in_grammar = emblem_domain::curtain::validate_selector(&selector).is_ok();
+        let count = h.eval(
+            T1,
+            &format!("String(document.querySelectorAll('{selector}').length)"),
+        );
+        r.check(
+            &format!("{what}: `{want}`"),
+            started && clicked && selector == want && in_grammar && count.as_deref() == Ok("1"),
+            format!("{got:?} in grammar {in_grammar}, matches {count:?}"),
+        );
+        if want == ".promo" {
+            r.check(
+                "its label is the tag and its text on one line, at most 80 characters",
+                label == "p Buy now and save",
+                format!("{label:?}"),
+            );
+        }
+    }
+    // The page itself cannot be picked: `html` and `body` are refused, never a broad selector.
+    let started = start_pick(&mut h, T1, 99);
+    let clicked = h.click(
+        T1,
+        PICK_NOTHING.0,
+        PICK_NOTHING.1,
+        NSEventModifierFlags::empty(),
+    );
+    let got = picked_or_ended(&mut h, 3000);
+    r.check(
+        "a click on the page itself is `no selector`, not `body`",
+        started
+            && clicked
+            && matches!(got, Some(WebEvent::PickEnded { token, why: emblem_engine::PickEnd::NoSelector, .. }) if token == ReplyId(99)),
+        format!("{got:?}"),
+    );
+}
+
+fn picker_ignores_the_pages_synthetic_events_and_the_page_never_sees_the_click(
+    mtm: MainThreadMarker,
+    port: u16,
+    r: &mut Report,
+) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    h.open(T1, "/curtain/picker?fake", false);
+    // The pick starts now; 600 ms after the page loaded it dispatches its own click on #hero and an
+    // Esc keydown on the window. The picker must not take either.
+    let started = start_pick(&mut h, T1, 21);
+    h.spin(1500);
+    let fake = h.eval(T1, "String(document.body.getAttribute('data-fake'))");
+    let still = h.eval(T1, "String(typeof window.__emblemPick)");
+    let ev = picked_or_ended(&mut h, 200);
+    let seen = seen_of(&mut h, T1);
+    r.check(
+        "a click and an Esc the page dispatches itself are ignored: no answer, the picker still runs",
+        started && fake.as_deref() == Ok("sent") && ev.is_none() && still.as_deref() == Ok("object"),
+        format!("fake {fake:?}, event {ev:?}, picker {still:?}"),
+    );
+    r.check(
+        "and the page still got its own click, on both its listeners (the picker did not touch it): \
+         control for the next check",
+        seen.as_ref().is_ok_and(|s| s.contains("\"click\":2")),
+        format!("{seen:?}"),
+    );
+    // The person's real click: chosen, and the page sees none of its events.
+    h.eval(T1, "document.body.removeAttribute('data-seen')")
+        .ok();
+    let clicked = h.click(T1, PICK_HERO.0, PICK_HERO.1, NSEventModifierFlags::empty());
+    let got = picked_or_ended(&mut h, 3000);
+    let seen = seen_of(&mut h, T1);
+    r.check(
+        "a real click is taken, and the page sees none of its click, mouse or pointer events",
+        clicked
+            && matches!(&got, Some(WebEvent::Picked { selector, .. }) if selector == "#hero")
+            && seen.as_deref() == Ok("null"),
+        format!("{got:?} seen {seen:?}"),
+    );
+    // After the pick the picker is gone: the next real click is the page's (control).
+    let clicked = h.click(T1, PICK_HERO.0, PICK_HERO.1, NSEventModifierFlags::empty());
+    h.spin(300);
+    let seen = seen_of(&mut h, T1);
+    r.check(
+        "after the pick the listeners are gone: the next click reaches the page",
+        clicked
+            && seen
+                .as_ref()
+                .is_ok_and(|s| s.contains("\"click\":4") && s.contains("\"mousedown\":2")),
+        format!("{seen:?}"),
+    );
+}
+
+fn picker_esc_cancels_and_leaves_nothing(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    h.open(T1, "/curtain/picker", false);
+    let dom = |h: &mut H| {
+        h.eval(T1, "document.documentElement.outerHTML.length + '|' + document.querySelectorAll('*').length")
+    };
+    let before = dom(&mut h);
+    let started = start_pick(&mut h, T1, 31);
+    // While it runs there is one more element (the overlay) and the picker's object.
+    let during = dom(&mut h);
+    let present = h.eval(T1, "String(typeof window.__emblemPick)");
+    r.check(
+        "while picking: one overlay element is added and the picker is there",
+        started && before != during && present.as_deref() == Ok("object"),
+        format!("{before:?} -> {during:?} {present:?}"),
+    );
+    let pressed = press_escape(&mut h, T1);
+    let got = picked_or_ended(&mut h, 3000);
+    let after = dom(&mut h);
+    let gone = h.eval(T1, "String(typeof window.__emblemPick)");
+    r.check(
+        "Esc ends the pick as cancelled and leaves nothing in the DOM (same size, same element count)",
+        pressed
+            && matches!(got, Some(WebEvent::PickEnded { token, why: emblem_engine::PickEnd::Cancelled, .. }) if token == ReplyId(31))
+            && after == before
+            && gone.as_deref() == Ok("undefined"),
+        format!("{got:?} {before:?} -> {after:?} {gone:?}"),
+    );
+    // The listeners are gone too: a real click now is the page's own.
+    h.eval(T1, "document.body.removeAttribute('data-seen')")
+        .ok();
+    h.click(T1, PICK_HERO.0, PICK_HERO.1, NSEventModifierFlags::empty());
+    h.spin(300);
+    let seen = seen_of(&mut h, T1);
+    r.check(
+        "after Esc a real click reaches the page (nothing swallows it any more)",
+        seen.as_ref()
+            .is_ok_and(|s| s.contains("\"click\":2") && s.contains("\"mousedown\":2")),
+        format!("{seen:?}"),
+    );
+    // And after a click that chose: nothing left either.
+    let before = dom(&mut h);
+    start_pick(&mut h, T1, 32);
+    h.click(
+        T1,
+        PICK_PROMO.0,
+        PICK_PROMO.1,
+        NSEventModifierFlags::empty(),
+    );
+    let got = picked_or_ended(&mut h, 3000);
+    let after = dom(&mut h);
+    r.check(
+        "the overlay is removed after a pick that chose",
+        matches!(got, Some(WebEvent::Picked { .. })) && after == before,
+        format!("{got:?} {before:?} -> {after:?}"),
+    );
+}
+
+fn picker_outlines_what_is_under_the_pointer(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    h.open(T1, "/curtain/picker", false);
+    start_pick(&mut h, T1, 41);
+    let moved = mouse_move(&mut h, T1, PICK_PROMO.0, PICK_PROMO.1);
+    h.spin(200);
+    // The overlay (the one element with the highest z-index) sits over `.promo`: its box is the
+    // element's, it takes no pointer events, and it is fixed.
+    let overlay = h.eval(
+        T1,
+        "(function () { var o = Array.from(document.documentElement.children).filter(function (e) { \
+           return e.style && e.style.zIndex === '2147483647'; }); \
+         if (o.length !== 1) { return 'count ' + o.length; } \
+         var b = o[0].getBoundingClientRect(), p = document.querySelector('.promo').getBoundingClientRect(); \
+         return [o[0].style.position, o[0].style.pointerEvents, o[0].style.display, \
+                 Math.round(b.left) === Math.round(p.left), Math.round(b.top) === Math.round(p.top), \
+                 Math.round(b.width) === Math.round(p.width), Math.round(b.height) === Math.round(p.height), \
+                 o[0].parentNode === document.documentElement].join('|'); })()",
+    );
+    r.check(
+        "hovering outlines the element: one fixed overlay, pointer-events none, over its box",
+        moved && overlay.as_deref() == Ok("fixed|none|block|true|true|true|true|true"),
+        format!("{overlay:?}"),
+    );
+    // Over the page itself there is no outline.
+    mouse_move(&mut h, T1, PICK_NOTHING.0, PICK_NOTHING.1);
+    h.spin(200);
+    let hidden = h.eval(
+        T1,
+        "Array.from(document.documentElement.children).filter(function (e) { \
+         return e.style && e.style.zIndex === '2147483647'; })[0].style.display",
+    );
+    r.check(
+        "over the page itself (body, html) the outline is hidden",
+        hidden.as_deref() == Ok("none"),
+        format!("{hidden:?}"),
+    );
+    // The picker touched nothing of the page's own elements or styles.
+    let styled = h.eval(
+        T1,
+        "String(document.querySelector('.promo').getAttribute('style'))",
+    );
+    r.check(
+        "the page's own elements keep their own style attributes",
+        styled.as_deref() == Ok("null"),
+        format!("{styled:?}"),
+    );
+    // End the pick, then let the button go: no click is chosen, nothing is left.
+    h.apply(Effect::EndPick { tab: T1 }).ok();
+    release(&mut h, T1, PICK_NOTHING.0, PICK_NOTHING.1);
+}
+
+fn picker_is_taken_out_by_end_pick(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    h.open(T1, "/curtain/picker", false);
+    let count = |h: &mut H| {
+        h.eval(
+            T1,
+            "document.querySelectorAll('*').length + '|' + typeof window.__emblemPick",
+        )
+    };
+    let before = count(&mut h);
+    start_pick(&mut h, T1, 51);
+    let during = count(&mut h);
+    let ended = h.apply(Effect::EndPick { tab: T1 });
+    h.spin(200);
+    let after = count(&mut h);
+    // A second EndPick, and one for a tab with no view, are fine and say nothing.
+    let again = h.apply(Effect::EndPick { tab: T1 });
+    let nobody = h.apply(Effect::EndPick { tab: T3 });
+    let silent = picked_or_ended(&mut h, 300);
+    r.check(
+        "EndPick takes the picker and its overlay out of the page, silently; a second one and one for \
+         a tab with no view are no-ops",
+        before == after && before != during && ended.is_ok() && again.is_ok() && nobody.is_ok() && silent.is_none(),
+        format!("{before:?} {during:?} {after:?} {ended:?} {again:?} {nobody:?} {silent:?}"),
+    );
+    // A pick replaces a pick that is still on: one picker, one overlay.
+    start_pick(&mut h, T1, 52);
+    start_pick(&mut h, T1, 53);
+    let overlays = h.eval(
+        T1,
+        "String(Array.from(document.documentElement.children).filter(function (e) { \
+         return e.style && e.style.zIndex === '2147483647'; }).length)",
+    );
+    r.check(
+        "a second StartPick replaces the first: one overlay",
+        overlays.as_deref() == Ok("1"),
+        format!("{overlays:?}"),
+    );
+    h.apply(Effect::EndPick { tab: T1 }).ok();
+}
+
+fn page_cannot_post_to_curtain_handler(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    h.open(T1, "/curtain/picker", false);
+    let posted = h.eval(T1, "String(document.body.getAttribute('data-posted'))");
+    let handlers = h.eval(T1, "String(document.body.getAttribute('data-handlers'))");
+    let ev = picked_or_ended(&mut h, 500);
+    r.check(
+        "the page's own scripts cannot see the picker's handler, and a post throws: no event",
+        posted.as_deref() == Ok("threw")
+            && handlers
+                .as_ref()
+                .is_ok_and(|s| !s.contains("emblemCurtain"))
+            && ev.is_none(),
+        format!("posted {posted:?}, handlers {handlers:?}, event {ev:?}"),
+    );
+    // Control: from the isolated world the same post goes through (so the page's `threw` is the
+    // handler being out of its reach, not a handler that does not work).
+    let sent = h.eval(
+        T1,
+        "window.webkit.messageHandlers.emblemCurtain.postMessage({t: 5, k: 'cancelled'}); 'sent'",
+    );
+    let ev = picked_or_ended(&mut h, 2000);
+    r.check(
+        "control: the isolated world's post arrives as a PickEnded for that tab and token",
+        sent.as_deref() == Ok("sent")
+            && matches!(ev, Some(WebEvent::PickEnded { tab, token, why: emblem_engine::PickEnd::Cancelled }) if tab == T1 && token == ReplyId(5)),
+        format!("{sent:?} {ev:?}"),
+    );
+}
+
+fn curtain_handler_checks_lengths(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    h.open(T1, "/curtain/basic", false);
+    let post = |h: &mut H, body: &str| {
+        h.eval(
+            T1,
+            &format!("window.webkit.messageHandlers.emblemCurtain.postMessage({body}); 'sent'"),
+        )
+    };
+    // At the caps: taken as they are.
+    let at_cap = post(
+        &mut h,
+        "{t: 61, k: 'picked', s: '#' + 'a'.repeat(511), l: 'x'.repeat(400)}",
+    );
+    let ev = picked_or_ended(&mut h, 3000);
+    r.check(
+        "a selector of 512 and a label of 400 UTF-16 units are copied and sent",
+        at_cap.as_deref() == Ok("sent")
+            && matches!(&ev, Some(WebEvent::Picked { token, selector, label, .. })
+                if *token == ReplyId(61) && selector.len() == 512 && label.len() == 400),
+        format!(
+            "{:?}",
+            ev.as_ref()
+                .map(|e| format!("{e:?}").chars().take(60).collect::<String>())
+        ),
+    );
+    // One over, and enormous: refused before they are copied, and the pick ends as failed.
+    for (what, body) in [
+        (
+            "a selector one unit over the cap",
+            "{t: 62, k: 'picked', s: '#' + 'a'.repeat(512), l: 'x'}",
+        ),
+        (
+            "a selector of a million units",
+            "{t: 62, k: 'picked', s: 'a'.repeat(1000000), l: 'x'}",
+        ),
+        (
+            "a label one unit over the cap",
+            "{t: 62, k: 'picked', s: '#a', l: 'x'.repeat(401)}",
+        ),
+        (
+            "a label of a million units",
+            "{t: 62, k: 'picked', s: '#a', l: 'x'.repeat(1000000)}",
+        ),
+        (
+            "a kind that is not one of ours",
+            "{t: 62, k: 'rm -rf', s: '#a', l: 'x'}",
+        ),
+        (
+            "a selector that is not a string",
+            "{t: 62, k: 'picked', s: 12, l: 'x'}",
+        ),
+        ("a missing label", "{t: 62, k: 'picked', s: '#a'}"),
+    ] {
+        post(&mut h, body).ok();
+        let ev = picked_or_ended(&mut h, 3000);
+        r.check(
+            &format!("{what}: the pick ends as failed, nothing is picked"),
+            matches!(&ev, Some(WebEvent::PickEnded { token, why: emblem_engine::PickEnd::Failed, .. }) if *token == ReplyId(62)),
+            format!("{:?}", ev.as_ref().map(|e| format!("{e:?}").chars().take(80).collect::<String>())),
+        );
+    }
+    // Not even a pick's token: dropped without an event.
+    for (what, body) in [
+        ("a string", "'hello'"),
+        ("a number", "7"),
+        ("an array", "[1, 2]"),
+        ("a dictionary with no token", "{k: 'cancelled'}"),
+        ("a negative token", "{t: -1, k: 'cancelled'}"),
+        (
+            "a dictionary of nine entries",
+            "{t: 63, k: 'cancelled', a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7}",
+        ),
+    ] {
+        post(&mut h, body).ok();
+        let ev = picked_or_ended(&mut h, 400);
+        r.check(
+            &format!("{what}: dropped, no event"),
+            ev.is_none(),
+            format!("{ev:?}"),
+        );
+    }
 }
 
 fn main() {

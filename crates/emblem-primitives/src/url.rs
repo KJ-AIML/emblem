@@ -14,7 +14,14 @@ const ALLOWED_SCHEMES: [&str; 5] = ["http", "https", "about", "file", INTERNAL_S
 const INTERNAL_SCHEME: &str = "emblem";
 
 /// The only hosts an `emblem:` URL may have: one per internal page.
-const INTERNAL_HOSTS: [&str; 5] = ["history", "bookmarks", "downloads", "settings", "reader"];
+const INTERNAL_HOSTS: [&str; 6] = [
+    "history",
+    "bookmarks",
+    "downloads",
+    "settings",
+    "hidden",
+    "reader",
+];
 
 /// A URL with an allowed scheme. It wraps `url::Url`.
 ///
@@ -40,7 +47,7 @@ pub enum UrlError {
     #[error("scheme `{0}` is not allowed")]
     SchemeNotAllowed(String),
     /// An `emblem:` URL that is not `emblem://<page>` for one of the internal pages (`history`,
-    /// `bookmarks`, `downloads`, `settings`, `reader`), or one with a user, a password or a port.
+    /// `bookmarks`, `downloads`, `settings`, `hidden`, `reader`), or one with a user, a password or a port.
     /// The text is the URL without credentials.
     #[error("`{0}` is not an internal page")]
     InternalPageUnknown(String),
@@ -270,6 +277,7 @@ mod tests {
             "emblem://bookmarks",
             "emblem://downloads",
             "emblem://settings",
+            "emblem://hidden",
             "emblem://reader?tab=3",
             "emblem://history/",
         ] {

@@ -296,6 +296,9 @@ impl WebEngine for FakeWeb {
             | Effect::KillContentForTest { .. }
             | Effect::ResizeWindowForTest { .. }
             | Effect::Timer { .. }
+            | Effect::SetHidden { .. }
+            | Effect::StartPick { .. }
+            | Effect::EndPick { .. }
             | Effect::FetchIcon { .. } => None,
         })
     }

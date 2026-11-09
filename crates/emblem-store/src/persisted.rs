@@ -43,6 +43,14 @@ pub enum Record {
     /// The person's bookmarks, the whole tree (the latest one wins). A document of more than 4 MiB
     /// is refused on write (`StoreError::TooLarge`): the next read would set it aside.
     Bookmarks(BookmarkTree),
+    /// The whole row of `host` in the Curtain: every rule the person hid there (`curtain`; the
+    /// latest one wins). No rules deletes the row (the last rule was removed). Never made for a
+    /// private or bench tab's rule (R4). A row of more than `curtain::MAX_ROW_BYTES` is refused on
+    /// write (`StoreError::TooLarge`): the next read would set it aside.
+    CurtainHost {
+        host: String,
+        rules: Vec<emblem_domain::curtain::HiddenRule>,
+    },
     /// The page `key` (`History::key`) left the history (`history.remove`): its row is deleted. It
     /// replaces any earlier record of the page and is replaced by a later one (the page was
     /// visited again).
@@ -113,6 +121,10 @@ impl Persisted<Record> {
     ///   (`Downloads::written`, a tab that may persist, R4).
     /// - `BookmarksChanged` gives `Record::Bookmarks` of the state's tree (the person's own: no tab
     ///   is involved, and `history.clear` never touches it).
+    /// - `HiddenAdded` and `HiddenRemoved` give `Record::CurtainHost` with the host's rules as the
+    ///   state holds them now (none for a removal of the last one); `HiddenAdded` only for a tab
+    ///   that may persist (R4: a private or bench tab's rule is none). `PickBegan` and `PickEnded`
+    ///   give `None`.
     /// - `HistoryRemoved` gives `Record::VisitRemoved`; `HistoryCleared` gives
     ///   `Record::HistoryCleared {since}` (neither names a tab: the history is the person's).
     ///   `TabLoadBegan` gives `None` (this run only).
@@ -157,6 +169,12 @@ impl Persisted<Record> {
                 entry: None,
             },
             Event::BookmarksChanged(_) => Record::Bookmarks(state.bookmarks.clone()),
+            Event::HiddenAdded { host, .. } | Event::HiddenRemoved { host, .. } => {
+                Record::CurtainHost {
+                    host: host.clone(),
+                    rules: state.curtain.rules(host).to_vec(),
+                }
+            }
             Event::HistoryRemoved { key } => Record::VisitRemoved { key: key.clone() },
             Event::HistoryCleared { since, .. } => Record::HistoryCleared { since: *since },
             Event::DownloadProgress { .. }
@@ -172,6 +190,8 @@ impl Persisted<Record> {
             | Event::CertBypassed { .. }
             | Event::DownloadSiteAllowed { .. }
             | Event::ReaderOpened { .. }
+            | Event::PickBegan { .. }
+            | Event::PickEnded { .. }
             | Event::TabLoadBegan { .. } => {
                 return None;
             }
@@ -311,6 +331,83 @@ mod tests {
             Persisted::from_event(&Event::TabOpened(tab), &BrowserState::default()),
             None
         );
+    }
+
+    fn hide(tab: u64, host: &str, selector: &str) -> Event {
+        Event::HiddenAdded {
+            tab: TabId(tab),
+            host: host.to_owned(),
+            rule: emblem_domain::curtain::HiddenRule {
+                selector: selector.to_owned(),
+                label: "div Ad".to_owned(),
+                at: Millis(5),
+            },
+        }
+    }
+
+    #[test]
+    fn private_tab_rules_not_persisted() {
+        let mut b = Browser::new();
+        assert!(b.open(1, "https://example.com/", "user", false).is_some());
+        assert_eq!(b.open(2, "https://example.com/", "private", true), None);
+        let mut bench = emblem_domain::Tab::new(TabId(3), Millis(0));
+        bench.origin = TabOrigin::Bench;
+        assert_eq!(b.emit(Event::TabOpened(bench)), None);
+
+        // R4: a rule made in a private or bench tab has no record at all, however it is asked
+        // for, and the event alone against an empty state has none either.
+        assert_eq!(b.emit(hide(2, "example.com", "#private-marker")), None);
+        assert_eq!(b.emit(hide(3, "example.com", "#bench-marker")), None);
+        assert_eq!(b.emit(hide(99, "example.com", "#unknown-marker")), None);
+        assert_eq!(
+            Persisted::from_event(&hide(2, "example.com", "#x"), &BrowserState::default()),
+            None
+        );
+        // The private tab still hides it for itself, in memory, for the tab only: the persisted
+        // list is the person's own and holds nothing of it.
+        assert!(b.state.curtain.rules("example.com").is_empty());
+        assert_eq!(
+            b.state.curtain_tabs[&TabId(2)].rules("example.com").len(),
+            1
+        );
+        assert_eq!(
+            b.state.curtain_tabs[&TabId(3)].rules("example.com").len(),
+            1
+        );
+
+        // A normal tab's rule is the whole row of its host, as the state holds it now.
+        let p = b.emit(hide(1, "example.com", "#a")).unwrap();
+        let rows = |p: &Persisted<Record>| match p.get() {
+            Record::CurtainHost { host, rules } => (host.clone(), rules.clone()),
+            other => panic!("a curtain row was expected, got {other:?}"),
+        };
+        let (host, rules) = rows(&p);
+        assert_eq!(host, "example.com");
+        assert_eq!(
+            rules.iter().map(|r| &*r.selector).collect::<Vec<_>>(),
+            ["#a"]
+        );
+        let p = b.emit(hide(1, "example.com", "#b")).unwrap();
+        assert_eq!(rows(&p).1.len(), 2);
+        // Another host is a row of its own.
+        let p = b.emit(hide(1, "other.test", "#c")).unwrap();
+        assert_eq!(rows(&p).0, "other.test");
+        // Removing the last rule of a host gives the empty row: the store deletes it.
+        let p = b
+            .emit(Event::HiddenRemoved {
+                host: "other.test".to_owned(),
+                selector: "#c".to_owned(),
+            })
+            .unwrap();
+        assert_eq!(rows(&p), ("other.test".to_owned(), vec![]));
+        // No private marker is in any record the run made.
+        let none = b
+            .state
+            .curtain
+            .rules("example.com")
+            .iter()
+            .all(|r| !r.selector.contains("marker"));
+        assert!(none);
     }
 
     #[test]

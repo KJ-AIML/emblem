@@ -24,8 +24,8 @@ impl ProfileTx {
     ///
     /// It takes a `Persisted<Record>` and nothing else (R4). A record that would be over 16 MiB
     /// is refused with `StoreError::TooLarge` and nothing is written: the store does not write
-    /// what it would set aside on the next read (a download row's cap is 64 KiB, the bookmarks
-    /// document's 4 MiB).
+    /// what it would set aside on the next read (a download row's cap is 64 KiB, a Curtain row's
+    /// 256 KiB, the bookmarks document's 4 MiB).
     pub fn put(&mut self, record: &Persisted<Record>) -> Result<(), StoreError> {
         let download_key;
         let (table, key, bytes) = match record.get() {
@@ -42,6 +42,27 @@ impl ProfileTx {
                     return Err(StoreError::TooLarge(bytes.len()));
                 }
                 (tables::DOWNLOADS, download_key.as_str(), bytes)
+            }
+            Record::CurtainHost { host, rules } => {
+                // A host the reader would not take (`curtain::valid_host`) is not written.
+                if !emblem_domain::curtain::valid_host(host) {
+                    return Err(StoreError::Io(format!("curtain: {host:?} is not a host")));
+                }
+                let mut table = self.txn.open_table(tables::CURTAIN).map_err(redb_err)?;
+                // The last rule of a host went: its row goes.
+                if rules.is_empty() {
+                    table.remove(host.as_str()).map_err(redb_err)?;
+                    return Ok(());
+                }
+                // What the load would set aside is never written.
+                let Some(bytes) = emblem_domain::curtain::encode_row(rules) else {
+                    let size = serde_json::to_vec(rules).map_or(usize::MAX, |b| b.len());
+                    return Err(StoreError::TooLarge(size));
+                };
+                table
+                    .insert(host.as_str(), bytes.as_slice())
+                    .map_err(redb_err)?;
+                return Ok(());
             }
             Record::VisitRemoved { key } => {
                 let mut table = self.txn.open_table(tables::VISITS).map_err(redb_err)?;

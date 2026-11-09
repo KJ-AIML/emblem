@@ -65,6 +65,7 @@ bookmark.addForTest
 history.clearForTest
 settings.setForTest
 reader.toggleForTest
+curtain.hideForTest
 tabs.pressureForTest
 window.probe
 window.resizeForTest

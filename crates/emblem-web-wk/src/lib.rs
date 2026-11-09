@@ -28,6 +28,8 @@
 //! | `WatchDownloads`       | the progress timer may run (only while a download runs too, `download`) |
 //! | `StartDownload`        | `startDownloadUsingRequest` on the tab's view, test worlds only |
 //! | `PauseDownload`, `ResumeDownload`, `CancelDownload` | `cancel:` with a resume-data handler (memory only); `resumeDownloadFromResumeData:` on the tab's view or a hidden one on its store; `cancel:` (`download`) |
+//! | `SetHidden`            | what the Curtain hides on a host (`curtain`): the sheet table is updated, and every view on that host (every view of that tab, for a tab's own) gets its sheet again at once, with no reload. A sheet is a per-host user style sheet (`spi::host_sheet`); a view carries one only while its page is on a host that has rules |
+//! | `StartPick`, `EndPick` | the element picker is run in, or taken out of, the isolated world of the tab's page (`curtain`); its answer is `WebEvent::Picked` or `PickEnded` through a script message handler of that world |
 //! | `FocusField`, `Timer`, `FetchIcon`, `OpenExternal`, `RevealInFinder` | nothing: the app's, not the page's (`Ok(None)`) |
 //!
 //! No page dialog, sign-in or certificate question is shown here, and none blocks: each becomes
@@ -45,6 +47,7 @@
 
 mod collect;
 pub mod config;
+pub mod curtain;
 mod delegates;
 mod dialog;
 pub mod download;
@@ -73,6 +76,7 @@ use objc2_app_kit::{NSImage, NSView};
 use objc2_foundation::{NSError, NSString, NSURL, NSURLRequest};
 use objc2_web_kit::{WKContentRuleListStore, WKContentWorld, WKWebView, WKWebsiteDataStore};
 
+use crate::curtain::{Curtain, CurtainHandler};
 use crate::dialog::Desk;
 pub use crate::download::DownloadSetup;
 use crate::download::Downloads;
@@ -112,6 +116,10 @@ pub struct WkEngine {
     popups: Rc<Popups>,
     /// The gesture ledger's message handler, in every view's controller (`gesture`).
     gestures: Retained<GestureHandler>,
+    /// The picker's message handler, in every view's controller (`curtain`).
+    curtain_handler: Retained<CurtainHandler>,
+    /// What to hide, and where (`curtain`), shared with the views' delegates.
+    curtain: Rc<Curtain>,
     /// The dialog handlers of every view, until they are answered (`dialog`). Declared last, so
     /// it outlives the views when the engine goes (they answer theirs as they go).
     desk: Rc<Desk>,
@@ -153,11 +161,13 @@ impl WkEngine {
         let events: Events = Rc::from(events);
         let desk = Rc::new(Desk::default());
         let downloads = Downloads::new(mtm, downloads, Rc::clone(&events), Rc::downgrade(&desk));
+        let curtain = Rc::new(Curtain::default());
         let popups = Popups::new(
             mtm,
             Rc::clone(&events),
             Rc::downgrade(&desk),
             Rc::downgrade(&downloads),
+            Rc::downgrade(&curtain),
         );
         Ok(WkEngine {
             downloads,
@@ -166,6 +176,8 @@ impl WkEngine {
             popups,
             desk,
             gestures: GestureHandler::new(mtm),
+            curtain_handler: CurtainHandler::new(mtm),
+            curtain,
             events,
             profile_dir,
             app_name: config::application_name(safari_version.as_deref()),
@@ -340,6 +352,48 @@ impl WkEngine {
         &self.profile_dir
     }
 
+    /// `SetHidden`: the table is updated, and every view the sheet concerns is armed again (a live
+    /// page takes it at once). A pending window is not one: it has no tab, and is armed when a
+    /// tab adopts it.
+    fn set_hidden(&self, tab: Option<TabId>, host: &str, css: &str) {
+        if let Ok(mut sheets) = self.curtain.sheets.try_borrow_mut() {
+            sheets.set(tab, host, css);
+        }
+        for (id, view) in &self.views {
+            if view.reader || tab.is_some_and(|t| t != *id) {
+                continue;
+            }
+            if view.delegate.curtain_host().as_deref() == Some(host) {
+                view.delegate.curtain_refresh(&view.web);
+            }
+        }
+    }
+
+    /// Can this WebKit hide by sheet at all (`spi::has_host_sheets`)? For tests and diagnostics.
+    pub fn curtain_sheets_supported(&self) -> bool {
+        spi::has_host_sheets()
+    }
+
+    /// The host `tab`'s page is on (or going to be) as the Curtain sees it, and whether the view
+    /// carries a sheet of its own for it now. `None` when the tab has no view. For tests and
+    /// diagnostics.
+    pub fn curtain_state(&self, tab: TabId) -> Option<(Option<String>, bool)> {
+        let view = self.views.get(&tab)?;
+        Some((
+            view.delegate.curtain_host(),
+            view.delegate.curtain_has_sheet(),
+        ))
+    }
+
+    /// How many hosts have a sheet of the person's, and how many tabs have sheets of their own.
+    /// For tests and diagnostics.
+    pub fn curtain_counts(&self) -> (usize, usize) {
+        self.curtain
+            .sheets
+            .try_borrow()
+            .map_or((0, 0), |sheets| sheets.counts())
+    }
+
     fn view(&self, tab: TabId) -> Result<&View, WebError> {
         self.views
             .get(&tab)
@@ -376,6 +430,9 @@ impl WkEngine {
         // SAFETY: a property read of a live configuration on the main thread.
         let controller = unsafe { config.userContentController() };
         gesture::install(self.mtm, &controller, &self.gestures, &self.content_world);
+        // The picker's answers come through this handler (no script: the picker is run only when
+        // a pick starts).
+        curtain::install(&controller, &self.curtain_handler, &self.content_world);
         // The colours of find's highlights (a user style sheet: nothing is added to the page).
         if self.style_sheet_spi {
             spi::add_user_style_sheet(&controller, find::HIGHLIGHT_CSS);
@@ -392,6 +449,7 @@ impl WkEngine {
                 popups: self.popups.weak(),
                 desk: Rc::downgrade(&self.desk),
                 downloads: Rc::downgrade(&self.downloads),
+                curtain: Rc::downgrade(&self.curtain),
             },
         );
         if let Ok(mut rules) = self.rules.try_borrow_mut() {
@@ -448,6 +506,12 @@ impl WkEngine {
         });
         let view = self.make_view(tab, private_store);
         let surface = view.surface;
+        // The page about to load is on this host: its sheet is on before the request goes out.
+        view.delegate.curtain_arm(
+            &view.web,
+            url.and_then(|u| curtain::host_of_text(u.as_str()))
+                .as_deref(),
+        );
         if let Some(url) = url
             && let Err(refused) = view.load(url)
         {
@@ -509,6 +573,8 @@ impl WkEngine {
         // Its downloads' held events first, then its own (a close after a download).
         self.downloads.adopted(surface, tab);
         view.delegate.adopt(tab);
+        // It is a tab's now: a private or bench tab's own rules apply to it.
+        view.delegate.curtain_refresh(&view.web);
         Ok(surface)
     }
 
@@ -528,6 +594,14 @@ impl WkEngine {
         } = kept;
         let mtm = self.mtm;
         let view = self.make_view(tab, private_store);
+        // The page it comes back to: its sheet is on before the history item loads.
+        view.delegate.curtain_arm(
+            &view.web,
+            url.as_ref()
+                .and_then(|u| u.absoluteString())
+                .and_then(|u| curtain::host_of_text(&u.to_string()))
+                .as_deref(),
+        );
         if let Some(image) = &snapshot {
             view.cover(mtm, image);
         }
@@ -730,6 +804,31 @@ impl WebEngine for WkEngine {
             }
             Effect::FindEnd { tab } => {
                 find::end(&self.view(*tab)?.web, &self.content_world);
+                Ok(None)
+            }
+            Effect::SetHidden { tab, host, css } => {
+                self.set_hidden(*tab, host, css);
+                Ok(None)
+            }
+            Effect::StartPick { tab, token } => {
+                let view = self.view(*tab)?;
+                if view.reader {
+                    return Err(WebError::new("a reading view has no page to pick in"));
+                }
+                curtain::start(
+                    &view.web,
+                    &self.content_world,
+                    *tab,
+                    *token,
+                    Rc::clone(&self.events),
+                );
+                Ok(None)
+            }
+            Effect::EndPick { tab } => {
+                // A tab with no view has no picker to take out.
+                if let Some(view) = self.views.get(tab) {
+                    curtain::end(&view.web, &self.content_world);
+                }
                 Ok(None)
             }
             Effect::FocusField

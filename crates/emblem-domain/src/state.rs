@@ -3,10 +3,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use emblem_blueprint::Settings;
-use emblem_primitives::{IdGen, Millis};
+use emblem_primitives::{IdGen, Millis, TabId};
 
 use crate::Persistence;
 use crate::bookmarks::BookmarkTree;
+use crate::curtain::{Curtain, PendingPick};
 use crate::dialogs::{self, Dialog};
 use crate::downloads::{DownloadState, Downloads};
 use crate::events::Event;
@@ -73,6 +74,16 @@ pub struct BrowserState {
     /// (its view is destroyed) and wake (rebuilt from this) under R1. Runtime only: never written,
     /// private tabs' included (R4); gone with the tab.
     pub readers: Readers,
+    /// What the person hid on sites (the Curtain): the store's rows, as changed since. Only a normal
+    /// tab's rule is here (R4).
+    pub curtain: Curtain,
+    /// What a private or bench tab hid, for that tab only: applied to its pages on the same host,
+    /// never written, never listed, gone with the tab (R4). Runtime only.
+    pub curtain_tabs: BTreeMap<TabId, Curtain>,
+    /// The element picks in progress, one per tab at most (`curtain.pick`). A pick ends with its
+    /// answer, Esc, its timeout, a second ⇧⌘H, its page (a navigation), its tab or its view.
+    /// Runtime only.
+    pub picks: BTreeMap<TabId, PendingPick>,
 }
 
 impl Default for BrowserState {
@@ -96,6 +107,9 @@ impl Default for BrowserState {
             downloads: Downloads::default(),
             download_allow: BTreeSet::new(),
             readers: Readers::default(),
+            curtain: Curtain::default(),
+            curtain_tabs: BTreeMap::new(),
+            picks: BTreeMap::new(),
         }
     }
 }
@@ -116,6 +130,8 @@ impl BrowserState {
             Event::TabClosed(id) => {
                 self.strip.close(*id);
                 self.readers.drop_tab(*id);
+                self.curtain_tabs.remove(id);
+                self.picks.remove(id);
             }
             Event::TabSelected { id, at } => {
                 let before = self.strip.selected;
@@ -137,6 +153,8 @@ impl BrowserState {
                     tab.blocked.clear();
                     tab.dialogs.clear();
                 }
+                // The page a pick was for is gone.
+                self.picks.remove(id);
                 // A reader tab that goes to another page is a tab like any other: its kept page
                 // goes (the engine gives it a view of the new page).
                 if !self.strip.get(*id).is_some_and(|t| t.is_reader()) {
@@ -165,11 +183,15 @@ impl BrowserState {
                         tab.loading = false;
                         tab.load_began = None;
                         tab.dialogs.clear();
+                        // The picker lived in the view's page.
+                        self.picks.remove(id);
                     } else if surface.is_some() {
                         // A new view (`CreateView`, `RestoreView`): a fresh page, so its one
-                        // automatic crash reload (R5) is there again.
+                        // automatic crash reload (R5) is there again, and the picker of the view
+                        // before it is gone.
                         tab.surface = *surface;
                         tab.reload_spent = false;
+                        self.picks.remove(id);
                     }
                 }
             }
@@ -335,6 +357,38 @@ impl BrowserState {
                     self.readers.keep(*source, *tab, url, html);
                 }
             }
+            Event::HiddenAdded { tab, host, rule } => {
+                // A normal tab's rule is the person's; any other tab's stays with that tab (R4).
+                // The commands checked the caps and the grammar, so a refusal here is a rule that
+                // is already there.
+                if e.persistence(self) == Persistence::Always {
+                    let _kept = self.curtain.add(host, rule.clone());
+                } else if self.strip.find(*tab).is_some() {
+                    let _kept = self
+                        .curtain_tabs
+                        .entry(*tab)
+                        .or_default()
+                        .add(host, rule.clone());
+                }
+            }
+            Event::HiddenRemoved { host, selector } => {
+                let at = self
+                    .curtain
+                    .rules(host)
+                    .iter()
+                    .position(|r| r.selector == *selector);
+                if let Some(index) = at {
+                    let _gone = self.curtain.remove(host, index, selector);
+                }
+            }
+            Event::PickBegan { tab, pick } => {
+                if self.strip.get(*tab).is_some() {
+                    self.picks.insert(*tab, pick.clone());
+                }
+            }
+            Event::PickEnded { tab } => {
+                self.picks.remove(tab);
+            }
             Event::PressureChanged(pressure) => self.pressure = *pressure,
             Event::TabCrashReloaded(id) => {
                 if let Some(tab) = self.strip.get_mut(*id) {
@@ -368,6 +422,89 @@ mod tests {
 
     fn life(st: &BrowserState, n: u64) -> Life {
         st.strip.get(TabId(n)).unwrap().life
+    }
+
+    fn hidden(tab: u64, host: &str, selector: &str) -> Event {
+        Event::HiddenAdded {
+            tab: TabId(tab),
+            host: host.to_owned(),
+            rule: crate::curtain::HiddenRule {
+                selector: selector.to_owned(),
+                label: String::new(),
+                at: Millis(1),
+            },
+        }
+    }
+
+    #[test]
+    fn a_normal_tab_hides_for_good_and_a_private_one_for_itself() {
+        let mut st = BrowserState::default();
+        let mut private = tab(2, Life::Background, 0);
+        private.private = true;
+        st.apply(&Event::TabOpened(tab(1, Life::Active, 0)));
+        st.apply(&Event::TabOpened(private));
+        st.apply(&hidden(1, "a.test", "#one"));
+        st.apply(&hidden(2, "a.test", "#two"));
+        // The person's list holds the normal tab's rule only.
+        assert_eq!(st.curtain.rules("a.test").len(), 1);
+        assert_eq!(st.curtain.rules("a.test")[0].selector, "#one");
+        // The private tab has its own, which no other tab sees.
+        assert_eq!(
+            st.curtain_tabs[&TabId(2)].rules("a.test")[0].selector,
+            "#two"
+        );
+        assert!(!st.curtain_tabs.contains_key(&TabId(1)));
+        // They are gone with the tab.
+        st.apply(&Event::TabClosed(TabId(2)));
+        assert!(st.curtain_tabs.is_empty());
+        // Removing by selector takes that rule, and the host with its last.
+        st.apply(&Event::HiddenRemoved {
+            host: "a.test".to_owned(),
+            selector: "#nope".to_owned(),
+        });
+        assert_eq!(st.curtain.rules("a.test").len(), 1);
+        st.apply(&Event::HiddenRemoved {
+            host: "a.test".to_owned(),
+            selector: "#one".to_owned(),
+        });
+        assert!(st.curtain.is_empty());
+    }
+
+    #[test]
+    fn a_pick_ends_with_its_page_its_tab_or_its_view() {
+        use crate::curtain::PendingPick;
+        let begin = |st: &mut BrowserState, tab: u64| {
+            st.apply(&Event::PickBegan {
+                tab: TabId(tab),
+                pick: PendingPick {
+                    token: emblem_primitives::ReplyId(tab),
+                    host: "a.test".to_owned(),
+                    navs: 0,
+                },
+            });
+        };
+        let mut st = BrowserState::default();
+        for n in 1..=4 {
+            open(&mut st, n, Life::Background);
+            begin(&mut st, n);
+        }
+        assert_eq!(st.picks.len(), 4);
+        // Navigation, a closed tab, a lost view, and the end itself each take one.
+        st.apply(&Event::TabNavigated {
+            id: TabId(1),
+            url: emblem_primitives::SiteUrl::parse("https://b.test/").unwrap(),
+        });
+        st.apply(&Event::TabClosed(TabId(2)));
+        st.apply(&Event::TabLife {
+            id: TabId(3),
+            life: Life::Sleeping,
+            surface: None,
+        });
+        assert_eq!(st.picks.keys().map(|t| t.0).collect::<Vec<_>>(), [4]);
+        st.apply(&Event::PickEnded { tab: TabId(4) });
+        assert!(st.picks.is_empty());
+        // The end of a pick that is not there changes nothing.
+        st.apply(&Event::PickEnded { tab: TabId(9) });
     }
 
     #[test]

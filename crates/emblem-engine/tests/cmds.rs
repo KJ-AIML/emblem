@@ -3367,6 +3367,14 @@ const EXPECTED: &[(&str, &[Surface])] = &[
     ("reader.toggle", &[Surface::Ui]),
     ("reader.toggleForTest", &[Surface::Script]),
     ("reader.finish", &[Surface::Internal]),
+    // P3 Task 13: hide anything. `curtain.finish` and `curtain.sync` are the engine's own;
+    // `curtain.hideForTest` is the bench's way to the picker's answer, in test worlds only.
+    ("curtain.pick", &[Surface::Ui]),
+    ("curtain.finish", &[Surface::Internal]),
+    ("curtain.list", &[Surface::Ui]),
+    ("curtain.remove", &[Surface::Ui]),
+    ("curtain.sync", &[Surface::Internal]),
+    ("curtain.hideForTest", &[Surface::Script]),
 ];
 
 #[test]
@@ -3420,6 +3428,23 @@ fn example_world(id: &str) -> Res<World> {
             tab: TabId(1),
             url: url("https://history.example/page")?,
         })?;
+    }
+    if id.starts_with("curtain.") {
+        // Tab 1 is on the page the examples name; the examples that act on what is hidden find a
+        // rule there, and `curtain.finish` finds a pick on the page (its token is the first reply).
+        w.web_event(WebEvent::Committed {
+            tab: TabId(1),
+            url: url("https://news.example/front")?,
+        })?;
+        if id == "curtain.remove" {
+            w.script(
+                "curtain.hideForTest",
+                json!({ "id": 1, "selector": "#newsletter", "label": "div Sign up" }),
+            )?;
+        }
+        if id == "curtain.finish" {
+            w.pending("curtain.pick", json!({ "id": 1 }), Call::ui())?;
+        }
     }
     if id.starts_with("bookmark.") {
         // Tab 2 is bookmarked (id 3), and an empty folder "Reading" (id 4) waits beside it, so

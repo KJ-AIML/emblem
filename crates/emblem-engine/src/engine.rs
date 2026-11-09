@@ -50,16 +50,18 @@ use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
+use emblem_domain::curtain::MAX_SELECTOR_CHARS;
 use emblem_domain::{BrowserState, Event, Life};
 use emblem_primitives::{Clock, ErrorCode, ReplyId, SiteUrl, TabId};
 use emblem_store::Persisted;
 use serde_json::Value;
 
+use crate::cmds::{MAX_LABEL_BYTES, PickResult};
 use crate::command::{Access, Call, Surface};
 use crate::ctx::{Ctx, CtxOutput};
 use crate::effects::Effect;
 use crate::error::EngineError;
-use crate::ports::{Host, Stopwatch, WebEngine, WebEvent};
+use crate::ports::{Host, PickEnd, Stopwatch, WebEngine, WebEvent};
 use crate::registry::Registry;
 use crate::reply::{Outcome, Wait};
 
@@ -82,6 +84,10 @@ pub const READER_VIEW_REFUSED: &str = "refused: a reading view is for a reader t
 /// `Wait::Reader`, and whose answer is the reply's.
 const READER_FINISH_COMMAND: &str = "reader.finish";
 
+/// The internal command that `on_web_event` runs when the page (or the timer) answers a
+/// `Wait::Pick`, and whose answer is the reply's.
+const PICK_FINISH_COMMAND: &str = "curtain.finish";
+
 /// A reply that waits for reading mode's page text, now answered with `text`: `reader.finish` is
 /// run on it and its answer is the reply's.
 struct ReaderAnswer {
@@ -90,6 +96,20 @@ struct ReaderAnswer {
     navs: u32,
     select: bool,
     text: String,
+}
+
+/// A reply that waits for an element pick, now answered with `result`: `curtain.finish` is run on
+/// it and its answer is the reply's.
+struct PickReply {
+    reply: ReplyId,
+    tab: TabId,
+    result: PickResult,
+}
+
+/// What `resolve_waits` leaves for the engine to run: a reply whose answer is a command's.
+enum Answer {
+    Reader(ReaderAnswer),
+    Pick(PickReply),
 }
 
 /// Is the selected tab the downloads page?
@@ -261,8 +281,10 @@ impl Engine {
         host: &mut dyn Host,
     ) -> Result<(), EngineError> {
         self.effect_errors.clear();
-        if let Some(answer) = self.resolve_waits(&e, host) {
-            self.finish_reader(answer, web, host);
+        match self.resolve_waits(&e, host) {
+            Some(Answer::Reader(answer)) => self.finish_reader(answer, web, host),
+            Some(Answer::Pick(answer)) => self.finish_pick(answer, web, host),
+            None => {}
         }
         if self.registry.get(WEB_EVENT_COMMAND).is_none() {
             return Ok(());
@@ -348,6 +370,16 @@ impl Engine {
         }
         if let Event::TabClosed(tab) = e {
             self.fail_waits_of(*tab, ErrorCode::NotFound, "tab closed", host);
+        }
+        // A pick that ended by a second ⇧⌘H answers the reply that still waits for it.
+        if let Event::PickEnded { tab } = e {
+            self.cancel_pick_waits_of(*tab, host);
+        }
+        // The picker lived in the view's page: a tab that lost its view has none.
+        if let Event::TabLife { id, life, .. } = e
+            && !life.has_view()
+        {
+            self.fail_pick_waits_of(*id, ErrorCode::Unavailable, "the page's view is gone", host);
         }
         // A tab that becomes an internal page has no web page left to load or to read.
         if let Event::TabLife {
@@ -457,6 +489,8 @@ impl Engine {
             | Effect::Screenshot { tab, .. }
             | Effect::Find { tab, .. }
             | Effect::FindEnd { tab }
+            | Effect::StartPick { tab, .. }
+            | Effect::EndPick { tab }
             | Effect::StartDownload { tab, .. }
             | Effect::KillContentForTest { tab } => (*tab, None),
             _ => return None,
@@ -556,6 +590,7 @@ impl Engine {
         let (Effect::Eval { reply, .. }
         | Effect::Screenshot { reply, .. }
         | Effect::Find { reply, .. }
+        | Effect::StartPick { token: reply, .. }
         | Effect::Timer { reply, .. }) = effect
         else {
             return None;
@@ -580,7 +615,11 @@ impl Engine {
             .filter(|(_, w)| {
                 matches!(
                     w,
-                    Wait::Loaded(t) | Wait::Eval(t) | Wait::Find(t) | Wait::Reader { tab: t, .. }
+                    Wait::Loaded(t)
+                        | Wait::Eval(t)
+                        | Wait::Find(t)
+                        | Wait::Pick(t)
+                        | Wait::Reader { tab: t, .. }
                         if *t == tab
                 )
             })
@@ -610,23 +649,58 @@ impl Engine {
         }
     }
 
+    /// Resolves every `Pick` wait on `tab` with an error (the page navigated, or its view went):
+    /// the picker is gone with the document.
+    fn fail_pick_waits_of(&mut self, tab: TabId, code: ErrorCode, why: &str, host: &mut dyn Host) {
+        let doomed: Vec<ReplyId> = self
+            .waits
+            .iter()
+            .filter(|(_, w)| **w == Wait::Pick(tab))
+            .map(|(reply, _)| *reply)
+            .collect();
+        for reply in doomed {
+            self.waits.remove(&reply);
+            self.deliver(host, reply, Err(EngineError::new(code, why)));
+        }
+    }
+
+    /// Answers every `Pick` wait on `tab` that is still open as `cancelled`: the pick ended without
+    /// the page or the timer saying so (⇧⌘H again). A wait the page's answer took is not here.
+    fn cancel_pick_waits_of(&mut self, tab: TabId, host: &mut dyn Host) {
+        let doomed: Vec<ReplyId> = self
+            .waits
+            .iter()
+            .filter(|(_, w)| **w == Wait::Pick(tab))
+            .map(|(reply, _)| *reply)
+            .collect();
+        for reply in doomed {
+            self.waits.remove(&reply);
+            self.deliver(
+                host,
+                reply,
+                Ok(serde_json::json!({ "outcome": "cancelled" })),
+            );
+        }
+    }
+
     /// Resolves the pending replies that `e` answers (see `on_web_event`). A `Wait::Reader` that
-    /// the page answered with its text is not resolved here: it comes back as a `ReaderAnswer`
-    /// for `finish_reader` (the page's text is not the reply's answer).
-    fn resolve_waits(&mut self, e: &WebEvent, host: &mut dyn Host) -> Option<ReaderAnswer> {
+    /// the page answered with its text, and a `Wait::Pick` that the page or its timer answered, are
+    /// not resolved here: they come back as an `Answer` for `finish_reader` or `finish_pick` (the
+    /// page's text is not the reply's answer; a pick's answer is `curtain.finish`'s).
+    fn resolve_waits(&mut self, e: &WebEvent, host: &mut dyn Host) -> Option<Answer> {
         match e {
             WebEvent::EvalResult { reply, value } => {
                 if let Some(Wait::Reader { tab, navs, select }) =
                     self.take_wait(*reply, |w| matches!(w, Wait::Reader { .. }))
                 {
                     return match value {
-                        Ok(text) => Some(ReaderAnswer {
+                        Ok(text) => Some(Answer::Reader(ReaderAnswer {
                             reply: *reply,
                             tab,
                             navs,
                             select,
                             text: text.clone(),
-                        }),
+                        })),
                         Err(page_error) => {
                             let error = EngineError::new(ErrorCode::WebEngine, page_error.clone());
                             self.deliver(host, *reply, Err(error));
@@ -663,6 +737,45 @@ impl Engine {
                     self.deliver(host, *reply, answer);
                 }
             }
+            WebEvent::Picked {
+                tab,
+                token,
+                selector,
+                label,
+            } => {
+                if self.take_wait(*token, |w| w == Wait::Pick(*tab)).is_some() {
+                    // Over the caps: refused here, so a page-sized string never goes on to be
+                    // copied into the command's params or parsed.
+                    let result =
+                        if selector.len() > MAX_SELECTOR_CHARS || label.len() > MAX_LABEL_BYTES {
+                            PickResult::TooLarge
+                        } else {
+                            PickResult::Chosen {
+                                selector: selector.clone(),
+                                label: label.clone(),
+                            }
+                        };
+                    return Some(Answer::Pick(PickReply {
+                        reply: *token,
+                        tab: *tab,
+                        result,
+                    }));
+                }
+            }
+            WebEvent::PickEnded { tab, token, why } => {
+                if self.take_wait(*token, |w| w == Wait::Pick(*tab)).is_some() {
+                    let result = match why {
+                        PickEnd::Cancelled => PickResult::Cancelled,
+                        PickEnd::NoSelector => PickResult::NoSelector,
+                        PickEnd::Failed => PickResult::Failed,
+                    };
+                    return Some(Answer::Pick(PickReply {
+                        reply: *token,
+                        tab: *tab,
+                        result,
+                    }));
+                }
+            }
             WebEvent::ScreenshotDone { reply, ok } => {
                 if self
                     .take_wait(*reply, |w| matches!(w, Wait::Eval(_)))
@@ -681,6 +794,15 @@ impl Engine {
                 if let Some(wait) = self.take_wait(*reply, |_| true) {
                     let answer = match wait {
                         Wait::Timer => Ok(Value::Null),
+                        // A pick that nobody clicked: it ends with no word, and the picker is
+                        // taken out of the page (`curtain.finish`).
+                        Wait::Pick(tab) => {
+                            return Some(Answer::Pick(PickReply {
+                                reply: *reply,
+                                tab,
+                                result: PickResult::TimedOut,
+                            }));
+                        }
                         Wait::Loaded(_) | Wait::Eval(_) | Wait::Find(_) | Wait::Reader { .. } => {
                             Err(EngineError::new(ErrorCode::Timeout, "timed out"))
                         }
@@ -706,6 +828,7 @@ impl Engine {
             // The page went to another document: a search of the one that went has no answer.
             WebEvent::Committed { tab, .. } => {
                 self.fail_find_waits_of(*tab, "the page navigated", host);
+                self.fail_pick_waits_of(*tab, ErrorCode::Unavailable, "the page navigated", host);
             }
             WebEvent::Title { .. }
             | WebEvent::IconLinks { .. }
@@ -750,6 +873,39 @@ impl Engine {
                 Err(e) => Err(e),
             }
         };
+        self.deliver(host, reply, answer);
+    }
+
+    /// Runs `curtain.finish` on what the page (or the timer) said about a pick and gives its answer
+    /// to the reply (`Wait::Pick`). The command makes the rule or says why not (a stale answer is
+    /// `NotFound`); whatever it answered, the pick is over, so a refusal does not leave it in the
+    /// state.
+    fn finish_pick(&mut self, a: PickReply, web: &mut dyn WebEngine, host: &mut dyn Host) {
+        let PickReply { reply, tab, result } = a;
+        let answer = if self.registry.get(PICK_FINISH_COMMAND).is_none() {
+            Err(EngineError::new(
+                ErrorCode::Internal,
+                format!("no command `{PICK_FINISH_COMMAND}`"),
+            ))
+        } else {
+            let params = serde_json::json!({ "tab": tab, "token": reply, "result": result });
+            match self.run_command(PICK_FINISH_COMMAND, params, Call::internal(), web, host) {
+                Ok(Outcome::Ready(v)) => Ok(v),
+                Ok(Outcome::Pending(_)) => Err(EngineError::new(
+                    ErrorCode::Internal,
+                    "curtain.finish does not wait",
+                )),
+                Err(e) => Err(e),
+            }
+        };
+        if self
+            .state
+            .picks
+            .get(&tab)
+            .is_some_and(|pick| pick.token == reply)
+        {
+            self.apply_event(&Event::PickEnded { tab }, host);
+        }
         self.deliver(host, reply, answer);
     }
 

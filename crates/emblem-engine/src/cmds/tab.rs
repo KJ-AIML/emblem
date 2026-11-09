@@ -240,6 +240,8 @@ pub(super) fn close_tab(ctx: &mut Ctx<'_>, tab: &Tab) {
     let strip = &ctx.state().strip;
     let was_selected = strip.selected == Some(tab.id);
     dialog::drop_dialogs(ctx, tab);
+    // What a private or bench tab hid for itself goes with it (the web engine forgets it too).
+    super::curtain::forget_tab(ctx, tab);
     ctx.emit(Event::TabClosed(tab.id));
     if tab.life.has_view() || tab.life == Life::Sleeping {
         ctx.effect(Effect::DestroyView {
@@ -921,8 +923,8 @@ pub(crate) struct WebEventParams {
 ///   list (`download::on_event`). Handled first too, whatever the tab is now.
 /// - `CloseRequested {tab}`: the page closed its own window (`window.close()`). A tab a page
 ///   opened (`Tab::opener`) closes as with `tab.close`; any other tab stays.
-/// - `EvalResult`, `ScreenshotDone`, `FindResult`, `TimerFired`: nothing (the engine has already resolved the
-///   waits they answer).
+/// - `EvalResult`, `ScreenshotDone`, `FindResult`, `TimerFired`, `Picked`, `PickEnded`: nothing
+///   (the engine has already resolved the waits they answer; a pick's answer is `curtain.finish`).
 ///
 /// - A reader tab (`emblem://reader?tab=N`) takes none of its view's reports about its page:
 ///   `Committed` (the source's address), `Title` and `IconLinks` change nothing (no visit, no
@@ -1094,6 +1096,10 @@ impl Command for TabWebEvent {
                 }
             }
             WebEvent::ContentCrashed { tab } => {
+                // The page's process is gone, and a picker with it (the engine failed its reply).
+                if ctx.state().picks.contains_key(&tab) {
+                    ctx.emit(Event::PickEnded { tab });
+                }
                 if let Some(t) = strip.get(tab) {
                     on_crash(ctx, t, strip.selected == Some(tab));
                 }
@@ -1117,7 +1123,9 @@ impl Command for TabWebEvent {
             | WebEvent::DownloadStarted { .. }
             | WebEvent::DownloadProgress { .. }
             | WebEvent::DownloadFinished { .. }
-            | WebEvent::DownloadFailed { .. } => {}
+            | WebEvent::DownloadFailed { .. }
+            | WebEvent::Picked { .. }
+            | WebEvent::PickEnded { .. } => {}
             WebEvent::ExternalScheme { tab, url, gesture } => {
                 popup::on_external(ctx, tab, url, gesture);
             }
@@ -1216,6 +1224,8 @@ fn event_tab(e: &WebEvent) -> Option<TabId> {
         | WebEvent::DownloadProgress { .. }
         | WebEvent::DownloadFinished { .. }
         | WebEvent::DownloadFailed { .. }
+        | WebEvent::Picked { .. }
+        | WebEvent::PickEnded { .. }
         | WebEvent::EvalResult { .. }
         | WebEvent::ScreenshotDone { .. }
         | WebEvent::FindResult { .. }

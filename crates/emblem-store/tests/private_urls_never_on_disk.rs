@@ -46,6 +46,7 @@ fn on_disk_text(record: &Persisted<Record>) -> Res<String> {
         }
         Record::Download { id, entry } => format!("{} {}", id.0, serde_json::to_string(entry)?),
         Record::Bookmarks(tree) => serde_json::to_string(tree)?,
+        Record::CurtainHost { host, rules } => format!("{host} {}", serde_json::to_string(rules)?),
         Record::VisitRemoved { key } => key.clone(),
         Record::HistoryCleared { since } => since.0.to_string(),
     })
@@ -314,6 +315,26 @@ fn private_urls_never_on_disk() -> Res<()> {
         })?;
         engine.tick()?;
     }
+    // Each of the three hides something on its page, with its own marker in the selector and the
+    // label: only the normal one's rule may be written (R4); the others stay in their tab.
+    for (tab, page, marker) in [
+        (1, &normal_url, format!("normal-marker-{id}")),
+        (2, &private_url, format!("private-marker-{id}")),
+        (4, &bench_url, format!("bench-marker-{id}")),
+    ] {
+        engine.emit(Event::HiddenAdded {
+            tab: TabId(tab),
+            host: emblem_domain::curtain::host_of(&url(page)?).ok_or("no host")?,
+            rule: emblem_domain::curtain::HiddenRule {
+                selector: format!("#{marker}"),
+                label: format!("div {marker}"),
+                at: Millis(147),
+            },
+        })?;
+        engine.tick()?;
+    }
+    assert_eq!(engine.state.curtain.host_count(), 1);
+    assert_eq!(engine.state.curtain_tabs.len(), 2);
     // The private download left the list when it finished; the bench one stays in memory.
     assert!(!engine.state.downloads.entries.contains_key(&DownloadId(2)));
     assert!(engine.state.downloads.entries.contains_key(&DownloadId(4)));
@@ -359,6 +380,15 @@ fn private_urls_never_on_disk() -> Res<()> {
     let downloads = store.load_downloads(&FakeClock::new(0))?;
     let names: Vec<&str> = downloads.values().map(|e| e.name.as_str()).collect();
     assert_eq!(names, [format!("normal-marker-{id}.test-dl.bin")]);
+    let hidden = store.load_curtain(&FakeClock::new(0))?;
+    let hosts: Vec<&str> = hidden.curtain.hosts().map(|(h, _)| h).collect();
+    assert_eq!(hosts, [format!("normal-marker-{id}.test")]);
+    let selectors: Vec<&str> = hidden
+        .curtain
+        .hosts()
+        .flat_map(|(_, rules)| rules.iter().map(|r| r.selector.as_str()))
+        .collect();
+    assert_eq!(selectors, [format!("#normal-marker-{id}")]);
     drop(store);
 
     // ...and the files hold no byte of the private ones. Every file, the redb file included.

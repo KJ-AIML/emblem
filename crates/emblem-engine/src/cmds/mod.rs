@@ -36,7 +36,13 @@
 //! - `reader`: reading mode (`reader.toggle` {id?}, UI only, ⇧⌘R; `reader.toggleForTest`, test
 //!   worlds; the engine's own `reader.finish`): a reader tab (`emblem://reader?tab=N`) that is a
 //!   web view of the article, never an internal page, `Pending` with a 5 s timeout while the
-//!   page's HTML is asked for.
+//!   page's HTML is asked for;
+//! - `curtain`: hide anything (`curtain.pick` {id?}, UI only, ⇧⌘H, `Pending` with a 60 s timeout
+//!   while the person chooses an element; `curtain.list`, UI only, ⇧⌘U, opens `emblem://hidden`;
+//!   `curtain.remove` {host, index, selector}, UI only; the engine's own `curtain.finish` and
+//!   `curtain.sync`; `curtain.hideForTest`, test worlds): rules per host, written for a normal tab
+//!   and kept in the tab for a private or bench one (R4), applied by the web engine as a style
+//!   sheet from the first paint.
 //!
 //! **Who holds a web view (R1).** Only the selected tab and `Background` tabs. A command that
 //! selects a tab asks `lifecycle::on_select` and carries out its `Wake` (`wake_effect`); a tab
@@ -46,6 +52,7 @@
 //! reader tab does, and wakes from the page the state keeps for it (`Effect::CreateReaderView`).
 
 mod bookmark;
+mod curtain;
 mod dialog;
 mod download;
 mod field;
@@ -62,6 +69,7 @@ mod tab;
 mod tabs;
 mod window;
 
+pub(crate) use curtain::{MAX_LABEL_BYTES, PickResult};
 pub use reader::page_script as reader_page_script;
 
 use emblem_domain::tabs::lifecycle;
@@ -88,6 +96,7 @@ pub fn all() -> Vec<Vec<CommandSpec>> {
         find::all(),
         internal::all(),
         reader::all(),
+        curtain::all(),
         popup::all(),
         dialog::all(),
         download::all(),

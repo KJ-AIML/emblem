@@ -20,16 +20,20 @@
 //!   <bookmarks/tabs/settings> aren't being saved this session." once per kind per run (`AppHost`
 //!   signals it, `Browser` shows it), and it wins over the command's own notice for that call: a
 //!   "Bookmarked" must not be shown over a write that was dropped.
-//! - At launch, `startup` words what could not be read (the saved tabs, settings or bookmarks:
-//!   their kind is read-only for the run, so nothing of them is saved) and what was repaired or set
-//!   aside (the bookmarks, with a copy of the original kept).
+//! - At launch, `startup` words what could not be read (the saved tabs, settings, bookmarks or hidden
+//!   items: their kind is read-only for the run, so nothing of them is saved) and what was repaired
+//!   or set aside (the bookmarks and the hidden items' rows, with a copy of the original kept).
+//! - Hiding things (`curtain.pick`, ⇧⌘H): `PICKING` goes up when a pick starts and stays while it
+//!   runs (`picking`, held for the pick's whole minute) and goes down when the pick ends
+//!   (`Browser::reap_pick`); the pick's answer says "Hidden" or why it could not hide that
+//!   (`for_result` with the engine's own short reasons, never anything of the page).
 
 use std::collections::BTreeSet;
 use std::time::Duration;
 
 use emblem_engine::EngineError;
 use emblem_primitives::ErrorCode;
-use emblem_store::BookmarksOutcome;
+use emblem_store::{BookmarksOutcome, CurtainLoad};
 use gpui::{AnyElement, Entity, MouseButton, div, prelude::*, px};
 use serde_json::Value;
 
@@ -92,6 +96,18 @@ pub const READER_UNAVAILABLE: &str = "Reading mode is not available on this page
 /// from its page.
 pub const READER_BY_ADDRESS: &str = "A reading page opens from its page: press \u{21e7}\u{2318}R.";
 
+/// What is said while the person chooses an element to hide (`curtain.pick`).
+pub const PICKING: &str = "Click what you want to hide. Esc cancels.";
+
+/// What is said when something was hidden.
+pub const HIDDEN: &str = "Hidden. \u{21e7}\u{2318}U shows what you have hidden.";
+
+/// The notice of a pick that is running: held for the pick's whole minute; the browser takes it
+/// down when the pick ends.
+pub fn picking() -> Notice {
+    Notice::info(PICKING).held_for(Duration::from_secs(60))
+}
+
 /// The commands that run on every keystroke and say nothing, whatever they return.
 const QUIET: [&str; 2] = ["field.suggest", "history.search"];
 
@@ -124,6 +140,17 @@ pub fn error_text(command: &str, code: ErrorCode, message: &str) -> Option<Strin
     if QUIET.contains(&command) {
         return None;
     }
+    if command == "curtain.pick" {
+        return match code {
+            // The page moved on, or went, before the person chose: they are elsewhere already.
+            ErrorCode::NotFound => None,
+            ErrorCode::WebEngine => {
+                Some("Emblem could not pick an element on this page.".to_owned())
+            }
+            // The engine's reasons are fixed sentences about the request, never the page's words.
+            _ => Some(format!("Can't hide that: {}.", reason(message))),
+        };
+    }
     if command == "reader.toggle" {
         return match code {
             // The page moved on, or went, before it answered: the person is elsewhere already.
@@ -147,6 +174,8 @@ pub fn error_text(command: &str, code: ErrorCode, message: &str) -> Option<Strin
         }
         // `settings.set`'s messages are short reasons written for a person too.
         "settings.set" => format!("Can't change that setting: {}.", reason(message)),
+        // A list that moved: the item the person pressed Remove on is not there any more.
+        "curtain.remove" if code == ErrorCode::NotFound => "That is already gone.".to_owned(),
         _ => generic(code).to_owned(),
     })
 }
@@ -166,6 +195,9 @@ pub fn for_result(command: &str, result: &Result<Value, EngineError>) -> Option<
             Ok(_) => Notice::info(import_note(result)),
             Err(_) => Notice::problem(import_note(result)),
         }),
+        ("curtain.pick", Ok(answer)) => (answer.get("outcome").and_then(Value::as_str)
+            == Some("hidden"))
+        .then(|| Notice::info(HIDDEN)),
         (_, Ok(_)) => None,
         (_, Err(e)) => error_text(command, e.code, &e.message).map(Notice::problem),
     }
@@ -193,6 +225,7 @@ fn kind_word(kind: RecordKind) -> &'static str {
         RecordKind::Session => "tabs",
         RecordKind::Settings => "settings",
         RecordKind::Bookmarks => "bookmarks",
+        RecordKind::Curtain => "hidden items",
     }
 }
 
@@ -306,10 +339,42 @@ fn list(words: &[&str]) -> String {
     }
 }
 
-/// What is said at launch: the kinds that could not be read (read-only for the run), and what the
-/// bookmarks' reader did. `None` when everything read as it was.
+/// What is said at launch about the saved tabs, settings and bookmarks: the kinds that could not be
+/// read (read-only for the run), and what the bookmarks' reader did. `None` when everything read as
+/// it was. (The app says it with `startup_with_curtain`, which adds the hidden items.)
+#[cfg(test)]
 pub fn startup(read_only: &BTreeSet<RecordKind>, bookmarks: BookmarksOutcome) -> Option<Notice> {
-    // `RecordKind` is ordered tabs, settings, bookmarks: the order the sentence lists them in.
+    let parts = startup_parts(read_only, bookmarks);
+    (!parts.is_empty()).then(|| Notice::problem(parts.join(" ")).held_for(STARTUP_HOLD))
+}
+
+/// `startup`, and what the hidden items' reader did too: rows set aside, or mended (a copy of the
+/// original kept). Said only when the table was read at all.
+pub fn startup_with_curtain(
+    read_only: &BTreeSet<RecordKind>,
+    bookmarks: BookmarksOutcome,
+    curtain: &CurtainLoad,
+) -> Option<Notice> {
+    let mut parts = startup_parts(read_only, bookmarks);
+    if !read_only.contains(&RecordKind::Curtain) {
+        match (curtain.set_aside, curtain.repaired) {
+            (0, 0) => {}
+            (0, _) => parts.push(
+                "Some hidden items were repaired. A copy of the original was kept.".to_owned(),
+            ),
+            (_, _) => parts.push(
+                "Some of your hidden items couldn't be read, so Emblem started without them. A \
+                 copy was kept."
+                    .to_owned(),
+            ),
+        }
+    }
+    (!parts.is_empty()).then(|| Notice::problem(parts.join(" ")).held_for(STARTUP_HOLD))
+}
+
+fn startup_parts(read_only: &BTreeSet<RecordKind>, bookmarks: BookmarksOutcome) -> Vec<String> {
+    // `RecordKind` is ordered tabs, settings, bookmarks, hidden items: the order the sentence lists
+    // them in.
     let words: Vec<&str> = read_only.iter().copied().map(kind_word).collect();
     let mut parts = Vec::new();
     if !words.is_empty() {
@@ -331,7 +396,7 @@ pub fn startup(read_only: &BTreeSet<RecordKind>, bookmarks: BookmarksOutcome) ->
             ),
         }
     }
-    (!parts.is_empty()).then(|| Notice::problem(parts.join(" ")).held_for(STARTUP_HOLD))
+    parts
 }
 
 /// The bar for `notice`: its words, and **×**.
@@ -592,6 +657,7 @@ mod tests {
             RecordKind::Session,
             RecordKind::Settings,
             RecordKind::Bookmarks,
+            RecordKind::Curtain,
         ]);
         assert_eq!(announced(&all), all);
         assert!(announced(&BTreeSet::new()).is_empty());
@@ -817,6 +883,113 @@ mod tests {
         .unwrap()
         .text;
         assert!(!failed.contains("repaired"), "{failed}");
+    }
+
+    #[test]
+    fn a_pick_says_how_to_choose_and_how_it_ended() {
+        let said = picking();
+        assert_eq!(said.text, "Click what you want to hide. Esc cancels.");
+        assert_eq!(
+            (said.kind, said.hold),
+            (NoticeKind::Info, Duration::from_secs(60))
+        );
+        let text = |r: &Result<Value, EngineError>| for_result("curtain.pick", r).map(|n| n.text);
+        // Hidden says so; Esc, the timeout and a second press say nothing.
+        assert_eq!(
+            text(&Ok(json!({ "outcome": "hidden", "label": "div Ad" }))).as_deref(),
+            Some(HIDDEN)
+        );
+        assert!(HIDDEN.contains('\u{21e7}') && HIDDEN.contains('U'));
+        for outcome in ["cancelled", "timedOut"] {
+            assert_eq!(text(&Ok(json!({ "outcome": outcome }))), None, "{outcome}");
+        }
+        // The engine's reasons are the sentence; a page that moved on is not news.
+        assert_eq!(
+            text(&err(
+                ErrorCode::BadParams,
+                "it is already hidden on this site"
+            ))
+            .as_deref(),
+            Some("Can't hide that: it is already hidden on this site.")
+        );
+        assert_eq!(
+            text(&err(
+                ErrorCode::Unavailable,
+                "an internal page has nothing to hide"
+            ))
+            .as_deref(),
+            Some("Can't hide that: an internal page has nothing to hide.")
+        );
+        assert_eq!(
+            text(&err(
+                ErrorCode::NotFound,
+                "the page changed since the pick began"
+            )),
+            None
+        );
+        assert_eq!(
+            text(&err(
+                ErrorCode::WebEngine,
+                "the picker could not run in this page"
+            ))
+            .as_deref(),
+            Some("Emblem could not pick an element on this page.")
+        );
+        let refused = for_result("curtain.pick", &err(ErrorCode::Unavailable, "x")).unwrap();
+        assert_eq!(refused.kind, NoticeKind::Problem);
+        // A list that moved: the item is already gone. Another failure is generic.
+        let gone = for_result(
+            "curtain.remove",
+            &err(ErrorCode::NotFound, "that item is already gone"),
+        );
+        assert_eq!(
+            gone.map(|n| n.text).as_deref(),
+            Some("That is already gone.")
+        );
+        assert_eq!(for_result("curtain.remove", &Ok(json!({}))), None);
+        assert_eq!(for_result("curtain.list", &Ok(json!({ "id": 3 }))), None);
+    }
+
+    #[test]
+    fn launch_says_what_the_hidden_items_reader_did() {
+        let none = BTreeSet::new();
+        let load = |repaired, set_aside| CurtainLoad {
+            curtain: Default::default(),
+            repaired,
+            set_aside,
+        };
+        let say = |read_only: &BTreeSet<RecordKind>, l: &CurtainLoad| {
+            startup_with_curtain(read_only, BookmarksOutcome::Clean, l).map(|n| n.text)
+        };
+        assert_eq!(say(&none, &load(0, 0)), None);
+        assert_eq!(
+            say(&none, &load(2, 0)).as_deref(),
+            Some("Some hidden items were repaired. A copy of the original was kept.")
+        );
+        let aside = say(&none, &load(0, 1)).unwrap();
+        assert!(
+            aside.contains("couldn't be read") && aside.contains("A copy was kept"),
+            "{aside}"
+        );
+        // A table that could not be read at all says only that nothing is saved, in the list of kinds.
+        let failed = BTreeSet::from([RecordKind::Curtain]);
+        assert_eq!(
+            say(&failed, &load(0, 0)).as_deref(),
+            Some("Your saved hidden items couldn't be read. Changes this session won't be saved.")
+        );
+        let with_tabs = BTreeSet::from([RecordKind::Session, RecordKind::Curtain]);
+        assert!(
+            say(&with_tabs, &load(5, 5))
+                .unwrap()
+                .starts_with("Your saved tabs and hidden items couldn't be read."),
+        );
+        assert!(!say(&failed, &load(5, 5)).unwrap().contains("repaired"));
+        // The kind is announced like the others: its word is in the launch notice.
+        assert!(
+            say(&failed, &load(0, 0))
+                .unwrap()
+                .contains(kind_word(RecordKind::Curtain))
+        );
     }
 
     #[test]

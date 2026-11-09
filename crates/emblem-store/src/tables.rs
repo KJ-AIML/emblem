@@ -9,6 +9,7 @@
 //! | `icons`      | the site (`IconKey`)         | `{png, at}`: the PNG in base64, millis |
 //! | `downloads`  | the id, 20 digits            | the `DownloadEntry`                    |
 //! | `bookmarks`  | `current`                    | the bookmarks document (`BookmarkTree`) |
+//! | `curtain`    | the host (`curtain::valid_host`) | `{"rules": [...]}`: what is hidden there |
 //! | `quarantine` | `<kind>.unreadable-<millis>` | the bytes of a record we could not use |
 //!
 //! Text keys and JSON values keep a profile readable with a dump helper and let a newer Emblem
@@ -34,6 +35,8 @@ pub(crate) const DOWNLOADS: Table = TableDefinition::new("downloads");
 pub(crate) const SETTINGS: Table = TableDefinition::new("settings");
 /// The bookmarks: one row, `CURRENT`, the whole tree.
 pub(crate) const BOOKMARKS: Table = TableDefinition::new("bookmarks");
+/// What the person hid on sites (the Curtain): one row per host.
+pub(crate) const CURTAIN: Table = TableDefinition::new("curtain");
 /// Records that could not be read, set aside whole (see `quarantine`).
 pub(crate) const QUARANTINE: Table = TableDefinition::new("quarantine");
 
@@ -41,8 +44,8 @@ pub(crate) const QUARANTINE: Table = TableDefinition::new("quarantine");
 pub(crate) const CURRENT: &str = "current";
 
 /// Every table, so `Store::open` can create them all and a read never meets a missing one.
-pub(crate) const ALL: [Table; 7] = [
-    SESSION, VISITS, SETTINGS, ICONS, DOWNLOADS, BOOKMARKS, QUARANTINE,
+pub(crate) const ALL: [Table; 8] = [
+    SESSION, VISITS, SETTINGS, ICONS, DOWNLOADS, BOOKMARKS, CURTAIN, QUARANTINE,
 ];
 
 /// The key of download `id`'s row: its number with 20 digits, so the rows sort by id.

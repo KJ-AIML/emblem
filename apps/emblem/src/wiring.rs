@@ -16,7 +16,8 @@ use emblem_domain::{BookmarkTree, DownloadEntry, ExternalUrl, History, IconKey, 
 use emblem_engine::{Capabilities, Effect, EngineError, Host, Stopwatch, WebEngine, WebError};
 use emblem_primitives::{Clock, DownloadId, Millis, ReplyId, SiteUrl, SurfaceId, World};
 use emblem_store::{
-    BookmarksLoad, BookmarksOutcome, Persisted, Record, Store, StoreError, Writer, WriterHandle,
+    BookmarksLoad, BookmarksOutcome, CurtainLoad, Persisted, Record, Store, StoreError, Writer,
+    WriterHandle,
 };
 use emblem_web_wk::WkEngine;
 use futures::channel::mpsc::UnboundedSender;
@@ -90,23 +91,28 @@ impl Stopwatch for InstantStopwatch {
 
 // ---- the host -------------------------------------------------------------------------------
 
-/// A kind of whole-document record (the session, the settings, the bookmarks) that a failed read
-/// makes read-only for the run.
+/// A kind of record (the session, the settings and the bookmarks as whole documents, the Curtain's
+/// rows as a set) that a failed read makes read-only for the run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RecordKind {
     Session,
     Settings,
     Bookmarks,
+    /// What the person hid on sites (`Record::CurtainHost`, one row per host): written per row, but
+    /// a failed read of the table means the rows on disk were not seen, and a row written from the
+    /// empty list the run started with would replace a host's real one (I2).
+    Curtain,
 }
 
 impl RecordKind {
-    /// The kind of `record`, if it is a whole document (the history, icon and download records are
-    /// not).
+    /// The kind of `record`, if it is one a failed read makes read-only (the history, icon and
+    /// download records are not).
     pub fn of(record: &Record) -> Option<RecordKind> {
         match record {
             Record::Session(_) => Some(RecordKind::Session),
             Record::Settings(_) => Some(RecordKind::Settings),
             Record::Bookmarks(_) => Some(RecordKind::Bookmarks),
+            Record::CurtainHost { .. } => Some(RecordKind::Curtain),
             Record::Visit { .. }
             | Record::VisitRemoved { .. }
             | Record::HistoryCleared { .. }
@@ -120,6 +126,7 @@ impl RecordKind {
             RecordKind::Session => "session",
             RecordKind::Settings => "settings",
             RecordKind::Bookmarks => "bookmarks",
+            RecordKind::Curtain => "curtain",
         }
     }
 }
@@ -369,6 +376,9 @@ pub struct Profile {
     pub bookmarks: BookmarkTree,
     /// What reading the bookmarks took: clean, mended (a copy of the original kept), or set aside.
     pub bookmarks_outcome: BookmarksOutcome,
+    /// What the person hid on sites (`Store::load_curtain`), and how many rows were mended or set
+    /// aside.
+    pub curtain: CurtainLoad,
     /// The kinds whose load failed (a store error, not a record set aside): `AppHost` writes
     /// none of them this run.
     pub read_only: BTreeSet<RecordKind>,
@@ -389,6 +399,7 @@ pub trait ProfileReads {
         clock: &dyn Clock,
     ) -> Result<BTreeMap<DownloadId, DownloadEntry>, StoreError>;
     fn load_bookmarks(&self, clock: &dyn Clock) -> Result<BookmarksLoad, StoreError>;
+    fn load_curtain(&self, clock: &dyn Clock) -> Result<CurtainLoad, StoreError>;
 }
 
 impl ProfileReads for Store {
@@ -417,6 +428,9 @@ impl ProfileReads for Store {
     fn load_bookmarks(&self, clock: &dyn Clock) -> Result<BookmarksLoad, StoreError> {
         Store::load_bookmarks_report(self, clock)
     }
+    fn load_curtain(&self, clock: &dyn Clock) -> Result<CurtainLoad, StoreError> {
+        Store::load_curtain(self, clock)
+    }
 }
 
 /// The settings, session, history, icons, downloads and bookmarks of a profile, and which of them
@@ -430,6 +444,7 @@ pub struct Loaded {
     pub downloads: BTreeMap<DownloadId, DownloadEntry>,
     pub bookmarks: BookmarkTree,
     pub bookmarks_outcome: BookmarksOutcome,
+    pub curtain: CurtainLoad,
     pub read_only: BTreeSet<RecordKind>,
 }
 
@@ -439,7 +454,9 @@ pub struct Loaded {
 /// at all, so the session, the settings or the bookmarks become read-only for the run (I2): the
 /// empty tree the app starts with must never overwrite the person's bookmarks.
 /// History, icons and downloads are written per row, never as a whole document, so they stay
-/// writable.
+/// writable. The Curtain's rows are written per row too, but a store *error* reading the table means
+/// the hidden items on disk were not seen: it is read-only as well (a new rule for a host would
+/// replace that host's real row with a list that is missing what was there).
 pub fn load_parts(store: &impl ProfileReads, clock: &dyn Clock) -> Loaded {
     let mut read_only = BTreeSet::new();
     let settings = store.load_settings(clock).unwrap_or_else(|e| {
@@ -475,6 +492,11 @@ pub fn load_parts(store: &impl ProfileReads, clock: &dyn Clock) -> Loaded {
             outcome: BookmarksOutcome::Clean,
         }
     });
+    let curtain = store.load_curtain(clock).unwrap_or_else(|e| {
+        log(&format!("hidden items: {e}; starting with none"));
+        read_only.insert(RecordKind::Curtain);
+        CurtainLoad::default()
+    });
     Loaded {
         settings,
         session,
@@ -483,6 +505,7 @@ pub fn load_parts(store: &impl ProfileReads, clock: &dyn Clock) -> Loaded {
         downloads,
         bookmarks,
         bookmarks_outcome,
+        curtain,
         read_only,
     }
 }
@@ -527,6 +550,7 @@ pub fn open_profile(home: &Path, world: &World, clock: &dyn Clock) -> Result<Pro
         downloads,
         bookmarks,
         bookmarks_outcome,
+        curtain,
         read_only,
     } = load_parts(&store, clock);
     Ok(Profile {
@@ -540,6 +564,7 @@ pub fn open_profile(home: &Path, world: &World, clock: &dyn Clock) -> Result<Pro
         downloads,
         bookmarks,
         bookmarks_outcome,
+        curtain,
         read_only,
     })
 }
@@ -807,6 +832,9 @@ mod tests {
         fn load_bookmarks(&self, clock: &dyn Clock) -> Result<BookmarksLoad, StoreError> {
             self.0.load_bookmarks_report(clock)
         }
+        fn load_curtain(&self, clock: &dyn Clock) -> Result<CurtainLoad, StoreError> {
+            self.0.load_curtain(clock)
+        }
     }
 
     /// One launch of the app over the profile in `dir`, as `main` wires it (the engine with the
@@ -931,6 +959,9 @@ mod tests {
         fn load_bookmarks(&self, _: &dyn Clock) -> Result<BookmarksLoad, StoreError> {
             Err(StoreError::Io("injected read failure".to_owned()))
         }
+        fn load_curtain(&self, clock: &dyn Clock) -> Result<CurtainLoad, StoreError> {
+            self.0.load_curtain(clock)
+        }
     }
 
     /// One launch as `launch` makes it, for the bookmarks: the profile in `dir` is loaded (the
@@ -1020,6 +1051,187 @@ mod tests {
             .load_bookmarks(&clock)
             .unwrap();
         assert_eq!(end.links().count(), 2);
+    }
+
+    /// The hidden-items read fails as a disk error would; everything else reads through.
+    struct FailingCurtain<'a>(&'a Store);
+
+    impl ProfileReads for FailingCurtain<'_> {
+        fn load_settings(&self, clock: &dyn Clock) -> Result<Settings, StoreError> {
+            self.0.load_settings(clock)
+        }
+        fn load_session(&self, clock: &dyn Clock) -> Result<Option<SessionDoc>, StoreError> {
+            self.0.load_session(clock)
+        }
+        fn load_history(&self, clock: &dyn Clock) -> Result<History, StoreError> {
+            self.0.load_history(clock)
+        }
+        fn load_icons(
+            &self,
+            clock: &dyn Clock,
+            history: &History,
+        ) -> Result<BTreeMap<IconKey, Png>, StoreError> {
+            self.0.load_icons(clock, history)
+        }
+        fn load_downloads(
+            &self,
+            clock: &dyn Clock,
+        ) -> Result<BTreeMap<DownloadId, DownloadEntry>, StoreError> {
+            self.0.load_downloads(clock)
+        }
+        fn load_bookmarks(&self, clock: &dyn Clock) -> Result<BookmarksLoad, StoreError> {
+            self.0.load_bookmarks_report(clock)
+        }
+        fn load_curtain(&self, _: &dyn Clock) -> Result<CurtainLoad, StoreError> {
+            Err(StoreError::Io("injected read failure".to_owned()))
+        }
+    }
+
+    /// One launch as `main` wires it, for the Curtain: the profile in `dir` is loaded (the hidden
+    /// items' read fails when `fail`), `curtain.sync` runs before a tab is opened at `page`, and
+    /// `selector` is hidden on it (the bench's `curtain.hideForTest`, which does what the picker's
+    /// answer does); then the writer is flushed and stopped. What the web engine was told comes
+    /// back with what was loaded.
+    fn launch_and_hide(
+        dir: &Path,
+        fail: bool,
+        page: &str,
+        selector: &str,
+    ) -> (Loaded, AppHost, Vec<Effect>) {
+        use emblem_domain::BrowserState;
+        use emblem_engine::{Call, Engine, Registry, cmds};
+        use emblem_testkit::{FakeClock, FakeWeb};
+        use std::sync::Arc;
+
+        let clock = Arc::new(FakeClock::new(0));
+        let store = Store::open(dir).unwrap();
+        let loaded = if fail {
+            load_parts(&FailingCurtain(&store), clock.as_ref())
+        } else {
+            load_parts(&store, clock.as_ref())
+        };
+        let mut host = AppHost::new(spawn_writer(store), None, loaded.read_only.clone());
+        let state = BrowserState {
+            curtain: loaded.curtain.curtain.clone(),
+            world_is_test: true,
+            ..BrowserState::default()
+        };
+        let mut engine = Engine::new(Registry::build(cmds::all()).unwrap(), state, clock);
+        let mut web = FakeWeb::new();
+        // `main.rs`, in its order: what was hidden is told before any page loads.
+        engine
+            .execute(
+                "curtain.sync",
+                serde_json::json!({}),
+                Call::internal(),
+                &mut web,
+                &mut host,
+            )
+            .unwrap();
+        let open = serde_json::json!({ "url": page });
+        engine
+            .execute("tab.new", open, Call::ui(), &mut web, &mut host)
+            .unwrap();
+        engine
+            .execute(
+                "curtain.hideForTest",
+                serde_json::json!({ "selector": selector, "label": "div" }),
+                Call::script(),
+                &mut web,
+                &mut host,
+            )
+            .unwrap();
+        host.shutdown();
+        (loaded, host, web.applied)
+    }
+
+    /// What was hidden in one run is hidden in the next, and is told to the web engine before the
+    /// first page of that run loads.
+    #[test]
+    fn what_was_hidden_survives_a_restart_and_reaches_the_web_engine_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = emblem_testkit::FakeClock::new(0);
+        let (first, _, _) = launch_and_hide(dir.path(), false, "https://news.example/a", "#one");
+        assert!(first.read_only.is_empty() && first.curtain.curtain.is_empty());
+        let stored = Store::open(dir.path())
+            .unwrap()
+            .load_curtain(&clock)
+            .unwrap();
+        assert_eq!(stored.curtain.rules("news.example").len(), 1);
+        assert_eq!((stored.repaired, stored.set_aside), (0, 0));
+
+        let (second, _, effects) =
+            launch_and_hide(dir.path(), false, "https://news.example/b", "#two");
+        assert_eq!(second.curtain, stored);
+        // `curtain.sync` came first: the sheet of the host, before the tab's view was made.
+        let sheet = effects
+            .iter()
+            .position(|e| {
+                matches!(e, Effect::SetHidden { tab: None, host, css }
+                if host == "news.example" && css == "#one{display:none!important}\n")
+            })
+            .expect("the stored rule is told to the web engine");
+        let view = effects
+            .iter()
+            .position(|e| matches!(e, Effect::CreateView { .. }))
+            .expect("a view");
+        assert!(sheet < view, "{effects:?}");
+        let end = Store::open(dir.path())
+            .unwrap()
+            .load_curtain(&clock)
+            .unwrap();
+        assert_eq!(end.curtain.rules("news.example").len(), 2);
+    }
+
+    /// I2 for the hidden items: a table the store failed to read is not overwritten by the empty
+    /// list the app starts with instead, whatever the person hides that run.
+    #[test]
+    fn hidden_items_read_error_never_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = emblem_testkit::FakeClock::new(0);
+        launch_and_hide(dir.path(), false, "https://news.example/a", "#one");
+        let stored = Store::open(dir.path())
+            .unwrap()
+            .load_curtain(&clock)
+            .unwrap();
+        assert_eq!(stored.curtain.rules("news.example").len(), 1);
+
+        // The next run cannot read them: it starts with none, and the person hides another thing
+        // on the same site. Neither reaches the disk, and the first run's row is as it was.
+        let (second, host, _) = launch_and_hide(dir.path(), true, "https://news.example/b", "#two");
+        assert_eq!(second.read_only, BTreeSet::from([RecordKind::Curtain]));
+        assert!(second.curtain.curtain.is_empty());
+        let said = crate::ui::notice::startup_with_curtain(
+            &second.read_only,
+            second.bookmarks_outcome,
+            &second.curtain,
+        )
+        .expect("a read-only run is announced");
+        assert_eq!(
+            said.text,
+            "Your saved hidden items couldn't be read. Changes this session won't be saved."
+        );
+        let after = Store::open(dir.path())
+            .unwrap()
+            .load_curtain(&clock)
+            .unwrap();
+        assert_eq!(after, stored);
+        assert_eq!(host.told, BTreeSet::from([RecordKind::Curtain]));
+
+        // A later run that can read them again goes on with them.
+        launch_and_hide(dir.path(), false, "https://news.example/c", "#three");
+        let end = Store::open(dir.path())
+            .unwrap()
+            .load_curtain(&clock)
+            .unwrap();
+        assert_eq!(
+            end.curtain
+                .rules("news.example")
+                .iter()
+                .map(|r| r.selector.as_str())
+                .collect::<Vec<_>>(),
+            ["#one", "#three"]
+        );
     }
 
     /// The record `event` gives for `state`, as the engine hands it to the host: a settings record

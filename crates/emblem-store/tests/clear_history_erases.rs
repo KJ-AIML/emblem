@@ -343,3 +343,44 @@ fn clear_history_keeps_bookmarks() -> Res<()> {
     assert!(!found_in(dir.path(), &host)?.is_empty());
     Ok(())
 }
+
+#[test]
+fn clear_history_keeps_what_the_person_hid() -> Res<()> {
+    // The Curtain is not history: clearing everything erases the pages visited, and what the person
+    // hid (even on a site they also visited) is on disk afterwards and loads back whole.
+    let dir = tempfile::tempdir()?;
+    let id = random_hex();
+    let host = format!("hidden-marker-{id}.test");
+    let mut e = Engine::new(dir.path())?;
+    let mut tab = Tab::new(TabId(1), Millis(0));
+    tab.url = Some(url(&format!("https://{host}/page"))?);
+    e.emit(Event::TabOpened(tab));
+    e.emit(Event::Visited {
+        tab: TabId(1),
+        url: url(&format!("https://{host}/page"))?,
+        title: "Visited".to_owned(),
+        at: Millis(10),
+    });
+    e.emit(Event::HiddenAdded {
+        tab: TabId(1),
+        host: host.clone(),
+        rule: emblem_domain::curtain::HiddenRule {
+            selector: "#newsletter".to_owned(),
+            label: format!("div Sign up {id}"),
+            at: Millis(11),
+        },
+    });
+    e.settle()?;
+    e.emit(Event::HistoryCleared {
+        since: Millis(0),
+        at: Millis(100),
+    });
+    e.writer.shutdown()?;
+
+    let store = Store::open(dir.path())?;
+    assert_eq!(store.load_history(&FakeClock::new(0))?.len(), 0);
+    let hidden = store.load_curtain(&FakeClock::new(0))?;
+    assert_eq!(hidden.curtain.rules(&host).len(), 1);
+    assert_eq!(hidden.curtain.rules(&host)[0].selector, "#newsletter");
+    Ok(())
+}
