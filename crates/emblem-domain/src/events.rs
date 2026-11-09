@@ -245,7 +245,9 @@ pub enum Event {
     },
     /// The tab `tab` floats a video (`active`) or no longer does (`Tab::pip`): picture in picture
     /// started by ⇧⌘P or by `float_on_leave`, or ended (the person closed the floating window, or
-    /// pressed ⇧⌘P again). Only a tab with a view floats. Runtime only, so never written, whatever
+    /// pressed ⇧⌘P again, or the page committed another page). The engine also brings the flag in
+    /// line with the web engine's own word just before the sleeper runs (`WebEngine::pip_active`).
+    /// Only a tab with a view floats. Runtime only, so never written, whatever
     /// the tab (R4).
     PipChanged {
         tab: TabId,

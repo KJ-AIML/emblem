@@ -35,6 +35,15 @@
 //!   which Emblem does not use). It is set once on the preferences of each normal view's
 //!   configuration when the view is made (`WkEngine::make_view`), never for a reading view, and never when
 //!   the selector is missing: then `Capabilities::pip` is false and `pip.toggle` says so.
+//! - `-[WKWebView _allMediaPresentationsClosed]`, `_isInFullscreen` and `_isPictureInPictureActive`:
+//!   does this view's page float a video right now? The native truth, read without a script and
+//!   without a page event (`picture_in_picture_active`, `WebEngine::pip_active`): the engine asks it
+//!   before the sleeper runs, because a page can swallow the `leavepictureinpicture` event our
+//!   listener waits for, or float a video with its own controls. **`_isPictureInPictureActive`
+//!   (found by the same runtime probe as the preferences setter above) stays NO while a video that
+//!   the DOM API floated is up** (measured), so the one that follows the window is
+//!   `_allMediaPresentationsClosed`. Each is asked with `respondsToSelector:` first; without them the
+//!   answer is `None` and the engine keeps the flag as the page's events left it.
 //! - `-[WKNavigationDelegate _webView:navigation:didSameDocumentNavigation:]`: not a call but a
 //!   private delegate method WebKit calls when it has one (`delegates.rs`). A same-document
 //!   navigation (a fragment, `pushState`) gets no `didFinishNavigation:`, so this is how a
@@ -122,6 +131,46 @@ pub(crate) fn picture_in_picture_allowed(prefs: &WKPreferences) -> Option<bool> 
     // returns a `BOOL`, on the main thread.
     let allowed: Bool = unsafe { msg_send![prefs, _allowsPictureInPictureMediaPlayback] };
     Some(allowed.as_bool())
+}
+
+/// Does `web`'s page float a video now? The native view's own state, read without a script.
+///
+/// **Measured on macOS 27.2** (WindowServer test `pip_native_state_follows_the_window`):
+/// `-[WKWebView _isPictureInPictureActive]` stays NO while a video floats that the DOM API floated
+/// (`requestPictureInPicture()`, which is what Emblem and pages use), so it is only an extra positive
+/// signal; the one that follows the window is `-[WKWebView _allMediaPresentationsClosed]`, YES with no
+/// media presentation open, NO while a video floats (the view visible or hidden), YES again after it
+/// leaves. A presentation is open for element fullscreen too, which `-[WKWebView _isInFullscreen]`
+/// tells apart, so: floating = the direct getter says so, or a presentation is open and the view is
+/// not in fullscreen. Each selector is asked with `respondsToSelector:` first; `None` when this
+/// WebKit has neither of the first two (the engine then keeps the flag as the page's events left it).
+pub(crate) fn picture_in_picture_active(web: &WKWebView) -> Option<bool> {
+    let direct = web
+        .respondsToSelector(sel!(_isPictureInPictureActive))
+        .then(|| {
+            // SAFETY: the object answers the selector (checked just above); it takes no argument and
+            // returns a `BOOL`, on the main thread like every WKWebView call.
+            let on: Bool = unsafe { msg_send![web, _isPictureInPictureActive] };
+            on.as_bool()
+        });
+    let closed = web
+        .respondsToSelector(sel!(_allMediaPresentationsClosed))
+        .then(|| {
+            // SAFETY: as above, for `_allMediaPresentationsClosed` (no argument, a `BOOL`).
+            let closed: Bool = unsafe { msg_send![web, _allMediaPresentationsClosed] };
+            closed.as_bool()
+        });
+    if direct.is_none() && closed.is_none() {
+        return None;
+    }
+    let fullscreen = if web.respondsToSelector(sel!(_isInFullscreen)) {
+        // SAFETY: as above, for `_isInFullscreen` (no argument, a `BOOL`).
+        let on: Bool = unsafe { msg_send![web, _isInFullscreen] };
+        on.as_bool()
+    } else {
+        false
+    };
+    Some(direct == Some(true) || (closed == Some(false) && !fullscreen))
 }
 
 /// Does this WebKit have the user style sheet SPI (`add_user_style_sheet`)?

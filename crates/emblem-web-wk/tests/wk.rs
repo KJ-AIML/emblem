@@ -130,6 +130,11 @@ const TESTS: &[&str] = &[
     "pip_handler_checks_shape",
     "pip_is_allowed_on_normal_views_only",
     "pip_starts_for_a_tab_that_was_just_left",
+    "pip_native_state_follows_the_window",
+    "pip_a_page_that_swallows_the_leave_event_is_seen_by_the_native_check",
+    "pip_a_forged_leave_event_is_ignored_and_the_native_check_still_says_floating",
+    "pip_survives_a_navigation_that_is_not_a_commit",
+    "pip_ignores_boxes_that_are_not_positive_and_finite",
 ];
 
 const WORLD: &str = "wk-test";
@@ -525,12 +530,23 @@ const CLOSER_BUTTON: (f64, f64) = (600.0, 75.0);
 /// and never ends.
 ///
 /// - `v=id:WxH:state,...`: the videos, in this order. `state` is `p` (playing), `x` (played, then
-///   paused), `d` (playing, with `disablePictureInPicture`), `n` (no source: never plays, no frame).
+///   paused), `d` (playing, with `disablePictureInPicture`), `n` (no source: never plays, no frame),
+///   and playing with no usable box: `h` (`display: none`), `z` (0 x 0), `zw` (width 0), `zh`
+///   (height 0), or with a box that is not drawn: `v` (`visibility: hidden`, which still has one).
 /// - `blank=N` and `where=before|after` (default after): N more `<video>`s with no source, put
 ///   before or after the listed ones (a hostile page: `blank=100000`).
 /// - `hostile=1`: the page's own (main world) scripts lie: `document.pictureInPictureElement`,
 ///   `HTMLVideoElement.prototype.requestPictureInPicture`, and, on every video, `paused`, `ended`,
 ///   `readyState`, `videoWidth` and `disablePictureInPicture`, each as the opposite of the truth.
+///   `hostile=2`: once the videos are ready the page patches the PROTOTYPES instead (`Document`,
+///   `Element`, `EventTarget`, `Promise`, `HTMLMediaElement`, `HTMLVideoElement`):
+///   `getElementsByTagName` answers `[]`, `getBoundingClientRect` NaN, `addEventListener` and
+///   `dispatchEvent` do nothing, `Promise.prototype.then` never calls back, `paused` is true,
+///   `pictureInPictureElement` is the body, and `requestPictureInPicture` rejects.
+/// - `stopprop=1`: a capture-phase `stopImmediatePropagation` on `window` swallows every
+///   `leavepictureinpicture` event before a listener on the video can see it.
+/// - `forge=1`: `window.__forge()` (called from the page's own world by the test) dispatches a
+///   synthetic `leavepictureinpicture` on the first video (`isTrusted` is false).
 /// - `mainpip=1`: once the videos are ready, the page itself (no gesture) asks the first video to
 ///   float and writes the outcome in `data-main-pip` (`ok`, or the error's name): the control of the
 ///   gesture question.
@@ -545,6 +561,10 @@ const specs = (q.get('v') || '').split(',').filter(Boolean);
 const blank = Number(q.get('blank') || 0);
 const where = q.get('where') || 'after';
 const hostile = q.get('hostile') === '1';
+const hostile2 = q.get('hostile') === '2';
+if (q.get('stopprop') === '1') {
+  window.addEventListener('leavepictureinpicture', (e) => { e.stopImmediatePropagation(); }, true);
+}
 const videos = [];
 const addBlank = () => {
   if (!blank) { return; }
@@ -582,6 +602,11 @@ for (const spec of specs) {
     setInterval(() => { g.fillStyle = 'hsl(' + ((t++ * 7) % 360) + ',80%,50%)'; g.fillRect(0, 0, w, h); }, 40);
     v.srcObject = c.captureStream(25);
     if (state === 'd') { v.disablePictureInPicture = true; }
+    if (state === 'h') { v.style.display = 'none'; }
+    if (state === 'z') { v.style.width = '0px'; v.style.height = '0px'; }
+    if (state === 'zw') { v.style.width = '0px'; }
+    if (state === 'zh') { v.style.height = '0px'; }
+    if (state === 'v') { v.style.visibility = 'hidden'; }
     v.play().then(() => { if (state === 'x') { v.pause(); } }).catch((e) => { v.dataset.err = e.name; });
   }
   videos.push(v);
@@ -615,10 +640,34 @@ if (q.get('probe') === '1') {
   try { handlers.emblemPip.postMessage({ pip: false }); posted = 'yes'; } catch (e) { posted = 'threw'; }
   document.body.setAttribute('data-posted', posted);
 }
+window.__forge = () => {
+  videos[0].dispatchEvent(new Event('leavepictureinpicture'));
+  return 'forged';
+};
+const patchPrototypes = () => {
+  Document.prototype.getElementsByTagName = function () { return []; };
+  Element.prototype.getBoundingClientRect = function () {
+    return { width: NaN, height: NaN, top: 0, left: 0, right: 0, bottom: 0 };
+  };
+  EventTarget.prototype.addEventListener = function () {};
+  EventTarget.prototype.removeEventListener = function () {};
+  EventTarget.prototype.dispatchEvent = function () { return false; };
+  Promise.prototype.then = function () { return this; };
+  Object.defineProperty(HTMLMediaElement.prototype, 'paused', { get() { return true; } });
+  Object.defineProperty(HTMLMediaElement.prototype, 'readyState', { get() { return 0; } });
+  Object.defineProperty(HTMLVideoElement.prototype, 'videoWidth', { get() { return 0; } });
+  Object.defineProperty(Document.prototype, 'pictureInPictureElement', {
+    get() { return document.body; } });
+  Document.prototype.exitPictureInPicture = function () { return Promise.resolve(); };
+  HTMLVideoElement.prototype.requestPictureInPicture = function () {
+    return Promise.reject(new DOMException('page says no', 'NotAllowedError'));
+  };
+};
 const timer = setInterval(() => {
   if (!ready()) { return; }
   clearInterval(timer);
   document.body.setAttribute('data-ready', '1');
+  if (hostile2) { patchPrototypes(); }
   if (q.get('mainpip') === '1' && videos[0]) {
     videos[0].requestPictureInPicture().then(
       () => document.body.setAttribute('data-main-pip', 'ok'),
@@ -731,6 +780,13 @@ impl H {
     fn url(&self, path: &str) -> SiteUrl {
         // A malformed URL here is a bug in the test; about:blank keeps it from panicking.
         SiteUrl::parse(&format!("http://127.0.0.1:{}{path}", self.port))
+            .or_else(|_| SiteUrl::parse("about:blank"))
+            .unwrap_or_else(|_| std::process::exit(2))
+    }
+
+    /// `path` on another port of this machine (one where nothing listens, to see a load fail).
+    fn url_at(&self, port: u16, path: &str) -> SiteUrl {
+        SiteUrl::parse(&format!("http://127.0.0.1:{port}{path}"))
             .or_else(|_| SiteUrl::parse("about:blank"))
             .unwrap_or_else(|_| std::process::exit(2))
     }
@@ -3164,6 +3220,21 @@ fn run(name: &str, mtm: MainThreadMarker, port: u16, r: &mut Report) {
         "page_cannot_post_to_pip_handler" => page_cannot_post_to_pip_handler(mtm, port, r),
         "pip_handler_checks_shape" => pip_handler_checks_shape(mtm, port, r),
         "pip_is_allowed_on_normal_views_only" => pip_is_allowed_on_normal_views_only(mtm, port, r),
+        "pip_native_state_follows_the_window" => pip_native_state_follows_the_window(mtm, port, r),
+        "pip_a_page_that_swallows_the_leave_event_is_seen_by_the_native_check" => {
+            pip_a_page_that_swallows_the_leave_event_is_seen_by_the_native_check(mtm, port, r)
+        }
+        "pip_a_forged_leave_event_is_ignored_and_the_native_check_still_says_floating" => {
+            pip_a_forged_leave_event_is_ignored_and_the_native_check_still_says_floating(
+                mtm, port, r,
+            )
+        }
+        "pip_survives_a_navigation_that_is_not_a_commit" => {
+            pip_survives_a_navigation_that_is_not_a_commit(mtm, port, r)
+        }
+        "pip_ignores_boxes_that_are_not_positive_and_finite" => {
+            pip_ignores_boxes_that_are_not_positive_and_finite(mtm, port, r)
+        }
         "pip_starts_for_a_tab_that_was_just_left" => {
             pip_starts_for_a_tab_that_was_just_left(mtm, port, r)
         }
@@ -6770,7 +6841,7 @@ fn pip_chooses_the_largest_playing_video(mtm: MainThreadMarker, port: u16, r: &m
     };
     // (what the fixture holds, the answer, the video that floats). `p` plays, `x` is paused, `d`
     // plays with disablePictureInPicture, `n` has no source and no frame.
-    let table: [(&str, &str, &str, &str); 13] = [
+    let table: [(&str, &str, &str, &str); 20] = [
         ("one playing", "/pip?v=a:320x180:p", "started", "a"),
         (
             "the larger of two",
@@ -6839,16 +6910,68 @@ fn pip_chooses_the_largest_playing_video(mtm: MainThreadMarker, port: u16, r: &m
             "none",
             "-",
         ),
+        (
+            "a playing video with display:none alone: no box, nothing to float",
+            "/pip?v=a:320x180:h",
+            "none",
+            "-",
+        ),
+        (
+            "display:none beside a visible one: the visible one",
+            "/pip?v=a:320x180:h,b:120x80:p",
+            "started",
+            "b",
+        ),
+        (
+            "a playing video of 0 x 0 alone",
+            "/pip?v=a:320x180:z",
+            "none",
+            "-",
+        ),
+        (
+            "a playing video of width 0 alone",
+            "/pip?v=a:320x180:zw",
+            "none",
+            "-",
+        ),
+        (
+            "a playing video of height 0 alone",
+            "/pip?v=a:320x180:zh",
+            "none",
+            "-",
+        ),
+        (
+            "zero width beside a smaller visible one: the visible one",
+            "/pip?v=a:320x180:zw,b:120x80:p",
+            "started",
+            "b",
+        ),
+        (
+            "visibility:hidden still has a box, and is still a candidate",
+            "/pip?v=a:320x180:v",
+            "started",
+            "a",
+        ),
     ];
     for (name, path, want_word, want_element) in table {
         h.open(T1, path, false);
         let ready = h.pip_ready(T1);
+        let began = Instant::now();
         let answer = h.pip(T1, false);
+        let took = began.elapsed();
         let element = h.pip_element(T1);
         r.check(
             &format!("chooses: {name}"),
-            ready && word(&answer) == want_word && element == want_element,
-            format!("{answer:?}, floating {element} (wanted {want_word}, {want_element})"),
+            ready
+                && word(&answer) == want_word
+                && element == want_element
+                // An answer, not the 5 s timeout of a request that never settles (a video with no
+                // box used to be chosen, and the page's request hung).
+                && took < Duration::from_secs(2),
+            format!(
+                "{answer:?}, floating {element} (wanted {want_word}, {want_element}) in {} ms",
+                took.as_millis()
+            ),
         );
         h.spin(150);
     }
@@ -7080,6 +7203,33 @@ fn pip_is_bounded_and_ignores_a_hostile_page(mtm: MainThreadMarker, port: u16, r
             && gone == "-",
         format!("the page says {lies:?}; {started:?}, {element}; page sees {page_view:?}; {stopped:?}, {gone}"),
     );
+    // The page patches the PROTOTYPES (`Document`, `Element`, `EventTarget`, `Promise`, the media
+    // elements) once its videos play: the isolated world has its own, so the request still floats the
+    // real video and stops it with the real call.
+    h.open(T1, "/pip?v=a:320x180:p&hostile=2", false);
+    let ready = h.pip_ready(T1);
+    h.spin(300);
+    let patched = h.page_eval(
+        T1,
+        "JSON.stringify([document.getElementsByTagName('video').length, \
+         Number.isNaN(document.getElementById('a').getBoundingClientRect().width), \
+         document.getElementById('a').paused, document.pictureInPictureElement === document.body])",
+    );
+    let started = h.pip(T1, false);
+    let element = h.pip_element(T1);
+    let stopped = h.pip(T1, false);
+    h.spin(300);
+    let gone = h.pip_element(T1);
+    r.check(
+        "hostile prototypes: the page's Document, Element, EventTarget and Promise patches are not what the request sees",
+        ready
+            && patched.as_deref() == Some("[0,true,true,true]")
+            && word(&started) == "started"
+            && element == "a"
+            && word(&stopped) == "stopped"
+            && gone == "-",
+        format!("the page says {patched:?}; {started:?}, {element}; {stopped:?}, {gone}"),
+    );
     // And the other lie: paused videos that claim to be playing, with frames and sizes, are not chosen.
     h.open(T1, "/pip?v=a:320x180:x,b:120x80:x&hostile=1", false);
     let ready = h.pip_ready(T1);
@@ -7142,6 +7292,9 @@ fn pip_handler_checks_shape(mtm: MainThreadMarker, port: u16, r: &mut Report) {
     };
     // Everything that is not a boolean in a small dictionary: never an event, never a crash.
     let bad = [
+        "{pip: 1}",
+        "{pip: 0}",
+        "{pip: 1.0}",
         "{pip: 2}",
         "{pip: -1}",
         "{pip: 0.5}",
@@ -7160,6 +7313,8 @@ fn pip_handler_checks_shape(mtm: MainThreadMarker, port: u16, r: &mut Report) {
         "[true]",
         "[{pip: true}]",
         "null",
+        "{pip: true, a: 1}",
+        "{pip: true, a: 1, b: 2, c: 3}",
         "{pip: true, a: 1, b: 2, c: 3, d: 4}",
         "Object.fromEntries(Array.from({length: 1000}, (_, i) => ['k' + i, true]))",
     ];
@@ -7171,18 +7326,12 @@ fn pip_handler_checks_shape(mtm: MainThreadMarker, port: u16, r: &mut Report) {
     h.spin(600);
     let stray = h.count(|e| matches!(e, WebEvent::PipChanged { .. }));
     r.check(
-        "twenty shapes that are not {pip: boolean}: all posted, none becomes an event, none crashes",
+        "shapes that are not exactly {pip: boolean} (numbers 1 and 0, extra entries, strings, a lone surrogate, a megabyte): all posted, none becomes an event, none crashes",
         all_sent && stray == 0,
         format!("sent all {all_sent}, events {stray}"),
     );
-    // The shapes that are, at and under the size cap.
-    for (body, want) in [
-        ("{pip: false}", false),
-        ("{pip: true}", true),
-        ("{pip: 1}", true),
-        ("{pip: 0}", false),
-        ("{pip: true, a: 1, b: 2, c: 3}", true),
-    ] {
+    // The shapes that are: exactly one entry, `pip`, a real boolean (a JavaScript `true` or `false`).
+    for (body, want) in [("{pip: false}", false), ("{pip: true}", true)] {
         h.seen.clear();
         let sent = post(&mut h, body);
         let ev = h.wait(2000, |e| matches!(e, WebEvent::PipChanged { .. }));
@@ -7267,6 +7416,7 @@ fn pip_starts_for_a_tab_that_was_just_left(mtm: MainThreadMarker, port: u16, r: 
         h.open(T1, "/pip?v=a:320x180:p", false);
         let ready = h.pip_ready(T1);
         let Some(web) = h.web(T1) else {
+            r.check("the tab has a view to hide", false, "h.web(T1) is None");
             return;
         };
         let answer = if hide_first {
@@ -7308,6 +7458,292 @@ fn pip_starts_for_a_tab_that_was_just_left(mtm: MainThreadMarker, port: u16, r: 
             &format!("it goes on floating and playing with the view hidden ({name})"),
             still == "a" && playing.as_deref() == Ok("true"),
             format!("{still}, playing {playing:?}"),
+        );
+    }
+}
+
+/// A `Committed` seen for `tab` and not taken.
+fn commits(h: &H, tab: TabId) -> usize {
+    h.count(|e| matches!(e, WebEvent::Committed { tab: t, .. } if *t == tab))
+}
+
+fn pip_native_state_follows_the_window(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    // What the web engine itself says floats (`WebEngine::pip_active`: `-[WKWebView
+    // _isPictureInPictureActive]`, no script, no page event), in every way a video can float.
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    h.open(T1, "/pip?v=a:320x180:p", false);
+    let ready = h.pip_ready(T1);
+    let before = h.engine.pip_active(T1);
+    let started = h.pip(T1, false);
+    let floating = h.engine.pip_active(T1);
+    let stopped = h.pip(T1, false);
+    h.spin(500);
+    let after = h.engine.pip_active(T1);
+    r.check(
+        "native: not floating, then floating after our request, then not after the stop",
+        ready
+            && before == Some(false)
+            && word(&started) == "started"
+            && floating == Some(true)
+            && word(&stopped) == "stopped"
+            && after == Some(false),
+        format!("{before:?} {started:?} {floating:?} {stopped:?} {after:?}"),
+    );
+    // A video the page floated by its own control (here: the isolated world's native call, with no
+    // request of ours and so no listener): it floats as far as the web engine is concerned.
+    let _ = h.pip_replay(T1, "a");
+    h.seen.clear();
+    let _ = h.eval(
+        T1,
+        "document.getElementById('a').requestPictureInPicture().then(() => 'ok')",
+    );
+    h.spin(1200);
+    let page_floated = h.engine.pip_active(T1);
+    let element = h.pip_element(T1);
+    let _ = h.eval(T1, "document.exitPictureInPicture().then(() => 'ok')");
+    h.spin(800);
+    r.check(
+        "native: a video floated with no request of ours (the page's own control) floats, and no event said so",
+        page_floated == Some(true)
+            && element == "a"
+            && h.engine.pip_active(T1) == Some(false)
+            && h.pip_changes(T1, true) == 0
+            && h.pip_changes(T1, false) == 0,
+        format!("{page_floated:?} {element}, events {:?}", h.seen.len()),
+    );
+    // Floating with the view hidden (the tab was left): still floating.
+    h.open(T1, "/pip?v=a:320x180:p", false);
+    let _ = h.pip_ready(T1);
+    let _ = h.pip(T1, true);
+    if let Some(web) = h.web(T1) {
+        web.setHidden(true);
+    }
+    h.spin(500);
+    let hidden = h.engine.pip_active(T1);
+    r.check(
+        "native: a tab that was left (its view hidden) goes on floating",
+        hidden == Some(true),
+        format!("{hidden:?}"),
+    );
+    // No view, a reading view, a tab that was never made: nothing to say.
+    let none = h.engine.pip_active(TabId(7));
+    let reader = open_reader(&mut h, T2, "<html><body><p>article</p></body></html>");
+    let reading = h.engine.pip_active(T2);
+    r.check(
+        "native: no answer for a tab with no view or for a reading view",
+        none.is_none() && reader.is_some() && reading.is_none(),
+        format!("{none:?} {reading:?}"),
+    );
+}
+
+fn pip_a_page_that_swallows_the_leave_event_is_seen_by_the_native_check(
+    mtm: MainThreadMarker,
+    port: u16,
+    r: &mut Report,
+) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    // The page stops the event in the capture phase on `window`, before our listener on the video can
+    // run. Control first: a cooperative page reports the leave once.
+    h.open(T1, "/pip?v=a:320x180:p", false);
+    let ready = h.pip_ready(T1);
+    let _ = h.pip(T1, false);
+    let _ = h.eval(T1, "document.exitPictureInPicture().then(() => 'ok')");
+    h.spin(800);
+    r.check(
+        "control: a cooperative page's leave is reported once",
+        ready && h.pip_changes(T1, false) == 1,
+        format!("{}", h.pip_changes(T1, false)),
+    );
+    h.seen.clear();
+    h.open(T1, "/pip?v=a:320x180:p&stopprop=1", false);
+    let ready = h.pip_ready(T1);
+    let started = h.pip(T1, false);
+    let floating = h.engine.pip_active(T1);
+    let _ = h.eval(T1, "document.exitPictureInPicture().then(() => 'ok')");
+    h.spin(1000);
+    let reported = h.pip_changes(T1, false);
+    let element = h.pip_element(T1);
+    let after = h.engine.pip_active(T1);
+    r.check(
+        "a page that swallows the leave event: nothing is reported (the engine's flag would stay on), but the web engine says it is gone",
+        ready
+            && word(&started) == "started"
+            && floating == Some(true)
+            && reported == 0
+            && element == "-"
+            && after == Some(false),
+        format!("{started:?}, {floating:?}, reported {reported}, element {element}, after {after:?}"),
+    );
+}
+
+fn pip_a_forged_leave_event_is_ignored_and_the_native_check_still_says_floating(
+    mtm: MainThreadMarker,
+    port: u16,
+    r: &mut Report,
+) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    h.open(T1, "/pip?v=a:320x180:p&forge=1", false);
+    let ready = h.pip_ready(T1);
+    let started = h.pip(T1, false);
+    let forged = h.page_eval(T1, "window.__forge()");
+    h.spin(800);
+    let element = h.pip_element(T1);
+    let native = h.engine.pip_active(T1);
+    r.check(
+        "a leave event the page dispatches (untrusted) is ignored: nothing reported, the video still floats",
+        ready
+            && word(&started) == "started"
+            && forged.as_deref() == Some("forged")
+            && h.pip_changes(T1, false) == 0
+            && element == "a"
+            && native == Some(true),
+        format!("{started:?}, {forged:?}, reported {}, element {element}, native {native:?}", h.pip_changes(T1, false)),
+    );
+    // The forged event did not use the listener up: the real leave is still reported, once.
+    let stopped = h.pip(T1, false);
+    h.spin(800);
+    r.check(
+        "the listener was not consumed by the forgery: the real leave is reported exactly once",
+        word(&stopped) == "stopped"
+            && h.pip_changes(T1, false) == 1
+            && h.engine.pip_active(T1) == Some(false),
+        format!("{stopped:?}, reported {}", h.pip_changes(T1, false)),
+    );
+}
+
+fn pip_survives_a_navigation_that_is_not_a_commit(
+    mtm: MainThreadMarker,
+    port: u16,
+    r: &mut Report,
+) {
+    // The brief: the floating flag ends when the page COMMITS another page, not when a navigation is
+    // asked for, and not by a same-document navigation. WebKit's `didCommitNavigation:` (our
+    // `Committed`) is cross-document only; this is that, in a real view.
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    h.open(T1, "/pip?v=a:320x180:p", false);
+    let ready = h.pip_ready(T1);
+    let started = h.pip(T1, false);
+    h.seen.clear();
+    // A `#fragment` of the page itself (an address typed for the current page).
+    let hash = h.url("/pip?v=a:320x180:p#frag");
+    let sent = h.apply(Effect::Navigate { tab: T1, url: hash });
+    let finished = h.wait(5000, |e| *e == WebEvent::LoadFinished { tab: T1 });
+    h.spin(300);
+    let element = h.pip_element(T1);
+    r.check(
+        "a #fragment navigation of the same page: the load ends, there is no Committed, the video floats on",
+        ready
+            && word(&started) == "started"
+            && sent.is_ok()
+            && finished.is_some()
+            && commits(&h, T1) == 0
+            && element == "a"
+            && h.engine.pip_active(T1) == Some(true),
+        format!("{sent:?} {finished:?} commits {} element {element}", commits(&h, T1)),
+    );
+    // pushState (the page's own same-document navigation).
+    let pushed = h.page_eval(
+        T1,
+        "history.pushState({}, '', '/pip?pushed=1'); location.pathname + location.search",
+    );
+    h.spin(300);
+    r.check(
+        "pushState: no Committed, the video floats on",
+        pushed.as_deref() == Some("/pip?pushed=1")
+            && commits(&h, T1) == 0
+            && h.pip_element(T1) == "a"
+            && h.engine.pip_active(T1) == Some(true),
+        format!("{pushed:?} commits {}", commits(&h, T1)),
+    );
+    // A navigation that is asked for and never commits: nothing listens at port 1.
+    let refused = h.url_at(1, "/");
+    let sent = h.apply(Effect::Navigate {
+        tab: T1,
+        url: refused,
+    });
+    let ended = h.wait(8000, |e| *e == WebEvent::LoadFinished { tab: T1 });
+    h.spin(300);
+    r.check(
+        "a navigation to an address that refuses the connection: the load ends, no Committed, the old page and its video stay",
+        sent.is_ok()
+            && ended.is_some()
+            && commits(&h, T1) == 0
+            && h.pip_element(T1) == "a"
+            && h.engine.pip_active(T1) == Some(true),
+        format!("{sent:?} {ended:?} commits {}", commits(&h, T1)),
+    );
+    // A real navigation to another page: it commits, and the video is gone.
+    let other = h.url("/plain-page");
+    let _ = h.apply(Effect::Navigate {
+        tab: T1,
+        url: other,
+    });
+    let committed = h.wait(
+        8000,
+        |e| matches!(e, WebEvent::Committed { tab, .. } if *tab == T1),
+    );
+    let _ = h.wait(5000, |e| *e == WebEvent::LoadFinished { tab: T1 });
+    h.spin(300);
+    // The floating window goes with the old document a moment after the commit (the presentation
+    // closes asynchronously: about 150 to 450 ms here).
+    let closed = h.until(5000, |h| h.engine.pip_active(T1) == Some(false));
+    r.check(
+        "a navigation to another page commits (Committed), and nothing floats any more",
+        committed.is_some() && h.pip_element(T1) == "-" && closed,
+        format!(
+            "{committed:?} {} native {:?}",
+            h.pip_element(T1),
+            h.engine.pip_active(T1)
+        ),
+    );
+}
+
+fn pip_ignores_boxes_that_are_not_positive_and_finite(
+    mtm: MainThreadMarker,
+    port: u16,
+    r: &mut Report,
+) {
+    // `getBoundingClientRect` cannot answer NaN or a negative size natively, and a page's patch of it
+    // does not reach the isolated world, so the isolated world's own copy is patched here (its
+    // prototypes live as long as the document): the request must skip such a video, not choose it.
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    let cases = [
+        ("NaN", "({ width: NaN, height: NaN })"),
+        ("Infinity", "({ width: Infinity, height: 10 })"),
+        ("negative", "({ width: -3, height: -3 })"),
+        ("zero", "({ width: 0, height: 50 })"),
+        ("undefined", "({})"),
+    ];
+    for (name, rect) in cases {
+        h.open(T1, "/pip?v=a:320x180:p", false);
+        let ready = h.pip_ready(T1);
+        let patched = h.eval(
+            T1,
+            &format!(
+                "Element.prototype.getBoundingClientRect = function () {{ return {rect}; }}; 'patched'"
+            ),
+        );
+        let began = Instant::now();
+        let answer = h.pip(T1, false);
+        let took = began.elapsed();
+        r.check(
+            &format!("a box of {name} is not a candidate: `none`, and no timeout"),
+            ready
+                && patched.as_deref() == Ok("patched")
+                && word(&answer) == "none"
+                && took < Duration::from_secs(2)
+                && h.pip_element(T1) == "-",
+            format!("{answer:?} in {} ms", took.as_millis()),
         );
     }
 }

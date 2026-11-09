@@ -10,7 +10,10 @@
 //! (`Tab::pip`, picture in picture: putting it to sleep would destroy its view and the floating
 //! window with it); nor, unless memory is critical, while its page waits on a dialog
 //! (`Tab::dialogs`: sleeping would answer it with a cancel before the person saw it). Like a
-//! hold, a floating video keeps its tab awake under every pressure. Only a `Background` tab sleeps:
+//! hold, a floating video keeps its tab awake under every pressure. `tick` reads `Tab::pip` as the
+//! state has it; the engine brings that flag in line with what the web engine says floats just before
+//! the sleeper runs (`due_if_nothing_floated` names the tabs to ask about), so this module stays
+//! pure. Only a `Background` tab sleeps:
 //! a `Record`, `Crashed` or `Internal` tab has no web view to give up.
 
 use emblem_blueprint::Settings;
@@ -66,6 +69,34 @@ impl Transition {
 /// critical pressure. If `now` is before `last_used` (the clock went backwards) the tab is left
 /// alone.
 pub fn tick(strip: &Strip, now: Millis, s: &Settings, pressure: Pressure) -> Vec<Transition> {
+    due(strip, now, s, pressure, true)
+        .into_iter()
+        .map(Transition::Sleep)
+        .collect()
+}
+
+/// The Background tabs `tick` would sleep **if no video floated**, oldest first: its candidates
+/// before the picture-in-picture exemption (`Tab::pip`). The engine asks the native view about
+/// exactly these before the sleeper runs (`WebEngine::pip_active`), so the exemption rests on what
+/// the web engine says is floating and not on a page's events alone: the work is bounded by this
+/// list, and the sleeper itself (`tick`) stays pure and reads `Tab::pip` as the state has it.
+pub fn due_if_nothing_floated(
+    strip: &Strip,
+    now: Millis,
+    s: &Settings,
+    pressure: Pressure,
+) -> Vec<TabId> {
+    due(strip, now, s, pressure, false)
+}
+
+/// The sleep candidates; `floating_stays` is the exemption of a tab that floats a video.
+fn due(
+    strip: &Strip,
+    now: Millis,
+    s: &Settings,
+    pressure: Pressure,
+    floating_stays: bool,
+) -> Vec<TabId> {
     let threshold = threshold_ms(s, pressure);
     let mut candidates: Vec<&Tab> = strip
         .tabs
@@ -76,7 +107,7 @@ pub fn tick(strip: &Strip, now: Millis, s: &Settings, pressure: Pressure) -> Vec
     candidates.sort_by_key(|t| t.last_used);
     candidates
         .into_iter()
-        .filter(|t| strip.selected != Some(t.id) && !is_held(t, s) && !t.pip)
+        .filter(|t| strip.selected != Some(t.id) && !is_held(t, s) && !(floating_stays && t.pip))
         .filter(|t| pressure == Pressure::Critical || !t.dialogs.iter().any(|d| d.kind.from_page()))
         .filter(|t| {
             // `None` is a clock that went backwards: no reading says the tab is idle.
@@ -84,7 +115,7 @@ pub fn tick(strip: &Strip, now: Millis, s: &Settings, pressure: Pressure) -> Vec
                 .checked_sub(t.last_used.0)
                 .is_some_and(|idle| idle >= threshold)
         })
-        .map(|t| Transition::Sleep(t.id))
+        .map(|t| t.id)
         .collect()
 }
 
@@ -399,7 +430,7 @@ mod tests {
     }
 
     #[test]
-    fn a_floating_tab_that_navigates_or_loses_its_video_becomes_sleepable() {
+    fn a_floating_tab_whose_window_closes_becomes_sleepable_and_a_navigation_asked_for_does_not() {
         use crate::{BrowserState, Event};
         let mut st = BrowserState {
             strip: strip(
@@ -415,23 +446,57 @@ mod tests {
             active: true,
         });
         assert_eq!(sleepers(&st), []);
-        // The page goes elsewhere: the video went with it.
+        // A navigation that was only asked for (the old page may stay, and its video): still awake.
         st.apply(&Event::TabNavigated {
             id: TabId(2),
             url: url("https://other.example/"),
         });
-        assert_eq!(sleepers(&st), sleeps(&[2]));
-        // The person closes the floating window: the same.
-        st.apply(&Event::PipChanged {
-            tab: TabId(2),
-            active: true,
-        });
         assert_eq!(sleepers(&st), []);
+        // The person closes the floating window (or the page commits another one): sleepable.
         st.apply(&Event::PipChanged {
             tab: TabId(2),
             active: false,
         });
         assert_eq!(sleepers(&st), sleeps(&[2]));
+    }
+
+    #[test]
+    fn due_if_nothing_floated_is_what_tick_would_sleep_without_the_exemption() {
+        // The engine asks the native view about exactly these before the sleeper runs: the tabs the
+        // sleeper would choose if no video floated, oldest first, for the pressure it will use.
+        let mut floating = tab(2, Life::Background, 0);
+        floating.pip = true;
+        let plain = tab(3, Life::Background, 50);
+        let mut held = tab(4, Life::Background, 0);
+        held.hold.audio = true;
+        let fresh = tab(5, Life::Background, 100 * HOUR);
+        let s = strip(
+            vec![tab(1, Life::Active, 0), floating, plain, held, fresh],
+            Some(1),
+        );
+        let now = Millis(100 * HOUR);
+        for pressure in [Pressure::Normal, Pressure::Warning, Pressure::Critical] {
+            // Floating or not, the same tabs but for the exemption itself: a floating tab is in the
+            // first list and not the second; the held tab and the selected one are in neither.
+            let due = due_if_nothing_floated(&s, now, &defaults(), pressure);
+            let slept: Vec<TabId> = tick(&s, now, &defaults(), pressure)
+                .iter()
+                .map(|t| t.tab())
+                .collect();
+            assert!(due.contains(&TabId(2)), "{pressure:?}");
+            assert!(!slept.contains(&TabId(2)), "{pressure:?}");
+            assert!(due.contains(&TabId(3)) && slept.contains(&TabId(3)));
+            assert!(!due.contains(&TabId(4)) && !due.contains(&TabId(1)));
+        }
+        // Oldest first, as `tick`; a fresh tab is not due unless the pressure is critical.
+        assert_eq!(
+            due_if_nothing_floated(&s, now, &defaults(), Pressure::Normal),
+            [TabId(2), TabId(3)]
+        );
+        assert_eq!(
+            due_if_nothing_floated(&s, now, &defaults(), Pressure::Critical),
+            [TabId(2), TabId(3), TabId(5)]
+        );
     }
 
     #[test]

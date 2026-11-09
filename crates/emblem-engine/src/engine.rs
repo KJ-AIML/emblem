@@ -31,6 +31,8 @@
 //!
 //! 10. when the call changed whether the downloads page is the selected tab, one
 //!     `Effect::WatchDownloads {on}` (progress is read only while it is on screen);
+//! 0. (before step 4, for the sleeper commands only) the web engine is asked which of the tabs the
+//!    sleeper would choose float a video, and the state follows it (`sync_floating`);
 //! 11. when the call moved the selection off a tab to another one and the `float_on_leave` flag is
 //!     on, the internal command `pip.leave` for the tab that was left (`float_what_was_left`): it
 //!     asks that page to start floating its video. With the flag off nothing is looked at.
@@ -54,8 +56,9 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use emblem_domain::curtain::MAX_SELECTOR_CHARS;
-use emblem_domain::{BrowserState, Event, Life};
-use emblem_primitives::{Clock, ErrorCode, ReplyId, SiteUrl, TabId};
+use emblem_domain::tabs::lifecycle;
+use emblem_domain::{BrowserState, Event, Life, Pressure};
+use emblem_primitives::{Clock, ErrorCode, Millis, ReplyId, SiteUrl, TabId};
 use emblem_store::Persisted;
 use serde_json::Value;
 
@@ -98,6 +101,12 @@ const PIP_FINISH_COMMAND: &str = "pip.finish";
 /// The internal command `float_on_leave` runs: after a call that moved the selection off a tab, with
 /// the flag on, it asks that tab's page to start floating its video.
 const PIP_LEAVE_COMMAND: &str = "pip.leave";
+
+/// The commands that put tabs to sleep (`cmds/tabs.rs`): the engine asks the web engine what floats
+/// before each one chooses (`sync_floating`).
+const SLEEPER_TICK: &str = "tabs.tick";
+const SLEEPER_PRESSURE: &str = "tabs.memoryPressure";
+const SLEEPER_PRESSURE_FOR_TEST: &str = "tabs.pressureForTest";
 
 /// A reply that waits for reading mode's page text, now answered with `text`: `reader.finish` is
 /// run on it and its answer is the reply's.
@@ -212,30 +221,34 @@ impl Engine {
         web: &mut dyn WebEngine,
         host: &mut dyn Host,
     ) -> Result<Outcome<Value>, EngineError> {
-        let spec = self
-            .registry
-            .get(id)
-            .ok_or_else(|| EngineError::new(ErrorCode::NotFound, format!("no command `{id}`")))?;
-        if !spec.surfaces().contains(call.surface()) {
-            return Err(EngineError::new(
-                ErrorCode::SurfaceDenied,
-                format!(
-                    "`{id}` is not available on the {} surface",
-                    surface_name(call.surface())
-                ),
-            ));
+        let not_found = || EngineError::new(ErrorCode::NotFound, format!("no command `{id}`"));
+        {
+            let spec = self.registry.get(id).ok_or_else(not_found)?;
+            if !spec.surfaces().contains(call.surface()) {
+                return Err(EngineError::new(
+                    ErrorCode::SurfaceDenied,
+                    format!(
+                        "`{id}` is not available on the {} surface",
+                        surface_name(call.surface())
+                    ),
+                ));
+            }
+            if spec.access() == Access::Gesture && call.gesture().is_none() {
+                return Err(EngineError::new(
+                    ErrorCode::GestureRequired,
+                    format!("`{id}` needs a user gesture"),
+                ));
+            }
         }
-        if spec.access() == Access::Gesture && call.gesture().is_none() {
-            return Err(EngineError::new(
-                ErrorCode::GestureRequired,
-                format!("`{id}` needs a user gesture"),
-            ));
-        }
+
+        // Before the sleeper chooses, the web engine is asked what floats (see `sync_floating`).
+        let now = self.clock.now();
+        self.sync_floating(id, &params, now, web, host);
+        let spec = self.registry.get(id).ok_or_else(not_found)?;
 
         // `available`, the params reader and `run` are the command's own code: one guard for all
         // three. They see the state through a shared borrow only, so a panic cannot leave it half
         // changed; the ctx and everything it collected are dropped with the unwind.
-        let now = self.clock.now();
         let stage = Cell::new("available");
         let ran = catch_unwind(AssertUnwindSafe(
             || -> Result<(Outcome<Value>, CtxOutput), EngineError> {
@@ -283,6 +296,66 @@ impl Engine {
         Ok(outcome)
     }
 
+    /// Before the sleeper (`tabs.tick`, `tabs.memoryPressure`, `tabs.pressureForTest`) chooses which
+    /// tabs to put to sleep, the web engine is asked which of its candidates float a video
+    /// (`WebEngine::pip_active`, the native view's own state), because `Tab::pip` is only what the
+    /// page's events said: a page can swallow the leave event (the flag stays on after the window
+    /// closed: the tab would be kept awake for nothing), forge one (the flag goes off while the
+    /// window is up: the sleeper would kill the video), float a video with its own controls (never
+    /// known), and an answer can come after its timeout. What the web engine says wins: a floating
+    /// tab is marked (`PipChanged {true}`) and is not slept, one that is not floating is cleared and
+    /// may be; `None` leaves the flag as it is.
+    ///
+    /// **Bounded and idle-free:** it runs only for those three commands and only for a call that
+    /// came from a surface the command allows, never on a timer or at idle; it asks only about
+    /// `lifecycle::due_if_nothing_floated`, the tabs the sleeper would choose if nothing floated, for
+    /// the pressure that call will use (at most the number of Background tabs with a view, and for
+    /// the 30 s tick only the idle ones), each one property read of a live view: no script, no page
+    /// event, no I/O.
+    fn sync_floating(
+        &mut self,
+        id: &str,
+        params: &Value,
+        now: Millis,
+        web: &mut dyn WebEngine,
+        host: &mut dyn Host,
+    ) {
+        let pressure = match id {
+            SLEEPER_TICK => self.state.pressure,
+            SLEEPER_PRESSURE | SLEEPER_PRESSURE_FOR_TEST => {
+                match params
+                    .get("level")
+                    .and_then(|l| serde_json::from_value::<Pressure>(l.clone()).ok())
+                {
+                    Some(level) => level,
+                    None => return,
+                }
+            }
+            _ => return,
+        };
+        let due = lifecycle::due_if_nothing_floated(
+            &self.state.strip,
+            now,
+            &self.state.settings,
+            pressure,
+        );
+        for tab in due {
+            let Some(floats) = web.pip_active(tab) else {
+                continue;
+            };
+            let believed = self.state.strip.get(tab).is_some_and(|t| t.pip);
+            if floats != believed {
+                self.apply_event(
+                    &Event::PipChanged {
+                        tab,
+                        active: floats,
+                    },
+                    host,
+                );
+            }
+        }
+    }
+
     /// Step 11: the call moved the selection off the tab `before` to another one, and the person
     /// asked for `float_on_leave`: the tab that was left is asked to start floating its video
     /// (`pip.leave`, which says no for a tab that cannot, and never speaks). It is the tab switch
@@ -299,6 +372,18 @@ impl Engine {
         let Some(left) = before.filter(|left| Some(*left) != self.state.strip.selected) else {
             return;
         };
+        // Reading mode is the same page seen another way: the reader tab takes the selection when
+        // it opens, and the person did not leave the page. Nothing floats over the article they
+        // asked to read. Every other move off the page (a tab, an internal page, a new tab) is
+        // still leaving it.
+        if self
+            .state
+            .strip
+            .selected_tab()
+            .is_some_and(|now| now.reader_source() == Some(left))
+        {
+            return;
+        }
         if !self.state.settings.flags.float_on_leave
             || self.registry.get(PIP_LEAVE_COMMAND).is_none()
         {

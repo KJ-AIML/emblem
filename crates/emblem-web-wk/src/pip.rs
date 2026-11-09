@@ -11,7 +11,10 @@
 //!   document order, by index of the live collection (a page with 100,000 of them is never walked
 //!   whole). A video is a candidate if it is not paused, not ended, has `readyState >= 2` and a
 //!   non-zero `videoWidth`, and does not have `disablePictureInPicture`. The largest by
-//!   `getBoundingClientRect()` area wins; a tie goes to the earlier one. **Limits:** only the main
+//!   `getBoundingClientRect()` area wins; a tie goes to the earlier one. A video with no box
+//!   (`display: none`, zero width or height, a size that is not a finite positive number) is not a
+//!   candidate: choosing it would leave the request hanging until its timeout. (`visibility: hidden`
+//!   still has a box and stays one.) **Limits:** only the main
 //!   frame is searched (a video in a cross-origin iframe, where many embeds live, is not found:
 //!   the answer is `none`), and open shadow roots are not entered.
 //! - **Toggle.** If a video floats already (`document.pictureInPictureElement`) and the request is
@@ -28,15 +31,22 @@
 //!   `PipAnswer::from_word`, where every other string, an error, or no result at all is `error`
 //!   (R5: no page-supplied string is copied or shown).
 //! - **What it leaves.** No global, no element, no style. After a `started` it leaves exactly one
-//!   one-shot `leavepictureinpicture` listener on that video, which posts `{pip: false}` to the
-//!   message handler below when the video leaves picture in picture (the person closed the floating
-//!   window, pressed ⇧⌘P again, or the page took it out), and is gone after it fires.
+//!   `leavepictureinpicture` listener on that video, which posts `{pip: false}` to the message
+//!   handler below when the video leaves picture in picture (the person closed the floating window,
+//!   pressed ⇧⌘P again, or the page took it out), and removes itself when it fires. It ignores events
+//!   that arrive while `document.pictureInPictureElement` is still that video (a page can dispatch
+//!   one: it neither reports nor uses the listener up; `isTrusted` cannot be the test, because
+//!   WebKit's own leave events are not trusted: measured, `isTrusted` is false for the real
+//!   `enterpictureinpicture` and `leavepictureinpicture`). **A page can still swallow the real
+//!   event** (a capture-phase `stopImmediatePropagation` on `window` runs before a listener on the
+//!   video), so the engine does not rest on it: the native view's own state
+//!   (`spi::picture_in_picture_active`, `WebEngine::pip_active`) is asked before the sleeper runs.
 //!
 //! # The gesture question (measured, not assumed)
 //!
 //! `requestPictureInPicture()` needs user activation in the document. Whether a call that comes
 //! from `callAsyncJavaScript` / `evaluateJavaScript` in the isolated world, with **no prior gesture
-//! on the page**, is accepted was measured in WindowServer tests `pip_gesture_experiment` and
+//! on the page**, is accepted was measured in WindowServer tests `pip_gesture_question` and
 //! `pip_starts_for_playing_video` against a real `WKWebView` (macOS 27.2): see the devlog and
 //! the task report for the result and the control (the same call from the page's own world with no
 //! gesture is rejected). The float-on-leave path relies on the same behaviour.
@@ -45,9 +55,10 @@
 //!
 //! `emblemPip` is added to the isolated world only (`addScriptMessageHandler:contentWorld:name:`),
 //! so the page's own scripts cannot call it (`page_cannot_post_to_pip_handler`). Its callback runs
-//! inside `wk::guard` (R5) and takes one shape only: a dictionary of at most `MAX_KEYS` entries with
-//! a `pip` entry that is the number 0 or 1 (a JavaScript boolean). Anything else (a string, an array,
-//! a number, a dictionary that is too big, a `pip` that is not a boolean) is dropped without being
+//! inside `wk::guard` (R5) and takes one shape only: a dictionary with exactly one entry, `pip`,
+//! that is a real boolean (one of the two `CFBoolean` objects a JavaScript `true` or `false`
+//! becomes; the numbers 1 and 0 are not). Anything else (a string, an array, a number, a
+//! dictionary with other or more entries, a `pip` that is not a boolean) is dropped without being
 //! copied (`pip_handler_checks_shape`). It becomes `WebEvent::PipChanged {tab, active}` for the view
 //! that posted.
 
@@ -76,9 +87,6 @@ pub const MAX_VIDEOS: usize = 200;
 /// The longest result the web engine reads back, in UTF-16 units: the longest word is 7.
 pub(crate) const MAX_WORD_UNITS: usize = 16;
 
-/// The most entries the handler takes in a message's dictionary.
-const MAX_KEYS: usize = 4;
-
 /// The request, a function body for `callAsyncJavaScript` (argument `onlyStart`), answering one of
 /// five words (see the module docs).
 pub(crate) const PIP_SCRIPT: &str = r#"
@@ -88,7 +96,17 @@ const post = (m) => {
 };
 const watch = (v) => {
   try {
-    v.addEventListener('leavepictureinpicture', () => { post({ pip: false }); }, { once: true });
+    // One-shot by hand, not by the `once` option. WebKit's own `leavepictureinpicture` events are not
+    // marked trusted (measured), so that flag cannot tell a real leave from a forged one; the document can: it
+    // clears `pictureInPictureElement` BEFORE it fires the real event, so an event that arrives while
+    // the document still says this video floats is a forgery. It is ignored and does not use the
+    // listener up, so a forged leave neither reports nor hides the real one.
+    const left = () => {
+      if (document.pictureInPictureElement === v) { return; }
+      v.removeEventListener('leavepictureinpicture', left);
+      post({ pip: false });
+    };
+    v.addEventListener('leavepictureinpicture', left);
   } catch (e) {}
 };
 try {
@@ -102,13 +120,16 @@ try {
     return 'started';
   }
   const videos = document.getElementsByTagName('video');
-  let best = null, bestArea = -1;
+  let best = null, bestArea = 0;
   for (let i = 0; i < MAX_VIDEOS; i++) {
     const v = videos[i];
     if (!v) { break; }
     if (v.paused || v.ended || v.readyState < 2 || !v.videoWidth || v.disablePictureInPicture) { continue; }
     const r = v.getBoundingClientRect();
     const area = r.width * r.height;
+    // A video with no box (display:none, zero width or height) cannot float; nor can a size that is
+    // not a finite positive number. It is skipped, not chosen: the request would hang.
+    if (!(r.width > 0 && r.height > 0 && Number.isFinite(area))) { continue; }
     if (area > bestArea) { best = v; bestArea = area; }
   }
   if (!best) { return 'none'; }
@@ -171,11 +192,11 @@ pub(crate) fn request(
 }
 
 /// What a message from the page's `emblemPip` handler says, once checked: `Some(active)` for a
-/// dictionary of at most `MAX_KEYS` entries whose `pip` entry is a boolean (the number 0 or 1);
-/// `None` for anything else. Nothing of a string is copied.
+/// dictionary of exactly one entry, `pip`, that is a real boolean (the `CFBoolean` singleton: the
+/// numbers 1 and 0 are not); `None` for anything else. Nothing of a string is copied.
 pub(crate) fn read_message(body: &AnyObject) -> Option<bool> {
     let dict = body.downcast_ref::<NSDictionary>()?;
-    if dict.count() > MAX_KEYS {
+    if dict.count() != 1 {
         return None;
     }
     let key = NSString::from_str("pip");
@@ -184,10 +205,11 @@ pub(crate) fn read_message(body: &AnyObject) -> Option<bool> {
     let value: Option<Retained<AnyObject>> = unsafe { msg_send![dict, objectForKey: &*key] };
     let value = value?;
     let number = value.downcast_ref::<NSNumber>()?;
-    // Compared by value (`isEqualToNumber:`), so 0.5 is not 0 and NaN is nothing: only exactly 0 or 1.
-    if *number == *NSNumber::new_bool(true) {
+    // A JavaScript boolean arrives as one of the two `CFBoolean` objects, which `numberWithBool:`
+    // answers too: compared by identity, so 1, 0, 0.5, 1.0 and NaN are none of them.
+    if std::ptr::eq(number, &*NSNumber::new_bool(true)) {
         Some(true)
-    } else if *number == *NSNumber::new_bool(false) {
+    } else if std::ptr::eq(number, &*NSNumber::new_bool(false)) {
         Some(false)
     } else {
         None
@@ -297,6 +319,11 @@ mod tests {
             "v.paused || v.ended || v.readyState < 2 || !v.videoWidth || v.disablePictureInPicture"
         ));
         assert!(PIP_SCRIPT.contains("getBoundingClientRect()"));
+        // A video with no box (or no finite positive size) is skipped, not chosen.
+        assert!(PIP_SCRIPT.contains(
+            "if (!(r.width > 0 && r.height > 0 && Number.isFinite(area))) { continue; }"
+        ));
+        assert!(PIP_SCRIPT.contains("bestArea = 0;"));
         // A strict `>` so a tie goes to the earlier video in document order.
         assert!(PIP_SCRIPT.contains("if (area > bestArea)"));
         // The request is in the first turn: nothing is awaited between the choice of the video and
@@ -346,9 +373,14 @@ mod tests {
         }
         // Declarations are all `const` or `let` in the function body: no implicit global.
         assert!(!PIP_SCRIPT.contains("var "));
-        // One listener, once, and the one message it posts.
+        // One listener, one-shot by hand (an untrusted event neither reports nor uses it up), and the
+        // one message it posts.
         assert_eq!(PIP_SCRIPT.matches("addEventListener(").count(), 1);
-        assert!(PIP_SCRIPT.contains("{ once: true }"));
+        assert_eq!(PIP_SCRIPT.matches("removeEventListener(").count(), 1);
+        assert!(PIP_SCRIPT.contains("if (document.pictureInPictureElement === v) { return; }"));
+        // `isTrusted` is false for WebKit's own leave events: testing it would drop every real one.
+        assert!(!PIP_SCRIPT.contains("isTrusted"));
+        assert!(!PIP_SCRIPT.contains("once:"));
         assert!(PIP_SCRIPT.contains("leavepictureinpicture"));
         assert_eq!(PIP_SCRIPT.matches("postMessage(").count(), 1);
         assert!(PIP_SCRIPT.contains(&format!("messageHandlers.{HANDLER_NAME}.postMessage")));
@@ -390,21 +422,32 @@ mod tests {
     }
 
     #[test]
-    fn a_message_is_a_dictionary_with_a_boolean_and_nothing_else_counts() {
+    fn a_message_is_one_entry_that_is_a_real_boolean_and_nothing_else_counts() {
         let key = NSString::from_str("pip");
         let one = |value: &AnyObject| {
             let d = NSDictionary::from_slices(&[&*key], &[value]);
             read_message(&d)
         };
+        // The two booleans (the `CFBoolean` objects a JavaScript `true` and `false` become).
         assert_eq!(one(&NSNumber::new_bool(true)), Some(true));
         assert_eq!(one(&NSNumber::new_bool(false)), Some(false));
-        assert_eq!(one(&NSNumber::new_i32(1)), Some(true));
-        assert_eq!(one(&NSNumber::new_i32(0)), Some(false));
-        // Not a boolean: a number that is neither, a float, a string (a lone surrogate included:
-        // it is never read), an array, a dictionary, nothing.
-        assert_eq!(one(&NSNumber::new_i32(2)), None);
-        assert_eq!(one(&NSNumber::new_i32(-1)), None);
-        assert_eq!(one(&NSNumber::new_f64(0.5)), None);
+        // Not a boolean: the numbers 1 and 0 (a boolean is not a number here), 2, -1, 0.5, 1.0, NaN,
+        // a string (a lone surrogate included: it is never read), an array, a dictionary, nothing.
+        for number in [
+            NSNumber::new_i32(1),
+            NSNumber::new_i32(0),
+            NSNumber::new_i64(1),
+            NSNumber::new_i8(1),
+            NSNumber::new_u8(0),
+            NSNumber::new_i32(2),
+            NSNumber::new_i32(-1),
+            NSNumber::new_f64(0.5),
+            NSNumber::new_f64(1.0),
+            NSNumber::new_f64(0.0),
+            NSNumber::new_f64(f64::NAN),
+        ] {
+            assert_eq!(one(&number), None, "{number:?}");
+        }
         assert_eq!(one(&NSString::from_str("false")), None);
         assert_eq!(one(&ns(&[0xd83d])), None);
         assert_eq!(
@@ -414,30 +457,15 @@ mod tests {
             None
         );
         assert_eq!(one(&NSDictionary::<NSString, NSString>::new()), None);
-        // A dictionary without `pip`, with it under another key, or too big.
+        // A dictionary without `pip`, or with `pip` among other entries, or empty.
         let other = NSString::from_str("other");
         let t = NSNumber::new_bool(true);
         let d = NSDictionary::from_slices(&[&*other], &[&*t]);
         assert_eq!(read_message(&d), None);
-        let names: Vec<Retained<NSString>> = (0..=MAX_KEYS)
-            .map(|n| NSString::from_str(&format!("k{n}")))
-            .collect();
-        let keys: Vec<&NSString> = names.iter().map(|k| &**k).collect();
-        let values: Vec<&NSNumber> = names.iter().map(|_| &*t).collect();
-        let big = NSDictionary::from_slices(&keys, &values);
-        assert_eq!(read_message(&big), None, "{} entries", big.count());
-        let mut with_pip = keys.clone();
-        with_pip[0] = &key;
-        let big = NSDictionary::from_slices(&with_pip, &values);
-        assert_eq!(
-            read_message(&big),
-            None,
-            "a dictionary of {} entries",
-            big.count()
-        );
-        // At the cap it is read.
-        let small = NSDictionary::from_slices(&with_pip[..MAX_KEYS], &values[..MAX_KEYS]);
-        assert_eq!(read_message(&small), Some(true));
+        let two = NSDictionary::from_slices(&[&*key, &*other], &[&*t, &*t]);
+        assert_eq!(read_message(&two), None, "an extra entry is refused");
+        let none = NSDictionary::<NSString, NSNumber>::new();
+        assert_eq!(read_message(&none), None);
         // Not a dictionary at all.
         assert_eq!(read_message(&NSString::from_str("pip")), None);
         assert_eq!(read_message(&NSNumber::new_bool(true)), None);

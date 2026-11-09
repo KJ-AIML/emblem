@@ -14,7 +14,7 @@ use emblem_domain::reader::Budget;
 use emblem_domain::shield::Rule;
 use emblem_domain::{BookmarkTree, DownloadEntry, ExternalUrl, History, IconKey, Png, SessionDoc};
 use emblem_engine::{Capabilities, Effect, EngineError, Host, Stopwatch, WebEngine, WebError};
-use emblem_primitives::{Clock, DownloadId, Millis, ReplyId, SiteUrl, SurfaceId, World};
+use emblem_primitives::{Clock, DownloadId, Millis, ReplyId, SiteUrl, SurfaceId, TabId, World};
 use emblem_store::{
     BookmarksLoad, BookmarksOutcome, CurtainLoad, Persisted, Record, Store, StoreError, Writer,
     WriterHandle,
@@ -317,6 +317,10 @@ impl<P: WebEngine> AppWeb<P> {
 impl<P: WebEngine> WebEngine for AppWeb<P> {
     fn capabilities(&self) -> Capabilities {
         self.page.capabilities()
+    }
+
+    fn pip_active(&self, tab: TabId) -> Option<bool> {
+        self.page.pip_active(tab)
     }
 
     fn apply(&mut self, e: &Effect) -> Result<Option<SurfaceId>, WebError> {
@@ -699,10 +703,28 @@ mod tests {
                 ..Capabilities::default()
             }
         }
+        /// Tab 5 floats, tab 6 does not, any other tab it cannot say.
+        fn pip_active(&self, tab: TabId) -> Option<bool> {
+            match tab.0 {
+                5 => Some(true),
+                6 => Some(false),
+                _ => None,
+            }
+        }
         fn apply(&mut self, e: &Effect) -> Result<Option<SurfaceId>, WebError> {
             self.0.push(e.clone());
             Ok(Some(SurfaceId(7)))
         }
+    }
+
+    #[test]
+    fn app_web_asks_the_page_side_what_floats() {
+        // The engine asks the web engine through the app's wrapper before the sleeper runs: the
+        // answer is the page side's (WebKit's native view), unchanged, `None` included.
+        let web = AppWeb::new(Page(Vec::new()));
+        assert_eq!(web.pip_active(TabId(5)), Some(true));
+        assert_eq!(web.pip_active(TabId(6)), Some(false));
+        assert_eq!(web.pip_active(TabId(7)), None);
     }
 
     #[test]

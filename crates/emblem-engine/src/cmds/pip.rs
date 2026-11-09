@@ -21,13 +21,26 @@
 //!   (`Tab::navs`): a stale answer is dropped (`NotFound`). `started` makes the tab float
 //!   (`Event::PipChanged`); `stopped`, `none` and `denied` say nothing floated when the script
 //!   looked, so they clear a flag that was left on; `error` leaves it as it is. The floating ends
-//!   by itself too: the script's one-shot listener reports the video leaving picture in picture
-//!   (`WebEvent::PipChanged {active: false}`), and a navigation, a sleep, a crash or a close clear
-//!   it in the state (`BrowserState::apply`).
+//!   by itself too: the script's listener reports the video leaving picture in picture
+//!   (`WebEvent::PipChanged {active: false}`; it ignores an event a page dispatched while the
+//!   document still says the video floats), **the page's commit** of another page does
+//!   (`tab.webEvent` turns `Committed` into `PipChanged {false}`: a navigation that is only asked
+//!   for, a refused address, a `#fragment` or `pushState` of the same page never commits and leaves
+//!   it set), and a sleep, a crash or a close clear it in the state (`BrowserState::apply`).
+//! - **The web engine's own word beats the flag, when the sleeper runs.** `Tab::pip` is what the
+//!   page's events said, and a page can swallow the leave event (the flag stays on for ever: the tab
+//!   is never slept), or float a video with its own controls (never known). Before `tabs.tick`,
+//!   `tabs.memoryPressure` and `tabs.pressureForTest` choose, the engine asks the web engine
+//!   (`WebEngine::pip_active`, the native view's state) about the tabs the sleeper would choose if
+//!   nothing floated (`lifecycle::due_if_nothing_floated`): floating makes the tab float in the state
+//!   and keeps it awake, not floating clears the flag, `None` leaves it (`Engine::sync_floating`).
+//!   No timer, no polling, nothing at idle; the work is bounded by those candidates.
 //! - **`pip.leave {tab}`, INTERNAL.** `float_on_leave`'s half: the engine runs it, after a call that
 //!   moved the selection off `tab` to another tab (any way there is: a key, a click, a new tab, an
-//!   internal page, a page that opens a window), when the flag is on. It asks the page of `tab` to
-//!   **start** floating, never to stop (`only_start: true`), for a live `http(s)` web tab that does
+//!   internal page, a page that opens a window), when the flag is on, **except to the reader of
+//!   `tab`**: reading mode is the same page seen another way (the reader tab takes the selection when
+//!   it opens), so nothing floats over the article the person asked to read. It asks the page of `tab`
+//!   to **start** floating, never to stop (`only_start: true`), for a live `http(s)` web tab that does
 //!   not float already, with the same pending reply and 5 s timer. It is the engine's own request, so
 //!   it never speaks: no notice, no reply to anyone, nothing recorded, whatever the page answers or
 //!   whether it answers (`none`, `denied`, `error`, a timeout, a page that moved on, a tab that

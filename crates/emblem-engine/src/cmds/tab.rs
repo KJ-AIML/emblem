@@ -1050,6 +1050,14 @@ impl Command for TabWebEvent {
                         id: tab,
                         url: url.clone(),
                     });
+                    // A new document: the video that floated was the page before's, and its window
+                    // goes with it. (`Committed` is main-frame and cross-document only: a
+                    // `#fragment` or `pushState` of the same page never gets here, and a navigation
+                    // that was asked for and never commits leaves the old page, and its floating
+                    // video, as they were.)
+                    if t.pip {
+                        ctx.emit(Event::PipChanged { tab, active: false });
+                    }
                     // A page that navigates itself (a link, a redirect) is loading, as for a
                     // navigation the person asked for.
                     if t.life.has_view() {

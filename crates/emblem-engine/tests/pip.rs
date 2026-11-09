@@ -896,7 +896,9 @@ fn a_reader_tab_and_a_tab_with_no_view_are_not_asked() -> Res<()> {
              </article></body></html>"
         )),
     })?;
-    // The reader opened and took the selection: `page` was left, so it was asked once.
+    // The reader opened and took the selection. The person did not leave the page: reading mode is
+    // the same page seen another way, so a muted loop does not float over the article they asked to
+    // read: `page` is NOT asked.
     let reader = w
         .state()
         .strip
@@ -906,11 +908,31 @@ fn a_reader_tab_and_a_tab_with_no_view_are_not_asked() -> Res<()> {
         .map(|t| t.id)
         .ok_or("no reader tab")?;
     assert_eq!(w.selected(), Some(reader));
-    assert_eq!(w.asked().iter().filter(|(t, _, _)| *t == page).count(), 1);
-    // Leaving the reader asks nothing of it.
-    let before = w.asked().len();
+    assert_eq!(w.asked(), [], "reading mode asks nothing of its own page");
+    // Leaving the reader asks nothing of it; closing it back to the page asks nothing either.
     w.select(page)?;
-    assert!(w.asked()[before..].iter().all(|(t, _, _)| *t != reader));
+    assert_eq!(w.asked(), []);
+    // Control: going from the page to any other tab is leaving it, and still asks (the reader is
+    // only skipped when it is the tab the selection moved to).
+    let other = w.open(OTHER)?;
+    assert_eq!(w.selected(), Some(other));
+    assert_eq!(w.asked().iter().filter(|(t, _, _)| *t == page).count(), 1);
+    w.select(reader)?;
+    // The reader of the page is not the page: leaving the OTHER tab for it asks the other tab, and
+    // the reader's own source is not asked a second time.
+    assert_eq!(w.asked().iter().filter(|(t, _, _)| *t == other).count(), 1);
+    assert_eq!(w.asked().iter().filter(|(t, _, _)| *t == page).count(), 1);
+    // An internal page and a new tab opened from the source still count as leaving it.
+    w.select(page)?;
+    let before = w.asked().len();
+    w.ui("page.open", json!({ "page": "history" }))?;
+    assert_eq!(
+        w.asked()[before..]
+            .iter()
+            .filter(|(t, _, _)| *t == page)
+            .count(),
+        1
+    );
     Ok(())
 }
 
@@ -1134,7 +1156,8 @@ fn a_floating_tab_is_not_put_to_sleep_and_the_others_are_as_before() -> Res<()> 
 }
 
 #[test]
-fn a_floating_tab_that_navigates_becomes_sleepable() -> Res<()> {
+fn a_floating_tab_that_navigates_becomes_sleepable_when_the_page_commits_not_when_it_is_asked()
+-> Res<()> {
     let mut w = W::new()?;
     let floats = w.open(SITE)?;
     let _current = w.open(OTHER)?;
@@ -1144,6 +1167,34 @@ fn a_floating_tab_that_navigates_becomes_sleepable() -> Res<()> {
     })?;
     w.clock.advance(16 * 60_000);
     let slept = w.ready("tabs.tick", json!({}), Call::internal())?;
+    assert_eq!(slept["slept"], json!([]));
+    // The navigation is asked for (the real path: `tab.navigate`, which moves `Tab::navs` and emits
+    // `TabNavigated` at once): nothing has committed, the old page and its floating window are
+    // still there, so the tab is still not slept (the brief: clear on commit).
+    w.ui(
+        "tab.navigate",
+        json!({ "id": floats.0, "url": "https://elsewhere.example/" }),
+    )?;
+    assert!(w.pip(floats)?, "asked for is not committed");
+    let slept = w.ready("tabs.tick", json!({}), Call::internal())?;
+    assert_eq!(slept["slept"], json!([]));
+    // A navigation to a refused address: the web engine never commits it, and the old page stays.
+    // A `#fragment` of the page itself is the same document: no commit either. Both leave it set,
+    // under critical pressure too.
+    w.ui(
+        "tab.navigate",
+        json!({ "id": floats.0, "url": "http://127.0.0.1:9/x" }),
+    )?;
+    w.ui(
+        "tab.navigate",
+        json!({ "id": floats.0, "url": format!("{SITE}#frag") }),
+    )?;
+    assert!(w.pip(floats)?);
+    let slept = w.ready(
+        "tabs.memoryPressure",
+        json!({ "level": "critical" }),
+        Call::internal(),
+    )?;
     assert_eq!(slept["slept"], json!([]));
     // The page commits another page: its video (and the floating window) is gone.
     w.web_event(WebEvent::Committed {
@@ -1175,6 +1226,185 @@ fn a_floating_tab_that_is_closed_is_reopened_not_floating() -> Res<()> {
     w.ui("tab.close", json!({ "id": floats.0 }))?;
     w.ui("tab.reopen", json!({}))?;
     assert!(!w.pip(floats)?);
+    Ok(())
+}
+
+// ---- the native truth (I-1) -------------------------------------------------------------------
+
+/// A world with three tabs: `floats` (background, `Tab::pip` set by a `started` answer), `plain`
+/// (background) and `current` (selected), a quarter of an hour on.
+fn three_tabs() -> Res<(W, TabId, TabId, TabId)> {
+    let mut w = W::new()?;
+    let floats = w.open(SITE)?;
+    let plain = w.open("https://plain.example/")?;
+    let current = w.open(OTHER)?;
+    let reply = w.toggle(floats)?;
+    w.answered(reply, PipAnswer::Started)?;
+    assert!(w.pip(floats)?);
+    w.web.pip_native.insert(floats, true);
+    w.clock.advance(16 * 60_000);
+    Ok((w, floats, plain, current))
+}
+
+#[test]
+fn a_page_that_swallows_the_leave_event_does_not_keep_its_tab_awake() -> Res<()> {
+    // The page stops the `leavepictureinpicture` event (a capture-phase `stopImmediatePropagation`),
+    // so our listener never reports it: the flag stays on after the window closed (before: stuck
+    // true, and the tab was never slept while a plain background tab was). The web engine says the
+    // window is gone, and the sleeper believes it.
+    let (mut w, floats, plain, _current) = three_tabs()?;
+    w.web.pip_native.insert(floats, false);
+    assert!(
+        w.pip(floats)?,
+        "the engine still believes it floats: no event came"
+    );
+    let slept = w.ready(
+        "tabs.memoryPressure",
+        json!({ "level": "critical" }),
+        Call::internal(),
+    )?;
+    assert_eq!(
+        slept["slept"],
+        json!([floats.0, plain.0]),
+        "both go, oldest first"
+    );
+    assert_eq!(w.tab(floats)?.life, Life::Sleeping);
+    assert!(!w.pip(floats)?, "and the flag went with the view");
+    Ok(())
+}
+
+#[test]
+fn a_forged_leave_event_does_not_free_a_floating_tab_to_the_sleeper() -> Res<()> {
+    // A leave that was not the video's (one a page dispatched, if it ever reached us) cleared the
+    // flag while the window was still up. The web engine says it floats: not slept, flag restored.
+    let (mut w, floats, plain, _current) = three_tabs()?;
+    w.web_event(WebEvent::PipChanged {
+        tab: floats,
+        active: false,
+    })?;
+    assert!(!w.pip(floats)?, "the event cleared it");
+    let slept = w.ready(
+        "tabs.memoryPressure",
+        json!({ "level": "critical" }),
+        Call::internal(),
+    )?;
+    assert_eq!(slept["slept"], json!([plain.0]), "only the plain tab goes");
+    assert_eq!(w.tab(floats)?.life, Life::Background);
+    assert!(w.pip(floats)?, "the flag follows the web engine again");
+    Ok(())
+}
+
+#[test]
+fn a_video_the_page_floated_by_itself_or_a_late_answer_is_not_slept() -> Res<()> {
+    // `Tab::pip` is false (nothing of ours started it: the person used the page's own control, or
+    // the `started` answer came after the timeout and was dropped); the web engine says it floats.
+    let mut w = W::new()?;
+    let tab = w.open(SITE)?;
+    let plain = w.open("https://plain.example/")?;
+    let _current = w.open(OTHER)?;
+    assert!(!w.pip(tab)?);
+    w.web.pip_native.insert(tab, true);
+    w.clock.advance(16 * 60_000);
+    let slept = w.ready("tabs.tick", json!({}), Call::internal())?;
+    assert_eq!(slept["slept"], json!([plain.0]));
+    assert!(w.pip(tab)?, "now known");
+    // The late `started`: the press timed out, then the page answered.
+    let mut w = W::new()?;
+    let tab = w.open(SITE)?;
+    let _current = w.open(OTHER)?;
+    let reply = w.toggle(tab)?;
+    w.timer(reply)?;
+    w.answered(reply, PipAnswer::Started)?;
+    assert!(!w.pip(tab)?, "the late answer is dropped");
+    w.web.pip_native.insert(tab, true);
+    w.clock.advance(16 * 60_000);
+    let slept = w.ready("tabs.tick", json!({}), Call::internal())?;
+    assert_eq!(slept["slept"], json!([]));
+    assert!(w.pip(tab)?);
+    Ok(())
+}
+
+#[test]
+fn without_a_native_answer_the_flag_decides_as_before() -> Res<()> {
+    // `None`: no view, a web engine without the SPI. A flag that is on keeps the tab awake, one that
+    // is off lets it sleep.
+    let (mut w, floats, plain, _current) = three_tabs()?;
+    w.web.pip_native.clear();
+    let slept = w.ready("tabs.tick", json!({}), Call::internal())?;
+    assert_eq!(slept["slept"], json!([plain.0]));
+    assert!(w.pip(floats)?);
+    w.web_event(WebEvent::PipChanged {
+        tab: floats,
+        active: false,
+    })?;
+    let slept = w.ready("tabs.tick", json!({}), Call::internal())?;
+    assert_eq!(slept["slept"], json!([floats.0]));
+    Ok(())
+}
+
+#[test]
+fn the_web_engine_is_asked_only_when_the_sleeper_runs_and_only_of_its_candidates() -> Res<()> {
+    let mut w = W::new()?;
+    let old = w.open(SITE)?;
+    let older = w.open("https://older.example/")?;
+    w.clock.advance(16 * 60_000);
+    let fresh = w.open("https://fresh.example/")?;
+    let current = w.open(OTHER)?;
+    // Nothing the person or a page does asks the web engine: not a press, an answer, a switch, a
+    // navigation, an event.
+    let reply = w.toggle(old)?;
+    w.answered(reply, PipAnswer::NoVideo)?;
+    w.select(old)?;
+    w.select(fresh)?;
+    w.ui("tab.navigate", json!({ "id": older.0, "url": OTHER }))?;
+    w.web_event(WebEvent::PipChanged {
+        tab: old,
+        active: true,
+    })?;
+    assert_eq!(*w.web.pip_asked.borrow(), [], "nothing at idle");
+    // A surface that may not call the sleeper asks nothing either.
+    for call in [Call::ui(), Call::script()] {
+        let denied = w.exec("tabs.tick", json!({}), call).err().map(|e| e.code);
+        assert_eq!(denied, Some(ErrorCode::SurfaceDenied));
+    }
+    assert_eq!(*w.web.pip_asked.borrow(), []);
+    // The tick asks about the tabs due under normal pressure: the old ones, not the fresh one, not
+    // the selected one. (Selecting stamps a tab as just used, so the clock moves first and the
+    // fresh tab is selected after it.)
+    w.clock.advance(16 * 60_000);
+    w.select(fresh)?;
+    w.select(current)?;
+    w.web.pip_asked.borrow_mut().clear();
+    w.ready("tabs.tick", json!({}), Call::internal())?;
+    let asked = w.web.pip_asked.borrow().clone();
+    assert!(asked.contains(&old) && asked.contains(&older), "{asked:?}");
+    assert!(
+        !asked.contains(&fresh) && !asked.contains(&current),
+        "{asked:?}"
+    );
+    // Critical pressure widens the list to the fresh one: the candidates of THAT pressure.
+    w.web.pip_asked.borrow_mut().clear();
+    w.ready(
+        "tabs.memoryPressure",
+        json!({ "level": "critical" }),
+        Call::internal(),
+    )?;
+    // The tab the first tick slept (`older`) has no view and is not a candidate; `old` floats (the
+    // event above) so it was kept and is asked again, and the fresh tab is new on the list.
+    let asked = w.web.pip_asked.borrow().clone();
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert!(asked.contains(&old) && asked.contains(&fresh) && !asked.contains(&older));
+    // A call whose params are no pressure asks nothing.
+    w.web.pip_asked.borrow_mut().clear();
+    assert!(
+        w.exec(
+            "tabs.memoryPressure",
+            json!({ "level": "loud" }),
+            Call::internal()
+        )
+        .is_err()
+    );
+    assert_eq!(*w.web.pip_asked.borrow(), []);
     Ok(())
 }
 

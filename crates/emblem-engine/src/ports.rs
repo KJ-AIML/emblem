@@ -146,6 +146,17 @@ pub trait WebEngine {
     /// the view they made (or adopted) (the engine puts it in the tab with `Event::TabLife`); every other effect answers
     /// `None`. An effect the engine cannot run is a `WebError`, never a panic.
     fn apply(&mut self, e: &Effect) -> Result<Option<SurfaceId>, WebError>;
+
+    /// Does the web engine itself say that the page of `tab` floats a video right now (picture in
+    /// picture)? The native view's own state, read without a script and without a page event: a page
+    /// can swallow or forge the events that tell the engine (`WebEvent::PipChanged`), and can float a
+    /// video with its own controls, so the engine asks this before the sleeper runs
+    /// (`lifecycle::due_if_nothing_floated`, only then: no timer, no polling) and trusts it over
+    /// `Tab::pip`. `None` when it cannot say (the tab has no view, a reading view, a web engine
+    /// without the SPI): the flag as the state has it stands. The default is `None`.
+    fn pip_active(&self, _tab: TabId) -> Option<bool> {
+        None
+    }
 }
 
 /// The time a command may spend on work that the page, not the person, decides the size of: reading

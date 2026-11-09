@@ -1,5 +1,6 @@
 //! `FakeWeb`: a `WebEngine` that keeps a record of what it was asked and makes no web views.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use emblem_domain::{DialogAnswer, ExternalUrl};
@@ -87,6 +88,12 @@ pub struct FakeWeb {
     /// The download effects (`StartDownload`, `PauseDownload`, `ResumeDownload`,
     /// `CancelDownload`), in order.
     pub download_effects: Vec<Effect>,
+    /// What the web engine says floats now, per tab (`WebEngine::pip_active`): a tab that is not
+    /// here is one it cannot say anything about (`None`). A test sets it as the real view would be.
+    pub pip_native: BTreeMap<TabId, bool>,
+    /// The tabs `pip_active` was asked about, in order: a test shows the engine asks only when the
+    /// sleeper runs, and only of its candidates.
+    pub pip_asked: RefCell<Vec<TabId>>,
 }
 
 impl FakeWeb {
@@ -118,6 +125,8 @@ impl FakeWeb {
             stale_answers: Vec::new(),
             watch_downloads: Vec::new(),
             download_effects: Vec::new(),
+            pip_native: BTreeMap::new(),
+            pip_asked: RefCell::new(Vec::new()),
         }
     }
 
@@ -191,6 +200,13 @@ impl Default for FakeWeb {
 impl WebEngine for FakeWeb {
     fn capabilities(&self) -> Capabilities {
         self.caps
+    }
+
+    fn pip_active(&self, tab: TabId) -> Option<bool> {
+        if let Ok(mut asked) = self.pip_asked.try_borrow_mut() {
+            asked.push(tab);
+        }
+        self.pip_native.get(&tab).copied()
     }
 
     fn apply(&mut self, e: &Effect) -> Result<Option<SurfaceId>, WebError> {
@@ -451,6 +467,18 @@ mod tests {
         // Rejecting one that is gone is fine.
         assert_eq!(w.apply(&reject), Ok(None));
         assert_eq!(w.rejected, [SurfaceId(71), SurfaceId(71)]);
+    }
+
+    #[test]
+    fn it_says_what_a_test_set_floats_and_notes_who_was_asked() {
+        let mut w = FakeWeb::new();
+        w.pip_native.insert(TabId(1), true);
+        w.pip_native.insert(TabId(2), false);
+        assert_eq!(w.pip_active(TabId(1)), Some(true));
+        assert_eq!(w.pip_active(TabId(2)), Some(false));
+        // A tab nothing was set for is one it cannot say anything about.
+        assert_eq!(w.pip_active(TabId(3)), None);
+        assert_eq!(*w.pip_asked.borrow(), [TabId(1), TabId(2), TabId(3)]);
     }
 
     #[test]

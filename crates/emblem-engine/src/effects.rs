@@ -258,8 +258,10 @@ pub enum Effect {
     /// `reply`: one of five words, `PipAnswer`. It looks at the first 200 `<video>`s of the main
     /// frame, picks the largest one that is playing, and asks WebKit to float it. If a video floats
     /// already it puts that one back (`stopped`), unless `only_start`: then it never stops
-    /// anything. After a `started` it leaves one one-shot listener on the video, which reports
-    /// `WebEvent::PipChanged {active: false}` when the video leaves picture in picture.
+    /// anything. After a `started` it leaves one listener on the video, which reports
+    /// `WebEvent::PipChanged {active: false}` when the video leaves picture in picture (not for an
+    /// event a page dispatched while the document still says the video floats). A video with no box
+    /// (`display: none`, zero size) is never chosen.
     /// `Err` when the tab has no view (or only a reading view).
     PictureInPicture {
         tab: TabId,

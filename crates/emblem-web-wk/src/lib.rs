@@ -31,6 +31,7 @@
 //! | `SetHidden`            | what the Curtain hides on a host (`curtain`): the sheet table is updated, and every view on that host (every view of that tab, for a tab's own) gets its sheet again at once, with no reload. A sheet is a per-host user style sheet (`spi::host_sheet`); a view carries one only while its page is on a host that has rules |
 //! | `StartPick`, `EndPick` | the element picker is run in, or taken out of, the isolated world of the tab's page (`curtain`); its answer is `WebEvent::Picked` or `PickEnded` through a script message handler of that world |
 //! | `PictureInPicture`     | the request script of `pip` run once in the isolated world (`callAsyncJavaScript`, `onlyStart` as an argument): float the largest playing video of the main frame, or put the floating one back; the answer is one of five words, `WebEvent::PipResult`; a one-shot listener reports the video leaving picture in picture as `WebEvent::PipChanged`. Every normal view's preferences allow picture in picture (SPI `_setAllowsPictureInPictureMediaPlayback:` on `WKPreferences`, `spi`) |
+//! | (`pip_active`, not an effect) | `WebEngine::pip_active(tab)`: does the view's page float a video now? `-[WKWebView _allMediaPresentationsClosed]`, `_isInFullscreen`, `_isPictureInPictureActive` (`spi`), asked only when the engine's sleeper is about to run |
 //! | `FocusField`, `Timer`, `FetchIcon`, `OpenExternal`, `RevealInFinder` | nothing: the app's, not the page's (`Ok(None)`) |
 //!
 //! No page dialog, sign-in or certificate question is shown here, and none blocks: each becomes
@@ -695,6 +696,13 @@ impl WkEngine {
 impl WebEngine for WkEngine {
     fn capabilities(&self) -> Capabilities {
         self.caps
+    }
+
+    /// What WebKit says about the view of `tab`: does its page float a video (`spi`)? `None` for a
+    /// tab with no view, a reading view (it has no video), or a WebKit without the SPI.
+    fn pip_active(&self, tab: TabId) -> Option<bool> {
+        let view = self.views.get(&tab).filter(|view| !view.reader)?;
+        spi::picture_in_picture_active(&view.web)
     }
 
     fn apply(&mut self, e: &Effect) -> Result<Option<SurfaceId>, WebError> {

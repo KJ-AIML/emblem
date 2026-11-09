@@ -164,8 +164,10 @@ impl BrowserState {
                     // The blocked pop-ups and the dialogs were the page before's.
                     tab.blocked.clear();
                     tab.dialogs.clear();
-                    // The video that floated was the page before's.
-                    tab.pip = false;
+                    // `pip` stays: this is a navigation that was ASKED for, and the old page may stay
+                    // (a refused address, a `#fragment` of the page itself, a load that fails) with
+                    // its floating video. The page's commit ends it (`Committed`, which the engine
+                    // turns into `PipChanged {false}`), and so does its view going.
                 }
                 // The page a pick was for is gone.
                 self.picks.remove(id);
@@ -508,27 +510,41 @@ mod tests {
     }
 
     #[test]
-    fn a_page_that_goes_or_a_view_that_goes_ends_the_floating() {
+    fn a_navigation_that_is_only_asked_for_does_not_end_the_floating() {
+        // `TabNavigated` is what a command emits when a navigation is REQUESTED (`tab.navigate`, a typed
+        // address, a reload's twin): the old page may stay (a refused address, a `#fragment` of the
+        // page itself, a load that fails) and its video with it. Only the page's commit ends it
+        // (`Committed`, which the engine turns into `PipChanged {false}`).
         let url = |s: &str| SiteUrl::parse(s).unwrap();
         let mut st = BrowserState::default();
         open(&mut st, 1, Life::Active);
         open(&mut st, 2, Life::Background);
+        floating(&mut st, 2, true);
+        for to in ["https://b.example/", "https://a.example/#frag"] {
+            st.apply(&Event::TabNavigated {
+                id: TabId(2),
+                url: url(to),
+            });
+            assert!(pip(&st, 2), "{to}");
+        }
+        floating(&mut st, 2, false);
+        assert!(!pip(&st, 2));
+    }
+
+    #[test]
+    fn a_view_that_goes_ends_the_floating() {
+        let mut st = BrowserState::default();
+        open(&mut st, 1, Life::Active);
+        open(&mut st, 2, Life::Background);
         open(&mut st, 3, Life::Background);
-        open(&mut st, 4, Life::Background);
-        for n in [2, 3, 4] {
+        for n in [2, 3] {
             floating(&mut st, n, true);
         }
-        // Navigation: the video belonged to the page before (the person's, or the page's own).
-        st.apply(&Event::TabNavigated {
-            id: TabId(2),
-            url: url("https://b.example/"),
-        });
-        assert!(!pip(&st, 2));
         // The view goes (sleep, crash): the floating window goes with it.
-        for n in [3, 4] {
+        for n in [2, 3] {
             st.apply(&Event::TabLife {
                 id: TabId(n),
-                life: if n == 3 {
+                life: if n == 2 {
                     Life::Sleeping
                 } else {
                     Life::Crashed {
@@ -541,11 +557,11 @@ mod tests {
         }
         // A life with a view (a new view) does not start one either.
         st.apply(&Event::TabLife {
-            id: TabId(3),
+            id: TabId(2),
             life: Life::Background,
             surface: Some(SurfaceId(30)),
         });
-        assert!(!pip(&st, 3));
+        assert!(!pip(&st, 2));
     }
 
     #[test]
