@@ -34,6 +34,10 @@ pub struct Flags {
     pub easylist: bool,
     /// The lite tab style.
     pub lite_tabs: bool,
+    /// Float a playing video when you switch to another tab: the engine asks the tab you leave to
+    /// start picture in picture (and only ever to start it). Off by default (R6, R7): with it off
+    /// nothing floats unless you press ⇧⌘P.
+    pub float_on_leave: bool,
 }
 
 impl<'de> Deserialize<'de> for Flags {
@@ -72,6 +76,8 @@ struct Stored {
     easylist: bool,
     #[serde(deserialize_with = "flag")]
     lite_tabs: bool,
+    #[serde(deserialize_with = "flag")]
+    float_on_leave: bool,
 }
 
 impl From<Stored> for Flags {
@@ -81,6 +87,7 @@ impl From<Stored> for Flags {
             bookmarks_bar: stored.bookmarks_bar,
             easylist: stored.easylist,
             lite_tabs: stored.lite_tabs,
+            float_on_leave: stored.float_on_leave,
         }
     }
 }
@@ -108,6 +115,7 @@ impl Flags {
             ("bookmarks_bar", |f| f.bookmarks_bar),
             ("easylist", |f| f.easylist),
             ("lite_tabs", |f| f.lite_tabs),
+            ("float_on_leave", |f| f.float_on_leave),
         ];
         ALL
     }
@@ -148,6 +156,13 @@ impl Flags {
                 FieldKind::Bool,
             )
             .not_yet(),
+            FieldMeta::new(
+                "flags.float_on_leave",
+                Section::Tabs,
+                "Float video when you leave the tab",
+                "Keep a playing video in a small floating window when you switch to another tab.",
+                FieldKind::Bool,
+            ),
         ];
         FIELDS
     }
@@ -166,6 +181,45 @@ mod tests {
         for (name, get) in Flags::all() {
             assert!(!get(&flags), "flag {name} must default to false (R6)");
         }
+    }
+
+    #[test]
+    fn float_on_leave_off_by_default() {
+        // R6/R7: nothing floats by itself. The flag is off in a new profile, in the flags, in the
+        // settings they are part of, and when what is stored is missing, mistyped or the whole
+        // flags object is.
+        assert!(!Flags::default().float_on_leave);
+        assert!(!crate::Settings::default().flags.float_on_leave);
+        assert!(
+            Flags::all()
+                .iter()
+                .any(|(name, get)| *name == "float_on_leave" && !get(&Flags::default())),
+            "float_on_leave is not in Flags::all()"
+        );
+        for stored in [
+            r#"{}"#,
+            r#"{"float_on_leave":"yes"}"#,
+            r#"{"float_on_leave":1}"#,
+            r#"{"float_on_leave":null}"#,
+        ] {
+            let flags: Flags = serde_json::from_str(stored).unwrap();
+            assert!(!flags.float_on_leave, "{stored}");
+        }
+        let on: Flags = serde_json::from_str(r#"{"float_on_leave":true}"#).unwrap();
+        assert!(on.float_on_leave);
+        // It works, so its Settings switch is a real one (not "Not available yet"), in plain words.
+        let field = Flags::fields()
+            .iter()
+            .find(|f| f.key == "flags.float_on_leave")
+            .expect("a Settings field for float_on_leave");
+        assert_eq!(field.kind, FieldKind::Bool);
+        assert_eq!(field.status, crate::fields::Status::Available);
+        assert_eq!(field.label, "Float video when you leave the tab");
+        assert_eq!(
+            field.help,
+            "Keep a playing video in a small floating window when you switch to another tab."
+        );
+        assert_eq!(field.section, crate::fields::Section::Tabs);
     }
 
     #[test]

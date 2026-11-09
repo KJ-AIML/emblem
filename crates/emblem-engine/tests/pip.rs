@@ -1,0 +1,1246 @@
+//! Picture in picture (F9) through `Engine::execute` and `Engine::on_web_event`, with the real
+//! registry and the fakes of `emblem-testkit`: `pip.toggle` (⇧⌘P) asks the selected page to float
+//! its largest playing video (or to put it back) and waits (`Pending`, a 5 s timer on the same
+//! reply) for one of five fixed words; with the `float_on_leave` flag on, leaving a tab for another
+//! asks the tab that was left to *start* floating, silently. `Tab::pip` says which tabs float, so
+//! the sleeper leaves them awake (R1).
+//!
+//! Every step checks that the state tells the truth about the web views (R1) and that the engine
+//! refused no effect for an internal page.
+
+use std::error::Error;
+use std::sync::Arc;
+
+use emblem_blueprint::{Flags, Settings};
+use emblem_domain::{BrowserState, Life, Tab};
+use emblem_engine::{
+    Call, Effect, Engine, EngineError, INTERNAL_PAGE_REFUSED, Outcome, PipAnswer, Registry,
+    WebEvent, cmds,
+};
+use emblem_primitives::{ErrorCode, ReplyId, SiteUrl, TabId};
+use emblem_store::Record;
+use emblem_testkit::{FakeClock, FakeHost, FakeWeb};
+use serde_json::{Value, json};
+
+type Res<T> = Result<T, Box<dyn Error>>;
+
+const SITE: &str = "https://video.example/watch";
+const OTHER: &str = "https://other.example/";
+
+struct W {
+    engine: Engine,
+    web: FakeWeb,
+    host: FakeHost,
+    clock: Arc<FakeClock>,
+}
+
+impl W {
+    fn new() -> Res<W> {
+        W::with_state(BrowserState::default())
+    }
+
+    /// The same with `float_on_leave` turned on, as the Settings switch does.
+    fn floating() -> Res<W> {
+        W::with_state(BrowserState {
+            settings: Settings {
+                flags: Flags {
+                    float_on_leave: true,
+                    ..Flags::default()
+                },
+                ..Settings::default()
+            },
+            ..BrowserState::default()
+        })
+    }
+
+    fn test_world() -> Res<W> {
+        W::with_state(BrowserState {
+            world_is_test: true,
+            ..BrowserState::default()
+        })
+    }
+
+    fn with_state(state: BrowserState) -> Res<W> {
+        let clock = Arc::new(FakeClock::new(1_000));
+        Ok(W {
+            engine: Engine::new(Registry::build(cmds::all())?, state, clock.clone()),
+            web: FakeWeb::new(),
+            host: FakeHost::new(),
+            clock,
+        })
+    }
+
+    fn state(&self) -> &BrowserState {
+        self.engine.snapshot()
+    }
+
+    fn tab(&self, id: TabId) -> Res<&Tab> {
+        Ok(self
+            .state()
+            .strip
+            .get(id)
+            .ok_or_else(|| format!("no tab {}", id.0))?)
+    }
+
+    fn pip(&self, id: TabId) -> Res<bool> {
+        Ok(self.tab(id)?.pip)
+    }
+
+    fn selected(&self) -> Option<TabId> {
+        self.state().strip.selected
+    }
+
+    fn check(&self) -> Result<(), EngineError> {
+        let mut in_state: Vec<TabId> = self
+            .state()
+            .strip
+            .tabs
+            .iter()
+            .filter(|t| t.life.has_view())
+            .map(|t| t.id)
+            .collect();
+        in_state.sort();
+        let internal_with_view = self
+            .state()
+            .strip
+            .tabs
+            .iter()
+            .any(|t| t.life == Life::Internal && t.life.has_view());
+        let refused = self
+            .engine
+            .last_effect_errors()
+            .iter()
+            .any(|e| e.message.starts_with(INTERNAL_PAGE_REFUSED));
+        if in_state != self.web.live() || internal_with_view || refused {
+            return Err(EngineError::new(
+                ErrorCode::Internal,
+                format!(
+                    "state {in_state:?} vs web {:?}, internal with view {internal_with_view}, \
+                     refused {refused}",
+                    self.web.live()
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn exec(&mut self, id: &str, params: Value, call: Call) -> Result<Outcome<Value>, EngineError> {
+        let out = self
+            .engine
+            .execute(id, params, call, &mut self.web, &mut self.host);
+        self.check()?;
+        out
+    }
+
+    fn ready(&mut self, id: &str, params: Value, call: Call) -> Result<Value, EngineError> {
+        match self.exec(id, params, call)? {
+            Outcome::Ready(v) => Ok(v),
+            Outcome::Pending(r) => Err(EngineError::new(
+                ErrorCode::Internal,
+                format!("unexpected Pending({})", r.0),
+            )),
+        }
+    }
+
+    fn ui(&mut self, id: &str, params: Value) -> Result<Value, EngineError> {
+        self.ready(id, params, Call::ui())
+    }
+
+    /// `pip.toggle` from the window on `tab`: the reply it waits on.
+    fn toggle(&mut self, tab: TabId) -> Res<ReplyId> {
+        match self.exec("pip.toggle", json!({ "id": tab.0 }), Call::ui())? {
+            Outcome::Pending(r) => Ok(r),
+            Outcome::Ready(v) => Err(format!("expected Pending, got Ready({v})").into()),
+        }
+    }
+
+    fn web_event(&mut self, e: WebEvent) -> Result<(), EngineError> {
+        let out = self.engine.on_web_event(e, &mut self.web, &mut self.host);
+        self.check()?;
+        out
+    }
+
+    /// The page answered request `reply` with `answer`.
+    fn answered(&mut self, reply: ReplyId, answer: PipAnswer) -> Result<(), EngineError> {
+        self.web_event(WebEvent::PipResult { reply, answer })
+    }
+
+    fn timer(&mut self, reply: ReplyId) -> Result<(), EngineError> {
+        self.web_event(WebEvent::TimerFired { reply })
+    }
+
+    /// `tab.new` with `url` from the window: the new tab, loaded and selected.
+    fn open(&mut self, url: &str) -> Res<TabId> {
+        let out = self.ui("tab.new", json!({ "url": url }))?;
+        Ok(serde_json::from_value(out["id"].clone())?)
+    }
+
+    fn select(&mut self, tab: TabId) -> Result<(), EngineError> {
+        self.ui("tab.select", json!({ "id": tab.0 })).map(drop)
+    }
+
+    /// The reply every answer for `reply` carries, exactly one.
+    fn answer(&self, reply: ReplyId) -> Res<Result<Value, EngineError>> {
+        let all: Vec<_> = self
+            .host
+            .replies
+            .iter()
+            .filter(|(r, _)| *r == reply)
+            .map(|(_, v)| v.clone())
+            .collect();
+        match all.as_slice() {
+            [one] => Ok(one.clone()),
+            other => Err(format!("{} answers for reply {}", other.len(), reply.0).into()),
+        }
+    }
+
+    fn answers_to(&self, reply: ReplyId) -> usize {
+        self.host
+            .replies
+            .iter()
+            .filter(|(r, _)| *r == reply)
+            .count()
+    }
+
+    /// Every `PictureInPicture` effect, in order: (tab, only_start, reply).
+    fn asked(&self) -> Vec<(TabId, bool, ReplyId)> {
+        self.web
+            .applied
+            .iter()
+            .filter_map(|e| match e {
+                Effect::PictureInPicture {
+                    tab,
+                    only_start,
+                    reply,
+                } => Some((*tab, *only_start, *reply)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Every timer: (after_ms, reply).
+    fn timers(&self) -> Vec<(u64, ReplyId)> {
+        self.web
+            .applied
+            .iter()
+            .filter_map(|e| match e {
+                Effect::Timer { after_ms, reply } => Some((*after_ms, *reply)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Writes the host was asked to make.
+    fn written(&self) -> usize {
+        self.host
+            .persisted
+            .iter()
+            .filter(|r| !matches!(r, Record::Session(_) | Record::Settings(_)))
+            .count()
+    }
+}
+
+fn code(r: &Result<Value, EngineError>) -> Option<ErrorCode> {
+    r.as_ref().err().map(|e| e.code)
+}
+
+fn outcome(r: &Result<Value, EngineError>) -> Option<String> {
+    r.as_ref()
+        .ok()
+        .and_then(|v| v["outcome"].as_str().map(str::to_owned))
+}
+
+/// The next reply id the state would hand out (the generator's `reply` counter): it moves only for
+/// a command that registers something to wait for.
+fn next_reply(w: &W) -> u64 {
+    let text = format!("{:?}", w.state().ids);
+    text.split("reply: ")
+        .nth(1)
+        .and_then(|rest| rest.split(',').next())
+        .and_then(|n| n.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+fn url(s: &str) -> Res<SiteUrl> {
+    Ok(SiteUrl::parse(s)?)
+}
+
+// ---- the plan's own tests --------------------------------------------------------------------
+
+#[test]
+fn pip_unavailable_without_capability() -> Res<()> {
+    // A web engine that cannot enable picture in picture (`Capabilities::pip` false, which the app
+    // copies into the state): a press would end with nothing floating, so it is refused up front,
+    // in words that are honest about why, and nothing is asked of the page.
+    let mut w = W::with_state(BrowserState {
+        pip_missing: true,
+        ..BrowserState::default()
+    })?;
+    let tab = w.open(SITE)?;
+    let err = w
+        .exec("pip.toggle", json!({ "id": tab.0 }), Call::ui())
+        .err()
+        .ok_or("a press with no picture in picture must be refused")?;
+    assert_eq!(err.code, ErrorCode::Unavailable);
+    assert_eq!(
+        err.message,
+        "Picture in picture is not available on this version of macOS"
+    );
+    assert_eq!(w.asked(), []);
+    assert_eq!(w.timers(), [], "no timer without a pending request");
+    // The bench's twin refuses for the same reason (a test world), and the engine's own leave
+    // refuses it too, with the flag on.
+    let mut t = W::with_state(BrowserState {
+        pip_missing: true,
+        world_is_test: true,
+        ..BrowserState::default()
+    })?;
+    let tab = t.open(SITE)?;
+    let err = t
+        .exec("pip.toggleForTest", json!({ "id": tab.0 }), Call::script())
+        .err()
+        .ok_or("the test command refuses too")?;
+    assert_eq!(err.code, ErrorCode::Unavailable);
+    assert_eq!(t.asked(), []);
+    let mut f = W::with_state(BrowserState {
+        pip_missing: true,
+        settings: Settings {
+            flags: Flags {
+                float_on_leave: true,
+                ..Flags::default()
+            },
+            ..Settings::default()
+        },
+        ..BrowserState::default()
+    })?;
+    let first = f.open(SITE)?;
+    f.open(OTHER)?;
+    assert_eq!(
+        f.asked(),
+        [],
+        "leaving {first:?} asks nothing without the capability"
+    );
+    // The same engine with the capability asks, so the refusals above are the capability's.
+    let mut ok = W::new()?;
+    let tab = ok.open(SITE)?;
+    assert!(ok.toggle(tab).is_ok());
+    assert_eq!(ok.asked().len(), 1);
+    Ok(())
+}
+
+// ---- starting a press ------------------------------------------------------------------------
+
+#[test]
+fn a_press_asks_the_page_and_waits_with_a_timer() -> Res<()> {
+    let mut w = W::new()?;
+    let tab = w.open(SITE)?;
+    let reply = w.toggle(tab)?;
+    // The page is asked under the reply's number, to start or stop (not only start), and the same
+    // reply carries the timeout: 5 seconds, and nothing else.
+    assert_eq!(w.asked(), [(tab, false, reply)]);
+    assert_eq!(w.timers(), [(5_000, reply)]);
+    assert_eq!(w.answers_to(reply), 0, "nothing is answered yet");
+    // Nothing floats until the page says it does, and nothing was written.
+    assert!(!w.pip(tab)?);
+    assert_eq!(w.written(), 0);
+    // The selected tab is the default target.
+    let again = match w.exec("pip.toggle", json!({}), Call::ui())? {
+        Outcome::Pending(r) => r,
+        Outcome::Ready(v) => return Err(format!("Ready({v})").into()),
+    };
+    assert_eq!(w.asked().last(), Some(&(tab, false, again)));
+    Ok(())
+}
+
+#[test]
+fn a_press_is_refused_where_there_is_no_video_page_to_ask() -> Res<()> {
+    let mut w = W::new()?;
+    let web = w.open(SITE)?;
+    let blank = w.ui("tab.new", json!({}))?;
+    let blank: TabId = serde_json::from_value(blank["id"].clone())?;
+    let history = w.ui("page.open", json!({ "page": "history" }))?;
+    let history: TabId = serde_json::from_value(history["id"].clone())?;
+    let file = w.open("file:///Users/me/a.html")?;
+    let about = w.open("about:blank")?;
+    // A reader tab (JavaScript off, no video): the article of the first page.
+    w.select(web)?;
+    let toggle = match w.exec("reader.toggle", json!({ "id": web.0 }), Call::ui())? {
+        Outcome::Pending(r) => r,
+        Outcome::Ready(v) => return Err(format!("Ready({v})").into()),
+    };
+    let body: String = (1..=4)
+        .map(|n| {
+            format!(
+                "<p>Paragraph number {n} of the article is a sentence of a decent length, written \
+                 so that the extractor counts it as prose and the article as an article.</p>"
+            )
+        })
+        .collect();
+    w.web_event(WebEvent::EvalResult {
+        reply: toggle,
+        value: Ok(format!(
+            "{SITE}\n<html><head><title>Story</title></head><body><article><h1>Story</h1>{body}\
+             </article></body></html>"
+        )),
+    })?;
+    let reader = w
+        .state()
+        .strip
+        .tabs
+        .iter()
+        .find(|t| t.is_reader())
+        .map(|t| t.id)
+        .ok_or("no reader tab")?;
+    // A tab asleep (16 minutes in the background), a record that never loaded and a crashed page.
+    let asleep = w.open("https://asleep.example/")?;
+    let _awake = w.open(OTHER)?;
+    w.clock.advance(16 * 60_000);
+    w.ready("tabs.tick", json!({}), Call::internal())?;
+    assert_eq!(w.tab(asleep)?.life, Life::Sleeping);
+
+    let before = w.asked().len();
+    for (tab, why) in [
+        (blank, "a blank tab"),
+        (history, "an internal page"),
+        (file, "a file"),
+        (about, "about:blank"),
+        (reader, "a reader tab"),
+        (asleep, "a sleeping tab"),
+    ] {
+        let err = w
+            .exec("pip.toggle", json!({ "id": tab.0 }), Call::ui())
+            .err()
+            .ok_or_else(|| format!("{why} must be refused"))?;
+        assert_eq!(err.code, ErrorCode::Unavailable, "{why}");
+        assert_eq!(
+            err.message, "Picture in picture is not available on this page",
+            "{why}"
+        );
+    }
+    assert_eq!(w.asked().len(), before, "nothing was asked of any of them");
+    // A tab that is not there.
+    assert_eq!(
+        w.exec("pip.toggle", json!({ "id": 999 }), Call::ui())
+            .err()
+            .map(|e| e.code),
+        Some(ErrorCode::NotFound)
+    );
+    // The command is the window's: a script cannot press the key.
+    assert_eq!(
+        w.exec("pip.toggle", json!({ "id": web.0 }), Call::script())
+            .err()
+            .map(|e| e.code),
+        Some(ErrorCode::SurfaceDenied)
+    );
+    // The page that has a video and a view is fine (woken first: the quarter of an hour put it to
+    // sleep), and so is a private tab (nothing is written).
+    w.select(web)?;
+    assert!(w.toggle(web).is_ok());
+    let private = w.ui("tab.newPrivate", json!({}))?;
+    let private: TabId = serde_json::from_value(private["id"].clone())?;
+    w.ui("tab.navigate", json!({ "id": private.0, "url": SITE }))?;
+    assert!(w.toggle(private).is_ok());
+    assert_eq!(w.written(), 0);
+    Ok(())
+}
+
+#[test]
+fn a_crashed_tab_has_no_page_to_ask() -> Res<()> {
+    let mut w = W::new()?;
+    let a = w.open(SITE)?;
+    let _b = w.open(OTHER)?;
+    // `a` is off screen with a view; its page crashes and it rests as Crashed (no view).
+    w.web_event(WebEvent::ContentCrashed { tab: a })?;
+    assert!(matches!(w.tab(a)?.life, Life::Crashed { .. }));
+    let err = w
+        .exec("pip.toggle", json!({ "id": a.0 }), Call::ui())
+        .err()
+        .ok_or("a crashed tab must be refused")?;
+    assert_eq!(err.code, ErrorCode::Unavailable);
+    assert_eq!(w.asked(), []);
+    Ok(())
+}
+
+// ---- the page's answer ------------------------------------------------------------------------
+
+#[test]
+fn each_of_the_five_answers_is_the_presss_answer() -> Res<()> {
+    for (answer, word) in [
+        (PipAnswer::Started, "started"),
+        (PipAnswer::Stopped, "stopped"),
+        (PipAnswer::NoVideo, "none"),
+        (PipAnswer::Denied, "denied"),
+        (PipAnswer::Error, "error"),
+    ] {
+        let mut w = W::new()?;
+        let tab = w.open(SITE)?;
+        let reply = w.toggle(tab)?;
+        w.answered(reply, answer)?;
+        let got = w.answer(reply)?;
+        assert_eq!(outcome(&got).as_deref(), Some(word), "{got:?}");
+        // Answered once; the timeout that comes after changes nothing.
+        w.timer(reply)?;
+        assert_eq!(w.answers_to(reply), 1, "{word}");
+        // Only `started` makes a tab float.
+        assert_eq!(w.pip(tab)?, answer == PipAnswer::Started, "{word}");
+        assert_eq!(w.written(), 0, "{word}");
+    }
+    Ok(())
+}
+
+#[test]
+fn the_answers_that_say_nothing_floats_clear_a_tab_that_was_thought_to() -> Res<()> {
+    // The script looks at `document.pictureInPictureElement` first: `stopped` ended it, `none` and
+    // `denied` mean nothing floated when it looked. A flag that was stuck on (a leave that never
+    // came) heals on the next press; `error` says nothing, so the flag stays.
+    for (answer, floats) in [
+        (PipAnswer::Started, true),
+        (PipAnswer::Stopped, false),
+        (PipAnswer::NoVideo, false),
+        (PipAnswer::Denied, false),
+        (PipAnswer::Error, true),
+    ] {
+        let mut w = W::new()?;
+        let tab = w.open(SITE)?;
+        w.web_event(WebEvent::PipChanged { tab, active: true })?;
+        assert!(w.pip(tab)?);
+        let reply = w.toggle(tab)?;
+        w.answered(reply, answer)?;
+        assert_eq!(w.pip(tab)?, floats, "{answer:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn the_page_closing_the_floating_window_ends_the_floating() -> Res<()> {
+    let mut w = W::new()?;
+    let tab = w.open(SITE)?;
+    let reply = w.toggle(tab)?;
+    w.answered(reply, PipAnswer::Started)?;
+    assert!(w.pip(tab)?);
+    // The one-shot listener says the video left picture in picture.
+    w.web_event(WebEvent::PipChanged { tab, active: false })?;
+    assert!(!w.pip(tab)?);
+    // A report about a tab that is gone, or one with no view, changes nothing and fails nothing.
+    w.web_event(WebEvent::PipChanged {
+        tab: TabId(999),
+        active: false,
+    })?;
+    Ok(())
+}
+
+#[test]
+fn a_report_that_a_tab_floats_when_it_has_no_view_is_late() -> Res<()> {
+    let mut w = W::new()?;
+    let a = w.open(SITE)?;
+    let _b = w.open(OTHER)?;
+    w.clock.advance(16 * 60_000);
+    w.ready("tabs.tick", json!({}), Call::internal())?;
+    assert_eq!(w.tab(a)?.life, Life::Sleeping);
+    w.web_event(WebEvent::PipChanged {
+        tab: a,
+        active: true,
+    })?;
+    assert!(!w.pip(a)?, "a sleeping tab floats nothing");
+    Ok(())
+}
+
+// ---- stale answers ----------------------------------------------------------------------------
+
+#[test]
+fn an_answer_for_a_page_that_moved_on_is_dropped() -> Res<()> {
+    // The page commits another page while the press is out: the answer is about the page that
+    // went. The reply says so (NotFound, which the window does not word) and nothing floats.
+    let mut w = W::new()?;
+    let tab = w.open(SITE)?;
+    let reply = w.toggle(tab)?;
+    w.web_event(WebEvent::Committed {
+        tab,
+        url: url(OTHER)?,
+    })?;
+    assert_eq!(code(&w.answer(reply)?), Some(ErrorCode::NotFound));
+    w.answered(reply, PipAnswer::Started)?;
+    assert_eq!(w.answers_to(reply), 1, "answered once, by the navigation");
+    assert!(!w.pip(tab)?, "an old page's video floats nothing");
+    Ok(())
+}
+
+#[test]
+fn an_answer_for_a_page_the_person_sent_elsewhere_is_dropped() -> Res<()> {
+    // `tab.navigate` moves `Tab::navs` at once; the page has not committed yet when the old
+    // page's answer comes. `pip.finish` compares the count and drops it.
+    let mut w = W::new()?;
+    let tab = w.open(SITE)?;
+    let reply = w.toggle(tab)?;
+    w.ui("tab.navigate", json!({ "id": tab.0, "url": OTHER }))?;
+    w.answered(reply, PipAnswer::Started)?;
+    assert_eq!(code(&w.answer(reply)?), Some(ErrorCode::NotFound));
+    assert!(!w.pip(tab)?);
+    Ok(())
+}
+
+#[test]
+fn finish_checks_the_page_against_what_the_press_captured() -> Res<()> {
+    // Hand-made states, because the events cannot make them: the guard must hold on its own.
+    let mut w = W::new()?;
+    let tab = w.open(SITE)?;
+    let navs = w.tab(tab)?.navs;
+    // The page it was asked on: fine.
+    let ok = w.ready(
+        "pip.finish",
+        json!({ "tab": tab.0, "navs": navs, "answer": "started" }),
+        Call::internal(),
+    )?;
+    assert_eq!(ok["outcome"], json!("started"));
+    assert!(w.pip(tab)?);
+    w.web_event(WebEvent::PipChanged { tab, active: false })?;
+    // Another page (one more navigation), a tab that is not there, and no view: all dropped.
+    for (id, n) in [(tab.0, navs.wrapping_add(1)), (999, navs)] {
+        let err = w
+            .exec(
+                "pip.finish",
+                json!({ "tab": id, "navs": n, "answer": "started" }),
+                Call::internal(),
+            )
+            .err()
+            .ok_or("a stale answer must be dropped")?;
+        assert_eq!(err.code, ErrorCode::NotFound, "{id} {n}");
+    }
+    assert!(!w.pip(tab)?);
+    // The people's surfaces cannot call it.
+    for call in [Call::ui(), Call::script()] {
+        assert_eq!(
+            w.exec(
+                "pip.finish",
+                json!({ "tab": tab.0, "navs": navs, "answer": "started" }),
+                call
+            )
+            .err()
+            .map(|e| e.code),
+            Some(ErrorCode::SurfaceDenied)
+        );
+    }
+    // Only the five words are an answer: anything else does not parse.
+    for bad in ["Started", "", "started ", "yes", "<b>", "!too-large"] {
+        assert_eq!(
+            w.exec(
+                "pip.finish",
+                json!({ "tab": tab.0, "navs": navs, "answer": bad }),
+                Call::internal()
+            )
+            .err()
+            .map(|e| e.code),
+            Some(ErrorCode::BadParams),
+            "{bad:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_closed_tab_ends_the_wait() -> Res<()> {
+    let mut w = W::new()?;
+    let a = w.open(SITE)?;
+    let _b = w.open(OTHER)?;
+    let reply = w.toggle(a)?;
+    w.ui("tab.close", json!({ "id": a.0 }))?;
+    assert_eq!(code(&w.answer(reply)?), Some(ErrorCode::NotFound));
+    // The page's answer and the timer that come after are moot.
+    w.answered(reply, PipAnswer::Started)?;
+    w.timer(reply)?;
+    assert_eq!(w.answers_to(reply), 1);
+    Ok(())
+}
+
+#[test]
+fn a_crash_fails_the_press() -> Res<()> {
+    let mut w = W::new()?;
+    let tab = w.open(SITE)?;
+    let reply = w.toggle(tab)?;
+    w.web_event(WebEvent::ContentCrashed { tab })?;
+    assert_eq!(code(&w.answer(reply)?), Some(ErrorCode::WebEngine));
+    Ok(())
+}
+
+#[test]
+fn a_web_engine_that_refuses_the_effect_fails_the_press_at_once() -> Res<()> {
+    let mut w = W::new()?;
+    let tab = w.open(SITE)?;
+    w.web.refuse = Some(|e| matches!(e, Effect::PictureInPicture { .. }));
+    let reply = w.toggle(tab)?;
+    assert_eq!(code(&w.answer(reply)?), Some(ErrorCode::WebEngine));
+    // The timer of a refused request, when it fires, changes nothing.
+    w.timer(reply)?;
+    assert_eq!(w.answers_to(reply), 1);
+    Ok(())
+}
+
+// ---- the timeout ------------------------------------------------------------------------------
+
+#[test]
+fn a_page_that_never_answers_times_out() -> Res<()> {
+    let mut w = W::new()?;
+    let tab = w.open(SITE)?;
+    let reply = w.toggle(tab)?;
+    w.timer(reply)?;
+    assert_eq!(code(&w.answer(reply)?), Some(ErrorCode::Timeout));
+    // A late answer after the timeout is dropped, and floats nothing.
+    w.answered(reply, PipAnswer::Started)?;
+    assert_eq!(w.answers_to(reply), 1);
+    assert!(!w.pip(tab)?);
+    Ok(())
+}
+
+#[test]
+fn a_late_timer_of_an_old_press_does_not_end_a_newer_one() -> Res<()> {
+    let mut w = W::new()?;
+    let tab = w.open(SITE)?;
+    let old = w.toggle(tab)?;
+    w.answered(old, PipAnswer::NoVideo)?;
+    // The person presses again on the same tab; this request is out when the old one's timer fires.
+    let new = w.toggle(tab)?;
+    assert_ne!(old, new);
+    w.timer(old)?;
+    assert_eq!(w.answers_to(old), 1, "the old press was answered once");
+    assert_eq!(w.answers_to(new), 0, "the new press still waits");
+    // And it still works.
+    w.answered(new, PipAnswer::Started)?;
+    assert_eq!(outcome(&w.answer(new)?).as_deref(), Some("started"));
+    assert!(w.pip(tab)?);
+    // Its own timer is moot now.
+    w.timer(new)?;
+    assert_eq!(w.answers_to(new), 1);
+    Ok(())
+}
+
+#[test]
+fn a_timer_ends_only_the_request_it_belongs_to() -> Res<()> {
+    // Two presses are out on the same tab at once (the window drops a repeat, a script need not):
+    // the first one's timer fires and ends the first one only; the second goes on waiting, and is
+    // answered by the page as if nothing had happened.
+    let mut w = W::new()?;
+    let tab = w.open(SITE)?;
+    let first = w.toggle(tab)?;
+    let second = w.toggle(tab)?;
+    assert_ne!(first, second);
+    w.timer(first)?;
+    assert_eq!(code(&w.answer(first)?), Some(ErrorCode::Timeout));
+    assert_eq!(w.answers_to(second), 0, "the second press still waits");
+    w.answered(second, PipAnswer::Started)?;
+    assert_eq!(outcome(&w.answer(second)?).as_deref(), Some("started"));
+    assert!(w.pip(tab)?);
+    // The same with the engine's own request pending beside a press.
+    let mut w = W::floating()?;
+    let a = w.open(SITE)?;
+    let _b = w.open(OTHER)?;
+    let (_, _, own) = *w.asked().last().ok_or("a was not asked")?;
+    let press = w.toggle(a)?;
+    w.timer(own)?;
+    assert_eq!(w.answers_to(press), 0, "the press still waits");
+    assert_eq!(
+        w.answers_to(own),
+        0,
+        "the engine's own request says nothing"
+    );
+    w.answered(press, PipAnswer::NoVideo)?;
+    assert_eq!(outcome(&w.answer(press)?).as_deref(), Some("none"));
+    Ok(())
+}
+
+#[test]
+fn a_late_timer_of_an_old_automatic_request_does_not_end_a_newer_one() -> Res<()> {
+    let mut w = W::floating()?;
+    let a = w.open(SITE)?;
+    let b = w.open(OTHER)?;
+    let (_, _, old) = *w.asked().last().ok_or("leaving a asked nothing")?;
+    w.answered(old, PipAnswer::NoVideo)?;
+    // Back to a, and away again: a second request for the same tab, while the first one's timer
+    // is still to fire.
+    w.select(a)?;
+    w.select(b)?;
+    let asked = w.asked();
+    let (tab, _, new) = *asked.last().ok_or("no second request")?;
+    assert_eq!(tab, a);
+    assert_ne!(old, new);
+    w.timer(old)?;
+    // The new request is still pending: its answer is accepted and floats the tab.
+    w.answered(new, PipAnswer::Started)?;
+    assert!(w.pip(a)?);
+    Ok(())
+}
+
+// ---- the engine's `float_on_leave` ------------------------------------------------------------
+
+#[test]
+fn with_the_flag_off_switching_tabs_asks_nothing_at_all() -> Res<()> {
+    let mut w = W::new()?;
+    assert!(!w.state().settings.flags.float_on_leave);
+    let a = w.open(SITE)?;
+    let b = w.open(OTHER)?;
+    let c = w.open("https://third.example/")?;
+    let replies_taken = next_reply(&w);
+    // Every way of switching: select, next, previous, by number, a new tab, an internal page, the
+    // one that is closed (the neighbour is selected), a reopened one.
+    w.select(a)?;
+    w.ui("tab.selectNext", json!({}))?;
+    w.ui("tab.selectPrev", json!({}))?;
+    w.ui("tab.selectIndex", json!({ "index": 2 }))?;
+    w.ui("page.open", json!({ "page": "history" }))?;
+    w.select(c)?;
+    w.ui("tab.close", json!({ "id": c.0 }))?;
+    w.ui("tab.reopen", json!({}))?;
+    w.select(b)?;
+    assert_eq!(w.asked(), [], "no picture in picture request, ever");
+    assert_eq!(w.timers(), [], "no timer: nothing is pending");
+    // No pending state either: not one reply id was taken for it.
+    assert_eq!(next_reply(&w), replies_taken, "a reply id was taken");
+    assert!(w.host.replies.is_empty());
+    Ok(())
+}
+
+#[test]
+fn with_the_flag_on_leaving_a_page_asks_it_to_start_floating() -> Res<()> {
+    let mut w = W::floating()?;
+    let a = w.open(SITE)?;
+    assert_eq!(w.asked(), [], "the first tab was left by nothing");
+    let b = w.open(OTHER)?;
+    // `tab.new` selected b: a was left. It is asked to START (only_start), with a reply and the
+    // 5 s timer on it, and nothing was answered to anyone.
+    let asked = w.asked();
+    let [(tab, only_start, reply)] = asked.as_slice() else {
+        return Err(format!("{asked:?}").into());
+    };
+    assert_eq!((*tab, *only_start), (a, true));
+    assert_eq!(w.timers(), [(5_000, *reply)]);
+    assert_eq!(w.answers_to(*reply), 0);
+    assert_eq!(w.selected(), Some(b));
+    // Switching with the key does it too, in both directions.
+    let before = w.asked().len();
+    w.select(a)?;
+    assert_eq!(w.asked().len(), before + 1);
+    assert_eq!(w.asked().last().map(|(t, _, _)| *t), Some(b));
+    w.ui("tab.selectNext", json!({}))?;
+    assert_eq!(w.asked().last().map(|(t, _, _)| *t), Some(a));
+    w.ui("tab.selectIndex", json!({ "index": 1 }))?;
+    assert_eq!(w.asked().last().map(|(t, _, _)| *t), Some(b));
+    Ok(())
+}
+
+#[test]
+fn selecting_the_tab_that_is_already_selected_leaves_nothing() -> Res<()> {
+    let mut w = W::floating()?;
+    let a = w.open(SITE)?;
+    let _b = w.open(OTHER)?;
+    w.select(a)?;
+    let before = w.asked().len();
+    w.select(a)?;
+    assert_eq!(w.asked().len(), before);
+    Ok(())
+}
+
+#[test]
+fn a_tab_that_cannot_float_is_not_asked() -> Res<()> {
+    let mut w = W::floating()?;
+    // Leave, in turn, a blank tab, an internal page, a file, an about page and a tab that floats.
+    let blank = w.ui("tab.new", json!({}))?;
+    let blank: TabId = serde_json::from_value(blank["id"].clone())?;
+    let history = w.ui("page.open", json!({ "page": "history" }))?;
+    let history: TabId = serde_json::from_value(history["id"].clone())?;
+    let file = w.open("file:///Users/me/a.html")?;
+    let about = w.open("about:blank")?;
+    let floats = w.open(SITE)?;
+    w.web_event(WebEvent::PipChanged {
+        tab: floats,
+        active: true,
+    })?;
+    for tab in [blank, history, file, about, floats] {
+        w.select(tab)?;
+        w.select(floats)?;
+        w.select(tab)?;
+    }
+    let first = w.open("https://last.example/")?;
+    assert_eq!(w.selected(), Some(first));
+    for (tab, _, _) in w.asked() {
+        assert!(
+            ![blank, history, file, about].contains(&tab),
+            "{tab:?} cannot float a video"
+        );
+        // `floats` already floats: never asked again.
+        assert_ne!(tab, floats);
+    }
+    // The tab that floats was left several times: nothing was asked of it.
+    assert!(w.asked().iter().all(|(t, _, _)| *t != floats));
+    Ok(())
+}
+
+#[test]
+fn a_reader_tab_and_a_tab_with_no_view_are_not_asked() -> Res<()> {
+    let mut w = W::floating()?;
+    let page = w.open(SITE)?;
+    let toggle = match w.exec("reader.toggle", json!({ "id": page.0 }), Call::ui())? {
+        Outcome::Pending(r) => r,
+        Outcome::Ready(v) => return Err(format!("Ready({v})").into()),
+    };
+    let body: String = (1..=4)
+        .map(|n| {
+            format!(
+                "<p>Paragraph number {n} of the article is a sentence of a decent length, written \
+                 so that the extractor counts it as prose and the article as an article.</p>"
+            )
+        })
+        .collect();
+    w.web_event(WebEvent::EvalResult {
+        reply: toggle,
+        value: Ok(format!(
+            "{SITE}\n<html><head><title>Story</title></head><body><article><h1>Story</h1>{body}\
+             </article></body></html>"
+        )),
+    })?;
+    // The reader opened and took the selection: `page` was left, so it was asked once.
+    let reader = w
+        .state()
+        .strip
+        .tabs
+        .iter()
+        .find(|t| t.is_reader())
+        .map(|t| t.id)
+        .ok_or("no reader tab")?;
+    assert_eq!(w.selected(), Some(reader));
+    assert_eq!(w.asked().iter().filter(|(t, _, _)| *t == page).count(), 1);
+    // Leaving the reader asks nothing of it.
+    let before = w.asked().len();
+    w.select(page)?;
+    assert!(w.asked()[before..].iter().all(|(t, _, _)| *t != reader));
+    Ok(())
+}
+
+#[test]
+fn a_private_tab_may_float_and_nothing_is_written() -> Res<()> {
+    let mut w = W::floating()?;
+    let private = w.ui("tab.newPrivate", json!({}))?;
+    let private: TabId = serde_json::from_value(private["id"].clone())?;
+    w.ui("tab.navigate", json!({ "id": private.0, "url": SITE }))?;
+    let _other = w.open(OTHER)?;
+    let asked = w.asked();
+    let (tab, only_start, reply) = *asked.last().ok_or("a private tab was not asked")?;
+    assert_eq!((tab, only_start), (private, true));
+    w.answered(reply, PipAnswer::Started)?;
+    assert!(w.pip(private)?);
+    assert_eq!(w.written(), 0, "R4: a floating video is never written");
+    assert!(
+        !format!("{:?}", w.host.persisted).contains("video.example"),
+        "a private page's address reached the writer"
+    );
+    Ok(())
+}
+
+#[test]
+fn an_automatic_request_that_says_none_denied_error_or_nothing_is_silent() -> Res<()> {
+    for answer in [
+        Some(PipAnswer::NoVideo),
+        Some(PipAnswer::Denied),
+        Some(PipAnswer::Error),
+        None,
+    ] {
+        let mut w = W::floating()?;
+        let a = w.open(SITE)?;
+        let _b = w.open(OTHER)?;
+        let (_, _, reply) = *w.asked().last().ok_or("a was not asked")?;
+        let replies = w.host.replies.len();
+        match answer {
+            Some(answer) => w.answered(reply, answer)?,
+            None => w.timer(reply)?,
+        }
+        // Nothing was answered to anyone, nothing recorded, nothing floats, no effect was applied
+        // beyond the request itself (no notice is the app's to show, and it is told nothing).
+        assert_eq!(w.host.replies.len(), replies, "{answer:?}");
+        assert!(!w.pip(a)?, "{answer:?}");
+        assert_eq!(w.written(), 0, "{answer:?}");
+        assert!(w.engine.last_effect_errors().is_empty(), "{answer:?}");
+        // The wait is over: a second answer or the timer after it is moot.
+        w.timer(reply)?;
+        w.answered(reply, PipAnswer::Started)?;
+        assert!(!w.pip(a)?, "{answer:?}");
+        assert_eq!(w.host.replies.len(), replies, "{answer:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn an_automatic_start_makes_the_tab_float_with_no_word_to_anyone() -> Res<()> {
+    let mut w = W::floating()?;
+    let a = w.open(SITE)?;
+    let _b = w.open(OTHER)?;
+    let (_, _, reply) = *w.asked().last().ok_or("a was not asked")?;
+    let replies = w.host.replies.len();
+    w.answered(reply, PipAnswer::Started)?;
+    assert!(w.pip(a)?);
+    assert_eq!(
+        w.host.replies.len(),
+        replies,
+        "the person did not ask: no answer"
+    );
+    Ok(())
+}
+
+#[test]
+fn an_automatic_answer_for_a_page_that_moved_on_or_a_tab_that_went_is_dropped_silently() -> Res<()>
+{
+    // Navigated since (Tab::navs).
+    let mut w = W::floating()?;
+    let a = w.open(SITE)?;
+    let _b = w.open(OTHER)?;
+    let (_, _, reply) = *w.asked().last().ok_or("a was not asked")?;
+    let replies = w.host.replies.len();
+    w.web_event(WebEvent::Committed {
+        tab: a,
+        url: url("https://elsewhere.example/")?,
+    })?;
+    w.answered(reply, PipAnswer::Started)?;
+    assert!(!w.pip(a)?);
+    assert_eq!(w.host.replies.len(), replies);
+    // Navigated by the person: the count moved before the page committed anything.
+    let mut w = W::floating()?;
+    let a = w.open(SITE)?;
+    let _b = w.open(OTHER)?;
+    let (_, _, reply) = *w.asked().last().ok_or("a was not asked")?;
+    let replies = w.host.replies.len();
+    w.ui(
+        "tab.navigate",
+        json!({ "id": a.0, "url": "https://elsewhere.example/" }),
+    )?;
+    w.answered(reply, PipAnswer::Started)?;
+    assert!(!w.pip(a)?);
+    assert_eq!(w.host.replies.len(), replies);
+    // The tab closed.
+    let mut w = W::floating()?;
+    let a = w.open(SITE)?;
+    let _b = w.open(OTHER)?;
+    let (_, _, reply) = *w.asked().last().ok_or("a was not asked")?;
+    let replies = w.host.replies.len();
+    w.ui("tab.close", json!({ "id": a.0 }))?;
+    w.answered(reply, PipAnswer::Started)?;
+    w.timer(reply)?;
+    assert_eq!(w.host.replies.len(), replies);
+    assert!(w.engine.snapshot().strip.get(a).is_none());
+    // A web engine that refuses the request: no word either.
+    let mut w = W::floating()?;
+    let _a = w.open(SITE)?;
+    w.web.refuse = Some(|e| matches!(e, Effect::PictureInPicture { .. }));
+    let replies = w.host.replies.len();
+    let _b = w.open(OTHER)?;
+    assert_eq!(w.host.replies.len(), replies);
+    Ok(())
+}
+
+#[test]
+fn leave_runs_only_for_the_engine_with_the_flag_on() -> Res<()> {
+    let mut off = W::new()?;
+    let a = off.open(SITE)?;
+    let err = off
+        .exec("pip.leave", json!({ "tab": a.0 }), Call::internal())
+        .err()
+        .ok_or("the flag is off: nothing is started")?;
+    assert_eq!(err.code, ErrorCode::Unavailable);
+    assert_eq!(off.asked(), []);
+    let mut on = W::floating()?;
+    let a = on.open(SITE)?;
+    assert_eq!(
+        on.exec("pip.leave", json!({ "tab": 999 }), Call::internal())
+            .err()
+            .map(|e| e.code),
+        Some(ErrorCode::NotFound)
+    );
+    for call in [Call::ui(), Call::script()] {
+        assert_eq!(
+            on.exec("pip.leave", json!({ "tab": a.0 }), call)
+                .err()
+                .map(|e| e.code),
+            Some(ErrorCode::SurfaceDenied)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn the_settings_switch_turns_it_on_and_off_and_is_saved() -> Res<()> {
+    let mut w = W::new()?;
+    let a = w.open(SITE)?;
+    let b = w.open(OTHER)?;
+    w.select(a)?;
+    assert_eq!(w.asked(), [], "off in a new profile: leaving asks nothing");
+    // The Settings switch is `settings.set {key: "flags.float_on_leave"}`: written, and in force at once.
+    w.ui(
+        "settings.set",
+        json!({ "key": "flags.float_on_leave", "value": true }),
+    )?;
+    assert!(w.state().settings.flags.float_on_leave);
+    assert!(
+        w.host
+            .persisted
+            .iter()
+            .any(|r| matches!(r, Record::Settings(s) if s.flags.float_on_leave)),
+        "the switch is saved with the settings"
+    );
+    w.select(b)?;
+    assert_eq!(
+        w.asked().iter().map(|(t, _, _)| *t).collect::<Vec<_>>(),
+        [a]
+    );
+    // And off again: nothing more is asked.
+    w.ui(
+        "settings.set",
+        json!({ "key": "flags.float_on_leave", "value": false }),
+    )?;
+    w.select(a)?;
+    w.select(b)?;
+    assert_eq!(w.asked().len(), 1, "off again: no request");
+    Ok(())
+}
+
+// ---- the sleeper (R1) -------------------------------------------------------------------------
+
+#[test]
+fn a_floating_tab_is_not_put_to_sleep_and_the_others_are_as_before() -> Res<()> {
+    let mut w = W::new()?;
+    let floats = w.open(SITE)?;
+    let plain = w.open("https://plain.example/")?;
+    let current = w.open(OTHER)?;
+    w.web_event(WebEvent::PipChanged {
+        tab: floats,
+        active: true,
+    })?;
+    // A quarter of an hour later, and under every pressure.
+    w.clock.advance(16 * 60_000);
+    let slept = w.ready("tabs.tick", json!({}), Call::internal())?;
+    assert_eq!(slept["slept"], json!([plain.0]), "{slept}");
+    assert_eq!(w.tab(floats)?.life, Life::Background);
+    assert_eq!(w.tab(plain)?.life, Life::Sleeping);
+    assert_eq!(w.tab(current)?.life, Life::Active);
+    for level in ["warning", "critical"] {
+        w.ready(
+            "tabs.memoryPressure",
+            json!({ "level": level }),
+            Call::internal(),
+        )?;
+    }
+    assert_eq!(
+        w.tab(floats)?.life,
+        Life::Background,
+        "floating, even under critical pressure"
+    );
+    assert!(w.pip(floats)?);
+    Ok(())
+}
+
+#[test]
+fn a_floating_tab_that_navigates_becomes_sleepable() -> Res<()> {
+    let mut w = W::new()?;
+    let floats = w.open(SITE)?;
+    let _current = w.open(OTHER)?;
+    w.web_event(WebEvent::PipChanged {
+        tab: floats,
+        active: true,
+    })?;
+    w.clock.advance(16 * 60_000);
+    let slept = w.ready("tabs.tick", json!({}), Call::internal())?;
+    assert_eq!(slept["slept"], json!([]));
+    // The page commits another page: its video (and the floating window) is gone.
+    w.web_event(WebEvent::Committed {
+        tab: floats,
+        url: url("https://elsewhere.example/")?,
+    })?;
+    assert!(!w.pip(floats)?);
+    let slept = w.ready("tabs.tick", json!({}), Call::internal())?;
+    assert_eq!(slept["slept"], json!([floats.0]));
+    assert_eq!(w.tab(floats)?.life, Life::Sleeping);
+    // Sleeping left nothing floating, and a late report does not bring it back.
+    w.web_event(WebEvent::PipChanged {
+        tab: floats,
+        active: true,
+    })?;
+    assert!(!w.pip(floats)?);
+    Ok(())
+}
+
+#[test]
+fn a_floating_tab_that_is_closed_is_reopened_not_floating() -> Res<()> {
+    let mut w = W::new()?;
+    let floats = w.open(SITE)?;
+    let _current = w.open(OTHER)?;
+    w.web_event(WebEvent::PipChanged {
+        tab: floats,
+        active: true,
+    })?;
+    w.ui("tab.close", json!({ "id": floats.0 }))?;
+    w.ui("tab.reopen", json!({}))?;
+    assert!(!w.pip(floats)?);
+    Ok(())
+}
+
+// ---- the test command -------------------------------------------------------------------------
+
+#[test]
+fn toggle_for_test_is_the_press_for_the_bench_in_test_worlds_only() -> Res<()> {
+    // A real world: refused, and nothing is asked.
+    let mut real = W::new()?;
+    let tab = real.open(SITE)?;
+    assert_eq!(
+        real.exec("pip.toggleForTest", json!({ "id": tab.0 }), Call::script())
+            .err()
+            .map(|e| e.code),
+        Some(ErrorCode::Unavailable)
+    );
+    assert_eq!(real.asked(), []);
+    // A test world: the same request as the window's press, answered the same way.
+    let mut w = W::test_world()?;
+    let tab = w.ready("tab.new", json!({ "url": SITE }), Call::script())?;
+    let tab: TabId = serde_json::from_value(tab["id"].clone())?;
+    let reply = match w.exec("pip.toggleForTest", json!({ "id": tab.0 }), Call::script())? {
+        Outcome::Pending(r) => r,
+        Outcome::Ready(v) => return Err(format!("Ready({v})").into()),
+    };
+    assert_eq!(w.asked(), [(tab, false, reply)]);
+    assert_eq!(w.timers(), [(5_000, reply)]);
+    w.answered(reply, PipAnswer::Started)?;
+    assert_eq!(outcome(&w.answer(reply)?).as_deref(), Some("started"));
+    assert!(w.pip(tab)?);
+    // The window's key is not the script's.
+    assert_eq!(
+        w.exec("pip.toggle", json!({ "id": tab.0 }), Call::script())
+            .err()
+            .map(|e| e.code),
+        Some(ErrorCode::SurfaceDenied)
+    );
+    Ok(())
+}
+
+// ---- what a script can see --------------------------------------------------------------------
+
+#[test]
+fn window_probe_says_which_tab_floats() -> Res<()> {
+    let mut w = W::test_world()?;
+    let a = w.ready("tab.new", json!({ "url": SITE }), Call::script())?;
+    let a: TabId = serde_json::from_value(a["id"].clone())?;
+    let probe = |w: &mut W| -> Res<Vec<bool>> {
+        let out = w.ready("window.probe", json!({}), Call::script())?;
+        Ok(out["tabs"]
+            .as_array()
+            .ok_or("no tabs")?
+            .iter()
+            .map(|t| t["pip"].as_bool().unwrap_or(false))
+            .collect())
+    };
+    assert_eq!(probe(&mut w)?, [false]);
+    w.web_event(WebEvent::PipChanged {
+        tab: a,
+        active: true,
+    })?;
+    assert_eq!(probe(&mut w)?, [true]);
+    w.web_event(WebEvent::PipChanged {
+        tab: a,
+        active: false,
+    })?;
+    assert_eq!(probe(&mut w)?, [false]);
+    Ok(())
+}

@@ -30,7 +30,10 @@
 //!    `CreateView` of its URL, so the tab on screen loads fresh instead of staying asleep.
 //!
 //! 10. when the call changed whether the downloads page is the selected tab, one
-//!     `Effect::WatchDownloads {on}` (progress is read only while it is on screen).
+//!     `Effect::WatchDownloads {on}` (progress is read only while it is on screen);
+//! 11. when the call moved the selection off a tab to another one and the `float_on_leave` flag is
+//!     on, the internal command `pip.leave` for the tab that was left (`float_what_was_left`): it
+//!     asks that page to start floating its video. With the flag off nothing is looked at.
 //!
 //! What `run` collected (events, effects, pendings, the advanced id generator) is applied only
 //! after it returned `Ok`: on an error or a panic all of it is dropped, so a failed command
@@ -61,7 +64,7 @@ use crate::command::{Access, Call, Surface};
 use crate::ctx::{Ctx, CtxOutput};
 use crate::effects::Effect;
 use crate::error::EngineError;
-use crate::ports::{Host, PickEnd, Stopwatch, WebEngine, WebEvent};
+use crate::ports::{Host, PickEnd, PipAnswer, Stopwatch, WebEngine, WebEvent};
 use crate::registry::Registry;
 use crate::reply::{Outcome, Wait};
 
@@ -88,6 +91,14 @@ const READER_FINISH_COMMAND: &str = "reader.finish";
 /// `Wait::Pick`, and whose answer is the reply's.
 const PICK_FINISH_COMMAND: &str = "curtain.finish";
 
+/// The internal command that `on_web_event` runs when the page answers a `Wait::Pip`: it checks the
+/// page is still the one asked, and its answer is the reply's (the engine's own requests drop it).
+const PIP_FINISH_COMMAND: &str = "pip.finish";
+
+/// The internal command `float_on_leave` runs: after a call that moved the selection off a tab, with
+/// the flag on, it asks that tab's page to start floating its video.
+const PIP_LEAVE_COMMAND: &str = "pip.leave";
+
 /// A reply that waits for reading mode's page text, now answered with `text`: `reader.finish` is
 /// run on it and its answer is the reply's.
 struct ReaderAnswer {
@@ -106,10 +117,22 @@ struct PickReply {
     result: PickResult,
 }
 
+/// A reply that waits for a picture-in-picture request, now answered with `answer` (one of five
+/// words): `pip.finish` is run on it, and its answer is the reply's, unless the request was the
+/// engine's own (`automatic`: nobody asked, so nobody is told).
+struct PipReply {
+    reply: ReplyId,
+    tab: TabId,
+    navs: u32,
+    automatic: bool,
+    answer: PipAnswer,
+}
+
 /// What `resolve_waits` leaves for the engine to run: a reply whose answer is a command's.
 enum Answer {
     Reader(ReaderAnswer),
     Pick(PickReply),
+    Pip(PipReply),
 }
 
 /// Is the selected tab the downloads page?
@@ -254,8 +277,37 @@ impl Engine {
             ));
         }
 
+        let before = self.state.strip.selected;
         self.commit(out, web, host);
+        self.float_what_was_left(before, web, host);
         Ok(outcome)
+    }
+
+    /// Step 11: the call moved the selection off the tab `before` to another one, and the person
+    /// asked for `float_on_leave`: the tab that was left is asked to start floating its video
+    /// (`pip.leave`, which says no for a tab that cannot, and never speaks). It is the tab switch
+    /// itself that counts, however it came about (a key, a click, a new tab, a page that opened a
+    /// window), and not the window losing the keyboard or another app coming forward, which move
+    /// nothing here. One read of one flag per call that changed the selection, and nothing at all
+    /// with the flag off: no effect, no timer, no pending reply.
+    fn float_what_was_left(
+        &mut self,
+        before: Option<TabId>,
+        web: &mut dyn WebEngine,
+        host: &mut dyn Host,
+    ) {
+        let Some(left) = before.filter(|left| Some(*left) != self.state.strip.selected) else {
+            return;
+        };
+        if !self.state.settings.flags.float_on_leave
+            || self.registry.get(PIP_LEAVE_COMMAND).is_none()
+        {
+            return;
+        }
+        // Its refusals (a tab that is gone, that cannot float, that floats already) are not news:
+        // the person did not ask, so there is nobody to tell.
+        let params = serde_json::json!({ "tab": left });
+        let _quiet = self.run_command(PIP_LEAVE_COMMAND, params, Call::internal(), web, host);
     }
 
     /// Something happened outside the engine (the web engine sent it, or the app, for a timer).
@@ -284,6 +336,7 @@ impl Engine {
         match self.resolve_waits(&e, host) {
             Some(Answer::Reader(answer)) => self.finish_reader(answer, web, host),
             Some(Answer::Pick(answer)) => self.finish_pick(answer, web, host),
+            Some(Answer::Pip(answer)) => self.finish_pip(answer, web, host),
             None => {}
         }
         if self.registry.get(WEB_EVENT_COMMAND).is_none() {
@@ -380,6 +433,7 @@ impl Engine {
             && !life.has_view()
         {
             self.fail_pick_waits_of(*id, ErrorCode::NotFound, "the page's view is gone", host);
+            self.fail_pip_waits_of(*id, ErrorCode::NotFound, "the page's view is gone", host);
         }
         // A tab that becomes an internal page has no web page left to load or to read.
         if let Event::TabLife {
@@ -491,6 +545,7 @@ impl Engine {
             | Effect::FindEnd { tab }
             | Effect::StartPick { tab, .. }
             | Effect::EndPick { tab }
+            | Effect::PictureInPicture { tab, .. }
             | Effect::StartDownload { tab, .. }
             | Effect::KillContentForTest { tab } => (*tab, None),
             _ => return None,
@@ -577,8 +632,7 @@ impl Engine {
     fn effect_failed(&mut self, effect: &Effect, error: EngineError, host: &mut dyn Host) {
         self.effect_errors.push(error.clone());
         if let Some(reply) = self.unanswerable_reply(effect) {
-            self.waits.remove(&reply);
-            self.deliver(host, reply, Err(error));
+            self.fail_wait(reply, error, host);
         }
         // A picker that could not start leaves no pick behind: its reply is failed above, and the
         // state must not keep it, or the next ⇧⌘H would "cancel" a pick that never ran.
@@ -602,6 +656,7 @@ impl Engine {
         | Effect::Screenshot { reply, .. }
         | Effect::Find { reply, .. }
         | Effect::StartPick { token: reply, .. }
+        | Effect::PictureInPicture { reply, .. }
         | Effect::Timer { reply, .. }) = effect
         else {
             return None;
@@ -631,14 +686,44 @@ impl Engine {
                         | Wait::Find(t)
                         | Wait::Pick(t)
                         | Wait::Reader { tab: t, .. }
+                        | Wait::Pip { tab: t, .. }
                         if *t == tab
                 )
             })
             .map(|(reply, _)| *reply)
             .collect();
         for reply in doomed {
-            self.waits.remove(&reply);
-            self.deliver(host, reply, Err(EngineError::new(code, why)));
+            self.fail_wait(reply, EngineError::new(code, why), host);
+        }
+    }
+
+    /// Ends the wait of `reply` and gives `error` to whoever asked: nobody, for the engine's own
+    /// picture-in-picture request (`float_on_leave`: the person did not ask, so nothing is said and
+    /// nothing is left in the host).
+    fn fail_wait(&mut self, reply: ReplyId, error: EngineError, host: &mut dyn Host) {
+        let silent = matches!(
+            self.waits.remove(&reply),
+            Some(Wait::Pip {
+                automatic: true,
+                ..
+            })
+        );
+        if !silent {
+            self.deliver(host, reply, Err(error));
+        }
+    }
+
+    /// Ends every picture-in-picture wait on `tab` with an error (the page navigated, or its view
+    /// went): the video the request was about went with it.
+    fn fail_pip_waits_of(&mut self, tab: TabId, code: ErrorCode, why: &str, host: &mut dyn Host) {
+        let doomed: Vec<ReplyId> = self
+            .waits
+            .iter()
+            .filter(|(_, w)| matches!(w, Wait::Pip { tab: t, .. } if *t == tab))
+            .map(|(reply, _)| *reply)
+            .collect();
+        for reply in doomed {
+            self.fail_wait(reply, EngineError::new(code, why), host);
         }
     }
 
@@ -787,6 +872,22 @@ impl Engine {
                     }));
                 }
             }
+            WebEvent::PipResult { reply, answer } => {
+                if let Some(Wait::Pip {
+                    tab,
+                    navs,
+                    automatic,
+                }) = self.take_wait(*reply, |w| matches!(w, Wait::Pip { .. }))
+                {
+                    return Some(Answer::Pip(PipReply {
+                        reply: *reply,
+                        tab,
+                        navs,
+                        automatic,
+                        answer: *answer,
+                    }));
+                }
+            }
             WebEvent::ScreenshotDone { reply, ok } => {
                 if self
                     .take_wait(*reply, |w| matches!(w, Wait::Eval(_)))
@@ -814,7 +915,16 @@ impl Engine {
                                 result: PickResult::TimedOut,
                             }));
                         }
-                        Wait::Loaded(_) | Wait::Eval(_) | Wait::Find(_) | Wait::Reader { .. } => {
+                        // The engine's own request (`float_on_leave`): nobody asked, so nobody is
+                        // told that it timed out.
+                        Wait::Pip {
+                            automatic: true, ..
+                        } => return None,
+                        Wait::Loaded(_)
+                        | Wait::Eval(_)
+                        | Wait::Find(_)
+                        | Wait::Reader { .. }
+                        | Wait::Pip { .. } => {
                             Err(EngineError::new(ErrorCode::Timeout, "timed out"))
                         }
                     };
@@ -840,6 +950,7 @@ impl Engine {
             WebEvent::Committed { tab, .. } => {
                 self.fail_find_waits_of(*tab, "the page navigated", host);
                 self.fail_pick_waits_of(*tab, ErrorCode::NotFound, "the page navigated", host);
+                self.fail_pip_waits_of(*tab, ErrorCode::NotFound, "the page navigated", host);
             }
             WebEvent::Title { .. }
             | WebEvent::IconLinks { .. }
@@ -851,6 +962,7 @@ impl Engine {
             | WebEvent::DownloadProgress { .. }
             | WebEvent::DownloadFinished { .. }
             | WebEvent::DownloadFailed { .. }
+            | WebEvent::PipChanged { .. }
             | WebEvent::Dialog { .. } => {}
         }
         None
@@ -918,6 +1030,39 @@ impl Engine {
             self.apply_event(&Event::PickEnded { tab }, host);
         }
         self.deliver(host, reply, answer);
+    }
+
+    /// Runs `pip.finish` on what the page answered a picture-in-picture request and gives its
+    /// answer to the reply (`Wait::Pip`). The command makes the tab float or not, or says the answer
+    /// is stale (`NotFound`: another page, a tab that went). The engine's own request
+    /// (`automatic`) runs it too, for the tab's sake, and tells nobody the answer.
+    fn finish_pip(&mut self, a: PipReply, web: &mut dyn WebEngine, host: &mut dyn Host) {
+        let PipReply {
+            reply,
+            tab,
+            navs,
+            automatic,
+            answer,
+        } = a;
+        let result = if self.registry.get(PIP_FINISH_COMMAND).is_none() {
+            Err(EngineError::new(
+                ErrorCode::Internal,
+                format!("no command `{PIP_FINISH_COMMAND}`"),
+            ))
+        } else {
+            let params = serde_json::json!({ "tab": tab, "navs": navs, "answer": answer });
+            match self.run_command(PIP_FINISH_COMMAND, params, Call::internal(), web, host) {
+                Ok(Outcome::Ready(v)) => Ok(v),
+                Ok(Outcome::Pending(_)) => Err(EngineError::new(
+                    ErrorCode::Internal,
+                    "pip.finish does not wait",
+                )),
+                Err(e) => Err(e),
+            }
+        };
+        if !automatic {
+            self.deliver(host, reply, result);
+        }
     }
 
     /// Removes and returns the wait of `reply` if there is one and `wanted` accepts it.

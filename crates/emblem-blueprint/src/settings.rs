@@ -442,6 +442,7 @@ mod tests {
                 bookmarks_bar: true,
                 easylist: true,
                 lite_tabs: true,
+                float_on_leave: true,
             },
         };
         let json = serde_json::to_string(&s).unwrap();

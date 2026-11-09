@@ -123,8 +123,8 @@ impl Persisted<Record> {
     ///   is involved, and `history.clear` never touches it).
     /// - `HiddenAdded` and `HiddenRemoved` give `Record::CurtainHost` with the host's rules as the
     ///   state holds them now (none for a removal of the last one); `HiddenAdded` only for a tab
-    ///   that may persist (R4: a private or bench tab's rule is none). `PickBegan` and `PickEnded`
-    ///   give `None`.
+    ///   that may persist (R4: a private or bench tab's rule is none). `PickBegan`, `PickEnded` and
+    ///   `PipChanged` (a tab floats a video) give `None`.
     /// - `HistoryRemoved` gives `Record::VisitRemoved`; `HistoryCleared` gives
     ///   `Record::HistoryCleared {since}` (neither names a tab: the history is the person's).
     ///   `TabLoadBegan` gives `None` (this run only).
@@ -192,6 +192,7 @@ impl Persisted<Record> {
             | Event::ReaderOpened { .. }
             | Event::PickBegan { .. }
             | Event::PickEnded { .. }
+            | Event::PipChanged { .. }
             | Event::TabLoadBegan { .. } => {
                 return None;
             }

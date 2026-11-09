@@ -60,6 +60,18 @@ pub enum Wait {
     /// stale pick the window says nothing of; its page crashing: `WebEngine`; a picker that could
     /// not start: the web engine's error).
     Pick(TabId),
+    /// A picture-in-picture request on `tab`'s page (`pip.toggle`, or the engine's own
+    /// `float_on_leave` leave, `automatic`), asked when the tab had been given `navs` pages
+    /// (`Tab::navs`). It is answered by `WebEvent::PipResult` carrying the reply's id (the
+    /// internal command `pip.finish` checks the page is still the one asked and its answer is the
+    /// reply's) or by the timeout. A closed tab, a navigation, a crash and the web engine refusing
+    /// the effect end it. An `automatic` request is the engine's own: the person did not ask, so
+    /// whatever ends it, no answer is given to anyone (`Host::reply` is not called).
+    Pip {
+        tab: TabId,
+        navs: u32,
+        automatic: bool,
+    },
     /// `WebEvent::TimerFired` carrying the reply's id, after the `Effect::Timer` delay.
     Timer,
 }

@@ -252,4 +252,18 @@ pub enum Effect {
     EndPick {
         tab: TabId,
     },
+    /// Float, or put back, a video of `tab`'s page (picture in picture: `pip.toggle`, ⇧⌘P, and the
+    /// engine's own `float_on_leave`). A script of the isolated world, run once for this request
+    /// (nothing is installed at document start) and answered with `WebEvent::PipResult` carrying
+    /// `reply`: one of five words, `PipAnswer`. It looks at the first 200 `<video>`s of the main
+    /// frame, picks the largest one that is playing, and asks WebKit to float it. If a video floats
+    /// already it puts that one back (`stopped`), unless `only_start`: then it never stops
+    /// anything. After a `started` it leaves one one-shot listener on the video, which reports
+    /// `WebEvent::PipChanged {active: false}` when the video leaves picture in picture.
+    /// `Err` when the tab has no view (or only a reading view).
+    PictureInPicture {
+        tab: TabId,
+        only_start: bool,
+        reply: ReplyId,
+    },
 }

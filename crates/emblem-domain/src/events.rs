@@ -243,6 +243,14 @@ pub enum Event {
     PickEnded {
         tab: TabId,
     },
+    /// The tab `tab` floats a video (`active`) or no longer does (`Tab::pip`): picture in picture
+    /// started by ⇧⌘P or by `float_on_leave`, or ended (the person closed the floating window, or
+    /// pressed ⇧⌘P again). Only a tab with a view floats. Runtime only, so never written, whatever
+    /// the tab (R4).
+    PipChanged {
+        tab: TabId,
+        active: bool,
+    },
 }
 
 impl Event {
@@ -251,7 +259,7 @@ impl Event {
     /// `HistoryRemoved` and `HistoryCleared` are `Always` (the last two belong to the person, not
     /// to a tab); `PressureChanged`, `TabCrashReloaded`, `TabLoading`, `TabLoadBegan`,
     /// `PopupBlocked` and `PopupTaken`, `DialogQueued`, `DialogClosed`, `ReaderOpened`, `PickBegan`,
-    /// `PickEnded` and `CertBypassed` are
+    /// `PickEnded`, `PipChanged` and `CertBypassed` are
     /// `Never` (they belong to this run). An event about a tab the
     /// state does not know is `Never`, so a mistake can only lose a write, not leak a private
     /// tab.
@@ -286,6 +294,7 @@ impl Event {
             | Event::ReaderOpened { .. }
             | Event::PickBegan { .. }
             | Event::PickEnded { .. }
+            | Event::PipChanged { .. }
             | Event::TabLoadBegan { .. } => Persistence::Never,
             Event::TabClosed(id)
             | Event::TabSelected { id, .. }
@@ -430,6 +439,23 @@ mod tests {
             removed,
             "{json}"
         );
+    }
+
+    #[test]
+    fn a_floating_video_is_this_runs_only_whatever_the_tab() {
+        // R4 holds trivially: whether a tab floats a video is never written, private or not.
+        let st = state();
+        for tab in [1, 2, 3, 99] {
+            for active in [true, false] {
+                let e = Event::PipChanged {
+                    tab: TabId(tab),
+                    active,
+                };
+                assert_eq!(e.persistence(&st), Persistence::Never, "{tab} {active}");
+                let json = serde_json::to_string(&e).unwrap();
+                assert_eq!(serde_json::from_str::<Event>(&json).unwrap(), e, "{json}");
+            }
+        }
     }
 
     fn download_entry() -> DownloadEntry {

@@ -13,7 +13,7 @@
 //!    and starts
 //!    at its defaults. A session or settings the store failed to read (an error, not a record it set
 //!    aside) is read-only for the run: `AppHost` drops its records, so the stored one survives;
-//! 6. the `BrowserState`, with `world_is_test`, `kill_for_test` and `sheets_missing` from the web engine, and in a
+//! 6. the `BrowserState`, with `world_is_test`, `kill_for_test`, `sheets_missing` and `pip_missing` from the web engine, and in a
 //!    test world the extra Shield domains of `EMBLEM_TEST_SHIELD_EXTRA` (`cargo xtask bench`); the
 //!    network bridge (`net`, R2), whose answers join WebKit's events in one queue;
 //! 7. the `Engine`, over `cmds::all()` and the system clock;
@@ -179,6 +179,7 @@ fn start(world: &World, profile: Profile, cx: &mut App) -> Result<(), String> {
         world_is_test: world.is_test(),
         kill_for_test: caps.kill_for_test,
         sheets_missing: !caps.host_style_sheets,
+        pip_missing: !caps.pip,
         shield_test_extra: test_shield_extra(world),
         ..BrowserState::default()
     };

@@ -31,6 +31,57 @@ pub struct Capabilities {
     /// A page can be given a user style sheet for its host (the Curtain's way of hiding: WebKit's
     /// SPI, `curtain.pick`). Without it nothing can be hidden.
     pub host_style_sheets: bool,
+    /// A page's video can be floated (picture in picture: WebKit's SPI that lets a view's pages
+    /// use it, found with `respondsToSelector`). Without it `pip.toggle` is `Unavailable` and
+    /// `float_on_leave` starts nothing.
+    pub pip: bool,
+}
+
+/// What a page answered a picture-in-picture request: one of five fixed words, never anything
+/// else (a page never gets to put its own text here; `from_word` turns every other string, the
+/// answer of a script that went wrong, into `Error`). The script answers with the word itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum PipAnswer {
+    /// The largest playing video of the page floats now.
+    #[serde(rename = "started")]
+    Started,
+    /// The video that floated went back into the page.
+    #[serde(rename = "stopped")]
+    Stopped,
+    /// There was no playing video to float (and nothing floated).
+    #[serde(rename = "none")]
+    NoVideo,
+    /// The page or WebKit refused the request (no user activation, a video that may not float).
+    #[serde(rename = "denied")]
+    Denied,
+    /// The script threw, could not run, or said something that is not one of the five words.
+    #[serde(rename = "error")]
+    Error,
+}
+
+impl PipAnswer {
+    /// The answer `word` is: one of `started`, `stopped`, `none`, `denied`, `error`; any other
+    /// string (another case, a trailing space, text from a page) is `Error`.
+    pub fn from_word(word: &str) -> PipAnswer {
+        match word {
+            "started" => PipAnswer::Started,
+            "stopped" => PipAnswer::Stopped,
+            "none" => PipAnswer::NoVideo,
+            "denied" => PipAnswer::Denied,
+            _ => PipAnswer::Error,
+        }
+    }
+
+    /// The word of this answer, as the script says it and the wire spells it.
+    pub fn word(self) -> &'static str {
+        match self {
+            PipAnswer::Started => "started",
+            PipAnswer::Stopped => "stopped",
+            PipAnswer::NoVideo => "none",
+            PipAnswer::Denied => "denied",
+            PipAnswer::Error => "error",
+        }
+    }
 }
 
 /// Why an element pick ended without a choice (`WebEvent::PickEnded`).
@@ -247,6 +298,14 @@ pub enum WebEvent {
         token: ReplyId,
         why: PickEnd,
     },
+    /// The answer to an `Effect::PictureInPicture`: one of the five words (`PipAnswer`), the
+    /// page's own text never.
+    PipResult { reply: ReplyId, answer: PipAnswer },
+    /// The video that `tab`'s page floats left picture in picture (`active: false`: the person
+    /// closed the floating window, the page took the video out, or it was removed). Sent by the
+    /// one-shot listener a successful request leaves in the page, and only then; a report for a
+    /// tab with no view, or one that is gone, changes nothing.
+    PipChanged { tab: TabId, active: bool },
 }
 
 #[cfg(test)]
@@ -361,6 +420,14 @@ mod tests {
                 tab: TabId(1),
                 token: ReplyId(9),
                 why: PickEnd::NoSelector,
+            },
+            WebEvent::PipResult {
+                reply: ReplyId(10),
+                answer: PipAnswer::NoVideo,
+            },
+            WebEvent::PipChanged {
+                tab: TabId(1),
+                active: false,
             },
         ]
     }
@@ -513,6 +580,110 @@ mod tests {
     }
 
     #[test]
+    fn a_pip_answer_is_one_of_five_words_and_anything_else_is_an_error() {
+        // The five words, each both ways.
+        for (word, answer) in [
+            ("started", PipAnswer::Started),
+            ("stopped", PipAnswer::Stopped),
+            ("none", PipAnswer::NoVideo),
+            ("denied", PipAnswer::Denied),
+            ("error", PipAnswer::Error),
+        ] {
+            assert_eq!(PipAnswer::from_word(word), answer, "{word}");
+            assert_eq!(answer.word(), word);
+            assert_eq!(serde_json::to_value(answer).unwrap(), json!(word));
+            assert_eq!(
+                serde_json::from_value::<PipAnswer>(json!(word)).unwrap(),
+                answer
+            );
+        }
+        // Everything else is `error`: another case, white space, a sentence, markup, an empty
+        // string, the markers other scripts use, a very long string, text with a lone half of a
+        // pair (as U+FFFD) and every one of the five words with one more character.
+        let long = "started".repeat(10_000);
+        let mut odd: Vec<String> = [
+            "",
+            " ",
+            "Started",
+            "STARTED",
+            "started ",
+            " started",
+            "started\n",
+            "yes",
+            "ok",
+            "true",
+            "null",
+            "undefined",
+            "!too-large",
+            "!empty",
+            "<b>started</b>",
+            "start",
+            "none\0",
+            "\u{fffd}",
+            "\u{1f600}",
+            "started:denied",
+            "{\"outcome\":\"started\"}",
+        ]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+        odd.push(long);
+        for word in ["started", "stopped", "none", "denied", "error"] {
+            odd.push(format!("{word}x"));
+            odd.push(format!("x{word}"));
+        }
+        for text in &odd {
+            assert_eq!(
+                PipAnswer::from_word(text),
+                PipAnswer::Error,
+                "{:?}",
+                text.chars().take(20).collect::<String>()
+            );
+        }
+        // The wire refuses what is not a word, too.
+        for bad in [json!("Started"), json!(1), json!(null), json!({"x": 1})] {
+            assert!(
+                serde_json::from_value::<PipAnswer>(bad.clone()).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn pip_events_have_a_tagged_camel_case_wire_form() {
+        let e = WebEvent::PipResult {
+            reply: ReplyId(4),
+            answer: PipAnswer::Started,
+        };
+        assert_eq!(
+            serde_json::to_value(e).unwrap(),
+            json!({ "type": "pipResult", "reply": 4, "answer": "started" })
+        );
+        let changed: WebEvent =
+            serde_json::from_value(json!({ "type": "pipChanged", "tab": 2, "active": false }))
+                .unwrap();
+        assert_eq!(
+            changed,
+            WebEvent::PipChanged {
+                tab: TabId(2),
+                active: false
+            }
+        );
+        for bad in [
+            json!({ "type": "pipResult", "reply": 4, "answer": "maybe" }),
+            json!({ "type": "pipResult", "reply": 4 }),
+            json!({ "type": "pipChanged", "tab": 2 }),
+            json!({ "type": "pipChanged", "tab": 2, "active": "yes" }),
+            json!({ "type": "pipChanged", "tab": 2, "active": true, "x": 1 }),
+        ] {
+            assert!(
+                serde_json::from_value::<WebEvent>(bad.clone()).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
     fn web_event_has_a_json_schema() {
         let schema = serde_json::to_value(schemars::schema_for!(WebEvent)).unwrap();
         assert!(schema.to_string().contains("contentCrashed"), "{schema}");
@@ -528,6 +699,7 @@ mod tests {
                 && !c.session_state
                 && !c.kill_for_test
                 && !c.host_style_sheets
+                && !c.pip
         );
     }
 

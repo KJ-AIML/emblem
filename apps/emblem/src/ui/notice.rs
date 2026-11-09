@@ -23,6 +23,10 @@
 //! - At launch, `startup` words what could not be read (the saved tabs, settings, bookmarks or hidden
 //!   items: their kind is read-only for the run, so nothing of them is saved) and what was repaired
 //!   or set aside (the bookmarks and the hidden items' rows, with a copy of the original kept).
+//! - Picture in picture (`pip.toggle`, ⇧⌘P): "No playing video on this page.", "Couldn't start picture
+//!   in picture." and the two refusals (this macOS, this page) are fixed sentences chosen by the engine's
+//!   fixed answer; nothing of a page's or a message's text is ever shown. `float_on_leave`'s own
+//!   requests never say anything (the engine does not answer anyone for them).
 //! - Hiding things (`curtain.pick`, ⇧⌘H): `PICKING` goes up when a pick starts and stays while it
 //!   runs (`picking`, held for the pick's whole minute) and goes down when the pick ends
 //!   (`Browser::reap_pick`); the pick's answer says "Hidden" or why it could not hide that
@@ -102,6 +106,19 @@ pub const PICKING: &str = "Click what you want to hide. Esc cancels.";
 /// What is said when something was hidden.
 pub const HIDDEN: &str = "Hidden. \u{21e7}\u{2318}U shows what you have hidden.";
 
+/// What is said when ⇧⌘P finds no playing video on the page.
+pub const PIP_NO_VIDEO: &str = "No playing video on this page.";
+
+/// What is said when the page refused to float its video, or did not answer.
+pub const PIP_FAILED: &str = "Couldn't start picture in picture.";
+
+/// What is said when this macOS cannot float a video at all.
+pub const PIP_NO_MACOS: &str = "Picture in picture is not available on this version of macOS.";
+
+/// What is said when the tab is no page that could have a video (a blank tab, an internal page, a
+/// reading page, a page with nothing loaded).
+pub const PIP_NO_PAGE: &str = "Picture in picture is not available on this page.";
+
 /// The notice of a pick that is running: held for the pick's whole minute; the browser takes it
 /// down when the pick ends.
 pub fn picking() -> Notice {
@@ -151,6 +168,21 @@ pub fn error_text(command: &str, code: ErrorCode, message: &str) -> Option<Strin
             _ => Some(format!("Can't hide that: {}.", reason(message))),
         };
     }
+    if command == "pip.toggle" {
+        return match code {
+            // The page moved on, or went, before it answered: the person is elsewhere already.
+            ErrorCode::NotFound => None,
+            // A page that did not answer in time, or crashed, or a web engine that refused.
+            ErrorCode::Timeout | ErrorCode::WebEngine => Some(PIP_FAILED.to_owned()),
+            // The engine's refusals are two fixed sentences; the words are ours, never the
+            // message's (nothing of it is echoed).
+            ErrorCode::Unavailable if message == emblem_engine::cmds::NO_PIP_MESSAGE => {
+                Some(PIP_NO_MACOS.to_owned())
+            }
+            ErrorCode::Unavailable => Some(PIP_NO_PAGE.to_owned()),
+            _ => Some(generic(code).to_owned()),
+        };
+    }
     if command == "reader.toggle" {
         return match code {
             // The page moved on, or went, before it answered: the person is elsewhere already.
@@ -198,6 +230,12 @@ pub fn for_result(command: &str, result: &Result<Value, EngineError>) -> Option<
         ("curtain.pick", Ok(answer)) => (answer.get("outcome").and_then(Value::as_str)
             == Some("hidden"))
         .then(|| Notice::info(HIDDEN)),
+        // Picture in picture: only the words above, chosen by the engine's own fixed answer.
+        ("pip.toggle", Ok(answer)) => match answer.get("outcome").and_then(Value::as_str) {
+            Some("none") => Some(Notice::info(PIP_NO_VIDEO)),
+            Some("denied" | "error") => Some(Notice::problem(PIP_FAILED)),
+            _ => None,
+        },
         (_, Ok(_)) => None,
         (_, Err(e)) => error_text(command, e.code, &e.message).map(Notice::problem),
     }
@@ -478,6 +516,232 @@ mod tests {
             None
         );
         assert_eq!(for_result("reader.toggle", &Ok(json!({ "id": 3 }))), None);
+    }
+
+    #[test]
+    fn picture_in_picture_speaks_in_five_fixed_sentences_and_never_in_a_pages_words() {
+        let text = |r: &Result<Value, EngineError>| for_result("pip.toggle", r).map(|n| n.text);
+        let outcome = |word: &str| Ok(json!({ "outcome": word }));
+        // Started and stopped are seen on screen: no word.
+        assert_eq!(text(&outcome("started")), None);
+        assert_eq!(text(&outcome("stopped")), None);
+        // No playing video is a fact; denied and error are the same sentence.
+        let none = for_result("pip.toggle", &outcome("none")).unwrap();
+        assert_eq!(none.text, "No playing video on this page.");
+        assert_eq!(none.kind, NoticeKind::Info);
+        assert_eq!(none.text, PIP_NO_VIDEO);
+        for word in ["denied", "error"] {
+            let said = for_result("pip.toggle", &outcome(word)).unwrap();
+            assert_eq!(said.text, "Couldn't start picture in picture.", "{word}");
+            assert_eq!(said.kind, NoticeKind::Problem);
+            assert_eq!(said.text, PIP_FAILED);
+        }
+        // A word that is not one of the five says nothing (it cannot come from the engine).
+        assert_eq!(text(&outcome("maybe")), None);
+        assert_eq!(text(&Ok(json!({}))), None);
+        // A page that moved on, or a tab that went, before it answered: the person is elsewhere.
+        assert_eq!(text(&failed(ErrorCode::NotFound)), None);
+        // A page that did not answer, or crashed, or a web engine that refused: it did not start.
+        for code in [ErrorCode::Timeout, ErrorCode::WebEngine] {
+            assert_eq!(text(&failed(code)).as_deref(), Some(PIP_FAILED), "{code:?}");
+        }
+        // A refusal: the capability's sentence for the engine's own words, the page's for the rest.
+        let no_macos = text(&Err(EngineError::new(
+            ErrorCode::Unavailable,
+            emblem_engine::cmds::NO_PIP_MESSAGE,
+        )));
+        assert_eq!(
+            no_macos.as_deref(),
+            Some("Picture in picture is not available on this version of macOS.")
+        );
+        let no_page = text(&Err(EngineError::new(
+            ErrorCode::Unavailable,
+            emblem_engine::cmds::NO_VIDEO_PAGE,
+        )));
+        assert_eq!(
+            no_page.as_deref(),
+            Some("Picture in picture is not available on this page.")
+        );
+        // Nothing the message says is repeated: a hostile text in it is not on screen.
+        for hostile in [
+            "<script>alert(1)</script>",
+            "Picture in picture is not available on this version of macOS and your files are gone",
+            "\u{202e}evil",
+        ] {
+            let said = text(&Err(EngineError::new(ErrorCode::Unavailable, hostile))).unwrap();
+            assert!(!said.contains(hostile) && said == PIP_NO_PAGE, "{said}");
+            for code in [
+                ErrorCode::WebEngine,
+                ErrorCode::Timeout,
+                ErrorCode::Internal,
+            ] {
+                let said = text(&Err(EngineError::new(code, hostile))).unwrap();
+                assert!(!said.contains("evil") && !said.contains("script"), "{said}");
+            }
+        }
+        // Any other failure is the generic words.
+        assert_eq!(
+            text(&failed(ErrorCode::Internal)).as_deref(),
+            Some(generic(ErrorCode::Internal))
+        );
+    }
+
+    /// What the window says of a press that ended the way the real engine ended it.
+    #[test]
+    fn a_press_says_what_the_real_engine_answered() {
+        use emblem_domain::BrowserState;
+        use emblem_engine::{Call, Engine, Outcome, PipAnswer, Registry, WebEvent, cmds};
+        use emblem_primitives::SiteUrl;
+        use emblem_testkit::{FakeClock, FakeHost, FakeWeb};
+        use std::sync::Arc;
+
+        let engine_with = |state: BrowserState| {
+            Engine::new(
+                Registry::build(cmds::all()).unwrap(),
+                state,
+                Arc::new(FakeClock::new(0)),
+            )
+        };
+        let (mut web, mut host) = (FakeWeb::new(), FakeHost::new());
+        let mut engine = engine_with(BrowserState::default());
+        let ui = |engine: &mut Engine, web: &mut FakeWeb, host: &mut FakeHost, id, params| {
+            engine.execute(id, params, Call::ui(), web, host)
+        };
+        let opened = ui(
+            &mut engine,
+            &mut web,
+            &mut host,
+            "tab.new",
+            json!({ "url": "https://a.example/" }),
+        )
+        .unwrap();
+        let Outcome::Ready(opened) = opened else {
+            panic!("tab.new is ready");
+        };
+        let tab = opened["id"].as_u64().unwrap();
+        let reply_of = |host: &FakeHost, reply| {
+            host.replies
+                .iter()
+                .find(|(r, _)| *r == reply)
+                .map(|(_, v)| v.clone())
+        };
+        let press = |engine: &mut Engine, web: &mut FakeWeb, host: &mut FakeHost| {
+            let Ok(Outcome::Pending(reply)) =
+                ui(engine, web, host, "pip.toggle", json!({ "id": tab }))
+            else {
+                panic!("a press is pending");
+            };
+            reply
+        };
+
+        // Each of the five words, as the engine answers it.
+        for (answer, want) in [
+            (PipAnswer::Started, None),
+            (PipAnswer::Stopped, None),
+            (PipAnswer::NoVideo, Some(PIP_NO_VIDEO)),
+            (PipAnswer::Denied, Some(PIP_FAILED)),
+            (PipAnswer::Error, Some(PIP_FAILED)),
+        ] {
+            let reply = press(&mut engine, &mut web, &mut host);
+            engine
+                .on_web_event(WebEvent::PipResult { reply, answer }, &mut web, &mut host)
+                .unwrap();
+            let got = reply_of(&host, reply).expect("the press was answered");
+            assert_eq!(
+                for_result("pip.toggle", &got).map(|n| n.text).as_deref(),
+                want,
+                "{answer:?}"
+            );
+        }
+        // The page navigates during a press, and the tab closes during another: no word.
+        let reply = press(&mut engine, &mut web, &mut host);
+        engine
+            .on_web_event(
+                WebEvent::Committed {
+                    tab: emblem_primitives::TabId(tab),
+                    url: SiteUrl::parse("https://b.example/").unwrap(),
+                },
+                &mut web,
+                &mut host,
+            )
+            .unwrap();
+        let got = reply_of(&host, reply).expect("the press was answered");
+        assert!(got.is_err());
+        assert_eq!(for_result("pip.toggle", &got), None, "{got:?}");
+        let reply = press(&mut engine, &mut web, &mut host);
+        ui(
+            &mut engine,
+            &mut web,
+            &mut host,
+            "tab.close",
+            json!({ "id": tab }),
+        )
+        .unwrap();
+        let got = reply_of(&host, reply).expect("the press was answered");
+        assert_eq!(for_result("pip.toggle", &got), None, "{got:?}");
+        // A timeout says it did not start. (A new engine numbers its replies from 1 again, so the
+        // host is new too.)
+        let mut engine = engine_with(BrowserState::default());
+        let mut host = FakeHost::new();
+        let opened = ui(
+            &mut engine,
+            &mut web,
+            &mut host,
+            "tab.new",
+            json!({ "url": "https://a.example/" }),
+        )
+        .unwrap();
+        let Outcome::Ready(opened) = opened else {
+            panic!("tab.new is ready");
+        };
+        let tab = opened["id"].as_u64().unwrap();
+        let Ok(Outcome::Pending(reply)) = ui(
+            &mut engine,
+            &mut web,
+            &mut host,
+            "pip.toggle",
+            json!({ "id": tab }),
+        ) else {
+            panic!("a press is pending");
+        };
+        engine
+            .on_web_event(WebEvent::TimerFired { reply }, &mut web, &mut host)
+            .unwrap();
+        let got = reply_of(&host, reply).expect("the press was answered");
+        assert_eq!(
+            for_result("pip.toggle", &got).map(|n| n.text).as_deref(),
+            Some(PIP_FAILED)
+        );
+
+        // A refusal speaks, in the sentences above: no way to float at all, and a page with no video.
+        let mut engine = engine_with(BrowserState {
+            pip_missing: true,
+            ..BrowserState::default()
+        });
+        ui(
+            &mut engine,
+            &mut web,
+            &mut host,
+            "tab.new",
+            json!({ "url": "https://a.example/" }),
+        )
+        .unwrap();
+        let refused = ui(&mut engine, &mut web, &mut host, "pip.toggle", json!({})).unwrap_err();
+        let said = for_result("pip.toggle", &Err(refused)).unwrap();
+        assert_eq!(said.kind, NoticeKind::Problem);
+        assert_eq!(
+            said.text,
+            "Picture in picture is not available on this version of macOS."
+        );
+        let mut engine = engine_with(BrowserState::default());
+        ui(&mut engine, &mut web, &mut host, "tab.new", json!({})).unwrap();
+        let refused = ui(&mut engine, &mut web, &mut host, "pip.toggle", json!({})).unwrap_err();
+        assert_eq!(
+            for_result("pip.toggle", &Err(refused))
+                .map(|n| n.text)
+                .as_deref(),
+            Some("Picture in picture is not available on this page.")
+        );
     }
 
     #[test]

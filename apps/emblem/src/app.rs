@@ -31,6 +31,12 @@
 //!   engine opens or closes the reader tab by itself; what is left for the window is the notice
 //!   "Reading mode is not available on this page" when the page cannot be read. No timer of its
 //!   own: the engine's 5 s timeout bounds the wait;
+//! - picture in picture (⇧⌘P, `pip.toggle`): the command is `Pending` while the page floats its
+//!   video, so `ui` keeps its reply (`pip_wait`, one at a time: a repeat of the key while one is out
+//!   is dropped) and takes the answer out of the host after each call (`reap_pip`); the video floats
+//!   by itself, so what is left for the window is the notice when there was no playing video or it
+//!   could not start. The engine's 5 s timeout bounds the wait; `float_on_leave`'s own requests have no
+//!   reply here (the engine answers nobody for them);
 //! - hide anything (⇧⌘H, `curtain.pick`): the command is `Pending` for as long as the person is
 //!   choosing (the engine's 60 s timeout, Esc, a second ⇧⌘H, the page moving on all end it), so `ui`
 //!   keeps its reply (`pick_wait`), puts "Click what you want to hide. Esc cancels." in the notice
@@ -82,6 +88,9 @@ const READER_TOGGLE: &str = "reader.toggle";
 /// The command ⇧⌘H runs: pending while the person chooses an element (`Browser::reap_pick`).
 const CURTAIN_PICK: &str = "curtain.pick";
 
+/// The command ⇧⌘P runs: pending while the page floats its video (`Browser::reap_pip`).
+const PIP_TOGGLE: &str = "pip.toggle";
+
 /// What the window hears from the browser.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BrowserEvent {
@@ -128,6 +137,8 @@ pub struct Browser {
     /// The reply of the `curtain.pick` that is out (the pick the person is making), until its answer
     /// is taken (`reap_pick`).
     pick_wait: Option<ReplyId>,
+    /// The reply of the `pip.toggle` that is out, until its answer is taken (`reap_pip`).
+    pip_wait: Option<ReplyId>,
 }
 
 impl EventEmitter<BrowserEvent> for Browser {}
@@ -176,6 +187,7 @@ impl Browser {
             find_timer: None,
             reader_wait: None,
             pick_wait: None,
+            pip_wait: None,
         }
     }
 
@@ -439,6 +451,10 @@ impl Browser {
         if id == READER_TOGGLE && self.reader_wait.is_some() {
             return None;
         }
+        // The same for picture in picture: a repeat of ⇧⌘P while the page is being asked is dropped.
+        if id == PIP_TOGGLE && self.pip_wait.is_some() {
+            return None;
+        }
         let out = self.run(id, params, Call::ui(), cx);
         let shown = match out {
             Ok(Outcome::Ready(v)) => Ok(v),
@@ -446,6 +462,10 @@ impl Browser {
                 if id == READER_TOGGLE {
                     self.reader_wait = Some(reply);
                     self.reap_reader(cx);
+                }
+                if id == PIP_TOGGLE {
+                    self.pip_wait = Some(reply);
+                    self.reap_pip(cx);
                 }
                 if id == CURTAIN_PICK {
                     // The person is choosing: say how, and give the page the keyboard for Esc.
@@ -517,6 +537,26 @@ impl Browser {
             log(&format!("{READER_TOGGLE}: {e}"));
         }
         if let Some(notice) = notice::for_result(READER_TOGGLE, &answer) {
+            self.show_notice(notice, cx);
+        }
+    }
+
+    /// The answer of the `pip.toggle` that is out, if it has come: the video floats (or went back)
+    /// on screen, so only "no playing video", a refusal or a failure is the window's to say, in the
+    /// notice bar's fixed sentences (`notice::for_result`). `float_on_leave`'s own requests are not
+    /// here: they have no reply for the window and say nothing.
+    fn reap_pip(&mut self, cx: &mut Context<Browser>) {
+        let Some(reply) = self.pip_wait else {
+            return;
+        };
+        let Some(answer) = self.host.take_reply(reply) else {
+            return;
+        };
+        self.pip_wait = None;
+        if let Err(e) = &answer {
+            log(&format!("{PIP_TOGGLE}: {e}"));
+        }
+        if let Some(notice) = notice::for_result(PIP_TOGGLE, &answer) {
             self.show_notice(notice, cx);
         }
     }
@@ -595,6 +635,7 @@ impl Browser {
         self.reap_find();
         self.reap_reader(cx);
         self.reap_pick(cx);
+        self.reap_pip(cx);
         cx.notify();
     }
 
@@ -1013,6 +1054,7 @@ fn menus() -> Vec<Menu> {
         Menu::new("View").items([
             command("Reload Page", "tab.reload"),
             bound("Show Reader", READER_TOGGLE, "cmd-shift-r"),
+            bound("Picture in Picture", PIP_TOGGLE, "cmd-shift-p"),
             MenuItem::separator(),
             bound("Hide Part of the Page\u{2026}", CURTAIN_PICK, "cmd-shift-h"),
             bound("Show What I Hid", "curtain.list", "cmd-shift-u"),
@@ -1180,6 +1222,36 @@ mod tests {
             .map(|(a, _)| a)
             .collect();
         assert_eq!(keys, ["cmd-shift-r"]);
+    }
+
+    #[test]
+    fn the_view_menu_has_picture_in_picture_with_its_shortcut() {
+        let mut found = Vec::new();
+        for menu in menus() {
+            for item in menu.items {
+                if let MenuItem::Action { action, name, .. } = item
+                    && let Some(command) = action.as_any().downcast_ref::<RunCommand>()
+                    && command.id == PIP_TOGGLE
+                {
+                    found.push((menu.name.to_string(), name.to_string(), command.params()));
+                }
+            }
+        }
+        assert_eq!(
+            found,
+            [(
+                "View".to_owned(),
+                "Picture in Picture".to_owned(),
+                json!({})
+            )]
+        );
+        // ⇧⌘P is the one key for it, and it is the toggle with no params (the selected tab).
+        let keys: Vec<_> = keymap_commands(&Keymap::default())
+            .into_iter()
+            .filter(|(_, c)| c.id == PIP_TOGGLE)
+            .map(|(a, _)| a)
+            .collect();
+        assert_eq!(keys, ["cmd-shift-p"]);
     }
 
     #[test]

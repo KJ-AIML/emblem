@@ -6,9 +6,11 @@
 //! nothing here reads a clock.
 //!
 //! A tab never sleeps while it is selected, while it has a hold (audio, unsent form text, "keep
-//! awake") or while its host is in `Settings::keep_awake_hosts`; nor, unless memory is critical,
-//! while its page waits on a dialog (`Tab::dialogs`: sleeping would answer it with a cancel
-//! before the person saw it). Only a `Background` tab sleeps:
+//! awake") or while its host is in `Settings::keep_awake_hosts`, or while it floats a video
+//! (`Tab::pip`, picture in picture: putting it to sleep would destroy its view and the floating
+//! window with it); nor, unless memory is critical, while its page waits on a dialog
+//! (`Tab::dialogs`: sleeping would answer it with a cancel before the person saw it). Like a
+//! hold, a floating video keeps its tab awake under every pressure. Only a `Background` tab sleeps:
 //! a `Record`, `Crashed` or `Internal` tab has no web view to give up.
 
 use emblem_blueprint::Settings;
@@ -74,7 +76,7 @@ pub fn tick(strip: &Strip, now: Millis, s: &Settings, pressure: Pressure) -> Vec
     candidates.sort_by_key(|t| t.last_used);
     candidates
         .into_iter()
-        .filter(|t| strip.selected != Some(t.id) && !is_held(t, s))
+        .filter(|t| strip.selected != Some(t.id) && !is_held(t, s) && !t.pip)
         .filter(|t| pressure == Pressure::Critical || !t.dialogs.iter().any(|d| d.kind.from_page()))
         .filter(|t| {
             // `None` is a clock that went backwards: no reading says the tab is idle.
@@ -360,6 +362,76 @@ mod tests {
             // Only the tab on another host and the tab without a URL go to sleep.
             assert_eq!(got, sleeps(&[6, 7]), "{pressure:?}");
         }
+    }
+
+    #[test]
+    fn a_tab_that_floats_a_video_is_not_slept_and_the_others_are_as_before() {
+        // R1: putting a floating tab to sleep would destroy its view and so the floating window.
+        // Table: tab 2 floats, tab 3 is a plain background tab, tab 4 floats and is also private,
+        // tab 5 has a hold of its own. Every pressure, however long they sat.
+        let mut floating = tab(2, Life::Background, 0);
+        floating.pip = true;
+        let plain = tab(3, Life::Background, 0);
+        let mut private = tab(4, Life::Background, 0);
+        private.pip = true;
+        private.private = true;
+        let mut audio = tab(5, Life::Background, 0);
+        audio.hold.audio = true;
+        let s = strip(
+            vec![tab(1, Life::Active, 0), floating, plain, private, audio],
+            Some(1),
+        );
+        for pressure in [Pressure::Normal, Pressure::Warning, Pressure::Critical] {
+            let got = tick(&s, Millis(100 * HOUR), &defaults(), pressure);
+            assert_eq!(got, sleeps(&[3]), "{pressure:?}");
+        }
+        // The same strip with nothing floating sleeps exactly what it always did.
+        let mut calm = s.clone();
+        for t in &mut calm.tabs {
+            t.pip = false;
+        }
+        assert_eq!(
+            tick(&calm, Millis(100 * HOUR), &defaults(), Pressure::Normal),
+            sleeps(&[2, 3, 4])
+        );
+        // Not yet old enough: nothing sleeps, floating or not (the exemption adds no early sleep).
+        assert_eq!(tick(&s, Millis(1), &defaults(), Pressure::Normal), []);
+    }
+
+    #[test]
+    fn a_floating_tab_that_navigates_or_loses_its_video_becomes_sleepable() {
+        use crate::{BrowserState, Event};
+        let mut st = BrowserState {
+            strip: strip(
+                vec![tab(1, Life::Active, 0), tab(2, Life::Background, 0)],
+                Some(1),
+            ),
+            ..BrowserState::default()
+        };
+        let sleepers =
+            |st: &BrowserState| tick(&st.strip, Millis(100 * HOUR), &defaults(), Pressure::Normal);
+        st.apply(&Event::PipChanged {
+            tab: TabId(2),
+            active: true,
+        });
+        assert_eq!(sleepers(&st), []);
+        // The page goes elsewhere: the video went with it.
+        st.apply(&Event::TabNavigated {
+            id: TabId(2),
+            url: url("https://other.example/"),
+        });
+        assert_eq!(sleepers(&st), sleeps(&[2]));
+        // The person closes the floating window: the same.
+        st.apply(&Event::PipChanged {
+            tab: TabId(2),
+            active: true,
+        });
+        assert_eq!(sleepers(&st), []);
+        st.apply(&Event::PipChanged {
+            tab: TabId(2),
+            active: false,
+        });
+        assert_eq!(sleepers(&st), sleeps(&[2]));
     }
 
     #[test]

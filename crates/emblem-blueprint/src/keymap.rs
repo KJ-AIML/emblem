@@ -113,6 +113,9 @@ impl Default for Keymap {
                 // good on that site (again, or Esc, cancels); shift-cmd-U shows what was hidden.
                 key("curtain.pick", "cmd-shift-h"),
                 key("curtain.list", "cmd-shift-u"),
+                // Picture in picture: shift-cmd-P floats the largest playing video of the selected
+                // page, or puts the floating one back. Pressed by the person only (R7).
+                key("pip.toggle", "cmd-shift-p"),
                 // The internal pages: each opens its page's tab, or selects it.
                 with("page.open", "cmd-y", r#"{"page":"history"}"#),
                 with("page.open", "cmd-shift-j", r#"{"page":"downloads"}"#),
@@ -269,9 +272,38 @@ mod tests {
     }
 
     #[test]
+    fn picture_in_picture_is_shift_cmd_p() {
+        // ⇧⌘P toggles picture in picture on the selected page. Emblem has no Print or Page Setup,
+        // so the chord is free here; no other binding or window key uses it, and it takes no params.
+        assert_eq!(accel("pip.toggle"), ["cmd-shift-p"]);
+        let b = bound("cmd-shift-p");
+        assert_eq!((b.id, b.params), ("pip.toggle", None));
+        assert_eq!(
+            Keymap::default().command_for("cmd-shift-p"),
+            Some("pip.toggle")
+        );
+        assert_eq!(
+            Keymap::default()
+                .bindings()
+                .iter()
+                .filter(|b| b.accel == "cmd-shift-p")
+                .count(),
+            1
+        );
+        assert!(
+            Keymap::default()
+                .window_keys()
+                .iter()
+                .all(|k| k.accel != "cmd-shift-p")
+        );
+        // Not ⌘P (Print) either.
+        assert_eq!(Keymap::default().command_for("cmd-p"), None);
+    }
+
+    #[test]
     fn exactly_the_designed_bindings_exist() {
-        // Fifteen single bindings, the nine `tab.selectIndex` ones and the four pages.
-        assert_eq!(Keymap::default().bindings().len(), 15 + 9 + 4);
+        // Sixteen single bindings, the nine `tab.selectIndex` ones and the four pages.
+        assert_eq!(Keymap::default().bindings().len(), 16 + 9 + 4);
     }
 
     #[test]

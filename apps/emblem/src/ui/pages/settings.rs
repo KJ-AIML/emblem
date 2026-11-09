@@ -834,6 +834,28 @@ mod tests {
     }
 
     #[test]
+    fn float_on_leave_is_a_real_switch_that_is_off_and_says_what_it_does() {
+        // It works, so it is a switch (not "Not available yet"), in plain words, off in a new profile.
+        let json = default_json();
+        let f = field("flags.float_on_leave");
+        let r = row(f, &json);
+        assert!(!r.dimmed);
+        assert_eq!(r.control, Control::Switch { on: false });
+        assert_eq!(f.label, "Float video when you leave the tab");
+        assert_eq!(
+            f.help,
+            "Keep a playing video in a small floating window when you switch to another tab."
+        );
+        assert!(r.notes.is_empty());
+        // Turned on in the stored settings, the row shows it.
+        let mut on = json.clone();
+        if let Some(flags) = on.get_mut("flags").and_then(Value::as_object_mut) {
+            flags.insert("float_on_leave".to_owned(), Value::Bool(true));
+        }
+        assert_eq!(row(f, &on).control, Control::Switch { on: true });
+    }
+
+    #[test]
     fn not_yet_row_is_dimmed_with_no_control() {
         let json = default_json();
         for key in ["flags.search_suggest", "flags.easylist", "flags.lite_tabs"] {

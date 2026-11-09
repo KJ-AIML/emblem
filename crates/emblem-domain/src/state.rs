@@ -51,6 +51,11 @@ pub struct BrowserState {
     /// the engine starts; `curtain.pick` reads it, so a pick is refused up front instead of ending
     /// with "Hidden." and nothing hidden. False by default.
     pub sheets_missing: bool,
+    /// True when the web engine cannot float a page's video (`Capabilities::pip` is false: a
+    /// WebKit without the SPI that lets a view's pages use picture in picture). The app sets it
+    /// before the engine starts; `pip.toggle` reads it, so a press is refused up front instead of
+    /// ending with nothing floating, and `float_on_leave` asks nothing. False by default.
+    pub pip_missing: bool,
     /// Test worlds only (R9): rules the app adds to the shipped Shield list, from
     /// `EMBLEM_TEST_SHIELD_EXTRA`, so `cargo xtask bench demo-local` can block a fixture ad host.
     /// The app sets it only in a test world, and the Shield commands ignore it unless
@@ -106,6 +111,7 @@ impl Default for BrowserState {
             world_is_test: false,
             kill_for_test: false,
             sheets_missing: false,
+            pip_missing: false,
             shield_test_extra: Vec::new(),
             icons: BTreeMap::new(),
             icons_persisted: BTreeSet::new(),
@@ -158,6 +164,8 @@ impl BrowserState {
                     // The blocked pop-ups and the dialogs were the page before's.
                     tab.blocked.clear();
                     tab.dialogs.clear();
+                    // The video that floated was the page before's.
+                    tab.pip = false;
                 }
                 // The page a pick was for is gone.
                 self.picks.remove(id);
@@ -189,6 +197,8 @@ impl BrowserState {
                         tab.loading = false;
                         tab.load_began = None;
                         tab.dialogs.clear();
+                        // The floating window went with the view.
+                        tab.pip = false;
                         // The picker lived in the view's page.
                         self.picks.remove(id);
                     } else if surface.is_some() {
@@ -395,6 +405,12 @@ impl BrowserState {
             Event::PickEnded { tab } => {
                 self.picks.remove(tab);
             }
+            Event::PipChanged { tab, active } => {
+                // Only a tab with a view floats: a report that comes after the view went is late.
+                if let Some(tab) = self.strip.get_mut(*tab) {
+                    tab.pip = *active && tab.life.has_view();
+                }
+            }
             Event::PressureChanged(pressure) => self.pressure = *pressure,
             Event::TabCrashReloaded(id) => {
                 if let Some(tab) = self.strip.get_mut(*id) {
@@ -420,7 +436,7 @@ mod tests {
     use super::*;
     use crate::tabs::fixtures::*;
     use crate::tabs::{Hold, Life, Transition, tick};
-    use emblem_primitives::{Millis, SurfaceId, TabId};
+    use emblem_primitives::{Millis, SiteUrl, SurfaceId, TabId};
 
     fn open(st: &mut BrowserState, n: u64, life: Life) {
         st.apply(&Event::TabOpened(tab(n, life, 0)));
@@ -440,6 +456,129 @@ mod tests {
                 at: Millis(1),
             },
         }
+    }
+
+    fn pip(st: &BrowserState, n: u64) -> bool {
+        st.strip.get(TabId(n)).unwrap().pip
+    }
+
+    fn floating(st: &mut BrowserState, n: u64, active: bool) {
+        st.apply(&Event::PipChanged {
+            tab: TabId(n),
+            active,
+        });
+    }
+
+    #[test]
+    fn a_tab_floats_until_it_is_told_it_does_not_and_a_new_tab_never_does() {
+        let mut st = BrowserState::default();
+        open(&mut st, 1, Life::Active);
+        open(&mut st, 2, Life::Background);
+        assert!(!pip(&st, 1) && !pip(&st, 2), "nothing floats by itself");
+        floating(&mut st, 2, true);
+        assert!(pip(&st, 2) && !pip(&st, 1));
+        // Told twice, or told it stopped, or about a tab that is not there: no harm.
+        floating(&mut st, 2, true);
+        assert!(pip(&st, 2));
+        floating(&mut st, 99, true);
+        floating(&mut st, 2, false);
+        assert!(!pip(&st, 2));
+        floating(&mut st, 2, false);
+        assert!(!pip(&st, 2));
+    }
+
+    #[test]
+    fn only_a_tab_with_a_view_floats() {
+        // `PipChanged {active: true}` that arrives for a tab with no view (it was put to sleep,
+        // crashed or is only a record) is a late report: nothing floats there.
+        let mut st = BrowserState::default();
+        open(&mut st, 1, Life::Active);
+        for dormant in [
+            Life::Record,
+            Life::Sleeping,
+            Life::Crashed {
+                auto_reloaded: false,
+            },
+        ] {
+            open(&mut st, 2, dormant);
+            floating(&mut st, 2, true);
+            assert!(!pip(&st, 2), "{dormant:?}");
+            st.apply(&Event::TabClosed(TabId(2)));
+        }
+    }
+
+    #[test]
+    fn a_page_that_goes_or_a_view_that_goes_ends_the_floating() {
+        let url = |s: &str| SiteUrl::parse(s).unwrap();
+        let mut st = BrowserState::default();
+        open(&mut st, 1, Life::Active);
+        open(&mut st, 2, Life::Background);
+        open(&mut st, 3, Life::Background);
+        open(&mut st, 4, Life::Background);
+        for n in [2, 3, 4] {
+            floating(&mut st, n, true);
+        }
+        // Navigation: the video belonged to the page before (the person's, or the page's own).
+        st.apply(&Event::TabNavigated {
+            id: TabId(2),
+            url: url("https://b.example/"),
+        });
+        assert!(!pip(&st, 2));
+        // The view goes (sleep, crash): the floating window goes with it.
+        for n in [3, 4] {
+            st.apply(&Event::TabLife {
+                id: TabId(n),
+                life: if n == 3 {
+                    Life::Sleeping
+                } else {
+                    Life::Crashed {
+                        auto_reloaded: false,
+                    }
+                },
+                surface: None,
+            });
+            assert!(!pip(&st, n), "{n}");
+        }
+        // A life with a view (a new view) does not start one either.
+        st.apply(&Event::TabLife {
+            id: TabId(3),
+            life: Life::Background,
+            surface: Some(SurfaceId(30)),
+        });
+        assert!(!pip(&st, 3));
+    }
+
+    #[test]
+    fn a_closed_tab_comes_back_not_floating() {
+        let mut st = BrowserState::default();
+        open(&mut st, 1, Life::Active);
+        open(&mut st, 2, Life::Background);
+        st.strip.get_mut(TabId(2)).unwrap().url =
+            Some(SiteUrl::parse("https://a.example/").unwrap());
+        floating(&mut st, 2, true);
+        st.apply(&Event::TabClosed(TabId(2)));
+        // ⇧⌘T: the tab is back, with no view, and so with no floating video.
+        let kept = st.strip.closed.last().unwrap();
+        assert!(!kept.tab.pip);
+    }
+
+    #[test]
+    fn a_floating_tab_that_is_not_selected_keeps_floating_when_selected_or_left() {
+        // Selecting changes which tab is on screen, not what floats: the flag follows the video.
+        let mut st = BrowserState::default();
+        open(&mut st, 1, Life::Active);
+        open(&mut st, 2, Life::Background);
+        floating(&mut st, 2, true);
+        st.apply(&Event::TabSelected {
+            id: TabId(2),
+            at: Millis(5),
+        });
+        assert!(pip(&st, 2));
+        st.apply(&Event::TabSelected {
+            id: TabId(1),
+            at: Millis(6),
+        });
+        assert!(pip(&st, 2));
     }
 
     #[test]
@@ -523,6 +662,7 @@ mod tests {
         assert!(!st.world_is_test);
         assert!(!st.kill_for_test);
         assert!(!st.sheets_missing);
+        assert!(!st.pip_missing);
         assert!(st.shield_test_extra.is_empty());
         let mut st = st;
         assert_eq!(st.ids.next_tab(), TabId(1));

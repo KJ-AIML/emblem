@@ -299,6 +299,7 @@ impl WebEngine for FakeWeb {
             | Effect::SetHidden { .. }
             | Effect::StartPick { .. }
             | Effect::EndPick { .. }
+            | Effect::PictureInPicture { .. }
             | Effect::FetchIcon { .. } => None,
         })
     }
@@ -460,5 +461,6 @@ mod tests {
             ..Capabilities::default()
         };
         assert!(FakeWeb::with_caps(caps).capabilities().kill_for_test);
+        assert!(!FakeWeb::with_caps(caps).capabilities().pip);
     }
 }

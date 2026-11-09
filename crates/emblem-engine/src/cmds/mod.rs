@@ -42,7 +42,11 @@
 //!   `curtain.remove` {host, index, selector}, UI only; the engine's own `curtain.finish` and
 //!   `curtain.sync`; `curtain.hideForTest`, test worlds): rules per host, written for a normal tab
 //!   and kept in the tab for a private or bench one (R4), applied by the web engine as a style
-//!   sheet from the first paint.
+//!   sheet from the first paint;
+//! - `pip`: picture in picture (`pip.toggle` {id?}, UI only, ⇧⌘P, `Pending` with a 5 s timeout while
+//!   the page floats its video; `pip.toggleForTest`, test worlds; the engine's own `pip.finish`, run
+//!   on the page's answer, and `pip.leave`, run after a tab switch when the `float_on_leave` flag is
+//!   on): the tabs that float a video are kept awake by the sleeper (`Tab::pip`, R1).
 //!
 //! **Who holds a web view (R1).** Only the selected tab and `Background` tabs. A command that
 //! selects a tab asks `lifecycle::on_select` and carries out its `Wake` (`wake_effect`); a tab
@@ -60,6 +64,7 @@ mod find;
 mod history;
 mod internal;
 mod page;
+mod pip;
 mod popup;
 mod reader;
 mod session;
@@ -70,6 +75,7 @@ mod tabs;
 mod window;
 
 pub(crate) use curtain::{MAX_LABEL_BYTES, PickResult};
+pub use pip::{NO_PIP_MESSAGE, NO_VIDEO_PAGE};
 pub use reader::page_script as reader_page_script;
 
 use emblem_domain::tabs::lifecycle;
@@ -97,6 +103,7 @@ pub fn all() -> Vec<Vec<CommandSpec>> {
         internal::all(),
         reader::all(),
         curtain::all(),
+        pip::all(),
         popup::all(),
         dialog::all(),
         download::all(),

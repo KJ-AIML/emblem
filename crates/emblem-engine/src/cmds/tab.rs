@@ -923,8 +923,13 @@ pub(crate) struct WebEventParams {
 ///   list (`download::on_event`). Handled first too, whatever the tab is now.
 /// - `CloseRequested {tab}`: the page closed its own window (`window.close()`). A tab a page
 ///   opened (`Tab::opener`) closes as with `tab.close`; any other tab stays.
-/// - `EvalResult`, `ScreenshotDone`, `FindResult`, `TimerFired`, `Picked`, `PickEnded`: nothing
-///   (the engine has already resolved the waits they answer; a pick's answer is `curtain.finish`).
+/// - `PipChanged {tab, active}`: the tab's floating video came or went (`PipChanged`, which only a
+///   tab with a view can float: a late report for one without is ignored). The web engine sends
+///   `active: false` when the video leaves picture in picture; that is how a tab stops being kept
+///   awake by the sleeper.
+/// - `EvalResult`, `ScreenshotDone`, `FindResult`, `TimerFired`, `Picked`, `PickEnded`,
+///   `PipResult`: nothing (the engine has already resolved the waits they answer; a pick's answer is
+///   `curtain.finish`, a picture-in-picture request's `pip.finish`).
 ///
 /// - A reader tab (`emblem://reader?tab=N`) takes none of its view's reports about its page:
 ///   `Committed` (the source's address), `Title` and `IconLinks` change nothing (no visit, no
@@ -1125,7 +1130,13 @@ impl Command for TabWebEvent {
             | WebEvent::DownloadFinished { .. }
             | WebEvent::DownloadFailed { .. }
             | WebEvent::Picked { .. }
-            | WebEvent::PickEnded { .. } => {}
+            | WebEvent::PickEnded { .. }
+            | WebEvent::PipResult { .. } => {}
+            WebEvent::PipChanged { tab, active } => {
+                if strip.get(tab).is_some() {
+                    ctx.emit(Event::PipChanged { tab, active });
+                }
+            }
             WebEvent::ExternalScheme { tab, url, gesture } => {
                 popup::on_external(ctx, tab, url, gesture);
             }
@@ -1215,6 +1226,7 @@ fn event_tab(e: &WebEvent) -> Option<TabId> {
         | WebEvent::ContentCrashed { tab }
         | WebEvent::IconLinks { tab, .. }
         | WebEvent::ExternalScheme { tab, .. }
+        | WebEvent::PipChanged { tab, .. }
         | WebEvent::CloseRequested { tab } => Some(*tab),
         // Handled before the internal-tab check: a pending view and a page's dialog must be
         // answered whatever the tab is now.
@@ -1226,6 +1238,7 @@ fn event_tab(e: &WebEvent) -> Option<TabId> {
         | WebEvent::DownloadFailed { .. }
         | WebEvent::Picked { .. }
         | WebEvent::PickEnded { .. }
+        | WebEvent::PipResult { .. }
         | WebEvent::EvalResult { .. }
         | WebEvent::ScreenshotDone { .. }
         | WebEvent::FindResult { .. }

@@ -3375,6 +3375,12 @@ const EXPECTED: &[(&str, &[Surface])] = &[
     ("curtain.remove", &[Surface::Ui]),
     ("curtain.sync", &[Surface::Internal]),
     ("curtain.hideForTest", &[Surface::Script]),
+    // P3 Task 14: picture in picture. `pip.finish` and `pip.leave` are the engine's own;
+    // `pip.toggleForTest` is the bench's way to the press, in test worlds only.
+    ("pip.toggle", &[Surface::Ui]),
+    ("pip.toggleForTest", &[Surface::Script]),
+    ("pip.finish", &[Surface::Internal]),
+    ("pip.leave", &[Surface::Internal]),
 ];
 
 #[test]

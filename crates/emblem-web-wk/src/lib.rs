@@ -30,6 +30,7 @@
 //! | `PauseDownload`, `ResumeDownload`, `CancelDownload` | `cancel:` with a resume-data handler (memory only); `resumeDownloadFromResumeData:` on the tab's view or a hidden one on its store; `cancel:` (`download`) |
 //! | `SetHidden`            | what the Curtain hides on a host (`curtain`): the sheet table is updated, and every view on that host (every view of that tab, for a tab's own) gets its sheet again at once, with no reload. A sheet is a per-host user style sheet (`spi::host_sheet`); a view carries one only while its page is on a host that has rules |
 //! | `StartPick`, `EndPick` | the element picker is run in, or taken out of, the isolated world of the tab's page (`curtain`); its answer is `WebEvent::Picked` or `PickEnded` through a script message handler of that world |
+//! | `PictureInPicture`     | the request script of `pip` run once in the isolated world (`callAsyncJavaScript`, `onlyStart` as an argument): float the largest playing video of the main frame, or put the floating one back; the answer is one of five words, `WebEvent::PipResult`; a one-shot listener reports the video leaving picture in picture as `WebEvent::PipChanged`. Every normal view's preferences allow picture in picture (SPI `_setAllowsPictureInPictureMediaPlayback:` on `WKPreferences`, `spi`) |
 //! | `FocusField`, `Timer`, `FetchIcon`, `OpenExternal`, `RevealInFinder` | nothing: the app's, not the page's (`Ok(None)`) |
 //!
 //! No page dialog, sign-in or certificate question is shown here, and none blocks: each becomes
@@ -54,6 +55,7 @@ pub mod download;
 pub mod eval;
 pub mod find;
 pub mod gesture;
+pub mod pip;
 pub mod popup;
 mod reader_view;
 mod rules;
@@ -82,6 +84,7 @@ use crate::dialog::Desk;
 pub use crate::download::DownloadSetup;
 use crate::download::Downloads;
 use crate::gesture::GestureHandler;
+use crate::pip::PipHandler;
 use crate::popup::Popups;
 use crate::rules::{Rules, SharedRules};
 use crate::snapshot::Sleep;
@@ -119,6 +122,8 @@ pub struct WkEngine {
     gestures: Retained<GestureHandler>,
     /// The picker's message handler, in every view's controller (`curtain`).
     curtain_handler: Retained<CurtainHandler>,
+    /// The picture-in-picture message handler, in every normal view's controller (`pip`).
+    pip_handler: Retained<PipHandler>,
     /// What to hide, and where (`curtain`), shared with the views' delegates.
     curtain: Rc<Curtain>,
     /// The dialog handlers of every view, until they are answered (`dialog`). Declared last, so
@@ -159,6 +164,7 @@ impl WkEngine {
             session_state: spi::has_interaction_state(),
             kill_for_test: world.is_test() && spi::can_kill_content(),
             host_style_sheets: spi::has_host_sheets(),
+            pip: spi::has_picture_in_picture(),
         };
         let events: Events = Rc::from(events);
         let desk = Rc::new(Desk::default());
@@ -179,6 +185,7 @@ impl WkEngine {
             desk,
             gestures: GestureHandler::new(mtm),
             curtain_handler: CurtainHandler::new(mtm),
+            pip_handler: PipHandler::new(mtm),
             curtain,
             events,
             profile_dir,
@@ -371,6 +378,15 @@ impl WkEngine {
         }
     }
 
+    /// Do the preferences of `tab`'s view allow picture in picture now (the SPI's getter)? `None`
+    /// when the tab has no view or this WebKit has no such getter. For tests and diagnostics.
+    pub fn picture_in_picture_allowed(&self, tab: TabId) -> Option<bool> {
+        let view = self.views.get(&tab)?;
+        // SAFETY: property reads of a live view on the main thread.
+        let prefs = unsafe { view.web.configuration().preferences() };
+        spi::picture_in_picture_allowed(&prefs)
+    }
+
     /// Can this WebKit hide by sheet at all (`spi::has_host_sheets`)? For tests and diagnostics.
     pub fn curtain_sheets_supported(&self) -> bool {
         spi::has_host_sheets()
@@ -435,6 +451,13 @@ impl WkEngine {
         // The picker's answers come through this handler (no script: the picker is run only when
         // a pick starts).
         curtain::install(&controller, &self.curtain_handler, &self.content_world);
+        // Picture in picture: the view's pages may use it (SPI, only if this WebKit has it), and
+        // the one-shot listener of a request that floated a video reports through this handler.
+        // Normal views only: a reading view has no video and a page with JavaScript off.
+        // SAFETY: a property read of a live configuration on the main thread.
+        let prefs = unsafe { config.preferences() };
+        spi::allow_picture_in_picture(&prefs);
+        pip::install(&controller, &self.pip_handler, &self.content_world);
         // The colours of find's highlights (a user style sheet: nothing is added to the page).
         if self.style_sheet_spi {
             spi::add_user_style_sheet(&controller, find::HIGHLIGHT_CSS);
@@ -822,6 +845,24 @@ impl WebEngine for WkEngine {
                     &self.content_world,
                     *tab,
                     *token,
+                    Rc::clone(&self.events),
+                );
+                Ok(None)
+            }
+            Effect::PictureInPicture {
+                tab,
+                only_start,
+                reply,
+            } => {
+                let view = self.view(*tab)?;
+                if view.reader {
+                    return Err(WebError::new("a reading view has no video to float"));
+                }
+                pip::request(
+                    &view.web,
+                    &self.content_world,
+                    *only_start,
+                    *reply,
                     Rc::clone(&self.events),
                 );
                 Ok(None)

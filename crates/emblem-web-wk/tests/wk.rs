@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use block2::RcBlock;
 use emblem_domain::shield::{self, RuleSet};
 use emblem_domain::{DialogAnswer, DialogKind, FindQuery, FindStatus, FindStep, Secret};
-use emblem_engine::{Effect, WebEngine, WebEvent};
+use emblem_engine::{Effect, PipAnswer, WebEngine, WebEvent};
 use emblem_primitives::{DialogId, DownloadId, ReplyId, SiteUrl, SurfaceId, TabId, World};
 use emblem_web_wk::{DownloadSetup, WkEngine, config, wk};
 use objc2::rc::Retained;
@@ -120,6 +120,16 @@ const TESTS: &[&str] = &[
     "picker_is_taken_out_by_end_pick",
     "page_cannot_post_to_curtain_handler",
     "curtain_handler_checks_lengths",
+    "pip_starts_for_playing_video",
+    "pip_gesture_question",
+    "pip_chooses_the_largest_playing_video",
+    "pip_second_request_stops_and_only_start_never_stops",
+    "pip_script_leaves_nothing_behind",
+    "pip_is_bounded_and_ignores_a_hostile_page",
+    "page_cannot_post_to_pip_handler",
+    "pip_handler_checks_shape",
+    "pip_is_allowed_on_normal_views_only",
+    "pip_starts_for_a_tab_that_was_just_left",
 ];
 
 const WORLD: &str = "wk-test";
@@ -313,6 +323,9 @@ fn answer(mut stream: TcpStream) {
     if path.starts_with("/popup") {
         return reply(&mut stream, POPUP_HTML);
     }
+    if path.starts_with("/pip") {
+        return reply(&mut stream, PIP_HTML);
+    }
     if path.starts_with("/reader-js") {
         return reply(&mut stream, READER_JS_HTML);
     }
@@ -505,6 +518,114 @@ const FLOOD_BUTTON: (f64, f64) = (600.0, 525.0);
 const TWO_BUTTON: (f64, f64) = (600.0, 375.0);
 const MAIL_WINDOW_BUTTON: (f64, f64) = (600.0, 225.0);
 const CLOSER_BUTTON: (f64, f64) = (600.0, 75.0);
+
+/// The picture-in-picture fixture (`/pip?...`), made of nothing but this script: no file, no
+/// network, nothing to license. Each video is fed by a canvas that a timer repaints
+/// (`canvas.captureStream()` into a muted `<video>`), so it plays by itself, without a gesture,
+/// and never ends.
+///
+/// - `v=id:WxH:state,...`: the videos, in this order. `state` is `p` (playing), `x` (played, then
+///   paused), `d` (playing, with `disablePictureInPicture`), `n` (no source: never plays, no frame).
+/// - `blank=N` and `where=before|after` (default after): N more `<video>`s with no source, put
+///   before or after the listed ones (a hostile page: `blank=100000`).
+/// - `hostile=1`: the page's own (main world) scripts lie: `document.pictureInPictureElement`,
+///   `HTMLVideoElement.prototype.requestPictureInPicture`, and, on every video, `paused`, `ended`,
+///   `readyState`, `videoWidth` and `disablePictureInPicture`, each as the opposite of the truth.
+/// - `mainpip=1`: once the videos are ready, the page itself (no gesture) asks the first video to
+///   float and writes the outcome in `data-main-pip` (`ok`, or the error's name): the control of the
+///   gesture question.
+///
+/// `body[data-ready]` becomes `1` when every video is as its state says.
+const PIP_HTML: &str = r#"<!doctype html><html><head><title>pip</title>
+<style>video:not([id]) { display: none; }</style></head>
+<body style="margin:0;background:#222">
+<script>
+const q = new URLSearchParams(location.search);
+const specs = (q.get('v') || '').split(',').filter(Boolean);
+const blank = Number(q.get('blank') || 0);
+const where = q.get('where') || 'after';
+const hostile = q.get('hostile') === '1';
+const videos = [];
+const addBlank = () => {
+  if (!blank) { return; }
+  if (q.get('mode') === 'js') {
+    const f = document.createDocumentFragment();
+    for (let i = 0; i < blank; i++) { f.appendChild(document.createElement('video')); }
+    document.body.appendChild(f);
+  } else if (q.get('mode') === 'div') {
+    const d = document.createElement('div'); d.style.display = 'none';
+    document.body.appendChild(d);
+    for (let i = 0; i < blank; i++) { d.appendChild(document.createElement('video')); }
+  } else {
+    document.body.insertAdjacentHTML('beforeend', '<video></video>'.repeat(blank));
+  }
+};
+if (hostile) {
+  Object.defineProperty(document, 'pictureInPictureElement', { get() { return document.body; } });
+  HTMLVideoElement.prototype.requestPictureInPicture = function () {
+    return Promise.reject(new DOMException('page says no', 'NotAllowedError'));
+  };
+  document.exitPictureInPicture = function () { return Promise.resolve(); };
+}
+if (where === 'before') { addBlank(); }
+for (const spec of specs) {
+  const [id, size, state] = spec.split(':');
+  const [w, h] = size.split('x').map(Number);
+  const v = document.createElement('video');
+  v.id = id; v.muted = true; v.playsInline = true;
+  v.style.cssText = 'display:block;width:' + w + 'px;height:' + h + 'px';
+  document.body.appendChild(v);
+  v.dataset.state = state;
+  if (state !== 'n') {
+    const c = document.createElement('canvas'); c.width = w; c.height = h;
+    const g = c.getContext('2d'); let t = 0;
+    setInterval(() => { g.fillStyle = 'hsl(' + ((t++ * 7) % 360) + ',80%,50%)'; g.fillRect(0, 0, w, h); }, 40);
+    v.srcObject = c.captureStream(25);
+    if (state === 'd') { v.disablePictureInPicture = true; }
+    v.play().then(() => { if (state === 'x') { v.pause(); } }).catch((e) => { v.dataset.err = e.name; });
+  }
+  videos.push(v);
+}
+if (where !== 'before') { addBlank(); }
+const real = (proto, name) => Object.getOwnPropertyDescriptor(proto, name).get;
+const realPaused = real(HTMLMediaElement.prototype, 'paused');
+const realReady = real(HTMLMediaElement.prototype, 'readyState');
+const realWidth = real(HTMLVideoElement.prototype, 'videoWidth');
+const ready = () => videos.every((v) => {
+  const s = v.dataset.state;
+  if (s === 'n') { return true; }
+  if (realReady.call(v) < 2 || !realWidth.call(v)) { return false; }
+  return s === 'x' ? realPaused.call(v) : !realPaused.call(v);
+});
+if (hostile) {
+  for (const v of videos) {
+    const lie = (name, value) => Object.defineProperty(v, name, { get() { return value; } });
+    if (v.dataset.state === 'x' || v.dataset.state === 'n') {
+      lie('paused', false); lie('ended', false); lie('readyState', 4); lie('videoWidth', 999);
+    } else {
+      lie('paused', true); lie('ended', true); lie('readyState', 0); lie('videoWidth', 0);
+      lie('disablePictureInPicture', true);
+    }
+  }
+}
+if (q.get('probe') === '1') {
+  const handlers = window.webkit && window.webkit.messageHandlers;
+  document.body.setAttribute('data-handlers', String(typeof (handlers && handlers.emblemPip)));
+  let posted = 'no';
+  try { handlers.emblemPip.postMessage({ pip: false }); posted = 'yes'; } catch (e) { posted = 'threw'; }
+  document.body.setAttribute('data-posted', posted);
+}
+const timer = setInterval(() => {
+  if (!ready()) { return; }
+  clearInterval(timer);
+  document.body.setAttribute('data-ready', '1');
+  if (q.get('mainpip') === '1' && videos[0]) {
+    videos[0].requestPictureInPicture().then(
+      () => document.body.setAttribute('data-main-pip', 'ok'),
+      (e) => document.body.setAttribute('data-main-pip', e.name));
+  }
+}, 50);
+</script></body></html>"#;
 
 // ---- the harness -------------------------------------------------------------------------------
 
@@ -3028,6 +3149,24 @@ fn reader_page_script_stops_at_its_caps(mtm: MainThreadMarker, port: u16, r: &mu
 
 fn run(name: &str, mtm: MainThreadMarker, port: u16, r: &mut Report) {
     match name {
+        "pip_starts_for_playing_video" => pip_starts_for_playing_video(mtm, port, r),
+        "pip_gesture_question" => pip_gesture_question(mtm, port, r),
+        "pip_chooses_the_largest_playing_video" => {
+            pip_chooses_the_largest_playing_video(mtm, port, r)
+        }
+        "pip_second_request_stops_and_only_start_never_stops" => {
+            pip_second_request_stops_and_only_start_never_stops(mtm, port, r)
+        }
+        "pip_script_leaves_nothing_behind" => pip_script_leaves_nothing_behind(mtm, port, r),
+        "pip_is_bounded_and_ignores_a_hostile_page" => {
+            pip_is_bounded_and_ignores_a_hostile_page(mtm, port, r)
+        }
+        "page_cannot_post_to_pip_handler" => page_cannot_post_to_pip_handler(mtm, port, r),
+        "pip_handler_checks_shape" => pip_handler_checks_shape(mtm, port, r),
+        "pip_is_allowed_on_normal_views_only" => pip_is_allowed_on_normal_views_only(mtm, port, r),
+        "pip_starts_for_a_tab_that_was_just_left" => {
+            pip_starts_for_a_tab_that_was_just_left(mtm, port, r)
+        }
         "ua_contains_safari_token" => ua_contains_safari_token(mtm, port, r),
         "isolated_eval_not_visible_to_page" => isolated_eval_not_visible_to_page(mtm, port, r),
         "private_store_is_non_persistent" => private_store_is_non_persistent(mtm, port, r),
@@ -6305,6 +6444,870 @@ fn curtain_handler_checks_lengths(mtm: MainThreadMarker, port: u16, r: &mut Repo
             &format!("{what}: dropped, no event"),
             ev.is_none(),
             format!("{ev:?}"),
+        );
+    }
+}
+
+// ---- picture in picture -------------------------------------------------------------------------
+
+impl H {
+    /// Waits until the page of `tab` says its videos are as the fixture asked (`data-ready`).
+    fn pip_ready(&mut self, tab: TabId) -> bool {
+        let until = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < until {
+            if self
+                .eval(tab, "String(document.body.getAttribute('data-ready'))")
+                .as_deref()
+                == Ok("1")
+            {
+                return true;
+            }
+            self.spin(100);
+        }
+        false
+    }
+
+    /// Waits until the main thread of `tab`'s page is idle: a trivial script answers within 200 ms.
+    /// (A page of many thousands of `<video>`s keeps WebKit busy for a long time building them,
+    /// which is the page's own cost, not the request's.)
+    fn settle(&mut self, tab: TabId) -> bool {
+        let until = Instant::now() + Duration::from_secs(60);
+        while Instant::now() < until {
+            let began = Instant::now();
+            if self.eval(tab, "1 + 1").as_deref() == Ok("2")
+                && began.elapsed() < Duration::from_millis(200)
+            {
+                return true;
+            }
+            self.spin(100);
+        }
+        false
+    }
+
+    /// Plays video `id` again and waits until it does. In this harness the page is `hidden` (the
+    /// window is never key), and WebKit pauses a video that leaves picture in picture while its page
+    /// is hidden; a page the person is looking at goes on playing.
+    fn pip_replay(&mut self, tab: TabId, id: &str) -> bool {
+        let _ = self.eval(
+            tab,
+            &format!("document.getElementById('{id}').play().then(() => 'ok')"),
+        );
+        let until = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < until {
+            if self
+                .eval(
+                    tab,
+                    &format!("String(!document.getElementById('{id}').paused)"),
+                )
+                .as_deref()
+                == Ok("true")
+            {
+                return true;
+            }
+            self.spin(50);
+        }
+        false
+    }
+
+    /// `Effect::PictureInPicture` on `tab` and the word the page answers (or why not).
+    fn pip(&mut self, tab: TabId, only_start: bool) -> Result<PipAnswer, String> {
+        self.next_reply += 1;
+        let reply = ReplyId(self.next_reply);
+        self.apply(Effect::PictureInPicture {
+            tab,
+            only_start,
+            reply,
+        })?;
+        match self.wait(
+            8000,
+            |e| matches!(e, WebEvent::PipResult { reply: r, .. } if *r == reply),
+        ) {
+            Some(WebEvent::PipResult { answer, .. }) => Ok(answer),
+            _ => Err("no PipResult in 8 s".to_owned()),
+        }
+    }
+
+    /// The id of the video that floats in `tab`'s page now (`document.pictureInPictureElement`, as
+    /// the isolated world sees it: the page's own override of it is not there), or `-` for none.
+    fn pip_element(&mut self, tab: TabId) -> String {
+        self.eval(
+            tab,
+            "(function () { const e = document.pictureInPictureElement; return e ? (e.id || '?') : '-'; })()",
+        )
+        .unwrap_or_else(|e| format!("error: {e}"))
+    }
+
+    /// How many `PipChanged {tab, active}` events have been seen (and not taken).
+    fn pip_changes(&self, tab: TabId, active: bool) -> usize {
+        self.count(|e| *e == WebEvent::PipChanged { tab, active })
+    }
+
+    /// Runs `script` in the PAGE's own world (not the isolated one) and answers its string result:
+    /// what the page's scripts see.
+    fn page_eval(&mut self, tab: TabId, script: &str) -> Option<String> {
+        let web = self.web(tab)?;
+        let slot: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+        let put = Rc::clone(&slot);
+        let done = RcBlock::new(
+            move |result: *mut objc2::runtime::AnyObject, error: *mut objc2_foundation::NSError| {
+                wk::guard(|| {
+                    // SAFETY: WebKit passes a valid object or nil, alive for the call.
+                    let text = unsafe { result.as_ref() }
+                        .and_then(|r| r.downcast_ref::<NSString>())
+                        .map(ToString::to_string);
+                    if let Ok(mut slot) = put.try_borrow_mut() {
+                        *slot = Some(if error.is_null() {
+                            text.unwrap_or_default()
+                        } else {
+                            "error".to_owned()
+                        });
+                    }
+                })
+            },
+        );
+        // SAFETY: a live view, a live script and a handler WebKit copies and calls once, on the
+        // main thread.
+        unsafe {
+            web.evaluateJavaScript_completionHandler(&NSString::from_str(script), Some(&done))
+        };
+        let until = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < until {
+            if let Ok(slot) = slot.try_borrow()
+                && slot.is_some()
+            {
+                break;
+            }
+            self.step();
+        }
+        slot.try_borrow().ok().and_then(|s| s.clone())
+    }
+
+    /// Sets the view's picture-in-picture preference (the SPI's own setter), for a control.
+    fn pip_preference(&self, tab: TabId, allowed: bool) {
+        if let Some(web) = self.web(tab) {
+            // SAFETY: the selector exists on this WebKit (the engine's capability says so, and the
+            // tests that call this check it); it takes one BOOL, on the main thread.
+            unsafe {
+                let prefs = web.configuration().preferences();
+                let () =
+                    objc2::msg_send![&*prefs, _setAllowsPictureInPictureMediaPlayback: allowed];
+            }
+        }
+    }
+}
+
+/// What `h.pip` answered, as the word.
+fn word(answer: &Result<PipAnswer, String>) -> String {
+    match answer {
+        Ok(a) => a.word().to_owned(),
+        Err(e) => format!("error: {e}"),
+    }
+}
+
+fn pip_starts_for_playing_video(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    r.check(
+        "the capability: this WebKit has the picture-in-picture SPI",
+        h.engine.capabilities().pip,
+        "Capabilities::pip",
+    );
+    h.open(T1, "/pip?v=a:320x180:p&mainpip=1", false);
+    let ready = h.pip_ready(T1);
+    r.check(
+        "the fixture's video plays by itself: no gesture, no file, no network (a canvas stream)",
+        ready,
+        "data-ready",
+    );
+    // The control of the gesture question: nobody has clicked or pressed a key on this page, and
+    // the page's OWN request is refused.
+    h.spin(1200);
+    let main = h.eval(T1, "String(document.body.getAttribute('data-main-pip'))");
+    let nothing = h.pip_element(T1);
+    r.check(
+        "control: the page's own request, with no gesture, is refused (NotAllowedError); nothing floats",
+        main.as_deref() == Ok("NotAllowedError") && nothing == "-",
+        format!("page said {main:?}, floating {nothing}"),
+    );
+    r.check(
+        "the view's preferences allow picture in picture (the SPI is on WKPreferences)",
+        h.engine.picture_in_picture_allowed(T1) == Some(true),
+        format!("{:?}", h.engine.picture_in_picture_allowed(T1)),
+    );
+
+    // Starts: observed in the page as WebKit has it, not as a flag of ours.
+    let started = h.pip(T1, false);
+    let element = h.pip_element(T1);
+    let mode = h.eval(T1, "document.getElementById('a').webkitPresentationMode");
+    let playing = h.eval(T1, "String(!document.getElementById('a').paused)");
+    r.check(
+        "pip_starts_for_playing_video: `started`, the video is document.pictureInPictureElement and its \
+         presentation mode is picture-in-picture, and it still plays",
+        word(&started) == "started"
+            && element == "a"
+            && mode.as_deref() == Ok("picture-in-picture")
+            && playing.as_deref() == Ok("true"),
+        format!("{started:?}, element {element}, mode {mode:?}, playing {playing:?}"),
+    );
+    h.spin(300);
+    r.check(
+        "nothing is reported while it floats (the leave listener is quiet until the video leaves)",
+        h.pip_changes(T1, false) == 0 && h.pip_changes(T1, true) == 0,
+        format!("{} events seen, none a PipChanged", h.seen.len()),
+    );
+
+    // A second request puts it back, and the one-shot listener says so exactly once.
+    let stopped = h.pip(T1, false);
+    h.spin(500);
+    let element = h.pip_element(T1);
+    let mode = h.eval(T1, "document.getElementById('a').webkitPresentationMode");
+    let left = h.pip_changes(T1, false);
+    r.check(
+        "a second request stops it: `stopped`, nothing floats, the mode is inline, one PipChanged {false}",
+        word(&stopped) == "stopped"
+            && element == "-"
+            && mode.as_deref() == Ok("inline")
+            && left == 1,
+        format!("{stopped:?}, element {element}, mode {mode:?}, left events {left}"),
+    );
+    // Start and stop again: one more event, not two (the listener of the first start is gone).
+    let replayed = h.pip_replay(T1, "a");
+    let again = h.pip(T1, false);
+    let element_again = h.pip_element(T1);
+    let stopped_again = h.pip(T1, false);
+    h.spin(500);
+    r.check(
+        "start and stop again: the listener is one-shot, so each start has exactly one leave (2 in all)",
+        replayed
+            && word(&again) == "started"
+            && element_again == "a"
+            && word(&stopped_again) == "stopped"
+            && h.pip_changes(T1, false) == 2,
+        format!(
+            "{again:?}, {element_again}, {stopped_again:?}, events {}",
+            h.pip_changes(T1, false)
+        ),
+    );
+
+    // The SPI is what lets it happen: the same request with the preference off is refused.
+    h.open(T1, "/pip?v=a:320x180:p", false);
+    let ready = h.pip_ready(T1);
+    h.pip_preference(T1, false);
+    let denied = h.pip(T1, false);
+    let element = h.pip_element(T1);
+    r.check(
+        "control: with the preference off WebKit refuses the request (`denied`) and nothing floats",
+        ready && word(&denied) == "denied" && element == "-",
+        format!("{denied:?}, element {element}"),
+    );
+}
+
+fn pip_gesture_question(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    // THE GESTURE QUESTION, asked of a real WKWebView: with no gesture on the page at all, does a
+    // `requestPictureInPicture()` that comes from the isolated world (a native `evaluateJavaScript`
+    // or `callAsyncJavaScript`) start picture in picture, when the same call from the page's own
+    // world is refused? Answer on macOS 27.2: yes, both. WebKit treats the native evaluate as
+    // user-initiated (`_evaluateJavaScriptWithoutUserGesture:` exists for the opposite), so the
+    // request needs no other gesture, and `float_on_leave` relies on exactly that.
+    let cases: [(&str, &str); 3] = [
+        (
+            "control: the page itself, no gesture",
+            "/pip?v=a:320x180:p&mainpip=1",
+        ),
+        (
+            "evaluateJavaScript in the isolated world",
+            "/pip?v=a:320x180:p",
+        ),
+        (
+            "callAsyncJavaScript in the isolated world (the request)",
+            "/pip?v=a:320x180:p",
+        ),
+    ];
+    for (name, path) in cases {
+        let Some(mut h) = H::new(mtm, port, r) else {
+            return;
+        };
+        h.open(T1, path, false);
+        let ready = h.pip_ready(T1);
+        let (result, want) = if name.starts_with("control") {
+            h.spin(1500);
+            (
+                h.eval(T1, "String(document.body.getAttribute('data-main-pip'))")
+                    .unwrap_or_default(),
+                "NotAllowedError",
+            )
+        } else if name.starts_with("evaluateJavaScript") {
+            let _ = h.eval(
+                T1,
+                "(function () { const v = document.getElementsByTagName('video')[0]; \
+                 v.requestPictureInPicture().then(\
+                   () => document.body.setAttribute('data-iso', 'ok'), \
+                   (e) => document.body.setAttribute('data-iso', e.name)); return 'called'; })()",
+            );
+            h.spin(1500);
+            (
+                h.eval(T1, "String(document.body.getAttribute('data-iso'))")
+                    .unwrap_or_default(),
+                "ok",
+            )
+        } else {
+            (word(&h.pip(T1, false)), "started")
+        };
+        let floating = h.pip_element(T1);
+        let should_float = if want == "NotAllowedError" { "-" } else { "a" };
+        r.check(
+            &format!("gesture question, {name}"),
+            ready && result == want && floating == should_float,
+            format!("page answered {result:?} (wanted {want:?}), floating {floating}"),
+        );
+    }
+}
+
+fn pip_chooses_the_largest_playing_video(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    // (what the fixture holds, the answer, the video that floats). `p` plays, `x` is paused, `d`
+    // plays with disablePictureInPicture, `n` has no source and no frame.
+    let table: [(&str, &str, &str, &str); 13] = [
+        ("one playing", "/pip?v=a:320x180:p", "started", "a"),
+        (
+            "the larger of two",
+            "/pip?v=small:120x80:p,big:320x180:p",
+            "started",
+            "big",
+        ),
+        (
+            "the larger, first in the page",
+            "/pip?v=big:320x180:p,small:120x80:p",
+            "started",
+            "big",
+        ),
+        (
+            "the larger is paused: the smaller",
+            "/pip?v=big:320x180:x,small:120x80:p",
+            "started",
+            "small",
+        ),
+        (
+            "both paused: nothing to float",
+            "/pip?v=a:320x180:x,b:120x80:x",
+            "none",
+            "-",
+        ),
+        ("no video in the page", "/pip", "none", "-"),
+        (
+            "the larger has disablePictureInPicture: the smaller",
+            "/pip?v=big:320x180:d,small:120x80:p",
+            "started",
+            "small",
+        ),
+        (
+            "the larger has no frame yet: the smaller",
+            "/pip?v=big:320x180:n,small:120x80:p",
+            "started",
+            "small",
+        ),
+        (
+            "a tie goes to the first in document order",
+            "/pip?v=first:200x100:p,second:200x100:p",
+            "started",
+            "first",
+        ),
+        (
+            "a tie, the other way round",
+            "/pip?v=second:200x100:p,first:200x100:p",
+            "started",
+            "second",
+        ),
+        (
+            "by area: 200 x 101 beats 200 x 100",
+            "/pip?v=a:200x100:p,b:200x101:p",
+            "started",
+            "b",
+        ),
+        (
+            "by area, not by width: 100 x 300 beats 250 x 100",
+            "/pip?v=wide:250x100:p,tall:100x300:p",
+            "started",
+            "tall",
+        ),
+        (
+            "only a video that may not float",
+            "/pip?v=a:320x180:d",
+            "none",
+            "-",
+        ),
+    ];
+    for (name, path, want_word, want_element) in table {
+        h.open(T1, path, false);
+        let ready = h.pip_ready(T1);
+        let answer = h.pip(T1, false);
+        let element = h.pip_element(T1);
+        r.check(
+            &format!("chooses: {name}"),
+            ready && word(&answer) == want_word && element == want_element,
+            format!("{answer:?}, floating {element} (wanted {want_word}, {want_element})"),
+        );
+        h.spin(150);
+    }
+}
+
+fn pip_second_request_stops_and_only_start_never_stops(
+    mtm: MainThreadMarker,
+    port: u16,
+    r: &mut Report,
+) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    h.open(T1, "/pip?v=a:320x180:p", false);
+    let ready = h.pip_ready(T1);
+    // Start; then `only_start` (what float_on_leave sends) on a page that floats already: nothing is
+    // stopped, whatever the word.
+    let first = h.pip(T1, false);
+    let before = h.pip_element(T1);
+    let only = h.pip(T1, true);
+    h.spin(300);
+    let after = h.pip_element(T1);
+    r.check(
+        "only_start on a page that floats already stops nothing: the video is still the floating one",
+        ready
+            && word(&first) == "started"
+            && before == "a"
+            && word(&only) == "started"
+            && after == "a"
+            && h.pip_changes(T1, false) == 0,
+        format!("{first:?} {before} / {only:?} {after}, leaves {}", h.pip_changes(T1, false)),
+    );
+    // The same page, an ordinary request: it stops.
+    let stopped = h.pip(T1, false);
+    h.spin(300);
+    let gone = h.pip_element(T1);
+    r.check(
+        "control: an ordinary request on it stops it",
+        word(&stopped) == "stopped" && gone == "-",
+        format!("{stopped:?} {gone}"),
+    );
+    // only_start with nothing floating starts one.
+    let replayed = h.pip_replay(T1, "a");
+    let begun = h.pip(T1, true);
+    let element = h.pip_element(T1);
+    r.check(
+        "only_start with nothing floating starts the largest playing video",
+        replayed && word(&begun) == "started" && element == "a",
+        format!("replayed {replayed}, {begun:?} {element}"),
+    );
+    let _ = h.pip(T1, false);
+    h.spin(300);
+    h.seen.clear();
+    let _ = h.pip_replay(T1, "a");
+
+    // A video the page floated by itself (here: the isolated world's own call, which is accepted
+    // without a gesture) has no listener of ours; only_start adopts it (answers `started` and
+    // watches it) so the sleeper can be told, and never stops it.
+    let _ = h.eval(
+        T1,
+        "document.getElementById('a').requestPictureInPicture().then(() => 'ok')",
+    );
+    h.spin(1200);
+    let floating = h.pip_element(T1);
+    let adopted = h.pip(T1, true);
+    let still = h.pip_element(T1);
+    let _ = h.eval(T1, "document.exitPictureInPicture().then(() => 'ok')");
+    h.spin(800);
+    let left = h.pip_changes(T1, false);
+    r.check(
+        "only_start on a video that floats without us: `started`, not stopped, and its leaving is reported",
+        floating == "a" && word(&adopted) == "started" && still == "a" && (1..=2).contains(&left),
+        format!("floating {floating}, {adopted:?}, still {still}, leave events {left}"),
+    );
+}
+
+fn pip_script_leaves_nothing_behind(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    let isolated = "JSON.stringify([Object.getOwnPropertyNames(globalThis).sort().join(','), \
+         document.getElementsByTagName('*').length, document.documentElement.outerHTML.length, \
+         document.styleSheets.length, document.adoptedStyleSheets.length])";
+    let page = "JSON.stringify([Object.getOwnPropertyNames(window).sort().join(','), \
+         document.getElementsByTagName('*').length, document.documentElement.outerHTML.length, \
+         document.styleSheets.length, typeof (window.webkit && window.webkit.messageHandlers && \
+         window.webkit.messageHandlers.emblemPip)])";
+    for (name, path, words) in [
+        ("a page with no video", "/pip", vec!["none"]),
+        (
+            "a page with a video: start, stop",
+            "/pip?v=a:320x180:p",
+            vec!["started", "stopped"],
+        ),
+    ] {
+        h.open(T1, path, false);
+        let ready = h.pip_ready(T1);
+        // The fixture's own timer rewrites nothing in the DOM, so before and after can be compared.
+        let iso_before = h.eval(T1, isolated);
+        let page_before = h.page_eval(T1, page);
+        let mut said = Vec::new();
+        for _ in &words {
+            said.push(word(&h.pip(T1, false)));
+        }
+        h.spin(400);
+        let iso_after = h.eval(T1, isolated);
+        let page_after = h.page_eval(T1, page);
+        r.check(
+            &format!("leaves nothing behind ({name}): no global, element, style or handler, in either world"),
+            ready
+                && said == words
+                && iso_before.is_ok()
+                && iso_before == iso_after
+                && page_before.is_some()
+                && page_before == page_after,
+            format!("said {said:?}; isolated {iso_before:?} / {iso_after:?}; page {page_before:?} / {page_after:?}"),
+        );
+    }
+    // Nothing is installed in a page that is not being asked: a page never asked has no leave
+    // listener to hear from (nothing to report whatever happens in it).
+    h.open(T1, "/pip?v=a:320x180:p", false);
+    let ready = h.pip_ready(T1);
+    h.seen.clear();
+    let _ = h.eval(
+        T1,
+        "document.getElementById('a').requestPictureInPicture().then(() => 'ok')",
+    );
+    h.spin(1000);
+    let _ = h.eval(T1, "document.exitPictureInPicture().then(() => 'ok')");
+    h.spin(600);
+    r.check(
+        "a page nobody asked has no listener: a video that floats and leaves without our request reports nothing",
+        ready && h.pip_changes(T1, false) == 0 && h.pip_changes(T1, true) == 0,
+        format!("{} events seen, none a PipChanged", h.seen.len()),
+    );
+}
+
+fn pip_is_bounded_and_ignores_a_hostile_page(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    // Thousands of <video>s in front of the one that plays: only the first 200 are looked at, so it is
+    // not found (a stated limit), and the page is not walked whole. (A page of 100,000 `<video>`s
+    // cannot be built on this WebKit: creating them is quadratic in WebKit itself, 10,000 take about two
+    // seconds, 30,000 more than twenty, 100,000 did not finish in a minute. That cost is the page's
+    // own; the request is measured once the page is idle, with the largest page that builds.)
+    h.open(
+        T1,
+        "/pip?v=a:320x180:p&blank=10000&where=before&mode=js",
+        false,
+    );
+    let ready = h.pip_ready(T1);
+    let idle = h.settle(T1);
+    let count = h.eval(T1, "String(document.getElementsByTagName('video').length)");
+    let began = Instant::now();
+    let answer = h.pip(T1, false);
+    let took = began.elapsed();
+    r.check(
+        "10,001 videos, the playing one last: the answer is `none` (200 looked at) and comes fast",
+        ready
+            && idle
+            && count.as_deref() == Ok("10001")
+            && word(&answer) == "none"
+            && took < Duration::from_millis(500),
+        format!("{count:?}, {answer:?} in {} ms", took.as_millis()),
+    );
+    // The playing one first, and the rest after it: found at once.
+    h.open(
+        T1,
+        "/pip?v=a:320x180:p&blank=10000&where=after&mode=js",
+        false,
+    );
+    let ready = h.pip_ready(T1);
+    let idle = h.settle(T1);
+    let began = Instant::now();
+    let answer = h.pip(T1, false);
+    let took = began.elapsed();
+    let element = h.pip_element(T1);
+    r.check(
+        "10,001 videos, the playing one first: it floats, and fast",
+        ready
+            && idle
+            && word(&answer) == "started"
+            && element == "a"
+            && took < Duration::from_millis(500),
+        format!("{answer:?}, {element} in {} ms", took.as_millis()),
+    );
+    // The cap is exactly 200: the 200th video (index 199) is looked at, the 201st is not.
+    for (blank, want, what) in [(199, "started", "the 200th"), (200, "none", "the 201st")] {
+        h.open(
+            T1,
+            &format!("/pip?v=a:320x180:p&blank={blank}&where=before"),
+            false,
+        );
+        let ready = h.pip_ready(T1);
+        let answer = h.pip(T1, false);
+        r.check(
+            &format!("the cap is 200 videos: the playing one is {what} in the page"),
+            ready && word(&answer) == want,
+            format!("{answer:?} (wanted {want})"),
+        );
+    }
+
+    // A page whose own scripts lie about everything the choice reads, and about floating itself.
+    h.open(T1, "/pip?v=a:320x180:p&hostile=1", false);
+    let ready = h.pip_ready(T1);
+    let lies = h.page_eval(
+        T1,
+        "JSON.stringify([document.getElementById('a').paused, document.getElementById('a').videoWidth, \
+         document.pictureInPictureElement === document.body])",
+    );
+    let started = h.pip(T1, false);
+    let element = h.pip_element(T1);
+    let page_view = h.page_eval(
+        T1,
+        "String(document.pictureInPictureElement === document.body)",
+    );
+    let stopped = h.pip(T1, false);
+    h.spin(300);
+    let gone = h.pip_element(T1);
+    r.check(
+        "hostile page: the page's own getters and overrides are not what the request sees (it floats the real video, and stops it with the real call)",
+        ready
+            && lies.as_deref() == Some("[true,0,true]")
+            && word(&started) == "started"
+            && element == "a"
+            && page_view.as_deref() == Some("true")
+            && word(&stopped) == "stopped"
+            && gone == "-",
+        format!("the page says {lies:?}; {started:?}, {element}; page sees {page_view:?}; {stopped:?}, {gone}"),
+    );
+    // And the other lie: paused videos that claim to be playing, with frames and sizes, are not chosen.
+    h.open(T1, "/pip?v=a:320x180:x,b:120x80:x&hostile=1", false);
+    let ready = h.pip_ready(T1);
+    let claims = h.page_eval(
+        T1,
+        "JSON.stringify([document.getElementById('a').paused, document.getElementById('a').videoWidth])",
+    );
+    let answer = h.pip(T1, false);
+    r.check(
+        "hostile page: paused videos that say they play are not chosen",
+        ready && claims.as_deref() == Some("[false,999]") && word(&answer) == "none",
+        format!("the page says {claims:?}, {answer:?}"),
+    );
+}
+
+fn page_cannot_post_to_pip_handler(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    h.open(T1, "/pip?probe=1", false);
+    let posted = h.eval(T1, "String(document.body.getAttribute('data-posted'))");
+    let handlers = h.eval(T1, "String(document.body.getAttribute('data-handlers'))");
+    h.spin(500);
+    r.check(
+        "the page's own scripts cannot see the handler, and a post throws: no event",
+        posted.as_deref() == Ok("threw")
+            && handlers.as_ref().is_ok_and(|s| s == "undefined")
+            && h.pip_changes(T1, false) == 0
+            && h.pip_changes(T1, true) == 0,
+        format!("posted {posted:?}, handler {handlers:?}, seen {:?}", h.seen),
+    );
+    // Control: from the isolated world the same post goes through.
+    let sent = h.eval(
+        T1,
+        "window.webkit.messageHandlers.emblemPip.postMessage({pip: false}); 'sent'",
+    );
+    let ev = h.wait(2000, |e| matches!(e, WebEvent::PipChanged { .. }));
+    r.check(
+        "control: the isolated world's post arrives as a PipChanged for that tab",
+        sent.as_deref() == Ok("sent")
+            && ev
+                == Some(WebEvent::PipChanged {
+                    tab: T1,
+                    active: false,
+                }),
+        format!("{sent:?} {ev:?}"),
+    );
+}
+
+fn pip_handler_checks_shape(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    h.open(T1, "/pip", false);
+    let post = |h: &mut H, body: &str| {
+        h.eval(
+            T1,
+            &format!("window.webkit.messageHandlers.emblemPip.postMessage({body}); 'sent'"),
+        )
+    };
+    // Everything that is not a boolean in a small dictionary: never an event, never a crash.
+    let bad = [
+        "{pip: 2}",
+        "{pip: -1}",
+        "{pip: 0.5}",
+        "{pip: 'false'}",
+        "{pip: '\\uD83D'}",
+        "{pip: '\\uDE00x'}",
+        "{pip: 'x'.repeat(1000000)}",
+        "{pip: null}",
+        "{pip: [true]}",
+        "{pip: {pip: true}}",
+        "{other: true}",
+        "{}",
+        "'pip'",
+        "5",
+        "true",
+        "[true]",
+        "[{pip: true}]",
+        "null",
+        "{pip: true, a: 1, b: 2, c: 3, d: 4}",
+        "Object.fromEntries(Array.from({length: 1000}, (_, i) => ['k' + i, true]))",
+    ];
+    let mut all_sent = true;
+    for body in bad {
+        let sent = post(&mut h, body);
+        all_sent &= sent.as_deref() == Ok("sent");
+    }
+    h.spin(600);
+    let stray = h.count(|e| matches!(e, WebEvent::PipChanged { .. }));
+    r.check(
+        "twenty shapes that are not {pip: boolean}: all posted, none becomes an event, none crashes",
+        all_sent && stray == 0,
+        format!("sent all {all_sent}, events {stray}"),
+    );
+    // The shapes that are, at and under the size cap.
+    for (body, want) in [
+        ("{pip: false}", false),
+        ("{pip: true}", true),
+        ("{pip: 1}", true),
+        ("{pip: 0}", false),
+        ("{pip: true, a: 1, b: 2, c: 3}", true),
+    ] {
+        h.seen.clear();
+        let sent = post(&mut h, body);
+        let ev = h.wait(2000, |e| matches!(e, WebEvent::PipChanged { .. }));
+        r.check(
+            &format!("{body} is taken"),
+            sent.as_deref() == Ok("sent")
+                && ev
+                    == Some(WebEvent::PipChanged {
+                        tab: T1,
+                        active: want,
+                    }),
+            format!("{ev:?}"),
+        );
+    }
+}
+
+fn pip_is_allowed_on_normal_views_only(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    h.open(T1, "/popup", false);
+    r.check(
+        "a normal view's preferences allow picture in picture",
+        h.engine.picture_in_picture_allowed(T1) == Some(true),
+        format!("{:?}", h.engine.picture_in_picture_allowed(T1)),
+    );
+    // A window the page opens is a normal view too: its preferences come from its opener's.
+    let clicked = h.click(T1, 200.0, 500.0, NSEventModifierFlags::empty());
+    let surface = h
+        .opened(5000)
+        .as_ref()
+        .and_then(|e| match e {
+            WebEvent::Opened { surface, .. } => *surface,
+            _ => None,
+        })
+        .unwrap_or(SurfaceId(0));
+    let adopted = h.apply(Effect::AdoptView { tab: T2, surface });
+    r.check(
+        "a window a page opened allows it as well",
+        clicked && adopted.is_ok() && h.engine.picture_in_picture_allowed(T2) == Some(true),
+        format!("{adopted:?}, {:?}", h.engine.picture_in_picture_allowed(T2)),
+    );
+    // A reading view has no video and a page with JavaScript off: it is not enabled, and the
+    // request is refused for it (and for a tab with no view at all).
+    let reader = open_reader(
+        &mut h,
+        T3,
+        "<html><body><p>article</p><video id=\"v\"></video></body></html>",
+    );
+    let refused = h.apply(Effect::PictureInPicture {
+        tab: T3,
+        only_start: false,
+        reply: ReplyId(900),
+    });
+    let none = h.apply(Effect::PictureInPicture {
+        tab: TabId(9),
+        only_start: false,
+        reply: ReplyId(901),
+    });
+    r.check(
+        "a reading view is not enabled, and a request for it (or for a tab with no view) is refused",
+        reader.is_some()
+            && h.engine.picture_in_picture_allowed(T3) != Some(true)
+            && refused.is_err()
+            && none.is_err()
+            && h.engine.picture_in_picture_allowed(TabId(9)).is_none(),
+        format!(
+            "{:?}, {refused:?}, {none:?}",
+            h.engine.picture_in_picture_allowed(T3)
+        ),
+    );
+}
+
+fn pip_starts_for_a_tab_that_was_just_left(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    // What `float_on_leave` asks of the web engine after a tab switch: the tab that was left (its
+    // view hidden by the window, in the background) is asked to START. The request reaches the page
+    // either just before or just after the window hides the view; both float.
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    for (name, hide_first) in [("asked, then hidden", false), ("hidden, then asked", true)] {
+        h.open(T1, "/pip?v=a:320x180:p", false);
+        let ready = h.pip_ready(T1);
+        let Some(web) = h.web(T1) else {
+            return;
+        };
+        let answer = if hide_first {
+            web.setHidden(true);
+            h.spin(100);
+            h.pip(T1, true)
+        } else {
+            h.next_reply += 1;
+            let reply = ReplyId(h.next_reply);
+            let sent = h.apply(Effect::PictureInPicture {
+                tab: T1,
+                only_start: true,
+                reply,
+            });
+            web.setHidden(true);
+            match (
+                sent,
+                h.wait(
+                    8000,
+                    |e| matches!(e, WebEvent::PipResult { reply: r, .. } if *r == reply),
+                ),
+            ) {
+                (Ok(_), Some(WebEvent::PipResult { answer, .. })) => Ok(answer),
+                _ => Err("no PipResult in 8 s".to_owned()),
+            }
+        };
+        let element = h.pip_element(T1);
+        let hidden = web.isHiddenOrHasHiddenAncestor();
+        r.check(
+            &format!("a tab that was just left floats its video ({name})"),
+            ready && word(&answer) == "started" && element == "a" && hidden,
+            format!("{answer:?}, floating {element}, view hidden {hidden}"),
+        );
+        // It keeps floating while its view stays hidden, and it keeps playing.
+        h.spin(500);
+        let playing = h.eval(T1, "String(!document.getElementById('a').paused)");
+        let still = h.pip_element(T1);
+        r.check(
+            &format!("it goes on floating and playing with the view hidden ({name})"),
+            still == "a" && playing.as_deref() == Ok("true"),
+            format!("{still}, playing {playing:?}"),
         );
     }
 }

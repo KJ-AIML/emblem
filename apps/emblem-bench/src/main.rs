@@ -66,6 +66,7 @@ history.clearForTest
 settings.setForTest
 reader.toggleForTest
 curtain.hideForTest
+pip.toggleForTest
 tabs.pressureForTest
 window.probe
 window.resizeForTest

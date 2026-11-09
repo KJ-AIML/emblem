@@ -25,6 +25,16 @@
 //!   (measured: WindowServer test `hidden_beats_the_pages_own_important`). Without the three
 //!   selectors nothing is hidden by sheet and the Curtain says so (`curtain::Sheets`), and the
 //!   picker still runs.
+//! - `-[WKPreferences _setAllowsPictureInPictureMediaPlayback:]`: lets a view's pages use picture in
+//!   picture (`Effect::PictureInPicture`, ⇧⌘P and `float_on_leave`). **Which class has it was
+//!   asked of the runtime, not guessed:** on macOS 27.2 `WKPreferences` answers
+//!   `_setAllowsPictureInPictureMediaPlayback:` (and its getter
+//!   `_allowsPictureInPictureMediaPlayback`) and `WKWebViewConfiguration` does not (measured with
+//!   `respondsToSelector:` and `class_copyMethodList` on live instances; `WKWebView` itself has
+//!   only `_canTogglePictureInPicture`, `_isPictureInPictureActive` and `_togglePictureInPicture`,
+//!   which Emblem does not use). It is set once on the preferences of each normal view's
+//!   configuration when the view is made (`WkEngine::make_view`), never for a reading view, and never when
+//!   the selector is missing: then `Capabilities::pip` is false and `pip.toggle` says so.
 //! - `-[WKNavigationDelegate _webView:navigation:didSameDocumentNavigation:]`: not a call but a
 //!   private delegate method WebKit calls when it has one (`delegates.rs`). A same-document
 //!   navigation (a fragment, `pushState`) gets no `didFinishNavigation:`, so this is how a
@@ -37,7 +47,7 @@ use objc2::rc::{Allocated, Retained};
 use objc2::runtime::{AnyClass, AnyObject, Bool, NSObjectProtocol};
 use objc2::{ClassType, msg_send, sel};
 use objc2_foundation::{NSArray, NSString};
-use objc2_web_kit::{WKContentWorld, WKUserContentController, WKWebView};
+use objc2_web_kit::{WKContentWorld, WKPreferences, WKUserContentController, WKWebView};
 
 /// The content-process pid SPI's selector name.
 pub const CONTENT_PID: &str = "_webProcessIdentifier";
@@ -79,6 +89,39 @@ pub(crate) fn kill_content(web: &WKWebView) -> bool {
 pub(crate) fn has_interaction_state() -> bool {
     WKWebView::class().responds_to(sel!(interactionState))
         && WKWebView::class().responds_to(sel!(setInteractionState:))
+}
+
+/// Does this WebKit's `WKPreferences` have the picture-in-picture SPI (`allow_picture_in_picture`)?
+/// Asked of the class, so it is known before any view is made (`Capabilities::pip`).
+pub(crate) fn has_picture_in_picture() -> bool {
+    WKPreferences::class().responds_to(sel!(_setAllowsPictureInPictureMediaPlayback:))
+}
+
+/// Lets pages of the views made with `prefs` use picture in picture:
+/// `-[WKPreferences _setAllowsPictureInPictureMediaPlayback:]` with YES. `false` when this WebKit
+/// lacks the selector (nothing is called).
+pub(crate) fn allow_picture_in_picture(prefs: &WKPreferences) -> bool {
+    if !prefs.respondsToSelector(sel!(_setAllowsPictureInPictureMediaPlayback:)) {
+        return false;
+    }
+    // SAFETY: the object answers the selector (checked just above); it takes one `BOOL` and returns
+    // nothing, on the main thread like every WebKit call here.
+    unsafe {
+        let () = msg_send![prefs, _setAllowsPictureInPictureMediaPlayback: Bool::YES];
+    }
+    true
+}
+
+/// Does `prefs` allow picture in picture now (`_allowsPictureInPictureMediaPlayback`)? `None` when
+/// this WebKit has no such getter. For tests and diagnostics.
+pub(crate) fn picture_in_picture_allowed(prefs: &WKPreferences) -> Option<bool> {
+    if !prefs.respondsToSelector(sel!(_allowsPictureInPictureMediaPlayback)) {
+        return None;
+    }
+    // SAFETY: the object answers the selector (checked just above); it takes no argument and
+    // returns a `BOOL`, on the main thread.
+    let allowed: Bool = unsafe { msg_send![prefs, _allowsPictureInPictureMediaPlayback] };
+    Some(allowed.as_bool())
 }
 
 /// Does this WebKit have the user style sheet SPI (`add_user_style_sheet`)?

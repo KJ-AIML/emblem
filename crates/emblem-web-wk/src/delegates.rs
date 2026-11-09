@@ -162,6 +162,7 @@ pub(crate) fn retarget(e: WebEvent, tab: TabId) -> WebEvent {
             path,
         },
         WebEvent::CloseRequested { .. } => WebEvent::CloseRequested { tab },
+        WebEvent::PipChanged { active, .. } => WebEvent::PipChanged { tab, active },
         other => other,
     }
 }
@@ -1311,6 +1312,14 @@ impl Delegate {
             Err(None) => return,
         };
         self.send(event);
+    }
+
+    /// The video this view's page floated left picture in picture (`pip::read_message`): the
+    /// event for the engine. A view that is not a tab's (a pending window) floats nothing.
+    pub(crate) fn pip_changed(&self, active: bool) {
+        if let Some(tab) = self.tab() {
+            self.send(WebEvent::PipChanged { tab, active });
+        }
     }
 
     /// The pending view became `tab`'s: what it held goes out under `tab`, in order.

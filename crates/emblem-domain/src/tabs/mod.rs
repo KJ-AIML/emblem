@@ -149,6 +149,15 @@ pub struct Tab {
     /// does not keep it, and a new, restored or reopened tab starts at 0.
     #[serde(default)]
     pub navs: u32,
+    /// The tab's page floats a video in a small window of its own (picture in picture, started by
+    /// ⇧⌘P or by `float_on_leave`; `Event::PipChanged`). The sleeper never puts such a tab to
+    /// sleep (R1: that would destroy its view, and the floating video with it). Only what Emblem
+    /// started is known: a video the page floated by its own controls is not. Cleared when the
+    /// page navigates, the view goes (sleep, crash) and when the floating window closes. Runtime
+    /// only (R4 holds trivially): the session does not keep it, and a new, restored or reopened
+    /// tab starts with it clear.
+    #[serde(default)]
+    pub pip: bool,
 }
 
 impl Tab {
@@ -173,6 +182,7 @@ impl Tab {
             opener: None,
             dialogs: Vec::new(),
             navs: 0,
+            pip: false,
         }
     }
 
