@@ -214,7 +214,12 @@ fn hosts(field: &FieldMeta, value: &Value) -> Result<Value, CmdError> {
     }
     let mut set = std::collections::BTreeSet::new();
     for entry in list {
-        let text = entry.as_str().unwrap_or_default();
+        let Some(text) = entry.as_str() else {
+            let shown: String = entry.to_string().chars().take(30).collect();
+            return Err(CmdError::bad_params(format!(
+                "each site must be text, not `{shown}`"
+            )));
+        };
         let host = plain_host(text)
             .and_then(|host| site_for(field, host))
             .ok_or_else(|| {

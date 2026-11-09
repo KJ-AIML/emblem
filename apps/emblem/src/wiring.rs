@@ -102,8 +102,9 @@ impl RecordKind {
 ///
 /// A kind in `read_only` (its load at launch failed with a store error, so what is on disk was
 /// not read and may well be good) is never written this run: each such record is dropped, and
-/// the first one of each kind is logged and signalled (`take_withheld`: the browser says so in the
-/// notice bar, once per kind per run). Without this, the blank tab the app opens in place of an
+/// the first one of each kind is logged and, unless the launch notice already said so for that kind
+/// (`announce`), signalled (`take_withheld`: the browser says so in the notice bar, once per kind
+/// per run). Without this, the blank tab the app opens in place of an
 /// unreadable session would overwrite the stored session within a second (I2).
 pub struct AppHost {
     writer: Option<WriterHandle>,
@@ -113,6 +114,10 @@ pub struct AppHost {
     /// The kinds that were told for the first time since `take_withheld`: the signal the browser
     /// turns into a notice.
     withheld: Vec<RecordKind>,
+    /// Every kind a record was dropped for since `take_dropped`.
+    dropped: BTreeSet<RecordKind>,
+    /// The kinds the launch notice already said are not saved (`announce`): not signalled.
+    announced: BTreeSet<RecordKind>,
     /// The answers, oldest first, at most `MAX_REPLIES`.
     replies: VecDeque<(ReplyId, Result<Value, EngineError>)>,
     pid_file: Option<PathBuf>,
@@ -131,6 +136,8 @@ impl AppHost {
             read_only,
             told: BTreeSet::new(),
             withheld: Vec::new(),
+            dropped: BTreeSet::new(),
+            announced: BTreeSet::new(),
             replies: VecDeque::new(),
             pid_file,
             notify: None,
@@ -147,6 +154,20 @@ impl AppHost {
     /// they change is not being saved (`notice::withheld`).
     pub fn take_withheld(&mut self) -> Vec<RecordKind> {
         std::mem::take(&mut self.withheld)
+    }
+
+    /// Counts `kinds` as told: the launch notice already said their changes are not saved, so a
+    /// dropped record of one is no news (`take_withheld` never gives it). Call it before the first
+    /// command runs.
+    pub fn announce(&mut self, kinds: &BTreeSet<RecordKind>) {
+        self.announced.extend(kinds.iter().copied());
+    }
+
+    /// Every kind a record was dropped for since the last call, in order, taken out. Unlike
+    /// `take_withheld` it names a kind each time one is dropped again: the browser reads it after
+    /// a command the window ran, so a "Bookmarked" is not said over a write that was lost.
+    pub fn take_dropped(&mut self) -> Vec<RecordKind> {
+        std::mem::take(&mut self.dropped).into_iter().collect()
     }
 
     /// The reply for `id`, taken out of the map.
@@ -178,8 +199,11 @@ impl Host for AppHost {
         if let Some(kind) = RecordKind::of(p.get())
             && self.read_only.contains(&kind)
         {
+            self.dropped.insert(kind);
             if self.told.insert(kind) {
-                self.withheld.push(kind);
+                if !self.announced.contains(&kind) {
+                    self.withheld.push(kind);
+                }
                 log(&format!(
                     "{0}: not saved this run (the stored {0} could not be read at launch and is \
                      kept as it was)",
@@ -954,59 +978,250 @@ mod tests {
         assert_eq!(end.links().count(), 2);
     }
 
-    /// The record `event` gives, as the engine hands it to the host.
-    fn record_of(event: &emblem_domain::Event) -> Persisted<Record> {
-        Persisted::from_event(event, &emblem_domain::BrowserState::default()).unwrap()
+    /// The record `event` gives for `state`, as the engine hands it to the host: a settings record
+    /// holds the state's settings, a session record its strip.
+    fn record_of(
+        event: &emblem_domain::Event,
+        state: &emblem_domain::BrowserState,
+    ) -> Persisted<Record> {
+        Persisted::from_event(event, state).unwrap()
+    }
+
+    /// A settings record with a value that is not the default, so a test can tell it was written.
+    fn changed_settings() -> Persisted<Record> {
+        let state = emblem_domain::BrowserState {
+            settings: Settings {
+                tabs_position: emblem_blueprint::TabsPosition::Left,
+                ..Settings::default()
+            },
+            ..emblem_domain::BrowserState::default()
+        };
+        record_of(
+            &emblem_domain::Event::SettingsChanged(state.settings.clone()),
+            &state,
+        )
+    }
+
+    fn bookmarks_record() -> Persisted<Record> {
+        let state = emblem_domain::BrowserState::default();
+        record_of(
+            &emblem_domain::Event::BookmarksChanged(Box::new(BookmarkTree::new())),
+            &state,
+        )
+    }
+
+    fn session_record() -> Persisted<Record> {
+        let state = emblem_domain::BrowserState::default();
+        let tab = emblem_domain::Tab::new(emblem_primitives::TabId(1), Millis(0));
+        record_of(&emblem_domain::Event::TabOpened(tab), &state)
+    }
+
+    fn host_over(dir: &Path, read_only: &[RecordKind]) -> AppHost {
+        let store = Store::open(dir).unwrap();
+        AppHost::new(
+            spawn_writer(store),
+            None,
+            read_only.iter().copied().collect(),
+        )
     }
 
     #[test]
     fn a_withheld_record_is_signalled_once_per_kind() {
-        use emblem_domain::Event;
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
-        let read_only = BTreeSet::from([RecordKind::Settings, RecordKind::Bookmarks]);
-        let mut host = AppHost::new(spawn_writer(store), None, read_only);
+        let mut host = host_over(dir.path(), &[RecordKind::Settings, RecordKind::Bookmarks]);
         // Nothing was dropped yet: nothing to tell.
         assert!(host.take_withheld().is_empty());
 
-        let settings = || record_of(&Event::SettingsChanged(Settings::default()));
-        let bookmarks = || record_of(&Event::BookmarksChanged(Box::new(BookmarkTree::new())));
-        host.persist(settings());
+        host.persist(changed_settings());
         // The first dropped record of a kind is signalled; more of the same kind are not.
         assert_eq!(host.take_withheld(), [RecordKind::Settings]);
-        host.persist(settings());
-        host.persist(settings());
+        host.persist(changed_settings());
+        host.persist(changed_settings());
         assert!(
             host.take_withheld().is_empty(),
             "a kind is told once per run"
         );
-        // Another kind is told when its first record is dropped, and several at once come
-        // together, in order.
-        host.persist(bookmarks());
-        host.persist(settings());
+        // Another kind is told when its first record is dropped.
+        host.persist(bookmarks_record());
+        host.persist(changed_settings());
         assert_eq!(host.take_withheld(), [RecordKind::Bookmarks]);
         assert!(host.take_withheld().is_empty(), "taking empties the signal");
         host.shutdown();
     }
 
     #[test]
-    fn a_kind_that_can_be_written_gives_no_signal() {
-        use emblem_domain::Event;
+    fn two_kinds_dropped_between_two_looks_come_in_the_order_they_were_first_dropped() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
-        // Only the bookmarks are read-only: the settings are written and say nothing.
-        let mut host = AppHost::new(
-            spawn_writer(store),
-            None,
-            BTreeSet::from([RecordKind::Bookmarks]),
+        let mut host = host_over(
+            dir.path(),
+            &[
+                RecordKind::Session,
+                RecordKind::Settings,
+                RecordKind::Bookmarks,
+            ],
         );
-        host.persist(record_of(&Event::SettingsChanged(Settings::default())));
+        host.persist(bookmarks_record());
+        host.persist(changed_settings());
+        host.persist(bookmarks_record());
+        host.persist(session_record());
+        assert_eq!(
+            host.take_withheld(),
+            [
+                RecordKind::Bookmarks,
+                RecordKind::Settings,
+                RecordKind::Session
+            ]
+        );
         assert!(host.take_withheld().is_empty());
+        host.shutdown();
+    }
+
+    #[test]
+    fn a_kind_that_can_be_written_gives_no_signal() {
+        let dir = tempfile::tempdir().unwrap();
+        // Only the bookmarks are read-only: the settings are written, and say nothing.
+        let mut host = host_over(dir.path(), &[RecordKind::Bookmarks]);
+        host.persist(changed_settings());
+        assert!(host.take_withheld().is_empty());
+        assert!(host.take_dropped().is_empty());
         assert!(host.told.is_empty());
         host.shutdown();
+        // The write really happened: the value that is not the default reads back.
         let store = Store::open(dir.path()).unwrap();
         let clock = emblem_testkit::FakeClock::new(0);
-        assert_eq!(store.load_settings(&clock).unwrap(), Settings::default());
+        let read = store.load_settings(&clock).unwrap();
+        assert_ne!(read, Settings::default());
+        assert_eq!(read.tabs_position, emblem_blueprint::TabsPosition::Left);
+    }
+
+    #[test]
+    fn an_announced_kind_is_dropped_and_logged_but_not_signalled() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = host_over(dir.path(), &[RecordKind::Session, RecordKind::Bookmarks]);
+        host.announce(&BTreeSet::from([RecordKind::Session]));
+        host.persist(session_record());
+        host.persist(bookmarks_record());
+        // The launch notice said the tabs are not saved: no news. The bookmarks were not said.
+        assert_eq!(host.take_withheld(), [RecordKind::Bookmarks]);
+        // Both were dropped, and both are on record for the call that dropped them.
+        assert_eq!(
+            host.take_dropped(),
+            [RecordKind::Session, RecordKind::Bookmarks]
+        );
+        assert!(host.take_dropped().is_empty(), "taking empties it");
+        assert_eq!(
+            host.told,
+            BTreeSet::from([RecordKind::Session, RecordKind::Bookmarks]),
+            "the first drop of each kind is still logged"
+        );
+        // A kind is named by `take_dropped` each time it is dropped again.
+        host.persist(session_record());
+        host.persist(session_record());
+        assert_eq!(host.take_dropped(), [RecordKind::Session]);
+        assert!(host.take_withheld().is_empty());
+        host.shutdown();
+    }
+
+    #[test]
+    fn session_read_only_at_launch_keeps_the_launch_notice() {
+        use crate::ui::notice::{self, Board, Down};
+        use emblem_domain::BrowserState;
+        use emblem_engine::{Call, Engine, Registry, cmds};
+        use emblem_testkit::{FakeClock, FakeWeb};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(FakeClock::new(0));
+        // A first run leaves a session and settings behind; the second cannot read them.
+        launch(dir.path(), false, "https://first.example/", 1);
+        let store = Store::open(dir.path()).unwrap();
+        let loaded = load_parts(&FailingReads(&store), clock.as_ref());
+        assert_eq!(
+            loaded.read_only,
+            BTreeSet::from([RecordKind::Session, RecordKind::Settings])
+        );
+
+        // `main.rs`, in its order: the launch notice goes up, the host is told what it said, and
+        // then the first commands run.
+        let launch_notice = notice::startup(&loaded.read_only, loaded.bookmarks_outcome).unwrap();
+        let mut host = AppHost::new(spawn_writer(store), None, loaded.read_only.clone());
+        host.announce(&notice::announced(&loaded.read_only));
+        let mut board = Board::default();
+        let launch_serial = board.show(launch_notice.clone());
+
+        let state = BrowserState {
+            settings: loaded.settings.clone(),
+            ..BrowserState::default()
+        };
+        let mut engine = Engine::new(Registry::build(cmds::all()).unwrap(), state, clock);
+        let mut web = FakeWeb::new();
+        // What `Browser::settle` does with the host after every call.
+        let settle = |host: &mut AppHost, board: &mut Board| {
+            let went_up = board.after_call(&host.take_withheld());
+            host.take_dropped();
+            went_up
+        };
+        let mut run = |id: &str, params: serde_json::Value, call: Call, host: &mut AppHost| {
+            engine.execute(id, params, call, &mut web, host).unwrap();
+            settle(host, &mut board)
+        };
+        let none = serde_json::json!({});
+        assert_eq!(
+            run("shield.install", none.clone(), Call::internal(), &mut host),
+            None
+        );
+        // `session.restore` opens the restored tabs: each is a session record, dropped.
+        let restore = restore_params(loaded.session.as_ref());
+        assert_eq!(
+            run("session.restore", restore, Call::internal(), &mut host),
+            None
+        );
+        // And the person's first actions: a tab, and a settings change, both dropped too.
+        let open = serde_json::json!({ "url": "https://second.example/" });
+        assert_eq!(run("tab.new", open, Call::ui(), &mut host), None);
+        assert_eq!(
+            run("window.toggleTabsPosition", none, Call::ui(), &mut host),
+            None
+        );
+
+        // The records were dropped, the launch notice is what is on screen, and nothing waits.
+        assert!(!host.told.is_empty());
+        assert_eq!(board.showing(), Some(&launch_notice));
+        assert!(board.waiting().is_none());
+        assert_eq!(board.serial(), launch_serial, "no notice went up after it");
+        assert!(
+            launch_notice
+                .text
+                .contains("Changes this session won't be saved")
+        );
+
+        // A kind the launch notice did NOT cover still produces a notice. With the launch notice
+        // showing it waits (it never replaces it) ...
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut partial = host_over(dir2.path(), &[RecordKind::Session, RecordKind::Bookmarks]);
+        partial.announce(&BTreeSet::from([RecordKind::Session]));
+        partial.persist(session_record());
+        partial.persist(bookmarks_record());
+        assert_eq!(board.after_call(&partial.take_withheld()), None);
+        assert_eq!(board.showing(), Some(&launch_notice));
+        assert_eq!(
+            board.waiting().map(|n| n.text.as_str()),
+            Some("Changes to your bookmarks aren't being saved this session.")
+        );
+        // ... and goes up when the launch notice is down.
+        assert_eq!(board.take_down(Some(launch_serial)), Down::Next);
+        assert_eq!(
+            board.showing().map(|n| n.text.as_str()),
+            Some("Changes to your bookmarks aren't being saved this session.")
+        );
+        assert!(board.waiting().is_none());
+        // With a free bar it goes up at once.
+        let mut free = Board::default();
+        partial.persist(bookmarks_record());
+        let served = free.after_call(&[RecordKind::Bookmarks]);
+        assert_eq!(served, Some(free.serial()));
+        partial.shutdown();
+        host.shutdown();
     }
 
     #[test]

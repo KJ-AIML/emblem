@@ -6589,6 +6589,15 @@ fn settings_set_validates_kind() -> Res<()> {
         ("keep_awake_hosts", json!(["https://a.example"]), BadParams),
         ("shield_paused_hosts", json!([null]), BadParams),
         ("popup_sites", json!({ "a.example": true }), BadParams),
+        // A pop-up site is a plain host name too: no wildcard, no scheme or path, no IPv6
+        // literal, no raw Unicode (the punycode form is the name).
+        ("popup_sites", json!(["*"]), BadParams),
+        ("popup_sites", json!(["*.example.com"]), BadParams),
+        ("popup_sites", json!(["https://a.example/"]), BadParams),
+        ("popup_sites", json!(["a.example/x"]), BadParams),
+        ("popup_sites", json!(["[::1]"]), BadParams),
+        ("popup_sites", json!(["b\u{fc}cher.de"]), BadParams),
+        ("popup_sites", json!([""]), BadParams),
         // Keys that are no setting: a typo, the container, a flag without its prefix, a flag that
         // does not exist, an empty key.
         ("nope", json!(true), BadParams),
@@ -6641,6 +6650,33 @@ fn settings_set_validates_kind() -> Res<()> {
         };
         // The record is the whole new settings (the persistence the other commands use).
         assert_eq!(*saved, w.state().settings, "{key}");
+    }
+    // An entry that is not text says so, in words, and not with an empty quote.
+    for entry in [json!(1), json!(null), json!(true), json!(["a.example"])] {
+        let e = set(&mut w, "keep_awake_hosts", json!([entry])).unwrap_err();
+        assert_eq!(e.code, BadParams, "{entry}");
+        assert!(e.message.contains("must be text"), "{entry}: {}", e.message);
+        assert!(!e.message.contains("``"), "{entry}: {}", e.message);
+    }
+    // What the pop-up list takes, pinned. A host is its registrable domain: a subdomain is the
+    // site it belongs to, a name under a private suffix (`github.io`) is its own site, and an IP
+    // address or `localhost` is itself. A bare suffix is taken as it is: it names no site a page
+    // is on, so it never matches anything (a known gap, not a refusal).
+    for (typed, stored) in [
+        ("WWW.Example.COM.", "example.com"),
+        ("shop.bbc.co.uk", "bbc.co.uk"),
+        ("com", "com"),
+        ("co.uk", "co.uk"),
+        ("github.io", "github.io"),
+        ("Alice.GitHub.io", "alice.github.io"),
+        ("www.alice.github.io", "alice.github.io"),
+        ("192.168.0.1", "192.168.0.1"),
+        ("localhost", "localhost"),
+        ("xn--bcher-kva.de", "xn--bcher-kva.de"),
+        ("www.xn--bcher-kva.de", "xn--bcher-kva.de"),
+    ] {
+        set(&mut w, "popup_sites", json!([typed]))?;
+        assert_eq!(setting_at(&w, "popup_sites")?, json!([stored]), "{typed}");
     }
     // The bounds themselves are in.
     set(&mut w, "sleep_after_ms", json!(86_400_000_u64))?;

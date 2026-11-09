@@ -174,6 +174,107 @@ fn kind_word(kind: RecordKind) -> &'static str {
     }
 }
 
+/// The notice bar's state: the notice showing, and one that waits for the bar. Pure, so what the
+/// bar does when two notices come in one turn is unit tested; `Browser` holds one and starts a
+/// timer for each notice that goes up (`Browser::show_notice`).
+///
+/// A notice a person's own action brings (`show`) takes the bar. One that only repeats, less
+/// precisely, what is already said (`offer`, the "changes aren't being saved" notice) never takes
+/// it from a notice that is showing: it waits and goes up when that one is down.
+#[derive(Debug, Default)]
+pub struct Board {
+    showing: Option<Notice>,
+    waiting: Option<Notice>,
+    /// Which notice is showing, so a timer that fires late takes down nothing newer.
+    serial: u64,
+}
+
+/// What `Board::take_down` did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Down {
+    /// There was nothing to take down (no notice, or a timer that is out of date).
+    Nothing,
+    /// The notice is gone and the bar is free.
+    Cleared,
+    /// The notice is gone and the one that waited is up (`Board::serial` is its serial).
+    Next,
+}
+
+impl Board {
+    pub fn showing(&self) -> Option<&Notice> {
+        self.showing.as_ref()
+    }
+
+    /// The notice that waits for the bar (tests look at it; the browser only needs it to go up).
+    #[cfg(test)]
+    pub fn waiting(&self) -> Option<&Notice> {
+        self.waiting.as_ref()
+    }
+
+    pub fn serial(&self) -> u64 {
+        self.serial
+    }
+
+    /// Puts `notice` up in place of any showing one (a waiting one stays waiting). The new
+    /// notice's serial.
+    pub fn show(&mut self, notice: Notice) -> u64 {
+        self.serial = self.serial.wrapping_add(1);
+        self.showing = Some(notice);
+        self.serial
+    }
+
+    /// `notice` goes up if the bar is free, and waits if it is not. `Some(serial)` when it went
+    /// up now. A newer waiting notice takes the place of an older one.
+    pub fn offer(&mut self, notice: Notice) -> Option<u64> {
+        if self.showing.is_some() {
+            self.waiting = Some(notice);
+            return None;
+        }
+        Some(self.show(notice))
+    }
+
+    /// The notice `serial` is over (its time ran out; `None` is the person's **×**, whatever
+    /// shows). The one that waited, if any, goes up.
+    pub fn take_down(&mut self, serial: Option<u64>) -> Down {
+        if serial.is_some_and(|s| s != self.serial) || self.showing.take().is_none() {
+            return Down::Nothing;
+        }
+        match self.waiting.take() {
+            Some(next) => {
+                self.show(next);
+                Down::Next
+            }
+            None => Down::Cleared,
+        }
+    }
+
+    /// What a call that dropped records for the first time says (`withheld`): offered, so it
+    /// never replaces a notice that is showing. `Some(serial)` when it went up now.
+    pub fn after_call(&mut self, first: &[RecordKind]) -> Option<u64> {
+        withheld(first).and_then(|notice| self.offer(notice))
+    }
+
+    /// What a command the window ran says: its own notice, `own`, takes the bar. Except a success
+    /// ("Bookmarked") for a call that dropped records (`dropped`, every kind it dropped): that
+    /// change was not kept, so it is not said. A free bar says that instead; one that is showing
+    /// something keeps it. `Some(serial)` when a notice went up.
+    pub fn after_ui(&mut self, own: Option<Notice>, dropped: &[RecordKind]) -> Option<u64> {
+        let own = own?;
+        if own.kind == NoticeKind::Info && !dropped.is_empty() {
+            let why = withheld(dropped)?;
+            return self.showing.is_none().then(|| self.show(why));
+        }
+        Some(self.show(own))
+    }
+}
+
+/// Which kinds of saved record the launch notice (`startup`) already says will not be saved: every
+/// read-only kind. The host counts them as told, so the notice for a dropped record
+/// (`withheld`) is for a kind the launch notice did not cover.
+pub fn announced(read_only: &BTreeSet<RecordKind>) -> BTreeSet<RecordKind> {
+    read_only.clone()
+}
+
 /// "tabs", "tabs and settings", "tabs, settings and bookmarks".
 fn list(words: &[&str]) -> String {
     match words {
@@ -308,6 +409,128 @@ mod tests {
         assert_eq!(said.kind, NoticeKind::Problem);
         // A success has nothing to add: the control shows it.
         assert_eq!(for_result("settings.set", &Ok(json!(null))), None);
+    }
+
+    // ---- the board ------------------------------------------------------------------------
+
+    fn text(board: &Board) -> Option<&str> {
+        board.showing().map(|n| n.text.as_str())
+    }
+
+    #[test]
+    fn a_notice_that_is_offered_never_replaces_one_that_is_showing() {
+        let mut board = Board::default();
+        let launch = board.show(Notice::problem("launch").held_for(STARTUP_HOLD));
+        // The bar is busy: the offered notice waits.
+        assert_eq!(board.offer(Notice::info("less specific")), None);
+        assert_eq!(text(&board), Some("launch"));
+        assert_eq!(
+            board.waiting().map(|n| n.text.as_str()),
+            Some("less specific")
+        );
+        assert_eq!(board.serial(), launch, "nothing new went up");
+        // A newer waiting notice takes the place of an older one.
+        board.offer(Notice::info("newer"));
+        assert_eq!(board.waiting().map(|n| n.text.as_str()), Some("newer"));
+        // Taken down by its own timer, the waiting one goes up and has its own serial.
+        assert_eq!(board.take_down(Some(launch)), Down::Next);
+        assert_eq!(text(&board), Some("newer"));
+        assert_ne!(board.serial(), launch);
+        assert!(board.waiting().is_none());
+        assert_eq!(board.take_down(Some(board.serial())), Down::Cleared);
+        assert!(board.showing().is_none());
+        // A free bar takes an offered notice at once.
+        let served = board.offer(Notice::info("free"));
+        assert_eq!(served, Some(board.serial()));
+        assert_eq!(text(&board), Some("free"));
+    }
+
+    #[test]
+    fn a_notice_the_person_asked_for_takes_the_bar_and_leaves_the_waiting_one() {
+        let mut board = Board::default();
+        board.show(Notice::problem("launch"));
+        board.offer(Notice::info("waits"));
+        let own = board.show(Notice::info("Bookmarked"));
+        assert_eq!(text(&board), Some("Bookmarked"));
+        assert_eq!(board.waiting().map(|n| n.text.as_str()), Some("waits"));
+        assert_eq!(board.serial(), own);
+    }
+
+    #[test]
+    fn a_timer_that_fires_late_or_twice_takes_down_nothing_newer() {
+        let mut board = Board::default();
+        let old = board.show(Notice::info("old"));
+        let new = board.show(Notice::info("new"));
+        assert_eq!(board.take_down(Some(old)), Down::Nothing);
+        assert_eq!(text(&board), Some("new"));
+        assert_eq!(board.take_down(Some(new)), Down::Cleared);
+        assert_eq!(board.take_down(Some(new)), Down::Nothing);
+        assert_eq!(board.take_down(None), Down::Nothing);
+        // The person's × takes down whatever shows, and the waiting one goes up.
+        board.show(Notice::info("a"));
+        board.offer(Notice::info("b"));
+        assert_eq!(board.take_down(None), Down::Next);
+        assert_eq!(text(&board), Some("b"));
+        assert_eq!(board.take_down(None), Down::Cleared);
+    }
+
+    #[test]
+    fn a_success_is_not_said_over_a_write_that_was_dropped() {
+        let bookmarked = || Some(Notice::info("Bookmarked"));
+        let lost = "Changes to your bookmarks aren't being saved this session.";
+        // A free bar says why the change is not kept, and not "Bookmarked".
+        let mut board = Board::default();
+        assert!(
+            board
+                .after_ui(bookmarked(), &[RecordKind::Bookmarks])
+                .is_some()
+        );
+        assert_eq!(text(&board), Some(lost));
+        // A bar that is showing something keeps it (the launch notice says it already).
+        let mut board = Board::default();
+        board.show(Notice::problem("launch"));
+        assert_eq!(board.after_ui(bookmarked(), &[RecordKind::Bookmarks]), None);
+        assert_eq!(text(&board), Some("launch"));
+        assert!(
+            board.waiting().is_none(),
+            "it does not queue a second telling"
+        );
+        // Nothing was dropped: the success is said.
+        let mut board = Board::default();
+        board.show(Notice::problem("launch"));
+        assert!(board.after_ui(bookmarked(), &[]).is_some());
+        assert_eq!(text(&board), Some("Bookmarked"));
+        // A failure is said whatever was dropped; so is a call with nothing to say.
+        let mut board = Board::default();
+        let refused = Notice::problem("Can't bookmark this page: it is an Emblem page.");
+        assert!(
+            board
+                .after_ui(Some(refused.clone()), &[RecordKind::Session])
+                .is_some()
+        );
+        assert_eq!(board.showing(), Some(&refused));
+        assert_eq!(board.after_ui(None, &[RecordKind::Session]), None);
+        assert_eq!(board.showing(), Some(&refused));
+    }
+
+    #[test]
+    fn the_launch_notice_announces_every_read_only_kind() {
+        // The host counts these as told, so each must really be worded by `startup`.
+        let all = BTreeSet::from([
+            RecordKind::Session,
+            RecordKind::Settings,
+            RecordKind::Bookmarks,
+        ]);
+        assert_eq!(announced(&all), all);
+        assert!(announced(&BTreeSet::new()).is_empty());
+        for kind in all {
+            let said = startup(&BTreeSet::from([kind]), BookmarksOutcome::Clean).unwrap();
+            assert!(
+                said.text.contains(kind_word(kind)),
+                "{kind:?}: {}",
+                said.text
+            );
+        }
     }
 
     fn err(code: ErrorCode, message: &str) -> Result<Value, EngineError> {

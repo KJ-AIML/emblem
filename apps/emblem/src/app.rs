@@ -16,7 +16,10 @@
 //!   one GPUI timer that exists only while it is showing;
 //! - tells the person, once per kind per run, that what they change is not being saved when the
 //!   host dropped a record because its kind is read-only (`AppHost::take_withheld`,
-//!   `notice::withheld`); that notice wins over the command's own for the call;
+//!   `notice::withheld`), unless the launch notice already said so for that kind
+//!   (`AppHost::announce`). It never replaces a notice that is showing: it waits (`Board::offer`).
+//!   A success a window command would say ("Bookmarked") is not said over a write that was dropped
+//!   (`Board::after_ui`);
 //! - notifies its observers, so the window redraws from `engine.snapshot()`.
 //!
 //! WebKit's events reach the engine through a queue: the sink given to `WkEngine` only pushes
@@ -52,8 +55,8 @@ use serde_json::{Value, json};
 use crate::net::NetBridge;
 use crate::script::{self, Router, Target};
 use crate::timers;
-use crate::ui::notice::{self, Notice};
-use crate::wiring::{AppHost, Web, log};
+use crate::ui::notice::{self, Board, Down, Notice};
+use crate::wiring::{AppHost, RecordKind, Web, log};
 
 /// What the window hears from the browser.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,13 +82,13 @@ pub struct Browser {
     dock: emblem_sys_mac::Dock,
     /// The writer is shut down once (on quit), and the app quits once.
     quitting: Rc<Cell<bool>>,
-    /// What the notice bar says now, if anything.
-    notice: Option<Notice>,
+    /// What the notice bar says now, and the notice that waits for it.
+    board: Board,
     /// The timer that takes the notice down. It exists only while a notice does (dropping it
     /// cancels it), so an idle browser has no timer for this.
     notice_timer: Option<Task<()>>,
-    /// Which notice the timer belongs to, so a timer that fires late takes down nothing newer.
-    notice_serial: u64,
+    /// The kinds the last call dropped a record for (`AppHost::take_dropped`), for `ui`.
+    dropped: Vec<RecordKind>,
 }
 
 impl EventEmitter<BrowserEvent> for Browser {}
@@ -127,24 +130,27 @@ impl Browser {
             script: None,
             dock: emblem_sys_mac::Dock::default(),
             quitting: Rc::new(Cell::new(false)),
-            notice: None,
+            board: Board::default(),
             notice_timer: None,
-            notice_serial: 0,
+            dropped: Vec::new(),
         }
     }
 
     /// What the notice bar says now.
     pub fn notice(&self) -> Option<&Notice> {
-        self.notice.as_ref()
+        self.board.showing()
     }
 
     /// Puts `notice` in the notice bar, in place of any other, and starts the one timer that takes
     /// it down after its `hold`.
     pub fn show_notice(&mut self, notice: Notice, cx: &mut Context<Browser>) {
-        self.notice_serial = self.notice_serial.wrapping_add(1);
-        let serial = self.notice_serial;
-        let hold = notice.hold;
-        self.notice = Some(notice);
+        let serial = self.board.show(notice);
+        self.start_notice_timer(serial, cx);
+    }
+
+    /// The timer of the notice that is up, which is `serial`: it takes it down after its `hold`.
+    fn start_notice_timer(&mut self, serial: u64, cx: &mut Context<Browser>) {
+        let hold = self.board.showing().map_or(notice::HOLD, |n| n.hold);
         // Replacing the task cancels the one of the notice that was showing.
         self.notice_timer = Some(cx.spawn(
             async move |this: WeakEntity<Browser>, cx: &mut AsyncApp| {
@@ -155,23 +161,37 @@ impl Browser {
         cx.notify();
     }
 
-    /// The person pressed **×**: the notice goes, and its timer with it.
+    /// The person pressed **×**: the notice goes, and its timer with it; a notice that waited goes
+    /// up.
     pub fn dismiss_notice(&mut self, cx: &mut Context<Browser>) {
-        if self.notice.take().is_some() {
-            self.notice_timer = None;
-            cx.notify();
+        match self.board.take_down(None) {
+            Down::Nothing => {}
+            Down::Cleared => {
+                self.notice_timer = None;
+                cx.notify();
+            }
+            Down::Next => {
+                let serial = self.board.serial();
+                self.start_notice_timer(serial, cx);
+            }
         }
     }
 
     /// The timer of notice `serial` ran out. A notice that came after it is left alone.
     fn expire_notice(&mut self, serial: u64, cx: &mut Context<Browser>) {
-        if self.notice_serial == serial && self.notice.take().is_some() {
-            // This is the timer's own task, running: let it finish rather than cancel it.
-            if let Some(timer) = self.notice_timer.take() {
-                timer.detach();
-            }
-            cx.notify();
+        let down = self.board.take_down(Some(serial));
+        if down == Down::Nothing {
+            return;
         }
+        // This is the timer's own task, running: let it finish rather than cancel it.
+        if let Some(timer) = self.notice_timer.take() {
+            timer.detach();
+        }
+        if down == Down::Next {
+            let next = self.board.serial();
+            self.start_notice_timer(next, cx);
+        }
+        cx.notify();
     }
 
     /// The state the views render. Read-only: only `run` changes it.
@@ -205,19 +225,20 @@ impl Browser {
     /// (`notice::for_result`): a refusal or a failure, and the few successes that deserve a word.
     /// (A command from the wiring, a script or a timer says nothing to the person.)
     pub fn ui(&mut self, id: &str, params: Value, cx: &mut Context<Browser>) -> Option<Value> {
-        let before = self.notice_serial;
         let out = self.run(id, params, Call::ui(), cx);
         let shown = match out {
             Ok(Outcome::Ready(v)) => Ok(v),
             Ok(Outcome::Pending(_)) => return None,
             Err(e) => Err(e),
         };
-        // A notice that `run` put up (a change that is not being saved, `settle`) is the more
-        // important one: "Bookmarked" must not replace it, over a write that was dropped.
-        if self.notice_serial == before
-            && let Some(notice) = notice::for_result(id, &shown)
+        // A success is not said over a write that was dropped ("Bookmarked" while nothing was
+        // kept): `Board::after_ui` says why instead, or leaves what is showing.
+        let dropped = std::mem::take(&mut self.dropped);
+        if let Some(serial) = self
+            .board
+            .after_ui(notice::for_result(id, &shown), &dropped)
         {
-            self.show_notice(notice, cx);
+            self.start_notice_timer(serial, cx);
         }
         match shown {
             Ok(v) => Some(v),
@@ -295,8 +316,9 @@ impl Browser {
         }
         // A record the host dropped because its kind is read-only (a failed read at launch): the
         // person hears it once per kind, since what they just changed is not being saved.
-        if let Some(notice) = notice::withheld(&self.host.take_withheld()) {
-            self.show_notice(notice, cx);
+        self.dropped = self.host.take_dropped();
+        if let Some(serial) = self.board.after_call(&self.host.take_withheld()) {
+            self.start_notice_timer(serial, cx);
         }
         cx.notify();
     }

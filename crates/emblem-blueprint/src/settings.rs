@@ -138,7 +138,7 @@ impl Settings {
                 "pressure_warning_ms",
                 Section::Tabs,
                 "Sleep sooner when memory is low",
-                "While the Mac is short of memory, unused tabs sleep after this long. It cannot be longer than the time above.",
+                "While the Mac is short of memory, unused tabs sleep after this long. It cannot be longer than \"Put unused tabs to sleep after\".",
                 FieldKind::Duration {
                     min_ms: ONE_MINUTE,
                     max_ms: ONE_HOUR,
@@ -149,7 +149,7 @@ impl Settings {
                 "keep_awake_hosts",
                 Section::Tabs,
                 "Never put these sites to sleep",
-                "Tabs on these sites stay loaded in the background, for a call or a live page.",
+                "Tabs on these sites stay loaded in the background, for a call or a live page. Each entry matches that exact site name, not its subdomains.",
                 FieldKind::HostSet,
             ),
             FieldMeta::new(
@@ -808,5 +808,33 @@ mod tests {
             panic!("pressure_warning_ms is not a duration");
         };
         assert!(min_ms >= 60_000);
+    }
+
+    #[test]
+    fn help_reads_right_when_a_search_leaves_one_row() {
+        // The page can show a row alone (a search filters the rest away), so no help points at
+        // another row by where it sits ("the time above"): it names the setting.
+        for f in Settings::every_field() {
+            let help = f.help.to_lowercase();
+            for word in [" above", " below", "previous setting", "next setting"] {
+                assert!(!help.contains(word), "{}: `{}`", f.key, f.help);
+            }
+        }
+        // The low-memory wait names the one it is bounded by, by its label.
+        let wait = Settings::field("sleep_after_ms").unwrap();
+        let low = Settings::field("pressure_warning_ms").unwrap();
+        assert!(low.help.contains(wait.label), "{}", low.help);
+    }
+
+    #[test]
+    fn the_keep_awake_help_says_the_site_name_must_match_exactly() {
+        // The lifecycle compares the whole host name, so `meet.example.com` does not keep
+        // `www.meet.example.com` awake: the page must not suggest otherwise.
+        let help = Settings::field("keep_awake_hosts").unwrap().help;
+        assert!(help.contains("exact site name"), "{help}");
+        assert!(help.contains("not its subdomains"), "{help}");
+        // The Shield pause is the other way round: it covers subdomains, and says so.
+        let paused = Settings::field("shield_paused_hosts").unwrap().help;
+        assert!(paused.contains("subdomains"), "{paused}");
     }
 }

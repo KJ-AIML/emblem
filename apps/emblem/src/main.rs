@@ -135,6 +135,7 @@ fn start(world: &World, profile: Profile, cx: &mut App) -> Result<(), String> {
 
     // Read before the settings move into the state.
     let startup_notice = ui::notice::startup(&read_only, bookmarks_outcome);
+    let announced = ui::notice::announced(&read_only);
     let script_on = script::allowed(world, settings.script_socket);
     let profile_dir = dir.clone();
 
@@ -179,7 +180,9 @@ fn start(world: &World, profile: Profile, cx: &mut App) -> Result<(), String> {
     };
     let registry = Registry::build(cmds::all()).map_err(|e| e.to_string())?;
     let engine = Engine::new(registry, state, Arc::new(SystemClock));
-    let host = AppHost::new(wiring::spawn_writer(store), pid_file, read_only);
+    let mut host = AppHost::new(wiring::spawn_writer(store), pid_file, read_only);
+    // The launch notice says these kinds are not saved: a dropped record of one is no news.
+    host.announce(&announced);
     let browser = cx.new(|cx| Browser::new(engine, AppWeb::new(wk), host, net, events_out, cx));
 
     // What could not be read (or was mended) is said once, in the notice bar.
