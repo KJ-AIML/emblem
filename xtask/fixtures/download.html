@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Fixture download</title></head>
+<body>
+<h1>Fixture download</h1>
+<p>For <code>cargo xtask bench daily</code>. It loads nothing from outside.</p>
+<p><a id="get" href="/file.bin" download>Download the report</a></p>
+<script>
+  // ?auto=1: 300 ms after it loaded the page starts the download itself, with no click or key
+  // press: the browser must ask before it saves anything.
+  if (new URLSearchParams(location.search).get('auto') === '1') {
+    window.setTimeout(function () { location.href = '/file.bin'; }, 300);
+  }
+  // The harness cannot click, so it sends the page to `#go-1`, `#go-2`, ... (a change of the
+  // fragment only: the page stays) and the page clicks its own link, just after the harness
+  // marked a gesture on the page.
+  window.addEventListener('hashchange', function () {
+    if (location.hash.indexOf('#go') === 0) {
+      document.getElementById('get').click();
+    }
+  });
+</script>
+</body>
+</html>

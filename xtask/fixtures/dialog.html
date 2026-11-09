@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Fixture dialog</title></head>
+<body>
+<h1>Fixture dialog</h1>
+<p>For <code>cargo xtask bench daily</code>. The page raises an alert as soon as it has loaded.</p>
+<script>
+  // The server hears `before` when the page got to the alert and `after` only once the alert was
+  // answered: while the alert is held the page's script waits, so `after` is not sent.
+  fetch('/alive?dialog=before').then(function () {
+    alert('Fixture alert');
+    fetch('/alive?dialog=after');
+  });
+</script>
+</body>
+</html>

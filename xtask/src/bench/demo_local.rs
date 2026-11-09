@@ -289,11 +289,11 @@ pub fn scan(roots: &[PathBuf], needles: &[&str]) -> Scan {
 
 // ---- the run --------------------------------------------------------------------------------
 
-/// The app and the things the run must clean up, whatever happens.
-struct Live {
-    world: BenchWorld,
-    keep_world: bool,
-    pid: Option<i32>,
+/// The app and the things the run must clean up, whatever happens (`daily` uses it too).
+pub(super) struct Live {
+    pub(super) world: BenchWorld,
+    pub(super) keep_world: bool,
+    pub(super) pid: Option<i32>,
 }
 
 impl Drop for Live {
@@ -318,6 +318,17 @@ impl Drop for Live {
 
 /// `cargo xtask bench demo-local`.
 pub fn main(root: &Path, opts: &Options) -> ExitCode {
+    let report = run_and_save(root, opts);
+    if report.pass {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+/// Runs the demo, writes `target/bench/demo-local.json` and prints the summary, as `main` does,
+/// and answers the report (`daily`'s check 9 reads it).
+pub(super) fn run_and_save(root: &Path, opts: &Options) -> Report {
     let report = run(root, opts);
     let out = super::bench_dir(root).map(|d| d.join("demo-local.json"));
     let text =
@@ -330,11 +341,7 @@ pub fn main(root: &Path, opts: &Options) -> ExitCode {
         Err(e) => eprintln!("bench: {e}"),
     }
     print_summary(&report);
-    if report.pass {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
-    }
+    report
 }
 
 fn print_summary(r: &Report) {
@@ -757,7 +764,7 @@ fn shield_check(
 }
 
 /// Polls `f` every 100 ms until it is true or `within` has passed.
-fn poll(within: Duration, mut f: impl FnMut() -> bool) -> bool {
+pub(super) fn poll(within: Duration, mut f: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + within;
     loop {
         if f() {

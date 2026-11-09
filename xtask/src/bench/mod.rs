@@ -8,6 +8,9 @@
 //!   `target/bench/demo.json` (`demo`). Manual: the owner's Mac.
 //! - `cargo xtask bench footprint [--runs N] [--label L] [--smoke]`: the own footprint over N
 //!   launches as a distribution, and a resize/scroll smoke test of the window (`footprint`).
+//! - `cargo xtask bench daily`: the P3a acceptance run, nine checks through the script socket
+//!   against a fresh test world, with `demo-local` re-run last: `target/bench/daily.json`
+//!   (`daily`).
 //!
 //! What both share is here:
 //! - the release build and the app bundle `target/bench/Emblem.app` (bundle id
@@ -27,6 +30,7 @@ use std::time::{Duration, Instant};
 use emblem_primitives::World;
 use serde_json::{Value, json};
 
+pub mod daily;
 pub mod demo;
 pub mod demo_local;
 pub mod fixtures;
@@ -48,7 +52,7 @@ const WORLD_STORE_NAMESPACE: [u8; 16] = [
 ];
 
 const USAGE: &str = "\
-usage: cargo xtask bench <demo-local | demo | footprint> [options]
+usage: cargo xtask bench <demo-local | demo | footprint | daily> [options]
 
   demo-local [--no-build] [--keep-world]
       the P2 memory demo on local fixture pages, eight checks; writes target/bench/demo-local.json.
@@ -62,6 +66,11 @@ usage: cargo xtask bench <demo-local | demo | footprint> [options]
       the app's own footprint over N launches (default 10) of demo-local's 50-tab restore:
       min, median, p90, max; writes target/bench/footprint-NAME.json. --smoke also resizes the
       window and scrolls a page on the first run, with screenshots in target/bench/.
+  daily [--no-build] [--keep-world]
+      the P3a acceptance run: nine checks (pop-ups, download, dialog, find, bookmark, history,
+      settings across a relaunch, icon, and demo-local re-run against P2's numbers) through the
+      script socket on a fresh test world; writes target/bench/daily.json. Exit 0 when every
+      check passes, 1 otherwise.
 
 All need a logged-in GUI session. They use fresh test worlds `bench-<pid>[-N]` and remove them
 at the end, and stop the app they launched. Ctrl-C skips that cleanup: the app keeps running and
@@ -84,6 +93,7 @@ pub fn run(root: &Path, args: &[String]) -> ExitCode {
         "demo-local" => demo_local::main(root, &opts),
         "demo" => demo::main(root, &opts),
         "footprint" => footprint::main(root, &opts),
+        "daily" => daily::main(root, &opts),
         "help" | "--help" | "-h" => {
             println!("{USAGE}");
             ExitCode::SUCCESS

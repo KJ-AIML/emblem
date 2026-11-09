@@ -7,7 +7,10 @@
 //! for `/alive?tab=N` every 250 ms while its page runs), `/form.html`, `/long.html` (with
 //! `?scroll=1` it scrolls itself) and `/ad-host.html`, whose scripts are `/first.js` (first-party), `http://ok.localhost:<port>/
 //! control.js` (third-party, on no list) and `http://ads.localhost:<port>/ad.js` (third-party,
-//! on the test Shield list). Any query is ignored for routing, so `/page-a.html?n=7` is page A.
+//! on the test Shield list). For `cargo xtask bench daily`: `/popup.html`, `/download.html`,
+//! `/dialog.html`, `/find.html`, `/article.html`, the attachment `/file.bin` and the icon
+//! `/icon.png` (see the constants). Any query is ignored for routing, so `/page-a.html?n=7` is
+//! page A.
 //! Every answer is `Cache-Control: no-store` with `Connection: close`, so a reload is a request
 //! the log sees.
 
@@ -38,11 +41,41 @@ pub const ALIVE: &str = "/alive";
 /// A tall page; `?scroll=1` scrolls itself for 3 s.
 pub const LONG: &str = "/long.html";
 
+// The pages of `cargo xtask bench daily` (see `daily`):
+/// A `target=_blank` link, and with `?mode=onload` a `window.open` on load. A change of the
+/// fragment to `#go-N` makes the page click its own link.
+pub const POPUP: &str = "/popup.html";
+/// A download link; `?auto=1` starts the download by itself, without a click. `#go-N` clicks it.
+pub const DOWNLOAD_PAGE: &str = "/download.html";
+/// A page that raises an `alert` as soon as it has loaded (it tells `/alive?dialog=before` and,
+/// once the alert is answered, `/alive?dialog=after`).
+pub const DIALOG: &str = "/dialog.html";
+/// Seventeen lines with one `FIND_QUERY` each, in plain text.
+pub const FIND: &str = "/find.html";
+/// An article that declares `/icon.png` as its icon.
+pub const ARTICLE: &str = "/article.html";
+/// What `DOWNLOAD_PAGE` links to: an attachment named `DOWNLOAD_NAME`.
+pub const FILE: &str = "/file.bin";
+/// The icon `ARTICLE` declares: a 32 x 32 PNG.
+pub const ICON: &str = "/icon.png";
+/// The file name the server gives the download (`Content-Disposition`).
+pub const DOWNLOAD_NAME: &str = "daily-report.txt";
+/// The bytes of the download.
+pub const DOWNLOAD_BODY: &str = "Emblem daily acceptance: the report the fixture server sends.\n";
+/// What `FIND` is searched for, and how many matches it has.
+pub const FIND_QUERY: &str = "needle";
+pub const FIND_MATCHES: usize = 17;
+
 const PAGE_A_HTML: &str = include_str!("../../fixtures/page-a.html");
 const PAGE_B_HTML: &str = include_str!("../../fixtures/page-b.html");
 const FORM_HTML: &str = include_str!("../../fixtures/form.html");
 const AD_HOST_HTML: &str = include_str!("../../fixtures/ad-host.html");
 const LONG_HTML: &str = include_str!("../../fixtures/long.html");
+const POPUP_HTML: &str = include_str!("../../fixtures/popup.html");
+const DOWNLOAD_HTML: &str = include_str!("../../fixtures/download.html");
+const DIALOG_HTML: &str = include_str!("../../fixtures/dialog.html");
+const FIND_HTML: &str = include_str!("../../fixtures/find.html");
+const ARTICLE_HTML: &str = include_str!("../../fixtures/article.html");
 
 /// The longest request head read.
 const MAX_HEAD: usize = 64 * 1024;
@@ -176,46 +209,100 @@ fn serve(stream: TcpStream, port: u16, log: &Mutex<Vec<String>>) -> io::Result<(
     log.lock()
         .unwrap_or_else(PoisonError::into_inner)
         .push(path.clone());
-    let (status, kind, body) = if method == "GET" || method == "HEAD" {
+    let reply = if method == "GET" || method == "HEAD" {
         answer(&path, port)
     } else {
-        (
-            "405 Method Not Allowed",
-            "text/plain",
-            "GET only\n".to_owned(),
-        )
+        Reply::text("405 Method Not Allowed", "text/plain", "GET only\n")
     };
     let mut out = stream;
+    // Text is UTF-8; a file is whatever it is.
+    let charset = if reply.kind.starts_with("text/") {
+        "; charset=utf-8"
+    } else {
+        ""
+    };
     let head = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {kind}; charset=utf-8\r\nContent-Length: {}\r\n\
+        "HTTP/1.1 {}\r\nContent-Type: {}{charset}\r\nContent-Length: {}\r\n{}\
          Cache-Control: no-store\r\nConnection: close\r\n\r\n",
-        body.len()
+        reply.status,
+        reply.kind,
+        reply.body.len(),
+        reply.extra
     );
     out.write_all(head.as_bytes())?;
     if method != "HEAD" {
-        out.write_all(body.as_bytes())?;
+        out.write_all(&reply.body)?;
     }
     out.flush()
 }
 
-/// What the server answers for `path`: status, content type, body.
-fn answer(path: &str, port: u16) -> (&'static str, &'static str, String) {
-    let ok = |kind, body: &str| ("200 OK", kind, body.replace("{{PORT}}", &port.to_string()));
+/// One answer: status, content type, extra header lines (each ends with CRLF) and the body.
+struct Reply {
+    status: &'static str,
+    kind: &'static str,
+    extra: &'static str,
+    body: Vec<u8>,
+}
+
+impl Reply {
+    fn text(status: &'static str, kind: &'static str, body: &str) -> Reply {
+        Reply {
+            status,
+            kind,
+            extra: "",
+            body: body.as_bytes().to_vec(),
+        }
+    }
+}
+
+/// The icon `ARTICLE` declares: a solid 32 x 32 PNG, drawn when asked for (the `image` crate the
+/// icon task already uses), so no binary file is kept in the repo. Empty if it cannot be encoded.
+fn icon_png() -> Vec<u8> {
+    let img = image::RgbaImage::from_pixel(32, 32, image::Rgba([0x2b, 0x6c, 0xb0, 0xff]));
+    let mut out = std::io::Cursor::new(Vec::new());
+    match img.write_to(&mut out, image::ImageFormat::Png) {
+        Ok(()) => out.into_inner(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// What the server answers for `path`.
+fn answer(path: &str, port: u16) -> Reply {
+    let ok = |kind, body: &str| {
+        Reply::text("200 OK", kind, &body.replace("{{PORT}}", &port.to_string()))
+    };
     match route(path) {
         PAGE_A => ok("text/html", PAGE_A_HTML),
         PAGE_B => ok("text/html", PAGE_B_HTML),
         FORM => ok("text/html", FORM_HTML),
         AD_PAGE => ok("text/html", AD_HOST_HTML),
         LONG => ok("text/html", LONG_HTML),
-        ALIVE => ("204 No Content", "text/plain", String::new()),
+        POPUP => ok("text/html", POPUP_HTML),
+        DOWNLOAD_PAGE => ok("text/html", DOWNLOAD_HTML),
+        DIALOG => ok("text/html", DIALOG_HTML),
+        FIND => ok("text/html", FIND_HTML),
+        ARTICLE => ok("text/html", ARTICLE_HTML),
+        FILE => Reply {
+            status: "200 OK",
+            kind: "application/octet-stream",
+            extra: "Content-Disposition: attachment; filename=\"daily-report.txt\"\r\n",
+            body: DOWNLOAD_BODY.as_bytes().to_vec(),
+        },
+        ICON => Reply {
+            status: "200 OK",
+            kind: "image/png",
+            extra: "",
+            body: icon_png(),
+        },
+        ALIVE => Reply::text("204 No Content", "text/plain", ""),
         FIRST_PARTY_SCRIPT => ok("text/javascript", "document.title += ' (first)';\n"),
         CONTROL_SCRIPT => ok("text/javascript", "window.controlLoaded = true;\n"),
         AD_SCRIPT => ok(
             "text/javascript",
             "document.getElementById('ad').textContent = 'AD LOADED';\n",
         ),
-        "/favicon.ico" => ("404 Not Found", "text/plain", String::new()),
-        _ => ("404 Not Found", "text/plain", "not a fixture\n".to_owned()),
+        "/favicon.ico" => Reply::text("404 Not Found", "text/plain", ""),
+        _ => Reply::text("404 Not Found", "text/plain", "not a fixture\n"),
     }
 }
 
@@ -231,9 +318,145 @@ pub fn get(port: u16, path: &str) -> io::Result<(String, String)> {
     Ok((status, body))
 }
 
+/// A plain GET like `get`, for any body: the head (status line and headers) as text and the body's
+/// bytes.
+#[cfg(test)]
+pub fn get_raw(port: u16, path: &str) -> io::Result<(String, Vec<u8>)> {
+    let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, port))?;
+    write!(s, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")?;
+    let mut bytes = Vec::new();
+    s.read_to_end(&mut bytes)?;
+    let split = bytes
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .unwrap_or(bytes.len());
+    let head = String::from_utf8_lossy(bytes.get(..split).unwrap_or(&[])).into_owned();
+    let body = bytes.get(split + 4..).unwrap_or(&[]).to_vec();
+    Ok((head, body))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// How many times `needle` (lower case) is in `text`, whatever the case.
+    fn count_ci(text: &str, needle: &str) -> usize {
+        text.to_lowercase().matches(needle).count()
+    }
+
+    /// Every page and file `cargo xtask bench daily` asks the server for is served, with the
+    /// content type and the bytes the checks rely on, and none of them needs the network.
+    #[test]
+    fn fixtures_served() {
+        let server = Server::start().unwrap();
+        let port = server.port();
+        let html = "Content-Type: text/html; charset=utf-8";
+        // (path, text the page must hold)
+        let pages: [(&str, &[&str]); 5] = [
+            (POPUP, &["target=\"_blank\"", "window.open", "hashchange"]),
+            (DOWNLOAD_PAGE, &["href=\"/file.bin\"", "auto", "hashchange"]),
+            (
+                DIALOG,
+                &["alert(", "/alive?dialog=before", "/alive?dialog=after"],
+            ),
+            (FIND, &["Fixture find page"]),
+            (
+                ARTICLE,
+                &[
+                    "Daily Article Fixture",
+                    "rel=\"icon\"",
+                    "href=\"/icon.png\"",
+                ],
+            ),
+        ];
+        for (path, holds) in pages {
+            let (head, body) = get_raw(port, &format!("{path}?x=1")).unwrap();
+            assert!(head.starts_with("HTTP/1.1 200 OK"), "{path}: {head}");
+            assert!(head.contains(html), "{path}: {head}");
+            let text = String::from_utf8(body).unwrap();
+            for needle in holds {
+                assert!(text.contains(needle), "{path} lacks {needle}: {text}");
+            }
+            // Loopback only: no page names a host of its own, and the port is the server's.
+            for scheme in ["http://", "https://", "src=\"//", "href=\"//"] {
+                assert!(
+                    !text.contains(scheme),
+                    "{path} reaches out ({scheme}): {text}"
+                );
+            }
+            assert!(!text.contains("{{PORT}}"), "{path}");
+        }
+
+        // The find page: exactly 17 matches of the query, in plain text (the whole file counts
+        // them, so no markup, attribute or script can make the number depend on the engine).
+        let (_, body) = get_raw(port, FIND).unwrap();
+        let text = String::from_utf8(body).unwrap();
+        assert_eq!(count_ci(&text, FIND_QUERY), FIND_MATCHES, "{text}");
+        assert_eq!(FIND_MATCHES, 17);
+        let lines: Vec<&str> = text
+            .lines()
+            .filter(|l| l.to_lowercase().contains(FIND_QUERY))
+            .collect();
+        assert_eq!(lines.len(), FIND_MATCHES);
+        for line in lines {
+            // One match per line, in a paragraph's own text: nothing between the word and its
+            // paragraph but plain words.
+            assert!(
+                line.starts_with("<p>Line ") && line.ends_with("</p>"),
+                "{line}"
+            );
+            let inner = line.trim_start_matches("<p>").trim_end_matches("</p>");
+            assert!(!inner.contains('<') && !inner.contains('&'), "{line}");
+        }
+
+        // The download: an attachment with a name of its own, and the bytes the check compares.
+        let (head, body) = get_raw(port, FILE).unwrap();
+        assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+        assert!(
+            head.contains("Content-Type: application/octet-stream"),
+            "{head}"
+        );
+        assert!(
+            head.contains(&format!(
+                "Content-Disposition: attachment; filename=\"{DOWNLOAD_NAME}\""
+            )),
+            "{head}"
+        );
+        assert_eq!(body, DOWNLOAD_BODY.as_bytes());
+
+        // The icon: a PNG the browser keeps (at most 64 KiB, at most 256 px, 32 px or more so
+        // it is the preferred one).
+        let (head, body) = get_raw(port, ICON).unwrap();
+        assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+        assert!(head.contains("Content-Type: image/png"), "{head}");
+        assert!(!head.contains("charset"), "{head}");
+        assert!(body.starts_with(&[0x89, b'P', b'N', b'G']), "not a PNG");
+        assert!(body.len() <= 64 * 1024, "{} bytes", body.len());
+        let img = image::load_from_memory(&body).unwrap();
+        assert!((32..=256).contains(&img.width()) && img.width() == img.height());
+        // HEAD answers the same head without the body.
+        let (head, none) = {
+            let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+            write!(s, "HEAD {ICON} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
+            let mut text = Vec::new();
+            s.read_to_end(&mut text).unwrap();
+            let text = String::from_utf8_lossy(&text).into_owned();
+            let (h, b) = text.split_once("\r\n\r\n").unwrap();
+            (h.to_owned(), b.to_owned())
+        };
+        assert!(
+            head.contains(&format!("Content-Length: {}", body.len())),
+            "{head}"
+        );
+        assert!(none.is_empty());
+
+        // The page's own `/favicon.ico` stays a 404, so a page that declares no icon has none.
+        let (head, _) = get_raw(port, "/favicon.ico").unwrap();
+        assert!(head.starts_with("HTTP/1.1 404"), "{head}");
+        // Every request was logged, with its query.
+        assert!(server.saw_path(POPUP) && server.saw_path(FILE) && server.saw_path(ICON));
+        assert_eq!(server.count("x=1"), 5);
+    }
 
     #[test]
     fn fixture_server_logs_requests() {

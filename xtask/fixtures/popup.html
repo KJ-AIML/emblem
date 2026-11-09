@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Fixture pop-up</title></head>
+<body>
+<h1>Fixture pop-up</h1>
+<p>For <code>cargo xtask bench daily</code>. It loads nothing from outside.</p>
+<p><a id="blank" href="/page-a.html?popup=link" target="_blank">A link that opens a new tab</a></p>
+<script>
+  // ?mode=onload: the page opens a window when it has loaded, with no click or key press: the
+  // browser must block it and list it.
+  if (new URLSearchParams(location.search).get('mode') === 'onload') {
+    window.addEventListener('load', function () {
+      window.open('/page-a.html?popup=onload');
+    });
+  }
+  // The harness cannot click, so it sends the page to `#go-1`, `#go-2`, ... (a change of the
+  // fragment only: the page stays) and the page clicks its own link. Whether the new tab opens
+  // is then up to the browser's gesture ledger, which the harness may have marked just before.
+  window.addEventListener('hashchange', function () {
+    if (location.hash.indexOf('#go') === 0) {
+      document.getElementById('blank').click();
+    }
+  });
+</script>
+</body>
+</html>
