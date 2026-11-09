@@ -129,10 +129,12 @@ fn start(world: &World, profile: Profile, cx: &mut App) -> Result<(), String> {
         icons,
         downloads,
         bookmarks,
+        bookmarks_outcome,
         read_only,
     } = profile;
 
     // Read before the settings move into the state.
+    let startup_notice = ui::notice::startup(&read_only, bookmarks_outcome);
     let script_on = script::allowed(world, settings.script_socket);
     let profile_dir = dir.clone();
 
@@ -179,6 +181,11 @@ fn start(world: &World, profile: Profile, cx: &mut App) -> Result<(), String> {
     let engine = Engine::new(registry, state, Arc::new(SystemClock));
     let host = AppHost::new(wiring::spawn_writer(store), pid_file, read_only);
     let browser = cx.new(|cx| Browser::new(engine, AppWeb::new(wk), host, net, events_out, cx));
+
+    // What could not be read (or was mended) is said once, in the notice bar.
+    if let Some(notice) = startup_notice {
+        app::with_browser(&browser, cx, |b, cx| b.show_notice(notice, cx));
+    }
 
     // 8, 9.
     app::with_browser(&browser, cx, |b, cx| {

@@ -8,6 +8,8 @@
 //!   added again: the answer is its id with `created: false`, and nothing is written. Refused
 //!   (`Unavailable`) for a tab that never reaches the disk (private or bench, R4), for an internal
 //!   page, and for anything that is not a web page (`about:blank`, `file:`, a tab with no page yet).
+//!   The messages are short reasons a person can read ("nothing from this tab is kept"): the window
+//!   shows them in its notice bar.
 //! - `bookmark.newFolder {title, parent?}`, `bookmark.move {id, parent, index?}`,
 //!   `bookmark.rename {id, title}`, `bookmark.remove {id}`: the tree's own operations
 //!   (`BookmarkTree`), each refused with the code of `BookmarkError` (`NotFound`, `BadParams`;
@@ -26,8 +28,8 @@
 //!
 //! Every change is one `Event::BookmarksChanged` with the whole tree as it will be; the store
 //! writes the whole document (the latest wins). A change that would make the document bigger than
-//! `MAX_DOC_BYTES` (4 MiB, which the store would set aside on the next read) is refused with
-//! `Unavailable` before it is kept.
+//! `MAX_DOC_BYTES` (4 MiB, which the store would set aside on the next read), or that would make a
+//! tree that fails `BookmarkTree::validate`, is refused with `Unavailable` before it is kept.
 
 use emblem_domain::bookmarks::{
     BookmarkError, BookmarkTree, MAX_DOC_BYTES, bookmark_url, netscape,
@@ -59,9 +61,20 @@ fn refused(e: BookmarkError) -> CmdError {
     CmdError::new(e.code(), e.to_string())
 }
 
-/// Keeps `tree` as the person's bookmarks: one event, unless the document would be bigger than the
-/// store keeps.
+/// Keeps `tree` as the person's bookmarks: one event, unless the tree breaks a rule of its own
+/// (`BookmarkTree::validate`) or the document would be bigger than the store keeps.
+///
+/// The operations keep the rules, so a failure of the first check is a bug here; it is refused
+/// (`Unavailable`) and never reaches the state or the store, because a document the next launch
+/// could not read would cost the person their bookmarks. The check costs a pass over the tree, as
+/// the size check does.
 fn keep(ctx: &mut Ctx<'_>, tree: BookmarkTree) -> Result<(), CmdError> {
+    if let Err(why) = tree.validate() {
+        return Err(CmdError::new(
+            ErrorCode::Unavailable,
+            format!("the bookmarks would not be a valid document ({why}); nothing was changed"),
+        ));
+    }
     if tree.encoded_len() > MAX_DOC_BYTES {
         return Err(CmdError::new(
             ErrorCode::Unavailable,
@@ -135,19 +148,17 @@ impl Command for BookmarkAdd {
         let unavailable = |why: &str| CmdError::new(ErrorCode::Unavailable, why.to_owned());
         // R4: what a private or a bench tab shows is never kept, a bookmark of it included.
         if tab.persistence() == Persistence::Never {
-            return Err(unavailable(
-                "a private tab's page cannot be bookmarked: nothing from it is kept",
-            ));
+            return Err(unavailable("nothing from this tab is kept"));
         }
         let url = tab
             .url
             .as_ref()
-            .ok_or_else(|| unavailable("this tab has no page yet"))?;
+            .ok_or_else(|| unavailable("the tab has no page yet"))?;
         if tab.life == Life::Internal || url.is_internal() {
-            return Err(unavailable("an Emblem page cannot be bookmarked"));
+            return Err(unavailable("it is an Emblem page"));
         }
         let url = bookmark_url(url)
-            .map_err(|_| unavailable("only a web page (http or https) can be bookmarked"))?;
+            .map_err(|_| unavailable("only web pages (http or https) can be bookmarked"))?;
         let parent = if st.settings.flags.bookmarks_bar {
             BookmarkTree::BAR
         } else {
@@ -502,5 +513,36 @@ impl Command for BookmarkExport {
         Ok(Outcome::Ready(Exported {
             html: netscape::export(&ctx.state().bookmarks),
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Surface;
+    use emblem_domain::BrowserState;
+    use emblem_primitives::{IdGen, Millis, SiteUrl};
+
+    #[test]
+    fn keep_refuses_invalid_document() {
+        let state = BrowserState::default();
+        let page = SiteUrl::parse("https://a.example/").unwrap();
+        let mut tree = BookmarkTree::new();
+        let id = tree.add(BookmarkTree::ROOT, "A", &page).unwrap().id;
+
+        // A tree that is as it should be is kept: one event.
+        let mut ctx = Ctx::new(&state, Millis(0), Surface::Ui, IdGen::new());
+        assert!(keep(&mut ctx, tree.clone()).is_ok());
+        assert_eq!(ctx.finish().events.len(), 1);
+
+        // One a rule is broken in (a title past the limit, which the reader would have to mend on
+        // the next launch) is refused: no event, so neither the state nor the store hears of it.
+        tree.set_title_for_test(id, &"t".repeat(301));
+        assert!(tree.validate().is_err());
+        let mut ctx = Ctx::new(&state, Millis(0), Surface::Ui, IdGen::new());
+        let err = keep(&mut ctx, tree).unwrap_err();
+        assert_eq!(err.code, ErrorCode::Unavailable);
+        assert!(err.message.contains("valid document"), "{}", err.message);
+        assert!(!ctx.has_emitted());
     }
 }

@@ -4,8 +4,10 @@
 //! newer version) or over 16 MiB is moved, in one transaction, from its table to `quarantine`
 //! under `<kind>.unreadable-<millis>`, and the load answers as if there had been none: no
 //! session, default settings. The bookmarks document is the same with a cap of 4 MiB
-//! (`bookmarks.unreadable-<millis>`, an empty tree). A clear of the history never takes these rows:
-//! bookmarks are not history. A history row over 16 MiB is moved the same way, under
+//! (`bookmarks.unreadable-<millis>`, an empty tree), but a document that only needs mending (a
+//! title too long, an address that is not written as it should be, a link that is not a web page)
+//! is read, and its original bytes are kept as `bookmarks.repaired-<millis>` (`load_bookmarks`
+//! below). A clear of the history never takes these rows: bookmarks are not history. A history row over 16 MiB is moved the same way, under
 //! `visit.oversized-<millis>` (a history row that is merely unreadable is not kept: the
 //! history is rebuilt from what can be read, see `Store::load_history`), and an icon row over
 //! 128 KiB under `icon.oversized-<millis>` (`Store::load_icons`). The bytes stay in
@@ -32,6 +34,12 @@ pub(crate) const MAX_ICON_ROW_BYTES: usize = 128 * 1024;
 
 /// The largest row of `downloads` the store reads: 64 KiB. A bigger one is set aside unparsed.
 pub(crate) const MAX_DOWNLOAD_ROW_BYTES: usize = 64 * 1024;
+
+/// The quarantine key for a bookmarks document that was read with repairs (a copy of what was on
+/// disk, set aside at `at`): `bookmarks.repaired-1234`.
+pub(crate) fn repaired_key(at: Millis) -> String {
+    format!("bookmarks.repaired-{at}", at = at.0)
+}
 
 /// The quarantine key for a download row over `MAX_DOWNLOAD_ROW_BYTES` set aside at `at`:
 /// `download.oversized-1234`.
@@ -129,6 +137,83 @@ pub(crate) fn load_current<T>(
     Ok((None, true))
 }
 
+/// Reads the bookmarks document inside `txn` (see `Store::load_bookmarks_report`): clean, mended,
+/// or set aside. The flag says whether anything was written, so the caller knows to commit.
+///
+/// - A document that reads with nothing to mend: as it is.
+/// - One that reads but needed mending (`BookmarkTree::from_json_report`): the original bytes go to
+///   the quarantine table under `bookmarks.repaired-<ms>`, and the row is rewritten with the mended
+///   document, so the next launch reads it clean and no second copy is made.
+/// - One that is over 4 MiB (not parsed) or whose structure is broken: moved whole to
+///   `bookmarks.unreadable-<ms>`, and the tree is empty.
+pub(crate) fn load_bookmarks(
+    txn: &WriteTransaction,
+    now: Millis,
+) -> Result<(crate::BookmarksLoad, bool), StoreError> {
+    use crate::{BookmarksLoad, BookmarksOutcome};
+    use emblem_domain::BookmarkTree;
+
+    let mut source = txn.open_table(tables::BOOKMARKS).map_err(redb_err)?;
+    let mut quarantine = txn.open_table(tables::QUARANTINE).map_err(redb_err)?;
+    let (tree, outcome, mended) = {
+        let Some(stored) = source.get(tables::CURRENT).map_err(redb_err)? else {
+            let load = BookmarksLoad {
+                tree: BookmarkTree::new(),
+                outcome: BookmarksOutcome::Clean,
+            };
+            return Ok((load, false));
+        };
+        let bytes = stored.value();
+        let parsed = (bytes.len() <= MAX_BOOKMARKS_BYTES)
+            .then(|| BookmarkTree::from_json_report(bytes).ok())
+            .flatten();
+        match parsed {
+            Some((tree, repairs)) if !repairs.any() => {
+                let load = BookmarksLoad {
+                    tree,
+                    outcome: BookmarksOutcome::Clean,
+                };
+                return Ok((load, false));
+            }
+            Some((tree, _)) => {
+                // What the mended tree is as a document: never over the cap (mending only cuts),
+                // but a tree that did not fit would be set aside like any other.
+                match serde_json::to_vec(&tree)
+                    .ok()
+                    .filter(|b| b.len() <= MAX_BOOKMARKS_BYTES)
+                {
+                    Some(new) => {
+                        let name = free_name(&quarantine, &repaired_key(now))?;
+                        quarantine.insert(name.as_str(), bytes).map_err(redb_err)?;
+                        (tree, BookmarksOutcome::Repaired, Some(new))
+                    }
+                    None => {
+                        let name = free_name(&quarantine, &key("bookmarks", now))?;
+                        quarantine.insert(name.as_str(), bytes).map_err(redb_err)?;
+                        (BookmarkTree::new(), BookmarksOutcome::SetAside, None)
+                    }
+                }
+            }
+            None => {
+                let name = free_name(&quarantine, &key("bookmarks", now))?;
+                quarantine.insert(name.as_str(), bytes).map_err(redb_err)?;
+                (BookmarkTree::new(), BookmarksOutcome::SetAside, None)
+            }
+        }
+    };
+    match mended {
+        Some(new) => {
+            source
+                .insert(tables::CURRENT, new.as_slice())
+                .map_err(redb_err)?;
+        }
+        None => {
+            source.remove(tables::CURRENT).map_err(redb_err)?;
+        }
+    }
+    Ok((BookmarksLoad { tree, outcome }, true))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -181,12 +266,11 @@ mod tests {
         let clock = FakeClock::new(4_321);
         for (garbage, what) in [
             (&b"{ this is not bookmarks"[..], "not json"),
-            (&br#"{"version":2,"next":3,"nodes":[]}"#[..], "a newer version"),
-            (&br#"{"version":1,"next":3,"nodes":[]}"#[..], "no root"),
             (
-                &br#"{"version":1,"next":9,"nodes":[{"id":1,"title":"Bookmarks"},{"id":2,"parent":1,"title":"Bar"},{"id":3,"parent":1,"title":"x","url":"javascript:alert(1)"}]}"#[..],
-                "a script link",
+                &br#"{"version":2,"next":3,"nodes":[]}"#[..],
+                "a newer version",
             ),
+            (&br#"{"version":1,"next":3,"nodes":[]}"#[..], "no root"),
         ] {
             store.raw_put(BOOKMARKS, CURRENT, garbage);
             let tree = store.load_bookmarks(&clock).unwrap();
@@ -195,11 +279,18 @@ mod tests {
             assert_eq!(store.raw_get(BOOKMARKS, CURRENT), None, "{what}");
             let keys = store.raw_keys(QUARANTINE);
             let last = keys.last().unwrap();
-            assert!(last.starts_with("bookmarks.unreadable-4321"), "{what}: {last}");
-            assert_eq!(store.raw_get(QUARANTINE, last).as_deref(), Some(garbage), "{what}");
+            assert!(
+                last.starts_with("bookmarks.unreadable-4321"),
+                "{what}: {last}"
+            );
+            assert_eq!(
+                store.raw_get(QUARANTINE, last).as_deref(),
+                Some(garbage),
+                "{what}"
+            );
         }
         // Each was set aside under a name of its own, none over another.
-        assert_eq!(store.raw_keys(QUARANTINE).len(), 4);
+        assert_eq!(store.raw_keys(QUARANTINE).len(), 3);
     }
 
     #[test]
@@ -237,6 +328,111 @@ mod tests {
         assert!(tree.is_empty());
         assert!(store.raw_keys(QUARANTINE).is_empty());
         // Nothing was written by loading: the table has no row until a record is written.
+        assert_eq!(store.raw_get(BOOKMARKS, CURRENT), None);
+    }
+
+    /// The document of the probe: a link titled with its own 427-character address, and one
+    /// other link.
+    fn probe_document() -> Vec<u8> {
+        let long = format!("https://probe.example/{}", "p".repeat(405));
+        format!(
+            r#"{{"version":1,"next":5,"nodes":[{{"id":1,"title":"Bookmarks"}},{{"id":2,"parent":1,"title":"Bar"}},{{"id":3,"parent":1,"title":"{long}","url":"{long}"}},{{"id":4,"parent":2,"title":"Kept","url":"https://kept.example/"}}]}}"#
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn reader_repairs_long_title_instead_of_losing_the_document() {
+        let (_dir, store) = store();
+        let bytes = probe_document();
+        store.raw_put(BOOKMARKS, CURRENT, &bytes);
+        let load = store.load_bookmarks_report(&FakeClock::new(77)).unwrap();
+        // Both bookmarks are there, and the title is cut.
+        assert_eq!(load.outcome, crate::BookmarksOutcome::Repaired);
+        let links: Vec<(String, String)> = load
+            .tree
+            .links()
+            .map(|(_, t, u)| (t.to_owned(), u.as_str().to_owned()))
+            .collect();
+        assert_eq!(links.len(), 2, "{links:?}");
+        assert_eq!(links[0].0.chars().count(), 300);
+        assert_eq!(
+            links[1],
+            ("Kept".to_owned(), "https://kept.example/".to_owned())
+        );
+        // Nothing is lost: the bytes that were on disk are in quarantine, whole.
+        assert_eq!(store.raw_keys(QUARANTINE), ["bookmarks.repaired-77"]);
+        assert_eq!(
+            store.raw_get(QUARANTINE, "bookmarks.repaired-77"),
+            Some(bytes)
+        );
+        // The row holds the mended document, so the next launch reads it clean, makes no second
+        // copy, and writes nothing.
+        let stored = store.raw_get(BOOKMARKS, CURRENT).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<emblem_domain::BookmarkTree>(&stored).unwrap(),
+            load.tree
+        );
+        let again = store.load_bookmarks_report(&FakeClock::new(78)).unwrap();
+        assert_eq!(
+            (again.outcome, &again.tree),
+            (crate::BookmarksOutcome::Clean, &load.tree)
+        );
+        assert_eq!(store.raw_keys(QUARANTINE), ["bookmarks.repaired-77"]);
+        assert_eq!(store.raw_get(BOOKMARKS, CURRENT), Some(stored));
+        // `load_bookmarks` gives the same tree.
+        assert_eq!(
+            store.load_bookmarks(&FakeClock::new(79)).unwrap(),
+            load.tree
+        );
+    }
+
+    #[test]
+    fn reader_drops_only_the_bad_row() {
+        let (_dir, store) = store();
+        let bytes = br#"{"version":1,"next":9,"nodes":[{"id":1,"title":"Bookmarks"},{"id":2,"parent":1,"title":"Bar"},{"id":3,"parent":1,"title":"first","url":"https://one.example/"},{"id":4,"parent":1,"title":"script","url":"javascript:alert(1)"},{"id":5,"parent":2,"title":"file","url":"file:///etc/passwd"},{"id":6,"parent":2,"title":"last","url":"https://last.example/"}]}"#;
+        store.raw_put(BOOKMARKS, CURRENT, bytes);
+        let load = store.load_bookmarks_report(&FakeClock::new(5)).unwrap();
+        assert_eq!(load.outcome, crate::BookmarksOutcome::Repaired);
+        let titles: Vec<&str> = load.tree.links().map(|(_, t, _)| t).collect();
+        assert_eq!(titles, ["first", "last"]);
+        // The original, bookmarklet and all, is kept for whoever wants it; the live row has none.
+        assert_eq!(
+            store.raw_get(QUARANTINE, "bookmarks.repaired-5").as_deref(),
+            Some(&bytes[..])
+        );
+        let live = String::from_utf8(store.raw_get(BOOKMARKS, CURRENT).unwrap()).unwrap();
+        assert!(
+            !live.contains("javascript") && !live.contains("passwd"),
+            "{live}"
+        );
+    }
+
+    #[test]
+    fn a_second_repair_in_one_millisecond_does_not_overwrite_the_first_copy() {
+        let (_dir, store) = store();
+        let bytes = probe_document();
+        let clock = FakeClock::new(9);
+        for _ in 0..2 {
+            store.raw_put(BOOKMARKS, CURRENT, &bytes);
+            store.load_bookmarks_report(&clock).unwrap();
+        }
+        assert_eq!(
+            store.raw_keys(QUARANTINE),
+            ["bookmarks.repaired-9", "bookmarks.repaired-9-2"]
+        );
+    }
+
+    #[test]
+    fn a_document_with_a_broken_structure_is_still_set_aside_whole() {
+        let (_dir, store) = store();
+        // A link that claims a child, next to a link that can be mended: the structure decides.
+        let bytes = br#"{"version":1,"next":9,"nodes":[{"id":1,"title":"Bookmarks"},{"id":2,"parent":1,"title":"Bar"},{"id":3,"parent":1,"title":"a","url":"https://a.example/"},{"id":4,"parent":3,"title":"child"}]}"#;
+        store.raw_put(BOOKMARKS, CURRENT, bytes);
+        let load = store.load_bookmarks_report(&FakeClock::new(3)).unwrap();
+        assert_eq!(load.outcome, crate::BookmarksOutcome::SetAside);
+        assert!(load.tree.is_empty());
+        assert_eq!(store.raw_keys(QUARANTINE), ["bookmarks.unreadable-3"]);
         assert_eq!(store.raw_get(BOOKMARKS, CURRENT), None);
     }
 

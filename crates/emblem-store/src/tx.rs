@@ -356,6 +356,7 @@ mod tests {
         let q = crate::tables::QUARANTINE;
         store.raw_put(q, "bookmarks.unreadable-5", b"{ kept }");
         store.raw_put(q, "bookmarks.unreadable-5-2", b"{ kept too }");
+        store.raw_put(q, "bookmarks.repaired-5", b"{ and this }");
         store.raw_put(q, "session.unreadable-5", b"{ gone }");
         store.raw_put(q, "visit.oversized-5", b"gone");
         store
@@ -369,11 +370,15 @@ mod tests {
         assert_eq!(tree.links().count(), 1);
         assert_eq!(
             store.raw_keys(q),
-            ["bookmarks.unreadable-5", "bookmarks.unreadable-5-2"]
+            [
+                "bookmarks.repaired-5",
+                "bookmarks.unreadable-5",
+                "bookmarks.unreadable-5-2"
+            ]
         );
         // A clear from a time on is the same.
         store.clear_history(Millis(3)).unwrap();
-        assert_eq!(store.raw_keys(q).len(), 2);
+        assert_eq!(store.raw_keys(q).len(), 3);
         assert_eq!(
             store
                 .load_bookmarks(&FakeClock::new(0))
@@ -382,6 +387,65 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn blank_title_long_url_survives_restart() {
+        // A bookmark with no title and an address as long as one may be: the title is the address,
+        // cut to the title limit. Before it was cut, the document written was one the next launch
+        // could not read, and every bookmark went with it.
+        let dir = tempfile::tempdir().unwrap();
+        let page = format!("https://long.example/{}", "p".repeat(2_048 - 21));
+        assert_eq!(page.len(), 2_048);
+        let mut tree = emblem_domain::BookmarkTree::new();
+        let url = |s: &str| emblem_primitives::SiteUrl::parse(s).unwrap();
+        let by_add = tree
+            .add(emblem_domain::BookmarkTree::ROOT, "  ", &url(&page))
+            .unwrap()
+            .id;
+        let renamed = tree
+            .add(
+                emblem_domain::BookmarkTree::BAR,
+                "named",
+                &url(&format!("{page}?x")[..2_040]),
+            )
+            .unwrap()
+            .id;
+        tree.rename(renamed, "").unwrap();
+        let folder = tree
+            .new_folder(emblem_domain::BookmarkTree::ROOT, "Imported")
+            .unwrap();
+        tree.add_nodes(
+            folder,
+            &[emblem_domain::bookmarks::Node::Link {
+                title: String::new(),
+                url: url(&format!("https://grafted.example/{}", "g".repeat(2_000))),
+            }],
+        )
+        .unwrap();
+        tree.add(
+            emblem_domain::BookmarkTree::ROOT,
+            "Kept",
+            &url("https://kept.example/"),
+        )
+        .unwrap();
+        assert_eq!(tree.validate(), Ok(()));
+        {
+            let store = Store::open(dir.path()).unwrap();
+            let mut b = Browser::new();
+            let p = b
+                .emit(Event::BookmarksChanged(Box::new(tree.clone())))
+                .unwrap();
+            store.write(|tx| tx.put(&p)).unwrap();
+        }
+        // The next launch: the same file, opened again.
+        let store = Store::open(dir.path()).unwrap();
+        let load = store.load_bookmarks_report(&FakeClock::new(1)).unwrap();
+        assert_eq!(load.outcome, crate::BookmarksOutcome::Clean);
+        assert_eq!(load.tree, tree);
+        assert_eq!(load.tree.get(by_add).unwrap().title.chars().count(), 300);
+        assert_eq!(load.tree.links().count(), 4);
+        assert!(store.raw_keys(crate::tables::QUARANTINE).is_empty());
     }
 
     #[test]

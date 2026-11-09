@@ -59,6 +59,26 @@ pub enum StoreError {
     TooLarge(usize),
 }
 
+/// What reading the bookmarks took (`Store::load_bookmarks_report`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BookmarksOutcome {
+    /// The document read as it was, or there was none.
+    Clean,
+    /// The document read after a row was mended; the original is in quarantine
+    /// (`bookmarks.repaired-<ms>`).
+    Repaired,
+    /// The document could not be used and was moved to quarantine whole
+    /// (`bookmarks.unreadable-<ms>`): the tree is empty.
+    SetAside,
+}
+
+/// The bookmarks as read, and how.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BookmarksLoad {
+    pub tree: BookmarkTree,
+    pub outcome: BookmarksOutcome,
+}
+
 /// The most passes `compact` makes over the file.
 const COMPACT_PASSES: usize = 64;
 
@@ -171,23 +191,46 @@ impl Store {
         Ok(stored.unwrap_or_default())
     }
 
-    /// The bookmarks that were stored, or a tree with the root and the Bar and nothing else. A
-    /// document that cannot be read (not JSON, a version this one does not know, a rule of the tree
-    /// broken: `BookmarkTree::from_json`) or is over 4 MiB (`MAX_BOOKMARKS_BYTES`, not parsed) is
-    /// moved to the quarantine table under `bookmarks.unreadable-<millis>` (`millis` is
-    /// `clock.now()`) and stays there: the answer is the empty tree, and nothing is written until a
-    /// new `Bookmarks` record is. A *store error* (`Err`: the file could not be read at all) is not
-    /// that: nothing was set aside and what is on disk may be good, so the caller must not write the
-    /// bookmarks that run (the app makes the kind read-only).
+    /// The bookmarks that were stored, or a tree with the root and the Bar and nothing else
+    /// (`load_bookmarks_report`, without the account of what had to be done).
     pub fn load_bookmarks(&self, clock: &dyn Clock) -> Result<BookmarkTree, StoreError> {
-        let stored = self.load_current(
-            tables::BOOKMARKS,
-            "bookmarks",
-            quarantine::MAX_BOOKMARKS_BYTES,
-            clock,
-            |bytes| BookmarkTree::from_json(bytes).ok(),
-        )?;
-        Ok(stored.unwrap_or_default())
+        self.load_bookmarks_report(clock).map(|load| load.tree)
+    }
+
+    /// The bookmarks that were stored, and what reading them took (`BookmarksOutcome`).
+    ///
+    /// - **Clean**: the document read as it was (or there was none: the tree has the root and the
+    ///   Bar and nothing else, and nothing is written).
+    /// - **Repaired**: the document read, but a row was mended (`BookmarkTree::from_json_report`: a
+    ///   long title cut, an address parsed again, a link whose address cannot be used dropped,
+    ///   alone). The original bytes are kept in the quarantine table under
+    ///   `bookmarks.repaired-<millis>` (`millis` is `clock.now()`), and the row holds the mended
+    ///   document from now on, so the next launch reads it clean.
+    /// - **SetAside**: the document is over 4 MiB (`MAX_BOOKMARKS_BYTES`, not parsed) or its
+    ///   structure is broken (a cycle, a repeated id, a missing root or Bar, a node past the
+    ///   limits, another version). It is moved to the quarantine table under
+    ///   `bookmarks.unreadable-<millis>` and stays there; the tree is empty and nothing is written
+    ///   until a new `Bookmarks` record is.
+    ///
+    /// A *store error* (`Err`: the file could not be read at all) is none of these: nothing was set
+    /// aside and what is on disk may be good, so the caller must not write the bookmarks that run
+    /// (the app makes the kind read-only). A clear of the history never takes these quarantine rows.
+    pub fn load_bookmarks_report(&self, clock: &dyn Clock) -> Result<BookmarksLoad, StoreError> {
+        let txn = self.db.begin_write().map_err(redb_err)?;
+        match quarantine::load_bookmarks(&txn, clock.now()) {
+            Ok((load, true)) => {
+                txn.commit().map_err(redb_err)?;
+                Ok(load)
+            }
+            Ok((load, false)) => {
+                txn.abort().map_err(redb_err)?;
+                Ok(load)
+            }
+            Err(e) => {
+                let _ = txn.abort();
+                Err(e)
+            }
+        }
     }
 
     /// The history, rebuilt from the stored pages, and the `visits` table made to match it.

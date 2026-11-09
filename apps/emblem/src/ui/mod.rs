@@ -4,6 +4,9 @@
 //! - `bookmarks_bar`: the Bar folder's links under the toolbar, behind the `bookmarks_bar` flag;
 //! - `blocked_popups`: the pop-ups a page tried to open without a gesture: a badge in the tab
 //!   row and a bar under the toolbar, with **Open** and **Always allow**;
+//! - `notice`: one line under the address field for what a command the person ran did ("Bookmarked",
+//!   "Can't bookmark this page: ...") and for what could not be read at launch; it goes after 5
+//!   seconds;
 //! - `dialog_banner`: the selected tab's waiting dialog (a page's `alert`, a sign-in, a
 //!   certificate warning, "open this app?"), over the top of the page slot; `text_input` its
 //!   fields;
@@ -22,6 +25,7 @@ pub mod bookmarks_bar;
 pub mod dialog_banner;
 pub mod field;
 pub mod field_text;
+pub mod notice;
 pub mod page_slot;
 pub mod pages;
 pub mod suggestions;

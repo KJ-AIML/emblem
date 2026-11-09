@@ -10,6 +10,10 @@
 //!   to show to the Finder (`reveal`);
 //! - shows the downloads on the Dock tile (`emblem_sys_mac::Dock`), from the state;
 //! - tells the window to focus the field when `field.focus` asked (`BrowserEvent::FocusField`);
+//! - for a command the window ran (`ui`), puts what it did in the notice bar when there is
+//!   something to say (`notice::for_result`: "Bookmarked", why a bookmark was refused, what an
+//!   import found). One notice at a time, taken down after its time by one GPUI timer that exists
+//!   only while it is showing;
 //! - notifies its observers, so the window redraws from `engine.snapshot()`.
 //!
 //! WebKit's events reach the engine through a queue: the sink given to `WkEngine` only pushes
@@ -38,13 +42,14 @@ use futures::StreamExt as _;
 use futures::channel::mpsc::UnboundedReceiver;
 use gpui::{
     App, AppContext, AsyncApp, Context, Entity, EventEmitter, KeyBinding,
-    KeyBindingContextPredicate, Menu, MenuItem, OsAction, WeakEntity, actions,
+    KeyBindingContextPredicate, Menu, MenuItem, OsAction, Task, WeakEntity, actions,
 };
 use serde_json::{Value, json};
 
 use crate::net::NetBridge;
 use crate::script::{self, Router, Target};
 use crate::timers;
+use crate::ui::notice::{self, Notice};
 use crate::wiring::{AppHost, Web, log};
 
 /// What the window hears from the browser.
@@ -71,6 +76,13 @@ pub struct Browser {
     dock: emblem_sys_mac::Dock,
     /// The writer is shut down once (on quit), and the app quits once.
     quitting: Rc<Cell<bool>>,
+    /// What the notice bar says now, if anything.
+    notice: Option<Notice>,
+    /// The timer that takes the notice down. It exists only while a notice does (dropping it
+    /// cancels it), so an idle browser has no timer for this.
+    notice_timer: Option<Task<()>>,
+    /// Which notice the timer belongs to, so a timer that fires late takes down nothing newer.
+    notice_serial: u64,
 }
 
 impl EventEmitter<BrowserEvent> for Browser {}
@@ -112,6 +124,50 @@ impl Browser {
             script: None,
             dock: emblem_sys_mac::Dock::default(),
             quitting: Rc::new(Cell::new(false)),
+            notice: None,
+            notice_timer: None,
+            notice_serial: 0,
+        }
+    }
+
+    /// What the notice bar says now.
+    pub fn notice(&self) -> Option<&Notice> {
+        self.notice.as_ref()
+    }
+
+    /// Puts `notice` in the notice bar, in place of any other, and starts the one timer that takes
+    /// it down after its `hold`.
+    pub fn show_notice(&mut self, notice: Notice, cx: &mut Context<Browser>) {
+        self.notice_serial = self.notice_serial.wrapping_add(1);
+        let serial = self.notice_serial;
+        let hold = notice.hold;
+        self.notice = Some(notice);
+        // Replacing the task cancels the one of the notice that was showing.
+        self.notice_timer = Some(cx.spawn(
+            async move |this: WeakEntity<Browser>, cx: &mut AsyncApp| {
+                cx.background_executor().timer(hold).await;
+                with_weak_browser(&this, cx, |browser, cx| browser.expire_notice(serial, cx));
+            },
+        ));
+        cx.notify();
+    }
+
+    /// The person pressed **×**: the notice goes, and its timer with it.
+    pub fn dismiss_notice(&mut self, cx: &mut Context<Browser>) {
+        if self.notice.take().is_some() {
+            self.notice_timer = None;
+            cx.notify();
+        }
+    }
+
+    /// The timer of notice `serial` ran out. A notice that came after it is left alone.
+    fn expire_notice(&mut self, serial: u64, cx: &mut Context<Browser>) {
+        if self.notice_serial == serial && self.notice.take().is_some() {
+            // This is the timer's own task, running: let it finish rather than cancel it.
+            if let Some(timer) = self.notice_timer.take() {
+                timer.detach();
+            }
+            cx.notify();
         }
     }
 
@@ -142,9 +198,26 @@ impl Browser {
     }
 
     /// `run` from the window (`Call::ui()`): the answer when it is ready, `None` after logging
-    /// why it did not run.
+    /// why it did not run. What the person should be told of it goes to the notice bar
+    /// (`notice::for_result`): a refusal or a failure, and the few successes that deserve a word.
+    /// (A command from the wiring, a script or a timer says nothing to the person.)
     pub fn ui(&mut self, id: &str, params: Value, cx: &mut Context<Browser>) -> Option<Value> {
-        self.ready(id, Call::ui(), params, cx)
+        let out = self.run(id, params, Call::ui(), cx);
+        let shown = match out {
+            Ok(Outcome::Ready(v)) => Ok(v),
+            Ok(Outcome::Pending(_)) => return None,
+            Err(e) => Err(e),
+        };
+        if let Some(notice) = notice::for_result(id, &shown) {
+            self.show_notice(notice, cx);
+        }
+        match shown {
+            Ok(v) => Some(v),
+            Err(e) => {
+                log(&format!("{id}: {e}"));
+                None
+            }
+        }
     }
 
     /// `run` from the app's own wiring (`Call::internal()`), as `ui` does.

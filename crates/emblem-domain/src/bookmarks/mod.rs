@@ -28,7 +28,7 @@ mod tree;
 
 pub use emblem_primitives::BookmarkId;
 use emblem_primitives::{ErrorCode, SiteUrl};
-pub use tree::{Added, BookmarkTree, Grafted, Item, Kind};
+pub use tree::{Added, BookmarkTree, Grafted, Item, Kind, Repairs};
 
 /// The most nodes a tree holds (the root and the Bar count).
 pub const MAX_NODES: usize = 20_000;

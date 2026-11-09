@@ -385,4 +385,43 @@ mod tests {
         let schema = schemars::schema_for!(SiteUrl);
         assert_eq!(schema.get("type").and_then(|t| t.as_str()), Some("string"));
     }
+
+    #[test]
+    fn parsing_what_parsing_wrote_changes_nothing() {
+        // The bookmarks reader parses a stored address again and keeps the result: that is only
+        // safe if a second parse is a fixed point (a stored address is never "mended" twice, and a
+        // mended document needs no mending on the next launch).
+        for text in [
+            "https://b\u{fc}cher.example/",
+            "https://\u{4f8b}\u{3048}.jp/\u{30d1}\u{30b9}?q=\u{3042}#\u{30d5}",
+            "https://xn--bcher-kva.example/",
+            "https://a.example:8443/x",
+            "https://a.example:443/",
+            "http://a.example:80/",
+            "http://[::1]:8080/p",
+            "https://u:p@a.example/",
+            "https://user@a.example:8443/x?y#z",
+            "https://a.example/p#frag",
+            "https://a.example/p?q=1#",
+            "HTTPS://EXAMPLE.COM/Path",
+            "https://Example.COM",
+            "https://a.example/a%20b?q=%7Bx%7D",
+            "https://a.example/a b?q={x}",
+            "https://a.example/%zz%41",
+            "https://example.com./",
+            "https://example.com.:8443/a",
+            "  https://a.example/with-blanks  ",
+            "https://a.example/../a/./b/../c",
+            "https://a.example//double//slash",
+            "about:blank",
+            "file:///tmp/a%20b",
+            "emblem://History",
+            "emblem://reader?tab=7",
+        ] {
+            let once = SiteUrl::parse(text).unwrap();
+            let twice = SiteUrl::parse(once.as_str()).unwrap();
+            assert_eq!(twice, once, "{text}");
+            assert_eq!(twice.as_str(), once.as_str(), "{text}");
+        }
+    }
 }

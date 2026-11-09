@@ -14,7 +14,9 @@ use emblem_domain::shield::Rule;
 use emblem_domain::{BookmarkTree, DownloadEntry, ExternalUrl, History, IconKey, Png, SessionDoc};
 use emblem_engine::{Capabilities, Effect, EngineError, Host, WebEngine, WebError};
 use emblem_primitives::{Clock, DownloadId, Millis, ReplyId, SiteUrl, SurfaceId, World};
-use emblem_store::{Persisted, Record, Store, StoreError, Writer, WriterHandle};
+use emblem_store::{
+    BookmarksLoad, BookmarksOutcome, Persisted, Record, Store, StoreError, Writer, WriterHandle,
+};
 use emblem_web_wk::WkEngine;
 use futures::channel::mpsc::UnboundedSender;
 use serde_json::Value;
@@ -298,8 +300,10 @@ pub struct Profile {
     pub icons: BTreeMap<IconKey, Png>,
     /// The downloads list (`Store::load_downloads`).
     pub downloads: BTreeMap<DownloadId, DownloadEntry>,
-    /// The bookmarks (`Store::load_bookmarks`).
+    /// The bookmarks (`Store::load_bookmarks_report`).
     pub bookmarks: BookmarkTree,
+    /// What reading the bookmarks took: clean, mended (a copy of the original kept), or set aside.
+    pub bookmarks_outcome: BookmarksOutcome,
     /// The kinds whose load failed (a store error, not a record set aside): `AppHost` writes
     /// none of them this run.
     pub read_only: BTreeSet<RecordKind>,
@@ -319,7 +323,7 @@ pub trait ProfileReads {
         &self,
         clock: &dyn Clock,
     ) -> Result<BTreeMap<DownloadId, DownloadEntry>, StoreError>;
-    fn load_bookmarks(&self, clock: &dyn Clock) -> Result<BookmarkTree, StoreError>;
+    fn load_bookmarks(&self, clock: &dyn Clock) -> Result<BookmarksLoad, StoreError>;
 }
 
 impl ProfileReads for Store {
@@ -345,8 +349,8 @@ impl ProfileReads for Store {
     ) -> Result<BTreeMap<DownloadId, DownloadEntry>, StoreError> {
         Store::load_downloads(self, clock)
     }
-    fn load_bookmarks(&self, clock: &dyn Clock) -> Result<BookmarkTree, StoreError> {
-        Store::load_bookmarks(self, clock)
+    fn load_bookmarks(&self, clock: &dyn Clock) -> Result<BookmarksLoad, StoreError> {
+        Store::load_bookmarks_report(self, clock)
     }
 }
 
@@ -360,6 +364,7 @@ pub struct Loaded {
     pub icons: BTreeMap<IconKey, Png>,
     pub downloads: BTreeMap<DownloadId, DownloadEntry>,
     pub bookmarks: BookmarkTree,
+    pub bookmarks_outcome: BookmarksOutcome,
     pub read_only: BTreeSet<RecordKind>,
 }
 
@@ -394,10 +399,16 @@ pub fn load_parts(store: &impl ProfileReads, clock: &dyn Clock) -> Loaded {
         log(&format!("downloads: {e}; starting with an empty list"));
         BTreeMap::new()
     });
-    let bookmarks = store.load_bookmarks(clock).unwrap_or_else(|e| {
+    let BookmarksLoad {
+        tree: bookmarks,
+        outcome: bookmarks_outcome,
+    } = store.load_bookmarks(clock).unwrap_or_else(|e| {
         log(&format!("bookmarks: {e}; starting with none"));
         read_only.insert(RecordKind::Bookmarks);
-        BookmarkTree::new()
+        BookmarksLoad {
+            tree: BookmarkTree::new(),
+            outcome: BookmarksOutcome::Clean,
+        }
     });
     Loaded {
         settings,
@@ -406,6 +417,7 @@ pub fn load_parts(store: &impl ProfileReads, clock: &dyn Clock) -> Loaded {
         icons,
         downloads,
         bookmarks,
+        bookmarks_outcome,
         read_only,
     }
 }
@@ -449,6 +461,7 @@ pub fn open_profile(home: &Path, world: &World, clock: &dyn Clock) -> Result<Pro
         icons,
         downloads,
         bookmarks,
+        bookmarks_outcome,
         read_only,
     } = load_parts(&store, clock);
     Ok(Profile {
@@ -461,6 +474,7 @@ pub fn open_profile(home: &Path, world: &World, clock: &dyn Clock) -> Result<Pro
         icons,
         downloads,
         bookmarks,
+        bookmarks_outcome,
         read_only,
     })
 }
@@ -709,8 +723,8 @@ mod tests {
         ) -> Result<BTreeMap<DownloadId, DownloadEntry>, StoreError> {
             self.0.load_downloads(clock)
         }
-        fn load_bookmarks(&self, clock: &dyn Clock) -> Result<BookmarkTree, StoreError> {
-            self.0.load_bookmarks(clock)
+        fn load_bookmarks(&self, clock: &dyn Clock) -> Result<BookmarksLoad, StoreError> {
+            self.0.load_bookmarks_report(clock)
         }
     }
 
@@ -833,7 +847,7 @@ mod tests {
         ) -> Result<BTreeMap<DownloadId, DownloadEntry>, StoreError> {
             self.0.load_downloads(clock)
         }
-        fn load_bookmarks(&self, _: &dyn Clock) -> Result<BookmarkTree, StoreError> {
+        fn load_bookmarks(&self, _: &dyn Clock) -> Result<BookmarksLoad, StoreError> {
             Err(StoreError::Io("injected read failure".to_owned()))
         }
     }
@@ -900,6 +914,13 @@ mod tests {
         // page. Neither reaches the disk, and the first run's bookmark is still there.
         let (second, host) = launch_and_bookmark(dir.path(), true, "https://second.example/");
         assert_eq!(second.read_only, BTreeSet::from([RecordKind::Bookmarks]));
+        // And it is said, not left to be found out: the notice bar tells the person at launch.
+        let said = crate::ui::notice::startup(&second.read_only, second.bookmarks_outcome)
+            .expect("a read-only run is announced");
+        assert_eq!(
+            said.text,
+            "Your saved bookmarks couldn't be read. Changes this session won't be saved."
+        );
         assert!(second.bookmarks.is_empty());
         let after = Store::open(dir.path())
             .unwrap()

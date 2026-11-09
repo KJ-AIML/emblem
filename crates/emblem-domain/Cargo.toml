@@ -21,3 +21,9 @@ sha2.workspace = true
 schemars.workspace = true
 image.workspace = true
 base64.workspace = true
+
+[features]
+# Seams for the tests of the crates above (turned on by their `[dev-dependencies]` only; the app
+# never does): `BookmarkTree::set_title_for_test` makes a tree the operations cannot, so the engine
+# can show that it refuses to keep one.
+test-seams = []

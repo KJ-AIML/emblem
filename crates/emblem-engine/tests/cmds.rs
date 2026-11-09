@@ -5955,6 +5955,9 @@ fn bookmark_from_private_tab_refused() -> Res<()> {
         code(w.ui("bookmark.add", json!({ "tab": p.0 })))?,
         ErrorCode::Unavailable
     );
+    // The reason is one a person can read (the notice bar shows it).
+    let refused = w.ui("bookmark.add", json!({})).unwrap_err();
+    assert_eq!(refused.message, "nothing from this tab is kept");
     // R4: nothing was kept, in memory or on disk.
     assert!(w.state().bookmarks.is_empty());
     assert_eq!(w.host.persisted.len(), written);

@@ -22,7 +22,8 @@ use std::collections::BTreeSet;
 
 use emblem_domain::bookmarks::Kind;
 use emblem_domain::{BookmarkTree, Life};
-use emblem_primitives::BookmarkId;
+use emblem_engine::EngineError;
+use emblem_primitives::{BookmarkId, ErrorCode};
 use gpui::{
     AnyElement, App, AsyncApp, Context, Entity, FontWeight, IntoElement, MouseButton, Render,
     Subscription, Window, div, prelude::*, px,
@@ -31,6 +32,7 @@ use serde_json::{Value, json};
 
 use super::history;
 use crate::app::{Browser, with_browser};
+use crate::ui::notice::{Notice, generic};
 use crate::ui::text_input::{InputEvent, TextInput};
 use crate::ui::theme::Theme;
 
@@ -230,17 +232,45 @@ pub fn open_command(selected_is_internal: bool, url: &str) -> (&'static str, Val
     history::open_command(selected_is_internal, url)
 }
 
-/// What the page says after an import: `answer` is what `bookmark.import` answered (`None`: it
-/// refused, and said why in the log).
-pub fn import_note(answer: Option<Value>) -> String {
-    let count = |key: &str| {
-        answer
-            .as_ref()
-            .and_then(|a| a.get(key))
-            .and_then(Value::as_u64)
+/// What is said after an import (the notice bar, `notice::for_result`): what it found when it
+/// worked, and, when it was refused, why, in a sentence for each reason the command has: not a
+/// bookmarks file, no web pages in it, a file over 4 MiB, more than 20,000 nodes, folders nested
+/// too deep, the bookmarks full (20,000), or the document that would pass 4 MiB.
+pub fn import_note(result: &Result<Value, EngineError>) -> String {
+    let answer = match result {
+        Ok(answer) => answer,
+        Err(e) => {
+            let has = |words: &str| e.message.contains(words);
+            let why = match e.code {
+                ErrorCode::BadParams if has("no web pages") => {
+                    "the file has no web pages to bookmark (only http and https links are kept)."
+                }
+                ErrorCode::BadParams if has("no bookmarks") => {
+                    "that does not look like a bookmarks file: it has no bookmarks in it."
+                }
+                ErrorCode::BadParams if has("bigger than 4 MiB") => {
+                    "the file is bigger than 4 MiB."
+                }
+                ErrorCode::BadParams if has("more than 20,000") => {
+                    "the file has more than 20,000 bookmarks and folders."
+                }
+                ErrorCode::BadParams if has("nests folders") => {
+                    "its folders are nested more than 30 deep."
+                }
+                ErrorCode::Unavailable if has("as many bookmarks") => {
+                    "your bookmarks are full (20,000 at most)."
+                }
+                ErrorCode::Unavailable if has("4 MiB Emblem keeps") => {
+                    "your bookmarks would be bigger than the 4 MiB Emblem keeps."
+                }
+                code => return format!("Nothing was imported. {}", generic(code)),
+            };
+            return format!("Nothing was imported: {why}");
+        }
     };
+    let count = |key: &str| answer.get(key).and_then(Value::as_u64);
     let (Some(added), Some(skipped)) = (count("added"), count("skipped")) else {
-        return "Nothing was imported. Is it a bookmarks file?".to_owned();
+        return "Imported.".to_owned();
     };
     let mut note = format!(
         "Imported {added} {}.",
@@ -276,16 +306,16 @@ pub struct BookmarksPage {
     search: Entity<TextInput>,
     collapsed: BTreeSet<BookmarkId>,
     built: Option<Built>,
-    /// A row being renamed, and its field.
+    /// A row being renamed, and its field (and what listens to it, until the rename is over).
     renaming: Option<(BookmarkId, Entity<TextInput>)>,
+    rename_sub: Option<Subscription>,
     /// A row whose folder is being chosen.
     moving: Option<BookmarkId>,
     /// A folder that waits for a confirmation to be removed.
     removing: Option<BookmarkId>,
-    /// The name of a new folder is being asked.
+    /// The name of a new folder is being asked (and what listens to its field).
     new_folder: Option<Entity<TextInput>>,
-    /// What the last import or export said.
-    note: Option<String>,
+    folder_sub: Option<Subscription>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -310,10 +340,11 @@ impl BookmarksPage {
             collapsed: BTreeSet::new(),
             built: None,
             renaming: None,
+            rename_sub: None,
             moving: None,
             removing: None,
             new_folder: None,
-            note: None,
+            folder_sub: None,
             _subscriptions: subscriptions,
         }
     }
@@ -349,6 +380,11 @@ impl BookmarksPage {
         with_browser(&self.browser, cx, |b, cx| b.ui(command, params, cx))
     }
 
+    /// Puts `notice` in the notice bar.
+    fn tell(&mut self, notice: Notice, cx: &mut Context<BookmarksPage>) {
+        with_browser(&self.browser, cx, |b, cx| b.show_notice(notice, cx));
+    }
+
     fn selected_is_internal(&self, cx: &App) -> bool {
         self.browser
             .read(cx)
@@ -360,10 +396,22 @@ impl BookmarksPage {
 
     /// Ends whatever is being asked (a rename, a folder to choose, a removal, a name).
     fn stop_asking(&mut self) {
-        self.renaming = None;
+        self.end_rename();
         self.moving = None;
         self.removing = None;
+        self.end_new_folder();
+    }
+
+    /// A rename is over: its field and the listener on it go. (Nothing piles up: each rename has
+    /// one subscription, and it is dropped here.)
+    fn end_rename(&mut self) {
+        self.renaming = None;
+        self.rename_sub = None;
+    }
+
+    fn end_new_folder(&mut self) {
         self.new_folder = None;
+        self.folder_sub = None;
     }
 
     fn button(
@@ -428,19 +476,19 @@ impl BookmarksPage {
             .unwrap_or_default();
         self.stop_asking();
         let input = self.ask(title, "Name", window, cx);
-        self._subscriptions.push(
+        self.rename_sub = Some(
             cx.subscribe(&input, move |this, input, e: &InputEvent, cx| {
                 match e {
                     InputEvent::Submit => {
                         let title = input.read(cx).text().to_owned();
                         if this.renaming.as_ref().is_some_and(|(r, _)| *r == id) {
-                            this.renaming = None;
+                            this.end_rename();
                             this.run("bookmark.rename", rename_params(id, &title), cx);
                         }
                     }
                     InputEvent::Cancel => {
                         if this.renaming.as_ref().is_some_and(|(r, _)| *r == id) {
-                            this.renaming = None;
+                            this.end_rename();
                         }
                     }
                     InputEvent::Next => {}
@@ -455,18 +503,17 @@ impl BookmarksPage {
     fn start_new_folder(&mut self, window: &mut Window, cx: &mut Context<BookmarksPage>) {
         self.stop_asking();
         let input = self.ask(String::new(), "Folder name", window, cx);
-        self._subscriptions
-            .push(cx.subscribe(&input, |this, input, e: &InputEvent, cx| {
-                match e {
-                    InputEvent::Submit => {
-                        let title = input.read(cx).text().to_owned();
-                        this.make_folder(&title, cx);
-                    }
-                    InputEvent::Cancel => this.new_folder = None,
-                    InputEvent::Next => {}
+        self.folder_sub = Some(cx.subscribe(&input, |this, input, e: &InputEvent, cx| {
+            match e {
+                InputEvent::Submit => {
+                    let title = input.read(cx).text().to_owned();
+                    this.make_folder(&title, cx);
                 }
-                cx.notify();
-            }));
+                InputEvent::Cancel => this.end_new_folder(),
+                InputEvent::Next => {}
+            }
+            cx.notify();
+        }));
         self.new_folder = Some(input);
         cx.notify();
     }
@@ -475,7 +522,7 @@ impl BookmarksPage {
         if title.trim().is_empty() {
             return;
         }
-        self.new_folder = None;
+        self.end_new_folder();
         self.run(
             "bookmark.newFolder",
             new_folder_params(title, BookmarkTree::ROOT),
@@ -504,7 +551,6 @@ impl BookmarksPage {
 
     /// **Import…**: the open panel; its answer comes back to `imported`.
     fn import(&mut self, cx: &mut Context<BookmarksPage>) {
-        self.note = None;
         let weak = cx.entity().downgrade();
         let async_cx = cx.to_async();
         emblem_sys_mac::panels::open_text_file(
@@ -528,22 +574,23 @@ impl BookmarksPage {
         cx: &mut Context<BookmarksPage>,
     ) {
         match result {
+            // The command says what it found, or why not, in the notice bar (`Browser::ui`).
             Ok(Some(html)) => {
-                let answer = self.run("bookmark.import", import_params(&html), cx);
-                self.note = Some(import_note(answer));
+                self.run("bookmark.import", import_params(&html), cx);
             }
             Ok(None) => {}
-            Err(e) => self.note = Some(format!("The file could not be read: {e}.")),
+            Err(e) => self.tell(
+                Notice::problem(format!("The file could not be read: {e}.")),
+                cx,
+            ),
         }
         cx.notify();
     }
 
     /// **Export…**: the text from `bookmark.export`, then the save panel.
     fn export(&mut self, cx: &mut Context<BookmarksPage>) {
-        self.note = None;
+        // If the command refuses, the notice bar says so (`Browser::ui`).
         let Some(answer) = self.run("bookmark.export", json!({}), cx) else {
-            self.note = Some("The bookmarks could not be exported.".to_owned());
-            cx.notify();
             return;
         };
         let html = answer
@@ -575,9 +622,12 @@ impl BookmarksPage {
         cx: &mut Context<BookmarksPage>,
     ) {
         match result {
-            Ok(true) => self.note = Some("Bookmarks exported.".to_owned()),
+            Ok(true) => self.tell(Notice::info("Bookmarks exported."), cx),
             Ok(false) => {}
-            Err(e) => self.note = Some(format!("The file could not be saved: {e}.")),
+            Err(e) => self.tell(
+                Notice::problem(format!("The file could not be saved: {e}.")),
+                cx,
+            ),
         }
         cx.notify();
     }
@@ -971,13 +1021,6 @@ impl Render for BookmarksPage {
                     )),
             );
         }
-        let note = self.note.clone().map(|text| {
-            div()
-                .py(px(6.))
-                .text_size(px(12.))
-                .text_color(theme.ink_dim)
-                .child(text)
-        });
         div()
             .id("bookmarks-page")
             .size_full()
@@ -996,7 +1039,6 @@ impl Render for BookmarksPage {
                     .py(px(28.))
                     .child(header)
                     .children(self.panel(theme, cx))
-                    .children(note)
                     .child(div().pb(px(4.)).child(self.search.clone()))
                     .child(list),
             )
@@ -1150,23 +1192,156 @@ mod tests {
     }
 
     #[test]
-    fn the_answer_of_import_is_read_for_the_page_note() {
+    fn the_answer_of_import_is_read_for_the_notice() {
+        let ok = |v: Value| import_note(&Ok(v));
         assert_eq!(
-            import_note(Some(json!({ "added": 12, "skipped": 0, "folder": 9 }))),
+            ok(json!({ "added": 12, "skipped": 0, "folder": 9 })),
             "Imported 12 bookmarks."
         );
         assert_eq!(
-            import_note(Some(json!({ "added": 1, "skipped": 1, "folder": 9 }))),
+            ok(json!({ "added": 1, "skipped": 1, "folder": 9 })),
             "Imported 1 bookmark. 1 link was left out: only web pages can be bookmarked."
         );
         assert_eq!(
-            import_note(Some(json!({ "added": 3, "skipped": 4, "folder": 9 }))),
+            ok(json!({ "added": 3, "skipped": 4, "folder": 9 })),
             "Imported 3 bookmarks. 4 links were left out: only web pages can be bookmarked."
         );
-        // The command refused it (logged): the page says so in its own words.
+        assert_eq!(ok(json!("something else")), "Imported.");
+        // A refusal the notes know nothing of still says it was refused, in the words of its code.
         assert_eq!(
-            import_note(None),
-            "Nothing was imported. Is it a bookmarks file?"
+            import_note(&Err(EngineError::new(ErrorCode::Internal, "x"))),
+            "Nothing was imported. Something went wrong inside Emblem."
+        );
+    }
+
+    /// `bookmark.import` of `html` against `tree` through the real engine, as the window runs it:
+    /// what the page says. (The refusal messages are the engine's: this is where a message that
+    /// changes would stop being understood.)
+    fn imported_note(tree: BookmarkTree, html: &str) -> String {
+        use emblem_domain::BrowserState;
+        use emblem_engine::{
+            Call, Capabilities, Effect, Engine, Host, Outcome, Registry, WebEngine, cmds,
+        };
+        use emblem_primitives::SurfaceId;
+        use std::sync::Arc;
+
+        struct NoWeb;
+        impl WebEngine for NoWeb {
+            fn capabilities(&self) -> Capabilities {
+                Capabilities::default()
+            }
+            fn apply(&mut self, _: &Effect) -> Result<Option<SurfaceId>, emblem_engine::WebError> {
+                Ok(None)
+            }
+        }
+        struct NoHost;
+        impl Host for NoHost {
+            fn persist(&mut self, _: emblem_store::Persisted<emblem_store::Record>) {}
+            fn reply(&mut self, _: emblem_primitives::ReplyId, _: Result<Value, EngineError>) {}
+        }
+        let state = BrowserState {
+            bookmarks: tree,
+            ..BrowserState::default()
+        };
+        let mut engine = Engine::new(
+            Registry::build(cmds::all()).unwrap(),
+            state,
+            Arc::new(crate::wiring::SystemClock),
+        );
+        let result = engine
+            .execute(
+                "bookmark.import",
+                import_params(html),
+                Call::ui(),
+                &mut NoWeb,
+                &mut NoHost,
+            )
+            .map(|out| match out {
+                Outcome::Ready(v) => v,
+                Outcome::Pending(_) => Value::Null,
+            });
+        import_note(&result)
+    }
+
+    #[test]
+    fn each_reason_an_import_is_refused_has_its_own_sentence() {
+        let link = |n: usize| format!(r#"<DT><A HREF="https://a.example/{n}">x</A>"#);
+        let many: String = (0..20_001).map(link).collect();
+        // Not a bookmarks file, and a file of nothing but links that cannot be bookmarks.
+        let cases: Vec<(&str, String, &str)> = vec![
+            (
+                "not a bookmarks file",
+                "hello, this is a text file".to_owned(),
+                "Nothing was imported: that does not look like a bookmarks file: it has no bookmarks in it.",
+            ),
+            (
+                "only bookmarklets",
+                r#"<DL><DT><A HREF="javascript:alert(1)">x</A><DT><A HREF="file:///etc/hosts">y</A></DL>"#
+                    .to_owned(),
+                "Nothing was imported: the file has no web pages to bookmark (only http and https links are kept).",
+            ),
+            (
+                "over 4 MiB",
+                " ".repeat(4 * 1024 * 1024 + 1),
+                "Nothing was imported: the file is bigger than 4 MiB.",
+            ),
+            (
+                "too many",
+                format!("<DL>{many}</DL>"),
+                "Nothing was imported: the file has more than 20,000 bookmarks and folders.",
+            ),
+            (
+                "too deep",
+                "<DL><DT><H3>f</H3>".repeat(60),
+                "Nothing was imported: its folders are nested more than 30 deep.",
+            ),
+        ];
+        for (what, html, want) in cases {
+            assert_eq!(imported_note(BookmarkTree::new(), &html), want, "{what}");
+        }
+        // The tree has no room for what is in the file: 19,990 nodes, and a file of 100.
+        let mut full = BookmarkTree::new();
+        let mut folder = BookmarkTree::BAR;
+        let mut n = 0_usize;
+        while full.len() < 19_990 {
+            if n.is_multiple_of(100) {
+                folder = full
+                    .new_folder(BookmarkTree::ROOT, &format!("f{n}"))
+                    .unwrap();
+            } else {
+                full.add(folder, "x", &url(&format!("https://f.example/{n}")))
+                    .unwrap();
+            }
+            n += 1;
+        }
+        let hundred: String = (0..100).map(link).collect();
+        assert_eq!(
+            imported_note(full, &format!("<DL>{hundred}</DL>")),
+            "Nothing was imported: your bookmarks are full (20,000 at most)."
+        );
+        // The document would pass 4 MiB: 1,700 bookmarks of the biggest size are in already.
+        let mut heavy = BookmarkTree::new();
+        let mut folder = BookmarkTree::BAR;
+        for n in 0..1_700_usize {
+            if n.is_multiple_of(100) {
+                folder = heavy
+                    .new_folder(BookmarkTree::ROOT, &format!("f{n}"))
+                    .unwrap();
+            }
+            let page = format!("https://h.example/{n}/{}", "p".repeat(1_900));
+            heavy.add(folder, &"t".repeat(300), &url(&page)).unwrap();
+        }
+        let big_link = |n: usize| {
+            format!(
+                r#"<DT><A HREF="https://i.example/{n}/{}">{}</A>"#,
+                "p".repeat(1_900),
+                "t".repeat(300)
+            )
+        };
+        let more: String = (0..400).map(big_link).collect();
+        assert_eq!(
+            imported_note(heavy, &format!("<DL>{more}</DL>")),
+            "Nothing was imported: your bookmarks would be bigger than the 4 MiB Emblem keeps."
         );
     }
 

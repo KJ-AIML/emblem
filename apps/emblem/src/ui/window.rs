@@ -35,6 +35,7 @@ use crate::ui::blocked_popups;
 use crate::ui::bookmarks_bar::{self, BookmarksBar};
 use crate::ui::dialog_banner::{BannerEvent, DialogBanner};
 use crate::ui::field::{Field, FieldEvent};
+use crate::ui::notice;
 use crate::ui::page_slot::{SharedHost, page_slot, prune_pages};
 use crate::ui::pages::bookmarks::BookmarksPage;
 use crate::ui::pages::history::HistoryPage;
@@ -577,6 +578,11 @@ impl Render for WindowView {
             .child(self.nav_button("\u{203a}", "tab.forward", theme))
             .child(self.nav_button("\u{21bb}", "tab.reload", theme))
             .child(field);
+        let notice = self
+            .browser
+            .read(cx)
+            .notice()
+            .map(|n| notice::bar(n, theme, &self.browser));
         let bookmarks_bar = bookmarks_bar::visible(state).then(|| self.bar.clone());
         let blocked = blocked_popups::bar(state, theme, &self.browser);
         let banner = self.banner.clone();
@@ -601,6 +607,7 @@ impl Render for WindowView {
                     .flex_1()
                     .h_full()
                     .child(toolbar)
+                    .children(notice)
                     .children(bookmarks_bar)
                     .children(blocked)
                     .child(banner)
@@ -610,6 +617,7 @@ impl Render for WindowView {
             root.flex_col()
                 .child(div().border_b_1().border_color(theme.rule).child(tabs))
                 .child(toolbar)
+                .children(notice)
                 .children(bookmarks_bar)
                 .children(blocked)
                 .child(banner)

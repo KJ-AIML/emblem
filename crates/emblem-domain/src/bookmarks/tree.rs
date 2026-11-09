@@ -3,9 +3,15 @@
 //!
 //! Nodes live in a map by id; a folder lists its children's ids in order and a node knows its
 //! parent. The document on disk is flat as well (one row per node, parents before children), so
-//! neither writing nor reading recurses, and a hostile document cannot overflow the stack. Reading
-//! is strict: a document that breaks a rule (a cycle, a repeated id, a link that is not a web page,
-//! a node past the limits) is an error and is set aside whole by the store, never half-used.
+//! neither writing nor reading recurses, and a hostile document cannot overflow the stack.
+//!
+//! Reading is strict about structure and forgiving about rows. A document whose structure is
+//! broken (a cycle, a repeated id, a parent that is not a folder, a missing root or Bar, a node
+//! past the limits) is an error and is set aside whole by the store. A row that is merely too long
+//! or not written as it should be is mended (`BookmarkTree::from_json_report`): a long title is
+//! cut, an address is parsed again and taken as parsed, and a link whose address cannot be mended
+//! is dropped, alone. One bad row never costs the document; and what was mended is reported
+//! (`Repairs`) so the store keeps the original bytes.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -15,7 +21,8 @@ use serde::ser::{SerializeSeq, SerializeStruct};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::{
-    BookmarkError, MAX_DEPTH, MAX_NODES, MAX_TITLE_CHARS, Node, bookmark_url, clean_title,
+    BookmarkError, MAX_DEPTH, MAX_NODES, MAX_TITLE_CHARS, MAX_URL_BYTES, Node, bookmark_url,
+    clean_title,
 };
 
 /// The version of the document's format. A document of another version is unreadable.
@@ -245,12 +252,7 @@ impl BookmarkTree {
             }
         }
         self.room_for_one(parent)?;
-        let title = clean_title(title);
-        let title = if title.is_empty() {
-            url.as_str().to_owned()
-        } else {
-            title
-        };
+        let title = link_title(title, &url);
         let id = self.push(parent, title, Kind::Link(url))?;
         Ok(Added { id, created: true })
     }
@@ -277,13 +279,16 @@ impl BookmarkTree {
         if id == Self::ROOT || id == Self::BAR {
             return Err(BookmarkError::Protected);
         }
-        let mut title = clean_title(title);
-        if title.is_empty() {
-            match &item.kind {
-                Kind::Link(url) => title = url.as_str().to_owned(),
-                Kind::Folder(_) => return Err(BookmarkError::BadTitle),
+        let title = match &item.kind {
+            Kind::Link(url) => link_title(title, url),
+            Kind::Folder(_) => {
+                let title = clean_title(title);
+                if title.is_empty() {
+                    return Err(BookmarkError::BadTitle);
+                }
+                title
             }
-        }
+        };
         if let Some(item) = self.items.get_mut(&id) {
             item.title = title;
         }
@@ -429,12 +434,7 @@ impl BookmarkTree {
                         done.skipped += 1;
                         continue;
                     }
-                    let title = clean_title(title);
-                    let title = if title.is_empty() {
-                        url.as_str().to_owned()
-                    } else {
-                        title
-                    };
+                    let title = link_title(title, &url);
                     self.push(folder, title, Kind::Link(url))?;
                     done.added += 1;
                 }
@@ -566,6 +566,16 @@ impl BookmarkTree {
         result
     }
 
+    /// **Test seam** (feature `test-seams`, and this crate's own tests): sets a node's title as it
+    /// is, uncut and uncleaned, which no operation does. It makes a tree that `validate` refuses.
+    #[cfg(any(test, feature = "test-seams"))]
+    #[doc(hidden)]
+    pub fn set_title_for_test(&mut self, id: BookmarkId, title: &str) {
+        if let Some(item) = self.items.get_mut(&id) {
+            item.title = title.to_owned();
+        }
+    }
+
     /// How many bytes the document is as JSON, counted without building it.
     pub fn encoded_len(&self) -> usize {
         struct Count(usize);
@@ -585,7 +595,7 @@ impl BookmarkTree {
         }
     }
 
-    /// Reads a document. Strict (see the module docs): any rule it breaks is an error.
+    /// Reads a document (see `from_json_report`, which also says what was mended).
     pub fn from_json(bytes: &[u8]) -> Result<BookmarkTree, serde_json::Error> {
         serde_json::from_slice(bytes)
     }
@@ -622,6 +632,11 @@ impl BookmarkTree {
             if item.title.chars().count() > MAX_TITLE_CHARS {
                 return Err("a title is too long".to_owned());
             }
+            if let Kind::Link(url) = &item.kind
+                && bookmark_url(url).as_ref() != Ok(url)
+            {
+                return Err("a link is not a web page kept as bookmarks keep them".to_owned());
+            }
             if let Kind::Folder(children) = &item.kind {
                 for child in children {
                     let kid = self
@@ -641,6 +656,19 @@ impl BookmarkTree {
             return Err("a node is not under the root".to_owned());
         }
         Ok(())
+    }
+}
+
+/// A link's title: `title` cleaned and cut (`clean_title`), or, when that leaves nothing, the
+/// address, cleaned and cut the same way. An address can be 2,048 bytes and a title may be 300
+/// characters, so the fallback is cut too: a title over the limit is a document the reader would
+/// not take.
+fn link_title(title: &str, url: &SiteUrl) -> String {
+    let title = clean_title(title);
+    if title.is_empty() {
+        clean_title(url.as_str())
+    } else {
+        title
     }
 }
 
@@ -722,25 +750,77 @@ struct RowIn {
     #[serde(default)]
     parent: Option<BookmarkId>,
     title: String,
+    /// Read as text, not as a `SiteUrl`: a row whose address cannot be used must cost that row and
+    /// not the whole document (`BookmarkTree::from_rows`).
     #[serde(default)]
-    url: Option<SiteUrl>,
+    url: Option<String>,
+}
+
+/// What reading a document had to mend. A document that needed any of it is not lost: the store
+/// keeps the original bytes in quarantine (`bookmarks.repaired-<ms>`) and writes the mended one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Repairs {
+    /// Titles over 300 characters, cut.
+    pub titles: usize,
+    /// Addresses that were over 2,048 bytes (cut), carried credentials, or were not written as
+    /// parsing them writes them (kept as parsed).
+    pub urls: usize,
+    /// Links dropped because their address could not be mended (not a URL, or not a web page).
+    pub dropped: usize,
+}
+
+impl Repairs {
+    /// Did reading change anything?
+    pub fn any(self) -> bool {
+        self.titles + self.urls + self.dropped > 0
+    }
 }
 
 impl<'de> Deserialize<'de> for BookmarkTree {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let doc = DocIn::deserialize(deserializer)?;
-        BookmarkTree::from_rows(doc).map_err(D::Error::custom)
+        BookmarkTree::from_rows(doc)
+            .map(|(tree, _)| tree)
+            .map_err(D::Error::custom)
     }
 }
 
+/// The address `text` stands for as a bookmark keeps it, and whether that is not `text` as it was
+/// written; `None` when no address can be made of it. Cut to `MAX_URL_BYTES` first (on a
+/// character), parsed again, and made a bookmark's (`bookmark_url`: http or https, no credentials,
+/// within the limit).
+fn mended_url(text: &str) -> Option<(SiteUrl, bool)> {
+    let mut end = text.len().min(MAX_URL_BYTES);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let cut = text.get(..end)?;
+    let parsed = SiteUrl::parse(cut).ok()?;
+    let clean = bookmark_url(&parsed).ok()?;
+    let changed = clean.as_str() != text;
+    Some((clean, changed))
+}
+
 impl BookmarkTree {
-    fn from_rows(doc: DocIn) -> Result<BookmarkTree, String> {
+    /// Reads a document and says what it had to mend (`Repairs`). Structure is strict: a version
+    /// this reads not, a cycle, a repeated id, a parent that is not a folder before its child, a
+    /// missing root or Bar, a counter behind an id, or a node past the limits is an error, and the
+    /// store sets the document aside whole. A row is mended where it can be: a title over 300
+    /// characters is cut, an address is parsed again and taken as parsed (and cut, and stripped of
+    /// credentials). A link whose address cannot be mended is dropped, and only that one.
+    pub fn from_json_report(bytes: &[u8]) -> Result<(BookmarkTree, Repairs), String> {
+        let doc: DocIn = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        BookmarkTree::from_rows(doc)
+    }
+
+    fn from_rows(doc: DocIn) -> Result<(BookmarkTree, Repairs), String> {
         if doc.version != VERSION {
             return Err(format!("document version {}", doc.version));
         }
         if doc.nodes.len() > MAX_NODES {
             return Err(format!("{} nodes", doc.nodes.len()));
         }
+        let mut repairs = Repairs::default();
         let mut tree = BookmarkTree {
             next: doc.next,
             items: BTreeMap::new(),
@@ -752,17 +832,22 @@ impl BookmarkTree {
             if tree.items.contains_key(&row.id) {
                 return Err("an id is used twice".to_owned());
             }
-            if row.title.chars().count() > MAX_TITLE_CHARS {
-                return Err("a title is too long".to_owned());
-            }
+            let title = if row.title.chars().count() > MAX_TITLE_CHARS {
+                repairs.titles += 1;
+                row.title.chars().take(MAX_TITLE_CHARS).collect()
+            } else {
+                row.title
+            };
             let kind = match row.url {
-                // The address as a bookmark keeps it: a web page, without credentials.
-                Some(url) => match bookmark_url(&url) {
-                    Ok(clean) if clean == url => Kind::Link(url),
-                    _ => {
-                        return Err(
-                            "a link is not a web page kept as bookmarks keep them".to_owned()
-                        );
+                Some(text) => match mended_url(&text) {
+                    Some((url, changed)) => {
+                        repairs.urls += usize::from(changed);
+                        Kind::Link(url)
+                    }
+                    None => {
+                        // Not an address a bookmark can have: the row goes, the rest stay.
+                        repairs.dropped += 1;
+                        continue;
                     }
                 },
                 None => Kind::Folder(Vec::new()),
@@ -799,7 +884,7 @@ impl BookmarkTree {
                 row.id,
                 Item {
                     parent: row.parent,
-                    title: row.title,
+                    title,
                     kind,
                 },
             );
@@ -811,7 +896,7 @@ impl BookmarkTree {
             }
         }
         tree.validate()?;
-        Ok(tree)
+        Ok((tree, repairs))
     }
 }
 
@@ -1221,9 +1306,6 @@ mod tests {
     fn a_document_that_breaks_the_rules_is_unreadable() {
         let good = doc(&format!("{ROOT_ROW},{BAR_ROW}"), 3);
         assert!(BookmarkTree::from_json(&good).is_ok());
-        let long_title = "t".repeat(MAX_TITLE_CHARS + 1);
-        let long_row =
-            format!(r#"{{"id":3,"parent":1,"title":"{long_title}","url":"https://a.example/"}}"#);
         let cases: Vec<(&str, Vec<u8>)> = vec![
             ("not json", b"{ nope".to_vec()),
             (
@@ -1273,28 +1355,6 @@ mod tests {
                     5,
                 ),
             ),
-            (
-                "a javascript link",
-                doc(
-                    &format!(
-                        r#"{ROOT_ROW},{BAR_ROW},{{"id":3,"parent":1,"title":"x","url":"javascript:alert(1)"}}"#
-                    ),
-                    9,
-                ),
-            ),
-            (
-                "a file link",
-                doc(
-                    &format!(
-                        r#"{ROOT_ROW},{BAR_ROW},{{"id":3,"parent":1,"title":"x","url":"file:///etc/passwd"}}"#
-                    ),
-                    9,
-                ),
-            ),
-            (
-                "a title over the limit",
-                doc(&format!("{ROOT_ROW},{BAR_ROW},{long_row}"), 9),
-            ),
         ];
         for (what, bytes) in cases {
             assert!(BookmarkTree::from_json(&bytes).is_err(), "{what}");
@@ -1310,6 +1370,177 @@ mod tests {
             rows.push(format!(r#"{{"id":{n},"parent":{},"title":"x"}}"#, n - 1));
         }
         assert!(BookmarkTree::from_json(&doc(&rows.join(","), 100)).is_err());
+    }
+
+    /// The document the probe found: a link with no title but a long address, whose title was the
+    /// address, 427 characters.
+    fn probe_document() -> (Vec<u8>, String) {
+        let long = format!("https://probe.example/{}", "p".repeat(405));
+        let rows = format!(
+            r#"{ROOT_ROW},{BAR_ROW},{{"id":3,"parent":1,"title":"{long}","url":"{long}"}},{{"id":4,"parent":2,"title":"Kept","url":"https://kept.example/"}}"#
+        );
+        (doc(&rows, 5), long)
+    }
+
+    #[test]
+    fn blank_title_long_url_survives_restart() {
+        // An address as long as a bookmark may have, and no title: the title falls back to the
+        // address, which is cut to the title limit (it was not, and the next launch could not
+        // read the document). Through `add`, `rename` and `add_nodes`.
+        let page = format!("https://long.example/{}", "p".repeat(MAX_URL_BYTES - 21));
+        assert_eq!(page.len(), MAX_URL_BYTES);
+        let mut t = BookmarkTree::new();
+        let a = t.add(ROOT, "   ", &url(&page)).unwrap().id;
+        let renamed = t
+            .add(ROOT, "named", &url("https://named.example/"))
+            .unwrap()
+            .id;
+        let named_long = t
+            .add(
+                BAR,
+                "to be blanked",
+                &url(&format!("{page}?second")[..MAX_URL_BYTES - 7]),
+            )
+            .unwrap()
+            .id;
+        t.rename(renamed, "\n").unwrap();
+        t.rename(named_long, "").unwrap();
+        let forest = [Node::Link {
+            title: String::new(),
+            url: url(&format!("https://grafted.example/{}", "g".repeat(2_000))),
+        }];
+        let folder = t.new_folder(ROOT, "Imported").unwrap();
+        assert_eq!(t.add_nodes(folder, &forest).unwrap().added, 1);
+        assert_eq!(t.validate(), Ok(()));
+        for id in [a, named_long] {
+            let title = &t.get(id).unwrap().title;
+            assert_eq!(title.chars().count(), MAX_TITLE_CHARS, "{title}");
+            assert!(page.starts_with(title.as_str()) || title.starts_with("https://long.example/"));
+        }
+        for (_, title, _) in t.links() {
+            assert!(title.chars().count() <= MAX_TITLE_CHARS, "{title}");
+        }
+        // And the document reads back as it was written, with nothing to mend.
+        let json = serde_json::to_vec(&t).unwrap();
+        let (back, repairs) = BookmarkTree::from_json_report(&json).unwrap();
+        assert_eq!(back, t);
+        assert_eq!(repairs, Repairs::default());
+    }
+
+    #[test]
+    fn reader_repairs_long_title_instead_of_losing_the_document() {
+        let (bytes, long) = probe_document();
+        assert_eq!(long.chars().count(), 427);
+        let (tree, repairs) = BookmarkTree::from_json_report(&bytes).unwrap();
+        // Both links are there, and the long title is cut.
+        let links: Vec<(&str, &str)> = tree.links().map(|(_, t, u)| (t, u.as_str())).collect();
+        assert_eq!(links.len(), 2, "{links:?}");
+        assert_eq!(links[0].0.chars().count(), MAX_TITLE_CHARS);
+        assert_eq!(links[0].0, &long[..MAX_TITLE_CHARS]);
+        assert_eq!(links[0].1, long);
+        assert_eq!(links[1], ("Kept", "https://kept.example/"));
+        assert_eq!(
+            repairs,
+            Repairs {
+                titles: 1,
+                urls: 0,
+                dropped: 0
+            }
+        );
+        assert!(repairs.any());
+        assert_eq!(tree.validate(), Ok(()));
+        // The mended tree is what is written next, and it needs no mending.
+        let again = serde_json::to_vec(&tree).unwrap();
+        assert_eq!(
+            BookmarkTree::from_json_report(&again).unwrap().1,
+            Repairs::default()
+        );
+        // `from_json` (and serde) read it too.
+        assert_eq!(BookmarkTree::from_json(&bytes).unwrap(), tree);
+    }
+
+    #[test]
+    fn reader_drops_only_the_bad_row() {
+        let rows = [
+            r#"{"id":3,"parent":1,"title":"first","url":"https://one.example/"}"#,
+            r#"{"id":4,"parent":1,"title":"script","url":"javascript:alert(1)"}"#,
+            r#"{"id":5,"parent":1,"title":"data","url":"data:text/html,x"}"#,
+            r#"{"id":6,"parent":1,"title":"file","url":"file:///etc/passwd"}"#,
+            r#"{"id":7,"parent":1,"title":"internal","url":"emblem://history"}"#,
+            r#"{"id":8,"parent":1,"title":"not a url","url":"::::"}"#,
+            r#"{"id":9,"parent":1,"title":"empty","url":""}"#,
+            r#"{"id":10,"parent":2,"title":"last","url":"https://last.example/"}"#,
+        ];
+        let bytes = doc(&format!("{ROOT_ROW},{BAR_ROW},{}", rows.join(",")), 11);
+        let (tree, repairs) = BookmarkTree::from_json_report(&bytes).unwrap();
+        let kept: Vec<&str> = tree.links().map(|(_, t, _)| t).collect();
+        assert_eq!(kept, ["first", "last"]);
+        assert_eq!(
+            repairs,
+            Repairs {
+                titles: 0,
+                urls: 0,
+                dropped: 6
+            }
+        );
+        // The ids that stayed are the ones they had, and the counter was not moved back.
+        assert!(tree.get(BookmarkId(3)).is_some() && tree.get(BookmarkId(10)).is_some());
+        let mut tree = tree;
+        assert!(link(&mut tree, ROOT, "new", "https://new.example/") >= BookmarkId(11));
+        assert_eq!(tree.validate(), Ok(()));
+        // Structure is still strict: a link whose children are claimed, a repeated id, a cycle.
+        let broken = doc(
+            &format!(
+                r#"{ROOT_ROW},{BAR_ROW},{{"id":3,"parent":1,"title":"a","url":"javascript:x"}},{{"id":4,"parent":3,"title":"child"}}"#
+            ),
+            9,
+        );
+        assert!(BookmarkTree::from_json_report(&broken).is_err());
+    }
+
+    #[test]
+    fn reader_mends_addresses_it_can_and_says_so() {
+        let long = format!("https://long.example/{}", "p".repeat(MAX_URL_BYTES));
+        let rows = [
+            // Not as parsing writes it: host in capitals, no path.
+            r#"{"id":3,"parent":1,"title":"caps","url":"HTTPS://Example.COM"}"#.to_owned(),
+            // Credentials are not kept.
+            r#"{"id":4,"parent":1,"title":"creds","url":"https://user:pw@secret.example/x"}"#
+                .to_owned(),
+            // Over the limit: cut, and still an address.
+            format!(r#"{{"id":5,"parent":1,"title":"long","url":"{long}"}}"#),
+            // Already as written: nothing to mend.
+            r#"{"id":6,"parent":1,"title":"fine","url":"https://fine.example/a?b=1"}"#.to_owned(),
+        ];
+        let bytes = doc(&format!("{ROOT_ROW},{BAR_ROW},{}", rows.join(",")), 7);
+        let (tree, repairs) = BookmarkTree::from_json_report(&bytes).unwrap();
+        assert_eq!(repairs.urls, 3);
+        let urls: Vec<&str> = tree.links().map(|(_, _, u)| u.as_str()).collect();
+        assert_eq!(urls[0], "https://example.com/");
+        assert_eq!(urls[1], "https://secret.example/x");
+        assert!(urls[2].len() <= MAX_URL_BYTES && urls[2].starts_with("https://long.example/"));
+        assert_eq!(urls[3], "https://fine.example/a?b=1");
+        assert!(!serde_json::to_string(&tree).unwrap().contains("user:pw"));
+        assert_eq!(tree.validate(), Ok(()));
+    }
+
+    #[test]
+    fn validate_holds_links_to_the_rules_a_reader_does() {
+        // `validate` is what the engine checks before it keeps a tree: a title over the limit or
+        // a link that is not a bookmark's address is refused there, not found on the next launch.
+        let mut t = BookmarkTree::new();
+        let id = link(&mut t, ROOT, "A", "https://a.example/");
+        assert_eq!(t.validate(), Ok(()));
+        t.items.get_mut(&id).unwrap().title = "t".repeat(MAX_TITLE_CHARS + 1);
+        assert!(t.validate().unwrap_err().contains("title"));
+        t.items.get_mut(&id).unwrap().title = "A".to_owned();
+        t.items.get_mut(&id).unwrap().kind = Kind::Link(url("file:///etc/passwd"));
+        assert!(t.validate().unwrap_err().contains("web page"));
+        t.items.get_mut(&id).unwrap().kind = Kind::Link(url("https://u:p@a.example/"));
+        assert!(t.validate().unwrap_err().contains("web page"));
+        let long = format!("https://a.example/{}", "p".repeat(MAX_URL_BYTES));
+        t.items.get_mut(&id).unwrap().kind = Kind::Link(url(&long));
+        assert!(t.validate().unwrap_err().contains("web page"));
     }
 
     #[test]
