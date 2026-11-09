@@ -163,6 +163,14 @@ pub enum Event {
     DownloadRemoved {
         id: DownloadId,
     },
+    /// The person chose **Download** for a download the site `site` (a registrable domain)
+    /// started without a gesture, in a tab that is `private` (or not): its downloads need no
+    /// question for the rest of this run, in tabs of the same kind (`BrowserState::
+    /// download_allow`). Never written.
+    DownloadSiteAllowed {
+        private: bool,
+        site: String,
+    },
 }
 
 impl Event {
@@ -195,7 +203,8 @@ impl Event {
             | Event::PopupTaken { .. }
             | Event::DialogQueued { .. }
             | Event::DialogClosed { .. }
-            | Event::CertBypassed { .. } => Persistence::Never,
+            | Event::CertBypassed { .. }
+            | Event::DownloadSiteAllowed { .. } => Persistence::Never,
             Event::TabClosed(id)
             | Event::TabSelected { id, .. }
             | Event::TabMoved { id, .. }

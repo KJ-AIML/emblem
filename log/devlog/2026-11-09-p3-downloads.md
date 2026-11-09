@@ -101,3 +101,53 @@ P3 Task 5. A response the page cannot show, a `Content-Disposition: attachment`,
 - **Drive-by downloads.** A page can start a download without a gesture: a `location =` to an attachment. There is no prompt or gesture check yet.
 - **`destination` and the write are not atomic.** A file that appears between the check and WebKit's write makes WebKit fail the download (`DownloadFailed`). It is never retried.
 - Items carried over from `2026-11-08-p3-dialogs.md` still stand.
+
+## Review round 1
+
+The controller's rulings, all applied in `fix: download name hardening, concurrent names, pop-up downloads, gestureless prompt, cancel cleanup, quarantine`.
+
+- **(a) A download a page starts without a gesture asks first.**
+  - New `DialogKind::Download {site, name}`, wire name `"download"`. It goes through the Task 4 desk, and WebKit's destination handler is held as a `dialog::Once` (`Handler::Download`).
+  - **Download** places the file. **Cancel**, a dropped dialog, a navigation or the view going all answer nil, so WebKit cancels the download.
+  - **Download** also lets that site download without asking for the rest of the run, per `(private, site)`, in two places:
+    - the engine: `Event::DownloadSiteAllowed`, `BrowserState::download_allow`, never written; `on_dialog` accepts at once for an allowed site;
+    - the desk: `download_allowed`.
+  - These count as the person's own and ask nothing:
+    - a load the engine started (`Loads::engine_load`: `requested`, kept through redirects, lost when the page starts its own navigation);
+    - a main-frame navigation after a gesture on the page (`nav_gesture`, carried through redirects);
+    - `<a download>` with a recent gesture;
+    - the first navigation of a window a click opened;
+    - `download.startForTest`.
+  - The question names the page the view last committed, not where the navigation was going.
+- **(b) Cancel deletes the partial file** (`download::remove_partial`):
+  - only the item's own `path`;
+  - only when it sits directly in the folder (`domain::downloads::is_direct_child`: exactly one plain component, never `.` or `..`);
+  - only when `lstat` says it is a regular file, so a link is never followed or removed;
+  - for a running or a paused download.
+- **1. `sanitize`:** the trim loops until nothing changes, and `.` and `..` become `download`. The table gains `". .bashrc"`, `" . . .ssh"`, `". ."`, `". .."`, `"x/. .."` and `"."`, and checks containment with `components()`. RED: `". .bashrc"` gave `.bashrc`.
+- **2. Two downloads of one name at once:** the probe also counts every path of a download web-wk still holds. RED: `["x.bin", "x.bin"]`, and only 1 of the 2 finished.
+- **3. A pop-up's download:**
+  - Its events wait in a per-view queue that outlives the download, so one that is over before adoption is not lost. They go out under the tab on `AdoptView` (`Downloads::adopted`).
+  - A rejected view's downloads are cancelled.
+  - A window whose only navigation became a download sends `CloseRequested`, so its blank tab closes.
+  - RED: no `DownloadStarted` at all (it finished while pending, and its held events went with the dropped item).
+- **4. The live pause/resume test** now requires the resume data and a whole file.
+- **Minors:**
+  - **Reveal** applies the same containment rule plus a regular-file check (`app::may_reveal`).
+  - **web-wk drops an item** once it is finished, failed with no resume data, or cancelled (`downloads_held()`).
+  - **`download.remove` of a resumable failed row** sends `CancelDownload`, which drops its resume data. The file stays.
+  - **Pause races.** A cancel before the pause's handler wins. The resume data is kept until WebKit hands the resumed download back, so a pause in between keeps it.
+  - `[decided-by-agent]` A download paused while its resume was in flight is stopped again, but the data its quick stop gives is ignored: measured, a resume from it lost 64 KiB. The original data is kept instead, and the next resume gives the whole file.
+  - **Row caps.** `on_event` cuts the name to 1,024 bytes and the path to 4,096, and drops a `from` over 8 KiB. `ProfileTx::put` refuses a download row over 64 KiB (`TooLarge`).
+  - **A downloads folder that cannot be made** gives `DownloadStarted`, then `DownloadFailed`.
+- **Quarantine, checked first.** WebKit sets `com.apple.quarantine` itself (`0083;<hex time>;;`). web-wk sets `0081;<hex time>;Emblem;<UUID>` only when it is missing (`download::quarantine`: `getxattr`/`setxattr` with `XATTR_NOFOLLOW`, UUID from `arc4random_buf`). Its unit test checks the format.
+- **Totals:**
+  - engine `cmds`: 126 tests;
+  - WindowServer: 37 of 37 tests, 166 checks. New: `download_cancel_removes_partial_file`, `concurrent_same_name_downloads`, `popup_download_lands_under_its_tab`, `gestureless_download_asks_first`, `pause_races_keep_or_drop_resume_data`, plus a quarantine check in `download_fixture_file_lands_in_dir`;
+  - `scripts/ci-local.sh` exits 0 with 914 `ok` lines.
+
+### Still open (added)
+
+- **Visual check.** The download question banner was not checked in a screenshot. Only the `look` unit test covers it.
+- **A gesture spends nothing here.** A download after a click checks the ledger with `recent`, not `take`. So one click can both open a pop-up and allow a download within the gesture window.
+- **The quarantine attribute is set, but the download is not registered** in the LaunchServices quarantine database (`LSQuarantineEvent`). Task 10 adds `LSFileQuarantineEnabled`.

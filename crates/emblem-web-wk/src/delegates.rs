@@ -92,7 +92,7 @@ use crate::{collect, dialog, eval, wk};
 pub(crate) const HELD_CAP: usize = 32;
 
 /// The tab a held event names until its view is adopted (`retarget` replaces it).
-const NO_TAB: TabId = TabId(0);
+pub(crate) const NO_TAB: TabId = TabId(0);
 
 /// The middle mouse button, as `WKNavigationAction.buttonNumber` counts (AppKit's numbering).
 const MIDDLE_BUTTON: isize = 2;
@@ -136,6 +136,20 @@ pub(crate) fn retarget(e: WebEvent, tab: TabId) -> WebEvent {
             kind,
             origin,
         },
+        WebEvent::DownloadStarted {
+            id,
+            url,
+            name,
+            path,
+            ..
+        } => WebEvent::DownloadStarted {
+            tab,
+            id,
+            url,
+            name,
+            path,
+        },
+        WebEvent::CloseRequested { .. } => WebEvent::CloseRequested { tab },
         other => other,
     }
 }
@@ -204,6 +218,9 @@ pub(crate) struct Loads<N> {
     /// The latest navigation, and whether WebKit has started it as a provisional (cross-document)
     /// load yet. One the engine asked for that never starts provisionally is same-document.
     latest: Option<(N, bool)>,
+    /// The latest navigation is the one the engine asked for (`requested`), not one the page
+    /// started itself.
+    ours: bool,
     dead: Vec<N>,
     /// The server (`server_key`) of the main-frame navigation in flight, from its policy decision
     /// (and its redirects) until it commits or ends: the only one a certificate question may be
@@ -215,6 +232,7 @@ impl<N> Default for Loads<N> {
     fn default() -> Self {
         Self {
             latest: None,
+            ours: false,
             dead: Vec::new(),
             main: None,
         }
@@ -227,6 +245,17 @@ impl<N: PartialEq> Loads<N> {
     pub(crate) fn requested(&mut self, nav: N) {
         self.dead.clear();
         self.latest = Some((nav, false));
+        self.ours = true;
+    }
+
+    /// Is the load in flight the one the engine asked for (the address bar, a reload)?
+    pub(crate) fn engine_load(&self) -> bool {
+        self.latest.is_some() && self.ours
+    }
+
+    /// Has the latest navigation started as a provisional load (it may be redirected)?
+    pub(crate) fn in_flight(&self) -> bool {
+        matches!(self.latest, Some((_, true)))
     }
 
     /// A provisional (cross-document) navigation started: it is the latest (an unnamed one
@@ -235,6 +264,8 @@ impl<N: PartialEq> Loads<N> {
         if let Some(nav) = nav {
             // A new load: what the last crash ended is history (keeps `dead` bounded).
             self.dead.clear();
+            // The engine's own if it is the one it asked for; any other is the page's.
+            self.ours = self.ours && self.is_latest(&nav);
             self.latest = Some((nav, true));
         }
     }
@@ -409,6 +440,14 @@ pub(crate) struct Ivars {
     private: bool,
     /// Where a navigation that becomes a download goes (`download`).
     downloads: Weak<crate::download::Downloads>,
+    /// A window a page opened (the view was pending when made).
+    opened_by_page: bool,
+    /// The view has committed a page.
+    committed: Cell<bool>,
+    /// The main-frame navigation in flight followed a gesture on the page.
+    nav_gesture: Cell<bool>,
+    /// The page the view committed last (a download question names its site).
+    page: RefCell<Option<SiteUrl>>,
 }
 
 define_class!(
@@ -478,8 +517,12 @@ define_class!(
             _action: &WKNavigationAction,
             download: &WKDownload,
         ) {
-            // A click on `<a download>`: the page's own load (if one is in flight) goes on.
-            wk::guard(|| self.adopt_download(download));
+            // A click on `<a download>`: the page's own load (if one is in flight) goes on. It is
+            // the person's only with a gesture on the page just before.
+            wk::guard(|| {
+                let trusted = self.ivars().ledger.recent(Instant::now()) || self.first_of_popup();
+                self.adopt_download(download, trusted);
+            });
         }
 
         // SAFETY: `- webView:navigationResponse:didBecomeDownload:`.
@@ -491,7 +534,16 @@ define_class!(
             download: &WKDownload,
         ) {
             wk::guard(|| {
-                self.adopt_download(download);
+                // The person's own: a load the engine started (the address bar, a reload), one
+                // after a gesture on the page, or the first page of a window a click opened.
+                let engine = self
+                    .ivars()
+                    .loads
+                    .try_borrow()
+                    .is_ok_and(|loads| loads.engine_load());
+                let popup = self.first_of_popup();
+                let trusted = engine || self.ivars().nav_gesture.get() || popup;
+                self.adopt_download(download, trusted);
                 // The main frame's load became the download: it ends here, once (`Loads`).
                 let ended = self
                     .ivars()
@@ -500,6 +552,14 @@ define_class!(
                     .is_ok_and(|mut loads| loads.became_download());
                 if ended {
                     self.load_over();
+                }
+                // A window opened only for a download leaves no blank tab behind: its page asks
+                // to close (held until the engine adopts it; the engine closes a tab a page
+                // opened).
+                if popup {
+                    self.send(WebEvent::CloseRequested {
+                        tab: self.tab_or_held(),
+                    });
                 }
             });
         }
@@ -525,9 +585,14 @@ define_class!(
                     loads.main_done();
                 }
                 self.ivars().crashed.set(false);
+                self.ivars().committed.set(true);
                 // SAFETY: a property read of a live view on the main thread.
                 let url = unsafe { web.URL() }.and_then(|u| u.absoluteString());
-                if let Some(url) = url.and_then(|u| SiteUrl::parse(&u.to_string()).ok()) {
+                let url = url.and_then(|u| SiteUrl::parse(&u.to_string()).ok());
+                if let Ok(mut page) = self.ivars().page.try_borrow_mut() {
+                    page.clone_from(&url);
+                }
+                if let Some(url) = url {
                     self.send(WebEvent::Committed {
                         tab: self.tab_or_held(),
                         url,
@@ -799,6 +864,10 @@ impl Delegate {
             icons: !private,
             private,
             downloads,
+            opened_by_page: tab.is_none(),
+            committed: Cell::new(false),
+            nav_gesture: Cell::new(false),
+            page: RefCell::new(None),
         });
         // SAFETY: NSObject's `init` on a freshly allocated Delegate whose ivars are set.
         unsafe { msg_send![super(this), init] }
@@ -1060,11 +1129,37 @@ impl Delegate {
         }
     }
 
-    /// `download` is ours now (`download::Downloads::adopt`), under this view's tab.
-    fn adopt_download(&self, download: &WKDownload) {
-        if let Some(downloads) = self.ivars().downloads.upgrade() {
-            downloads.adopt(download, self.tab_or_held());
-        }
+    /// `download` is ours now (`download::Downloads::adopt`), under this view's tab (held while
+    /// the view is pending); `trusted`: the person asked for it, no question.
+    fn adopt_download(&self, download: &WKDownload, trusted: bool) {
+        let Some(downloads) = self.ivars().downloads.upgrade() else {
+            return;
+        };
+        // The page that asks is the one the view shows (its last commit), not where the
+        // navigation that became the download was going.
+        let page = self
+            .ivars()
+            .page
+            .try_borrow()
+            .ok()
+            .and_then(|p| p.clone())
+            .filter(|u| u.host_str().is_some());
+        downloads.adopt(
+            download,
+            crate::download::Source {
+                tab: self.tab(),
+                surface: self.ivars().surface,
+                trusted,
+                private: self.ivars().private,
+                page,
+            },
+        );
+    }
+
+    /// Is this a window a page opened (with a gesture: only those get a view) that has not shown
+    /// a page yet? Its first navigation is the click's.
+    fn first_of_popup(&self) -> bool {
+        self.ivars().opened_by_page && !self.ivars().committed.get()
     }
 
     /// The person clicked or pressed a key on the page now (`gesture`, or `GestureForTest`).
@@ -1149,6 +1244,10 @@ impl Delegate {
                     if is_main_frame(action) {
                         let server = SiteUrl::parse(&text).ok().as_ref().and_then(server_of);
                         if let Ok(mut loads) = self.ivars().loads.try_borrow_mut() {
+                            // A redirect of a navigation that followed a gesture still does.
+                            let carried = loads.in_flight() && self.ivars().nav_gesture.get();
+                            let recent = self.ivars().ledger.recent(Instant::now());
+                            self.ivars().nav_gesture.set(recent || carried);
                             loads.main_target(server);
                         }
                     }
@@ -1301,6 +1400,21 @@ mod tests {
             l.ended(Some(1), false),
             "an unknown late report still reports (no latest)"
         );
+    }
+
+    #[test]
+    fn only_the_engines_own_load_is_the_engines() {
+        let mut l = Loads::default();
+        assert!(!l.engine_load());
+        l.requested(1);
+        assert!(l.engine_load());
+        l.started(Some(1));
+        assert!(l.engine_load() && l.in_flight());
+        // The page starts its own navigation: not the engine's.
+        l.started(Some(2));
+        assert!(!l.engine_load());
+        assert!(l.ended(Some(2), false));
+        assert!(!l.engine_load());
     }
 
     #[test]

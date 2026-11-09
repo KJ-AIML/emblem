@@ -145,7 +145,7 @@ impl WkEngine {
         };
         let events: Events = Rc::from(events);
         let desk = Rc::new(Desk::default());
-        let downloads = Downloads::new(mtm, downloads, Rc::clone(&events));
+        let downloads = Downloads::new(mtm, downloads, Rc::clone(&events), Rc::downgrade(&desk));
         let popups = Popups::new(
             mtm,
             Rc::clone(&events),
@@ -210,6 +210,18 @@ impl WkEngine {
         self.downloads.polls()
     }
 
+    /// How many downloads web-wk still holds (running, paused, failed with resume data, or
+    /// waiting on a question): one that is over is dropped. For tests and diagnostics.
+    pub fn downloads_held(&self) -> usize {
+        self.downloads.held()
+    }
+
+    /// How many finished files got `com.apple.quarantine` from us (WebKit had not set it). For
+    /// tests and diagnostics.
+    pub fn downloads_quarantined(&self) -> u64 {
+        self.downloads.quarantined()
+    }
+
     /// The downloads folder.
     pub fn downloads_dir(&self) -> &Path {
         self.downloads.dir()
@@ -217,10 +229,10 @@ impl WkEngine {
 
     /// `ResumeDownload`: in the tab's view, or a hidden one on the download's data store.
     fn resume_download(&self, id: emblem_primitives::DownloadId) {
-        let Some((data, tab, store)) = self.downloads.take_resume(id) else {
+        let Some((data, tab, store)) = self.downloads.resume_data(id) else {
             return;
         };
-        if let Some(view) = self.views.get(&tab) {
+        if let Some(view) = tab.and_then(|tab| self.views.get(&tab)) {
             self.downloads.resume_in(id, &view.web, &data, None);
             return;
         }
@@ -249,13 +261,21 @@ impl WkEngine {
             .ok_or_else(|| WebError::new("WebKit cannot read this URL"))?;
         let request = NSURLRequest::requestWithURL(&ns_url);
         let downloads = Rc::downgrade(&self.downloads);
+        // The engine's own (a script in a test world): no question.
+        let source = download::Source {
+            tab: Some(tab),
+            surface: view.surface,
+            trusted: true,
+            private: view.private_store.is_some(),
+            page: None,
+        };
         let done = RcBlock::new(
             move |download: std::ptr::NonNull<objc2_web_kit::WKDownload>| {
                 wk::guard(|| {
                     // SAFETY: WebKit passes a live download, alive for the call.
                     let download = unsafe { download.as_ref() };
                     if let Some(downloads) = downloads.upgrade() {
-                        downloads.adopt(download, tab);
+                        downloads.adopt(download, source.clone());
                     }
                 })
             },
@@ -448,6 +468,8 @@ impl WkEngine {
             rules.add_view(tab, view.controller());
         }
         let view = self.views.entry(tab).or_insert(view);
+        // Its downloads' held events first, then its own (a close after a download).
+        self.downloads.adopted(surface, tab);
         view.delegate.adopt(tab);
         Ok(surface)
     }
@@ -606,6 +628,7 @@ impl WebEngine for WkEngine {
             }
             Effect::AdoptView { tab, surface } => self.adopt(*tab, *surface).map(Some),
             Effect::RejectView { surface } => {
+                self.downloads.view_rejected(*surface);
                 self.popups.take_closed(*surface);
                 if let Some(view) = self.popups.take(*surface) {
                     view.stop();

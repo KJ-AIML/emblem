@@ -197,7 +197,11 @@ impl Browser {
             open_external(&url, confirmed, self.engine.snapshot().world_is_test);
         }
         for path in owed.reveals {
-            reveal(&path, self.engine.snapshot().world_is_test);
+            reveal(
+                &path,
+                self.web.page.downloads_dir(),
+                self.engine.snapshot().world_is_test,
+            );
         }
         // The Dock follows the downloads list (no timer: only after a call or an event).
         let downloads = &self.engine.snapshot().downloads;
@@ -303,10 +307,16 @@ fn open_external(url: &emblem_domain::ExternalUrl, confirmed: bool, world_is_tes
     }
 }
 
-/// `Effect::RevealInFinder`: the Finder shows the file. A test world only logs it
-/// (`[decided-by-agent]`, as for `open_external`): a test run never brings the Finder up (R9).
-fn reveal(path: &std::path::Path, world_is_test: bool) {
-    if world_is_test {
+/// `Effect::RevealInFinder`: the Finder shows the file, only when it is a regular file directly in
+/// the downloads folder `dir` (`may_reveal`). A test world only logs it (`[decided-by-agent]`, as
+/// for `open_external`): a test run never brings the Finder up (R9).
+fn reveal(path: &std::path::Path, dir: &std::path::Path, world_is_test: bool) {
+    if !may_reveal(dir, path) {
+        log(&format!(
+            "reveal in Finder: refused, not a file in the downloads folder: {}",
+            path.display()
+        ));
+    } else if world_is_test {
         log(&format!(
             "reveal in Finder (test world, not shown): {}",
             path.display()
@@ -314,6 +324,15 @@ fn reveal(path: &std::path::Path, world_is_test: bool) {
     } else if !emblem_sys_mac::reveal_in_finder(path) {
         log(&format!("reveal in Finder: cannot show {}", path.display()));
     }
+}
+
+/// May the Finder show `path`? Only a regular file (not a link) directly in the downloads folder
+/// `dir` (`downloads::is_direct_child`), the same rule a cancelled download's partial file goes by.
+pub fn may_reveal(dir: &std::path::Path, path: &std::path::Path) -> bool {
+    emblem_domain::downloads::is_direct_child(dir, path)
+        && path
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_file())
 }
 
 /// Updates the browser with `f` under `trampoline::guard`, *inside* GPUI's lease of the entity:
@@ -705,6 +724,29 @@ mod tests {
                 json!("settings")
             ]
         );
+    }
+
+    #[test]
+    fn only_a_file_in_the_downloads_folder_is_revealed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("Downloads");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("x.bin");
+        std::fs::write(&file, b"x").unwrap();
+        let outside = tmp.path().join("secret.txt");
+        std::fs::write(&outside, b"x").unwrap();
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        assert!(may_reveal(&dir, &file));
+        for bad in [
+            outside.clone(),
+            link,
+            dir.join("../secret.txt"),
+            dir.clone(),
+            dir.join("gone"),
+        ] {
+            assert!(!may_reveal(&dir, &bad), "{}", bad.display());
+        }
     }
 
     #[test]

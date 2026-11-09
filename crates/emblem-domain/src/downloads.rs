@@ -286,17 +286,45 @@ pub fn sanitize(suggested: &str) -> String {
         .chars()
         .filter(|c| !c.is_control() && *c != ':' && !is_bidi(*c))
         .collect();
-    let name = kept.trim().trim_start_matches('.').trim();
+    let name = trim_name(&kept);
     if name.is_empty() {
         return FALLBACK_NAME.to_owned();
     }
     let (stem, ext) = split_ext(name);
     let fitted = fit(stem, ext, "");
-    if fitted.is_empty() {
+    let fitted = trim_name(&fitted);
+    if fitted.is_empty() || fitted == "." || fitted == ".." {
         FALLBACK_NAME.to_owned()
     } else {
-        fitted
+        fitted.to_owned()
     }
+}
+
+/// `name` without leading dots and blanks, or trailing blanks, trimmed until nothing changes
+/// (`". .bashrc"` is `bashrc`, `". .."` is empty).
+fn trim_name(name: &str) -> &str {
+    let mut now = name;
+    loop {
+        let next = now.trim().trim_start_matches('.');
+        if next == now {
+            return now;
+        }
+        now = next;
+    }
+}
+
+/// Is `path` exactly one plain name inside `dir` (not `.`, not `..`, no deeper)? What may be
+/// deleted (a cancelled download's partial file) or shown in the Finder. Pure: the caller also
+/// checks the file is a regular file and not a link.
+pub fn is_direct_child(dir: &Path, path: &Path) -> bool {
+    let Ok(rest) = path.strip_prefix(dir) else {
+        return false;
+    };
+    let mut parts = rest.components();
+    matches!(
+        (parts.next(), parts.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    )
 }
 
 /// The path in `dir` a download suggested as `suggested` goes to (see the module docs).
@@ -381,11 +409,28 @@ mod tests {
             ("evil\u{202e}fdp.exe", "evilfdp.exe".to_owned()),
             ("ภาษาไทย 🎉.zip", "ภาษาไทย 🎉.zip".to_owned()),
             ("dir/", FALLBACK_NAME.to_owned()),
+            // Blanks between dots: the trim goes on until nothing changes.
+            (". .bashrc", "bashrc".to_owned()),
+            (" . . .ssh", "ssh".to_owned()),
+            (". .", FALLBACK_NAME.to_owned()),
+            (". ..", FALLBACK_NAME.to_owned()),
+            ("x/. ..", FALLBACK_NAME.to_owned()),
+            (".", FALLBACK_NAME.to_owned()),
         ];
         for (suggested, want) in cases {
             let got = destination(dir, suggested, none);
             assert_eq!(got, dir.join(&want), "{suggested:?}");
-            assert_eq!(got.parent(), Some(dir), "{suggested:?}");
+            // Containment by components: exactly one plain name below the folder.
+            assert!(
+                is_direct_child(dir, &got),
+                "{suggested:?}: {}",
+                got.display()
+            );
+            let name = got.file_name().and_then(|n| n.to_str()).unwrap();
+            assert!(
+                !name.starts_with('.') && !name.starts_with(' '),
+                "{suggested:?}"
+            );
         }
         // 300 characters: cut to 200 bytes.
         let got = destination(dir, &long, none);
@@ -406,6 +451,24 @@ mod tests {
             name.len()
         );
         assert!(wide.starts_with(name));
+    }
+
+    #[test]
+    fn direct_children_only() {
+        let dir = Path::new("/Users/a/Downloads");
+        assert!(is_direct_child(dir, &dir.join("x.bin")));
+        for bad in [
+            dir.to_path_buf(),
+            dir.join(".."),
+            dir.join("."),
+            dir.join("a/b"),
+            dir.join("../x.bin"),
+            PathBuf::from("/Users/a/x.bin"),
+            PathBuf::from("/Users/a/Downloads2/x.bin"),
+            PathBuf::from("x.bin"),
+        ] {
+            assert!(!is_direct_child(dir, &bad), "{}", bad.display());
+        }
     }
 
     #[test]

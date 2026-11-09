@@ -145,6 +145,16 @@ pub fn look(dialog: &Dialog, app: Option<&str>) -> Look {
                 warning: false,
             }
         }
+        DialogKind::Download { site, name } => Look {
+            title: format!("{site} wants to download \u{201c}{name}\u{201d}"),
+            detail: Some(
+                "The page started it without a click. Download allows this site for now."
+                    .to_owned(),
+            ),
+            inputs: Inputs::None,
+            buttons: vec![("Cancel", Choice::Cancel), ("Download", Choice::Accept)],
+            warning: false,
+        },
     }
 }
 
@@ -377,6 +387,27 @@ impl Render for DialogBanner {
             row = row.child(self.button(n, label, *choice, n == last, theme, cx));
         }
         row.into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod download_look {
+    use super::*;
+    use emblem_primitives::DialogId;
+
+    #[test]
+    fn a_download_asks_with_its_site_and_name() {
+        let dialog = Dialog {
+            id: DialogId(1),
+            kind: DialogKind::Download {
+                site: "files.example".to_owned(),
+                name: "x.bin".to_owned(),
+            },
+            origin: SiteUrl::parse("https://files.example/").unwrap(),
+        };
+        let look = look(&dialog, None);
+        assert!(look.title.contains("files.example") && look.title.contains("x.bin"));
+        assert_eq!(look.buttons.last(), Some(&("Download", Choice::Accept)));
     }
 }
 

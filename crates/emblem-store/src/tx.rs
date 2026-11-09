@@ -34,7 +34,12 @@ impl ProfileTx {
                     table.remove(download_key.as_str()).map_err(redb_err)?;
                     return Ok(());
                 };
-                (tables::DOWNLOADS, download_key.as_str(), encode(entry)?)
+                let bytes = encode(entry)?;
+                // What the load would set aside is never written.
+                if bytes.len() > crate::quarantine::MAX_DOWNLOAD_ROW_BYTES {
+                    return Err(StoreError::TooLarge(bytes.len()));
+                }
+                (tables::DOWNLOADS, download_key.as_str(), bytes)
             }
             Record::Session(doc) => (tables::SESSION, tables::CURRENT, encode(doc)?),
             Record::Settings(settings) => (tables::SETTINGS, tables::CURRENT, encode(settings)?),
@@ -145,6 +150,33 @@ mod tests {
             (e.count, e.last, e.title.as_str()),
             (2, emblem_primitives::Millis(20), "Two")
         );
+    }
+
+    #[test]
+    fn a_download_row_over_64_kib_is_refused() {
+        let (_dir, store) = store();
+        let mut b = Browser::new();
+        b.open(1, "https://a.test/", "A", false).unwrap();
+        let entry = emblem_domain::DownloadEntry {
+            name: "n".repeat(70 * 1024),
+            from: None,
+            path: "/d/x".to_owned(),
+            at: emblem_primitives::Millis(1),
+            state: emblem_domain::DownloadState::Running,
+            done: 0,
+            total: None,
+            private: false,
+        };
+        let p = b
+            .emit(Event::DownloadStarted {
+                tab: emblem_primitives::TabId(1),
+                id: emblem_primitives::DownloadId(1),
+                entry,
+            })
+            .unwrap();
+        let err = store.write(|tx| tx.put(&p)).unwrap_err();
+        assert!(matches!(err, StoreError::TooLarge(_)), "{err:?}");
+        assert!(store.load_downloads(&FakeClock::new(0)).unwrap().is_empty());
     }
 
     #[test]

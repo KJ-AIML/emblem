@@ -72,6 +72,11 @@ const TESTS: &[&str] = &[
     "download_fixture_file_lands_in_dir",
     "navigation_that_becomes_download_ends_its_load",
     "download_progress_pause_resume",
+    "download_cancel_removes_partial_file",
+    "concurrent_same_name_downloads",
+    "popup_download_lands_under_its_tab",
+    "gestureless_download_asks_first",
+    "pause_races_keep_or_drop_resume_data",
 ];
 
 const WORLD: &str = "wk-test";
@@ -132,7 +137,25 @@ fn answer(mut stream: TcpStream) {
         return reply_attachment(&mut stream);
     }
     if path.starts_with("/slow-file") {
-        return reply_slow_file(&mut stream, range.unwrap_or(0));
+        return reply_slow_file(&mut stream, range.unwrap_or(0), "slow.bin");
+    }
+    if path.starts_with("/slow-x") {
+        return reply_slow_file(&mut stream, range.unwrap_or(0), "x.bin");
+    }
+    if path.starts_with("/dlpopup") {
+        return reply(
+            &mut stream,
+            "<!doctype html><title>dlpopup</title><body style=\"margin:0\">\
+             <button style=\"position:absolute;left:0;top:0;width:800px;height:600px\" \
+             onclick=\"window.open('/attach')\">get</button></body>",
+        );
+    }
+    if path.starts_with("/autodl") {
+        return reply(
+            &mut stream,
+            "<!doctype html><title>autodl</title><p>no click</p>\
+             <script>setTimeout(() => { location = '/attach'; }, 100);</script>",
+        );
     }
     if path.starts_with("/sandboxed") {
         return reply(&mut stream, &framed_prompt("allow-scripts allow-modals"));
@@ -223,7 +246,7 @@ const SLOW_SIZE: usize = 40 * SLOW_CHUNK;
 const SLOW_CHUNK: usize = 16 * 1024;
 
 /// `/slow-file`: a download that takes a while, with ranges (so it can resume from `from`).
-fn reply_slow_file(stream: &mut TcpStream, from: usize) {
+fn reply_slow_file(stream: &mut TcpStream, from: usize, name: &str) {
     let from = from.min(SLOW_SIZE);
     let status = if from > 0 {
         format!(
@@ -236,7 +259,7 @@ fn reply_slow_file(stream: &mut TcpStream, from: usize) {
     let _ = write!(
         stream,
         "HTTP/1.1 {status}\r\nContent-Type: application/octet-stream\r\n\
-         Content-Disposition: attachment; filename=\"slow.bin\"\r\nAccept-Ranges: bytes\r\n\
+         Content-Disposition: attachment; filename=\"{name}\"\r\nAccept-Ranges: bytes\r\n\
          ETag: \"emblem-slow-1\"\r\nLast-Modified: Mon, 02 Nov 2026 10:00:00 GMT\r\n\
          Content-Length: {}\r\nConnection: close\r\n\r\n",
         SLOW_SIZE - from
@@ -2379,6 +2402,15 @@ fn run(name: &str, mtm: MainThreadMarker, port: u16, r: &mut Report) {
             navigation_that_becomes_download_ends_its_load(mtm, port, r)
         }
         "download_progress_pause_resume" => download_progress_pause_resume(mtm, port, r),
+        "download_cancel_removes_partial_file" => {
+            download_cancel_removes_partial_file(mtm, port, r)
+        }
+        "concurrent_same_name_downloads" => concurrent_same_name_downloads(mtm, port, r),
+        "popup_download_lands_under_its_tab" => popup_download_lands_under_its_tab(mtm, port, r),
+        "gestureless_download_asks_first" => gestureless_download_asks_first(mtm, port, r),
+        "pause_races_keep_or_drop_resume_data" => {
+            pause_races_keep_or_drop_resume_data(mtm, port, r)
+        }
         "one_popup_per_gesture" => one_popup_per_gesture(mtm, port, r),
         "window_open_mailto_is_external" => window_open_mailto_is_external(mtm, port, r),
         "popup_window_close_closes_tab" => popup_window_close_closes_tab(mtm, port, r),
@@ -2423,6 +2455,23 @@ fn download_fixture_file_lands_in_dir(mtm: MainThreadMarker, port: u16, r: &mut 
         "x.bin holds the fixture's bytes",
         bytes.as_deref().ok() == Some(ATTACHMENT),
         format!("{:?}", bytes.map(|b| b.len())),
+    );
+    // macOS warns before the file is first opened: it carries `com.apple.quarantine`.
+    let xattr = std::process::Command::new("/usr/bin/xattr")
+        .args(["-p", "com.apple.quarantine"])
+        .arg(downloads.join("x.bin"))
+        .output();
+    let value = xattr
+        .as_ref()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .unwrap_or_default();
+    r.check(
+        "the finished file carries com.apple.quarantine",
+        value.starts_with("0081;") || value.contains(';'),
+        format!(
+            "{value:?}, set by Emblem: {}",
+            h.engine.downloads_quarantined()
+        ),
     );
     // Nothing was written outside the folder the name pointed at.
     for outside in [h.dir.join("x.bin"), h.dir.join("..").join("x.bin")] {
@@ -2564,42 +2613,338 @@ fn download_progress_pause_resume(mtm: MainThreadMarker, port: u16, r: &mut Repo
         progress.is_some(),
         format!("{progress:?}"),
     );
-    // Pause: the timer stops (nothing runs), and either resume data is kept (no event) or the
-    // pause says it cannot resume.
+    // Pause: the timer stops (nothing runs), and the resume data is kept (the server sends an
+    // ETag and takes ranges): no failure.
     h.apply(Effect::PauseDownload { id }).ok();
     h.spin(800);
     r.check("paused: no timer", !h.engine.download_polling(), "paused");
-    let failed = h
-        .seen
-        .iter()
-        .find(|e| matches!(e, WebEvent::DownloadFailed { id: i, .. } if *i == id))
-        .cloned();
-    match failed {
-        Some(WebEvent::DownloadFailed { resumable, .. }) => {
-            r.check(
-                "a pause without resume data says so",
-                !resumable,
-                format!("{failed:?}"),
-            );
-        }
-        _ => {
-            h.apply(Effect::ResumeDownload { id }).ok();
-            let done = h.wait(15_000, |e| *e == WebEvent::DownloadFinished { id });
-            r.check(
-                "resumed, it finishes",
-                done.is_some(),
-                format!("{:?}", h.seen),
-            );
-            let size = std::fs::metadata(h.dir.join("Downloads").join("slow.bin")).map(|m| m.len());
-            r.check(
-                "the whole file is there, once",
-                size.as_ref().ok() == u64::try_from(SLOW_SIZE).ok().as_ref(),
-                format!("{size:?}"),
-            );
-        }
-    }
+    let failed = h.count(|e| matches!(e, WebEvent::DownloadFailed { id: i, .. } if *i == id));
+    r.check(
+        "the pause kept its resume data",
+        failed == 0,
+        format!("{:?}", h.seen),
+    );
+    h.apply(Effect::ResumeDownload { id }).ok();
+    let done = h.wait(15_000, |e| *e == WebEvent::DownloadFinished { id });
+    r.check(
+        "resumed, it finishes",
+        done.is_some(),
+        format!("{:?}", h.seen),
+    );
+    let size = std::fs::metadata(h.dir.join("Downloads").join("slow.bin")).map(|m| m.len());
+    r.check(
+        "the whole file is there, once",
+        size.as_ref().ok() == u64::try_from(SLOW_SIZE).ok().as_ref(),
+        format!("{size:?}"),
+    );
+    r.check(
+        "a finished download is dropped by web-wk",
+        h.engine.downloads_held() == 0,
+        h.engine.downloads_held(),
+    );
     h.spin(300);
     r.check("over: no timer", !h.engine.download_polling(), "over");
+}
+
+fn download_cancel_removes_partial_file(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    h.open(T1, "/page", false);
+    let file = h.dir.join("Downloads").join("slow.bin");
+    // Running, then cancelled: its partial file goes.
+    let url = h.url("/slow-file");
+    h.apply(Effect::StartDownload { tab: T1, url }).ok();
+    let id = h
+        .wait(5000, |e| started_id(e).is_some())
+        .as_ref()
+        .and_then(started_id);
+    h.spin(600);
+    let partial = file.exists();
+    if let Some(id) = id {
+        h.apply(Effect::CancelDownload { id }).ok();
+    }
+    h.spin(800);
+    r.check(
+        "cancel while running deletes slow.bin",
+        id.is_some() && !file.exists(),
+        format!("partial before {partial}, after {}", file.exists()),
+    );
+    // Paused, then cancelled: the same.
+    let url = h.url("/slow-file");
+    h.apply(Effect::StartDownload { tab: T1, url }).ok();
+    let id = h
+        .wait(5000, |e| started_id(e).is_some())
+        .as_ref()
+        .and_then(started_id);
+    h.spin(600);
+    if let Some(id) = id {
+        h.apply(Effect::PauseDownload { id }).ok();
+        h.spin(500);
+        h.apply(Effect::CancelDownload { id }).ok();
+    }
+    h.spin(800);
+    let leftovers: Vec<String> = std::fs::read_dir(h.dir.join("Downloads"))
+        .map(|d| {
+            d.flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    r.check(
+        "cancel after a pause deletes its partial file too",
+        id.is_some() && leftovers.is_empty(),
+        format!("{leftovers:?}"),
+    );
+    r.check(
+        "nothing held after a cancel",
+        h.engine.downloads_held() == 0 && !h.engine.download_polling(),
+        h.engine.downloads_held(),
+    );
+}
+
+fn concurrent_same_name_downloads(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    h.open(T1, "/page", false);
+    for _ in 0..2 {
+        let url = h.url("/slow-x");
+        h.apply(Effect::StartDownload { tab: T1, url }).ok();
+    }
+    let mut names = Vec::new();
+    for _ in 0..2 {
+        if let Some(WebEvent::DownloadStarted { name, .. }) =
+            h.wait(5000, |e| started_id(e).is_some())
+        {
+            names.push(name);
+        }
+    }
+    names.sort();
+    r.check(
+        "two x.bin at once land as x.bin and x (2).bin",
+        names == ["x (2).bin", "x.bin"],
+        format!("{names:?}"),
+    );
+    let mut done = 0;
+    for _ in 0..2 {
+        if h.wait(15_000, |e| matches!(e, WebEvent::DownloadFinished { .. }))
+            .is_some()
+        {
+            done += 1;
+        }
+    }
+    let dir = h.dir.join("Downloads");
+    let sizes: Vec<Option<u64>> = ["x.bin", "x (2).bin"]
+        .iter()
+        .map(|n| std::fs::metadata(dir.join(n)).ok().map(|m| m.len()))
+        .collect();
+    let whole = u64::try_from(SLOW_SIZE).ok();
+    r.check(
+        "both finish whole, neither over the other",
+        done == 2 && sizes.iter().all(|s| *s == whole),
+        format!("{done} done, sizes {sizes:?}"),
+    );
+}
+
+fn popup_download_lands_under_its_tab(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    h.open(T1, "/dlpopup", false);
+    let clicked = h.click(T1, 400.0, 300.0, NSEventModifierFlags::empty());
+    let surface = match h.opened(5000) {
+        Some(WebEvent::Opened {
+            surface: Some(s), ..
+        }) => Some(s),
+        _ => None,
+    };
+    r.check(
+        "a click opens a pending window",
+        clicked && surface.is_some(),
+        format!("{surface:?}"),
+    );
+    let Some(surface) = surface else {
+        return;
+    };
+    h.spin(800); // its navigation becomes a download while it is pending
+    let early = h.count(|e| started_id(e).is_some());
+    r.check(
+        "nothing is sent while it is pending",
+        early == 0,
+        format!("{:?}", h.seen),
+    );
+    let adopted = h.apply(Effect::AdoptView { tab: T2, surface });
+    r.check(
+        "adopted",
+        adopted == Ok(Some(surface)),
+        format!("{adopted:?}"),
+    );
+    let started = h.wait(5000, |e| started_id(e).is_some());
+    r.check(
+        "the download comes under the pop-up's tab, not tab 0",
+        matches!(&started, Some(WebEvent::DownloadStarted { tab, name, .. }) if *tab == T2 && name == "x.bin"),
+        format!("{started:?}"),
+    );
+    let close = h.wait(5000, |e| *e == WebEvent::CloseRequested { tab: T2 });
+    r.check(
+        "its blank tab asks to close",
+        close.is_some(),
+        format!("{:?}", h.seen),
+    );
+    // The engine closes it: the download goes on without its view.
+    h.apply(Effect::DestroyView {
+        tab: T2,
+        snapshot: false,
+    })
+    .ok();
+    let done = h.wait(5000, |e| matches!(e, WebEvent::DownloadFinished { .. }));
+    r.check(
+        "it finishes, and the file is there",
+        done.is_some() && h.dir.join("Downloads").join("x.bin").exists(),
+        format!("{done:?}"),
+    );
+}
+
+fn gestureless_download_asks_first(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    let file = h.dir.join("Downloads").join("x.bin");
+    let ask = |e: &WebEvent| {
+        matches!(
+            e,
+            WebEvent::Dialog {
+                kind: DialogKind::Download { .. },
+                ..
+            }
+        )
+    };
+    // A page's own `location = …` to an attachment, with no click: a question, no file yet.
+    h.open(T1, "/autodl", false);
+    let asked = h.wait(5000, ask);
+    let named = matches!(&asked, Some(WebEvent::Dialog { tab, kind: DialogKind::Download { site, name }, .. })
+        if *tab == T1 && name == "x.bin" && site == "127.0.0.1");
+    r.check(
+        "it asks, naming the site and the file",
+        named,
+        format!("{asked:?}"),
+    );
+    h.spin(500);
+    r.check(
+        "nothing starts while it asks",
+        h.count(|e| started_id(e).is_some()) == 0 && !file.exists(),
+        format!("{:?}", h.seen),
+    );
+    // Cancel: no file, nothing held.
+    if let Some(WebEvent::Dialog { id, .. }) = &asked {
+        h.apply(Effect::AnswerDialog {
+            id: *id,
+            answer: DialogAnswer::Cancel,
+        })
+        .ok();
+    }
+    h.spin(800);
+    r.check(
+        "cancelled: no download, no file, nothing held",
+        h.count(|e| started_id(e).is_some()) == 0
+            && !file.exists()
+            && h.engine.downloads_held() == 0
+            && h.engine.pending_dialogs().is_empty(),
+        format!("held {} {:?}", h.engine.downloads_held(), h.seen),
+    );
+    // Again, and Download: it goes ahead.
+    let url = h.url("/autodl");
+    h.apply(Effect::Navigate { tab: T1, url }).ok();
+    let asked = h.wait(5000, ask);
+    if let Some(WebEvent::Dialog { id, .. }) = &asked {
+        h.apply(Effect::AnswerDialog {
+            id: *id,
+            answer: DialogAnswer::Accept,
+        })
+        .ok();
+    }
+    let done = h.wait(5000, |e| matches!(e, WebEvent::DownloadFinished { .. }));
+    r.check(
+        "Download: it lands",
+        asked.is_some() && done.is_some() && file.exists(),
+        format!("{asked:?} {done:?}"),
+    );
+    // The site is let through for the run: no question the third time.
+    h.seen.clear();
+    let url = h.url("/autodl");
+    h.apply(Effect::Navigate { tab: T1, url }).ok();
+    let third = h.wait(5000, |e| started_id(e).is_some());
+    r.check(
+        "allowed for the run: no question",
+        third.is_some() && h.count(ask) == 0,
+        format!("{third:?} {:?}", h.seen),
+    );
+    // A private view of the same site still asks (allows are per privacy).
+    h.open(T3, "/autodl", true);
+    let private = h.wait(5000, ask);
+    r.check(
+        "a private tab still asks",
+        private.is_some(),
+        format!("{:?}", h.seen),
+    );
+}
+
+fn pause_races_keep_or_drop_resume_data(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    h.open(T1, "/page", false);
+    let file = h.dir.join("Downloads").join("slow.bin");
+    // A cancel right after a pause, before its resume-data handler: the cancel wins.
+    let url = h.url("/slow-file");
+    h.apply(Effect::StartDownload { tab: T1, url }).ok();
+    let id = h
+        .wait(5000, |e| started_id(e).is_some())
+        .as_ref()
+        .and_then(started_id);
+    h.spin(400);
+    if let Some(id) = id {
+        h.apply(Effect::PauseDownload { id }).ok();
+        h.apply(Effect::CancelDownload { id }).ok();
+    }
+    h.spin(1000);
+    r.check(
+        "pause then cancel at once: nothing held, no file",
+        id.is_some() && h.engine.downloads_held() == 0 && !file.exists(),
+        format!("held {}, file {}", h.engine.downloads_held(), file.exists()),
+    );
+    // A pause while a resume is in flight keeps the data: a later resume still finishes.
+    let url = h.url("/slow-file");
+    h.apply(Effect::StartDownload { tab: T1, url }).ok();
+    let id = h
+        .wait(5000, |e| started_id(e).is_some())
+        .as_ref()
+        .and_then(started_id);
+    let Some(id) = id else {
+        r.check("second download starts", false, "no DownloadStarted");
+        return;
+    };
+    h.spin(400);
+    h.apply(Effect::PauseDownload { id }).ok();
+    h.spin(500);
+    h.apply(Effect::ResumeDownload { id }).ok();
+    h.apply(Effect::PauseDownload { id }).ok();
+    h.spin(800);
+    let failed = h.count(|e| matches!(e, WebEvent::DownloadFailed { id: i, .. } if *i == id));
+    r.check(
+        "paused during its resume: still resumable",
+        failed == 0 && h.engine.downloads_held() == 1 && !h.engine.download_polling(),
+        format!("failed {failed}, held {}", h.engine.downloads_held()),
+    );
+    h.apply(Effect::ResumeDownload { id }).ok();
+    let done = h.wait(15_000, |e| *e == WebEvent::DownloadFinished { id });
+    let size = std::fs::metadata(&file).map(|m| m.len()).ok();
+    r.check(
+        "and the next resume finishes the whole file",
+        done.is_some() && size == u64::try_from(SLOW_SIZE).ok(),
+        format!("{done:?} {size:?}"),
+    );
 }
 
 fn main() {

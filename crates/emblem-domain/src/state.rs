@@ -50,6 +50,10 @@ pub struct BrowserState {
     /// The downloads (F8): the store's rows (loaded at start, `Downloads::restored`) and those
     /// started since. A private tab's is here only while it runs or is paused (R4).
     pub downloads: Downloads,
+    /// The sites (registrable domains) the person let download without a gesture this run
+    /// (`Event::DownloadSiteAllowed`), each for private tabs (`true`) or for the others. Never
+    /// written.
+    pub download_allow: BTreeSet<(bool, String)>,
 }
 
 impl Default for BrowserState {
@@ -67,6 +71,7 @@ impl Default for BrowserState {
             icons_persisted: BTreeSet::new(),
             cert_bypass: BTreeSet::new(),
             downloads: Downloads::default(),
+            download_allow: BTreeSet::new(),
         }
     }
 }
@@ -232,6 +237,9 @@ impl BrowserState {
             }
             Event::DownloadRemoved { id } => {
                 self.downloads.entries.remove(id);
+            }
+            Event::DownloadSiteAllowed { private, site } => {
+                self.download_allow.insert((*private, site.clone()));
             }
             Event::PressureChanged(pressure) => self.pressure = *pressure,
             Event::TabCrashReloaded(id) => {

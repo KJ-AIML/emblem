@@ -89,7 +89,16 @@ pub(crate) enum Handler {
         done: AuthDone,
         challenge: Option<Retained<NSURLAuthenticationChallenge>>,
     },
+    /// A download's destination (`download`): **Download** (`Accept`) places the file
+    /// (`place`) and answers its URL; anything else, or a drop, answers nil (WebKit cancels it).
+    Download {
+        done: RcBlock<dyn Fn(*mut objc2_foundation::NSURL)>,
+        place: Option<Place>,
+    },
 }
+
+/// What picks a download's file when it may go ahead.
+pub(crate) type Place = Box<dyn FnOnce() -> Option<Retained<objc2_foundation::NSURL>>>;
 
 /// A handler that is answered exactly once: by `answer`, or with a cancel by its drop.
 pub(crate) struct Once(Option<Handler>);
@@ -140,8 +149,29 @@ impl Once {
                     .map_or(std::ptr::null_mut(), |c| Retained::as_ptr(c).cast_mut());
                 done.call((disposition, ptr));
             }
+            Handler::Download { done, place } => {
+                let url = match answer {
+                    DialogAnswer::Accept => place.and_then(|place| {
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(place))
+                            .ok()
+                            .flatten()
+                    }),
+                    _ => None,
+                };
+                let ptr = url
+                    .as_ref()
+                    .map_or(std::ptr::null_mut(), |u| Retained::as_ptr(u).cast_mut());
+                done.call((ptr,));
+            }
         }
         true
+    }
+
+    /// What a download's destination handler places when it is accepted.
+    pub(crate) fn set_place(&mut self, then: Place) {
+        if let Some(Handler::Download { place, .. }) = &mut self.0 {
+            *place = Some(then);
+        }
     }
 
     /// A prompt's default text (what OK without a typed answer gives).
@@ -281,6 +311,9 @@ struct Entry {
     /// **Visit anyway** lets through, with whether the view is private (a private tab's bypass is
     /// its own, and a normal tab's never applies to a private one).
     cert: Option<(String, Option<(bool, String)>)>,
+    /// For a download question: the site **Download** lets download without asking, with
+    /// whether the view is private.
+    download: Option<(bool, String)>,
 }
 
 /// The handlers of every view of one engine, by `DialogId` (see the module docs). Shared with
@@ -293,6 +326,8 @@ pub(crate) struct Desk {
     /// The sites (registrable domains) whose certificate errors are let through this run, each
     /// for private views or for the others (`true` is private).
     bypass: RefCell<BTreeSet<(bool, String)>>,
+    /// The sites that may download without a gesture this run (**Download**), per privacy.
+    download_allow: RefCell<BTreeSet<(bool, String)>>,
     /// How many handlers were called, for tests and diagnostics.
     answered: Cell<u64>,
 }
@@ -334,9 +369,35 @@ impl Desk {
                 surface,
                 handlers: vec![once],
                 cert,
+                download: None,
             },
         );
         Some(id)
+    }
+
+    /// Keeps a download's destination handler `once` behind a question of the view `surface`
+    /// (`site`: what **Download** lets through). As `hold`.
+    pub(crate) fn hold_download(
+        &self,
+        surface: SurfaceId,
+        once: Once,
+        site: (bool, String),
+    ) -> Option<DialogId> {
+        let id = self.hold(surface, once, None)?;
+        if let Ok(mut held) = self.held.try_borrow_mut()
+            && let Some(entry) = held.get_mut(&id)
+        {
+            entry.download = Some(site);
+        }
+        Some(id)
+    }
+
+    /// May `site` download without a question (**Download** this run) in a view that is
+    /// `private` (or not)?
+    pub(crate) fn download_allowed(&self, private: bool, site: &str) -> bool {
+        self.download_allow
+            .try_borrow()
+            .is_ok_and(|a| a.contains(&(private, site.to_owned())))
     }
 
     /// Answers `once` with a cancel now (it is never shown).
@@ -359,6 +420,11 @@ impl Desk {
             && let Ok(mut bypass) = self.bypass.try_borrow_mut()
         {
             bypass.insert(site.clone());
+        }
+        if let (Some(site), DialogAnswer::Accept) = (&entry.download, answer)
+            && let Ok(mut allow) = self.download_allow.try_borrow_mut()
+        {
+            allow.insert(site.clone());
         }
         self.settle(entry.handlers, answer);
     }

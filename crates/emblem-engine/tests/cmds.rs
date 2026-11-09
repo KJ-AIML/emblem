@@ -5302,3 +5302,108 @@ fn a_download_does_not_hold_up_its_tabs_load() -> Res<()> {
     assert_eq!(download_state(&w, 1), Some(DownloadState::Running));
     Ok(())
 }
+
+// ---- downloads, fix round 1 ----------------------------------------------------------------------
+
+fn download_dialog(tab: TabId, id: u64, site: &str) -> Res<WebEvent> {
+    Ok(WebEvent::Dialog {
+        tab,
+        id: DialogId(id),
+        kind: DialogKind::Download {
+            site: site.to_owned(),
+            name: "x.bin".to_owned(),
+        },
+        origin: url(&format!("https://{site}/"))?,
+    })
+}
+
+#[test]
+fn gestureless_download_asks_first_and_allow_is_per_site_and_privacy() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://files.example/" }))?;
+    let p: TabId = serde_json::from_value(w.ui("tab.newPrivate", json!({}))?["id"].clone())?;
+    w.ui("tab.select", json!({ "id": a.0 }))?;
+    w.web_event(download_dialog(a, 1, "files.example")?)?;
+    let probe = w.script("window.probe", json!({}))?;
+    assert_eq!(probe["tabs"][0]["dialogs"], json!(["download"]));
+    // Cancel: the web engine answers nil, nothing allowed.
+    w.ui("dialog.answer", json!({ "id": 1, "answer": "cancel" }))?;
+    assert_eq!(
+        w.web.dialog_answers.last(),
+        Some(&(DialogId(1), DialogAnswer::Cancel))
+    );
+    assert!(w.state().download_allow.is_empty());
+    // Download: allowed for the site, for normal tabs, for the run (never written).
+    w.web_event(download_dialog(a, 2, "files.example")?)?;
+    let written = w.host.persisted.len();
+    w.ui("dialog.answer", json!({ "id": 2, "answer": "accept" }))?;
+    assert_eq!(
+        w.web.dialog_answers.last(),
+        Some(&(DialogId(2), DialogAnswer::Accept))
+    );
+    assert_eq!(w.host.persisted.len(), written);
+    // The next one from that site in a normal tab: accepted at once, never queued.
+    w.web_event(download_dialog(a, 3, "files.example")?)?;
+    assert_eq!(
+        w.web.dialog_answers.last(),
+        Some(&(DialogId(3), DialogAnswer::Accept))
+    );
+    assert!(w.tab(a)?.dialogs.is_empty());
+    // Another site, or the same site in a private tab: asks.
+    w.web_event(download_dialog(a, 4, "other.example")?)?;
+    w.web_event(download_dialog(p, 5, "files.example")?)?;
+    assert_eq!(w.tab(a)?.dialogs.len(), 1);
+    assert_eq!(w.tab(p)?.dialogs.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn popup_download_is_persisted_and_its_blank_tab_closes() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://files.example/" }))?;
+    w.web_event(opened(a, 1, "https://files.example/x.bin", true)?)?;
+    let child = TabId(w.ids()[1]);
+    assert_eq!(w.web.adopted, [(child, pending(1))]);
+    // The pop-up's only navigation became a download: its events come under its tab.
+    w.web_event(started(child, 1, "x.bin")?)?;
+    w.web_event(WebEvent::CloseRequested { tab: child })?;
+    assert!(w.state().strip.get(child).is_none(), "the blank tab closed");
+    w.web_event(WebEvent::DownloadFinished { id: DownloadId(1) })?;
+    let d = &w.state().downloads.entries[&DownloadId(1)];
+    assert!(!d.private);
+    assert_eq!(d.state, DownloadState::Finished);
+    assert_eq!(download_records(&w), [(1, true), (1, true)]);
+    Ok(())
+}
+
+#[test]
+fn remove_lets_resume_data_go_and_long_fields_are_cut() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    w.web_event(WebEvent::DownloadStarted {
+        tab: a,
+        id: DownloadId(1),
+        url: Some(url(&format!("https://a.example/{}", "u".repeat(9000)))?),
+        name: "n".repeat(3000),
+        path: "/d/x".to_owned(),
+    })?;
+    let d = &w.state().downloads.entries[&DownloadId(1)];
+    assert_eq!(d.name.len(), 1024);
+    assert_eq!(d.from, None);
+    w.web_event(WebEvent::DownloadFailed {
+        id: DownloadId(1),
+        resumable: true,
+    })?;
+    w.ui("download.remove", json!({ "id": 1 }))?;
+    assert_eq!(
+        w.web.download_effects.last(),
+        Some(&Effect::CancelDownload { id: DownloadId(1) })
+    );
+    // A finished row's removal sends nothing to the web engine.
+    w.web_event(started(a, 2, "b.bin")?)?;
+    w.web_event(WebEvent::DownloadFinished { id: DownloadId(2) })?;
+    let before = w.web.download_effects.len();
+    w.ui("download.remove", json!({ "id": 2 }))?;
+    assert_eq!(w.web.download_effects.len(), before);
+    Ok(())
+}

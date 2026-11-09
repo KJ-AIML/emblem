@@ -54,6 +54,10 @@ pub enum DialogKind {
     /// "Open <app> to handle this link?": a link for another app that is not `mailto:` or
     /// `tel:`, after a gesture. The engine's own (no page waits on it).
     External { url: ExternalUrl },
+    /// "<site> wants to download “<name>”": a page started a download without a gesture (a
+    /// script's `location = …` to an attachment). **Download** or **Cancel**; **Download** lets
+    /// that site download without asking for the rest of the run, in tabs of the same privacy.
+    Download { site: String, name: String },
 }
 
 impl DialogKind {
@@ -66,6 +70,7 @@ impl DialogKind {
             DialogKind::BasicAuth { .. } => "basicAuth",
             DialogKind::CertError { .. } => "certError",
             DialogKind::External { .. } => "external",
+            DialogKind::Download { .. } => "download",
         }
     }
 
@@ -96,6 +101,10 @@ impl DialogKind {
                 summary: clip(&summary),
             },
             external @ DialogKind::External { .. } => external,
+            DialogKind::Download { site, name } => DialogKind::Download {
+                site: clip(&site),
+                name: clip(&name),
+            },
         }
     }
 }

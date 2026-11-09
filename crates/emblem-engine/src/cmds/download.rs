@@ -41,6 +41,22 @@ pub(super) fn all() -> Vec<CommandSpec> {
     ]
 }
 
+/// The longest address kept with a row (bytes); a longer one is dropped (`from: None`).
+const MAX_FROM_BYTES: usize = 8 * 1024;
+/// The longest name kept with a row (bytes).
+const MAX_NAME_BYTES: usize = 1024;
+/// The longest path kept with a row (bytes).
+const MAX_PATH_BYTES: usize = 4 * 1024;
+
+/// `s` cut to at most `max` bytes, on a character boundary.
+fn cut(s: &str, max: usize) -> String {
+    let mut end = s.len().min(max);
+    while !s.is_char_boundary(end) {
+        end = end.saturating_sub(1);
+    }
+    s.get(..end).unwrap_or_default().to_owned()
+}
+
 /// Is `e` a download event? Then `on_event` takes it.
 pub(super) fn is_download_event(e: &WebEvent) -> bool {
     matches!(
@@ -68,7 +84,13 @@ pub(super) fn on_event(ctx: &mut Ctx<'_>, e: WebEvent) {
             }
             // A tab that is not there (closed, or a pending view's): private, to be safe.
             let private = ctx.state().strip.find(tab).is_none_or(|t| t.private);
-            let from = url.and_then(|u| SiteUrl::parse(&u.display_without_credentials()).ok());
+            // A row stays well inside the store's 64 KiB: a long address is not kept, a long
+            // name or path is cut.
+            let from = url
+                .and_then(|u| SiteUrl::parse(&u.display_without_credentials()).ok())
+                .filter(|u| u.as_str().len() <= MAX_FROM_BYTES);
+            let name = cut(&name, MAX_NAME_BYTES);
+            let path = cut(&path, MAX_PATH_BYTES);
             ctx.emit(Event::DownloadStarted {
                 tab,
                 id,
@@ -281,8 +303,9 @@ impl Command for DownloadReveal {
     }
 }
 
-/// `download.remove {id}`, UI: the row leaves the list (a live download is cancelled first). The
-/// file stays.
+/// `download.remove {id}`, UI: the row leaves the list. A live download is cancelled first (its
+/// partial file goes, as with `download.cancel`); a failed one's resume data is dropped. A
+/// finished file stays.
 pub(crate) struct DownloadRemove;
 
 impl Command for DownloadRemove {
@@ -298,7 +321,9 @@ impl Command for DownloadRemove {
     }
 
     fn run(ctx: &mut Ctx<'_>, p: OneDownload) -> Result<Outcome<()>, CmdError> {
-        if row(ctx, p.id)?.state.is_live() {
+        // A live download stops; one that kept resume data lets it go.
+        let state = row(ctx, p.id)?.state;
+        if state.is_live() || state == (DownloadState::Failed { resumable: true }) {
             ctx.effect(Effect::CancelDownload { id: p.id });
         }
         ctx.emit(Event::DownloadRemoved { id: p.id });

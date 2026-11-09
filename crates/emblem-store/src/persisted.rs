@@ -146,7 +146,8 @@ impl Persisted<Record> {
             | Event::PopupTaken { .. }
             | Event::DialogQueued { .. }
             | Event::DialogClosed { .. }
-            | Event::CertBypassed { .. } => {
+            | Event::CertBypassed { .. }
+            | Event::DownloadSiteAllowed { .. } => {
                 return None;
             }
         };

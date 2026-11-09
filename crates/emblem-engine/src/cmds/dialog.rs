@@ -21,7 +21,8 @@
 //!   waits (`window.probe` lists the kinds) but never answer it.
 //!
 //! What an answer does (`answer`): the dialog leaves its queue (`DialogClosed`); a page's dialog
-//! gets `AnswerDialog`; `External` with `Accept` is `OpenExternal {confirmed: true}`;
+//! gets `AnswerDialog`; `Download` with `Accept` also lets the site download without asking for
+//! the run, in tabs of the same privacy (`DownloadSiteAllowed`); `External` with `Accept` is `OpenExternal {confirmed: true}`;
 //! `CertError` with `Accept` (**Visit anyway**) also lets the site through for the run, in tabs
 //! of the same privacy only (`CertBypassed`, never written), and accepts the other certificate
 //! errors of that site that wait in such tabs. The password of a sign-in goes from the params to the effect only (`Secret`): never into
@@ -62,6 +63,15 @@ pub(super) fn on_dialog(
     };
     if matches!(kind, DialogKind::CertError { .. })
         && cert_let_through(ctx.state(), &origin, t.private)
+    {
+        return reply(ctx, DialogAnswer::Accept);
+    }
+    // A site the person let download this run, in a tab of the same kind: no question.
+    if let DialogKind::Download { site, .. } = &kind
+        && ctx
+            .state()
+            .download_allow
+            .contains(&(t.private, site.clone()))
     {
         return reply(ctx, DialogAnswer::Accept);
     }
@@ -203,12 +213,49 @@ fn answer(ctx: &mut Ctx<'_>, p: AnswerParams) -> Result<Outcome<()>, CmdError> {
                 let_site_through(ctx, private, &site, dialog.id);
             }
         }
+        (DialogKind::Download { site, .. }, DialogAnswer::Accept) => {
+            ctx.effect(Effect::AnswerDialog {
+                id: dialog.id,
+                answer: DialogAnswer::Accept,
+            });
+            let private = state.strip.get(tab).is_some_and(|t| t.private);
+            let_site_download(ctx, private, site, dialog.id);
+        }
         (_, answer) => ctx.effect(Effect::AnswerDialog {
             id: dialog.id,
             answer,
         }),
     }
     Ok(Outcome::Ready(()))
+}
+
+/// **Download** for `site` in a tab that is `private` (or not): it may download without a
+/// question for this run in tabs of that kind (`DownloadSiteAllowed`, never written), and its
+/// other download questions waiting in such tabs are accepted with it.
+fn let_site_download(ctx: &mut Ctx<'_>, private: bool, site: &str, answered: DialogId) {
+    let state = ctx.state();
+    if !state.download_allow.contains(&(private, site.to_owned())) {
+        ctx.emit(Event::DownloadSiteAllowed {
+            private,
+            site: site.to_owned(),
+        });
+    }
+    for t in state.strip.tabs.iter().filter(|t| t.private == private) {
+        for d in &t.dialogs {
+            let same = matches!(&d.kind, DialogKind::Download { site: s, .. } if s == site)
+                && d.id != answered;
+            if same {
+                ctx.emit(Event::DialogClosed {
+                    tab: t.id,
+                    id: d.id,
+                });
+                ctx.effect(Effect::AnswerDialog {
+                    id: d.id,
+                    answer: DialogAnswer::Accept,
+                });
+            }
+        }
+    }
 }
 
 /// **Visit anyway** for `site` in a tab that is `private` (or not): it is let through for this
