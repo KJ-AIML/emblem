@@ -96,11 +96,16 @@ P3 Task 5. A response the page cannot show, a `Content-Disposition: attachment`,
 
 - **Visual check.** The downloads page and the Dock tile were not checked in a screenshot. The pure parts (`rows`, `size_text`, `DockLook`) have unit tests.
 - **Resuming in a hidden view** (the tab closed while paused) has no live test. Only resuming in the tab's own view is covered (`download_progress_pause_resume`).
-- **Cancel leaves the partial file**, if WebKit wrote one, where it was. Nothing deletes it.
-- **A download from a page that was never adopted** (a pending pop-up) is listed as private, and the engine never hears its tab.
-- **Drive-by downloads.** A page can start a download without a gesture: a `location =` to an attachment. There is no prompt or gesture check yet.
 - **`destination` and the write are not atomic.** A file that appears between the check and WebKit's write makes WebKit fail the download (`DownloadFailed`). It is never retried.
 - Items carried over from `2026-11-08-p3-dialogs.md` still stand.
+
+## Fixed in review round 1
+
+These bullets of the first "Still open" list are no longer true. Each was fixed in the review round below.
+
+- **"Cancel leaves the partial file"**: Cancel now deletes it (`download::remove_partial`, item (b)).
+- **"A download from a page that was never adopted is listed as private"**: its events wait in a per-view queue and go out under the tab on `AdoptView`; a rejected view's downloads are cancelled (item 3).
+- **"No prompt or gesture check" for a drive-by download**: a download a page starts without a gesture asks first, `DialogKind::Download` (item (a)).
 
 ## Review round 1
 
@@ -151,3 +156,9 @@ The controller's rulings, all applied in `fix: download name hardening, concurre
 - **Visual check.** The download question banner was not checked in a screenshot. Only the `look` unit test covers it.
 - **A gesture spends nothing here.** A download after a click checks the ledger with `recent`, not `take`. So one click can both open a pop-up and allow a download within the gesture window.
 - **The quarantine attribute is set, but the download is not registered** in the LaunchServices quarantine database (`LSQuarantineEvent`). Task 10 adds `LSFileQuarantineEnabled`.
+
+## Review round 2 (applied in P3 Task 6, `2026-11-09-p3-history.md`)
+
+- **A window's first navigation only.** `first_of_popup()` is no longer a download trust source. The opener's gesture, checked when the window is made, vouches for the window's *first* main-frame navigation and no later one (`Delegate::opening_navigation`, `opener_gesture`). A script that later sends a blank window, or one whose first page failed to load, to a file now asks (`blank_popup_delayed_download_asks`; RED: a window whose first page had failed downloaded without a question).
+- **`Downloads::view_rejected`** now also runs when a pending view goes with its opener or waits past `PENDING_TTL` (`Popups::drop_of`, `prune`), as its doc says (`pending_popup_download_dies_with_its_opener`; RED: the download stayed held).
+- A download that asks in a window no page has committed does not close the tab (closing it would answer the question); only a trusted one does.

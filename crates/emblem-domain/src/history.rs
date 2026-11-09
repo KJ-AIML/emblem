@@ -11,6 +11,10 @@
 //!
 //! The history holds at most `HISTORY_CAP` pages. When a new page does not fit, the entry with
 //! the lowest `frecency` goes (never the page that was just recorded).
+//!
+//! The person can take pages out: `remove` (one page) and `clear_since` (every page last visited
+//! at or after a time: the last hour, the last day, or everything, `since` 0). A page keeps only
+//! its count and its last visit, so a page visited before and after `since` goes whole.
 
 use std::collections::BTreeMap;
 
@@ -142,6 +146,19 @@ impl History {
         }
     }
 
+    /// Forgets the page whose `key` is `key` (`History::key`). Was it there?
+    pub fn remove(&mut self, key: &str) -> bool {
+        self.entries.remove(key).is_some()
+    }
+
+    /// Forgets every page last visited at or after `since` (`Millis(0)`: all of them). How many
+    /// went?
+    pub fn clear_since(&mut self, since: Millis) -> usize {
+        let before = self.entries.len();
+        self.entries.retain(|_, entry| entry.last < since);
+        before - self.entries.len()
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }
@@ -154,6 +171,19 @@ impl History {
     pub fn get(&self, url: &SiteUrl) -> Option<&Entry> {
         self.entries.get(&Self::key(url))
     }
+}
+
+/// A day, in milliseconds.
+pub const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// The number of the day `at` falls in, for a person whose clock is `tz_offset_min` minutes
+/// ahead of UTC (negative: behind): whole days since 1970-01-01 on that clock. The domain has no
+/// time zone; the window says what its own offset is.
+pub fn day_of(at: Millis, tz_offset_min: i32) -> i64 {
+    let offset_ms = i64::from(tz_offset_min) * 60_000;
+    let day_ms = i64::try_from(DAY_MS).unwrap_or(i64::MAX);
+    let at = i64::try_from(at.0).unwrap_or(i64::MAX);
+    at.saturating_add(offset_ms).div_euclid(day_ms)
 }
 
 /// `0.5 ^ (age / 7 days)`: 1 for a visit just now, one half after 7 days, one quarter after 14.

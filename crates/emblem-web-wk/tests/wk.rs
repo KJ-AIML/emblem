@@ -76,6 +76,8 @@ const TESTS: &[&str] = &[
     "concurrent_same_name_downloads",
     "popup_download_lands_under_its_tab",
     "gestureless_download_asks_first",
+    "blank_popup_delayed_download_asks",
+    "pending_popup_download_dies_with_its_opener",
     "pause_races_keep_or_drop_resume_data",
 ];
 
@@ -148,6 +150,35 @@ fn answer(mut stream: TcpStream) {
             "<!doctype html><title>dlpopup</title><body style=\"margin:0\">\
              <button style=\"position:absolute;left:0;top:0;width:800px;height:600px\" \
              onclick=\"window.open('/attach')\">get</button></body>",
+        );
+    }
+    if path.starts_with("/blankpopup") {
+        // A click opens a blank window; 1.5 s later the page sends it to a file by script.
+        return reply(
+            &mut stream,
+            "<!doctype html><title>blankpopup</title><body style=\"margin:0\">\
+             <button style=\"position:absolute;left:0;top:0;width:800px;height:600px\" \
+             onclick=\"var w = window.open(''); \
+             setTimeout(function () { w.location = '/attach'; }, 1500);\">get</button></body>",
+        );
+    }
+    if path.starts_with("/failpopup") {
+        // The window's first page cannot load (nothing listens on port 1), so it never commits;
+        // 1.5 s later the page sends it to a file by script.
+        return reply(
+            &mut stream,
+            "<!doctype html><title>failpopup</title><body style=\"margin:0\">\
+             <button style=\"position:absolute;left:0;top:0;width:800px;height:600px\" \
+             onclick=\"var w = window.open('http://127.0.0.1:1/'); \
+             setTimeout(function () { w.location = '/attach'; }, 1500);\">get</button></body>",
+        );
+    }
+    if path.starts_with("/pendingdl") {
+        return reply(
+            &mut stream,
+            "<!doctype html><title>pendingdl</title><body style=\"margin:0\">\
+             <button style=\"position:absolute;left:0;top:0;width:800px;height:600px\" \
+             onclick=\"window.open('/slow-file')\">get</button></body>",
         );
     }
     if path.starts_with("/autodl") {
@@ -2408,6 +2439,10 @@ fn run(name: &str, mtm: MainThreadMarker, port: u16, r: &mut Report) {
         "concurrent_same_name_downloads" => concurrent_same_name_downloads(mtm, port, r),
         "popup_download_lands_under_its_tab" => popup_download_lands_under_its_tab(mtm, port, r),
         "gestureless_download_asks_first" => gestureless_download_asks_first(mtm, port, r),
+        "blank_popup_delayed_download_asks" => blank_popup_delayed_download_asks(mtm, port, r),
+        "pending_popup_download_dies_with_its_opener" => {
+            pending_popup_download_dies_with_its_opener(mtm, port, r)
+        }
         "pause_races_keep_or_drop_resume_data" => {
             pause_races_keep_or_drop_resume_data(mtm, port, r)
         }
@@ -2887,6 +2922,128 @@ fn gestureless_download_asks_first(mtm: MainThreadMarker, port: u16, r: &mut Rep
         "a private tab still asks",
         private.is_some(),
         format!("{:?}", h.seen),
+    );
+}
+
+/// A click opens a window and the page sends it to an attachment 1.5 s later: the click vouched
+/// for the window, not for what a script does with it afterwards, so it asks. Two windows: a
+/// blank one (WebKit commits `about:blank` at once, measured), and one whose first page failed
+/// to load, so that it never committed anything.
+fn blank_popup_delayed_download_asks(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    let file = h.dir.join("Downloads").join("x.bin");
+    for (path, tab, what) in [
+        ("/blankpopup", T2, "a blank window"),
+        ("/failpopup", T3, "a window whose first page failed"),
+    ] {
+        h.seen.clear();
+        h.open(T1, path, false);
+        let clicked = h.click(T1, 400.0, 300.0, NSEventModifierFlags::empty());
+        let surface = match h.opened(5000) {
+            Some(WebEvent::Opened {
+                surface: Some(s), ..
+            }) => Some(s),
+            _ => None,
+        };
+        r.check(
+            &format!("{what}: a click opens a pending window"),
+            clicked && surface.is_some(),
+            format!("{surface:?}"),
+        );
+        let Some(surface) = surface else {
+            return;
+        };
+        let adopted = h.apply(Effect::AdoptView { tab, surface });
+        r.check(
+            &format!("{what}: adopted"),
+            adopted == Ok(Some(surface)),
+            format!("{adopted:?}"),
+        );
+        // Before the script's navigation: nothing. After it: the question, under the window's tab.
+        let asked = h.wait(6000, |e| {
+            matches!(
+                e,
+                WebEvent::Dialog {
+                    kind: DialogKind::Download { .. },
+                    ..
+                }
+            )
+        });
+        let named = matches!(&asked, Some(WebEvent::Dialog { tab: t, kind: DialogKind::Download { name, .. }, .. })
+            if *t == tab && name == "x.bin");
+        r.check(
+            &format!("{what}: a later script navigation to a file asks first"),
+            named,
+            format!("{asked:?} {:?}", h.seen),
+        );
+        h.spin(500);
+        r.check(
+            &format!("{what}: nothing starts while it asks, and the tab is not asked to close"),
+            h.count(|e| started_id(e).is_some()) == 0
+                && !file.exists()
+                && h.count(|e| *e == WebEvent::CloseRequested { tab }) == 0,
+            format!("{:?}", h.seen),
+        );
+        if let Some(WebEvent::Dialog { id, .. }) = &asked {
+            h.apply(Effect::AnswerDialog {
+                id: *id,
+                answer: DialogAnswer::Cancel,
+            })
+            .ok();
+        }
+        h.spin(500);
+        r.check(
+            &format!("{what}: cancelled, no file, nothing held"),
+            !file.exists() && h.engine.downloads_held() == 0,
+            format!("held {}", h.engine.downloads_held()),
+        );
+    }
+}
+
+/// A pop-up the engine never adopted has a download running; its opener closes. The download
+/// stops with the pending view (`Popups::drop_of` calls `Downloads::view_rejected`).
+fn pending_popup_download_dies_with_its_opener(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    h.open(T1, "/pendingdl", false);
+    let clicked = h.click(T1, 400.0, 300.0, NSEventModifierFlags::empty());
+    let opened = h.opened(5000);
+    h.spin(800);
+    r.check(
+        "a pending pop-up holds a running download",
+        clicked
+            && matches!(
+                opened,
+                Some(WebEvent::Opened {
+                    surface: Some(_),
+                    ..
+                })
+            )
+            && h.engine.downloads_held() == 1
+            && h.engine.pending_surfaces().len() == 1,
+        format!(
+            "{opened:?} held {} pending {:?}",
+            h.engine.downloads_held(),
+            h.engine.pending_surfaces()
+        ),
+    );
+    h.apply(Effect::DestroyView {
+        tab: T1,
+        snapshot: false,
+    })
+    .ok();
+    h.spin(500);
+    r.check(
+        "its opener closes: the pending view and its download are gone",
+        h.engine.downloads_held() == 0 && h.engine.pending_surfaces().is_empty(),
+        format!(
+            "held {} pending {:?}",
+            h.engine.downloads_held(),
+            h.engine.pending_surfaces()
+        ),
     );
 }
 

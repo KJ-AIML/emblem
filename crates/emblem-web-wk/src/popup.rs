@@ -240,18 +240,24 @@ impl Popups {
 
     fn drop_where(&self, doomed: impl Fn(&Pending) -> bool) {
         // Taken out under the borrow, dropped after it: a view's drop calls into WebKit.
-        let gone: Vec<Pending> = match self.pending.try_borrow_mut() {
+        let gone: Vec<(SurfaceId, Pending)> = match self.pending.try_borrow_mut() {
             Ok(mut pending) => {
                 let keys: Vec<SurfaceId> = pending
                     .iter()
                     .filter(|(_, p)| doomed(p))
                     .map(|(s, _)| *s)
                     .collect();
-                keys.iter().filter_map(|s| pending.remove(s)).collect()
+                keys.iter()
+                    .filter_map(|s| pending.remove(s).map(|p| (*s, p)))
+                    .collect()
             }
             Err(_) => Vec::new(),
         };
-        for p in gone {
+        for (surface, p) in gone {
+            // Its downloads stop with it (as for a `RejectView`): nobody will ever adopt them.
+            if let Some(downloads) = self.downloads.upgrade() {
+                downloads.view_rejected(surface);
+            }
             p.view.stop();
             drop(p);
         }

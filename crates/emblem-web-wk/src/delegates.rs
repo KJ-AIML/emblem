@@ -58,12 +58,13 @@ use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 
 use std::rc::Weak;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use block2::RcBlock;
 use emblem_domain::DialogKind;
 use emblem_domain::ExternalUrl;
 use emblem_domain::dialogs::cert_excused;
+use emblem_domain::popups::GESTURE_WINDOW_MS;
 use emblem_engine::WebEvent;
 use emblem_primitives::SurfaceId;
 use emblem_primitives::{SiteUrl, TabId};
@@ -446,6 +447,11 @@ pub(crate) struct Ivars {
     committed: Cell<bool>,
     /// The main-frame navigation in flight followed a gesture on the page.
     nav_gesture: Cell<bool>,
+    /// When a window a page opened was made: the click that opened it vouches for the window's
+    /// first navigation only, and for no later one (`opening_navigation`). Taken by that
+    /// navigation or the first commit; a window whose first page has not even started a second
+    /// after (`GESTURE_WINDOW_MS`) never uses it.
+    opener_gesture: Cell<Option<Instant>>,
     /// The page the view committed last (a download question names its site).
     page: RefCell<Option<SiteUrl>>,
 }
@@ -520,7 +526,7 @@ define_class!(
             // A click on `<a download>`: the page's own load (if one is in flight) goes on. It is
             // the person's only with a gesture on the page just before.
             wk::guard(|| {
-                let trusted = self.ivars().ledger.recent(Instant::now()) || self.first_of_popup();
+                let trusted = self.ivars().ledger.recent(Instant::now());
                 self.adopt_download(download, trusted);
             });
         }
@@ -534,15 +540,15 @@ define_class!(
             download: &WKDownload,
         ) {
             wk::guard(|| {
-                // The person's own: a load the engine started (the address bar, a reload), one
-                // after a gesture on the page, or the first page of a window a click opened.
+                // The person's own: a load the engine started (the address bar, a reload), or one
+                // after a gesture on the page: for a window a click opened, its first navigation
+                // (`opening_navigation`). A later script navigation of that window is not.
                 let engine = self
                     .ivars()
                     .loads
                     .try_borrow()
                     .is_ok_and(|loads| loads.engine_load());
-                let popup = self.first_of_popup();
-                let trusted = engine || self.ivars().nav_gesture.get() || popup;
+                let trusted = engine || self.ivars().nav_gesture.get();
                 self.adopt_download(download, trusted);
                 // The main frame's load became the download: it ends here, once (`Loads`).
                 let ended = self
@@ -555,8 +561,8 @@ define_class!(
                 }
                 // A window opened only for a download leaves no blank tab behind: its page asks
                 // to close (held until the engine adopts it; the engine closes a tab a page
-                // opened).
-                if popup {
+                // opened). Not while the download asks: closing the tab would answer it.
+                if trusted && self.first_of_popup() {
                     self.send(WebEvent::CloseRequested {
                         tab: self.tab_or_held(),
                     });
@@ -586,6 +592,8 @@ define_class!(
                 }
                 self.ivars().crashed.set(false);
                 self.ivars().committed.set(true);
+                // A window's blank first page is its opening navigation: the click's word is spent.
+                self.ivars().opener_gesture.take();
                 // SAFETY: a property read of a live view on the main thread.
                 let url = unsafe { web.URL() }.and_then(|u| u.absoluteString());
                 let url = url.and_then(|u| SiteUrl::parse(&u.to_string()).ok());
@@ -867,6 +875,7 @@ impl Delegate {
             opened_by_page: tab.is_none(),
             committed: Cell::new(false),
             nav_gesture: Cell::new(false),
+            opener_gesture: Cell::new(tab.is_none().then(Instant::now)),
             page: RefCell::new(None),
         });
         // SAFETY: NSObject's `init` on a freshly allocated Delegate whose ivars are set.
@@ -1157,9 +1166,20 @@ impl Delegate {
     }
 
     /// Is this a window a page opened (with a gesture: only those get a view) that has not shown
-    /// a page yet? Its first navigation is the click's.
+    /// a page yet? A trusted download there is all the window was for.
     fn first_of_popup(&self) -> bool {
         self.ivars().opened_by_page && !self.ivars().committed.get()
+    }
+
+    /// Is the main-frame navigation now being decided the first of a window a page opened, soon
+    /// enough after the click that opened it (the opener's gesture was checked when the window
+    /// was made, `open_window`)? It is spent here: no later navigation of the window (a script's
+    /// `w.location = …` after a blank or failed first page) has it.
+    fn opening_navigation(&self) -> bool {
+        self.ivars()
+            .opener_gesture
+            .take()
+            .is_some_and(|made| made.elapsed() <= Duration::from_millis(GESTURE_WINDOW_MS))
     }
 
     /// The person clicked or pressed a key on the page now (`gesture`, or `GestureForTest`).
@@ -1247,7 +1267,8 @@ impl Delegate {
                             // A redirect of a navigation that followed a gesture still does.
                             let carried = loads.in_flight() && self.ivars().nav_gesture.get();
                             let recent = self.ivars().ledger.recent(Instant::now());
-                            self.ivars().nav_gesture.set(recent || carried);
+                            let opening = self.opening_navigation();
+                            self.ivars().nav_gesture.set(recent || carried || opening);
                             loads.main_target(server);
                         }
                     }

@@ -8,8 +8,9 @@
 //!   it is private, and whether the person asked for it (`trusted`).
 //! - **The person's own, or ask first.** A download the engine started (the address bar, a
 //!   reload), one from a link or button the person clicked (a gesture on the page within
-//!   `popups::GESTURE_WINDOW_MS`), the first page of a window a click opened, and
-//!   `download.startForTest` go ahead. Any other (a page's `location = …` to an attachment, on a
+//!   `popups::GESTURE_WINDOW_MS`), the first navigation of a window a click opened (only that
+//!   one: a script that sends the window to a file later asks), and `download.startForTest` go
+//!   ahead. Any other (a page's `location = …` to an attachment, on a
 //!   timer) waits on `WebEvent::Dialog {kind: Download}` (the Task 4 desk, `dialog::Desk`) with
 //!   WebKit's destination handler held. **Download** places it and lets that site download
 //!   without asking for the run (per privacy, `Desk::download_allowed`); **Cancel**, a dropped
@@ -23,7 +24,8 @@
 //!   and WebKit's write is not overwritten: WebKit fails the download (`DownloadFailed`).
 //! - **A pending view's download** (a window a click opened, not adopted yet) holds its events
 //!   until the engine adopts the view (`adopted`), then sends them under its tab; a rejected
-//!   view's downloads are cancelled (`view_rejected`).
+//!   view's downloads are cancelled (`view_rejected`), as are those of a view whose opener went
+//!   or that waited too long (`Popups::drop_of`, `prune`).
 //! - **Finish** sets `com.apple.quarantine` on the file when WebKit has not (`quarantine`), then
 //!   `DownloadFinished`. **Fail** keeps the resume data if WebKit gave some
 //!   (`DownloadFailed {resumable}`).
@@ -304,7 +306,9 @@ impl Downloads {
         }
     }
 
-    /// The pending view `surface` was rejected (or its opener went): its downloads stop.
+    /// The pending view `surface` will never be adopted (the engine rejected it, its opener went,
+    /// or it waited past `PENDING_TTL`: `Popups::drop_where`): its downloads stop and the events
+    /// held for it are dropped.
     pub(crate) fn view_rejected(&self, surface: SurfaceId) {
         let ids: Vec<DownloadId> = self
             .items
