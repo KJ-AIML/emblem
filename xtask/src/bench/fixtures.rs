@@ -19,7 +19,7 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The test Shield list's ad host (`EMBLEM_TEST_SHIELD_EXTRA`). The list format reads registrable
 /// domains only, so a bare `localhost` is refused; `ads.localhost` is a domain under the
@@ -83,7 +83,7 @@ const MAX_HEAD: usize = 64 * 1024;
 /// A running server. Dropping it stops the accept threads.
 pub struct Server {
     port: u16,
-    log: Arc<Mutex<Vec<String>>>,
+    log: Arc<Mutex<Vec<(Instant, String)>>>,
     stop: Arc<AtomicBool>,
     accepters: Vec<(SocketAddr, JoinHandle<()>)>,
 }
@@ -129,6 +129,12 @@ impl Server {
 
     /// Every request path so far, in order.
     pub fn requests(&self) -> Vec<String> {
+        self.requests_timed().into_iter().map(|(_, p)| p).collect()
+    }
+
+    /// Every request so far, in order, with the moment the server had read its head (what a check
+    /// that asks "how long after X did the page still ask?" reads).
+    pub fn requests_timed(&self) -> Vec<(Instant, String)> {
         self.log
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -163,7 +169,7 @@ impl Drop for Server {
 fn accept_loop(
     listener: &TcpListener,
     port: u16,
-    log: &Arc<Mutex<Vec<String>>>,
+    log: &Arc<Mutex<Vec<(Instant, String)>>>,
     stop: &AtomicBool,
 ) {
     for stream in listener.incoming() {
@@ -187,7 +193,7 @@ fn route(path: &str) -> &str {
 }
 
 /// Reads one request head, logs its path and answers it.
-fn serve(stream: TcpStream, port: u16, log: &Mutex<Vec<String>>) -> io::Result<()> {
+fn serve(stream: TcpStream, port: u16, log: &Mutex<Vec<(Instant, String)>>) -> io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     let mut reader = BufReader::new(
         stream
@@ -208,7 +214,7 @@ fn serve(stream: TcpStream, port: u16, log: &Mutex<Vec<String>>) -> io::Result<(
     let path = parts.next().unwrap_or("").to_owned();
     log.lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .push(path.clone());
+        .push((Instant::now(), path.clone()));
     let reply = if method == "GET" || method == "HEAD" {
         answer(&path, port)
     } else {

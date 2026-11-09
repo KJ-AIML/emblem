@@ -16,7 +16,9 @@
 //!    7. **own footprint** with the 50 restored tabs, within `own_process_mb`;
 //!    8. **idle CPU** over 30 s, under 0.5 %;
 //!    3. **pressure**: three bench tabs in the background, `pressure critical`, and all three are
-//!       `sleeping` (no background view is left) while `probe` still answers;
+//!       `sleeping` (no background view is left) while `probe` still answers, and no page pings
+//!       for 2.5 s starting 300 ms after the call answered (`split_pings`: a ping already sent when
+//!       the view went can reach the server a few ms after the answer, and is counted apart);
 //!    4. **shield**: the ad-host page loads, its first-party and control scripts reach the
 //!       server, and `ads.localhost/ad.js` (the test Shield list) never does;
 //!    6. **crash**: a selected tab whose page process is killed reloads once and is active
@@ -107,7 +109,22 @@ pub struct Numbers {
     /// Check 3: per bench tab, the `/alive` pings its page sent before `pressure critical`, and
     /// in the 2.5 s after it.
     pub alive_pings_before: Vec<usize>,
+    /// Check 3: the pings in the 2.5 s window that starts `pressure_settle_ms` after the call
+    /// answered (judged: all must be 0).
     pub alive_pings_after: Vec<usize>,
+    /// Check 3: the pings that reached the server between the call's answer and the start of that
+    /// window (counted, not judged: a request the page had already sent when its view went).
+    pub alive_pings_settling: Vec<usize>,
+    /// Check 3: how long after the call answered the window started, in ms.
+    pub pressure_settle_ms: Option<u64>,
+    /// Check 3: per bench tab, when each `/alive` ping reached the server, in ms from the moment
+    /// `tabs.pressureForTest critical` answered (negative: before it), from 1.5 s before to the
+    /// end of the 2.5 s window. Where a late ping lands.
+    pub alive_offsets_ms: Vec<Vec<i64>>,
+    /// Check 3: how long `tabs.pressureForTest critical` took to answer, and how long after that
+    /// answer the `window.probe` that showed the tabs `sleeping` was answered, in ms.
+    pub pressure_call_ms: Option<u64>,
+    pub probe_after_pressure_ms: Option<u64>,
     /// `footprint -p <app>` when memory was read: its category lines (`IOSurface`, `MALLOC_*`,
     /// ...), largest first, as it prints them. The whole output is in
     /// `target/bench/demo-local-footprint.txt`.
@@ -655,10 +672,80 @@ fn alive_counts(server: &Server, tabs: usize) -> Vec<usize> {
         .collect()
 }
 
-/// Check 3. Three bench tabs in the background, each page pinging `/alive` every 250 ms. After
-/// `pressure critical`: the command says it slept all three, `probe` shows them `sleeping` with no
-/// background view left, and no page pings for 2.5 s (a destroyed view runs no timers), while
+/// `to` minus `from` in whole milliseconds, `None` if it does not fit.
+fn ms_between(from: Instant, to: Instant) -> Option<u64> {
+    u64::try_from(to.saturating_duration_since(from).as_millis()).ok()
+}
+
+/// Per `?pressure=N` page, when each `/alive` ping reached the server, in ms from `at` (negative:
+/// before it), keeping the ones from 1.5 s before `at` on.
+fn alive_offsets(server: &Server, tabs: usize, at: Instant) -> Vec<Vec<i64>> {
+    let timed = server.requests_timed();
+    (0..tabs)
+        .map(|i| {
+            let prefix = format!("{}?tab={i}&", fixtures::ALIVE);
+            timed
+                .iter()
+                .filter(|(_, path)| path.starts_with(&prefix))
+                .filter_map(|(t, _)| {
+                    let (sign, d) = if *t >= at {
+                        (1, t.duration_since(at))
+                    } else {
+                        (-1, at.duration_since(*t))
+                    };
+                    i64::try_from(d.as_millis()).ok().map(|ms| sign * ms)
+                })
+                .filter(|ms| *ms >= -1500)
+                .collect()
+        })
+        .collect()
+}
+
+/// How long after `tabs.pressureForTest` answers the quiet window of check 3 starts.
+pub const PRESSURE_SETTLE: Duration = Duration::from_millis(300);
+/// How long the pages must then stay silent.
+pub const PRESSURE_WINDOW: Duration = Duration::from_millis(2500);
+
+/// The pings of each page after the pressure call, from `alive_offsets` (ms from the call's
+/// answer; the ones before it are not looked at), as `(settling, window)` counts: `settling` is
+/// 0 to `settle_ms` (a request the page had already sent when its view went can still reach the
+/// server a few ms after the call answers: counted, not judged), `window` is after `settle_ms` up
+/// to `settle_ms + window_ms` (nothing may arrive: a page whose view is gone runs no timers).
+pub fn split_pings(
+    offsets: &[Vec<i64>],
+    settle_ms: i64,
+    window_ms: i64,
+) -> (Vec<usize>, Vec<usize>) {
+    let count = |from: i64, to: i64| -> Vec<usize> {
+        offsets
+            .iter()
+            .map(|tab| tab.iter().filter(|ms| **ms > from && **ms <= to).count())
+            .collect()
+    };
+    (
+        offsets
+            .iter()
+            .map(|tab| {
+                tab.iter()
+                    .filter(|ms| **ms >= 0 && **ms <= settle_ms)
+                    .count()
+            })
+            .collect(),
+        count(settle_ms, settle_ms.saturating_add(window_ms)),
+    )
+}
+
+/// Check 3. Three bench tabs in the background, each page pinging `/alive` while its page runs.
+/// After `pressure critical`: the command says it slept all three, `probe` shows them `sleeping`
+/// (the discard is observable) with no background view left, and, from `PRESSURE_SETTLE` after the
+/// call's answer, no page pings for `PRESSURE_WINDOW` (a destroyed view runs no timers), while
 /// each had pinged before.
+///
+/// The window starts `PRESSURE_SETTLE` after the answer, not at it: a ping the page had sent just
+/// before its view went reaches the server a few ms after the answer (seen at +3 ms; the pings
+/// before the call land as late as 4 ms before it), and counting that one as a leak made the check
+/// fail now and then. Nothing is allowed in the window, and a view that is not discarded pings
+/// throughout it.
 fn pressure_check(
     report: &mut Report,
     conn: &mut Conn,
@@ -677,39 +764,60 @@ fn pressure_check(
     let lives_before: Vec<Option<String>> =
         ids.iter().map(|id| super::life_of(&before, *id)).collect();
     let pings_before = alive_counts(server, TABS);
+    let called = Instant::now();
     let slept = conn.call(
         "tabs.pressureForTest",
         json!({ "level": "critical" }),
         Duration::ZERO,
     )?;
-    let at_pressure = alive_counts(server, TABS);
+    let answered = Instant::now();
     report.numbers.slept = slept
         .get("slept")
         .and_then(Value::as_array)
         .map(|a| a.iter().filter_map(Value::as_u64).collect())
         .unwrap_or_default();
+    // The discard has to be observable before the window starts: every bench tab `sleeping`.
+    let sleeping = |p: &Value| {
+        ids.iter()
+            .all(|id| super::life_of(p, *id).as_deref() == Some("sleeping"))
+    };
+    let mut after = conn.probe()?;
+    report.numbers.pressure_call_ms = ms_between(called, answered);
+    report.numbers.probe_after_pressure_ms = ms_between(answered, Instant::now());
+    let seen = poll(Duration::from_secs(5), || {
+        after = conn.probe().unwrap_or_else(|_| after.clone());
+        sleeping(&after)
+    });
+    // Then at least `PRESSURE_SETTLE` after the answer.
+    std::thread::sleep(PRESSURE_SETTLE.saturating_sub(answered.elapsed()));
     let after = conn.probe()?;
+    let baseline = Instant::now();
+    let settle_ms = ms_between(answered, baseline).unwrap_or(0);
+    report.numbers.pressure_settle_ms = Some(settle_ms);
     let lives_after: Vec<Option<String>> =
         ids.iter().map(|id| super::life_of(&after, *id)).collect();
     let background_left = super::probe_tabs(&after)
         .iter()
         .filter(|t| t.get("life").and_then(Value::as_str) == Some("background"))
         .count();
-    std::thread::sleep(Duration::from_millis(2500));
-    let pings_after: Vec<usize> = alive_counts(server, TABS)
-        .iter()
-        .zip(&at_pressure)
-        .map(|(now, then)| now.saturating_sub(*then))
-        .collect();
+    // The window runs from the baseline for `PRESSURE_WINDOW`.
+    std::thread::sleep(PRESSURE_WINDOW);
+    report.numbers.alive_offsets_ms = alive_offsets(server, TABS, answered);
+    let (settling, window) = split_pings(
+        &report.numbers.alive_offsets_ms,
+        i64::try_from(settle_ms).unwrap_or(i64::MAX),
+        i64::try_from(PRESSURE_WINDOW.as_millis()).unwrap_or(i64::MAX),
+    );
     report.numbers.alive_pings_before.clone_from(&pings_before);
-    report.numbers.alive_pings_after.clone_from(&pings_after);
+    report.numbers.alive_pings_after.clone_from(&window);
+    report.numbers.alive_pings_settling.clone_from(&settling);
     let all_were_background = lives_before
         .iter()
         .all(|l| l.as_deref() == Some("background"));
-    let all_sleeping = lives_after.iter().all(|l| l.as_deref() == Some("sleeping"));
+    let all_sleeping = seen && lives_after.iter().all(|l| l.as_deref() == Some("sleeping"));
     let slept_all = ids.iter().all(|id| report.numbers.slept.contains(id));
     let alive_before = pings_before.iter().all(|n| *n > 0);
-    let silent_after = pings_after.iter().all(|n| *n == 0);
+    let silent_after = window.iter().all(|n| *n == 0);
     // Back to normal for the checks after this one.
     conn.call(
         "tabs.pressureForTest",
@@ -725,9 +833,12 @@ fn pressure_check(
             && silent_after,
         format!(
             "bench tabs {ids:?}: {lives_before:?} -> {lives_after:?}; slept {:?} (all three: \
-             {slept_all}); {background_left} background views left; /alive pings before {pings_before:?}, \
-             in the 2.5 s after {pings_after:?}; probe answered",
-            report.numbers.slept
+             {slept_all}); {background_left} background views left; /alive pings before {pings_before:?}; \
+             after the call: {settling:?} reached the server in the first {settle_ms} ms (already \
+             sent when the view went; not judged), {window:?} in the {} ms after that (must be \
+             0); probe answered",
+            report.numbers.slept,
+            PRESSURE_WINDOW.as_millis()
         ),
     ))
 }
@@ -1022,6 +1133,60 @@ mod tests {
             );
             assert!(dir.join("tests").join(format!("{test}.rs")).is_file());
         }
+    }
+
+    /// One page that pings every 450 ms (as the throttled fixture page does in the background)
+    /// until `until_ms` after the call's answer, from `first_ms` (negative: before it).
+    fn pings(first_ms: i64, until_ms: i64) -> Vec<i64> {
+        (0..)
+            .map(|k| first_ms + k * 450)
+            .take_while(|ms| *ms <= until_ms)
+            .collect()
+    }
+
+    #[test]
+    fn a_ping_already_in_flight_when_the_view_went_is_settling_and_not_judged() {
+        // The case that made check 3 fail now and then: the last ping reached the server 3 ms
+        // after the call's answer (seen live), and nothing after it.
+        let offsets = vec![
+            vec![-1327, -880, -79],
+            vec![-1282, -831, 3],
+            vec![-1499, -1247, -798],
+        ];
+        let (settling, window) = split_pings(&offsets, 300, 2500);
+        assert_eq!(settling, [0, 1, 0]);
+        assert_eq!(window, [0, 0, 0]);
+        // Pings before the call are not looked at, whatever they are.
+        let (settling, window) = split_pings(&[vec![-4, -1, -1500]], 300, 2500);
+        assert_eq!((settling, window), (vec![0], vec![0]));
+        // Exactly at the end of the settle is still settling; one ms later it is judged.
+        let (settling, window) = split_pings(&[vec![300], vec![301]], 300, 2500);
+        assert_eq!((settling, window), (vec![1, 0], vec![0, 1]));
+    }
+
+    #[test]
+    fn a_ping_after_the_settle_fails_check_three() {
+        // A page that kept running for 350 ms after the call: not an in-flight request.
+        let (_, window) = split_pings(&[vec![-100, 350]], 300, 2500);
+        assert_eq!(window, [1]);
+        assert!(!window.iter().all(|n| *n == 0));
+        // The very end of the window counts, and what comes after it does not.
+        let (_, window) = split_pings(&[vec![2800], vec![2801]], 300, 2500);
+        assert_eq!(window, [1, 0]);
+    }
+
+    #[test]
+    fn views_that_are_not_discarded_keep_pinging_and_fail_check_three() {
+        // No discard: the page pings every 450 ms for the whole 2.5 s and beyond.
+        let offsets = vec![pings(-900, 4000), pings(-450, 4000), pings(-300, 4000)];
+        let (settling, window) = split_pings(&offsets, 300, 2500);
+        assert!(window.iter().all(|n| *n >= 5), "{window:?}");
+        assert!(window.iter().any(|n| *n > 0));
+        // A view that lives on for a second after the call fails as well.
+        let (_, window) = split_pings(&[pings(-100, 1000)], 300, 2500);
+        assert!(window[0] >= 1, "{window:?}");
+        // Settling alone never decides: it is what a discarded page may still deliver.
+        assert!(settling.iter().all(|n| *n <= 1));
     }
 
     #[test]
