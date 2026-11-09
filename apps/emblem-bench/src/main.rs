@@ -61,6 +61,9 @@ tab.crashForTest
 tab.gestureForTest
 dialog.answerForTest
 download.startForTest
+bookmark.addForTest
+history.clearForTest
+settings.setForTest
 tabs.pressureForTest
 window.probe
 window.resizeForTest

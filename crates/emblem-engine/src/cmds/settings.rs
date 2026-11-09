@@ -1,6 +1,7 @@
 //! `settings.set {key, value}`: the one command behind every control of the Settings page (F11,
 //! R6), UI only. The settings are the person's: a script cannot change one, and neither can the
-//! engine's own wiring.
+//! engine's own wiring. The one exception is `settings.setForTest`, the bench's `settings.set` in a
+//! test world only (`Unavailable` anywhere else): a test run that has to change a setting.
 //!
 //! The page and this command read the same schema (`Settings::fields()`, `Flags::fields()`), so
 //! the command knows no setting by name:
@@ -43,17 +44,18 @@ use emblem_blueprint::{
     FLAG_PREFIX, FieldKind, FieldMeta, HOST_SET_MAX, Settings, Status, duration_text,
 };
 use emblem_domain::shield::plain_host;
-use emblem_domain::{Event, popups};
-use emblem_primitives::{ErrorCode, SiteUrl};
+use emblem_domain::{BrowserState, Event, popups};
+use emblem_primitives::{DisabledReason, ErrorCode, SiteUrl};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::shield::shield_effect;
+use super::test_world_only;
 use crate::{Access, CmdError, Command, CommandSpec, Ctx, Example, Kind, Outcome, Surfaces, spec};
 
 pub(super) fn all() -> Vec<CommandSpec> {
-    vec![spec::<SettingsSet>()]
+    vec![spec::<SettingsSet>(), spec::<SettingsSetForTest>()]
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -161,6 +163,47 @@ impl Command for SettingsSet {
             ctx.effect(effect);
         }
         Ok(Outcome::Ready(()))
+    }
+}
+
+/// `settings.setForTest {key, value}`, SCRIPT, test worlds only: `settings.set` for a script, so
+/// the bench can check that a setting survives a relaunch. It is `SettingsSet::run` itself, not a
+/// copy. Anywhere but a test world it is `Unavailable`: on a real world a script cannot change a
+/// setting, and `settings.set` stays UI only.
+pub(crate) struct SettingsSetForTest;
+
+impl Command for SettingsSetForTest {
+    const ID: &'static str = "settings.setForTest";
+    const KIND: Kind = Kind::Action;
+    const ACCESS: Access = Access::Open;
+    const SURFACES: Surfaces = Surfaces::SCRIPT;
+    type Params = SetParams;
+    type Output = ();
+
+    fn available(s: &BrowserState) -> Result<(), DisabledReason> {
+        test_world_only(s.world_is_test)
+    }
+
+    fn examples() -> Vec<Example<SetParams>> {
+        let p = |key: &str, value: Value| SetParams {
+            key: key.to_owned(),
+            value,
+        };
+        vec![
+            Example::ok(
+                p("search_engine", json!("kagi")),
+                "searches go to Kagi (test worlds)",
+            ),
+            Example::err(
+                p("tabs_position", json!("bottom")),
+                ErrorCode::BadParams,
+                "not one of the picker's values",
+            ),
+        ]
+    }
+
+    fn run(ctx: &mut Ctx<'_>, p: SetParams) -> Result<Outcome<()>, CmdError> {
+        SettingsSet::run(ctx, p)
     }
 }
 

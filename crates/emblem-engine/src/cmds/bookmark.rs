@@ -1,6 +1,7 @@
 //! Bookmarks (F8, inv #18): the window's commands on the person's tree of folders and links, UI
 //! only. A script cannot read, add or change a bookmark (they are the person's own; `field.suggest`
-//! hides them from a script too, outside a test world).
+//! hides them from a script too, outside a test world). The one exception is `bookmark.addForTest`,
+//! the bench's `bookmark.add` in a test world only (`Unavailable` anywhere else).
 //!
 //! - `bookmark.add {tab?}`: bookmarks the page of `tab` (the selected tab when left out), last in
 //!   the Bar when the `bookmarks_bar` flag is on and in the root folder otherwise. The title is
@@ -34,17 +35,18 @@
 use emblem_domain::bookmarks::{
     BookmarkError, BookmarkTree, MAX_DOC_BYTES, bookmark_url, netscape,
 };
-use emblem_domain::{Event, Life, Persistence};
-use emblem_primitives::{BookmarkId, ErrorCode, TabId};
+use emblem_domain::{BrowserState, Event, Life, Persistence};
+use emblem_primitives::{BookmarkId, DisabledReason, ErrorCode, TabId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::NoParams;
+use super::{NoParams, test_world_only};
 use crate::{Access, CmdError, Command, CommandSpec, Ctx, Example, Kind, Outcome, Surfaces, spec};
 
 pub(super) fn all() -> Vec<CommandSpec> {
     vec![
         spec::<BookmarkAdd>(),
+        spec::<BookmarkAddForTest>(),
         spec::<BookmarkMove>(),
         spec::<BookmarkRename>(),
         spec::<BookmarkRemove>(),
@@ -173,6 +175,44 @@ impl Command for BookmarkAdd {
             id: added.id,
             created: added.created,
         }))
+    }
+}
+
+/// `bookmark.addForTest {tab?}`, SCRIPT, test worlds only: `bookmark.add` for a script, so the
+/// bench can check that a bookmark shows up in `field.suggest`. It is `BookmarkAdd::run` itself,
+/// not a copy, so a bench tab is refused here as there (R4). Anywhere but a test world it is
+/// `Unavailable`; `bookmark.add` stays UI only (the bookmarks are the person's).
+pub(crate) struct BookmarkAddForTest;
+
+impl Command for BookmarkAddForTest {
+    const ID: &'static str = "bookmark.addForTest";
+    const KIND: Kind = Kind::Action;
+    const ACCESS: Access = Access::Open;
+    const SURFACES: Surfaces = Surfaces::SCRIPT;
+    type Params = AddParams;
+    type Output = Added;
+
+    fn available(s: &BrowserState) -> Result<(), DisabledReason> {
+        test_world_only(s.world_is_test)
+    }
+
+    fn examples() -> Vec<Example<AddParams>> {
+        vec![
+            Example::ok(
+                AddParams::default(),
+                "the selected tab's page (test worlds)",
+            ),
+            Example::ok(
+                AddParams {
+                    tab: Some(TabId(2)),
+                },
+                "the page of tab 2 (test worlds)",
+            ),
+        ]
+    }
+
+    fn run(ctx: &mut Ctx<'_>, p: AddParams) -> Result<Outcome<Added>, CmdError> {
+        BookmarkAdd::run(ctx, p)
     }
 }
 

@@ -3353,6 +3353,10 @@ const EXPECTED: &[(&str, &[Surface])] = &[
     // P3 Task 9.
     ("page.find", &[Surface::Ui, Surface::Script]),
     ("page.findEnd", &[Surface::Ui, Surface::Script]),
+    // P3 Task 11: the bench's way to the window's three commands, in test worlds only.
+    ("bookmark.addForTest", &[Surface::Script]),
+    ("history.clearForTest", &[Surface::Script]),
+    ("settings.setForTest", &[Surface::Script]),
 ];
 
 #[test]
@@ -4414,6 +4418,155 @@ fn gesture_for_test_is_test_world_only() -> Res<()> {
         code(test.script("tab.gestureForTest", json!({ "id": 99 })))?,
         ErrorCode::NotFound
     );
+    Ok(())
+}
+
+#[test]
+fn bookmark_add_for_test_is_test_world_only() -> Res<()> {
+    // A real world: refused, nothing kept; `bookmark.add` stays the window's.
+    let mut real = World::new()?;
+    let a = page_tab(&mut real, "https://rust-lang.org/", "Rust")?;
+    let written = real.host.persisted.len();
+    assert_eq!(
+        code(real.script("bookmark.addForTest", json!({ "tab": a.0 })))?,
+        ErrorCode::Unavailable
+    );
+    assert_eq!(
+        code(real.script("bookmark.add", json!({ "tab": a.0 })))?,
+        ErrorCode::SurfaceDenied
+    );
+    assert!(links_in(&real, ROOT).is_empty());
+    assert_eq!(real.host.persisted.len(), written);
+
+    // A test world: the window's own code, so the same bookmark.
+    let mut test = World::test_world()?;
+    let b = page_tab(&mut test, "https://rust-lang.org/", "Rust")?;
+    let out = test.script("bookmark.addForTest", json!({ "tab": b.0 }))?;
+    assert_eq!(out["created"], json!(true));
+    assert_eq!(
+        links_in(&test, ROOT),
+        [("Rust".to_owned(), "https://rust-lang.org/".to_owned())]
+    );
+    assert_eq!(bookmark_records(&test).len(), 1);
+    let again = test.ui("bookmark.add", json!({ "tab": b.0 }))?;
+    assert_eq!(again["created"], json!(false));
+    assert_eq!(again["id"], out["id"]);
+    // Only the script surface has it, and it keeps the window's rules: a bench tab, which is what
+    // a script's `tab.new` makes, is never bookmarked (R4), and a missing tab is not found.
+    assert_eq!(
+        code(test.ui("bookmark.addForTest", json!({})))?,
+        ErrorCode::SurfaceDenied
+    );
+    let made = test.script("tab.new", json!({ "url": "https://bench.example/" }))?;
+    let bench: TabId = serde_json::from_value(made["id"].clone())?;
+    assert_eq!(
+        code(test.script("bookmark.addForTest", json!({ "tab": bench.0 })))?,
+        ErrorCode::Unavailable
+    );
+    assert_eq!(
+        code(test.script("bookmark.addForTest", json!({ "tab": 99 })))?,
+        ErrorCode::NotFound
+    );
+    assert_eq!(bookmark_records(&test).len(), 1);
+    Ok(())
+}
+
+#[test]
+fn history_clear_for_test_is_test_world_only() -> Res<()> {
+    // A real world: refused, the history stays; `history.clear` stays the window's.
+    let mut real = World::new()?;
+    let a = real.open(json!({ "url": "https://a.example/" }))?;
+    visit_at(&mut real, a, 1_000, "https://a.example/", "A")?;
+    assert_eq!(
+        code(real.script("history.clearForTest", json!({ "range": "all" })))?,
+        ErrorCode::Unavailable
+    );
+    assert_eq!(
+        code(real.script("history.clear", json!({ "range": "all" })))?,
+        ErrorCode::SurfaceDenied
+    );
+    assert_eq!(real.state().history.len(), 1);
+
+    // A test world: the window's own code, the same event and the same store record.
+    let mut test = World::test_world()?;
+    let b = test.open(json!({ "url": "https://a.example/" }))?;
+    visit_at(&mut test, b, 1_000, "https://a.example/", "A")?;
+    assert_eq!(test.state().history.len(), 1);
+    test.clock.set(2_000);
+    let out = test.script("history.clearForTest", json!({ "range": "all" }))?;
+    assert_eq!(out["removed"], json!(1));
+    assert!(test.state().history.is_empty());
+    assert_eq!(test.state().cleared_at, Millis(2_000));
+    assert!(history_records(&test).iter().any(|r| r == "cleared 0"));
+    assert_eq!(
+        code(test.script("history.clearForTest", json!({ "range": "week" })))?,
+        ErrorCode::BadParams
+    );
+    assert_eq!(
+        code(test.ui("history.clearForTest", json!({ "range": "all" })))?,
+        ErrorCode::SurfaceDenied
+    );
+    assert_eq!(
+        code(test.script("history.clear", json!({ "range": "all" })))?,
+        ErrorCode::SurfaceDenied
+    );
+    Ok(())
+}
+
+#[test]
+fn settings_set_for_test_is_test_world_only() -> Res<()> {
+    let change = json!({ "key": "search_engine", "value": "kagi" });
+    // A real world: a script cannot change a setting, by either name.
+    let mut real = World::new()?;
+    real.open(json!({ "url": "https://a.example/" }))?;
+    let before = real.state().settings.clone();
+    let written = real.host.persisted.len();
+    assert_eq!(
+        code(real.script("settings.setForTest", change.clone()))?,
+        ErrorCode::Unavailable
+    );
+    assert_eq!(
+        code(real.script("settings.set", change.clone()))?,
+        ErrorCode::SurfaceDenied
+    );
+    assert_eq!(real.state().settings, before);
+    assert_eq!(real.host.persisted.len(), written);
+
+    // A test world: the window's own code, with its checks and its record.
+    let mut test = World::test_world()?;
+    test.open(json!({ "url": "https://a.example/" }))?;
+    assert_eq!(
+        test.state().settings.search_engine,
+        SearchEngine::DuckDuckGo
+    );
+    test.script("settings.setForTest", change.clone())?;
+    assert_eq!(test.state().settings.search_engine, SearchEngine::Kagi);
+    let records = settings_records(&test);
+    assert_eq!(records.len(), 1);
+    assert_eq!(*records[0], test.state().settings);
+    // The window's refusals hold: a value that is not the picker's, an unknown key, an unsafe
+    // sleep time.
+    for (key, value) in [
+        ("search_engine", json!("yandex")),
+        ("no_such_setting", json!(true)),
+        ("sleep_after_ms", json!(30_000)),
+    ] {
+        assert_eq!(
+            code(test.script("settings.setForTest", json!({ "key": key, "value": value })))?,
+            ErrorCode::BadParams,
+            "{key}"
+        );
+    }
+    // And it is the script's only: the window uses `settings.set`, which a script still cannot.
+    assert_eq!(
+        code(test.ui("settings.setForTest", change.clone()))?,
+        ErrorCode::SurfaceDenied
+    );
+    assert_eq!(
+        code(test.script("settings.set", change))?,
+        ErrorCode::SurfaceDenied
+    );
+    assert_eq!(settings_records(&test).len(), 1);
     Ok(())
 }
 

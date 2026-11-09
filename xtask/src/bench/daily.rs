@@ -6,7 +6,7 @@
 //! the fixture server (`fixtures`) serves every page on loopback, and the world is removed at the
 //! end by `BenchWorld::remove` whether the checks passed or not. Checks 1 to 8 run in order against
 //! one app, which is then quit and launched again on the same world (checks 6 and 7 need a
-//! relaunch), and check 9 re-runs `demo-local` afterwards.
+//! relaunch), and check 9 runs `demo-local` three times afterwards.
 //!
 //! The checks, and what makes each of them fail:
 //! 1. **pop-ups.** A page with a `target=_blank` link is sent to `#go-N` and clicks its own link.
@@ -29,43 +29,59 @@
 //!    on, or the selected tab does not show it.
 //! 4. **find.** `page.find` of the fixture's word answers `{index: 1, total: 17}`, then `next`
 //!    answers `{2, 17}`. *Fails* on any other number.
-//! 5. **bookmark.** `bookmark.add` of the fixture article, then `field.suggest` offers it as a
-//!    bookmark. *Fails* if the add is refused (it is: see "Hooks" below) or the line is missing.
+//! 5. **bookmark.** `bookmark.addForTest` of the fixture article (the user tab's page), then
+//!    `field.suggest` offers it as a bookmark with its title. *Fails* if the add is refused or the
+//!    line is missing.
 //! 6. **history.** The user tab visits a fixture page and leaves it; `field.suggest` offers it from
-//!    the history with its title; `history.clear {range: all}` takes it out, and it is still out
-//!    after a relaunch (`field.suggest`, and the store read from disk). *Fails* if the visit is not
-//!    offered, the clear is refused (it is: see "Hooks") or the page comes back.
-//! 7. **settings.** `settings.set` of the search engine, the app quit and launched again on the same
-//!    world; the store holds the new engine after the quit and again after the relaunch. *Fails* if
-//!    the set is refused (it is: see "Hooks") or the store does not hold it.
+//!    the history with its title; `history.clearForTest {range: all}` takes it out, and neither it
+//!    nor the article (visited earlier) is offered after the clear, after a relaunch, or found in the
+//!    store read from disk. *Fails* if the visit is not offered, the clear is refused, or a page
+//!    comes back.
+//! 7. **settings.** `settings.setForTest` of the search engine, the app quit and launched again on
+//!    the same world; the store holds the new engine after the quit and again after the relaunch.
+//!    *Fails* if the set is refused or the store does not hold it.
 //! 8. **icon.** A page on the fixture site that declares no icon has none (`icon: false`); the user
 //!    tab then loads the article, which declares `/icon.png`, the app fetches it and the tab has an
 //!    icon (`icon: true`). *Fails* if the control already has an icon, the icon is never requested,
 //!    or the tab never gets one.
-//! 9. **demo-local.** `demo-local` is re-run (its own world): checks 1, 3, 4, 5, 6 and 8 of it pass,
-//!    and its numbers are within 5 % of the ones `log/devlog/2026-11-07-p2-demo.md` recorded
-//!    (`P2`). Its checks 2 and 7 (cold start and footprint over budget) are the owner's decisions
-//!    since P2 and are not judged here; the numbers are reported side by side. *Fails* if one of
-//!    the six fails or a number regressed by more than 5 %.
+//! 9. **demo-local.** `demo-local` is run three times (`DEMO_LOCAL_RUNS`, each in its own world, after
+//!    this one is gone). In every run its checks 1, 3, 4, 5, 6 and 8 must pass (those are the ones
+//!    counted; its 2 and 7, cold start and own footprint over budget since P2, are the owner's
+//!    decisions and not counted), and the median of each number is compared with the one
+//!    `log/devlog/2026-11-07-p2-demo.md` recorded (`P2`): cold start, own footprint and total memory
+//!    at most 5 % worse; idle CPU under its absolute budget (`Budgets`), the change on P2 printed as
+//!    information. The median drops the intermittent third 15 MB drawable of a single run (90 MB
+//!    against 76), and idle CPU spreads from 0.073 to 0.081 % between runs of one build, wider than
+//!    5 % of P2's 0.074 %. **This is a plan deviation** (the plan says "re-run", "within 5 %" for
+//!    all), ruled by the controller. P2's value, the three runs and the median are printed side by
+//!    side and written to `daily.json`. *Fails* if a run stopped, a counted check failed in any run,
+//!    or a median is past its limit.
 //!
 //! **Hooks.** A script has no `eval` command: the pages click for themselves (`#go-N`), after the
-//! harness marked a gesture on them (`tab.gestureForTest`). A script has no path to
-//! `bookmark.add`, `history.clear` or `settings.set` either: they are UI-only (Task 7, 6 and 8),
-//! and `Surfaces::SCRIPT` is not widened here. The checks send them as the plan says and fail with
-//! the engine's answer (`surface-denied`) until a test-world-only way to call them exists.
+//! harness marked a gesture on them (`tab.gestureForTest`). The window's `bookmark.add`,
+//! `history.clear` and `settings.set` are UI only and stay so; the bench has the test-world-only
+//! `bookmark.addForTest`, `history.clearForTest` and `settings.setForTest`, which run the window's
+//! own code and are `Unavailable` in any other world.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
+use emblem_blueprint::Budgets;
 use emblem_primitives::{Clock, Millis};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::demo_local::{self, Live, poll};
 use super::fixtures::{self, Server};
-use super::{BenchWorld, Conn, Options};
+use super::{BenchWorld, Conn, Options, measure};
+
+/// The test-world-only commands for the window's `bookmark.add`, `history.clear` and
+/// `settings.set` (the UI commands stay UI only): each runs the window's own code.
+const BOOKMARK_ADD: &str = "bookmark.addForTest";
+const HISTORY_CLEAR: &str = "history.clearForTest";
+const SETTINGS_SET: &str = "settings.setForTest";
 
 /// How long a page may take to load.
 const LOAD: Duration = Duration::from_secs(20);
@@ -78,19 +94,38 @@ const QUIET: Duration = Duration::from_millis(800);
 /// The writer writes at most once a second: let what it holds reach the disk before a quit.
 const WRITER: Duration = Duration::from_millis(2500);
 
+/// How a number of `demo-local` is judged against P2's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Judged {
+    /// The median of the runs may be at most `REGRESSION_LIMIT_PERCENT` worse than P2's.
+    Relative,
+    /// The median of the runs is held to its absolute budget (`Budgets`, `measure::idle_ok`); the
+    /// change against P2 is printed and kept in the report as information only. The same build's
+    /// idle CPU runs spread from 0.073 to 0.081 % of a core, wider than 5 % of P2's 0.074 %, so a
+    /// relative rule on that number cannot be stable.
+    Budget,
+}
+
 /// What P2 recorded for the numbers check 9 compares (`log/devlog/2026-11-07-p2-demo.md`, "The demo
 /// table": own footprint 75.9 MB and total 132.2 MB with 50 restored tabs, cold start 372 ms, idle
-/// CPU 0.074 %).
-pub const P2: [(&str, f64); 4] = [
-    ("cold_start_ms", 372.0),
-    ("own_mb", 75.9),
-    ("total_mb", 132.2),
-    ("idle_cpu_percent", 0.074),
+/// CPU 0.074 %), and how each is judged.
+pub const P2: [(&str, f64, Judged); 4] = [
+    ("cold_start_ms", 372.0, Judged::Relative),
+    ("own_mb", 75.9, Judged::Relative),
+    ("total_mb", 132.2, Judged::Relative),
+    ("idle_cpu_percent", 0.074, Judged::Budget),
 ];
 /// How much worse than P2 a number may be, in percent.
 pub const REGRESSION_LIMIT_PERCENT: f64 = 5.0;
-/// The checks of `demo-local` that must still pass; its 2 and 7 are over budget since P2.
+/// How many times `demo-local` runs for check 9: each number is the median of this many, so the
+/// intermittent third 15 MB drawable of one run (90 MB against 76) does not decide it. A plan
+/// deviation (the plan says "re-run", once), ruled by the controller.
+pub const DEMO_LOCAL_RUNS: usize = 3;
+/// The checks of `demo-local` that must pass in every run; its 2 and 7 are over budget since P2
+/// (the owner's decisions) and are not counted.
 pub const DEMO_LOCAL_CHECKS: [u8; 6] = [1, 3, 4, 5, 6, 8];
+/// The checks of `demo-local` that check 9 does not count.
+pub const DEMO_LOCAL_NOT_COUNTED: [u8; 2] = [2, 7];
 
 /// The nine checks' names, by id.
 pub const CHECKS: [(u8, &str); 9] = [
@@ -122,7 +157,7 @@ pub const CHECKS: [(u8, &str); 9] = [
     (8, "icon: the tab row has an icon for the fixture site"),
     (
         9,
-        "demo-local: its 6 checks pass again, P2's numbers within 5 %",
+        "demo-local, 3 runs: its checks 1, 3, 4, 5, 6, 8 pass each time, medians within 5 % of P2's (idle CPU: its budget)",
     ),
 ];
 
@@ -158,12 +193,33 @@ pub struct Disk {
 pub struct Compared {
     pub name: String,
     pub p2: f64,
-    /// `None` when this run did not read it.
-    pub now: Option<f64>,
+    /// Each run's reading, in order; `None` where that run did not read it.
+    pub runs: Vec<Option<f64>>,
+    /// The median of the runs; `None` if a run did not read it.
+    pub median: Option<f64>,
+    /// The median over P2's number, in percent (for idle CPU: information, not a rule).
     pub change_percent: Option<f64>,
-    /// The most it may be: P2's number plus `REGRESSION_LIMIT_PERCENT`.
+    /// The most the median may be: P2's number plus `REGRESSION_LIMIT_PERCENT`, or the absolute
+    /// budget (idle CPU).
     pub limit: f64,
+    /// `"relative"` (within `REGRESSION_LIMIT_PERCENT` of P2) or `"budget"` (under `limit`).
+    pub rule: String,
     pub ok: bool,
+}
+
+/// Which checks of one `demo-local` run check 9 counted, and how each did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunChecks {
+    pub run: usize,
+    /// The counted checks (`DEMO_LOCAL_CHECKS`) that passed.
+    pub passed: Vec<u8>,
+    /// The counted checks that failed or did not run.
+    pub failed: Vec<u8>,
+    /// The checks not counted (`DEMO_LOCAL_NOT_COUNTED`) that passed: none, while they are over
+    /// budget.
+    pub not_counted_passed: Vec<u8>,
+    /// What stopped the run early, or a failed precheck, if anything.
+    pub stopped: Option<String>,
 }
 
 /// Every number the run read. Empty where the step did not get that far.
@@ -188,8 +244,10 @@ pub struct Numbers {
     pub icon_requests: Option<usize>,
     /// What the store held after the first quit and after the relaunch.
     pub disk: Vec<Disk>,
-    /// Check 9: `demo-local`'s numbers against P2's.
+    /// Check 9: `demo-local`'s numbers against P2's (each run, the median, the limit).
     pub demo_local: Vec<Compared>,
+    /// Check 9: which checks of each `demo-local` run were counted.
+    pub demo_local_runs: Vec<RunChecks>,
 }
 
 /// `target/bench/daily.json`.
@@ -375,16 +433,9 @@ fn dir_names(dir: &Path) -> Vec<String> {
     names
 }
 
-/// How a refused hook reads in a check's detail: the command, and what the engine said.
-fn refused(cmd: &str, error: &str) -> String {
-    if error.contains("surface-denied") {
-        format!(
-            "{cmd} is refused to a script ({error}): it is UI-only, and no test-world-only path to \
-             it exists, so this check cannot run as the plan states it"
-        )
-    } else {
-        format!("{cmd} failed: {error}")
-    }
+/// How a command that failed reads in a check's detail: the command, and what the engine said.
+fn failed(cmd: &str, error: &str) -> String {
+    format!("{cmd} failed: {error}")
 }
 
 /// Check 4's judgement: `page.find` answered `{1, 17}` and then `{2, 17}`.
@@ -408,20 +459,6 @@ pub fn judge_find(first: &Value, second: &Value) -> (bool, String) {
     )
 }
 
-/// `x` over `p2` as a percent change, and whether it stays within the limit.
-fn compare(name: &str, p2: f64, now: Option<f64>) -> Compared {
-    let limit = p2 * (1.0 + REGRESSION_LIMIT_PERCENT / 100.0);
-    let change_percent = now.map(|n| (n - p2) / p2 * 100.0);
-    Compared {
-        name: name.to_owned(),
-        p2,
-        now,
-        change_percent: change_percent.map(round2),
-        limit: round3(limit),
-        ok: now.is_some_and(|n| n <= limit),
-    }
-}
-
 fn round2(x: f64) -> f64 {
     (x * 100.0).round() / 100.0
 }
@@ -430,11 +467,117 @@ fn round3(x: f64) -> f64 {
     (x * 1000.0).round() / 1000.0
 }
 
-/// Check 9's judgement of a `demo-local` run: no early stop, its prechecks and the six checks of
-/// `DEMO_LOCAL_CHECKS` passed, and none of P2's numbers is more than 5 % worse. Answers the
-/// verdict, the account, and the numbers side by side.
-pub fn judge_demo_local(r: &demo_local::Report) -> (bool, String, Vec<Compared>) {
-    let read = |name: &str| -> Option<f64> {
+/// The median of `values`: the middle one, or the mean of the two in the middle. `None` for none.
+pub fn median(values: &[f64]) -> Option<f64> {
+    let mut v = values.to_vec();
+    v.sort_by(f64::total_cmp);
+    let n = v.len();
+    let mid = n / 2;
+    if n == 0 {
+        None
+    } else if n % 2 == 1 {
+        v.get(mid).copied()
+    } else {
+        Some((v.get(mid.checked_sub(1)?).copied()? + v.get(mid).copied()?) / 2.0)
+    }
+}
+
+/// One number of the runs against P2's: the median, the change over P2, and the verdict by `judged`
+/// (`budgets` holds the absolute line). A number some run did not read has no median and fails.
+pub fn compare(
+    name: &str,
+    p2: f64,
+    judged: Judged,
+    runs: Vec<Option<f64>>,
+    budgets: &Budgets,
+) -> Compared {
+    let all: Option<Vec<f64>> = runs.iter().copied().collect();
+    let median = all.as_deref().and_then(median);
+    let change_percent = median.map(|m| round2((m - p2) / p2 * 100.0));
+    let (limit, rule, ok) = match judged {
+        Judged::Relative => {
+            let limit = p2 * (1.0 + REGRESSION_LIMIT_PERCENT / 100.0);
+            (limit, "relative", median.is_some_and(|m| m <= limit))
+        }
+        Judged::Budget => (
+            f64::from(budgets.idle_cpu_percent) + measure::IDLE_CPU_BELOW,
+            "budget",
+            median.is_some_and(|m| measure::idle_ok(m, budgets)),
+        ),
+    };
+    Compared {
+        name: name.to_owned(),
+        p2,
+        runs,
+        median: median.map(round3),
+        change_percent,
+        limit: round3(limit),
+        rule: rule.to_owned(),
+        ok,
+    }
+}
+
+/// Check 9's judgement of the `demo-local` runs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Verdict {
+    pub ok: bool,
+    pub detail: String,
+    pub compared: Vec<Compared>,
+    pub counted: Vec<RunChecks>,
+}
+
+/// Check 9's judgement of `runs` (`DEMO_LOCAL_RUNS` of them): in every run, nothing stopped it, its
+/// prechecks passed and the six checks of `DEMO_LOCAL_CHECKS` passed (its 2 and 7 are not counted);
+/// and each of P2's numbers, as the median of the runs, is within `REGRESSION_LIMIT_PERCENT` of P2's
+/// (`Judged::Relative`) or under its budget (`Judged::Budget`).
+pub fn judge_demo_local(runs: &[demo_local::Report]) -> Verdict {
+    let budgets = Budgets::DEFAULT;
+    let mut problems: Vec<String> = Vec::new();
+    if runs.len() != DEMO_LOCAL_RUNS {
+        problems.push(format!(
+            "{} demo-local run(s), want {DEMO_LOCAL_RUNS}",
+            runs.len()
+        ));
+    }
+    let mut counted = Vec::new();
+    for (i, r) in runs.iter().enumerate() {
+        let n = i + 1;
+        let passes = |id: u8| r.checks.iter().any(|c| c.id == id && c.pass);
+        let mut stopped = r.error.clone();
+        if let Some(c) = r.prechecks.iter().find(|c| !c.pass) {
+            stopped.get_or_insert_with(|| format!("precheck failed: {}", c.name));
+        }
+        let passed: Vec<u8> = DEMO_LOCAL_CHECKS
+            .iter()
+            .copied()
+            .filter(|id| passes(*id))
+            .collect();
+        let failed: Vec<u8> = DEMO_LOCAL_CHECKS
+            .iter()
+            .copied()
+            .filter(|id| !passes(*id))
+            .collect();
+        if let Some(why) = &stopped {
+            problems.push(format!("run {n} stopped: {why}"));
+        }
+        if !failed.is_empty() {
+            problems.push(format!(
+                "run {n}: demo-local checks {failed:?} did not pass"
+            ));
+        }
+        counted.push(RunChecks {
+            run: n,
+            passed,
+            failed,
+            not_counted_passed: DEMO_LOCAL_NOT_COUNTED
+                .iter()
+                .copied()
+                .filter(|id| passes(*id))
+                .collect(),
+            stopped,
+        });
+    }
+    let reading = |r: &demo_local::Report, name: &str| -> Option<f64> {
         let ms = |v: Option<u64>| v.and_then(|v| u32::try_from(v).ok()).map(f64::from);
         match name {
             "cold_start_ms" => ms(r.numbers.cold_start_ms),
@@ -446,59 +589,62 @@ pub fn judge_demo_local(r: &demo_local::Report) -> (bool, String, Vec<Compared>)
     };
     let compared: Vec<Compared> = P2
         .iter()
-        .map(|(name, p2)| compare(name, *p2, read(name)))
+        .map(|(name, p2, judged)| {
+            let readings = runs.iter().map(|r| reading(r, name)).collect();
+            compare(name, *p2, *judged, readings, &budgets)
+        })
         .collect();
-    let mut problems: Vec<String> = Vec::new();
-    if let Some(e) = &r.error {
-        problems.push(format!("demo-local stopped: {e}"));
-    }
-    for c in r.prechecks.iter().filter(|c| !c.pass) {
-        problems.push(format!("precheck failed: {}", c.name));
-    }
-    let mut results = Vec::new();
-    for id in DEMO_LOCAL_CHECKS {
-        let found = r.checks.iter().find(|c| c.id == id);
-        let pass = found.is_some_and(|c| c.pass);
-        results.push(format!("{id}: {}", if pass { "pass" } else { "FAIL" }));
-        if !pass {
-            problems.push(format!("demo-local check {id} did not pass"));
-        }
-    }
     let mut numbers = Vec::new();
     for c in &compared {
-        let now = c.now.map_or("not read".to_owned(), |n| format!("{n}"));
+        let shown = |v: &Option<f64>| v.map_or("not read".to_owned(), |v| format!("{v}"));
+        let runs = c.runs.iter().map(shown).collect::<Vec<_>>().join(", ");
         let change = c
             .change_percent
-            .map_or(String::new(), |p| format!(", {p:+.1} %"));
+            .map_or(String::new(), |p| format!(", {p:+.1} % on P2"));
+        let rule = if c.rule == "budget" {
+            format!("budget {} (the change on P2 is information)", c.limit)
+        } else {
+            format!("limit {} = P2 + {REGRESSION_LIMIT_PERCENT} %", c.limit)
+        };
         numbers.push(format!(
-            "{} {now} vs P2 {} (limit {}{change})",
-            c.name, c.p2, c.limit
+            "{}: P2 {}, runs [{runs}], median {}, {rule}{change}",
+            c.name,
+            c.p2,
+            shown(&c.median)
         ));
         if !c.ok {
-            problems.push(format!(
-                "{} regressed past {REGRESSION_LIMIT_PERCENT} %",
-                c.name
-            ));
+            problems.push(if c.rule == "budget" {
+                format!("{} over its budget {}", c.name, c.limit)
+            } else {
+                format!("{} median past P2 + {REGRESSION_LIMIT_PERCENT} %", c.name)
+            });
         }
     }
-    let others: Vec<String> = [2_u8, 7]
+    let each = counted
         .iter()
-        .map(|id| {
-            let pass = r.checks.iter().any(|c| c.id == *id && c.pass);
+        .map(|c| {
             format!(
-                "{id}: {}",
-                if pass {
-                    "pass"
+                "run {}: {:?} pass{}",
+                c.run,
+                c.passed,
+                if c.failed.is_empty() {
+                    String::new()
                 } else {
-                    "over budget (owner's call)"
+                    format!(", {:?} FAIL", c.failed)
                 }
             )
         })
-        .collect();
+        .collect::<Vec<_>>()
+        .join("; ");
     let detail = format!(
-        "demo-local checks {}; its others {}; numbers: {}{}",
-        results.join(", "),
-        others.join(", "),
+        "{} demo-local runs; counted its checks {DEMO_LOCAL_CHECKS:?} in each ({each}); not \
+         counted {DEMO_LOCAL_NOT_COUNTED:?} (cold start and own footprint over budget since P2, the \
+         owner's decisions; passed: {:?}); numbers, median of the runs: {}{}",
+        runs.len(),
+        counted
+            .iter()
+            .map(|c| c.not_counted_passed.clone())
+            .collect::<Vec<_>>(),
         numbers.join("; "),
         if problems.is_empty() {
             String::new()
@@ -506,7 +652,12 @@ pub fn judge_demo_local(r: &demo_local::Report) -> (bool, String, Vec<Compared>)
             format!(" -- PROBLEMS: {}", problems.join("; "))
         }
     );
-    (problems.is_empty(), detail, compared)
+    Verdict {
+        ok: problems.is_empty(),
+        detail,
+        compared,
+        counted,
+    }
 }
 
 // ---- the store, read from disk ------------------------------------------------------------------
@@ -918,9 +1069,9 @@ impl Env<'_> {
         if !showing {
             self.visit(user, fixtures::ARTICLE)?;
         }
-        let added = self.call("bookmark.add", json!({ "tab": user }));
+        let added = self.call(BOOKMARK_ADD, json!({ "tab": user }));
         if let Err(e) = added {
-            return Ok((false, refused("bookmark.add", &e)));
+            return Ok((false, failed(BOOKMARK_ADD, &e)));
         }
         // A page that is open is not offered a second time as a bookmark: leave it.
         self.visit(user, fixtures::PAGE_B)?;
@@ -932,7 +1083,7 @@ impl Env<'_> {
         Ok((
             lines.len() == 1 && titled,
             format!(
-                "bookmark.add of tab {user} on the article, then field.suggest(\"article.html\"): \
+                "{BOOKMARK_ADD} of tab {user} on the article, then field.suggest(\"article.html\"): \
                  {} bookmark line(s) for it (want 1, titled \"Daily Article Fixture\"): {answer}",
                 lines.len()
             ),
@@ -948,11 +1099,29 @@ struct HistoryRun {
     answer: Value,
     /// `history.clear`'s answer, or why it failed.
     cleared: Result<Value, String>,
-    /// History lines for the page right after the clear.
+    /// History lines for the pages visited before the clear, right after it (`Env::history_left`).
     after_clear: Option<usize>,
 }
 
+/// The pages the user tab visited before the clear, as `(what is typed in the field, their path)`:
+/// afterwards none is offered from the history, not in the session, not after a relaunch and not
+/// in the store.
+const CLEARED_PAGES: [(&str, &str); 2] = [
+    ("form.html", fixtures::FORM),
+    ("article.html", fixtures::ARTICLE),
+];
+
 impl Env<'_> {
+    /// How many history lines `field.suggest` offers for the pages of `CLEARED_PAGES`.
+    fn history_left(&mut self) -> Result<usize, String> {
+        let mut left = 0;
+        for (typed, path) in CLEARED_PAGES {
+            let answer = self.call("field.suggest", json!({ "text": typed }))?;
+            left += suggest_lines(&answer, "url", path).len();
+        }
+        Ok(left)
+    }
+
     /// The first half of check 6: the user tab visits the form page and leaves it, so the page is
     /// not an open tab but only in the history; `field.suggest` offers it; then `history.clear`.
     fn history_before(&mut self) -> Result<HistoryRun, String> {
@@ -965,10 +1134,9 @@ impl Env<'_> {
         let offered = suggest_lines(&answer, "url", fixtures::FORM)
             .first()
             .map(|l| (*l).clone());
-        let cleared = self.call("history.clear", json!({ "range": "all" }));
+        let cleared = self.call(HISTORY_CLEAR, json!({ "range": "all" }));
         let after_clear = if cleared.is_ok() {
-            let now = self.call("field.suggest", json!({ "text": "form.html" }))?;
-            Some(suggest_lines(&now, "url", fixtures::FORM).len())
+            Some(self.history_left()?)
         } else {
             None
         };
@@ -1002,9 +1170,13 @@ fn judge_history(
         run.answer
     );
     match &run.cleared {
-        Err(e) => (false, format!("{visited}; {}", refused("history.clear", e))),
+        Err(e) => (false, format!("{visited}; {}", failed(HISTORY_CLEAR, e))),
         Ok(cleared) => {
-            let on_disk = disk.map(|d| d.history_pages.iter().any(|p| p.contains(fixtures::FORM)));
+            let on_disk = disk.map(|d| {
+                d.history_pages
+                    .iter()
+                    .any(|p| CLEARED_PAGES.iter().any(|(_, path)| p.contains(path)))
+            });
             let ok = run.offered.is_some()
                 && titled
                 && run.after_clear == Some(0)
@@ -1013,8 +1185,10 @@ fn judge_history(
             (
                 ok,
                 format!(
-                    "{visited}; history.clear all answered {cleared}; offered after it: {:?}, \
+                    "{visited}; {HISTORY_CLEAR} all answered {cleared}; history lines for the pages visited \
+                     before it ({}): after it {:?}, \
                      after the relaunch: {after_reload:?}, in the store after the relaunch: {on_disk:?}",
+                    CLEARED_PAGES.map(|(t, _)| t).join(", "),
                     run.after_clear
                 ),
             )
@@ -1034,14 +1208,14 @@ fn judge_settings(set: &Result<Value, String>, disks: &[Disk], want: &str) -> (b
             false,
             format!(
                 "{}; the store held ({}) -- the default is untouched",
-                refused("settings.set", e),
+                failed(SETTINGS_SET, e),
                 held.join(", ")
             ),
         ),
         Ok(_) => (
             disks.len() == 2 && disks.iter().all(|d| d.search_engine == want),
             format!(
-                "settings.set search_engine={want}; the store held ({}), want `{want}` both times",
+                "{SETTINGS_SET} search_engine={want}; the store held ({}), want `{want}` both times",
                 held.join(", ")
             ),
         ),
@@ -1117,7 +1291,7 @@ fn daily_world(
     record(report, 5, bookmark);
     let history = env.history_before();
     let setting = env.call(
-        "settings.set",
+        SETTINGS_SET,
         json!({ "key": SETTING.0, "value": SETTING.1 }),
     );
 
@@ -1135,10 +1309,8 @@ fn daily_world(
             Ok(second) => {
                 live.pid = Some(second.pid);
                 env.conn = second.conn;
-                match env.call("field.suggest", json!({ "text": "form.html" })) {
-                    Ok(now) => {
-                        after_reload = Some(suggest_lines(&now, "url", fixtures::FORM).len());
-                    }
+                match env.history_left() {
+                    Ok(left) => after_reload = Some(left),
                     Err(e) => relaunch_error = Some(e),
                 }
                 match quit_and_read(&mut live, &world, "after the relaunch") {
@@ -1189,15 +1361,18 @@ fn record(report: &mut Report, id: u8, result: Result<(bool, String), String>) {
     }
 }
 
-/// Check 9: `demo-local`, in its own world, after this one is gone.
+/// Check 9: `demo-local`, `DEMO_LOCAL_RUNS` times, each in its own world, after this one is gone.
 fn demo_local_check(root: &Path, opts: &Options, report: &mut Report) {
     let mut options = opts.clone();
     // The release build and the bundle are this run's already.
     options.no_build = true;
-    let run = demo_local::run_and_save(root, &options);
-    let (ok, detail, compared) = judge_demo_local(&run);
-    report.numbers.demo_local = compared;
-    report.check(9, ok, detail);
+    let runs: Vec<demo_local::Report> = (0..DEMO_LOCAL_RUNS)
+        .map(|_| demo_local::run_and_save(root, &options))
+        .collect();
+    let verdict = judge_demo_local(&runs);
+    report.numbers.demo_local = verdict.compared;
+    report.numbers.demo_local_runs = verdict.counted;
+    report.check(9, verdict.ok, verdict.detail);
 }
 
 // ---- the run ------------------------------------------------------------------------------------
@@ -1233,6 +1408,26 @@ fn print_summary(r: &Report) {
             c.name,
             c.detail
         );
+    }
+    if !r.numbers.demo_local.is_empty() {
+        println!(
+            "  check 9, demo-local numbers (P2 | runs | median | limit | change on P2 | rule):"
+        );
+        for c in &r.numbers.demo_local {
+            let shown = |v: &Option<f64>| v.map_or("-".to_owned(), |v| format!("{v}"));
+            println!(
+                "    {:<17} {} | {} | {} | {} | {} | {} {}",
+                c.name,
+                c.p2,
+                c.runs.iter().map(shown).collect::<Vec<_>>().join(", "),
+                shown(&c.median),
+                c.limit,
+                c.change_percent
+                    .map_or("-".to_owned(), |p| format!("{p:+.1} %")),
+                c.rule,
+                if c.ok { "ok" } else { "OVER" }
+            );
+        }
     }
     if let Some(e) = &r.error {
         println!("  error: {e}");
@@ -1280,7 +1475,18 @@ mod tests {
         { "id": 9, "name": "demo-local", "ok": true, "detail": "" }
       ],
       "numbers": { "find": [ { "index": 1, "total": 17 }, { "index": 2, "total": 17 } ],
-                   "downloads": ["daily-report.txt", "daily-report (2).txt"] },
+                   "downloads": ["daily-report.txt", "daily-report (2).txt"],
+                   "demo_local": [
+                     { "name": "own_mb", "p2": 75.9, "runs": [75.7, 90.74, 75.5], "median": 75.7,
+                       "change_percent": -0.26, "limit": 79.695, "rule": "relative", "ok": true },
+                     { "name": "idle_cpu_percent", "p2": 0.074, "runs": [0.081, 0.081, 0.073],
+                       "median": 0.081, "change_percent": 9.46, "limit": 0.5, "rule": "budget",
+                       "ok": true }
+                   ],
+                   "demo_local_runs": [
+                     { "run": 1, "passed": [1, 3, 4, 5, 6, 8], "failed": [],
+                       "not_counted_passed": [], "stopped": null }
+                   ] },
       "pass": true,
       "error": null,
       "notes": []
@@ -1294,8 +1500,17 @@ mod tests {
             r.numbers.downloads,
             ["daily-report.txt", "daily-report (2).txt"]
         );
+        // Check 9's numbers: P2's value, each run, the median, the limit and how it is judged.
+        let own = &r.numbers.demo_local[0];
+        assert_eq!(own.runs, [Some(75.7), Some(90.74), Some(75.5)]);
+        assert_eq!(
+            (own.median, own.rule.as_str(), own.ok),
+            (Some(75.7), "relative", true)
+        );
+        assert_eq!(r.numbers.demo_local[1].rule, "budget");
+        assert_eq!(r.numbers.demo_local_runs[0].passed, DEMO_LOCAL_CHECKS);
         // Fields the canned report leaves out take their defaults.
-        assert!(r.numbers.demo_local.is_empty());
+        assert!(r.numbers.disk.is_empty() && r.numbers.icon_requests.is_none());
         r.finish();
         assert!(r.pass);
         // It writes back as the same shape.
@@ -1304,6 +1519,28 @@ mod tests {
         assert_eq!(again, r);
         // The keys a reader of `target/bench/daily.json` relies on.
         let v: Value = serde_json::from_str(&text).unwrap();
+        for c in v["numbers"]["demo_local"].as_array().unwrap() {
+            for key in [
+                "name",
+                "p2",
+                "runs",
+                "median",
+                "change_percent",
+                "limit",
+                "rule",
+                "ok",
+            ] {
+                assert!(
+                    c.get(key).is_some(),
+                    "no `{key}` in a demo-local number: {c}"
+                );
+            }
+        }
+        for c in v["numbers"]["demo_local_runs"].as_array().unwrap() {
+            for key in ["run", "passed", "failed", "not_counted_passed", "stopped"] {
+                assert!(c.get(key).is_some(), "no `{key}` in a run's checks: {c}");
+            }
+        }
         for key in [
             "command", "world", "checks", "numbers", "pass", "error", "notes",
         ] {
@@ -1430,19 +1667,31 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_hook_says_so() {
-        let said =
-            "bookmark.add: surface-denied: `bookmark.add` is not available on the script surface";
-        let r = refused("bookmark.add", said);
-        assert!(
-            r.contains("refused to a script") && r.contains("surface-denied"),
-            "{r}"
-        );
-        let r = refused(
-            "bookmark.add",
-            "bookmark.add: unavailable: nothing from this tab is kept",
-        );
-        assert!(r.starts_with("bookmark.add failed"), "{r}");
+    fn a_failed_command_says_so() {
+        let said = "bookmark.addForTest: unavailable: nothing from this tab is kept";
+        let r = failed(BOOKMARK_ADD, said);
+        assert_eq!(r, format!("bookmark.addForTest failed: {said}"));
+    }
+
+    /// The commands the checks call are the engine's, on the script surface only, and the
+    /// window's own three are still the window's.
+    #[test]
+    fn the_checks_call_script_only_commands_of_the_registry() {
+        use emblem_engine::{Registry, Surface, cmds};
+        let registry = Registry::build(cmds::all()).unwrap();
+        for (test_only, window) in [
+            (BOOKMARK_ADD, "bookmark.add"),
+            (HISTORY_CLEAR, "history.clear"),
+            (SETTINGS_SET, "settings.set"),
+        ] {
+            let spec = registry.get(test_only).unwrap();
+            assert!(spec.surfaces().contains(Surface::Script), "{test_only}");
+            assert!(!spec.surfaces().contains(Surface::Ui), "{test_only}");
+            // Not widened: the window's command is still not the script's.
+            let spec = registry.get(window).unwrap();
+            assert!(spec.surfaces().contains(Surface::Ui), "{window}");
+            assert!(!spec.surfaces().contains(Surface::Script), "{window}");
+        }
     }
 
     fn history_run(cleared: Result<Value, String>) -> HistoryRun {
@@ -1473,6 +1722,15 @@ mod tests {
         // The page comes back after the relaunch, or is still in the store.
         assert!(!judge_history(&ok, Some(1), Some(&empty)).0);
         assert!(!judge_history(&ok, Some(0), Some(&disk("x", &["127.0.0.1:9/form.html"]))).0);
+        // Either of the pages visited before the clear is still in the store.
+        assert!(
+            !judge_history(
+                &ok,
+                Some(0),
+                Some(&disk("x", &["icon.localhost:9/article.html"]))
+            )
+            .0
+        );
         // No relaunch, no store: not proven.
         assert!(!judge_history(&ok, None, Some(&empty)).0);
         assert!(!judge_history(&ok, Some(0), None).0);
@@ -1489,9 +1747,12 @@ mod tests {
             Some(json!({ "type": "url", "url": "http://127.0.0.1:9/form.html", "title": "" }));
         assert!(!judge_history(&untitled, Some(0), Some(&empty)).0);
         // A refused clear fails, with the engine's word for it.
-        let refused = history_run(Err("history.clear: surface-denied: no".to_owned()));
+        let refused = history_run(Err("history.clearForTest: unavailable: no".to_owned()));
         let (pass, why) = judge_history(&refused, Some(0), Some(&empty));
-        assert!(!pass && why.contains("surface-denied"), "{why}");
+        assert!(
+            !pass && why.contains("history.clearForTest failed"),
+            "{why}"
+        );
     }
 
     #[test]
@@ -1510,105 +1771,212 @@ mod tests {
         assert!(!judge_settings(&Ok(json!(null)), &both[..1], "kagi").0);
         // The set was refused: it fails, whatever the store holds.
         let (pass, why) = judge_settings(
-            &Err("settings.set: surface-denied: no".to_owned()),
+            &Err("settings.setForTest: bad-params: no".to_owned()),
             &both,
             "kagi",
         );
-        assert!(!pass && why.contains("refused to a script"), "{why}");
+        assert!(!pass && why.contains("settings.setForTest failed"), "{why}");
     }
 
-    fn demo(pass_all: bool) -> demo_local::Report {
+    /// A `demo-local` run: checks 2 and 7 over budget (as since P2), the rest passing, with these
+    /// numbers.
+    fn demo(cold: u64, own: f64, total: f64, cpu: f64) -> demo_local::Report {
         let mut r = demo_local::Report::new("bench-1");
         for (id, _) in demo_local::CHECKS {
-            r.check(id, pass_all || (id != 2 && id != 7), "");
+            r.check(id, id != 2 && id != 7, "");
         }
-        r.check(2, false, "372 ms");
-        r.check(7, false, "75.9 MB");
-        r.numbers.cold_start_ms = Some(372);
-        r.numbers.own_mb = Some(75.9);
-        r.numbers.total_mb = Some(132.2);
-        r.numbers.idle_cpu_percent = Some(0.074);
+        r.numbers.cold_start_ms = Some(cold);
+        r.numbers.own_mb = Some(own);
+        r.numbers.total_mb = Some(total);
+        r.numbers.idle_cpu_percent = Some(cpu);
         r.finish();
         r
     }
 
+    /// Three runs with the numbers each `(cold start ms, own MB, total MB, idle CPU %)` says.
+    fn runs(v: [(u64, f64, f64, f64); 3]) -> Vec<demo_local::Report> {
+        v.iter()
+            .map(|(cold, own, total, cpu)| demo(*cold, *own, *total, *cpu))
+            .collect()
+    }
+
+    const LIKE_P2: (u64, f64, f64, f64) = (372, 75.9, 132.2, 0.074);
+
+    #[test]
+    fn the_median_of_one_two_three_and_four_values() {
+        assert_eq!(median(&[]), None);
+        assert_eq!(median(&[4.0]), Some(4.0));
+        assert_eq!(median(&[9.0, 1.0, 5.0]), Some(5.0));
+        assert_eq!(median(&[75.7, 90.74, 75.5]), Some(75.7));
+        assert_eq!(median(&[4.0, 1.0, 3.0, 2.0]), Some(2.5));
+    }
+
     #[test]
     fn demo_local_passes_with_p2s_numbers_and_over_budget_two_and_seven() {
-        let (ok, detail, compared) = judge_demo_local(&demo(false));
-        assert!(ok, "{detail}");
-        assert_eq!(compared.len(), 4);
-        assert!(compared.iter().all(|c| c.ok));
-        assert_eq!(compared[0].name, "cold_start_ms");
-        assert_eq!(compared[0].change_percent, Some(0.0));
-        // Checks 2 and 7 are reported, not judged.
-        assert!(detail.contains("over budget"), "{detail}");
-    }
-
-    #[test]
-    fn a_regression_over_five_percent_fails_and_exactly_five_does_not() {
-        let mut r = demo(false);
-        // 372 * 1.05 = 390.6: 390 ms is within, 391 ms is not.
-        r.numbers.cold_start_ms = Some(390);
-        assert!(judge_demo_local(&r).0);
-        r.numbers.cold_start_ms = Some(391);
-        let (ok, detail, compared) = judge_demo_local(&r);
+        let v = judge_demo_local(&runs([LIKE_P2; 3]));
+        assert!(v.ok, "{}", v.detail);
+        assert_eq!(v.compared.len(), 4);
+        assert!(v.compared.iter().all(|c| c.ok));
+        assert_eq!(v.compared[0].name, "cold_start_ms");
+        assert_eq!(v.compared[0].change_percent, Some(0.0));
+        assert_eq!(v.compared[0].runs, [Some(372.0); 3]);
+        assert_eq!(v.compared[0].median, Some(372.0));
+        // It says which checks it counted, in every run, and which it did not.
+        assert_eq!(v.counted.len(), 3);
+        for c in &v.counted {
+            assert_eq!(c.passed, DEMO_LOCAL_CHECKS);
+            assert!(c.failed.is_empty() && c.not_counted_passed.is_empty() && c.stopped.is_none());
+        }
         assert!(
-            !ok && detail.contains("cold_start_ms regressed"),
-            "{detail}"
+            v.detail
+                .contains("counted its checks [1, 3, 4, 5, 6, 8] in each")
+                && v.detail.contains("not counted [2, 7]"),
+            "{}",
+            v.detail
         );
-        assert!(!compared[0].ok && compared[0].limit > 390.0 && compared[0].limit < 391.0);
-        // Each of the others, over by a little.
-        for (field, over) in [
-            ("own_mb", 79.8),
-            ("total_mb", 138.9),
-            ("idle_cpu_percent", 0.0778),
-        ] {
-            let mut r = demo(false);
-            match field {
-                "own_mb" => r.numbers.own_mb = Some(over),
-                "total_mb" => r.numbers.total_mb = Some(over),
-                _ => r.numbers.idle_cpu_percent = Some(over),
-            }
-            let (ok, detail, _) = judge_demo_local(&r);
-            assert!(
-                !ok && detail.contains(&format!("{field} regressed")),
-                "{field}: {detail}"
-            );
-        }
-        // Better than P2 is fine; a number that was not read is not within.
-        let mut r = demo(false);
-        r.numbers.own_mb = Some(60.0);
-        assert!(judge_demo_local(&r).0);
-        r.numbers.own_mb = None;
-        let (ok, detail, _) = judge_demo_local(&r);
-        assert!(!ok && detail.contains("own_mb regressed"), "{detail}");
     }
 
     #[test]
-    fn one_of_the_six_failing_fails_check_nine() {
-        for id in DEMO_LOCAL_CHECKS {
-            let mut r = demo(false);
-            r.check(id, false, "boom");
-            let (ok, detail, _) = judge_demo_local(&r);
+    fn a_median_regression_over_five_percent_fails_and_exactly_five_does_not() {
+        // 372 * 1.05 = 390.6: a median of 390 ms is within, 391 ms is not.
+        let v = judge_demo_local(&runs([(390, 75.9, 132.2, 0.074); 3]));
+        assert!(v.ok, "{}", v.detail);
+        let v = judge_demo_local(&runs([(391, 75.9, 132.2, 0.074); 3]));
+        assert!(
+            !v.ok && v.detail.contains("cold_start_ms median past P2 + 5 %"),
+            "{}",
+            v.detail
+        );
+        assert!(!v.compared[0].ok && v.compared[0].limit > 390.0 && v.compared[0].limit < 391.0);
+        // Each of the other two, over by a little.
+        for (run, name) in [
+            ((372, 79.8, 132.2, 0.074), "own_mb"),
+            ((372, 75.9, 138.9, 0.074), "total_mb"),
+        ] {
+            let v = judge_demo_local(&runs([run; 3]));
             assert!(
-                !ok && detail.contains(&format!("demo-local check {id} did not pass")),
-                "{detail}"
+                !v.ok && v.detail.contains(&format!("{name} median past P2 + 5 %")),
+                "{name}: {}",
+                v.detail
             );
         }
-        // A precheck that failed, or a run that stopped early.
-        let mut r = demo(false);
-        r.prechecks.push(demo_local::Check {
+        // Better than P2 is fine.
+        assert!(judge_demo_local(&runs([(300, 60.0, 120.0, 0.05); 3])).ok);
+    }
+
+    #[test]
+    fn one_intermittent_90_mb_run_among_three_does_not_fail_and_two_do() {
+        // P2's own and this build's numbers: 75.7, 90.74, 75.5 MB own, the median is 75.7.
+        let v = judge_demo_local(&runs([
+            (333, 75.7, 131.66, 0.081),
+            (332, 90.74, 146.82, 0.081),
+            (326, 75.5, 131.55, 0.073),
+        ]));
+        assert!(v.ok, "{}", v.detail);
+        let own = &v.compared[1];
+        assert_eq!(own.runs, [Some(75.7), Some(90.74), Some(75.5)]);
+        assert_eq!(own.median, Some(75.7));
+        assert!(own.ok);
+        // The total is the same story: 146.82 is one run, the median 131.66.
+        assert_eq!(v.compared[2].median, Some(131.66));
+        // Two such runs are what the build does, and the median says so.
+        let v = judge_demo_local(&runs([
+            (333, 90.7, 146.8, 0.08),
+            (332, 90.74, 146.82, 0.08),
+            (326, 75.5, 131.55, 0.073),
+        ]));
+        assert!(
+            !v.ok && v.detail.contains("own_mb median past P2 + 5 %"),
+            "{}",
+            v.detail
+        );
+    }
+
+    #[test]
+    fn idle_cpu_is_held_to_its_budget_and_its_change_on_p2_is_information() {
+        // 0.081 is +9.5 % on P2's 0.074, which a relative rule would fail: it is information.
+        let v = judge_demo_local(&runs([(372, 75.9, 132.2, 0.081); 3]));
+        assert!(v.ok, "{}", v.detail);
+        let cpu = &v.compared[3];
+        assert_eq!(cpu.name, "idle_cpu_percent");
+        assert_eq!((cpu.rule.as_str(), cpu.median), ("budget", Some(0.081)));
+        assert_eq!(cpu.change_percent, Some(9.46));
+        assert!((cpu.limit - 0.5).abs() < 1e-12);
+        assert!(v.detail.contains("information"), "{}", v.detail);
+        // Over the absolute budget fails, by the median.
+        let v = judge_demo_local(&runs([(372, 75.9, 132.2, 0.6); 3]));
+        assert!(
+            !v.ok && v.detail.contains("idle_cpu_percent over its budget 0.5"),
+            "{}",
+            v.detail
+        );
+        assert!(!v.compared[3].ok);
+        // One run over is not the median.
+        let v = judge_demo_local(&runs([
+            (372, 75.9, 132.2, 0.07),
+            (372, 75.9, 132.2, 0.9),
+            (372, 75.9, 132.2, 0.08),
+        ]));
+        assert!(v.ok, "{}", v.detail);
+    }
+
+    #[test]
+    fn a_number_a_run_did_not_read_has_no_median_and_fails() {
+        let mut rs = runs([LIKE_P2; 3]);
+        rs[1].numbers.own_mb = None;
+        let v = judge_demo_local(&rs);
+        assert!(
+            !v.ok && v.detail.contains("own_mb median past P2"),
+            "{}",
+            v.detail
+        );
+        assert_eq!(v.compared[1].median, None);
+        assert_eq!(v.compared[1].runs, [Some(75.9), None, Some(75.9)]);
+    }
+
+    #[test]
+    fn a_counted_check_failing_in_any_run_fails_check_nine() {
+        for id in DEMO_LOCAL_CHECKS {
+            let mut rs = runs([LIKE_P2; 3]);
+            rs[2].check(id, false, "boom");
+            let v = judge_demo_local(&rs);
+            assert!(
+                !v.ok
+                    && v.detail
+                        .contains(&format!("run 3: demo-local checks [{id}] did not pass")),
+                "{}",
+                v.detail
+            );
+            assert_eq!(v.counted[2].failed, [id]);
+            assert!(v.counted[0].failed.is_empty());
+        }
+        // A precheck that failed, a run that stopped early, a missing run.
+        let mut rs = runs([LIKE_P2; 3]);
+        rs[0].prechecks.push(demo_local::Check {
             id: 0,
             name: "wk".to_owned(),
             pass: false,
             detail: String::new(),
         });
-        assert!(!judge_demo_local(&r).0);
-        let mut r = demo(false);
-        r.error = Some("no app".to_owned());
-        assert!(!judge_demo_local(&r).0);
-        // 2 and 7 passing is fine too.
-        assert!(judge_demo_local(&demo(true)).0);
+        assert!(!judge_demo_local(&rs).ok);
+        let mut rs = runs([LIKE_P2; 3]);
+        rs[1].error = Some("no app".to_owned());
+        let v = judge_demo_local(&rs);
+        assert!(
+            !v.ok && v.counted[1].stopped.as_deref() == Some("no app"),
+            "{}",
+            v.detail
+        );
+        assert!(!judge_demo_local(&runs([LIKE_P2; 3])[..2]).ok);
+        // 2 and 7 passing in a run is fine and is said.
+        let mut rs = runs([LIKE_P2; 3]);
+        rs[0].check(2, true, "");
+        let v = judge_demo_local(&rs);
+        assert!(
+            v.ok && v.counted[0].not_counted_passed == [2],
+            "{}",
+            v.detail
+        );
     }
 
     #[test]
@@ -1624,9 +1992,20 @@ mod tests {
             );
         }
         assert_eq!(
-            P2.iter().map(|(n, _)| *n).collect::<Vec<_>>(),
+            P2.iter().map(|(n, _, _)| *n).collect::<Vec<_>>(),
             ["cold_start_ms", "own_mb", "total_mb", "idle_cpu_percent"]
         );
+        // 5 % for the three that hold still, the budget for the one that spreads wider than 5 %.
+        assert_eq!(
+            P2.iter().map(|(_, _, j)| *j).collect::<Vec<_>>(),
+            [
+                Judged::Relative,
+                Judged::Relative,
+                Judged::Relative,
+                Judged::Budget
+            ]
+        );
+        assert_eq!(DEMO_LOCAL_RUNS, 3);
         assert!((REGRESSION_LIMIT_PERCENT - 5.0).abs() < 1e-12);
     }
 

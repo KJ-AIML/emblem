@@ -1,5 +1,7 @@
 //! The history page's commands (F8, P3 Task 6): `history.search`, `history.remove` and
-//! `history.clear`, UI only. A script cannot read or erase the history.
+//! `history.clear`, UI only. A script cannot read or erase the history; the one exception is
+//! `history.clearForTest`, the bench's `history.clear` in a test world only (`Unavailable`
+//! anywhere else).
 //!
 //! - `history.search {text, tz_offset_min?}` (a query): the pages that match `text` (the address
 //!   field's fuzzy scorer, `address::search`; a blank `text` matches every page), at most
@@ -16,14 +18,16 @@
 //!   does not bring a page back (`BrowserState::cleared_at`).
 //!
 //! Private and bench tabs have nothing here: their visits are never in the history (R4), and
-//! none of these commands is on the script surface, which is all a bench tab is driven from.
+//! none of these commands is on the script surface (a bench tab is driven from it), but
+//! `history.clearForTest` in a test world.
 
 use emblem_domain::history::{SEARCH_CAP, day_of};
-use emblem_domain::{Event, search};
-use emblem_primitives::{ErrorCode, Millis};
+use emblem_domain::{BrowserState, Event, search};
+use emblem_primitives::{DisabledReason, ErrorCode, Millis};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use super::test_world_only;
 use crate::{Access, CmdError, Command, CommandSpec, Ctx, Example, Kind, Outcome, Surfaces, spec};
 
 pub(super) fn all() -> Vec<CommandSpec> {
@@ -31,6 +35,7 @@ pub(super) fn all() -> Vec<CommandSpec> {
         spec::<HistorySearch>(),
         spec::<HistoryRemove>(),
         spec::<HistoryClear>(),
+        spec::<HistoryClearForTest>(),
     ]
 }
 
@@ -265,5 +270,43 @@ impl Command for HistoryClear {
             .count();
         ctx.emit(Event::HistoryCleared { since, at: now });
         Ok(Outcome::Ready(Cleared { removed }))
+    }
+}
+
+// ---- history.clearForTest -----------------------------------------------------------------------
+
+/// `history.clearForTest {range}`, SCRIPT, test worlds only: `history.clear` for a script, so the
+/// bench can check that the history is empty after a clear and a reload. It is
+/// `HistoryClear::run` itself, not a copy. Anywhere but a test world it is `Unavailable`;
+/// `history.clear` stays UI only (the history is the person's).
+pub(crate) struct HistoryClearForTest;
+
+impl Command for HistoryClearForTest {
+    const ID: &'static str = "history.clearForTest";
+    const KIND: Kind = Kind::Action;
+    const ACCESS: Access = Access::Open;
+    const SURFACES: Surfaces = Surfaces::SCRIPT;
+    type Params = ClearParams;
+    type Output = Cleared;
+
+    fn available(s: &BrowserState) -> Result<(), DisabledReason> {
+        test_world_only(s.world_is_test)
+    }
+
+    fn examples() -> Vec<Example<ClearParams>> {
+        vec![
+            Example::ok(
+                ClearParams { range: Range::Hour },
+                "forget the last hour (test worlds)",
+            ),
+            Example::ok(
+                ClearParams { range: Range::All },
+                "forget everything (test worlds)",
+            ),
+        ]
+    }
+
+    fn run(ctx: &mut Ctx<'_>, p: ClearParams) -> Result<Outcome<Cleared>, CmdError> {
+        HistoryClear::run(ctx, p)
     }
 }

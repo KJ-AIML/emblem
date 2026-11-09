@@ -501,7 +501,42 @@ mod tests {
             format!("http://127.0.0.1:{port}/page-b.html")
         );
         drop(server);
-        // Stopped: nothing listens on the port any more.
-        assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err());
+        // Stopped: the port no longer answers.
+        assert!(no_longer_answers(port));
+    }
+
+    /// Does nothing answer a request on `port`? A refused connection is the usual proof, but not
+    /// the only one: a child process that another test spawned while the server was binding can
+    /// hold a copy of the listening socket (macOS std sets close-on-exec after `socket()`, not
+    /// with it), and the kernel then completes connections nobody accepts. So a connection that is
+    /// made is asked something, and what counts is that no HTTP answer comes back.
+    fn no_longer_answers(port: u16) -> bool {
+        let Ok(mut s) = TcpStream::connect((Ipv4Addr::LOCALHOST, port)) else {
+            return true;
+        };
+        let _timeout = s.set_read_timeout(Some(Duration::from_millis(400)));
+        if write!(s, "GET {PAGE_A} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").is_err() {
+            return true;
+        }
+        let mut head = [0_u8; 8];
+        // An error (reset, timeout) or an end of stream is no answer; bytes are.
+        !matches!(s.read(&mut head), Ok(n) if n > 0)
+    }
+
+    /// `no_longer_answers` tells a server that answers from one that does not, and from a
+    /// listener that nobody serves (what a child process's inherited copy of a closed server's
+    /// socket is): only the first is an answer.
+    #[test]
+    fn a_port_that_answers_is_told_from_one_that_does_not() {
+        let server = Server::start().unwrap();
+        let port = server.port();
+        assert!(!no_longer_answers(port));
+        drop(server);
+        // A listener that takes connections into its backlog and never serves them: they connect,
+        // nothing answers. (A port with no listener at all is the refused connection above.)
+        let idle = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let idle_port = idle.local_addr().unwrap().port();
+        assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, idle_port)).is_ok());
+        assert!(no_longer_answers(idle_port));
     }
 }
