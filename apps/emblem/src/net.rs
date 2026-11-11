@@ -7,16 +7,18 @@
 //!   within the limits, and `WebEvent::IconFetched { key, png }` goes into the same queue as
 //!   WebKit's events (`send`), which the browser's task hands to the engine. Nothing polls: an
 //!   idle bridge is threads asleep in a blocking receive.
-//! - A site is asked once at a time (a second `FetchIcon` while one is in flight is dropped),
-//!   and a site whose fetch gave nothing is not asked again this run (at most `MAX_FAILED`
-//!   remembered).
+//! - A site is asked once at a time (a second `FetchIcon` while one is in flight is dropped).
+//!   An address that gave nothing is not asked again this run, and a site is not asked again once
+//!   `MAX_TRIES_PER_SITE` (3) of its addresses did (Task 17: before, the first failure was the
+//!   site's last, so a first page without an icon kept every later page of the site from getting
+//!   one until a restart). At most `MAX_FAILED` sites are remembered.
 //! - The updater's two effects (`UpdateRequest`, from `Effect::UpdateFetchFeed` and
 //!   `Effect::UpdateStage`) run as jobs on the same pool (`NetWorker::run`, so no thread of their
 //!   own and none kept between checks), under `Purpose::Update` (`updater`): each answers with a
 //!   `WebEvent` through the same queue. With no updater configured (`with_updates(None)`: this
 //!   build, or a world with no feed) a request is answered at once as `UpdateFailure::Off`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use emblem_domain::update::UpdateFailure;
@@ -39,13 +41,17 @@ pub const ICON_TYPES: &[&str] = &[
 /// The most sites remembered as having no usable icon this run; past it the list starts over.
 pub const MAX_FAILED: usize = 1_024;
 
+/// The most icon addresses of one site that may fail in a run before the site is not asked again.
+pub const MAX_TRIES_PER_SITE: usize = 3;
+
 /// What the bridge and its worker threads share.
 #[derive(Debug, Default)]
 struct Shared {
-    /// The site of each request in flight, by request id.
-    in_flight: HashMap<u64, IconKey>,
-    /// The sites whose fetch gave no icon this run.
-    failed: HashSet<IconKey>,
+    /// The site and the address of each request in flight, by request id.
+    in_flight: HashMap<u64, (IconKey, SiteUrl)>,
+    /// The addresses of each site whose fetch gave no icon this run (at most `MAX_TRIES_PER_SITE`
+    /// a site).
+    failed: HashMap<IconKey, Vec<SiteUrl>>,
 }
 
 /// Where an answer goes: the browser's event queue (on a worker thread).
@@ -119,16 +125,21 @@ impl NetBridge {
     }
 
     /// `Effect::FetchIcon`: asks for `url`, which may only be one of `declared` (R2). Dropped when
-    /// the site is in flight already or gave nothing earlier this run.
+    /// the site is in flight already, when `url` gave nothing earlier this run, or when
+    /// `MAX_TRIES_PER_SITE` of the site's addresses did.
     pub fn fetch_icon(&mut self, key: IconKey, url: SiteUrl, declared: Vec<SiteUrl>) {
         let Ok(mut shared) = self.shared.lock() else {
             return;
         };
-        if shared.failed.contains(&key) || shared.in_flight.values().any(|k| *k == key) {
+        let tried = shared
+            .failed
+            .get(&key)
+            .is_some_and(|urls| urls.len() >= MAX_TRIES_PER_SITE || urls.contains(&url));
+        if tried || shared.in_flight.values().any(|(k, _)| *k == key) {
             return;
         }
         self.next_id = self.next_id.wrapping_add(1);
-        shared.in_flight.insert(self.next_id, key);
+        shared.in_flight.insert(self.next_id, (key, url.clone()));
         drop(shared);
         self.worker.fetch(NetRequest {
             id: self.next_id,
@@ -148,12 +159,15 @@ impl NetBridge {
 fn answer(shared: &Mutex<Shared>, done: NetDone) -> Option<WebEvent> {
     let png = done.result.ok().and_then(|bytes| icons::accept(&bytes));
     let mut shared = shared.lock().ok()?;
-    let key = shared.in_flight.remove(&done.id)?;
+    let (key, url) = shared.in_flight.remove(&done.id)?;
     if png.is_none() {
-        if shared.failed.len() >= MAX_FAILED {
+        if shared.failed.len() >= MAX_FAILED && !shared.failed.contains_key(&key) {
             shared.failed.clear();
         }
-        shared.failed.insert(key.clone());
+        let urls = shared.failed.entry(key.clone()).or_default();
+        if urls.len() < MAX_TRIES_PER_SITE && !urls.contains(&url) {
+            urls.push(url);
+        }
     }
     Some(WebEvent::IconFetched { key, png })
 }
@@ -259,6 +273,46 @@ mod tests {
         assert!(seen.lock().unwrap().is_empty());
     }
 
+    /// Task 11 carry-over (Task 17): a site whose first page gave no icon is asked again when a
+    /// later page offers another address (a first page without an icon no longer stops the site's
+    /// other pages from getting one until a restart), but never for an address that failed, and
+    /// not past `MAX_TRIES_PER_SITE` failed addresses in a run.
+    #[test]
+    fn a_later_page_of_a_site_may_try_another_address_a_few_times() {
+        let (port, seen) = serve();
+        let (mut b, rx) = bridge();
+        let key = IconKey::of(&url(port, "/")).unwrap();
+        let ask = |b: &mut NetBridge, path: &str| {
+            let icon = url(port, path);
+            b.fetch_icon(key.clone(), icon.clone(), vec![icon]);
+        };
+        // The first page's icon is a 404: nothing.
+        ask(&mut b, "/missing-1.png");
+        assert_eq!(next(&rx), (key.as_str().to_owned(), None));
+        // The same address again: not asked.
+        ask(&mut b, "/missing-1.png");
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+        // A later page declares another one: asked, and it is the icon.
+        ask(&mut b, "/icon.png");
+        assert_eq!(
+            next(&rx),
+            (key.as_str().to_owned(), Some(emblem_testkit::PNG_1X1.len()))
+        );
+        assert_eq!(*seen.lock().unwrap(), ["/missing-1.png", "/icon.png"]);
+        // Past the bound, the site is not asked again this run, whatever the address.
+        let (port, seen) = serve();
+        let key = IconKey::of(&url(port, "/")).unwrap();
+        for n in 0..MAX_TRIES_PER_SITE {
+            let icon = url(port, &format!("/missing-{n}.png"));
+            b.fetch_icon(key.clone(), icon.clone(), vec![icon]);
+            assert_eq!(next(&rx), (key.as_str().to_owned(), None));
+        }
+        let icon = url(port, "/icon.png");
+        b.fetch_icon(key, icon.clone(), vec![icon]);
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+        assert_eq!(seen.lock().unwrap().len(), MAX_TRIES_PER_SITE);
+    }
+
     #[test]
     fn what_is_not_an_icon_is_none() {
         let (port, _seen) = serve();
@@ -277,11 +331,11 @@ mod tests {
         let (mut b, _rx) = bridge();
         let key = IconKey::of(&SiteUrl::parse("http://a.test/").unwrap()).unwrap();
         // A request for the site is in flight (as if the worker had it): another is dropped.
+        let u = SiteUrl::parse("http://a.test/favicon.ico").unwrap();
         {
             let mut shared = b.shared.lock().unwrap();
-            shared.in_flight.insert(999, key.clone());
+            shared.in_flight.insert(999, (key.clone(), u.clone()));
         }
-        let u = SiteUrl::parse("http://a.test/favicon.ico").unwrap();
         b.fetch_icon(key, u.clone(), vec![u]);
         assert_eq!(b.shared.lock().unwrap().in_flight.len(), 1);
         assert_eq!(b.next_id, 0);
