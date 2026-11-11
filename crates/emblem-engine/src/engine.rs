@@ -27,7 +27,9 @@
 //!    `Event::TabLife`; an effect
 //!    that starts a page load and was accepted marks the tab loading, `Event::TabLoading`. A
 //!    `RestoreView` of the selected tab that the web engine refuses is followed by a
-//!    `CreateView` of its URL, so the tab on screen loads fresh instead of staying asleep.
+//!    `CreateView` of its URL, so the tab on screen loads fresh instead of staying asleep; when
+//!    the restore came with a `Navigate` of that tab right after it, the `CreateView` is made at
+//!    the navigation's URL and the `Navigate` is not run (one load, of the new page).
 //!
 //! 10. when the call changed whether the downloads page is the selected tab, one
 //!     `Effect::WatchDownloads {on}` (progress is read only while it is on screen);
@@ -513,8 +515,22 @@ impl Engine {
             self.apply_event(e, host);
         }
         self.waits.extend(pendings);
-        for effect in &effects {
-            self.run_effect(effect, web, host);
+        let mut effects = effects.iter().peekable();
+        while let Some(effect) = effects.next() {
+            // A `RestoreView` followed by the `Navigate` of the same tab (`tab.navigate` on the
+            // selected sleeping tab): if the restore is refused, its fresh view is made at the
+            // navigation's URL and that `Navigate` is not run (one load, of the new page).
+            let then_navigate = match (effect, effects.peek()) {
+                (Effect::RestoreView { tab }, Some(Effect::Navigate { tab: to, url }))
+                    if tab == to =>
+                {
+                    Some(url)
+                }
+                _ => None,
+            };
+            if self.run_effect_then(effect, then_navigate, web, host) {
+                effects.next();
+            }
         }
         self.watch_downloads(web, host);
     }
@@ -571,11 +587,24 @@ impl Engine {
     }
 
     fn run_effect(&mut self, effect: &Effect, web: &mut dyn WebEngine, host: &mut dyn Host) {
+        self.run_effect_then(effect, None, web, host);
+    }
+
+    /// `run_effect`, for an effect that `then_navigate` (the URL of the `Navigate` that comes next
+    /// for the same tab) may be folded into: true when it was (a refused `RestoreView` whose fresh
+    /// view was made at that URL), so the caller skips that `Navigate`.
+    fn run_effect_then(
+        &mut self,
+        effect: &Effect,
+        then_navigate: Option<&SiteUrl>,
+        web: &mut dyn WebEngine,
+        host: &mut dyn Host,
+    ) -> bool {
         // R1: an internal page never has a web view. The commands never ask for one; this is
         // the backstop, so a mistake is an effect error and not a view the state cannot see.
         if let Some(refused) = self.refused_for_internal(effect) {
             self.effect_failed(effect, refused, web, host);
-            return;
+            return false;
         }
         match guarded("WebEngine::apply", || web.apply(effect)) {
             Ok(Ok(made)) => {
@@ -619,15 +648,16 @@ impl Engine {
             }
             Ok(Err(refused)) => {
                 self.effect_failed(effect, EngineError::from(refused), web, host);
-                self.restore_refused(effect, web, host);
                 self.adopt_refused(effect, web, host);
+                return self.restore_refused(effect, then_navigate, web, host);
             }
             Err(panicked) => {
                 self.effect_failed(effect, panicked, web, host);
-                self.restore_refused(effect, web, host);
                 self.adopt_refused(effect, web, host);
+                return self.restore_refused(effect, then_navigate, web, host);
             }
         }
+        false
     }
 
     /// `Some` (an `Internal` error whose message starts with `INTERNAL_PAGE_REFUSED`) for an
@@ -686,23 +716,34 @@ impl Engine {
     /// fresh view instead (`CreateView`, which `run_effect` handles like any other: the surface
     /// becomes `Event::TabLife`, so the state and the web engine still agree). Only once: a
     /// refused `CreateView` is reported and the tab stays asleep.
-    fn restore_refused(&mut self, effect: &Effect, web: &mut dyn WebEngine, host: &mut dyn Host) {
+    ///
+    /// When the restore was to be followed by a `Navigate` of the tab (`then_navigate`), the fresh
+    /// view is made at that URL instead, and the answer is true: the `Navigate` is folded in (the
+    /// page loads once, and the old one not at all).
+    fn restore_refused(
+        &mut self,
+        effect: &Effect,
+        then_navigate: Option<&SiteUrl>,
+        web: &mut dyn WebEngine,
+        host: &mut dyn Host,
+    ) -> bool {
         let Effect::RestoreView { tab } = effect else {
-            return;
+            return false;
         };
         let Some(t) = self.state.strip.selected_tab().filter(|t| t.id == *tab) else {
-            return;
+            return false;
         };
         if t.life != Life::Sleeping {
-            return;
+            return false;
         }
         let fresh = Effect::CreateView {
             tab: t.id,
-            url: t.url.clone(),
+            url: then_navigate.cloned().or_else(|| t.url.clone()),
             private: t.private,
             share_store_with: None,
         };
         self.run_effect(&fresh, web, host);
+        then_navigate.is_some()
     }
 
     /// The pending view of `tab` was closed by its own page before the engine adopted it: the

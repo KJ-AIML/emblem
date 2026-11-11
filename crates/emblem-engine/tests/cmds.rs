@@ -1403,6 +1403,46 @@ fn navigate_a_selected_sleeping_tab_restores_it_then_loads() -> Res<()> {
     Ok(())
 }
 
+/// Task 17: `tab.navigate` on the selected sleeping tab, and the web engine refuses the restore:
+/// the fresh view it falls back to is made at the new URL, and that is the one load (no load of
+/// the old page first, no second load of the new one).
+#[test]
+fn navigate_after_a_refused_restore_loads_only_the_new_page() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    let b = w.open(json!({ "url": "https://b.example/", "background": true }))?;
+    w.clock.set(SLEEP_AFTER);
+    w.internal("tabs.tick", json!({}))?;
+    w.web.refuse = Some(|e| matches!(e, Effect::RestoreView { .. } | Effect::CreateView { .. }));
+    w.ui("tab.select", json!({ "id": b.0 }))?;
+    assert_eq!(w.life(b)?, Life::Sleeping);
+    w.web.refuse = Some(|e| matches!(e, Effect::RestoreView { .. }));
+    let n = w.web.applied.len();
+    w.ui("tab.navigate", json!({ "url": "https://c.example/" }))?;
+    let c = url("https://c.example/")?;
+    assert_eq!(
+        w.web.applied.get(n..),
+        Some(
+            &[
+                Effect::RestoreView { tab: b },
+                Effect::CreateView {
+                    tab: b,
+                    url: Some(c.clone()),
+                    private: false,
+                    share_store_with: None,
+                }
+            ][..]
+        )
+    );
+    assert_eq!(w.life(b)?, Life::Active);
+    assert!(w.tab(b)?.loading);
+    assert_eq!(w.tab(b)?.url.as_ref(), Some(&c));
+    assert_eq!(w.life(a)?, Life::Background);
+    // The refusal is still reported, once.
+    assert_eq!(w.engine.last_effect_errors().len(), 1);
+    Ok(())
+}
+
 /// M4: the web engine refuses to restore the selected sleeping tab (it kept nothing, or the
 /// view could not be made): the tab is not left selected with no view; it loads its URL in a
 /// fresh view instead.
