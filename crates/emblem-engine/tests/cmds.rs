@@ -7271,14 +7271,11 @@ fn settings_set_validates_kind() -> Res<()> {
     }
     // What the pop-up list takes, pinned. A host is its registrable domain: a subdomain is the
     // site it belongs to, a name under a private suffix (`github.io`) is its own site, and an IP
-    // address or `localhost` is itself. A bare suffix is taken as it is: it names no site a page
-    // is on, so it never matches anything (a known gap, not a refusal).
+    // address or `localhost` (or another name the suffix list does not know) is itself.
     for (typed, stored) in [
         ("WWW.Example.COM.", "example.com"),
         ("shop.bbc.co.uk", "bbc.co.uk"),
-        ("com", "com"),
-        ("co.uk", "co.uk"),
-        ("github.io", "github.io"),
+        ("intranet", "intranet"),
         ("Alice.GitHub.io", "alice.github.io"),
         ("www.alice.github.io", "alice.github.io"),
         ("192.168.0.1", "192.168.0.1"),
@@ -7289,6 +7286,20 @@ fn settings_set_validates_kind() -> Res<()> {
         set(&mut w, "popup_sites", json!([typed]))?;
         assert_eq!(setting_at(&w, "popup_sites")?, json!([stored]), "{typed}");
     }
+    // Task 8 carry-over (Task 17): a bare public suffix names no site a page is on (a page on
+    // `a.com` is on the site `a.com`), so it would never match anything: it is refused, in the
+    // words every other name that is no site gets, and nothing is written.
+    let before = w.state().settings.clone();
+    for typed in ["com", "COM.", "co.uk", "github.io", "GitHub.IO"] {
+        let e = set(&mut w, "popup_sites", json!(["a.example", typed])).unwrap_err();
+        assert_eq!(e.code, BadParams, "{typed}");
+        assert!(
+            e.message.ends_with("is not a site name"),
+            "{typed}: {}",
+            e.message
+        );
+    }
+    assert_eq!(w.state().settings, before);
     // The bounds themselves are in.
     set(&mut w, "sleep_after_ms", json!(86_400_000_u64))?;
     set(&mut w, "pressure_warning_ms", json!(3_600_000_u64))?;

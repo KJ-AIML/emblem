@@ -51,6 +51,18 @@ pub fn of(url: &SiteUrl) -> Identity {
     }
 }
 
+/// Is `host` itself a public suffix of the list (`com`, `co.uk`, `github.io`): a name many sites
+/// end in, which is no page's site (`of` gives a page there the whole host, and a page on `a.com`
+/// is on `a.com`)? Not an IP address, and not a name the list does not know (`localhost`, an
+/// intranet name), which is a site of its own. Case and one trailing dot are ignored.
+pub fn is_public_suffix(host: &str) -> bool {
+    let host = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
+    !host.is_empty()
+        && !is_ip(&host)
+        && psl::suffix(host.as_bytes())
+            .is_some_and(|s| s.is_known() && s.as_bytes() == host.as_bytes())
+}
+
 fn web_scheme(url: &SiteUrl) -> bool {
     let text = url.as_str();
     text.starts_with("http:") || text.starts_with("https:")
@@ -80,6 +92,25 @@ mod tests {
             subdomain: subdomain.to_owned(),
             secure,
             punycode,
+        }
+    }
+
+    #[test]
+    fn a_bare_public_suffix_is_told_from_a_site() {
+        for suffix in ["com", "co.uk", "github.io", "com.", "COM", "GitHub.IO"] {
+            assert!(is_public_suffix(suffix), "{suffix}");
+        }
+        for site in [
+            "a.com",
+            "bbc.co.uk",
+            "alice.github.io",
+            "localhost",
+            "intranet",
+            "192.168.0.1",
+            "[::1]",
+            "",
+        ] {
+            assert!(!is_public_suffix(site), "{site}");
         }
     }
 

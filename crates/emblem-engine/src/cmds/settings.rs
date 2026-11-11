@@ -19,7 +19,8 @@
 //!     dropped). The list is cut at 200 as it comes, before any entry is read, so a huge list
 //!     costs nothing; two spellings of one host are one entry. `popup_sites` holds registrable
 //!     domains, the form the pop-up ledger looks a site up by (`popups::site_of`), so a host
-//!     there is the site it belongs to (`www.example.com` is `example.com`).
+//!     there is the site it belongs to (`www.example.com` is `example.com`); a bare public
+//!     suffix (`com`, `github.io`), which no page's site is, is refused.
 //! - A change that would break a safety rule is refused (`BadParams`, and nothing is written):
 //!   the wait before an unused tab sleeps is at least a minute (the stepper's `min_ms`), and the
 //!   low-memory wait (`pressure_warning_ms`) is never longer than the normal one
@@ -275,10 +276,15 @@ fn hosts(field: &FieldMeta, value: &Value) -> Result<Value, CmdError> {
 }
 
 /// What a host is called in `field`'s set: itself, except in the pop-up allow list, which holds
-/// registrable domains (`popups::site_of`, what the ledger looks a page's site up by).
+/// registrable domains (`popups::site_of`, what the ledger looks a page's site up by). A bare
+/// public suffix (`com`, `github.io`) is no site there (it would never match a page) and is
+/// refused.
 fn site_for(field: &FieldMeta, host: String) -> Option<String> {
     if field.key != "popup_sites" {
         return Some(host);
+    }
+    if emblem_domain::site_identity::is_public_suffix(&host) {
+        return None;
     }
     let url = SiteUrl::parse(&format!("https://{host}/")).ok()?;
     popups::site_of(&url)

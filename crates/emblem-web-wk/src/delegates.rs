@@ -265,7 +265,9 @@ pub(crate) struct Loads<N> {
     /// about (`asks_about`).
     main: Option<String>,
     /// The next navigation to start follows a gesture on the page (its policy decision said so,
-    /// `will_start`).
+    /// `will_start`). Taken by the next start; also dropped when the engine asks for a load, when
+    /// the decided navigation becomes a download and when the page crashes, so a decision whose
+    /// navigation never started lends its gesture to no later one (Task 17).
     pending_gesture: bool,
     /// The latest navigation followed a gesture on the page. It is the navigation's own, fixed
     /// when it starts: a redirect is the same navigation and keeps it, and a navigation the page
@@ -294,6 +296,8 @@ impl<N: PartialEq> Loads<N> {
         self.latest = Some((nav, false));
         self.ours = true;
         self.gesture = false;
+        // A page's decision that never started is not this load's (Task 17).
+        self.pending_gesture = false;
     }
 
     /// The policy decision of a main-frame navigation says whether a gesture on the page came
@@ -406,6 +410,7 @@ impl<N: PartialEq> Loads<N> {
     /// there a load to end?
     pub(crate) fn became_download(&mut self) -> bool {
         self.main = None;
+        self.pending_gesture = false;
         match self.latest.take() {
             Some((nav, _)) => {
                 self.dead.push(nav);
@@ -418,6 +423,7 @@ impl<N: PartialEq> Loads<N> {
     /// The content process died: the load in flight is over.
     pub(crate) fn crashed(&mut self) {
         self.main = None;
+        self.pending_gesture = false;
         if let Some((nav, _)) = self.latest.take() {
             self.dead.push(nav);
         }
@@ -1802,6 +1808,33 @@ mod tests {
         l.crashed();
         l.trust_latest();
         assert!(!l.gesture_load());
+    }
+
+    /// Task 6 carry-over (Task 17): a decision whose navigation never starts (it became a
+    /// download, the engine asked for another load, the page crashed) leaves no gesture for the
+    /// next navigation that starts without a decision of its own.
+    #[test]
+    fn an_orphan_decision_lends_its_gesture_to_no_later_start() {
+        let mut l = Loads::default();
+        // The engine's own load (the address bar) starts after an orphaned gestured decision.
+        l.will_start(true);
+        l.requested(1);
+        l.started(Some(1));
+        assert!(!l.gesture_load() && l.engine_load());
+        // The decided navigation became a download.
+        l.will_start(true);
+        let _ = l.became_download();
+        l.started(Some(2));
+        assert!(!l.gesture_load());
+        // The page crashed between its decision and its start.
+        l.will_start(true);
+        l.crashed();
+        l.started(Some(3));
+        assert!(!l.gesture_load());
+        // A decision followed by its own start still has its gesture.
+        l.will_start(true);
+        l.started(Some(4));
+        assert!(l.gesture_load());
     }
 
     #[test]

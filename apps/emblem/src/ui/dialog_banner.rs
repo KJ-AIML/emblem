@@ -15,7 +15,9 @@
 //!
 //! **No clickjacking.** A page can raise a dialog just under where the person is about to click.
 //! So a button acts on mouse-up, not mouse-down, and ignores clicks for `CLICK_GUARD` after a
-//! dialog appears (`click_counts`).
+//! dialog appears (`click_counts`). The keyboard too: Enter in a prompt's or a sign-in's field
+//! (which takes the keyboard when the dialog appears) is ignored for `CLICK_GUARD` (`key_counts`);
+//! Escape is not, since it cancels.
 //!
 //! A background tab's dialog is not drawn: it waits until its tab is selected. Every answer goes
 //! through `Browser::ui` (`dialog.answer`).
@@ -43,6 +45,13 @@ pub const CLICK_GUARD: Duration = Duration::from_millis(500);
 /// `CLICK_GUARD` has passed (a clock that went backwards counts as no time passed).
 pub fn click_counts(shown_at: Instant, now: Instant) -> bool {
     now.saturating_duration_since(shown_at) >= CLICK_GUARD
+}
+
+/// Does a key's `choice` at `now` count, for a dialog shown at `shown_at`? Escape's cancel always
+/// does (it refuses: a page gains nothing by making the person press it); Enter's (accept, submit)
+/// only once `CLICK_GUARD` has passed, as a click: the keyboard analogue of the click guard.
+pub fn key_counts(choice: Choice, shown_at: Instant, now: Instant) -> bool {
+    choice == Choice::Cancel || click_counts(shown_at, now)
 }
 
 /// What a button (or Enter, Escape) does.
@@ -266,8 +275,16 @@ impl DialogBanner {
 
     fn on_input(&mut self, n: usize, e: InputEvent, window: &mut Window, cx: &mut Context<Self>) {
         match e {
-            InputEvent::Submit => self.answer(Choice::Submit, cx),
-            InputEvent::Cancel => self.answer(Choice::Cancel, cx),
+            InputEvent::Submit => {
+                if key_counts(Choice::Submit, self.shown_at, Instant::now()) {
+                    self.answer(Choice::Submit, cx);
+                }
+            }
+            InputEvent::Cancel => {
+                if key_counts(Choice::Cancel, self.shown_at, Instant::now()) {
+                    self.answer(Choice::Cancel, cx);
+                }
+            }
             InputEvent::Next => {
                 let next = if n == 0 { &self.second } else { &self.first };
                 if let Some(next) = next.as_ref().or(self.first.as_ref()) {
@@ -513,6 +530,22 @@ mod tests {
         assert!(click_counts(t0, t0 + Duration::from_secs(5)));
         // A `now` before it was shown (it cannot happen with `Instant`, but never panics).
         assert!(!click_counts(t0 + Duration::from_secs(1), t0));
+    }
+
+    /// Task 4 carry-over (Task 17): the keyboard analogue of the click guard. A page can raise a
+    /// prompt or a sign-in just as the person presses Enter (in the page, the field it takes the
+    /// keyboard from): Enter counts only once `CLICK_GUARD` has passed. Escape always counts: it
+    /// cancels, the answer that gives the page nothing.
+    #[test]
+    fn enter_waits_for_the_guard_and_escape_does_not() {
+        let t0 = Instant::now();
+        let soon = t0 + Duration::from_millis(100);
+        assert!(!key_counts(Choice::Submit, t0, soon));
+        assert!(!key_counts(Choice::Accept, t0, soon));
+        assert!(key_counts(Choice::Cancel, t0, soon));
+        assert!(key_counts(Choice::Cancel, t0, t0));
+        assert!(key_counts(Choice::Submit, t0, t0 + CLICK_GUARD));
+        assert!(key_counts(Choice::Accept, t0, t0 + CLICK_GUARD));
     }
 
     #[test]
