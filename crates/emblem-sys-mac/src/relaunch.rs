@@ -193,19 +193,35 @@ pub fn has_staged(updates: &Path) -> bool {
     staged_builds(updates).is_some_and(|builds| !builds.is_empty())
 }
 
-/// Removes the private folders (`.emblem-update-*`) in `parent` that an earlier attempt left: only
-/// real folders (a link is left alone, never followed) owned by this user. Only called by the one
-/// process that holds the profile's lock.
+/// Is `name` exactly what `RealOps::make_temp_dir` names its folder: `.emblem-update-` and three
+/// numbers (the build, the process id, the time) joined by `-`? Nothing that merely starts the same
+/// way is ours.
+fn is_private_folder_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix(".emblem-update-") else {
+        return false;
+    };
+    let mut parts = rest.split('-');
+    let numbers = [parts.next(), parts.next(), parts.next()];
+    parts.next().is_none()
+        && numbers
+            .iter()
+            .all(|n| n.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))
+}
+
+/// Removes the private folders (`.emblem-update-<build>-<pid>-<time>`, see `is_private_folder_name`)
+/// in `parent` that an earlier attempt left: only real folders (a link is left alone, never
+/// followed) owned by this user. Only called by the one process that holds the profile's lock.
+///
+/// A leftover from an attempt that could not keep the old bundle (`keep_previous` failed) holds the
+/// only copy of the bundle before the installed one, and it is swept at the next attempt whatever
+/// that attempt does: the runbook says so.
 fn sweep_leftovers(parent: &Path) {
     let Ok(children) = std::fs::read_dir(parent) else {
         return;
     };
     for child in children.flatten() {
         let name = child.file_name();
-        if !name
-            .to_str()
-            .is_some_and(|n| n.starts_with(".emblem-update-"))
-        {
+        if !name.to_str().is_some_and(is_private_folder_name) {
             continue;
         }
         let path = child.path();
@@ -394,9 +410,35 @@ pub fn folder_is_writable(dir: &Path) -> bool {
     unsafe { libc::access(path.as_ptr(), libc::W_OK) == 0 }
 }
 
-/// Can an update replace the bundle `bundle`: is the folder it is in writable (`folder_is_writable`)?
+/// Can an update replace the bundle `bundle`? The swap exchanges the bundle with the new tree and
+/// then moves it beside the app, and **moving a folder needs write permission on the folder itself**
+/// as well as on the folder it is in. So all of these must hold:
+/// - the folder the bundle is in takes a new folder (`folder_is_writable`);
+/// - the bundle itself is writable by this user (`folder_is_writable` again: a bundle put in
+///   `/Applications` by another administrator, or by root, is 0755 and theirs: the exchange fails
+///   with `EACCES`, so the person would be offered an update that can never apply);
+/// - when the folder has the sticky bit, this user owns the bundle or the folder (`sticky_allows`).
 pub fn can_replace(bundle: &Path) -> bool {
-    bundle.parent().is_some_and(folder_is_writable)
+    let Some(parent) = bundle.parent() else {
+        return false;
+    };
+    if !folder_is_writable(parent) || !folder_is_writable(bundle) {
+        return false;
+    }
+    match (
+        std::fs::symlink_metadata(parent),
+        std::fs::symlink_metadata(bundle),
+    ) {
+        (Ok(folder), Ok(entry)) => sticky_allows(folder.mode(), folder.uid(), entry.uid(), euid()),
+        _ => false,
+    }
+}
+
+/// The sticky-bit rule, as a pure function so a table can test it (a test cannot make a file that
+/// belongs to someone else): in a folder with the sticky bit only the owner of an entry, the owner of
+/// the folder, or root may move the entry.
+fn sticky_allows(folder_mode: u32, folder_owner: u32, bundle_owner: u32, user: u32) -> bool {
+    folder_mode & 0o1000 == 0 || user == 0 || user == folder_owner || user == bundle_owner
 }
 
 /// Opens the new app (`open -n <target> --args <args>`): a new instance, with the arguments the old
@@ -994,6 +1036,28 @@ mod tests {
         std::fs::write(old_a.join("new/Emblem.app/Contents/partial"), b"half").unwrap();
         let keep_other = home.apps.join(".emblem-other");
         std::fs::create_dir(&keep_other).unwrap();
+        // The reviewer's N3: only the exact shape `make_temp_dir` makes is ours. Folders that merely
+        // start the same way (a person's own, a tool's) are left alone.
+        let look_alikes: Vec<PathBuf> = [
+            ".emblem-update-notes",
+            ".emblem-update-1001",
+            ".emblem-update-1001-4242",
+            ".emblem-update-1001-4242-1-9",
+            ".emblem-update-1001-x-1",
+            ".emblem-update-1001--1",
+            ".emblem-update--4242-1",
+            ".emblem-update-",
+            ".emblem-update-1001-4242-1.bak",
+            ".emblem-updates-1001-4242-1",
+        ]
+        .iter()
+        .map(|name| {
+            let dir = home.apps.join(name);
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("mine"), b"mine").unwrap();
+            dir
+        })
+        .collect();
         let keep_file = home.apps.join(".emblem-update-file");
         std::fs::write(&keep_file, b"a file is not a folder of ours").unwrap();
         let victim = home.apps.join("victim");
@@ -1008,6 +1072,17 @@ mod tests {
             keep_other.exists(),
             "a folder not named like ours was removed"
         );
+        // What the swap itself names its folder is recognised as ours (the two cannot drift apart).
+        let made = RealOps.make_temp_dir(&home.apps, 1_001).unwrap();
+        let made_name = made.file_name().unwrap().to_str().unwrap().to_owned();
+        assert!(is_private_folder_name(&made_name), "{made_name}");
+        std::fs::remove_dir(&made).unwrap();
+        for dir in &look_alikes {
+            assert!(
+                dir.join("mine").exists(),
+                "{dir:?}: a folder that only looks like ours was removed"
+            );
+        }
         assert!(keep_file.exists(), "a file was removed");
         assert!(link.exists(), "a link was removed (or followed)");
         assert!(victim.join("keep").exists(), "a link was followed");
@@ -1175,6 +1250,66 @@ mod tests {
         assert!(!folder_is_writable(Path::new(OsStr::from_bytes(b"a\0b"))));
         // A bundle with no parent (the root) cannot be replaced.
         assert!(!can_replace(Path::new("/")));
+    }
+
+    /// The reviewer's N1: the swap moves the bundle itself (into the private folder), and moving a
+    /// folder needs write permission on that folder too, so a bundle this user cannot write (put there
+    /// by another administrator, or by root) cannot be swapped even when its parent can take a new
+    /// folder. `can_replace` must say what the real exchange will do.
+    #[test]
+    fn a_bundle_the_user_cannot_write_cannot_be_replaced_even_in_a_writable_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let apps = dir.path().join("Applications");
+        std::fs::create_dir(&apps).unwrap();
+        let bundle = apps.join("Emblem.app");
+        std::fs::create_dir(&bundle).unwrap();
+        // A tree to swap in, made the way the swap makes it (ours, writable).
+        let fresh = dir.path().join("fresh");
+        std::fs::create_dir(&fresh).unwrap();
+        assert!(can_replace(&bundle));
+        std::fs::set_permissions(&bundle, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let decided = can_replace(&bundle);
+        let swapped = swap_directories(&fresh, &bundle);
+        std::fs::set_permissions(&bundle, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            !decided,
+            "a bundle with no write permission cannot be moved by the swap"
+        );
+        // The decision agrees with the operation it predicts (as the reviewer reproduced on a 0555
+        // folder: `EACCES`).
+        assert_eq!(decided, swapped.is_ok(), "{swapped:?}");
+    }
+
+    /// In a folder with the sticky bit only the owner of an entry, or of the folder, can move it.
+    /// A real sticky folder of ours with our own bundle is fine; the rule itself is a table, because a
+    /// test cannot make a file that belongs to someone else.
+    #[test]
+    fn a_sticky_folder_lets_only_the_owner_of_the_bundle_or_of_the_folder_move_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let apps = dir.path().join("Applications");
+        std::fs::create_dir(&apps).unwrap();
+        let bundle = apps.join("Emblem.app");
+        std::fs::create_dir(&bundle).unwrap();
+        std::fs::set_permissions(&apps, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        assert!(can_replace(&bundle), "our own bundle in a sticky folder");
+        std::fs::set_permissions(&apps, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // (folder mode, folder owner, bundle owner, who we are) -> may the bundle be moved?
+        let rows: [(u32, u32, u32, u32, bool); 7] = [
+            (0o755, 0, 0, 501, true),    // not sticky: only the write permission decides
+            (0o1777, 0, 0, 501, false),  // sticky, both owned by root, we are not
+            (0o1777, 0, 501, 501, true), // sticky, the bundle is ours
+            (0o1777, 501, 0, 501, true), // sticky, the folder is ours
+            (0o1777, 0, 502, 501, false), // sticky, the bundle is another user's
+            (0o1777, 0, 0, 0, true),     // root can
+            (0o2775, 0, 0, 501, true),   // setgid is not the sticky bit
+        ];
+        for (mode, folder_owner, bundle_owner, user, want) in rows {
+            assert_eq!(
+                sticky_allows(mode, folder_owner, bundle_owner, user),
+                want,
+                "{mode:o} folder {folder_owner} bundle {bundle_owner} user {user}"
+            );
+        }
     }
 
     #[test]

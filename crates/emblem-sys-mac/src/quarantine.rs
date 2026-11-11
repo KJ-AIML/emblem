@@ -11,8 +11,8 @@
 //!
 //! Only that one attribute is removed, from every file and folder of the tree, without following a
 //! link (`XATTR_NOFOLLOW`; the unpacker never makes one). "No such attribute" is the normal case and
-//! is ignored; any other failure is an error, so a tree whose mark cannot be removed is not swapped
-//! in.
+//! is ignored, and so is a volume with no extended attributes at all (`ENOTSUP`: no mark can be
+//! there); any other failure is an error, so a tree whose mark cannot be removed is not swapped in.
 
 #![allow(unsafe_code)]
 
@@ -42,11 +42,18 @@ fn clear_one(path: &Path) -> io::Result<()> {
         return Ok(());
     }
     let error = io::Error::last_os_error();
-    if error.raw_os_error() == Some(libc::ENOATTR) {
+    if error.raw_os_error().is_some_and(means_no_mark) {
         Ok(())
     } else {
         Err(error)
     }
+}
+
+/// Does this `removexattr` error number mean there is no mark to remove: the file has no such
+/// attribute (`ENOATTR`, the normal case), or the volume has no extended attributes at all
+/// (`ENOTSUP`: macOS emulates them on most volumes, but not on every one)?
+fn means_no_mark(errno: i32) -> bool {
+    errno == libc::ENOATTR || errno == libc::ENOTSUP
 }
 
 /// Removes the quarantine mark from `root` and everything under it (see the module docs).
@@ -179,6 +186,31 @@ mod tests {
             has_quarantine(&outside),
             "a link was followed out of the tree"
         );
+    }
+
+    /// The reviewer's N4: which `removexattr` failures mean "there is no mark here". A volume that
+    /// has no extended attributes at all answers `ENOTSUP`: no attribute can be on it, so nothing is
+    /// to be removed and the update must not be refused for it. Every other failure is a real one.
+    #[test]
+    fn a_missing_mark_or_a_volume_without_attributes_is_not_a_failure() {
+        let table = [
+            (libc::ENOATTR, true),
+            (libc::ENOTSUP, true),
+            (libc::EACCES, false),
+            (libc::EPERM, false),
+            (libc::EROFS, false),
+            (libc::EIO, false),
+            (libc::ENOENT, false),
+            (libc::EINVAL, false),
+        ];
+        for (errno, none_here) in table {
+            assert_eq!(
+                means_no_mark(errno),
+                none_here,
+                "{}",
+                io::Error::from_raw_os_error(errno)
+            );
+        }
     }
 
     #[test]

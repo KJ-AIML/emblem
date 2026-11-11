@@ -231,7 +231,7 @@ fn start(
     if setup.config.is_some() && !setup.apply_here {
         // Said once, at launch: Settings says it too, and nothing is downloaded.
         log(&format!(
-            "updates: this copy of Emblem cannot update itself (its folder is not writable: {}); \
+            "updates: this copy of Emblem cannot update itself (it or its folder is not one this user can change: {}); \
              a newer version is shown but never downloaded",
             exe.as_deref()
                 .and_then(emblem_sys_mac::relaunch::bundle_path)

@@ -51,9 +51,9 @@ pub enum UpdateFailure {
     Disk,
     /// An update is being fetched already.
     Busy,
-    /// Emblem's own folder cannot be written by this user (a standard account in `/Applications`, a
-    /// copy run from a quarantined download): an update could never be swapped in, so none is
-    /// downloaded.
+    /// Emblem's own folder cannot be written by this user, or the app itself is not theirs to move (a
+    /// standard account in `/Applications`, an app another administrator put there, a copy run from
+    /// a quarantined download): an update could never be swapped in, so none is downloaded.
     NotWritable,
     /// This build was tried at a launch before and did not install; `auto_update` does not fetch
     /// it again (the person's Install click does).
@@ -119,7 +119,8 @@ impl UpdateFailure {
             UpdateFailure::Busy => "An update is already being fetched.",
             UpdateFailure::NotWritable => NOT_WRITABLE_SENTENCE,
             UpdateFailure::Tried => {
-                "That update didn't install last time. Choose Check now to try again."
+                "That update didn't install last time. Turn off \"Install updates automatically\" \
+                 and choose Install to try again."
             }
             UpdateFailure::Off => "Updates are not set up in this build.",
         }
@@ -285,7 +286,8 @@ pub struct UpdateRuntime {
     pub busy: bool,
     /// The daily check's timer is armed (`update.start`): it is never armed twice.
     pub scheduled: bool,
-    /// An update could be swapped in here: the folder the app is in is one the person can write to.
+    /// An update could be swapped in here: the folder the app is in, and the app itself, are ones the
+    /// person can write to.
     /// The app decides it at launch (`false` for a standard account in `/Applications`, a translocated
     /// copy). When `false` a check may still show that a newer version exists, but nothing is
     /// downloaded, `update.install` is refused with `UpdateFailure::NotWritable`'s sentence, and
@@ -381,6 +383,30 @@ mod tests {
         assert_eq!(
             UpdateConfig::new("http://updates.emblem.test/appcast.json", key, true),
             Err(ConfigError::BadFeed)
+        );
+    }
+
+    /// The reviewer's N2: a tried build is only ever met by the automatic download (an Install click
+    /// starts over and clears the mark), and with the switch on Settings shows no Install button, so
+    /// the retry advice has to be the one a person can follow: turn the switch off, then Install. The
+    /// sentence names the switch by the label Settings shows.
+    #[test]
+    fn the_retry_advice_for_a_tried_build_can_be_followed() {
+        let sentence = UpdateFailure::Tried.sentence();
+        let label = emblem_blueprint::Flags::fields()
+            .iter()
+            .find(|f| f.key == "flags.auto_update")
+            .map(|f| f.label)
+            .unwrap();
+        assert_eq!(
+            sentence,
+            "That update didn't install last time. Turn off \"Install updates automatically\" \
+             and choose Install to try again."
+        );
+        assert!(sentence.contains(label), "the switch is called {label:?}");
+        assert!(
+            !sentence.contains("Check now"),
+            "Check now only repeats the cycle with the switch on"
         );
     }
 

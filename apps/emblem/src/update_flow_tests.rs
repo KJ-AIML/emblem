@@ -316,6 +316,25 @@ impl Rig {
         profile: PathBuf,
         keep: Option<tempfile::TempDir>,
     ) -> Res<Rig> {
+        Rig::build(feed_url, key, auto_update, profile, keep, true)
+    }
+
+    /// The same, for a copy where `can_apply` says whether an update could ever be swapped in
+    /// (`updater::can_apply_here`).
+    fn where_apply_is(feed_url: &str, key: &str, auto_update: bool, can_apply: bool) -> Res<Rig> {
+        let keep = tempfile::tempdir()?;
+        let profile = keep.path().to_path_buf();
+        Rig::build(feed_url, key, auto_update, profile, Some(keep), can_apply)
+    }
+
+    fn build(
+        feed_url: &str,
+        key: &str,
+        auto_update: bool,
+        profile: PathBuf,
+        keep: Option<tempfile::TempDir>,
+        can_apply: bool,
+    ) -> Res<Rig> {
         let injection = crate::world_args::UpdateInjection {
             feed: feed_url.to_owned(),
             key: key.to_owned(),
@@ -335,7 +354,7 @@ impl Rig {
                 patch: 0,
             },
             fallback_version: "0.1.0",
-            can_apply: true,
+            can_apply,
         });
         let config = setup.config.clone().ok_or("the feed was not accepted")?;
         let runtime = Arc::new(Runtime::new(
@@ -622,6 +641,74 @@ fn auto_update_downloads_and_stages_with_no_click() -> Res<()> {
     Ok(())
 }
 
+/// Puts a folder's mode back when dropped, so a test that makes one read-only leaves it removable.
+struct Restore(PathBuf);
+
+impl Drop for Restore {
+    fn drop(&mut self) {
+        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+    }
+}
+
+/// The reviewer's N1, through the real decision: an installed app whose folder takes new folders but
+/// whose bundle the person cannot write (another administrator put it in `/Applications`) cannot be
+/// swapped, so the offer is shown and nothing is downloaded, with `auto_update` on or off, an install
+/// is refused with the fixed sentence, and Settings says so and has no Install button. Before the
+/// fix `can_apply_here` said yes and the person was offered an update that could never apply.
+#[test]
+fn a_bundle_the_person_cannot_write_gets_the_offer_but_no_download_and_no_install() -> Res<()> {
+    let apps = tempfile::tempdir()?;
+    let bundle = apps.path().join("Emblem.app");
+    let exe = bundle.join("Contents/MacOS/emblem");
+    std::fs::create_dir_all(exe.parent().ok_or("no parent")?)?;
+    std::fs::set_permissions(&bundle, std::fs::Permissions::from_mode(0o555))?;
+    let _restore = Restore(bundle);
+    let can_apply = updater::can_apply_here(&World::Real, Some(&exe));
+    assert!(!can_apply, "the decision says this copy can update itself");
+
+    for auto_update in [true, false] {
+        let work = tempfile::tempdir()?;
+        let zip = make_zip(work.path(), "0.1.1", "0.1.1", 0)?;
+        let release = Release::serve(&zip, "0.1.1", 1_001, |_| {}, None, work)?;
+        let mut rig = Rig::where_apply_is(
+            &release.feed_url(),
+            release.signer.public_key(),
+            auto_update,
+            can_apply,
+        )?;
+        // The check works and the offer is there.
+        let answer = rig.press("update.checkNow")?.map_err(|e| e.to_string())?;
+        assert_eq!(answer["state"], json!("offer"), "auto_update {auto_update}");
+        assert_eq!(answer["canInstall"], json!(false));
+        // Settings: the plain line, no Install button, Check now still works.
+        let view = crate::ui::pages::settings::updates_view(&rig.engine.snapshot().update);
+        assert_eq!(
+            view.cannot_apply.as_deref(),
+            Some(emblem_domain::update::NOT_WRITABLE_SENTENCE)
+        );
+        assert!(!view.install && view.can_check);
+        // An install is refused with that sentence, and nothing but the feed was fetched.
+        let refused = rig.engine.execute(
+            "update.install",
+            json!({}),
+            Call::ui(),
+            &mut rig.web,
+            &mut rig.host,
+        );
+        assert!(
+            matches!(&refused, Err(e) if e.message == UpdateFailure::NotWritable.sentence()),
+            "{refused:?}"
+        );
+        assert_eq!(
+            release.server.requests(),
+            ["/appcast.json", "/appcast.json.minisig"],
+            "auto_update {auto_update}: something beyond the feed was asked for"
+        );
+        assert!(!rig.updates_dir().join("1001").exists());
+    }
+    Ok(())
+}
+
 /// A stage that runs past its own budget stops, reports a timeout and leaves nothing: it does not
 /// finish staging after the engine has given up on it.
 #[test]
@@ -816,18 +903,27 @@ fn a_big_download_never_holds_the_archive_in_memory() -> Res<()> {
     Ok(())
 }
 
-/// Is `line` (one line of a tracked file) a line of a minisign secret key file? Two shapes, by data:
-/// the comment line (`untrusted comment: ... secret key`, but not the public signature's `signature
-/// from ... secret key`), and the key line itself, which starts with the base64 of the algorithm ids
-/// of a secret key (`RWRTY0Iy` for an encrypted key, `RWQAAEIy` for an unencrypted one), so a key
-/// pasted without its comment line is found too.
+/// Does `line` (one line of a tracked file) hold a line of a minisign secret key file, **anywhere in
+/// it** (a key pasted into a string, after other text, in a JSON value)? Two shapes, by data: the
+/// key line itself, which starts with the base64 of the algorithm ids of a secret key (`key_line_starts`:
+/// an encrypted key and an unencrypted one), so a key pasted without its comment is found too; and
+/// the comment line of a secret key file, which says "secret key" after its "untrusted comment" marker
+/// (a signature's comment says "signature from ... secret key", which is public).
 fn is_secret_key_line(line: &str) -> bool {
-    let line = line.trim();
-    (line.starts_with("untrusted comment:")
-        && line.ends_with("secret key")
-        && !line.contains("signature from"))
-        || line.starts_with("RWRTY0Iy")
-        || line.starts_with("RWQAAEIy")
+    key_line_starts()
+        .iter()
+        .any(|start| line.contains(start.as_str()))
+        || line
+            .split_once("untrusted comment:")
+            .is_some_and(|(_, rest)| {
+                rest.contains("secret key") && !rest.contains("signature from")
+            })
+}
+
+/// The two key-line starts, each written in two halves so that this file does not hold what its own
+/// scan looks for.
+fn key_line_starts() -> [String; 2] {
+    [["RWRT", "Y0Iy"].concat(), ["RWQA", "AEIy"].concat()]
 }
 
 /// The scan's matcher finds what it must and nothing that is public: a positive control (a fresh
@@ -846,7 +942,19 @@ fn the_secret_key_scan_finds_a_key_by_its_comment_or_by_its_key_line() {
         "a key line pasted without its comment is not found"
     );
     // The encrypted form's key line (the algorithm ids of `minisign -G` with a password).
-    assert!(is_secret_key_line("RWRTY0IyaBcDeFg"));
+    let [encrypted, unencrypted] = key_line_starts();
+    assert!(is_secret_key_line(&format!("{encrypted}aBcDeFg")));
+    assert!(is_secret_key_line(&format!("{unencrypted}aBcDeFg")));
+    // The reviewer's N5: a key pasted anywhere in a line is found, not only one that starts it.
+    for pasted in [
+        format!("const K: &str = \"{}\";", lines[1]),
+        format!("key = {} # from the old laptop", lines[1]),
+        format!("{{\"secret\": \"{}\\n{}\"}}", lines[0], lines[1]),
+        format!("export KEY='{encrypted}aBcDeFg'"),
+        format!("see {}", lines[0]),
+    ] {
+        assert!(is_secret_key_line(&pasted), "{pasted}");
+    }
     // Public things are not secrets: a public key, a signature and its comment lines.
     for public in [
         "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3",

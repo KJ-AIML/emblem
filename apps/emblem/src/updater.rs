@@ -15,7 +15,8 @@
 //!   The real world has no override of any kind.
 //!
 //! **Where an update can never apply (`can_apply_here`).** Decided once, at launch: if the app's
-//! folder cannot be written by this user, updates may still be checked and offered, but nothing is
+//! folder cannot take a new folder, or the app itself is not this user's to move (it was put there
+//! by another administrator, or by root: `relaunch::can_replace`), updates may still be checked and offered, but nothing is
 //! downloaded (no auto-download), `update.install` is refused with a fixed sentence, Settings says
 //! so in one plain line and shows no Install button, and the refusal is logged once at launch.
 //!
@@ -69,8 +70,9 @@ pub struct Setup {
     /// Why updates are off although a feed and a key were given: they cannot be used. Logged at
     /// launch; never guessed at.
     pub problem: Option<ConfigError>,
-    /// An update could be swapped in here: the folder the app is in can be written. `false` for a
-    /// standard account in `/Applications` and a translocated copy: a check may still show that a
+    /// An update could be swapped in here: the folder the app is in can be written and the app itself
+    /// is the user's to move. `false` for a standard account in `/Applications`, an app another
+    /// administrator put there, and a translocated copy: a check may still show that a
     /// newer version exists, but nothing is downloaded (`UpdateRuntime::apply_here`).
     pub apply_here: bool,
 }
@@ -97,7 +99,8 @@ pub struct Inputs<'a> {
     pub os: OsVersion,
     /// The crate's version, for an app with no bundle.
     pub fallback_version: &'a str,
-    /// Can the folder the app is in take an update (`relaunch::can_replace`)? Decided at launch,
+    /// Can the app be replaced where it is (`relaunch::can_replace`: its folder and the app itself)?
+    /// Decided at launch,
     /// from the system, by the caller.
     pub can_apply: bool,
 }
@@ -184,7 +187,7 @@ pub fn swappable_bundle(world: &World, exe: Option<&Path>) -> Option<PathBuf> {
 }
 
 /// Can an update ever be swapped in where this app runs? For the real world and an installed bundle:
-/// is the folder the bundle is in writable (`relaunch::can_replace`)? Everything else (a test world,
+/// are the folder the bundle is in and the bundle itself the user's to change (`relaunch::can_replace`)? Everything else (a test world,
 /// an unbundled binary) has no swap to decide for, and says yes.
 pub fn can_apply_here(world: &World, exe: Option<&Path>) -> bool {
     swappable_bundle(world, exe).is_none_or(|bundle| relaunch::can_replace(&bundle))
@@ -782,6 +785,17 @@ mod tests {
             "a folder the person cannot write cannot take an update"
         );
         assert!(test_world && unbundled);
+        // The reviewer's N1: a folder that takes new folders but a bundle that is not the person's to
+        // write (another administrator put it there) cannot be swapped either.
+        let bundle = apps.join("Emblem.app");
+        std::fs::set_permissions(&bundle, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let unwritable_bundle = can_apply_here(&real(), Some(&exe));
+        std::fs::set_permissions(&bundle, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            !unwritable_bundle,
+            "a bundle the person cannot write cannot be swapped, whatever its folder allows"
+        );
+        assert!(can_apply_here(&real(), Some(&exe)));
     }
 
     #[test]

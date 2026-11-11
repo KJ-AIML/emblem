@@ -211,7 +211,7 @@ fn install(ctx: &mut Ctx<'_>) -> Result<Outcome<UpdateReport>, CmdError> {
     if rt.busy {
         return Err(refused(UpdateFailure::Busy));
     }
-    // An update could never be swapped in where the app's folder cannot be written: refuse before
+    // An update could never be swapped in where the app or its folder cannot be written: refuse before
     // anything is downloaded.
     if !rt.apply_here {
         return Err(refused(UpdateFailure::NotWritable));

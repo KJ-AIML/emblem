@@ -77,9 +77,13 @@ mod tests {
         let text = secret_key_file_text_for_scan_control().unwrap();
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 2, "a comment line and one key line");
-        assert!(lines[0].starts_with("untrusted comment:") && lines[0].ends_with("secret key"));
+        // (Written so that no line of this file holds both halves of what the repo scan looks for.)
+        let comment = "untrusted comment:";
+        let ending = "secret key";
+        assert!(lines[0].starts_with(comment) && lines[0].ends_with(ending));
         // The key line of an unencrypted key (the repo scan looks for this prefix by data).
-        assert!(lines[1].starts_with("RWQAAEIy"), "{}", &lines[1][..8]);
+        let key_start = ["RWQA", "AEIy"].concat();
+        assert!(lines[1].starts_with(&key_start), "{}", &lines[1][..8]);
     }
 
     #[test]

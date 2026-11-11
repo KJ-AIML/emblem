@@ -267,8 +267,8 @@ pub struct UpdatesView {
     /// The Install button shows (there is an offer, nothing is in flight, and an update could be
     /// swapped in here).
     pub install: bool,
-    /// Why nothing can be installed here, in plain words, when updates are on but the folder the app
-    /// is in cannot be written (`UpdateRuntime::apply_here`): it says what to do. Shown always, in
+    /// Why nothing can be installed here, in plain words, when updates are on but the app or the folder
+    /// it is in cannot be changed by this user (`UpdateRuntime::apply_here`): it says what to do. Shown always, in
     /// the warning colour, so the person is never told an update "will be installed" that never is.
     pub cannot_apply: Option<String>,
 }
