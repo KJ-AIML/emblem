@@ -20,6 +20,10 @@
 //!   fails is tried again at the start of each window, before any record, until it works.
 //! - `WriterHandle::shutdown` (and dropping the handle) writes what is pending at once, joins
 //!   the thread and reports the first write error.
+//! - **The profile's lock lives as long as the handle.** The thread and the handle share the store,
+//!   so a thread that could not start or ended early (a panic under a write) does not free the
+//!   lock while the app runs on: no second Emblem can open the profile mid-session. Such a writer
+//!   is dead: records handed to it are dropped, and `shutdown` reports why, once.
 //! - **A failed write never panics the thread.** A record that is over its cap (16 MiB; a bookmarks
 //!   document 4 MiB; a download row 64 KiB) can never be written, so it is dropped (the rest of its window is still written). Any other failure
 //!   keeps the pending records, and they are tried again in the next window (a newer session or
@@ -27,9 +31,9 @@
 //!   from `shutdown`.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -93,11 +97,16 @@ enum WriterMsg {
 pub struct Writer;
 
 impl Writer {
-    /// Starts the writer thread. It owns `store` until it ends; `debounce` is the longest a
-    /// record waits and the least between two writes.
+    /// Starts the writer thread. It and the handle share `store`, so the profile's lock is held
+    /// until both have let go of it: a thread that could not start, or ended early (a panic), does
+    /// not free the lock while the handle lives (the app keeps the handle for the whole session);
+    /// `shutdown` joins the thread and drops the handle's share. `debounce` is the longest a record
+    /// waits and the least between two writes.
     pub fn spawn(store: Store, debounce: Duration) -> WriterHandle {
         let (tx, rx) = mpsc::channel();
         let stats = WriterStats::default();
+        let store = Arc::new(Mutex::new(store));
+        let lock = Arc::clone(&store);
         let core = Core {
             store,
             debounce,
@@ -106,13 +115,11 @@ impl Writer {
             first_error: None,
             owed_clear: None,
         };
-        let spawned = std::thread::Builder::new()
-            .name("emblem-store-writer".to_owned())
-            .spawn(move || core.run(&rx));
+        let spawned = spawn_thread(move || core.run(&rx));
         let (join, start_error) = match spawned {
             Ok(join) => (Some(join), None),
-            // No thread: nothing will be written, and `shutdown` says so. (The store went with
-            // the closure and is dropped, which frees the lock.)
+            // No thread: nothing will be written, and `shutdown` says so. The closure's share of
+            // the store is dropped; the handle's keeps the lock.
             Err(e) => (
                 None,
                 Some(StoreError::Io(format!(
@@ -125,13 +132,36 @@ impl Writer {
             join,
             stats,
             start_error,
+            _lock: lock,
         }
     }
 }
 
+/// Starts the writer thread running `body`. Like `std::thread::Builder::spawn`, a failure drops
+/// `body` (and what it owns).
+fn spawn_thread(
+    body: impl FnOnce() -> Result<(), StoreError> + Send + 'static,
+) -> std::io::Result<JoinHandle<Result<(), StoreError>>> {
+    #[cfg(test)]
+    if FAIL_NEXT_SPAWN.with(|f| f.replace(false)) {
+        drop(body);
+        return Err(std::io::Error::other("injected"));
+    }
+    std::thread::Builder::new()
+        .name("emblem-store-writer".to_owned())
+        .spawn(body)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test only: the next `Writer::spawn` on this thread acts as if the thread could not start.
+    pub(crate) static FAIL_NEXT_SPAWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// What the writer thread owns.
 struct Core {
-    store: Store,
+    /// Shared with the handle, which only holds it (for the lock); the thread is the one user.
+    store: Arc<Mutex<Store>>,
     debounce: Duration,
     pending: Pending,
     stats: WriterStats,
@@ -233,6 +263,12 @@ impl Pending {
 }
 
 impl Core {
+    /// The store. Only this thread uses it, so the lock is never contended; a poisoned one (a panic
+    /// in a write, which ends the thread) is never seen again.
+    fn store(&self) -> MutexGuard<'_, Store> {
+        self.store.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// The thread body: collect records, close the window, write, until told to stop.
     fn run(mut self, rx: &Receiver<WriterMsg>) -> Result<(), StoreError> {
         // When the open window closes. `None` while nothing waits (and, for a debounce too long
@@ -307,7 +343,8 @@ impl Core {
         let Some(since) = self.owed_clear else {
             return true;
         };
-        match self.store.clear_history(since) {
+        let cleared = self.store().clear_history(since);
+        match cleared {
             Ok(()) => {
                 self.owed_clear = None;
                 self.stats.inner.clears.fetch_add(1, Ordering::Relaxed);
@@ -329,7 +366,7 @@ impl Core {
         let mut wrote = 0_usize;
         let mut refused = Vec::new();
         let pending = &self.pending;
-        let result = self.store.write(|tx: &mut ProfileTx| {
+        let result = self.store().write(|tx: &mut ProfileTx| {
             for record in pending.iter() {
                 match tx.put(record) {
                     Ok(()) => wrote += 1,
@@ -371,6 +408,9 @@ pub struct WriterHandle {
     join: Option<JoinHandle<Result<(), StoreError>>>,
     stats: WriterStats,
     start_error: Option<StoreError>,
+    /// The handle's share of the store: it holds the profile's lock for as long as the handle
+    /// lives, whatever became of the thread.
+    _lock: Arc<Mutex<Store>>,
 }
 
 impl WriterHandle {
@@ -443,6 +483,51 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(20), "timed out");
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    /// Task 17 (store writer failure): a writer thread that ends early (here: a write that panics)
+    /// must not free the profile's lock while the process runs on, or a second Emblem could open
+    /// the same profile mid-session. The lock goes with the handle; records after that are dropped
+    /// (the existing rule for a dead writer) and `shutdown` reports the failure once.
+    #[test]
+    fn a_writer_thread_that_ends_early_keeps_the_lock_until_the_handle_goes() {
+        let (dir, store) = temp_store();
+        store
+            .panic_writes
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let writer = Writer::spawn(store, Duration::from_millis(1));
+        writer.submit(session_record("lost"));
+        wait_until(|| writer.join.as_ref().is_some_and(JoinHandle::is_finished));
+        assert_eq!(
+            Store::open(dir.path()).unwrap_err(),
+            StoreError::Locked,
+            "the lock was freed while the handle lives"
+        );
+        writer.submit(session_record("dropped"));
+        assert_eq!(
+            writer.shutdown().unwrap_err(),
+            StoreError::Io("the writer thread panicked".to_owned())
+        );
+        // Shut down: the lock is free, and nothing was written.
+        let store = Store::open(dir.path()).unwrap();
+        assert_eq!(store.load_session(&FakeClock::new(0)).unwrap(), None);
+    }
+
+    /// The same when the thread could not start at all: the lock is held by the handle.
+    #[test]
+    fn a_writer_thread_that_cannot_start_keeps_the_lock_until_the_handle_goes() {
+        let (dir, store) = temp_store();
+        FAIL_NEXT_SPAWN.with(|f| f.set(true));
+        let writer = Writer::spawn(store, Duration::from_millis(1));
+        assert!(writer.join.is_none(), "the injected failure was used");
+        writer.submit(session_record("dropped"));
+        assert_eq!(
+            Store::open(dir.path()).unwrap_err(),
+            StoreError::Locked,
+            "the lock was freed while the handle lives"
+        );
+        assert!(matches!(writer.shutdown(), Err(StoreError::Io(m)) if m.contains("did not start")));
+        assert!(Store::open(dir.path()).is_ok());
     }
 
     #[test]
@@ -713,7 +798,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let stats = WriterStats::default();
         let core = Core {
-            store,
+            store: Arc::new(Mutex::new(store)),
             debounce: Duration::from_millis(1),
             pending: Pending::default(),
             stats: stats.clone(),

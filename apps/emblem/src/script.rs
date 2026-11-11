@@ -745,14 +745,33 @@ pub fn open(
     }
     let path = socket_path(world, profile_dir, tmp, our_uid())?;
     let listener = bind(&path)?;
-    serve(
-        listener,
-        our_uid(),
-        peer_uid,
-        forward,
-        Arc::new(AtomicUsize::new(0)),
-    )?;
-    Ok(Some(Server { path }))
+    serve_bound(path, listener, |listener| {
+        serve(
+            listener,
+            our_uid(),
+            peer_uid,
+            forward,
+            Arc::new(AtomicUsize::new(0)),
+        )
+    })
+    .map(Some)
+}
+
+/// Serves the socket bound at `path` with `start` (`serve`). If it cannot be served its file is
+/// removed, so no client connects to a socket nobody accepts on.
+fn serve_bound(
+    path: PathBuf,
+    listener: UnixListener,
+    start: impl FnOnce(UnixListener) -> io::Result<Live>,
+) -> io::Result<Server> {
+    let server = Server { path };
+    match start(listener) {
+        Ok(_live) => Ok(server),
+        Err(e) => {
+            server.remove();
+            Err(e)
+        }
+    }
 }
 
 /// Binds a Unix socket at `path`: a stale file there is removed first, and the socket is made
@@ -1454,6 +1473,24 @@ mod tests {
         fn outstanding(&self) -> usize {
             self.counts.1.load(Ordering::SeqCst)
         }
+    }
+
+    /// Task 16 note (Task 17): a socket that is bound but cannot be served (the accept thread did
+    /// not start) leaves no file behind: a client finds nothing, not a socket nobody accepts on.
+    #[test]
+    fn a_socket_that_cannot_be_served_leaves_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("script.sock");
+        let listener = bind(&path).unwrap();
+        assert!(std::fs::symlink_metadata(&path).is_ok(), "bound");
+        let got = serve_bound(path.clone(), listener, |_| {
+            Err(io::Error::other("no accept thread"))
+        });
+        assert_eq!(got.unwrap_err().to_string(), "no accept thread");
+        assert!(
+            std::fs::symlink_metadata(&path).is_err(),
+            "the socket file was left behind"
+        );
     }
 
     fn served(peer: PeerUid) -> Served {

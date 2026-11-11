@@ -113,6 +113,9 @@ pub struct Store {
     /// Test only: how many of the next `write` calls fail at once, as a disk that errors would.
     #[cfg(test)]
     pub(crate) fail_writes: std::sync::atomic::AtomicUsize,
+    /// Test only: every `write` panics while this is set, as a bug under the writer thread would.
+    #[cfg(test)]
+    pub(crate) panic_writes: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for Store {
@@ -140,6 +143,8 @@ impl Store {
             db,
             #[cfg(test)]
             fail_writes: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            panic_writes: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -152,6 +157,10 @@ impl Store {
         #[cfg(test)]
         {
             use std::sync::atomic::Ordering;
+            if self.panic_writes.load(Ordering::Relaxed) {
+                // Unwinds like a panic, without the panic hook's output.
+                std::panic::resume_unwind(Box::new("Store::panic_writes"));
+            }
             let left = self.fail_writes.load(Ordering::Relaxed);
             if left > 0 {
                 self.fail_writes.store(left - 1, Ordering::Relaxed);
