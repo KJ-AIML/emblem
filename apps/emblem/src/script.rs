@@ -63,17 +63,23 @@
 //!   same user, accepted;
 //! - at most `WRITER_QUEUE` (128) answers waiting for one connection's writer, and at most
 //!   `MAX_QUEUED_BYTES` (4 MiB) of them per connection and `MAX_QUEUED_BYTES_ALL` (16 MiB) for the
-//!   whole process. The line limit alone bounded nothing: an answer is as long as the page's text
-//!   (`page.text` is not capped by the engine), and 128 answers of a 1 MB page are 128 MB for one
-//!   client that never reads, 3 GB over 16 connections. An answer is charged to its connection and
-//!   to the process when it is queued (atomic adds, so the main thread never waits) and given back,
-//!   exactly once, when it is dropped: after its write, or with the queue when the connection ends, or
-//!   when the queue refuses it. An answer that would pass either budget closes its connection, exactly
-//!   as a full queue does; one that is the only thing queued for its connection is accepted whatever
-//!   its size, so a single big `page.text` still reaches a client that reads. The worst case: per
-//!   connection, 4 MiB, or the one answer that was alone if it is bigger; for the process, 16 MiB plus
-//!   one such answer for each of the 16 connections (16 x the page's text: 17 MB for a 1 MB page, 160 MB
-//!   for a 10 MB one, where it was 3 GB and 20 GB). The main thread puts an answer in the queue with
+//!   whole process. The line limit alone bounded nothing: an answer can be as long as a page's text,
+//!   and 128 answers of a 1 MB page are 128 MB for one client that never reads, 3 GB over 16
+//!   connections. (Since Task 17 the engine caps `page.text` at 262,144 UTF-16 units, at most 1.5 MiB
+//!   as a line, so a `page.text` answer is always within the connection's budget.) An answer is
+//!   charged to its connection and to the process when it is queued (atomic adds, so the main thread
+//!   never waits) and given back, exactly once: when the writer takes it off the queue to write it,
+//!   or with the queue when the connection ends, or when the queue refuses it. A line being written no
+//!   longer counts (Task 17): before, a lone answer over the budget kept its charge until its write
+//!   ended, so a small answer queued meanwhile (a client that pipelines a big answer with another
+//!   request) was over the budget and closed the connection. An answer that would pass either budget
+//!   closes its connection, exactly as a full queue does; one that is the only thing queued for its
+//!   connection is accepted whatever its size, so a single big answer still reaches a client that
+//!   reads. The worst case: per connection, what is queued (4 MiB, or the one answer that was alone if
+//!   it is bigger) plus the one line its writer is writing; for the process, 16 MiB plus, for each of
+//!   the 16 connections, one such alone-accepted answer and the line being written (an answer over
+//!   4 MiB is not a `page.text` one any more: with `page.text` answers, at most 1.5 MiB each, this is
+//!   16 MiB + 16 x 1.5 MiB = 40 MiB, where it was 3 GB). The main thread puts an answer in the queue with
 //!   `try_send` and never waits: when the queue is full or a budget is passed the client is not
 //!   reading, and its connection is closed (the writer, the reader and a reader waiting for room all
 //!   end; the router drops what it parked, as for any closed connection). A reader waiting at
@@ -134,9 +140,9 @@ pub const MAX_IN_FLIGHT: usize = 64;
 pub const WRITER_QUEUE: usize = 128;
 
 /// The most bytes of answers one connection may have waiting for its writer. The queue's line limit
-/// alone is no bound on memory (an answer is as long as the page's text: 128 answers of a 1 MB page
+/// alone is no bound on memory (an answer can be as long as a page's text: 128 answers of a 1 MB page
 /// are 128 MB), so the bytes are counted too. An answer is charged when it is queued and given back
-/// when it is written or dropped. An answer that would take the connection over this budget closes it,
+/// when the writer takes it to write it, or when it is dropped. An answer that would take the connection over this budget closes it,
 /// as a full queue does; one that is the only thing queued for its connection is accepted whatever its
 /// size, so a single big `page.text` still reaches a client that reads.
 pub const MAX_QUEUED_BYTES: usize = 4 << 20;
@@ -235,9 +241,9 @@ fn give_back(counter: &AtomicUsize, n: usize) {
     });
 }
 
-/// What an answer line is charged to: given back, once, when the line is dropped (written by the
-/// writer, or dropped with the queue when the connection ends, or refused by a queue that is full or
-/// gone).
+/// What an answer line is charged to: given back, once, when it is dropped (by the writer as it takes
+/// the line to write it, or with the queue when the connection ends, or when a queue that is full or
+/// gone refuses the line).
 struct Charge {
     conn: Arc<ConnState>,
     bytes: usize,
@@ -917,11 +923,18 @@ fn close(stream: &UnixStream) {
 
 /// Writes each response line until every sender is gone or the peer has closed. A write that fails
 /// closes the connection (so a reader waiting for room wakes and ends). A line's bytes are given back
-/// when it is dropped after its write; lines left in the queue when this ends are dropped with it.
+/// when the writer takes it off the queue, before it is written (Task 17: a line being written is no
+/// longer waiting, so it must not count against an answer queued behind it); lines left in the queue
+/// when this ends are dropped with it, and given back then.
 fn write_loop(mut stream: UnixStream, lines: &mpsc::Receiver<Queued>, state: &ConnState) {
     for queued in lines {
+        let Queued {
+            line,
+            _charge: charge,
+        } = queued;
+        drop(charge);
         let written = stream
-            .write_all(queued.line.as_bytes())
+            .write_all(line.as_bytes())
             .and_then(|()| stream.write_all(b"\n"));
         if written.is_err() {
             state.close();
@@ -2100,6 +2113,41 @@ mod tests {
         }
         s.until("everything is given back", |s| s.queued() == 0);
         assert_eq!(s.live(), 1);
+    }
+
+    /// Task 17 (B2): an answer over the connection's budget, accepted alone, stops counting once its
+    /// writer has taken it off the queue, so a small answer queued while it is still being written (a
+    /// client that pipelines a big answer with another request) is not over the budget: the
+    /// connection stays open and both answers arrive. What is queued counts as before.
+    #[test]
+    fn a_small_answer_behind_a_big_one_being_written_is_not_over_the_budget() {
+        let s = served(peer_uid);
+        let mut c = Client::connect(&s.path);
+        let big = MAX_QUEUED_BYTES + (1 << 20);
+        c.send(&format!(
+            r#"{{"id":1,"cmd":"big","params":{{"bytes":{big}}}}}"#
+        ));
+        // The writer has taken the big line and is writing it: its first bytes can be read, and the
+        // rest (5 MiB) does not fit in the socket's buffer while the client reads nothing.
+        assert!(!c.reader.fill_buf().unwrap().is_empty());
+        c.send(r#"{"id":2,"cmd":"echo","params":"small"}"#);
+        let small = response_line(Some(2), &Ok(json!("small"))).len();
+        s.until(
+            "the small answer is queued, or the connection closed",
+            |s| s.queued() == small || s.live() == 0,
+        );
+        assert_eq!(
+            s.live(),
+            1,
+            "the connection was closed for the small answer"
+        );
+        let got = c.recv().unwrap();
+        assert_eq!(
+            (got["id"].clone(), got["ok"].as_str().map(str::len)),
+            (json!(1), Some(big))
+        );
+        assert_eq!(c.recv(), Some(json!({ "id": 2, "ok": "small" })));
+        s.until("everything is given back", |s| s.queued() == 0);
     }
 
     /// Whichever way a connection ends, what was charged for its queued answers is given back: it
