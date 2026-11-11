@@ -244,13 +244,29 @@ pub fn assemble_as(root: &Path, app: &Path, id: &str) -> Result<(), String> {
     assemble_from(&target_dir(root), root, app, id)
 }
 
-/// The folder cargo builds into for the repo at `root` (Task 10 M6): `CARGO_TARGET_DIR` when it
-/// is set (relative to `root` when it is relative, as cargo takes it), else `<root>/target`.
-/// Reading `<root>/target/release` while cargo built elsewhere would bundle a stale binary. (A
-/// `build.target-dir` in a cargo config file moves it too; this repo's `.cargo/config.toml` sets
-/// none.)
+/// The folder cargo builds into for the repo at `root` (Task 10 M6): cargo's own answer,
+/// `target_directory` of `cargo metadata --format-version 1 --no-deps` run in `root` (it follows
+/// `CARGO_TARGET_DIR`, `CARGO_BUILD_TARGET_DIR` and a `build.target-dir` in any cargo config;
+/// `--no-deps` reads no index, so nothing goes over the network). Reading `<root>/target/release`
+/// while cargo built elsewhere would bundle a stale binary. If `cargo metadata` gives no answer,
+/// `CARGO_TARGET_DIR` (relative to `root` when relative) or `<root>/target` (`target_dir_from`).
 pub fn target_dir(root: &Path) -> PathBuf {
-    target_dir_from(root, std::env::var_os("CARGO_TARGET_DIR"))
+    let mut cmd = crate::cargo_command();
+    cmd.args(["metadata", "--format-version", "1", "--no-deps", "--locked"])
+        .current_dir(root)
+        .stderr(Stdio::null());
+    cmd.output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| target_dir_of(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or_else(|| target_dir_from(root, std::env::var_os("CARGO_TARGET_DIR")))
+}
+
+/// `target_directory` of a `cargo metadata` reply; `None` when it has none (or an empty one).
+fn target_dir_of(json: &str) -> Option<PathBuf> {
+    let reply: serde_json::Value = serde_json::from_str(json).ok()?;
+    let dir = reply.get("target_directory")?.as_str()?;
+    (!dir.is_empty()).then(|| PathBuf::from(dir))
 }
 
 /// `target_dir` for the value `env` of `CARGO_TARGET_DIR` (an empty one is unset).
@@ -1214,6 +1230,33 @@ mod tests {
         let other = dir.path().join("other/Emblem.app");
         let err = assemble_from(&root.join("target"), &root, &other, BUNDLE_ID).unwrap_err();
         assert!(err.contains("cargo xtask icon"), "{err}");
+    }
+
+    /// Task 17 fix round 1 (m-9): the target folder is cargo's own answer (`cargo metadata
+    /// --no-deps`'s `target_directory`, which follows `CARGO_TARGET_DIR`, `CARGO_BUILD_TARGET_DIR`
+    /// and any `build.target-dir`); a reply without it is no answer. And on this repo it is the
+    /// folder cargo really uses.
+    #[test]
+    fn the_target_folder_is_cargo_metadatas() {
+        let json = r#"{"packages":[],"target_directory":"/tmp/bt","workspace_root":"/r"}"#;
+        assert_eq!(target_dir_of(json), Some(PathBuf::from("/tmp/bt")));
+        for bad in [
+            "",
+            "{}",
+            "[]",
+            r#"{"target_directory":""}"#,
+            r#"{"target_directory":1}"#,
+        ] {
+            assert_eq!(target_dir_of(bad), None, "{bad}");
+        }
+        // Live, on this repo: with neither variable set, `<root>/target`.
+        let moved = ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"]
+            .iter()
+            .any(|v| std::env::var_os(v).is_some());
+        if !moved {
+            let root = crate::repo_root();
+            assert_eq!(target_dir(&root), root.join("target"));
+        }
     }
 
     /// Task 10 M6 (Task 17): the binary comes from the folder cargo built into: `CARGO_TARGET_DIR`
