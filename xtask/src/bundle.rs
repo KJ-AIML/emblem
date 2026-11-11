@@ -126,7 +126,10 @@ fn xml_escape(s: &str) -> String {
 /// downloads should be. The three usage descriptions: a page may ask for the camera, the
 /// microphone or the location, and without the strings macOS ends an unsandboxed app that the
 /// person has let use one.
-pub fn info_plist(version: &str) -> String {
+///
+/// `id` is the bundle identifier: `BUNDLE_ID` for the shipped app; the bench's bundle has its own
+/// (`bench::BENCH_BUNDLE_ID`).
+pub fn info_plist(version: &str, id: &str) -> String {
     let text = |v: &str| Plist::Str(v.to_owned());
     // These sentences rest on WebKit's default behaviour: Emblem implements no media-capture or
     // geolocation delegate yet, so WebKit's own prompt and its default decide what a page gets.
@@ -138,7 +141,7 @@ pub fn info_plist(version: &str) -> String {
         ))
     };
     let dict = Plist::Dict(vec![
-        ("CFBundleIdentifier", text(BUNDLE_ID)),
+        ("CFBundleIdentifier", text(id)),
         ("CFBundleExecutable", text(EXECUTABLE)),
         ("CFBundleName", text("Emblem")),
         ("CFBundleDisplayName", text("Emblem")),
@@ -230,6 +233,11 @@ pub fn ensure_no_bench_seed(root: &Path) -> Result<(), String> {
 /// `Contents/Resources/Emblem.icns` (the committed icon). `cargo xtask bench` assembles its
 /// bundle with this too.
 pub fn assemble(root: &Path, app: &Path) -> Result<(), String> {
+    assemble_as(root, app, BUNDLE_ID)
+}
+
+/// `assemble` with the bundle identifier `id` (`bench::assemble_bundle`: the bench's own).
+pub fn assemble_as(root: &Path, app: &Path, id: &str) -> Result<(), String> {
     let binary = root.join("target").join("release").join(EXECUTABLE);
     if !binary.is_file() {
         return Err(format!(
@@ -253,7 +261,7 @@ pub fn assemble(root: &Path, app: &Path) -> Result<(), String> {
     let _old = std::fs::remove_file(&exe);
     std::fs::copy(&binary, &exe).map_err(|e| format!("copy to {}: {e}", exe.display()))?;
     let plist = contents.join("Info.plist");
-    std::fs::write(&plist, info_plist(app_version()))
+    std::fs::write(&plist, info_plist(app_version(), id))
         .map_err(|e| format!("{}: {e}", plist.display()))?;
     let icon_to = resources.join(format!("{ICON_NAME}.icns"));
     std::fs::copy(&icon, &icon_to).map_err(|e| format!("copy to {}: {e}", icon_to.display()))?;
@@ -495,7 +503,7 @@ fn smoke(app: &Path) -> Result<Vec<String>, String> {
         return Err(format!("{} is missing", exe.display()));
     }
     let home = bench::home()?;
-    let world = BenchWorld::named(&home, SMOKE_WORLD)?;
+    let world = BenchWorld::named(&home, SMOKE_WORLD, BUNDLE_ID)?;
     if let Some(pid) = bench::pid_in_file(&world)
         && is_emblem(pid)
     {
@@ -855,7 +863,7 @@ mod tests {
 
     #[test]
     fn bundle_plist_has_web_content_ats_and_icon() {
-        let xml = info_plist("1.2.3");
+        let xml = info_plist("1.2.3", BUNDLE_ID);
         assert!(xml.starts_with("<?xml"));
         assert!(xml.trim_end().ends_with("</plist>"));
         let plist = parse_plist(&xml).unwrap();
@@ -922,7 +930,7 @@ mod tests {
     fn the_plist_passes_plutil() {
         let dir = TempDir::new("plutil");
         let file = dir.path().join("Info.plist");
-        std::fs::write(&file, info_plist(app_version())).unwrap();
+        std::fs::write(&file, info_plist(app_version(), BUNDLE_ID)).unwrap();
         let out = Command::new("/usr/bin/plutil")
             .arg("-lint")
             .arg(&file)
@@ -949,7 +957,7 @@ mod tests {
             .and_then(toml::Value::as_str)
             .unwrap();
         assert_eq!(app_version(), workspace_version);
-        let plist = parse_plist(&info_plist(app_version())).unwrap();
+        let plist = parse_plist(&info_plist(app_version(), BUNDLE_ID)).unwrap();
         for key in ["CFBundleShortVersionString", "CFBundleVersion"] {
             assert_eq!(get(&plist, key), Some(&s(workspace_version)), "{key}");
         }
@@ -1167,7 +1175,7 @@ mod tests {
             std::fs::read(app.join("Contents/Resources/Emblem.icns")).unwrap(),
             b"icns"
         );
-        assert_eq!(plist_1, info_plist(app_version()).into_bytes());
+        assert_eq!(plist_1, info_plist(app_version(), BUNDLE_ID).into_bytes());
 
         // again, over the first: the same bytes
         assemble(&root, &app).unwrap();

@@ -14,7 +14,7 @@
 //!
 //! What both share is here:
 //! - the release build and the app bundle `target/bench/Emblem.app` (bundle id
-//!   `app.emblem.Emblem`), launched through LaunchServices (`open -n -a`), so the app is its own
+//!   `app.emblem.Emblem.bench`, so it shares no caches or data with a real install), launched through LaunchServices (`open -n -a`), so the app is its own
 //!   *responsible* process and macOS attributes its WebKit processes to it;
 //! - the test world `bench-<pid>` (R9): a fresh profile folder, never the real profile, removed
 //!   at the end with the world's WebKit data store;
@@ -37,8 +37,13 @@ pub mod fixtures;
 pub mod footprint;
 pub mod measure;
 
-/// The bundle id of the bench app (AGENTS.md: `app.emblem.Emblem`).
+/// The bundle id of the shipped app (AGENTS.md: `app.emblem.Emblem`): `cargo xtask bundle`'s, and
+/// the WebKit folder of its smoke world.
 pub const BUNDLE_ID: &str = "app.emblem.Emblem";
+
+/// The bench bundle's own id (AGENTS.md R9): its caches, WebKit data, saved state and defaults
+/// are kept apart from a real install's.
+pub const BENCH_BUNDLE_ID: &str = "app.emblem.Emblem.bench";
 
 /// The app's pid file in the profile folder (apps/emblem `wiring::PID_FILE`).
 pub const PID_FILE: &str = "emblem.pid";
@@ -207,11 +212,11 @@ pub fn bench_dir(root: &Path) -> Result<PathBuf, String> {
 }
 
 /// `target/bench/Emblem.app`: the same bundle `cargo xtask bundle` writes (`bundle::assemble`:
-/// the release binary, `Info.plist`, the icon), unsigned. A bundle under `target/` is never the
+/// the release binary, `Info.plist`, the icon), unsigned, with its own id (`BENCH_BUNDLE_ID`). A bundle under `target/` is never the
 /// real world (apps/emblem `world_args`), and the bench names its world anyway.
 pub fn assemble_bundle(root: &Path) -> Result<PathBuf, String> {
     let app = bench_dir(root)?.join("Emblem.app");
-    crate::bundle::assemble(root, &app)?;
+    crate::bundle::assemble_as(root, &app, BENCH_BUNDLE_ID)?;
     Ok(app)
 }
 
@@ -257,7 +262,8 @@ pub struct BenchWorld {
     /// `~/Library/Application Support/Emblem (bench-<pid>)`.
     pub profile: PathBuf,
     pub socket: PathBuf,
-    /// The world's WebKit data store, `~/Library/WebKit/app.emblem.Emblem/WebsiteDataStore/<uuid>`.
+    /// The world's WebKit data store, `~/Library/WebKit/<bundle id>/WebsiteDataStore/<uuid>`
+    /// (`BENCH_BUNDLE_ID` for a bench world).
     pub webkit_store: PathBuf,
 }
 
@@ -268,12 +274,12 @@ impl BenchWorld {
     }
 
     /// The world `name` (which must start with `bench-`) under `home`, fresh: refused if its
-    /// folder exists already.
+    /// folder exists already. Its WebKit data store is the bench bundle's (`BENCH_BUNDLE_ID`).
     pub fn fresh_named(home: &Path, name: &str) -> Result<BenchWorld, String> {
         if !name.starts_with("bench-") {
             return Err(format!("{name}: a bench world's name starts with `bench-`"));
         }
-        let world = BenchWorld::named(home, name)?;
+        let world = BenchWorld::named(home, name, BENCH_BUNDLE_ID)?;
         if world.profile.exists() {
             return Err(format!(
                 "{} exists already; the bench wants a fresh world",
@@ -286,7 +292,7 @@ impl BenchWorld {
     /// The test world `name` under `home` and where its folders are, whatever is on disk there
     /// (`fresh_named` adds the checks of a world made for one run; `cargo xtask bundle --smoke`
     /// reuses one name and clears what an interrupted run left).
-    pub fn named(home: &Path, name: &str) -> Result<BenchWorld, String> {
+    pub fn named(home: &Path, name: &str, bundle_id: &str) -> Result<BenchWorld, String> {
         let name = name.to_owned();
         let world = World::parse(&name).map_err(|e| format!("world {name}: {e}"))?;
         if !world.is_test() {
@@ -298,7 +304,7 @@ impl BenchWorld {
         let webkit_store = home
             .join("Library")
             .join("WebKit")
-            .join(BUNDLE_ID)
+            .join(bundle_id)
             .join("WebsiteDataStore")
             .join(uuid_v5_text(&WORLD_STORE_NAMESPACE, &name));
         Ok(BenchWorld {
@@ -630,10 +636,28 @@ mod tests {
             w.profile
                 .ends_with(format!("Emblem (bench-{})", std::process::id()))
         );
+        // Task 17: the bench bundle has its own id, so its WebKit data is apart from a real
+        // install's (and from the shipped bundle's smoke world, which keeps the app's id).
         assert!(
-            w.webkit_store
+            w.webkit_store.starts_with(
+                "/Users/someone/Library/WebKit/app.emblem.Emblem.bench/WebsiteDataStore"
+            ),
+            "{}",
+            w.webkit_store.display()
+        );
+        let smoke = BenchWorld::named(home, "bundle-smoke", BUNDLE_ID).unwrap();
+        assert!(
+            smoke
+                .webkit_store
                 .starts_with("/Users/someone/Library/WebKit/app.emblem.Emblem/WebsiteDataStore")
         );
+        assert_eq!(BENCH_BUNDLE_ID, "app.emblem.Emblem.bench");
+        let plist = crate::bundle::info_plist("1.0", BENCH_BUNDLE_ID);
+        assert!(
+            plist.contains("<string>app.emblem.Emblem.bench</string>"),
+            "{plist}"
+        );
+        assert!(!crate::bundle::info_plist("1.0", BUNDLE_ID).contains(".bench"));
         assert!(w.socket.to_string_lossy().ends_with(".sock"));
     }
 

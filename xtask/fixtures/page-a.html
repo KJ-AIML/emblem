@@ -5,5 +5,15 @@
 <h1>Fixture page A</h1>
 <p>A local page for <code>cargo xtask bench demo-local</code>. It loads nothing else.</p>
 <p><a href="/page-b.html">Page B</a> · <a href="/form.html">A form</a></p>
+<script>
+// `?store=X`: the page keeps X in its `localStorage`, so check 5 of `cargo xtask bench demo-local`
+// finds the control marker in the world's WebKit store (a positive control for the scan), and a
+// private tab's marker in none.
+(function () {
+  var value = new URLSearchParams(location.search).get("store");
+  if (value === null) return;
+  localStorage.setItem("emblem-bench-store", value);
+})();
+</script>
 </body>
 </html>

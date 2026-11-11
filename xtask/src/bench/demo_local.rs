@@ -18,7 +18,10 @@
 //!    3. **pressure**: three bench tabs in the background, `pressure critical`, and all three are
 //!       `sleeping` (no background view is left) while `probe` still answers, and no page pings
 //!       for 2.5 s starting 300 ms after the call answered (`split_pings`: a ping already sent when
-//!       the view went can reach the server a few ms after the answer, and is counted apart);
+//!       the view went can reach the server a few ms after the answer, and is counted apart).
+//!       Then the same with the window hidden (`hidden_pressure_check`): a fourth bench tab that
+//!       was selected and left, the app hidden, `pressure critical`, and its page silent while
+//!       the app is still hidden;
 //!    4. **shield**: the ad-host page loads, its first-party and control scripts reach the
 //!       server, and `ads.localhost/ad.js` (the test Shield list) never does;
 //!    6. **crash**: a selected tab whose page process is killed reloads once and is active
@@ -41,7 +44,7 @@ use serde_json::{Value, json};
 
 use super::fixtures::{self, Server};
 use super::measure::{self, System, WEB_CONTENT};
-use super::{BUNDLE_ID, BenchWorld, Conn, Options, TEST_SHIELD_EXTRA};
+use super::{BENCH_BUNDLE_ID, BenchWorld, Conn, Options, TEST_SHIELD_EXTRA};
 
 /// The tabs in the seeded session.
 pub const RESTORED_TABS: usize = 50;
@@ -125,6 +128,12 @@ pub struct Numbers {
     /// answer the `window.probe` that showed the tabs `sleeping` was answered, in ms.
     pub pressure_call_ms: Option<u64>,
     pub probe_after_pressure_ms: Option<u64>,
+    /// Check 3 with the window hidden: the `/alive` pings of the bench tab that had been selected,
+    /// before `pressure critical`, and in the window after it (judged: must be 0); whether the app
+    /// was still hidden when the window ended.
+    pub hidden_pings_before: Option<usize>,
+    pub hidden_pings_after: Option<usize>,
+    pub hidden_throughout: Option<bool>,
     /// `footprint -p <app>` when memory was read: its category lines (`IOSurface`, `MALLOC_*`,
     /// ...), largest first, as it prints them. The whole output is in
     /// `target/bench/demo-local-footprint.txt`.
@@ -545,9 +554,10 @@ fn run_into(root: &Path, opts: &Options, report: &mut Report) -> Result<(), Stri
         ),
     );
 
-    // 3. pressure
+    // 3. pressure, with the window shown and then hidden
     let pressure = pressure_check(report, &mut conn, &server);
-    record(report, 3, pressure);
+    let hidden = hidden_pressure_check(report, &mut conn, &server, pid, tab0);
+    record(report, 3, both(pressure, hidden));
     // 4. shield
     let shield = shield_check(report, &mut conn, &server);
     record(report, 4, shield);
@@ -843,6 +853,166 @@ fn pressure_check(
     ))
 }
 
+/// Check 3 with the window hidden (the P2 final review's re-verification, Task 17): GPUI paints
+/// nothing while the app is hidden, and a view that had been placed in the window used to live on
+/// until the next paint (I1). A fourth bench tab is selected (placed in the window and painted),
+/// the restored tab `back_to` is selected again, the app is hidden (`set_hidden`), and then
+/// `pressure critical`: the tab must be `sleeping` and its page silent in the same window as the
+/// visible variant, with the app still hidden. The app is shown again afterwards.
+fn hidden_pressure_check(
+    report: &mut Report,
+    conn: &mut Conn,
+    server: &Server,
+    pid: i32,
+    back_to: u64,
+) -> Result<(bool, String), String> {
+    // `?pressure=3`: after the visible variant's three pages.
+    const PAGE: usize = 3;
+    let id = conn.open_tab(&server.url(&format!("{}?pressure={PAGE}", fixtures::PAGE_B)))?;
+    conn.wait_tab(id, LOAD)?;
+    conn.select(id)?;
+    // On screen long enough to be placed in the window and painted.
+    std::thread::sleep(Duration::from_millis(1500));
+    conn.select(back_to)?;
+    std::thread::sleep(Duration::from_millis(500));
+    let hidden = set_hidden(pid, true)?;
+    // Long enough for the page to ping again as a background tab of a hidden app (timers
+    // throttled to 1 s at worst).
+    std::thread::sleep(Duration::from_millis(2500));
+    let before = alive_counts(server, PAGE + 1)
+        .get(PAGE)
+        .copied()
+        .unwrap_or(0);
+    let life_before = super::life_of(&conn.probe()?, id);
+    let result = (|| -> Result<HiddenAfter, String> {
+        conn.call(
+            "tabs.pressureForTest",
+            json!({ "level": "critical" }),
+            Duration::ZERO,
+        )?;
+        let answered = Instant::now();
+        let mut after = conn.probe()?;
+        poll(Duration::from_secs(5), || {
+            after = conn.probe().unwrap_or_else(|_| after.clone());
+            super::life_of(&after, id).as_deref() == Some("sleeping")
+        });
+        std::thread::sleep(PRESSURE_SETTLE.saturating_sub(answered.elapsed()));
+        let settle_ms = ms_between(answered, Instant::now()).unwrap_or(0);
+        let life_after = super::life_of(&conn.probe()?, id);
+        std::thread::sleep(PRESSURE_WINDOW);
+        let offsets = alive_offsets(server, PAGE + 1, answered);
+        let mine = offsets.get(PAGE).cloned().unwrap_or_default();
+        let (settling, window) = split_pings(
+            &[mine],
+            i64::try_from(settle_ms).unwrap_or(i64::MAX),
+            i64::try_from(PRESSURE_WINDOW.as_millis()).unwrap_or(i64::MAX),
+        );
+        Ok(HiddenAfter {
+            life_after,
+            settling,
+            window,
+            settle_ms,
+        })
+    })();
+    let still_hidden = is_hidden(pid).unwrap_or(false);
+    // Shown again and back to normal for the checks after this one, whatever happened.
+    let shown = set_hidden(pid, false);
+    let normal = conn.call(
+        "tabs.pressureForTest",
+        json!({ "level": "normal" }),
+        Duration::ZERO,
+    );
+    let HiddenAfter {
+        life_after,
+        settling,
+        window,
+        settle_ms,
+    } = result?;
+    shown?;
+    normal?;
+    let after = window.first().copied().unwrap_or(0);
+    report.numbers.hidden_pings_before = Some(before);
+    report.numbers.hidden_pings_after = Some(after);
+    report.numbers.hidden_throughout = Some(hidden && still_hidden);
+    let sleeping = life_after.as_deref() == Some("sleeping");
+    Ok((
+        hidden && still_hidden && before > 0 && sleeping && after == 0,
+        format!(
+            "hidden window: tab {id} was selected, then left ({life_before:?}); app hidden: \
+             {hidden}, still hidden at the end: {still_hidden}; /alive pings before {before}, \
+             {settling:?} in the first {settle_ms} ms (not judged), {after} in the {} ms after \
+             (must be 0); life after: {life_after:?}",
+            PRESSURE_WINDOW.as_millis()
+        ),
+    ))
+}
+
+/// What `hidden_pressure_check` read after the pressure call.
+struct HiddenAfter {
+    life_after: Option<String>,
+    settling: Vec<usize>,
+    window: Vec<usize>,
+    settle_ms: u64,
+}
+
+/// The two halves of check 3 as one result: both must pass; an error in either is the check's.
+fn both(
+    a: Result<(bool, String), String>,
+    b: Result<(bool, String), String>,
+) -> Result<(bool, String), String> {
+    match (a, b) {
+        (Ok((pa, da)), Ok((pb, db))) => Ok((pa && pb, format!("{da}; {db}"))),
+        (Err(e), Ok((_, d))) | (Ok((_, d)), Err(e)) => Err(format!("{e}; {d}")),
+        (Err(ea), Err(eb)) => Err(format!("{ea}; {eb}")),
+    }
+}
+
+/// Hides (or shows) the app `pid` as its own Hide command does (`NSRunningApplication.hide` /
+/// `unhide`), through `osascript`'s JavaScript bridge to AppKit; then whether it is hidden (or
+/// shown) now. Hiding another app needs no Accessibility permission. Only the bench's own app is
+/// ever named.
+fn set_hidden(pid: i32, hidden: bool) -> Result<bool, String> {
+    let verb = if hidden { "hide" } else { "unhide" };
+    let script = format!(
+        "ObjC.import('AppKit'); var app = $.NSRunningApplication.runningApplicationWithProcessIdentifier({pid}); \
+         if (!app || app.isNil()) {{ 'none' }} else {{ app.{verb}; delay(0.5); String(app.hidden) }}"
+    );
+    let answer = osascript(&script)?;
+    match answer.as_str() {
+        "true" => Ok(hidden),
+        "false" => Ok(!hidden),
+        other => Err(format!("osascript {verb} of pid {pid}: {other:?}")),
+    }
+}
+
+/// Is the app `pid` hidden now (`NSRunningApplication.hidden`)?
+fn is_hidden(pid: i32) -> Result<bool, String> {
+    let script = format!(
+        "ObjC.import('AppKit'); var app = $.NSRunningApplication.runningApplicationWithProcessIdentifier({pid}); \
+         (!app || app.isNil()) ? 'none' : String(app.hidden)"
+    );
+    match osascript(&script)?.as_str() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        other => Err(format!("osascript hidden of pid {pid}: {other:?}")),
+    }
+}
+
+/// Runs `script` with `osascript -l JavaScript`: its output, trimmed.
+fn osascript(script: &str) -> Result<String, String> {
+    let out = std::process::Command::new("/usr/bin/osascript")
+        .args(["-l", "JavaScript", "-e", script])
+        .output()
+        .map_err(|e| format!("osascript: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "osascript: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
 fn shield_check(
     report: &mut Report,
     conn: &mut Conn,
@@ -937,8 +1107,9 @@ fn crash_check(
 /// Check 5. First a positive control: restored tab 0 (a user tab) is navigated to a page with a
 /// fresh control marker, which the session and the history must keep. Then a private tab loads
 /// a page with the private marker. After the quit, every byte of the world folder, its WebKit
-/// store and the bundle's own folders is read: the control marker must be in the world folder,
-/// the private marker nowhere.
+/// store and the bundle's own folders is read: the control marker must be in the world folder
+/// and in the world's WebKit store (both pages write their marker to `localStorage`,
+/// `?store=`), the private marker nowhere (`private_verdict`).
 fn private_check(
     report: &mut Report,
     mut conn: Conn,
@@ -951,7 +1122,7 @@ fn private_check(
     let control = super::marker("control-marker");
     conn.call(
         "tab.navigate",
-        json!({ "id": tab0, "url": server.url(&format!("{}?{control}", fixtures::PAGE_A)) }),
+        json!({ "id": tab0, "url": server.url(&format!("{}?store={control}", fixtures::PAGE_A)) }),
         Duration::ZERO,
     )?;
     // `tab.wait` answers at once for a tab that is still on its old, loaded page: wait for the
@@ -962,7 +1133,7 @@ fn private_check(
     let marker = super::marker("private-marker");
     let opened = conn.call(
         "tab.new",
-        json!({ "url": server.url(&format!("{}?{marker}", fixtures::PAGE_A)), "private": true }),
+        json!({ "url": server.url(&format!("{}?store={marker}", fixtures::PAGE_A)), "private": true }),
         Duration::ZERO,
     )?;
     let id = opened
@@ -984,11 +1155,11 @@ fn private_check(
     // The bundle's own folders, shared by every world of this bundle id: a hit there is ours too
     // (the marker is new to this run).
     let lib = home.join("Library");
-    roots.push(lib.join("Caches").join(BUNDLE_ID));
-    roots.push(lib.join("HTTPStorages").join(BUNDLE_ID));
+    roots.push(lib.join("Caches").join(BENCH_BUNDLE_ID));
+    roots.push(lib.join("HTTPStorages").join(BENCH_BUNDLE_ID));
     roots.push(
         lib.join("Saved Application State")
-            .join(format!("{BUNDLE_ID}.savedState")),
+            .join(format!("{BENCH_BUNDLE_ID}.savedState")),
     );
     report.numbers.scan_roots = roots
         .iter()
@@ -1025,6 +1196,9 @@ fn private_check(
     let control_in_world = control_hits
         .iter()
         .any(|p| Path::new(p).starts_with(&world.profile));
+    let control_in_webkit = control_hits
+        .iter()
+        .any(|p| Path::new(p).starts_with(&world.webkit_store));
     let existed: Vec<String> = report
         .numbers
         .scan_roots
@@ -1038,10 +1212,18 @@ fn private_check(
         })
         .collect();
     Ok((
-        control_loaded && loaded && private_hits.is_empty() && control_in_world,
+        private_verdict(
+            control_loaded,
+            loaded,
+            &private_hits,
+            &control_hits,
+            &world.profile,
+            &world.webkit_store,
+        ),
         format!(
             "control: tab {tab0} navigated to its marker page: {control_loaded}, marker in {} \
-             files (in the world folder: {control_in_world}); private tab {id} loaded its marker \
+             files (in the world folder: {control_in_world}, in its WebKit store: \
+             {control_in_webkit}); private tab {id} loaded its marker \
              page: {loaded}, marker in {} files; quit with SIGTERM (exited on TERM: {clean}); \
              scanned {} files, {} bytes; roots: {}",
             control_hits.len(),
@@ -1053,9 +1235,63 @@ fn private_check(
     ))
 }
 
+/// Check 5's verdict: both pages loaded, the private marker in no file, and the control marker
+/// in the world folder and in the world's WebKit store (positive controls: the scan reads both).
+fn private_verdict(
+    control_loaded: bool,
+    loaded: bool,
+    private_hits: &[String],
+    control_hits: &[String],
+    profile: &Path,
+    webkit_store: &Path,
+) -> bool {
+    let under = |root: &Path| control_hits.iter().any(|p| Path::new(p).starts_with(root));
+    control_loaded && loaded && private_hits.is_empty() && under(profile) && under(webkit_store)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Task 17: check 5's positive controls. The control marker must be found in the world folder
+    /// (the session) and in the world's WebKit store (the page wrote it to `localStorage`), so the
+    /// scan is shown to read both; the private marker nowhere.
+    #[test]
+    fn check_5_needs_the_control_in_the_world_folder_and_in_the_webkit_store() {
+        let profile = Path::new("/h/Library/Application Support/Emblem (bench-1)");
+        let store = Path::new("/h/Library/WebKit/app.emblem.Emblem.bench/WebsiteDataStore/u");
+        let in_world = profile.join("emblem.redb").display().to_string();
+        let in_store = store
+            .join("Origins/x/LocalStorage/localstorage.sqlite3")
+            .display()
+            .to_string();
+        let verdict = |control: &[String], private: &[String]| {
+            private_verdict(true, true, private, control, profile, store)
+        };
+        assert!(verdict(&[in_world.clone(), in_store.clone()], &[]));
+        assert!(
+            !verdict(std::slice::from_ref(&in_world), &[]),
+            "not seen in the WebKit store"
+        );
+        assert!(
+            !verdict(std::slice::from_ref(&in_store), &[]),
+            "not seen in the world folder"
+        );
+        assert!(!verdict(
+            &[in_world.clone(), in_store.clone()],
+            std::slice::from_ref(&in_store)
+        ));
+        assert!(!private_verdict(
+            false,
+            true,
+            &[],
+            &[in_world.clone(), in_store.clone()],
+            profile,
+            store
+        ));
+        // The fixture page writes the `store` value to `localStorage`.
+        assert!(super::fixtures::PAGE_A_STORES.contains("localStorage.setItem"));
+    }
 
     #[test]
     fn scan_finds_marker_in_bytes() {

@@ -37,8 +37,8 @@ A crate may use only the crates above it; L5 crates never depend on each other. 
 - **R6 New things are off until turned on:** every feature beyond the core has a blueprint flag defaulting to `false` and a Settings switch.
 - **R7 Nothing fills itself:** the vault only offers; filling needs a `UserGesture` token that only the UI surface can construct.
 - **R8 Unsafe lives in one place per OS:** `unsafe_code = "forbid"` except `emblem-sys-mac` and `emblem-web-wk` (`deny`), each `unsafe` with a `// SAFETY:` line above it (ADR-002).
-- **R9 A test run never touches a real profile:** a build from `target/`, or `--world NAME`, gets its own profile folder, settings and data stores; a debug build without `--world` is world `dev`.
+- **R9 A test run never touches a real profile:** a build from `target/`, or `--world NAME`, gets its own profile folder, settings and data stores; a debug build without `--world` is world `dev`. The bench's bundle (`target/bench/Emblem.app`) has its own bundle id, `app.emblem.Emblem.bench`, so it shares no caches, WebKit data or defaults with a real install.
 - **Commands do no I/O:** they return events and effects; the engine applies effects through ports. Command ids are `<entity>.<verb>`: one dot, camelCase verb, no underscore.
 - **Never crash, lints:** deny `unwrap_used`, `expect_used`, `panic`, `todo`, `unimplemented`, `unreachable`, `dbg_macro`, `as_conversions`; never `panic = "abort"`.
-- **Boring Rust:** edition 2024, toolchain `1.99.0`, no `tokio` in L0-L3. Env prefix `EMBLEM_`; bundle id `app.emblem.Emblem`.
+- **Boring Rust:** edition 2024, toolchain `1.99.0`, no `tokio` in L0-L3. Env prefix `EMBLEM_`; bundle id `app.emblem.Emblem` (the bench's: `app.emblem.Emblem.bench`).
 - **Never edit a gate to make yourself pass:** `xtask/**`, the lint tables in `Cargo.toml` (and the two repeats in emblem-sys-mac and emblem-web-wk), `clippy.toml`, `deny.toml`, `.github/**`, `scripts/**`, `docs/decisions/**`, any new `#[allow(` (the `unsafe_code` allow in the two unsafe crates is the one exception). Production releases, signing keys and real-profile deletes are for humans only.

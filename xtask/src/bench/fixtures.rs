@@ -67,6 +67,9 @@ pub const FIND_QUERY: &str = "needle";
 pub const FIND_MATCHES: usize = 17;
 
 const PAGE_A_HTML: &str = include_str!("../../fixtures/page-a.html");
+/// Page A's text, for a test that it keeps `?store=` in `localStorage` (demo-local check 5).
+#[cfg(test)]
+pub const PAGE_A_STORES: &str = PAGE_A_HTML;
 const PAGE_B_HTML: &str = include_str!("../../fixtures/page-b.html");
 const FORM_HTML: &str = include_str!("../../fixtures/form.html");
 const AD_HOST_HTML: &str = include_str!("../../fixtures/ad-host.html");

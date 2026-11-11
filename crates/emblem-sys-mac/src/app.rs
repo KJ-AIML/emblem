@@ -21,6 +21,10 @@ use objc2_foundation::{NSFileManager, NSString, NSURL};
 /// The bundle identifier of Emblem's app bundle.
 pub const BUNDLE_ID: &str = "app.emblem.Emblem";
 
+/// The bundle identifier of the bench's bundle (`cargo xtask bench`, `target/bench/Emblem.app`):
+/// its own, so it shares no caches or WebKit data with a real install (AGENTS.md R9).
+pub const BENCH_BUNDLE_ID: &str = "app.emblem.Emblem.bench";
+
 /// The file name of Emblem's executable, which an unbundled run (`cargo run`) has.
 pub const EXECUTABLE_NAME: &str = "emblem";
 
@@ -45,11 +49,11 @@ pub fn activate_pid(pid: i32) -> bool {
 }
 
 /// Is a running application with this bundle identifier and executable file name an Emblem? A
-/// bundled app must be ours (`BUNDLE_ID`); one with no bundle identifier (an unbundled run) must
-/// run an executable named `emblem`.
+/// bundled app must be ours (`BUNDLE_ID`, or the bench's `BENCH_BUNDLE_ID`); one with no bundle
+/// identifier (an unbundled run) must run an executable named `emblem`.
 pub fn is_emblem(bundle_id: Option<&str>, executable_name: Option<&str>) -> bool {
     match bundle_id {
-        Some(id) => id == BUNDLE_ID,
+        Some(id) => id == BUNDLE_ID || id == BENCH_BUNDLE_ID,
         None => executable_name == Some(EXECUTABLE_NAME),
     }
 }
@@ -175,6 +179,10 @@ mod tests {
         // Another app, whatever its executable is called.
         assert!(!is_emblem(Some("com.apple.Safari"), Some("emblem")));
         assert!(!is_emblem(Some(""), Some("emblem")));
+        // Task 17: the bench's bundle has its own id, and is an Emblem too; a longer one is not.
+        assert!(is_emblem(Some("app.emblem.Emblem.bench"), Some("emblem")));
+        assert!(!is_emblem(Some("app.emblem.Emblem.benchx"), Some("emblem")));
+        assert!(!is_emblem(Some("app.emblem.Emblem.other"), Some("emblem")));
         // An unbundled run: the executable's name decides.
         assert!(is_emblem(None, Some("emblem")));
         assert!(!is_emblem(None, Some("emblem-bench")));
