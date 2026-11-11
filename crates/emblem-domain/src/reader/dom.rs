@@ -159,7 +159,9 @@ pub(super) struct Dom {
     /// How many nodes were not linked for being deeper than `MAX_DEPTH`.
     refused: usize,
     /// The attribute text kept so far, in bytes (values and `ATTR_OVERHEAD` for each): at most
-    /// `MAX_ATTR_BYTES`, and never more than the elements hold.
+    /// `MAX_ATTR_BYTES` (plus the last one counted). Conservative: what `keep_attrs` counted for
+    /// `add_attrs_if_missing` stays counted when the element already had that attribute and the
+    /// value is dropped, so it can be more than the elements hold, never less.
     attr_bytes: usize,
 }
 
@@ -419,6 +421,10 @@ impl TreeSink for Sink {
         ROOT
     }
 
+    /// Fidelity limit (Task 12, kept): every element that is not HTML answers the empty namespace,
+    /// not SVG's or MathML's, so the parser's integration points (`foreignObject`, `annotation-xml`,
+    /// `mi`) are not seen and such content parses unlike in a browser. Reading mode keeps HTML
+    /// only, and every text is escaped when written (`render`), so it costs fidelity, not safety.
     fn elem_name<'a>(&'a self, target: &'a usize) -> Name {
         let dom = self.0.borrow();
         match dom.element(*target) {

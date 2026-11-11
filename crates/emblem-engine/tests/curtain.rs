@@ -942,6 +942,25 @@ fn without_sheets_nothing_is_picked_and_the_reason_is_honest() -> Res<()> {
     let mut ok = W::new()?;
     let tab = ok.open(SITE)?;
     assert!(ok.pick(tab).is_ok());
+    // Task 13 carry-over (Task 17): the bench's way in (`curtain.hideForTest`, a test world) is
+    // refused the same way, and keeps no rule.
+    let mut test = W::with_state(BrowserState {
+        sheets_missing: true,
+        world_is_test: true,
+        ..BrowserState::default()
+    })?;
+    let tab = test.open(SITE)?;
+    let err = test
+        .exec(
+            "curtain.hideForTest",
+            json!({ "id": tab.0, "selector": "#a" }),
+            Call::script(),
+        )
+        .err()
+        .ok_or("a hide with no sheets must be refused")?;
+    assert_eq!(err.code, ErrorCode::Unavailable);
+    assert!(err.message.contains("cannot hide"), "{}", err.message);
+    assert!(test.state().curtain.host_count() == 0);
     Ok(())
 }
 

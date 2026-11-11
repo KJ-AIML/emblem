@@ -50,7 +50,16 @@
 //! person's click, and the other mouse, pointer and touch events of it, are prevented and stopped
 //! so the page does not act on a click it is not meant to get. Esc cancels. When the pick ends
 //! (click, Esc, `EndPick`) the overlay and every listener are removed and nothing is left in the
-//! DOM. It uses no timer: the timeout is the engine's.
+//! DOM. It uses no timer: the timeout is the engine's. A click made with the keyboard (Enter or
+//! Space on a focused control: `detail` 0, at (0, 0)) is stopped and picks nothing.
+//!
+//! **Limits** (Task 13, kept): the picker is in the main frame only, so a click inside an iframe
+//! is the iframe's (it never reaches the picker's listeners): the pick stays on until Esc or the
+//! engine's timeout. A label's text is cut per text node (200 units, never half a pair) before its
+//! white space is collapsed, then to `MAX_LABEL` characters. The sheet of a private or bench tab is
+//! the person's rules for the host joined with the tab's own (`Sheets`), each held to
+//! `MAX_CSS_BYTES` by the domain, so one sheet can reach twice that; it is neither cut nor
+//! refused (a person's rules past the cap are left out of their sheet, silently, by `css_of`).
 //!
 //! **What the page can do about it.** The picker's answer goes through the script message handler
 //! `HANDLER_NAME`, registered in the isolated world only: the page's own scripts cannot call it
@@ -367,18 +376,24 @@ pub(crate) const PICKER_SCRIPT: &str = r#"(function (token) {
   // The first `n` code points of `s`, never half of a pair of UTF-16 units (a page's text can have an
   // emoji across the cut; half a pair is not a string the app can read).
   function cut(s, n) { return Array.from(s).slice(0, n).join(''); }
+  // The first `n` UTF-16 units of `s`, one fewer when the last would be half a pair: a cheap first
+  // cut of a long text (no array of its code points) that leaves no half behind either.
+  function head(s, n) {
+    var t = s.slice(0, n), c = t.charCodeAt(t.length - 1);
+    return c >= 0xD800 && c <= 0xDBFF ? t.slice(0, -1) : t;
+  }
   function labelOf(el) {
     var text = '', n = 0, node, w = doc.createTreeWalker(el, 4);
     while (text.length < MAX_LABEL && n++ < MAX_LABEL_NODES && (node = w.nextNode())) {
       var p = node.parentNode;
       if (p && /^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE)$/i.test(p.nodeName)) { continue; }
       var v = node.nodeValue;
-      if (v) { text += ' ' + v.slice(0, 200); }
+      if (v) { text += ' ' + head(v, 200); }
     }
     text = cut(text.replace(/\s+/g, ' ').trim(), MAX_LABEL);
     if (!text) {
-      text = cut((el.getAttribute('aria-label') || el.getAttribute('alt') || el.getAttribute('title') || '')
-        .slice(0, 200).replace(/\s+/g, ' ').trim(), MAX_LABEL);
+      text = cut(head(el.getAttribute('aria-label') || el.getAttribute('alt') || el.getAttribute('title') || '', 200)
+        .replace(/\s+/g, ' ').trim(), MAX_LABEL);
     }
     var tag = el.localName || 'element';
     return cut(text ? tag + ' ' + text : tag, 80);
@@ -427,7 +442,9 @@ pub(crate) const PICKER_SCRIPT: &str = r#"(function (token) {
   function onBlocked(e) {
     if (!e.isTrusted) { return; }
     swallow(e);
-    if (e.type === 'click' && !finished) { choose(doc.elementFromPoint(e.clientX, e.clientY)); }
+    // A click the keyboard made (Enter or Space on a focused control: `detail` 0) has no point, and
+    // its coordinates (0, 0) would pick the top-left element: it is stopped and picks nothing.
+    if (e.type === 'click' && e.detail !== 0 && !finished) { choose(doc.elementFromPoint(e.clientX, e.clientY)); }
   }
   function onKey(e) {
     if (!e.isTrusted || e.key !== 'Escape') { return; }
@@ -741,6 +758,11 @@ mod tests {
             assert!(PICKER_SCRIPT.contains(event), "{event}");
         }
         assert!(PICKER_SCRIPT.contains("e.preventDefault(); e.stopImmediatePropagation();"));
+        // Task 13 carry-over (Task 17): a keyboard-made click picks nothing, and no label piece is
+        // cut with a plain `slice` (half a pair).
+        assert!(PICKER_SCRIPT.contains("e.type === 'click' && e.detail !== 0 && !finished"));
+        assert!(!PICKER_SCRIPT.contains(".slice(0, 200)"));
+        assert_eq!(PICKER_SCRIPT.matches("head(").count(), 3);
         // One overlay element: fixed, pointer-events none, the highest z-index, on the root.
         for part in [
             "position:fixed",

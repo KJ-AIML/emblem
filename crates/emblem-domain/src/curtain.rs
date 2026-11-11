@@ -142,14 +142,15 @@ pub enum RemoveError {
     Stale,
 }
 
-/// Is `host` a host a rule is kept for: 1 to 253 bytes of `[a-z0-9.-]`, not starting with a dot,
-/// a hyphen or ending in a dot? (A page's host as `host_of` reads it always is, or has no host.)
+/// Is `host` a host a rule is kept for: 1 to 253 bytes of `[a-z0-9._-]`, not starting with a dot,
+/// a hyphen or ending in a dot? (A page's host as `host_of` reads it always is, or has no host.
+/// `_` is in: a URL's host may hold it, and some intranets and services use it.)
 pub fn valid_host(host: &str) -> bool {
     !host.is_empty()
         && host.len() <= MAX_HOST_BYTES
-        && host
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
+        && host.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-' || b == b'_'
+        })
         && !host.starts_with(['.', '-'])
         && !host.ends_with('.')
         && !host.contains("..")
@@ -811,9 +812,7 @@ mod tests {
     #[test]
     fn add_validates_the_host_and_the_selector() {
         let mut c = Curtain::default();
-        for host in [
-            "", "A.test", "a b", "a/b", "a:80", "[::1]", ".a", "a_b", "é.test",
-        ] {
+        for host in ["", "A.test", "a b", "a/b", "a:80", "[::1]", ".a", "é.test"] {
             assert_eq!(c.add(host, rule("#x")), Err(AddError::BadHost), "{host:?}");
         }
         assert_eq!(
@@ -895,6 +894,16 @@ mod tests {
         // No host to speak of: no curtain.
         for s in ["about:blank", "emblem://history", "http://[::1]:80/"] {
             assert_eq!(host_of(&url(s)), None, "{s}");
+        }
+        // Task 13 carry-over (Task 17): a host with `_` (allowed in a URL's host, and used by
+        // some intranets and services) has a curtain too.
+        assert_eq!(
+            host_of(&url("https://My_Host.example/")).as_deref(),
+            Some("my_host.example")
+        );
+        assert!(valid_host("_dmarc.example"));
+        for bad in ["a b.example", "a/b", "a..b", ".a", "a.", "-a", "A.example"] {
+            assert!(!valid_host(bad), "{bad}");
         }
     }
 

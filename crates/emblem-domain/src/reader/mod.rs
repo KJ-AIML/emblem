@@ -28,8 +28,12 @@
 //!   of that, and makes no node to stop at), and every few hundred steps of the walk and of the
 //!   scoring. When it is spent the parse stops, the walk stops, the scoring stops, and what was
 //!   read is what is used (the first chunk, the first slice of each stage, always is: a page whose
-//!   article is at the top is read however hostile the rest). Every stage is linear in what it was
-//!   given; none is quadratic in the size of the page, its nesting or the length of a run.
+//!   article is at the top is read however hostile the rest). Our own stages (the walk, the
+//!   scoring, the render) are linear in what they were given. The parse is `html5ever`'s, and
+//!   two of its shapes are not: one tag with very many attributes (the tokenizer's duplicate check)
+//!   and many unclosed formatting elements over many blocks (re-created for each block, depth x
+//!   tags); those are bounded only by the clock, so a hostile page costs up to the budget and then
+//!   is read as far as it got.
 //! - *Stack.* Every walk keeps its own stack: nothing recurses (a stack overflow aborts, no
 //!   `catch_unwind` sees it), and the arena has a flat drop.
 //!

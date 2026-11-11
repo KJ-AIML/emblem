@@ -609,8 +609,14 @@ impl Command for CurtainHideForTest {
     type Params = HideParams;
     type Output = PickAnswer;
 
+    /// Test worlds only, and, as `curtain.pick`, off when the web engine cannot hide by sheet
+    /// (Task 13 carry-over: it would answer "hidden" and hide nothing).
     fn available(s: &BrowserState) -> Result<(), DisabledReason> {
-        test_world_only(s.world_is_test)
+        test_world_only(s.world_is_test)?;
+        if s.sheets_missing {
+            return Err(NO_SHEETS);
+        }
+        Ok(())
     }
 
     fn examples() -> Vec<Example<HideParams>> {
