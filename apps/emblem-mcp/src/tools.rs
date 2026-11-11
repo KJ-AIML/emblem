@@ -8,7 +8,7 @@
 //! | `navigate`   | `tab.navigate {id, url}`                             | a sentence |
 //! | `read_page`  | `page.text {id}`                                     | the text, in an untrusted block, cut to `max_chars` |
 //! | `wait_for`   | `tab.wait {id, timeout_ms}`                          | a sentence |
-//! | `screenshot` | `window.probe` (no `tab`) or `tab.select {id}` (a given `tab`), then `page.screenshot {id, name}` | the PNG, as an image |
+//! | `screenshot` | `window.probe` (no `tab`) or `tab.select {id}` (a given `tab`), then `page.screenshot {id, name}` | a text block (the picture is untrusted page content), then the PNG, as an image |
 //! | `list_tabs`  | `window.probe`                                       | id, title, address, life, selected, in an untrusted block |
 //! | `find`       | `page.find {id, query}`, then always `page.findEnd {id}` | `{"matches", "current", "capped"}` |
 //! | `close_tab`  | `tab.close {id}`                                     | a sentence |
@@ -93,7 +93,7 @@ const SHOT_PAUSE: Duration = Duration::from_millis(150);
 const PRIVATE_REFUSED: &str = "open_tab does not open private tabs: a script cannot use them on a real world, and this server keeps to what works there so that what an agent learns in a test world holds elsewhere.";
 
 /// What the tools say to an address that is not allowed.
-const URL_REFUSED: &str = "Only http:// and https:// addresses (and about:blank) of at most 2048 bytes, with no space or control character, can be opened through this server.";
+const URL_REFUSED: &str = "Only http:// and https:// addresses (and about:blank) of at most 2048 bytes, with no space, control character or user name, can be opened through this server.";
 
 /// How long each kind of call may take. The real values are `Limits::default()`; tests use short
 /// ones.
@@ -160,6 +160,10 @@ fn explain(error: &CallError, world: &str) -> String {
         CallError::TooLarge => "Emblem's answer was too large to read.".to_owned(),
         CallError::Malformed => "Emblem's answer was not understood.".to_owned(),
         CallError::Io => "Could not talk to Emblem's socket.".to_owned(),
+        // What the web engine says can carry a page's own words: the code and a fixed sentence.
+        CallError::Engine {
+            code: "web-engine", ..
+        } => "Emblem refused: web-engine: the page or the web engine could not do that.".to_owned(),
         CallError::Engine { code, message } => format!("Emblem refused: {code}: {message}"),
     }
 }
@@ -180,7 +184,16 @@ pub fn check_url(url: &str) -> Result<(), &'static str> {
         .strip_prefix("https://")
         .or_else(|| lower.strip_prefix("http://"))
     {
-        Some(rest) if !rest.is_empty() => Ok(()),
+        Some(rest) if !rest.is_empty() => {
+            // No user name or password (`https://good.example@evil.example/`): an `@` or a
+            // backslash in the authority, which ends at the first `/`, `?` or `#`.
+            let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+            if authority.contains(['@', '\\']) {
+                Err(URL_REFUSED)
+            } else {
+                Ok(())
+            }
+        }
         _ => Err(URL_REFUSED),
     }
 }
@@ -244,7 +257,7 @@ pub fn definitions() -> Value {
     json!([
         {
             "name": "open_tab",
-            "description": "Opens a page in a new tab of the test world and returns its id. The tab loads in the background and does not take the selection; use wait_for to wait for it to load. Only http:// and https:// addresses (and about:blank) are accepted; private tabs are not opened.",
+            "description": "Opens a page in a new tab of the test world and returns its id. The tab loads in the background and does not take the selection; use wait_for to wait for it to load. Only http:// and https:// addresses (and about:blank), with no user name in them, are accepted; private tabs are not opened.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -257,7 +270,7 @@ pub fn definitions() -> Value {
         },
         {
             "name": "navigate",
-            "description": "Loads another page in an existing tab. Only http:// and https:// addresses (and about:blank) are accepted.",
+            "description": "Loads another page in an existing tab. Only http:// and https:// addresses (and about:blank), with no user name in them, are accepted.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "tab": tab, "url": url },
@@ -297,7 +310,7 @@ pub fn definitions() -> Value {
         },
         {
             "name": "screenshot",
-            "description": "Takes a picture of a tab's page with Emblem's own screenshot command and returns it as a PNG image (at most 5 MiB). With no tab, the selected tab. Only a page that is on screen can be pictured, so a given tab is selected first (this changes which tab the test world shows).",
+            "description": "Takes a picture of a tab's page with Emblem's own screenshot command and returns it as a PNG image (at most 5 MiB). With no tab, the selected tab. Only a page that is on screen can be pictured, so a given tab is selected first (this changes which tab the test world shows). A text block that says the picture is untrusted page content comes before the image.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "tab": tab },
@@ -566,12 +579,16 @@ impl Tools {
         };
         let out = match answer {
             Ok(_) => match read_png(&path) {
+                // The picture is page content too: a block that says so comes first.
                 Ok(png) => ToolOutput {
-                    content: vec![json!({
-                        "type": "image",
-                        "data": base64::engine::general_purpose::STANDARD.encode(png),
-                        "mimeType": "image/png",
-                    })],
+                    content: vec![
+                        text_block(untrusted::IMAGE_NOTICE),
+                        json!({
+                            "type": "image",
+                            "data": base64::engine::general_purpose::STANDARD.encode(png),
+                            "mimeType": "image/png",
+                        }),
+                    ],
                     is_error: false,
                 },
                 Err(why) => failure(why),

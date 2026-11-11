@@ -88,6 +88,8 @@ pub struct Link {
     ours: u32,
     conn: Option<Conn>,
     next_id: u64,
+    /// Whether the request of the latest `exchange` may have reached the server.
+    sent: bool,
 }
 
 /// The peer's uid (`getpeereid`).
@@ -121,6 +123,7 @@ impl Link {
             ours,
             conn: None,
             next_id: 1,
+            sent: false,
         }
     }
 
@@ -131,9 +134,15 @@ impl Link {
         params: Value,
         deadline: Instant,
     ) -> Result<Value, CallError> {
-        let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1);
-        let out = self.exchange(id, cmd, params, deadline);
+        let reused = self.conn.is_some();
+        let mut out = self.exchange(cmd, &params, deadline);
+        // A connection kept from the last call may have been closed by the server since (Emblem was
+        // restarted; a server that closes after each answer). Found so before the request left, it is
+        // not a failure of this request: once, on a new connection.
+        if reused && out == Err(CallError::Closed) && !self.sent {
+            self.conn = None;
+            out = self.exchange(cmd, &params, deadline);
+        }
         // A connection is kept only after an answer: after any failure the next call starts over.
         if !matches!(out, Ok(_) | Err(CallError::Engine { .. })) {
             self.conn = None;
@@ -153,13 +162,17 @@ impl Link {
         })
     }
 
+    /// One request and its answer, on the connection (made when there is none). `self.sent` says
+    /// whether the request may have reached the server.
     fn exchange(
         &mut self,
-        id: u64,
         cmd: &str,
-        params: Value,
+        params: &Value,
         deadline: Instant,
     ) -> Result<Value, CallError> {
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        self.sent = false;
         if self.conn.is_none() {
             self.conn = Some(self.connect()?);
         }
@@ -173,9 +186,16 @@ impl Link {
         conn.stream
             .set_write_timeout(Some(left(deadline)?))
             .map_err(|_| CallError::Closed)?;
-        conn.stream
-            .write_all(line.as_bytes())
-            .map_err(|e| write_error(&e))?;
+        // A write that fails because the server has gone left nothing with it; any other end of a
+        // write, even a partial one, may have delivered the request.
+        if let Err(e) = conn.stream.write_all(line.as_bytes()) {
+            self.sent = !matches!(
+                e.kind(),
+                io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+            );
+            return Err(write_error(&e));
+        }
+        self.sent = true;
         loop {
             let text = read_line(conn, deadline)?;
             let answer: Value = serde_json::from_slice(&text).map_err(|_| CallError::Malformed)?;
@@ -234,9 +254,16 @@ fn read_line(conn: &mut Conn, deadline: Instant) -> Result<Vec<u8>, CallError> {
             return Err(CallError::TooLarge);
         }
         // Each read gets what is left of the time, so a slow trickle cannot outlast the deadline.
-        conn.stream
-            .set_read_timeout(Some(left(deadline)?))
-            .map_err(|_| CallError::Closed)?;
+        // macOS refuses to set a timeout on a socket whose peer has closed (`EINVAL`), but what the
+        // peer wrote before it closed can still be read, and a read cannot wait for more: it is done
+        // without waiting, so the last answer of a server that closes after it (the `busy` line of a
+        // refused connection) is not lost.
+        let waits = conn.stream.set_read_timeout(Some(left(deadline)?)).is_ok();
+        if !waits {
+            conn.stream
+                .set_nonblocking(true)
+                .map_err(|_| CallError::Closed)?;
+        }
         match conn.stream.read(&mut chunk) {
             Ok(0) => return Err(CallError::Closed),
             Ok(n) => conn
@@ -249,7 +276,12 @@ fn read_line(conn: &mut Conn, deadline: Instant) -> Result<Vec<u8>, CallError> {
                     io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                 ) =>
             {
-                return Err(CallError::TimedOut);
+                // Without a timeout set, nothing was waited for: the peer has nothing more to send.
+                return Err(if waits {
+                    CallError::TimedOut
+                } else {
+                    CallError::Closed
+                });
             }
             Err(e) if matches!(e.kind(), io::ErrorKind::ConnectionReset) => {
                 return Err(CallError::Closed);
@@ -469,6 +501,81 @@ mod tests {
             }
         });
         assert_eq!(link.call("x", json!({}), soon()), Ok(json!("up")));
+    }
+
+    /// What a server wrote before it closed is still there to read, whatever the platform says when
+    /// a timeout is set on the closed socket (macOS answers `EINVAL`, which this used to take for a
+    /// closed connection and lose the answer: the `busy` line of a refused connection, or any answer
+    /// of a server that closes after it). The server has gone before the read, so this is not a
+    /// race: it failed every time before.
+    #[test]
+    fn an_answer_written_before_the_server_closed_is_still_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("script.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            let mut text = String::new();
+            BufReader::new(stream).read_line(&mut text).unwrap();
+            writeln!(
+                writer,
+                "{}",
+                json!({ "id": null, "err": { "code": "busy", "message": "m" } })
+            )
+            .unwrap();
+        });
+        let stream = UnixStream::connect(&socket).unwrap();
+        (&stream).write_all(b"{}\n").unwrap();
+        // The server has answered and closed before anything is read.
+        server.join().unwrap();
+        let mut conn = Conn {
+            stream,
+            pending: Vec::new(),
+            scanned: 0,
+        };
+        let line = read_line(&mut conn, soon()).unwrap();
+        let answer: Value = serde_json::from_slice(&line).unwrap();
+        assert_eq!(answer["err"]["code"], "busy");
+        // And once it is all read, the end is the end.
+        assert_eq!(read_line(&mut conn, soon()), Err(CallError::Closed));
+    }
+
+    /// The server answers and closes, every time (as a refusal does): each call gets its answer, the
+    /// later ones on a new connection, because the old one was found dead before the request was sent.
+    /// The test waits for each close, so what the client finds is the same every time.
+    #[test]
+    fn a_connection_the_server_closed_is_replaced_for_the_next_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("script.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let (closed, closes) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            while let Ok((stream, _)) = listener.accept() {
+                let mut writer = stream.try_clone().unwrap();
+                let mut text = String::new();
+                let mut reader = BufReader::new(stream);
+                if reader.read_line(&mut text).is_err() {
+                    return;
+                }
+                let Ok(r) = serde_json::from_str::<Value>(&text) else {
+                    return;
+                };
+                let _ = writeln!(writer, "{}", json!({ "id": r["id"], "ok": "again" }));
+                drop(writer);
+                drop(reader);
+                let _ = closed.send(());
+            }
+        });
+        let mut link = Link::new(socket);
+        for n in 0..6 {
+            assert_eq!(
+                link.call("x", json!({}), soon()),
+                Ok(json!("again")),
+                "call {n}"
+            );
+            closes.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
     }
 
     fn foreign(_: &UnixStream) -> io::Result<u32> {

@@ -37,11 +37,12 @@
 //! **Threads.** Nothing polls; an idle socket costs no CPU.
 //! - The accept thread blocks in `accept`. It checks the peer's uid, refuses the connection beyond
 //!   `MAX_CONNECTIONS` with one `busy` line, and starts two threads for each other one.
-//! - The reader blocks in `read`, parses each line and hands the request to the GPUI main thread
-//!   through `forward` (a `futures` channel in the app). Malformed lines are answered from here.
-//!   When it ends it tells the main thread (`Event::Closed`).
-//! - The writer blocks on a `std::sync::mpsc` receiver and writes each response line. It ends
-//!   when every `Responder` of the connection is gone.
+//! - The reader blocks in `read`, parses each line, waits for room (`MAX_IN_FLIGHT`) and hands the
+//!   request to the GPUI main thread through `forward` (a `futures` channel in the app). Malformed
+//!   lines are answered from here. When it ends it tells the main thread (`Event::Closed`).
+//! - The writer blocks on a bounded `std::sync::mpsc` receiver and writes each response line. It ends
+//!   when every `Responder` of the connection is gone, or when a write fails (it then closes the
+//!   connection).
 //! - A connection counts as open until both threads have ended (`Slot`), whatever way they end.
 //! - On the main thread, a task (`app::Browser::serve_script`) runs each request with
 //!   `Engine::execute(cmd, params, Call::script(), …)` through a `Router`: a `Ready` answer goes
@@ -50,12 +51,30 @@
 //!   router, however many other answers land meanwhile; one that landed before `execute` returned
 //!   is the `Ready` answer).
 //!
-//! **Caps.** At most `MAX_CONNECTIONS` open connections; at most `MAX_PARKED` requests waiting for
-//! an answer, counting those whose connection has closed but whose command still runs in the engine
-//! (they cannot be cancelled, and a client must not be able to pile commands up by reconnecting):
-//! such an entry is forgotten when its answer lands, or after `ORPHAN_TTL` (longer than the longest
-//! wait the engine allows). The parked cap is checked before the command runs. Both are O(1) to
-//! check; closing a connection costs O(waiting requests) at most.
+//! **Caps and bounds.** Nothing a client sends or fails to read can make the browser hold more than
+//! these (every one has a test that fails without it):
+//! - at most `MAX_CONNECTIONS` (16) open connections;
+//! - at most `MAX_IN_FLIGHT` (64) requests *in flight* on one connection: forwarded to the main
+//!   thread and not yet answered or dropped (`ConnState`). At that many its reader stops reading until
+//!   one is answered, so the client's own writes wait (backpressure). So the queue from the reader
+//!   threads to the main thread holds at most 16 x 64 = 1,024 requests, each a line of at most
+//!   `MAX_LINE` (1 MiB) bytes (a few hundred bytes in practice), and one connection parks at most 64
+//!   requests. The global cap below can still be filled by one client over several connections: the
+//!   same user, accepted;
+//! - at most `WRITER_QUEUE` (128) answers waiting for one connection's writer, so at most 16 x 128 =
+//!   2,048 lines, each as long as its answer (`page.text` is not capped by the engine). The main
+//!   thread puts an answer there with `try_send` and never waits: when the queue is full the client is
+//!   not reading, and its connection is closed (the writer, the reader and a reader waiting for room
+//!   all end; the router drops what it parked, as for any closed connection). A reader waiting at
+//!   `MAX_IN_FLIGHT` notices a client that has closed when an answer for it is written (or freed): at
+//!   the latest when the engine's longest wait, ten minutes, ends;
+//! - at most `MAX_PARKED` (256) requests waiting for an answer in the router, counting those whose
+//!   connection has closed but whose command still runs in the engine (they cannot be cancelled, and a
+//!   client must not be able to pile commands up by reconnecting): such an entry is forgotten when its
+//!   answer lands, or after `ORPHAN_TTL` (longer than the longest wait the engine allows). The parked
+//!   cap is checked before the command runs. The host holds at most as many claims (`replies`).
+//!
+//! Every cap is an O(1) check; closing a connection costs O(waiting requests) once.
 //!
 //! R4 is the engine's: on a real world it hides private tabs from `Call::script()`. Nothing here
 //! bypasses it.
@@ -66,8 +85,8 @@ use std::net::Shutdown;
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use emblem_engine::{EngineError, Outcome};
@@ -75,7 +94,7 @@ use emblem_primitives::{ErrorCode, ReplyId, World};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::wiring::log;
+use crate::wiring::{AppHost, log};
 
 /// The longest request line, in bytes (the newline not counted). A longer one closes the
 /// connection.
@@ -90,6 +109,18 @@ pub const MAX_CONNECTIONS: usize = 16;
 /// The most requests waiting for an answer at once (see the module docs); the next one is answered
 /// `busy` and not run.
 pub const MAX_PARKED: usize = 256;
+
+/// The most requests one connection may have in flight: forwarded to the main thread and not yet
+/// answered (or dropped). At this many its reader stops reading until one is answered, so the client's
+/// own writes wait: that is the backpressure. Parked requests are in flight, so one connection parks
+/// at most this many (the global `MAX_PARKED` can still be filled by one client over several
+/// connections: the same user, accepted).
+pub const MAX_IN_FLIGHT: usize = 64;
+
+/// The most answers one connection may have waiting for its writer, in lines. The main thread puts an
+/// answer there with `try_send` and never waits: when the queue is full the client is not reading,
+/// and the connection is closed.
+pub const WRITER_QUEUE: usize = 128;
 
 /// How long a request whose connection closed still counts toward `MAX_PARKED` when its answer
 /// never lands: longer than the longest wait the engine allows (`tab.wait`: ten minutes).
@@ -158,25 +189,121 @@ fn busy_requests() -> EngineError {
     )
 }
 
+/// What the threads of one connection and the main thread share: how many of its requests are in
+/// flight, and a way to close it from any of them.
+pub struct ConnState {
+    /// A handle on the socket, to shut it down; `None` in tests that have no socket.
+    stream: Option<UnixStream>,
+    in_flight: Mutex<usize>,
+    /// Told when an in-flight request ends or the connection is closed.
+    freed: Condvar,
+    closed: AtomicBool,
+}
+
+impl ConnState {
+    fn new(stream: UnixStream) -> Arc<ConnState> {
+        Arc::new(ConnState {
+            stream: Some(stream),
+            in_flight: Mutex::new(0),
+            freed: Condvar::new(),
+            closed: AtomicBool::new(false),
+        })
+    }
+
+    /// A state with no socket behind it (tests of the router).
+    #[cfg(test)]
+    pub fn detached() -> Arc<ConnState> {
+        Arc::new(ConnState {
+            stream: None,
+            in_flight: Mutex::new(0),
+            freed: Condvar::new(),
+            closed: AtomicBool::new(false),
+        })
+    }
+
+    /// The reader asks for room for one more request: waits while `MAX_IN_FLIGHT` are in flight,
+    /// `false` once the connection is closed.
+    fn acquire(&self) -> bool {
+        let mut n = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if self.closed.load(Ordering::SeqCst) {
+                return false;
+            }
+            if *n < MAX_IN_FLIGHT {
+                *n = n.saturating_add(1);
+                return true;
+            }
+            n = self.freed.wait(n).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// One request is no longer in flight.
+    fn release(&self) {
+        {
+            let mut n = self
+                .in_flight
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            *n = n.saturating_sub(1);
+        }
+        self.freed.notify_all();
+    }
+
+    /// Closes the connection: its socket is shut down (the reader and the writer wake with an end or
+    /// an error) and a reader waiting for room is woken. Never waits, so the main thread may call it.
+    /// Says whether this call closed it (not an earlier one).
+    pub fn close(&self) -> bool {
+        let first = !self.closed.swap(true, Ordering::SeqCst);
+        if let Some(stream) = &self.stream {
+            close(stream);
+        }
+        // Taking the lock once makes a reader that is about to wait see `closed` or be woken.
+        drop(
+            self.in_flight
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        self.freed.notify_all();
+        first
+    }
+
+    /// How many requests of the connection are in flight.
+    #[cfg(test)]
+    pub fn in_flight(&self) -> usize {
+        *self
+            .in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 /// Where the answer of one request goes: the writer of its connection. A request is answered
 /// once; one that is dropped unanswered (the browser went away with it parked) is answered
-/// `internal`, so the client does not wait for ever.
+/// `internal`, so the client does not wait for ever. While it exists it is one of the connection's
+/// requests in flight (`ConnState`).
 pub struct Responder {
     id: u64,
-    to: mpsc::Sender<String>,
+    to: mpsc::SyncSender<String>,
+    conn: Arc<ConnState>,
     answered: bool,
 }
 
 impl Responder {
-    pub fn new(id: u64, to: mpsc::Sender<String>) -> Responder {
+    pub fn new(id: u64, to: mpsc::SyncSender<String>, conn: Arc<ConnState>) -> Responder {
         Responder {
             id,
             to,
+            conn,
             answered: false,
         }
     }
 
-    /// Sends the answer. A connection that has closed meanwhile drops it.
+    /// Sends the answer. A connection that has closed meanwhile drops it; one whose writer queue is
+    /// full (the client is not reading) is closed, and the answer dropped: the main thread never
+    /// waits.
     pub fn answer(mut self, result: Result<Value, EngineError>) {
         self.send(&result);
     }
@@ -189,8 +316,18 @@ impl Responder {
 
     fn send(&mut self, result: &Result<Value, EngineError>) {
         self.answered = true;
-        // Err only once the writer is gone (the client closed): nobody to tell.
-        let _gone = self.to.send(response_line(Some(self.id), result));
+        match self.to.try_send(response_line(Some(self.id), result)) {
+            Ok(()) => {}
+            // Only once the writer is gone (the client closed): nobody to tell.
+            Err(mpsc::TrySendError::Disconnected(_)) => {}
+            Err(mpsc::TrySendError::Full(_)) => {
+                if self.conn.close() {
+                    log(&format!(
+                        "script socket: a client is not reading its answers ({WRITER_QUEUE} wait); closing its connection"
+                    ));
+                }
+            }
+        }
     }
 }
 
@@ -202,6 +339,7 @@ impl Drop for Responder {
                 "the browser dropped the request without an answer",
             )));
         }
+        self.conn.release();
     }
 }
 
@@ -235,6 +373,28 @@ pub trait Target {
     /// router, `replies::Replies::claim_outcome`). An answer that has landed already is returned
     /// as `Ready` (or an error) instead.
     fn execute(&mut self, cmd: &str, params: Value) -> Result<Outcome<Value>, EngineError>;
+}
+
+/// What the app's browser gives the router (`app::ScriptRun`), apart from the window: run a command as
+/// a script, and hold the host where answers land. The router's target over it is `Hosted`, which is
+/// the app's glue and is tested without a window.
+pub trait Runs {
+    /// `Engine::execute(cmd, params, Call::script(), …)` (and what the browser settles after it).
+    fn run(&mut self, cmd: &str, params: Value) -> Result<Outcome<Value>, EngineError>;
+    /// The host the engine's answers land in.
+    fn host(&mut self) -> &mut AppHost;
+}
+
+/// The router's `Target` over anything that `Runs`: the command runs, then a `Pending` id is claimed in
+/// the host for the router (its answer comes to the router's inbox, never the ring), or is already the
+/// answer if it landed before `run` returned (`AppHost::claim_outcome`).
+pub struct Hosted<R>(pub R);
+
+impl<R: Runs> Target for Hosted<R> {
+    fn execute(&mut self, cmd: &str, params: Value) -> Result<Outcome<Value>, EngineError> {
+        let out = self.0.run(cmd, params);
+        self.0.host().claim_outcome(out)
+    }
 }
 
 /// A request waiting for its answer.
@@ -555,13 +715,22 @@ fn admit(
             return;
         }
     };
-    let (to_writer, lines) = mpsc::channel::<String>();
+    let state = match stream.try_clone() {
+        Ok(handle) => ConnState::new(handle),
+        Err(e) => {
+            log(&format!("script socket: {e}"));
+            close(&stream);
+            return;
+        }
+    };
+    let (to_writer, lines) = mpsc::sync_channel::<String>(WRITER_QUEUE);
     let writer_slot = Arc::clone(&slot);
+    let writer_state = Arc::clone(&state);
     let spawned = std::thread::Builder::new()
         .name("emblem-script-write".to_owned())
         .spawn(move || {
             let _slot = writer_slot;
-            write_loop(writer, &lines);
+            write_loop(writer, &lines, &writer_state);
         })
         .and_then(|_| {
             let forward = Arc::clone(forward);
@@ -570,7 +739,7 @@ fn admit(
                 .name("emblem-script-read".to_owned())
                 .spawn(move || {
                     let _slot = reader_slot;
-                    read_loop(stream, conn, &to_writer, &forward);
+                    read_loop(stream, conn, &to_writer, &forward, &state);
                 })
         });
     if let Err(e) = spawned {
@@ -594,11 +763,13 @@ fn close(stream: &UnixStream) {
     let _closed = stream.shutdown(Shutdown::Both);
 }
 
-/// Writes each response line until every sender is gone or the peer has closed.
-fn write_loop(mut stream: UnixStream, lines: &mpsc::Receiver<String>) {
+/// Writes each response line until every sender is gone or the peer has closed. A write that fails
+/// closes the connection (so a reader waiting for room wakes and ends).
+fn write_loop(mut stream: UnixStream, lines: &mpsc::Receiver<String>, state: &ConnState) {
     for mut line in lines {
         line.push('\n');
         if stream.write_all(line.as_bytes()).is_err() {
+            state.close();
             return;
         }
     }
@@ -652,8 +823,9 @@ impl Drop for Closing {
 fn read_loop(
     stream: UnixStream,
     conn: ConnId,
-    to_writer: &mpsc::Sender<String>,
+    to_writer: &mpsc::SyncSender<String>,
     forward: &Forward,
+    state: &Arc<ConnState>,
 ) {
     let _closing = Closing {
         conn,
@@ -684,7 +856,12 @@ fn read_loop(
         }
         match parse_line(&line) {
             Ok(Wire { id, cmd, params }) => {
-                let reply = Responder::new(id, to_writer.clone());
+                // Room for one more request in flight, or wait for it (nothing more is read
+                // meanwhile: the client's writes wait too). Closed while waiting: end.
+                if !state.acquire() {
+                    return;
+                }
+                let reply = Responder::new(id, to_writer.clone(), Arc::clone(state));
                 if !forward(Event::Request(Request {
                     conn,
                     cmd,
@@ -708,7 +885,6 @@ mod tests {
     use super::*;
     use std::sync::Arc as StdArc;
     use std::sync::Mutex;
-    use std::sync::atomic::AtomicBool;
 
     use emblem_domain::{BrowserState, SessionDoc, TabOrigin};
     use emblem_engine::{Call, Engine, Host, Registry, WebEngine, cmds};
@@ -781,12 +957,12 @@ mod tests {
     }
 
     fn request_on(conn: ConnId, id: u64, cmd: &str) -> (Request, mpsc::Receiver<String>) {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(WRITER_QUEUE);
         let req = Request {
             conn,
             cmd: cmd.to_owned(),
             params: json!({ "n": id }),
-            reply: Responder::new(id, tx),
+            reply: Responder::new(id, tx, ConnState::detached()),
         };
         (req, rx)
     }
@@ -1397,11 +1573,33 @@ mod tests {
         s.until("oversized line", |s| s.live() == 0);
         sent.join().unwrap();
         drop(c);
+        // A client that sends and never reads: its answers fill the writer's queue and the
+        // connection is closed, and its place given back.
+        let stream = UnixStream::connect(&s.path).unwrap();
+        let mut writer = stream.try_clone().unwrap();
+        let flood = std::thread::spawn(move || {
+            let padding = "y".repeat(2_000);
+            for id in 0..20_000_u64 {
+                let line = format!("{{\"id\":{id},\"cmd\":\"echo\",\"params\":\"{padding}\"}}\n");
+                if writer.write_all(line.as_bytes()).is_err() {
+                    break;
+                }
+            }
+        });
+        s.until("a client that never reads is closed", |s| {
+            s.live() == 0 && s.forwarded.load(Ordering::SeqCst) > 100
+        });
+        flood.join().unwrap();
+        drop(stream);
         // A browser that is gone: the reader closes the connection when it cannot forward.
         s.gone.store(true, Ordering::SeqCst);
         let mut c = Client::connect(&s.path);
         c.send(r#"{"id":1,"cmd":"echo","params":1}"#);
-        assert_eq!(c.recv(), None);
+        // The request is dropped unanswered, which tells the client `internal` if its writer gets the
+        // line out before the connection is shut down; either way the connection ends.
+        while let Some(line) = c.recv() {
+            assert_eq!(line["err"]["code"], "internal", "{line}");
+        }
         s.until("a browser that is gone", |s| s.live() == 0);
         // A connection refused for its uid takes no place (see `peer_uid_mismatch_rejected`), and
         // neither does one refused as `busy` (see `connection_cap_busy`).
@@ -1452,6 +1650,243 @@ mod tests {
             .unwrap();
         assert_eq!(other.recv(), Some(json!({ "id": 1, "ok": "mine" })));
         assert_eq!(s.outstanding(), 0);
+    }
+
+    /// A request is in flight from when its reader takes it until it is answered, abandoned or
+    /// dropped; each of those gives the place back exactly once.
+    #[test]
+    fn a_responder_gives_its_place_back_once_however_it_ends() {
+        let state = ConnState::detached();
+        let (tx, rx) = mpsc::sync_channel(WRITER_QUEUE);
+        let mut responders = Vec::new();
+        for id in 0..4 {
+            assert!(state.acquire());
+            responders.push(Responder::new(id, tx.clone(), Arc::clone(&state)));
+        }
+        assert_eq!(state.in_flight(), 4);
+        let mut it = responders.into_iter();
+        it.next().unwrap().answer(Ok(json!(0)));
+        assert_eq!(state.in_flight(), 3);
+        it.next().unwrap().abandon();
+        assert_eq!(state.in_flight(), 2);
+        // Dropped unanswered: the client is told `internal`, and the place is given back.
+        drop(it.next().unwrap());
+        assert_eq!(state.in_flight(), 1);
+        let lines: Vec<String> = rx.try_iter().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[1].contains("internal"), "{}", lines[1]);
+        drop(it.next());
+        assert_eq!(state.in_flight(), 0);
+    }
+
+    /// A reader waiting for room is woken by `close` (a failed write, a full writer queue): it asks again
+    /// and is told the connection is closed. Nothing else wakes it here (no request ends), so without
+    /// the wake it waits for ever.
+    #[test]
+    fn a_reader_waiting_for_room_wakes_when_the_connection_is_closed() {
+        let state = ConnState::detached();
+        for _ in 0..MAX_IN_FLIGHT {
+            assert!(state.acquire());
+        }
+        let (told, hears) = mpsc::channel();
+        let waiting = Arc::clone(&state);
+        std::thread::spawn(move || {
+            let _ = told.send(waiting.acquire());
+        });
+        // It is waiting: nothing comes while the connection is open.
+        assert!(hears.recv_timeout(Duration::from_millis(200)).is_err());
+        assert!(state.close());
+        assert_eq!(hears.recv_timeout(Duration::from_secs(5)), Ok(false));
+        // And one that waits and then gets room (an answer) is told yes.
+        let state = ConnState::detached();
+        for _ in 0..MAX_IN_FLIGHT {
+            assert!(state.acquire());
+        }
+        let (told, hears) = mpsc::channel();
+        let waiting = Arc::clone(&state);
+        std::thread::spawn(move || {
+            let _ = told.send(waiting.acquire());
+        });
+        assert!(hears.recv_timeout(Duration::from_millis(200)).is_err());
+        state.release();
+        assert_eq!(hears.recv_timeout(Duration::from_secs(5)), Ok(true));
+    }
+
+    /// The main thread never waits for a client: an answer for a connection whose writer queue is full
+    /// closes the connection (and drops the answer) at once; a reader that asks for room after that
+    /// is told the connection is closed.
+    #[test]
+    fn a_full_writer_queue_closes_the_connection_and_never_blocks() {
+        let state = ConnState::detached();
+        let (tx, rx) = mpsc::sync_channel(2);
+        let responders: Vec<Responder> = (0..5_u64)
+            .map(|id| {
+                assert!(state.acquire());
+                Responder::new(id, tx.clone(), Arc::clone(&state))
+            })
+            .collect();
+        // The answers are given on a thread, so a send that waits for room makes this test fail (after
+        // five seconds) instead of hanging it.
+        let (done, finished) = mpsc::channel();
+        std::thread::spawn(move || {
+            for (id, responder) in responders.into_iter().enumerate() {
+                responder.answer(Ok(json!(id)));
+            }
+            let _ = done.send(());
+        });
+        assert!(
+            finished.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "an answer waited for a full writer queue"
+        );
+        // Two lines fit; the third found the queue full and closed the connection.
+        assert_eq!(rx.try_iter().count(), 2);
+        assert!(!state.acquire());
+        assert!(!state.close(), "already closed");
+        // A queue whose receiver is gone (the client closed) is not an error to close over.
+        let state = ConnState::detached();
+        let (tx, rx) = mpsc::sync_channel(2);
+        drop(rx);
+        assert!(state.acquire());
+        Responder::new(1, tx, Arc::clone(&state)).answer(Ok(json!(1)));
+        assert!(state.acquire());
+    }
+
+    /// A client that writes `later` requests `from` to `to` (each waits for an answer) without reading:
+    /// its socket, to read answers on, and the thread that writes. The thread ends when everything is
+    /// written or the socket is closed; it can wait for ever while the server does not read (that is
+    /// the backpressure), so a test closes the socket before it joins.
+    fn send_laters(path: &Path, from: u64, to: u64) -> (UnixStream, std::thread::JoinHandle<()>) {
+        let stream = UnixStream::connect(path).unwrap();
+        let mut writer = stream.try_clone().unwrap();
+        // A write that waits for ever would hang a test that went wrong.
+        writer
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let sender = std::thread::spawn(move || {
+            for id in from..=to {
+                let line = format!("{{\"id\":{id},\"cmd\":\"later\",\"params\":{{}}}}\n");
+                if writer.write_all(line.as_bytes()).is_err() {
+                    break;
+                }
+            }
+        });
+        (stream, sender)
+    }
+
+    /// The reader of a connection stops reading at `MAX_IN_FLIGHT` requests that are not answered
+    /// (the client's writes then wait: backpressure), stays there, and goes on as answers are written.
+    #[test]
+    fn the_reader_stops_at_the_in_flight_cap_and_goes_on_when_answers_come() {
+        let s = served(peer_uid);
+        let (stream, sender) = send_laters(&s.path, 1, 100);
+        let cap = MAX_IN_FLIGHT;
+        s.until("the cap is reached", |s| s.parked() == cap);
+        // It stays there: the other 36 lines are not read, whatever the wait.
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(s.parked(), cap);
+        assert_eq!(s.forwarded.load(Ordering::SeqCst), cap);
+        // Ten answers are written (the client reads them): ten more requests are read.
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut client = BufReader::new(stream.try_clone().unwrap());
+        for id in 1..=10_u64 {
+            s.inbox
+                .send(Heard::Deliver(ReplyId(id), Ok(json!(id))))
+                .unwrap();
+            let mut text = String::new();
+            client.read_line(&mut text).unwrap();
+            let got: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(got, json!({ "id": id, "ok": id }));
+        }
+        s.until("the reader went on", |s| {
+            s.forwarded.load(Ordering::SeqCst) == cap + 10
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(s.forwarded.load(Ordering::SeqCst), cap + 10);
+        assert_eq!(s.parked(), cap);
+        // Closed for real (shut down: the writer thread holds a copy of the socket), so it can end.
+        stream.shutdown(Shutdown::Both).unwrap();
+        sender.join().unwrap();
+    }
+
+    /// A reader that waits at the cap ends when its client has gone: the next answer that is written
+    /// finds the connection dead (or just frees a place and lets the reader see the end), the router
+    /// is told, and the connection's place is given back.
+    #[test]
+    fn a_reader_waiting_at_the_cap_ends_when_its_client_closes() {
+        let s = served(peer_uid);
+        let (stream, sender) = send_laters(&s.path, 1, 100);
+        s.until("the cap is reached", |s| s.parked() == MAX_IN_FLIGHT);
+        // The client goes: its lines are all written (they fit in the socket's buffers), so the writer
+        // thread has ended, and dropping the socket closes it for real.
+        sender.join().unwrap();
+        drop(stream);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(
+            s.live(),
+            1,
+            "the connection stays until something wakes its reader"
+        );
+        // An answer for the connection: written to nobody, it closes the connection and wakes the
+        // reader, which ends; the router drops what the connection had parked.
+        s.inbox
+            .send(Heard::Deliver(ReplyId(1), Ok(json!(1))))
+            .unwrap();
+        s.until("the connection ended", |s| s.live() == 0);
+        s.until("the router was told", |s| s.parked() == 0);
+        // Their commands still count (orphans) until their answers land: the 63 that were left, and
+        // one more if the reader read a line before it saw the connection closed.
+        assert!(
+            (MAX_IN_FLIGHT - 1..=MAX_IN_FLIGHT).contains(&s.outstanding()),
+            "{}",
+            s.outstanding()
+        );
+    }
+
+    /// A client that sends requests and never reads (the reviewer's flood: 50,000 requests of about
+    /// 2 KB, 100 MB) cannot make the browser hold them or their answers: what it has in flight is at
+    /// most `MAX_IN_FLIGHT`, the answers waiting to be written at most `WRITER_QUEUE` lines, and when
+    /// that queue is full the connection is closed (the main thread never waits for a client). So the
+    /// main thread runs a few hundred of them, not 50,000, and everyone else is answered meanwhile.
+    #[test]
+    fn a_client_that_never_reads_is_closed_and_the_queues_stay_bounded() {
+        let s = served(peer_uid);
+        let mut other = Client::connect(&s.path);
+        other.send(r#"{"id":1,"cmd":"echo","params":"first"}"#);
+        assert_eq!(other.recv(), Some(json!({ "id": 1, "ok": "first" })));
+        let seen = s.forwarded.load(Ordering::SeqCst);
+        let stream = UnixStream::connect(&s.path).unwrap();
+        let mut writer = stream.try_clone().unwrap();
+        let flood = std::thread::spawn(move || {
+            let padding = "x".repeat(2_000);
+            for id in 0..50_000_u64 {
+                let line = format!("{{\"id\":{id},\"cmd\":\"echo\",\"params\":\"{padding}\"}}\n");
+                if writer.write_all(line.as_bytes()).is_err() {
+                    break;
+                }
+            }
+        });
+        // Meanwhile another client is answered, whatever the flood does to the main thread.
+        for id in 2..20_u64 {
+            other.send(&format!(r#"{{"id":{id},"cmd":"echo","params":{id}}}"#));
+            assert_eq!(other.recv(), Some(json!({ "id": id, "ok": id })));
+        }
+        s.until("the flood's connection is closed", |s| s.live() == 1);
+        flood.join().unwrap();
+        let ran = s.forwarded.load(Ordering::SeqCst) - seen - 18;
+        // Bounded by what fits: the writer's queue, what is in flight, and the socket's own buffers.
+        let bound = WRITER_QUEUE + MAX_IN_FLIGHT + 200;
+        assert!(
+            ran <= bound,
+            "the main thread ran {ran} of the flood's requests; bound {bound}"
+        );
+        // (Not asserted: how much the client managed to write. After the server shuts a socket down its
+        // peer's writes may be thrown away without an error until the last copy of it is closed, so a
+        // client can "send" everything; what bounds the browser is what it ran.)
+        drop(stream);
+        drop(other);
+        s.until("everything is given back", |s| s.live() == 0);
     }
 
     fn forward_nowhere() -> Forward {
@@ -1587,6 +2022,122 @@ mod tests {
         );
     }
 
+    /// The app's glue, without a window: `Hosted` (what `app::ScriptRun` is the browser's half of) over
+    /// a real engine, a real `AppHost` and the router. A script command that waits (`page.text`) is
+    /// parked, its answer lands in the host when the page answers, and the router answers the client
+    /// from its inbox. Without the claim in `Hosted::execute` the answer goes to the ring and the client
+    /// waits for ever.
+    struct EngineRuns {
+        engine: Engine,
+        web: FakeWeb,
+        host: crate::wiring::AppHost,
+        _profile: tempfile::TempDir,
+    }
+
+    impl Runs for EngineRuns {
+        fn run(&mut self, cmd: &str, params: Value) -> Result<Outcome<Value>, EngineError> {
+            let web: &mut dyn WebEngine = &mut self.web;
+            let host: &mut dyn Host = &mut self.host;
+            self.engine.execute(cmd, params, Call::script(), web, host)
+        }
+
+        fn host(&mut self) -> &mut crate::wiring::AppHost {
+            &mut self.host
+        }
+    }
+
+    #[test]
+    fn the_apps_glue_claims_a_pending_script_command_and_its_answer_reaches_the_client() {
+        use emblem_engine::{Effect, WebEvent};
+        let profile = tempfile::tempdir().unwrap();
+        let store = emblem_store::Store::open(profile.path()).unwrap();
+        let mut host = crate::wiring::AppHost::new(
+            crate::wiring::spawn_writer(store),
+            None,
+            std::collections::BTreeSet::new(),
+        );
+        let (sink, mut inbox) = futures::channel::mpsc::unbounded();
+        host.deliver_claimed_replies(sink);
+        let state = BrowserState {
+            world_is_test: true,
+            ..BrowserState::default()
+        };
+        let engine = Engine::new(
+            Registry::build(cmds::all()).unwrap(),
+            state,
+            StdArc::new(FakeClock::new(1_000)),
+        );
+        let mut target = Hosted(EngineRuns {
+            engine,
+            web: FakeWeb::new(),
+            host,
+            _profile: profile,
+        });
+        let mut router = Router::default();
+        // A bench tab, answered at once.
+        let (req, rx) = request(1, "tab.new");
+        let Request { conn, reply, .. } = req;
+        router.handle(
+            Request {
+                conn,
+                cmd: "tab.new".to_owned(),
+                params: json!({ "url": "https://page.example/" }),
+                reply,
+            },
+            &mut target,
+        );
+        let tab = line(&rx)["ok"]["id"].as_u64().unwrap();
+        // Its text: pending, so parked, and claimed in the host.
+        let (req, rx) = request(2, "page.text");
+        let Request { conn, reply, .. } = req;
+        router.handle(
+            Request {
+                conn,
+                cmd: "page.text".to_owned(),
+                params: json!({ "id": tab }),
+                reply,
+            },
+            &mut target,
+        );
+        assert_eq!(router.parked(), 1);
+        assert_eq!(target.0.host.replies.claimed(), 1);
+        assert!(rx.try_recv().is_err());
+        // The page answers: the engine resolves the reply into the host, which sends it to the inbox.
+        let reply = target
+            .0
+            .web
+            .applied
+            .iter()
+            .find_map(|e| match e {
+                Effect::Eval { reply, .. } => Some(*reply),
+                _ => None,
+            })
+            .unwrap();
+        {
+            let EngineRuns {
+                engine, web, host, ..
+            } = &mut target.0;
+            engine
+                .on_web_event(
+                    WebEvent::EvalResult {
+                        reply,
+                        value: Ok("the page text".to_owned()),
+                    },
+                    web,
+                    host,
+                )
+                .unwrap();
+        }
+        let (id, answer) = inbox
+            .try_recv()
+            .expect("the answer was not delivered to the router");
+        router.deliver(id, answer);
+        assert_eq!(line(&rx), json!({ "id": 2, "ok": "the page text" }));
+        assert_eq!(router.parked(), 0);
+        assert_eq!(target.0.host.replies.claimed(), 0);
+        assert_eq!(target.0.host.replies.unclaimed(), 0);
+    }
+
     // ---- bench tabs, at the engine ----------------------------------------------------------
 
     /// The router over a real engine with the fakes of `emblem-testkit`.
@@ -1634,13 +2185,13 @@ mod tests {
         assert!(matches!(mine, Outcome::Ready(_)));
         // A tab of the script's, through the socket's router.
         let mut router = Router::default();
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(WRITER_QUEUE);
         router.handle(
             Request {
                 conn: CONN,
                 cmd: "tab.new".to_owned(),
                 params: json!({ "url": "https://bench.example/" }),
-                reply: Responder::new(1, tx),
+                reply: Responder::new(1, tx, ConnState::detached()),
             },
             &mut t,
         );

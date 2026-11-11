@@ -14,6 +14,7 @@
 //! spelling of a name reaches it. The real world's own script socket (`script_socket` on) is out of
 //! reach of this server too: it never builds that path.
 
+use std::ffi::OsString;
 use std::fmt;
 
 use emblem_primitives::{World, WorldError};
@@ -38,6 +39,8 @@ pub enum Refusal {
     Dev,
     BadName(WorldError),
     Unknown(String),
+    /// An argument whose bytes are not UTF-8.
+    NotUtf8,
 }
 
 impl fmt::Display for Refusal {
@@ -53,6 +56,7 @@ impl fmt::Display for Refusal {
             ),
             Refusal::BadName(e) => write!(f, "--world: {e}"),
             Refusal::Unknown(arg) => write!(f, "unknown argument {arg}"),
+            Refusal::NotUtf8 => f.write_str("an argument is not UTF-8: a world name is a-z, 0-9 and -"),
         }
     }
 }
@@ -63,13 +67,17 @@ pub const USAGE: &str = "usage: emblem-mcp --world NAME
 An MCP server (JSON-RPC 2.0 over stdio) that lets an agent drive a running test world of Emblem
 (`emblem --world NAME`) through its script socket. It refuses the real profile and `dev`.";
 
-/// Reads the arguments after the program name.
-pub fn choose(args: &[String]) -> Result<Choice, Refusal> {
+/// Reads the arguments after the program name, as the system gave them (any bytes: `args_os`).
+pub fn choose(args: &[OsString]) -> Result<Choice, Refusal> {
     let mut name: Option<&str> = None;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
+        let arg = arg.to_str().ok_or(Refusal::NotUtf8)?;
         let given = if arg == "--world" {
-            Some(it.next().map_or("", String::as_str))
+            match it.next() {
+                Some(value) => Some(value.to_str().ok_or(Refusal::NotUtf8)?),
+                None => Some(""),
+            }
         } else {
             arg.strip_prefix("--world=")
         };
@@ -99,8 +107,8 @@ pub fn choose(args: &[String]) -> Result<Choice, Refusal> {
 mod tests {
     use super::*;
 
-    fn args(line: &[&str]) -> Vec<String> {
-        line.iter().map(|s| (*s).to_owned()).collect()
+    fn args(line: &[&str]) -> Vec<OsString> {
+        line.iter().map(OsString::from).collect()
     }
 
     /// The plan's `mcp_refuses_real_world`: every spelling that is not a test world made for the
@@ -108,7 +116,7 @@ mod tests {
     #[test]
     fn mcp_refuses_real_world() {
         let long = "a".repeat(33);
-        let refused: Vec<(Vec<String>, &str)> = vec![
+        let refused: Vec<(Vec<OsString>, &str)> = vec![
             // No world, or none that is a name.
             (args(&[]), "required"),
             (args(&["--world"]), "at least 1"),
@@ -184,5 +192,32 @@ mod tests {
             Ok(Choice::Drive("t1".to_owned(), World::parse("t1").unwrap()))
         );
         assert_eq!(choose(&args(&["--help"])), Ok(Choice::Help));
+    }
+
+    /// An argument that is not UTF-8 (the system allows any bytes in one) is refused like any other
+    /// bad name, in one line, where `std::env::args()` would have panicked.
+    #[test]
+    fn a_non_utf8_argument_is_refused_not_a_panic() {
+        use std::os::unix::ffi::OsStringExt as _;
+        for line in [
+            vec![
+                OsString::from("--world"),
+                OsString::from_vec(b"t\xff".to_vec()),
+            ],
+            vec![OsString::from_vec(b"--world=t\xfe".to_vec())],
+            vec![
+                OsString::from("--world"),
+                OsString::from("t1"),
+                OsString::from_vec(vec![0xc0, 0x80]),
+            ],
+            vec![OsString::from_vec(vec![0xff])],
+        ] {
+            let Err(refusal) = choose(&line) else {
+                panic!("{line:?} was accepted");
+            };
+            let said = refusal.to_string();
+            assert!(said.contains("not UTF-8"), "{said}");
+            assert!(!said.contains('\n') && said.len() < 120, "{said:?}");
+        }
     }
 }

@@ -13,9 +13,6 @@ workspace = true
 [dependencies]
 emblem-primitives.workspace = true
 emblem-store.workspace = true
-# `user_temp_dir`: where the socket is when it is not in the profile folder (the same rule the
-# app binds it with).
-emblem-sys-mac.workspace = true
 serde_json.workspace = true
 # The server's uid (`getpeereid`), without `unsafe`: a socket planted by another user is refused.
 nix.workspace = true

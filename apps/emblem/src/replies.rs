@@ -10,7 +10,8 @@
 //!   (`claim_outcome`, right after `execute` returned `Pending(id)`), and from then on the answer
 //!   goes straight to the router's inbox (`sink`) when it lands, never into the ring. So no number
 //!   of other answers landing in between can push it out. At most `script::MAX_PARKED` ids are
-//!   claimed at a time (the router refuses more before it runs the command).
+//!   claimed at a time (the router refuses more before it runs the command), and `MAX_CLAIMS` (the
+//!   same number) is held here whatever happens.
 //!
 //! An answer can land before `execute` has returned its id (a page that answers at once, a timer
 //! of 0 ms): it is in the ring when the claim is made, and the claim takes it out and gives it
@@ -18,7 +19,7 @@
 //! more than `MAX_REPLIES` other unclaimed answers landed during that one synchronous call, which
 //! needs as many window requests waiting at once as that (the window holds a handful).
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 
 use emblem_engine::{EngineError, Outcome};
 use emblem_primitives::ReplyId;
@@ -27,6 +28,11 @@ use serde_json::Value;
 
 /// The most unclaimed answers kept; the oldest goes first.
 pub const MAX_REPLIES: usize = 256;
+
+/// The most ids the router may have claimed at once: the router's own cap on waiting requests
+/// (`script::MAX_PARKED`), so it never bites while every `Pending` is answered. If one never is (a bug
+/// in the engine), the oldest claim is let go beyond this, so claims cannot pile up.
+pub const MAX_CLAIMS: usize = 256;
 
 /// An answer on its way: what a `Pending` command ends with.
 pub type Answer = Result<Value, EngineError>;
@@ -38,8 +44,8 @@ pub type Sink = UnboundedSender<(ReplyId, Answer)>;
 pub struct Replies {
     /// The answers nobody has claimed, oldest first, at most `MAX_REPLIES`.
     ring: VecDeque<(ReplyId, Answer)>,
-    /// The ids the router waits for: their answers go to `sink`.
-    claims: HashSet<ReplyId>,
+    /// The ids the router waits for, oldest first, at most `MAX_CLAIMS`: their answers go to `sink`.
+    claims: VecDeque<ReplyId>,
     sink: Option<Sink>,
 }
 
@@ -52,7 +58,8 @@ impl Replies {
     /// An answer landed. A claimed id's goes to the sink (once: the claim is over); any other
     /// waits in the ring.
     pub fn land(&mut self, id: ReplyId, answer: Answer) {
-        if self.claims.remove(&id) {
+        if let Some(at) = self.claims.iter().position(|c| *c == id) {
+            self.claims.remove(at);
             if let Some(sink) = &self.sink {
                 // Err only once the router's task is gone, at shutdown: nobody to tell.
                 let _gone = sink.unbounded_send((id, answer));
@@ -86,7 +93,10 @@ impl Replies {
             Some(answer) => answer.map(Outcome::Ready),
             None => {
                 if self.sink.is_some() {
-                    self.claims.insert(id);
+                    if self.claims.len() >= MAX_CLAIMS {
+                        self.claims.pop_front();
+                    }
+                    self.claims.push_back(id);
                 }
                 Ok(Outcome::Pending(id))
             }
@@ -226,6 +236,31 @@ mod tests {
             rx.try_recv().ok(),
             Some((ReplyId(1), Ok(Value::from("script"))))
         );
+    }
+
+    /// A claim whose answer never comes (a bug in the engine) must not stay for ever: at most
+    /// `MAX_CLAIMS` are held, and the oldest is let go beyond that (its answer, if it ever came, would
+    /// be an unclaimed one in the ring).
+    #[test]
+    fn claims_are_bounded_and_the_oldest_is_let_go() {
+        let (mut replies, mut rx) = with_sink();
+        let total = u64::try_from(MAX_CLAIMS).unwrap() + 44;
+        for id in 1..=total {
+            let out = replies.claim_outcome(Ok(Outcome::Pending(ReplyId(id))));
+            assert!(matches!(out, Ok(Outcome::Pending(_))));
+        }
+        assert_eq!(replies.claimed(), MAX_CLAIMS);
+        // The 44 oldest are not claimed any more: their answers wait in the ring; the newest still go
+        // to the router.
+        replies.land(ReplyId(1), Ok(Value::from("old")));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(replies.unclaimed(), 1);
+        replies.land(ReplyId(total), Ok(Value::from("new")));
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some((ReplyId(total), Ok(Value::from("new"))))
+        );
+        assert_eq!(replies.claimed(), MAX_CLAIMS - 1);
     }
 
     #[test]

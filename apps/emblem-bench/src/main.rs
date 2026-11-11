@@ -226,21 +226,21 @@ struct Paths {
 }
 
 /// The socket of `world` the way the app binds it (`emblem_store::client_socket_path`): in the
-/// profile folder, or in the per-user temporary folder (`$TMPDIR`, else what the system names)
-/// when the profile path is too long.
+/// profile folder, or in the folder `$TMPDIR` names when the profile path is too long for a socket
+/// (with no `$TMPDIR` it says what to set: this CLI does not link the window stack to ask the system).
 fn paths(world: &World) -> Result<Paths, Fail> {
     let home = std::env::var_os("HOME")
         .filter(|h| !h.is_empty())
         .map(PathBuf::from)
         .ok_or_else(|| Fail::Unreachable("HOME is not set".to_owned()))?;
-    let profile = emblem_store::profile_dir(&home, world);
-    let socket = emblem_store::client_socket_path(
-        &profile,
-        world,
-        std::env::var_os("TMPDIR").as_deref(),
-        emblem_sys_mac::user_temp_dir,
-    )
-    .map_err(|why| Fail::Unreachable(format!("{}: {why}", profile.display())))?;
+    paths_in(&home, std::env::var_os("TMPDIR").as_deref(), world)
+}
+
+/// `paths` for the given `HOME` and `TMPDIR`.
+fn paths_in(home: &Path, tmpdir: Option<&std::ffi::OsStr>, world: &World) -> Result<Paths, Fail> {
+    let profile = emblem_store::profile_dir(home, world);
+    let socket =
+        emblem_store::client_socket_path(&profile, world, tmpdir).map_err(Fail::Unreachable)?;
     Ok(Paths { profile, socket })
 }
 
@@ -719,6 +719,33 @@ mod tests {
         conn.stream.write_all(b"{}\n").unwrap();
         drop(conn);
         assert!(bytes.recv_timeout(Duration::from_secs(5)).unwrap() > 0);
+    }
+
+    /// The rare case: the profile path is too long for a socket (so the app put it in its per-user
+    /// temporary folder) and this process has no `$TMPDIR`. The CLI says what to set and sends nothing
+    /// (it never connects); with `$TMPDIR` it looks there.
+    #[test]
+    fn no_tmpdir_and_a_long_profile_path_says_what_to_set() {
+        let t1 = World::parse("t1").unwrap();
+        let long_home = PathBuf::from(format!("/Users/{}", "h".repeat(90)));
+        let fail = paths_in(&long_home, None, &t1).err().unwrap();
+        let Fail::Unreachable(why) = &fail else {
+            panic!("{fail:?}");
+        };
+        assert!(
+            why.contains("set TMPDIR to the folder Emblem uses"),
+            "{why}"
+        );
+        assert_eq!(fail.code(), 2);
+        let tmp = std::ffi::OsStr::new("/var/folders/ab/cd/T/");
+        let found = paths_in(&long_home, Some(tmp), &t1).ok().unwrap();
+        assert_eq!(
+            found.socket,
+            PathBuf::from("/var/folders/ab/cd/T/emblem-t1.sock")
+        );
+        // A usual home needs no `$TMPDIR`.
+        let usual = paths_in(Path::new("/Users/me"), None, &t1).ok().unwrap();
+        assert!(usual.socket.ends_with("Emblem (t1)/script.sock"));
     }
 
     #[test]

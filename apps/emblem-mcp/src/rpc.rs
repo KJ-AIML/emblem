@@ -5,7 +5,8 @@
 //! bounded, nothing is trusted to have a shape, and nothing here can panic.
 //!
 //! - A line over `MAX_LINE` bytes is refused (`-32600`, `id` null) and skipped to its newline
-//!   without being kept.
+//!   without being kept: at most `MAX_LINE + 1` bytes are put in the buffer the caller owns, whatever
+//!   the line's size (tested on a line of 64 MiB).
 //! - A line that is not JSON is `-32700`; a batch (an array) and anything that is not a request,
 //!   a notification or a response is `-32600`; an `id` that is not a string or an integer is
 //!   `-32600`; `params` that is not an object is `-32602`.
@@ -29,21 +30,23 @@ pub const METHOD_NOT_FOUND: i64 = -32601;
 pub const INVALID_PARAMS: i64 = -32602;
 
 /// What reading one line gave.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Line {
-    /// A line, its newline (and a carriage return before it) taken off.
-    Text(Vec<u8>),
+    /// A line, in the caller's buffer: its newline (and a carriage return before it) taken off.
+    Text,
     /// More than `max` bytes before a newline: the line was read to its end and dropped, never
-    /// kept whole.
+    /// kept whole (the caller's buffer is empty).
     TooLong,
     /// The end of the input.
     End,
 }
 
-/// Reads one line of at most `max` bytes. A longer one is consumed to its newline, a buffer at a
-/// time, and reported as `TooLong`: at most `max + 1` bytes are ever held.
-pub fn read_line(reader: &mut impl BufRead, max: usize) -> io::Result<Line> {
-    let mut line: Vec<u8> = Vec::new();
+/// Reads one line of at most `max` bytes into `line` (which it clears first; the caller owns it, so
+/// what is held is visible and reused). A longer line is consumed to its newline, a buffer at a
+/// time, and reported as `TooLong`: at most `max + 1` bytes are ever put in `line` (its capacity, a
+/// doubling `Vec`, stays within twice that) and nothing of the rest is kept.
+pub fn read_line(reader: &mut impl BufRead, max: usize, line: &mut Vec<u8>) -> io::Result<Line> {
+    line.clear();
     let mut too_long = false;
     let mut read_any = false;
     loop {
@@ -87,7 +90,7 @@ pub fn read_line(reader: &mut impl BufRead, max: usize) -> io::Result<Line> {
     if line.last() == Some(&b'\r') {
         line.pop();
     }
-    Ok(Line::Text(line))
+    Ok(Line::Text)
 }
 
 /// What a line was, once read.
@@ -218,29 +221,31 @@ mod tests {
     use super::*;
     use std::io::Cursor;
 
-    fn lines_of(bytes: &[u8], max: usize) -> Vec<Line> {
+    /// Every line of `bytes`, read with a limit of `max`: what each gave, and its bytes when it was text.
+    fn lines_of(bytes: &[u8], max: usize) -> Vec<(Line, Vec<u8>)> {
         let mut reader = Cursor::new(bytes.to_vec());
+        let mut buf = Vec::new();
         let mut out = Vec::new();
         loop {
-            match read_line(&mut reader, max).unwrap() {
+            match read_line(&mut reader, max, &mut buf).unwrap() {
                 Line::End => return out,
-                line => out.push(line),
+                Line::Text => out.push((Line::Text, buf.clone())),
+                Line::TooLong => out.push((Line::TooLong, Vec::new())),
             }
         }
+    }
+
+    fn text(s: &str) -> (Line, Vec<u8>) {
+        (Line::Text, s.as_bytes().to_vec())
     }
 
     #[test]
     fn lines_are_read_whole_and_the_last_one_may_lack_its_newline() {
         assert_eq!(
             lines_of(b"one\ntwo\r\n\nlast", 100),
-            vec![
-                Line::Text(b"one".to_vec()),
-                Line::Text(b"two".to_vec()),
-                Line::Text(Vec::new()),
-                Line::Text(b"last".to_vec()),
-            ]
+            vec![text("one"), text("two"), text(""), text("last")]
         );
-        assert_eq!(lines_of(b"", 10), Vec::<Line>::new());
+        assert_eq!(lines_of(b"", 10), vec![]);
     }
 
     /// A line over the limit is refused and skipped to its newline, and the lines after it are
@@ -251,33 +256,85 @@ mod tests {
         input.extend_from_slice(b"\nok\n");
         assert_eq!(
             lines_of(&input, 10),
-            vec![Line::TooLong, Line::Text(b"ok".to_vec())]
+            vec![(Line::TooLong, Vec::new()), text("ok")]
         );
         let exact = vec![b'y'; 10];
         let mut input = exact.clone();
         input.push(b'\n');
-        assert_eq!(lines_of(&input, 10), vec![Line::Text(exact)]);
+        assert_eq!(lines_of(&input, 10), vec![(Line::Text, exact)]);
         // Over the limit with no newline at all, at the end of the input.
-        assert_eq!(lines_of(&vec![b'z'; 500], 10), vec![Line::TooLong]);
-        // Much larger than the buffer, with a tiny buffer: never more than `max + 1` bytes held.
-        struct Tiny<'a>(&'a [u8]);
-        impl io::Read for Tiny<'_> {
-            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-                let n = self.0.len().min(buf.len()).min(7);
-                buf[..n].copy_from_slice(&self.0[..n]);
-                self.0 = &self.0[n..];
-                Ok(n)
-            }
-        }
-        let big = vec![b'q'; 100_000];
-        let mut input = big.clone();
-        input.extend_from_slice(b"\nafter\n");
-        let mut reader = io::BufReader::with_capacity(16, Tiny(&input));
-        assert_eq!(read_line(&mut reader, 1_000).unwrap(), Line::TooLong);
         assert_eq!(
-            read_line(&mut reader, 1_000).unwrap(),
-            Line::Text(b"after".to_vec())
+            lines_of(&vec![b'z'; 500], 10),
+            vec![(Line::TooLong, Vec::new())]
         );
+    }
+
+    /// A reader that makes `size` bytes of `x`, then `after`, without ever holding them, and counts
+    /// what was taken from it.
+    struct Generated {
+        left: u64,
+        after: Vec<u8>,
+        taken: u64,
+        at: usize,
+    }
+
+    impl io::Read for Generated {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.left > 0 {
+                let n = usize::try_from(self.left)
+                    .unwrap_or(usize::MAX)
+                    .min(buf.len());
+                buf[..n].fill(b'x');
+                self.left -= u64::try_from(n).unwrap();
+                self.taken += u64::try_from(n).unwrap();
+                return Ok(n);
+            }
+            let rest = &self.after[self.at..];
+            let n = rest.len().min(buf.len());
+            buf[..n].copy_from_slice(&rest[..n]);
+            self.at += n;
+            self.taken += u64::try_from(n).unwrap();
+            Ok(n)
+        }
+    }
+
+    /// The BOUND, not only the result: a line of 64 MiB (made on the fly, never held by the test
+    /// either) is read through the real limit, and the bytes the reader kept never pass the limit by
+    /// more than one buffer: the buffer the caller owns stays within twice `MAX_LINE + 1` in
+    /// capacity (a `Vec` grows by doubling). A reader that held the line would show 64 MiB here.
+    /// Afterwards the next line is read and answered.
+    #[test]
+    fn a_line_of_64_mib_is_read_through_the_limit_without_holding_it() {
+        let big: u64 = 64 << 20;
+        let mut reader = io::BufReader::with_capacity(
+            8 * 1024,
+            Generated {
+                left: big,
+                after: b"\n{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}\n".to_vec(),
+                taken: 0,
+                at: 0,
+            },
+        );
+        let mut buf = Vec::new();
+        assert_eq!(
+            read_line(&mut reader, MAX_LINE, &mut buf).unwrap(),
+            Line::TooLong
+        );
+        assert!(
+            buf.capacity() <= 2 * (MAX_LINE + 1),
+            "the reader held {} bytes",
+            buf.capacity()
+        );
+        assert!(buf.is_empty(), "the dropped line was kept");
+        // All of it was taken off the input (skipped, not left to be read as the next line).
+        assert!(reader.get_ref().taken >= big);
+        // The next line is read whole and is a request.
+        assert_eq!(
+            read_line(&mut reader, MAX_LINE, &mut buf).unwrap(),
+            Line::Text
+        );
+        assert!(matches!(classify(&buf), Incoming::Request { id, .. } if id == json!(7)));
+        assert!(buf.capacity() <= 2 * (MAX_LINE + 1));
     }
 
     fn refused(line: &str) -> (Value, i64) {

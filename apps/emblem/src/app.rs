@@ -78,7 +78,7 @@ use gpui::{
 use serde_json::{Value, json};
 
 use crate::net::NetBridge;
-use crate::script::{self, Router, Target};
+use crate::script::{self, Router};
 use crate::timers;
 use crate::ui::find_bar::{self, Anchor, FindEdit, FindModel, Search};
 use crate::ui::notice::{self, Board, Down, Notice};
@@ -736,7 +736,7 @@ impl Browser {
                 // when its responder drops. The loop ends only when the browser is gone.
                 let alive = with_weak_browser(&this, cx, |browser, cx| match wake {
                     Wake::Event(event) => {
-                        let mut target = ScriptTarget { browser, cx };
+                        let mut target = script::Hosted(ScriptRun { browser, cx });
                         router.event(event, &mut target);
                     }
                     Wake::Answer(id, answer) => router.deliver(id, answer),
@@ -841,17 +841,20 @@ enum Wake {
     Answer(ReplyId, Result<Value, EngineError>),
 }
 
-/// The browser as the script router sees it: `execute` is `Browser::run` with `Call::script()`.
-struct ScriptTarget<'a, 'b> {
+/// The browser as the script router sees it (`script::Runs`): a command runs as `Browser::run` with
+/// `Call::script()`; the claim of a `Pending` id is `script::Hosted`'s (tested without a window).
+struct ScriptRun<'a, 'b> {
     browser: &'a mut Browser,
     cx: &'a mut Context<'b, Browser>,
 }
 
-impl Target for ScriptTarget<'_, '_> {
-    fn execute(&mut self, cmd: &str, params: Value) -> Result<Outcome<Value>, EngineError> {
-        let out = self.browser.run(cmd, params, Call::script(), self.cx);
-        // A `Pending` id is claimed for the router now, or is the answer if it landed already.
-        self.browser.host.claim_outcome(out)
+impl script::Runs for ScriptRun<'_, '_> {
+    fn run(&mut self, cmd: &str, params: Value) -> Result<Outcome<Value>, EngineError> {
+        self.browser.run(cmd, params, Call::script(), self.cx)
+    }
+
+    fn host(&mut self) -> &mut AppHost {
+        &mut self.browser.host
     }
 }
 

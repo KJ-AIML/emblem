@@ -14,8 +14,10 @@
 //! - It opens no network connection: a Unix socket, stdin and stdout.
 //! - stdout carries protocol lines only; diagnostics go to stderr.
 //!
-//! Exit status: 0 at the end of stdin (or after `--help`); 64 for a command line that is refused;
-//! 2 when it cannot start (no `HOME`); 1 when stdin or stdout fails.
+//! Exit status: 0 at the end of stdin (or after `--help`, which prints its usage on stderr); 64 for a
+//! command line that is refused (a non-UTF-8 argument too); 2 when it cannot start (no `HOME`, or no
+//! `TMPDIR` when the socket is not in the profile folder: it says what to set); 1 when stdin or
+//! stdout fails.
 
 #[cfg(test)]
 mod fakes;
@@ -26,25 +28,32 @@ mod tools;
 mod untrusted;
 mod world;
 
+use std::ffi::{OsStr, OsString};
 use std::io::{self, Write as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use emblem_primitives::World;
 
-/// The socket of `world` and its profile folder, the way the app and `emblem-bench` find them.
+/// The socket of `world` and its profile folder, the way the app and `emblem-bench` find them
+/// (`HOME`, and `TMPDIR` when the socket does not fit in the profile folder).
 fn locate(world: &World) -> Result<(PathBuf, PathBuf), String> {
     let home = std::env::var_os("HOME")
         .filter(|h| !h.is_empty())
         .map(PathBuf::from)
         .ok_or_else(|| "HOME is not set".to_owned())?;
-    let profile = emblem_store::profile_dir(&home, world);
-    let socket = emblem_store::client_socket_path(
-        &profile,
-        world,
-        std::env::var_os("TMPDIR").as_deref(),
-        emblem_sys_mac::user_temp_dir,
-    )?;
+    locate_in(&home, std::env::var_os("TMPDIR").as_deref(), world)
+}
+
+/// `locate` for the given `HOME` and `TMPDIR`. It does not ask the system for a folder when there is
+/// no `TMPDIR` (that would link the window stack into a headless server): it says what to set.
+fn locate_in(
+    home: &Path,
+    tmpdir: Option<&OsStr>,
+    world: &World,
+) -> Result<(PathBuf, PathBuf), String> {
+    let profile = emblem_store::profile_dir(home, world);
+    let socket = emblem_store::client_socket_path(&profile, world, tmpdir)?;
     Ok((socket, profile))
 }
 
@@ -54,13 +63,14 @@ fn say(text: &str) {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     // First of all, before anything is looked for: which world, and refusing the ones it must not
     // drive.
     let (name, world) = match world::choose(&args) {
         Ok(world::Choice::Drive(name, world)) => (name, world),
         Ok(world::Choice::Help) => {
-            let _ignored = writeln!(io::stdout(), "{}", world::USAGE);
+            // On stderr: stdout is for protocol lines only, in every run of this program.
+            let _ignored = writeln!(io::stderr(), "{}", world::USAGE);
             return ExitCode::SUCCESS;
         }
         Err(refusal) => {

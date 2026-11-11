@@ -99,7 +99,6 @@ fn the_real_binary_refuses_a_real_world_before_touching_anything() -> Res<()> {
         &emblem_store::profile_dir(home.path(), &dev),
         &dev,
         Some(tmp.path().as_os_str()),
-        || None,
     )?;
     let listener = UnixListener::bind(&dev_socket)?;
     listener.set_nonblocking(true)?;
@@ -135,12 +134,39 @@ fn the_real_binary_refuses_a_real_world_before_touching_anything() -> Res<()> {
     Ok(())
 }
 
+/// `--help` prints its usage on stderr: stdout carries protocol lines only, in every run.
 #[test]
-fn help_prints_the_usage_and_stops() -> Res<()> {
+fn help_prints_the_usage_on_stderr_and_stops() -> Res<()> {
     let home = tempfile::tempdir()?;
     let out = command(&["--help"], home.path(), None).output()?;
     assert!(out.status.success());
-    assert!(String::from_utf8(out.stdout)?.contains("usage: emblem-mcp --world NAME"));
+    assert!(out.stdout.is_empty(), "something on stdout");
+    assert!(String::from_utf8(out.stderr)?.contains("usage: emblem-mcp --world NAME"));
+    Ok(())
+}
+
+/// A non-UTF-8 argument is refused with exit 64 and one line, not a panic (exit 101).
+#[test]
+fn a_non_utf8_argument_exits_64_not_101() -> Res<()> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let home = tempfile::tempdir()?;
+    let mut c = Command::new(BIN);
+    c.arg("--world")
+        .arg(std::ffi::OsStr::from_bytes(b"t\xff"))
+        .env_clear()
+        .env("HOME", home.path())
+        .stdin(Stdio::null());
+    let out = c.output()?;
+    assert_eq!(
+        out.status.code(),
+        Some(64),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.stdout.is_empty());
+    let err = String::from_utf8(out.stderr)?;
+    assert_eq!(err.lines().count(), 1, "{err}");
+    assert!(err.contains("not UTF-8"), "{err}");
     Ok(())
 }
 
@@ -155,7 +181,6 @@ fn a_session_over_stdio_against_a_fake_socket() -> Res<()> {
         &emblem_store::profile_dir(home.path(), &world),
         &world,
         Some(tmp.path().as_os_str()),
-        || None,
     )?;
     let server = fake_emblem(&socket)?;
     let child = command(&["--world", "t16stdio"], home.path(), Some(tmp.path())).spawn()?;
@@ -199,17 +224,18 @@ fn a_session_over_stdio_against_a_fake_socket() -> Res<()> {
     Ok(())
 }
 
-/// With no `TMPDIR` (a host that passes only `HOME` and `PATH`) and a profile path too long for a
-/// socket, the server finds the socket in the folder the system names for the user, as the app
-/// binds it.
+/// The rare case, with no `TMPDIR` (a host that passes only `HOME` and `PATH`) and a profile path
+/// too long for a socket: the server does not guess (it does not link the window stack to ask the
+/// system), exits 2 before it reads a message, says what to set, and sends nothing anywhere: a fake
+/// Emblem in the system's per-user folder, where the app would have bound the socket, is never
+/// connected to. With `TMPDIR` set to that folder, the same home works.
 #[test]
-fn without_tmpdir_the_socket_is_in_the_systems_per_user_folder() -> Res<()> {
-    let user_temp = emblem_sys_mac::user_temp_dir().ok_or("no per-user temporary folder")?;
+fn without_tmpdir_and_a_long_profile_path_it_says_what_to_set() -> Res<()> {
     // A home deep enough that the profile folder's own socket path cannot fit.
     let base = tempfile::tempdir()?;
     let home: PathBuf = base.path().join("h".repeat(90));
     std::fs::create_dir_all(&home)?;
-    let world = World::parse("t16fallback")?;
+    let world = World::parse("t16rare")?;
     assert!(
         emblem_store::profile_dir(&home, &world)
             .join("script.sock")
@@ -217,24 +243,39 @@ fn without_tmpdir_the_socket_is_in_the_systems_per_user_folder() -> Res<()> {
             .len()
             > 103
     );
-    let socket = user_temp.join("emblem-t16fallback.sock");
-    // Not left behind, whatever happens.
-    struct Remove(PathBuf);
-    impl Drop for Remove {
-        fn drop(&mut self) {
-            let _gone = std::fs::remove_file(&self.0);
-        }
-    }
-    let _cleanup = Remove(socket.clone());
-    assert!(!socket.exists(), "a leftover socket from another run");
+    // Where the app would have bound it: in a folder of our own, which `TMPDIR` can name.
+    let tmp = tempfile::tempdir()?;
+    let socket = emblem_store::client_socket_path(
+        &emblem_store::profile_dir(&home, &world),
+        &world,
+        Some(tmp.path().as_os_str()),
+    )?;
+    let listener = UnixListener::bind(&socket)?;
+    listener.set_nonblocking(true)?;
+    let child = command(&["--world", "t16rare"], &home, None).spawn()?;
+    let input = json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }).to_string() + "\n";
+    let (lines, status, err) = session(child, &input)?;
+    assert!(lines.is_empty(), "something on stdout: {lines:?}");
+    assert_eq!(status.code(), Some(2), "{err}");
+    assert!(err.starts_with("emblem-mcp: "), "{err}");
+    assert!(
+        err.contains("set TMPDIR to the folder Emblem uses"),
+        "{err}"
+    );
+    assert!(
+        matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "the server connected somewhere without a TMPDIR"
+    );
+    // The same home with `TMPDIR` set to that folder: the server finds the fake.
+    drop(listener);
+    std::fs::remove_file(&socket)?;
     let server = fake_emblem(&socket)?;
-    let child = command(&["--world", "t16fallback"], &home, None).spawn()?;
+    let child = command(&["--world", "t16rare"], &home, Some(tmp.path())).spawn()?;
     let input = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "list_tabs" } })
         .to_string()
         + "\n";
     let (lines, status, err) = session(child, &input)?;
     assert!(status.success(), "{err}");
-    assert_eq!(lines.len(), 1);
     let text = lines[0]["result"]["content"][0]["text"]
         .as_str()
         .ok_or("no text")?;

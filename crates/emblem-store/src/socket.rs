@@ -7,7 +7,8 @@
 //! - Otherwise it is `<tmp>/emblem-<name>.sock` in the per-user temporary folder: `$TMPDIR` when
 //!   that is set (non-empty, absolute), else what the system names (`user_temp_dir` in
 //!   `emblem-sys-mac`, which the caller passes in: this crate has no FFI). When neither is there
-//!   no socket is opened: there is never a fall back to a folder everyone can write.
+//!   no socket is opened: there is never a fall back to a folder everyone can write. A client
+//!   (`client_socket_path`) uses `$TMPDIR` only and says what to set when it has none.
 //! - A server that puts its socket in that folder first checks the folder (`check_socket_dir`): a
 //!   real folder (not a link), owned by the user running it, mode exactly `0700`. A client does
 //!   not need the check: it verifies who is on the other end of the socket instead.
@@ -80,22 +81,29 @@ pub fn socket_tmp_dir(
 }
 
 /// The socket path a client (`emblem-bench`, `emblem-mcp`) connects to: the profile folder's when
-/// that fits, else in the temporary folder `socket_tmp_dir` gives. The error is a sentence for the
-/// person.
+/// that fits, else in the folder `$TMPDIR` names (`env_tmpdir`, when absolute). A client does **not**
+/// ask the system for the per-user folder, as the app does (`socket_tmp_dir`): that call lives in
+/// `emblem-sys-mac`, which carries the window stack, and a CLI should not. With no usable `$TMPDIR`
+/// (the rare case: the profile path is too long for `sun_path` and `$TMPDIR` is unset, empty or
+/// relative) the error says what to set. It is a sentence for the person.
 pub fn client_socket_path(
     profile_dir: &Path,
     world: &World,
     env_tmpdir: Option<&OsStr>,
-    user_temp: impl FnOnce() -> Option<PathBuf>,
 ) -> Result<PathBuf, String> {
     match script_socket_place(profile_dir, world) {
         SocketPlace::Profile(path) => Ok(path),
         SocketPlace::Tmp { .. } => {
-            let tmp = socket_tmp_dir(env_tmpdir, user_temp).ok_or_else(|| {
-                "the socket does not fit in the profile folder, and there is no per-user temporary \
-                 folder to look in ($TMPDIR is unset and the system names none)"
-                    .to_owned()
-            })?;
+            let tmp = env_tmpdir
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .ok_or_else(|| {
+                    "the socket does not fit in the profile folder, so Emblem put it in its per-user \
+                     temporary folder, and TMPDIR is not set here: set TMPDIR to the folder Emblem \
+                     uses (it logs `script socket: <path>` when it starts; on this Mac `getconf \
+                     DARWIN_USER_TEMP_DIR` prints it)"
+                        .to_owned()
+                })?;
             script_socket_path(profile_dir, world, &tmp)
                 .ok_or_else(|| "no socket path fits in sun_path (104 bytes)".to_owned())
         }
@@ -380,28 +388,29 @@ mod tests {
     fn a_client_looks_in_the_temporary_folder_only_when_it_must() {
         let t1 = World::parse("t1").unwrap();
         let short = Path::new("/Users/me/Library/Application Support/Emblem (t1)");
-        // The profile folder holds it: the temporary folder is never asked about.
-        let boom = || -> Option<PathBuf> { panic!("asked for the temporary folder") };
+        // The profile folder holds it: `$TMPDIR` is not needed.
         assert_eq!(
-            client_socket_path(short, &t1, None, boom),
+            client_socket_path(short, &t1, None),
             Ok(short.join("script.sock"))
         );
         let long = PathBuf::from(format!("/Users/{}", "h".repeat(90)));
         assert_eq!(
-            client_socket_path(&long, &t1, Some(OsStr::new("/var/T")), boom),
+            client_socket_path(&long, &t1, Some(OsStr::new("/var/T"))),
             Ok(PathBuf::from("/var/T/emblem-t1.sock"))
         );
-        assert_eq!(
-            client_socket_path(&long, &t1, None, || Some(PathBuf::from(
-                "/var/folders/x/T/"
-            ))),
-            Ok(PathBuf::from("/var/folders/x/T/emblem-t1.sock"))
-        );
-        let err = client_socket_path(&long, &t1, None, || None).unwrap_err();
-        assert!(err.contains("per-user temporary folder"), "{err}");
+        // The client does not ask the system for a folder: with no usable `$TMPDIR` it says what to
+        // set, and nothing else (the same words for unset, empty and relative).
+        for env in [None, Some(OsStr::new("")), Some(OsStr::new("relative/T"))] {
+            let err = client_socket_path(&long, &t1, env).unwrap_err();
+            assert!(
+                err.contains("set TMPDIR to the folder Emblem uses"),
+                "{err}"
+            );
+            assert!(err.contains("getconf DARWIN_USER_TEMP_DIR"), "{err}");
+        }
         // A temporary folder whose path is itself too long.
         let deep = format!("/{}", "t".repeat(100));
-        let err = client_socket_path(&long, &t1, Some(OsStr::new(&deep)), boom).unwrap_err();
+        let err = client_socket_path(&long, &t1, Some(OsStr::new(&deep))).unwrap_err();
         assert!(err.contains("sun_path"), "{err}");
     }
 }

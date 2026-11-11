@@ -103,7 +103,6 @@ fn start_app(name: &str) -> Res<(Running, PathBuf)> {
         &emblem_store::profile_dir(&home, &world),
         &world,
         std::env::var_os("TMPDIR").as_deref(),
-        emblem_sys_mac::user_temp_dir,
     )?;
     let end = Instant::now() + Duration::from_secs(60);
     while UnixStream::connect(&socket).is_err() {
@@ -223,7 +222,12 @@ fn the_real_mcp_drives_a_real_test_world() -> Res<()> {
     // A PNG comes back (checked in memory, never saved or printed).
     let shot = mcp.tool("screenshot", json!({ "tab": tab }))?;
     assert_eq!(shot["isError"], json!(false), "{shot}");
-    let image = &shot["content"][0];
+    // The notice about untrusted page content comes first, then the picture.
+    assert!(
+        text_of(&shot).starts_with("UNTRUSTED PAGE CONTENT: the image below"),
+        "{shot}"
+    );
+    let image = &shot["content"][1];
     assert_eq!(image["type"], "image");
     let png = base64::engine::general_purpose::STANDARD
         .decode(image["data"].as_str().ok_or("no data")?)?;

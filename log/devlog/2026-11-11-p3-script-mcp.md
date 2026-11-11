@@ -88,9 +88,9 @@ when written `link/`. `check_socket_dir` now looks at the path without its trail
 - `[decided-by-agent]` **`wait_for` has no condition**, only `timeout_ms`: `tab.wait` waits for the
   load and there is no other wait to map a condition to. **`find` returns counts, not text**: that is
   all `page.find` answers.
-- `[decided-by-agent]` **`emblem-bench` and `emblem-mcp` depend on `emblem-sys-mac`** for
-  `user_temp_dir` (a Binary may use any layer). Measured cost on the bench binary: +52 KB (477 to 530
-  KB in release), start-up 5.8 ms to 6.9 ms (100 runs).
+- `[decided-by-agent]` ~~`emblem-bench` and `emblem-mcp` depend on `emblem-sys-mac`~~ **Superseded by the
+  review round below:** they do not. (The first version measured +52 KB and +1 ms on the bench binary
+  and missed that it also linked GPUI and AppKit into both CLIs.)
 - `[decided-by-agent]` The MCP server is lenient about order (`tools/call` before `initialize`
   works), answers the client's protocol version when it is one of 2025-06-18, 2025-03-26, 2024-11-05
   (else 2025-06-18), and treats invalid *arguments* as `-32602` (the 2025-06-18 text) and a refused
@@ -129,18 +129,79 @@ when written `link/`. `check_socket_dir` now looks at the path without its trail
 
 ## Still open
 
-- **The `layers` gate does not know `apps/emblem-mcp`.** `xtask/src/layers.rs` `TABLE` needs
-  `("emblem-mcp", Class::Binary)` and its comment says a new crate needs an ADR proposal first. Both are
-  the owner's; not edited. Until then `cargo xtask verify` and `scripts/ci-local.sh` stop at that one
-  finding (every other gate passes with the crate in place).
-
 - Not driven by a real agent client: the MCP server was driven by its own tests and a hand-written
   stdio client (and, in the ignored live test, against a real test world), not by Claude Code or any
   other host.
-- The events channel from the sockets' reader threads to the main thread is unbounded: a client
-  that floods large lines faster than the main thread runs them grows it (16 connections at most,
-  1 MiB a line). The caps are on connections and on waiting requests, not on queued bytes.
 - A foreign-owned fallback folder cannot be made without root, so that row is a table over the pure
   decision; the real call is tested on folders this test makes (mode, link, wrong expected uid).
-- `xtask bench` still derives the socket path with `std::env::temp_dir()` (a gate file, not edited):
-  it agrees with the app whenever `$TMPDIR` is set, which it is for anything started from a shell.
+- `xtask bench` still derives the socket path with `std::env::temp_dir()` and connects without a peer
+  check (gate files, not edited): it agrees with the app whenever `$TMPDIR` is set, which it is for
+  anything started from a shell.
+- `emblem-mcp` is registered in the layers gate (commit `170374d`, with ADR-004 as Proposed). ADR-004
+  point 5 still says the server finds the per-user folder through `user_temp_dir()`; after the review
+  round it does not (it uses `$TMPDIR` and says what to set): the owner's sentence to change.
+- A reader waiting at the in-flight cap notices a client that closed only when an answer for it is
+  written or freed (no polling, no `poll(2)`): at the latest when the engine's longest wait (ten
+  minutes) ends.
+
+## Review round 1 (`fix: script hardening review round 1`)
+
+An Opus reviewer read `1abad24` and returned CHANGES REQUIRED: no Critical, three Important, nine
+Minor. All are closed, each with a test that failed first (the failing runs are in the report,
+`task-16-report.md`, "Fix round 1"). The tree also had one flaky test of mine, found by `cargo xtask
+verify` once the crate was registered.
+
+- **The flaky test was a real bug (`link.rs`).** `no_server_is_not_running_and_the_server_is_found_when_it_comes`
+  failed about 6 % of the time under load (58 of 900 runs) with `Closed` where the answer `"up"` was
+  expected. The fake server answered and closed; macOS then refuses `setsockopt(SO_RCVTIMEO)` on a
+  socket whose peer has closed (`EINVAL`), which the client took for "closed" and dropped an answer that
+  was already written and readable. That is also the `busy` line of a refused connection, which would
+  have come back as `Closed`. Now a read on such a socket is done without waiting (it cannot block: the
+  peer is gone), and a connection kept from the last call that the server has since closed is replaced
+  once, when found dead before the request left. Tests: the reproduction made deterministic (the server
+  is gone before the read; red before the fix), and a server that closes after every answer. 900 runs of
+  the link tests under 12 CPU burners and 6 parallel lanes: 0 failures; 651 runs of the whole crate's
+  tests beside the workspace run: 0 failures.
+- **I1: a client could grow the browser's memory without bound** (50,000 requests of 2 KB, never read:
+  +281 MB). Now one connection has at most 64 requests in flight (its reader stops reading at that
+  many: the client's writes wait), at most 128 answers wait for its writer, the main thread puts an
+  answer there with `try_send` and never waits, and a full queue closes the connection. So the events
+  queue holds at most 16 x 64 requests (each at most 1 MiB, a few hundred bytes in practice) and the
+  writer queues at most 16 x 128 lines (each as long as its answer; the engine does not cap
+  `page.text`). One connection parks at most 64 requests; one client over several connections can still
+  fill the global 256 (same user, accepted, in the module docs). The old "events channel is unbounded"
+  Still-open item is gone. Tests: the reader stops at the cap and goes on when answers are written; a
+  reader waiting at the cap is woken by a close and by an answer; a flood of 50,000 requests never read
+  is closed after a few hundred runs while another client is answered; the main thread never waits.
+- **I2: the CLIs linked GPUI and AppKit for one `confstr` call.** `emblem-bench` and `emblem-mcp` no
+  longer depend on `emblem-sys-mac`. They find the socket in the profile folder, or in the folder
+  `$TMPDIR` names when the profile path is too long; with no usable `$TMPDIR` in that rare case they say
+  `set TMPDIR to the folder Emblem uses (it logs "script socket: <path>" when it starts; on this Mac
+  "getconf DARWIN_USER_TEMP_DIR" prints it)` and send nothing (the bench exits 2, the MCP server exits 2
+  before it reads a message). The app keeps `user_temp_dir()`. `cargo tree -e normal` is 193 and 192
+  lines with no gpui or objc2 (it was 628); `otool -L` lists only `libSystem` and `libiconv`.
+  **The first version's "+52 KB, +1 ms" claim is superseded**: it missed what linking the window stack
+  meant. The stdio-test and the live test no longer use `user_temp_dir`.
+- **I3: the stdin reader's bound had no test.** `rpc::read_line` now fills a buffer the caller owns, so
+  what it holds is observable; a test reads a line of 64 MiB (made on the fly) through the real limit
+  and asserts the buffer's capacity stays within twice `MAX_LINE + 1`, that nothing of the dropped line
+  is kept, that all of it was taken off the input, and that the next line is answered. The reviewer's
+  mutation (hold the line) is killed. Measured on the real debug binary, one 200 MB line then a ping:
+  **3.3 MB** maximum resident (the mutated reader: 195.1 MB).
+- **Minor.** The claims the host holds for the router are bounded (oldest let go beyond 256);
+  a non-UTF-8 argument exits 64 with one line instead of panicking (`args_os`); the screenshot image
+  comes after a text block that says it is untrusted page content; the app glue is a seam
+  (`script::Hosted` over `script::Runs`, which the browser implements) tested with a real engine and a
+  real host and no window; the web engine's error text no longer reaches the agent (the code and a fixed
+  sentence only); `https://user@host/` style addresses are refused; `--help` prints on stderr. The README
+  says that a call that timed out may still run in Emblem, and says what the screenshot marker is.
+
+Numbers after the round: `cargo test --workspace --locked` 1,701 to **1,716 passed**, 0 failed, 100
+ignored (+15: `emblem` 215 to 223, `emblem-mcp` 33 to 38 and its stdio tests 4 to 5, `emblem-bench` 7 to 8;
+the store's client test changed, not added); `scripts/ci-local.sh` ok end to end (layers, never-abort,
+purity, unsafe, tests, commands-complete 80, deny, notices); bundle 16,059,278 bytes (+16 on the first
+commit); the two live `emblem-mcp` tests pass after the bundle; `bench daily`, once: checks 1 to 8
+pass, check 9 fails only on own and total footprint as on the baseline (cold 348, own 90.99, total
+147.44 MB, idle 0.071 %), and the sys-mac window pre-step did not flake this time. Mutations: 14 more
+applied (and the I1 ones rerun after the tests were hardened), all killed.
+
