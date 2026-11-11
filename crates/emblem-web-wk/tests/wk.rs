@@ -135,7 +135,7 @@ const TESTS: &[&str] = &[
     "pip_starts_for_a_tab_that_was_just_left",
     "pip_native_state_follows_the_window",
     "pip_a_real_leave_event_is_untrusted_and_the_video_is_out",
-    "media_screen_and_location_are_denied_without_a_prompt",
+    "media_and_location_are_denied_by_the_delegate",
     "pip_a_page_that_swallows_the_leave_event_is_seen_by_the_native_check",
     "pip_a_forged_leave_event_is_ignored_and_the_native_check_still_says_floating",
     "pip_survives_a_navigation_that_is_not_a_commit",
@@ -3417,8 +3417,8 @@ fn run(name: &str, mtm: MainThreadMarker, port: u16, r: &mut Report) {
         "pip_a_real_leave_event_is_untrusted_and_the_video_is_out" => {
             pip_a_real_leave_event_is_untrusted_and_the_video_is_out(mtm, port, r)
         }
-        "media_screen_and_location_are_denied_without_a_prompt" => {
-            media_screen_and_location_are_denied_without_a_prompt(mtm, port, r)
+        "media_and_location_are_denied_by_the_delegate" => {
+            media_and_location_are_denied_by_the_delegate(mtm, port, r)
         }
         "pip_a_page_that_swallows_the_leave_event_is_seen_by_the_native_check" => {
             pip_a_page_that_swallows_the_leave_event_is_seen_by_the_native_check(mtm, port, r)
@@ -7720,22 +7720,19 @@ fn commits(h: &H, tab: TabId) -> usize {
     h.count(|e| matches!(e, WebEvent::Committed { tab: t, .. } if *t == tab))
 }
 
-/// Task 10 carry-over, R6 (Task 17): the view's UI delegate answers every request for the camera,
-/// the microphone, the screen and the location "deny", at once, with no prompt: the public
-/// media-capture method (WebKit's default without it is to prompt) and the private ones WebKit asks
-/// for the screen and for the location. Each is called here as WebKit calls it (the handlers read
-/// neither the origin nor the frame, so a plain object stands in). Not run live: `getUserMedia` (a
-/// request that reached the system could put a camera prompt on the screen), `getDisplayMedia`
-/// (needs a gesture); a page's `getCurrentPosition` was tried, from the page's own script and from
-/// the isolated world, with and without the handlers: in this test binary WebKit never asks the
-/// delegate and the request gets no answer at all (no prompt, no error, also past its `timeout`), so
-/// a live check cannot tell the two apart here.
-fn media_screen_and_location_are_denied_without_a_prompt(
-    mtm: MainThreadMarker,
-    port: u16,
-    r: &mut Report,
-) {
-    use objc2::runtime::{Bool, NSObject, NSObjectProtocol, ProtocolObject};
+/// Task 10 carry-over, R6 (Task 17, fix round 1): the view's UI delegate answers a page's request
+/// for the camera or the microphone, and for the location, "deny", once, through the two public
+/// methods (`webView:requestMediaCapturePermissionForOrigin:...`, whose absence means WebKit's own
+/// prompt; `webView:requestGeolocationPermissionForOrigin:...`, explicit: WebKit's macOS default is
+/// already deny). It does not answer the three private selectors that ask the same (screen capture
+/// and the two older location ones): on this macOS WebKit denies those without the delegate, and a
+/// private selector is risk for no change. Each public method is called here as WebKit calls it (the
+/// handlers read neither the origin nor the frame, so a plain object stands in). Not run live:
+/// `getUserMedia` (in the bundle macOS asks its own camera question before WebKit asks the delegate,
+/// see the module docs of `delegates`), `getDisplayMedia` (needs a gesture), `getCurrentPosition`
+/// (in this test binary it never reaches the delegate).
+fn media_and_location_are_denied_by_the_delegate(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
     use objc2::{msg_send, sel};
     use objc2_foundation::NSInteger;
     use objc2_web_kit::{WKMediaCaptureType, WKPermissionDecision, WKUIDelegate};
@@ -7758,16 +7755,6 @@ fn media_screen_and_location_are_denied_without_a_prompt(
     let decision = {
         let answer = Rc::clone(&answer);
         RcBlock::new(move |d: WKPermissionDecision| wk::guard(|| answer.borrow_mut().push(d.0)))
-    };
-    let display = {
-        let answer = Rc::clone(&answer);
-        RcBlock::new(move |d: NSInteger| wk::guard(|| answer.borrow_mut().push(d)))
-    };
-    let allowed = {
-        let answer = Rc::clone(&answer);
-        RcBlock::new(move |b: Bool| {
-            wk::guard(|| answer.borrow_mut().push(NSInteger::from(b.as_bool())))
-        })
     };
     // `None`: the delegate does not answer the selector (WebKit would then do its default).
     let asked = |selector, call: &dyn Fn()| -> Option<Vec<NSInteger>> {
@@ -7801,21 +7788,6 @@ fn media_screen_and_location_are_denied_without_a_prompt(
         );
     }
     let got = asked(
-        sel!(_webView:requestDisplayCapturePermissionForOrigin:initiatedByFrame:withSystemAudio:decisionHandler:),
-        &|| {
-            // SAFETY: as above; `withSystemAudio` is a BOOL and the block takes the decision, an
-            // NSInteger (`WKDisplayCapturePermissionDecision`, 0 = deny).
-            let () = unsafe {
-                msg_send![&*delegate, _webView: &*web, requestDisplayCapturePermissionForOrigin: &*stand_in, initiatedByFrame: &*stand_in, withSystemAudio: Bool::YES, decisionHandler: &*display]
-            };
-        },
-    );
-    r.check(
-        "screen: denied once",
-        got.as_deref() == Some(&[0][..]),
-        format!("{got:?}"),
-    );
-    let got = asked(
         sel!(webView:requestGeolocationPermissionForOrigin:initiatedByFrame:decisionHandler:),
         &|| {
             // SAFETY: as above; the block takes a `WKPermissionDecision`.
@@ -7829,33 +7801,20 @@ fn media_screen_and_location_are_denied_without_a_prompt(
         got.as_deref() == Some(&[deny][..]),
         format!("{got:?}"),
     );
-    let got = asked(
+    // The private selectors are left to WebKit's own macOS default (deny).
+    let private = [
+        sel!(_webView:requestDisplayCapturePermissionForOrigin:initiatedByFrame:withSystemAudio:decisionHandler:),
         sel!(_webView:requestGeolocationPermissionForOrigin:initiatedByFrame:decisionHandler:),
-        &|| {
-            // SAFETY: as above; the block takes a `WKPermissionDecision`.
-            let () = unsafe {
-                msg_send![&*delegate, _webView: &*web, requestGeolocationPermissionForOrigin: &*stand_in, initiatedByFrame: &*stand_in, decisionHandler: &*decision]
-            };
-        },
-    );
-    r.check(
-        "location (private method, by origin): denied once",
-        got.as_deref() == Some(&[deny][..]),
-        format!("{got:?}"),
-    );
-    let got = asked(
         sel!(_webView:requestGeolocationPermissionForFrame:decisionHandler:),
-        &|| {
-            // SAFETY: as above; the block takes a BOOL (allowed).
-            let () = unsafe {
-                msg_send![&*delegate, _webView: &*web, requestGeolocationPermissionForFrame: &*stand_in, decisionHandler: &*allowed]
-            };
-        },
-    );
+    ];
+    let answered: Vec<bool> = private
+        .iter()
+        .map(|s| delegate.respondsToSelector(*s))
+        .collect();
     r.check(
-        "location (private method, by frame): not allowed, once",
-        got.as_deref() == Some(&[0][..]),
-        format!("{got:?}"),
+        "no private permission selector is answered",
+        answered.iter().all(|a| !a),
+        format!("{answered:?}"),
     );
 }
 

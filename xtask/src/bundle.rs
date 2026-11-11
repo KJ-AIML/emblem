@@ -131,10 +131,13 @@ fn xml_escape(s: &str) -> String {
 /// (`bench::BENCH_BUNDLE_ID`).
 pub fn info_plist(version: &str, id: &str) -> String {
     let text = |v: &str| Plist::Str(v.to_owned());
-    // These sentences rest on WebKit's default behaviour: Emblem implements no media-capture or
-    // geolocation delegate yet, so WebKit's own prompt and its default decide what a page gets.
-    // They stay true, and they claim no Emblem permission UI. (A deny-by-default handler is
-    // carried to Task 17.)
+    // Emblem's web views deny every camera, microphone and location request (emblem-web-wk
+    // `delegates`, Task 17), so "only gives access when you allow it" stays true: nothing allows it.
+    // But with the camera and microphone sentences here, WebKit asks macOS (TCC) before it asks
+    // that delegate, so a page's first `getUserMedia` on a machine raises macOS's own camera or
+    // microphone question, and the page is denied whatever the answer. Dropping those two sentences
+    // is an owner decision (a TCC request without its sentence ends the process). Location: the
+    // delegate's no comes first, and macOS is never asked.
     let usage = |what: &str| {
         Plist::Str(format!(
             "Websites you visit can ask to use your {what}. Emblem only gives access when you allow it."
