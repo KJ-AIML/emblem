@@ -69,7 +69,7 @@ Updates are off in this build: the update feed address and the signing key in th
 
 ```text
 crates/   emblem-primitives, -blueprint, -domain (pure) < -store < -engine < -sys-mac, -web-wk;  emblem-testkit
-apps/     emblem (the GPUI app), emblem-bench (script-socket CLI)
+apps/     emblem (the GPUI app), emblem-bench (script-socket CLI), emblem-mcp (MCP server on the script socket, test worlds only)
 xtask/    the gates, the bench, the app bundle (`cargo xtask bundle`)
 spikes/   throwaway experiments, not workspace members
 ```

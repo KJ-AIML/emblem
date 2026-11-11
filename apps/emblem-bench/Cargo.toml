@@ -13,7 +13,10 @@ workspace = true
 [dependencies]
 emblem-primitives.workspace = true
 emblem-store.workspace = true
+emblem-sys-mac.workspace = true
 serde_json.workspace = true
+# The server's uid (`getpeereid`), without `unsafe`: a socket planted by another user is refused.
+nix.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

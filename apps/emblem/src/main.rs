@@ -36,6 +36,7 @@
 
 mod app;
 mod net;
+mod replies;
 mod script;
 mod timers;
 mod ui;
@@ -341,19 +342,21 @@ fn start(
 
     // 13.
     if script_on {
-        let (requests_in, requests) = futures::channel::mpsc::unbounded::<script::Request>();
-        let forward: script::Forward = Arc::new(move |r| requests_in.unbounded_send(r).is_ok());
-        match script::open(
-            world,
-            script_on,
-            &profile_dir,
-            &std::env::temp_dir(),
-            forward,
-        ) {
+        let (events_in, events) = futures::channel::mpsc::unbounded::<script::Event>();
+        let forward: script::Forward = Arc::new(move |e| events_in.unbounded_send(e).is_ok());
+        // The per-user temporary folder, asked only if the socket cannot go in the profile
+        // folder: `$TMPDIR`, else what the system names, else none (never a shared `/tmp`).
+        let tmp = || {
+            emblem_store::socket_tmp_dir(
+                std::env::var_os("TMPDIR").as_deref(),
+                emblem_sys_mac::user_temp_dir,
+            )
+        };
+        match script::open(world, script_on, &profile_dir, &tmp, forward) {
             Ok(Some(server)) => {
                 log(&format!("script socket: {}", server.path().display()));
                 app::with_browser(&browser, cx, |b, cx| {
-                    b.serve_script(server, requests, cx);
+                    b.serve_script(server, events, cx);
                 });
             }
             Ok(None) => {}

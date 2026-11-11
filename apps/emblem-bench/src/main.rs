@@ -5,10 +5,14 @@
 //! with (`emblem_store::script_socket_path` over `profile_dir`), sends one request per command
 //! (`{"id", "cmd", "params"}`, one JSON line), and prints the `ok` value as JSON on stdout.
 //!
+//! Who is on the other end is checked before anything is sent (`getpeereid`): a socket served by
+//! another user (one planted at the expected path) is refused, so it never gets a command or the
+//! text of a page (R9).
+//!
 //! Exit status: 0 when the command answered `ok`; 1 when it answered `err` (printed on stderr as
 //! `<code>: <message>`) or a local step failed (copying a screenshot); 2 when the socket cannot
-//! be reached (no Emblem running on that world, or it closed the connection); 64 for a command
-//! line that is not one of the verbs.
+//! be reached (no Emblem running on that world, it closed the connection, or the server is not
+//! ours); 64 for a command line that is not one of the verbs.
 
 use std::io::{self, BufRead as _, BufReader, Write as _};
 use std::os::unix::net::UnixStream;
@@ -221,20 +225,51 @@ struct Paths {
     socket: PathBuf,
 }
 
+/// The socket of `world` the way the app binds it (`emblem_store::client_socket_path`): in the
+/// profile folder, or in the per-user temporary folder (`$TMPDIR`, else what the system names)
+/// when the profile path is too long.
 fn paths(world: &World) -> Result<Paths, Fail> {
     let home = std::env::var_os("HOME")
         .filter(|h| !h.is_empty())
         .map(PathBuf::from)
         .ok_or_else(|| Fail::Unreachable("HOME is not set".to_owned()))?;
     let profile = emblem_store::profile_dir(&home, world);
-    let socket = emblem_store::script_socket_path(&profile, world, &std::env::temp_dir())
-        .ok_or_else(|| {
-            Fail::Unreachable(format!(
-                "no socket path for {} fits in 104 bytes",
-                profile.display()
-            ))
-        })?;
+    let socket = emblem_store::client_socket_path(
+        &profile,
+        world,
+        std::env::var_os("TMPDIR").as_deref(),
+        emblem_sys_mac::user_temp_dir,
+    )
+    .map_err(|why| Fail::Unreachable(format!("{}: {why}", profile.display())))?;
     Ok(Paths { profile, socket })
+}
+
+/// The uid of the process on the other end of `stream` (`getpeereid`).
+fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
+    nix::unistd::getpeereid(stream)
+        .map(|(uid, _gid)| uid.as_raw())
+        .map_err(io::Error::from)
+}
+
+/// Our own uid.
+fn our_uid() -> u32 {
+    nix::unistd::getuid().as_raw()
+}
+
+/// Is the server whose uid is `peer` the one we may talk to? Only us: another user's process on
+/// the socket's path, or a peer whose uid cannot be read, is refused.
+fn check_server(peer: io::Result<u32>, ours: u32, socket: &Path) -> Result<(), Fail> {
+    match peer {
+        Ok(uid) if uid == ours => Ok(()),
+        Ok(uid) => Err(Fail::Unreachable(format!(
+            "the socket at {} is served by another user (uid {uid}, not {ours}): refusing to send anything",
+            socket.display()
+        ))),
+        Err(e) => Err(Fail::Unreachable(format!(
+            "cannot tell who serves the socket at {} ({e}): refusing to send anything",
+            socket.display()
+        ))),
+    }
 }
 
 /// One connection to the socket.
@@ -245,13 +280,25 @@ struct Conn {
 }
 
 impl Conn {
+    /// Connects to `socket`, and only to a server that is us (`check_server`).
     fn open(socket: &Path) -> Result<Conn, Fail> {
+        Conn::open_checked(socket, peer_uid, our_uid())
+    }
+
+    /// `open` with the peer's uid read by `peer` and our uid `ours` (the real ones in `open`). The
+    /// check comes before anything is sent: a `Conn` of a foreign server does not exist.
+    fn open_checked(
+        socket: &Path,
+        peer: fn(&UnixStream) -> io::Result<u32>,
+        ours: u32,
+    ) -> Result<Conn, Fail> {
         let stream = UnixStream::connect(socket).map_err(|e| {
             Fail::Unreachable(format!(
                 "cannot reach Emblem at {}: {e}. Is it running with this --world?",
                 socket.display()
             ))
         })?;
+        check_server(peer(&stream), ours, socket)?;
         let reader = stream
             .try_clone()
             .map(BufReader::new)
@@ -622,6 +669,56 @@ mod tests {
         );
         assert_eq!(std::fs::read(&out).unwrap(), b"png");
         assert!(!shots.join(&name).exists());
+    }
+
+    fn foreign_uid(_: &UnixStream) -> io::Result<u32> {
+        Ok(our_uid().wrapping_add(1))
+    }
+
+    fn unknown_uid(_: &UnixStream) -> io::Result<u32> {
+        Err(io::Error::other("no peer"))
+    }
+
+    /// F2: a server that is not us gets nothing. The check is the one `Conn::open` makes (it calls
+    /// `open_checked` with the real `getpeereid`); here the answer of `getpeereid` is made up, and
+    /// the fake server records every byte it is sent.
+    #[test]
+    fn client_refuses_foreign_server_uid() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("script.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let (heard, bytes) = std::sync::mpsc::channel::<usize>();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut buf = [0_u8; 256];
+                // The number of bytes the client sent before it closed (0 for none).
+                let mut total = 0;
+                while let Ok(n) = io::Read::read(&mut stream, &mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    total += n;
+                }
+                heard.send(total).unwrap();
+            }
+        });
+        let peers: [fn(&UnixStream) -> io::Result<u32>; 2] = [foreign_uid, unknown_uid];
+        for peer in peers {
+            let refused = Conn::open_checked(&socket, peer, our_uid()).err().unwrap();
+            let Fail::Unreachable(why) = &refused else {
+                panic!("{refused:?}");
+            };
+            assert!(why.contains("refusing to send"), "{why}");
+            assert_eq!(refused.code(), 2);
+            // It never sent a byte: the server sees the connection close with nothing.
+            assert_eq!(bytes.recv_timeout(Duration::from_secs(5)).unwrap(), 0);
+        }
+        // The same server, checked for real, is us: accepted, and then it hears what is sent.
+        let mut conn = Conn::open(&socket).unwrap();
+        conn.stream.write_all(b"{}\n").unwrap();
+        drop(conn);
+        assert!(bytes.recv_timeout(Duration::from_secs(5)).unwrap() > 0);
     }
 
     #[test]

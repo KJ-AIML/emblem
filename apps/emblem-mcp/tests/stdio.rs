@@ -1,0 +1,244 @@
+//! The real `emblem-mcp` binary, over its stdio, against a fake Emblem on a real socket: what a
+//! host would see. No Emblem is started, and nothing here touches a real profile or the network.
+
+use std::error::Error;
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::os::unix::net::UnixListener;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::thread::JoinHandle;
+
+use emblem_primitives::World;
+use serde_json::{Value, json};
+
+type Res<T> = Result<T, Box<dyn Error>>;
+
+const BIN: &str = env!("CARGO_BIN_EXE_emblem-mcp");
+
+/// `emblem-mcp` with `args`, a `HOME` of the test's own and, when given, a `TMPDIR`; nothing else
+/// of the environment.
+fn command(args: &[&str], home: &Path, tmp: Option<&Path>) -> Command {
+    let mut c = Command::new(BIN);
+    c.args(args)
+        .env_clear()
+        .env("HOME", home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(tmp) = tmp {
+        c.env("TMPDIR", tmp);
+    }
+    c
+}
+
+/// A fake Emblem on `socket`: answers `window.probe` with one tab and everything else with `null`,
+/// and gives back the requests it saw when the connection ends.
+fn fake_emblem(socket: &Path) -> Res<JoinHandle<Vec<Value>>> {
+    let listener = UnixListener::bind(socket)?;
+    Ok(std::thread::spawn(move || {
+        let mut seen = Vec::new();
+        let Ok((stream, _)) = listener.accept() else {
+            return seen;
+        };
+        let Ok(mut writer) = stream.try_clone() else {
+            return seen;
+        };
+        for line in BufReader::new(stream).lines() {
+            let Ok(line) = line else { break };
+            let Ok(request) = serde_json::from_str::<Value>(&line) else {
+                break;
+            };
+            let ok = if request["cmd"] == "window.probe" {
+                json!({ "tabs": [{ "id": 1, "title": "Fixture", "url": "http://127.0.0.1:1/", "life": "active" }], "selected": 1 })
+            } else {
+                Value::Null
+            };
+            let _gone = writeln!(writer, "{}", json!({ "id": request["id"], "ok": ok }));
+            seen.push(request);
+        }
+        seen
+    }))
+}
+
+/// Writes `input`, closes stdin, and reads everything: the messages on stdout (each line must be a
+/// JSON-RPC 2.0 message: nothing else is ever printed there), the exit status and stderr.
+fn session(mut child: Child, input: &str) -> Res<(Vec<Value>, ExitStatus, String)> {
+    let mut stdin = child.stdin.take().ok_or("no stdin")?;
+    let mut stdout = child.stdout.take().ok_or("no stdout")?;
+    let mut stderr = child.stderr.take().ok_or("no stderr")?;
+    // A refused run may exit before it reads: the write then fails, which is fine.
+    let _early_exit = stdin.write_all(input.as_bytes());
+    drop(stdin);
+    let mut out = String::new();
+    stdout.read_to_string(&mut out)?;
+    let mut err = String::new();
+    stderr.read_to_string(&mut err)?;
+    let status = child.wait()?;
+    let mut messages = Vec::new();
+    for line in out.lines() {
+        let v: Value =
+            serde_json::from_str(line).map_err(|e| format!("not JSON on stdout: {line:?}: {e}"))?;
+        if v["jsonrpc"] != "2.0" {
+            return Err(format!("not a JSON-RPC message: {line}").into());
+        }
+        messages.push(v);
+    }
+    Ok((messages, status, err))
+}
+
+/// The refusals: every one exits 64 with a sentence on stderr, prints nothing on stdout, makes no
+/// file in `HOME`, and never connects to the socket it would otherwise use.
+#[test]
+fn the_real_binary_refuses_a_real_world_before_touching_anything() -> Res<()> {
+    let home = tempfile::tempdir()?;
+    let tmp = tempfile::tempdir()?;
+    // A socket where the `dev` world's would be (the profile path is too long, so it is in
+    // `$TMPDIR`): nothing may connect to it.
+    let dev = World::parse("dev")?;
+    let dev_socket = emblem_store::client_socket_path(
+        &emblem_store::profile_dir(home.path(), &dev),
+        &dev,
+        Some(tmp.path().as_os_str()),
+        || None,
+    )?;
+    let listener = UnixListener::bind(&dev_socket)?;
+    listener.set_nonblocking(true)?;
+    let cases: [&[&str]; 8] = [
+        &[],
+        &["--world"],
+        &["--world", ""],
+        &["--world", "dev"],
+        &["--world=dev"],
+        &["--world", "../Emblem"],
+        &["--world", "Emblem"],
+        &["--world", "a", "--world", "b"],
+    ];
+    for args in cases {
+        let child = command(args, home.path(), Some(tmp.path())).spawn()?;
+        let (lines, status, err) = session(
+            child,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n",
+        )?;
+        assert!(lines.is_empty(), "{args:?}: something on stdout: {lines:?}");
+        assert_eq!(status.code(), Some(64), "{args:?}: {err}");
+        assert!(err.starts_with("emblem-mcp: "), "{args:?}: {err}");
+    }
+    assert_eq!(
+        std::fs::read_dir(home.path())?.count(),
+        0,
+        "a file was made in HOME"
+    );
+    assert!(
+        matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "a refused run connected to the socket"
+    );
+    Ok(())
+}
+
+#[test]
+fn help_prints_the_usage_and_stops() -> Res<()> {
+    let home = tempfile::tempdir()?;
+    let out = command(&["--help"], home.path(), None).output()?;
+    assert!(out.status.success());
+    assert!(String::from_utf8(out.stdout)?.contains("usage: emblem-mcp --world NAME"));
+    Ok(())
+}
+
+/// A session: initialize, a notification, ping, tools/list and three calls (one that reaches the
+/// socket, one refused for its address, one for a tool that does not exist), then the end of stdin.
+#[test]
+fn a_session_over_stdio_against_a_fake_socket() -> Res<()> {
+    let home = tempfile::tempdir()?;
+    let tmp = tempfile::tempdir()?;
+    let world = World::parse("t16stdio")?;
+    let socket = emblem_store::client_socket_path(
+        &emblem_store::profile_dir(home.path(), &world),
+        &world,
+        Some(tmp.path().as_os_str()),
+        || None,
+    )?;
+    let server = fake_emblem(&socket)?;
+    let child = command(&["--world", "t16stdio"], home.path(), Some(tmp.path())).spawn()?;
+    let messages = [
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "t", "version": "0" } } }),
+        json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" }),
+        json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }),
+        json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": { "name": "list_tabs", "arguments": {} } }),
+        json!({ "jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": { "name": "open_tab", "arguments": { "url": "file:///etc/passwd" } } }),
+        json!({ "jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": { "name": "run", "arguments": { "cmd": "tab.new" } } }),
+    ];
+    let input = messages
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let (lines, status, err) = session(child, &input)?;
+    assert!(status.success(), "{status:?} {err}");
+    assert!(err.is_empty(), "stderr: {err}");
+    // Six requests, six answers; the notification has none.
+    assert_eq!(lines.len(), 6);
+    assert_eq!(lines[0]["result"]["protocolVersion"], "2025-06-18");
+    assert_eq!(lines[1]["result"], json!({}));
+    assert_eq!(
+        lines[2]["result"]["tools"].as_array().map(Vec::len),
+        Some(8)
+    );
+    let tabs = lines[3]["result"]["content"][0]["text"]
+        .as_str()
+        .ok_or("no text")?;
+    assert!(tabs.starts_with("UNTRUSTED PAGE CONTENT"), "{tabs}");
+    assert!(tabs.contains("Fixture"));
+    assert_eq!(lines[4]["result"]["isError"], json!(true));
+    assert_eq!(lines[5]["error"]["code"], -32602);
+    // The fake saw one request: the probe. The refused address and the unknown tool never got there.
+    let seen = server.join().map_err(|_| "the fake panicked")?;
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(seen[0]["cmd"], "window.probe");
+    Ok(())
+}
+
+/// With no `TMPDIR` (a host that passes only `HOME` and `PATH`) and a profile path too long for a
+/// socket, the server finds the socket in the folder the system names for the user, as the app
+/// binds it.
+#[test]
+fn without_tmpdir_the_socket_is_in_the_systems_per_user_folder() -> Res<()> {
+    let user_temp = emblem_sys_mac::user_temp_dir().ok_or("no per-user temporary folder")?;
+    // A home deep enough that the profile folder's own socket path cannot fit.
+    let base = tempfile::tempdir()?;
+    let home: PathBuf = base.path().join("h".repeat(90));
+    std::fs::create_dir_all(&home)?;
+    let world = World::parse("t16fallback")?;
+    assert!(
+        emblem_store::profile_dir(&home, &world)
+            .join("script.sock")
+            .as_os_str()
+            .len()
+            > 103
+    );
+    let socket = user_temp.join("emblem-t16fallback.sock");
+    // Not left behind, whatever happens.
+    struct Remove(PathBuf);
+    impl Drop for Remove {
+        fn drop(&mut self) {
+            let _gone = std::fs::remove_file(&self.0);
+        }
+    }
+    let _cleanup = Remove(socket.clone());
+    assert!(!socket.exists(), "a leftover socket from another run");
+    let server = fake_emblem(&socket)?;
+    let child = command(&["--world", "t16fallback"], &home, None).spawn()?;
+    let input = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "list_tabs" } })
+        .to_string()
+        + "\n";
+    let (lines, status, err) = session(child, &input)?;
+    assert!(status.success(), "{err}");
+    assert_eq!(lines.len(), 1);
+    let text = lines[0]["result"]["content"][0]["text"]
+        .as_str()
+        .ok_or("no text")?;
+    assert!(text.contains("Fixture"), "{}", lines[0]);
+    assert_eq!(server.join().map_err(|_| "the fake panicked")?.len(), 1);
+    Ok(())
+}

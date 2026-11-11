@@ -268,14 +268,20 @@ pub(crate) fn wake(ctx: &mut Ctx<'_>, prev: Option<&Tab>, next: &Tab) {
     }
 }
 
-/// `available` of a command for test worlds only (R9).
+/// What a command for test worlds only says when it is called anywhere else (`test_world_only`).
+/// `Engine::list` knows such a command by it.
+pub(crate) const ONLY_IN_A_TEST_WORLD: &str = "only in a test world";
+
+/// `available` of a command for test worlds only (R9). It must be the first thing the command's
+/// `available` checks: `Engine::list` leaves a command that says `ONLY_IN_A_TEST_WORLD` out of
+/// what a script on a real world is told it may call.
 pub(crate) fn test_world_only(world_is_test: bool) -> Result<(), DisabledReason> {
     if world_is_test {
         Ok(())
     } else {
         Err(DisabledReason {
             code: ErrorCode::Unavailable,
-            message: "only in a test world",
+            message: ONLY_IN_A_TEST_WORLD,
         })
     }
 }

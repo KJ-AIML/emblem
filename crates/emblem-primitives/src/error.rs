@@ -33,6 +33,9 @@ pub enum ErrorCode {
     Internal,
     /// R2: the request's purpose does not allow this URL (`emblem-net`'s allow-list).
     EgressDenied,
+    /// The script socket is at one of its caps: too many connections, or too many requests
+    /// waiting for an answer. Nothing was run; try again later.
+    Busy,
 }
 
 impl ErrorCode {
@@ -50,6 +53,7 @@ impl ErrorCode {
             ErrorCode::Timeout => "timeout",
             ErrorCode::Internal => "internal",
             ErrorCode::EgressDenied => "egress-denied",
+            ErrorCode::Busy => "busy",
         }
     }
 }
@@ -72,7 +76,7 @@ pub struct DisabledReason {
 mod tests {
     use super::*;
 
-    const ALL: [ErrorCode; 11] = [
+    const ALL: [ErrorCode; 12] = [
         ErrorCode::BadParams,
         ErrorCode::NotFound,
         ErrorCode::SurfaceDenied,
@@ -84,6 +88,7 @@ mod tests {
         ErrorCode::Timeout,
         ErrorCode::Internal,
         ErrorCode::EgressDenied,
+        ErrorCode::Busy,
     ];
 
     #[test]
@@ -103,6 +108,7 @@ mod tests {
                 "timeout",
                 "internal",
                 "egress-denied",
+                "busy",
             ]
         );
     }

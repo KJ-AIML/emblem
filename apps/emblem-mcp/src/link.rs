@@ -1,0 +1,508 @@
+//! The connection to the world's script socket (`apps/emblem/src/script.rs`): newline-delimited
+//! JSON, `{"id", "cmd", "params"}` out, `{"id", "ok"}` or `{"id", "err": {"code", "message"}}` back.
+//!
+//! **One request at a time.** `Link::call` sends one request and waits for its answer; the server
+//! handles one tool call at a time, so there is never a second request in flight. Ids are made
+//! here (a counter); an answer under another id is somebody else's and is ignored.
+//!
+//! **Who is on the other end** is checked with `getpeereid` straight after the connect, before
+//! anything is sent: a socket planted at the expected path by another user never receives a
+//! command (R9).
+//!
+//! **Bounded.** Every call has a deadline that covers connect-to-answer: each read is given what is
+//! left of it, so a server that sends a byte at a time cannot stretch it. An answer line over
+//! `MAX_REPLY_LINE` is refused. After any failure the connection is dropped, and the next call
+//! connects again (a dead socket gives a clear error each time, and a restarted Emblem is found).
+
+use std::io::{self, Read as _, Write as _};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+/// The longest answer line read, in bytes. A page's text can be large; past this the answer is
+/// refused and the connection dropped.
+pub const MAX_REPLY_LINE: usize = 8 << 20;
+
+/// The longest engine message kept, in characters.
+const MAX_MESSAGE_CHARS: usize = 200;
+
+/// How the server's uid is read: `getpeereid` for real, anything in a test.
+pub type PeerUid = fn(&UnixStream) -> io::Result<u32>;
+
+/// Why a call did not give an answer. Each is turned into a short fixed message for the agent
+/// (`tools::explain`); nothing of the socket's path or of an error text of the system is passed on.
+#[derive(Debug, PartialEq, Eq)]
+pub enum CallError {
+    /// Nothing is listening (no Emblem on that world, or it has gone).
+    NotRunning,
+    /// The server on the socket is not run by the user running this program (or its uid cannot be
+    /// read): nothing was sent.
+    Foreign,
+    /// Emblem answered `busy`: too many connections, or too many requests waiting. Nothing ran.
+    Busy,
+    /// No answer within the time allowed.
+    TimedOut,
+    /// Emblem closed the connection before it answered.
+    Closed,
+    /// An answer line over `MAX_REPLY_LINE`.
+    TooLarge,
+    /// An answer that is not one (not JSON, no `ok` or `err`, an `err` without strings).
+    Malformed,
+    /// Any other failure to talk to the socket.
+    Io,
+    /// The engine refused or failed the command: its code (one of the known ones, else `error`)
+    /// and its message, shortened and cleaned.
+    Engine { code: &'static str, message: String },
+}
+
+/// The error codes of the wire (`ErrorCode::as_str`): anything else is reported as `error`.
+const CODES: [&str; 12] = [
+    "bad-params",
+    "not-found",
+    "surface-denied",
+    "gesture-required",
+    "unavailable",
+    "locked",
+    "store",
+    "web-engine",
+    "timeout",
+    "internal",
+    "egress-denied",
+    "busy",
+];
+
+/// A live connection and what was read from it past the last line.
+struct Conn {
+    stream: UnixStream,
+    /// Bytes read after the last full line.
+    pending: Vec<u8>,
+    /// How many of `pending` were already searched for a newline (so a long line is scanned once).
+    scanned: usize,
+}
+
+pub struct Link {
+    socket: PathBuf,
+    peer: PeerUid,
+    ours: u32,
+    conn: Option<Conn>,
+    next_id: u64,
+}
+
+/// The peer's uid (`getpeereid`).
+pub fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
+    nix::unistd::getpeereid(stream)
+        .map(|(uid, _gid)| uid.as_raw())
+        .map_err(io::Error::from)
+}
+
+/// Our own uid.
+pub fn our_uid() -> u32 {
+    nix::unistd::getuid().as_raw()
+}
+
+/// Is the server whose uid is `peer` one we may talk to: ourselves, nobody else.
+pub fn server_is_ours(peer: &io::Result<u32>, ours: u32) -> bool {
+    matches!(peer, Ok(uid) if *uid == ours)
+}
+
+impl Link {
+    /// A link to `socket`, which only a server run by us may answer.
+    pub fn new(socket: PathBuf) -> Link {
+        Link::with_peer(socket, peer_uid, our_uid())
+    }
+
+    /// `new` with the way the server's uid is read, and ours, given (tests).
+    pub fn with_peer(socket: PathBuf, peer: PeerUid, ours: u32) -> Link {
+        Link {
+            socket,
+            peer,
+            ours,
+            conn: None,
+            next_id: 1,
+        }
+    }
+
+    /// Runs `cmd` with `params` and waits for its answer until `deadline`.
+    pub fn call(
+        &mut self,
+        cmd: &str,
+        params: Value,
+        deadline: Instant,
+    ) -> Result<Value, CallError> {
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        let out = self.exchange(id, cmd, params, deadline);
+        // A connection is kept only after an answer: after any failure the next call starts over.
+        if !matches!(out, Ok(_) | Err(CallError::Engine { .. })) {
+            self.conn = None;
+        }
+        out
+    }
+
+    fn connect(&self) -> Result<Conn, CallError> {
+        let stream = UnixStream::connect(&self.socket).map_err(|_| CallError::NotRunning)?;
+        if !server_is_ours(&(self.peer)(&stream), self.ours) {
+            return Err(CallError::Foreign);
+        }
+        Ok(Conn {
+            stream,
+            pending: Vec::new(),
+            scanned: 0,
+        })
+    }
+
+    fn exchange(
+        &mut self,
+        id: u64,
+        cmd: &str,
+        params: Value,
+        deadline: Instant,
+    ) -> Result<Value, CallError> {
+        if self.conn.is_none() {
+            self.conn = Some(self.connect()?);
+        }
+        let Some(conn) = self.conn.as_mut() else {
+            return Err(CallError::Io);
+        };
+        let mut line = json!({ "id": id, "cmd": cmd, "params": params }).to_string();
+        line.push('\n');
+        // macOS refuses to set a timeout on a socket whose peer has closed (`EINVAL`): that is a
+        // closed connection, not a bug.
+        conn.stream
+            .set_write_timeout(Some(left(deadline)?))
+            .map_err(|_| CallError::Closed)?;
+        conn.stream
+            .write_all(line.as_bytes())
+            .map_err(|e| write_error(&e))?;
+        loop {
+            let text = read_line(conn, deadline)?;
+            let answer: Value = serde_json::from_slice(&text).map_err(|_| CallError::Malformed)?;
+            let Some(answer) = answer.as_object() else {
+                return Err(CallError::Malformed);
+            };
+            match answer.get("id") {
+                Some(Value::Number(n)) if n.as_u64() == Some(id) => {}
+                // The server's own refusal of the connection or of a line it could not read:
+                // addressed to nobody, so to us.
+                Some(Value::Null) if answer.contains_key("err") => {}
+                // The answer of another request: not ours.
+                Some(_) => continue,
+                None => return Err(CallError::Malformed),
+            }
+            return match (answer.get("ok"), answer.get("err")) {
+                (Some(ok), None) => Ok(ok.clone()),
+                (None, Some(err)) => Err(engine_error(err)),
+                _ => Err(CallError::Malformed),
+            };
+        }
+    }
+}
+
+/// What is left of the time until `deadline`; a call that is out of it has timed out.
+fn left(deadline: Instant) -> Result<Duration, CallError> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .ok_or(CallError::TimedOut)
+}
+
+fn write_error(e: &io::Error) -> CallError {
+    match e.kind() {
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => CallError::TimedOut,
+        io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset => CallError::Closed,
+        _ => CallError::Io,
+    }
+}
+
+/// Reads one line (without its newline) from the connection before `deadline`, never holding more
+/// than `MAX_REPLY_LINE` bytes.
+fn read_line(conn: &mut Conn, deadline: Instant) -> Result<Vec<u8>, CallError> {
+    let mut chunk = [0_u8; 16 * 1024];
+    loop {
+        let fresh = conn.pending.get(conn.scanned..).unwrap_or_default();
+        if let Some(offset) = fresh.iter().position(|b| *b == b'\n') {
+            let at = conn.scanned.saturating_add(offset);
+            let mut line: Vec<u8> = conn.pending.drain(..=at).collect();
+            conn.scanned = 0;
+            line.pop();
+            return Ok(line);
+        }
+        conn.scanned = conn.pending.len();
+        if conn.pending.len() > MAX_REPLY_LINE {
+            return Err(CallError::TooLarge);
+        }
+        // Each read gets what is left of the time, so a slow trickle cannot outlast the deadline.
+        conn.stream
+            .set_read_timeout(Some(left(deadline)?))
+            .map_err(|_| CallError::Closed)?;
+        match conn.stream.read(&mut chunk) {
+            Ok(0) => return Err(CallError::Closed),
+            Ok(n) => conn
+                .pending
+                .extend_from_slice(chunk.get(..n).unwrap_or_default()),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Err(CallError::TimedOut);
+            }
+            Err(e) if matches!(e.kind(), io::ErrorKind::ConnectionReset) => {
+                return Err(CallError::Closed);
+            }
+            Err(_) => return Err(CallError::Io),
+        }
+    }
+}
+
+/// The `err` of an answer, as a `CallError`: `busy` is its own, a known code is kept, anything
+/// else is `error`; the message is cut and cleaned. An `err` of the wrong shape is malformed.
+fn engine_error(err: &Value) -> CallError {
+    let (Some(code), Some(message)) = (
+        err.get("code").and_then(Value::as_str),
+        err.get("message").and_then(Value::as_str),
+    ) else {
+        return CallError::Malformed;
+    };
+    if code == "busy" {
+        return CallError::Busy;
+    }
+    let code = CODES
+        .iter()
+        .find(|known| **known == code)
+        .unwrap_or(&"error");
+    let message: String = message
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_MESSAGE_CHARS)
+        .collect();
+    CallError::Engine { code, message }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fakes::{Reply, err, fake, ok};
+    use std::io::{BufRead as _, BufReader};
+    use std::os::unix::net::UnixListener;
+
+    fn soon() -> Instant {
+        Instant::now() + Duration::from_secs(5)
+    }
+
+    #[test]
+    fn a_call_is_answered_and_the_ids_are_ours() {
+        let (_dir, socket, seen) = fake(|r| ok(r, json!({ "echo": r["params"] })));
+        let mut link = Link::new(socket);
+        assert_eq!(
+            link.call("window.probe", json!({ "a": 1 }), soon()),
+            Ok(json!({ "echo": { "a": 1 } }))
+        );
+        assert_eq!(
+            link.call("tab.close", json!({}), soon()),
+            Ok(json!({ "echo": {} }))
+        );
+        let first = seen.recv().unwrap();
+        let second = seen.recv().unwrap();
+        assert_eq!(
+            first,
+            json!({ "id": 1, "cmd": "window.probe", "params": { "a": 1 } })
+        );
+        assert_eq!(second["id"], 2);
+    }
+
+    #[test]
+    fn an_answer_under_another_id_is_ignored() {
+        let (_dir, socket, _seen) = fake(|r| {
+            // Someone else's answer first, then ours.
+            let stale = json!({ "id": 999, "ok": "not yours" }).to_string();
+            let mine = json!({ "id": r["id"], "ok": "mine" }).to_string();
+            Reply::Raw(format!("{stale}\n{mine}\n").into_bytes())
+        });
+        let mut link = Link::new(socket);
+        assert_eq!(link.call("x", json!({}), soon()), Ok(json!("mine")));
+    }
+
+    /// Each failure has its own error, the connection is dropped after it, and the next call
+    /// works again.
+    #[test]
+    fn every_failure_is_an_error_and_the_next_call_starts_over() {
+        let mode = std::sync::Arc::new(std::sync::Mutex::new(0_u32));
+        let seen_mode = std::sync::Arc::clone(&mode);
+        let (_dir, socket, _seen) = fake(move |r| {
+            let m = *seen_mode.lock().unwrap();
+            match m {
+                0 => ok(r, json!("fine")),
+                1 => err(r, "not-found", "no tab 9"),
+                2 => err(r, "busy", "too many requests are waiting"),
+                3 => Reply::Close,
+                4 => Reply::HalfThenClose("{\"id\":1,\"ok\":\"tru".to_owned()),
+                5 => Reply::Line("not json".to_owned()),
+                6 => Reply::Line("[1,2]".to_owned()),
+                7 => Reply::Line(json!({ "id": r["id"] }).to_string()),
+                8 => Reply::Line(json!({ "id": r["id"], "err": { "code": 5 } }).to_string()),
+                9 => Reply::Line(json!({ "id": r["id"], "ok": 1, "err": {} }).to_string()),
+                10 => err(r, "made-up", "a\u{1b}[31mred\ntext"),
+                11 => Reply::Line(
+                    json!({ "id": null, "err": { "code": "busy", "message": "too many connections" } })
+                        .to_string(),
+                ),
+                12 => Reply::Line(
+                    json!({ "id": null, "err": { "code": "bad-params", "message": "x" } })
+                        .to_string(),
+                ),
+                13 => Reply::Raw(vec![b'x'; MAX_REPLY_LINE + 4096]),
+                _ => Reply::Silence,
+            }
+        });
+        let mut link = Link::new(socket);
+        let mut call = |m: u32, within: Duration| {
+            *mode.lock().unwrap() = m;
+            link.call("x", json!({}), Instant::now() + within)
+        };
+        let long = Duration::from_secs(5);
+        assert_eq!(call(0, long), Ok(json!("fine")));
+        assert_eq!(
+            call(1, long),
+            Err(CallError::Engine {
+                code: "not-found",
+                message: "no tab 9".to_owned()
+            })
+        );
+        assert_eq!(call(2, long), Err(CallError::Busy));
+        assert_eq!(call(3, long), Err(CallError::Closed));
+        assert_eq!(call(4, long), Err(CallError::Closed));
+        assert_eq!(call(5, long), Err(CallError::Malformed));
+        assert_eq!(call(6, long), Err(CallError::Malformed));
+        assert_eq!(call(7, long), Err(CallError::Malformed));
+        assert_eq!(call(8, long), Err(CallError::Malformed));
+        assert_eq!(call(9, long), Err(CallError::Malformed));
+        // An unknown code is `error`, the message has no control character.
+        assert_eq!(
+            call(10, long),
+            Err(CallError::Engine {
+                code: "error",
+                message: "a[31mredtext".to_owned()
+            })
+        );
+        // The server's own refusals (`id` null) are the answer to the request that was sent.
+        assert_eq!(call(11, long), Err(CallError::Busy));
+        assert_eq!(
+            call(12, long),
+            Err(CallError::Engine {
+                code: "bad-params",
+                message: "x".to_owned()
+            })
+        );
+        assert_eq!(call(13, long), Err(CallError::TooLarge));
+        // Silence: the call ends at its deadline, not before and not long after.
+        let begun = Instant::now();
+        assert_eq!(
+            call(14, Duration::from_millis(200)),
+            Err(CallError::TimedOut)
+        );
+        assert!(begun.elapsed() >= Duration::from_millis(190));
+        assert!(begun.elapsed() < Duration::from_secs(3));
+        // And it still works after all of that.
+        assert_eq!(call(0, long), Ok(json!("fine")));
+    }
+
+    #[test]
+    fn a_trickle_cannot_outlast_the_deadline() {
+        // The server sends a byte every 20 ms and never a newline: the call ends at its deadline.
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("script.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0_u8; 256];
+                let _ = io::Read::read(&mut stream, &mut buf);
+                for _ in 0..500 {
+                    if stream.write_all(b"x").is_err() {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        });
+        let mut link = Link::new(socket);
+        let begun = Instant::now();
+        let out = link.call("x", json!({}), Instant::now() + Duration::from_millis(300));
+        assert_eq!(out, Err(CallError::TimedOut));
+        assert!(
+            begun.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            begun.elapsed()
+        );
+    }
+
+    #[test]
+    fn no_server_is_not_running_and_the_server_is_found_when_it_comes() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("script.sock");
+        let mut link = Link::new(socket.clone());
+        assert_eq!(
+            link.call("x", json!({}), soon()),
+            Err(CallError::NotRunning)
+        );
+        // A file that is not a socket is no server either.
+        std::fs::write(&socket, b"x").unwrap();
+        assert_eq!(
+            link.call("x", json!({}), soon()),
+            Err(CallError::NotRunning)
+        );
+        std::fs::remove_file(&socket).unwrap();
+        // Emblem starts: the next call finds it.
+        let listener = UnixListener::bind(&socket).unwrap();
+        std::thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                let mut writer = stream.try_clone().unwrap();
+                let mut text = String::new();
+                if BufReader::new(stream).read_line(&mut text).is_ok() {
+                    let r: Value = serde_json::from_str(&text).unwrap();
+                    let _ = writeln!(writer, "{}", json!({ "id": r["id"], "ok": "up" }));
+                }
+            }
+        });
+        assert_eq!(link.call("x", json!({}), soon()), Ok(json!("up")));
+    }
+
+    fn foreign(_: &UnixStream) -> io::Result<u32> {
+        Ok(our_uid().wrapping_add(1))
+    }
+
+    fn unknown(_: &UnixStream) -> io::Result<u32> {
+        Err(io::Error::other("no peer"))
+    }
+
+    /// A server that is not us receives nothing: the check is before the first byte.
+    #[test]
+    fn a_foreign_server_is_refused_before_anything_is_sent() {
+        let (_dir, socket, seen) = fake(|r| ok(r, json!("secret page text")));
+        let peers: [PeerUid; 2] = [foreign, unknown];
+        for peer in peers {
+            let mut link = Link::with_peer(socket.clone(), peer, our_uid());
+            assert_eq!(
+                link.call("page.text", json!({ "id": 1 }), soon()),
+                Err(CallError::Foreign)
+            );
+        }
+        assert!(
+            seen.recv_timeout(Duration::from_millis(300)).is_err(),
+            "a request reached the foreign server"
+        );
+        // The same server, read for real, is us.
+        let mut link = Link::new(socket);
+        assert_eq!(
+            link.call("x", json!({}), soon()),
+            Ok(json!("secret page text"))
+        );
+        assert!(server_is_ours(&Ok(5), 5));
+        assert!(!server_is_ours(&Ok(6), 5));
+        assert!(!server_is_ours(&Err(io::Error::other("x")), 5));
+    }
+}

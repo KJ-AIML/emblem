@@ -63,7 +63,7 @@ use emblem_primitives::{Clock, ErrorCode, Millis, ReplyId, SiteUrl, TabId};
 use emblem_store::Persisted;
 use serde_json::Value;
 
-use crate::cmds::{Finished, MAX_LABEL_BYTES, PickResult, UpdateReport};
+use crate::cmds::{Finished, MAX_LABEL_BYTES, ONLY_IN_A_TEST_WORLD, PickResult, UpdateReport};
 use crate::command::{Access, Call, Surface};
 use crate::ctx::{Ctx, CtxOutput};
 use crate::effects::Effect;
@@ -464,12 +464,22 @@ impl Engine {
     }
 
     /// The ids of the commands exposed on `surface`, in registration order. It is the list of
-    /// what may be called there, whatever the state: `available` is only looked at by
-    /// `execute`, which says why a command is off.
+    /// what may be called there, whatever the state (`available` is only looked at by `execute`,
+    /// which says why a command is off), with one exception: on a real world the `Script` list
+    /// leaves out every command for test worlds only (the `*ForTest` ones, which `execute` would
+    /// refuse with "only in a test world"), so a script is not told of what it cannot call. A test
+    /// world lists them.
     pub fn list(&self, surface: Surface) -> Vec<&'static str> {
+        let hide_test_commands = surface == Surface::Script && !self.state.world_is_test;
         self.registry
             .iter()
             .filter(|s| s.surfaces().contains(surface))
+            .filter(|s| {
+                !(hide_test_commands
+                    && s.is_available(&self.state)
+                        .err()
+                        .is_some_and(|why| why.message == ONLY_IN_A_TEST_WORLD))
+            })
             .map(|s| s.id())
             .collect()
     }

@@ -1,0 +1,33 @@
+[package]
+name = "emblem-mcp"
+description = "MCP server (stdio) on the script socket: lets an agent drive a test world of Emblem."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+emblem-primitives.workspace = true
+emblem-store.workspace = true
+# `user_temp_dir`: where the socket is when it is not in the profile folder (the same rule the
+# app binds it with).
+emblem-sys-mac.workspace = true
+serde_json.workspace = true
+# The server's uid (`getpeereid`), without `unsafe`: a socket planted by another user is refused.
+nix.workspace = true
+# A screenshot goes back as base64 text. Already in the tree.
+base64.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+# A test checks that every command the tools send is on the engine's script surface and is not for
+# test worlds only.
+emblem-engine.workspace = true
+emblem-domain.workspace = true
+# The live test (`tests/live.rs`, ignored) removes the WebKit data store of its own test world:
+# `config::world_store_id` names it.
+emblem-web-wk.workspace = true

@@ -1,11 +1,18 @@
 //! The script socket (ADR-001 F13, R9): how tests, benches and agents drive a running Emblem.
 //!
-//! **Where and when.** The socket is `<profile>/script.sock`, or `$TMPDIR/emblem-<world>.sock`
-//! when that path is too long for `sun_path` (`emblem_store::script_socket_path`, the rule
-//! `emblem-bench` shares). It is opened only in a test world, or on the real world when the person
+//! **Where and when.** The socket is `<profile>/script.sock`, or `<tmp>/emblem-<world>.sock` when
+//! that path is too long for `sun_path` (`emblem_store::script_socket_place`, the rule `emblem-bench`
+//! and `emblem-mcp` share). It is opened only in a test world, or on the real world when the person
 //! switched `settings.script_socket` on (`allowed`); otherwise it is never created. A stale file
 //! is removed before binding, the socket is `chmod 0600` after it, and every connection whose
 //! peer is another user (`getpeereid`) is closed before a byte is read.
+//!
+//! **The folder in `tmp`.** `tmp` is `$TMPDIR` when it is set to an absolute path, else the
+//! folder the system names for the user (`emblem_sys_mac::user_temp_dir`); with neither, no socket
+//! is opened (never a shared `/tmp`). When the socket goes there, the folder must be a real
+//! folder (not a link), owned by us, with mode exactly `0700` (`emblem_store::check_socket_dir`),
+//! else no socket is opened and the reason is logged. In the profile folder, the existing rules
+//! stand (the folder is the world's own).
 //!
 //! **Protocol.** Newline-delimited JSON, one request per line and one response line per request:
 //! - request `{"id": <u64>, "cmd": "<command id>", "params": {…}}`;
@@ -13,23 +20,42 @@
 //!   "…"}}`, with the code of `ErrorCode::as_str`;
 //! - a line that is not JSON, or lacks one of the three fields, is answered `bad-params` with
 //!   `"id": null`, and the connection stays open;
-//! - a line longer than `MAX_LINE` bytes closes the connection.
+//! - a line longer than `MAX_LINE` bytes closes the connection;
+//! - `busy` (code `busy`) says a cap is reached and nothing was run: with `"id": null` as the only
+//!   line of a connection that was refused (more than `MAX_CONNECTIONS` are open; the connection
+//!   is closed), or with the request's id for a request refused because `MAX_PARKED` requests
+//!   already wait for an answer.
 //!
 //! Responses to one connection come in the order the answers are ready, not the order of the
 //! requests: a `tab.wait` answers after a `window.probe` sent after it. Match them by `id`.
 //!
+//! **A client keeps its side open until its answers come.** When a connection's reader ends (the
+//! client closed or shut down its writing side, an oversized line, an error) the requests it still
+//! has waiting are dropped (`Router::closed`): a client that sends a command which waits and then
+//! closes its writing side gets no answer. Answers that were ready before that are still written.
+//!
 //! **Threads.** Nothing polls; an idle socket costs no CPU.
-//! - The accept thread blocks in `accept`. It checks the peer's uid and starts two threads per
-//!   connection.
+//! - The accept thread blocks in `accept`. It checks the peer's uid, refuses the connection beyond
+//!   `MAX_CONNECTIONS` with one `busy` line, and starts two threads for each other one.
 //! - The reader blocks in `read`, parses each line and hands the request to the GPUI main thread
 //!   through `forward` (a `futures` channel in the app). Malformed lines are answered from here.
+//!   When it ends it tells the main thread (`Event::Closed`).
 //! - The writer blocks on a `std::sync::mpsc` receiver and writes each response line. It ends
 //!   when every `Responder` of the connection is gone.
+//! - A connection counts as open until both threads have ended (`Slot`), whatever way they end.
 //! - On the main thread, a task (`app::Browser::serve_script`) runs each request with
 //!   `Engine::execute(cmd, params, Call::script(), …)` through a `Router`: a `Ready` answer goes
-//!   back at once, a `Pending(id)` is parked until the `Host` holds the reply for `id`. The reply
-//!   can already be there when `execute` returns (a page that answers at once), so the router
-//!   looks right after `execute`, and again each time the host says a reply landed.
+//!   back at once, a `Pending(id)` is parked until the host delivers the answer for `id`
+//!   (`replies`: the id is claimed when `execute` returns it, so the answer comes straight to the
+//!   router, however many other answers land meanwhile; one that landed before `execute` returned
+//!   is the `Ready` answer).
+//!
+//! **Caps.** At most `MAX_CONNECTIONS` open connections; at most `MAX_PARKED` requests waiting for
+//! an answer, counting those whose connection has closed but whose command still runs in the engine
+//! (they cannot be cancelled, and a client must not be able to pile commands up by reconnecting):
+//! such an entry is forgotten when its answer lands, or after `ORPHAN_TTL` (longer than the longest
+//! wait the engine allows). The parked cap is checked before the command runs. Both are O(1) to
+//! check; closing a connection costs O(waiting requests) at most.
 //!
 //! R4 is the engine's: on a real world it hides private tabs from `Call::script()`. Nothing here
 //! bypasses it.
@@ -40,8 +66,9 @@ use std::net::Shutdown;
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use emblem_engine::{EngineError, Outcome};
 use emblem_primitives::{ErrorCode, ReplyId, World};
@@ -57,9 +84,24 @@ pub const MAX_LINE: usize = 1 << 20;
 /// The socket's file mode: the owner only.
 pub const SOCKET_MODE: u32 = 0o600;
 
+/// The most connections open at once; the next one is answered `busy` and closed.
+pub const MAX_CONNECTIONS: usize = 16;
+
+/// The most requests waiting for an answer at once (see the module docs); the next one is answered
+/// `busy` and not run.
+pub const MAX_PARKED: usize = 256;
+
+/// How long a request whose connection closed still counts toward `MAX_PARKED` when its answer
+/// never lands: longer than the longest wait the engine allows (`tab.wait`: ten minutes).
+const ORPHAN_TTL: Duration = Duration::from_secs(11 * 60);
+
 /// How long the accept thread waits after `accept` fails (out of file descriptors, say) before it
 /// tries again. Only on an error: an idle socket never wakes.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(250);
+
+/// The longest the accept thread waits to write the one `busy` line to a refused connection (the
+/// line fits in an empty socket buffer, so this only matters for a broken socket).
+const BUSY_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// R9: may this world open the socket? A test world always; the real world only when the person
 /// switched `settings.script_socket` on.
@@ -100,6 +142,22 @@ pub fn response_line(id: Option<u64>, result: &Result<Value, EngineError>) -> St
     }
 }
 
+/// The answer of a connection refused for the cap on connections.
+fn busy_connections() -> EngineError {
+    EngineError::new(
+        ErrorCode::Busy,
+        format!("too many connections ({MAX_CONNECTIONS} are open): try again later"),
+    )
+}
+
+/// The answer of a request refused for the cap on waiting requests.
+fn busy_requests() -> EngineError {
+    EngineError::new(
+        ErrorCode::Busy,
+        format!("too many requests are waiting for an answer ({MAX_PARKED}): try again later"),
+    )
+}
+
 /// Where the answer of one request goes: the writer of its connection. A request is answered
 /// once; one that is dropped unanswered (the browser went away with it parked) is answered
 /// `internal`, so the client does not wait for ever.
@@ -123,6 +181,12 @@ impl Responder {
         self.send(&result);
     }
 
+    /// The connection is gone: nobody is left to answer, and the `internal` line of a drop has
+    /// nowhere to go.
+    pub fn abandon(mut self) {
+        self.answered = true;
+    }
+
     fn send(&mut self, result: &Result<Value, EngineError>) {
         self.answered = true;
         // Err only once the writer is gone (the client closed): nobody to tell.
@@ -141,11 +205,23 @@ impl Drop for Responder {
     }
 }
 
+/// Which connection a request came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ConnId(pub u64);
+
 /// A request on its way to the main thread.
 pub struct Request {
+    pub conn: ConnId,
     pub cmd: String,
     pub params: Value,
     pub reply: Responder,
+}
+
+/// What the socket's threads tell the main thread, in the order it happened on each connection.
+pub enum Event {
+    Request(Request),
+    /// The connection's reader has ended: no more requests will come from it.
+    Closed(ConnId),
 }
 
 // ---- the main thread's side -------------------------------------------------------------------
@@ -153,54 +229,126 @@ pub struct Request {
 /// What the router runs requests on: the browser in the app, a fake in tests.
 pub trait Target {
     /// `Engine::execute(cmd, params, Call::script(), …)`.
+    ///
+    /// A `Pending(id)` is a promise: when the answer for `id` lands, the target hands it to
+    /// `Router::deliver` (in the app: the host claims `id` and sends it to the task that owns the
+    /// router, `replies::Replies::claim_outcome`). An answer that has landed already is returned
+    /// as `Ready` (or an error) instead.
     fn execute(&mut self, cmd: &str, params: Value) -> Result<Outcome<Value>, EngineError>;
-    /// The reply the host holds for `id`, taken out.
-    fn take_reply(&mut self, id: ReplyId) -> Option<Result<Value, EngineError>>;
 }
 
-/// The requests waiting for a `Pending` reply, by reply id.
-#[derive(Default)]
+/// A request waiting for its answer.
+struct Parked {
+    conn: ConnId,
+    reply: Responder,
+}
+
+/// The requests waiting for a `Pending` answer, by reply id (see the module docs for the caps).
 pub struct Router {
-    parked: HashMap<ReplyId, Responder>,
+    parked: HashMap<ReplyId, Parked>,
+    /// The requests whose connection closed, by reply id, with when: their command still runs in
+    /// the engine, so they count toward `MAX_PARKED` until the answer lands or `orphan_ttl` passes.
+    orphans: HashMap<ReplyId, Instant>,
+    orphan_ttl: Duration,
+}
+
+impl Default for Router {
+    fn default() -> Router {
+        Router::with_orphan_ttl(ORPHAN_TTL)
+    }
 }
 
 impl Router {
+    pub fn with_orphan_ttl(orphan_ttl: Duration) -> Router {
+        Router {
+            parked: HashMap::new(),
+            orphans: HashMap::new(),
+            orphan_ttl,
+        }
+    }
+
+    /// Does what the socket's threads reported.
+    pub fn event(&mut self, event: Event, target: &mut dyn Target) {
+        match event {
+            Event::Request(req) => self.handle(req, target),
+            Event::Closed(conn) => self.closed(conn),
+        }
+    }
+
     /// Runs `req` on `target`: a ready answer (or an error) goes back at once, a pending one is
-    /// parked. Then every parked request whose reply is there is answered, the new one included
-    /// (its reply may have reached the host before `execute` returned).
+    /// parked. With `MAX_PARKED` requests already waiting it is answered `busy` and not run (a
+    /// command is not known to park before it has run, so at the cap every request is refused).
     pub fn handle(&mut self, req: Request, target: &mut dyn Target) {
-        let Request { cmd, params, reply } = req;
+        let Request {
+            conn,
+            cmd,
+            params,
+            reply,
+        } = req;
+        if self.waiting() >= MAX_PARKED {
+            reply.answer(Err(busy_requests()));
+            return;
+        }
         match target.execute(&cmd, params) {
             Ok(Outcome::Ready(v)) => reply.answer(Ok(v)),
             Ok(Outcome::Pending(id)) => {
-                self.parked.insert(id, reply);
+                self.parked.insert(id, Parked { conn, reply });
             }
             Err(e) => reply.answer(Err(e)),
         }
-        self.drain(target);
     }
 
-    /// Answers every parked request whose reply the host now holds.
-    pub fn drain(&mut self, target: &mut dyn Target) {
-        if self.parked.is_empty() {
-            return;
+    /// The answer for `id` landed: it goes to the request that waits for it. One whose connection
+    /// has closed (or that was forgotten) is dropped without a word.
+    pub fn deliver(&mut self, id: ReplyId, result: Result<Value, EngineError>) {
+        if let Some(parked) = self.parked.remove(&id) {
+            parked.reply.answer(result);
+        } else {
+            self.orphans.remove(&id);
         }
-        let ready: Vec<(ReplyId, Result<Value, EngineError>)> = self
+    }
+
+    /// The connection `conn` has ended: the requests it parked are dropped, with no answer (there
+    /// is nobody to read it). Their commands keep running in the engine; the late answer finds
+    /// nothing waiting (`deliver`), and until it comes each still counts toward the cap.
+    pub fn closed(&mut self, conn: ConnId) {
+        let gone: Vec<ReplyId> = self
             .parked
-            .keys()
-            .filter_map(|id| target.take_reply(*id).map(|r| (*id, r)))
+            .iter()
+            .filter(|(_, p)| p.conn == conn)
+            .map(|(id, _)| *id)
             .collect();
-        for (id, result) in ready {
-            if let Some(reply) = self.parked.remove(&id) {
-                reply.answer(result);
+        let now = Instant::now();
+        for id in gone {
+            if let Some(parked) = self.parked.remove(&id) {
+                parked.reply.abandon();
+                self.orphans.insert(id, now);
             }
         }
     }
 
-    /// How many requests wait for a reply.
+    /// How many requests count toward `MAX_PARKED`: those waiting and those orphaned. Orphans past
+    /// their time are forgotten first, when the count is at the cap (so the common case is O(1)).
+    fn waiting(&mut self) -> usize {
+        let count = self.parked.len().saturating_add(self.orphans.len());
+        if count < MAX_PARKED {
+            return count;
+        }
+        let ttl = self.orphan_ttl;
+        self.orphans.retain(|_, since| since.elapsed() < ttl);
+        self.parked.len().saturating_add(self.orphans.len())
+    }
+
+    /// How many requests wait for an answer on a connection that is open.
     #[cfg(test)]
     pub fn parked(&self) -> usize {
         self.parked.len()
+    }
+
+    /// How many requests count toward the cap: the waiting ones and the orphaned ones.
+    #[cfg(test)]
+    pub fn outstanding(&self) -> usize {
+        self.parked.len().saturating_add(self.orphans.len())
     }
 }
 
@@ -209,8 +357,8 @@ impl Router {
 /// How the server learns who is on the other end: the peer's uid. `getpeereid` in the app.
 pub type PeerUid = fn(&UnixStream) -> io::Result<u32>;
 
-/// Where the reader hands requests: `false` once the main thread is gone.
-pub type Forward = Arc<dyn Fn(Request) -> bool + Send + Sync>;
+/// Where the reader hands what happens on its connection: `false` once the main thread is gone.
+pub type Forward = Arc<dyn Fn(Event) -> bool + Send + Sync>;
 
 /// The peer's effective uid (`getpeereid`).
 pub fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
@@ -222,6 +370,20 @@ pub fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
 /// Our own uid.
 pub fn our_uid() -> u32 {
     nix::unistd::getuid().as_raw()
+}
+
+/// How many connections are open (admitted and not ended): the count the cap is checked against.
+pub type Live = Arc<AtomicUsize>;
+
+/// One open connection's place in the count. Both of its threads hold it, so it is given back when
+/// the last of them ends, whichever way: a client that closes, an error, an oversized line, a
+/// browser that is gone, a thread that could not be started.
+struct Slot(Arc<AtomicUsize>);
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// A listening socket. Its file is removed by `remove` (the browser does on quit).
@@ -246,25 +408,57 @@ impl Server {
     }
 }
 
+/// Where the socket of `world` is bound: the profile folder's path when it fits, else a file in
+/// the per-user temporary folder `tmp` gives, which must be ours with mode `0700` (see the module
+/// docs). `ours` is our uid.
+fn socket_path(
+    world: &World,
+    profile_dir: &Path,
+    tmp: &dyn Fn() -> Option<PathBuf>,
+    ours: u32,
+) -> io::Result<PathBuf> {
+    match emblem_store::script_socket_place(profile_dir, world) {
+        emblem_store::SocketPlace::Profile(path) => Ok(path),
+        emblem_store::SocketPlace::Tmp { .. } => {
+            let dir = tmp().ok_or_else(|| {
+                io::Error::other(
+                    "the socket does not fit in the profile folder and there is no per-user \
+                     temporary folder ($TMPDIR is unset and the system names none): no socket",
+                )
+            })?;
+            emblem_store::check_socket_dir(&dir, ours).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "{}: not a folder a socket may go in: {e}: no socket",
+                        dir.display()
+                    ),
+                )
+            })?;
+            emblem_store::script_socket_path(profile_dir, world, &dir).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "no socket path fits in sun_path (104 bytes)",
+                )
+            })
+        }
+    }
+}
+
 /// Opens the socket of `world` if R9 allows it (`allowed`), and serves it: `Ok(None)` when it is
-/// not allowed (no file is created). `profile_dir` is the world's profile folder and `tmp` the
-/// per-user temporary folder (the fallback when the path is too long).
+/// not allowed (no file is created). `profile_dir` is the world's profile folder and `tmp` gives
+/// the per-user temporary folder (asked only when the profile path is too long for `sun_path`).
 pub fn open(
     world: &World,
     script_socket: bool,
     profile_dir: &Path,
-    tmp: &Path,
+    tmp: &dyn Fn() -> Option<PathBuf>,
     forward: Forward,
 ) -> io::Result<Option<Server>> {
     if !allowed(world, script_socket) {
         return Ok(None);
     }
-    let path = emblem_store::script_socket_path(profile_dir, world, tmp).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "no socket path fits in sun_path (104 bytes)",
-        )
-    })?;
+    let path = socket_path(world, profile_dir, tmp, our_uid())?;
     let listener = bind(&path)?;
     serve(listener, our_uid(), peer_uid, forward)?;
     Ok(Some(Server { path }))
@@ -284,20 +478,28 @@ pub fn bind(path: &Path) -> io::Result<UnixListener> {
 }
 
 /// Starts the accept thread on `listener`: a connection from a uid other than `ours` (as
-/// `peer_uid` says; a failed check counts as other) is closed at once, every other gets its
-/// reader and writer threads.
+/// `peer_uid` says; a failed check counts as other) is closed at once, one beyond
+/// `MAX_CONNECTIONS` is answered `busy` and closed, every other gets its reader and writer
+/// threads. Answers how many connections are open.
 pub fn serve(
     listener: UnixListener,
     ours: u32,
     peer_uid: PeerUid,
     forward: Forward,
-) -> io::Result<()> {
+) -> io::Result<Live> {
+    let open_now: Live = Arc::new(AtomicUsize::new(0));
+    let live = Arc::clone(&open_now);
     std::thread::Builder::new()
         .name("emblem-script-accept".to_owned())
         .spawn(move || {
+            let mut next = 0_u64;
             for stream in listener.incoming() {
                 match stream {
-                    Ok(stream) => admit(stream, ours, peer_uid, &forward),
+                    Ok(stream) => {
+                        let conn = ConnId(next);
+                        next = next.wrapping_add(1);
+                        admit(stream, conn, ours, peer_uid, &forward, &live);
+                    }
                     Err(e) => {
                         log(&format!("script socket: accept: {e}"));
                         std::thread::sleep(ACCEPT_BACKOFF);
@@ -305,11 +507,18 @@ pub fn serve(
                 }
             }
         })
-        .map(drop)
+        .map(|_| open_now)
 }
 
-/// The peer check, then the connection's threads.
-fn admit(stream: UnixStream, ours: u32, peer_uid: PeerUid, forward: &Forward) {
+/// The peer check, the cap, then the connection's threads.
+fn admit(
+    stream: UnixStream,
+    conn: ConnId,
+    ours: u32,
+    peer_uid: PeerUid,
+    forward: &Forward,
+    live: &Arc<AtomicUsize>,
+) {
     match peer_uid(&stream) {
         Ok(uid) if uid == ours => {}
         Ok(uid) => {
@@ -327,6 +536,17 @@ fn admit(stream: UnixStream, ours: u32, peer_uid: PeerUid, forward: &Forward) {
             return;
         }
     }
+    // Only this thread adds to the count and the others only take away, so the count cannot pass
+    // the cap between this check and the increment.
+    if live.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
+        log(&format!(
+            "script socket: refused a connection ({MAX_CONNECTIONS} are open)"
+        ));
+        refuse_busy(&stream);
+        return;
+    }
+    live.fetch_add(1, Ordering::SeqCst);
+    let slot = Arc::new(Slot(Arc::clone(live)));
     let writer = match stream.try_clone() {
         Ok(w) => w,
         Err(e) => {
@@ -336,18 +556,37 @@ fn admit(stream: UnixStream, ours: u32, peer_uid: PeerUid, forward: &Forward) {
         }
     };
     let (to_writer, lines) = mpsc::channel::<String>();
+    let writer_slot = Arc::clone(&slot);
     let spawned = std::thread::Builder::new()
         .name("emblem-script-write".to_owned())
-        .spawn(move || write_loop(writer, &lines))
+        .spawn(move || {
+            let _slot = writer_slot;
+            write_loop(writer, &lines);
+        })
         .and_then(|_| {
             let forward = Arc::clone(forward);
+            let reader_slot = Arc::clone(&slot);
             std::thread::Builder::new()
                 .name("emblem-script-read".to_owned())
-                .spawn(move || read_loop(stream, &to_writer, &forward))
+                .spawn(move || {
+                    let _slot = reader_slot;
+                    read_loop(stream, conn, &to_writer, &forward);
+                })
         });
     if let Err(e) = spawned {
         log(&format!("script socket: no thread for a connection: {e}"));
     }
+}
+
+/// Answers a connection beyond the cap with one `busy` line, and closes it. The reader never
+/// starts: nothing it sends is read.
+fn refuse_busy(stream: &UnixStream) {
+    let mut line = response_line(None, &Err(busy_connections()));
+    line.push('\n');
+    // An error here means the peer is already gone: nothing to tell.
+    let _timeout = stream.set_write_timeout(Some(BUSY_WRITE_TIMEOUT));
+    let _written = (&*stream).write_all(line.as_bytes());
+    close(stream);
 }
 
 fn close(stream: &UnixStream) {
@@ -394,9 +633,32 @@ fn read_line(reader: &mut impl io::BufRead) -> io::Result<Line> {
     })
 }
 
+/// Tells the main thread that a connection's reader has ended, however it ends (a return, or a
+/// panic that unwinds).
+struct Closing {
+    conn: ConnId,
+    forward: Forward,
+}
+
+impl Drop for Closing {
+    fn drop(&mut self) {
+        // False once the main thread is gone: nobody to tell.
+        let _gone = (self.forward)(Event::Closed(self.conn));
+    }
+}
+
 /// Reads request lines until the end of the stream, an oversized line (which closes the
 /// connection) or a browser that is gone.
-fn read_loop(stream: UnixStream, to_writer: &mpsc::Sender<String>, forward: &Forward) {
+fn read_loop(
+    stream: UnixStream,
+    conn: ConnId,
+    to_writer: &mpsc::Sender<String>,
+    forward: &Forward,
+) {
+    let _closing = Closing {
+        conn,
+        forward: Arc::clone(forward),
+    };
     let mut reader = match stream.try_clone() {
         Ok(s) => BufReader::new(s),
         Err(e) => {
@@ -423,7 +685,12 @@ fn read_loop(stream: UnixStream, to_writer: &mpsc::Sender<String>, forward: &For
         match parse_line(&line) {
             Ok(Wire { id, cmd, params }) => {
                 let reply = Responder::new(id, to_writer.clone());
-                if !forward(Request { cmd, params, reply }) {
+                if !forward(Event::Request(Request {
+                    conn,
+                    cmd,
+                    params,
+                    reply,
+                })) {
                     close(&stream);
                     return;
                 }
@@ -439,31 +706,25 @@ fn read_loop(stream: UnixStream, to_writer: &mpsc::Sender<String>, forward: &For
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::VecDeque;
     use std::sync::Arc as StdArc;
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicBool;
 
     use emblem_domain::{BrowserState, SessionDoc, TabOrigin};
     use emblem_engine::{Call, Engine, Host, Registry, WebEngine, cmds};
     use emblem_primitives::TabId;
     use emblem_testkit::{FakeClock, FakeHost, FakeWeb};
 
+    use crate::replies::{MAX_REPLIES, Replies};
+
     // ---- a fake browser ------------------------------------------------------------------------
 
-    /// Answers `echo` at once with its params, `fail` with `not-found`, and `later` with a
-    /// `Pending` whose reply it holds already when `nested` is set (as a page that answers inside
-    /// `execute` would), or that `land` adds later.
+    /// Answers `echo` at once with its params and `later` with a `Pending`; any other command
+    /// fails with `not-found`. It records every command it was asked to run.
     #[derive(Default)]
     struct Fake {
         next: u64,
-        nested: bool,
-        replies: VecDeque<(ReplyId, Result<Value, EngineError>)>,
         ran: Vec<String>,
-    }
-
-    impl Fake {
-        fn land(&mut self, id: ReplyId, v: Value) {
-            self.replies.push_back((id, Ok(v)));
-        }
     }
 
     impl Target for Fake {
@@ -473,11 +734,7 @@ mod tests {
                 "echo" => Ok(Outcome::Ready(params)),
                 "later" => {
                     self.next += 1;
-                    let id = ReplyId(self.next);
-                    if self.nested {
-                        self.land(id, json!("early"));
-                    }
-                    Ok(Outcome::Pending(id))
+                    Ok(Outcome::Pending(ReplyId(self.next)))
                 }
                 _ => Err(EngineError::new(
                     ErrorCode::NotFound,
@@ -485,21 +742,57 @@ mod tests {
                 )),
             }
         }
+    }
 
-        fn take_reply(&mut self, id: ReplyId) -> Option<Result<Value, EngineError>> {
-            let at = self.replies.iter().position(|(r, _)| *r == id)?;
-            self.replies.remove(at).map(|(_, v)| v)
+    /// The target of the app's shape: a command whose answer is `Pending` has its id claimed
+    /// through the host's `Replies`, as `ScriptTarget` does. `later` is pending; `early` is
+    /// pending with its answer landed before `execute` returned.
+    #[derive(Default)]
+    struct HostTarget {
+        next: u64,
+        replies: Replies,
+        ran: usize,
+    }
+
+    impl Target for HostTarget {
+        fn execute(&mut self, cmd: &str, params: Value) -> Result<Outcome<Value>, EngineError> {
+            self.ran += 1;
+            let out = match cmd {
+                "echo" => Ok(Outcome::Ready(params)),
+                "later" | "early" => {
+                    self.next += 1;
+                    let id = ReplyId(self.next);
+                    if cmd == "early" {
+                        self.replies.land(id, Ok(json!("early")));
+                    }
+                    Ok(Outcome::Pending(id))
+                }
+                _ => Err(EngineError::new(ErrorCode::NotFound, "no such command")),
+            };
+            self.replies.claim_outcome(out)
         }
     }
 
-    fn request(id: u64, cmd: &str) -> (Request, mpsc::Receiver<String>) {
+    const CONN: ConnId = ConnId(1);
+
+    /// `MAX_PARKED` as a request number.
+    fn parked_cap() -> u64 {
+        u64::try_from(MAX_PARKED).unwrap()
+    }
+
+    fn request_on(conn: ConnId, id: u64, cmd: &str) -> (Request, mpsc::Receiver<String>) {
         let (tx, rx) = mpsc::channel();
         let req = Request {
+            conn,
             cmd: cmd.to_owned(),
             params: json!({ "n": id }),
             reply: Responder::new(id, tx),
         };
         (req, rx)
+    }
+
+    fn request(id: u64, cmd: &str) -> (Request, mpsc::Receiver<String>) {
+        request_on(CONN, id, cmd)
     }
 
     fn line(rx: &mpsc::Receiver<String>) -> Value {
@@ -510,22 +803,7 @@ mod tests {
     // ---- the router -------------------------------------------------------------------------
 
     #[test]
-    fn pending_reply_that_arrives_before_execute_returns_is_answered() {
-        let mut fake = Fake {
-            nested: true,
-            ..Fake::default()
-        };
-        let mut router = Router::default();
-        let (req, rx) = request(4, "later");
-        router.handle(req, &mut fake);
-        // Answered from the map right after `execute`, with nothing left parked.
-        assert_eq!(line(&rx), json!({ "id": 4, "ok": "early" }));
-        assert_eq!(router.parked(), 0);
-        assert!(fake.replies.is_empty());
-    }
-
-    #[test]
-    fn pending_reply_that_lands_later_is_answered_on_drain() {
+    fn pending_reply_that_lands_later_is_answered_on_deliver() {
         let mut fake = Fake::default();
         let mut router = Router::default();
         let (first, rx1) = request(1, "later");
@@ -534,17 +812,54 @@ mod tests {
         router.handle(second, &mut fake);
         assert_eq!(router.parked(), 2);
         assert!(rx1.try_recv().is_err());
-        // The second lands first; a reply nobody waits for stays with the host.
-        fake.land(ReplyId(2), json!("two"));
-        fake.land(ReplyId(77), json!("other"));
-        router.drain(&mut fake);
+        // The second lands first; an answer nobody waits for is dropped.
+        router.deliver(ReplyId(2), Ok(json!("two")));
+        router.deliver(ReplyId(77), Ok(json!("other")));
         assert_eq!(line(&rx2), json!({ "id": 2, "ok": "two" }));
         assert!(rx1.try_recv().is_err());
-        fake.land(ReplyId(1), json!("one"));
-        router.drain(&mut fake);
+        router.deliver(ReplyId(1), Ok(json!("one")));
         assert_eq!(line(&rx1), json!({ "id": 1, "ok": "one" }));
         assert_eq!(router.parked(), 0);
-        assert_eq!(fake.replies.len(), 1);
+        assert_eq!(router.outstanding(), 0);
+    }
+
+    #[test]
+    fn pending_reply_that_arrives_before_execute_returns_is_answered() {
+        // The answer lands inside `execute` (a page that answers at once): the host turns the
+        // `Pending` into the answer, and the router answers it with nothing left parked.
+        let mut target = HostTarget::default();
+        let mut router = Router::default();
+        let (req, rx) = request(4, "early");
+        router.handle(req, &mut target);
+        assert_eq!(line(&rx), json!({ "id": 4, "ok": "early" }));
+        assert_eq!(router.parked(), 0);
+        assert_eq!(target.replies.claimed(), 0);
+        assert_eq!(target.replies.unclaimed(), 0);
+    }
+
+    #[test]
+    fn reply_never_evicted() {
+        // A request parks; its answer lands; more than the ring holds of other answers land
+        // before the router looks. The ring would have pushed the parked answer out.
+        let mut target = HostTarget::default();
+        let (sink, mut inbox) = futures::channel::mpsc::unbounded();
+        target.replies.set_sink(sink);
+        let mut router = Router::default();
+        let (req, rx) = request(9, "later");
+        router.handle(req, &mut target);
+        assert_eq!(router.parked(), 1);
+        target.replies.land(ReplyId(1), Ok(json!("mine")));
+        for i in 0..u64::try_from(MAX_REPLIES).unwrap() * 2 {
+            target.replies.land(ReplyId(1_000 + i), Ok(Value::Null));
+        }
+        // Others stay bounded; the parked one reached the router's inbox.
+        assert_eq!(target.replies.unclaimed(), MAX_REPLIES);
+        let (id, answer) = inbox.try_recv().unwrap();
+        assert_eq!(id, ReplyId(1));
+        router.deliver(id, answer);
+        assert_eq!(line(&rx), json!({ "id": 9, "ok": "mine" }));
+        assert_eq!(router.parked(), 0);
+        assert!(inbox.try_recv().is_err());
     }
 
     #[test]
@@ -572,6 +887,152 @@ mod tests {
         let got = line(&rx);
         assert_eq!(got["id"], 3);
         assert_eq!(got["err"]["code"], "internal");
+    }
+
+    /// The 256th waiting request is accepted, the 257th is answered `busy` and its command is not
+    /// run; requests that are answered at once never count.
+    #[test]
+    fn parked_cap_busy() {
+        let mut fake = Fake::default();
+        let mut router = Router::default();
+        // Answered requests never fill the cap.
+        for i in 0..(parked_cap() + 50) {
+            let (req, rx) = request(i, "echo");
+            router.handle(req, &mut fake);
+            assert_eq!(line(&rx)["ok"], json!({ "n": i }));
+        }
+        assert_eq!(router.parked(), 0);
+        assert_eq!(router.outstanding(), 0);
+        let mut rxs = Vec::new();
+        for i in 0..parked_cap() {
+            let (req, rx) = request(i, "later");
+            router.handle(req, &mut fake);
+            rxs.push(rx);
+        }
+        // The 256th is parked, not refused.
+        assert_eq!(router.parked(), MAX_PARKED);
+        assert!(rxs.iter().all(|rx| rx.try_recv().is_err()));
+        let ran = fake.ran.len();
+        // The 257th, of any command (an echo too), is `busy` at once and is not run.
+        for cmd in ["later", "echo"] {
+            let (req, rx) = request(1_000, cmd);
+            router.handle(req, &mut fake);
+            assert_eq!(
+                line(&rx),
+                json!({ "id": 1_000, "err": {
+                    "code": "busy",
+                    "message": "too many requests are waiting for an answer (256): try again later",
+                } })
+            );
+        }
+        assert_eq!(fake.ran.len(), ran, "a refused request was run");
+        assert_eq!(router.parked(), MAX_PARKED);
+        // One answer frees one place.
+        router.deliver(ReplyId(1), Ok(json!("one")));
+        assert_eq!(router.parked(), MAX_PARKED - 1);
+        let (req, rx) = request(2_000, "echo");
+        router.handle(req, &mut fake);
+        assert_eq!(line(&rx)["ok"], json!({ "n": 2_000 }));
+    }
+
+    /// A connection that closes drops what it parked; the late answers find nothing and answer
+    /// nobody else; the commands still running count toward the cap until their answers land.
+    #[test]
+    fn closed_connection_drops_parked() {
+        let mut fake = Fake::default();
+        let mut router = Router::default();
+        let gone = ConnId(7);
+        let stays = ConnId(8);
+        let mut gone_rx = Vec::new();
+        for i in 1..=3 {
+            let (req, rx) = request_on(gone, i, "later");
+            router.handle(req, &mut fake);
+            gone_rx.push(rx);
+        }
+        let (req, stays_rx) = request_on(stays, 40, "later");
+        router.handle(req, &mut fake);
+        assert_eq!(router.parked(), 4);
+        router.closed(gone);
+        assert_eq!(router.parked(), 1);
+        // No `internal` line is sent to a connection that has gone either.
+        assert!(gone_rx.iter().all(|rx| rx.try_recv().is_err()));
+        // Their commands run on: they still count.
+        assert_eq!(router.outstanding(), 4);
+        // The late answers (ids 1..=3) answer nobody, and do not touch the other connection.
+        for id in 1..=3 {
+            router.deliver(ReplyId(id), Ok(json!("late")));
+        }
+        assert_eq!(router.outstanding(), 1);
+        assert!(stays_rx.try_recv().is_err());
+        assert!(gone_rx.iter().all(|rx| rx.try_recv().is_err()));
+        // Closing it again, or a connection that parked nothing, is nothing.
+        router.closed(gone);
+        router.closed(ConnId(99));
+        assert_eq!(router.parked(), 1);
+        router.deliver(ReplyId(4), Ok(json!("mine")));
+        assert_eq!(line(&stays_rx), json!({ "id": 40, "ok": "mine" }));
+        assert_eq!(router.outstanding(), 0);
+    }
+
+    /// Reconnecting does not get past the cap: orphaned requests count until they end or their
+    /// time is up.
+    #[test]
+    fn orphans_count_toward_the_cap_until_they_end() {
+        for (ttl, still_busy) in [(Duration::from_secs(3_600), true), (Duration::ZERO, false)] {
+            let mut fake = Fake::default();
+            let mut router = Router::with_orphan_ttl(ttl);
+            let first = ConnId(1);
+            for i in 0..parked_cap() {
+                let (req, _rx) = request_on(first, i, "later");
+                router.handle(req, &mut fake);
+            }
+            router.closed(first);
+            assert_eq!(router.parked(), 0);
+            assert_eq!(router.outstanding(), MAX_PARKED);
+            let ran = fake.ran.len();
+            let (req, rx) = request_on(ConnId(2), 500, "echo");
+            router.handle(req, &mut fake);
+            let got = line(&rx);
+            if still_busy {
+                assert_eq!(got["err"]["code"], "busy");
+                assert_eq!(fake.ran.len(), ran);
+                // An answer landing frees one.
+                router.deliver(ReplyId(1), Ok(Value::Null));
+                let (req, rx) = request_on(ConnId(2), 501, "echo");
+                router.handle(req, &mut fake);
+                assert_eq!(line(&rx)["ok"], json!({ "n": 501 }));
+            } else {
+                // Past their time the orphans are forgotten (an answer that never comes cannot
+                // lock the socket for ever).
+                assert_eq!(got["ok"], json!({ "n": 500 }));
+                assert_eq!(router.outstanding(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn the_router_stays_bounded() {
+        // Many connections that park and close, and answers that land after: the router ends
+        // empty and never holds more than the cap.
+        let mut fake = Fake::default();
+        let mut router = Router::default();
+        let mut ids = Vec::new();
+        for round in 0..40_u64 {
+            let conn = ConnId(round);
+            for i in 0..20_u64 {
+                let (req, _rx) = request_on(conn, i, "later");
+                router.handle(req, &mut fake);
+                ids.push(fake.next);
+                assert!(router.outstanding() <= MAX_PARKED);
+            }
+            router.closed(conn);
+            assert!(router.outstanding() <= MAX_PARKED);
+        }
+        assert_eq!(router.parked(), 0);
+        for id in ids {
+            router.deliver(ReplyId(id), Ok(Value::Null));
+        }
+        assert_eq!(router.outstanding(), 0);
     }
 
     // ---- the protocol -----------------------------------------------------------------------
@@ -619,12 +1080,47 @@ mod tests {
 
     // ---- the socket, end to end -------------------------------------------------------------
 
-    /// A served socket in a fresh folder, whose requests a "main thread" of the test runs on a
+    /// What the "main thread" of the test hears.
+    enum Heard {
+        Event(Event),
+        Deliver(ReplyId, Result<Value, EngineError>),
+    }
+
+    /// A served socket in a fresh folder, whose events a "main thread" of the test runs on a
     /// `Fake` through a `Router`.
     struct Served {
         _dir: tempfile::TempDir,
         path: PathBuf,
-        forwarded: StdArc<std::sync::atomic::AtomicUsize>,
+        live: Live,
+        forwarded: StdArc<AtomicUsize>,
+        /// `(parked, outstanding)` after the latest event.
+        counts: StdArc<(AtomicUsize, AtomicUsize)>,
+        inbox: mpsc::Sender<Heard>,
+        /// While set, `forward` says the main thread is gone.
+        gone: StdArc<AtomicBool>,
+    }
+
+    impl Served {
+        /// Waits until `what` holds (the threads end a moment after a client closes).
+        fn until(&self, what: &str, mut holds: impl FnMut(&Served) -> bool) {
+            let end = Instant::now() + Duration::from_secs(10);
+            while !holds(self) {
+                assert!(Instant::now() < end, "timed out waiting for: {what}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        fn live(&self) -> usize {
+            self.live.load(Ordering::SeqCst)
+        }
+
+        fn parked(&self) -> usize {
+            self.counts.0.load(Ordering::SeqCst)
+        }
+
+        fn outstanding(&self) -> usize {
+            self.counts.1.load(Ordering::SeqCst)
+        }
     }
 
     fn served(peer: PeerUid) -> Served {
@@ -633,26 +1129,47 @@ mod tests {
         // A stale file is replaced.
         std::fs::write(&path, b"stale").unwrap();
         let listener = bind(&path).unwrap();
-        let (tx, rx) = mpsc::channel::<Request>();
-        let forwarded = StdArc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (tx, rx) = mpsc::channel::<Heard>();
+        let forwarded = StdArc::new(AtomicUsize::new(0));
+        let counts = StdArc::new((AtomicUsize::new(0), AtomicUsize::new(0)));
+        let gone = StdArc::new(AtomicBool::new(false));
         let count = StdArc::clone(&forwarded);
-        let tx = std::sync::Mutex::new(tx);
-        let forward: Forward = Arc::new(move |r| {
-            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            tx.lock().map(|tx| tx.send(r).is_ok()).unwrap_or(false)
+        let gone_flag = StdArc::clone(&gone);
+        let forward_tx = Mutex::new(tx.clone());
+        let forward: Forward = Arc::new(move |event| {
+            if gone_flag.load(Ordering::SeqCst) {
+                return false;
+            }
+            if matches!(event, Event::Request(_)) {
+                count.fetch_add(1, Ordering::SeqCst);
+            }
+            forward_tx
+                .lock()
+                .map(|tx| tx.send(Heard::Event(event)).is_ok())
+                .unwrap_or(false)
         });
+        let published = StdArc::clone(&counts);
         std::thread::spawn(move || {
             let mut fake = Fake::default();
             let mut router = Router::default();
-            for req in rx {
-                router.handle(req, &mut fake);
+            for heard in rx {
+                match heard {
+                    Heard::Event(event) => router.event(event, &mut fake),
+                    Heard::Deliver(id, answer) => router.deliver(id, answer),
+                }
+                published.0.store(router.parked(), Ordering::SeqCst);
+                published.1.store(router.outstanding(), Ordering::SeqCst);
             }
         });
-        serve(listener, our_uid(), peer, forward).unwrap();
+        let live = serve(listener, our_uid(), peer, forward).unwrap();
         Served {
             _dir: dir,
             path,
+            live,
             forwarded,
+            counts,
+            inbox: tx,
+            gone,
         }
     }
 
@@ -714,6 +1231,7 @@ mod tests {
         let mut d = Client::connect(&s.path);
         d.send(r#"{"id":1,"cmd":"echo","params":"d"}"#);
         assert_eq!(d.recv(), Some(json!({ "id": 1, "ok": "d" })));
+        assert_eq!(s.live(), 2);
     }
 
     fn other_uid(_: &UnixStream) -> io::Result<u32> {
@@ -730,12 +1248,14 @@ mod tests {
         for peer in peers {
             let s = served(peer);
             let mut c = Client::connect(&s.path);
-            // Closed before anything is read: the request goes nowhere and nothing comes back.
+            // Closed before anything is read: the request goes nowhere and nothing comes back,
+            // not even a `busy` line, and the refused connection takes no place.
             let _maybe_closed = c
                 .stream
                 .write_all(b"{\"id\":1,\"cmd\":\"echo\",\"params\":1}\n");
             assert_eq!(c.recv(), None);
-            assert_eq!(s.forwarded.load(std::sync::atomic::Ordering::SeqCst), 0);
+            assert_eq!(s.forwarded.load(Ordering::SeqCst), 0);
+            assert_eq!(s.live(), 0);
         }
     }
 
@@ -782,22 +1302,183 @@ mod tests {
         });
         assert_eq!(c.recv(), None);
         sent.join().unwrap();
-        assert_eq!(s.forwarded.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(s.forwarded.load(Ordering::SeqCst), 1);
+    }
+
+    /// The 16th connection is admitted, the 17th is answered with one `busy` line and closed (its
+    /// request is never read); a place freed by a closed connection is taken by the next one.
+    #[test]
+    fn connection_cap_busy() {
+        let s = served(peer_uid);
+        let mut clients: Vec<Client> = Vec::new();
+        for i in 0..u64::try_from(MAX_CONNECTIONS).unwrap() {
+            let mut c = Client::connect(&s.path);
+            c.send(&format!(r#"{{"id":{i},"cmd":"echo","params":{i}}}"#));
+            assert_eq!(c.recv(), Some(json!({ "id": i, "ok": i })), "client {i}");
+            clients.push(c);
+        }
+        assert_eq!(s.live(), MAX_CONNECTIONS);
+        let seen = s.forwarded.load(Ordering::SeqCst);
+        // The 17th: one `busy` line with a null id, then the end. Exactly this shape.
+        let mut seventeenth = Client::connect(&s.path);
+        let mut text = String::new();
+        seventeenth.reader.read_line(&mut text).unwrap();
+        assert!(
+            text.ends_with('\n') && text.matches('\n').count() == 1,
+            "{text:?}"
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&text).unwrap(),
+            json!({ "id": null, "err": {
+                "code": "busy",
+                "message": "too many connections (16 are open): try again later",
+            } })
+        );
+        assert_eq!(seventeenth.recv(), None);
+        // Nothing it sends is read.
+        let _maybe_closed = seventeenth
+            .stream
+            .write_all(b"{\"id\":99,\"cmd\":\"echo\",\"params\":99}\n");
+        assert_eq!(
+            s.forwarded.load(Ordering::SeqCst),
+            seen,
+            "a refused request ran"
+        );
+        assert_eq!(s.live(), MAX_CONNECTIONS);
+        // The others are untouched.
+        clients[0].send(r#"{"id":50,"cmd":"echo","params":"still"}"#);
+        assert_eq!(clients[0].recv(), Some(json!({ "id": 50, "ok": "still" })));
+        // One closes; its place comes back; a new connection is admitted and answered.
+        drop(clients.remove(3));
+        s.until("a place is free", |s| s.live() == MAX_CONNECTIONS - 1);
+        let mut again = Client::connect(&s.path);
+        again.send(r#"{"id":1,"cmd":"echo","params":"in"}"#);
+        assert_eq!(again.recv(), Some(json!({ "id": 1, "ok": "in" })));
+        assert_eq!(s.live(), MAX_CONNECTIONS);
+        // Everything closed: nothing is left counted (no leak).
+        drop(again);
+        clients.clear();
+        s.until("all places are free", |s| s.live() == 0);
+    }
+
+    /// Whichever way a connection ends, its place is given back.
+    #[test]
+    fn connection_count_decrements_on_every_exit_path() {
+        let s = served(peer_uid);
+        // The client closes after a request.
+        let mut c = Client::connect(&s.path);
+        c.send(r#"{"id":1,"cmd":"echo","params":1}"#);
+        assert!(c.recv().is_some());
+        assert_eq!(s.live(), 1);
+        drop(c);
+        s.until("close", |s| s.live() == 0);
+        // The client closes in the middle of a line.
+        let mut c = Client::connect(&s.path);
+        c.stream.write_all(b"{\"id\":1,\"cmd\":\"ec").unwrap();
+        s.until("one open", |s| s.live() == 1);
+        drop(c);
+        s.until("close in a line", |s| s.live() == 0);
+        // The client closes with a command waiting.
+        let mut c = Client::connect(&s.path);
+        c.send(r#"{"id":1,"cmd":"later","params":{}}"#);
+        s.until("parked", |s| s.parked() == 1);
+        drop(c);
+        s.until("close with a request waiting", |s| s.live() == 0);
+        // An oversized line.
+        let mut c = Client::connect(&s.path);
+        c.send(r#"{"id":1,"cmd":"echo","params":1}"#);
+        assert!(c.recv().is_some());
+        assert_eq!(s.live(), 1);
+        let mut writer = c.stream.try_clone().unwrap();
+        let sent = std::thread::spawn(move || {
+            // Fails once the server has closed.
+            let _closed = writer.write_all(&vec![b'x'; MAX_LINE + 1]);
+        });
+        s.until("oversized line", |s| s.live() == 0);
+        sent.join().unwrap();
+        drop(c);
+        // A browser that is gone: the reader closes the connection when it cannot forward.
+        s.gone.store(true, Ordering::SeqCst);
+        let mut c = Client::connect(&s.path);
+        c.send(r#"{"id":1,"cmd":"echo","params":1}"#);
+        assert_eq!(c.recv(), None);
+        s.until("a browser that is gone", |s| s.live() == 0);
+        // A connection refused for its uid takes no place (see `peer_uid_mismatch_rejected`), and
+        // neither does one refused as `busy` (see `connection_cap_busy`).
+    }
+
+    /// A client that sends its commands and shuts down its writing side still gets the answers
+    /// that were ready.
+    #[test]
+    fn half_closed_client_still_gets_ready_answers() {
+        let s = served(peer_uid);
+        let mut c = Client::connect(&s.path);
+        c.send(r#"{"id":1,"cmd":"echo","params":"a"}"#);
+        c.send(r#"{"id":2,"cmd":"echo","params":"b"}"#);
+        c.stream.shutdown(Shutdown::Write).unwrap();
+        assert_eq!(c.recv(), Some(json!({ "id": 1, "ok": "a" })));
+        assert_eq!(c.recv(), Some(json!({ "id": 2, "ok": "b" })));
+        assert_eq!(c.recv(), None);
+        s.until("done", |s| s.live() == 0);
+    }
+
+    /// The router drops what a closed connection parked, through the socket's own events.
+    #[test]
+    fn closed_connection_drops_parked_over_the_socket() {
+        let s = served(peer_uid);
+        let mut waiting = Client::connect(&s.path);
+        for i in 1..=3 {
+            waiting.send(&format!(r#"{{"id":{i},"cmd":"later","params":{{}}}}"#));
+        }
+        s.until("three parked", |s| s.parked() == 3);
+        let mut other = Client::connect(&s.path);
+        other.send(r#"{"id":1,"cmd":"later","params":{}}"#);
+        s.until("four parked", |s| s.parked() == 4);
+        drop(waiting);
+        s.until("the closed connection's requests are dropped", |s| {
+            s.parked() == 1
+        });
+        // They still count until their answers land (Fake's ids are 1, 2, 3 for the first three).
+        assert_eq!(s.outstanding(), 4);
+        for id in 1..=3 {
+            s.inbox
+                .send(Heard::Deliver(ReplyId(id), Ok(json!("late"))))
+                .unwrap();
+        }
+        s.until("the late answers are dropped", |s| s.outstanding() == 1);
+        // The other connection got none of them; its own answer (id 4) still comes.
+        s.inbox
+            .send(Heard::Deliver(ReplyId(4), Ok(json!("mine"))))
+            .unwrap();
+        assert_eq!(other.recv(), Some(json!({ "id": 1, "ok": "mine" })));
+        assert_eq!(s.outstanding(), 0);
     }
 
     fn forward_nowhere() -> Forward {
         Arc::new(|_| false)
     }
 
+    /// The per-user temporary folder of a test, as the system makes it: a fresh folder of ours,
+    /// mode 0700.
+    fn private_dir() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        dir
+    }
+
+    fn tmp_of(dir: &Path) -> impl Fn() -> Option<PathBuf> + '_ {
+        move || Some(dir.to_path_buf())
+    }
+
     #[test]
     fn socket_absent_on_real_world_without_setting() {
         let dir = tempfile::tempdir().unwrap();
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = private_dir();
         let none = open(
             &World::Real,
             false,
             dir.path(),
-            tmp.path(),
+            &tmp_of(tmp.path()),
             forward_nowhere(),
         )
         .unwrap();
@@ -806,9 +1487,15 @@ mod tests {
         assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
         // Switched on, the real world has one; so does a test world, always.
         for (world, on) in [(World::Real, true), (World::parse("t1").unwrap(), false)] {
-            let server = open(&world, on, dir.path(), tmp.path(), forward_nowhere())
-                .unwrap()
-                .unwrap();
+            let server = open(
+                &world,
+                on,
+                dir.path(),
+                &tmp_of(tmp.path()),
+                forward_nowhere(),
+            )
+            .unwrap()
+            .unwrap();
             assert_eq!(server.path(), dir.path().join("script.sock"));
             assert!(server.path().exists());
             server.remove();
@@ -818,12 +1505,12 @@ mod tests {
 
     #[test]
     fn long_profile_path_falls_back_to_tmpdir() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = private_dir();
         let home = tempfile::tempdir().unwrap();
         let long = home.path().join("p".repeat(110));
         std::fs::create_dir_all(&long).unwrap();
         let t1 = World::parse("t1").unwrap();
-        let server = open(&t1, false, &long, tmp.path(), forward_nowhere())
+        let server = open(&t1, false, &long, &tmp_of(tmp.path()), forward_nowhere())
             .unwrap()
             .unwrap();
         assert_eq!(server.path(), tmp.path().join("emblem-t1.sock"));
@@ -835,6 +1522,69 @@ mod tests {
         assert!(!long.join("script.sock").exists());
         UnixStream::connect(server.path()).unwrap();
         server.remove();
+    }
+
+    /// F1: a socket that has to go in the temporary folder goes only in a folder that is ours
+    /// with mode 0700; otherwise nothing is bound, and the reason is the error.
+    #[test]
+    fn open_checks_the_fallback_folder() {
+        let home = tempfile::tempdir().unwrap();
+        let long = home.path().join("p".repeat(110));
+        std::fs::create_dir_all(&long).unwrap();
+        let t1 = World::parse("t1").unwrap();
+        let try_open =
+            |tmp: &dyn Fn() -> Option<PathBuf>| open(&t1, false, &long, tmp, forward_nowhere());
+        // Shared folders (every mode with a group or other bit) are refused, and no file is made.
+        for mode in [0o755, 0o770, 0o777, 0o701] {
+            let tmp = tempfile::tempdir().unwrap();
+            std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(mode)).unwrap();
+            let err = try_open(&tmp_of(tmp.path())).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{mode:o}");
+            assert!(err.to_string().contains("no socket"), "{err}");
+            assert_eq!(
+                std::fs::read_dir(tmp.path()).unwrap().count(),
+                0,
+                "{mode:o}"
+            );
+        }
+        // A link to a good folder is refused.
+        let good = private_dir();
+        let holder = tempfile::tempdir().unwrap();
+        let link = holder.path().join("tmp");
+        std::os::unix::fs::symlink(good.path(), &link).unwrap();
+        let err = try_open(&tmp_of(&link)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(std::fs::read_dir(good.path()).unwrap().count(), 0);
+        // No temporary folder at all (`$TMPDIR` unset and the system names none): no socket.
+        let err = try_open(&|| None).unwrap_err();
+        assert!(
+            err.to_string().contains("no per-user temporary folder"),
+            "{err}"
+        );
+        // The profile folder holds the socket, so the temporary folder is never looked at.
+        let short = tempfile::tempdir().unwrap();
+        let boom = || -> Option<PathBuf> { panic!("the temporary folder was looked at") };
+        let server = open(&t1, false, short.path(), &boom, forward_nowhere())
+            .unwrap()
+            .unwrap();
+        server.remove();
+        // A good one is used.
+        let server = try_open(&tmp_of(good.path())).unwrap().unwrap();
+        assert_eq!(server.path(), good.path().join("emblem-t1.sock"));
+        server.remove();
+    }
+
+    /// The premise of the fallback: the folder the system names for the user is a real folder of
+    /// ours with mode 0700 (it is written with a trailing slash, which `check_socket_dir` copes with).
+    #[test]
+    fn the_systems_per_user_folder_passes_the_fallback_check() {
+        let dir = emblem_sys_mac::user_temp_dir().unwrap();
+        assert_eq!(
+            emblem_store::check_socket_dir(&dir, our_uid()),
+            Ok(()),
+            "{}",
+            dir.display()
+        );
     }
 
     // ---- bench tabs, at the engine ----------------------------------------------------------
@@ -851,10 +1601,6 @@ mod tests {
             let web: &mut dyn WebEngine = &mut self.web;
             let host: &mut dyn Host = &mut self.host;
             self.engine.execute(cmd, params, Call::script(), web, host)
-        }
-        fn take_reply(&mut self, id: ReplyId) -> Option<Result<Value, EngineError>> {
-            let at = self.host.replies.iter().position(|(r, _)| *r == id)?;
-            Some(self.host.replies.remove(at).1)
         }
     }
 
@@ -891,6 +1637,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         router.handle(
             Request {
+                conn: CONN,
                 cmd: "tab.new".to_owned(),
                 params: json!({ "url": "https://bench.example/" }),
                 reply: Responder::new(1, tx),

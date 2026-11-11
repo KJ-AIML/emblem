@@ -21,6 +21,7 @@
 mod curtain;
 mod persisted;
 mod quarantine;
+mod socket;
 mod tables;
 mod tx;
 mod writer;
@@ -38,6 +39,11 @@ use redb::{Database, ReadableDatabase, ReadableTable};
 
 pub use curtain::CurtainLoad;
 pub use persisted::{Persisted, Record};
+pub use socket::{
+    MAX_SOCKET_PATH, SCRIPT_SOCKET_FILE, SOCKET_DIR_MODE, SocketDirProblem, SocketPlace,
+    check_socket_dir, client_socket_path, script_socket_path, script_socket_place,
+    socket_dir_problem, socket_tmp_dir,
+};
 use tx::IconRow;
 pub use tx::ProfileTx;
 pub use writer::{Writer, WriterHandle, WriterStats};
@@ -603,34 +609,6 @@ pub fn profile_dir(home: &Path, world: &World) -> PathBuf {
     home.join("Library")
         .join("Application Support")
         .join(world.folder_name())
-}
-
-/// The file name of the script socket in the profile folder.
-pub const SCRIPT_SOCKET_FILE: &str = "script.sock";
-
-/// The longest path a Unix socket may have on macOS: `sun_path` holds 104 bytes, the last of
-/// which is the NUL.
-pub const MAX_SOCKET_PATH: usize = 103;
-
-/// Where the script socket of `world` lives (ADR-001 F13), the one rule that the app (which
-/// binds it) and `emblem-bench` (which connects) share:
-/// - `<profile_dir>/script.sock` when that path fits in `sun_path` (`MAX_SOCKET_PATH` bytes);
-/// - otherwise `<tmp>/emblem-<name>.sock` (`emblem.sock` for the real world), where `tmp` is the
-///   per-user temporary folder (`std::env::temp_dir()`, `$TMPDIR` on macOS);
-/// - `None` when neither fits.
-///
-/// Pure: the caller reads `$TMPDIR`.
-pub fn script_socket_path(profile_dir: &Path, world: &World, tmp: &Path) -> Option<PathBuf> {
-    let fits = |p: &Path| p.as_os_str().len() <= MAX_SOCKET_PATH;
-    let own = profile_dir.join(SCRIPT_SOCKET_FILE);
-    if fits(&own) {
-        return Some(own);
-    }
-    let name = match world {
-        World::Real => "emblem.sock".to_owned(),
-        World::Named(name) => format!("emblem-{}.sock", name.as_str()),
-    };
-    Some(tmp.join(name)).filter(|p| fits(p))
 }
 
 /// Test helpers: raw reads and writes of a table, to set up what the store itself would never

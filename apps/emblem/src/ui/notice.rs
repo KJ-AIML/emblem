@@ -182,6 +182,7 @@ pub fn generic(code: ErrorCode) -> &'static str {
         ErrorCode::Timeout => "That took too long.",
         ErrorCode::Internal => "Something went wrong inside Emblem.",
         ErrorCode::EgressDenied => "Emblem blocked that connection.",
+        ErrorCode::Busy => "Emblem is busy. Try again in a moment.",
     }
 }
 
@@ -1040,6 +1041,7 @@ mod tests {
             ErrorCode::Timeout,
             ErrorCode::Internal,
             ErrorCode::EgressDenied,
+            ErrorCode::Busy,
         ];
         let mut seen = BTreeSet::new();
         for code in all {

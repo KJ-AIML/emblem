@@ -1115,6 +1115,8 @@ version = "0.1.0"
 dependencies = [
  "emblem-primitives",
  "emblem-store",
+ "emblem-sys-mac",
+ "nix",
  "serde_json",
  "tempfile",
 ]
@@ -1162,6 +1164,22 @@ dependencies = [
  "serde_json",
  "serde_path_to_error",
  "thiserror",
+]
+
+[[package]]
+name = "emblem-mcp"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "emblem-domain",
+ "emblem-engine",
+ "emblem-primitives",
+ "emblem-store",
+ "emblem-sys-mac",
+ "emblem-web-wk",
+ "nix",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

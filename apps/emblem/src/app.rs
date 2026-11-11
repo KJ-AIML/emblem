@@ -51,9 +51,11 @@
 //! returns; the engine is never re-entered from a delegate, and nothing polls.
 //!
 //! The script socket's requests come the same way (`serve_script`): the socket's threads push
-//! them into a channel, one task awaits it and runs each through `script::Router`, which answers
-//! a `Pending` request once the host holds its reply. The host tells that task each time a reply
-//! lands, so a reply that comes from a timer or a web event is answered without polling.
+//! them (and the news that a connection ended) into a channel, one task awaits it and runs each
+//! through `script::Router`, which parks a `Pending` request. The host claims the id of such a
+//! request (`replies::Replies`) and sends its answer to that task when it lands, so a reply that
+//! comes from a timer or a web event is answered without polling, and no other reply can push it
+//! out of the host.
 //!
 //! R5: everything here that GPUI or AppKit calls (actions, tasks, the pressure source) runs
 //! through `trampoline::guard`.
@@ -711,31 +713,33 @@ impl Browser {
         self.pressure = Some(subscription);
     }
 
-    /// Serves the script socket `server`, whose threads push into `requests`: one task takes
-    /// each request, and each "a reply landed" of the host, and hands it to a `Router` inside
-    /// the browser's lease (see the module docs).
+    /// Serves the script socket `server`, whose threads push into `events`: one task takes each
+    /// event (a request, or a connection that ended) and each answer the host delivers for an id the
+    /// router claimed, and hands it to a `Router` inside the browser's lease (see the module docs).
     pub fn serve_script(
         &mut self,
         server: script::Server,
-        requests: UnboundedReceiver<script::Request>,
+        events: UnboundedReceiver<script::Event>,
         cx: &mut Context<Browser>,
     ) {
-        let (landed_in, landed) = futures::channel::mpsc::unbounded::<()>();
-        self.host.notify_replies(landed_in);
+        let (answers_in, answers) = futures::channel::mpsc::unbounded();
+        self.host.deliver_claimed_replies(answers_in);
         self.script = Some(server);
         cx.spawn(async move |this: WeakEntity<Browser>, cx: &mut AsyncApp| {
-            let mut wakes =
-                futures::stream::select(requests.map(Wake::Request), landed.map(|()| Wake::Landed));
+            let mut wakes = futures::stream::select(
+                events.map(Wake::Event),
+                answers.map(|(id, answer)| Wake::Answer(id, answer)),
+            );
             let mut router = Router::default();
             while let Some(wake) = wakes.next().await {
                 // A panic is caught inside the lease; a request it held is answered `internal`
                 // when its responder drops. The loop ends only when the browser is gone.
-                let alive = with_weak_browser(&this, cx, |browser, cx| {
-                    let mut target = ScriptTarget { browser, cx };
-                    match wake {
-                        Wake::Request(req) => router.handle(req, &mut target),
-                        Wake::Landed => router.drain(&mut target),
+                let alive = with_weak_browser(&this, cx, |browser, cx| match wake {
+                    Wake::Event(event) => {
+                        let mut target = ScriptTarget { browser, cx };
+                        router.event(event, &mut target);
                     }
+                    Wake::Answer(id, answer) => router.deliver(id, answer),
                 });
                 if alive.is_none() {
                     break;
@@ -831,9 +835,10 @@ pub fn with_weak_browser<R: Default>(
 
 /// What wakes the script socket's task.
 enum Wake {
-    Request(script::Request),
-    /// A reply landed in the host.
-    Landed,
+    /// A request from a connection, or the news that one ended.
+    Event(script::Event),
+    /// The answer to a request the router parked (its id was claimed in the host).
+    Answer(ReplyId, Result<Value, EngineError>),
 }
 
 /// The browser as the script router sees it: `execute` is `Browser::run` with `Call::script()`.
@@ -844,11 +849,9 @@ struct ScriptTarget<'a, 'b> {
 
 impl Target for ScriptTarget<'_, '_> {
     fn execute(&mut self, cmd: &str, params: Value) -> Result<Outcome<Value>, EngineError> {
-        self.browser.run(cmd, params, Call::script(), self.cx)
-    }
-
-    fn take_reply(&mut self, id: ReplyId) -> Option<Result<Value, EngineError>> {
-        self.browser.host.take_reply(id)
+        let out = self.browser.run(cmd, params, Call::script(), self.cx);
+        // A `Pending` id is claimed for the router now, or is the answer if it landed already.
+        self.browser.host.claim_outcome(out)
     }
 }
 

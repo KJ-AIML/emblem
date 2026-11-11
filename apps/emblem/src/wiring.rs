@@ -4,7 +4,7 @@
 //!
 //! Nothing here touches GPUI: `app` turns what `AppWeb` collected into GPUI timers and focus.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -13,23 +13,23 @@ use emblem_blueprint::Settings;
 use emblem_domain::reader::Budget;
 use emblem_domain::shield::Rule;
 use emblem_domain::{BookmarkTree, DownloadEntry, ExternalUrl, History, IconKey, Png, SessionDoc};
-use emblem_engine::{Capabilities, Effect, EngineError, Host, Stopwatch, WebEngine, WebError};
+use emblem_engine::{
+    Capabilities, Effect, EngineError, Host, Outcome, Stopwatch, WebEngine, WebError,
+};
 use emblem_primitives::{Clock, DownloadId, Millis, ReplyId, SiteUrl, SurfaceId, TabId, World};
 use emblem_store::{
     BookmarksLoad, BookmarksOutcome, CurtainLoad, Persisted, Record, Store, StoreError, Writer,
     WriterHandle,
 };
 use emblem_web_wk::WkEngine;
-use futures::channel::mpsc::UnboundedSender;
 use serde_json::Value;
+
+use crate::replies::{Replies, Sink};
 
 /// The file in the profile folder that names the process holding the profile (its pid, in
 /// decimal). Written once the store's lock is ours, removed on a clean quit; a second launch on
 /// the same world reads it to bring the first one to the front.
 pub const PID_FILE: &str = "emblem.pid";
-
-/// The most replies kept for the script socket; the oldest goes first.
-pub const MAX_REPLIES: usize = 256;
 
 /// The longest a record waits in the writer, and the least time between two writes (ADR-001 F5:
 /// one session write per second at most).
@@ -131,9 +131,9 @@ impl RecordKind {
     }
 }
 
-/// The app side of the engine: records go to the profile writer, replies wait for the script
-/// socket, which takes them out by id (`take_reply`). A reply can arrive before `execute` has returned
-/// its `Pending` id (a timer of 0 ms, a page that answers at once), so it is kept until then.
+/// The app side of the engine: records go to the profile writer, replies wait for whoever asked
+/// (`replies::Replies`: the window takes its own out by id, `take_reply`; the script socket's router
+/// claims the ids of the requests it parks and has them delivered straight to it, `claim_outcome`).
 ///
 /// A kind in `read_only` (its load at launch failed with a store error, so what is on disk was
 /// not read and may well be good) is never written this run: each such record is dropped, and
@@ -153,11 +153,9 @@ pub struct AppHost {
     dropped: BTreeSet<RecordKind>,
     /// The kinds the launch notice already said are not saved (`announce`): not signalled.
     announced: BTreeSet<RecordKind>,
-    /// The answers, oldest first, at most `MAX_REPLIES`.
-    replies: VecDeque<(ReplyId, Result<Value, EngineError>)>,
+    /// The answers that landed and who waits for them (see `replies`).
+    pub(crate) replies: Replies,
     pid_file: Option<PathBuf>,
-    /// Told each time a reply lands, so the script socket's task wakes and answers it.
-    notify: Option<UnboundedSender<()>>,
 }
 
 impl AppHost {
@@ -173,15 +171,23 @@ impl AppHost {
             withheld: Vec::new(),
             dropped: BTreeSet::new(),
             announced: BTreeSet::new(),
-            replies: VecDeque::new(),
+            replies: Replies::default(),
             pid_file,
-            notify: None,
         }
     }
 
-    /// From now on, each reply that lands also sends `()` on `notify`.
-    pub fn notify_replies(&mut self, notify: UnboundedSender<()>) {
-        self.notify = Some(notify);
+    /// From now on the answers of the ids the script router claims (`claim_outcome`) go to `sink`.
+    pub fn deliver_claimed_replies(&mut self, sink: Sink) {
+        self.replies.set_sink(sink);
+    }
+
+    /// The outcome of a script command, with a `Pending` id claimed for the router, or turned into
+    /// its answer when that has landed already (`Replies::claim_outcome`).
+    pub fn claim_outcome(
+        &mut self,
+        outcome: Result<Outcome<Value>, EngineError>,
+    ) -> Result<Outcome<Value>, EngineError> {
+        self.replies.claim_outcome(outcome)
     }
 
     /// The kinds whose first record was dropped since the last call (`persist`), taken out. Each
@@ -205,10 +211,9 @@ impl AppHost {
         std::mem::take(&mut self.dropped).into_iter().collect()
     }
 
-    /// The reply for `id`, taken out of the map.
+    /// The window's reply for `id`, taken out (an id the router claimed never waits here).
     pub fn take_reply(&mut self, id: ReplyId) -> Option<Result<Value, EngineError>> {
-        let at = self.replies.iter().position(|(r, _)| *r == id)?;
-        self.replies.remove(at).map(|(_, v)| v)
+        self.replies.take(id)
     }
 
     /// Removes the pid file, then writes what is pending and stops the writer, which frees the
@@ -253,14 +258,7 @@ impl Host for AppHost {
     }
 
     fn reply(&mut self, id: ReplyId, v: Result<Value, EngineError>) {
-        if self.replies.len() >= MAX_REPLIES {
-            self.replies.pop_front();
-        }
-        self.replies.push_back((id, v));
-        if let Some(notify) = &self.notify {
-            // Err only once the socket's task is gone, at shutdown.
-            let _gone = notify.unbounded_send(());
-        }
+        self.replies.land(id, v);
     }
 }
 
@@ -860,7 +858,7 @@ mod tests {
     }
 
     #[test]
-    fn the_host_keeps_the_last_replies_and_removes_its_pid_file() {
+    fn the_host_hands_its_replies_to_the_ring_and_removes_its_pid_file() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
         let pid_file = write_pid_file(dir.path(), 1).unwrap();
@@ -868,23 +866,22 @@ mod tests {
         for i in 0..300_u64 {
             host.reply(ReplyId(i), Ok(Value::Null));
         }
-        assert_eq!(host.replies.len(), MAX_REPLIES);
-        assert_eq!(
-            host.replies.front().map(|(r, _)| *r),
-            Some(ReplyId(300 - 256))
-        );
-        assert_eq!(host.replies.back().map(|(r, _)| *r), Some(ReplyId(299)));
+        assert_eq!(host.replies.unclaimed(), crate::replies::MAX_REPLIES);
         // Taken out by id, once; an evicted one is gone.
         assert_eq!(host.take_reply(ReplyId(299)), Some(Ok(Value::Null)));
         assert_eq!(host.take_reply(ReplyId(299)), None);
         assert_eq!(host.take_reply(ReplyId(0)), None);
-        assert_eq!(host.replies.len(), MAX_REPLIES - 1);
-        // Each reply that lands is told.
+        // A claimed id goes to the router's sink, not the ring.
         let (tx, mut rx) = futures::channel::mpsc::unbounded();
-        host.notify_replies(tx);
+        host.deliver_claimed_replies(tx);
+        let claimed = host.claim_outcome(Ok(Outcome::Pending(ReplyId(1000))));
+        assert!(matches!(claimed, Ok(Outcome::Pending(ReplyId(1000)))));
         host.reply(ReplyId(1000), Ok(Value::Bool(true)));
-        assert_eq!(rx.try_recv().ok(), Some(()));
-        assert!(rx.try_recv().is_err());
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some((ReplyId(1000), Ok(Value::Bool(true))))
+        );
+        assert_eq!(host.take_reply(ReplyId(1000)), None);
         host.shutdown();
         assert!(!pid_file.exists());
         host.shutdown();

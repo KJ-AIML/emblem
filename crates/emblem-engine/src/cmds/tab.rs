@@ -6,7 +6,16 @@
 //!
 //! R4 (ADR-001 F13): on the script surface of a real world a private tab is not there. A command
 //! that names it by `id`, or by being selected, says `NotFound` (`target`), and the selection
-//! steps go over it (`visible_strip`). The window and test worlds see every tab.
+//! steps go over it (`visible_strip`). `tab.move` counts the visible tabs only, for the tab and for
+//! the place it goes to (`TabMove`). The window and test worlds see every tab.
+//!
+//! **A hint that remains, known and accepted.** Tab ids are sequential (`BrowserState::ids`), and
+//! one number is taken for every tab that is opened, private or not. A script on a real world that
+//! opens a tab (a bench tab, which it may) and gets id 9 when it last saw 5 can tell that three
+//! tabs were opened in between, and so that some of them are not in `window.probe`: it learns
+//! *that* private tabs may exist (never their address, title, page or when they close). Hiding that
+//! would need ids that are not sequential (random or per-surface), which every test and the bench
+//! rely on; it is not done. The window shows every tab, so the person is never misled.
 
 use emblem_domain::{
     Event, IconKey, IconLink, InternalPage, Life, Persistence, Png, Tab, TabOrigin, icons,
@@ -21,8 +30,8 @@ use super::download;
 use super::internal::{open_page, page_of, tab_of};
 use super::popup;
 use super::{
-    MaybeTab, NoParams, OneTab, refuse_private_for_script, select_and_wake, target,
-    test_world_only, visible_strip, wake, wake_effect,
+    MaybeTab, NoParams, OneTab, refuse_private_for_script, script_on_real_world, select_and_wake,
+    target, test_world_only, visible_strip, wake, wake_effect,
 };
 use crate::{
     Access, CmdError, Command, CommandSpec, Ctx, Effect, Example, Kind, Outcome, Surface, Surfaces,
@@ -446,7 +455,12 @@ pub(crate) struct MoveParams {
     pub to: usize,
 }
 
-/// `tab.move {id, to}`.
+/// `tab.move {id, to}`. A script on a real world counts the tabs that are not private only
+/// (`visible_strip`), for the tab and for `to`: `to` is an index in the strip the script sees, a
+/// private tab is not there to be moved, and the tab lands right before the visible tab that is to
+/// follow it (right after the last visible one when it goes to the end), so it never ends up
+/// between two tabs the script cannot see. A move that changes nothing the script can see changes
+/// nothing (`script_move_target`). The window and test worlds count every tab, as ever.
 pub(crate) struct TabMove;
 
 impl Command for TabMove {
@@ -469,11 +483,54 @@ impl Command for TabMove {
 
     fn run(ctx: &mut Ctx<'_>, p: MoveParams) -> Result<Outcome<()>, CmdError> {
         let tab = target(ctx, Some(p.id))?;
-        ctx.emit(Event::TabMoved {
-            id: tab.id,
-            to: p.to,
-        });
+        let to = if script_on_real_world(ctx) {
+            match script_move_target(&ctx.state().strip, &visible_strip(ctx), tab.id, p.to) {
+                Some(to) => to,
+                None => return Ok(Outcome::Ready(())),
+            }
+        } else {
+            p.to
+        };
+        ctx.emit(Event::TabMoved { id: tab.id, to });
         Ok(Outcome::Ready(()))
+    }
+}
+
+/// Where in the whole strip `all` the tab `id` must go (`Event::TabMoved`'s `to`: the index it ends
+/// at) for a script on a real world that asked for index `to` of the strip it sees, `visible`. `None`
+/// when that changes nothing it could see (the tab is there already, or alone).
+///
+/// `to` is clamped as `Strip::move_to` clamps it, but among the visible tabs: a pinned tab stays among
+/// the visible pins, an unpinned one goes after them. The tab then goes right before the visible tab
+/// that is to follow it, or right after the last visible one. Private tabs are only ever used to
+/// count positions in `all`, never named.
+fn script_move_target(
+    all: &emblem_domain::Strip,
+    visible: &emblem_domain::Strip,
+    id: TabId,
+    to: usize,
+) -> Option<usize> {
+    let from = visible.position(id)?;
+    let moving = visible.get(id)?;
+    // What the script sees without the tab, and what the whole strip holds without it.
+    let rest: Vec<&Tab> = visible.tabs.iter().filter(|t| t.id != id).collect();
+    let pins = rest.iter().filter(|t| t.pinned).count();
+    let to = if moving.pinned {
+        to.min(pins)
+    } else {
+        to.max(pins).min(rest.len())
+    };
+    if to == from {
+        return None;
+    }
+    let others: Vec<&Tab> = all.tabs.iter().filter(|t| t.id != id).collect();
+    let place_of = |wanted: TabId| others.iter().position(|t| t.id == wanted);
+    match rest.get(to) {
+        Some(follows) => place_of(follows.id),
+        None => rest
+            .last()
+            .and_then(|last| place_of(last.id))
+            .map(|i| i.saturating_add(1)),
     }
 }
 

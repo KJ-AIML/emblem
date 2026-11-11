@@ -3297,6 +3297,163 @@ fn script_select_steps_skip_private_tabs() -> Res<()> {
     Ok(())
 }
 
+/// A strip of seven tabs, the private ones interleaved: a, p1, b, p2, c, p3, d. Returns the world
+/// and the ids in that order.
+fn interleaved() -> Res<(World, [TabId; 7])> {
+    let mut w = World::new()?;
+    let mut ids = Vec::new();
+    for (name, private) in [
+        ("a", false),
+        ("p1", true),
+        ("b", false),
+        ("p2", true),
+        ("c", false),
+        ("p3", true),
+        ("d", false),
+    ] {
+        ids.push(w.open(json!({ "url": format!("https://{name}.example/"), "private": private }))?);
+    }
+    let ids: [TabId; 7] = ids.try_into().map_err(|_| "seven tabs")?;
+    assert_eq!(w.ids(), ids.map(|t| t.0));
+    Ok((w, ids))
+}
+
+/// The ids of the tabs of `w` that are not private, in strip order: what a script on a real world
+/// sees.
+fn visible_ids(w: &World) -> Vec<u64> {
+    w.state()
+        .strip
+        .tabs
+        .iter()
+        .filter(|t| !t.private)
+        .map(|t| t.id.0)
+        .collect()
+}
+
+/// A script's `tab.move` on a real world counts the tabs that are not private only, for the tab and
+/// for the place it goes to (F6, R4); the window and test worlds count every tab.
+#[test]
+fn script_move_uses_visible_strip() -> Res<()> {
+    // Each row: the tab moved, the `to` a script sends, the order a script sees afterwards, and
+    // the whole strip (private tabs among them) as the window sees it. A tab lands right before
+    // the visible tab that follows it (right after the last one when it goes to the end), and a
+    // move that changes nothing a script can see changes nothing at all.
+    let rows: [(usize, usize, [usize; 4], [usize; 7]); 8] = [
+        // c first: before a.
+        (4, 0, [4, 0, 2, 6], [4, 0, 1, 2, 3, 5, 6]),
+        // a to index 2: before d (not before p2 or c, which a count of every tab would give).
+        (0, 2, [2, 4, 0, 6], [1, 2, 3, 4, 5, 0, 6]),
+        // a to the end, by its own index and by one far past the end.
+        (0, 3, [2, 4, 6, 0], [1, 2, 3, 4, 5, 6, 0]),
+        (0, 99, [2, 4, 6, 0], [1, 2, 3, 4, 5, 6, 0]),
+        // d first.
+        (6, 0, [6, 0, 2, 4], [6, 0, 1, 2, 3, 4, 5]),
+        // b to the second place, where it is: nothing moves, not even past a private tab.
+        (2, 1, [0, 2, 4, 6], [0, 1, 2, 3, 4, 5, 6]),
+        // a to the first place, where it is.
+        (0, 0, [0, 2, 4, 6], [0, 1, 2, 3, 4, 5, 6]),
+        // c to the second place: right before b.
+        (4, 1, [0, 4, 2, 6], [0, 1, 4, 2, 3, 5, 6]),
+    ];
+    for (moved, to, want_visible, want_all) in rows {
+        let (mut w, ids) = interleaved()?;
+        let persisted = w.host.persisted.len();
+        w.script("tab.move", json!({ "id": ids[moved].0, "to": to }))?;
+        let seen: Vec<u64> = visible_ids(&w);
+        assert_eq!(
+            seen,
+            want_visible.map(|i| ids[i].0),
+            "moved {moved} to {to}: the order a script sees"
+        );
+        assert_eq!(
+            w.ids(),
+            want_all.map(|i| ids[i].0),
+            "moved {moved} to {to}: the whole strip"
+        );
+        if seen == [ids[0].0, ids[2].0, ids[4].0, ids[6].0] {
+            assert_eq!(w.host.persisted.len(), persisted, "a no-op wrote something");
+        }
+    }
+
+    // A private tab is not there for a script, as a tab that was never there is not: the same
+    // words, nothing moves, nothing is written.
+    let (mut w, ids) = interleaved()?;
+    let before = w.ids();
+    let persisted = w.host.persisted.len();
+    let ghost = w
+        .script("tab.move", json!({ "id": 99, "to": 0 }))
+        .err()
+        .ok_or("expected an error")?;
+    for private in [ids[1], ids[3], ids[5]] {
+        let e = w
+            .script("tab.move", json!({ "id": private.0, "to": 0 }))
+            .err()
+            .ok_or("expected an error")?;
+        assert_eq!(e.code, ErrorCode::NotFound);
+        assert_eq!(
+            e.message.replace(&private.0.to_string(), "N"),
+            ghost.message.replace("99", "N")
+        );
+    }
+    assert_eq!(w.ids(), before);
+    assert_eq!(w.host.persisted.len(), persisted);
+
+    // Pinned tabs, private ones among them: a pinned tab stays among the pins and an unpinned one
+    // after them, as the visible strip says. Strip: P (pinned, private), A (pinned), x, q
+    // (private), y.
+    let mut w = World::new()?;
+    let mut ids = Vec::new();
+    for (name, private) in [
+        ("P", true),
+        ("A", false),
+        ("x", false),
+        ("q", true),
+        ("y", false),
+    ] {
+        ids.push(w.open(json!({ "url": format!("https://{name}.example/"), "private": private }))?);
+    }
+    let [pp, a, x, q, y] = ids[..] else {
+        return Err("five tabs".into());
+    };
+    w.ui("tab.pin", json!({ "id": pp.0, "pinned": true }))?;
+    w.ui("tab.pin", json!({ "id": a.0, "pinned": true }))?;
+    assert_eq!(w.ids(), [pp.0, a.0, x.0, q.0, y.0]);
+    // y to the first place: it is not pinned, so it stays after the visible pin A: before x.
+    w.script("tab.move", json!({ "id": y.0, "to": 0 }))?;
+    assert_eq!(w.ids(), [pp.0, a.0, y.0, x.0, q.0]);
+    assert_eq!(visible_ids(&w), [a.0, y.0, x.0]);
+    // Again: y is first among the visible unpinned tabs already, and the visible pin is not a place
+    // it may take, so nothing moves and nothing is written.
+    let persisted = w.host.persisted.len();
+    w.script("tab.move", json!({ "id": y.0, "to": 0 }))?;
+    assert_eq!(w.ids(), [pp.0, a.0, y.0, x.0, q.0]);
+    assert_eq!(w.host.persisted.len(), persisted);
+    // A to the end: it is pinned, so it stays first among the visible tabs, where it is.
+    let persisted = w.host.persisted.len();
+    w.script("tab.move", json!({ "id": a.0, "to": 9 }))?;
+    assert_eq!(w.ids(), [pp.0, a.0, y.0, x.0, q.0]);
+    assert_eq!(w.host.persisted.len(), persisted);
+
+    // The window counts every tab, as ever: `to` is an index in the whole strip.
+    let (mut w, ids) = interleaved()?;
+    w.ui("tab.move", json!({ "id": ids[0].0, "to": 2 }))?;
+    assert_eq!(
+        w.ids(),
+        [ids[1], ids[2], ids[0], ids[3], ids[4], ids[5], ids[6]].map(|t| t.0)
+    );
+    // So does a script in a test world, which sees the private tabs.
+    let mut t = World::test_world()?;
+    let mut tids = Vec::new();
+    for (name, private) in [("a", false), ("p", true), ("b", false)] {
+        tids.push(
+            t.open(json!({ "url": format!("https://{name}.example/"), "private": private }))?,
+        );
+    }
+    t.script("tab.move", json!({ "id": tids[0].0, "to": 1 }))?;
+    assert_eq!(t.ids(), [tids[1], tids[0], tids[2]].map(|i| i.0));
+    Ok(())
+}
+
 #[test]
 fn script_submit_with_no_tab_opens_unselected_bench_tab() -> Res<()> {
     let mut w = World::new()?;
@@ -3316,6 +3473,60 @@ fn script_submit_with_no_tab_opens_unselected_bench_tab() -> Res<()> {
         Record::Session(doc) => doc.tabs.is_empty(),
         _ => true,
     }));
+    Ok(())
+}
+
+/// F7: what a script on a real world is told it may call does not include the commands that are for
+/// test worlds only (they refuse at call time anyway); a test world lists them.
+#[test]
+fn script_listing_omits_test_world_only_commands_on_a_real_world() -> Res<()> {
+    let registry = Registry::build(cmds::all())?;
+    let real = World::new()?;
+    let test = World::test_world()?;
+    // The commands that are for test worlds only, found by what they say on a real world (the one
+    // thing they all have in common), not by their names.
+    let for_tests: Vec<&str> = registry
+        .iter()
+        .filter(|s| {
+            s.is_available(real.state())
+                .err()
+                .is_some_and(|why| why.message == "only in a test world")
+        })
+        .map(|s| s.id())
+        .collect();
+    assert!(
+        for_tests.len() >= 14,
+        "the ForTest commands were not found: {for_tests:?}"
+    );
+    // The naming convention holds the other way too: nothing named ForTest escapes the list.
+    for s in registry.iter() {
+        assert_eq!(
+            s.id().ends_with("ForTest"),
+            for_tests.contains(&s.id()),
+            "{}",
+            s.id()
+        );
+    }
+    let on_real = real.engine.list(Surface::Script);
+    let on_test = test.engine.list(Surface::Script);
+    for id in &for_tests {
+        assert!(!on_real.contains(id), "{id} is listed on a real world");
+        assert!(on_test.contains(id), "{id} is not listed on a test world");
+    }
+    // Nothing else goes missing: the real world's list is the test world's less those, in order.
+    let kept: Vec<&str> = on_test
+        .iter()
+        .copied()
+        .filter(|id| !for_tests.contains(id))
+        .collect();
+    assert_eq!(on_real, kept);
+    assert!(on_real.contains(&"page.text") && on_real.contains(&"window.probe"));
+    // The window's and the engine's own lists are not touched by it.
+    assert_eq!(real.engine.list(Surface::Ui), test.engine.list(Surface::Ui));
+    assert_eq!(
+        real.engine.list(Surface::Internal),
+        test.engine.list(Surface::Internal)
+    );
     Ok(())
 }
 

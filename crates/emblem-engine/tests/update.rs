@@ -273,13 +273,14 @@ fn the_updater_is_never_on_the_script_surface_of_a_real_world() -> Res<()> {
         assert_eq!(err.code, ErrorCode::SurfaceDenied, "{id}");
     }
     assert!(u.web.applied.is_empty());
+    // On a real world they are not even listed (F7).
     let script: Vec<&str> = u
         .engine
         .list(Surface::Script)
         .into_iter()
         .filter(|id| id.starts_with("update."))
         .collect();
-    assert_eq!(script, ["update.checkForTest", "update.installForTest"]);
+    assert!(script.is_empty(), "{script:?}");
     // In a test world with no feed injected they refuse with the same words as the window's.
     let mut t = U::off()?;
     t.engine = Engine::new(
@@ -290,6 +291,14 @@ fn the_updater_is_never_on_the_script_surface_of_a_real_world() -> Res<()> {
         },
         Arc::new(FakeClock::new(1_000)),
     );
+    // A test world lists them.
+    let script: Vec<&str> = t
+        .engine
+        .list(Surface::Script)
+        .into_iter()
+        .filter(|id| id.starts_with("update."))
+        .collect();
+    assert_eq!(script, ["update.checkForTest", "update.installForTest"]);
     for id in ["update.checkForTest", "update.installForTest"] {
         let err = t.exec(id, Call::script()).unwrap_err();
         assert_eq!(err.message, "Updates are not set up in this build.", "{id}");
