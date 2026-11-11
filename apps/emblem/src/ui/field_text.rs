@@ -2,10 +2,15 @@
 //!
 //! Offsets are bytes of the UTF-8 text and always fall on `char` boundaries. The platform's input
 //! handler speaks UTF-16 code units; the `*_utf16` methods convert. The caret moves and deletes one
-//! `char` (a code point) at a time: a Thai vowel mark or an emoji modifier is its own step
-//! (grapheme clusters are deferred).
+//! grapheme cluster (what a person sees as one character: a Thai consonant with its vowel and tone
+//! marks, an emoji with its skin tone) at a time (`unicode-segmentation`, extended clusters).
+//! Word moves (⌥←/⌥→) step over a run of clusters that start with a letter or a digit, so `.`, `/`
+//! and spaces separate words. The `select_*` moves (⇧ held) move the caret and keep the other end
+//! of the selection where it was.
 
 use std::ops::Range;
+
+use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FieldText {
@@ -54,20 +59,60 @@ impl FieldText {
         self.text.get(self.selected()).filter(|s| !s.is_empty())
     }
 
-    /// The `char` boundary before `at` (0 at the start).
+    /// The grapheme boundary before `at` (0 at the start).
     pub fn before(&self, at: usize) -> usize {
         self.text
-            .get(..at)
-            .and_then(|s| s.char_indices().next_back())
-            .map_or(0, |(i, _)| i)
+            .grapheme_indices(true)
+            .map(|(i, _)| i)
+            .take_while(|i| *i < at)
+            .last()
+            .unwrap_or(0)
     }
 
-    /// The `char` boundary after `at` (the end at the end).
+    /// The grapheme boundary after `at` (the end at the end).
     pub fn after(&self, at: usize) -> usize {
         self.text
-            .get(at..)
-            .and_then(|s| s.chars().next())
-            .map_or(self.text.len(), |c| at + c.len_utf8())
+            .grapheme_indices(true)
+            .map(|(i, g)| i + g.len())
+            .find(|end| *end > at)
+            .unwrap_or(self.text.len())
+    }
+
+    /// Does the cluster `g` belong to a word (it starts with a letter or a digit)?
+    fn wordy(g: &str) -> bool {
+        g.chars().next().is_some_and(char::is_alphanumeric)
+    }
+
+    /// The start of the word before `at`: back over what is not a word, then over the word.
+    pub fn word_before(&self, at: usize) -> usize {
+        let clusters: Vec<(usize, &str)> = self
+            .text
+            .grapheme_indices(true)
+            .take_while(|(i, _)| *i < at)
+            .collect();
+        let mut k = clusters.len();
+        while k > 0 && clusters.get(k - 1).is_some_and(|(_, g)| !Self::wordy(g)) {
+            k -= 1;
+        }
+        while k > 0 && clusters.get(k - 1).is_some_and(|(_, g)| Self::wordy(g)) {
+            k -= 1;
+        }
+        clusters.get(k).map_or(0, |(i, _)| *i)
+    }
+
+    /// The end of the word after `at`: on over what is not a word, then over the word.
+    pub fn word_after(&self, at: usize) -> usize {
+        let mut clusters = self
+            .text
+            .grapheme_indices(true)
+            .filter(|(i, _)| *i >= at)
+            .peekable();
+        while clusters.next_if(|(_, g)| !Self::wordy(g)).is_some() {}
+        let mut end = None;
+        while let Some((i, g)) = clusters.next_if(|(_, g)| Self::wordy(g)) {
+            end = Some(i + g.len());
+        }
+        end.unwrap_or(self.text.len())
     }
 
     fn move_to(&mut self, at: usize) {
@@ -102,6 +147,69 @@ impl FieldText {
         self.move_to(self.text.len());
     }
 
+    /// ⌥←: the caret to the start of the word before it (or the selection's start, when there is
+    /// one, as a plain ← does).
+    pub fn word_left(&mut self) {
+        let from = if self.selected.is_empty() {
+            self.caret()
+        } else {
+            self.selected.start
+        };
+        self.move_to(self.word_before(from));
+    }
+
+    /// ⌥→: the caret to the end of the word after it (or after the selection).
+    pub fn word_right(&mut self) {
+        let from = if self.selected.is_empty() {
+            self.caret()
+        } else {
+            self.selected.end
+        };
+        self.move_to(self.word_after(from));
+    }
+
+    /// The end of the selection that stays put while ⇧ moves the caret.
+    fn anchor(&self) -> usize {
+        if self.reversed {
+            self.selected.end
+        } else {
+            self.selected.start
+        }
+    }
+
+    /// Moves the caret to `at` and keeps the anchor: the selection is what lies between them.
+    fn select_to(&mut self, at: usize) {
+        let at = at.min(self.text.len());
+        let anchor = self.anchor();
+        self.selected = at.min(anchor)..at.max(anchor);
+        self.reversed = at < anchor;
+    }
+
+    /// ⇧←, ⇧→, ⇧⌘← (⇧Home), ⇧⌘→ (⇧End), ⇧⌥←, ⇧⌥→: the caret moves, the anchor stays.
+    pub fn select_left(&mut self) {
+        self.select_to(self.before(self.caret()));
+    }
+
+    pub fn select_right(&mut self) {
+        self.select_to(self.after(self.caret()));
+    }
+
+    pub fn select_home(&mut self) {
+        self.select_to(0);
+    }
+
+    pub fn select_end(&mut self) {
+        self.select_to(self.text.len());
+    }
+
+    pub fn select_word_left(&mut self) {
+        self.select_to(self.word_before(self.caret()));
+    }
+
+    pub fn select_word_right(&mut self) {
+        self.select_to(self.word_after(self.caret()));
+    }
+
     pub fn select_all(&mut self) {
         self.selected = 0..self.text.len();
         self.reversed = false;
@@ -130,7 +238,7 @@ impl FieldText {
         self.replace(self.selected(), new)
     }
 
-    /// Deletes the selection, or the `char` before the caret. `false` when there was nothing.
+    /// Deletes the selection, or the cluster before the caret. `false` when there was nothing.
     pub fn backspace(&mut self) -> bool {
         let range = if self.selected.is_empty() {
             self.before(self.caret())..self.caret()
@@ -140,7 +248,7 @@ impl FieldText {
         !range.is_empty() && self.replace(range, "")
     }
 
-    /// Deletes the selection, or the `char` after the caret. `false` when there was nothing.
+    /// Deletes the selection, or the cluster after the caret. `false` when there was nothing.
     pub fn delete(&mut self) -> bool {
         let range = if self.selected.is_empty() {
             self.caret()..self.after(self.caret())
@@ -255,28 +363,99 @@ mod tests {
         t
     }
 
+    /// Task 17: the caret moves and deletes by grapheme cluster. "สวัสดี" is four: ส, วั, ส, ดี.
     #[test]
-    fn thai_moves_and_deletes_by_code_point() {
+    fn thai_moves_and_deletes_by_grapheme_cluster() {
         let mut t = at_end(THAI);
         assert_eq!(t.caret(), THAI.len());
         assert_eq!(t.len_utf16(), 6);
-        assert!(t.backspace());
-        assert_eq!(t.text(), "สวัสด");
+        assert!(t.backspace(), "ดี goes whole");
+        assert_eq!(t.text(), "สวัส");
         t.home();
         t.right();
         assert_eq!(t.caret(), 3);
+        t.right();
+        assert_eq!(t.caret(), 9, "วั is one step");
         assert!(t.insert("ก"));
-        assert_eq!(t.text(), "สกวัสด");
-        assert_eq!(t.caret(), 6);
+        assert_eq!(t.text(), "สวักส");
         assert!(t.delete());
-        assert_eq!(t.text(), "สกัสด");
-        // Every offset the caret visits is a char boundary.
+        assert_eq!(t.text(), "สวัก");
+        // Every offset the caret visits is a cluster boundary: four steps back to the start.
         let mut t = at_end(THAI);
+        let mut steps = 0;
         while t.caret() > 0 {
             t.left();
+            steps += 1;
             assert!(THAI.is_char_boundary(t.caret()));
         }
+        assert_eq!(steps, 4);
         assert!(!t.backspace(), "nothing before the start");
+    }
+
+    #[test]
+    fn shift_moves_extend_the_selection_from_its_anchor() {
+        let mut t = at_end("abc def");
+        t.select_left();
+        t.select_left();
+        assert_eq!((t.selected(), t.caret()), (5..7, 5));
+        assert_eq!(t.selected_text(), Some("ef"));
+        t.select_right();
+        assert_eq!((t.selected(), t.caret()), (6..7, 6));
+        t.select_right();
+        assert_eq!((t.selected(), t.caret()), (7..7, 7), "back to the caret");
+        t.select_home();
+        assert_eq!((t.selected(), t.caret()), (0..7, 0));
+        // Past the anchor: the selection flips to the other side.
+        t.home();
+        t.right();
+        t.right();
+        t.select_left();
+        t.select_left();
+        t.select_left();
+        assert_eq!((t.selected(), t.caret()), (0..2, 0), "stops at the start");
+        t.select_end();
+        assert_eq!((t.selected(), t.caret()), (2..7, 7));
+        // An emoji with its skin tone is one step.
+        let text = format!("a{THUMB}");
+        let mut t = at_end(&text);
+        t.select_left();
+        assert_eq!(t.selected_text(), Some(THUMB));
+        // A plain move ends the selection at its side.
+        t.left();
+        assert_eq!((t.selected(), t.caret()), (1..1, 1));
+    }
+
+    #[test]
+    fn word_moves_stop_at_dots_slashes_and_spaces() {
+        let text = "https://docs.example.com/a-b c";
+        let mut t = at_end(text);
+        let mut stops = Vec::new();
+        while t.caret() > 0 {
+            t.word_left();
+            stops.push(t.caret());
+        }
+        assert_eq!(stops, [29, 27, 25, 21, 13, 8, 0]);
+        let mut stops = Vec::new();
+        while t.caret() < text.len() {
+            t.word_right();
+            stops.push(t.caret());
+        }
+        assert_eq!(stops, [5, 12, 20, 24, 26, 28, 30]);
+        // Thai: a word of clusters is one step, its marks included.
+        let mut t = at_end(&format!("ab {THAI}"));
+        t.word_left();
+        assert_eq!(t.caret(), 3);
+        t.select_word_right();
+        assert_eq!(t.selected_text(), Some(THAI));
+        t.select_word_left();
+        t.select_word_left();
+        assert_eq!((t.selected(), t.caret()), (0..3, 0));
+        // Nothing but punctuation: to the ends.
+        let mut t = at_end("../");
+        t.word_left();
+        assert_eq!(t.caret(), 0);
+        t.word_right();
+        assert_eq!(t.caret(), 3);
     }
 
     #[test]
@@ -297,9 +476,8 @@ mod tests {
 
         let mut t = at_end(&text);
         t.left();
-        assert!(t.backspace(), "deletes the skin tone");
-        assert_eq!(t.text(), "a👍b");
-        assert!(t.backspace());
+        assert_eq!(t.caret(), 9, "the thumb and its skin tone are one step");
+        assert!(t.backspace(), "deletes the thumb with its skin tone");
         assert_eq!(t.text(), "ab");
     }
 

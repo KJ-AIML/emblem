@@ -45,6 +45,9 @@ psl = "2"
 # The HTML5 parser, pure Rust, no I/O (reading mode, emblem-domain `reader`): the page's HTML becomes
 # a tree through our own `TreeSink`, which caps the depth and the node count. Servo's; MIT or Apache-2.0.
 html5ever = "0.40"
+# Grapheme clusters and word bounds for the address field's caret (apps/emblem `ui::field_text`).
+# Pure Rust, no I/O; already in the tree through GPUI.
+unicode-segmentation = "1"
 # SHA-256, pure Rust, no I/O: the Shield list's hash (emblem-domain `shield::ir`), which names the
 # compiled WebKit rule list so a changed list is recompiled and an unchanged one is not.
 sha2 = "0.11"

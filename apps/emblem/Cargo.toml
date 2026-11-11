@@ -26,6 +26,7 @@ serde_json.workspace = true
 futures.workspace = true
 thiserror.workspace = true
 nix.workspace = true
+unicode-segmentation.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

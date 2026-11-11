@@ -6,8 +6,10 @@
 //!
 //! Keys (bound in the `EmblemField` context only, so they never fire for a focused page): text
 //! through the platform input handler (so dead keys and IME work), Backspace, Delete, Left,
-//! Right, Home/End and ⌘←/⌘→, ⌘A, ⌘X/⌘C/⌘V, Enter, Escape, Up and Down (the suggestions), and Tab
-//! (back to the page).
+//! Right, Home/End and ⌘←/⌘→, ⌥←/⌥→ (a word), each of those with ⇧ to select, ⌘A, ⌘X/⌘C/⌘V,
+//! Enter, Escape, Up and Down (the suggestions), and Tab (back to the page). The caret steps by
+//! grapheme cluster (`FieldText`). While the field is being edited and is empty, the placeholder
+//! stays, dimmed, behind the caret.
 
 use std::ops::Range;
 
@@ -26,7 +28,25 @@ use crate::wiring::log;
 actions!(
     emblem_field,
     [
-        Backspace, Delete, Left, Right, Home, End, Submit, Cancel, Up, Down, FocusPage
+        Backspace,
+        Delete,
+        Left,
+        Right,
+        Home,
+        End,
+        WordLeft,
+        WordRight,
+        SelectLeft,
+        SelectRight,
+        SelectHome,
+        SelectEnd,
+        SelectWordLeft,
+        SelectWordRight,
+        Submit,
+        Cancel,
+        Up,
+        Down,
+        FocusPage
     ]
 );
 
@@ -41,6 +61,16 @@ pub fn bindings() -> Vec<(&'static str, Box<dyn Action>)> {
         ("end", Box::new(End)),
         ("cmd-left", Box::new(Home)),
         ("cmd-right", Box::new(End)),
+        ("alt-left", Box::new(WordLeft)),
+        ("alt-right", Box::new(WordRight)),
+        ("shift-left", Box::new(SelectLeft)),
+        ("shift-right", Box::new(SelectRight)),
+        ("shift-home", Box::new(SelectHome)),
+        ("shift-end", Box::new(SelectEnd)),
+        ("cmd-shift-left", Box::new(SelectHome)),
+        ("cmd-shift-right", Box::new(SelectEnd)),
+        ("alt-shift-left", Box::new(SelectWordLeft)),
+        ("alt-shift-right", Box::new(SelectWordRight)),
         ("enter", Box::new(Submit)),
         ("escape", Box::new(Cancel)),
         ("up", Box::new(Up)),
@@ -163,6 +193,46 @@ impl Field {
 
     fn end_of_line(&mut self, _: &End, _: &mut Window, cx: &mut Context<Field>) {
         self.buf.end();
+        cx.notify();
+    }
+
+    fn word_left(&mut self, _: &WordLeft, _: &mut Window, cx: &mut Context<Field>) {
+        self.buf.word_left();
+        cx.notify();
+    }
+
+    fn word_right(&mut self, _: &WordRight, _: &mut Window, cx: &mut Context<Field>) {
+        self.buf.word_right();
+        cx.notify();
+    }
+
+    fn select_left(&mut self, _: &SelectLeft, _: &mut Window, cx: &mut Context<Field>) {
+        self.buf.select_left();
+        cx.notify();
+    }
+
+    fn select_right(&mut self, _: &SelectRight, _: &mut Window, cx: &mut Context<Field>) {
+        self.buf.select_right();
+        cx.notify();
+    }
+
+    fn select_home(&mut self, _: &SelectHome, _: &mut Window, cx: &mut Context<Field>) {
+        self.buf.select_home();
+        cx.notify();
+    }
+
+    fn select_end(&mut self, _: &SelectEnd, _: &mut Window, cx: &mut Context<Field>) {
+        self.buf.select_end();
+        cx.notify();
+    }
+
+    fn select_word_left(&mut self, _: &SelectWordLeft, _: &mut Window, cx: &mut Context<Field>) {
+        self.buf.select_word_left();
+        cx.notify();
+    }
+
+    fn select_word_right(&mut self, _: &SelectWordRight, _: &mut Window, cx: &mut Context<Field>) {
+        self.buf.select_word_right();
         cx.notify();
     }
 
@@ -341,6 +411,14 @@ impl Render for Field {
             .on_action(cx.listener(Self::right))
             .on_action(cx.listener(Self::home))
             .on_action(cx.listener(Self::end_of_line))
+            .on_action(cx.listener(Self::word_left))
+            .on_action(cx.listener(Self::word_right))
+            .on_action(cx.listener(Self::select_left))
+            .on_action(cx.listener(Self::select_right))
+            .on_action(cx.listener(Self::select_home))
+            .on_action(cx.listener(Self::select_end))
+            .on_action(cx.listener(Self::select_word_left))
+            .on_action(cx.listener(Self::select_word_right))
             .on_action(cx.listener(Self::select_all))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::cut))
@@ -396,6 +474,26 @@ impl IntoElement for TextLine {
 
 const PLACEHOLDER: &str = "Search or enter an address";
 
+/// What the field's line shows, and whether it is the dimmed placeholder: the text being edited;
+/// while editing an empty field, the placeholder (it stays while the field is focused and empty,
+/// behind the caret); when not editing, the address, or the placeholder if there is none.
+fn shown_text(editing: bool, text: &str, address: impl FnOnce() -> String) -> (String, bool) {
+    if editing {
+        if text.is_empty() {
+            (PLACEHOLDER.to_owned(), true)
+        } else {
+            (text.to_owned(), false)
+        }
+    } else {
+        let address = address();
+        if address.is_empty() {
+            (PLACEHOLDER.to_owned(), true)
+        } else {
+            (address, false)
+        }
+    }
+}
+
 impl Element for TextLine {
     type RequestLayoutState = ();
     type PrepaintState = Prepainted;
@@ -433,15 +531,11 @@ impl Element for TextLine {
         let field = self.field.read(cx);
         let focused = field.focus.is_focused(window);
         let style = window.text_style();
-        let (shown, color) = if field.editing {
-            (field.buf.text().to_owned(), self.theme.ink)
+        let (shown, dim) = shown_text(field.editing, field.buf.text(), || field.address(cx));
+        let color = if dim {
+            self.theme.ink_dim
         } else {
-            let address = field.address(cx);
-            if address.is_empty() {
-                (PLACEHOLDER.to_owned(), self.theme.ink_dim)
-            } else {
-                (address, self.theme.ink)
-            }
+            self.theme.ink
         };
         let base = TextRun {
             len: shown.len(),
@@ -556,5 +650,48 @@ impl Element for TextLine {
             field.layout = Some(line);
             field.bounds = Some(bounds);
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Task 17: the placeholder stays while the field is focused, being edited and empty.
+    #[test]
+    fn the_placeholder_stays_while_editing_an_empty_field() {
+        let none = String::new;
+        assert_eq!(shown_text(true, "", none), (PLACEHOLDER.to_owned(), true));
+        assert_eq!(
+            shown_text(true, "", || "https://a.example/".to_owned()),
+            (PLACEHOLDER.to_owned(), true),
+            "the address is not shown while editing"
+        );
+        assert_eq!(shown_text(true, "ab", none), ("ab".to_owned(), false));
+        assert_eq!(shown_text(false, "", none), (PLACEHOLDER.to_owned(), true));
+        assert_eq!(
+            shown_text(false, "", || "https://a.example/".to_owned()),
+            ("https://a.example/".to_owned(), false)
+        );
+    }
+
+    /// The new keys are bound once each, in the field's own context.
+    #[test]
+    fn word_and_shift_keys_are_bound() {
+        let keys: Vec<&str> = bindings().iter().map(|(k, _)| *k).collect();
+        for key in [
+            "alt-left",
+            "alt-right",
+            "shift-left",
+            "shift-right",
+            "shift-home",
+            "shift-end",
+            "cmd-shift-left",
+            "cmd-shift-right",
+            "alt-shift-left",
+            "alt-shift-right",
+        ] {
+            assert_eq!(keys.iter().filter(|k| **k == key).count(), 1, "{key}");
+        }
     }
 }
