@@ -24,7 +24,8 @@
 //!    (`unsafe extern "C" fn(i32)`) are not unsafe code and need no comment.
 //! 3. **Trampoline guard (R5).** The body of every `extern "<abi>" fn` item (any ABI but
 //!    `"Rust"`) and the closure body of every `RcBlock::new(` (also `RcBlock::<T>::new(`, an alias
-//!    `use block2::RcBlock as B;` then `B::new(`, and the qualified `<RcBlock<T>>::new(`) starts
+//!    `use block2::RcBlock as B;` then `B::new(`, and the qualified `<RcBlock<T>>::new(`,
+//!    `<::block2::RcBlock>::new(`, `<B<T>>::new(`) starts
 //!    with the crate's guard call: `trampoline::guard(` in `emblem-sys-mac`, `wk::guard(` in
 //!    `emblem-web-wk` ([`GUARDS`]); a leading `crate::` and a turbofish (`guard::<T>(`) are
 //!    accepted. Comments before it do not count as a statement. In any other
@@ -40,8 +41,10 @@
 //!    `[lints] workspace = true`, so no crate can drop a deny lint with a table of its own.
 //!
 //! This is a token scan (`lex`), not a parser. Comments and strings are ignored. Known limits:
-//! - Rule 3 sees `extern ... fn name(...) { ... }` and the `RcBlock::new(` forms above only (a
-//!   `type B = RcBlock<..>;` alias is not followed). It does not see
+//! - Rule 3 sees `extern ... fn name(...) { ... }` and the `RcBlock::new(` forms above only. Not
+//!   followed: an alias made in another file (`pub use block2::RcBlock as B;` in one module, `B`
+//!   used from another: aliases are read per file), a `type B = RcBlock<..>;` alias, and the other
+//!   constructor `RcBlock::with_encoding(..)`. It does not see
 //!   objc2 `define_class!` methods (`#[unsafe(method(...))]`), `block2::StackBlock`, or a GPUI
 //!   callback closure: those are reviewed by hand, as ADR-002 item 4 asks.
 //! - An `RcBlock::new` whose argument is not a closure literal (`RcBlock::new(handler)`) is
@@ -505,7 +508,8 @@ fn rcblock_aliases(toks: &[Token]) -> BTreeSet<String> {
 }
 
 /// The other forms of `RcBlock::new(` (Task 17): an alias (`B::new(`, `B::<T>::new(`) or the
-/// qualified path `<RcBlock<T>>::new(` / `<block2::RcBlock>::new(`. The index after the `(`.
+/// qualified path `<RcBlock<T>>::new(` / `<block2::RcBlock>::new(` / `<::block2::RcBlock>::new(`,
+/// of `RcBlock` or of an alias (`<B<T>>::new(`). The index after the `(`.
 fn other_rcblock_new(toks: &[Token], i: usize, aliases: &BTreeSet<String>) -> Option<usize> {
     let Some(Tok::Ident(name)) = tok_at(toks, i) else {
         return None;
@@ -516,20 +520,25 @@ fn other_rcblock_new(toks: &[Token], i: usize, aliases: &BTreeSet<String>) -> Op
             && is_punct(toks, sep + 2, '('))
         .then_some(sep + 3)
     };
-    if aliases.contains(name) && !is_ident(toks, i.wrapping_sub(1), "as") {
-        return after_new(skip_turbofish(toks, i + 1));
+    let alias = aliases.contains(name) && !is_ident(toks, i.wrapping_sub(1), "as");
+    if alias && let Some(args) = after_new(skip_turbofish(toks, i + 1)) {
+        return Some(args);
     }
-    if name != "RcBlock" {
+    if name != "RcBlock" && !alias {
         return None;
     }
-    // `<` (block2 `::`)? `RcBlock` (`<T>`)? `>` `::new(`
+    // `<` (`::`)? (block2 `::`)? `RcBlock` or an alias (`<T>`)? `>` `::new(`
     let close = skip_generic_args(toks, i + 1);
     if !is_punct(toks, close, '>') || is_punct(toks, close.wrapping_sub(1), '-') {
         return None;
     }
+    // Back over the path before the name: `a::`, `::block2::` (a leading `::` is the root).
     let mut open = i.checked_sub(1)?;
     while tok_at(toks, open) == Some(&Tok::PathSep) {
-        open = open.checked_sub(2)?;
+        open = open.checked_sub(1)?;
+        if matches!(tok_at(toks, open), Some(Tok::Ident(_))) {
+            open = open.checked_sub(1)?;
+        }
     }
     // The `<` opens a qualified path, not a type's arguments (`Vec::<RcBlock<T>>::new()`, `Vec<`).
     let opens_path = is_punct(toks, open, '<')
@@ -1249,6 +1258,46 @@ fn f() {
         assert!(mac("fn f() { let v = Vec::<RcBlock<dyn Fn()>>::new(); }").is_empty());
         // Only an alias of `RcBlock` counts: another `use .. as` is not a block.
         assert!(mac("use std::rc::Rc as B;\nfn f() { B::new(|| work()); }").is_empty());
+    }
+
+    /// Task 17a fix round 1 (m-1): the qualified form with a leading root (`<::block2::RcBlock<T>>`)
+    /// and the qualified form of an alias (`<B>::new`, `<B<T>>::new`).
+    #[test]
+    fn rooted_and_aliased_qualified_rcblock_forms_are_seen() {
+        let good = "\
+use block2::RcBlock as B;
+fn f() {
+    let a = <::block2::RcBlock<dyn Fn()>>::new(|| trampoline::guard(\"a\", || ()));
+    let b = <B>::new(|| trampoline::guard(\"b\", || ()));
+    let c = <B<dyn Fn()>>::new(|| trampoline::guard(\"c\", || ()));
+}
+";
+        assert!(mac(good).is_empty(), "{:?}", mac(good));
+        for (bad, line) in [
+            (
+                "fn f() {\n    let a = <::block2::RcBlock<dyn Fn()>>::new(|| work());\n}\n",
+                2,
+            ),
+            (
+                "use block2::RcBlock as B;\nfn f() {\n    let b = <B>::new(|| work());\n}\n",
+                3,
+            ),
+            (
+                "use block2::RcBlock as B;\nfn f() {\n    let c = <B<dyn Fn()>>::new(handler);\n}\n",
+                3,
+            ),
+        ] {
+            let v = mac(bad);
+            assert!(
+                matches!(&v[..], [Violation::MissingGuard { line: l, .. }] if *l == line),
+                "{bad}: {v:?}"
+            );
+        }
+        // Look-alikes: a list of aliased blocks, and a qualified path of another type.
+        assert!(
+            mac("use block2::RcBlock as B;\nfn f() { let v = Vec::<B<dyn Fn()>>::new(); let w = <::std::rc::Rc<u8>>::new(1); }")
+                .is_empty()
+        );
     }
 
     #[test]
