@@ -7,8 +7,10 @@
 # licence file the third-party crates ship (LICENSE*, LICENCE*, COPYING*, NOTICE*, UNLICENSE*, at
 # the top of the crate), each distinct text once with the crates that ship it, and a table of the
 # crates that ship none (their standard texts are hand-kept in the file). The crates are the
-# table's; their folders come from `cargo metadata`, which needs the crate sources (`cargo fetch`
-# gets them; nothing is downloaded when they are already there).
+# table's; their folders come from `cargo metadata`, which needs the sources of every locked crate
+# for every platform. So generating and `--check` may download crate sources (network) the first
+# time on a machine that lacks some: on a Mac that has only built for macOS, the Windows-only
+# crates the table lists. Nothing is downloaded when they are all there already.
 #
 #   scripts/notices.sh           rewrite both sections from `cargo deny list -f tsv`
 #   scripts/notices.sh --check   change nothing; exit 1 and show the diff when the file is stale

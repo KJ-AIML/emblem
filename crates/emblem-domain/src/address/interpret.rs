@@ -245,11 +245,50 @@ mod tests {
     #[test]
     fn the_notices_carry_the_public_suffix_list_and_the_licence_texts() {
         const NOTICES: &str = include_str!("../../../../THIRD_PARTY_NOTICES.md");
-        let psl = NOTICES.find("## Public Suffix List");
-        assert!(psl.is_some(), "no Public Suffix List notice");
-        assert!(NOTICES.contains("https://publicsuffix.org/"));
-        assert!(NOTICES.contains("Mozilla Public License Version 2.0"));
-        assert!(NOTICES.contains("Apache License"));
+        const LOCK: &str = include_str!("../../../../Cargo.lock");
+        // A `## ` section of the notices, up to the next one.
+        let section = |title: &str| -> &str {
+            let Some(at) = NOTICES.find(&format!("\n## {title}\n")) else {
+                return "";
+            };
+            let body = &NOTICES[at + title.len() + 4..];
+            body.find("\n## ").map_or(body, |end| &body[..end])
+        };
+        // The Public Suffix List notice names the copy compiled in: the `psl` crate at the version
+        // in Cargo.lock, its `data/rules.txt` (Task 17a fix round 1, m-4).
+        let psl = section("Public Suffix List");
+        assert!(!psl.is_empty(), "no Public Suffix List notice");
+        let version = LOCK
+            .split("[[package]]")
+            .find(|p| p.contains("\nname = \"psl\"\n"))
+            .and_then(|p| p.split("version = \"").nth(1))
+            .and_then(|v| v.split('"').next())
+            .unwrap_or("no psl in Cargo.lock");
+        assert!(psl.contains(&format!("`psl` {version}")), "{psl}");
+        assert!(psl.contains("data/rules.txt") && psl.contains("https://publicsuffix.org/"));
+        assert!(psl.contains("\"Standard licence texts\""));
+        // The section it points to holds the MPL-2.0 text itself, and the Apache-2.0 one (m-5): a
+        // generated copy elsewhere in the file does not count.
+        let standard = section("Standard licence texts");
+        let mpl = standard
+            .split("\n### ")
+            .find(|s| s.starts_with("Mozilla Public License 2.0\n"))
+            .unwrap_or("");
+        for line in [
+            "Mozilla Public License Version 2.0",
+            "1. Definitions",
+            "Exhibit A - Source Code Form License Notice",
+        ] {
+            assert!(
+                mpl.contains(line),
+                "the hand-kept MPL-2.0 text lacks {line:?}"
+            );
+        }
+        let apache = standard
+            .split("\n### ")
+            .find(|s| s.starts_with("Apache License 2.0\n"))
+            .unwrap_or("");
+        assert!(apache.contains("TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION"));
         assert!(NOTICES.contains("<!-- BEGIN GENERATED: licence texts -->"));
         assert!(
             NOTICES.contains("Used by: psl 2."),
