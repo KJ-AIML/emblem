@@ -80,7 +80,8 @@ impl History {
     }
 
     /// Notes a visit to `url` at `at`: a new page starts at count 1; a known page counts one
-    /// more, takes `at` as its last visit and takes `title` unless that is blank.
+    /// more, takes `at` as its last visit if it is later than the one it has (`last` never moves
+    /// backwards) and takes `title` unless that is blank.
     ///
     /// Nothing is recorded for an `about:` page, for a key over 2048 bytes, or for a URL that
     /// cannot be written without its credentials. Titles are clipped to 300 characters. Over
@@ -100,7 +101,8 @@ impl History {
         match self.entries.get_mut(&key) {
             Some(entry) => {
                 entry.count = entry.count.saturating_add(1);
-                entry.last = at;
+                // Never backwards: a visit stamped earlier still counts, the latest stays.
+                entry.last = entry.last.max(at);
                 if !title.is_empty() {
                     entry.title = title;
                 }
@@ -426,6 +428,20 @@ mod tests {
             (e.count, e.last, e.title.as_str()),
             (4, Millis(40), "Second")
         );
+    }
+
+    /// Task 17: a visit stamped before the last one (a clock that stepped back, events applied out
+    /// of order) still counts, but `last` never moves backwards: it keeps `max(last, at)`.
+    #[test]
+    fn record_keeps_the_latest_last_visit() {
+        let mut h = History::default();
+        let u = url("https://a.com/x");
+        h.record(&u, "First", Millis(50));
+        h.record(&u, "Earlier", Millis(20));
+        let e = h.get(&u).unwrap();
+        assert_eq!((e.count, e.last), (2, Millis(50)));
+        h.record(&u, "", Millis(70));
+        assert_eq!(h.get(&u).unwrap().last, Millis(70));
     }
 
     #[test]

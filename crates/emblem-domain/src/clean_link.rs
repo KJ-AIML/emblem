@@ -26,7 +26,8 @@ const CLICK_IDS: [&str; 12] = [
 
 /// `url` without its click IDs; the very same URL when it has none. A name matches as a whole
 /// and without regard to case (`GCLID=` goes, `xgclid=` and `q=gclid` stay), with or without a
-/// value. A query left with nothing in it loses its `?`.
+/// value. A query left with nothing in it loses its `?`, and one that is rebuilt keeps no empty
+/// piece (`&&`).
 pub fn strip_click_ids(url: &SiteUrl) -> SiteUrl {
     let text = url.as_str();
     let (without_fragment, fragment) = match text.split_once('#') {
@@ -44,6 +45,8 @@ pub fn strip_click_ids(url: &SiteUrl) -> SiteUrl {
         return url.clone();
     }
     let mut rebuilt = base.to_owned();
+    // A rebuilt query keeps no empty piece (`?gclid=1&&a=1` is `?a=1`, not `?&a=1`).
+    let kept: Vec<&str> = kept.into_iter().filter(|param| !param.is_empty()).collect();
     let query = kept.join("&");
     if !query.is_empty() {
         rebuilt.push('?');
@@ -130,6 +133,33 @@ mod tests {
         assert_eq!(
             stripped("https://a.example/p?gclid=1#top"),
             "https://a.example/p#top"
+        );
+    }
+
+    /// Task 17: taking a click ID out never leaves an empty parameter behind (`?&a=1`): when a
+    /// query is rebuilt, its empty pieces go with it.
+    #[test]
+    fn stripping_leaves_no_empty_parameter() {
+        assert_eq!(
+            stripped("https://a.example/?gclid=1&&a=1"),
+            "https://a.example/?a=1"
+        );
+        assert_eq!(
+            stripped("https://a.example/?a=1&&gclid=1&"),
+            "https://a.example/?a=1"
+        );
+        assert_eq!(
+            stripped("https://a.example/?&gclid=1&a=1&&b=2#f"),
+            "https://a.example/?a=1&b=2#f"
+        );
+        assert_eq!(
+            stripped("https://a.example/?&&gclid=1&&"),
+            "https://a.example/"
+        );
+        // Nothing stripped: the URL is not touched, empty pieces and all.
+        assert_eq!(
+            stripped("https://a.example/p?a=1&&b=2"),
+            "https://a.example/p?a=1&&b=2"
         );
     }
 

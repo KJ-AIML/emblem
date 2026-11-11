@@ -9,7 +9,9 @@
 //! halves every 7 days). The fuzzy score is the better of the page's URL (without scheme and
 //! `www.`, credentials already gone) and its title, with the title counting three quarters. An
 //! open tab scores its fuzzy score times 2, as if it had been visited about 7 times just now,
-//! and hides the history entry for the same page so it is offered once, as "switch to tab". A
+//! and, when it is shown, hides the history entry for the same page so it is offered once, as
+//! "switch to tab" (a tab cut from the top seven hides nothing, so the page can still be offered
+//! from the history or the bookmarks). A
 //! bookmark scores its fuzzy score times 1.5 (as if the page had been visited about 3.5 times just
 //! now: above a page seen once, below an open tab), and a page that is bookmarked and was visited
 //! keeps the better of the two scores. It is offered once, as the bookmark, and hides the history
@@ -101,12 +103,79 @@ pub fn rank(
             query: query.to_owned(),
         }];
     }
-    let room = MAX_SUGGESTIONS - 1;
-    let mut best: Vec<Hit<'_>> = Vec::with_capacity(room + 1);
+    // A tab hides its page's bookmark and history entry only if the tab is shown: one cut from
+    // the top seven hides nothing. Which tabs are shown depends on what they hide, so the pick is
+    // made again without the tabs that were cut until it settles. Each round can only cut more
+    // tabs (what they stop hiding competes too), so it ends; nearly always after one round, or
+    // two when a matching tab was cut.
+    let mut hides = vec![true; open.len()];
+    let best = loop {
+        let (best, matched) = pick(needle, history, open, bookmarks, now, &hides);
+        let mut cut = matched;
+        for hit in &best {
+            if let What::Tab(index) = hit.what
+                && let Some(slot) = cut.get_mut(index)
+            {
+                *slot = false;
+            }
+        }
+        // `cut`: the tabs that matched and are not shown. The pick stands when none of them hid.
+        if !cut.iter().zip(&hides).any(|(cut, hid)| *cut && *hid) {
+            break best;
+        }
+        for (hid, cut) in hides.iter_mut().zip(&cut) {
+            *hid = *hid && !cut;
+        }
+    };
 
-    // The tabs first: the pages they show must not be offered a second time. The list of those
-    // pages is short (one per matching tab) and sorted for `binary_search`.
+    let mut out = Vec::with_capacity(best.len() + 1);
+    for (place, hit) in best.iter().enumerate() {
+        out.push(match hit.what {
+            What::Tab(index) => match open.get(index) {
+                Some((id, title, _)) => Suggestion::OpenTab {
+                    id: *id,
+                    title: (*title).to_owned(),
+                },
+                None => continue,
+            },
+            What::Bookmark(title, url, _) => Suggestion::Bookmark {
+                url: (*url).clone(),
+                title: (*title).to_owned(),
+            },
+            What::Page(key, entry) => Suggestion::Url {
+                url: entry.url.clone(),
+                title: entry.title.clone(),
+                // Only the first suggestion can complete, and it is compared with the text as
+                // typed, blanks included.
+                inline: place == 0 && completion_in(typed, host_and_path(key)).is_some(),
+            },
+        });
+    }
+    out.push(Suggestion::Search {
+        query: query.to_owned(),
+    });
+    out
+}
+
+/// The best `MAX_SUGGESTIONS - 1` candidates for `needle`, best first: the matching tabs, the
+/// bookmarks and the history entries, a page offered once. A tab whose `hides` entry is true hides
+/// the bookmark and the history entry of the page it shows. Also which tabs matched, by index.
+fn pick<'a>(
+    needle: &[u8],
+    history: &'a History,
+    open: &[(TabId, &str, &str)],
+    bookmarks: &'a BookmarkTree,
+    now: Millis,
+    hides: &[bool],
+) -> (Vec<Hit<'a>>, Vec<bool>) {
+    let room = MAX_SUGGESTIONS - 1;
+    let mut best: Vec<Hit<'a>> = Vec::with_capacity(room + 1);
+
+    // The tabs first: the pages they show must not be offered a second time (those that `hides`
+    // says may still hide). The list of those pages is short (one per matching tab) and sorted
+    // for `binary_search`.
     let mut shown: Vec<String> = Vec::new();
+    let mut matched = vec![false; open.len()];
     for (index, (_, title, tab_url)) in open.iter().enumerate() {
         let key = SiteUrl::parse(tab_url).map(|u| History::key(&u));
         let text = key.as_deref().map_or(*tab_url, bare);
@@ -119,7 +188,12 @@ pub fn rank(
                 },
                 room,
             );
-            shown.extend(key);
+            if let Some(slot) = matched.get_mut(index) {
+                *slot = true;
+            }
+            if hides.get(index).copied().unwrap_or(true) {
+                shown.extend(key);
+            }
         }
     }
     shown.sort_unstable();
@@ -178,33 +252,7 @@ pub fn rank(
         );
     }
 
-    let mut out = Vec::with_capacity(best.len() + 1);
-    for (place, hit) in best.iter().enumerate() {
-        out.push(match hit.what {
-            What::Tab(index) => match open.get(index) {
-                Some((id, title, _)) => Suggestion::OpenTab {
-                    id: *id,
-                    title: (*title).to_owned(),
-                },
-                None => continue,
-            },
-            What::Bookmark(title, url, _) => Suggestion::Bookmark {
-                url: (*url).clone(),
-                title: (*title).to_owned(),
-            },
-            What::Page(key, entry) => Suggestion::Url {
-                url: entry.url.clone(),
-                title: entry.title.clone(),
-                // Only the first suggestion can complete, and it is compared with the text as
-                // typed, blanks included.
-                inline: place == 0 && completion_in(typed, host_and_path(key)).is_some(),
-            },
-        });
-    }
-    out.push(Suggestion::Search {
-        query: query.to_owned(),
-    });
-    out
+    (best, matched)
 }
 
 /// What `search` found: how many pages matched, and the best of them.
@@ -811,6 +859,65 @@ mod tests {
         assert_eq!(
             urls(&got),
             ["https://github.com/", "https://gitlab.com/", "git"]
+        );
+    }
+
+    /// Task 17: a tab hides its page's history entry only when the tab is shown. Eight tabs match
+    /// and only seven fit; the one that is cut shows a page visited a hundred times, whose history
+    /// entry (it scores above every tab) is offered instead of being hidden by a tab nobody sees.
+    #[test]
+    fn a_tab_cut_from_the_top_seven_does_not_hide_its_history_entry() {
+        let mut h = History::default();
+        visit(&mut h, "https://popular.test/", "Popular site", 100, NOW);
+        let titles: Vec<String> = (0..8).map(|i| format!("site tab {i}")).collect();
+        let urls_of: Vec<String> = (0..8)
+            .map(|i| {
+                if i == 7 {
+                    "https://popular.test/".to_owned()
+                } else {
+                    format!("https://tab{i}.test/")
+                }
+            })
+            .collect();
+        let open: Vec<(TabId, &str, &str)> = (0..8)
+            .map(|i| {
+                (
+                    TabId(u64::try_from(i).unwrap() + 1),
+                    titles[i].as_str(),
+                    urls_of[i].as_str(),
+                )
+            })
+            .collect();
+        let got = rank("site", &h, &open, NOW);
+        assert_eq!(got.len(), MAX_SUGGESTIONS);
+        assert_eq!(
+            got[0],
+            Suggestion::Url {
+                url: url("https://popular.test/"),
+                title: "Popular site".to_owned(),
+                inline: false
+            },
+            "{got:?}"
+        );
+        let tabs: Vec<TabId> = got
+            .iter()
+            .filter_map(|s| match s {
+                Suggestion::OpenTab { id, .. } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tabs, (1..=6).map(TabId).collect::<Vec<_>>());
+        // When the tab is shown, it still hides the entry: with seven tabs, the popular page's
+        // tab is one of them and its history entry is not offered a second time.
+        let got = rank("site", &h, &open[1..], NOW);
+        assert!(
+            got.iter()
+                .any(|s| matches!(s, Suggestion::OpenTab { id, .. } if *id == TabId(8))),
+            "{got:?}"
+        );
+        assert!(
+            !got.iter().any(|s| matches!(s, Suggestion::Url { .. })),
+            "{got:?}"
         );
     }
 
