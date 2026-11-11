@@ -5,7 +5,9 @@
 //! and `emblem-mcp` share). It is opened only in a test world, or on the real world when the person
 //! switched `settings.script_socket` on (`allowed`); otherwise it is never created. A stale file
 //! is removed before binding, the socket is `chmod 0600` after it, and every connection whose
-//! peer is another user (`getpeereid`) is closed before a byte is read.
+//! peer is another user (`getpeereid`) is closed before a byte is read. The file is removed when
+//! the app quits; a browser killed by a signal (`SIGTERM`, `SIGKILL`) leaves it behind, refusing
+//! connections, until the next launch of that world removes it (there is no signal handler).
 //!
 //! **The folder in `tmp`.** `tmp` is `$TMPDIR` when it is set to an absolute path, else the
 //! folder the system names for the user (`emblem_sys_mac::user_temp_dir`); with neither, no socket

@@ -273,6 +273,10 @@ pub fn launch_update(
     };
     // The profile's lock, the one `open_profile` takes. Held: another Emblem is running, so nothing
     // at all is done about updates. A profile that cannot be opened is none of the updater's business.
+    // Not covered (Task 15, documented, not fixed): this is the real world's lock only. An Emblem
+    // the person started from the installed bundle in a test world (`--world NAME`) holds its own
+    // world's lock, so this launch can swap the bundle under it (`docs/emblem/updates.md`: run a test
+    // world from a copy of the app).
     let lock = match emblem_store::Store::open(&profile) {
         Ok(store) => store,
         Err(emblem_store::StoreError::Locked) => return Launch::InUse,
