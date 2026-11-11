@@ -13,8 +13,14 @@
 //! - a script that throws, or a result WebKit cannot bring over (a DOM node, a function), is
 //!   `Err` with the exception's message (its first `MAX_MESSAGE_CHARS` characters);
 //! - a result longer than the effect's `max_units` UTF-16 units (its JSON text: three bytes a unit)
-//!   is `Err` and is not copied: every script cuts its own answer below its cap (`page.text`,
-//!   reading mode), so this is a backstop that keeps a page from handing over more (R1).
+//!   is `Err`. What that bounds, exactly (R1): a **string** result is measured on the object WebKit
+//!   handed over and is not copied at all when it is too long. A **non-string** result is not
+//!   bounded before it is built: `NSJSONSerialization` writes the whole JSON into an `NSData` in
+//!   this process (and, for what JSON cannot hold, `description` builds the whole string) before
+//!   the length is checked; only the copy into a Rust `String` is refused. No script of ours returns
+//!   a non-string a page can make large: `page.text`, reading mode, the icon collector, find and the
+//!   picker's start all return strings, each cut in the page below its cap (a page cannot change an
+//!   isolated-world script's result), so the cap is a backstop for them.
 
 #![allow(unsafe_code)]
 

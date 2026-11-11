@@ -114,6 +114,11 @@ fn script_tab<'a>(ctx: &Ctx<'a>, id: TabId) -> Result<&'a Tab, CmdError> {
 /// most 768 KiB of UTF-8 in ours (3 bytes a unit), 6 x 262,144 = 1.5 MiB as a JSON line in the
 /// worst case (every unit a control character, `\u0001`): below the script socket's
 /// `MAX_QUEUED_BYTES` (4 MiB), so a `page.text` answer is never a "lone answer over the budget".
+/// The bound by construction, for any number of clients: the router parks at most `MAX_PARKED`
+/// (256) requests, so at most 256 evaluations' replies (each at most 512 KiB of UTF-16) can wait
+/// in the browser before the main thread turns them into lines, 128 MiB; plus the script socket's
+/// queues (16 MiB queued and 16 x 1.5 MiB being written, 40 MiB) and the one answer in hand (about
+/// 3 MiB of copies): about 170 MiB above the baseline. Measured: +69.6 MB (above).
 pub(crate) struct PageText;
 
 impl Command for PageText {
