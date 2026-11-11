@@ -419,17 +419,21 @@ pub fn folder_is_writable(dir: &Path) -> bool {
 ///   with `EACCES`, so the person would be offered an update that can never apply);
 /// - when the folder has the sticky bit, this user owns the bundle or the folder (`sticky_allows`).
 pub fn can_replace(bundle: &Path) -> bool {
+    can_replace_as(bundle, euid())
+}
+
+/// `can_replace` with the sticky rule asked for `user` (the write checks are this process's own).
+fn can_replace_as(bundle: &Path, user: u32) -> bool {
     let Some(parent) = bundle.parent() else {
         return false;
     };
     if !folder_is_writable(parent) || !folder_is_writable(bundle) {
         return false;
     }
-    match (
-        std::fs::symlink_metadata(parent),
-        std::fs::symlink_metadata(bundle),
-    ) {
-        (Ok(folder), Ok(entry)) => sticky_allows(folder.mode(), folder.uid(), entry.uid(), euid()),
+    // The folder is read through a link, as its writability is (`access` follows links); the
+    // bundle's own entry is what moves, so it is not followed.
+    match (std::fs::metadata(parent), std::fs::symlink_metadata(bundle)) {
+        (Ok(folder), Ok(entry)) => sticky_allows(folder.mode(), folder.uid(), entry.uid(), user),
         _ => false,
     }
 }
@@ -1058,12 +1062,14 @@ mod tests {
             dir
         })
         .collect();
-        let keep_file = home.apps.join(".emblem-update-file");
+        // Task 15 M1: the file and the link are named exactly like ours, so it is the link/file
+        // guard (a real folder, not followed) that keeps them, not the name.
+        let keep_file = home.apps.join(".emblem-update-1001-4242-2");
         std::fs::write(&keep_file, b"a file is not a folder of ours").unwrap();
         let victim = home.apps.join("victim");
         std::fs::create_dir(&victim).unwrap();
         std::fs::write(victim.join("keep"), b"keep").unwrap();
-        let link = home.apps.join(".emblem-update-link");
+        let link = home.apps.join(".emblem-update-1001-4242-3");
         std::os::unix::fs::symlink(&victim, &link).unwrap();
         let got = apply_staged(&home.install(&release, &running()), &Unsigned);
         assert_eq!(got, Applied::Installed { build: 1_001 });
@@ -1084,7 +1090,12 @@ mod tests {
             );
         }
         assert!(keep_file.exists(), "a file was removed");
-        assert!(link.exists(), "a link was removed (or followed)");
+        assert!(is_private_folder_name(".emblem-update-1001-4242-2"));
+        assert!(is_private_folder_name(".emblem-update-1001-4242-3"));
+        assert!(
+            std::fs::symlink_metadata(&link).is_ok(),
+            "a link was removed (or followed)"
+        );
         assert!(victim.join("keep").exists(), "a link was followed");
     }
 
@@ -1310,6 +1321,40 @@ mod tests {
                 "{mode:o} folder {folder_owner} bundle {bundle_owner} user {user}"
             );
         }
+    }
+
+    /// Task 15 M2 and M4: `can_replace` asks `sticky_allows` with the folder's own mode and owners,
+    /// read through a link (writability follows links, so the sticky bit must too). Who "we" are is
+    /// passed in, so another user can be asked about without a file of theirs.
+    #[test]
+    fn the_sticky_rule_decides_can_replace_and_follows_a_linked_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let apps = dir.path().join("Applications");
+        std::fs::create_dir(&apps).unwrap();
+        let bundle = apps.join("Emblem.app");
+        std::fs::create_dir(&bundle).unwrap();
+        let linked = dir.path().join("Linked");
+        std::os::unix::fs::symlink(&apps, &linked).unwrap();
+        let through_link = linked.join("Emblem.app");
+        let us = euid();
+        let other = if us == 501 { 502 } else { 501 };
+        assert_ne!(us, 0, "the test runs as a normal user");
+        // Not sticky: the write permission decides, for anyone.
+        assert!(can_replace_as(&bundle, us));
+        assert!(can_replace_as(&bundle, other));
+        assert!(can_replace_as(&through_link, other));
+        // Sticky: we own the folder and the bundle, the other user owns neither.
+        std::fs::set_permissions(&apps, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        assert!(can_replace_as(&bundle, us));
+        assert!(
+            !can_replace_as(&bundle, other),
+            "M2: the sticky rule is asked"
+        );
+        assert!(
+            !can_replace_as(&through_link, other),
+            "M4: the sticky bit is read through the link"
+        );
+        std::fs::set_permissions(&apps, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     #[test]

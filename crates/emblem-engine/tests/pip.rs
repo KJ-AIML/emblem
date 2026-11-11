@@ -1324,6 +1324,23 @@ fn a_video_the_page_floated_by_itself_or_a_late_answer_is_not_slept() -> Res<()>
     Ok(())
 }
 
+/// Task 14 M-1 (R5): the native read is a port call like any other, so a web engine that panics
+/// in `pip_active` is caught (`guarded`): the call answers, nothing unwinds out of
+/// `Engine::execute`, and the flag decides as if there were no native answer.
+#[test]
+fn a_panicking_native_read_is_guarded_and_the_flag_decides() -> Res<()> {
+    let (mut w, floats, plain, _current) = three_tabs()?;
+    w.web.pip_panics = true;
+    let slept = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        w.ready("tabs.tick", json!({}), Call::internal())
+    }))
+    .map_err(|_| "a panic in pip_active unwound out of Engine::execute")??;
+    assert_eq!(slept["slept"], json!([plain.0]));
+    assert!(w.pip(floats)?, "the flag kept the floating tab awake");
+    assert!(!w.web.pip_asked.borrow().is_empty(), "it was asked");
+    Ok(())
+}
+
 #[test]
 fn without_a_native_answer_the_flag_decides_as_before() -> Res<()> {
     // `None`: no view, a web engine without the SPI. A flag that is on keeps the tab awake, one that

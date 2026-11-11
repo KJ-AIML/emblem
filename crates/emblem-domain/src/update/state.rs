@@ -119,8 +119,8 @@ impl UpdateFailure {
             UpdateFailure::Busy => "An update is already being fetched.",
             UpdateFailure::NotWritable => NOT_WRITABLE_SENTENCE,
             UpdateFailure::Tried => {
-                "That update didn't install last time. Turn off \"Install updates automatically\" \
-                 and choose Install to try again."
+                "That update didn't install last time. Turn off \"Install updates automatically\", \
+                 choose Check now, then Install."
             }
             UpdateFailure::Off => "Updates are not set up in this build.",
         }
@@ -389,7 +389,8 @@ mod tests {
     /// The reviewer's N2: a tried build is only ever met by the automatic download (an Install click
     /// starts over and clears the mark), and with the switch on Settings shows no Install button, so
     /// the retry advice has to be the one a person can follow: turn the switch off, then Install. The
-    /// sentence names the switch by the label Settings shows.
+    /// sentence names the switch by the label Settings shows. Task 15 M3: Install appears only once
+    /// Check now has brought the offer back, so the sentence says Check now, after the switch.
     #[test]
     fn the_retry_advice_for_a_tried_build_can_be_followed() {
         let sentence = UpdateFailure::Tried.sentence();
@@ -400,13 +401,16 @@ mod tests {
             .unwrap();
         assert_eq!(
             sentence,
-            "That update didn't install last time. Turn off \"Install updates automatically\" \
-             and choose Install to try again."
+            "That update didn't install last time. Turn off \"Install updates automatically\", \
+             choose Check now, then Install."
         );
         assert!(sentence.contains(label), "the switch is called {label:?}");
+        let off = sentence.find("Turn off");
+        let check = sentence.find("Check now");
+        let install = sentence.rfind("Install.");
         assert!(
-            !sentence.contains("Check now"),
-            "Check now only repeats the cycle with the switch on"
+            off < check && check < install && off.is_some(),
+            "the switch off first, then Check now, then Install"
         );
     }
 

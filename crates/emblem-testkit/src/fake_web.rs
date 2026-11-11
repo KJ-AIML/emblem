@@ -94,6 +94,9 @@ pub struct FakeWeb {
     /// The tabs `pip_active` was asked about, in order: a test shows the engine asks only when the
     /// sleeper runs, and only of its candidates.
     pub pip_asked: RefCell<Vec<TabId>>,
+    /// While true, every `pip_active` panics (after recording the tab in `pip_asked`): a test shows
+    /// that the engine survives a web engine whose native read crashes (R5).
+    pub pip_panics: bool,
 }
 
 impl FakeWeb {
@@ -127,6 +130,7 @@ impl FakeWeb {
             download_effects: Vec::new(),
             pip_native: BTreeMap::new(),
             pip_asked: RefCell::new(Vec::new()),
+            pip_panics: false,
         }
     }
 
@@ -205,6 +209,10 @@ impl WebEngine for FakeWeb {
     fn pip_active(&self, tab: TabId) -> Option<bool> {
         if let Ok(mut asked) = self.pip_asked.try_borrow_mut() {
             asked.push(tab);
+        }
+        if self.pip_panics {
+            // As `panic_next`: unwinds without the panic hook.
+            std::panic::resume_unwind(Box::new("FakeWeb::pip_panics"));
         }
         self.pip_native.get(&tab).copied()
     }

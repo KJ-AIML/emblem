@@ -143,7 +143,8 @@ pub(crate) fn picture_in_picture_allowed(prefs: &WKPreferences) -> Option<bool> 
 /// leaves. A presentation is open for element fullscreen too, which `-[WKWebView _isInFullscreen]`
 /// tells apart, so: floating = the direct getter says so, or a presentation is open and the view is
 /// not in fullscreen. Each selector is asked with `respondsToSelector:` first; `None` when this
-/// WebKit has neither of the first two (the engine then keeps the flag as the page's events left it).
+/// WebKit has neither of the first two, or only the direct one and it says NO (the engine then keeps
+/// the flag as the page's events left it).
 pub(crate) fn picture_in_picture_active(web: &WKWebView) -> Option<bool> {
     let direct = web
         .respondsToSelector(sel!(_isPictureInPictureActive))
@@ -170,7 +171,18 @@ pub(crate) fn picture_in_picture_active(web: &WKWebView) -> Option<bool> {
     } else {
         false
     };
-    Some(direct == Some(true) || (closed == Some(false) && !fullscreen))
+    floating_from(direct, closed, fullscreen)
+}
+
+/// The answer of `picture_in_picture_active` from its three reads: the direct getter (`None` if
+/// missing), whether every media presentation is closed (`None` if missing), and fullscreen.
+/// The direct getter stays NO while a DOM-floated video floats, so its NO alone is no answer:
+/// without the presentations getter only a YES is known (Task 14 M-2).
+fn floating_from(direct: Option<bool>, closed: Option<bool>, fullscreen: bool) -> Option<bool> {
+    if direct == Some(true) {
+        return Some(true);
+    }
+    closed.map(|closed| !closed && !fullscreen)
 }
 
 /// Does this WebKit have the user style sheet SPI (`add_user_style_sheet`)?
@@ -293,5 +305,30 @@ pub(crate) fn remove_sheet(controller: &WKUserContentController, sheet: &AnyObje
     // and returns nothing; main thread.
     unsafe {
         let () = msg_send![controller, _removeUserStyleSheet: sheet];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::floating_from;
+
+    /// Task 14 M-2: without `_allMediaPresentationsClosed`, the direct getter's NO says nothing
+    /// (it stays NO while a DOM-floated video floats), so the answer is `None` (the flag decides),
+    /// never `Some(false)` (which would let the sleeper kill a floating video).
+    #[test]
+    fn without_the_presentations_getter_a_direct_no_is_no_answer() {
+        assert_eq!(floating_from(Some(false), None, false), None);
+        assert_eq!(floating_from(Some(false), None, true), None);
+        // A direct YES is enough on its own.
+        assert_eq!(floating_from(Some(true), None, false), Some(true));
+        assert_eq!(floating_from(Some(true), Some(true), false), Some(true));
+        // The presentations getter decides, fullscreen telling element fullscreen apart.
+        assert_eq!(floating_from(Some(false), Some(false), false), Some(true));
+        assert_eq!(floating_from(None, Some(false), false), Some(true));
+        assert_eq!(floating_from(None, Some(false), true), Some(false));
+        assert_eq!(floating_from(None, Some(true), false), Some(false));
+        assert_eq!(floating_from(Some(false), Some(true), false), Some(false));
+        // Neither getter: no answer.
+        assert_eq!(floating_from(None, None, false), None);
     }
 }

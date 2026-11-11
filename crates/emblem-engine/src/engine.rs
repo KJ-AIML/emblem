@@ -361,7 +361,8 @@ impl Engine {
             pressure,
         );
         for tab in due {
-            let Some(floats) = web.pip_active(tab) else {
+            // A port call like any other (R5): a panic in it is no answer.
+            let Ok(Some(floats)) = guarded("WebEngine::pip_active", || web.pip_active(tab)) else {
                 continue;
             };
             let believed = self.state.strip.get(tab).is_some_and(|t| t.pip);
