@@ -147,12 +147,22 @@ fn failure(text: impl Into<String>) -> ToolOutput {
     }
 }
 
-/// The sentence an agent gets for a failure to talk to Emblem.
-fn explain(error: &CallError, world: &str) -> String {
+/// The sentence an agent gets for a failure to talk to Emblem. `socket` is where this server looked;
+/// `in_temp` says it is in the per-user temporary folder (the world's profile path was too long for a
+/// socket), which this server takes from its own `TMPDIR`.
+fn explain(error: &CallError, world: &str, socket: &Path, in_temp: bool) -> String {
     match error {
-        CallError::NotRunning => format!(
-            "Emblem is not running on the test world `{world}` (nothing is listening on its socket). Start it with `emblem --world {world}`."
-        ),
+        CallError::NotRunning => {
+            let looked = socket.display();
+            let tmp = if in_temp {
+                " The socket is in the per-user temporary folder because the profile folder's path is too long for one, and this server looks in its own TMPDIR, which must be the same folder as the browser's: if Emblem is running, set TMPDIR to the folder it logs as `script socket: <path>`."
+            } else {
+                ""
+            };
+            format!(
+                "Emblem is not running on the test world `{world}`: nothing is listening on {looked}. Start it with `emblem --world {world}`.{tmp}"
+            )
+        }
         CallError::Foreign => "The socket is served by a different user, so nothing was sent.".to_owned(),
         CallError::Busy => "Emblem is busy: too many connections or too many requests waiting. Nothing ran; try again in a moment.".to_owned(),
         CallError::TimedOut => "Emblem did not answer in time.".to_owned(),
@@ -416,7 +426,10 @@ impl Tools {
     }
 
     fn fail(&self, error: &CallError) -> ToolOutput {
-        failure(explain(error, &self.world))
+        let socket = self.link.socket();
+        // In the profile folder or not: a socket that is not there is in the temporary folder.
+        let in_temp = socket.parent() != Some(self.profile.as_path());
+        failure(explain(error, &self.world, socket, in_temp))
     }
 
     fn block(&mut self, body: &str) -> String {

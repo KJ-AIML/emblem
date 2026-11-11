@@ -865,9 +865,11 @@ mod tests {
 
     #[test]
     fn no_emblem_running_is_a_clear_error_each_time() {
-        let dir = tempfile::tempdir().unwrap();
+        // The socket is in the world's profile folder, where nothing depends on `TMPDIR`: the error
+        // names the path that was tried, and does not talk of `TMPDIR`.
         let profile = tempfile::tempdir().unwrap();
-        let link = Link::new(dir.path().join("script.sock"));
+        let socket = profile.path().join("script.sock");
+        let link = Link::new(socket.clone());
         let mut tools = Tools::new(
             link,
             profile.path().to_path_buf(),
@@ -882,9 +884,40 @@ mod tests {
                 text.contains("not running") && text.contains("`t1`"),
                 "{text}"
             );
-            // The path of the socket is not given away.
-            assert!(!text.contains(dir.path().to_str().unwrap()));
+            assert!(text.contains(socket.to_str().unwrap()), "{text}");
+            assert!(!text.contains("TMPDIR"), "{text}");
         }
+    }
+
+    /// With the socket in the per-user temporary folder (the profile path was too long), a server whose
+    /// `TMPDIR` is another folder than the browser's finds nothing while the browser runs. The error
+    /// names the path it tried and says that `TMPDIR` has to be the browser's, so an agent is not just
+    /// told to start a browser that is already running.
+    #[test]
+    fn a_socket_in_the_temporary_folder_names_the_path_and_says_tmpdir_must_match() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = tempfile::tempdir().unwrap();
+        let socket = tmp.path().join("emblem-t1.sock");
+        let mut tools = Tools::new(
+            Link::new(socket.clone()),
+            profile.path().to_path_buf(),
+            "t1".to_owned(),
+            limits(),
+        );
+        let a = one(&mut tools, call(1, "list_tabs", json!({})));
+        assert!(is_error(&a));
+        let text = first_text(&a);
+        assert!(
+            text.contains("not running") && text.contains("`t1`"),
+            "{text}"
+        );
+        assert!(text.contains(socket.to_str().unwrap()), "{text}");
+        assert!(text.contains("TMPDIR"), "{text}");
+        assert!(text.contains("same folder"), "{text}");
+        // Only for this error: others do not carry the clause.
+        let mut busy = rig(|r, _| err(r, "busy", "x"));
+        let a = one(&mut busy.tools, call(1, "list_tabs", json!({})));
+        assert!(!first_text(&a).contains("TMPDIR"), "{}", first_text(&a));
     }
 
     fn foreign_uid(_: &UnixStream) -> std::io::Result<u32> {

@@ -167,8 +167,9 @@ verify` once the crate was registered.
   many: the client's writes wait), at most 128 answers wait for its writer, the main thread puts an
   answer there with `try_send` and never waits, and a full queue closes the connection. So the events
   queue holds at most 16 x 64 requests (each at most 1 MiB, a few hundred bytes in practice) and the
-  writer queues at most 16 x 128 lines (each as long as its answer; the engine does not cap
-  `page.text`). One connection parks at most 64 requests; one client over several connections can still
+  writer queues at most 16 x 128 lines, **and at most 4 MiB per connection and 16 MiB for the whole
+  process in bytes** (added in round 2: a line limit alone is no memory bound when an answer is a
+  page's text). One connection parks at most 64 requests; one client over several connections can still
   fill the global 256 (same user, accepted, in the module docs). The old "events channel is unbounded"
   Still-open item is gone. Tests: the reader stops at the cap and goes on when answers are written; a
   reader waiting at the cap is woken by a close and by an answer; a flood of 50,000 requests never read
@@ -204,4 +205,60 @@ commit); the two live `emblem-mcp` tests pass after the bundle; `bench daily`, o
 pass, check 9 fails only on own and total footprint as on the baseline (cold 348, own 90.99, total
 147.44 MB, idle 0.071 %), and the sys-mac window pre-step did not flake this time. Mutations: 14 more
 applied (and the I1 ones rerun after the tests were hardened), all killed.
+
+## Review round 2 (`fix: script hardening review round 2`)
+
+The re-review of round 1 approved it (no Critical, no Important) with two Minor findings, both taken.
+
+- **n1: the writer queue was capped in lines, not bytes.** An answer is as long as the page's text
+  (`page.text` is not capped by the engine), so 128 queued answers of a 1.08 MB page pinned about
+  234 MB per connection that never reads (the reviewer measured +234 MB for one, +793 MB for four, so
+  about 3 GB for 16, and 20 GB for a 10 MB page). Now every answer is charged to its connection and to
+  the process when it is queued and given back exactly once when it is dropped (after its write, with
+  the queue when the connection ends, or when the queue refuses it: the charge is on the `Queued` line
+  itself, so no exit path can forget it). Budgets: **4 MiB per connection (`MAX_QUEUED_BYTES`), 16 MiB
+  for the process (`MAX_QUEUED_BYTES_ALL`)**. An answer that would pass either closes its connection
+  exactly as a full queue does (same path: socket shut down, reader and writer end, the connection's
+  place and the router's parked requests are given back); an answer that is the only thing queued for
+  its connection is accepted whatever its size, so one big `page.text` still reaches a client that
+  reads (tested with 17 MiB, bigger than both budgets, and four 1 MiB answers asked together). The main
+  thread still never waits: the charge is two atomic adds, the queue `try_send`. Worst case, in the
+  module docs: per connection 4 MiB (or the one answer that was alone, if bigger); for the process 16 MiB
+  plus one such answer per connection, so 16 x the page's text on top: 17 MB for a 1 MB page, 160 MB
+  for a 10 MB one, where it was 3 GB and 20 GB. The `Charge` is released by `Drop` and never goes below
+  zero (`saturating`), so a double release or a missed one shows as a wrong count in the tests.
+  **Measured on the real browser** (debug build, test world `t16n1`, a loopback page of 1,083,877 bytes,
+  `page.text` 1,081,992 bytes, 4 connections each writing 400 `page.text` requests and never reading):
+  RSS 133.1 MB before, **peak 151.2 MB (+18.0 MB)**, 150.2 MB after, each connection closed by the
+  budget (log: "an answer of 1082005 bytes would pass the 4194304 byte budget"); one connection +6.1 MB.
+  The 351d1d2 numbers on the same page: +234 MB for one connection, +793 MB for four (peak 1,120 MB).
+  A second never-reading flood of the same 4 connections on the warmed-up process added +1.4 and
+  +1.7 MB.
+- **A different amplification that is still there, found while measuring** (not changed: it is the
+  router's cap of 256 waiting requests times the size of an answer, not a queue): 16 connections that
+  reconnect for 20 seconds asking for `page.text` (1.6 million requests; the router answers `busy` to
+  nearly all of them) took the browser from 155 MB to 671 MB the first time and +44 MB the second time
+  (then flat: 715 to 732 MB). Up to 256 evaluations of a 1 MB page can be waiting at once, each result a
+  string in the app before it is an answer. A page's text is the only unbounded answer there is.
+- **n2: "Emblem is not running" for a `TMPDIR` that differs from the browser's.** With the socket in the
+  per-user temporary folder (the profile path was too long) and a server whose `TMPDIR` names another
+  folder, the tool said to start a browser that was already running and did not say where it had
+  looked. The error now names the path it tried and, when that path is in the temporary folder, says
+  that this server looks in its own `TMPDIR`, which must be the same folder as the browser's, and which
+  folder to set (the one Emblem logs). The README says it too. Tests: a socket in the profile folder
+  (the path is named, no `TMPDIR` talk) and one in the temporary folder (the path, `TMPDIR`, "same
+  folder"; other errors do not carry the clause).
+- Tests (all failed first, as compile errors against the missing `Queued`, budgets and `detached_with`,
+  and the old message): charge and release exact at every step with two connections on one process
+  counter; refused over a budget unless alone, the refused line leaving no charge; an answer over the
+  budget closes like a full queue and everything queued is given back when dropped; one connection that
+  never reads is closed at its budget (peak <= budget + one answer); 12 connections that never read,
+  their requests queued side by side while the main thread is held, stay under the process budget plus
+  one answer each, where 12 x 64 MiB was possible; a reading client gets a 17 MiB answer and four
+  pipelined ones; the count returns to zero after a client that read and closed, one that closed with
+  answers queued, and the budget closing. Mutations (all killed): per-connection check removed,
+  process check removed (killed by the multi-connection flood as well as the unit test, after the
+  harness was made to interleave the connections), both removed, bytes not given back, given back twice,
+  the alone exception removed, a refused charge left in place, an over-budget answer not closing, the
+  `TMPDIR` clause removed, the path not named.
 

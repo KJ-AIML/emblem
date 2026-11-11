@@ -127,6 +127,11 @@ impl Link {
         }
     }
 
+    /// The socket this link connects to.
+    pub fn socket(&self) -> &std::path::Path {
+        &self.socket
+    }
+
     /// Runs `cmd` with `params` and waits for its answer until `deadline`.
     pub fn call(
         &mut self,

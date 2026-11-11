@@ -50,7 +50,10 @@ It does not ask the system for that folder (that would link the whole window sta
 server), so a host that starts it with a bare environment (no `TMPDIR`) **and** a very long `HOME` gets
 exit status 2 at start-up with one sentence on stderr that says what to set; it sends nothing anywhere.
 Set `TMPDIR` to the folder Emblem logs as `script socket: <path>` when it starts (on this Mac,
-`getconf DARWIN_USER_TEMP_DIR` prints it). With a usual `HOME` none of this applies.
+`getconf DARWIN_USER_TEMP_DIR` prints it). With a usual `HOME` none of this applies. When the socket is in
+that folder and the server's `TMPDIR` is a different folder from the browser's, the server finds nothing
+and says so: the "not running" error names the path it tried and says that `TMPDIR` must be the same
+folder as the browser's, so an agent is not told to start a browser that is already running.
 
 ## Tools
 
