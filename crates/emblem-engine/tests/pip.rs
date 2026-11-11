@@ -865,11 +865,40 @@ fn a_tab_that_cannot_float_is_not_asked() -> Res<()> {
             ![blank, history, file, about].contains(&tab),
             "{tab:?} cannot float a video"
         );
-        // `floats` already floats: never asked again.
-        assert_ne!(tab, floats);
     }
-    // The tab that floats was left several times: nothing was asked of it.
-    assert!(w.asked().iter().all(|(t, _, _)| *t != floats));
+    // The tab thought to float is asked again when it is left (to start only, which never stops
+    // a floating video): see `a_tab_thought_to_float_is_still_asked_when_it_is_left`.
+    assert!(
+        w.asked()
+            .iter()
+            .all(|(t, only_start, _)| *t != floats || *only_start)
+    );
+    Ok(())
+}
+
+/// Task 14 M-3 (Task 17): leaving a tab that `Tab::pip` says floats still asks its page to start
+/// (only to start: a floating video is never stopped by it), so a leave event that was missed (the
+/// flag stuck on) does not silently stop float-on-leave for that tab: the request heals it.
+#[test]
+fn a_tab_thought_to_float_is_still_asked_when_it_is_left() -> Res<()> {
+    let mut w = W::floating()?;
+    let a = w.open(SITE)?;
+    // The page said it floats, and the leave event that should have followed never came.
+    w.web_event(WebEvent::PipChanged {
+        tab: a,
+        active: true,
+    })?;
+    assert!(w.pip(a)?);
+    let before = w.asked().len();
+    let _b = w.open(OTHER)?;
+    let asked = w.asked();
+    assert_eq!(
+        asked
+            .get(before..)
+            .map(|n| n.iter().map(|(t, o, _)| (*t, *o)).collect::<Vec<_>>()),
+        Some(vec![(a, true)]),
+        "{asked:?}"
+    );
     Ok(())
 }
 
@@ -1270,6 +1299,45 @@ fn a_page_that_swallows_the_leave_event_does_not_keep_its_tab_awake() -> Res<()>
     );
     assert_eq!(w.tab(floats)?.life, Life::Sleeping);
     assert!(!w.pip(floats)?, "and the flag went with the view");
+    Ok(())
+}
+
+/// Task 14 M-5 (Task 17): a sleeper call that is refused (not available here, or params it does not
+/// take) leaves no trace: the web engine is not asked what floats and no `PipChanged` is applied,
+/// so the flag stays as it was. The same call accepted does both, as before.
+#[test]
+fn a_refused_sleeper_call_does_not_sync_what_floats() -> Res<()> {
+    let (mut w, floats, _plain, _current) = three_tabs()?;
+    w.web.pip_native.insert(floats, false);
+    let asked = w.web.pip_asked.borrow().len();
+    // A test-world command on the real world: refused by `available`.
+    let refused = w.exec(
+        "tabs.pressureForTest",
+        json!({ "level": "critical" }),
+        Call::script(),
+    );
+    assert!(refused.is_err(), "{refused:?}");
+    // A parameter the command does not take: refused by `check_params`.
+    let refused = w.exec(
+        "tabs.memoryPressure",
+        json!({ "level": "critical", "extra": 1 }),
+        Call::internal(),
+    );
+    assert_eq!(refused.err().map(|e| e.code), Some(ErrorCode::BadParams));
+    assert!(w.pip(floats)?, "a refused call changed the flag");
+    assert_eq!(
+        w.web.pip_asked.borrow().len(),
+        asked,
+        "a refused call asked"
+    );
+    // Accepted, it asks and follows the web engine.
+    w.ready(
+        "tabs.memoryPressure",
+        json!({ "level": "warning" }),
+        Call::internal(),
+    )?;
+    assert!(w.web.pip_asked.borrow().len() > asked);
+    assert!(!w.pip(floats)?);
     Ok(())
 }
 

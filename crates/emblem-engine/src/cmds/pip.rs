@@ -365,10 +365,9 @@ impl Command for PipLeave {
             .get(p.tab)
             .ok_or_else(|| CmdError::not_found("the tab is gone"))?;
         floatable(tab)?;
-        // One that floats already is left alone: this request only ever starts.
-        if tab.pip {
-            return Err(unavailable("the page floats a video already"));
-        }
+        // A tab thought to float is asked too (Task 14 M-3): this request only ever starts, so a
+        // video that floats is left floating, and a leave event that was missed (`Tab::pip` stuck
+        // on) does not stop float-on-leave for the tab: the page's answer puts the flag right.
         ask(ctx, tab, true, true)
     }
 }

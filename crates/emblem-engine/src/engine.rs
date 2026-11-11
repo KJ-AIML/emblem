@@ -16,8 +16,9 @@
 //! 5. the params parse (`BadParams`);
 //! 6. `run`;
 //!
-//! Steps 4 to 6 are all command code, so they run together under one `catch_unwind` (R5): a
-//! panic in any of them is `Internal`, and the message says which step.
+//! Steps 4 to 6 are all command code, so they run under `catch_unwind` (R5; 4 and 5 under one, 6
+//! under another, with step 0 between them): a panic in any of them is `Internal`, and the message
+//! says which step.
 //!
 //! 7. the events, in order: `state.apply`, then the record `Persisted::from_event` builds from the
 //!    state after that event goes to `Host::persist` (R4: no record for a private tab);
@@ -33,8 +34,9 @@
 //!
 //! 10. when the call changed whether the downloads page is the selected tab, one
 //!     `Effect::WatchDownloads {on}` (progress is read only while it is on screen);
-//! 0. (before step 4, for the sleeper commands only) the web engine is asked which of the tabs the
-//!    sleeper would choose float a video, and the state follows it (`sync_floating`);
+//! 0. (between steps 5 and 6, for the sleeper commands only) the web engine is asked which of the
+//!    tabs the sleeper would choose float a video, and the state follows it (`sync_floating`): only
+//!    for a call that passed steps 1 to 5, so a refused call leaves no trace (Task 14 M-5);
 //! 11. when the call moved the selection off a tab to another one and the `float_on_leave` flag is
 //!     on, the internal command `pip.leave` for the tab that was left (`float_what_was_left`): it
 //!     asks that page to start floating its video. With the flag off nothing is looked at.
@@ -264,21 +266,40 @@ impl Engine {
             }
         }
 
-        // Before the sleeper chooses, the web engine is asked what floats (see `sync_floating`).
+        // `available`, the params reader and `run` are the command's own code, each under the
+        // guard. They see the state through a shared borrow only, so a panic cannot leave it half
+        // changed; the ctx and everything it collected are dropped with the unwind.
+        let stage = Cell::new("available");
+        let panicked = |stage: &str, payload: &(dyn std::any::Any + Send)| {
+            EngineError::new(
+                ErrorCode::Internal,
+                format!(
+                    "command `{id}` panicked in {stage}: {}",
+                    panic_message(payload)
+                ),
+            )
+        };
+        let spec = self.registry.get(id).ok_or_else(not_found)?;
+        let checked = catch_unwind(AssertUnwindSafe(|| -> Result<(), EngineError> {
+            spec.is_available(&self.state)?;
+            stage.set("check_params");
+            spec.check_params(&params)
+        }));
+        match checked {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(e),
+            Err(payload) => return Err(panicked(stage.get(), payload.as_ref())),
+        }
+
+        // Before the sleeper chooses, the web engine is asked what floats (see `sync_floating`),
+        // and only for a call that is going to run (Task 14 M-5): a refused one leaves no trace.
         let now = self.clock.now();
         self.sync_floating(id, &params, now, web, host);
         let spec = self.registry.get(id).ok_or_else(not_found)?;
 
-        // `available`, the params reader and `run` are the command's own code: one guard for all
-        // three. They see the state through a shared borrow only, so a panic cannot leave it half
-        // changed; the ctx and everything it collected are dropped with the unwind.
-        let stage = Cell::new("available");
+        stage.set("run");
         let ran = catch_unwind(AssertUnwindSafe(
             || -> Result<(Outcome<Value>, CtxOutput), EngineError> {
-                spec.is_available(&self.state)?;
-                stage.set("check_params");
-                spec.check_params(&params)?;
-                stage.set("run");
                 let mut ctx = Ctx::new(&self.state, now, call.surface(), self.state.ids.clone())
                     .with_stopwatch(self.stopwatch.clone());
                 let outcome = (spec.run)(&mut ctx, params)?;
@@ -288,16 +309,7 @@ impl Engine {
         let (outcome, out) = match ran {
             Ok(Ok(done)) => done,
             Ok(Err(e)) => return Err(e),
-            Err(payload) => {
-                return Err(EngineError::new(
-                    ErrorCode::Internal,
-                    format!(
-                        "command `{id}` panicked in {}: {}",
-                        stage.get(),
-                        panic_message(payload.as_ref())
-                    ),
-                ));
-            }
+            Err(payload) => return Err(panicked(stage.get(), payload.as_ref())),
         };
         // A reply nobody registered would never be answered. It is a bug in the command, and an
         // error value (not an assert, which would take the app down) says so in every build.
@@ -413,7 +425,7 @@ impl Engine {
         {
             return;
         }
-        // Its refusals (a tab that is gone, that cannot float, that floats already) are not news:
+        // Its refusals (a tab that is gone, that cannot float) are not news:
         // the person did not ask, so there is nobody to tell.
         let params = serde_json::json!({ "tab": left });
         let _quiet = self.run_command(PIP_LEAVE_COMMAND, params, Call::internal(), web, host);

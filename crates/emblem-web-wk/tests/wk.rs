@@ -133,6 +133,7 @@ const TESTS: &[&str] = &[
     "pip_is_allowed_on_normal_views_only",
     "pip_starts_for_a_tab_that_was_just_left",
     "pip_native_state_follows_the_window",
+    "pip_a_real_leave_event_is_untrusted_and_the_video_is_out",
     "pip_a_page_that_swallows_the_leave_event_is_seen_by_the_native_check",
     "pip_a_forged_leave_event_is_ignored_and_the_native_check_still_says_floating",
     "pip_survives_a_navigation_that_is_not_a_commit",
@@ -3411,6 +3412,9 @@ fn run(name: &str, mtm: MainThreadMarker, port: u16, r: &mut Report) {
         "pip_handler_checks_shape" => pip_handler_checks_shape(mtm, port, r),
         "pip_is_allowed_on_normal_views_only" => pip_is_allowed_on_normal_views_only(mtm, port, r),
         "pip_native_state_follows_the_window" => pip_native_state_follows_the_window(mtm, port, r),
+        "pip_a_real_leave_event_is_untrusted_and_the_video_is_out" => {
+            pip_a_real_leave_event_is_untrusted_and_the_video_is_out(mtm, port, r)
+        }
         "pip_a_page_that_swallows_the_leave_event_is_seen_by_the_native_check" => {
             pip_a_page_that_swallows_the_leave_event_is_seen_by_the_native_check(mtm, port, r)
         }
@@ -7661,6 +7665,44 @@ fn pip_starts_for_a_tab_that_was_just_left(mtm: MainThreadMarker, port: u16, r: 
 /// A `Committed` seen for `tab` and not taken.
 fn commits(h: &H, tab: TabId) -> usize {
     h.count(|e| matches!(e, WebEvent::Committed { tab: t, .. } if *t == tab))
+}
+
+/// Task 14 M-4 (Task 17): the WebKit behaviour the leave listener rests on, pinned. When a video that
+/// floated leaves picture in picture, WebKit's own `leavepictureinpicture` event has `isTrusted`
+/// false (so the listener cannot ask for a trusted one), and by the time it fires the video is no
+/// longer `document.pictureInPictureElement` (it is `null`): that is how the listener tells a real
+/// leave from one a page dispatched while the video still floats. Seen from the isolated world, where
+/// the listener lives.
+fn pip_a_real_leave_event_is_untrusted_and_the_video_is_out(
+    mtm: MainThreadMarker,
+    port: u16,
+    r: &mut Report,
+) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    h.open(T1, "/pip?v=a:320x180:p", false);
+    let ready = h.pip_ready(T1);
+    let started = h.pip(T1, false);
+    let listening = h.eval(
+        T1,
+        "(function () { var v = document.getElementById('a'); globalThis.__m4 = []; \
+         v.addEventListener('leavepictureinpicture', function (e) { globalThis.__m4.push({ \
+         trusted: e.isTrusted, video: document.pictureInPictureElement === v, \
+         none: document.pictureInPictureElement === null }); }); return 'ok'; })()",
+    );
+    let stopped = h.pip(T1, false);
+    h.spin(800);
+    let seen = h.eval(T1, "JSON.stringify(globalThis.__m4 || null)");
+    r.check(
+        "a real leave event: isTrusted false, and the video is no longer the floating element",
+        ready
+            && word(&started) == "started"
+            && listening.as_deref() == Ok("ok")
+            && word(&stopped) == "stopped"
+            && seen.as_deref() == Ok(r#"[{"trusted":false,"video":false,"none":true}]"#),
+        format!("{started:?} {listening:?} {stopped:?} {seen:?}"),
+    );
 }
 
 fn pip_native_state_follows_the_window(mtm: MainThreadMarker, port: u16, r: &mut Report) {
