@@ -229,7 +229,7 @@ pub fn ensure_no_bench_seed(root: &Path) -> Result<(), String> {
 
 /// Writes the bundle's files into `app` (its folders are created; the binary is replaced, not
 /// overwritten in place, so a running copy keeps its own inode):
-/// `Contents/MacOS/emblem` (the release binary of `root`), `Contents/Info.plist` and
+/// `Contents/MacOS/emblem` (the release binary of `root`, from `target_dir`), `Contents/Info.plist` and
 /// `Contents/Resources/Emblem.icns` (the committed icon). `cargo xtask bench` assembles its
 /// bundle with this too.
 pub fn assemble(root: &Path, app: &Path) -> Result<(), String> {
@@ -238,7 +238,29 @@ pub fn assemble(root: &Path, app: &Path) -> Result<(), String> {
 
 /// `assemble` with the bundle identifier `id` (`bench::assemble_bundle`: the bench's own).
 pub fn assemble_as(root: &Path, app: &Path, id: &str) -> Result<(), String> {
-    let binary = root.join("target").join("release").join(EXECUTABLE);
+    assemble_from(&target_dir(root), root, app, id)
+}
+
+/// The folder cargo builds into for the repo at `root` (Task 10 M6): `CARGO_TARGET_DIR` when it
+/// is set (relative to `root` when it is relative, as cargo takes it), else `<root>/target`.
+/// Reading `<root>/target/release` while cargo built elsewhere would bundle a stale binary. (A
+/// `build.target-dir` in a cargo config file moves it too; this repo's `.cargo/config.toml` sets
+/// none.)
+pub fn target_dir(root: &Path) -> PathBuf {
+    target_dir_from(root, std::env::var_os("CARGO_TARGET_DIR"))
+}
+
+/// `target_dir` for the value `env` of `CARGO_TARGET_DIR` (an empty one is unset).
+fn target_dir_from(root: &Path, env: Option<OsString>) -> PathBuf {
+    match env.filter(|v| !v.is_empty()) {
+        Some(dir) => root.join(dir),
+        None => root.join("target"),
+    }
+}
+
+/// `assemble_as` with the release binary taken from the target folder `target`.
+fn assemble_from(target: &Path, root: &Path, app: &Path, id: &str) -> Result<(), String> {
+    let binary = target.join("release").join(EXECUTABLE);
     if !binary.is_file() {
         return Err(format!(
             "{} is missing: build it first (cargo build --release -p emblem)",
@@ -1165,7 +1187,7 @@ mod tests {
         std::fs::write(root.join(ICON_REL), b"icns").unwrap();
         let app = dir.path().join("out/Emblem.app");
 
-        assemble(&root, &app).unwrap();
+        assemble_from(&root.join("target"), &root, &app, BUNDLE_ID).unwrap();
         let plist_1 = std::fs::read(app.join("Contents/Info.plist")).unwrap();
         assert_eq!(
             std::fs::read(app.join("Contents/MacOS/emblem")).unwrap(),
@@ -1178,7 +1200,7 @@ mod tests {
         assert_eq!(plist_1, info_plist(app_version(), BUNDLE_ID).into_bytes());
 
         // again, over the first: the same bytes
-        assemble(&root, &app).unwrap();
+        assemble_from(&root.join("target"), &root, &app, BUNDLE_ID).unwrap();
         assert_eq!(
             std::fs::read(app.join("Contents/Info.plist")).unwrap(),
             plist_1
@@ -1186,7 +1208,47 @@ mod tests {
 
         // no icon, no bundle: it says how to make one
         std::fs::remove_file(root.join(ICON_REL)).unwrap();
-        let err = assemble(&root, &dir.path().join("other/Emblem.app")).unwrap_err();
+        let other = dir.path().join("other/Emblem.app");
+        let err = assemble_from(&root.join("target"), &root, &other, BUNDLE_ID).unwrap_err();
         assert!(err.contains("cargo xtask icon"), "{err}");
+    }
+
+    /// Task 10 M6 (Task 17): the binary comes from the folder cargo built into: `CARGO_TARGET_DIR`
+    /// when it is set (relative to the repo when relative), else `<root>/target`. A stale
+    /// `<root>/target/release/emblem` is not taken when cargo built elsewhere (the bench too: it
+    /// assembles through `assemble_as`).
+    #[test]
+    fn the_binary_comes_from_the_folder_cargo_built_into() {
+        let dir = TempDir::new("target-dir");
+        let root = dir.path().join("repo");
+        let elsewhere = dir.path().join("elsewhere");
+        assert_eq!(target_dir_from(&root, None), root.join("target"));
+        assert_eq!(target_dir_from(&root, Some("".into())), root.join("target"));
+        assert_eq!(
+            target_dir_from(&root, Some(elsewhere.clone().into())),
+            elsewhere
+        );
+        assert_eq!(target_dir_from(&root, Some("t2".into())), root.join("t2"));
+        for (folder, bytes) in [
+            (root.join("target"), b"stale"),
+            (elsewhere.clone(), b"fresh"),
+        ] {
+            std::fs::create_dir_all(folder.join("release")).unwrap();
+            std::fs::write(folder.join("release").join(EXECUTABLE), bytes).unwrap();
+        }
+        std::fs::create_dir_all(root.join("assets")).unwrap();
+        std::fs::write(root.join(ICON_REL), b"icns").unwrap();
+        let app = dir.path().join("out/Emblem.app");
+        assemble_from(
+            &target_dir_from(&root, Some(elsewhere.into())),
+            &root,
+            &app,
+            BUNDLE_ID,
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read(app.join("Contents/MacOS/emblem")).unwrap(),
+            b"fresh"
+        );
     }
 }

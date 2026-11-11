@@ -114,7 +114,8 @@ pub fn run(root: &Path, args: &[String]) -> ExitCode {
 /// The options of both commands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
-    /// Skip the release build (use the binaries already in `target/release`).
+    /// Skip the release build (use the binaries already in the target folder's `release`,
+    /// `bundle::target_dir`).
     pub no_build: bool,
     /// Leave the world folder in place (to look at it); the default removes it (R9).
     pub keep_world: bool,
