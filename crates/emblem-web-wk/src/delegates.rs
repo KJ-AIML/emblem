@@ -17,6 +17,22 @@
 //! | `webViewDidClose:` (UI, `window.close()`)          | `CloseRequested`; for a pending view: it is dropped (`Popups::close_by_page`) |
 //! | `webView:runJavaScript{Alert,Confirm,TextInput}Panel…` (UI) | `Dialog` (`Alert`, `Confirm`, `Prompt`): the handler is kept (`dialog::Desk`), the delegate returns at once |
 //! | `webView:didReceiveAuthenticationChallenge:completionHandler:` | HTTP Basic or Digest: `Dialog {BasicAuth}`; a server trust: let through (this machine, a site let through this run), default handling (trusted), or `Dialog {CertError}` (`dialog`); anything else: default handling |
+//! | camera, microphone, screen, location (UI; four methods, below) | nothing: denied at once, no prompt |
+//!
+//! **Camera, microphone, screen and location are denied, with no prompt** (R6: nothing in Emblem
+//! turns them on, so there is no question to ask the person). Each request is answered "deny" at
+//! once by the delegate: `webView:requestMediaCapturePermissionForOrigin:initiatedByFrame:type:
+//! decisionHandler:` (public; without it WebKit's default is to prompt), and the methods WebKit asks
+//! on this macOS for the screen (`_webView:requestDisplayCapturePermissionForOrigin:initiatedByFrame:
+//! withSystemAudio:decisionHandler:`, private) and for the location (`webView:` and
+//! `_webView:requestGeolocationPermissionForOrigin:initiatedByFrame:decisionHandler:`, and the older
+//! `_webView:requestGeolocationPermissionForFrame:decisionHandler:`). The window test calls each one
+//! as WebKit does. Not seen live: in the window tests' binary (no bundle) a page's
+//! `getCurrentPosition` never reaches the delegate and gets no answer at all, with or without these
+//! methods (no prompt either); whether the bundled app (whose `Info.plist` has the location usage
+//! sentence) is asked by the system before WebKit asks the delegate is not known here, and neither
+//! is the order for the camera (an owner check on screen). The usage sentences in `Info.plist` stay
+//! ("Emblem only gives access when you allow it": nothing allows it).
 //!
 //! **A reading view** (`reader_view`) has the same delegate with `reader` set, and lets almost
 //! nothing through: its one first load (the generated page) is allowed and every other navigation
@@ -88,8 +104,9 @@ use objc2_foundation::{
     NSURLErrorCancelled, NSURLErrorDomain, NSURLSessionAuthChallengeDisposition,
 };
 use objc2_web_kit::{
-    WKDownload, WKFrameInfo, WKNavigation, WKNavigationAction, WKNavigationActionPolicy,
-    WKNavigationDelegate, WKNavigationResponse, WKNavigationResponsePolicy, WKNavigationType,
+    WKDownload, WKFrameInfo, WKMediaCaptureType, WKNavigation, WKNavigationAction,
+    WKNavigationActionPolicy, WKNavigationDelegate, WKNavigationResponse,
+    WKNavigationResponsePolicy, WKNavigationType, WKPermissionDecision, WKSecurityOrigin,
     WKUIDelegate, WKWebView, WKWebViewConfiguration, WKWindowFeatures,
 };
 
@@ -108,6 +125,14 @@ pub(crate) const NO_TAB: TabId = TabId(0);
 
 /// The middle mouse button, as `WKNavigationAction.buttonNumber` counts (AppKit's numbering).
 const MIDDLE_BUTTON: isize = 2;
+
+/// What a page asking for the camera, the microphone or the location is answered: deny, at once,
+/// with no prompt (R6; module docs).
+const PERMISSION: WKPermissionDecision = WKPermissionDecision::Deny;
+
+/// `WKDisplayCapturePermissionDecisionDeny` (WebKit's private `WKDisplayCapturePermissionDecision`:
+/// deny, screen prompt, window prompt): what a page asking for the screen is answered.
+const DISPLAY_CAPTURE_DENY: NSInteger = 0;
 
 /// What a navigation's scheme is to a web view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -798,6 +823,20 @@ define_class!(
 
     // SAFETY: every method matches `WKUIDelegate`'s declaration (objc2-web-kit's).
     unsafe impl WKUIDelegate for Delegate {
+        // SAFETY: `- webView:requestMediaCapturePermissionForOrigin:initiatedByFrame:type:
+        // decisionHandler:`. Answered at once, before anything else (R6, module docs).
+        #[unsafe(method(webView:requestMediaCapturePermissionForOrigin:initiatedByFrame:type:decisionHandler:))]
+        fn media_capture(
+            &self,
+            _web: &WKWebView,
+            _origin: &WKSecurityOrigin,
+            _frame: &WKFrameInfo,
+            _kind: WKMediaCaptureType,
+            decide: &block2::DynBlock<dyn Fn(WKPermissionDecision)>,
+        ) {
+            decide.call((PERMISSION,));
+        }
+
         // SAFETY: `- webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:`;
         // the view is returned autoreleased (method family none), made with `configuration`, as
         // WebKit requires.
@@ -897,6 +936,64 @@ define_class!(
     }
 
     impl Delegate {
+        // The location (R6, module docs): WebKit asks the first of these three it finds; all of
+        // them say no at once. The origin and the frame are not read.
+        // SAFETY: matches `- webView:requestGeolocationPermissionForOrigin:initiatedByFrame:
+        // decisionHandler:` of this macOS's WebKit (the block takes a `WKPermissionDecision`).
+        #[unsafe(method(webView:requestGeolocationPermissionForOrigin:initiatedByFrame:decisionHandler:))]
+        fn location(
+            &self,
+            _web: &WKWebView,
+            _origin: &AnyObject,
+            _frame: &AnyObject,
+            decide: &block2::DynBlock<dyn Fn(WKPermissionDecision)>,
+        ) {
+            decide.call((PERMISSION,));
+        }
+
+        // SAFETY: matches `- _webView:requestGeolocationPermissionForOrigin:initiatedByFrame:
+        // decisionHandler:` as `WKUIDelegatePrivate` declares it (macOS 12; the block takes a
+        // `WKPermissionDecision`).
+        #[unsafe(method(_webView:requestGeolocationPermissionForOrigin:initiatedByFrame:decisionHandler:))]
+        fn location_spi(
+            &self,
+            _web: &WKWebView,
+            _origin: &AnyObject,
+            _frame: &AnyObject,
+            decide: &block2::DynBlock<dyn Fn(WKPermissionDecision)>,
+        ) {
+            decide.call((PERMISSION,));
+        }
+
+        // SAFETY: matches `- _webView:requestGeolocationPermissionForFrame:decisionHandler:` as
+        // `WKUIDelegatePrivate` declares it (the block takes a BOOL, allowed).
+        #[unsafe(method(_webView:requestGeolocationPermissionForFrame:decisionHandler:))]
+        fn location_by_frame(
+            &self,
+            _web: &WKWebView,
+            _frame: &AnyObject,
+            decide: &block2::DynBlock<dyn Fn(objc2::runtime::Bool)>,
+        ) {
+            decide.call((objc2::runtime::Bool::NO,));
+        }
+
+        // The screen (R6, module docs): getDisplayMedia's question. The origin and the frame are
+        // not read.
+        // SAFETY: matches `- _webView:requestDisplayCapturePermissionForOrigin:initiatedByFrame:
+        // withSystemAudio:decisionHandler:` as `WKUIDelegatePrivate` declares it (macOS 13; the
+        // block takes a `WKDisplayCapturePermissionDecision`, an NSInteger whose 0 is deny).
+        #[unsafe(method(_webView:requestDisplayCapturePermissionForOrigin:initiatedByFrame:withSystemAudio:decisionHandler:))]
+        fn screen_capture(
+            &self,
+            _web: &WKWebView,
+            _origin: &AnyObject,
+            _frame: &AnyObject,
+            _system_audio: objc2::runtime::Bool,
+            decide: &block2::DynBlock<dyn Fn(NSInteger)>,
+        ) {
+            decide.call((DISPLAY_CAPTURE_DENY,));
+        }
+
         // SPI (spi.rs): WebKit calls it when the delegate has it. The last argument is the
         // `_WKSameDocumentNavigationType` (an NSInteger), not needed here.
         // SAFETY: matches `- _webView:navigation:didSameDocumentNavigation:` as WebKit's private
