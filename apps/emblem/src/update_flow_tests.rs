@@ -292,7 +292,9 @@ struct Rig {
     host: FakeHost,
     net: NetBridge,
     events: Receiver<WebEvent>,
-    profile: tempfile::TempDir,
+    /// The world's profile folder (a temp dir; `_keep` holds it when the rig made it).
+    profile: PathBuf,
+    _keep: Option<tempfile::TempDir>,
     config: UpdateConfig,
     running: Running,
 }
@@ -301,31 +303,45 @@ impl Rig {
     /// A test world running build 1000 with the update feed `feed_url` and `key`: what
     /// `updater::plan` makes of `--update-feed` and `--update-key`.
     fn new(feed_url: &str, key: &str, auto_update: bool) -> Res<Rig> {
+        let keep = tempfile::tempdir()?;
+        let profile = keep.path().to_path_buf();
+        Rig::in_profile(feed_url, key, auto_update, profile, Some(keep))
+    }
+
+    /// The same, staging under the profile folder `profile` (a temp dir the caller keeps).
+    fn in_profile(
+        feed_url: &str,
+        key: &str,
+        auto_update: bool,
+        profile: PathBuf,
+        keep: Option<tempfile::TempDir>,
+    ) -> Res<Rig> {
         let injection = crate::world_args::UpdateInjection {
             feed: feed_url.to_owned(),
             key: key.to_owned(),
             build: 1_000,
             version: "0.1.0".to_owned(),
         };
-        let setup = updater::plan(
-            &World::parse("t15")?,
-            "",
-            "",
-            None,
-            Some(&injection),
-            OsVersion {
+        let world = World::parse("t15")?;
+        let setup = updater::plan(&updater::Inputs {
+            world: &world,
+            feed: "",
+            key: "",
+            bundle: None,
+            injected: Some(&injection),
+            os: OsVersion {
                 major: 15,
                 minor: 2,
                 patch: 0,
             },
-            "0.1.0",
-        );
+            fallback_version: "0.1.0",
+            can_apply: true,
+        });
         let config = setup.config.clone().ok_or("the feed was not accepted")?;
-        let profile = tempfile::tempdir()?;
         let runtime = Arc::new(Runtime::new(
             config.clone(),
             setup.running.clone(),
-            staged::updates_dir(profile.path()),
+            staged::updates_dir(&profile),
         ));
         let (tx, events) = channel();
         let net = NetBridge::spawn("Mozilla/5.0 test".to_owned(), move |e| {
@@ -344,6 +360,7 @@ impl Rig {
             update: UpdateRuntime {
                 running: setup.running.clone(),
                 config: setup.config,
+                apply_here: setup.apply_here,
                 ..UpdateRuntime::default()
             },
             ..BrowserState::default()
@@ -359,6 +376,7 @@ impl Rig {
             net,
             events,
             profile,
+            _keep: keep,
             config,
             running: setup.running,
         })
@@ -408,7 +426,7 @@ impl Rig {
     }
 
     fn updates_dir(&self) -> PathBuf {
-        staged::updates_dir(self.profile.path())
+        staged::updates_dir(&self.profile)
     }
 }
 
@@ -604,6 +622,43 @@ fn auto_update_downloads_and_stages_with_no_click() -> Res<()> {
     Ok(())
 }
 
+/// A stage that runs past its own budget stops, reports a timeout and leaves nothing: it does not
+/// finish staging after the engine has given up on it.
+#[test]
+fn a_stage_past_its_budget_reports_a_timeout_and_leaves_nothing() -> Res<()> {
+    let work = tempfile::tempdir()?;
+    let zip = make_zip(work.path(), "0.1.1", "0.1.1", 0)?;
+    let release = Release::serve(&zip, "0.1.1", 1_001, |_| {}, None, work)?;
+    let mut rig = Rig::new(&release.feed_url(), release.signer.public_key(), false)?;
+    rig.press("update.checkNow")?.map_err(|e| e.to_string())?;
+    let emblem_domain::update::UpdateState::Offer(offer) =
+        rig.engine.snapshot().update.state.clone()
+    else {
+        return Err("no offer".into());
+    };
+    let runtime = Runtime::new(rig.config.clone(), rig.running.clone(), rig.updates_dir());
+    let worker = emblem_net::NetWorker::spawn("ua".to_owned(), |_| {});
+    let (tx, rx) = channel();
+    worker.run(move |fetcher| {
+        let _ = tx.send(updater::stage_within(
+            fetcher,
+            &runtime,
+            &offer,
+            false,
+            Duration::ZERO,
+        ));
+    });
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(60))?,
+        Err(UpdateFailure::Timeout)
+    );
+    assert!(
+        !rig.updates_dir().join("1001").exists(),
+        "a half-done stage was left"
+    );
+    Ok(())
+}
+
 #[test]
 fn no_feed_means_no_requests_to_the_network() -> Res<()> {
     // The bridge with no updater configured answers an update request at once and opens no
@@ -633,21 +688,23 @@ fn no_feed_means_no_requests_to_the_network() -> Res<()> {
         }
     );
     assert!(server.requests().is_empty());
-    // And a build with no feed in it: no config, so `update.start` schedules nothing and a press is
-    // refused, so the bridge is never asked (R6).
-    let setup = updater::plan(
-        &World::Real,
-        emblem_blueprint::FEED_URL,
-        emblem_blueprint::UPDATE_KEY,
-        Some(("0.1.0".to_owned(), 1_000)),
-        None,
-        OsVersion {
+    // And a build with no feed in it (its own empty strings, never the blueprint's, which the owner
+    // fills): no config, so `update.start` schedules nothing and a press is refused, so the bridge is
+    // never asked (R6).
+    let setup = updater::plan(&updater::Inputs {
+        world: &World::Real,
+        feed: "",
+        key: "",
+        bundle: Some(("0.1.0".to_owned(), 1_000)),
+        injected: None,
+        os: OsVersion {
             major: 15,
             minor: 2,
             patch: 0,
         },
-        "0.1.0",
-    );
+        fallback_version: "0.1.0",
+        can_apply: true,
+    });
     assert!(setup.config.is_none());
     Ok(())
 }
@@ -759,10 +816,53 @@ fn a_big_download_never_holds_the_archive_in_memory() -> Res<()> {
     Ok(())
 }
 
-/// A scan test for R3: no tracked file holds a minisign secret key. A secret key file starts with
-/// the line `untrusted comment: minisign encrypted secret key` (or ends `secret key`), and the
-/// signing tests make their keys in memory. Looks at the repository's tracked files (`git ls-files`)
-/// when git and the checkout are there; a source tarball has nothing to scan and is skipped.
+/// Is `line` (one line of a tracked file) a line of a minisign secret key file? Two shapes, by data:
+/// the comment line (`untrusted comment: ... secret key`, but not the public signature's `signature
+/// from ... secret key`), and the key line itself, which starts with the base64 of the algorithm ids
+/// of a secret key (`RWRTY0Iy` for an encrypted key, `RWQAAEIy` for an unencrypted one), so a key
+/// pasted without its comment line is found too.
+fn is_secret_key_line(line: &str) -> bool {
+    let line = line.trim();
+    (line.starts_with("untrusted comment:")
+        && line.ends_with("secret key")
+        && !line.contains("signature from"))
+        || line.starts_with("RWRTY0Iy")
+        || line.starts_with("RWQAAEIy")
+}
+
+/// The scan's matcher finds what it must and nothing that is public: a positive control (a fresh
+/// throwaway key's file text, made in memory, never written or printed) and the public lines the repo
+/// does hold.
+#[test]
+fn the_secret_key_scan_finds_a_key_by_its_comment_or_by_its_key_line() {
+    let key_file = emblem_testkit::secret_key_file_text_for_scan_control().unwrap();
+    let lines: Vec<&str> = key_file.lines().collect();
+    assert!(
+        is_secret_key_line(lines[0]),
+        "the comment line is not found"
+    );
+    assert!(
+        is_secret_key_line(lines[1]),
+        "a key line pasted without its comment is not found"
+    );
+    // The encrypted form's key line (the algorithm ids of `minisign -G` with a password).
+    assert!(is_secret_key_line("RWRTY0IyaBcDeFg"));
+    // Public things are not secrets: a public key, a signature and its comment lines.
+    for public in [
+        "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3",
+        "untrusted comment: minisign public key E7620F1842B4E81F",
+        "untrusted comment: signature from minisign secret key",
+        "untrusted comment: signature from rsign secret key",
+        "RUQf6LRCGA9i559r3g7V1qNyJDApGip8MfqcadIgT9CuhV3EMhHoN1mGTkUidF/z7SrlQgXdy8ofjb7bNJJylDOocrCo8KLzZwo=",
+        "",
+    ] {
+        assert!(!is_secret_key_line(public), "{public}");
+    }
+}
+
+/// A scan test for R3: no tracked file holds a minisign secret key (`is_secret_key_line`). The
+/// signing tests make their keys in memory. Looks at the repository's tracked files (`git ls-files`):
+/// it fails if they cannot be listed, so it cannot pass by looking at nothing.
 #[test]
 fn no_tracked_file_holds_a_secret_key() -> Res<()> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -770,15 +870,11 @@ fn no_tracked_file_holds_a_secret_key() -> Res<()> {
         .arg("-C")
         .arg(&root)
         .args(["ls-files", "-z"])
-        .output();
-    let Ok(listing) = listing else {
-        eprintln!("no git: skipped");
-        return Ok(());
-    };
-    if !listing.status.success() {
-        eprintln!("not a checkout: skipped");
-        return Ok(());
-    }
+        .output()?;
+    assert!(
+        listing.status.success(),
+        "`git ls-files` failed: this test needs the checkout"
+    );
     let mut scanned = 0_u32;
     for name in listing.stdout.split(|b| *b == 0).filter(|n| !n.is_empty()) {
         let Ok(name) = std::str::from_utf8(name) else {
@@ -795,18 +891,203 @@ fn no_tracked_file_holds_a_secret_key() -> Res<()> {
             continue;
         };
         scanned += 1;
-        // A secret key file's first line is `untrusted comment: minisign encrypted secret key` (the
-        // `minisign` crate writes `rsign` for the tool's name). A *signature* file's comment says
-        // `signature from ... secret key`, which is public and is not one.
         for (n, line) in text.lines().enumerate() {
-            let line = line.trim();
-            let is_key = line.starts_with("untrusted comment:")
-                && line.ends_with("secret key")
-                && !line.contains("signature from");
-            assert!(!is_key, "{name}:{} is a secret key marker", n + 1);
+            assert!(
+                !is_secret_key_line(line),
+                "{name}:{} is a secret key marker",
+                n + 1
+            );
         }
     }
     assert!(scanned > 100, "only {scanned} files scanned");
+    Ok(())
+}
+
+// ---- the swap at launch, with the profile's lock (the reviewer's I1) ---------------------------
+
+/// A fake install in a temp home: the real world's profile folder with build 1001 staged by the real
+/// engine and bridge, an old `Emblem.app` (build 1000, a script of a few bytes) in an `Applications`
+/// folder, and what a launch needs to decide.
+struct Launching {
+    home: tempfile::TempDir,
+    exe: PathBuf,
+    target: PathBuf,
+    profile: PathBuf,
+    rig: Rig,
+    _release: Release,
+}
+
+fn launching() -> Res<Launching> {
+    let work = tempfile::tempdir()?;
+    let zip = make_zip(work.path(), "0.1.1", "0.1.1", 0)?;
+    let release = Release::serve(&zip, "0.1.1", 1_001, |_| {}, None, work)?;
+    let home = tempfile::tempdir()?;
+    let profile = emblem_store::profile_dir(home.path(), &World::Real);
+    std::fs::create_dir_all(&profile)?;
+    let mut rig = Rig::in_profile(
+        &release.feed_url(),
+        release.signer.public_key(),
+        false,
+        profile.clone(),
+        None,
+    )?;
+    rig.press("update.checkNow")?.map_err(|e| e.to_string())?;
+    rig.press("update.install")?.map_err(|e| e.to_string())?;
+    let target = home.path().join("Applications/Emblem.app");
+    std::fs::create_dir_all(target.join("Contents/MacOS"))?;
+    std::fs::write(target.join("Contents/Info.plist"), plist("0.1.0", "0.1.0"))?;
+    let exe = target.join("Contents/MacOS/emblem");
+    std::fs::write(&exe, b"OLD")?;
+    Ok(Launching {
+        home,
+        exe,
+        target,
+        profile,
+        rig,
+        _release: release,
+    })
+}
+
+impl Launching {
+    fn launch(&self, open: &dyn Fn(&Path) -> std::io::Result<()>) -> updater::Launch {
+        updater::launch_update(
+            &World::Real,
+            Some(&self.exe),
+            self.home.path(),
+            &self.rig.config,
+            &RealOps,
+            open,
+        )
+    }
+
+    fn staged(&self) -> PathBuf {
+        self.rig.updates_dir().join("1001")
+    }
+
+    fn old_is_intact(&self) -> bool {
+        std::fs::read(&self.exe).is_ok_and(|b| b == b"OLD")
+    }
+}
+
+/// A second Emblem (a login item racing a manual launch, `open -n`, a launch while the first is still
+/// quitting) must not swap the bundle out from under a running session, nor mark or remove a stage
+/// that session is still writing: while another Emblem holds the profile's lock the launch does
+/// nothing about updates at all, so the person's new process brings the running one to the front as
+/// it always did.
+#[test]
+fn a_launch_while_another_emblem_holds_the_profile_does_nothing_about_updates() -> Res<()> {
+    let l = launching()?;
+    // The running Emblem: it holds the store's lock for its whole life.
+    let running = emblem_store::Store::open(&l.profile)?;
+    let opened = std::cell::Cell::new(false);
+    let got = l.launch(&|_| {
+        opened.set(true);
+        Ok(())
+    });
+    assert_eq!(got, updater::Launch::InUse);
+    assert!(!opened.get(), "a new app was opened under a live session");
+    assert!(
+        l.old_is_intact(),
+        "the bundle was swapped under a running Emblem"
+    );
+    // Nothing was marked, nothing removed, nothing made beside the app.
+    assert!(
+        l.staged().is_dir(),
+        "the stage the running session may be writing was removed"
+    );
+    assert!(
+        !l.staged().join("tried").exists(),
+        "the running session's stage was marked tried"
+    );
+    assert!(!staged::tombstone_path(&l.rig.updates_dir(), 1_001).exists());
+    let beside: Vec<_> = std::fs::read_dir(l.target.parent().ok_or("no parent")?)?
+        .map(|e| e.map(|e| e.file_name()))
+        .collect::<Result<_, _>>()?;
+    assert_eq!(beside, [std::ffi::OsString::from("Emblem.app")]);
+    // Once that Emblem has quit, the next launch does swap (the control).
+    drop(running);
+    assert!(matches!(
+        l.launch(&|_| Ok(())),
+        updater::Launch::Installed { build: 1_001, .. }
+    ));
+    Ok(())
+}
+
+/// After a swap the lock is free when the new app is opened: a new process that found it held would
+/// only bring the exiting one to the front and start nothing. The same after a refused build.
+#[test]
+fn after_a_swap_the_lock_is_free_when_open_is_spawned() -> Res<()> {
+    let l = launching()?;
+    let free_when_opened = std::cell::Cell::new(None::<bool>);
+    let got = l.launch(&|target| {
+        free_when_opened.set(Some(emblem_store::Store::open(&l.profile).is_ok()));
+        assert_eq!(target, l.target);
+        Ok(())
+    });
+    assert_eq!(
+        got,
+        updater::Launch::Installed {
+            build: 1_001,
+            target: l.target.clone(),
+            opened: true
+        }
+    );
+    assert_eq!(
+        free_when_opened.get(),
+        Some(true),
+        "the lock was held when `open` was spawned"
+    );
+    assert_eq!(
+        std::fs::read(l.target.join("Contents/MacOS/emblem"))?,
+        b"#!/bin/sh\nexit 0\n"
+    );
+    // A build that is refused releases it too (the app then starts and takes it itself).
+    let l = launching()?;
+    let archive = l.staged().join("Emblem.zip");
+    let mut bytes = std::fs::read(&archive)?;
+    let at = bytes.len() / 2;
+    bytes[at] ^= 1;
+    std::fs::write(&archive, bytes)?;
+    assert!(matches!(
+        l.launch(&|_| Ok(())),
+        updater::Launch::Refused {
+            build: 1_001,
+            why: UpdateFailure::BadHash
+        }
+    ));
+    assert!(emblem_store::Store::open(&l.profile).is_ok());
+    // A new app that cannot be opened is reported, not lost.
+    let l = launching()?;
+    let got = l.launch(&|_| Err(std::io::Error::other("no open")));
+    assert!(matches!(
+        got,
+        updater::Launch::Installed { opened: false, .. }
+    ));
+    Ok(())
+}
+
+/// A launch with nothing staged (nearly every launch) does not even look at the lock.
+#[test]
+fn a_launch_with_nothing_staged_never_touches_the_lock() -> Res<()> {
+    let l = launching()?;
+    std::fs::remove_dir_all(l.staged())?;
+    let running = emblem_store::Store::open(&l.profile)?;
+    assert_eq!(l.launch(&|_| Ok(())), updater::Launch::Start);
+    drop(running);
+    // And a test world, or an unbundled binary, never gets as far as a lock either.
+    let l = launching()?;
+    let running = emblem_store::Store::open(&l.profile)?;
+    let test_world = updater::launch_update(
+        &World::parse("t1")?,
+        Some(&l.exe),
+        l.home.path(),
+        &l.rig.config,
+        &RealOps,
+        &|_| Ok(()),
+    );
+    assert_eq!(test_world, updater::Launch::Start);
+    drop(running);
+    assert!(l.old_is_intact());
     Ok(())
 }
 
@@ -863,10 +1144,10 @@ fn codesign_verifies(app: &Path) -> bool {
 #[ignore = "needs dist/Emblem.app and a WindowServer session: starts a real app window (test world t15e2e)"]
 fn a_real_bundle_copy_updates_end_to_end() -> Res<()> {
     let dist = repo_root().join("dist/Emblem.app");
-    if !dist.is_dir() {
-        eprintln!("no dist/Emblem.app (run `cargo xtask bundle`): skipped");
-        return Ok(());
-    }
+    assert!(
+        dist.is_dir(),
+        "no dist/Emblem.app: run `cargo xtask bundle` first"
+    );
     let work = tempfile::tempdir()?;
     // The running app: a copy of the real bundle in an `Applications` folder of our own.
     let apps = work.path().join("Applications");
@@ -1001,15 +1282,13 @@ fn a_real_bundle_copy_updates_end_to_end() -> Res<()> {
 #[ignore = "needs dist/Emblem.app built from this commit (`cargo xtask bundle`)"]
 fn a_release_build_refuses_the_test_feed_flags() -> Res<()> {
     let binary = repo_root().join("dist/Emblem.app/Contents/MacOS/emblem");
-    let Ok(bytes) = std::fs::read(&binary) else {
-        eprintln!("no dist/Emblem.app: skipped");
-        return Ok(());
-    };
-    // An older binary does not know the flag and would just start: only run it if it does.
-    if !bytes.windows(14).any(|w| w == b"--update-build") {
-        eprintln!("the bundle is older than the updater: skipped");
-        return Ok(());
-    }
+    let bytes = std::fs::read(&binary)
+        .map_err(|e| format!("no dist/Emblem.app: run `cargo xtask bundle` first ({e})"))?;
+    // An older binary does not know the flag and would just start (and open a window): never run it.
+    assert!(
+        bytes.windows(14).any(|w| w == b"--update-build"),
+        "dist/Emblem.app is older than the updater: run `cargo xtask bundle` first"
+    );
     let out = std::process::Command::new(&binary)
         .args([
             "--world",
@@ -1042,12 +1321,13 @@ fn a_release_build_refuses_the_test_feed_flags() -> Res<()> {
 /// fifo: the extractor refuses those), no setuid, setgid or sticky bit and nothing world-writable,
 /// and an `Info.plist` the updater's scanner reads: the bundle `dist/Emblem.app` when it exists.
 #[test]
+#[ignore = "needs dist/Emblem.app (run `cargo xtask bundle`)"]
 fn the_bundle_xtask_makes_has_nothing_the_extractor_refuses() -> Res<()> {
     let dist = repo_root().join("dist/Emblem.app");
-    if !dist.is_dir() {
-        eprintln!("no dist/Emblem.app: skipped");
-        return Ok(());
-    }
+    assert!(
+        dist.is_dir(),
+        "no dist/Emblem.app: run `cargo xtask bundle` first"
+    );
     fn walk(dir: &Path, seen: &mut Vec<String>) -> Res<()> {
         for entry in std::fs::read_dir(dir)? {
             let path = entry?.path();
@@ -1082,12 +1362,13 @@ fn the_bundle_xtask_makes_has_nothing_the_extractor_refuses() -> Res<()> {
 /// the shape checks and the real `codesign --verify --deep --strict` (so extraction keeps the
 /// signature valid and the executable bit), byte for byte.
 #[test]
+#[ignore = "needs dist/Emblem.app (run `cargo xtask bundle`)"]
 fn the_runbooks_zip_of_the_real_bundle_unpacks_and_still_verifies() -> Res<()> {
     let dist = repo_root().join("dist/Emblem.app");
-    if !dist.is_dir() {
-        eprintln!("no dist/Emblem.app: skipped");
-        return Ok(());
-    }
+    assert!(
+        dist.is_dir(),
+        "no dist/Emblem.app: run `cargo xtask bundle` first"
+    );
     let work = tempfile::tempdir()?;
     let copy = work.path().join("src").join("Emblem.app");
     std::fs::create_dir_all(copy.parent().ok_or("no parent")?)?;

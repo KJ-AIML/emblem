@@ -20,13 +20,15 @@
 //! 4. the build is marked tried before anything changes, and if that cannot be written nothing goes
 //!    on, so a build can never be applied twice;
 //! 5. the verified archive is unpacked into the private folder (`unpack`: the same limits as at
-//!    staging), its plist is checked against the feed entry, and its code signature verified;
+//!    staging), the download quarantine mark is taken off every file and folder of that tree
+//!    (`quarantine`), its plist is checked against the feed entry, and its code signature verified;
 //! 6. the new bundle and the app are **exchanged in one atomic step** (`renamex_np` with
 //!    `RENAME_SWAP`): there is never a moment with no working bundle at the app's path; the call
 //!    either swaps or does nothing;
 //! 7. the old bundle, now in the private folder, is kept as `<name>.previous` beside the app (the
 //!    one from the update before it is removed), so a bad update can be undone by hand; if that
-//!    cannot be done the old bundle stays in the private folder, which is then not removed.
+//!    cannot be done the old bundle stays in the private folder, which is then not removed (and is
+//!    swept, with any other private folder an attempt left behind, at the next attempt: step 2).
 //!
 //! The old bundle is kept beside the app and not under `Updates/` because that is the one place that
 //! is on the app's volume for certain, so the last step is a rename that cannot half-succeed; the
@@ -184,6 +186,35 @@ fn staged_builds(updates: &Path) -> Option<Vec<(u32, PathBuf)>> {
     Some(found)
 }
 
+/// Is there a staged build under `updates` (a folder of ours with a build's folder in it)? A cheap
+/// look at the folder's listing, with no lock: the launch asks it first so that a launch with nothing
+/// staged (nearly every launch) touches nothing else.
+pub fn has_staged(updates: &Path) -> bool {
+    staged_builds(updates).is_some_and(|builds| !builds.is_empty())
+}
+
+/// Removes the private folders (`.emblem-update-*`) in `parent` that an earlier attempt left: only
+/// real folders (a link is left alone, never followed) owned by this user. Only called by the one
+/// process that holds the profile's lock.
+fn sweep_leftovers(parent: &Path) {
+    let Ok(children) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for child in children.flatten() {
+        let name = child.file_name();
+        if !name
+            .to_str()
+            .is_some_and(|n| n.starts_with(".emblem-update-"))
+        {
+            continue;
+        }
+        let path = child.path();
+        if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir() && m.uid() == euid()) {
+            let _gone = std::fs::remove_dir_all(&path);
+        }
+    }
+}
+
 /// Removes the staged folder `dir` (a folder of ours, or a link or file named like one, without
 /// following it).
 fn remove_staged(dir: &Path) {
@@ -215,14 +246,27 @@ fn apply(install: &Install<'_>, ops: &dyn Ops) -> Applied {
     for (_, stale) in older {
         remove_staged(stale);
     }
-    // Nothing newer than what runs, or a build already tried: clean up, start as always.
-    if build <= install.running.build || dir.join(staged::TRIED).exists() {
+    // Tombstones of builds that are installed or older can never be offered again.
+    staged::forget_tombstones_up_to(install.updates, install.running.build);
+    // Nothing newer than what runs: clean up, start as always.
+    if build <= install.running.build {
+        remove_staged(&dir);
+        return Applied::Nothing;
+    }
+    // A build already tried: the payload goes, the tombstone stays (it outlives the folder, so
+    // `auto_update` does not fetch the same build again at the next chance).
+    if dir.join(staged::TRIED).exists() {
+        let _kept = staged::write_tombstone(install.updates, build);
         remove_staged(&dir);
         return Applied::Nothing;
     }
     let Some(parent) = install.target.parent() else {
         return Applied::Nothing;
     };
+    // The caller holds the profile's lock, so no other Emblem is swapping: any private folder an
+    // earlier attempt left beside the app (killed mid-unpack, or one that could not keep the old
+    // bundle) is stale. Swept before a new one is made.
+    sweep_leftovers(parent);
     // A private folder beside the app: the proof that its folder takes a rename.
     let Ok(temp) = ops.make_temp_dir(parent, build) else {
         return Applied::Nothing;
@@ -236,6 +280,8 @@ fn apply(install: &Install<'_>, ops: &dyn Ops) -> Applied {
                 let _gone = std::fs::remove_dir_all(&temp);
             }
             remove_staged(&dir);
+            // Installed: the build can never be offered again, so its mark is not needed.
+            staged::forget_tombstones_up_to(install.updates, build);
             Applied::Installed { build }
         }
         Step::Nothing => {
@@ -277,6 +323,11 @@ fn swap_in(install: &Install<'_>, ops: &dyn Ops, build: u32, dir: &Path, temp: &
         Ok(app) => app,
         Err(e) => return Step::Refused(StageError::Archive(e).failure()),
     };
+    // No quarantine mark stays on a tree we unpacked from bytes we verified (`quarantine`): done
+    // here whatever `ops.unpack` did, so a mark the system added cannot reach the installed app.
+    if crate::quarantine::clear_tree(&app).is_err() {
+        return Step::Refused(UpdateFailure::Disk);
+    }
     if check_extracted(&app, &verified.offer, install.running.build).is_err() {
         return Step::Refused(UpdateFailure::Mismatch);
     }
@@ -328,11 +379,100 @@ pub fn swap_directories(a: &Path, b: &Path) -> io::Result<()> {
     }
 }
 
+/// Can the folder `dir` take a new folder: a real folder this user may write to (`access(2)` with
+/// `W_OK`, which is also no for a read-only volume)? An update is swapped in by making a private
+/// folder beside the app, so this decides whether an update can ever apply.
+pub fn folder_is_writable(dir: &Path) -> bool {
+    let Ok(path) = CString::new(dir.as_os_str().as_bytes()) else {
+        return false;
+    };
+    if !std::fs::metadata(dir).is_ok_and(|m| m.is_dir()) {
+        return false;
+    }
+    // SAFETY: `path` is a NUL-terminated C string that lives until after the call, which only reads
+    // it; `W_OK` is a documented mode.
+    unsafe { libc::access(path.as_ptr(), libc::W_OK) == 0 }
+}
+
+/// Can an update replace the bundle `bundle`: is the folder it is in writable (`folder_is_writable`)?
+pub fn can_replace(bundle: &Path) -> bool {
+    bundle.parent().is_some_and(folder_is_writable)
+}
+
 /// Opens the new app (`open -n <target> --args <args>`): a new instance, with the arguments the old
-/// one was started with (`--world`, flags). The caller exits right after; the old process never
-/// opened the profile, so the new one finds no lock held.
+/// one was started with (`--world`, flags). The caller exits right after, **having released the
+/// profile's lock first** (a new process that finds it held would only bring the exiting one to the
+/// front and start nothing: `updater::launch_update` orders it).
+///
+/// If `open` cannot be started, or exits with a failure within a few seconds, the new app's own
+/// executable (`<target>/Contents/MacOS/<CFBundleExecutable>`, an absolute path, the same arguments,
+/// no shell) is started directly instead, so the person is never left with the old process gone and
+/// nothing started. Known limit of either way: a launch that came from opening a URL or a file (an
+/// Apple Event) does not carry it across the relaunch; the new app starts as if opened by hand.
 pub fn relaunch(target: &Path, args: &[OsString]) -> io::Result<()> {
-    relaunch_command(target, args).spawn().map(drop)
+    relaunch_via(target, args, &run_bounded)
+}
+
+/// `relaunch` with the way a command is run given: `run` returns `Ok(true)` when the command is
+/// launched (running after a short wait, or exited with success).
+pub fn relaunch_via(
+    target: &Path,
+    args: &[OsString],
+    run: &dyn Fn(&mut std::process::Command) -> io::Result<bool>,
+) -> io::Result<()> {
+    if run(&mut relaunch_command(target, args)).unwrap_or(false) {
+        return Ok(());
+    }
+    let exe = executable_of(target)?;
+    if run(&mut direct_command(&exe, args))? {
+        Ok(())
+    } else {
+        Err(io::Error::other("the new Emblem did not start"))
+    }
+}
+
+/// How long a started command is watched before it is taken to be running.
+const WATCH: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Starts `command` and watches it for `WATCH`: `Ok(false)` if it exits with a failure in that
+/// time, `Ok(true)` if it exits with success or is still running (an app that started).
+fn run_bounded(command: &mut std::process::Command) -> io::Result<bool> {
+    let mut child = command.spawn()?;
+    let deadline = std::time::Instant::now() + WATCH;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status.success());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Ok(true);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// The path of the bundle's executable, from its `Info.plist` (`CFBundleExecutable`: one file
+/// name, no `/`).
+fn executable_of(target: &Path) -> io::Result<PathBuf> {
+    let plist = target.join("Contents").join("Info.plist");
+    let bytes = std::fs::read(&plist)?;
+    let info = emblem_domain::update::read_info(&bytes)
+        .ok_or_else(|| io::Error::other("the new app's Info.plist cannot be read"))?;
+    let name = info.executable;
+    if name.is_empty() || name.contains(['/', '\0']) || name.starts_with('.') {
+        return Err(io::Error::other("the new app names no usable executable"));
+    }
+    Ok(target.join("Contents").join("MacOS").join(name))
+}
+
+/// The command that starts the executable `exe` itself with `args`: no shell, no input, no output.
+pub fn direct_command(exe: &Path, args: &[OsString]) -> std::process::Command {
+    let mut direct = std::process::Command::new(exe);
+    direct
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    direct
 }
 
 /// The command `relaunch` runs: `/usr/bin/open -n <target> [--args <args>...]`, with no input and
@@ -703,6 +843,176 @@ mod tests {
         }
     }
 
+    /// A build that always fails at the swap is never fetched again by `auto_update`: not in the
+    /// session that tried it, not after the next launch has cleaned the payload, not after a dozen
+    /// launches (the reviewer's `r_tombstone_lasts_one_launch_only`, expecting no retry). A newer
+    /// build, or the person's own Install click, starts over.
+    #[test]
+    fn a_tried_build_stays_tombstoned_across_launches_until_something_newer_or_a_click() {
+        struct BadSig;
+        impl Ops for BadSig {
+            fn make_temp_dir(&self, parent: &Path, build: u32) -> io::Result<PathBuf> {
+                RealOps.make_temp_dir(parent, build)
+            }
+            fn unpack(&self, a: &Path, i: &Path) -> Result<PathBuf, ArchiveRefusal> {
+                RealOps.unpack(a, i)
+            }
+            fn codesign(&self, _: &Path) -> bool {
+                false
+            }
+            fn swap(&self, n: &Path, c: &Path) -> io::Result<()> {
+                RealOps.swap(n, c)
+            }
+            fn keep_previous(&self, o: &Path, p: &Path) -> io::Result<()> {
+                RealOps.keep_previous(o, p)
+            }
+        }
+        let home = Home::new();
+        let release = Release::good();
+        let run = running();
+        let install = home.install(&release, &run);
+        for cycle in 1..=3 {
+            // The session fetches the build (the first cycle by a click, the later ones as a stage
+            // that was allowed before this fix would have been): it is staged, then launched into.
+            release.stage(&home.updates);
+            assert_eq!(
+                apply_staged(&install, &BadSig),
+                Applied::Refused {
+                    build: 1_001,
+                    why: UpdateFailure::Mismatch
+                },
+                "cycle {cycle}: launch A"
+            );
+            assert!(
+                matches!(
+                    staged::Staging::create(&home.updates, 1_001, staged::Replace::Never),
+                    Err(staged::StageError::Tombstoned)
+                ),
+                "cycle {cycle}: auto stage during the session"
+            );
+            // The next launch cleans the payload ...
+            assert_eq!(
+                apply_staged(&install, &BadSig),
+                Applied::Nothing,
+                "cycle {cycle}: launch B"
+            );
+            assert!(
+                !home.updates.join("1001").exists(),
+                "cycle {cycle}: payload cleaned"
+            );
+            // ... and the build is still not fetched again.
+            assert!(
+                matches!(
+                    staged::Staging::create(&home.updates, 1_001, staged::Replace::Never),
+                    Err(staged::StageError::Tombstoned)
+                ),
+                "cycle {cycle}: auto stage after launch B"
+            );
+            // The person's click starts over (and, for the next cycle, so does the stage).
+            let by_click =
+                staged::Staging::create(&home.updates, 1_001, staged::Replace::Always).unwrap();
+            by_click.discard();
+            assert!(
+                !staged::tombstone_path(&home.updates, 1_001).exists(),
+                "cycle {cycle}: a click clears the tombstone"
+            );
+        }
+        // A newer build is offered: the old tombstone is obsolete and goes.
+        release.stage(&home.updates);
+        assert_eq!(
+            apply_staged(&install, &BadSig),
+            Applied::Refused {
+                build: 1_001,
+                why: UpdateFailure::Mismatch
+            }
+        );
+        let newer = staged::Staging::create(&home.updates, 1_002, staged::Replace::Never).unwrap();
+        newer.discard();
+        assert!(!staged::tombstone_path(&home.updates, 1_001).exists());
+        // And the tombstone of an installed build is not left behind.
+        let ok_home = Home::new();
+        let ok = Release::good();
+        ok.stage(&ok_home.updates);
+        staged::write_tombstone(&ok_home.updates, 1_001).unwrap();
+        let ok_install = ok_home.install(&ok, &run);
+        assert_eq!(
+            apply_staged(&ok_install, &Unsigned),
+            Applied::Installed { build: 1_001 }
+        );
+        assert!(!staged::tombstone_path(&ok_home.updates, 1_001).exists());
+    }
+
+    /// The tree the swap installs is never quarantined: whatever marks the system put on the files
+    /// Emblem unpacked (here: set on every file and folder right after the unpack), the installed
+    /// tree has none, so Gatekeeper has nothing to block the next launch with.
+    #[test]
+    fn the_installed_tree_carries_no_quarantine_mark() {
+        use crate::quarantine::{all_paths, has_quarantine, set_quarantine};
+        struct Marking;
+        impl Ops for Marking {
+            fn make_temp_dir(&self, p: &Path, b: u32) -> io::Result<PathBuf> {
+                RealOps.make_temp_dir(p, b)
+            }
+            fn unpack(&self, a: &Path, i: &Path) -> Result<PathBuf, ArchiveRefusal> {
+                let app = RealOps.unpack(a, i)?;
+                for path in all_paths(&app) {
+                    set_quarantine(&path).map_err(|_| ArchiveRefusal::Io)?;
+                }
+                Ok(app)
+            }
+            fn codesign(&self, _: &Path) -> bool {
+                true
+            }
+            fn swap(&self, n: &Path, c: &Path) -> io::Result<()> {
+                RealOps.swap(n, c)
+            }
+            fn keep_previous(&self, o: &Path, p: &Path) -> io::Result<()> {
+                RealOps.keep_previous(o, p)
+            }
+        }
+        let home = Home::new();
+        let release = Release::good();
+        release.stage(&home.updates);
+        let got = apply_staged(&home.install(&release, &running()), &Marking);
+        assert_eq!(got, Applied::Installed { build: 1_001 });
+        for path in all_paths(&home.target) {
+            assert!(!has_quarantine(&path), "{path:?} is quarantined");
+        }
+        assert_eq!(home.exe(), NEW_EXE);
+    }
+
+    /// A private folder left in the app's folder by an earlier attempt that was killed, or that could
+    /// not keep the old bundle, is swept at the next attempt (this process holds the profile's lock,
+    /// so none is in progress): only folders named like ours, that are real folders, owned by us.
+    #[test]
+    fn leftover_private_folders_are_swept_at_the_next_attempt() {
+        let home = Home::new();
+        let release = Release::good();
+        release.stage(&home.updates);
+        let old_a = home.apps.join(".emblem-update-1001-4242-1");
+        std::fs::create_dir_all(old_a.join("new/Emblem.app/Contents")).unwrap();
+        std::fs::write(old_a.join("new/Emblem.app/Contents/partial"), b"half").unwrap();
+        let keep_other = home.apps.join(".emblem-other");
+        std::fs::create_dir(&keep_other).unwrap();
+        let keep_file = home.apps.join(".emblem-update-file");
+        std::fs::write(&keep_file, b"a file is not a folder of ours").unwrap();
+        let victim = home.apps.join("victim");
+        std::fs::create_dir(&victim).unwrap();
+        std::fs::write(victim.join("keep"), b"keep").unwrap();
+        let link = home.apps.join(".emblem-update-link");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        let got = apply_staged(&home.install(&release, &running()), &Unsigned);
+        assert_eq!(got, Applied::Installed { build: 1_001 });
+        assert!(!old_a.exists(), "the leftover was not swept");
+        assert!(
+            keep_other.exists(),
+            "a folder not named like ours was removed"
+        );
+        assert!(keep_file.exists(), "a file was removed");
+        assert!(link.exists(), "a link was removed (or followed)");
+        assert!(victim.join("keep").exists(), "a link was followed");
+    }
+
     #[test]
     fn a_folder_that_cannot_be_written_means_nothing_is_done() {
         let home = Home::new();
@@ -839,6 +1149,53 @@ mod tests {
         assert_eq!(home.exe(), b"OLD");
     }
 
+    /// Can an update ever be swapped in where the app is? The folder it is in must take a new folder
+    /// (`access(2)` with `W_OK`: it also says no for a read-only volume, and so for the read-only
+    /// mount a quarantined, translocated copy runs from).
+    #[test]
+    fn an_app_can_update_itself_only_where_its_folder_is_writable() {
+        let dir = tempfile::tempdir().unwrap();
+        let apps = dir.path().join("Applications");
+        std::fs::create_dir(&apps).unwrap();
+        let bundle = apps.join("Emblem.app");
+        std::fs::create_dir(&bundle).unwrap();
+        assert!(can_replace(&bundle));
+        std::fs::set_permissions(&apps, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let locked = can_replace(&bundle);
+        std::fs::set_permissions(&apps, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            !locked,
+            "a folder with no write permission is not one an update can use"
+        );
+        // Not a folder, a missing folder and a path with a NUL are no.
+        assert!(!folder_is_writable(&dir.path().join("missing")));
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(!folder_is_writable(&file));
+        assert!(!folder_is_writable(Path::new(OsStr::from_bytes(b"a\0b"))));
+        // A bundle with no parent (the root) cannot be replaced.
+        assert!(!can_replace(Path::new("/")));
+    }
+
+    #[test]
+    fn has_staged_looks_only_at_our_own_listing() {
+        let home = Home::new();
+        assert!(!has_staged(&home.updates), "no folder");
+        let release = Release::good();
+        release.stage(&home.updates);
+        assert!(has_staged(&home.updates));
+        // Only a tombstone is not a staged build.
+        let only = Home::new();
+        std::fs::create_dir(&only.updates).unwrap();
+        std::fs::set_permissions(&only.updates, std::fs::Permissions::from_mode(0o700)).unwrap();
+        staged::write_tombstone(&only.updates, 1_001).unwrap();
+        assert!(!has_staged(&only.updates));
+        // A folder open to others is not ours to read.
+        std::fs::create_dir(only.updates.join("1002")).unwrap();
+        std::fs::set_permissions(&only.updates, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!has_staged(&only.updates));
+    }
+
     #[test]
     fn swap_directories_exchanges_two_folders_atomically_or_not_at_all() {
         let dir = tempfile::tempdir().unwrap();
@@ -882,6 +1239,66 @@ mod tests {
                 "{exe}"
             );
         }
+    }
+
+    /// If `open` fails after the exchange the new app is started directly, with the same arguments
+    /// and no shell; if it works nothing else is run; if both fail the caller hears of it.
+    #[test]
+    fn a_failed_open_falls_back_to_starting_the_new_executable_directly() {
+        let home = Home::new();
+        let target = home.apps.join("Emblem.app");
+        std::fs::create_dir_all(target.join("Contents/MacOS")).unwrap();
+        std::fs::write(
+            target.join("Contents/Info.plist"),
+            plist("app.emblem.Emblem", "0.1.1", "0.1.1", "emblem"),
+        )
+        .unwrap();
+        let args: Vec<OsString> = ["--flag", "a b"].iter().map(OsString::from).collect();
+        let ran = std::cell::RefCell::new(Vec::<Vec<OsString>>::new());
+        let record = |c: &mut std::process::Command| {
+            let mut all = vec![c.get_program().to_owned()];
+            all.extend(c.get_args().map(OsStr::to_owned));
+            ran.borrow_mut().push(all);
+        };
+        // `open` works: one command.
+        assert!(
+            relaunch_via(&target, &args, &|c| {
+                record(c);
+                Ok(true)
+            })
+            .is_ok()
+        );
+        assert_eq!(ran.borrow().len(), 1);
+        assert_eq!(ran.borrow()[0][0], OsString::from("/usr/bin/open"));
+        ran.borrow_mut().clear();
+        // `open` fails (cannot start, or exits with a failure): the executable itself, same args.
+        let ways_to_fail: [fn() -> io::Result<bool>; 2] =
+            [|| Err(io::Error::other("no open")), || Ok(false)];
+        for open_fails in ways_to_fail {
+            let first = std::cell::Cell::new(true);
+            let got = relaunch_via(&target, &args, &|c| {
+                record(c);
+                if first.replace(false) {
+                    open_fails()
+                } else {
+                    Ok(true)
+                }
+            });
+            assert!(got.is_ok());
+            let seen = ran.borrow().clone();
+            assert_eq!(seen.len(), 2);
+            let exe = target.join("Contents/MacOS/emblem");
+            assert_eq!(
+                seen[1],
+                [exe.into_os_string(), "--flag".into(), "a b".into()].to_vec()
+            );
+            ran.borrow_mut().clear();
+        }
+        // Both fail: an error the caller can log.
+        assert!(relaunch_via(&target, &args, &|_| Ok(false)).is_err());
+        // A bundle with no readable plist has no executable to fall back to.
+        let bare = home.apps.join("Bare.app");
+        assert!(relaunch_via(&bare, &args, &|_| Ok(false)).is_err());
     }
 
     #[test]

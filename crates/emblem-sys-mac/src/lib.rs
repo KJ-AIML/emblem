@@ -5,8 +5,8 @@
 //! the open and save panels for the bookmarks file (`panels`), and the updater's system half (F15):
 //! `unpack` (our own reader of the update archive: hostile input, every limit enforced), `staged`
 //! (the staging folder, verified from its own files), `relaunch` (the swap at launch: an atomic
-//! exchange of the new bundle for the old one, the old kept beside it, then the new app opened) and
-//! `os` (the macOS version). `unsafe` is allowed here and in
+//! exchange of the new bundle for the old one, the old kept beside it, then the new app opened),
+//! `quarantine` (the download mark taken off a tree we unpacked) and `os` (the macOS version). `unsafe` is allowed here and in
 //! `emblem-web-wk` only (ADR-002, R8): each `unsafe` block has a `// SAFETY:` line directly above
 //! it, and every FFI callback goes through `trampoline::guard` (R5).
 //!
@@ -22,6 +22,7 @@ pub mod overlay;
 pub mod panels;
 pub mod pressure;
 pub mod proc;
+pub mod quarantine;
 pub mod relaunch;
 pub mod safari;
 pub mod staged;

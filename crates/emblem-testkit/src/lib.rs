@@ -25,4 +25,4 @@ pub use fake_stopwatch::FakeStopwatch;
 pub use fake_web::FakeWeb;
 pub use panic_cmd::PanicCmd;
 pub use png::{PNG_1X1, png_1x1};
-pub use signing::TestSigner;
+pub use signing::{TestSigner, secret_key_file_text_for_scan_control};

@@ -9,7 +9,10 @@
 //!    updater's tests: the real world has no override of any kind). Then, before anything else, a
 //!    staged update, if there is one, is swapped in and the new app opened (`updater::apply_at_launch`:
 //!    the real world and an installed bundle only, with the blueprint's feed and key filled in:
-//!    never in a test world or an unbundled binary; it never restarts a running session);
+//!    never in a test world or an unbundled binary; it never restarts a running session). The swap
+//!    takes the profile's store lock first, so it never runs under another Emblem (then nothing is
+//!    done about updates and step 4 brings that one to the front), and releases it before the new
+//!    app is opened;
 //! 3. the profile folder of the world, created if missing;
 //! 4. `Store::open`, then our pid in `<profile>/emblem.pid` (removed on a clean quit). Another
 //!    Emblem on this world holds the store's lock (`StoreError::Locked`): bring the process its
@@ -81,26 +84,36 @@ fn main() -> ExitCode {
     // It never restarts a running session: this is the launch.
     if let Ok(home) = wiring::home() {
         let exe = std::env::current_exe().ok();
+        let again: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
         match updater::apply_at_launch(
             &world,
             exe.as_deref(),
             &home,
             emblem_blueprint::FEED_URL,
             emblem_blueprint::UPDATE_KEY,
+            &again,
         ) {
-            updater::Launch::Start => {}
+            // Nothing staged, or another Emblem has the profile (the normal start below then brings
+            // that one to the front).
+            updater::Launch::Start | updater::Launch::InUse => {}
             updater::Launch::Refused { build, why } => {
                 log(&format!(
                     "update {build} was not installed: {}",
                     why.sentence()
                 ));
             }
-            updater::Launch::Installed { build, target } => {
-                log(&format!("update {build} installed; opening it"));
-                let again: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
-                if let Err(e) = updater::relaunch_into(&target, &again) {
+            // The profile's lock was released before the new app was opened.
+            updater::Launch::Installed {
+                build,
+                target,
+                opened,
+            } => {
+                if opened {
+                    log(&format!("update {build} installed; opened the new Emblem"));
+                } else {
                     log(&format!(
-                        "cannot open the new Emblem: {e}; open Emblem again"
+                        "update {build} installed, but the new Emblem could not be opened; open {} again",
+                        target.display()
                     ));
                 }
                 return ExitCode::SUCCESS;
@@ -202,17 +215,28 @@ fn start(
         minor: 0,
         patch: 0,
     });
-    let setup = updater::plan(
+    let setup = updater::plan(&updater::Inputs {
         world,
-        emblem_blueprint::FEED_URL,
-        emblem_blueprint::UPDATE_KEY,
+        feed: emblem_blueprint::FEED_URL,
+        key: emblem_blueprint::UPDATE_KEY,
         bundle,
-        injected.as_ref(),
+        injected: injected.as_ref(),
         os,
-        env!("CARGO_PKG_VERSION"),
-    );
+        fallback_version: env!("CARGO_PKG_VERSION"),
+        can_apply: updater::can_apply_here(world, exe.as_deref()),
+    });
     if let Some(problem) = setup.problem {
         log(&format!("updates are off: {problem}"));
+    }
+    if setup.config.is_some() && !setup.apply_here {
+        // Said once, at launch: Settings says it too, and nothing is downloaded.
+        log(&format!(
+            "updates: this copy of Emblem cannot update itself (its folder is not writable: {}); \
+             a newer version is shown but never downloaded",
+            exe.as_deref()
+                .and_then(emblem_sys_mac::relaunch::bundle_path)
+                .map_or_else(String::new, |b| b.display().to_string())
+        ));
     }
     let update_runtime = setup.config.clone().map(|config| {
         Arc::new(updater::Runtime::new(
@@ -266,6 +290,7 @@ fn start(
         update: emblem_domain::update::UpdateRuntime {
             running: setup.running,
             config: setup.config,
+            apply_here: setup.apply_here,
             ..emblem_domain::update::UpdateRuntime::default()
         },
         ..BrowserState::default()

@@ -429,8 +429,8 @@ pub fn to_hex(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::testsign::TestSigner;
     use super::*;
-    use emblem_testkit::TestSigner;
     use serde_json::{Value, json};
 
     const FEED_URL: &str = "https://updates.emblem.test/appcast.json";

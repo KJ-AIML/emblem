@@ -9,6 +9,10 @@
 //! runbook).
 //!
 //! The private half of the key never enters the repo (R3): only the public line goes below.
+//!
+//! The consistency of the two constants is checked by the app's test
+//! `the_blueprints_constants_are_both_empty_or_both_usable` (`cargo test -p emblem`): both empty, or
+//! both filled and usable (an `https` feed, a key that decodes). Run it after filling them.
 
 /// The address of the update feed, `appcast.json`: an `https` URL on the host that serves updates,
 /// with no user name, query or fragment (for example `https://updates.example.com/emblem/appcast.json`).
@@ -31,14 +35,6 @@ pub const UPDATE_KEY: &str = "";
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The shipped build has no feed and no key, so updates are off until the owner fills them
-    /// (R6). If this fails because the owner filled the constants, update the test with them.
-    #[test]
-    fn this_build_ships_updates_off() {
-        assert_eq!(FEED_URL, "");
-        assert_eq!(UPDATE_KEY, "");
-    }
 
     /// The constants hold no secret: a minisign secret key file starts with this comment and the
     /// public one never does (R3).

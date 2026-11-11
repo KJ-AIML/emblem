@@ -264,8 +264,13 @@ pub struct UpdatesView {
     pub detail: Option<String>,
     /// "Check now" works: updates are on and nothing is in flight.
     pub can_check: bool,
-    /// The Install button shows (there is an offer and nothing is in flight).
+    /// The Install button shows (there is an offer, nothing is in flight, and an update could be
+    /// swapped in here).
     pub install: bool,
+    /// Why nothing can be installed here, in plain words, when updates are on but the folder the app
+    /// is in cannot be written (`UpdateRuntime::apply_here`): it says what to do. Shown always, in
+    /// the warning colour, so the person is never told an update "will be installed" that never is.
+    pub cannot_apply: Option<String>,
 }
 
 /// `rt` as the Updates block shows it.
@@ -281,6 +286,8 @@ pub fn updates_view(rt: &UpdateRuntime) -> UpdatesView {
         detail: None,
         can_check: rt.config.is_some() && !rt.busy,
         install: false,
+        cannot_apply: (rt.config.is_some() && !rt.apply_here)
+            .then(|| emblem_domain::update::NOT_WRITABLE_SENTENCE.to_owned()),
     };
     if rt.config.is_none() {
         view.state_line = UPDATES_OFF.to_owned();
@@ -294,7 +301,7 @@ pub fn updates_view(rt: &UpdateRuntime) -> UpdatesView {
             format!("A newer version needs macOS {min_os}.")
         }
         UpdateState::Offer(offer) => {
-            view.install = !rt.busy;
+            view.install = !rt.busy && rt.apply_here;
             if !offer.notes.is_empty() {
                 view.detail = Some(offer.notes.clone());
             }
@@ -531,7 +538,12 @@ impl SettingsPage {
                     .text_size(px(11.))
                     .text_color(theme.ink_dim)
                     .child(detail)
-            }));
+            }))
+            .children(
+                view.cannot_apply
+                    .clone()
+                    .map(|why| div().text_size(px(11.)).text_color(theme.warn).child(why)),
+            );
         let mut buttons = div().flex().flex_none().items_center().gap(px(8.));
         if view.install {
             buttons = buttons.child(self.button(
@@ -1149,6 +1161,7 @@ mod tests {
             state,
             busy,
             scheduled: false,
+            apply_here: true,
         }
     }
 
@@ -1183,6 +1196,38 @@ mod tests {
             updates_view(&dev).version_line,
             "Emblem 0.1.0 (not an installed app)"
         );
+    }
+
+    /// The reviewer's I2: a copy in a folder the person cannot write says so in plain words, always
+    /// (not only when something is offered), has no Install button even when a newer version is
+    /// offered, and still lets the person check (a newer version is worth knowing about).
+    #[test]
+    fn a_copy_that_cannot_update_itself_says_so_and_has_no_install_button() {
+        let sentence = emblem_domain::update::NOT_WRITABLE_SENTENCE;
+        for state in [UpdateState::Idle, UpdateState::UpToDate, offer("Notes.")] {
+            let mut rt = runtime(true, state.clone(), false);
+            rt.apply_here = false;
+            let view = updates_view(&rt);
+            assert_eq!(view.cannot_apply.as_deref(), Some(sentence), "{state:?}");
+            assert!(
+                !view.install,
+                "{state:?}: an Install button where nothing can install"
+            );
+            assert!(view.can_check, "{state:?}: the person can still check");
+            // The state line is the state's own (an offer still says the version is ready).
+            assert_eq!(
+                view.state_line.starts_with("Version 0.1.1 is ready"),
+                matches!(state, UpdateState::Offer(_))
+            );
+        }
+        // Where the folder can be written the line is not there, and an offer has its button.
+        let ok = updates_view(&runtime(true, offer(""), false));
+        assert_eq!(ok.cannot_apply, None);
+        assert!(ok.install);
+        // A build with no feed says "not set up", not this.
+        let mut off = runtime(false, UpdateState::Idle, false);
+        off.apply_here = false;
+        assert_eq!(updates_view(&off).cannot_apply, None);
     }
 
     #[test]

@@ -14,11 +14,21 @@
 //!   A test world never reads the blueprint's feed, so a test never reaches the real network (R9).
 //!   The real world has no override of any kind.
 //!
-//! **The swap at launch (`apply_at_launch`).** Before any window or profile, in the real world and
-//! an installed bundle only, `emblem_sys_mac::relaunch::apply_staged` checks a staged update again
-//! and exchanges it for the bundle; then the new app is opened with the old arguments and this
-//! process exits. A test world, a debug build or an unbundled binary never gets here. It never
-//! restarts a running session.
+//! **Where an update can never apply (`can_apply_here`).** Decided once, at launch: if the app's
+//! folder cannot be written by this user, updates may still be checked and offered, but nothing is
+//! downloaded (no auto-download), `update.install` is refused with a fixed sentence, Settings says
+//! so in one plain line and shows no Install button, and the refusal is logged once at launch.
+//!
+//! **The swap at launch (`apply_at_launch`, `launch_update`).** Before any window or profile, in the
+//! real world and an installed bundle only. First it takes the profile's store lock, the one
+//! `open_profile` takes (`emblem_store::Store::open`): if another Emblem holds it, nothing is done
+//! about updates (no swap, nothing marked) and `Launch::InUse` lets the caller bring the running one
+//! to the front. The running Emblem holds that lock for its whole life, so the stager (which runs
+//! inside that Emblem) cannot overlap a swap either. With the lock held, `relaunch::apply_staged`
+//! checks a staged update again and exchanges it for the bundle; the lock is **released before**
+//! the new app is opened with the old arguments (`open -n`, or the new executable directly if `open`
+//! fails), because the new Emblem takes it first thing; then this process exits. A test world, a
+//! debug build or an unbundled binary never gets here. It never restarts a running session.
 //!
 //! **The network jobs (`Runtime`).** Both run on `emblem-net`'s pool (no thread of our own, none
 //! kept between checks): the feed check fetches `appcast.json` and its signature (at most 64 KiB and
@@ -30,6 +40,7 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use emblem_domain::update::{
     ConfigError, MAX_ARCHIVE_BYTES, MAX_FEED_BYTES, MAX_SIG_BYTES, Offer, OsVersion, Running,
@@ -58,6 +69,10 @@ pub struct Setup {
     /// Why updates are off although a feed and a key were given: they cannot be used. Logged at
     /// launch; never guessed at.
     pub problem: Option<ConfigError>,
+    /// An update could be swapped in here: the folder the app is in can be written. `false` for a
+    /// standard account in `/Applications` and a translocated copy: a check may still show that a
+    /// newer version exists, but nothing is downloaded (`UpdateRuntime::apply_here`).
+    pub apply_here: bool,
 }
 
 /// What the bundle the app runs from says of itself: its version and its build number.
@@ -67,41 +82,65 @@ pub fn bundle_facts(bundle: &Path) -> Option<(String, u32)> {
     Some((info.short_version, build_of(&info.bundle_version)?))
 }
 
-/// Decides what is on. `feed` and `key` are the blueprint's constants (a test passes its own);
-/// `bundle` is what the installed app's `Info.plist` says (`None`: not an installed bundle);
-/// `injected` is a test world's own feed (debug builds only: `world_args` refuses it elsewhere);
-/// `os` is the running macOS; `fallback_version` the crate's version for an app with no bundle.
-pub fn plan(
-    world: &World,
-    feed: &str,
-    key: &str,
-    bundle: Option<(String, u32)>,
-    injected: Option<&UpdateInjection>,
-    os: OsVersion,
-    fallback_version: &str,
-) -> Setup {
+/// What `plan` decides from.
+#[derive(Debug, Clone)]
+pub struct Inputs<'a> {
+    pub world: &'a World,
+    /// The blueprint's feed address and key (a test passes its own).
+    pub feed: &'a str,
+    pub key: &'a str,
+    /// What the installed app's `Info.plist` says (`None`: not an installed bundle).
+    pub bundle: Option<(String, u32)>,
+    /// A test world's own feed (debug builds only: `world_args` refuses it elsewhere).
+    pub injected: Option<&'a UpdateInjection>,
+    /// The running macOS.
+    pub os: OsVersion,
+    /// The crate's version, for an app with no bundle.
+    pub fallback_version: &'a str,
+    /// Can the folder the app is in take an update (`relaunch::can_replace`)? Decided at launch,
+    /// from the system, by the caller.
+    pub can_apply: bool,
+}
+
+/// Is `feed` plain `http` on a loopback host (a test's `TcpListener`)? Only such a feed uses the
+/// debug-only loopback seam; an `https` one is an ordinary feed.
+fn is_loopback_http(feed: &str) -> bool {
+    SiteUrl::parse(feed).is_ok_and(|url| {
+        url.scheme() == "http"
+            && url
+                .host_str()
+                .is_some_and(|h| matches!(h, "127.0.0.1" | "localhost" | "[::1]" | "::1"))
+    })
+}
+
+/// Decides what is on (see the module docs).
+pub fn plan(i: &Inputs<'_>) -> Setup {
+    let os = i.os;
     let off = |running: Running| Setup {
         running,
         config: None,
         problem: None,
+        apply_here: i.can_apply,
     };
     let made = |running: Running, config: Result<Option<UpdateConfig>, ConfigError>| match config {
         Ok(config) => Setup {
             running,
             config,
             problem: None,
+            apply_here: i.can_apply,
         },
         Err(problem) => Setup {
             running,
             config: None,
             problem: Some(problem),
+            apply_here: i.can_apply,
         },
     };
-    if world.is_test() {
+    if i.world.is_test() {
         // A test world has no feed but the one it was given, and it runs as the build it says.
-        let Some(injection) = injected else {
+        let Some(injection) = i.injected else {
             return off(Running {
-                version: fallback_version.to_owned(),
+                version: i.fallback_version.to_owned(),
                 build: 0,
                 os,
             });
@@ -111,20 +150,22 @@ pub fn plan(
             build: injection.build,
             os,
         };
-        let config = UpdateConfig::new(&injection.feed, &injection.key, cfg!(debug_assertions));
+        // The loopback seam only for an http feed on loopback, and only in a debug build.
+        let loopback = cfg!(debug_assertions) && is_loopback_http(&injection.feed);
+        let config = UpdateConfig::new(&injection.feed, &injection.key, loopback);
         return made(running, config);
     }
     // The real world: the bundle's own version and build, and the blueprint's feed and key.
-    let Some((version, build)) = bundle else {
+    let Some((version, build)) = i.bundle.clone() else {
         return off(Running {
-            version: fallback_version.to_owned(),
+            version: i.fallback_version.to_owned(),
             build: 0,
             os,
         });
     };
     made(
         Running { version, build, os },
-        UpdateConfig::new(feed, key, false),
+        UpdateConfig::new(i.feed, i.key, false),
     )
 }
 
@@ -142,34 +183,76 @@ pub fn swappable_bundle(world: &World, exe: Option<&Path>) -> Option<PathBuf> {
     relaunch::bundle_path(exe)
 }
 
+/// Can an update ever be swapped in where this app runs? For the real world and an installed bundle:
+/// is the folder the bundle is in writable (`relaunch::can_replace`)? Everything else (a test world,
+/// an unbundled binary) has no swap to decide for, and says yes.
+pub fn can_apply_here(world: &World, exe: Option<&Path>) -> bool {
+    swappable_bundle(world, exe).is_none_or(|bundle| relaunch::can_replace(&bundle))
+}
+
 /// What a launch did about a staged update, for the caller to log and act on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Launch {
     /// Nothing to do: the app starts.
     Start,
+    /// A staged update exists but another Emblem has the profile's lock (it is running): nothing was
+    /// done about updates (no swap, nothing marked), and the app starts as it always did, which
+    /// brings the running one to the front.
+    InUse,
     /// A build was refused (and marked tried): the app starts as it is.
     Refused { build: u32, why: UpdateFailure },
-    /// The new bundle is in place: open it (`target`) and exit.
-    Installed { build: u32, target: PathBuf },
+    /// The new bundle is in place and the lock released; `opened` says whether the new app was
+    /// started (the caller exits either way).
+    Installed {
+        build: u32,
+        target: PathBuf,
+        opened: bool,
+    },
 }
 
-/// The swap at launch (see the module docs): only in the real world, from an installed bundle, with
-/// the blueprint's feed and key filled in. `args` are the arguments to give the new app.
+/// The swap at launch with the blueprint's feed and key (`FEED_URL`, `UPDATE_KEY`): see
+/// `launch_update`. `args` are the arguments to give the new app. With no feed or no key, or ones
+/// that cannot be used, nothing is swapped in and nothing is read (R6).
 pub fn apply_at_launch(
     world: &World,
     exe: Option<&Path>,
     home: &Path,
     feed: &str,
     key: &str,
+    args: &[OsString],
+) -> Launch {
+    let Ok(Some(config)) = UpdateConfig::new(feed, key, false) else {
+        return Launch::Start;
+    };
+    launch_update(world, exe, home, &config, &RealOps, &|target| {
+        relaunch_into(target, args)
+    })
+}
+
+/// The swap at launch (see the module docs): only in the real world, from an installed bundle, and
+/// only when a build is staged. **Under the profile's lock**, the very one `open_profile` takes
+/// (redb's file lock): a running Emblem holds it for its whole life, and so a swap can never happen
+/// under a live session, and a stage that session is writing is never marked or removed by a second
+/// process. When the lock is held `Launch::InUse` is returned and nothing at all is done about
+/// updates. The lock is **released before** the new app is opened (`open`): a new process that found
+/// it held would only bring this exiting one to the front and start nothing.
+pub fn launch_update(
+    world: &World,
+    exe: Option<&Path>,
+    home: &Path,
+    config: &UpdateConfig,
+    ops: &dyn relaunch::Ops,
+    open: &dyn Fn(&Path) -> std::io::Result<()>,
 ) -> Launch {
     let Some(target) = swappable_bundle(world, exe) else {
         return Launch::Start;
     };
-    // No feed or no key, or ones that cannot be used: nothing is ever swapped in, and nothing is
-    // read (R6).
-    let Ok(Some(config)) = UpdateConfig::new(feed, key, false) else {
+    let profile = emblem_store::profile_dir(home, world);
+    let updates = staged::updates_dir(&profile);
+    // Most launches have nothing staged: they look at one folder listing and go on.
+    if !relaunch::has_staged(&updates) {
         return Launch::Start;
-    };
+    }
     let Some((version, build)) = bundle_facts(&target) else {
         return Launch::Start;
     };
@@ -179,17 +262,33 @@ pub fn apply_at_launch(
         patch: 0,
     });
     let running = Running { version, build, os };
-    let updates = staged::updates_dir(&emblem_store::profile_dir(home, world));
     let install = Install {
         target: &target,
         updates: &updates,
         trust: config.trust(),
         running: &running,
     };
-    match relaunch::apply_staged(&install, &RealOps) {
+    // The profile's lock, the one `open_profile` takes. Held: another Emblem is running, so nothing
+    // at all is done about updates. A profile that cannot be opened is none of the updater's business.
+    let lock = match emblem_store::Store::open(&profile) {
+        Ok(store) => store,
+        Err(emblem_store::StoreError::Locked) => return Launch::InUse,
+        Err(_) => return Launch::Start,
+    };
+    let applied = relaunch::apply_staged(&install, ops);
+    // Released before anything is opened, and before the app goes on to take it itself.
+    drop(lock);
+    match applied {
         Applied::Nothing => Launch::Start,
         Applied::Refused { build, why } => Launch::Refused { build, why },
-        Applied::Installed { build } => Launch::Installed { build, target },
+        Applied::Installed { build } => {
+            let opened = open(&target).is_ok();
+            Launch::Installed {
+                build,
+                target,
+                opened,
+            }
+        }
     }
 }
 
@@ -298,6 +397,14 @@ impl Drop for StagingClaim<'_> {
     }
 }
 
+/// How long a stage may run in all (the signature, the download, then the checks): past it the job
+/// stops after the download, reports a timeout and leaves nothing. It covers the download's own limit
+/// (`emblem_net::FILE_TIMEOUT`, 10 minutes) with room to spare, and the engine waits clearly longer
+/// (`INSTALL_TIMEOUT_MS`, 20 minutes), so the engine never reports a failure for a stage that then
+/// finishes: what is left to run after the download (verify, a dry-run unpack, `codesign`) is bounded
+/// by the disk, and the engine's margin is for that.
+pub const STAGE_BUDGET: Duration = Duration::from_secs(15 * 60);
+
 /// Downloads, verifies and stages `offer`: `Effect::UpdateStage`. The archive is streamed to
 /// `Updates/<build>/Emblem.zip` (never held whole), its SHA-256 compared with the signed feed's as
 /// it lands, then `Staging::finish` verifies it again with its signature and unpacks it once as a
@@ -308,6 +415,18 @@ pub fn stage(
     offer: &Offer,
     auto: bool,
 ) -> Result<u32, UpdateFailure> {
+    stage_within(fetcher, rt, offer, auto, STAGE_BUDGET)
+}
+
+/// `stage` with `budget` for the whole job (see `STAGE_BUDGET`).
+pub fn stage_within(
+    fetcher: &Fetcher<'_>,
+    rt: &Runtime,
+    offer: &Offer,
+    auto: bool,
+    budget: Duration,
+) -> Result<u32, UpdateFailure> {
+    let deadline = Instant::now() + budget;
     let _claim = StagingClaim::take(&rt.staging).ok_or(UpdateFailure::Busy)?;
     let sig_url = offer.signature_url().ok_or(UpdateFailure::Malformed)?;
     let replace = if auto {
@@ -339,6 +458,10 @@ pub fn stage(
             return Err(failure_of(&e));
         }
     };
+    if Instant::now() > deadline {
+        staging.discard();
+        return Err(UpdateFailure::Timeout);
+    }
     // A fast refusal, from the hash taken as the bytes arrived (the verification below reads the
     // file again and checks it and the signature).
     if to_hex(&received.sha256) != offer.sha256 {
@@ -421,23 +544,60 @@ mod tests {
         }
     }
 
+    /// `plan` for a test, with the macOS and the writable folder given, and the rest named.
+    fn plan_for(
+        world: &World,
+        feed: &str,
+        key: &str,
+        bundle: Option<(String, u32)>,
+        injected: Option<&UpdateInjection>,
+    ) -> Setup {
+        plan(&Inputs {
+            world,
+            feed,
+            key,
+            bundle,
+            injected,
+            os: os(),
+            fallback_version: "0.1.0",
+            can_apply: true,
+        })
+    }
+
+    /// Updates are off when there is no feed or no key: the off path is tested with its own empty
+    /// strings, never the blueprint's (which the owner fills).
     #[test]
-    fn this_build_ships_with_updates_off() {
-        // The blueprint's constants are empty, so even an installed bundle in the real world has
-        // no config: nothing runs until the owner fills them (R6).
-        let setup = plan(
-            &real(),
-            emblem_blueprint::FEED_URL,
-            emblem_blueprint::UPDATE_KEY,
-            Some(("0.1.0".to_owned(), 1_000)),
-            None,
-            os(),
-            "0.1.0",
-        );
+    fn empty_constants_mean_updates_are_off() {
+        let setup = plan_for(&real(), "", "", Some(("0.1.0".to_owned(), 1_000)), None);
         assert_eq!(setup.config, None);
         assert_eq!(setup.problem, None);
         assert_eq!(setup.running.build, 1_000);
         assert_eq!(setup.running.version, "0.1.0");
+    }
+
+    /// The guard on what the owner fills in (the reviewer's I6): the blueprint's two constants are
+    /// either both empty (updates off: this build) or both usable, never half-done and never a typo.
+    /// A filled but unusable constant (a mistyped key, `http://`, a query string, only one of the two)
+    /// would ship a build that can never update itself: every copy would need a reinstall by hand.
+    /// Run this (`cargo test -p emblem`) after filling them, before building the release.
+    #[test]
+    fn the_blueprints_constants_are_both_empty_or_both_usable() {
+        let (feed, key) = (emblem_blueprint::FEED_URL, emblem_blueprint::UPDATE_KEY);
+        let made = UpdateConfig::new(feed, key, false);
+        if feed.trim().is_empty() && key.trim().is_empty() {
+            assert_eq!(made, Ok(None), "both empty is updates off");
+            return;
+        }
+        assert!(
+            !feed.trim().is_empty() && !key.trim().is_empty(),
+            "FEED_URL and UPDATE_KEY are filled together or not at all"
+        );
+        let config = made
+            .unwrap_or_else(|e| panic!("the blueprint's feed and key are not usable: {e}"))
+            .expect("both are filled, so there is a config");
+        assert_eq!(config.feed().scheme(), "https", "the feed must be https");
+        assert!(config.signature_url().is_some());
+        assert!(!config.loopback_http());
     }
 
     #[test]
@@ -445,36 +605,66 @@ mod tests {
         let key = key();
         let bundle = Some(("0.1.0".to_owned(), 1_000));
         // Both filled, installed: on.
-        let on = plan(&real(), FEED, &key, bundle.clone(), None, os(), "0.1.0");
+        let on = plan_for(&real(), FEED, &key, bundle.clone(), None);
         assert_eq!(on.config.as_ref().map(|c| c.feed().as_str()), Some(FEED));
         // Either empty: off.
         for (feed, key) in [("", key.as_str()), (FEED, ""), ("", "")] {
-            let off = plan(&real(), feed, key, bundle.clone(), None, os(), "0.1.0");
+            let off = plan_for(&real(), feed, key, bundle.clone(), None);
             assert_eq!(off.config, None, "{feed:?} {key:?}");
         }
         // Not a bundle: off, with build 0 (a development build has no build number).
-        let dev = plan(&real(), FEED, &key, None, None, os(), "0.1.0");
+        let dev = plan_for(&real(), FEED, &key, None, None);
         assert_eq!(dev.config, None);
         assert_eq!(dev.running.build, 0);
         // A feed or key that cannot be used is an error to log, never a guess.
-        let bad_feed = plan(
-            &real(),
-            "http://x.test/a",
-            &key,
-            bundle.clone(),
-            None,
-            os(),
-            "1",
-        );
+        let bad_feed = plan_for(&real(), "http://x.test/a", &key, bundle.clone(), None);
         assert_eq!(
             (bad_feed.config, bad_feed.problem),
             (None, Some(ConfigError::BadFeed))
         );
-        let bad_key = plan(&real(), FEED, "not a key", bundle, None, os(), "1");
+        let bad_key = plan_for(&real(), FEED, "not a key", bundle, None);
         assert_eq!(
             (bad_key.config, bad_key.problem),
             (None, Some(ConfigError::BadKey))
         );
+    }
+
+    /// The reviewer's I2: where the app's folder cannot be written an update could never be swapped in,
+    /// so the plan keeps the config (a check may still show that a newer version exists) and says it
+    /// cannot apply here; the engine then refuses Install and never downloads.
+    #[test]
+    fn an_app_in_a_folder_it_cannot_write_cannot_apply_an_update() {
+        let key = key();
+        let bundle = Some(("0.1.0".to_owned(), 1_000));
+        let ask = |can_apply| {
+            plan(&Inputs {
+                world: &real(),
+                feed: FEED,
+                key: &key,
+                bundle: bundle.clone(),
+                injected: None,
+                os: os(),
+                fallback_version: "0.1.0",
+                can_apply,
+            })
+        };
+        let writable = ask(true);
+        assert!(writable.config.is_some() && writable.apply_here);
+        let locked = ask(false);
+        assert!(locked.config.is_some(), "a check may still happen");
+        assert!(!locked.apply_here);
+        // And with updates off it says the same (it changes nothing there).
+        let off = plan(&Inputs {
+            world: &real(),
+            feed: "",
+            key: "",
+            bundle,
+            injected: None,
+            os: os(),
+            fallback_version: "0.1.0",
+            can_apply: false,
+        });
+        assert!(off.config.is_none() && !off.apply_here);
     }
 
     #[test]
@@ -482,19 +672,11 @@ mod tests {
         let key = key();
         let bundle = Some(("0.1.0".to_owned(), 1_000));
         // R9: a test world with the real feed and key filled in still has none.
-        let setup = plan(
-            &named("t1"),
-            FEED,
-            &key,
-            bundle.clone(),
-            None,
-            os(),
-            "0.1.0",
-        );
+        let setup = plan_for(&named("t1"), FEED, &key, bundle.clone(), None);
         assert_eq!(setup.config, None);
         // Its own, injected: loopback http is allowed for it in a debug build only.
         let injected = injection("http://127.0.0.1:8123/appcast.json", &key);
-        let setup = plan(&named("t1"), "", "", bundle, Some(&injected), os(), "0.1.0");
+        let setup = plan_for(&named("t1"), "", "", bundle, Some(&injected));
         if cfg!(debug_assertions) {
             let config = setup.config.unwrap();
             assert!(config.loopback_http());
@@ -508,20 +690,47 @@ mod tests {
             );
         }
         // The same injection in the real world is ignored: the real world has no override.
-        let ignored = plan(
+        let ignored = plan_for(
             &real(),
             FEED,
             &key,
             Some(("0.1.0".to_owned(), 1_000)),
             Some(&injected),
-            os(),
-            "0.1.0",
         );
         assert_eq!(
             ignored.config.map(|c| c.feed().as_str().to_owned()),
             Some(FEED.to_owned())
         );
         assert_eq!(ignored.running.build, 1_000);
+    }
+
+    /// The reviewer's minor 8: the loopback seam is for an `http` feed on loopback only. An injected
+    /// `https` feed is an ordinary one: no seam, and the purpose is the real https-only `Update`.
+    #[test]
+    fn an_injected_https_feed_does_not_open_the_loopback_seam() {
+        let key = key();
+        for (feed, seam) in [
+            ("http://127.0.0.1:8123/appcast.json", true),
+            ("http://localhost:8123/appcast.json", true),
+            ("https://updates.emblem.test/appcast.json", false),
+            ("https://127.0.0.1:8123/appcast.json", false),
+        ] {
+            let injected = injection(feed, &key);
+            let setup = plan_for(&named("t1"), "", "", None, Some(&injected));
+            let Some(config) = setup.config else {
+                // A release build has no seam: the http ones are refused, the https ones are fine.
+                assert!(!cfg!(debug_assertions) && seam, "{feed}");
+                continue;
+            };
+            assert_eq!(
+                config.loopback_http(),
+                seam && cfg!(debug_assertions),
+                "{feed}"
+            );
+            let rt = Runtime::new(config, setup.running, PathBuf::from("/nonexistent"));
+            let uses_seam = !matches!(rt.purpose(), Purpose::Update { .. });
+            assert_eq!(uses_seam, seam && cfg!(debug_assertions), "{feed}");
+        }
     }
 
     /// The swap runs only in the real world from an installed bundle: never in a test world, never
@@ -555,18 +764,44 @@ mod tests {
     }
 
     #[test]
+    fn whether_an_update_can_apply_is_decided_by_the_apps_folder() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let apps = dir.path().join("Applications");
+        let exe = apps.join("Emblem.app/Contents/MacOS/emblem");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        assert!(can_apply_here(&real(), Some(&exe)));
+        std::fs::set_permissions(&apps, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let locked = can_apply_here(&real(), Some(&exe));
+        // A test world and an unbundled binary have no swap to decide for.
+        let test_world = can_apply_here(&named("t1"), Some(&exe));
+        let unbundled = can_apply_here(&real(), Some(Path::new("/x/target/debug/emblem")));
+        std::fs::set_permissions(&apps, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            !locked,
+            "a folder the person cannot write cannot take an update"
+        );
+        assert!(test_world && unbundled);
+    }
+
+    #[test]
     fn a_launch_with_no_feed_or_in_a_test_world_does_nothing_at_all() {
         let home = tempfile::tempdir().unwrap();
         let exe = Path::new("/Applications/Emblem.app/Contents/MacOS/emblem");
         let key = key();
         // A test world.
         assert_eq!(
-            apply_at_launch(&named("t1"), Some(exe), home.path(), FEED, &key),
+            apply_at_launch(&named("t1"), Some(exe), home.path(), FEED, &key, &[]),
             Launch::Start
         );
-        // The real world with the constants empty (this build): never swaps, never even looks.
+        // The real world with no feed or no key (this build ships both empty): never swaps, never
+        // even looks.
         assert_eq!(
-            apply_at_launch(&real(), Some(exe), home.path(), "", ""),
+            apply_at_launch(&real(), Some(exe), home.path(), "", "", &[]),
+            Launch::Start
+        );
+        assert_eq!(
+            apply_at_launch(&real(), Some(exe), home.path(), FEED, "", &[]),
             Launch::Start
         );
         // Nothing was created under the home folder.
@@ -589,6 +824,23 @@ mod tests {
         .unwrap();
         assert_eq!(bundle_facts(&app), Some(("0.1.0".to_owned(), 1_000)));
         assert_eq!(bundle_facts(&dir.path().join("Missing.app")), None);
+    }
+
+    /// The engine's wait for an install must outlast anything the job can still be doing, or the
+    /// engine reports "Couldn't download" and the job then stages the update after all (the next
+    /// launch would install what the person was told had failed): the job's own budget is under the
+    /// download's limit plus a margin, and the engine's timer is a clear margin over the job's.
+    #[test]
+    fn the_engine_waits_longer_than_the_job_can_run() {
+        let engine = Duration::from_millis(emblem_engine::cmds::INSTALL_TIMEOUT_MS);
+        assert!(
+            STAGE_BUDGET > emblem_net::FILE_TIMEOUT,
+            "the budget must cover the download"
+        );
+        assert!(
+            engine >= STAGE_BUDGET + Duration::from_secs(5 * 60),
+            "the engine waits {engine:?} for a job that may run {STAGE_BUDGET:?}"
+        );
     }
 
     #[test]

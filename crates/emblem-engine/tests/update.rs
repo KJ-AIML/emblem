@@ -72,6 +72,20 @@ impl U {
         U::with(state, signer)
     }
 
+    /// Updates on, but the folder the app is in cannot be written (`apply_here` false): a standard
+    /// account in `/Applications`, a translocated copy.
+    fn unwritable(auto_update: bool) -> Res<U> {
+        let mut u = U::on(auto_update, false)?;
+        let mut state = u.engine.snapshot().clone();
+        state.update.apply_here = false;
+        u.engine = Engine::new(
+            Registry::build(cmds::all())?,
+            state,
+            Arc::new(FakeClock::new(1_000)),
+        );
+        Ok(u)
+    }
+
     /// The build as it ships: no feed, no key.
     fn off() -> Res<U> {
         let state = BrowserState {
@@ -745,7 +759,7 @@ fn install_downloads_and_stages_and_a_second_click_is_refused() -> Res<()> {
         "{:?}",
         u.effects(before)
     );
-    assert_eq!(cmds::INSTALL_TIMEOUT_MS, 660_000);
+    assert_eq!(cmds::INSTALL_TIMEOUT_MS, 1_200_000);
     // A second click while it runs: refused, and nothing more is asked of the app.
     let err = u.exec("update.install", Call::ui()).unwrap_err();
     assert_eq!(err.message, "An update is already being fetched.");
@@ -970,6 +984,49 @@ fn auto_update_off_never_downloads_by_itself() -> Res<()> {
         "offer",
         "a failed background check changed the line"
     );
+    Ok(())
+}
+
+// ---- a copy that cannot update itself ----------------------------------------------------------
+
+/// The reviewer's I2: the folder the app is in is not writable, so an update could never be swapped
+/// in. A check may still show that a newer version exists, but Install is refused with the plain
+/// sentence, nothing is ever downloaded, and `auto_update` downloads nothing either (it used to fetch
+/// 15 MB at every launch, for ever, and Settings promised the install).
+#[test]
+fn a_copy_that_cannot_update_itself_sees_the_offer_but_downloads_nothing() -> Res<()> {
+    let sentence = emblem_domain::update::NOT_WRITABLE_SENTENCE;
+    assert_eq!(sentence, UpdateFailure::NotWritable.sentence());
+    for auto_update in [false, true] {
+        let mut u = U::unwritable(auto_update)?;
+        let r = u.pending("update.checkNow", Call::ui())?;
+        let feed = u.feed(1_001, |_| {})?;
+        u.answer_feed(r, feed)?;
+        // The offer is there to see (the person learns a newer version exists) ...
+        assert_eq!(word(&u), "offer", "auto_update {auto_update}");
+        assert!(
+            matches!(u.replied(r), Some(Ok(v)) if v["state"] == json!("offer") && v["canInstall"] == json!(false))
+        );
+        // ... but nothing is downloaded, even with the switch on.
+        assert!(
+            u.stages().is_empty(),
+            "auto_update {auto_update}: a download started"
+        );
+        // Install is refused, with the plain sentence, and asks nothing of the app.
+        let err = u.exec("update.install", Call::ui()).unwrap_err();
+        assert_eq!(err.code, ErrorCode::Unavailable);
+        assert_eq!(err.message, sentence);
+        assert!(u.stages().is_empty());
+        assert_eq!(word(&u), "offer");
+        assert!(!u.busy());
+    }
+    // The same copy where the folder can be written: Install works (the control).
+    let mut u = U::on(false, false)?;
+    let r = u.pending("update.checkNow", Call::ui())?;
+    let feed = u.feed(1_001, |_| {})?;
+    u.answer_feed(r, feed)?;
+    assert!(matches!(u.replied(r), Some(Ok(v)) if v["canInstall"] == json!(true)));
+    assert!(u.pending("update.install", Call::ui()).is_ok());
     Ok(())
 }
 

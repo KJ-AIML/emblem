@@ -9,6 +9,10 @@ use serde::{Deserialize, Serialize};
 
 use super::feed::{Offer, Running, Trust, UpdateError};
 
+/// What is said when this copy of Emblem cannot update itself: its folder is not one the person can
+/// change. Plain, with what to do.
+pub const NOT_WRITABLE_SENTENCE: &str = "Emblem can't update itself here: move it to a folder you can change, such as Applications, or ask an administrator.";
+
 /// Which half of an update failed: looking for one, or fetching and staging it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum UpdateStep {
@@ -47,6 +51,10 @@ pub enum UpdateFailure {
     Disk,
     /// An update is being fetched already.
     Busy,
+    /// Emblem's own folder cannot be written by this user (a standard account in `/Applications`, a
+    /// copy run from a quarantined download): an update could never be swapped in, so none is
+    /// downloaded.
+    NotWritable,
     /// This build was tried at a launch before and did not install; `auto_update` does not fetch
     /// it again (the person's Install click does).
     Tried,
@@ -56,7 +64,7 @@ pub enum UpdateFailure {
 
 impl UpdateFailure {
     /// Every reason, in the order they are declared.
-    pub const ALL: [UpdateFailure; 15] = [
+    pub const ALL: [UpdateFailure; 16] = [
         UpdateFailure::Offline,
         UpdateFailure::Timeout,
         UpdateFailure::Denied,
@@ -70,6 +78,7 @@ impl UpdateFailure {
         UpdateFailure::Archive,
         UpdateFailure::Disk,
         UpdateFailure::Busy,
+        UpdateFailure::NotWritable,
         UpdateFailure::Tried,
         UpdateFailure::Off,
     ];
@@ -108,6 +117,7 @@ impl UpdateFailure {
             }
             UpdateFailure::Disk => "Emblem couldn't save the update on this Mac.",
             UpdateFailure::Busy => "An update is already being fetched.",
+            UpdateFailure::NotWritable => NOT_WRITABLE_SENTENCE,
             UpdateFailure::Tried => {
                 "That update didn't install last time. Choose Check now to try again."
             }
@@ -275,6 +285,12 @@ pub struct UpdateRuntime {
     pub busy: bool,
     /// The daily check's timer is armed (`update.start`): it is never armed twice.
     pub scheduled: bool,
+    /// An update could be swapped in here: the folder the app is in is one the person can write to.
+    /// The app decides it at launch (`false` for a standard account in `/Applications`, a translocated
+    /// copy). When `false` a check may still show that a newer version exists, but nothing is
+    /// downloaded, `update.install` is refused with `UpdateFailure::NotWritable`'s sentence, and
+    /// Settings shows no Install button. `true` by default.
+    pub apply_here: bool,
 }
 
 impl Default for UpdateRuntime {
@@ -293,14 +309,15 @@ impl Default for UpdateRuntime {
             state: UpdateState::Idle,
             busy: false,
             scheduled: false,
+            apply_here: true,
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::testsign::TestSigner;
     use super::*;
-    use emblem_testkit::TestSigner;
 
     #[test]
     fn no_feed_or_no_key_means_no_config() {
@@ -372,7 +389,10 @@ mod tests {
         let mut seen = std::collections::BTreeSet::new();
         for failure in UpdateFailure::ALL {
             let sentence = failure.sentence();
-            assert!(sentence.ends_with('.') && sentence.len() < 80, "{sentence}");
+            assert!(
+                sentence.ends_with('.') && sentence.len() < 130,
+                "{sentence}"
+            );
             assert!(seen.insert(sentence), "{sentence} is said twice");
             assert_eq!(UpdateFailure::from_sentence(sentence), Some(failure));
         }

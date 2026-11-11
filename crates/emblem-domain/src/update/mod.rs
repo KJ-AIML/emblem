@@ -29,6 +29,8 @@ mod archive;
 mod bundle;
 mod feed;
 mod state;
+#[cfg(test)]
+mod testsign;
 
 pub use archive::{
     ArchiveRefusal, Limits, MAX_COMPONENT_BYTES, MAX_ENTRIES, MAX_ENTRY_BYTES, MAX_NAME_BYTES,
@@ -40,7 +42,10 @@ pub use feed::{
     MAX_VERSION_CHARS, Offer, OsVersion, Running, SignedFeed, Trust, UpdateError, build_of, check,
     to_hex, verify_archive,
 };
-pub use state::{ConfigError, UpdateConfig, UpdateFailure, UpdateRuntime, UpdateState, UpdateStep};
+pub use state::{
+    ConfigError, NOT_WRITABLE_SENTENCE, UpdateConfig, UpdateFailure, UpdateRuntime, UpdateState,
+    UpdateStep,
+};
 
 /// The name of the app folder at the top of the archive (what `ditto -c -k --keepParent` of
 /// `Emblem.app` writes) and of the bundle that is swapped in.

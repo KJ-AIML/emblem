@@ -31,7 +31,8 @@ minisign-verify.workspace = true
 test-seams = []
 
 [dev-dependencies]
-# `signing::TestSigner`: signs the updater's feeds with a throwaway key made in memory (R3). A
-# dev-dependency cycle is fine for cargo; only plain strings cross between the two copies of this
-# crate that the test binary links.
-emblem-testkit.workspace = true
+# `update::testsign::TestSigner`: signs the updater's feeds in the domain's own tests with a throwaway
+# key made in memory (R3). Direct, so the domain's test build does not pull in the store and the
+# engine (as a dev-dependency on `emblem-testkit` did); `emblem-testkit` has the same helper for the
+# crates above.
+minisign.workspace = true

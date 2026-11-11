@@ -59,9 +59,28 @@ impl TestSigner {
     }
 }
 
+/// The text of a minisign secret key FILE (what `minisign -G` writes for the key, comment line and
+/// all) of a fresh throwaway key made in memory, for one purpose: the positive control of the repo
+/// scan that must find such a file (R3). It is never written to disk or printed, it belongs to no
+/// signer, and the key it holds is used for nothing.
+pub fn secret_key_file_text_for_scan_control() -> Result<String, PError> {
+    let pair = KeyPair::generate_unencrypted_keypair()?;
+    Ok(pair.sk.to_box(None)?.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_scan_control_is_a_secret_key_file_with_a_comment_line_and_a_key_line() {
+        let text = secret_key_file_text_for_scan_control().unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "a comment line and one key line");
+        assert!(lines[0].starts_with("untrusted comment:") && lines[0].ends_with("secret key"));
+        // The key line of an unencrypted key (the repo scan looks for this prefix by data).
+        assert!(lines[1].starts_with("RWQAAEIy"), "{}", &lines[1][..8]);
+    }
 
     #[test]
     fn a_signer_makes_a_new_key_each_time_and_never_shows_its_secret() {

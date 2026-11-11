@@ -59,6 +59,9 @@ struct Entry {
     packed: u64,
     size: u64,
     offset: u64,
+    /// Where the next thing in the file starts: the next entry's local header, or the central
+    /// directory for the last. This entry's header, name, extra field and data must end by then.
+    next: u64,
     mode: Option<u32>,
 }
 
@@ -95,7 +98,11 @@ pub fn unpack_with(archive: &Path, into: &Path, limits: Limits) -> Result<PathBu
     if !meta.is_file() {
         return Err(ArchiveRefusal::Unsupported);
     }
-    unpack_from(&mut file, meta.len(), into, limits)
+    let app = unpack_from(&mut file, meta.len(), into, limits)?;
+    // The tree is ours and its bytes were verified: no quarantine mark may stay on it (see
+    // `quarantine`).
+    crate::quarantine::clear_tree(&app).map_err(io)?;
+    Ok(app)
 }
 
 /// `unpack` from any reader of `len` bytes.
@@ -232,20 +239,32 @@ fn read_entries<R: Read + Seek>(
         return Err(ArchiveRefusal::Corrupt);
     }
     // No two entries share a byte: in the order they sit in the file, each one's header and data
-    // end before the next one starts.
-    let mut by_offset: Vec<&Entry> = entries.iter().collect();
-    by_offset.sort_by_key(|e| e.offset);
-    for pair in by_offset.windows(2) {
-        if let [a, b] = pair {
-            let ends = a
-                .offset
-                .saturating_add(LOCAL_LEN)
-                .saturating_add(u64::try_from(a.name.len()).unwrap_or(u64::MAX))
-                .saturating_add(a.packed);
-            if ends > b.offset {
-                return Err(ArchiveRefusal::Corrupt);
-            }
+    // end before the next one starts. What can be known here is a lower bound (the name and the
+    // packed size); the local header's own extra field is added when it is read (`locate_data`
+    // checks the data against `next`).
+    let mut order: Vec<usize> = (0..entries.len()).collect();
+    order.sort_by_key(|i| entries.get(*i).map_or(u64::MAX, |e| e.offset));
+    let starts: Vec<u64> = order
+        .iter()
+        .map(|i| entries.get(*i).map_or(u64::MAX, |e| e.offset))
+        .collect();
+    for (k, i) in order.iter().enumerate() {
+        let next = starts
+            .get(k.saturating_add(1))
+            .copied()
+            .unwrap_or(cd_offset);
+        let Some(entry) = entries.get_mut(*i) else {
+            return Err(ArchiveRefusal::Corrupt);
+        };
+        let ends = entry
+            .offset
+            .saturating_add(LOCAL_LEN)
+            .saturating_add(u64::try_from(entry.name.len()).unwrap_or(u64::MAX))
+            .saturating_add(entry.packed);
+        if ends > next {
+            return Err(ArchiveRefusal::Corrupt);
         }
+        entry.next = next;
     }
     let totals = Totals::new(*limits);
     for entry in &entries {
@@ -306,8 +325,14 @@ fn parse_entry(central: &[u8], pos: usize) -> Result<(Entry, usize), ArchiveRefu
     if method == 0 && size != packed {
         return Err(corrupt);
     }
-    // The zip's unix mode (the high half of the external attributes) when it was made on unix.
+    // The zip's unix mode (the high half of the external attributes) when it was made on unix. For
+    // any other host the high half is not defined, but a file type in it that is not a regular file
+    // or a folder (a link written by a tool that says "OS X", say) refuses the archive all the same.
     let unix = made_by >> 8 == 3;
+    let high = external >> 16;
+    if !unix && !matches!(high & 0o170_000, 0 | 0o100_000 | 0o040_000) {
+        return Err(ArchiveRefusal::NotAFileOrDirectory);
+    }
     Ok((
         Entry {
             name: name.to_owned(),
@@ -316,7 +341,8 @@ fn parse_entry(central: &[u8], pos: usize) -> Result<(Entry, usize), ArchiveRefu
             packed: u64::from(packed),
             size: u64::from(size),
             offset: u64::from(offset),
-            mode: unix.then_some(external >> 16),
+            next: 0,
+            mode: unix.then_some(high),
         },
         next,
     ))
@@ -363,7 +389,9 @@ fn locate_data<R: Read + Seek>(
         .saturating_add(LOCAL_LEN)
         .saturating_add(u64::try_from(name_len).map_err(|_| corrupt)?)
         .saturating_add(extra_len);
-    if start.saturating_add(entry.packed) > central {
+    // The data, with this header's own extra field counted, ends before the next entry begins (and
+    // so before the central directory).
+    if start.saturating_add(entry.packed) > entry.next.min(central) {
         return Err(corrupt);
     }
     Ok(start)
@@ -1113,6 +1141,141 @@ mod tests {
         let old = u32::from_le_bytes(bytes[offset_at..offset_at + 4].try_into().unwrap());
         bytes[offset_at..offset_at + 4].copy_from_slice(&(old - 100).to_le_bytes());
         assert!(run(&bytes).is_err());
+    }
+
+    /// The position of the first header with signature `sig` whose name is `name` (a local header's
+    /// name starts 30 bytes after it, a central entry's 46).
+    fn header_of(zip: &[u8], sig: u32, name_at: usize, name: &[u8]) -> usize {
+        zip.windows(4)
+            .enumerate()
+            .filter(|(_, w)| *w == sig.to_le_bytes())
+            .map(|(i, _)| i)
+            .find(|i| zip.get(i + name_at..i + name_at + name.len()) == Some(name))
+            .unwrap()
+    }
+
+    /// The reviewer's overlap case: entry A's local *extra field* is made as long as A's data, so A's
+    /// data starts where B's local header does (A's bytes are B's header). The central directory's
+    /// numbers all look fine; only reading A's local header shows it. Nothing is written for it.
+    #[test]
+    fn an_entry_whose_local_extra_field_runs_into_the_next_entry_is_refused() {
+        let n = 16_usize;
+        let mut specs = bundle_specs(
+            &plist("app.emblem.Emblem", "0.1.1", "0.1.1", "emblem"),
+            "emblem",
+        );
+        specs.push(Spec::file("Emblem.app/a", &[b'F'; 16], 0o644).stored());
+        specs.push(Spec::file("Emblem.app/b", &[b'b'; 24], 0o644).stored());
+        let mut z = zip(&specs);
+        let name = b"Emblem.app/a";
+        let at = header_of(&z, 0x0403_4b50, 30, name);
+        let b_at = at + 30 + name.len() + n;
+        let stolen = z[b_at..b_at + n].to_vec();
+        let mut crc = flate2::Crc::new();
+        crc.update(&stolen);
+        let crc = crc.sum();
+        // A's local extra length is n, and its crc is that of the bytes it now covers, in both
+        // headers.
+        z[at + 28..at + 30].copy_from_slice(&u16::try_from(n).unwrap().to_le_bytes());
+        z[at + 14..at + 18].copy_from_slice(&crc.to_le_bytes());
+        let central = header_of(&z, 0x0201_4b50, 46, name);
+        z[central + 16..central + 20].copy_from_slice(&crc.to_le_bytes());
+        assert_eq!(run(&z), Err(ArchiveRefusal::Corrupt));
+        // The same archive with the extra field honest unpacks.
+        let honest = zip(&specs);
+        assert!(run(&honest).is_ok());
+    }
+
+    /// The reviewer's other case: a link entry whose "made by" host is not unix (19 is OS X): its
+    /// unix mode was not read, so it was written as a regular file. The file type in the high half of
+    /// the external attributes refuses it whatever the host.
+    #[test]
+    fn a_link_is_refused_whatever_host_made_the_zip() {
+        for made_by in [0x131e_u16, 0x0b1e, 0x001e, 0x031e] {
+            let mut specs = bundle_specs(
+                &plist("app.emblem.Emblem", "0.1.1", "0.1.1", "emblem"),
+                "emblem",
+            );
+            specs.push(
+                Spec::file("Emblem.app/Contents/Resources/link", b"/etc/passwd", 0o777)
+                    .mode(Some(0o120_777))
+                    .stored(),
+            );
+            let mut z = zip(&specs);
+            let central = header_of(&z, 0x0201_4b50, 46, b"Emblem.app/Contents/Resources/link");
+            z[central + 4..central + 6].copy_from_slice(&made_by.to_le_bytes());
+            assert_eq!(
+                run(&z),
+                Err(ArchiveRefusal::NotAFileOrDirectory),
+                "made by {made_by:#06x}"
+            );
+        }
+        // A DOS-made zip with a plain regular file type in the attributes is a regular file, and one
+        // with no type is too.
+        let mut specs = bundle_specs(
+            &plist("app.emblem.Emblem", "0.1.1", "0.1.1", "emblem"),
+            "emblem",
+        );
+        specs.push(Spec::file("Emblem.app/plain", b"x", 0o644));
+        let mut z = zip(&specs);
+        let central = header_of(&z, 0x0201_4b50, 46, b"Emblem.app/plain");
+        z[central + 4..central + 6].copy_from_slice(&0x0b1e_u16.to_le_bytes());
+        assert!(run(&z).is_ok());
+    }
+
+    /// Two names that are one name on a volume that normalises Unicode (`é` as one code point and as
+    /// `e` plus a combining accent): the second `create_new` meets the first and the archive is
+    /// refused, never merged or written over (the reviewer's `r_nfc_nfd_twins`).
+    #[test]
+    fn names_that_differ_only_by_unicode_normalisation_are_never_merged() {
+        let mut specs = bundle_specs(
+            &plist("app.emblem.Emblem", "0.1.1", "0.1.1", "emblem"),
+            "emblem",
+        );
+        specs.push(Spec::file(
+            "Emblem.app/Contents/Resources/\u{e9}.png",
+            b"one",
+            0o644,
+        ));
+        specs.push(Spec::file(
+            "Emblem.app/Contents/Resources/e\u{301}.png",
+            b"two",
+            0o644,
+        ));
+        let (got, dir) = run_with(&zip(&specs), Limits::PRODUCTION);
+        assert!(got.is_err(), "{got:?}");
+        // Whatever of the first was written is the first's.
+        let first = dir
+            .path()
+            .join("out/Emblem.app/Contents/Resources/\u{e9}.png");
+        if first.exists() {
+            assert_eq!(std::fs::read(first).unwrap(), b"one");
+        }
+    }
+
+    /// Three random byte flips in a good archive, a thousand times (the reviewer's `r_flip_fuzz`):
+    /// nothing panics and nothing is ever written outside the folder the call made.
+    #[test]
+    fn random_flips_never_panic_and_never_write_outside_the_folder() {
+        let good = zip(&bundle_specs(
+            &plist("app.emblem.Emblem", "0.1.1", "0.1.1", "emblem"),
+            "emblem",
+        ));
+        let len = u64::try_from(good.len()).unwrap();
+        let mut seed = 0x1234_5678_u64;
+        for _ in 0..1_000 {
+            let mut z = good.clone();
+            for _ in 0..3 {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                let at = usize::try_from(seed % len).unwrap();
+                z[at] ^= u8::try_from((seed >> 32) & 0xff).unwrap() | 1;
+            }
+            let (_got, dir) = run_with(&z, Limits::PRODUCTION);
+            let outside = std::fs::read_dir(dir.path()).unwrap().count();
+            assert!(outside <= 1, "something was written beside the folder");
+        }
     }
 
     #[test]

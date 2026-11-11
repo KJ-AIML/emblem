@@ -18,7 +18,7 @@
 //!   `Pending` with a 30 s timer on the same reply (`Wait::UpdateFeed`), answered with the state.
 //!   Refused while another check or a download is out.
 //! - **`update.install {}`, UI** (the Install button). Only when the state is an offer: the archive is
-//!   downloaded, verified and staged (`Effect::UpdateStage`), `Pending` with an 11 minute timer on the
+//!   downloaded, verified and staged (`Effect::UpdateStage`), `Pending` with a 20 minute timer on the
 //!   same reply (`Wait::UpdateStage`). A second click while it runs is refused.
 //! - **`update.finish {reply, silent, outcome}`, INTERNAL.** The engine runs it when the app answers
 //!   (`WebEvent::UpdateFeed`, `UpdateStaged`, `UpdateFailed`) or the timer ends the wait. It checks the
@@ -69,9 +69,11 @@ pub const FIRST_CHECK_MS: u64 = 60_000;
 pub const CHECK_INTERVAL_MS: u64 = 24 * 60 * 60 * 1_000;
 /// How long a check waits for the app (two small requests of 8 s each, and slack).
 pub const CHECK_TIMEOUT_MS: u64 = 30_000;
-/// How long an install waits for the app: the download's own limit is 10 minutes, then the
-/// verification and the dry run.
-pub const INSTALL_TIMEOUT_MS: u64 = 11 * 60 * 1_000;
+/// How long an install waits for the app. The app's stage job gives up after 15 minutes (its own
+/// budget, `updater::STAGE_BUDGET`, over the download's 10); the engine waits 20, a clear margin for
+/// what is left to run after the download (verify, a dry-run unpack, `codesign`), so the engine never
+/// reports a failure for a stage that then finishes.
+pub const INSTALL_TIMEOUT_MS: u64 = 20 * 60 * 1_000;
 
 /// What `update.checkNow` and `update.install` answer with, and `update.finish` (the engine hands the
 /// reply what `finish` answered): where the updater is now. `failure` is set when the step that
@@ -87,10 +89,14 @@ pub struct UpdateReport {
     pub build: Option<u32>,
     /// Set when the step failed: why.
     pub failure: Option<UpdateFailure>,
+    /// An update could be installed here (the app's folder can be written: `UpdateRuntime::apply_here`).
+    /// `false` means a check may show an offer but Install is refused and nothing is downloaded.
+    #[serde(rename = "canInstall")]
+    pub can_install: bool,
 }
 
 impl UpdateReport {
-    fn of(state: &UpdateState, failure: Option<UpdateFailure>) -> UpdateReport {
+    fn of(state: &UpdateState, failure: Option<UpdateFailure>, can_install: bool) -> UpdateReport {
         let (version, build) = match state {
             UpdateState::Offer(o) => (Some(o.version.clone()), Some(o.build)),
             UpdateState::Downloading { version, build }
@@ -102,6 +108,7 @@ impl UpdateReport {
             version,
             build,
             failure,
+            can_install,
         }
     }
 }
@@ -203,6 +210,11 @@ fn install(ctx: &mut Ctx<'_>) -> Result<Outcome<UpdateReport>, CmdError> {
     }
     if rt.busy {
         return Err(refused(UpdateFailure::Busy));
+    }
+    // An update could never be swapped in where the app's folder cannot be written: refuse before
+    // anything is downloaded.
+    if !rt.apply_here {
+        return Err(refused(UpdateFailure::NotWritable));
     }
     let UpdateState::Offer(offer) = &rt.state else {
         return Err(CmdError::new(ErrorCode::Unavailable, NO_UPDATE_MESSAGE));
@@ -325,10 +337,18 @@ impl Command for UpdateCheck {
                 busy,
                 scheduled: true,
             });
-            return Ok(Outcome::Ready(UpdateReport::of(&state, None)));
+            return Ok(Outcome::Ready(UpdateReport::of(
+                &state,
+                None,
+                ctx.state().update.apply_here,
+            )));
         }
         begin_check(ctx, &config, true, true)?;
-        Ok(Outcome::Ready(UpdateReport::of(&state, None)))
+        Ok(Outcome::Ready(UpdateReport::of(
+            &state,
+            None,
+            ctx.state().update.apply_here,
+        )))
     }
 }
 
@@ -550,7 +570,7 @@ impl Command for UpdateFinish {
                     return Err(stale());
                 }
                 let state = after_failure(&current, step, why, p.silent);
-                let report = UpdateReport::of(&state, Some(why));
+                let report = UpdateReport::of(&state, Some(why), ctx.state().update.apply_here);
                 ctx.emit(Event::UpdateChanged {
                     state,
                     busy: false,
@@ -574,7 +594,7 @@ impl Command for UpdateFinish {
                         step: UpdateStep::Download,
                         why,
                     };
-                    let report = UpdateReport::of(&state, Some(why));
+                    let report = UpdateReport::of(&state, Some(why), ctx.state().update.apply_here);
                     ctx.emit(Event::UpdateChanged {
                         state,
                         busy: false,
@@ -583,7 +603,7 @@ impl Command for UpdateFinish {
                     return Ok(Outcome::Ready(report));
                 }
                 let state = UpdateState::Staged { version, build };
-                let report = UpdateReport::of(&state, None);
+                let report = UpdateReport::of(&state, None, ctx.state().update.apply_here);
                 ctx.emit(Event::UpdateChanged {
                     state,
                     busy: false,
@@ -609,7 +629,8 @@ impl Command for UpdateFinish {
                     Err(e) => {
                         let why = UpdateFailure::from(e);
                         let state = after_failure(&current, UpdateStep::Check, why, p.silent);
-                        let report = UpdateReport::of(&state, Some(why));
+                        let report =
+                            UpdateReport::of(&state, Some(why), ctx.state().update.apply_here);
                         ctx.emit(Event::UpdateChanged {
                             state,
                             busy: false,
@@ -627,18 +648,19 @@ impl Command for UpdateFinish {
                 };
                 match next {
                     Checked::Offer(offer) if staged_build.is_none_or(|b| offer.build > b) => {
-                        if ctx.state().settings.flags.auto_update {
+                        if ctx.state().settings.flags.auto_update && ctx.state().update.apply_here {
                             // The person turned the switch on: stage it without a click, silently.
                             let state = UpdateState::Downloading {
                                 version: offer.version.clone(),
                                 build: offer.build,
                             };
-                            let report = UpdateReport::of(&state, None);
+                            let report =
+                                UpdateReport::of(&state, None, ctx.state().update.apply_here);
                             begin_stage(ctx, offer, true, true, scheduled);
                             return Ok(Outcome::Ready(report));
                         }
                         let state = UpdateState::Offer(offer);
-                        let report = UpdateReport::of(&state, None);
+                        let report = UpdateReport::of(&state, None, ctx.state().update.apply_here);
                         ctx.emit(Event::UpdateChanged {
                             state,
                             busy: false,
@@ -654,7 +676,7 @@ impl Command for UpdateFinish {
                             }
                             (_, None) => UpdateState::UpToDate,
                         };
-                        let report = UpdateReport::of(&state, None);
+                        let report = UpdateReport::of(&state, None, ctx.state().update.apply_here);
                         ctx.emit(Event::UpdateChanged {
                             state,
                             busy: false,

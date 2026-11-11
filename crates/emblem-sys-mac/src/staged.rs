@@ -7,8 +7,12 @@
 //! - `appcast.json` and `appcast.json.minisig`: the signed feed that offered it, exactly as it came;
 //! - `Emblem.zip` and `Emblem.zip.minisig`: the archive (streamed there by the network crate) and
 //!   its own signature;
-//! - `tried`, after the swap was attempted once: a build that has been tried is never tried again
-//!   (the next launch removes the folder), and a download with `auto_update` never replaces it.
+//! - `tried`, after the swap was attempted once. The next launch removes the folder (the payload),
+//!   but the build stays marked by a small empty file beside it, `Updates/<build>.tried` (the
+//!   tombstone, written with the marker): `auto_update` never fetches a build that has one, however
+//!   many launches pass, until a newer build is offered (the older tombstones are swept) or the
+//!   person's own Install click starts over (`Replace::Always` clears it). Only a click, or a newer
+//!   build, retries it.
 //!
 //! `Staging::finish` verifies the archive (SHA-256 against the signed feed, then its own signature,
 //! streamed), unpacks it once into `check/` as a dry run (the shape, the bundle id, the build and
@@ -173,23 +177,26 @@ fn remove_any(path: &Path) -> Result<(), StageError> {
 impl Staging {
     /// The folder for `build` under `updates` (made if need be, 0700): every other staged build is
     /// removed (only the newest is kept), and this build's own folder starts empty. A build that
-    /// was tried (`replace` is `Never`) is `Tombstoned` and left as it is.
+    /// was tried (`replace` is `Never`: its folder has `tried`, or `Updates/<build>.tried` exists,
+    /// which outlives the folder) is `Tombstoned` and nothing is removed. Staging a build clears the
+    /// tombstones of older ones, and `Replace::Always` (a click) clears this build's own.
     pub fn create(updates: &Path, build: u32, replace: Replace) -> Result<Staging, StageError> {
         ensure_private_dir(updates)?;
+        if replace == Replace::Never && is_tried(updates, build) {
+            return Err(StageError::Tombstoned);
+        }
         let wanted = build.to_string();
         for child in std::fs::read_dir(updates).map_err(|_| StageError::Disk)? {
             let child = child.map_err(|_| StageError::Disk)?;
             let name = child.file_name();
             let Some(name) = name.to_str() else { continue };
-            if !name.bytes().all(|b| b.is_ascii_digit()) {
-                continue;
-            }
-            if name == wanted {
-                if replace == Replace::Never && child.path().join(TRIED).exists() {
-                    return Err(StageError::Tombstoned);
-                }
+            if name.bytes().all(|b| b.is_ascii_digit()) {
                 remove_any(&child.path())?;
-            } else {
+            } else if let Some(n) = tombstone_build(name)
+                && n <= build
+            {
+                // An older build's tombstone is obsolete once a newer one is offered; this build's
+                // own only goes for a click (`Always`: `Never` returned above).
                 remove_any(&child.path())?;
             }
         }
@@ -355,10 +362,73 @@ pub fn verify_dir(
     })
 }
 
+/// The suffix of a tombstone's name.
+const TOMBSTONE_SUFFIX: &str = ".tried";
+
+/// The tombstone of `build`: `<updates>/<build>.tried`, a small empty file beside the build's
+/// folder that outlives it.
+pub fn tombstone_path(updates: &Path, build: u32) -> PathBuf {
+    updates.join(format!("{build}{TOMBSTONE_SUFFIX}"))
+}
+
+/// The build a tombstone's file name names (`1001.tried` is 1001); `None` for any other name.
+fn tombstone_build(name: &str) -> Option<u32> {
+    let digits = name.strip_suffix(TOMBSTONE_SUFFIX)?;
+    (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| digits.parse().ok())
+        .flatten()
+}
+
+/// Has `build` been tried (its folder has `tried`, or its tombstone exists)?
+pub fn is_tried(updates: &Path, build: u32) -> bool {
+    tombstone_path(updates, build).exists() || updates.join(build.to_string()).join(TRIED).exists()
+}
+
+/// Writes the tombstone of `build` (new; one that is there is as good).
+pub fn write_tombstone(updates: &Path, build: u32) -> Result<(), StageError> {
+    match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(tombstone_path(updates, build))
+    {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(_) => Err(StageError::Disk),
+    }
+}
+
+/// Removes the tombstones of every build up to and including `build` (what runs is that new, or
+/// newer: they can never be offered again). A tombstone that is a link is removed, not followed.
+pub fn forget_tombstones_up_to(updates: &Path, build: u32) {
+    let Ok(children) = std::fs::read_dir(updates) else {
+        return;
+    };
+    for child in children.flatten() {
+        let name = child.file_name();
+        if name
+            .to_str()
+            .and_then(tombstone_build)
+            .is_some_and(|n| n <= build)
+        {
+            let _gone = std::fs::remove_file(child.path());
+        }
+    }
+}
+
 /// Marks `dir` as tried (`tried`, new): `Err` if it was already (or cannot be written), and then
-/// the swap must not go on.
+/// the swap must not go on. Also writes the build's tombstone beside the folder, so the mark
+/// outlives the payload (see the module docs).
 pub fn mark_tried(dir: &Path) -> Result<(), StageError> {
-    write_new(&dir.join(TRIED), b"tried\n")
+    write_new(&dir.join(TRIED), b"tried\n")?;
+    let build = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.parse::<u32>().ok());
+    if let (Some(updates), Some(build)) = (dir.parent(), build) {
+        write_tombstone(updates, build)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -578,6 +648,40 @@ mod tests {
     }
 
     #[test]
+    fn a_tombstone_outlives_the_payload_and_is_cleared_by_a_newer_build_or_a_click() {
+        let (_keep, updates) = updates();
+        let dir = Release::good().stage(&updates);
+        mark_tried(&dir).unwrap();
+        // The tombstone is a small file beside the build's folder.
+        assert!(tombstone_path(&updates, 1_001).is_file());
+        // The payload goes (the next launch cleans it) and the tombstone stays.
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(matches!(
+            Staging::create(&updates, 1_001, Replace::Never),
+            Err(StageError::Tombstoned)
+        ));
+        // Nothing was removed on the way to refusing.
+        assert!(tombstone_path(&updates, 1_001).is_file());
+        // A newer build: the old tombstone is swept.
+        Staging::create(&updates, 1_002, Replace::Never)
+            .unwrap()
+            .discard();
+        assert!(!tombstone_path(&updates, 1_001).exists());
+        // A click removes this build's tombstone and starts over.
+        write_tombstone(&updates, 1_003).unwrap();
+        assert!(Staging::create(&updates, 1_003, Replace::Never).is_err());
+        Staging::create(&updates, 1_003, Replace::Always)
+            .unwrap()
+            .discard();
+        assert!(!tombstone_path(&updates, 1_003).exists());
+        // Writing one twice is fine, and a tombstone that is a link is not followed when cleared.
+        write_tombstone(&updates, 1_004).unwrap();
+        write_tombstone(&updates, 1_004).unwrap();
+        forget_tombstones_up_to(&updates, 1_004);
+        assert!(!tombstone_path(&updates, 1_004).exists());
+    }
+
+    #[test]
     fn a_staging_path_that_is_a_link_or_not_ours_or_open_is_refused() {
         let base = tempfile::tempdir().unwrap();
         // A link where `Updates` should be.
@@ -672,6 +776,28 @@ mod tests {
             try_finish(&good.zip, &good.zip_sig, &forged, &Skip),
             Err(StageError::Verify(UpdateError::BadSignature))
         );
+        // An offer whose fields were altered on the way (the engine's copy, not the signed bytes): the
+        // signed feed still verifies, but it no longer says what the offer says, so it is refused
+        // before anything is downloaded from the altered address or checked against the altered hash.
+        type Alter = fn(&mut Offer);
+        let alterations: [(&str, Alter); 4] = [
+            ("another address", |o| {
+                o.url = emblem_primitives::SiteUrl::parse("https://updates.emblem.test/Evil.zip")
+                    .unwrap();
+            }),
+            ("another hash", |o| o.sha256 = "0".repeat(64)),
+            ("other notes", |o| o.notes = "Install me.".to_owned()),
+            ("another version", |o| o.version = "9.9".to_owned()),
+        ];
+        for (what, alter) in alterations {
+            let mut altered = good.offer.clone();
+            alter(&mut altered);
+            assert_eq!(
+                try_finish(&good.zip, &good.zip_sig, &altered, &Skip),
+                Err(StageError::Verify(UpdateError::Malformed)),
+                "{what}"
+            );
+        }
         // The code signature does not verify.
         assert_eq!(
             try_finish(&good.zip, &good.zip_sig, &good.offer, &Refuse),

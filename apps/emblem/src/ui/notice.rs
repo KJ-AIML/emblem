@@ -137,6 +137,15 @@ fn update_notice(report: &Value) -> Option<Notice> {
         .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit() || b == b'.'));
     match (report.get("state").and_then(Value::as_str), version) {
         (Some("upToDate"), _) => Some(Notice::info(UPDATE_UP_TO_DATE)),
+        // Where nothing can be installed (the app's folder is not writable) the person is not sent to
+        // an Install button that is not there.
+        (Some("offer"), Some(v))
+            if report.get("canInstall").and_then(Value::as_bool) == Some(false) =>
+        {
+            Some(Notice::info(format!(
+                "Version {v} is ready, but Emblem can't update itself here."
+            )))
+        }
         (Some("offer"), Some(v)) => Some(Notice::info(format!(
             "Version {v} is ready. Open Settings to install it."
         ))),
@@ -1431,6 +1440,15 @@ mod tests {
             )
             .as_deref(),
             Some("Version 0.1.1 is ready. Open Settings to install it.")
+        );
+        // Where the app's folder cannot be written the offer does not send the person to Install.
+        assert_eq!(
+            ok(
+                "update.checkNow",
+                json!({"state": "offer", "version": "0.1.1", "canInstall": false})
+            )
+            .as_deref(),
+            Some("Version 0.1.1 is ready, but Emblem can't update itself here.")
         );
         assert_eq!(
             ok("update.checkNow", json!({"state": "needsNewerMacOs"})).as_deref(),
