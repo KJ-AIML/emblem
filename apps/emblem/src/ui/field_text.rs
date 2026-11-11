@@ -10,7 +10,7 @@
 
 use std::ops::Range;
 
-use unicode_segmentation::UnicodeSegmentation;
+use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FieldText {
@@ -59,23 +59,50 @@ impl FieldText {
         self.text.get(self.selected()).filter(|s| !s.is_empty())
     }
 
-    /// The grapheme boundary before `at` (0 at the start).
+    /// The grapheme boundary before `at` (0 at the start). Found from `at` (`GraphemeCursor`), so
+    /// a key costs the same at the end of a long field as at its start.
     pub fn before(&self, at: usize) -> usize {
-        self.text
-            .grapheme_indices(true)
-            .map(|(i, _)| i)
-            .take_while(|i| *i < at)
-            .last()
-            .unwrap_or(0)
+        let at = at.min(self.text.len());
+        let mut cursor = GraphemeCursor::new(at, self.text.len(), true);
+        // Not a `char` boundary (no caller passes one): the scan, which cannot fail on it.
+        let found = if self.text.is_char_boundary(at) {
+            cursor.prev_boundary(&self.text, 0)
+        } else {
+            Err(unicode_segmentation::GraphemeIncomplete::InvalidOffset)
+        };
+        match found {
+            Ok(found) => found.unwrap_or(0),
+            // The cursor has the whole text, so it never asks for more; if it ever did, the scan
+            // from the start is the answer.
+            Err(_) => self
+                .text
+                .grapheme_indices(true)
+                .map(|(i, _)| i)
+                .take_while(|i| *i < at)
+                .last()
+                .unwrap_or(0),
+        }
     }
 
-    /// The grapheme boundary after `at` (the end at the end).
+    /// The grapheme boundary after `at` (the end at the end), found from `at`.
     pub fn after(&self, at: usize) -> usize {
-        self.text
-            .grapheme_indices(true)
-            .map(|(i, g)| i + g.len())
-            .find(|end| *end > at)
-            .unwrap_or(self.text.len())
+        let len = self.text.len();
+        let at = at.min(len);
+        let mut cursor = GraphemeCursor::new(at, len, true);
+        let found = if self.text.is_char_boundary(at) {
+            cursor.next_boundary(&self.text, 0)
+        } else {
+            Err(unicode_segmentation::GraphemeIncomplete::InvalidOffset)
+        };
+        match found {
+            Ok(found) => found.unwrap_or(len),
+            Err(_) => self
+                .text
+                .grapheme_indices(true)
+                .map(|(i, g)| i + g.len())
+                .find(|end| *end > at)
+                .unwrap_or(len),
+        }
     }
 
     /// Does the cluster `g` belong to a word (it starts with a letter or a digit)?
@@ -83,36 +110,56 @@ impl FieldText {
         g.chars().next().is_some_and(char::is_alphanumeric)
     }
 
+    /// The cluster that ends at `end` (`before(end)..end`), or `None` at the start.
+    fn cluster_before(&self, end: usize) -> Option<(usize, &str)> {
+        if end == 0 {
+            return None;
+        }
+        let start = self.before(end);
+        self.text.get(start..end).map(|g| (start, g))
+    }
+
+    /// The cluster that starts at `start`, or `None` at the end.
+    fn cluster_after(&self, start: usize) -> Option<(usize, &str)> {
+        if start >= self.text.len() {
+            return None;
+        }
+        let end = self.after(start);
+        self.text.get(start..end).map(|g| (end, g))
+    }
+
     /// The start of the word before `at`: back over what is not a word, then over the word.
     pub fn word_before(&self, at: usize) -> usize {
-        let clusters: Vec<(usize, &str)> = self
-            .text
-            .grapheme_indices(true)
-            .take_while(|(i, _)| *i < at)
-            .collect();
-        let mut k = clusters.len();
-        while k > 0 && clusters.get(k - 1).is_some_and(|(_, g)| !Self::wordy(g)) {
-            k -= 1;
+        let mut k = at.min(self.text.len());
+        while let Some((start, g)) = self.cluster_before(k)
+            && !Self::wordy(g)
+        {
+            k = start;
         }
-        while k > 0 && clusters.get(k - 1).is_some_and(|(_, g)| Self::wordy(g)) {
-            k -= 1;
+        while let Some((start, g)) = self.cluster_before(k)
+            && Self::wordy(g)
+        {
+            k = start;
         }
-        clusters.get(k).map_or(0, |(i, _)| *i)
+        k
     }
 
     /// The end of the word after `at`: on over what is not a word, then over the word.
     pub fn word_after(&self, at: usize) -> usize {
-        let mut clusters = self
-            .text
-            .grapheme_indices(true)
-            .filter(|(i, _)| *i >= at)
-            .peekable();
-        while clusters.next_if(|(_, g)| !Self::wordy(g)).is_some() {}
-        let mut end = None;
-        while let Some((i, g)) = clusters.next_if(|(_, g)| Self::wordy(g)) {
-            end = Some(i + g.len());
+        let mut k = at;
+        while let Some((end, g)) = self.cluster_after(k)
+            && !Self::wordy(g)
+        {
+            k = end;
         }
-        end.unwrap_or(self.text.len())
+        let mut word = false;
+        while let Some((end, g)) = self.cluster_after(k)
+            && Self::wordy(g)
+        {
+            k = end;
+            word = true;
+        }
+        if word { k } else { self.text.len() }
     }
 
     fn move_to(&mut self, at: usize) {
@@ -390,6 +437,138 @@ mod tests {
         }
         assert_eq!(steps, 4);
         assert!(!t.backspace(), "nothing before the start");
+    }
+
+    // ---- Task 17a fix round 1 (m-8): local cluster bounds -------------------------------------
+
+    /// The first versions, which scanned the clusters from the start of the text: what the local
+    /// bounds must still answer.
+    fn scan_before(text: &str, at: usize) -> usize {
+        text.grapheme_indices(true)
+            .map(|(i, _)| i)
+            .take_while(|i| *i < at)
+            .last()
+            .unwrap_or(0)
+    }
+
+    fn scan_after(text: &str, at: usize) -> usize {
+        text.grapheme_indices(true)
+            .map(|(i, g)| i + g.len())
+            .find(|end| *end > at)
+            .unwrap_or(text.len())
+    }
+
+    fn scan_word_before(text: &str, at: usize) -> usize {
+        let clusters: Vec<(usize, &str)> = text
+            .grapheme_indices(true)
+            .take_while(|(i, _)| *i < at)
+            .collect();
+        let mut k = clusters.len();
+        while k > 0
+            && clusters
+                .get(k - 1)
+                .is_some_and(|(_, g)| !FieldText::wordy(g))
+        {
+            k -= 1;
+        }
+        while k > 0
+            && clusters
+                .get(k - 1)
+                .is_some_and(|(_, g)| FieldText::wordy(g))
+        {
+            k -= 1;
+        }
+        clusters.get(k).map_or(0, |(i, _)| *i)
+    }
+
+    fn scan_word_after(text: &str, at: usize) -> usize {
+        let mut clusters = text
+            .grapheme_indices(true)
+            .filter(|(i, _)| *i >= at)
+            .peekable();
+        while clusters.next_if(|(_, g)| !FieldText::wordy(g)).is_some() {}
+        let mut end = None;
+        while let Some((i, g)) = clusters.next_if(|(_, g)| FieldText::wordy(g)) {
+            end = Some(i + g.len());
+        }
+        end.unwrap_or(text.len())
+    }
+
+    /// The hard cases: a family emoji (ZWJ), flags (regional indicators in pairs), CRLF, Hangul
+    /// jamo, combining marks, Thai, a skin tone, and an address.
+    const HARD: &[&str] = &[
+        "a\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}b",
+        "\u{1F1EB}\u{1F1F7}\u{1F1E9}\u{1F1EA}\u{1F1EF}",
+        "a\r\nb\r\r\n\nc",
+        "\u{1100}\u{1161}\u{11A8}\u{AC00}\u{11A8} x",
+        "e\u{301}\u{302}e a\u{20DD}.",
+        "สวัสดี ครับ",
+        "a👍🏽 b👍",
+        "https://docs.example.com/a-b c?q=1#x",
+        "",
+        "...//  ",
+    ];
+
+    #[test]
+    fn local_bounds_answer_what_the_scan_did() {
+        for text in HARD {
+            let t = FieldText::with_all_selected((*text).to_owned());
+            let chars: Vec<usize> = text
+                .char_indices()
+                .map(|(i, _)| i)
+                .chain([text.len()])
+                .collect();
+            for at in &chars {
+                assert_eq!(
+                    t.before(*at),
+                    scan_before(text, *at),
+                    "before {at} in {text:?}"
+                );
+                assert_eq!(
+                    t.after(*at),
+                    scan_after(text, *at),
+                    "after {at} in {text:?}"
+                );
+            }
+            let clusters: Vec<usize> = text
+                .grapheme_indices(true)
+                .map(|(i, _)| i)
+                .chain([text.len()])
+                .collect();
+            for at in &clusters {
+                assert_eq!(
+                    t.word_before(*at),
+                    scan_word_before(text, *at),
+                    "word_before {at} in {text:?}"
+                );
+                assert_eq!(
+                    t.word_after(*at),
+                    scan_word_after(text, *at),
+                    "word_after {at} in {text:?}"
+                );
+            }
+        }
+    }
+
+    /// A key at the end of a long field costs what it costs near the caret, not the whole text:
+    /// 200 steps back and 200 word steps at the end of a 1 MB field. The bound is very wide (the
+    /// scan from the start took about 40 ms per key on 1 MB in a debug build, 16 s here; the local
+    /// bounds take a few ms in all).
+    #[test]
+    fn caret_moves_do_not_rescan_a_long_field() {
+        let text = "word ".repeat(200_000);
+        let mut t = at_end(&text);
+        let started = std::time::Instant::now();
+        for _ in 0..200 {
+            t.left();
+        }
+        assert_eq!(t.caret(), text.len() - 200);
+        for _ in 0..200 {
+            t.word_left();
+        }
+        assert!(t.backspace());
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_secs(3), "{took:?}");
     }
 
     #[test]
