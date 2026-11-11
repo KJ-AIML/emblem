@@ -553,7 +553,7 @@ define_class!(
                 let disposition = answer
                     .downcast_ref::<NSHTTPURLResponse>()
                     .and_then(|h| h.valueForHTTPHeaderField(&NSString::from_str("Content-Disposition")))
-                    .map(|d| d.to_string());
+                    .map(|d| crate::text::text_whole(&d));
                 let attachment = crate::download::is_attachment(disposition.as_deref());
                 let policy = if self.ivars().reader {
                     // A reading view shows its one page and downloads nothing.
@@ -840,7 +840,7 @@ define_class!(
             let once = Once::new(Handler::Alert(done.copy()));
             wk::guard(|| {
                 let kind = DialogKind::Alert {
-                    message: message.to_string(),
+                    message: crate::text::text_whole(message),
                 };
                 self.ask(once, kind, origin_of(web, frame), None);
             });
@@ -858,7 +858,7 @@ define_class!(
             let once = Once::new(Handler::Confirm(done.copy()));
             wk::guard(|| {
                 let kind = DialogKind::Confirm {
-                    message: message.to_string(),
+                    message: crate::text::text_whole(message),
                 };
                 self.ask(once, kind, origin_of(web, frame), None);
             });
@@ -880,10 +880,10 @@ define_class!(
                 default: String::new(),
             });
             wk::guard(|| {
-                let default = default_text.map(|t| t.to_string()).unwrap_or_default();
+                let default = default_text.map(crate::text::text_whole).unwrap_or_default();
                 once.set_default(default.clone());
                 let kind = DialogKind::Prompt {
-                    message: prompt.to_string(),
+                    message: crate::text::text_whole(prompt),
                     default,
                 };
                 self.ask(once, kind, origin_of(web, frame), None);
@@ -1069,7 +1069,7 @@ impl Delegate {
         }
         // SAFETY: a property read of a live view on the main thread.
         let title = unsafe { web.title() }
-            .map(|t| t.to_string())
+            .map(|t| crate::text::text_whole(&t))
             .unwrap_or_default();
         let changed = match self.ivars().title.try_borrow_mut() {
             Ok(mut last) if last.as_deref() != Some(title.as_str()) => {
@@ -1167,7 +1167,10 @@ impl Delegate {
                 return once
                     .finish(NSURLSessionAuthChallengeDisposition::CancelAuthenticationChallenge);
             }
-            let realm = space.realm().map(|r| r.to_string()).unwrap_or_default();
+            let realm = space
+                .realm()
+                .map(|r| crate::text::text_whole(&r))
+                .unwrap_or_default();
             let kind = DialogKind::BasicAuth {
                 realm,
                 host: host.clone(),

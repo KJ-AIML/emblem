@@ -952,8 +952,8 @@ define_class!(
                     .and_then(|h| {
                         h.valueForHTTPHeaderField(&NSString::from_str("Content-Disposition"))
                     })
-                    .and_then(|d| downloads::disposition_filename(&d.to_string()))
-                    .unwrap_or_else(|| suggested.to_string());
+                    .and_then(|d| downloads::disposition_filename(&crate::text::text_whole(&d)))
+                    .unwrap_or_else(|| crate::text::text_whole(suggested));
                 downloads.decide(self.ivars().id, name, url_of(download), once);
             });
         }

@@ -10,12 +10,16 @@
 //! `String::from_utf16_lossy`, which puts U+FFFD where a half was. The length is checked first, on the
 //! object, so a string over the caller's cap is never copied at all.
 //!
-//! Used by the Curtain's message handler (`curtain::read_answer`). Other reads of page-influenced
-//! strings in this crate still use `to_string()` (page titles, dialog texts, script results,
-//! download names): they predate this module and are listed in the Task 13 fix-round report for the
-//! hardening pass.
+//! Every string a page (or a server) can put text in is read here: the Curtain's and the PiP
+//! script's answers, page titles, dialog texts (alert, confirm, prompt and its default), a sign-in's
+//! realm, the `Content-Disposition` header, a download's suggested name, a script's result, its
+//! description and an exception's message. `to_string()` stays only on strings that cannot hold
+//! half a pair: URLs (`absoluteString`), hosts and schemes of a protection space or an origin, the
+//! key path of an observation, and the framework's own error descriptions (`rules.rs`).
 
-use objc2_foundation::NSString;
+use std::ptr::NonNull;
+
+use objc2_foundation::{NSRange, NSString};
 
 /// The text of `s` if it is at most `max_units` UTF-16 units long, a half surrogate pair becoming
 /// U+FFFD; `None` for a longer one (nothing of it is copied).
@@ -24,28 +28,39 @@ pub(crate) fn text_of(s: &NSString, max_units: usize) -> Option<String> {
     if len > max_units {
         return None;
     }
-    let mut units: Vec<u16> = Vec::with_capacity(len);
-    for at in 0..len {
-        units.push(s.characterAtIndex(at));
+    let mut units: Vec<u16> = vec![0; len];
+    if len > 0 {
+        // SAFETY: `units` holds `len` initialised `u16`s and `0..len` is the whole of `s` (its
+        // `length`), so `getCharacters:range:` writes exactly `len` units, all in bounds.
+        unsafe {
+            s.getCharacters_range(
+                NonNull::from(units.as_mut_slice()).cast::<u16>(),
+                NSRange::new(0, len),
+            );
+        }
     }
     Some(String::from_utf16_lossy(&units))
+}
+
+/// The whole text of `s`, a half surrogate pair becoming U+FFFD (`text_of` with no cap: for the
+/// strings that were read whole by `to_string()` before; their size is the page's).
+pub(crate) fn text_whole(s: &NSString) -> String {
+    text_of(s, usize::MAX).unwrap_or_default()
+}
+
+/// An `NSString` of exactly these UTF-16 units (which may be invalid): for tests.
+#[cfg(test)]
+pub(crate) fn ns(units: &[u16]) -> objc2::rc::Retained<NSString> {
+    // SAFETY: the pointer is to `units.len()` initialised `u16`s, alive for the call, which copies
+    // them.
+    unsafe {
+        NSString::stringWithCharacters_length(NonNull::from(units).cast::<u16>(), units.len())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// An `NSString` of exactly these UTF-16 units (which may be invalid).
-    fn ns(units: &[u16]) -> objc2::rc::Retained<NSString> {
-        // SAFETY: the pointer is to `units.len()` initialised `u16`s, alive for the call, which copies
-        // them.
-        unsafe {
-            NSString::stringWithCharacters_length(
-                std::ptr::NonNull::from(units).cast::<u16>(),
-                units.len(),
-            )
-        }
-    }
 
     #[test]
     fn text_is_read_whole_and_a_half_surrogate_becomes_a_replacement() {

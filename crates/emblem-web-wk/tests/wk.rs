@@ -53,6 +53,7 @@ const TESTS: &[&str] = &[
     "screenshot_refuses_symlink",
     "sleep_and_restore",
     "dialogs_answer_once",
+    "page_strings_with_a_lone_surrogate_do_not_abort",
     "alert_in_background_tab_waits",
     "handlers_answered_on_view_destroy",
     "basic_auth_round_trip",
@@ -1889,6 +1890,124 @@ fn dialogs_answer_once(mtm: MainThreadMarker, port: u16, r: &mut Report) {
     }
 }
 
+/// R5 (Task 17): every string a page can put half a surrogate pair in (its title, an alert's,
+/// a confirm's and a prompt's text and default, a script's result and exception, a download's name)
+/// is read without aborting this DEBUG build (`NSString::to_string()` did); the half is U+FFFD.
+fn page_strings_with_a_lone_surrogate_do_not_abort(
+    mtm: MainThreadMarker,
+    port: u16,
+    r: &mut Report,
+) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    h.open(T1, "/dlg", false);
+    let set = h.eval(T1, "document.title = 'a\\ud83d'; 'set'");
+    let title = h.wait(
+        3000,
+        |e| matches!(e, WebEvent::Title { tab, title } if *tab == T1 && title == "a\u{fffd}"),
+    );
+    r.check(
+        "a title with a lone high surrogate arrives with U+FFFD in its place",
+        set.is_ok() && title.is_some(),
+        format!("{set:?} {title:?}"),
+    );
+    let cases = [
+        (
+            "alert('b\\ud83d'); 'after'",
+            DialogKind::Alert {
+                message: "b\u{fffd}".to_owned(),
+            },
+            DialogAnswer::Accept,
+            "after",
+        ),
+        (
+            "confirm('c\\udc00')",
+            DialogKind::Confirm {
+                message: "c\u{fffd}".to_owned(),
+            },
+            DialogAnswer::Accept,
+            "true",
+        ),
+        (
+            "prompt('d\\ud83d', 'e\\udc00')",
+            DialogKind::Prompt {
+                message: "d\u{fffd}".to_owned(),
+                default: "e\u{fffd}".to_owned(),
+            },
+            DialogAnswer::Accept,
+            "e\u{fffd}",
+        ),
+    ];
+    for (n, (script, kind, answer, want)) in cases.into_iter().enumerate() {
+        let reply = ReplyId(700 + u64::try_from(n).unwrap_or(0));
+        start_eval(&mut h, T1, script, reply);
+        let asked = next_dialog(&mut h, 3000);
+        if let Some((_, id, _, _)) = &asked {
+            h.apply(Effect::AnswerDialog {
+                id: *id,
+                answer: answer.clone(),
+            })
+            .ok();
+        }
+        let got = eval_result(&mut h, reply, 3000);
+        r.check(
+            &format!("{script}: the dialog's texts have U+FFFD, the page got {want:?}"),
+            asked.as_ref().is_some_and(|(_, _, k, _)| *k == kind)
+                && got == Some(Ok(want.to_owned())),
+            format!("{asked:?} {got:?}"),
+        );
+    }
+    let result = h.eval(T1, "'f\\ud83d'");
+    r.check(
+        "a string result with a lone surrogate",
+        result.as_deref() == Ok("f\u{fffd}"),
+        format!("{result:?}"),
+    );
+    let thrown = h.eval(T1, "throw new Error('g\\ud83d')");
+    r.check(
+        "an exception message with a lone surrogate",
+        thrown.as_ref().is_err_and(|m| m.contains("g\u{fffd}")),
+        format!("{thrown:?}"),
+    );
+    // A download's suggested name (the link's `download` attribute; a click with no gesture asks).
+    let started = h.eval(
+        T1,
+        "const a = document.createElement('a'); \
+         a.href = URL.createObjectURL(new Blob(['x'])); a.download = 'h\\ud83d.txt'; \
+         document.body.appendChild(a); a.click(); 'clicked'",
+    );
+    let asked = h.wait(5000, |e| {
+        matches!(
+            e,
+            WebEvent::Dialog {
+                kind: DialogKind::Download { .. },
+                ..
+            }
+        )
+    });
+    let named = matches!(&asked, Some(WebEvent::Dialog { kind: DialogKind::Download { name, .. }, .. })
+        if name.starts_with('h') && name.ends_with(".txt"));
+    r.check(
+        "a download named with a lone surrogate asks, with a readable name",
+        started.is_ok() && named,
+        format!("{started:?} {asked:?}"),
+    );
+    if let Some(WebEvent::Dialog { id, .. }) = &asked {
+        h.apply(Effect::AnswerDialog {
+            id: *id,
+            answer: DialogAnswer::Cancel,
+        })
+        .ok();
+    }
+    h.spin(300);
+    r.check(
+        "still alive, nothing left waiting",
+        h.engine.pending_dialogs().is_empty(),
+        format!("{:?}", h.engine.pending_dialogs()),
+    );
+}
+
 fn alert_in_background_tab_waits(mtm: MainThreadMarker, port: u16, r: &mut Report) {
     let Some(mut h) = H::new(mtm, port, r) else {
         return;
@@ -3251,6 +3370,9 @@ fn run(name: &str, mtm: MainThreadMarker, port: u16, r: &mut Report) {
         "screenshot_refuses_symlink" => screenshot_refuses_symlink(mtm, port, r),
         "sleep_and_restore" => sleep_and_restore(mtm, port, r),
         "dialogs_answer_once" => dialogs_answer_once(mtm, port, r),
+        "page_strings_with_a_lone_surrogate_do_not_abort" => {
+            page_strings_with_a_lone_surrogate_do_not_abort(mtm, port, r)
+        }
         "alert_in_background_tab_waits" => alert_in_background_tab_waits(mtm, port, r),
         "handlers_answered_on_view_destroy" => handlers_answered_on_view_destroy(mtm, port, r),
         "basic_auth_round_trip" => basic_auth_round_trip(mtm, port, r),

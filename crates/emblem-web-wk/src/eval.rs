@@ -74,12 +74,12 @@ pub(crate) fn result_text(result: Option<&AnyObject>) -> String {
         return "null".to_owned();
     };
     if let Some(text) = result.downcast_ref::<NSString>() {
-        return text.to_string();
+        return crate::text::text_whole(text);
     }
     json_text(result).unwrap_or_else(|| {
         // SAFETY: `description` is NSObject's, every object answers it with an NSString.
         let description: Retained<NSString> = unsafe { objc2::msg_send![result, description] };
-        let text = description.to_string();
+        let text = crate::text::text_whole(&description);
         format!("\"{}\"", json_escape(&text))
     })
 }
@@ -114,8 +114,8 @@ pub(crate) fn error_text(error: &NSError) -> String {
         .userInfo()
         .objectForKey(&key)
         .and_then(|m| m.downcast::<NSString>().ok())
-        .map(|m| m.to_string());
-    message.unwrap_or_else(|| error.localizedDescription().to_string())
+        .map(|m| crate::text::text_whole(&m));
+    message.unwrap_or_else(|| crate::text::text_whole(&error.localizedDescription()))
 }
 
 /// `text` escaped for a JSON string literal.
@@ -156,6 +156,26 @@ mod tests {
         assert_eq!(result_text(Some(&a)), "[1]");
         let d = NSDictionary::from_slices(&[&*NSString::from_str("k")], &[&*s]);
         assert_eq!(result_text(Some(&d)), r#"{"k":"undefined"}"#);
+    }
+
+    /// R5 (Task 17): a script's string result, a string inside a result, and an exception's message
+    /// with half a surrogate pair in them (a page's text can hold one) are read without aborting a
+    /// debug build; the half becomes U+FFFD.
+    #[test]
+    fn page_strings_with_a_lone_surrogate_do_not_abort() {
+        let half = crate::text::ns(&[0x61, 0xd83d]);
+        assert_eq!(result_text(Some(&half)), "a\u{fffd}");
+        // Inside an array: JSON cannot write it, so the answer is the array's description (or its
+        // JSON, if this Foundation writes one): either way, no abort.
+        let a = NSArray::from_slice(&[&*half]);
+        assert!(!result_text(Some(&a)).is_empty());
+        let key = NSString::from_str("WKJavaScriptExceptionMessage");
+        let value: &AnyObject = &half;
+        let info = NSDictionary::<NSString, AnyObject>::from_slices(&[&*key], &[value]);
+        let domain = NSString::from_str("WKErrorDomain");
+        // SAFETY: the dictionary's keys are strings and its values objects, as `userInfo` declares.
+        let error = unsafe { NSError::errorWithDomain_code_userInfo(&domain, 4, Some(&info)) };
+        assert_eq!(error_text(&error), "a\u{fffd}");
     }
 
     #[test]
