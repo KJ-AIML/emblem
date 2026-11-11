@@ -2,7 +2,11 @@
 //! memory pressure, process memory and CPU time, the GPUI window's drawable count (`window`), the
 //! Safari version, the time zone (`time_zone`), the Dock tile while downloads run (`dock`), and
 //! the running app (`app`: activate another instance, edit commands for the first responder), and
-//! the open and save panels for the bookmarks file (`panels`). `unsafe` is allowed here and in
+//! the open and save panels for the bookmarks file (`panels`), and the updater's system half (F15):
+//! `unpack` (our own reader of the update archive: hostile input, every limit enforced), `staged`
+//! (the staging folder, verified from its own files), `relaunch` (the swap at launch: an atomic
+//! exchange of the new bundle for the old one, the old kept beside it, then the new app opened) and
+//! `os` (the macOS version). `unsafe` is allowed here and in
 //! `emblem-web-wk` only (ADR-002, R8): each `unsafe` block has a `// SAFETY:` line directly above
 //! it, and every FFI callback goes through `trampoline::guard` (R5).
 //!
@@ -13,13 +17,17 @@ pub mod app;
 pub mod dock;
 mod error;
 pub mod host_view;
+pub mod os;
 pub mod overlay;
 pub mod panels;
 pub mod pressure;
 pub mod proc;
+pub mod relaunch;
 pub mod safari;
+pub mod staged;
 pub mod time_zone;
 pub mod trampoline;
+pub mod unpack;
 pub mod window;
 pub use app::{Edit, activate_pid, send_edit};
 pub use dock::{Dock, reveal_in_finder};

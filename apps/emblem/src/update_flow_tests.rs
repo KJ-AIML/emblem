@@ -1,0 +1,1138 @@
+//! The updater end to end, below the window: the real engine with updates on, the app's own
+//! `AppWeb` and network bridge, a local `TcpListener` standing in for the feed host (the debug-only
+//! loopback seam: a release build has none), a throwaway signing key made in memory (R3), and a real
+//! `ditto` zip. The test plays what `Browser::settle` does: hand each owed update request to the
+//! bridge and each answer back to the engine.
+//!
+//! - `good_update_staged` (the plan's): check, offer, install, staged on disk, then the next launch's
+//!   swap over a fake `.app` tree: the new bundle is in place, the old one kept.
+//! - a bad update is refused at each stage and leaves nothing (`bad_update_rejected`'s archive half);
+//! - the memory a 48 MiB download peaks at is measured, and bounded, here (R1: never held whole);
+//! - R6: with no feed nothing is asked of the network.
+//!
+//! Every server is on 127.0.0.1 and every folder a temp dir: no real profile, no real network, no
+//! real bundle (R9).
+
+#![cfg(debug_assertions)]
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use emblem_domain::BrowserState;
+use emblem_domain::update::{
+    OsVersion, Running, UpdateConfig, UpdateFailure, UpdateRuntime, to_hex,
+};
+use emblem_engine::{Call, Engine, Outcome, Registry, WebEvent, cmds};
+use emblem_primitives::World;
+use emblem_sys_mac::relaunch::{self, Applied, Install, RealOps};
+use emblem_sys_mac::staged;
+use emblem_testkit::{FakeClock, FakeHost, FakeWeb, TestSigner};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::net::NetBridge;
+use crate::updater::{self, Runtime};
+use crate::wiring::AppWeb;
+
+type Res<T> = Result<T, Box<dyn std::error::Error>>;
+
+const PLIST_ID: &str = "app.emblem.Emblem";
+
+fn plist(short: &str, build: &str) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\">\n<dict>\n\
+\t<key>CFBundleIdentifier</key>\n\t<string>{PLIST_ID}</string>\n\
+\t<key>CFBundleExecutable</key>\n\t<string>emblem</string>\n\
+\t<key>CFBundleShortVersionString</key>\n\t<string>{short}</string>\n\
+\t<key>CFBundleVersion</key>\n\t<string>{build}</string>\n</dict>\n</plist>\n"
+    )
+}
+
+/// A pseudo-random block that does not compress (a real Mach-O packs about 3 to 1; this is the worst
+/// case for a download's size).
+fn noise(seed: u64, len: usize) -> Vec<u8> {
+    let mut x = seed | 1;
+    let mut out = Vec::with_capacity(len);
+    while out.len() < len {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+    out.truncate(len);
+    out
+}
+
+/// Makes `<dir>/Emblem.zip` with `ditto`, as the runbook does, of a bundle whose plist says
+/// `version`/`build` and whose `blob` is `blob_bytes` of noise (0: none).
+fn make_zip(dir: &Path, version: &str, build: &str, blob_bytes: usize) -> Res<PathBuf> {
+    let app = dir.join("src").join("Emblem.app");
+    std::fs::create_dir_all(app.join("Contents/MacOS"))?;
+    std::fs::create_dir_all(app.join("Contents/Resources"))?;
+    std::fs::write(app.join("Contents/Info.plist"), plist(version, build))?;
+    let exe = app.join("Contents/MacOS/emblem");
+    std::fs::write(&exe, b"#!/bin/sh\nexit 0\n")?;
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755))?;
+    std::fs::write(app.join("Contents/Resources/Emblem.icns"), b"icns")?;
+    if blob_bytes > 0 {
+        // Written in pieces: the test does not hold the archive in memory either.
+        let mut blob = std::fs::File::create(app.join("Contents/Resources/blob.bin"))?;
+        let mut left = blob_bytes;
+        let mut seed = 1_u64;
+        while left > 0 {
+            let n = left.min(1 << 20);
+            blob.write_all(&noise(seed, n))?;
+            seed = seed.wrapping_add(1);
+            left -= n;
+        }
+    }
+    // Signed ad hoc, as `cargo xtask bundle` does without an identity: the stager and the swap both
+    // run the real `codesign --verify --deep --strict` on what they unpack.
+    let signed = std::process::Command::new("/usr/bin/codesign")
+        .args(["--force", "--deep", "--sign", "-"])
+        .arg(&app)
+        .output()?;
+    if !signed.status.success() {
+        return Err(format!("codesign: {}", String::from_utf8_lossy(&signed.stderr)).into());
+    }
+    let zip = dir.join("Emblem.zip");
+    let status = std::process::Command::new("/usr/bin/ditto")
+        .args([
+            "-c",
+            "-k",
+            "--keepParent",
+            "--norsrc",
+            "--noextattr",
+            "--noqtn",
+            "--noacl",
+        ])
+        .arg(&app)
+        .arg(&zip)
+        .status()?;
+    if !status.success() {
+        return Err("ditto failed".into());
+    }
+    Ok(zip)
+}
+
+/// What the fixture server answers: path -> a file on disk (streamed) or bytes.
+#[derive(Clone)]
+enum Body {
+    Bytes(Vec<u8>),
+    File(PathBuf),
+}
+
+struct Server {
+    port: u16,
+    seen: Arc<Mutex<Vec<String>>>,
+}
+
+impl Server {
+    /// A server on a new loopback port.
+    fn start(routes: Vec<(String, Body)>) -> Res<Server> {
+        Server::start_on(TcpListener::bind("127.0.0.1:0")?, routes)
+    }
+
+    /// A server on `listener`.
+    fn start_on(listener: TcpListener, routes: Vec<(String, Body)>) -> Res<Server> {
+        let port = listener.local_addr()?.port();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { return };
+                let (routes, log) = (routes.clone(), Arc::clone(&log));
+                std::thread::spawn(move || serve(stream, &routes, &log));
+            }
+        });
+        Ok(Server { port, seen })
+    }
+
+    fn requests(&self) -> Vec<String> {
+        self.seen.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+}
+
+fn serve(mut stream: TcpStream, routes: &[(String, Body)], log: &Mutex<Vec<String>>) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut head = Vec::new();
+    let mut byte = [0_u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        match stream.read(&mut byte) {
+            Ok(1) => head.push(byte[0]),
+            _ => return,
+        }
+    }
+    let head = String::from_utf8_lossy(&head).into_owned();
+    let path = head.split_whitespace().nth(1).unwrap_or("/").to_owned();
+    if let Ok(mut log) = log.lock() {
+        log.push(path.clone());
+    }
+    let Some((_, body)) = routes.iter().find(|(p, _)| *p == path) else {
+        let _ = stream
+            .write_all(b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+        return;
+    };
+    match body {
+        Body::Bytes(bytes) => {
+            let _ = stream.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                    bytes.len()
+                )
+                .as_bytes(),
+            );
+            let _ = stream.write_all(bytes);
+        }
+        Body::File(file) => {
+            let Ok(mut f) = std::fs::File::open(file) else {
+                return;
+            };
+            let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+            let _ = stream.write_all(
+                format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {len}\r\n\r\n")
+                    .as_bytes(),
+            );
+            // Streamed: the server does not hold the archive either.
+            let _ = std::io::copy(&mut f, &mut stream);
+        }
+    }
+}
+
+/// A signed release served on loopback: the feed, its signature, the archive and its signature.
+struct Release {
+    signer: TestSigner,
+    server: Server,
+    _dir: tempfile::TempDir,
+}
+
+impl Release {
+    /// Serves `zip` as build `build` (named `version`); `tweak` changes the feed before it is
+    /// signed, `archive_signer` signs the archive with another key when given.
+    fn serve(
+        zip: &Path,
+        version: &str,
+        build: u64,
+        tweak: impl FnOnce(&mut Value),
+        archive_signer: Option<&TestSigner>,
+        dir: tempfile::TempDir,
+    ) -> Res<Release> {
+        let signer = TestSigner::generate()?;
+        // Streamed: hashed and signed from the file, never read whole.
+        let mut hasher = Sha256::new();
+        let mut file = std::fs::File::open(zip)?;
+        let mut chunk = vec![0_u8; 64 * 1024];
+        loop {
+            let n = file.read(&mut chunk)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(chunk.get(..n).unwrap_or_default());
+        }
+        let sha = to_hex(&hasher.finalize());
+        let zip_sig = archive_signer
+            .unwrap_or(&signer)
+            .sign_reader(std::fs::File::open(zip)?)?;
+        // The feed names the port it is served on, so bind first.
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        let mut feed = json!({
+            "version": version,
+            "build": build,
+            "url": format!("http://127.0.0.1:{port}/Emblem-{version}.zip"),
+            "sha256": sha,
+            "min_os": "14.0",
+            "notes": "Fixes things.",
+        });
+        tweak(&mut feed);
+        let feed_text = feed.to_string();
+        let feed_sig = signer.sign(feed_text.as_bytes())?;
+        let server = Server::start_on(
+            listener,
+            vec![
+                (
+                    "/appcast.json".to_owned(),
+                    Body::Bytes(feed_text.into_bytes()),
+                ),
+                (
+                    "/appcast.json.minisig".to_owned(),
+                    Body::Bytes(feed_sig.into_bytes()),
+                ),
+                (
+                    format!("/Emblem-{version}.zip"),
+                    Body::File(zip.to_path_buf()),
+                ),
+                (
+                    format!("/Emblem-{version}.zip.minisig"),
+                    Body::Bytes(zip_sig.into_bytes()),
+                ),
+            ],
+        )?;
+        Ok(Release {
+            signer,
+            server,
+            _dir: dir,
+        })
+    }
+
+    fn feed_url(&self) -> String {
+        format!("http://127.0.0.1:{}/appcast.json", self.server.port)
+    }
+}
+
+/// The engine, the app's own `AppWeb` and network bridge, and the places a test looks.
+struct Rig {
+    engine: Engine,
+    web: AppWeb<FakeWeb>,
+    host: FakeHost,
+    net: NetBridge,
+    events: Receiver<WebEvent>,
+    profile: tempfile::TempDir,
+    config: UpdateConfig,
+    running: Running,
+}
+
+impl Rig {
+    /// A test world running build 1000 with the update feed `feed_url` and `key`: what
+    /// `updater::plan` makes of `--update-feed` and `--update-key`.
+    fn new(feed_url: &str, key: &str, auto_update: bool) -> Res<Rig> {
+        let injection = crate::world_args::UpdateInjection {
+            feed: feed_url.to_owned(),
+            key: key.to_owned(),
+            build: 1_000,
+            version: "0.1.0".to_owned(),
+        };
+        let setup = updater::plan(
+            &World::parse("t15")?,
+            "",
+            "",
+            None,
+            Some(&injection),
+            OsVersion {
+                major: 15,
+                minor: 2,
+                patch: 0,
+            },
+            "0.1.0",
+        );
+        let config = setup.config.clone().ok_or("the feed was not accepted")?;
+        let profile = tempfile::tempdir()?;
+        let runtime = Arc::new(Runtime::new(
+            config.clone(),
+            setup.running.clone(),
+            staged::updates_dir(profile.path()),
+        ));
+        let (tx, events) = channel();
+        let net = NetBridge::spawn("Mozilla/5.0 test".to_owned(), move |e| {
+            let _ = tx.send(e);
+        })
+        .with_updates(Some(runtime));
+        let state = BrowserState {
+            world_is_test: true,
+            settings: emblem_blueprint::Settings {
+                flags: emblem_blueprint::Flags {
+                    auto_update,
+                    ..emblem_blueprint::Flags::default()
+                },
+                ..emblem_blueprint::Settings::default()
+            },
+            update: UpdateRuntime {
+                running: setup.running.clone(),
+                config: setup.config,
+                ..UpdateRuntime::default()
+            },
+            ..BrowserState::default()
+        };
+        Ok(Rig {
+            engine: Engine::new(
+                Registry::build(cmds::all())?,
+                state,
+                Arc::new(FakeClock::new(1_000)),
+            ),
+            web: AppWeb::new(FakeWeb::new()),
+            host: FakeHost::new(),
+            net,
+            events,
+            profile,
+            config,
+            running: setup.running,
+        })
+    }
+
+    fn word(&self) -> &'static str {
+        self.engine.snapshot().update.state.word()
+    }
+
+    /// `Browser::settle`: every update request the last call left goes to the bridge.
+    fn settle(&mut self) {
+        for request in self.web.take_owed().updates {
+            self.net.update(request);
+        }
+    }
+
+    /// Runs a UI command that is `Pending`, hands its requests to the bridge, and waits for the
+    /// bridge's answer and gives it to the engine; the answer the host got.
+    fn press(&mut self, id: &str) -> Res<Result<Value, emblem_engine::EngineError>> {
+        let reply =
+            match self
+                .engine
+                .execute(id, json!({}), Call::ui(), &mut self.web, &mut self.host)?
+            {
+                Outcome::Pending(reply) => reply,
+                Outcome::Ready(v) => return Err(format!("{id}: Ready({v})").into()),
+            };
+        self.settle();
+        self.pump()?;
+        Ok(self
+            .host
+            .replies
+            .iter()
+            .find(|(r, _)| *r == reply)
+            .map(|(_, v)| v.clone())
+            .ok_or("no answer for the press")?)
+    }
+
+    /// Waits for the next bridge answer and gives it to the engine (and then lets what that asked
+    /// for, such as an automatic download, go out, and waits for those answers too).
+    fn pump(&mut self) -> Res<()> {
+        let event = self.events.recv_timeout(Duration::from_secs(60))?;
+        self.engine
+            .on_web_event(event, &mut self.web, &mut self.host)?;
+        self.settle();
+        Ok(())
+    }
+
+    fn updates_dir(&self) -> PathBuf {
+        staged::updates_dir(self.profile.path())
+    }
+}
+
+#[test]
+fn good_update_staged() -> Res<()> {
+    let work = tempfile::tempdir()?;
+    let zip = make_zip(work.path(), "0.1.1", "0.1.1", 0)?;
+    let release = Release::serve(&zip, "0.1.1", 1_001, |_| {}, None, work)?;
+    let mut rig = Rig::new(&release.feed_url(), release.signer.public_key(), false)?;
+    // Check: the signed feed is fetched (the feed and its signature, nothing else), and it is an
+    // offer.
+    let answer = rig.press("update.checkNow")?.map_err(|e| e.to_string())?;
+    assert_eq!(answer["state"], json!("offer"));
+    assert_eq!(answer["version"], json!("0.1.1"));
+    assert_eq!(
+        release.server.requests(),
+        ["/appcast.json", "/appcast.json.minisig"]
+    );
+    // Install: the archive and its signature are fetched, the archive lands on disk, and the build
+    // is staged.
+    let answer = rig.press("update.install")?.map_err(|e| e.to_string())?;
+    assert_eq!(answer["state"], json!("staged"));
+    assert_eq!(rig.word(), "staged");
+    let dir = rig.updates_dir().join("1001");
+    let mut names: Vec<String> = std::fs::read_dir(&dir)?
+        .map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned()))
+        .collect::<Result<_, _>>()?;
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "Emblem.zip",
+            "Emblem.zip.minisig",
+            "appcast.json",
+            "appcast.json.minisig"
+        ]
+    );
+    assert_eq!(std::fs::metadata(&dir)?.permissions().mode() & 0o777, 0o700);
+    // Everything it asked for was this host's own, on this one port, and nothing more.
+    let seen = release.server.requests();
+    assert_eq!(
+        seen,
+        [
+            "/appcast.json",
+            "/appcast.json.minisig",
+            "/Emblem-0.1.1.zip.minisig",
+            "/Emblem-0.1.1.zip"
+        ]
+    );
+    // The next launch swaps it in: a fake `Emblem.app` of build 1000 in a folder we can write.
+    let apps = tempfile::tempdir()?;
+    let target = apps.path().join("Emblem.app");
+    std::fs::create_dir_all(target.join("Contents/MacOS"))?;
+    std::fs::write(target.join("Contents/Info.plist"), plist("0.1.0", "0.1.0"))?;
+    std::fs::write(target.join("Contents/MacOS/emblem"), b"OLD")?;
+    let install = Install {
+        target: &target,
+        updates: &rig.updates_dir(),
+        trust: rig.config.trust(),
+        running: &rig.running,
+    };
+    assert_eq!(
+        relaunch::apply_staged(&install, &RealOps),
+        Applied::Installed { build: 1_001 }
+    );
+    assert_eq!(
+        std::fs::read(target.join("Contents/MacOS/emblem"))?,
+        b"#!/bin/sh\nexit 0\n"
+    );
+    assert_eq!(
+        std::fs::read(
+            apps.path()
+                .join("Emblem.app.previous/Contents/MacOS/emblem")
+        )?,
+        b"OLD"
+    );
+    assert!(!dir.exists());
+    Ok(())
+}
+
+/// The archive half of the plan's `bad_update_rejected`: a bad hash, a signature that is not ours,
+/// a bundle that is not the feed's entry, and an archive that is not safe, each refused after the
+/// download and leaving nothing in `Updates/`; and the app keeps working (a new check works).
+#[test]
+fn bad_update_rejected() -> Res<()> {
+    type Tweak = Box<dyn Fn(&mut Value)>;
+    // (name, bundle build in the plist, feed tweak, archive signed by another key?, want)
+    let rows: Vec<(&str, &str, Tweak, bool, UpdateFailure)> = vec![
+        (
+            "a bad hash",
+            "0.1.1",
+            Box::new(|f| f["sha256"] = json!("00".repeat(32))),
+            false,
+            UpdateFailure::BadHash,
+        ),
+        (
+            "an archive signed by another key",
+            "0.1.1",
+            Box::new(|_| {}),
+            true,
+            UpdateFailure::BadSignature,
+        ),
+        (
+            "a bundle that is not the feed's build",
+            "0.1.9",
+            Box::new(|_| {}),
+            false,
+            UpdateFailure::Mismatch,
+        ),
+    ];
+    for (name, bundle_build, tweak, other_key, want) in rows {
+        let work = tempfile::tempdir()?;
+        let zip = make_zip(work.path(), "0.1.1", bundle_build, 0)?;
+        let alien = TestSigner::generate()?;
+        let release = Release::serve(
+            &zip,
+            "0.1.1",
+            1_001,
+            |f| tweak(f),
+            other_key.then_some(&alien),
+            work,
+        )?;
+        let mut rig = Rig::new(&release.feed_url(), release.signer.public_key(), false)?;
+        rig.press("update.checkNow")?.map_err(|e| e.to_string())?;
+        let answer = rig.press("update.install")?;
+        match answer {
+            Err(e) => assert_eq!(e.message, want.sentence(), "{name}"),
+            Ok(v) => return Err(format!("{name}: accepted {v}").into()),
+        }
+        assert_eq!(rig.word(), "failed", "{name}");
+        assert!(
+            !rig.updates_dir().join("1001").exists(),
+            "{name}: a refused build was left staged"
+        );
+        // The app keeps working: another check is allowed.
+        assert!(rig.press("update.checkNow")?.is_ok(), "{name}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_feed_that_is_not_signed_by_our_key_is_never_an_offer_and_no_archive_is_asked_for() -> Res<()> {
+    let work = tempfile::tempdir()?;
+    let zip = make_zip(work.path(), "0.1.1", "0.1.1", 0)?;
+    let release = Release::serve(&zip, "0.1.1", 1_001, |_| {}, None, work)?;
+    // The app trusts another key.
+    let other = TestSigner::generate()?;
+    let mut rig = Rig::new(&release.feed_url(), other.public_key(), true)?;
+    let answer = rig.press("update.checkNow")?;
+    assert!(matches!(&answer, Err(e) if e.message == UpdateFailure::BadSignature.sentence()));
+    assert_eq!(rig.word(), "failed");
+    // Even with auto_update on, nothing else was requested.
+    assert_eq!(
+        release.server.requests(),
+        ["/appcast.json", "/appcast.json.minisig"]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_feed_on_another_host_is_refused_by_the_network_layer_before_any_connection() -> Res<()> {
+    // The feed says the archive is somewhere else; `update::check` refuses it (WrongHost), and a
+    // request for it would be refused by `emblem-net` (R2) anyway.
+    let work = tempfile::tempdir()?;
+    let zip = make_zip(work.path(), "0.1.1", "0.1.1", 0)?;
+    let release = Release::serve(
+        &zip,
+        "0.1.1",
+        1_001,
+        |f| f["url"] = json!("http://localhost:9/Emblem.zip"),
+        None,
+        work,
+    )?;
+    let mut rig = Rig::new(&release.feed_url(), release.signer.public_key(), true)?;
+    let answer = rig.press("update.checkNow")?;
+    assert!(matches!(&answer, Err(e) if e.message == UpdateFailure::WrongHost.sentence()));
+    assert_eq!(release.server.requests().len(), 2);
+    Ok(())
+}
+
+#[test]
+fn auto_update_downloads_and_stages_with_no_click() -> Res<()> {
+    let work = tempfile::tempdir()?;
+    let zip = make_zip(work.path(), "0.1.1", "0.1.1", 0)?;
+    let release = Release::serve(&zip, "0.1.1", 1_001, |_| {}, None, work)?;
+    let mut rig = Rig::new(&release.feed_url(), release.signer.public_key(), true)?;
+    // Check now with the switch on: the offer is staged without an Install click.
+    let answer = rig.press("update.checkNow")?.map_err(|e| e.to_string())?;
+    assert_eq!(answer["state"], json!("downloading"));
+    rig.pump()?; // the automatic download's answer
+    assert_eq!(rig.word(), "staged");
+    assert!(rig.updates_dir().join("1001/Emblem.zip").is_file());
+    Ok(())
+}
+
+#[test]
+fn no_feed_means_no_requests_to_the_network() -> Res<()> {
+    // The bridge with no updater configured answers an update request at once and opens no
+    // connection; a server that counts connections stays at zero.
+    let server = Server::start(Vec::new())?;
+    let (tx, events) = channel();
+    let mut net = NetBridge::spawn("ua".to_owned(), move |e| {
+        let _ = tx.send(e);
+    })
+    .with_updates(None);
+    net.update(crate::wiring::UpdateRequest::Feed {
+        reply: emblem_primitives::ReplyId(5),
+        url: emblem_primitives::SiteUrl::parse(&format!(
+            "http://127.0.0.1:{}/appcast.json",
+            server.port
+        ))?,
+        sig_url: emblem_primitives::SiteUrl::parse(&format!(
+            "http://127.0.0.1:{}/appcast.json.minisig",
+            server.port
+        ))?,
+    });
+    assert_eq!(
+        events.recv_timeout(Duration::from_secs(5))?,
+        WebEvent::UpdateFailed {
+            reply: emblem_primitives::ReplyId(5),
+            why: UpdateFailure::Off
+        }
+    );
+    assert!(server.requests().is_empty());
+    // And a build with no feed in it: no config, so `update.start` schedules nothing and a press is
+    // refused, so the bridge is never asked (R6).
+    let setup = updater::plan(
+        &World::Real,
+        emblem_blueprint::FEED_URL,
+        emblem_blueprint::UPDATE_KEY,
+        Some(("0.1.0".to_owned(), 1_000)),
+        None,
+        OsVersion {
+            major: 15,
+            minor: 2,
+            patch: 0,
+        },
+        "0.1.0",
+    );
+    assert!(setup.config.is_none());
+    Ok(())
+}
+
+/// The memory of a download, measured (R1: the archive is never held whole in memory): a 48 MiB
+/// archive of noise goes through check, download, verification, the dry-run unpack and staging while
+/// this process's footprint is sampled every few milliseconds. Held whole it would add 48 MiB
+/// at least (the hash, the signature and the unpack each read it again in 16 to 64 KiB pieces).
+#[test]
+fn a_big_download_never_holds_the_archive_in_memory() -> Res<()> {
+    const MIB: u64 = 1024 * 1024;
+    let work = tempfile::tempdir()?;
+    let zip = make_zip(work.path(), "0.1.1", "0.1.1", 48 * 1024 * 1024)?;
+    let size = std::fs::metadata(&zip)?.len();
+    assert!(
+        size > 47 * MIB,
+        "{size} bytes: the archive must be big for this test"
+    );
+    let release = Release::serve(&zip, "0.1.1", 1_001, |_| {}, None, work)?;
+    let mut rig = Rig::new(&release.feed_url(), release.signer.public_key(), false)?;
+    rig.press("update.checkNow")?.map_err(|e| e.to_string())?;
+    let pid = i32::try_from(std::process::id())?;
+    let baseline = emblem_sys_mac::proc::footprint_bytes(pid)?;
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let peak = Arc::new(std::sync::atomic::AtomicU64::new(baseline));
+    let sampler = {
+        let (stop, peak) = (Arc::clone(&stop), Arc::clone(&peak));
+        std::thread::spawn(move || {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                if let Ok(now) = emblem_sys_mac::proc::footprint_bytes(pid) {
+                    peak.fetch_max(now, std::sync::atomic::Ordering::Relaxed);
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        })
+    };
+    let started = std::time::Instant::now();
+    let answer = rig.press("update.install")?;
+    let took = started.elapsed();
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    sampler.join().map_err(|_| "the sampler panicked")?;
+    answer.map_err(|e| e.to_string())?;
+    assert_eq!(rig.word(), "staged");
+    let growth = peak
+        .load(std::sync::atomic::Ordering::Relaxed)
+        .saturating_sub(baseline);
+    let kib = 1024;
+    eprintln!(
+        "memory: a {} MiB archive staged in {took:?}; the process footprint peaked {} KiB above its \
+         start ({} KiB at start)",
+        size / MIB,
+        growth / kib,
+        baseline / kib
+    );
+    assert!(
+        growth < 24 * MIB,
+        "the footprint grew {} MiB while staging a {} MiB archive",
+        growth / MIB,
+        size / MIB
+    );
+    // The swap of the same archive, measured the same way: the next launch verifies it again,
+    // unpacks it next to a fake app and exchanges them (the unpacking is 48 MiB of files on disk;
+    // none of it is held in memory).
+    let apps = tempfile::tempdir()?;
+    let target = apps.path().join("Emblem.app");
+    std::fs::create_dir_all(target.join("Contents/MacOS"))?;
+    std::fs::write(target.join("Contents/Info.plist"), plist("0.1.0", "0.1.0"))?;
+    std::fs::write(target.join("Contents/MacOS/emblem"), b"OLD")?;
+    let before = emblem_sys_mac::proc::footprint_bytes(pid)?;
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let peak = Arc::new(std::sync::atomic::AtomicU64::new(before));
+    let sampler = {
+        let (stop, peak) = (Arc::clone(&stop), Arc::clone(&peak));
+        std::thread::spawn(move || {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                if let Ok(now) = emblem_sys_mac::proc::footprint_bytes(pid) {
+                    peak.fetch_max(now, std::sync::atomic::Ordering::Relaxed);
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        })
+    };
+    let started = std::time::Instant::now();
+    let install = Install {
+        target: &target,
+        updates: &rig.updates_dir(),
+        trust: rig.config.trust(),
+        running: &rig.running,
+    };
+    let applied = relaunch::apply_staged(&install, &RealOps);
+    let took = started.elapsed();
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    sampler.join().map_err(|_| "the sampler panicked")?;
+    assert_eq!(applied, Applied::Installed { build: 1_001 });
+    let growth = peak
+        .load(std::sync::atomic::Ordering::Relaxed)
+        .saturating_sub(before);
+    eprintln!(
+        "memory: the swap of that archive (verify, unpack 48 MiB, code signature, exchange) took \
+         {took:?}; the process footprint peaked {} KiB above its start",
+        growth / kib
+    );
+    assert!(
+        growth < 24 * MIB,
+        "the footprint grew {} MiB while swapping in a {} MiB archive",
+        growth / MIB,
+        size / MIB
+    );
+    Ok(())
+}
+
+/// A scan test for R3: no tracked file holds a minisign secret key. A secret key file starts with
+/// the line `untrusted comment: minisign encrypted secret key` (or ends `secret key`), and the
+/// signing tests make their keys in memory. Looks at the repository's tracked files (`git ls-files`)
+/// when git and the checkout are there; a source tarball has nothing to scan and is skipped.
+#[test]
+fn no_tracked_file_holds_a_secret_key() -> Res<()> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let listing = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&root)
+        .args(["ls-files", "-z"])
+        .output();
+    let Ok(listing) = listing else {
+        eprintln!("no git: skipped");
+        return Ok(());
+    };
+    if !listing.status.success() {
+        eprintln!("not a checkout: skipped");
+        return Ok(());
+    }
+    let mut scanned = 0_u32;
+    for name in listing.stdout.split(|b| *b == 0).filter(|n| !n.is_empty()) {
+        let Ok(name) = std::str::from_utf8(name) else {
+            continue;
+        };
+        let path = root.join(name);
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > 4 * 1024 * 1024 {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        scanned += 1;
+        // A secret key file's first line is `untrusted comment: minisign encrypted secret key` (the
+        // `minisign` crate writes `rsign` for the tool's name). A *signature* file's comment says
+        // `signature from ... secret key`, which is public and is not one.
+        for (n, line) in text.lines().enumerate() {
+            let line = line.trim();
+            let is_key = line.starts_with("untrusted comment:")
+                && line.ends_with("secret key")
+                && !line.contains("signature from");
+            assert!(!is_key, "{name}:{} is a secret key marker", n + 1);
+        }
+    }
+    assert!(scanned > 100, "only {scanned} files scanned");
+    Ok(())
+}
+
+// ---- a real bundle, end to end (ignored: needs `dist/Emblem.app` and a WindowServer session) ----
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+/// `ditto` a bundle (a copy that keeps what `cargo xtask bundle` made).
+fn copy_bundle(from: &Path, to: &Path) -> Res<()> {
+    let status = std::process::Command::new("/usr/bin/ditto")
+        .arg(from)
+        .arg(to)
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err("ditto failed".into())
+    }
+}
+
+fn codesign_ad_hoc(app: &Path) -> Res<()> {
+    let out = std::process::Command::new("/usr/bin/codesign")
+        .args(["--force", "--deep", "--sign", "-"])
+        .arg(app)
+        .output()?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!("codesign: {}", String::from_utf8_lossy(&out.stderr)).into())
+    }
+}
+
+fn codesign_verifies(app: &Path) -> bool {
+    std::process::Command::new("/usr/bin/codesign")
+        .args(["--verify", "--deep", "--strict"])
+        .arg(app)
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// A COPY of the real `dist/Emblem.app` (never the real one, never in place) is the app that is
+/// running (build 1000, in a temp `Applications` folder); another copy with a bumped plist
+/// (0.1.1), signed ad hoc, zipped with the runbook's `ditto` command, is the update. The update is
+/// found, downloaded, verified and staged by the real engine and bridge against a local feed, the
+/// next launch's swap puts it in place (real `codesign --verify`, real `renamex_np`), and the new
+/// bundle is then started in a test world and asked `window.probe` over its script socket.
+///
+/// Run with `cargo test -p emblem --bin emblem -- --ignored a_real_bundle_copy` after
+/// `cargo xtask bundle`. It opens a window of the test world `t15e2e` for a moment, and removes that
+/// world's folder and WebKit store when it ends.
+#[test]
+#[ignore = "needs dist/Emblem.app and a WindowServer session: starts a real app window (test world t15e2e)"]
+fn a_real_bundle_copy_updates_end_to_end() -> Res<()> {
+    let dist = repo_root().join("dist/Emblem.app");
+    if !dist.is_dir() {
+        eprintln!("no dist/Emblem.app (run `cargo xtask bundle`): skipped");
+        return Ok(());
+    }
+    let work = tempfile::tempdir()?;
+    // The running app: a copy of the real bundle in an `Applications` folder of our own.
+    let apps = work.path().join("Applications");
+    std::fs::create_dir(&apps)?;
+    let target = apps.join("Emblem.app");
+    copy_bundle(&dist, &target)?;
+    let old_binary = std::fs::read(target.join("Contents/MacOS/emblem"))?;
+    // The update: another copy, plist bumped to 0.1.1, signed ad hoc, zipped as the runbook says.
+    let src = work.path().join("src");
+    std::fs::create_dir(&src)?;
+    let newer = src.join("Emblem.app");
+    copy_bundle(&dist, &newer)?;
+    let plist_path = newer.join("Contents/Info.plist");
+    let text = std::fs::read_to_string(&plist_path)?;
+    assert_eq!(
+        text.matches("<string>0.1.0</string>").count(),
+        2,
+        "the plist's two versions"
+    );
+    std::fs::write(
+        &plist_path,
+        text.replace("<string>0.1.0</string>", "<string>0.1.1</string>"),
+    )?;
+    codesign_ad_hoc(&newer)?;
+    assert!(codesign_verifies(&newer));
+    let zip = work.path().join("Emblem.zip");
+    let status = std::process::Command::new("/usr/bin/ditto")
+        .args([
+            "-c",
+            "-k",
+            "--keepParent",
+            "--norsrc",
+            "--noextattr",
+            "--noqtn",
+            "--noacl",
+        ])
+        .arg(&newer)
+        .arg(&zip)
+        .status()?;
+    assert!(status.success());
+    let zip_bytes = std::fs::metadata(&zip)?.len();
+    // Serve it, find it, stage it.
+    let release = Release::serve(&zip, "0.1.1", 1_001, |_| {}, None, work)?;
+    let mut rig = Rig::new(&release.feed_url(), release.signer.public_key(), false)?;
+    let answer = rig.press("update.checkNow")?.map_err(|e| e.to_string())?;
+    assert_eq!(answer["state"], json!("offer"));
+    let answer = rig.press("update.install")?.map_err(|e| e.to_string())?;
+    assert_eq!(answer["state"], json!("staged"));
+    eprintln!(
+        "staged a real bundle's archive of {} MiB",
+        zip_bytes / (1024 * 1024)
+    );
+    // The next launch: the swap, with the real operations.
+    let install = Install {
+        target: &target,
+        updates: &rig.updates_dir(),
+        trust: rig.config.trust(),
+        running: &rig.running,
+    };
+    assert_eq!(
+        relaunch::apply_staged(&install, &RealOps),
+        Applied::Installed { build: 1_001 }
+    );
+    let plist_now = std::fs::read_to_string(target.join("Contents/Info.plist"))?;
+    assert!(
+        plist_now.contains("<string>0.1.1</string>"),
+        "the app is the new one"
+    );
+    assert!(
+        codesign_verifies(&target),
+        "the installed bundle's signature verifies"
+    );
+    let previous = apps.join("Emblem.app.previous");
+    assert_eq!(
+        std::fs::read(previous.join("Contents/MacOS/emblem"))?,
+        old_binary,
+        "the old bundle is kept, byte for byte"
+    );
+    assert!(
+        std::fs::read_to_string(previous.join("Contents/Info.plist"))?
+            .contains("<string>0.1.0</string>")
+    );
+    // The new bundle starts: a test world, its script socket, `window.probe`.
+    let world = World::parse("t15e2e")?;
+    let home = PathBuf::from(std::env::var("HOME")?);
+    let profile = emblem_store::profile_dir(&home, &world);
+    let socket = emblem_store::script_socket_path(&profile, &world, &std::env::temp_dir())
+        .ok_or("no socket path")?;
+    let mut child = std::process::Command::new(target.join("Contents/MacOS/emblem"))
+        .args(["--world", "t15e2e"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    let probed = (|| -> Res<Value> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let mut conn = loop {
+            if let Ok(c) = std::os::unix::net::UnixStream::connect(&socket) {
+                break c;
+            }
+            if std::time::Instant::now() > deadline {
+                return Err("the new app never opened its socket".into());
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        };
+        conn.set_read_timeout(Some(Duration::from_secs(20)))?;
+        conn.write_all(b"{\"id\":1,\"cmd\":\"window.probe\",\"params\":{}}\n")?;
+        let mut line = String::new();
+        std::io::BufRead::read_line(&mut std::io::BufReader::new(conn), &mut line)?;
+        Ok(serde_json::from_str(&line)?)
+    })();
+    let _ = child.kill();
+    let _ = child.wait();
+    // Remove this test's own world folder and its WebKit store, by exact path.
+    let _ = std::fs::remove_dir_all(&profile);
+    if let Some(id) = emblem_web_wk::config::world_store_id(&world) {
+        let store = home
+            .join("Library/WebKit/app.emblem.Emblem/WebsiteDataStore")
+            .join(emblem_web_wk::config::uuid_text(&id));
+        let _ = std::fs::remove_dir_all(store);
+    }
+    let _ = std::fs::remove_file(&socket);
+    let probed = probed?;
+    assert!(probed.get("ok").is_some(), "{probed}");
+    eprintln!("the swapped-in bundle answered window.probe: {probed}");
+    Ok(())
+}
+
+/// A release build has no way in for the test feed (R2, decision 8): the bundle's own binary, given
+/// `--update-feed` in a test world, refuses to start (exit status 2) instead of opening the seam.
+#[test]
+#[ignore = "needs dist/Emblem.app built from this commit (`cargo xtask bundle`)"]
+fn a_release_build_refuses_the_test_feed_flags() -> Res<()> {
+    let binary = repo_root().join("dist/Emblem.app/Contents/MacOS/emblem");
+    let Ok(bytes) = std::fs::read(&binary) else {
+        eprintln!("no dist/Emblem.app: skipped");
+        return Ok(());
+    };
+    // An older binary does not know the flag and would just start: only run it if it does.
+    if !bytes.windows(14).any(|w| w == b"--update-build") {
+        eprintln!("the bundle is older than the updater: skipped");
+        return Ok(());
+    }
+    let out = std::process::Command::new(&binary)
+        .args([
+            "--world",
+            "t15flags",
+            "--update-feed",
+            "http://127.0.0.1:1/appcast.json",
+            "--update-key",
+            "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3",
+            "--update-build",
+            "1",
+        ])
+        .stdin(std::process::Stdio::null())
+        .output()?;
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("not in this build"), "{said}");
+    // And it started nothing: no profile was made for that world.
+    let home = PathBuf::from(std::env::var("HOME")?);
+    let profile = emblem_store::profile_dir(&home, &World::parse("t15flags")?);
+    assert!(!profile.exists(), "a refused start made a profile");
+    Ok(())
+}
+
+/// What `cargo xtask bundle` makes has only regular files and folders (no link, device, socket or
+/// fifo: the extractor refuses those), no setuid, setgid or sticky bit and nothing world-writable,
+/// and an `Info.plist` the updater's scanner reads: the bundle `dist/Emblem.app` when it exists.
+#[test]
+fn the_bundle_xtask_makes_has_nothing_the_extractor_refuses() -> Res<()> {
+    let dist = repo_root().join("dist/Emblem.app");
+    if !dist.is_dir() {
+        eprintln!("no dist/Emblem.app: skipped");
+        return Ok(());
+    }
+    fn walk(dir: &Path, seen: &mut Vec<String>) -> Res<()> {
+        for entry in std::fs::read_dir(dir)? {
+            let path = entry?.path();
+            let meta = std::fs::symlink_metadata(&path)?;
+            let mode = meta.permissions().mode();
+            let kind = meta.file_type();
+            if !(kind.is_file() || kind.is_dir()) {
+                return Err(format!("{}: not a file or folder", path.display()).into());
+            }
+            if mode & 0o7000 != 0 || mode & 0o002 != 0 {
+                return Err(format!("{}: mode {mode:o}", path.display()).into());
+            }
+            seen.push(path.display().to_string());
+            if kind.is_dir() {
+                walk(&path, seen)?;
+            }
+        }
+        Ok(())
+    }
+    let mut seen = Vec::new();
+    walk(&dist, &mut seen)?;
+    assert!(seen.len() >= 5, "{seen:?}");
+    let plist = std::fs::read(dist.join("Contents/Info.plist"))?;
+    let info = emblem_domain::update::read_info(&plist).ok_or("Info.plist is not read")?;
+    assert_eq!(info.identifier, "app.emblem.Emblem");
+    assert_eq!(info.executable, "emblem");
+    assert!(emblem_domain::update::build_of(&info.bundle_version).is_some());
+    Ok(())
+}
+
+/// A COPY of the real `dist/Emblem.app`, zipped as the runbook says, unpacks with our reader, passes
+/// the shape checks and the real `codesign --verify --deep --strict` (so extraction keeps the
+/// signature valid and the executable bit), byte for byte.
+#[test]
+fn the_runbooks_zip_of_the_real_bundle_unpacks_and_still_verifies() -> Res<()> {
+    let dist = repo_root().join("dist/Emblem.app");
+    if !dist.is_dir() {
+        eprintln!("no dist/Emblem.app: skipped");
+        return Ok(());
+    }
+    let work = tempfile::tempdir()?;
+    let copy = work.path().join("src").join("Emblem.app");
+    std::fs::create_dir_all(copy.parent().ok_or("no parent")?)?;
+    copy_bundle(&dist, &copy)?;
+    let zip = work.path().join("Emblem.zip");
+    let status = std::process::Command::new("/usr/bin/ditto")
+        .args([
+            "-c",
+            "-k",
+            "--keepParent",
+            "--norsrc",
+            "--noextattr",
+            "--noqtn",
+            "--noacl",
+        ])
+        .arg(&copy)
+        .arg(&zip)
+        .status()?;
+    assert!(status.success());
+    let app = emblem_sys_mac::unpack::unpack(&zip, &work.path().join("out"))
+        .map_err(|e| e.to_string())?;
+    let plist = std::fs::read(dist.join("Contents/Info.plist"))?;
+    let info = emblem_domain::update::read_info(&plist).ok_or("no plist")?;
+    let build = emblem_domain::update::build_of(&info.bundle_version).ok_or("no build")?;
+    let offer = emblem_domain::update::Offer {
+        version: info.short_version.clone(),
+        build,
+        url: emblem_primitives::SiteUrl::parse("https://updates.emblem.test/Emblem.zip")?,
+        sha256: "0".repeat(64),
+        min_os: "14".to_owned(),
+        notes: String::new(),
+        signed: emblem_domain::update::SignedFeed {
+            feed: String::new(),
+            sig: String::new(),
+        },
+    };
+    emblem_sys_mac::unpack::check_extracted(&app, &offer, build - 1)
+        .map_err(|e| format!("{e:?}"))?;
+    assert!(
+        codesign_verifies(&app),
+        "the unpacked copy's signature must verify"
+    );
+    assert_eq!(
+        std::fs::read(app.join("Contents/MacOS/emblem"))?,
+        std::fs::read(dist.join("Contents/MacOS/emblem"))?
+    );
+    Ok(())
+}

@@ -38,6 +38,7 @@ pub mod shield;
 pub mod site_identity;
 pub mod state;
 pub mod tabs;
+pub mod update;
 pub mod user_agent;
 
 pub use address::{Intent, Search, Suggestion, interpret, rank, search};

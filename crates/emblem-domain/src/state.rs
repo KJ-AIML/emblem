@@ -17,6 +17,7 @@ use crate::popups;
 use crate::reader::Readers;
 use crate::shield::Rule;
 use crate::tabs::{Life, Pressure, Strip};
+use crate::update::UpdateRuntime;
 
 /// The state the engine owns. Commands read it; only `apply` changes it.
 #[derive(Debug, Clone)]
@@ -94,6 +95,11 @@ pub struct BrowserState {
     /// answer, Esc, its timeout, a second ⇧⌘H, its page (a navigation), its tab or its view.
     /// Runtime only.
     pub picks: BTreeMap<TabId, PendingPick>,
+    /// The updater (F15): what is running, whether updates are on at all, where a check is
+    /// (`update::UpdateState`) and whether one is in flight. The app sets `running` and `config`
+    /// before the engine starts; only `Event::UpdateChanged` changes the rest. Runtime only: a
+    /// staged update is on disk, and the next launch finds it.
+    pub update: UpdateRuntime,
 }
 
 impl Default for BrowserState {
@@ -122,6 +128,7 @@ impl Default for BrowserState {
             curtain: Curtain::default(),
             curtain_tabs: BTreeMap::new(),
             picks: BTreeMap::new(),
+            update: UpdateRuntime::default(),
         }
     }
 }
@@ -406,6 +413,15 @@ impl BrowserState {
             }
             Event::PickEnded { tab } => {
                 self.picks.remove(tab);
+            }
+            Event::UpdateChanged {
+                state,
+                busy,
+                scheduled,
+            } => {
+                self.update.state = state.clone();
+                self.update.busy = *busy;
+                self.update.scheduled = *scheduled;
             }
             Event::PipChanged { tab, active } => {
                 // Only a tab with a view floats: a report that comes after the view went is late.
@@ -1658,5 +1674,26 @@ mod tests {
             title: "t".to_owned(),
         });
         assert_eq!(navs(&st), 4);
+    }
+    #[test]
+    fn the_updaters_state_follows_its_event_and_starts_idle_and_off() {
+        let mut st = BrowserState::default();
+        assert_eq!(st.update.state, crate::update::UpdateState::Idle);
+        assert!(!st.update.busy);
+        assert!(st.update.config.is_none());
+        st.apply(&Event::UpdateChanged {
+            state: crate::update::UpdateState::Checking,
+            busy: true,
+            scheduled: true,
+        });
+        assert_eq!(st.update.state.word(), "checking");
+        assert!(st.update.busy && st.update.scheduled);
+        st.apply(&Event::UpdateChanged {
+            state: crate::update::UpdateState::UpToDate,
+            busy: false,
+            scheduled: true,
+        });
+        assert_eq!(st.update.state.word(), "upToDate");
+        assert!(!st.update.busy && st.update.scheduled);
     }
 }

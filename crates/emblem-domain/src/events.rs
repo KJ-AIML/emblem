@@ -16,6 +16,7 @@ use crate::icons::{IconKey, Png};
 use crate::popups::BlockedPopup;
 use crate::state::BrowserState;
 use crate::tabs::{Hold, Life, Pressure, Tab};
+use crate::update::UpdateState;
 
 /// Something that happened to the browser's state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -253,6 +254,14 @@ pub enum Event {
         tab: TabId,
         active: bool,
     },
+    /// The updater moved (`update.*`): its state, whether a check or a download is in flight, and
+    /// whether the daily timer is armed (`BrowserState::update`). Runtime only, so never written: a staged update is on disk.
+    UpdateChanged {
+        state: UpdateState,
+        busy: bool,
+        /// The daily check's timer is armed (`update.start` ran): it is never armed twice.
+        scheduled: bool,
+    },
 }
 
 impl Event {
@@ -261,7 +270,7 @@ impl Event {
     /// `HistoryRemoved` and `HistoryCleared` are `Always` (the last two belong to the person, not
     /// to a tab); `PressureChanged`, `TabCrashReloaded`, `TabLoading`, `TabLoadBegan`,
     /// `PopupBlocked` and `PopupTaken`, `DialogQueued`, `DialogClosed`, `ReaderOpened`, `PickBegan`,
-    /// `PickEnded`, `PipChanged` and `CertBypassed` are
+    /// `PickEnded`, `PipChanged`, `UpdateChanged` and `CertBypassed` are
     /// `Never` (they belong to this run). An event about a tab the
     /// state does not know is `Never`, so a mistake can only lose a write, not leak a private
     /// tab.
@@ -297,6 +306,7 @@ impl Event {
             | Event::PickBegan { .. }
             | Event::PickEnded { .. }
             | Event::PipChanged { .. }
+            | Event::UpdateChanged { .. }
             | Event::TabLoadBegan { .. } => Persistence::Never,
             Event::TabClosed(id)
             | Event::TabSelected { id, .. }
@@ -441,6 +451,34 @@ mod tests {
             removed,
             "{json}"
         );
+    }
+
+    #[test]
+    fn the_updaters_state_is_this_runs_only() {
+        // Nothing of the updater is written: the staged update is on disk and the next launch finds
+        // it; the state (a check, an offer, a failure) is not worth keeping.
+        let st = state();
+        for update in [
+            crate::update::UpdateState::Idle,
+            crate::update::UpdateState::Checking,
+            crate::update::UpdateState::Staged {
+                version: "0.1.1".to_owned(),
+                build: 1_001,
+            },
+            crate::update::UpdateState::Failed {
+                step: crate::update::UpdateStep::Check,
+                why: crate::update::UpdateFailure::BadSignature,
+            },
+        ] {
+            let e = Event::UpdateChanged {
+                state: update,
+                busy: true,
+                scheduled: false,
+            };
+            assert_eq!(e.persistence(&st), Persistence::Never);
+            let json = serde_json::to_string(&e).unwrap();
+            assert_eq!(serde_json::from_str::<Event>(&json).unwrap(), e, "{json}");
+        }
     }
 
     #[test]

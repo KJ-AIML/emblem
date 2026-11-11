@@ -1,7 +1,16 @@
 //! The settings page (`emblem://settings`, ⌘,), generated from the blueprint's schema
 //! (`Settings::fields()` and `Flags::fields()`, F11, R6): one row per field, under the headings
-//! General, Tabs, Privacy, Search and Advanced, in one scroll, with a search over labels and help.
+//! General, Tabs, Privacy, Search, Updates and Advanced, in one scroll, with a search over labels and
+//! help.
 //!
+//! - The **Updates** heading also carries the updater's own lines (`updates_view`, plain functions of
+//!   the engine's `UpdateRuntime`): the running version and build, where the updater is ("Up to
+//!   date", "Version X is ready" with an Install button, "Downloading…", "Version X will be installed
+//!   the next time you open Emblem", or a short failure), a "Check now" button, and, for a build with
+//!   no update feed, "Updates are not set up in this build." Nothing in them is a word from the
+//!   network but the signed feed's version and notes, shown as plain text. There is no "restart now":
+//!   an update is installed the next time the person opens Emblem. The `auto_update` switch is a row
+//!   like any other.
 //! - Each row has the control its kind needs: a switch (`Bool`), a picker (`Choice`), a stepper
 //!   (`Duration`) or a list of sites with a field to add one (`HostSet`).
 //! - A field whose feature is not built yet is dimmed, says "Not available yet" and has no
@@ -20,6 +29,7 @@ use emblem_blueprint::{
     FLAG_PREFIX, FieldKind, FieldMeta, Section, Settings, Status, duration_text,
 };
 use emblem_domain::InternalPage;
+use emblem_domain::update::{UpdateRuntime, UpdateState, UpdateStep};
 use gpui::{
     AnyElement, App, Context, Entity, FontWeight, IntoElement, MouseButton, Render, Subscription,
     Window, div, prelude::*, px,
@@ -238,6 +248,73 @@ pub fn without_host(hosts: &[String], host: &str) -> Vec<String> {
     hosts.iter().filter(|h| *h != host).cloned().collect()
 }
 
+// ---- the Updates block --------------------------------------------------------------------------
+
+/// What the Updates block says when the build has no feed or no key.
+pub const UPDATES_OFF: &str = "Updates are not set up in this build.";
+
+/// What the Updates block shows: plain text and which buttons work. See the module docs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdatesView {
+    /// The running version and build ("Emblem 0.1.0 (build 1000)").
+    pub version_line: String,
+    /// Where the updater is.
+    pub state_line: String,
+    /// A second line: why it failed (a fixed sentence), or the offered version's notes (plain text).
+    pub detail: Option<String>,
+    /// "Check now" works: updates are on and nothing is in flight.
+    pub can_check: bool,
+    /// The Install button shows (there is an offer and nothing is in flight).
+    pub install: bool,
+}
+
+/// `rt` as the Updates block shows it.
+pub fn updates_view(rt: &UpdateRuntime) -> UpdatesView {
+    let version_line = if rt.running.build == 0 {
+        format!("Emblem {} (not an installed app)", rt.running.version)
+    } else {
+        format!("Emblem {} (build {})", rt.running.version, rt.running.build)
+    };
+    let mut view = UpdatesView {
+        version_line,
+        state_line: String::new(),
+        detail: None,
+        can_check: rt.config.is_some() && !rt.busy,
+        install: false,
+    };
+    if rt.config.is_none() {
+        view.state_line = UPDATES_OFF.to_owned();
+        return view;
+    }
+    view.state_line = match &rt.state {
+        UpdateState::Idle => "Emblem checks for updates once a day.".to_owned(),
+        UpdateState::Checking => "Checking for updates\u{2026}".to_owned(),
+        UpdateState::UpToDate => "Up to date".to_owned(),
+        UpdateState::NeedsNewerMacOs { min_os } => {
+            format!("A newer version needs macOS {min_os}.")
+        }
+        UpdateState::Offer(offer) => {
+            view.install = !rt.busy;
+            if !offer.notes.is_empty() {
+                view.detail = Some(offer.notes.clone());
+            }
+            format!("Version {} is ready", offer.version)
+        }
+        UpdateState::Downloading { .. } => "Downloading\u{2026}".to_owned(),
+        UpdateState::Staged { version, .. } => {
+            format!("Version {version} will be installed the next time you open Emblem")
+        }
+        UpdateState::Failed { step, why } => {
+            view.detail = Some(why.sentence().to_owned());
+            match step {
+                UpdateStep::Check => "Couldn't check for updates".to_owned(),
+                UpdateStep::Download => "Couldn't download the update".to_owned(),
+            }
+        }
+    };
+    view
+}
+
 // ---- the view ---------------------------------------------------------------------------------
 
 /// How a button looks, and whether it works.
@@ -425,6 +502,77 @@ impl SettingsPage {
                     .rounded(px(8.))
                     .bg(theme.page),
             )
+            .into_any_element()
+    }
+
+    /// The Updates block (see the module docs): the version, the state, and its buttons.
+    fn updates_block(&self, theme: Theme, cx: &mut Context<SettingsPage>) -> AnyElement {
+        let view = updates_view(&self.browser.read(cx).state().update);
+        let words = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .gap(px(2.))
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(theme.ink)
+                    .child(view.version_line.clone()),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(theme.ink)
+                    .child(view.state_line.clone()),
+            )
+            .children(view.detail.clone().map(|detail| {
+                div()
+                    .text_size(px(11.))
+                    .text_color(theme.ink_dim)
+                    .child(detail)
+            }));
+        let mut buttons = div().flex().flex_none().items_center().gap(px(8.));
+        if view.install {
+            buttons = buttons.child(self.button(
+                ("settings-update-install", 0),
+                "Install",
+                theme,
+                Look::Chosen,
+                cx,
+                |this, cx| {
+                    with_browser(&this.browser, cx, |b, cx| {
+                        b.ui(crate::app::UPDATE_INSTALL, json!({}), cx)
+                    });
+                },
+            ));
+        }
+        buttons = buttons.child(self.button(
+            ("settings-update-check", 0),
+            "Check now",
+            theme,
+            if view.can_check {
+                Look::Plain
+            } else {
+                Look::Off
+            },
+            cx,
+            |this, cx| {
+                with_browser(&this.browser, cx, |b, cx| {
+                    b.ui(crate::app::UPDATE_CHECK_NOW, json!({}), cx)
+                });
+            },
+        ));
+        div()
+            .id("settings-updates")
+            .flex()
+            .items_start()
+            .gap(px(12.))
+            .py(px(10.))
+            .border_b_1()
+            .border_color(theme.rule)
+            .child(words)
+            .child(buttons)
             .into_any_element()
     }
 
@@ -665,6 +813,9 @@ impl Render for SettingsPage {
                     .text_color(theme.ink_dim)
                     .child(section.title()),
             );
+            if section == Section::Updates {
+                list = list.child(self.updates_block(theme, cx));
+            }
             for field in fields {
                 list = list.child(self.row_view(&mut id, &row(field, &settings), theme, cx));
             }
@@ -969,5 +1120,211 @@ mod tests {
     fn the_page_is_the_settings_internal_page() {
         assert_eq!(InternalPage::Settings.title(), "Settings");
         assert!(!EMPTY.is_empty());
+    }
+    // ---- the Updates block (F15) ---------------------------------------------------------------
+
+    fn runtime(on: bool, state: UpdateState, busy: bool) -> UpdateRuntime {
+        use emblem_domain::update::{OsVersion, Running, UpdateConfig};
+        let config = on.then(|| {
+            let key = emblem_testkit::TestSigner::generate().unwrap();
+            UpdateConfig::new(
+                "https://updates.emblem.test/appcast.json",
+                key.public_key(),
+                false,
+            )
+            .unwrap()
+            .unwrap()
+        });
+        UpdateRuntime {
+            running: Running {
+                version: "0.1.0".to_owned(),
+                build: 1_000,
+                os: OsVersion {
+                    major: 15,
+                    minor: 2,
+                    patch: 0,
+                },
+            },
+            config,
+            state,
+            busy,
+            scheduled: false,
+        }
+    }
+
+    fn offer(notes: &str) -> UpdateState {
+        use emblem_domain::update::{Offer, SignedFeed};
+        UpdateState::Offer(Box::new(Offer {
+            version: "0.1.1".to_owned(),
+            build: 1_001,
+            url: emblem_primitives::SiteUrl::parse("https://updates.emblem.test/Emblem.zip")
+                .unwrap(),
+            sha256: "0".repeat(64),
+            min_os: "14".to_owned(),
+            notes: notes.to_owned(),
+            signed: SignedFeed {
+                feed: String::new(),
+                sig: String::new(),
+            },
+        }))
+    }
+
+    #[test]
+    fn a_build_with_no_feed_says_updates_are_not_set_up_and_offers_no_button() {
+        let view = updates_view(&runtime(false, UpdateState::Idle, false));
+        assert_eq!(view.version_line, "Emblem 0.1.0 (build 1000)");
+        assert_eq!(view.state_line, "Updates are not set up in this build.");
+        assert_eq!(view.detail, None);
+        assert!(!view.can_check && !view.install);
+        // An app that is not an installed bundle has no build.
+        let mut dev = runtime(false, UpdateState::Idle, false);
+        dev.running.build = 0;
+        assert_eq!(
+            updates_view(&dev).version_line,
+            "Emblem 0.1.0 (not an installed app)"
+        );
+    }
+
+    #[test]
+    fn the_updates_block_says_where_the_updater_is_in_plain_words() {
+        use emblem_domain::update::UpdateFailure;
+        // (state, busy) -> (state line, detail, Check now works, Install shows)
+        type Row = (
+            UpdateState,
+            bool,
+            &'static str,
+            Option<&'static str>,
+            bool,
+            bool,
+        );
+        let rows: Vec<Row> = vec![
+            (
+                UpdateState::Idle,
+                false,
+                "Emblem checks for updates once a day.",
+                None,
+                true,
+                false,
+            ),
+            (
+                UpdateState::Checking,
+                true,
+                "Checking for updates\u{2026}",
+                None,
+                false,
+                false,
+            ),
+            (
+                UpdateState::UpToDate,
+                false,
+                "Up to date",
+                None,
+                true,
+                false,
+            ),
+            (
+                UpdateState::NeedsNewerMacOs {
+                    min_os: "16".to_owned(),
+                },
+                false,
+                "A newer version needs macOS 16.",
+                None,
+                true,
+                false,
+            ),
+            (offer(""), false, "Version 0.1.1 is ready", None, true, true),
+            (
+                offer("Fixes things.\nMore fixes."),
+                false,
+                "Version 0.1.1 is ready",
+                Some("Fixes things.\nMore fixes."),
+                true,
+                true,
+            ),
+            // The offer is still there while something runs, but cannot be installed twice.
+            (
+                offer(""),
+                true,
+                "Version 0.1.1 is ready",
+                None,
+                false,
+                false,
+            ),
+            (
+                UpdateState::Downloading {
+                    version: "0.1.1".to_owned(),
+                    build: 1_001,
+                },
+                true,
+                "Downloading\u{2026}",
+                None,
+                false,
+                false,
+            ),
+            (
+                UpdateState::Staged {
+                    version: "0.1.1".to_owned(),
+                    build: 1_001,
+                },
+                false,
+                "Version 0.1.1 will be installed the next time you open Emblem",
+                None,
+                true,
+                false,
+            ),
+            (
+                UpdateState::Failed {
+                    step: UpdateStep::Check,
+                    why: UpdateFailure::Offline,
+                },
+                false,
+                "Couldn't check for updates",
+                Some("Couldn't reach the update server."),
+                true,
+                false,
+            ),
+            (
+                UpdateState::Failed {
+                    step: UpdateStep::Download,
+                    why: UpdateFailure::BadHash,
+                },
+                false,
+                "Couldn't download the update",
+                Some("The download didn't match its checksum and was not installed."),
+                true,
+                false,
+            ),
+        ];
+        for (state, busy, line, detail, can_check, install) in rows {
+            let view = updates_view(&runtime(true, state.clone(), busy));
+            assert_eq!(view.state_line, line, "{state:?}");
+            assert_eq!(view.detail.as_deref(), detail, "{state:?}");
+            assert_eq!(view.can_check, can_check, "{state:?} busy {busy}");
+            assert_eq!(view.install, install, "{state:?} busy {busy}");
+        }
+    }
+
+    #[test]
+    fn auto_update_is_a_real_switch_under_updates_and_off_in_a_new_profile() {
+        let json = default_json();
+        let f = field("flags.auto_update");
+        let r = row(f, &json);
+        assert!(!r.dimmed);
+        assert_eq!(r.control, Control::Switch { on: false });
+        assert_eq!(f.section, Section::Updates);
+        let mut on = json.clone();
+        if let Some(flags) = on.get_mut("flags").and_then(Value::as_object_mut) {
+            flags.insert("auto_update".to_owned(), Value::Bool(true));
+        }
+        assert_eq!(row(f, &on).control, Control::Switch { on: true });
+        // The page lists an Updates heading, with the switch, and a search for it finds it there.
+        let sections = visible("");
+        let updates = sections
+            .iter()
+            .find(|(s, _)| *s == Section::Updates)
+            .expect("an Updates heading");
+        assert!(updates.1.iter().any(|f| f.key == "flags.auto_update"));
+        assert_eq!(keys("automatically"), ["flags.auto_update"]);
+        assert_eq!(Section::Updates.title(), "Updates");
     }
 }

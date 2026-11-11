@@ -193,6 +193,7 @@ impl Persisted<Record> {
             | Event::PickBegan { .. }
             | Event::PickEnded { .. }
             | Event::PipChanged { .. }
+            | Event::UpdateChanged { .. }
             | Event::TabLoadBegan { .. } => {
                 return None;
             }

@@ -57,12 +57,13 @@ use std::sync::Arc;
 
 use emblem_domain::curtain::MAX_SELECTOR_CHARS;
 use emblem_domain::tabs::lifecycle;
+use emblem_domain::update::{UpdateFailure, UpdateStep};
 use emblem_domain::{BrowserState, Event, Life, Pressure};
 use emblem_primitives::{Clock, ErrorCode, Millis, ReplyId, SiteUrl, TabId};
 use emblem_store::Persisted;
 use serde_json::Value;
 
-use crate::cmds::{MAX_LABEL_BYTES, PickResult};
+use crate::cmds::{Finished, MAX_LABEL_BYTES, PickResult, UpdateReport};
 use crate::command::{Access, Call, Surface};
 use crate::ctx::{Ctx, CtxOutput};
 use crate::effects::Effect;
@@ -102,6 +103,14 @@ const PIP_FINISH_COMMAND: &str = "pip.finish";
 /// the flag on, it asks that tab's page to start floating its video.
 const PIP_LEAVE_COMMAND: &str = "pip.leave";
 
+/// The internal command that `on_web_event` runs when the app (or the timer) answers an update step
+/// (`Wait::UpdateFeed`, `Wait::UpdateStage`): it moves the updater's state, and its answer is the
+/// reply's (unless the step was silent).
+const UPDATE_FINISH_COMMAND: &str = "update.finish";
+
+/// The internal command the schedule's timer runs (`Wait::UpdateTick`): the daily check.
+const UPDATE_CHECK_COMMAND: &str = "update.check";
+
 /// The commands that put tabs to sleep (`cmds/tabs.rs`): the engine asks the web engine what floats
 /// before each one chooses (`sync_floating`).
 const SLEEPER_TICK: &str = "tabs.tick";
@@ -137,11 +146,23 @@ struct PipReply {
     answer: PipAnswer,
 }
 
+/// A reply that waits for an update step (a feed check or a staging), now ended as `finished` says:
+/// `update.finish` is run on it, and its answer is the reply's, unless the step was `silent` (the
+/// schedule or `auto_update` did it: nobody asked, so nobody is told).
+struct UpdateAnswer {
+    reply: ReplyId,
+    silent: bool,
+    finished: Finished,
+}
+
 /// What `resolve_waits` leaves for the engine to run: a reply whose answer is a command's.
 enum Answer {
     Reader(ReaderAnswer),
     Pick(PickReply),
     Pip(PipReply),
+    Update(UpdateAnswer),
+    /// The schedule's timer fired: run the daily check.
+    UpdateTick,
 }
 
 /// Is the selected tab the downloads page?
@@ -422,6 +443,8 @@ impl Engine {
             Some(Answer::Reader(answer)) => self.finish_reader(answer, web, host),
             Some(Answer::Pick(answer)) => self.finish_pick(answer, web, host),
             Some(Answer::Pip(answer)) => self.finish_pip(answer, web, host),
+            Some(Answer::Update(answer)) => self.finish_update(answer, web, host),
+            Some(Answer::UpdateTick) => self.run_update_check(web, host),
             None => {}
         }
         if self.registry.get(WEB_EVENT_COMMAND).is_none() {
@@ -540,7 +563,7 @@ impl Engine {
         // R1: an internal page never has a web view. The commands never ask for one; this is
         // the backstop, so a mistake is an effect error and not a view the state cannot see.
         if let Some(refused) = self.refused_for_internal(effect) {
-            self.effect_failed(effect, refused, host);
+            self.effect_failed(effect, refused, web, host);
             return;
         }
         match guarded("WebEngine::apply", || web.apply(effect)) {
@@ -584,12 +607,12 @@ impl Engine {
                 }
             }
             Ok(Err(refused)) => {
-                self.effect_failed(effect, EngineError::from(refused), host);
+                self.effect_failed(effect, EngineError::from(refused), web, host);
                 self.restore_refused(effect, web, host);
                 self.adopt_refused(effect, web, host);
             }
             Err(panicked) => {
-                self.effect_failed(effect, panicked, host);
+                self.effect_failed(effect, panicked, web, host);
                 self.restore_refused(effect, web, host);
                 self.adopt_refused(effect, web, host);
             }
@@ -714,8 +737,15 @@ impl Engine {
     /// An effect did not happen (refused, or the web engine panicked): keep the error, and fail
     /// the reply that only this effect could have answered, rather than leave the caller of a
     /// `Pending` waiting for ever.
-    fn effect_failed(&mut self, effect: &Effect, error: EngineError, host: &mut dyn Host) {
+    fn effect_failed(
+        &mut self,
+        effect: &Effect,
+        error: EngineError,
+        web: &mut dyn WebEngine,
+        host: &mut dyn Host,
+    ) {
         self.effect_errors.push(error.clone());
+        self.update_effect_refused(effect, web, host);
         if let Some(reply) = self.unanswerable_reply(effect) {
             self.fail_wait(reply, error, host);
         }
@@ -973,6 +1003,47 @@ impl Engine {
                     }));
                 }
             }
+            WebEvent::UpdateFeed { reply, feed, sig } => {
+                if let Some(Wait::UpdateFeed { silent }) =
+                    self.take_wait(*reply, |w| matches!(w, Wait::UpdateFeed { .. }))
+                {
+                    return Some(Answer::Update(UpdateAnswer {
+                        reply: *reply,
+                        silent,
+                        finished: Finished::Feed {
+                            feed: feed.clone(),
+                            sig: sig.clone(),
+                        },
+                    }));
+                }
+            }
+            WebEvent::UpdateStaged { reply, build } => {
+                if let Some(Wait::UpdateStage { silent, .. }) =
+                    self.take_wait(*reply, |w| matches!(w, Wait::UpdateStage { .. }))
+                {
+                    return Some(Answer::Update(UpdateAnswer {
+                        reply: *reply,
+                        silent,
+                        finished: Finished::Staged { build: *build },
+                    }));
+                }
+            }
+            WebEvent::UpdateFailed { reply, why } => {
+                let step_and_silent = match self.take_wait(*reply, |w| {
+                    matches!(w, Wait::UpdateFeed { .. } | Wait::UpdateStage { .. })
+                }) {
+                    Some(Wait::UpdateFeed { silent }) => Some((UpdateStep::Check, silent)),
+                    Some(Wait::UpdateStage { silent, .. }) => Some((UpdateStep::Download, silent)),
+                    _ => None,
+                };
+                if let Some((step, silent)) = step_and_silent {
+                    return Some(Answer::Update(UpdateAnswer {
+                        reply: *reply,
+                        silent,
+                        finished: Finished::Failed { step, why: *why },
+                    }));
+                }
+            }
             WebEvent::ScreenshotDone { reply, ok } => {
                 if self
                     .take_wait(*reply, |w| matches!(w, Wait::Eval(_)))
@@ -1005,6 +1076,31 @@ impl Engine {
                         Wait::Pip {
                             automatic: true, ..
                         } => return None,
+                        // The schedule's one-shot timer fired: the daily check runs (and arms the
+                        // next one).
+                        Wait::UpdateTick => return Some(Answer::UpdateTick),
+                        // An update step whose answer never came: it ends as a timeout. A late
+                        // answer finds no wait and is dropped.
+                        Wait::UpdateFeed { silent } => {
+                            return Some(Answer::Update(UpdateAnswer {
+                                reply: *reply,
+                                silent,
+                                finished: Finished::Failed {
+                                    step: UpdateStep::Check,
+                                    why: UpdateFailure::Timeout,
+                                },
+                            }));
+                        }
+                        Wait::UpdateStage { silent, .. } => {
+                            return Some(Answer::Update(UpdateAnswer {
+                                reply: *reply,
+                                silent,
+                                finished: Finished::Failed {
+                                    step: UpdateStep::Download,
+                                    why: UpdateFailure::Timeout,
+                                },
+                            }));
+                        }
                         Wait::Loaded(_)
                         | Wait::Eval(_)
                         | Wait::Find(_)
@@ -1150,6 +1246,81 @@ impl Engine {
         }
     }
 
+    /// Runs `update.finish` on how an update step ended and gives its answer to the reply
+    /// (`Wait::UpdateFeed`, `Wait::UpdateStage`): the report, or, when the step failed, the fixed
+    /// sentence of its reason as an error. A silent step (the schedule's, or `auto_update`'s) tells
+    /// nobody: the state says it.
+    fn finish_update(&mut self, a: UpdateAnswer, web: &mut dyn WebEngine, host: &mut dyn Host) {
+        let UpdateAnswer {
+            reply,
+            silent,
+            finished,
+        } = a;
+        let params = serde_json::json!({ "reply": reply, "silent": silent, "outcome": finished });
+        let answer = if self.registry.get(UPDATE_FINISH_COMMAND).is_none() {
+            Err(EngineError::new(
+                ErrorCode::Internal,
+                format!("no command `{UPDATE_FINISH_COMMAND}`"),
+            ))
+        } else {
+            match self.run_command(UPDATE_FINISH_COMMAND, params, Call::internal(), web, host) {
+                Ok(Outcome::Ready(v)) => report_answer(v),
+                Ok(Outcome::Pending(_)) => Err(EngineError::new(
+                    ErrorCode::Internal,
+                    "update.finish does not wait",
+                )),
+                Err(e) => Err(e),
+            }
+        };
+        if !silent {
+            self.deliver(host, reply, answer);
+        }
+    }
+
+    /// The schedule's timer fired: the daily check (`update.check`), which arms the next one. Its
+    /// refusals (updates are off) are nobody's news.
+    fn run_update_check(&mut self, web: &mut dyn WebEngine, host: &mut dyn Host) {
+        let _quiet = self.run_command(
+            UPDATE_CHECK_COMMAND,
+            serde_json::json!({}),
+            Call::internal(),
+            web,
+            host,
+        );
+    }
+
+    /// An update effect the app refused (or panicked on): its answer will never come, so the step
+    /// ends now as a failure (`Off`: the app has no updater to do it) rather than leave the state
+    /// `Checking` or `Downloading` for ever.
+    fn update_effect_refused(
+        &mut self,
+        effect: &Effect,
+        web: &mut dyn WebEngine,
+        host: &mut dyn Host,
+    ) {
+        let (reply, step) = match effect {
+            Effect::UpdateFetchFeed { reply, .. } => (*reply, UpdateStep::Check),
+            Effect::UpdateStage { reply, .. } => (*reply, UpdateStep::Download),
+            _ => return,
+        };
+        let silent = match self.waits.remove(&reply) {
+            Some(Wait::UpdateFeed { silent } | Wait::UpdateStage { silent, .. }) => silent,
+            _ => return,
+        };
+        self.finish_update(
+            UpdateAnswer {
+                reply,
+                silent,
+                finished: Finished::Failed {
+                    step,
+                    why: UpdateFailure::Off,
+                },
+            },
+            web,
+            host,
+        );
+    }
+
     /// Removes and returns the wait of `reply` if there is one and `wanted` accepts it.
     fn take_wait(&mut self, reply: ReplyId, wanted: impl Fn(Wait) -> bool) -> Option<Wait> {
         let wait = *self.waits.get(&reply)?;
@@ -1157,6 +1328,22 @@ impl Engine {
             self.waits.remove(&reply);
             wait
         })
+    }
+}
+
+/// What `update.finish` answered, as the reply's answer: the report, or, when the step it ended
+/// failed (`UpdateReport::failure`), an error with that reason's fixed sentence and code (nothing the
+/// network said is in it).
+fn report_answer(value: Value) -> Result<Value, EngineError> {
+    match serde_json::from_value::<UpdateReport>(value.clone()) {
+        Ok(UpdateReport {
+            failure: Some(why), ..
+        }) => Err(EngineError::new(why.code(), why.sentence())),
+        Ok(_) => Ok(value),
+        Err(e) => Err(EngineError::new(
+            ErrorCode::Internal,
+            format!("update.finish answered something else: {e}"),
+        )),
     }
 }
 

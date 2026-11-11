@@ -6,6 +6,11 @@
 //!   is in an app bundle (`….app/Contents/MacOS/`) that is not under a `target/` folder. Anything
 //!   else (a debug build, a binary run from `target/`, a bundle built into `target/`) runs the
 //!   world `dev`, so a build never opens the person's real profile (R9).
+//! - `--update-feed URL --update-key KEY --update-build N [--update-version V]`: a test world's own
+//!   update feed, for the updater's tests (F15). Only with `--world NAME` and only in a debug build:
+//!   the real world has no override of any kind (no flag, no environment variable, no setting
+//!   changes the feed or the key: they are the blueprint's constants), and a release build refuses
+//!   the flags outright. `URL` may be plain `http` on a loopback host (a `TcpListener` of a test).
 //! - Anything else on the line is left alone (macOS and tools add their own arguments, such as
 //!   `-NSDocumentRevisionsDebugMode YES`).
 
@@ -17,10 +22,24 @@ use emblem_primitives::{World, WorldError};
 /// The world a debug build runs when no `--world` is given (R9).
 pub const DEBUG_WORLD: &str = "dev";
 
+/// A test world's own update feed (`--update-feed`, `--update-key`, `--update-build`,
+/// `--update-version`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateInjection {
+    pub feed: String,
+    pub key: String,
+    /// The build the test world pretends to run.
+    pub build: u32,
+    /// The version it pretends to run (default `0.0.0`).
+    pub version: String,
+}
+
 /// What the command line asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Args {
     pub world: World,
+    /// A test world's own update feed; always `None` for the real world and for a release build.
+    pub update: Option<UpdateInjection>,
 }
 
 /// Why the command line was refused.
@@ -32,6 +51,94 @@ pub enum ArgsError {
     WorldTwice,
     #[error("--world: {0}")]
     BadWorld(#[from] WorldError),
+    #[error("{0} needs a value")]
+    MissingUpdateValue(&'static str),
+    #[error("{0} is given more than once")]
+    UpdateTwice(&'static str),
+    #[error(
+        "--update-* are for a test world only: add --world NAME (the real world has no override)"
+    )]
+    UpdateNeedsTestWorld,
+    #[error(
+        "--update-* are not in this build (the feed and the key are the blueprint's constants)"
+    )]
+    UpdateNotInThisBuild,
+    #[error("--update-feed, --update-key and --update-build go together")]
+    UpdateIncomplete,
+    #[error("--update-build must be a whole number from 1 to 4294967295")]
+    BadUpdateBuild,
+}
+
+/// The `--update-*` flags as they were given, before they are checked.
+#[derive(Default)]
+struct UpdateFlags {
+    feed: Option<String>,
+    key: Option<String>,
+    build: Option<String>,
+    version: Option<String>,
+}
+
+impl UpdateFlags {
+    fn any(&self) -> bool {
+        self.feed.is_some() || self.key.is_some() || self.build.is_some() || self.version.is_some()
+    }
+
+    /// The flag `name` with its value, if `arg` is one (`--update-feed URL` or `--update-feed=URL`).
+    fn take(
+        &mut self,
+        arg: &str,
+        rest: &mut impl Iterator<Item = String>,
+    ) -> Result<bool, ArgsError> {
+        for (name, slot) in [
+            ("--update-feed", &mut self.feed),
+            ("--update-key", &mut self.key),
+            ("--update-build", &mut self.build),
+            ("--update-version", &mut self.version),
+        ] {
+            let value = if arg == name {
+                Some(rest.next().ok_or(ArgsError::MissingUpdateValue(name))?)
+            } else {
+                arg.strip_prefix(name)
+                    .and_then(|r| r.strip_prefix('='))
+                    .map(str::to_owned)
+            };
+            if let Some(value) = value {
+                if slot.is_some() {
+                    return Err(ArgsError::UpdateTwice(name));
+                }
+                *slot = Some(value);
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The injection, checked: a test world (named), a debug build, all three parts.
+    fn finish(self, named: bool, debug: bool) -> Result<Option<UpdateInjection>, ArgsError> {
+        if !self.any() {
+            return Ok(None);
+        }
+        if !named {
+            return Err(ArgsError::UpdateNeedsTestWorld);
+        }
+        if !debug {
+            return Err(ArgsError::UpdateNotInThisBuild);
+        }
+        let (Some(feed), Some(key), Some(build)) = (self.feed, self.key, self.build) else {
+            return Err(ArgsError::UpdateIncomplete);
+        };
+        let build = build
+            .parse::<u32>()
+            .ok()
+            .filter(|b| *b > 0)
+            .ok_or(ArgsError::BadUpdateBuild)?;
+        Ok(Some(UpdateInjection {
+            feed,
+            key,
+            build,
+            version: self.version.unwrap_or_else(|| "0.0.0".to_owned()),
+        }))
+    }
 }
 
 /// Is `exe` an installed app's executable: inside `<name>.app/Contents/MacOS/`, with no `target`
@@ -55,8 +162,12 @@ where
     I: IntoIterator<Item = String>,
 {
     let mut named: Option<World> = None;
+    let mut update = UpdateFlags::default();
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
+        if update.take(&arg, &mut args)? {
+            continue;
+        }
         let value = if arg == "--world" {
             Some(args.next().ok_or(ArgsError::MissingWorld)?)
         } else {
@@ -69,12 +180,16 @@ where
             named = Some(World::parse(&name)?);
         }
     }
+    let was_named = named.is_some();
     let world = match named {
         Some(world) => world,
         None if !debug && exe.is_some_and(is_installed_app) => World::Real,
         None => World::parse(DEBUG_WORLD)?,
     };
-    Ok(Args { world })
+    // The flags are for a world the person named: the `dev` world a debug build falls back to is
+    // not one (nothing asked for it), and neither is the real one.
+    let update = update.finish(was_named, debug)?;
+    Ok(Args { world, update })
 }
 
 #[cfg(test)]
@@ -204,6 +319,92 @@ mod tests {
             .unwrap()
             .world,
             World::parse("t2").unwrap()
+        );
+    }
+    #[test]
+    fn a_test_worlds_own_feed_is_a_debug_build_flag_and_never_the_real_worlds() {
+        fn line<'a>(extra: &[&'a str]) -> Vec<&'a str> {
+            let mut v: Vec<&str> = vec!["--world", "t1"];
+            v.extend_from_slice(extra);
+            v
+        }
+        let all = [
+            "--update-feed",
+            "http://127.0.0.1:8123/appcast.json",
+            "--update-key",
+            "RWQkey",
+            "--update-build",
+            "7",
+        ];
+        // A named world in a debug build: parsed, the version defaulting.
+        let got = args(&line(&all), true).unwrap();
+        assert_eq!(got.world, World::parse("t1").unwrap());
+        assert_eq!(
+            got.update,
+            Some(UpdateInjection {
+                feed: "http://127.0.0.1:8123/appcast.json".to_owned(),
+                key: "RWQkey".to_owned(),
+                build: 7,
+                version: "0.0.0".to_owned(),
+            })
+        );
+        let with_version = [&all[..], &["--update-version=0.0.7"]].concat();
+        assert_eq!(
+            args(&line(&with_version), true)
+                .unwrap()
+                .update
+                .map(|u| u.version),
+            Some("0.0.7".to_owned())
+        );
+        // The `=` form works too.
+        let eq = [
+            "--update-feed=http://127.0.0.1:1/a",
+            "--update-key=k",
+            "--update-build=3",
+        ];
+        assert!(args(&line(&eq), true).unwrap().update.is_some());
+        // No flag, no injection.
+        assert_eq!(args(&["--world", "t1"], true).unwrap().update, None);
+        // A release build refuses them outright, named or not.
+        assert_eq!(
+            args(&line(&all), false),
+            Err(ArgsError::UpdateNotInThisBuild)
+        );
+        // The real world and the unnamed `dev` world have no override: no flag is accepted without
+        // `--world`.
+        assert_eq!(args(&all, true), Err(ArgsError::UpdateNeedsTestWorld));
+        assert_eq!(args(&all, false), Err(ArgsError::UpdateNeedsTestWorld));
+        assert_eq!(
+            args(&["--update-feed", "https://x.test/a"], false),
+            Err(ArgsError::UpdateNeedsTestWorld)
+        );
+        // Parts missing, a bad build, a repeated flag, a flag with no value.
+        assert_eq!(
+            args(&line(&["--update-feed", "http://127.0.0.1:1/a"]), true),
+            Err(ArgsError::UpdateIncomplete)
+        );
+        for build in ["0", "-1", "x", "4294967296", ""] {
+            let bad = [
+                "--update-feed",
+                "http://127.0.0.1:1/a",
+                "--update-key",
+                "k",
+                "--update-build",
+                build,
+            ];
+            assert_eq!(
+                args(&line(&bad), true),
+                Err(ArgsError::BadUpdateBuild),
+                "{build:?}"
+            );
+        }
+        assert_eq!(
+            args(&line(&["--update-feed", "a", "--update-feed", "b"]), true),
+            Err(ArgsError::UpdateTwice("--update-feed"))
+        );
+        assert_eq!(
+            args(&line(&["--update-key"]), true),
+            Err(ArgsError::MissingUpdateValue("--update-key"))
         );
     }
 }

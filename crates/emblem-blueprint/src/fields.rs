@@ -19,16 +19,20 @@ pub enum Section {
     Tabs,
     Privacy,
     Search,
+    /// The updater: the page shows its own lines (the running version, the state, Check now)
+    /// above this section's fields.
+    Updates,
     Advanced,
 }
 
 impl Section {
     /// Every section, in the page's order.
-    pub const ALL: [Section; 5] = [
+    pub const ALL: [Section; 6] = [
         Section::General,
         Section::Tabs,
         Section::Privacy,
         Section::Search,
+        Section::Updates,
         Section::Advanced,
     ];
 
@@ -39,6 +43,7 @@ impl Section {
             Section::Tabs => "Tabs",
             Section::Privacy => "Privacy",
             Section::Search => "Search",
+            Section::Updates => "Updates",
             Section::Advanced => "Advanced",
         }
     }

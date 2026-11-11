@@ -122,6 +122,7 @@ After you add, remove or upgrade a dependency, regenerate the table and commit t
 | crunchy | 0.2.4 | MIT |
 | crypto-common | 0.1.7 | Apache-2.0, MIT |
 | crypto-common | 0.2.2 | Apache-2.0, MIT |
+| ct-codecs | 1.1.8 | MIT |
 | ctor | 1.0.13 | Apache-2.0, MIT |
 | data-url | 0.3.2 | Apache-2.0, MIT |
 | der | 0.8.3 | Apache-2.0, MIT |
@@ -281,6 +282,8 @@ After you add, remove or upgrade a dependency, regenerate the table and commit t
 | memchr | 2.8.3 | MIT, Unlicense |
 | memmap2 | 0.9.12 | Apache-2.0, MIT |
 | memoffset | 0.9.1 | MIT |
+| minisign | 0.10.0 | MIT |
+| minisign-verify | 0.3.0 | MIT |
 | miniz_oxide | 0.8.9 | Apache-2.0, MIT, Zlib |
 | miniz_oxide | 0.9.1 | Apache-2.0, MIT, Zlib |
 | moxcms | 0.8.1 | Apache-2.0, BSD-3-Clause |
@@ -407,6 +410,8 @@ After you add, remove or upgrade a dependency, regenerate the table and commit t
 | rgb | 0.8.53 | MIT |
 | roxmltree | 0.20.0 | Apache-2.0, MIT |
 | roxmltree | 0.21.2 | Apache-2.0, MIT |
+| rpassword | 7.5.5 | Apache-2.0 |
+| rtoolbox | 0.0.6 | Apache-2.0 |
 | rustc-demangle | 0.1.28 | Apache-2.0, MIT |
 | rustc-hash | 1.1.0 | Apache-2.0, MIT |
 | rustc-hash | 2.1.3 | Apache-2.0, MIT |
@@ -416,12 +421,14 @@ After you add, remove or upgrade a dependency, regenerate the table and commit t
 | rustversion | 1.0.23 | Apache-2.0, MIT |
 | rustybuzz | 0.20.1 | MIT |
 | ryu | 1.0.23 | Apache-2.0, BSL-1.0 |
+| salsa20 | 0.10.2 | Apache-2.0, MIT |
 | same-file | 1.0.6 | MIT, Unlicense |
 | schannel | 0.1.30 | MIT |
 | scheduler | 0.1.0 | Apache-2.0 |
 | schemars | 1.2.3 | MIT |
 | schemars_derive | 1.2.3 | MIT |
 | scopeguard | 1.2.0 | Apache-2.0, MIT |
+| scrypt | 0.11.0 | Apache-2.0, MIT |
 | seahash | 4.1.0 | MIT |
 | security-framework | 3.7.0 | Apache-2.0, MIT |
 | security-framework-sys | 2.17.0 | Apache-2.0, MIT |

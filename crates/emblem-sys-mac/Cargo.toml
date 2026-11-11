@@ -38,10 +38,16 @@ objc2-app-kit.workspace = true
 block2.workspace = true
 dispatch2.workspace = true
 libc.workspace = true
+# `unpack`: inflate for the update archive's entries (our own zip reader).
+flate2.workspace = true
 
 [dev-dependencies]
 gpui_platform.workspace = true
 tempfile.workspace = true
+# `TestSigner`: a throwaway minisign key for the staging and swap tests (R3).
+emblem-testkit.workspace = true
+sha2.workspace = true
+serde_json.workspace = true
 
 # Window tests need the main thread (AppKit), which libtest's worker threads are not; this one
 # has its own `main` and runs only with `-- --ignored` (it needs a WindowServer session).

@@ -91,6 +91,13 @@ const CURTAIN_PICK: &str = "curtain.pick";
 /// The command ⇧⌘P runs: pending while the page floats its video (`Browser::reap_pip`).
 const PIP_TOGGLE: &str = "pip.toggle";
 
+/// The command "Check for Updates…" and the Settings button run: pending while the feed is fetched
+/// (`Browser::reap_update`).
+pub const UPDATE_CHECK_NOW: &str = "update.checkNow";
+
+/// The command the Install button runs: pending while the archive is downloaded and staged.
+pub const UPDATE_INSTALL: &str = "update.install";
+
 /// What the window hears from the browser.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BrowserEvent {
@@ -139,6 +146,10 @@ pub struct Browser {
     pick_wait: Option<ReplyId>,
     /// The reply of the `pip.toggle` that is out, until its answer is taken (`reap_pip`).
     pip_wait: Option<ReplyId>,
+    /// The reply of the `update.checkNow` or `update.install` that is out, with the command that
+    /// asked, until its answer is taken (`reap_update`). The engine refuses a second one while it
+    /// runs, so there is at most one.
+    update_wait: Option<(ReplyId, &'static str)>,
 }
 
 impl EventEmitter<BrowserEvent> for Browser {}
@@ -188,6 +199,7 @@ impl Browser {
             reader_wait: None,
             pick_wait: None,
             pip_wait: None,
+            update_wait: None,
         }
     }
 
@@ -467,6 +479,17 @@ impl Browser {
                     self.pip_wait = Some(reply);
                     self.reap_pip(cx);
                 }
+                if id == UPDATE_CHECK_NOW || id == UPDATE_INSTALL {
+                    self.update_wait = Some((
+                        reply,
+                        if id == UPDATE_INSTALL {
+                            UPDATE_INSTALL
+                        } else {
+                            UPDATE_CHECK_NOW
+                        },
+                    ));
+                    self.reap_update(cx);
+                }
                 if id == CURTAIN_PICK {
                     // The person is choosing: say how, and give the page the keyboard for Esc.
                     self.pick_wait = Some(reply);
@@ -561,6 +584,26 @@ impl Browser {
         }
     }
 
+    /// The answer of the `update.checkNow` or `update.install` that is out, if it has come: the state
+    /// is in Settings, so what is left is a line in the notice bar (`notice::for_result`): "Emblem is
+    /// up to date.", "Version X is ready.", or the fixed sentence of why it failed. Nothing of what the
+    /// network said is in it.
+    fn reap_update(&mut self, cx: &mut Context<Browser>) {
+        let Some((reply, id)) = self.update_wait else {
+            return;
+        };
+        let Some(answer) = self.host.take_reply(reply) else {
+            return;
+        };
+        self.update_wait = None;
+        if let Err(e) = &answer {
+            log(&format!("{id}: {e}"));
+        }
+        if let Some(notice) = notice::for_result(id, &answer) {
+            self.show_notice(notice, cx);
+        }
+    }
+
     /// The answer of the `curtain.pick` that is out, if it has come: the picking notice goes down
     /// (or is replaced by the pick's own: "Hidden", or why it could not hide that). Esc, the
     /// timeout, a second ⇧⌘H and the page moving on say nothing.
@@ -605,6 +648,9 @@ impl Browser {
         for fetch in owed.fetches {
             self.net.fetch_icon(fetch.key, fetch.url, fetch.declared);
         }
+        for request in owed.updates {
+            self.net.update(request);
+        }
         for (url, confirmed) in owed.externals {
             open_external(&url, confirmed, self.engine.snapshot().world_is_test);
         }
@@ -636,6 +682,7 @@ impl Browser {
         self.reap_reader(cx);
         self.reap_pick(cx);
         self.reap_pip(cx);
+        self.reap_update(cx);
         cx.notify();
     }
 
@@ -1027,6 +1074,8 @@ fn tab_number(name: &'static str, n: u8) -> MenuItem {
 fn menus() -> Vec<Menu> {
     vec![
         Menu::new("Emblem").items([
+            command("Check for Updates\u{2026}", UPDATE_CHECK_NOW),
+            MenuItem::separator(),
             bound("Settings…", "page.open", "cmd-,"),
             MenuItem::separator(),
             MenuItem::action("Quit Emblem", Quit),
@@ -1264,6 +1313,39 @@ mod tests {
         assert_eq!(RunCommand::new("tab.new").params(), json!({}));
     }
 
+    /// The menu items that have no keyboard shortcut on purpose: the app menu's "Check for
+    /// Updates…" (macOS apps leave it unbound).
+    const NO_SHORTCUT_BY_CONVENTION: &[&str] = &[UPDATE_CHECK_NOW];
+
+    #[test]
+    fn the_app_menu_checks_for_updates_with_no_shortcut() {
+        let mut found = Vec::new();
+        for menu in menus() {
+            for item in menu.items {
+                if let MenuItem::Action { action, name, .. } = item
+                    && let Some(command) = action.as_any().downcast_ref::<RunCommand>()
+                    && command.id.starts_with("update.")
+                {
+                    found.push((name.to_string(), command.id.to_owned()));
+                }
+            }
+        }
+        assert_eq!(
+            found,
+            [(
+                "Check for Updates\u{2026}".to_owned(),
+                "update.checkNow".to_owned()
+            )]
+        );
+        // No key is bound to it, and the Install button has no menu item (it is Settings'): an
+        // update is installed the next time Emblem opens, never by a key press mid-session.
+        assert!(
+            keymap_commands(&Keymap::default())
+                .iter()
+                .all(|(_, c)| !c.id.starts_with("update."))
+        );
+    }
+
     #[test]
     fn every_menu_command_is_known() {
         let registry = Registry::build(cmds::all()).unwrap();
@@ -1274,9 +1356,11 @@ mod tests {
                     && let Some(command) = action.as_any().downcast_ref::<RunCommand>()
                 {
                     assert!(registry.get(command.id).is_some(), "{}", command.id);
-                    // Every menu command has its shortcut, so the menu shows it.
+                    // Every menu command has its shortcut, so the menu shows it, except the one
+                    // that macOS apps never bind: Check for Updates… in the app menu.
                     assert!(
-                        keymap.iter().any(|(_, c)| c == command),
+                        keymap.iter().any(|(_, c)| c == command)
+                            || NO_SHORTCUT_BY_CONVENTION.contains(&command.id),
                         "{command:?} has no shortcut"
                     );
                 }

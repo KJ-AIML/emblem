@@ -4,6 +4,7 @@
 //!
 //! Traits only: nothing here does I/O.
 
+use emblem_domain::update::UpdateFailure;
 use emblem_domain::{DialogKind, ExternalUrl, FindStatus, IconKey, IconLink, Png};
 use emblem_primitives::{DialogId, DownloadId, ErrorCode, ReplyId, SiteUrl, SurfaceId, TabId};
 use emblem_store::{Persisted, Record};
@@ -317,6 +318,20 @@ pub enum WebEvent {
     /// one-shot listener a successful request leaves in the page, and only then; a report for a
     /// tab with no view, or one that is gone, changes nothing.
     PipChanged { tab: TabId, active: bool },
+    /// The answer to an `Effect::UpdateFetchFeed`: the feed (`appcast.json`) and its signature
+    /// (`appcast.json.minisig`) exactly as they came, as text. The app has capped them (64 KiB and
+    /// 1 KiB) and the engine checks the bounds again before anything is parsed.
+    UpdateFeed {
+        reply: ReplyId,
+        feed: String,
+        sig: String,
+    },
+    /// The answer to an `Effect::UpdateStage`: build `build` is verified and staged; the next
+    /// launch swaps it in.
+    UpdateStaged { reply: ReplyId, build: u32 },
+    /// An `Effect::UpdateFetchFeed` or `UpdateStage` ended without its answer: why, as one of the
+    /// fixed reasons (never a word from the network).
+    UpdateFailed { reply: ReplyId, why: UpdateFailure },
 }
 
 #[cfg(test)]
@@ -439,6 +454,19 @@ mod tests {
             WebEvent::PipChanged {
                 tab: TabId(1),
                 active: false,
+            },
+            WebEvent::UpdateFeed {
+                reply: ReplyId(11),
+                feed: "{}".to_owned(),
+                sig: "untrusted comment: x".to_owned(),
+            },
+            WebEvent::UpdateStaged {
+                reply: ReplyId(12),
+                build: 1_001,
+            },
+            WebEvent::UpdateFailed {
+                reply: ReplyId(13),
+                why: UpdateFailure::BadSignature,
             },
         ]
     }
@@ -670,6 +698,14 @@ mod tests {
             serde_json::to_value(e).unwrap(),
             json!({ "type": "pipResult", "reply": 4, "answer": "started" })
         );
+        assert_eq!(
+            serde_json::to_value(WebEvent::UpdateFailed {
+                reply: ReplyId(4),
+                why: UpdateFailure::Offline
+            })
+            .unwrap(),
+            json!({ "type": "updateFailed", "reply": 4, "why": "Offline" })
+        );
         let changed: WebEvent =
             serde_json::from_value(json!({ "type": "pipChanged", "tab": 2, "active": false }))
                 .unwrap();
@@ -686,6 +722,12 @@ mod tests {
             json!({ "type": "pipChanged", "tab": 2 }),
             json!({ "type": "pipChanged", "tab": 2, "active": "yes" }),
             json!({ "type": "pipChanged", "tab": 2, "active": true, "x": 1 }),
+            // An update failure is one of the fixed reasons, never free text.
+            json!({ "type": "updateFailed", "reply": 4, "why": "the server said so" }),
+            json!({ "type": "updateFailed", "reply": 4 }),
+            json!({ "type": "updateStaged", "reply": 4, "build": -1 }),
+            json!({ "type": "updateStaged", "reply": 4, "build": 4294967296_u64 }),
+            json!({ "type": "updateFeed", "reply": 4, "feed": "{}" }),
         ] {
             assert!(
                 serde_json::from_value::<WebEvent>(bad.clone()).is_err(),

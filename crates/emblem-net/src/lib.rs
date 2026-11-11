@@ -7,9 +7,13 @@
 //!   store, the pages' own user agent, 8 s for the whole request (body included), no redirect to
 //!   another host (an `Update` redirect keeps scheme, host and port and passes `allowed` again),
 //!   `max_bytes` enforced while the body is read;
+//!   `fetch_to_file` streams a large body (the update archive) to a new file instead, hashing it as
+//!   it arrives, with a total size cap, mode 0600, the partial file removed on any failure, and
+//!   10 minutes instead of 8 seconds;
 //! - `worker`: `NetWorker`, at most 4 requests at once on its own threads, each answered through
-//!   `on_done`. The app owns it and hands each answer to the engine as a `WebEvent`; never on the
-//!   main thread, never inside a command.
+//!   `on_done`, or a job (`run`) that gets a `Fetcher` and does a sequence of requests of its own
+//!   (each still under a purpose). The app owns it and hands each answer to the engine as a
+//!   `WebEvent`; never on the main thread, never inside a command.
 //!
 //! The HTTP client (`ureq`) is RESTRICTED to this crate (gate `layers`).
 //! Layer rules: ADR-001 "Crate tree"; checked by `cargo xtask verify` (layers).
@@ -19,6 +23,6 @@ mod fetch;
 mod purpose;
 mod worker;
 
-pub use fetch::{MAX_REDIRECTS, TIMEOUT};
+pub use fetch::{FILE_TIMEOUT, FileRequest, MAX_REDIRECTS, Received, TIMEOUT};
 pub use purpose::{Purpose, allowed, redirect_allowed};
-pub use worker::{MAX_CONCURRENT, NetDone, NetError, NetRequest, NetWorker};
+pub use worker::{Fetcher, MAX_CONCURRENT, NetDone, NetError, NetRequest, NetWorker};

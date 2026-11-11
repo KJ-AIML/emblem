@@ -72,6 +72,19 @@ pub enum Wait {
         navs: u32,
         automatic: bool,
     },
+    /// The updater's schedule: the one-shot timer `update.start` and `update.check` arm. When it
+    /// fires (`WebEvent::TimerFired`) the engine runs the internal command `update.check`, which
+    /// arms the next one. Nothing else waits on it: it has no host reply.
+    UpdateTick,
+    /// A check of the update feed (`Effect::UpdateFetchFeed`). It is answered by
+    /// `WebEvent::UpdateFeed` or `UpdateFailed` carrying the reply's id (the internal command
+    /// `update.finish` reads the answer and its answer is the reply's) or by the timeout. `silent`:
+    /// the schedule asked, not a person, so whatever ends it, `Host::reply` is not called.
+    UpdateFeed { silent: bool },
+    /// The download and staging of build `build` (`Effect::UpdateStage`), answered by
+    /// `WebEvent::UpdateStaged` or `UpdateFailed` carrying the reply's id, or by the timeout.
+    /// `silent`: `auto_update` did it, so nobody is told but the state.
+    UpdateStage { build: u32, silent: bool },
     /// `WebEvent::TimerFired` carrying the reply's id, after the `Effect::Timer` delay.
     Timer,
 }

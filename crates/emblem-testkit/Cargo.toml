@@ -16,3 +16,5 @@ emblem-domain.workspace = true
 emblem-store.workspace = true
 emblem-engine.workspace = true
 serde_json.workspace = true
+# `signing`: a throwaway keypair made in memory by the test (R3: no key in the repo).
+minisign.workspace = true

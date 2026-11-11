@@ -2,6 +2,7 @@
 //! effects, and the engine runs them through the ports (`WebEngine::apply`) after the events
 //! are applied to the state and persisted.
 
+use emblem_domain::update::Offer;
 use emblem_domain::{DialogAnswer, ExternalUrl, FindQuery, FindStep, IconKey};
 use emblem_primitives::{DialogId, DownloadId, ReplyId, SiteUrl, SurfaceId, TabId};
 
@@ -267,5 +268,27 @@ pub enum Effect {
         tab: TabId,
         only_start: bool,
         reply: ReplyId,
+    },
+    /// Fetch the update feed `url` and its signature `sig_url` (R2: the app does it through
+    /// `emblem-net` under `Purpose::Update`, which allows only `https` on the feed host the
+    /// blueprint names, and nothing else), off the main thread, and answer
+    /// `WebEvent::UpdateFeed { reply, feed, sig }` (the two files as text, at most 64 KiB and 1 KiB)
+    /// or `WebEvent::UpdateFailed { reply, why }`. Both are always answered, and the engine's own
+    /// timer on the same `reply` ends a wait the app never answers.
+    UpdateFetchFeed {
+        reply: ReplyId,
+        url: SiteUrl,
+        sig_url: SiteUrl,
+    },
+    /// Download the archive `offer` names, verify it (SHA-256 against the signed feed, then its own
+    /// signature), unpack it once as a dry run and stage it for the next launch
+    /// (`emblem_sys_mac::staged`), and answer `WebEvent::UpdateStaged { reply, build }` or
+    /// `WebEvent::UpdateFailed { reply, why }`. The archive goes to a file as it arrives, never held
+    /// whole in memory, and is deleted on any failure. `auto`: no click asked for it
+    /// (`auto_update`), so a build that was tried before is not fetched again.
+    UpdateStage {
+        reply: ReplyId,
+        offer: Box<Offer>,
+        auto: bool,
     },
 }

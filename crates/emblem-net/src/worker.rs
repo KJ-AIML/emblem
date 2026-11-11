@@ -1,5 +1,9 @@
 //! `NetWorker`: a small pool of blocking threads (at most `MAX_CONCURRENT` requests at once) that
-//! runs the requests the app hands it and reports each one through `on_done`.
+//! runs the requests the app hands it and reports each one through `on_done`, and the jobs it
+//! hands it (`run`): a closure that gets a `Fetcher` and does its own sequence of requests (the
+//! updater's: the feed, its signature, the archive streamed to a file), answering however it likes.
+//! A `Fetcher` can only ask for a request that names a purpose, and every one is checked against it
+//! before any connection (R2), so a job has no network of its own.
 //!
 //! An idle worker costs nothing: each thread sleeps in a blocking `recv` until a request comes,
 //! nothing polls. The threads end when the `NetWorker` is dropped (after the request each one is
@@ -12,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use emblem_primitives::{ErrorCode, SiteUrl};
 
 use crate::Purpose;
-use crate::fetch::fetch;
+use crate::fetch::{FileRequest, Received, fetch, fetch_to_file};
 
 /// The most requests that run at the same time (the pool's size).
 pub const MAX_CONCURRENT: usize = 4;
@@ -43,10 +47,13 @@ pub enum NetError {
     Status(u16),
     /// More than `fetch::MAX_REDIRECTS` redirects.
     TooManyRedirects,
-    /// The 8 s budget ran out.
+    /// The 8 s budget ran out (`FILE_TIMEOUT` for a download to a file).
     Timeout,
     /// The connection, TLS or the read failed; the text says how.
     Failed(String),
+    /// The file could not be created or written (it exists, the disk is full, the folder is not
+    /// there); the text is the kind of the I/O error. A download to a file only.
+    Disk(String),
 }
 
 impl NetError {
@@ -59,7 +66,8 @@ impl NetError {
             NetError::TooLarge
             | NetError::Status(_)
             | NetError::TooManyRedirects
-            | NetError::Failed(_) => ErrorCode::Unavailable,
+            | NetError::Failed(_)
+            | NetError::Disk(_) => ErrorCode::Unavailable,
         }
     }
 }
@@ -75,14 +83,44 @@ pub struct NetDone {
 /// by side: whatever it does with an answer (decoding an icon) is never queued behind another.
 type OnDone = dyn Fn(NetDone) + Send + Sync;
 
+/// What a job (`NetWorker::run`) asks the network with: the requests of this crate, each under its
+/// purpose, each checked by `allowed` before a connection is opened (R2), with the user agent the
+/// pool was given. It lives only while the job runs, on a pool thread.
+#[derive(Debug)]
+pub struct Fetcher<'a> {
+    user_agent: &'a str,
+}
+
+impl Fetcher<'_> {
+    /// One GET with the body in memory (at most `req.max_bytes`); `req.id` is not used.
+    pub fn get(&self, req: &NetRequest) -> Result<Vec<u8>, NetError> {
+        fetch(req, self.user_agent)
+    }
+
+    /// One GET with the body streamed to the new file `req.dest` and hashed as it arrives: never
+    /// held whole, capped at `req.max_bytes`, and the file is removed again on any failure.
+    pub fn get_to_file(&self, req: &FileRequest) -> Result<Received, NetError> {
+        fetch_to_file(req, self.user_agent)
+    }
+}
+
+/// A closure the pool runs with a `Fetcher`.
+type Job = Box<dyn for<'a> FnOnce(&Fetcher<'a>) + Send>;
+
+/// What the pool's queue carries: a request to answer through `on_done`, or a job.
+enum Work {
+    Request(NetRequest),
+    Job(Job),
+}
+
 /// The pool (see the module docs).
 pub struct NetWorker {
-    requests: Sender<NetRequest>,
+    requests: Sender<Work>,
 }
 
 /// What every pool thread shares.
 struct Pool {
-    queue: Mutex<Receiver<NetRequest>>,
+    queue: Mutex<Receiver<Work>>,
     on_done: Box<OnDone>,
     user_agent: String,
 }
@@ -103,7 +141,7 @@ impl NetWorker {
         user_agent: String,
         on_done: impl Fn(NetDone) + Send + Sync + 'static,
     ) -> NetWorker {
-        let (requests, queue) = channel::<NetRequest>();
+        let (requests, queue) = channel::<Work>();
         let pool = Arc::new(Pool {
             queue: Mutex::new(queue),
             on_done: Box::new(on_done),
@@ -124,7 +162,15 @@ impl NetWorker {
     pub fn fetch(&self, req: NetRequest) {
         // Err only when every thread has ended, which `spawn` never lets happen while `self`
         // lives (they end when `requests` is dropped).
-        let _gone = self.requests.send(req);
+        let _gone = self.requests.send(Work::Request(req));
+    }
+
+    /// Queues `job`, which runs on a pool thread with a `Fetcher` and reports however it likes
+    /// (not through `on_done`). It holds one of the pool's places for as long as it runs, like any
+    /// request; a panic in it is caught and the thread goes on, so a job that must answer should
+    /// not rely on getting to its last line (the caller's own timeout ends a wait). Returns at once.
+    pub fn run(&self, job: impl for<'a> FnOnce(&Fetcher<'a>) + Send + 'static) {
+        let _gone = self.requests.send(Work::Job(Box::new(job)));
     }
 }
 
@@ -137,12 +183,22 @@ fn serve(pool: &Pool) {
             Ok(queue) => queue.recv(),
             Err(_) => return,
         };
-        let Ok(req) = next else {
+        let Ok(work) = next else {
             return;
         };
-        let result = catch_unwind(AssertUnwindSafe(|| fetch(&req, &pool.user_agent)))
-            .unwrap_or_else(|_| Err(NetError::Failed("the request panicked".to_owned())));
-        let done = NetDone { id: req.id, result };
-        let _lost = catch_unwind(AssertUnwindSafe(|| (pool.on_done)(done)));
+        match work {
+            Work::Request(req) => {
+                let result = catch_unwind(AssertUnwindSafe(|| fetch(&req, &pool.user_agent)))
+                    .unwrap_or_else(|_| Err(NetError::Failed("the request panicked".to_owned())));
+                let done = NetDone { id: req.id, result };
+                let _lost = catch_unwind(AssertUnwindSafe(|| (pool.on_done)(done)));
+            }
+            Work::Job(job) => {
+                let fetcher = Fetcher {
+                    user_agent: &pool.user_agent,
+                };
+                let _lost = catch_unwind(AssertUnwindSafe(|| job(&fetcher)));
+            }
+        }
     }
 }

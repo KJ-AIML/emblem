@@ -13,3 +13,9 @@ workspace = true
 [dependencies]
 emblem-primitives.workspace = true
 ureq.workspace = true
+# The archive's SHA-256 as it streams to its file (`Fetcher::get_to_file`). Pure Rust.
+sha2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+

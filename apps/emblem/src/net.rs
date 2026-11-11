@@ -10,14 +10,23 @@
 //! - A site is asked once at a time (a second `FetchIcon` while one is in flight is dropped),
 //!   and a site whose fetch gave nothing is not asked again this run (at most `MAX_FAILED`
 //!   remembered).
+//! - The updater's two effects (`UpdateRequest`, from `Effect::UpdateFetchFeed` and
+//!   `Effect::UpdateStage`) run as jobs on the same pool (`NetWorker::run`, so no thread of their
+//!   own and none kept between checks), under `Purpose::Update` (`updater`): each answers with a
+//!   `WebEvent` through the same queue. With no updater configured (`with_updates(None)`: this
+//!   build, or a world with no feed) a request is answered at once as `UpdateFailure::Off`.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
+use emblem_domain::update::UpdateFailure;
 use emblem_domain::{IconKey, icons};
 use emblem_engine::WebEvent;
 use emblem_net::{NetDone, NetRequest, NetWorker, Purpose};
 use emblem_primitives::SiteUrl;
+
+use crate::updater::{self, Runtime};
+use crate::wiring::UpdateRequest;
 
 /// The media types an icon request accepts.
 pub const ICON_TYPES: &[&str] = &[
@@ -39,11 +48,17 @@ struct Shared {
     failed: HashSet<IconKey>,
 }
 
+/// Where an answer goes: the browser's event queue (on a worker thread).
+type Deliver = Arc<dyn Fn(WebEvent) + Send + Sync>;
+
 /// See the module docs.
 pub struct NetBridge {
     worker: NetWorker,
     shared: Arc<Mutex<Shared>>,
     next_id: u64,
+    send: Deliver,
+    /// The updater's configuration, when updates are on (`updater::plan`).
+    updates: Option<Arc<Runtime>>,
 }
 
 impl NetBridge {
@@ -52,15 +67,54 @@ impl NetBridge {
     pub fn spawn(user_agent: String, send: impl Fn(WebEvent) + Send + Sync + 'static) -> NetBridge {
         let shared = Arc::new(Mutex::new(Shared::default()));
         let theirs = Arc::clone(&shared);
+        let send: Deliver = Arc::new(send);
+        let sender = Arc::clone(&send);
         let worker = NetWorker::spawn(user_agent, move |done| {
             if let Some(event) = answer(&theirs, done) {
-                send(event);
+                sender(event);
             }
         });
         NetBridge {
             worker,
             shared,
             next_id: 0,
+            send,
+            updates: None,
+        }
+    }
+
+    /// The bridge with the updater's configuration (`None`: updates are off, and a request for one
+    /// is answered at once as `UpdateFailure::Off`).
+    pub fn with_updates(mut self, updates: Option<Arc<Runtime>>) -> NetBridge {
+        self.updates = updates;
+        self
+    }
+
+    /// `Effect::UpdateFetchFeed` or `Effect::UpdateStage`: runs as a job on the pool and answers
+    /// with a `WebEvent` (see the module docs). Returns at once.
+    pub fn update(&mut self, request: UpdateRequest) {
+        let send = Arc::clone(&self.send);
+        let Some(rt) = self.updates.clone() else {
+            let reply = match &request {
+                UpdateRequest::Feed { reply, .. } | UpdateRequest::Stage { reply, .. } => *reply,
+            };
+            send(WebEvent::UpdateFailed {
+                reply,
+                why: UpdateFailure::Off,
+            });
+            return;
+        };
+        match request {
+            UpdateRequest::Feed {
+                reply,
+                url,
+                sig_url,
+            } => self.worker.run(move |fetcher| {
+                send(updater::feed_event(fetcher, &rt, reply, &url, &sig_url));
+            }),
+            UpdateRequest::Stage { reply, offer, auto } => self.worker.run(move |fetcher| {
+                send(updater::stage_event(fetcher, &rt, reply, &offer, auto));
+            }),
         }
     }
 

@@ -22,9 +22,16 @@ schemars.workspace = true
 image.workspace = true
 base64.workspace = true
 html5ever.workspace = true
+minisign-verify.workspace = true
 
 [features]
 # Seams for the tests of the crates above (turned on by their `[dev-dependencies]` only; the app
 # never does): `BookmarkTree::set_title_for_test` makes a tree the operations cannot, so the engine
 # can show that it refuses to keep one.
 test-seams = []
+
+[dev-dependencies]
+# `signing::TestSigner`: signs the updater's feeds with a throwaway key made in memory (R3). A
+# dev-dependency cycle is fine for cargo; only plain strings cross between the two copies of this
+# crate that the test binary links.
+emblem-testkit.workspace = true

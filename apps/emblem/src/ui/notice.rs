@@ -119,6 +119,36 @@ pub const PIP_NO_MACOS: &str = "Picture in picture is not available on this vers
 /// reading page, a page with nothing loaded).
 pub const PIP_NO_PAGE: &str = "Picture in picture is not available on this page.";
 
+/// What is said after Check for Updates found nothing new.
+pub const UPDATE_UP_TO_DATE: &str = "Emblem is up to date.";
+
+/// What is said when a newer Emblem exists but needs a newer macOS.
+pub const UPDATE_NEEDS_MACOS: &str = "A newer version of Emblem needs a newer macOS.";
+
+/// What is said while an update downloads by itself (`auto_update`).
+pub const UPDATE_DOWNLOADING: &str = "Downloading the update\u{2026}";
+
+/// The notice after `update.checkNow` or `update.install` answered `report` (a `UpdateReport`'s
+/// JSON): fixed sentences, and the version only as the signed feed wrote it (digits and dots).
+fn update_notice(report: &Value) -> Option<Notice> {
+    let version = report
+        .get("version")
+        .and_then(Value::as_str)
+        .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit() || b == b'.'));
+    match (report.get("state").and_then(Value::as_str), version) {
+        (Some("upToDate"), _) => Some(Notice::info(UPDATE_UP_TO_DATE)),
+        (Some("offer"), Some(v)) => Some(Notice::info(format!(
+            "Version {v} is ready. Open Settings to install it."
+        ))),
+        (Some("needsNewerMacOs"), _) => Some(Notice::info(UPDATE_NEEDS_MACOS)),
+        (Some("downloading"), _) => Some(Notice::info(UPDATE_DOWNLOADING)),
+        (Some("staged"), Some(v)) => Some(Notice::info(format!(
+            "Version {v} will be installed the next time you open Emblem."
+        ))),
+        _ => None,
+    }
+}
+
 /// The notice of a pick that is running: held for the pick's whole minute; the browser takes it
 /// down when the pick ends.
 pub fn picking() -> Notice {
@@ -183,6 +213,17 @@ pub fn error_text(command: &str, code: ErrorCode, message: &str) -> Option<Strin
             _ => Some(generic(code).to_owned()),
         };
     }
+    // The updater's words are fixed sentences (`UpdateFailure::sentence`, the engine's "no update to
+    // install"): one that is not known is never shown, the generic line is.
+    if command.starts_with("update.") {
+        let known = emblem_domain::update::UpdateFailure::from_sentence(message).is_some()
+            || message == emblem_engine::cmds::NO_UPDATE_MESSAGE;
+        return Some(if known {
+            message.to_owned()
+        } else {
+            generic(code).to_owned()
+        });
+    }
     if command == "reader.toggle" {
         return match code {
             // The page moved on, or went, before it answered: the person is elsewhere already.
@@ -231,6 +272,7 @@ pub fn for_result(command: &str, result: &Result<Value, EngineError>) -> Option<
             == Some("hidden"))
         .then(|| Notice::info(HIDDEN)),
         // Picture in picture: only the words above, chosen by the engine's own fixed answer.
+        ("update.checkNow" | "update.install", Ok(report)) => update_notice(report),
         ("pip.toggle", Ok(answer)) => match answer.get("outcome").and_then(Value::as_str) {
             Some("none") => Some(Notice::info(PIP_NO_VIDEO)),
             Some("denied" | "error") => Some(Notice::problem(PIP_FAILED)),
@@ -1371,6 +1413,96 @@ mod tests {
         assert_eq!(
             Notice::info("x").held_for(Duration::from_secs(1)).hold,
             Duration::from_secs(1)
+        );
+    }
+    #[test]
+    fn the_updater_says_only_fixed_sentences() {
+        use emblem_domain::update::UpdateFailure;
+        let ok = |command: &str, report: Value| for_result(command, &Ok(report)).map(|n| n.text);
+        // What a check found, in words; the version only as digits and dots.
+        assert_eq!(
+            ok("update.checkNow", json!({"state": "upToDate"})).as_deref(),
+            Some("Emblem is up to date.")
+        );
+        assert_eq!(
+            ok(
+                "update.checkNow",
+                json!({"state": "offer", "version": "0.1.1", "build": 1001})
+            )
+            .as_deref(),
+            Some("Version 0.1.1 is ready. Open Settings to install it.")
+        );
+        assert_eq!(
+            ok("update.checkNow", json!({"state": "needsNewerMacOs"})).as_deref(),
+            Some("A newer version of Emblem needs a newer macOS.")
+        );
+        assert_eq!(
+            ok(
+                "update.checkNow",
+                json!({"state": "downloading", "version": "0.1.1"})
+            )
+            .as_deref(),
+            Some("Downloading the update\u{2026}")
+        );
+        assert_eq!(
+            ok(
+                "update.install",
+                json!({"state": "staged", "version": "0.1.1"})
+            )
+            .as_deref(),
+            Some("Version 0.1.1 will be installed the next time you open Emblem.")
+        );
+        // A version that is not digits and dots (a page-like string) is never put in a sentence.
+        assert_eq!(
+            ok(
+                "update.checkNow",
+                json!({"state": "offer", "version": "<b>9</b>"})
+            ),
+            None
+        );
+        assert_eq!(ok("update.checkNow", json!({"state": "checking"})), None);
+        // Failures: each fixed sentence is shown as it is; an unknown message never is.
+        for why in UpdateFailure::ALL {
+            let shown = for_result(
+                "update.checkNow",
+                &Err(EngineError::new(why.code(), why.sentence())),
+            )
+            .map(|n| n.text);
+            assert_eq!(shown.as_deref(), Some(why.sentence()), "{why:?}");
+        }
+        let hostile = for_result(
+            "update.install",
+            &Err(EngineError::new(
+                ErrorCode::Unavailable,
+                "<script>x</script> from the network",
+            )),
+        )
+        .map(|n| n.text);
+        assert_eq!(hostile.as_deref(), Some(generic(ErrorCode::Unavailable)));
+        // "Updates are not set up in this build." is what the menu item says when there is no feed.
+        let off = for_result(
+            "update.checkNow",
+            &Err(EngineError::new(
+                ErrorCode::Unavailable,
+                "Updates are not set up in this build.",
+            )),
+        )
+        .map(|n| n.text);
+        assert_eq!(
+            off.as_deref(),
+            Some("Updates are not set up in this build.")
+        );
+        assert_eq!(
+            for_result(
+                "update.install",
+                &Err(EngineError::new(
+                    ErrorCode::Unavailable,
+                    emblem_engine::cmds::NO_UPDATE_MESSAGE
+                ))
+            )
+            .map(|n| n.text)
+            .as_deref(),
+            Some("There is no update to install.")
         );
     }
 }

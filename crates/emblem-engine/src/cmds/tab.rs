@@ -928,8 +928,9 @@ pub(crate) struct WebEventParams {
 ///   `active: false` when the video leaves picture in picture; that is how a tab stops being kept
 ///   awake by the sleeper.
 /// - `EvalResult`, `ScreenshotDone`, `FindResult`, `TimerFired`, `Picked`, `PickEnded`,
-///   `PipResult`: nothing (the engine has already resolved the waits they answer; a pick's answer is
-///   `curtain.finish`, a picture-in-picture request's `pip.finish`).
+///   `PipResult`, `UpdateFeed`, `UpdateStaged`, `UpdateFailed`: nothing (the engine has already
+///   resolved the waits they answer; a pick's answer is `curtain.finish`, a picture-in-picture
+///   request's `pip.finish`, an update's `update.finish`).
 ///
 /// - A reader tab (`emblem://reader?tab=N`) takes none of its view's reports about its page:
 ///   `Committed` (the source's address), `Title` and `IconLinks` change nothing (no visit, no
@@ -1139,7 +1140,10 @@ impl Command for TabWebEvent {
             | WebEvent::DownloadFailed { .. }
             | WebEvent::Picked { .. }
             | WebEvent::PickEnded { .. }
-            | WebEvent::PipResult { .. } => {}
+            | WebEvent::PipResult { .. }
+            | WebEvent::UpdateFeed { .. }
+            | WebEvent::UpdateStaged { .. }
+            | WebEvent::UpdateFailed { .. } => {}
             WebEvent::PipChanged { tab, active } => {
                 if strip.get(tab).is_some() {
                     ctx.emit(Event::PipChanged { tab, active });
@@ -1247,6 +1251,9 @@ fn event_tab(e: &WebEvent) -> Option<TabId> {
         | WebEvent::Picked { .. }
         | WebEvent::PickEnded { .. }
         | WebEvent::PipResult { .. }
+        | WebEvent::UpdateFeed { .. }
+        | WebEvent::UpdateStaged { .. }
+        | WebEvent::UpdateFailed { .. }
         | WebEvent::EvalResult { .. }
         | WebEvent::ScreenshotDone { .. }
         | WebEvent::FindResult { .. }

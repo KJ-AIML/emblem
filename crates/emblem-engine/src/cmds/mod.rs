@@ -46,7 +46,12 @@
 //! - `pip`: picture in picture (`pip.toggle` {id?}, UI only, ⇧⌘P, `Pending` with a 5 s timeout while
 //!   the page floats its video; `pip.toggleForTest`, test worlds; the engine's own `pip.finish`, run
 //!   on the page's answer, and `pip.leave`, run after a tab switch when the `float_on_leave` flag is
-//!   on): the tabs that float a video are kept awake by the sleeper (`Tab::pip`, R1).
+//!   on): the tabs that float a video are kept awake by the sleeper (`Tab::pip`, R1);
+//! - `update`: the signed updater (F15): `update.start` and `update.check` (the engine's own: the
+//!   first check 60 s after launch, then one a day, each a one-shot timer), `update.checkNow` and
+//!   `update.install` (UI only, `Pending` with a timeout), `update.finish` (the engine's own, run on
+//!   what the app answered), and `update.checkForTest` and `update.installForTest` (test worlds).
+//!   With no feed or key in the build nothing runs at all (R6).
 //!
 //! **Who holds a web view (R1).** Only the selected tab and `Background` tabs. A command that
 //! selects a tab asks `lifecycle::on_select` and carries out its `Wake` (`wake_effect`); a tab
@@ -72,11 +77,16 @@ mod settings;
 mod shield;
 mod tab;
 mod tabs;
+mod update;
 mod window;
 
 pub(crate) use curtain::{MAX_LABEL_BYTES, PickResult};
 pub use pip::{NO_PIP_MESSAGE, NO_VIDEO_PAGE};
 pub use reader::page_script as reader_page_script;
+pub use update::{
+    CHECK_INTERVAL_MS, CHECK_TIMEOUT_MS, FIRST_CHECK_MS, INSTALL_TIMEOUT_MS, NO_UPDATE_MESSAGE,
+};
+pub(crate) use update::{Finished, UpdateReport};
 
 use emblem_domain::tabs::lifecycle;
 use std::borrow::Cow;
@@ -104,6 +114,7 @@ pub fn all() -> Vec<Vec<CommandSpec>> {
         reader::all(),
         curtain::all(),
         pip::all(),
+        update::all(),
         popup::all(),
         dialog::all(),
         download::all(),

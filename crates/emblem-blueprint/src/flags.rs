@@ -38,6 +38,11 @@ pub struct Flags {
     /// start picture in picture (and only ever to start it). Off by default (R6, R7): with it off
     /// nothing floats unless you press ⇧⌘P.
     pub float_on_leave: bool,
+    /// Download and stage a new version of Emblem as soon as a check finds one, without a click.
+    /// It is still installed only the next time Emblem opens, never mid-session. Off by default
+    /// (R6): with it off an update is offered in Settings and installed when the person says so.
+    /// Has no effect in a build with no update feed (`updates::FEED_URL`).
+    pub auto_update: bool,
 }
 
 impl<'de> Deserialize<'de> for Flags {
@@ -78,6 +83,8 @@ struct Stored {
     lite_tabs: bool,
     #[serde(deserialize_with = "flag")]
     float_on_leave: bool,
+    #[serde(deserialize_with = "flag")]
+    auto_update: bool,
 }
 
 impl From<Stored> for Flags {
@@ -88,6 +95,7 @@ impl From<Stored> for Flags {
             easylist: stored.easylist,
             lite_tabs: stored.lite_tabs,
             float_on_leave: stored.float_on_leave,
+            auto_update: stored.auto_update,
         }
     }
 }
@@ -116,6 +124,7 @@ impl Flags {
             ("easylist", |f| f.easylist),
             ("lite_tabs", |f| f.lite_tabs),
             ("float_on_leave", |f| f.float_on_leave),
+            ("auto_update", |f| f.auto_update),
         ];
         ALL
     }
@@ -161,6 +170,13 @@ impl Flags {
                 Section::Tabs,
                 "Float video when you leave the tab",
                 "Keep a playing video in a small floating window when you switch to another tab.",
+                FieldKind::Bool,
+            ),
+            FieldMeta::new(
+                "flags.auto_update",
+                Section::Updates,
+                "Install updates automatically",
+                "Download new versions of Emblem without asking; they are installed the next time you open Emblem.",
                 FieldKind::Bool,
             ),
         ];
@@ -220,6 +236,42 @@ mod tests {
             "Keep a playing video in a small floating window when you switch to another tab."
         );
         assert_eq!(field.section, crate::fields::Section::Tabs);
+    }
+
+    #[test]
+    fn auto_update_off_by_default() {
+        // R6: nothing installs itself unless the person switched it on. Off in a new profile, in the
+        // flags, in the settings, and when what is stored is missing, mistyped or an odd value.
+        assert!(!Flags::default().auto_update);
+        assert!(!crate::Settings::default().flags.auto_update);
+        assert!(
+            Flags::all()
+                .iter()
+                .any(|(name, get)| *name == "auto_update" && !get(&Flags::default())),
+            "auto_update is not in Flags::all()"
+        );
+        for stored in [
+            r#"{}"#,
+            r#"{"auto_update":"yes"}"#,
+            r#"{"auto_update":1}"#,
+            r#"{"auto_update":null}"#,
+            r#"{"auto_update":[true]}"#,
+        ] {
+            let flags: Flags = serde_json::from_str(stored).unwrap();
+            assert!(!flags.auto_update, "{stored}");
+        }
+        let on: Flags = serde_json::from_str(r#"{"auto_update":true}"#).unwrap();
+        assert!(on.auto_update);
+        // A real Settings switch (not "Not available yet"), in the Updates section, in plain words.
+        let field = Flags::fields()
+            .iter()
+            .find(|f| f.key == "flags.auto_update")
+            .expect("a Settings field for auto_update");
+        assert_eq!(field.kind, FieldKind::Bool);
+        assert_eq!(field.status, crate::fields::Status::Available);
+        assert_eq!(field.section, crate::fields::Section::Updates);
+        assert_eq!(field.label, "Install updates automatically");
+        assert!(field.help.ends_with('.'));
     }
 
     #[test]

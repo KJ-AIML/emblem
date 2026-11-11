@@ -274,6 +274,24 @@ pub struct IconFetch {
     pub declared: Vec<SiteUrl>,
 }
 
+/// One update step the engine asked the app for (`Effect::UpdateFetchFeed`, `Effect::UpdateStage`):
+/// the network bridge runs it on `emblem-net`'s pool (R2) and answers with a `WebEvent`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateRequest {
+    /// Fetch the feed and its signature.
+    Feed {
+        reply: ReplyId,
+        url: SiteUrl,
+        sig_url: SiteUrl,
+    },
+    /// Download, verify and stage the archive of the offer; `auto`: nobody clicked.
+    Stage {
+        reply: ReplyId,
+        offer: Box<emblem_domain::update::Offer>,
+        auto: bool,
+    },
+}
+
 /// What the app owes the engine after a call: the timers to start, whether the field asked
 /// for the keyboard, the icons to fetch, the links to hand to other apps, and (test worlds) a
 /// window size.
@@ -290,10 +308,13 @@ pub struct Owed {
     pub externals: Vec<(ExternalUrl, bool)>,
     /// `Effect::RevealInFinder`: files to show in the Finder (`emblem_sys_mac::reveal_in_finder`).
     pub reveals: Vec<PathBuf>,
+    /// `Effect::UpdateFetchFeed` and `Effect::UpdateStage`: for the network bridge.
+    pub updates: Vec<UpdateRequest>,
 }
 
 /// The `WebEngine` the engine runs: `Effect::Timer`, `Effect::FocusField`, `Effect::FetchIcon`,
-/// `Effect::OpenExternal` and `Effect::RevealInFinder` are the app's (they are kept for `app` to act on once `execute` returns), every other effect
+/// `Effect::OpenExternal`, `Effect::RevealInFinder`, `Effect::UpdateFetchFeed` and
+/// `Effect::UpdateStage` are the app's (they are kept for `app` to act on once `execute` returns), every other effect
 /// goes to the page side, `P` (WebKit in the app).
 pub struct AppWeb<P> {
     pub page: P,
@@ -351,6 +372,26 @@ impl<P: WebEngine> WebEngine for AppWeb<P> {
             }
             Effect::RevealInFinder { path } => {
                 self.owed.reveals.push(PathBuf::from(path));
+                Ok(None)
+            }
+            Effect::UpdateFetchFeed {
+                reply,
+                url,
+                sig_url,
+            } => {
+                self.owed.updates.push(UpdateRequest::Feed {
+                    reply: *reply,
+                    url: url.clone(),
+                    sig_url: sig_url.clone(),
+                });
+                Ok(None)
+            }
+            Effect::UpdateStage { reply, offer, auto } => {
+                self.owed.updates.push(UpdateRequest::Stage {
+                    reply: *reply,
+                    offer: offer.clone(),
+                    auto: *auto,
+                });
                 Ok(None)
             }
             other => self.page.apply(other),
@@ -772,9 +813,33 @@ mod tests {
                 }],
                 externals: vec![(mail, false)],
                 reveals: vec![],
+                updates: vec![],
             }
         );
         assert_eq!(web.take_owed(), Owed::default());
+    }
+
+    #[test]
+    fn app_web_keeps_update_requests_for_the_network_bridge_and_never_passes_them_on() {
+        // R2: the page side never sees an update fetch; only the bridge's NetWorker does.
+        let mut web = AppWeb::new(Page(Vec::new()));
+        let feed = SiteUrl::parse("https://updates.emblem.test/appcast.json").unwrap();
+        let sig = SiteUrl::parse("https://updates.emblem.test/appcast.json.minisig").unwrap();
+        let ask = Effect::UpdateFetchFeed {
+            reply: ReplyId(4),
+            url: feed.clone(),
+            sig_url: sig.clone(),
+        };
+        assert_eq!(web.apply(&ask), Ok(None));
+        assert!(web.page.0.is_empty());
+        assert_eq!(
+            web.take_owed().updates,
+            vec![UpdateRequest::Feed {
+                reply: ReplyId(4),
+                url: feed,
+                sig_url: sig
+            }]
+        );
     }
 
     #[test]

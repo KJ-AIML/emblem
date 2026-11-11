@@ -4,7 +4,12 @@
 //!
 //! Launch, in this order:
 //! 1. the panic sinks of both FFI trampolines (R5) log to stderr;
-//! 2. the command line (`--world NAME`; a debug build without it is world `dev`, R9);
+//! 2. the command line (`--world NAME`; a debug build without it is world `dev`, R9; a test world in a
+//!    debug build may also carry `--update-feed`, `--update-key` and `--update-build`, for the
+//!    updater's tests: the real world has no override of any kind). Then, before anything else, a
+//!    staged update, if there is one, is swapped in and the new app opened (`updater::apply_at_launch`:
+//!    the real world and an installed bundle only, with the blueprint's feed and key filled in:
+//!    never in a test world or an unbundled binary; it never restarts a running session);
 //! 3. the profile folder of the world, created if missing;
 //! 4. `Store::open`, then our pid in `<profile>/emblem.pid` (removed on a clean quit). Another
 //!    Emblem on this world holds the store's lock (`StoreError::Locked`): bring the process its
@@ -17,8 +22,10 @@
 //!    test world the extra Shield domains of `EMBLEM_TEST_SHIELD_EXTRA` (`cargo xtask bench`); the
 //!    network bridge (`net`, R2), whose answers join WebKit's events in one queue;
 //! 7. the `Engine`, over `cmds::all()` and the system clock;
-//! 8. `shield.install` and `curtain.sync` (what the person hid, told to the web engine before any
-//!    page loads), then 9. `session.restore` (one blank tab when there is no session);
+//! 8. `shield.install`, `curtain.sync` (what the person hid, told to the web engine before any
+//!    page loads) and `update.start` (the daily update check's first one-shot timer, only with a feed
+//!    and a key: nothing at all otherwise), then 9. `session.restore` (one blank tab when there is no
+//!    session);
 //! 10. the menus and keys; 11. the memory-pressure source; 12. `tabs.tick` every 30 s;
 //! 13. the script socket, in a test world or when `settings.script_socket` is on (R9, `script`);
 //!
@@ -29,6 +36,9 @@ mod net;
 mod script;
 mod timers;
 mod ui;
+#[cfg(test)]
+mod update_flow_tests;
+mod updater;
 mod wiring;
 mod world_args;
 
@@ -64,6 +74,39 @@ fn main() -> ExitCode {
         }
     };
     let world = args.world;
+    let injected = args.update;
+
+    // 2b. A staged update is swapped in before anything else is opened (no window, no profile):
+    // the real world and an installed bundle only (R9), with the blueprint's feed and key filled in.
+    // It never restarts a running session: this is the launch.
+    if let Ok(home) = wiring::home() {
+        let exe = std::env::current_exe().ok();
+        match updater::apply_at_launch(
+            &world,
+            exe.as_deref(),
+            &home,
+            emblem_blueprint::FEED_URL,
+            emblem_blueprint::UPDATE_KEY,
+        ) {
+            updater::Launch::Start => {}
+            updater::Launch::Refused { build, why } => {
+                log(&format!(
+                    "update {build} was not installed: {}",
+                    why.sentence()
+                ));
+            }
+            updater::Launch::Installed { build, target } => {
+                log(&format!("update {build} installed; opening it"));
+                let again: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+                if let Err(e) = updater::relaunch_into(&target, &again) {
+                    log(&format!(
+                        "cannot open the new Emblem: {e}; open Emblem again"
+                    ));
+                }
+                return ExitCode::SUCCESS;
+            }
+        }
+    }
 
     // 3 to 5.
     let profile =
@@ -91,7 +134,7 @@ fn main() -> ExitCode {
 
     gpui_platform::application().run(move |cx: &mut App| {
         trampoline::guard(|| {
-            if let Err(why) = start(&world, profile, cx) {
+            if let Err(why) = start(&world, profile, injected, cx) {
                 log(&format!("cannot start: {why}"));
                 std::process::exit(1);
             }
@@ -119,7 +162,12 @@ fn world_name(world: &World) -> &str {
 }
 
 /// Steps 6 to 12, and the window.
-fn start(world: &World, profile: Profile, cx: &mut App) -> Result<(), String> {
+fn start(
+    world: &World,
+    profile: Profile,
+    injected: Option<world_args::UpdateInjection>,
+    cx: &mut App,
+) -> Result<(), String> {
     let Profile {
         dir,
         pid_file,
@@ -141,6 +189,39 @@ fn start(world: &World, profile: Profile, cx: &mut App) -> Result<(), String> {
     let script_on = script::allowed(world, settings.script_socket);
     let profile_dir = dir.clone();
 
+    // Updates (F15): on only with a feed and a key (the blueprint's, in the real world and an
+    // installed bundle; a debug build's test world has its own). Otherwise nothing runs (R6).
+    let exe = std::env::current_exe().ok();
+    let bundle = exe
+        .as_deref()
+        .filter(|e| world_args::is_installed_app(e))
+        .and_then(emblem_sys_mac::relaunch::bundle_path)
+        .and_then(|b| updater::bundle_facts(&b));
+    let os = emblem_sys_mac::os::os_version().unwrap_or(emblem_domain::update::OsVersion {
+        major: 0,
+        minor: 0,
+        patch: 0,
+    });
+    let setup = updater::plan(
+        world,
+        emblem_blueprint::FEED_URL,
+        emblem_blueprint::UPDATE_KEY,
+        bundle,
+        injected.as_ref(),
+        os,
+        env!("CARGO_PKG_VERSION"),
+    );
+    if let Some(problem) = setup.problem {
+        log(&format!("updates are off: {problem}"));
+    }
+    let update_runtime = setup.config.clone().map(|config| {
+        Arc::new(updater::Runtime::new(
+            config,
+            setup.running.clone(),
+            emblem_sys_mac::staged::updates_dir(&profile_dir),
+        ))
+    });
+
     // WebKit's events are queued here and handed to the engine by the browser's task. The network
     // bridge's answers (from its own threads) join the same queue.
     let (events_in, events_out) = futures::channel::mpsc::unbounded::<WebEvent>();
@@ -151,7 +232,8 @@ fn start(world: &World, profile: Profile, cx: &mut App) -> Result<(), String> {
     let net = net::NetBridge::spawn(user_agent, move |e| {
         // Err only once the browser (the receiver) is gone, at shutdown.
         let _gone = net_events.unbounded_send(e);
-    });
+    })
+    .with_updates(update_runtime);
     let sink: EventSink = Box::new(move |e| {
         // Err only once the browser (the receiver) is gone, at shutdown.
         let _gone = events_in.unbounded_send(e);
@@ -181,6 +263,11 @@ fn start(world: &World, profile: Profile, cx: &mut App) -> Result<(), String> {
         sheets_missing: !caps.host_style_sheets,
         pip_missing: !caps.pip,
         shield_test_extra: test_shield_extra(world),
+        update: emblem_domain::update::UpdateRuntime {
+            running: setup.running,
+            config: setup.config,
+            ..emblem_domain::update::UpdateRuntime::default()
+        },
         ..BrowserState::default()
     };
     let registry = Registry::build(cmds::all()).map_err(|e| e.to_string())?;
@@ -201,6 +288,8 @@ fn start(world: &World, profile: Profile, cx: &mut App) -> Result<(), String> {
     app::with_browser(&browser, cx, |b, cx| {
         b.internal("shield.install", json!({}), cx);
         b.internal("curtain.sync", json!({}), cx);
+        // The daily check: one one-shot timer, only with a feed and a key (R6).
+        b.internal("update.start", json!({}), cx);
         let restored = b.internal(
             "session.restore",
             wiring::restore_params(session.as_ref()),

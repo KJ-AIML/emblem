@@ -87,6 +87,16 @@ futures = { version = "0.3", default-features = false, features = ["std"] }
 # worker threads. TLS is the system's (Security.framework, through `native-tls`) with the system's
 # trust store; no bundled root list, no cookies (the `cookies` feature is off), no gzip.
 ureq = { version = "3.5", default-features = false, features = ["native-tls-no-default"] }
+# Updates (F15): verify a minisign (ed25519) signature over the feed and the archive, whole or
+# streamed (emblem-domain `update`, emblem-sys-mac `staged`). Pure Rust, zero dependencies,
+# `forbid(unsafe_code)` in its source, MIT. Runtime.
+minisign-verify = "0.3"
+# Updates: inflate for the archive reader (emblem-sys-mac `unpack`, our own zip parser). Already in
+# the tree with exactly these features (GPUI's svg stack), so it adds no crate. MIT OR Apache-2.0.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+# Dev-only, through emblem-testkit (`signing`): signs with a throwaway keypair generated in memory
+# by the test, so no secret key is ever in the repo (R3). MIT.
+minisign = "0.10"
 # The script socket's peer check (`getpeereid`, `getuid`) without `unsafe`: apps/emblem only
 # (R9, ADR-001 F13). `socket` + `user` are the two features `getpeereid` needs.
 nix = { version = "0.31", default-features = false, features = ["socket", "user"] }

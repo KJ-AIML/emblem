@@ -63,6 +63,8 @@ Emblem is not notarised. A copy you built yourself has no quarantine flag and op
 
 By default the app is signed ad-hoc, which changes with every build, so macOS asks again for keychain access after a rebuild. `cargo xtask sign-setup` prints the steps to make a local code-signing identity in Keychain Access, once; then `cargo xtask bundle --identity "Emblem Local Signing"` signs with it and the keychain items stay readable across builds. It only prints: it runs nothing and touches no keychain.
 
+Updates are off in this build: the update feed address and the signing key in the blueprint are empty until the owner fills them, and then Emblem checks once a day, stages a signed update, and swaps it in the next time it is opened, never mid-session. `docs/emblem/updates.md` is the owner's runbook (make the key, fill the constants, build and sign a release, roll back by hand).
+
 ## Layout
 
 ```text

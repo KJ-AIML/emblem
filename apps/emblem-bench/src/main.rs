@@ -67,6 +67,8 @@ settings.setForTest
 reader.toggleForTest
 curtain.hideForTest
 pip.toggleForTest
+update.checkForTest
+update.installForTest
 tabs.pressureForTest
 window.probe
 window.resizeForTest

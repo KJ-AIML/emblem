@@ -316,6 +316,8 @@ impl WebEngine for FakeWeb {
             | Effect::StartPick { .. }
             | Effect::EndPick { .. }
             | Effect::PictureInPicture { .. }
+            | Effect::UpdateFetchFeed { .. }
+            | Effect::UpdateStage { .. }
             | Effect::FetchIcon { .. } => None,
         })
     }

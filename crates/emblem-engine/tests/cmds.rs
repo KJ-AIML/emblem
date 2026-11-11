@@ -56,6 +56,35 @@ impl World {
         })
     }
 
+    /// A test world whose build has an update feed and a key (the public key from minisign's own
+    /// documentation: nobody holds its secret half, and nothing here signs): the updater's examples
+    /// run with updates on.
+    fn updates_world() -> Res<World> {
+        let config = emblem_domain::update::UpdateConfig::new(
+            "https://updates.emblem.test/appcast.json",
+            "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3",
+            false,
+        )?;
+        World::with_state(BrowserState {
+            world_is_test: true,
+            kill_for_test: true,
+            update: emblem_domain::update::UpdateRuntime {
+                running: emblem_domain::update::Running {
+                    version: "0.1.0".to_owned(),
+                    build: 1_000,
+                    os: emblem_domain::update::OsVersion {
+                        major: 15,
+                        minor: 2,
+                        patch: 0,
+                    },
+                },
+                config,
+                ..emblem_domain::update::UpdateRuntime::default()
+            },
+            ..BrowserState::default()
+        })
+    }
+
     fn with_state(state: BrowserState) -> Res<World> {
         let clock = Arc::new(FakeClock::new(0));
         let engine = Engine::new(Registry::build(cmds::all())?, state, clock.clone());
@@ -3381,6 +3410,15 @@ const EXPECTED: &[(&str, &[Surface])] = &[
     ("pip.toggleForTest", &[Surface::Script]),
     ("pip.finish", &[Surface::Internal]),
     ("pip.leave", &[Surface::Internal]),
+    // P3 Task 15: the signed updater. `update.start`, `update.check` and `update.finish` are the
+    // engine's own; the two ForTest presses are the bench's way to the buttons, in test worlds only.
+    ("update.start", &[Surface::Internal]),
+    ("update.check", &[Surface::Internal]),
+    ("update.checkNow", &[Surface::Ui]),
+    ("update.checkForTest", &[Surface::Script]),
+    ("update.install", &[Surface::Ui]),
+    ("update.installForTest", &[Surface::Script]),
+    ("update.finish", &[Surface::Internal]),
 ];
 
 #[test]
@@ -3404,7 +3442,11 @@ fn the_registry_has_every_command_on_its_surfaces() -> Res<()> {
 /// A test world with tabs 1 (selected, Active), 2 and 3 (records), and tab 4 closed, so every
 /// example has something to act on. `session.restore` runs on an empty one.
 fn example_world(id: &str) -> Res<World> {
-    let mut w = World::test_world()?;
+    let mut w = if id.starts_with("update.") {
+        World::updates_world()?
+    } else {
+        World::test_world()?
+    };
     if id.starts_with("session.") {
         return Ok(w);
     }
@@ -3451,6 +3493,10 @@ fn example_world(id: &str) -> Res<World> {
         if id == "curtain.finish" {
             w.pending("curtain.pick", json!({ "id": 1 }), Call::ui())?;
         }
+    }
+    if id == "update.finish" {
+        // A check is out, so there is something for its answer to end.
+        w.pending("update.checkNow", json!({}), Call::ui())?;
     }
     if id.starts_with("bookmark.") {
         // Tab 2 is bookmarked (id 3), and an empty folder "Reading" (id 4) waits beside it, so

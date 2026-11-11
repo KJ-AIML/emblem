@@ -13,6 +13,14 @@ pub enum Purpose {
     Favicon { page_declared: Vec<SiteUrl> },
     /// The updater's feed and archive: only `https`, only on the feed host set in the blueprint.
     Update { feed_host: String },
+    /// The test seam for the updater, and it does not exist in a release build: this variant is
+    /// compiled only under `debug_assertions`, so no release binary can name it, whatever the
+    /// config or the command line says. It lets a test world's loopback feed (`http://127.0.0.1`,
+    /// `http://localhost` or `http://[::1]`, on this one `port`, nothing else) stand in for the
+    /// feed host, so `good_update_staged` can run against a `TcpListener`. The real purpose,
+    /// `Update`, is https only and is unchanged by it.
+    #[cfg(debug_assertions)]
+    UpdateTestLoopback { port: u16 },
 }
 
 /// May a request for `purpose` go to `url`? `Err(ErrorCode::EgressDenied)` when not. A URL with
@@ -31,6 +39,14 @@ pub fn allowed(purpose: &Purpose, url: &SiteUrl) -> Result<(), ErrorCode> {
                         .host_str()
                         .is_some_and(|h| h.eq_ignore_ascii_case(feed_host))
             }
+            #[cfg(debug_assertions)]
+            Purpose::UpdateTestLoopback { port } => {
+                url.scheme() == "http"
+                    && url.port_or_known_default() == Some(*port)
+                    && url
+                        .host_str()
+                        .is_some_and(|h| matches!(h, "127.0.0.1" | "localhost" | "[::1]"))
+            }
         };
     if ok {
         Ok(())
@@ -41,7 +57,8 @@ pub fn allowed(purpose: &Purpose, url: &SiteUrl) -> Result<(), ErrorCode> {
 
 /// May a request for `purpose` that went to `from` follow a redirect to `to`? Only to the same
 /// host, over `http` or `https`, never from `https` down to `http`, and never with credentials.
-/// An `Update` redirect must also keep the scheme and the port, and pass `allowed` again.
+/// An `Update` redirect (and the test seam's) must also keep the scheme and the port, and pass
+/// `allowed` again.
 pub fn redirect_allowed(purpose: &Purpose, from: &SiteUrl, to: &SiteUrl) -> bool {
     let downgrade = from.scheme() == "https" && to.scheme() != "https";
     let same_host = from.host_str().is_some() && from.host_str() == to.host_str();
@@ -50,6 +67,12 @@ pub fn redirect_allowed(purpose: &Purpose, from: &SiteUrl, to: &SiteUrl) -> bool
     match purpose {
         Purpose::Favicon { .. } => base,
         Purpose::Update { .. } => {
+            base && from.scheme() == to.scheme()
+                && from.port_or_known_default() == to.port_or_known_default()
+                && allowed(purpose, to).is_ok()
+        }
+        #[cfg(debug_assertions)]
+        Purpose::UpdateTestLoopback { .. } => {
             base && from.scheme() == to.scheme()
                 && from.port_or_known_default() == to.port_or_known_default()
                 && allowed(purpose, to).is_ok()
@@ -201,5 +224,121 @@ mod tests {
         ] {
             assert!(!redirect_allowed(&update, &from, &url(denied)), "{denied}");
         }
+    }
+    /// R2 for the updater, on the production function with the seam closed: `Purpose::Update` is
+    /// https only and the feed host only, and plain http to loopback is `EgressDenied` for it in
+    /// every build, a release one included (`cargo test --release` runs this very test).
+    #[test]
+    fn update_over_http_to_loopback_is_denied() {
+        for feed_host in ["127.0.0.1", "localhost", "updates.emblem.test"] {
+            let update = Purpose::Update {
+                feed_host: feed_host.to_owned(),
+            };
+            for denied in [
+                "http://127.0.0.1/appcast.json",
+                "http://127.0.0.1:8123/appcast.json",
+                "http://localhost:8123/appcast.json",
+                "http://[::1]:8123/appcast.json",
+                "http://updates.emblem.test/appcast.json",
+            ] {
+                assert_eq!(
+                    allowed(&update, &url(denied)),
+                    Err(ErrorCode::EgressDenied),
+                    "{feed_host} {denied}"
+                );
+            }
+        }
+        // An https address to the feed host is what it allows, and loopback over https is allowed
+        // only when it is the feed host itself.
+        let local = Purpose::Update {
+            feed_host: "127.0.0.1".to_owned(),
+        };
+        assert_eq!(
+            allowed(&local, &url("https://127.0.0.1/appcast.json")),
+            Ok(())
+        );
+        // A redirect from https to http is never followed, for any purpose.
+        assert!(!redirect_allowed(
+            &local,
+            &url("https://127.0.0.1/a"),
+            &url("http://127.0.0.1/a")
+        ));
+    }
+
+    /// In a release build nothing can open the loopback seam: the variant is not compiled at all
+    /// (see `Purpose::UpdateTestLoopback`), so there is no value to build. This test exists in
+    /// both profiles and says which one it ran in; `cargo test -p emblem-net --release` is the run
+    /// that proves the release side.
+    #[test]
+    fn the_loopback_seam_exists_only_in_a_debug_build() {
+        assert_eq!(cfg!(debug_assertions), seam_is_compiled());
+    }
+
+    #[cfg(debug_assertions)]
+    fn seam_is_compiled() -> bool {
+        // Only a debug build has the variant, so only it can say so.
+        let _seam = Purpose::UpdateTestLoopback { port: 1 };
+        true
+    }
+
+    #[cfg(not(debug_assertions))]
+    fn seam_is_compiled() -> bool {
+        false
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn the_test_seam_allows_http_to_this_one_loopback_port_and_nothing_else() {
+        let seam = Purpose::UpdateTestLoopback { port: 8123 };
+        for ok in [
+            "http://127.0.0.1:8123/appcast.json",
+            "http://localhost:8123/Emblem.zip",
+            "http://[::1]:8123/x",
+        ] {
+            assert_eq!(allowed(&seam, &url(ok)), Ok(()), "{ok}");
+        }
+        for denied in [
+            // Another port, https, another host, a lookalike, credentials, a file.
+            "http://127.0.0.1:8124/appcast.json",
+            "http://127.0.0.1/appcast.json",
+            "https://127.0.0.1:8123/appcast.json",
+            "http://updates.emblem.test:8123/appcast.json",
+            "http://127.0.0.1.evil.test:8123/appcast.json",
+            "http://u:p@127.0.0.1:8123/appcast.json",
+            "file:///etc/passwd",
+        ] {
+            assert_eq!(
+                allowed(&seam, &url(denied)),
+                Err(ErrorCode::EgressDenied),
+                "{denied}"
+            );
+        }
+        // A redirect stays on the same host and port.
+        let from = url("http://127.0.0.1:8123/appcast.json");
+        assert!(redirect_allowed(
+            &seam,
+            &from,
+            &url("http://127.0.0.1:8123/v2")
+        ));
+        assert!(!redirect_allowed(
+            &seam,
+            &from,
+            &url("http://localhost:8123/v2")
+        ));
+        assert!(!redirect_allowed(
+            &seam,
+            &from,
+            &url("http://127.0.0.1:9/v2")
+        ));
+        // The favicon purpose is not the seam: a declared http URL is a favicon's, not an update's.
+        assert_eq!(
+            allowed(
+                &Purpose::Update {
+                    feed_host: "127.0.0.1".to_owned()
+                },
+                &url("http://127.0.0.1:8123/appcast.json")
+            ),
+            Err(ErrorCode::EgressDenied)
+        );
     }
 }
