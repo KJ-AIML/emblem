@@ -3,8 +3,9 @@
 //! import found), and, at launch, that saved data could not be read. It is the one place such
 //! words go, so later tasks (settings, downloads) reuse it.
 //!
-//! - `Notice {text, kind, hold}` is what the bar shows; `Browser` keeps at most one
-//!   (`Browser::show_notice`, a new one replaces the old), draws it (`bar`) and takes it down after
+//! - `Notice {text, kind, hold}` is what the bar shows; `Browser` keeps at most one showing and one
+//!   waiting (`Board`: what a command the window ran says replaces what shows, `show`; what is only
+//!   offered, `offer`, such as "aren't being saved", waits for a free bar), draws it (`bar`) and takes it down after
 //!   `hold` (5 seconds, 15 for what is said at launch) or when the person presses its **×**
 //!   (`Browser::dismiss_notice`). The timer is one GPUI timer that exists only while a notice is
 //!   showing, so an idle browser still wakes for nothing.

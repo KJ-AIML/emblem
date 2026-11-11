@@ -22,11 +22,12 @@
 //!
 //! What an answer does (`answer`): the dialog leaves its queue (`DialogClosed`); a page's dialog
 //! gets `AnswerDialog`; `Download` with `Accept` also lets the site download without asking for
-//! the run, in tabs of the same privacy (`DownloadSiteAllowed`); `External` with `Accept` is `OpenExternal {confirmed: true}`;
-//! `CertError` with `Accept` (**Visit anyway**) also lets the site through for the run, in tabs
-//! of the same privacy only (`CertBypassed`, never written), and accepts the other certificate
-//! errors of that site that wait in such tabs. The password of a sign-in goes from the params to the effect only (`Secret`): never into
-//! an event, the state or a log.
+//! the run, in tabs of the same privacy (`DownloadSiteAllowed`); `External` with `Accept` is
+//! `OpenExternal {confirmed: true}`; `CertError` with `Accept` (**Visit anyway**) also lets the
+//! site through for the run, in tabs of the same privacy only (`CertBypassed`, never written), and
+//! accepts the other certificate errors of that site that wait in such tabs. The password of a
+//! sign-in goes from the params to the effect only (`Secret`): never into an event, the state or a
+//! log.
 
 use emblem_domain::dialogs::{self, Dialog, DialogAnswer, DialogKind};
 use emblem_domain::{BrowserState, Event, ExternalUrl, Life, Tab, popups};
