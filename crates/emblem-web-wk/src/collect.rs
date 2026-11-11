@@ -26,21 +26,33 @@ use crate::{eval, wk};
 
 /// The collector. It reads the DOM only, in the isolated world: no page script runs, nothing is
 /// written.
+///
+/// Sizes (Task 17, R1): a page address over 2,048 units sends no report, and a link whose `href` is
+/// over 2,048 units or whose `rel`, `sizes` or `type` is over 64 is left out here (the domain would
+/// leave it out anyway, `icons::report_from_json`), so the answer is at most about 54,000 units
+/// even with every attribute character escaped (`MAX_ANSWER_UNITS`).
 pub(crate) const ICON_LINKS_SCRIPT: &str = r#"(() => {
+  const page = String(document.URL);
+  if (page.length > 2048) return '';
   const out = [];
   for (const l of document.querySelectorAll('link[rel][href]')) {
     const rel = (l.getAttribute('rel') || '').toLowerCase();
+    if (rel.length > 64) continue;
     if (!/(^|\s)(icon|apple-touch-icon|apple-touch-icon-precomposed)(\s|$)/.test(rel)) continue;
-    out.push({
-      href: String(l.href || ''),
-      rel: rel,
-      sizes: String(l.getAttribute('sizes') || ''),
-      type: String(l.getAttribute('type') || '')
-    });
+    const href = String(l.href || '');
+    const sizes = String(l.getAttribute('sizes') || '');
+    const type = String(l.getAttribute('type') || '');
+    if (href.length > 2048 || sizes.length > 64 || type.length > 64) continue;
+    out.push({ href: href, rel: rel, sizes: sizes, type: type });
     if (out.length >= 16) break;
   }
-  return JSON.stringify({ page: String(document.URL), links: out });
+  return JSON.stringify({ page: page, links: out });
 })()"#;
+
+/// The most UTF-16 units of the collector's answer read: more than the JSON of a 2,048-unit page
+/// address and 16 links of a 2,048-unit `href` and three 64-unit attributes each escaped six units
+/// a character (2,048 + 16 x 3,264 = 54,272). A longer answer is not copied and sends nothing.
+const MAX_ANSWER_UNITS: usize = 64 * 1024;
 
 /// Runs the collector on `web`'s main frame in `world`; `IconLinks` for `tab` goes to `events`.
 pub(crate) fn icon_links(
@@ -55,7 +67,9 @@ pub(crate) fn icon_links(
                 return;
             }
             // SAFETY: WebKit passes a valid object or nil, alive for the call.
-            let text = eval::result_text(unsafe { result.as_ref() });
+            let Ok(text) = eval::result_text(unsafe { result.as_ref() }, MAX_ANSWER_UNITS) else {
+                return;
+            };
             if let Some((page, links)) = icons::report_from_json(&text) {
                 events(WebEvent::IconLinks { tab, page, links });
             }
@@ -89,7 +103,17 @@ mod tests {
         ] {
             assert!(!ICON_LINKS_SCRIPT.contains(forbidden), "{forbidden}");
         }
-        assert!(ICON_LINKS_SCRIPT.contains("JSON.stringify({ page: String(document.URL)"));
+        assert!(ICON_LINKS_SCRIPT.contains("const page = String(document.URL);"));
+        assert!(ICON_LINKS_SCRIPT.contains("JSON.stringify({ page: page, links: out })"));
         assert!(ICON_LINKS_SCRIPT.contains(&format!(">= {}", icons::MAX_LINKS)));
+        // Task 17 (R1): what the domain would leave out is left out in the page, so the answer is
+        // bounded below what is read of it.
+        assert!(ICON_LINKS_SCRIPT.contains("if (page.length > 2048) return '';"));
+        assert!(
+            ICON_LINKS_SCRIPT
+                .contains("href.length > 2048 || sizes.length > 64 || type.length > 64")
+        );
+        assert!(ICON_LINKS_SCRIPT.contains("if (rel.length > 64) continue;"));
+        const { assert!(2_048 + icons::MAX_LINKS * (2_048 + 6 * 3 * 64 + 64) <= MAX_ANSWER_UNITS) };
     }
 }

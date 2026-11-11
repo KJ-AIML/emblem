@@ -347,7 +347,8 @@ pub(crate) fn find(
                 // SAFETY: a non-null NSError that WebKit keeps alive for the call.
                 Some(e) => Err(eval::error_text(unsafe { e.as_ref() })),
                 // SAFETY: WebKit passes a valid object or nil, alive for the call.
-                None => status_of(&eval::result_text(unsafe { result.as_ref() })),
+                None => eval::result_text(unsafe { result.as_ref() }, MAX_ANSWER_UNITS)
+                    .and_then(|text| status_of(&text)),
             };
             events(WebEvent::FindResult { reply, value });
         })
@@ -393,6 +394,10 @@ pub(crate) fn end(web: &WKWebView, world: &WKContentWorld) {
         );
     }
 }
+
+/// The most UTF-16 units of the search's answer read (`{"index":…,"total":…,"capped":…}` is a few
+/// dozen); a longer one is not copied and is an error.
+const MAX_ANSWER_UNITS: usize = 256;
 
 /// The script's answer as a `FindStatus`, or why not.
 pub(crate) fn status_of(text: &str) -> Result<FindStatus, String> {

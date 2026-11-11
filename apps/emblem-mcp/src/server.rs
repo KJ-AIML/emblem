@@ -719,6 +719,34 @@ mod tests {
         assert_ne!(first_text(&a).lines().nth(1), first_text(&b).lines().nth(1));
     }
 
+    /// Task 17 (B1): the browser answers a page over its cap as `{text, truncated: true}`; the tool
+    /// shows the text it got and says the browser cut it (also when `max_chars` cut it further).
+    #[test]
+    fn read_page_says_when_the_browser_cut_the_page() {
+        let mut cut = rig(|r, _| ok(r, json!({ "text": "Hello page", "truncated": true })));
+        let a = one(&mut cut.tools, call(1, "read_page", json!({ "tab": 3 })));
+        assert!(!is_error(&a), "{a}");
+        let content = a["result"]["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2);
+        assert_eq!(
+            content[0]["text"].as_str().unwrap().lines().nth(2),
+            Some("Hello page")
+        );
+        let note = content[1]["text"].as_str().unwrap();
+        assert!(note.contains("longer than the browser sends"), "{note}");
+        let a = one(
+            &mut cut.tools,
+            call(2, "read_page", json!({ "tab": 3, "max_chars": 5 })),
+        );
+        let note = a["result"]["content"][1]["text"].as_str().unwrap();
+        assert!(note.contains("the first 5 are shown"), "{note}");
+        assert!(note.contains("longer than the browser sends"), "{note}");
+        // Anything else is still malformed.
+        let mut other = rig(|r, _| ok(r, json!({ "text": 1, "truncated": true })));
+        let a = one(&mut other.tools, call(3, "read_page", json!({ "tab": 3 })));
+        assert!(is_error(&a), "{a}");
+    }
+
     #[test]
     fn list_tabs_trims_cuts_and_marks() {
         let many: Vec<Value> = (1..=250)

@@ -74,6 +74,10 @@ const MAX_HREF_CHARS: usize = 2_048;
 /// of HTML, at four bytes a character. A longer text is refused before anything is read from it.
 const MAX_TEXT_BYTES: usize = MAX_HREF_CHARS + 1 + 4 * MAX_HTML_CHARS;
 
+/// The most UTF-16 units the script answers (the address, a line break and the HTML, each at its
+/// cap): the web engine copies no more (`Effect::Eval::max_units`).
+const MAX_ANSWER_UNITS: usize = MAX_HREF_CHARS + 1 + MAX_HTML_CHARS;
+
 /// How long the extraction of a page may take (`Ctx::budget`): the parse, the walk and the
 /// scoring stop then, and what was read is used.
 const EXTRACT_MS: u64 = 250;
@@ -157,6 +161,7 @@ fn toggle(ctx: &mut Ctx<'_>, id: Option<TabId>) -> Result<Outcome<Toggled>, CmdE
         tab: tab.id,
         script: page_script(),
         reply,
+        max_units: MAX_ANSWER_UNITS,
     });
     ctx.effect(Effect::Timer {
         after_ms: TOGGLE_TIMEOUT_MS,

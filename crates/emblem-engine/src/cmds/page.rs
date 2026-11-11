@@ -40,8 +40,48 @@ const PAGE_TIMEOUT_MS: u64 = 10_000;
 /// no timeout.
 const MAX_WAIT_MS: u64 = 600_000;
 
-/// What `page.text` runs in the page's isolated world.
-const PAGE_TEXT_SCRIPT: &str = "document.body ? document.body.innerText : ''";
+/// The most of a page's text `page.text` answers: 262,144 UTF-16 units (256 Ki; a character
+/// outside the Basic Multilingual Plane is two). See "Size" on `PageText`.
+pub const MAX_PAGE_TEXT_UNITS: usize = 1 << 18;
+
+/// What `page.text` runs in the page's isolated world: the page's text, cut in the page one unit
+/// past `MAX_PAGE_TEXT_UNITS` (so the engine can tell a longer text from one at the cap, and the
+/// whole text never crosses from the page). `slice` of a shorter string is the string itself. The
+/// cut may leave half a pair as the last unit: it is past the cap, so it is never answered.
+/// (Public so the web engine's window test can run the very script.)
+pub fn page_text_script() -> String {
+    format!(
+        "(document.body ? document.body.innerText : '').slice(0, {})",
+        MAX_PAGE_TEXT_UNITS + 1
+    )
+}
+
+/// The answer of `page.text` for the page's `text` (as the script cut it): the text itself when it
+/// is at most `MAX_PAGE_TEXT_UNITS` UTF-16 units; otherwise `{"text": <its first characters, at
+/// most the cap>, "truncated": true}`, cut before the first character that does not fit whole (a
+/// pair is never split).
+pub(crate) fn text_answer(text: &str) -> serde_json::Value {
+    let mut units = 0usize;
+    for (at, c) in text.char_indices() {
+        units = units.saturating_add(c.len_utf16());
+        if units > MAX_PAGE_TEXT_UNITS {
+            return serde_json::json!({ "text": &text[..at], "truncated": true });
+        }
+    }
+    serde_json::Value::String(text.to_owned())
+}
+
+/// What `page.text` answers (its schema): the text, or the first `MAX_PAGE_TEXT_UNITS` of it
+/// marked `truncated`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub(crate) enum PageTextAnswer {
+    /// The whole text of the page.
+    Whole(String),
+    /// The page's text was longer than `MAX_PAGE_TEXT_UNITS`: its first characters, and
+    /// `truncated: true`.
+    Cut { text: String, truncated: bool },
+}
 
 /// The tab `id` names, as a script may see it: a private tab does not exist for a script outside a
 /// test world (R4, `target`).
@@ -54,6 +94,26 @@ fn script_tab<'a>(ctx: &Ctx<'a>, id: TabId) -> Result<&'a Tab, CmdError> {
 /// `page.text {id}`, SCRIPT: the text of the page (`document.body.innerText`, run in the isolated
 /// world, so the page cannot see or change the script). Answers a string, later; `Timeout` after
 /// 10 s. `Unavailable` for a tab with no view.
+///
+/// **Size (R1, R5).** The answer is at most `MAX_PAGE_TEXT_UNITS` (262,144) UTF-16 units of text.
+/// A longer page answers `{"text": <the first 262,144 units, or one fewer when a pair would be
+/// split>, "truncated": true}` instead of the string (`text_answer`): a caller can tell, and the
+/// answer is the cap plus 28 bytes of JSON. The page's text is cut in the page (`page_text_script`),
+/// so no more than the cap and one unit crosses into the browser, and the web engine copies no
+/// more than that (`Effect::Eval::max_units`). Why this number: it is more than 11 times the
+/// longest page of the bench fixtures (`xtask/fixtures/long.html`, 23 KB), 2.6 times the most
+/// `emblem-mcp`'s `read_page` ever shows (100,000 characters), and a long article's text is tens
+/// of kilobytes; a book-length page is cut, not refused. What it bounds: the router parks up to 256
+/// requests, and each answer, with WebKit's copy of it, was as long as the page's text. Measured
+/// (debug build, test world, a loopback page of 1,050,010 characters of text, 16 connections that
+/// each send 400 `page.text` and reconnect for 20 s, `ps -o rss` every 20 ms): before the cap the
+/// browser went from 135.2 MB to a peak of 398.7 MB (+263.5 MB; the Task 16 run of the same
+/// scenario: 155 to 671 MB), with the cap from 128.9 MB to 198.5 MB (+69.6 MB), while answering
+/// half as many requests again (1.6 million written, against 1.06 million). Now one answer is at
+/// most 512 KiB of UTF-16 in WebKit's copy and at
+/// most 768 KiB of UTF-8 in ours (3 bytes a unit), 6 x 262,144 = 1.5 MiB as a JSON line in the
+/// worst case (every unit a control character, `\u0001`): below the script socket's
+/// `MAX_QUEUED_BYTES` (4 MiB), so a `page.text` answer is never a "lone answer over the budget".
 pub(crate) struct PageText;
 
 impl Command for PageText {
@@ -62,7 +122,7 @@ impl Command for PageText {
     const ACCESS: Access = Access::Open;
     const SURFACES: Surfaces = Surfaces::SCRIPT;
     type Params = OneTab;
-    type Output = String;
+    type Output = PageTextAnswer;
 
     fn examples() -> Vec<Example<OneTab>> {
         vec![
@@ -76,13 +136,14 @@ impl Command for PageText {
         ]
     }
 
-    fn run(ctx: &mut Ctx<'_>, p: OneTab) -> Result<Outcome<String>, CmdError> {
+    fn run(ctx: &mut Ctx<'_>, p: OneTab) -> Result<Outcome<PageTextAnswer>, CmdError> {
         let tab = require_view(script_tab(ctx, p.id)?)?;
         let reply = ctx.pending(Wait::Eval(tab.id));
         ctx.effect(Effect::Eval {
             tab: tab.id,
-            script: PAGE_TEXT_SCRIPT.to_owned(),
+            script: page_text_script(),
             reply,
+            max_units: MAX_PAGE_TEXT_UNITS + 1,
         });
         ctx.effect(Effect::Timer {
             after_ms: PAGE_TIMEOUT_MS,

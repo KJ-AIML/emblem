@@ -72,7 +72,7 @@ use std::time::{Duration, Instant};
 use block2::RcBlock;
 use emblem_domain::DialogKind;
 use emblem_domain::ExternalUrl;
-use emblem_domain::dialogs::cert_excused;
+use emblem_domain::dialogs::{self, cert_excused};
 use emblem_domain::popups::GESTURE_WINDOW_MS;
 use emblem_engine::WebEvent;
 use emblem_primitives::SurfaceId;
@@ -553,7 +553,8 @@ define_class!(
                 let disposition = answer
                     .downcast_ref::<NSHTTPURLResponse>()
                     .and_then(|h| h.valueForHTTPHeaderField(&NSString::from_str("Content-Disposition")))
-                    .map(|d| crate::text::text_whole(&d));
+                    // Its type is at its start: a prefix is enough to tell an attachment.
+                    .map(|d| crate::text::text_prefix(&d, crate::text::MAX_DISPOSITION_UNITS));
                 let attachment = crate::download::is_attachment(disposition.as_deref());
                 let policy = if self.ivars().reader {
                     // A reading view shows its one page and downloads nothing.
@@ -840,7 +841,7 @@ define_class!(
             let once = Once::new(Handler::Alert(done.copy()));
             wk::guard(|| {
                 let kind = DialogKind::Alert {
-                    message: crate::text::text_whole(message),
+                    message: crate::text::text_clip(message, dialogs::MAX_TEXT),
                 };
                 self.ask(once, kind, origin_of(web, frame), None);
             });
@@ -858,7 +859,7 @@ define_class!(
             let once = Once::new(Handler::Confirm(done.copy()));
             wk::guard(|| {
                 let kind = DialogKind::Confirm {
-                    message: crate::text::text_whole(message),
+                    message: crate::text::text_clip(message, dialogs::MAX_TEXT),
                 };
                 self.ask(once, kind, origin_of(web, frame), None);
             });
@@ -880,10 +881,14 @@ define_class!(
                 default: String::new(),
             });
             wk::guard(|| {
-                let default = default_text.map(crate::text::text_whole).unwrap_or_default();
+                // A default longer than any answer that is taken is dropped, not cut: OK gives
+                // the default as it is, or nothing.
+                let default = default_text
+                    .and_then(|d| crate::text::text_of(d, dialogs::MAX_ANSWER))
+                    .unwrap_or_default();
                 once.set_default(default.clone());
                 let kind = DialogKind::Prompt {
-                    message: crate::text::text_whole(prompt),
+                    message: crate::text::text_clip(prompt, dialogs::MAX_TEXT),
                     default,
                 };
                 self.ask(once, kind, origin_of(web, frame), None);
@@ -1069,7 +1074,7 @@ impl Delegate {
         }
         // SAFETY: a property read of a live view on the main thread.
         let title = unsafe { web.title() }
-            .map(|t| crate::text::text_whole(&t))
+            .map(|t| crate::text::text_clip(&t, crate::text::MAX_TITLE_CHARS))
             .unwrap_or_default();
         let changed = match self.ivars().title.try_borrow_mut() {
             Ok(mut last) if last.as_deref() != Some(title.as_str()) => {
@@ -1169,7 +1174,7 @@ impl Delegate {
             }
             let realm = space
                 .realm()
-                .map(|r| crate::text::text_whole(&r))
+                .map(|r| crate::text::text_clip(&r, dialogs::MAX_TEXT))
                 .unwrap_or_default();
             let kind = DialogKind::BasicAuth {
                 realm,

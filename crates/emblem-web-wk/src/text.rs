@@ -16,6 +16,24 @@
 //! description and an exception's message. `to_string()` stays only on strings that cannot hold
 //! half a pair: URLs (`absoluteString`), hosts and schemes of a protection space or an origin, the
 //! key path of an observation, and the framework's own error descriptions (`rules.rs`).
+//!
+//! **Sizes (R1, R5).** None of them is read whole whatever its length: a page sets its title, its
+//! dialogs' texts and its script results, a server its headers, and a copy is two bytes a unit
+//! here and then the UTF-8 again. Each has a cap, and nothing past it is copied:
+//!
+//! | String | Cap | Past it |
+//! | --- | --- | --- |
+//! | a script's answer (`page.text`, reading mode, find, icon links, the picker's start) | the effect's or the caller's `max_units` | not copied: an error (the scripts cut their own answers below it) |
+//! | page title | `MAX_TITLE_CHARS` (1,000) characters | cut, with "…" (`text_clip`) |
+//! | alert, confirm and prompt message, sign-in realm | `dialogs::MAX_TEXT` (1,000) characters | cut, with "…": what the dialog showed already (`DialogKind::clipped`) |
+//! | prompt default | `dialogs::MAX_ANSWER` (16,384) units | dropped (no default): a typed answer that long is refused too |
+//! | exception message, error description | `MAX_MESSAGE_CHARS` (1,000) characters | cut, with "…" |
+//! | `Content-Disposition` | `MAX_DISPOSITION_UNITS` (8,192) units | is it an attachment: read from its first 8,192 units; its file name: none (the suggested name is used) |
+//! | a download's suggested name | `MAX_SUGGESTED_UNITS` (4,096) units | none (the fallback name, `downloads::sanitize`) |
+//!
+//! Every cap is far above what a page shows for that string (a tab shows a few dozen characters of
+//! a title, history keeps 300; a file name is at most 255 bytes on APFS; servers refuse header lines
+//! over 8 KiB), so ordinary pages read as before.
 
 use std::ptr::NonNull;
 
@@ -42,10 +60,51 @@ pub(crate) fn text_of(s: &NSString, max_units: usize) -> Option<String> {
     Some(String::from_utf16_lossy(&units))
 }
 
-/// The whole text of `s`, a half surrogate pair becoming U+FFFD (`text_of` with no cap: for the
-/// strings that were read whole by `to_string()` before; their size is the page's).
-pub(crate) fn text_whole(s: &NSString) -> String {
-    text_of(s, usize::MAX).unwrap_or_default()
+/// The longest page title kept, in characters (more than any window shows).
+pub(crate) const MAX_TITLE_CHARS: usize = 1_000;
+
+/// The longest exception message or error description kept, in characters.
+pub(crate) const MAX_MESSAGE_CHARS: usize = 1_000;
+
+/// The most of a `Content-Disposition` header read, in UTF-16 units.
+pub(crate) const MAX_DISPOSITION_UNITS: usize = 8 * 1024;
+
+/// The longest suggested file name of a download read, in UTF-16 units.
+pub(crate) const MAX_SUGGESTED_UNITS: usize = 4 * 1024;
+
+/// The first `max_units` UTF-16 units of `s` (all of it when shorter), a half surrogate pair of the
+/// page's becoming U+FFFD. Only those units are copied. A pair that the cut would split is left out
+/// whole, so the cut itself never makes a U+FFFD.
+pub(crate) fn text_prefix(s: &NSString, max_units: usize) -> String {
+    let len = s.length();
+    let take = len.min(max_units);
+    let mut units: Vec<u16> = vec![0; take];
+    if take > 0 {
+        // SAFETY: `units` holds `take` initialised `u16`s and `0..take` is within `s` (`take` is at
+        // most its `length`), so `getCharacters:range:` writes exactly `take` units, all in bounds.
+        unsafe {
+            s.getCharacters_range(
+                NonNull::from(units.as_mut_slice()).cast::<u16>(),
+                NSRange::new(0, take),
+            );
+        }
+    }
+    if take < len && units.last().is_some_and(|u| (0xd800..=0xdbff).contains(u)) {
+        units.pop();
+    }
+    String::from_utf16_lossy(&units)
+}
+
+/// `s` cut to its first `max_chars` characters, with "…" after them when it had more; at most
+/// `2 x (max_chars + 1)` UTF-16 units are copied (a character is one or two), a half surrogate pair
+/// becoming U+FFFD.
+pub(crate) fn text_clip(s: &NSString, max_chars: usize) -> String {
+    let units = max_chars.saturating_add(1).saturating_mul(2);
+    let text = text_prefix(s, units);
+    match text.char_indices().nth(max_chars) {
+        Some((at, _)) => format!("{}…", &text[..at]),
+        None => text,
+    }
 }
 
 /// An `NSString` of exactly these UTF-16 units (which may be invalid): for tests.
@@ -88,6 +147,37 @@ mod tests {
         assert_eq!(
             text_of(&ns(&[0xd83d, 0xd83d]), 10).as_deref(),
             Some("\u{fffd}\u{fffd}")
+        );
+    }
+
+    /// Task 17 (B1): a prefix copies at most its units, never splits a pair, and keeps the page's
+    /// own halves as U+FFFD; a clip cuts at a character count and says so with "…".
+    #[test]
+    fn a_prefix_and_a_clip_copy_no_more_than_their_cap() {
+        let long = ns(&vec![0x61; 1_000_000]);
+        assert_eq!(text_prefix(&long, 10), "a".repeat(10));
+        assert_eq!(text_prefix(&long, 0), "");
+        assert_eq!(text_prefix(&ns(&[0x61, 0x62]), 10), "ab");
+        // A pair across the cut is left out whole; one before it stays.
+        let pair = ns(&[0x61, 0xd83d, 0xde00, 0x62]);
+        assert_eq!(text_prefix(&pair, 2), "a");
+        assert_eq!(text_prefix(&pair, 3), "a\u{1f600}");
+        // The page's own half (not one the cut made) is a U+FFFD, at the end too.
+        assert_eq!(text_prefix(&ns(&[0x61, 0xd83d]), 10), "a\u{fffd}");
+        assert_eq!(text_prefix(&ns(&[0x61, 0xdc00, 0x62]), 2), "a\u{fffd}");
+
+        let clipped = text_clip(&long, 1_000);
+        assert_eq!(clipped.chars().count(), 1_001);
+        assert!(clipped.ends_with("a…"));
+        assert_eq!(text_clip(&ns(&[0x61; 1_000]), 1_000), "a".repeat(1_000));
+        // Two-unit characters: still 1,000 of them, and a cut pair is never half there.
+        let emoji: Vec<u16> = [0xd83d, 0xde00].repeat(5_000);
+        let clipped = text_clip(&ns(&emoji), 1_000);
+        assert_eq!(clipped.chars().count(), 1_001);
+        assert!(!clipped.contains('\u{fffd}'));
+        assert_eq!(
+            text_clip(&ns(&emoji[..2_000]), 1_000),
+            "\u{1f600}".repeat(1_000)
         );
     }
 

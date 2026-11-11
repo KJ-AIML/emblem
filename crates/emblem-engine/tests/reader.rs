@@ -243,6 +243,7 @@ impl W {
                 tab: t,
                 script,
                 reply,
+                ..
             } if *t == tab => Some((script.as_str(), *reply)),
             _ => None,
         })

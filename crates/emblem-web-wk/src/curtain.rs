@@ -467,7 +467,8 @@ pub(crate) fn start(
         move |result: *mut AnyObject, error: *mut objc2_foundation::NSError| {
             wk::guard(|| {
                 // SAFETY: WebKit passes a valid result or nil, alive for the call.
-                let text = unsafe { result.as_ref() }.map(|r| eval::result_text(Some(r)));
+                let text = unsafe { result.as_ref() }
+                    .and_then(|r| eval::result_text(Some(r), "started".len()).ok());
                 if !error.is_null() || text.as_deref() != Some("started") {
                     events(WebEvent::PickEnded {
                         tab,

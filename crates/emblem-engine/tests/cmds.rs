@@ -1673,8 +1673,9 @@ fn closing_a_tab_drops_what_the_web_engine_keeps() -> Res<()> {
 
 // ---- Task 14: field, history, Shield and page commands -----------------------------------------
 
-/// The script that `page.text` runs in the page's isolated world.
-const PAGE_TEXT_SCRIPT: &str = "document.body ? document.body.innerText : ''";
+/// The script that `page.text` runs in the page's isolated world: the text, cut one unit past the
+/// cap (`MAX_PAGE_TEXT_UNITS`, 262,144).
+const PAGE_TEXT_SCRIPT: &str = "(document.body ? document.body.innerText : '').slice(0, 262145)";
 
 /// A state in the real world with `url` in the history, as a person who has visited it.
 fn visited(urls: &[(&str, &str)]) -> Res<BrowserState> {
@@ -2390,7 +2391,8 @@ fn page_text_resolves_from_eval_result() -> Res<()> {
                 Effect::Eval {
                     tab: a,
                     script: PAGE_TEXT_SCRIPT.to_owned(),
-                    reply
+                    reply,
+                    max_units: cmds::MAX_PAGE_TEXT_UNITS + 1,
                 },
                 Effect::Timer {
                     after_ms: 10_000,
@@ -2420,6 +2422,75 @@ fn page_text_resolves_from_eval_result() -> Res<()> {
         return Err("expected one error".into());
     };
     assert_eq!(e.code, ErrorCode::WebEngine);
+    Ok(())
+}
+
+/// Task 17 (B1, R1/R5): `page.text` carries at most `MAX_PAGE_TEXT_UNITS` UTF-16 units of the page's
+/// text. The script cuts the text in the page (one unit over the cap, so the engine can tell), the
+/// web engine copies no more than that, and a longer text answers `{text, truncated: true}`: at
+/// most the cap plus a fixed overhead. A pair split by the cut is left out whole (no half of it, no
+/// U+FFFD). A text at the cap is the plain string, as before.
+#[test]
+fn page_text_over_the_cap_answers_truncated() -> Res<()> {
+    let cap = cmds::MAX_PAGE_TEXT_UNITS;
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    let reply = w.pending("page.text", json!({ "id": a.0 }), Call::script())?;
+    let asked = w
+        .web
+        .applied
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            Effect::Eval {
+                script, max_units, ..
+            } => Some((script.clone(), *max_units)),
+            _ => None,
+        })
+        .ok_or("no Eval")?;
+    assert_eq!(asked, (cmds::page_text_script(), cap + 1));
+    assert!(
+        asked.0.contains(&format!(".slice(0, {})", cap + 1)),
+        "{}",
+        asked.0
+    );
+
+    // One unit over: cut to the cap and marked.
+    w.web_event(WebEvent::EvalResult {
+        reply,
+        value: Ok("a".repeat(cap + 1)),
+    })?;
+    let [Ok(answer)] = w.answers(reply)[..] else {
+        return Err("expected one answer".into());
+    };
+    assert_eq!(answer["truncated"], json!(true));
+    assert_eq!(answer["text"].as_str().map(str::len), Some(cap));
+    let overhead = answer.to_string().len() - cap;
+    assert!(overhead <= 32, "overhead {overhead}");
+
+    // A pair across the cut: the character that does not fit is left out whole.
+    let reply = w.pending("page.text", json!({ "id": a.0 }), Call::script())?;
+    let mut text = "a".repeat(cap - 1);
+    text.push('\u{1f600}');
+    w.web_event(WebEvent::EvalResult {
+        reply,
+        value: Ok(text),
+    })?;
+    let [Ok(answer)] = w.answers(reply)[..] else {
+        return Err("expected one answer".into());
+    };
+    assert_eq!(answer["truncated"], json!(true));
+    assert_eq!(answer["text"].as_str(), Some("a".repeat(cap - 1).as_str()));
+
+    // At the cap (a pair ending exactly on it): the plain string, unchanged.
+    let reply = w.pending("page.text", json!({ "id": a.0 }), Call::script())?;
+    let mut text = "a".repeat(cap - 2);
+    text.push('\u{1f600}');
+    w.web_event(WebEvent::EvalResult {
+        reply,
+        value: Ok(text.clone()),
+    })?;
+    assert_eq!(w.answers(reply), [&Ok(json!(text))]);
     Ok(())
 }
 

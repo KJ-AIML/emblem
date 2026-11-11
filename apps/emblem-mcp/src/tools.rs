@@ -6,7 +6,7 @@
 //! |--------------|------------------------------------------------------|--------|
 //! | `open_tab`   | `tab.new {url}`                                      | `{"tab": id}` |
 //! | `navigate`   | `tab.navigate {id, url}`                             | a sentence |
-//! | `read_page`  | `page.text {id}`                                     | the text, in an untrusted block, cut to `max_chars` |
+//! | `read_page`  | `page.text {id}`                                     | the text, in an untrusted block, cut to `max_chars` (a note says when the browser cut it too: `page.text` answers `{text, truncated}` past its cap) |
 //! | `wait_for`   | `tab.wait {id, timeout_ms}`                          | a sentence |
 //! | `screenshot` | `window.probe` (no `tab`) or `tab.select {id}` (a given `tab`), then `page.screenshot {id, name}` | a text block (the picture is untrusted page content), then the PNG, as an image |
 //! | `list_tabs`  | `window.probe`                                       | id, title, address, life, selected, in an untrusted block |
@@ -493,22 +493,44 @@ impl Tools {
         };
         let end = Instant::now() + self.limits.page;
         let answer = self.rpc("page.text", json!({ "id": tab }), self.limits.page, end);
-        Ok(match answer {
-            Ok(Value::String(page)) => {
-                let (body, total) = untrusted::clean_and_cut(&page, max);
+        // The browser answers the text, or `{text, truncated: true}` for a page longer than it sends
+        // (`page.text`'s cap).
+        let page = match &answer {
+            Ok(Value::String(page)) => Some((page.as_str(), false)),
+            Ok(Value::Object(cut)) => match (cut.get("text"), cut.get("truncated")) {
+                (Some(Value::String(page)), Some(Value::Bool(truncated))) => {
+                    Some((page.as_str(), *truncated))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        Ok(match (page, &answer) {
+            (Some((page, browser_cut)), _) => {
+                let (body, total) = untrusted::clean_and_cut(page, max);
                 let mut content = vec![text_block(self.block(&body))];
+                let mut notes = Vec::new();
                 if total > max {
-                    content.push(text_block(format!(
-                        "[The page has {total} characters; the first {max} are shown.]"
-                    )));
+                    notes.push(format!(
+                        "The page has {total} characters; the first {max} are shown."
+                    ));
+                }
+                if browser_cut {
+                    notes.push(
+                        "The page is longer than the browser sends; the rest was cut off."
+                            .to_owned(),
+                    );
+                }
+                if !notes.is_empty() {
+                    content.push(text_block(format!("[{}]", notes.join(" "))));
                 }
                 ToolOutput {
                     content,
                     is_error: false,
                 }
             }
-            Ok(_) => self.fail(&CallError::Malformed),
-            Err(e) => self.fail(&e),
+            (None, Ok(_)) => self.fail(&CallError::Malformed),
+            (None, Err(e)) => self.fail(e),
         })
     }
 

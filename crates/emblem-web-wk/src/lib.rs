@@ -749,13 +749,19 @@ impl WebEngine for WkEngine {
                     .remove();
                 Ok(None)
             }
-            Effect::Eval { tab, script, reply } => {
+            Effect::Eval {
+                tab,
+                script,
+                reply,
+                max_units,
+            } => {
                 let view = self.view(*tab)?;
                 eval::eval(
                     &view.web,
                     &self.content_world,
                     script,
                     *reply,
+                    *max_units,
                     Rc::clone(&self.events),
                 );
                 Ok(None)

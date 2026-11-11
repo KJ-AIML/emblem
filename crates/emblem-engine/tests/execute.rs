@@ -209,7 +209,7 @@ command! { PanicOther, "test.panicOther", Action, Open, ALL, (), (), |_ctx, _p| 
 // An answer that comes later: an `Eval` in the page, resolved by `EvalResult`.
 command! { EvalCmd, "test.eval", Action, Open, Surfaces::SCRIPT, TabParams, (), |ctx, p| {
     let reply = ctx.pending(Wait::Eval(p.tab));
-    ctx.effect(Effect::Eval { tab: p.tab, script: "1+1".to_owned(), reply });
+    ctx.effect(Effect::Eval { tab: p.tab, script: "1+1".to_owned(), reply, max_units: 16 });
     Ok(Outcome::Pending(reply))
 } }
 
@@ -864,12 +864,14 @@ fn eval_result_resolves_reply() -> Res<()> {
             Effect::Eval {
                 tab: TabId(1),
                 script: "1+1".to_owned(),
-                reply: ok
+                reply: ok,
+                max_units: 16,
             },
             Effect::Eval {
                 tab: TabId(1),
                 script: "1+1".to_owned(),
-                reply: bad
+                reply: bad,
+                max_units: 16,
             },
         ]
     );

@@ -105,6 +105,7 @@ const TESTS: &[&str] = &[
     "reader_view_sleeps_without_a_nap_and_wakes_from_its_page",
     "reader_view_can_be_searched",
     "reader_page_script_stops_at_its_caps",
+    "page_text_script_cuts_one_unit_past_the_cap",
     "hidden_before_first_paint",
     "hidden_beats_the_pages_own_important",
     "hidden_follows_the_host",
@@ -139,6 +140,9 @@ const TESTS: &[&str] = &[
 ];
 
 const WORLD: &str = "wk-test";
+/// The cap the window tests' own scripts are read with (`Effect::Eval::max_units`): above any of
+/// their answers, a reading page's included.
+const TEST_EVAL_UNITS: usize = 8 << 20;
 const T1: TabId = TabId(1);
 const T2: TabId = TabId(2);
 const T3: TabId = TabId(3);
@@ -340,6 +344,9 @@ fn answer(mut stream: TcpStream) {
     }
     if path.starts_with("/reader-script") {
         return reply(&mut stream, &reader_script_page(&path));
+    }
+    if path.starts_with("/page-text") {
+        return reply(&mut stream, &page_text_page(&path));
     }
     if path.starts_with("/tiny.png") {
         return reply_png(&mut stream);
@@ -878,6 +885,7 @@ impl H {
             tab,
             script: script.to_owned(),
             reply,
+            max_units: TEST_EVAL_UNITS,
         })?;
         match self.wait(
             5000,
@@ -1780,6 +1788,7 @@ fn start_eval(h: &mut H, tab: TabId, script: &str, reply: ReplyId) -> bool {
         tab,
         script: script.to_owned(),
         reply,
+        max_units: TEST_EVAL_UNITS,
     })
     .is_ok()
 }
@@ -3264,6 +3273,68 @@ fn reader_script_page(path: &str) -> String {
     )
 }
 
+/// The pages of `page_text_script_cuts_one_unit_past_the_cap`: `/page-text?<n>` is a page whose
+/// text is `n` letters `a`, then an emoji (a surrogate pair), then ten `b` (made by its own script).
+fn page_text_page(path: &str) -> String {
+    let n: usize = path
+        .split_once('?')
+        .and_then(|(_, q)| q.parse().ok())
+        .unwrap_or(0);
+    format!(
+        "<!doctype html><html><head><title>page-text</title></head><body><div id=\"t\"></div>\
+         <script>document.getElementById('t').textContent = 'a'.repeat({n}) + '\\u{{1F600}}' + \
+         'b'.repeat(10);</script></body></html>"
+    )
+}
+
+/// Task 17 (B1, R1/R5): the script `page.text` sends, run in a real page. A short page answers its
+/// text whole. A page over `MAX_PAGE_TEXT_UNITS` answers exactly one unit past it (the engine cuts
+/// that last unit off and marks the answer `truncated`), also when that unit is half of a pair
+/// (read as U+FFFD, no abort), and a page of a million characters crosses no more than that.
+fn page_text_script_cuts_one_unit_past_the_cap(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    let cap = emblem_engine::cmds::MAX_PAGE_TEXT_UNITS;
+    let script = emblem_engine::cmds::page_text_script();
+    let units = |t: &str| t.encode_utf16().count();
+    let answer = |h: &mut H, n: usize| -> Result<String, String> {
+        h.open(T1, &format!("/page-text?{n}"), false)
+            .ok_or_else(|| format!("{n}: the page did not load"))?;
+        h.eval(T1, &script)
+    };
+    let small = answer(&mut h, 5);
+    r.check(
+        "a short page answers its text whole",
+        small.as_deref() == Ok("aaaaa\u{1F600}bbbbbbbbbb"),
+        format!("{small:?}"),
+    );
+    // The pair starts at the cut: its first half is the one unit past the cap.
+    let split = answer(&mut h, cap);
+    r.check(
+        "a page whose pair starts at the cap answers the cap and a U+FFFD, no abort",
+        split
+            .as_ref()
+            .is_ok_and(|t| units(t) == cap + 1 && t.ends_with("a\u{fffd}")),
+        format!("{:?}", split.as_ref().map(|t| (units(t), t.chars().last()))),
+    );
+    // The pair ends at the cut: it is the last thing sent, whole.
+    let whole = answer(&mut h, cap - 1);
+    r.check(
+        "a page whose pair ends one past the cap sends it whole",
+        whole
+            .as_ref()
+            .is_ok_and(|t| units(t) == cap + 1 && t.ends_with("a\u{1F600}")),
+        format!("{:?}", whole.as_ref().map(|t| (units(t), t.chars().last()))),
+    );
+    let big = answer(&mut h, 1_000_000);
+    r.check(
+        "a page of a million characters sends the cap and one unit",
+        big.as_ref().is_ok_and(|t| units(t) == cap + 1),
+        format!("{:?}", big.as_ref().map(|t| units(t))),
+    );
+}
+
 fn reader_page_script_stops_at_its_caps(mtm: MainThreadMarker, port: u16, r: &mut Report) {
     let Some(mut h) = H::new(mtm, port, r) else {
         return;
@@ -3463,6 +3534,9 @@ fn run(name: &str, mtm: MainThreadMarker, port: u16, r: &mut Report) {
         "reader_view_can_be_searched" => reader_view_can_be_searched(mtm, port, r),
         "reader_page_script_stops_at_its_caps" => {
             reader_page_script_stops_at_its_caps(mtm, port, r)
+        }
+        "page_text_script_cuts_one_unit_past_the_cap" => {
+            page_text_script_cuts_one_unit_past_the_cap(mtm, port, r)
         }
         "hidden_before_first_paint" => hidden_before_first_paint(mtm, port, r),
         "hidden_beats_the_pages_own_important" => {

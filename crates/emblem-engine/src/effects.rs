@@ -119,11 +119,15 @@ pub enum Effect {
     /// Put the keyboard focus in the address field.
     FocusField,
     /// Run `script` in the page's isolated world; the answer is `WebEvent::EvalResult` with
-    /// `reply`.
+    /// `reply`. `max_units` bounds the answer at its first copy out of the web engine: a string
+    /// result longer than that many UTF-16 units (or any other result whose text is) is not copied
+    /// and answers an error. The scripts cut their own answers below it (`page.text`, reading mode),
+    /// so it is a backstop, never a page's ordinary answer.
     Eval {
         tab: TabId,
         script: String,
         reply: ReplyId,
+        max_units: usize,
     },
     /// Search the page of `tab` for `query` in the isolated world (find on page, `page.find`)
     /// and answer `WebEvent::FindResult` with `reply`: which match is current, how many there

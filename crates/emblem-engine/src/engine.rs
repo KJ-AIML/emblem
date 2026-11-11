@@ -975,8 +975,10 @@ impl Engine {
                     .take_wait(*reply, |w| matches!(w, Wait::Eval(_)))
                     .is_some()
                 {
+                    // `page.text`'s answer: the text, or its first `MAX_PAGE_TEXT_UNITS` marked
+                    // `truncated` (the script cut it one unit past the cap).
                     let answer = match value {
-                        Ok(text) => Ok(Value::String(text.clone())),
+                        Ok(text) => Ok(crate::cmds::text_answer(text)),
                         Err(page_error) => {
                             Err(EngineError::new(ErrorCode::WebEngine, page_error.clone()))
                         }

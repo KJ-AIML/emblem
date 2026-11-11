@@ -952,8 +952,11 @@ define_class!(
                     .and_then(|h| {
                         h.valueForHTTPHeaderField(&NSString::from_str("Content-Disposition"))
                     })
-                    .and_then(|d| downloads::disposition_filename(&crate::text::text_whole(&d)))
-                    .unwrap_or_else(|| crate::text::text_whole(suggested));
+                    .and_then(|d| crate::text::text_of(&d, crate::text::MAX_DISPOSITION_UNITS))
+                    .and_then(|d| downloads::disposition_filename(&d))
+                    // Over the cap: no name, and `sanitize` gives the fallback one.
+                    .or_else(|| crate::text::text_of(suggested, crate::text::MAX_SUGGESTED_UNITS))
+                    .unwrap_or_default();
                 downloads.decide(self.ivars().id, name, url_of(download), once);
             });
         }
