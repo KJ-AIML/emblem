@@ -1,7 +1,7 @@
 //! Find on page (F9, `Effect::Find` and `Effect::FindEnd`): our own search, because WebKit's
 //! `find` cannot say "3 of 17".
 //!
-//! **Where it runs.** `FIND_SCRIPT` is a function body run with `callAsyncJavaScript` in the
+//! **Where it runs.** `find_script()` is a function body run with `callAsyncJavaScript` in the
 //! `"Emblem"` content world (`eval::WORLD_NAME`, the one the icon collector and the gesture ledger
 //! use), main frame only. The query and the options go in as the call's *arguments*
 //! (`q`, `cs`, `word`, `step`), never into the script's text, so nothing the person typed can be
@@ -48,9 +48,12 @@
 //!   element. That aligns the *element's* box, which is wrong inside a block taller than the
 //!   viewport (a `<pre>`, a `text/plain` page: one text node), so the script then corrects with the
 //!   range's own `getBoundingClientRect()`: every scrolling ancestor (`overflow-y` auto, scroll or
-//!   overlay, shadow hosts crossed) and then the window are moved with `scrollBy` until the match
-//!   sits near their vertical centre (`find_scrolls_to_match_inside_tall_block`). A match that is
-//!   well inside the viewport and every scrolling box is left where it is.
+//!   overlay, shadow hosts crossed) and then the window are each moved once with `scrollBy`, by
+//!   what puts the match near their vertical centre (`find_scrolls_to_match_inside_tall_block`). A
+//!   match that is well inside the viewport and every scrolling box is left where it is; so is one
+//!   whose range has no box (a textarea's text: `scrollIntoView` brought the textarea into view),
+//!   and a scroll that did not move the match (it is in a `position: fixed` box) is taken back
+//!   (`find_does_not_scroll_for_a_fixed_or_an_empty_match`). Only the vertical axis is corrected.
 //! - **State.** `{q, cs, word, index}` is kept on the isolated world's global, so `next` and
 //!   `prev` go on from it. A new document is a new global: a navigation resets it. A `next` or
 //!   `prev` whose query or options differ from the stored ones starts a new search.
@@ -89,9 +92,8 @@ pub(crate) const HIGHLIGHT_CSS: &str = "\
 ::highlight(emblem-find) { background-color: #ffe14a; color: #1d1d1f; }\n\
 ::highlight(emblem-find-current) { background-color: #ff9a1f; color: #1d1d1f; }\n";
 
-/// The search: a function body for `callAsyncJavaScript` (arguments `q`, `cs`, `word`, `step`),
-/// answering JSON text (see the module docs).
-pub(crate) const FIND_SCRIPT: &str = r#"
+/// The search, as written (`__SPACE_TEST__` stands for `space_test`): see `find_script`.
+const FIND_SCRIPT: &str = r#"
 const NODE_LIMIT = 200000, MATCH_LIMIT = 10000, BUDGET_MS = 250, HIGHLIGHT_LIMIT = 1000;
 const t0 = performance.now();
 const ALL = 'emblem-find', CURRENT = 'emblem-find-current';
@@ -139,10 +141,9 @@ const whole = (hay, a, b) => {
 };
 
 // What JavaScript's `\s` calls white space: `emblem_domain::find::SPACE_CODE_POINTS`, the list the
-// query is normalised with (WindowServer test `find_white_space_is_javascripts` compares the two).
-const isSpace = (c) => (c >= 9 && c <= 13) || c === 32 || c === 160 || c === 5760
-  || (c >= 8192 && c <= 8202) || c === 8232 || c === 8233 || c === 8239 || c === 8287
-  || c === 12288 || c === 65279;
+// query is normalised with, written in here from that list (`space_test`; WindowServer test
+// `find_white_space_is_javascripts` compares the list with this WebKit's `\s`).
+const isSpace = (c) => __SPACE_TEST__;
 
 const flush = () => {
   const segs = run ? run.segs : null;
@@ -274,12 +275,21 @@ if (total > 0) {
     try { box.scrollBy({ top, left: 0, behavior }); } catch (_) { box.scrollBy(0, top); }
   };
   // Moves `box` (an element or the window) until the match is near the middle of the part of it
-  // that shows, [top, top + height]; a match well inside it is left where it is.
+  // that shows, [top, top + height]; a match well inside it is left where it is. A range with no
+  // box (a textarea's text: nothing to centre) moves nothing, and a scroll that did not move the
+  // match (it is in a `position: fixed` box, or the box cannot scroll that way) is taken back.
   const keep = (box, top, height) => {
     const rect = r.getBoundingClientRect();
+    if (rect.width === 0 && rect.height === 0) return;
     const margin = Math.min(48, height / 4);
     if (rect.top >= top + margin && rect.bottom <= top + height - margin) return;
-    jump(box, (rect.top + rect.bottom) / 2 - (top + height / 2), 'instant');
+    const by = (rect.top + rect.bottom) / 2 - (top + height / 2);
+    const before = box === window ? window.scrollY : box.scrollTop;
+    jump(box, by, 'instant');
+    const after = box === window ? window.scrollY : box.scrollTop;
+    if (after !== before && r.getBoundingClientRect().top === rect.top) {
+      jump(box, before - after, 'instant');
+    }
   };
   let el = r.startContainer;
   if (el.nodeType !== 1) el = el.parentElement || (el.getRootNode() && el.getRootNode().host);
@@ -304,6 +314,37 @@ if (total > 0) {
 }
 return JSON.stringify({ index, total, capped });
 "#;
+
+/// The search: a function body for `callAsyncJavaScript` (arguments `q`, `cs`, `word`, `step`),
+/// answering JSON text (see the module docs). Its white-space test is written from
+/// `SPACE_CODE_POINTS` (`space_test`), so the script and `FindQuery` cannot drift apart.
+pub(crate) fn find_script() -> &'static str {
+    static SCRIPT: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| FIND_SCRIPT.replace("__SPACE_TEST__", &space_test()));
+    &SCRIPT
+}
+
+/// `SPACE_CODE_POINTS` as a JavaScript test of a code unit `c`: each run of consecutive code points
+/// one range (`(c >= 9 && c <= 13)`), each lone one an equality (`c === 32`), joined by `||`.
+fn space_test() -> String {
+    let mut runs: Vec<(u32, u32)> = Vec::new();
+    for &cp in emblem_domain::find::SPACE_CODE_POINTS.iter() {
+        match runs.last_mut() {
+            Some((_, end)) if end.checked_add(1) == Some(cp) => *end = cp,
+            _ => runs.push((cp, cp)),
+        }
+    }
+    runs.iter()
+        .map(|&(a, b)| {
+            if a == b {
+                format!("c === {a}")
+            } else {
+                format!("(c >= {a} && c <= {b})")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" || ")
+}
 
 /// Ends a search: the highlights go and the stored search is forgotten. A function body for
 /// `callAsyncJavaScript`.
@@ -371,7 +412,7 @@ pub(crate) fn find(
     // and calls it once, on the main thread.
     unsafe {
         web.callAsyncJavaScript_arguments_inFrame_inContentWorld_completionHandler(
-            &NSString::from_str(FIND_SCRIPT),
+            &NSString::from_str(find_script()),
             Some(&arguments),
             None,
             world,
@@ -409,17 +450,35 @@ pub(crate) fn status_of(text: &str) -> Result<FindStatus, String> {
 mod tests {
     use super::*;
 
+    /// Task 9 carry-over (Task 17): the white-space test is written from `SPACE_CODE_POINTS`: what
+    /// it says is white space is exactly the list, and the script carries it.
+    #[test]
+    fn the_scripts_white_space_is_written_from_the_list() {
+        let test = space_test();
+        assert_eq!(
+            test,
+            "(c >= 9 && c <= 13) || c === 32 || c === 160 || c === 5760 || (c >= 8192 && c <= 8202) \
+             || (c >= 8232 && c <= 8233) || c === 8239 || c === 8287 || c === 12288 || c === 65279"
+        );
+        assert!(find_script().contains(&format!("const isSpace = (c) => {test};")));
+        assert!(!find_script().contains("__SPACE_TEST__"));
+        assert!(
+            !FIND_SCRIPT.contains("c === 32"),
+            "the list is written in, not kept by hand"
+        );
+    }
+
     #[test]
     fn the_script_never_makes_a_pattern_of_the_query_or_puts_it_in_the_page() {
         // The query is `q`, an argument: used as text for `toLowerCase` and `indexOf` only.
-        assert!(!FIND_SCRIPT.contains("new RegExp"));
-        assert!(!FIND_SCRIPT.contains("RegExp("));
-        assert!(!FIND_SCRIPT.contains("eval("));
-        assert!(!FIND_SCRIPT.contains("Function("));
-        assert!(FIND_SCRIPT.contains("hay.indexOf(needle, from)"));
+        assert!(!find_script().contains("new RegExp"));
+        assert!(!find_script().contains("RegExp("));
+        assert!(!find_script().contains("eval("));
+        assert!(!find_script().contains("Function("));
+        assert!(find_script().contains("hay.indexOf(needle, from)"));
         // The only regular expression is one fixed character class, tried on the page's text.
-        assert!(FIND_SCRIPT.contains(r"const WORD_CHAR = /[\p{L}\p{N}\p{M}_]/u;"));
-        assert_eq!(FIND_SCRIPT.matches("WORD_CHAR.test(").count(), 2);
+        assert!(find_script().contains(r"const WORD_CHAR = /[\p{L}\p{N}\p{M}_]/u;"));
+        assert_eq!(find_script().matches("WORD_CHAR.test(").count(), 2);
         // Nothing is added to the page's DOM or sent anywhere.
         for forbidden in [
             "createElement",
@@ -434,7 +493,7 @@ mod tests {
             "dispatchEvent",
             "window.__",
         ] {
-            assert!(!FIND_SCRIPT.contains(forbidden), "{forbidden}");
+            assert!(!find_script().contains(forbidden), "{forbidden}");
             assert!(!FIND_END_SCRIPT.contains(forbidden), "{forbidden}");
         }
         // The limits are the ruling's.
@@ -443,10 +502,10 @@ mod tests {
             "MATCH_LIMIT = 10000",
             "BUDGET_MS = 250",
         ] {
-            assert!(FIND_SCRIPT.contains(limit), "{limit}");
+            assert!(find_script().contains(limit), "{limit}");
         }
         // The state is on the isolated world's global, and the end clears it.
-        assert!(FIND_SCRIPT.contains("globalThis.__emblemFind"));
+        assert!(find_script().contains("globalThis.__emblemFind"));
         assert!(FIND_END_SCRIPT.contains("delete globalThis.__emblemFind"));
     }
 
@@ -454,8 +513,8 @@ mod tests {
     fn the_highlight_names_are_the_styles_names() {
         assert!(HIGHLIGHT_CSS.contains(&format!("::highlight({HIGHLIGHT_ALL})")));
         assert!(HIGHLIGHT_CSS.contains(&format!("::highlight({HIGHLIGHT_CURRENT})")));
-        assert!(FIND_SCRIPT.contains(&format!("'{HIGHLIGHT_ALL}'")));
-        assert!(FIND_SCRIPT.contains(&format!("'{HIGHLIGHT_CURRENT}'")));
+        assert!(find_script().contains(&format!("'{HIGHLIGHT_ALL}'")));
+        assert!(find_script().contains(&format!("'{HIGHLIGHT_CURRENT}'")));
         assert!(FIND_END_SCRIPT.contains(&format!("'{HIGHLIGHT_ALL}'")));
         assert!(FIND_END_SCRIPT.contains(&format!("'{HIGHLIGHT_CURRENT}'")));
         // Yellow and orange, text dark enough to read on both.

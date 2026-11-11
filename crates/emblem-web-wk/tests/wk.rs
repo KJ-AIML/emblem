@@ -94,6 +94,7 @@ const TESTS: &[&str] = &[
     "find_highlights_are_painted",
     "find_without_highlight_api_or_segmenter_still_works",
     "find_scrolls_to_match_inside_tall_block",
+    "find_does_not_scroll_for_a_fixed_or_an_empty_match",
     "find_white_space_is_javascripts",
     "find_query_with_quotes_and_line_separators",
     "find_whole_words_with_pattern_characters",
@@ -3515,6 +3516,9 @@ fn run(name: &str, mtm: MainThreadMarker, port: u16, r: &mut Report) {
         "find_without_highlight_api_or_segmenter_still_works" => {
             find_without_highlight_api_or_segmenter_still_works(mtm, port, r)
         }
+        "find_does_not_scroll_for_a_fixed_or_an_empty_match" => {
+            find_does_not_scroll_for_a_fixed_or_an_empty_match(mtm, port, r)
+        }
         "find_scrolls_to_match_inside_tall_block" => {
             find_scrolls_to_match_inside_tall_block(mtm, port, r)
         }
@@ -4449,6 +4453,17 @@ fn find_page(path: &str) -> String {
             page(&body)
         }
         "/find-literal" => page("<p>a.*b aXXb a(b) [x] \\d 1 $5.00 ^up+ x|y</p>"),
+        // A match in a box that does not scroll with the page, at the bottom of the view, on a
+        // page that can scroll; and a match in a textarea far down (its text has no box).
+        "/find-fixed" => page(
+            "<div style=\"height:5000px\">top</div>\
+             <div style=\"position:fixed;bottom:0;left:0\">needle fixed</div>",
+        ),
+        "/find-empty" => page(
+            "<div style=\"height:3000px\">top</div>\
+             <textarea id=\"t\">needle typed</textarea>\
+             <div style=\"height:3000px\">bottom</div>",
+        ),
         "/find-many" => page(&"<i>x </i>".repeat(n)),
         "/find-nodes" => page(&"<i>.</i>".repeat(n)),
         _ => find_fixture(""),
@@ -5115,6 +5130,40 @@ fn current_rect(h: &mut H, tab: TabId) -> Option<(f64, f64, f64)> {
         .ok()?;
     let mut numbers = got.split(',').map(|n| n.parse::<f64>().ok());
     Some((numbers.next()??, numbers.next()??, numbers.next()??))
+}
+
+/// Task 9 carry-over (Task 17): the scroll correction moves nothing for nothing. A match in a
+/// `position: fixed` box near the bottom of the view does not scroll the page (scrolling cannot move
+/// it: before, the page jumped about 290 points down for nothing); a match whose range has no box (a
+/// textarea's text) is not "corrected" away from the textarea `scrollIntoView` brought into view.
+fn find_does_not_scroll_for_a_fixed_or_an_empty_match(
+    mtm: MainThreadMarker,
+    port: u16,
+    r: &mut Report,
+) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    h.open(T1, "/find-fixed", false);
+    let got = find(&mut h, T1, "needle", false, false, FindStep::Start);
+    let scrolled = h.eval(T1, "String(window.scrollY)");
+    r.check(
+        "a fixed match: found, and the page did not scroll",
+        got.as_ref().is_ok_and(|s| s.total == 1) && scrolled.as_deref() == Ok("0"),
+        format!("{got:?} scrollY {scrolled:?}"),
+    );
+    h.open(T1, "/find-empty", false);
+    let got = find(&mut h, T1, "needle", false, false, FindStep::Start);
+    let place = h.eval(
+        T1,
+        "(() => { const b = document.getElementById('t').getBoundingClientRect(); \
+         return [b.top >= 0 && b.bottom <= window.innerHeight, window.scrollY > 0].join(',') })()",
+    );
+    r.check(
+        "a match with no box: the textarea it is in is scrolled into view and stays there",
+        got.as_ref().is_ok_and(|s| s.total == 1) && place.as_deref() == Ok("true,true"),
+        format!("{got:?} {place:?}"),
+    );
 }
 
 /// A page that is one very tall text node (a `<pre>`, a `text/plain` page) or has a scrolling

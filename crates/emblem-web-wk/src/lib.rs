@@ -207,6 +207,7 @@ impl WkEngine {
     /// this WebKit has it; `false` makes every view made from now on as on a WebKit without it:
     /// the search still counts, steps, scrolls and answers, and nothing is coloured. For tests
     /// and diagnostics (`true` cannot give what the WebKit does not have).
+    #[doc(hidden)]
     pub fn set_style_sheet_spi(&mut self, present: bool) {
         self.style_sheet_spi = present && spi::has_user_style_sheets();
     }
