@@ -127,7 +127,8 @@ const COMMANDS_FIX: &str = "a command returns events and effects and the engine 
 const COMMANDS_STD_FIX: &str = "a command returns events and effects and the engine applies them through its ports; it takes the time from `Ctx::now`, never a clock or a thread of its own";
 
 /// Scan the engine's command sources (`COMMANDS_DIR`): no path under `std` that `FORBIDDEN_STD`
-/// lists (files, sockets, processes, threads, clocks), and every path that starts at `emblem_store`
+/// lists (files, sockets, processes, threads, clocks), no `Instant::now` / `SystemTime::now` by
+/// name (`CLOCK_TYPES`, as the L0-L2 scan), and every path that starts at `emblem_store`
 /// must name `Persisted` or `Record` (or something below them, `Record::Session`). A glob, the
 /// crate itself (`use emblem_store::{self}`) or an alias (`use emblem_store as s;`, which would
 /// hide the items from this scan) is a violation too. A token scan, like `check`.
@@ -167,6 +168,20 @@ fn scan_commands(file: &Path, toks: &[Token]) -> Vec<Violation> {
                 }
             }
             i = j.max(i + 1);
+            continue;
+        }
+        // A clock read however `std::time` was brought in (`use std::time;` then
+        // `time::Instant::now()`): the L0-L2 scan's `X::now` rule (Task 17a fix round 1).
+        if let Tok::Ident(name) = tok
+            && CLOCK_TYPES.contains(&name.as_str())
+            && tok_at(toks, i + 1) == Some(&Tok::PathSep)
+            && matches!(tok_at(toks, i + 2), Some(Tok::Ident(n)) if n == "now")
+        {
+            out.push(Violation {
+                fix: COMMANDS_STD_FIX,
+                ..violation(format!("{name}::now"), *line)
+            });
+            i += 1;
             continue;
         }
         let is_store = matches!(tok, Tok::Ident(n) if n == STORE_CRATE);
@@ -693,6 +708,48 @@ const RAW: &str = r#\"use gpui::App;\"#;
         assert_eq!(v[0].line, 2);
         assert!(
             v[0].render().contains("commands do no I/O"),
+            "{}",
+            v[0].render()
+        );
+    }
+
+    /// Task 17a fix round 1 (I-1): a clock read through `use std::time;` (`time::Instant::now()`)
+    /// is caught by the `X::now` rule the L0-L2 scan has, here too.
+    #[test]
+    fn commands_read_no_clock_through_a_time_module() {
+        for (src, what) in [
+            (
+                "use std::time;\nfn f() { time::Instant::now(); }",
+                vec!["Instant::now"],
+            ),
+            (
+                "use std::time;\nfn f() { let t = time::SystemTime::now(); }",
+                vec!["SystemTime::now"],
+            ),
+            (
+                "use std::time::{self};\nfn f() { time::SystemTime::now(); }",
+                vec!["SystemTime::now"],
+            ),
+            // The full path is one finding, not two.
+            (
+                "fn f() { std::time::Instant::now(); }",
+                vec!["std::time::Instant::now"],
+            ),
+        ] {
+            assert_eq!(commands(src), what, "{src}");
+        }
+        for src in [
+            "use std::time::Duration;\nfn f() { let d = Duration::from_millis(1); }",
+            "fn f(ctx: &Ctx) { let t = ctx.now(); let c = Clock::now(); }",
+        ] {
+            assert!(commands(src).is_empty(), "{src}: {:?}", commands(src));
+        }
+        let v = check_commands(&[file(
+            "crates/emblem-engine/src/cmds/x.rs",
+            "use std::time;\nfn f() { time::Instant::now(); }",
+        )]);
+        assert!(
+            v[0].render().contains("commands do no I/O") && v[0].render().contains("Ctx::now"),
             "{}",
             v[0].render()
         );
