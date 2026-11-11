@@ -48,6 +48,7 @@ pub const TABLE: &[(&str, Class)] = &[
     ("emblem-testkit", Class::Testkit),
     ("emblem", Class::Binary),
     ("emblem-bench", Class::Binary),
+    ("emblem-mcp", Class::Binary),
     ("xtask", Class::Tooling),
 ];
 
@@ -95,6 +96,7 @@ pub const RESTRICTED: &[(&str, &[&str], &str)] = &[
             "emblem-testkit",
             "emblem",
             "emblem-bench",
+            "emblem-mcp",
         ],
         "L0-L3 are sync and boring; async code starts at emblem-engine (AGENTS.md).",
     ),
@@ -436,6 +438,7 @@ mod tests {
                 ("emblem-testkit", Testkit),
                 ("emblem", Binary),
                 ("emblem-bench", Binary),
+                ("emblem-mcp", Binary),
                 ("xtask", Tooling),
             ]
         );
