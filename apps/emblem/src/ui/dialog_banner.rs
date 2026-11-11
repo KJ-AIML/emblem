@@ -54,6 +54,17 @@ pub fn key_counts(choice: Choice, shown_at: Instant, now: Instant) -> bool {
     choice == Choice::Cancel || click_counts(shown_at, now)
 }
 
+/// What a key in a dialog's field answers at `now`, for a dialog shown at `shown_at`: Enter submits
+/// and Escape cancels when `key_counts` says the key counts; Tab (`Next`) answers nothing.
+pub fn key_answer(e: InputEvent, shown_at: Instant, now: Instant) -> Option<Choice> {
+    let choice = match e {
+        InputEvent::Submit => Choice::Submit,
+        InputEvent::Cancel => Choice::Cancel,
+        InputEvent::Next => return None,
+    };
+    key_counts(choice, shown_at, now).then_some(choice)
+}
+
 /// What a button (or Enter, Escape) does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Choice {
@@ -274,17 +285,12 @@ impl DialogBanner {
     }
 
     fn on_input(&mut self, n: usize, e: InputEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(choice) = key_answer(e, self.shown_at, Instant::now()) {
+            self.answer(choice, cx);
+            return;
+        }
         match e {
-            InputEvent::Submit => {
-                if key_counts(Choice::Submit, self.shown_at, Instant::now()) {
-                    self.answer(Choice::Submit, cx);
-                }
-            }
-            InputEvent::Cancel => {
-                if key_counts(Choice::Cancel, self.shown_at, Instant::now()) {
-                    self.answer(Choice::Cancel, cx);
-                }
-            }
+            InputEvent::Submit | InputEvent::Cancel => {}
             InputEvent::Next => {
                 let next = if n == 0 { &self.second } else { &self.first };
                 if let Some(next) = next.as_ref().or(self.first.as_ref()) {
@@ -546,6 +552,29 @@ mod tests {
         assert!(key_counts(Choice::Cancel, t0, t0));
         assert!(key_counts(Choice::Submit, t0, t0 + CLICK_GUARD));
         assert!(key_counts(Choice::Accept, t0, t0 + CLICK_GUARD));
+    }
+
+    /// Task 17 fix round 1 (m-8): what a key in a dialog's field answers, the seam `on_input` acts
+    /// on: Enter submits only once the guard has passed, Escape cancels at once, Tab answers nothing.
+    #[test]
+    fn a_field_key_answers_the_dialog_only_when_it_counts() {
+        let t0 = Instant::now();
+        let soon = t0 + Duration::from_millis(100);
+        let later = t0 + CLICK_GUARD;
+        assert_eq!(key_answer(InputEvent::Submit, t0, soon), None);
+        assert_eq!(
+            key_answer(InputEvent::Submit, t0, later),
+            Some(Choice::Submit)
+        );
+        assert_eq!(
+            key_answer(InputEvent::Cancel, t0, soon),
+            Some(Choice::Cancel)
+        );
+        assert_eq!(
+            key_answer(InputEvent::Cancel, t0, later),
+            Some(Choice::Cancel)
+        );
+        assert_eq!(key_answer(InputEvent::Next, t0, later), None);
     }
 
     #[test]

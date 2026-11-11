@@ -280,6 +280,9 @@ if (total > 0) {
   // match (it is in a `position: fixed` box, or the box cannot scroll that way) is taken back.
   const keep = (box, top, height) => {
     const rect = r.getBoundingClientRect();
+    // Belt and braces (Task 17 fix round 1, m-7): an empty range's rectangle is (0, 0) wherever the
+    // page is scrolled, so the take-back below would also undo the scroll; this only saves the two
+    // scrolls (and a page's `scroll` events). No test can tell it from the take-back.
     if (rect.width === 0 && rect.height === 0) return;
     const margin = Math.min(48, height / 4);
     if (rect.top >= top + margin && rect.bottom <= top + height - margin) return;

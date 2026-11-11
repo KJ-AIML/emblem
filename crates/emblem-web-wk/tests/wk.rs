@@ -5140,6 +5140,9 @@ fn current_rect(h: &mut H, tab: TabId) -> Option<(f64, f64, f64)> {
 /// `position: fixed` box near the bottom of the view does not scroll the page (scrolling cannot move
 /// it: before, the page jumped about 290 points down for nothing); a match whose range has no box (a
 /// textarea's text) is not "corrected" away from the textarea `scrollIntoView` brought into view.
+/// Both are what the take-back of a scroll that did not move the match gives; the empty-rect skip
+/// in `keep` is belt and braces on top of it (an empty range's rectangle never moves), so removing
+/// it alone leaves this test green (reviewer's mutation M14).
 fn find_does_not_scroll_for_a_fixed_or_an_empty_match(
     mtm: MainThreadMarker,
     port: u16,
