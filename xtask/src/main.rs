@@ -245,6 +245,25 @@ fn gate_unsafe(root: &Path) -> Result<Outcome, String> {
             .iter()
             .map(unsafe_gate::Violation::render),
     );
+
+    // rule 5: every other member takes the workspace's lints
+    let mut members = Vec::new();
+    for c in &model.crates {
+        let manifest = Path::new(&c.manifest);
+        let shown = display_rel(root, manifest);
+        let uses = unsafe_gate::uses_workspace_lints(&read(manifest)?)
+            .map_err(|e| format!("{shown}: {e}"))?;
+        members.push(unsafe_gate::WorkspaceLints {
+            krate: c.name.clone(),
+            manifest: shown,
+            uses,
+        });
+    }
+    findings.extend(
+        unsafe_gate::check_workspace_lints(&members)
+            .iter()
+            .map(unsafe_gate::Violation::render),
+    );
     Ok(Outcome::from_findings(findings))
 }
 

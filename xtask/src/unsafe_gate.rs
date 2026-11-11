@@ -1,7 +1,7 @@
 //! `unsafe`: where unsafe code may live, how it is justified, and how FFI callbacks are guarded
 //! (ADR-002, R5, R8).
 //!
-//! Four checks:
+//! Five checks:
 //! 1. **Allow-list.** The `unsafe` keyword appears only in the crates of [`UNSAFE_ALLOWED`]
 //!    (`emblem-sys-mac`, `emblem-web-wk`). Any `unsafe` token elsewhere is a violation, the
 //!    `#[unsafe(no_mangle)]` attribute form included.
@@ -23,7 +23,8 @@
 //!    count. The attribute form `#[unsafe(...)]` and function pointer types
 //!    (`unsafe extern "C" fn(i32)`) are not unsafe code and need no comment.
 //! 3. **Trampoline guard (R5).** The body of every `extern "<abi>" fn` item (any ABI but
-//!    `"Rust"`) and the closure body of every `RcBlock::new(` (also `RcBlock::<T>::new(`) starts
+//!    `"Rust"`) and the closure body of every `RcBlock::new(` (also `RcBlock::<T>::new(`, an alias
+//!    `use block2::RcBlock as B;` then `B::new(`, and the qualified `<RcBlock<T>>::new(`) starts
 //!    with the crate's guard call: `trampoline::guard(` in `emblem-sys-mac`, `wk::guard(` in
 //!    `emblem-web-wk` ([`GUARDS`]); a leading `crate::` and a turbofish (`guard::<T>(`) are
 //!    accepted. Comments before it do not count as a statement. In any other
@@ -35,8 +36,12 @@
 //!    `undocumented_unsafe_blocks = "deny"`. Cargo forbids `workspace = true` next to overrides,
 //!    so the crates repeat the table; this check keeps the three in step.
 //!
+//! 5. **Workspace lints (Task 17).** Every other workspace member's manifest says
+//!    `[lints] workspace = true`, so no crate can drop a deny lint with a table of its own.
+//!
 //! This is a token scan (`lex`), not a parser. Comments and strings are ignored. Known limits:
-//! - Rule 3 sees `extern ... fn name(...) { ... }` and `RcBlock::new(` only. It does not see
+//! - Rule 3 sees `extern ... fn name(...) { ... }` and the `RcBlock::new(` forms above only (a
+//!   `type B = RcBlock<..>;` alias is not followed). It does not see
 //!   objc2 `define_class!` methods (`#[unsafe(method(...))]`), `block2::StackBlock`, or a GPUI
 //!   callback closure: those are reviewed by hand, as ADR-002 item 4 asks.
 //! - An `RcBlock::new` whose argument is not a closure literal (`RcBlock::new(handler)`) is
@@ -109,6 +114,12 @@ pub enum Violation {
         expected: Option<String>,
         found: Option<String>,
     },
+    /// A member that neither takes the workspace's lints nor is one of the unsafe crates.
+    NoWorkspaceLints {
+        krate: String,
+        /// The manifest, relative to the repo.
+        manifest: String,
+    },
 }
 
 fn show(path: &Path) -> String {
@@ -122,7 +133,7 @@ impl Violation {
             Violation::UnsafeOutsideAllowList { line, .. }
             | Violation::MissingSafety { line, .. }
             | Violation::MissingGuard { line, .. } => *line,
-            Violation::LintDrift { .. } => 0,
+            Violation::LintDrift { .. } | Violation::NoWorkspaceLints { .. } => 0,
         }
     }
 
@@ -181,6 +192,9 @@ impl Violation {
                     text(found)
                 )
             }
+            Violation::NoWorkspaceLints { krate, manifest } => format!(
+                "verify[unsafe] FAIL {manifest}  {krate} does not take the workspace's lints (`[lints] workspace = true`): its own table, or none, can drop a deny lint (AGENTS.md 'Never crash, lints')\n  fix: add `[lints]` with `workspace = true` to {manifest} and no other lint table; only emblem-sys-mac and emblem-web-wk repeat the tables (ADR-002)"
+            ),
         }
     }
 }
@@ -427,6 +441,7 @@ fn starts_with_guard(toks: &[Token], at: usize, module: Option<&str>) -> bool {
 fn guard_rules(krate: &str, file: &Path, toks: &[Token]) -> Vec<Violation> {
     let module = GUARDS.iter().find(|(k, _)| *k == krate).map(|(_, m)| *m);
     let expected = module.map(|m| format!("{m}::guard("));
+    let aliases = rcblock_aliases(toks);
     let mut out = Vec::new();
     let mut flag = |line: usize, what: String| {
         out.push(Violation::MissingGuard {
@@ -467,9 +482,83 @@ fn guard_rules(krate: &str, file: &Path, toks: &[Token]) -> Vec<Violation> {
             if !ok {
                 flag(t.line, "block2::RcBlock::new closure".to_owned());
             }
+        } else if let Some(args) = other_rcblock_new(toks, i, &aliases) {
+            let ok = closure_body_start(toks, args)
+                .is_some_and(|body| starts_with_guard(toks, body, module));
+            if !ok {
+                flag(t.line, "block2::RcBlock::new closure".to_owned());
+            }
         }
     }
     out
+}
+
+/// The names `RcBlock` is renamed to in this file (`use block2::RcBlock as B;`).
+fn rcblock_aliases(toks: &[Token]) -> BTreeSet<String> {
+    (0..toks.len())
+        .filter(|&i| is_ident(toks, i, "RcBlock") && is_ident(toks, i + 1, "as"))
+        .filter_map(|i| match tok_at(toks, i + 2) {
+            Some(Tok::Ident(alias)) if alias != "_" => Some(alias.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The other forms of `RcBlock::new(` (Task 17): an alias (`B::new(`, `B::<T>::new(`) or the
+/// qualified path `<RcBlock<T>>::new(` / `<block2::RcBlock>::new(`. The index after the `(`.
+fn other_rcblock_new(toks: &[Token], i: usize, aliases: &BTreeSet<String>) -> Option<usize> {
+    let Some(Tok::Ident(name)) = tok_at(toks, i) else {
+        return None;
+    };
+    let after_new = |sep: usize| {
+        (tok_at(toks, sep) == Some(&Tok::PathSep)
+            && is_ident(toks, sep + 1, "new")
+            && is_punct(toks, sep + 2, '('))
+        .then_some(sep + 3)
+    };
+    if aliases.contains(name) && !is_ident(toks, i.wrapping_sub(1), "as") {
+        return after_new(skip_turbofish(toks, i + 1));
+    }
+    if name != "RcBlock" {
+        return None;
+    }
+    // `<` (block2 `::`)? `RcBlock` (`<T>`)? `>` `::new(`
+    let close = skip_generic_args(toks, i + 1);
+    if !is_punct(toks, close, '>') || is_punct(toks, close.wrapping_sub(1), '-') {
+        return None;
+    }
+    let mut open = i.checked_sub(1)?;
+    while tok_at(toks, open) == Some(&Tok::PathSep) {
+        open = open.checked_sub(2)?;
+    }
+    // The `<` opens a qualified path, not a type's arguments (`Vec::<RcBlock<T>>::new()`, `Vec<`).
+    let opens_path = is_punct(toks, open, '<')
+        && !matches!(
+            open.checked_sub(1).and_then(|p| tok_at(toks, p)),
+            Some(Tok::PathSep | Tok::Ident(_))
+        );
+    opens_path.then_some(())?;
+    after_new(close + 1)
+}
+
+/// If `toks[k]` is the `<` of a type's arguments (`RcBlock<dyn Fn() -> u8>`), the index after its
+/// closing `>`; otherwise `k`. The `>` of an `->` inside does not close it.
+fn skip_generic_args(toks: &[Token], k: usize) -> usize {
+    if !is_punct(toks, k, '<') {
+        return k;
+    }
+    let mut depth = 0_usize;
+    for j in k..toks.len() {
+        if is_punct(toks, j, '<') {
+            depth += 1;
+        } else if is_punct(toks, j, '>') && !is_punct(toks, j.saturating_sub(1), '-') {
+            depth -= 1;
+            if depth == 0 {
+                return j + 1;
+            }
+        }
+    }
+    k
 }
 
 // ---- ruling A: the lint tables -------------------------------------------------------------
@@ -572,6 +661,39 @@ pub fn check_lint_tables(
         diff(name, "clippy", &want_clippy, &t.clippy, &mut out);
     }
     out
+}
+
+/// One workspace member for rule 5: does its manifest say `[lints] workspace = true`?
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceLints {
+    pub krate: String,
+    pub manifest: String,
+    pub uses: bool,
+}
+
+/// Does `manifest` take the workspace's lints (`[lints] workspace = true`)?
+pub fn uses_workspace_lints(manifest: &str) -> Result<bool, String> {
+    let doc: toml::Table = manifest
+        .parse()
+        .map_err(|e| format!("not valid TOML: {e}"))?;
+    Ok(doc
+        .get("lints")
+        .and_then(|l| l.get("workspace"))
+        .and_then(toml::Value::as_bool)
+        == Some(true))
+}
+
+/// Rule 5 (Task 17): every member but the unsafe crates (which repeat the tables, rule 4) takes the
+/// workspace's lints.
+pub fn check_workspace_lints(members: &[WorkspaceLints]) -> Vec<Violation> {
+    members
+        .iter()
+        .filter(|m| !m.uses && !UNSAFE_ALLOWED.iter().any(|(k, _)| *k == m.krate))
+        .map(|m| Violation::NoWorkspaceLints {
+            krate: m.krate.clone(),
+            manifest: m.manifest.clone(),
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1073,6 +1195,62 @@ fn f() {
         );
     }
 
+    /// Task 17: an `RcBlock` renamed by `use .. as` (`B::new(`), and the qualified path form
+    /// `<RcBlock<..>>::new(` (also `<block2::RcBlock>::new(`), are the same calls.
+    #[test]
+    fn aliased_and_qualified_rcblock_forms_are_seen() {
+        let good = "\
+use block2::RcBlock as B;
+use block2::{RcBlock as Blk};
+fn f() {
+    let a = B::new(|| trampoline::guard(\"a\", || ()));
+    let b = Blk::<dyn Fn()>::new(move || trampoline::guard(\"b\", || ()));
+    let c = <RcBlock<dyn Fn(i32) -> i32>>::new(|x| trampoline::guard(\"c\", || x));
+    let d = <block2::RcBlock<dyn Fn()>>::new(|| trampoline::guard(\"d\", || ()));
+    let e = <RcBlock>::new(|| trampoline::guard(\"e\", || ()));
+}
+";
+        assert!(mac(good).is_empty(), "{:?}", mac(good));
+        for (bad, line) in [
+            (
+                "use block2::RcBlock as B;\nfn f() {\n    let a = B::new(|| work());\n}\n",
+                3,
+            ),
+            (
+                "use block2::{RcBlock as Blk};\nfn f() {\n    let a = Blk::<dyn Fn()>::new(handler);\n}\n",
+                3,
+            ),
+            (
+                "fn f() {\n    let c = <RcBlock<dyn Fn(i32) -> i32>>::new(|x| work(x));\n}\n",
+                2,
+            ),
+            (
+                "fn f() {\n    let d = <block2::RcBlock<dyn Fn()>>::new(|| work());\n}\n",
+                2,
+            ),
+            ("fn f() {\n    let e = <RcBlock>::new(handler);\n}\n", 2),
+        ] {
+            let v = mac(bad);
+            assert!(
+                matches!(&v[..], [Violation::MissingGuard { line: l, .. }] if *l == line),
+                "{bad}: {v:?}"
+            );
+        }
+        // web-wk, with its own guard.
+        assert!(
+            wk("use block2::RcBlock as B;\nfn f() { B::new(|| wk::guard(\"a\", || ())); }")
+                .is_empty()
+        );
+        assert_eq!(
+            wk("fn f() { <RcBlock<dyn Fn()>>::new(|| work()); }").len(),
+            1
+        );
+        // A list of blocks is not a block.
+        assert!(mac("fn f() { let v = Vec::<RcBlock<dyn Fn()>>::new(); }").is_empty());
+        // Only an alias of `RcBlock` counts: another `use .. as` is not a block.
+        assert!(mac("use std::rc::Rc as B;\nfn f() { B::new(|| work()); }").is_empty());
+    }
+
     #[test]
     fn rcblock_in_comments_and_strings_is_ignored() {
         assert!(
@@ -1258,6 +1436,52 @@ fn f() {
             "{v:?}"
         );
         assert!(v[0].render().contains("Cargo.toml"));
+    }
+
+    /// Task 17: every member but the two unsafe crates takes the workspace's lints
+    /// (`[lints] workspace = true`), so no crate can quietly drop a deny lint.
+    #[test]
+    fn every_member_but_the_unsafe_crates_uses_the_workspace_lints() {
+        assert_eq!(
+            uses_workspace_lints("[lints]\nworkspace = true\n"),
+            Ok(true)
+        );
+        assert_eq!(uses_workspace_lints("[package]\nname = \"x\"\n"), Ok(false));
+        assert_eq!(
+            uses_workspace_lints("[lints]\nworkspace = false\n"),
+            Ok(false)
+        );
+        assert_eq!(
+            uses_workspace_lints("[lints.clippy]\nunwrap_used = \"deny\"\n"),
+            Ok(false)
+        );
+        assert!(uses_workspace_lints("not toml [").is_err());
+        let member = |name: &str, uses: bool| WorkspaceLints {
+            krate: name.to_owned(),
+            manifest: format!("crates/{name}/Cargo.toml"),
+            uses,
+        };
+        let v = check_workspace_lints(&[
+            member("emblem-domain", false),
+            member("emblem-engine", true),
+            member("emblem-sys-mac", false),
+            member("emblem-web-wk", false),
+        ]);
+        assert!(
+            matches!(&v[..], [Violation::NoWorkspaceLints { krate, .. }] if krate == "emblem-domain"),
+            "{v:?}"
+        );
+        let s = v[0].render();
+        assert!(
+            s.starts_with("verify[unsafe] FAIL crates/emblem-domain/Cargo.toml  "),
+            "{s}"
+        );
+        assert!(
+            s.contains("workspace = true") && s.contains("\n  fix:"),
+            "{s}"
+        );
+        assert_eq!(v[0].line(), 0);
+        assert!(check_workspace_lints(&[member("emblem", true), member("xtask", true)]).is_empty());
     }
 
     #[test]

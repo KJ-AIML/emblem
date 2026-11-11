@@ -1,6 +1,6 @@
 //! `purity`: L0-L2 (`emblem-primitives`, `emblem-blueprint`, `emblem-domain`) are pure, and the
-//! engine's commands do no I/O (`check_commands`: of `emblem_store` they name only `Persisted`
-//! and `Record`).
+//! engine's commands do no I/O (`check_commands`: no `FORBIDDEN_STD` path, and of `emblem_store`
+//! they name only `Persisted` and `Record`).
 //!
 //! Their sources use no `std::fs`, `std::net`, `std::process`, `std::thread`,
 //! `std::time::SystemTime` / `Instant`, and no `tokio`, `redb`, `gpui` or `objc2*` (AGENTS.md,
@@ -124,8 +124,10 @@ pub const COMMANDS_DIR: &str = "crates/emblem-engine/src/cmds";
 const STORE_CRATE: &str = "emblem_store";
 const STORE_ITEMS_ALLOWED: &[&str] = &["Persisted", "Record"];
 const COMMANDS_FIX: &str = "a command returns events and effects and the engine applies them through its ports; of emblem_store name only `Persisted` and `Record`";
+const COMMANDS_STD_FIX: &str = "a command returns events and effects and the engine applies them through its ports; it takes the time from `Ctx::now`, never a clock or a thread of its own";
 
-/// Scan the engine's command sources (`COMMANDS_DIR`): every path that starts at `emblem_store`
+/// Scan the engine's command sources (`COMMANDS_DIR`): no path under `std` that `FORBIDDEN_STD`
+/// lists (files, sockets, processes, threads, clocks), and every path that starts at `emblem_store`
 /// must name `Persisted` or `Record` (or something below them, `Record::Session`). A glob, the
 /// crate itself (`use emblem_store::{self}`) or an alias (`use emblem_store as s;`, which would
 /// hide the items from this scan) is a violation too. A token scan, like `check`.
@@ -147,6 +149,26 @@ fn scan_commands(file: &Path, toks: &[Token]) -> Vec<Violation> {
             scope: COMMANDS_SCOPE,
             fix: COMMANDS_FIX,
         };
+        // The standard library's effects (`forbidden_std`, Task 17): a command does no I/O and
+        // reads no clock.
+        if matches!(tok, Tok::Ident(n) if n == "std")
+            && tok_at(toks, i + 1) == Some(&Tok::PathSep)
+            && is_path_root(toks, i)
+        {
+            let mut paths = Vec::new();
+            let mut j = i + 2;
+            parse_tree(toks, &mut j, vec!["std".into()], &mut paths);
+            for (path, path_line) in paths {
+                if forbidden_std(&path).is_some() {
+                    out.push(Violation {
+                        fix: COMMANDS_STD_FIX,
+                        ..violation(path.join("::"), path_line)
+                    });
+                }
+            }
+            i = j.max(i + 1);
+            continue;
+        }
         let is_store = matches!(tok, Tok::Ident(n) if n == STORE_CRATE);
         if !is_store || !is_path_root(toks, i) {
             i += 1;
@@ -627,6 +649,47 @@ const RAW: &str = r#\"use gpui::App;\"#;
             "crates/emblem-engine/src/cmds/x.rs",
             "\nuse emblem_store::Store;",
         )]);
+        assert_eq!(v[0].line, 2);
+        assert!(
+            v[0].render().contains("commands do no I/O"),
+            "{}",
+            v[0].render()
+        );
+    }
+
+    /// Task 17: the commands use none of the standard library's effects either (`forbidden_std`:
+    /// files, sockets, processes, threads, clocks); a command takes its time from `Ctx::now`.
+    #[test]
+    fn commands_use_no_std_effects() {
+        for (src, what) in [
+            ("use std::fs;", vec!["std::fs"]),
+            (
+                "use std::{fs::File, time::Instant};",
+                vec!["std::fs::File", "std::time::Instant"],
+            ),
+            (
+                "fn f() { std::thread::spawn(g); }",
+                vec!["std::thread::spawn"],
+            ),
+            (
+                "fn f() { let _ = ::std::time::SystemTime::now(); }",
+                vec!["std::time::SystemTime::now"],
+            ),
+            ("use std::net::TcpStream;", vec!["std::net::TcpStream"]),
+            ("use std::process::Command;", vec!["std::process::Command"]),
+            ("use std::time::*;", vec!["std::time::*"]),
+        ] {
+            assert_eq!(commands(src), what, "{src}");
+        }
+        for src in [
+            "use std::collections::BTreeSet;",
+            "use std::borrow::Cow;\nfn f() { let s = std::collections::BTreeSet::<u8>::new(); }",
+            "use std::time::Duration;",
+            "// std::fs::read\nconst S: &str = \"std::thread::spawn\";",
+        ] {
+            assert!(commands(src).is_empty(), "{src}: {:?}", commands(src));
+        }
+        let v = check_commands(&[file("crates/emblem-engine/src/cmds/x.rs", "\nuse std::fs;")]);
         assert_eq!(v[0].line, 2);
         assert!(
             v[0].render().contains("commands do no I/O"),

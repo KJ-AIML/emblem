@@ -81,6 +81,7 @@ pub const RESTRICTED: &[(&str, &[&str], &str)] = &[
     ),
     ("reqwest", &["emblem-net"], NET_ONLY),
     ("hyper", &["emblem-net"], NET_ONLY),
+    ("hyper-util", &["emblem-net"], NET_ONLY),
     ("ureq", &["emblem-net"], NET_ONLY),
     ("isahc", &["emblem-net"], NET_ONLY),
     ("curl", &["emblem-net"], NET_ONLY),
@@ -99,6 +100,25 @@ pub const RESTRICTED: &[(&str, &[&str], &str)] = &[
             "emblem-mcp",
         ],
         "L0-L3 are sync and boring; async code starts at emblem-engine (AGENTS.md).",
+    ),
+    (
+        "tokio-util",
+        &[
+            "emblem-engine",
+            "emblem-sys-mac",
+            "emblem-web-wk",
+            "emblem-net",
+            "emblem-testkit",
+            "emblem",
+            "emblem-bench",
+            "emblem-mcp",
+        ],
+        "tokio-util is tokio's: L0-L3 are sync and boring; async code starts at emblem-engine (AGENTS.md).",
+    ),
+    (
+        "gpui-*",
+        &["emblem", "emblem-sys-mac"],
+        "GPUI's own crates draw the window like gpui: only apps/emblem and emblem-sys-mac use them. Expose a trait from emblem-engine instead.",
     ),
 ];
 
@@ -691,6 +711,44 @@ mod tests {
                 "{k}"
             );
         }
+    }
+
+    /// Task 17: `tokio-util` follows `tokio`, `hyper-util` the HTTP clients, and GPUI's own
+    /// `gpui-*` crates follow `gpui` (an exact row let each slip through).
+    #[test]
+    fn tokio_util_hyper_util_and_gpui_crates_are_restricted() {
+        for (krate, dep) in [
+            ("emblem-domain", "tokio-util"),
+            ("emblem-store", "tokio-util"),
+            ("emblem", "hyper-util"),
+            ("emblem-engine", "hyper-util"),
+            ("emblem-engine", "gpui-macros"),
+            ("emblem-web-wk", "gpui-platform"),
+        ] {
+            let v = check(&model(vec![c(krate, &[(dep, Normal, false)])]));
+            assert!(
+                matches!(&v[..], [Violation::Restricted { dep: d, .. }] if d == dep),
+                "{krate} -> {dep}: {v:?}"
+            );
+        }
+        for (krate, dep) in [
+            ("emblem-engine", "tokio-util"),
+            ("emblem", "tokio-util"),
+            ("emblem-net", "hyper-util"),
+            ("emblem", "gpui-macros"),
+            ("emblem-sys-mac", "gpui-platform"),
+        ] {
+            let v = check(&model(vec![c(krate, &[(dep, Normal, false)])]));
+            assert!(v.is_empty(), "{krate} -> {dep}: {v:?}");
+        }
+        let allowed = |dep: &str| {
+            RESTRICTED
+                .iter()
+                .find(|(d, _, _)| *d == dep)
+                .map(|(_, a, _)| a.to_vec())
+        };
+        assert_eq!(allowed("tokio-util"), allowed("tokio"));
+        assert_eq!(allowed("gpui-*"), allowed("gpui"));
     }
 
     #[test]
