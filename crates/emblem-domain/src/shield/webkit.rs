@@ -15,13 +15,15 @@
 //!   its subdomains (WebKit builds `[a-z][a-z+.-]*://([^/]*\.)*<host>[:/]` from it, so
 //!   `notexample.com` is not `example.com`).
 //! - **pause**: `{"trigger":{"url-filter":".*","if-top-url":
-//!   ["^https?://([^/]+\\.)?<host>\\.?[:/]"]},"action":{"type":"ignore-previous-rules"}}`.
+//!   ["^https?://([^/:@]+\\.)?<host>\\.?(:[0123456789]+)?/"]},"action":{"type":"ignore-previous-rules"}}`.
 //!   `ignore-previous-rules` undoes every rule
 //!   before it for the loads it matches, so it has to come last. `if-top-url` is matched against
 //!   the URL of the page the tab is on (the top document), not the URL being loaded, so a paused
 //!   host turns Shield off for the whole page and everything on it. WebKit compiles it with the
 //!   same pattern parser as `url-filter`, so it takes the same restricted syntax. The pattern is
-//!   the block rule's, so a paused `github.com` covers `docs.github.com` too. (A trigger may
+//!   the block rule's without userinfo (no `:` or `@` before the host, only a port after it), so a
+//!   paused `github.com` covers `docs.github.com` too and `https://github.com:x@evil.com/` is not
+//!   paused. (A trigger may
 //!   hold only one condition key, so the pause rule has no `if-domain`.)
 //!
 //! Every pattern uses only what WebKit's content-blocker regular expressions allow: literals,
@@ -49,7 +51,7 @@ pub fn to_content_rules(set: &RuleSet, paused_hosts: &BTreeSet<String>) -> Strin
     rules.extend(paused.iter().map(|host| JsonRule {
         trigger: Trigger {
             url_filter: ".*".to_owned(),
-            if_top_url: Some([host_pattern(host)]),
+            if_top_url: Some([top_url_pattern(host)]),
             ..Trigger::default()
         },
         action: Action::of("ignore-previous-rules"),
@@ -158,6 +160,17 @@ fn rule_json(rule: &Rule) -> Option<JsonRule> {
 /// port or the path.
 fn host_pattern(host: &str) -> String {
     format!("^https?://([^/]+\\.)?{}\\.?[:/]", escape(host))
+}
+
+/// The pause rule's top-URL pattern for `host`: the block pattern without userinfo. No `:` or `@`
+/// before the host, and only a port (digits; WebKit's subset has no ranges, so the class lists
+/// them) between the host and the path, so `https://paused.com:x@other.com/` (other.com, with
+/// `paused.com:x` as its userinfo) is not paused. A top URL always has its path (`/` at least).
+fn top_url_pattern(host: &str) -> String {
+    format!(
+        "^https?://([^/:@]+\\.)?{}\\.?(:[0123456789]+)?/",
+        escape(host)
+    )
 }
 
 /// `text` with a backslash before everything but letters, digits, `-` and `_`, so it is a
@@ -551,6 +564,36 @@ mod tests {
         assert!(url_filter(&rules_of(&v)[2]).contains("a\\.com"));
     }
 
+    /// Task 17: a page on another host cannot turn Shield off by naming a paused host as the
+    /// userinfo of its own URL (`https://paused.com:x@other.com/` is other.com). The pause pattern
+    /// allows only a port (digits) between the host and the path.
+    #[test]
+    fn a_paused_host_is_not_matched_through_userinfo() {
+        let v = json_of("a.com\n", &["paused.com"]);
+        let p = pause_pattern(rules_of(&v), "paused");
+        for other in [
+            "https://paused.com:x@other.com/",
+            "https://paused.com:123@other.com/",
+            "https://paused.com@other.com/",
+            "https://a.paused.com:x@other.com/",
+            "http://paused.com.:@other.com/",
+            "https://paused.com:/",
+            // Userinfo-free: a URL that has any is never paused, even on the paused host (Shield
+            // stays on: the safe side).
+            "https://user@docs.paused.com/",
+        ] {
+            assert!(!matches(&p, other).unwrap(), "{other}");
+        }
+        for paused in [
+            "https://paused.com/",
+            "https://paused.com/a?b=c@d:e",
+            "http://paused.com:8080/",
+            "https://docs.paused.com.:8443/x",
+        ] {
+            assert!(matches(&p, paused).unwrap(), "{paused}");
+        }
+    }
+
     #[test]
     fn paused_host_rule_is_last() {
         let v = json_of("a.com\n##.x\nsite.com##.y\nb.com\n", &["github.com"]);
@@ -564,7 +607,7 @@ mod tests {
         assert_eq!(last["trigger"]["url-filter"], ".*");
         assert_eq!(
             last["trigger"]["if-top-url"],
-            serde_json::json!(["^https?://([^/]+\\.)?github\\.com\\.?[:/]"])
+            serde_json::json!(["^https?://([^/:@]+\\.)?github\\.com\\.?(:[0123456789]+)?/"])
         );
         // Nothing but the pause comes after the others.
         for other in &rules[..4] {
@@ -602,7 +645,10 @@ mod tests {
         assert!(!matches(&local, "http://notlocalhost/").unwrap());
 
         let v4 = pause_pattern(rules, "127");
-        assert_eq!(v4, "^https?://([^/]+\\.)?127\\.0\\.0\\.1\\.?[:/]");
+        assert_eq!(
+            v4,
+            "^https?://([^/:@]+\\.)?127\\.0\\.0\\.1\\.?(:[0123456789]+)?/"
+        );
         assert!(matches(&v4, "http://127.0.0.1:8080/x").unwrap());
         assert!(!matches(&v4, "http://127.0.0.12/x").unwrap());
         assert!(!matches(&v4, "http://127x0x0x1/x").unwrap());
@@ -639,7 +685,7 @@ mod tests {
         let rules = rules_of(&v);
         assert_eq!(rules.len(), 2, "{v}");
         let p = pause_pattern(rules, "localhost");
-        assert_eq!(p, "^https?://([^/]+\\.)?localhost\\.?[:/]");
+        assert_eq!(p, "^https?://([^/:@]+\\.)?localhost\\.?(:[0123456789]+)?/");
         assert!(matches(&p, "http://localhost:3000/").unwrap());
         assert!(matches(&p, "http://localhost./").unwrap());
 

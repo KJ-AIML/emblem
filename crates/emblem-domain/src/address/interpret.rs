@@ -251,7 +251,10 @@ mod tests {
         assert!(NOTICES.contains("Mozilla Public License Version 2.0"));
         assert!(NOTICES.contains("Apache License"));
         assert!(NOTICES.contains("<!-- BEGIN GENERATED: licence texts -->"));
-        assert!(NOTICES.contains("Used by: psl 2."), "the psl crate's own licence file");
+        assert!(
+            NOTICES.contains("Used by: psl 2."),
+            "the psl crate's own licence file"
+        );
     }
 
     #[test]
