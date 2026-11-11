@@ -135,6 +135,7 @@ const TESTS: &[&str] = &[
     "pip_starts_for_a_tab_that_was_just_left",
     "pip_native_state_follows_the_window",
     "pip_a_real_leave_event_is_untrusted_and_the_video_is_out",
+    "pip_requests_to_a_floating_video_add_one_leave_listener",
     "media_and_location_are_denied_by_the_delegate",
     "pip_a_page_that_swallows_the_leave_event_is_seen_by_the_native_check",
     "pip_a_forged_leave_event_is_ignored_and_the_native_check_still_says_floating",
@@ -3414,6 +3415,9 @@ fn run(name: &str, mtm: MainThreadMarker, port: u16, r: &mut Report) {
         "pip_handler_checks_shape" => pip_handler_checks_shape(mtm, port, r),
         "pip_is_allowed_on_normal_views_only" => pip_is_allowed_on_normal_views_only(mtm, port, r),
         "pip_native_state_follows_the_window" => pip_native_state_follows_the_window(mtm, port, r),
+        "pip_requests_to_a_floating_video_add_one_leave_listener" => {
+            pip_requests_to_a_floating_video_add_one_leave_listener(mtm, port, r)
+        }
         "pip_a_real_leave_event_is_untrusted_and_the_video_is_out" => {
             pip_a_real_leave_event_is_untrusted_and_the_video_is_out(mtm, port, r)
         }
@@ -7815,6 +7819,32 @@ fn media_and_location_are_denied_by_the_delegate(mtm: MainThreadMarker, port: u1
         "no private permission selector is answered",
         answered.iter().all(|a| !a),
         format!("{answered:?}"),
+    );
+}
+
+/// Task 17 fix round 1 (m-6): `pip.leave` now also asks a tab whose video floats (to start only,
+/// which answers `started` and watches the video again). However often it asks, the video has one
+/// leave listener: when it leaves picture in picture, one `PipChanged {false}`, not one per request.
+fn pip_requests_to_a_floating_video_add_one_leave_listener(
+    mtm: MainThreadMarker,
+    port: u16,
+    r: &mut Report,
+) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    h.open(T1, "/pip?v=a:320x180:p", false);
+    let ready = h.pip_ready(T1);
+    let started = h.pip(T1, false);
+    let again: Vec<String> = (0..3).map(|_| word(&h.pip(T1, true)).to_owned()).collect();
+    h.seen.clear();
+    let _ = h.eval(T1, "document.exitPictureInPicture().then(() => 'ok')");
+    h.spin(1200);
+    let leaves = h.pip_changes(T1, false);
+    r.check(
+        "three start-only requests to a floating video, then it leaves: one PipChanged {false}",
+        ready && word(&started) == "started" && again == ["started"; 3] && leaves == 1,
+        format!("{started:?} {again:?} leaves {leaves}"),
     );
 }
 

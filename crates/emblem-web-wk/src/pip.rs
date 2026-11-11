@@ -33,7 +33,10 @@
 //! - **What it leaves.** No global, no element, no style. After a `started` it leaves exactly one
 //!   `leavepictureinpicture` listener on that video, which posts `{pip: false}` to the message
 //!   handler below when the video leaves picture in picture (the person closed the floating window,
-//!   pressed ⇧⌘P again, or the page took it out), and removes itself when it fires. It ignores events
+//!   pressed ⇧⌘P again, or the page took it out), and removes itself when it fires. A request to a
+//!   video that floats already takes the previous listener off before it adds its own (kept on the
+//!   video's wrapper in the isolated world, `__emblemPipLeft`, which the page cannot see), so a video
+//!   has one listener however often it is asked (Task 17 fix round 1). It ignores events
 //!   that arrive while `document.pictureInPictureElement` is still that video (a page can dispatch
 //!   one: it neither reports nor uses the listener up; `isTrusted` cannot be the test, because
 //!   WebKit's own leave events are not trusted: measured, `isTrusted` is false for the real
@@ -101,11 +104,17 @@ const watch = (v) => {
     // clears `pictureInPictureElement` BEFORE it fires the real event, so an event that arrives while
     // the document still says this video floats is a forgery. It is ignored and does not use the
     // listener up, so a forged leave neither reports nor hides the real one.
+    // One listener a video, however often it is asked (a start-only request to a video that floats
+    // watches it again): the previous one is taken off first. It is kept on the video's wrapper in
+    // this isolated world, which the page cannot see, and goes when the leave is reported.
+    if (v.__emblemPipLeft) { v.removeEventListener('leavepictureinpicture', v.__emblemPipLeft); }
     const left = () => {
       if (document.pictureInPictureElement === v) { return; }
       v.removeEventListener('leavepictureinpicture', left);
+      delete v.__emblemPipLeft;
       post({ pip: false });
     };
+    v.__emblemPipLeft = left;
     v.addEventListener('leavepictureinpicture', left);
   } catch (e) {}
 };
@@ -376,7 +385,12 @@ mod tests {
         // One listener, one-shot by hand (an untrusted event neither reports nor uses it up), and the
         // one message it posts.
         assert_eq!(PIP_SCRIPT.matches("addEventListener(").count(), 1);
-        assert_eq!(PIP_SCRIPT.matches("removeEventListener(").count(), 1);
+        // Taken off when it reports, and (Task 17 fix round 1) before a video is watched again, so a
+        // video has one listener however often it is asked.
+        assert_eq!(PIP_SCRIPT.matches("removeEventListener(").count(), 2);
+        assert!(PIP_SCRIPT.contains(
+            "if (v.__emblemPipLeft) { v.removeEventListener('leavepictureinpicture', v.__emblemPipLeft); }"
+        ));
         assert!(PIP_SCRIPT.contains("if (document.pictureInPictureElement === v) { return; }"));
         // `isTrusted` is false for WebKit's own leave events: testing it would drop every real one.
         assert!(!PIP_SCRIPT.contains("isTrusted"));
