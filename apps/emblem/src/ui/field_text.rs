@@ -52,7 +52,8 @@ pub struct Windowed {
     pub start_cut: bool,
     /// "…" is drawn after the window.
     pub end_cut: bool,
-    /// The caret, in bytes from the start of `range`.
+    /// The caret, in bytes from the start of `range`; at its edge when the whole buffer is selected
+    /// and the caret is off the window.
     pub caret: usize,
     /// The selection, in bytes from the start of `range`, cut to the window.
     pub selection: Range<usize>,
@@ -93,7 +94,8 @@ impl Windowed {
 /// window of at most `limit` characters around `caret` (half before it and half after, the share
 /// one side cannot use going to the other), cut on cluster boundaries so that a cluster such as a
 /// family of emoji joined by U+200D is not split, and moved inward so the limit holds. The caret
-/// is always inside the window; `selection` is cut to it. Costs `limit` steps, not the length of
+/// is inside the window, except when the whole buffer is selected: then the window is the start of
+/// the text and the caret (at an end of the selection) is clamped to its edge; `selection` is cut to it. Costs `limit` steps, not the length of
 /// `text`: the buffer can be megabytes. A cluster longer than `LOOK` characters at a cut is cut
 /// through (a base with thousands of combining marks), which is only ugly.
 pub fn window_around(text: &str, caret: usize, selection: Range<usize>, limit: usize) -> Windowed {
@@ -115,16 +117,21 @@ pub fn window_around(text: &str, caret: usize, selection: Range<usize>, limit: u
             selection,
         };
     }
-    // Half before the caret and the rest after it; what one side lacks goes to the other.
-    let (mut start, before) = step_back(text, caret, limit / 2);
-    let (mut end, after) = step_forward(text, caret, limit - limit / 2);
+    // The window is around the caret, except when the whole buffer is selected (⌘L, ⌘A): then it
+    // is the start of the text, which is what the field shows when it is not being edited, and the
+    // caret (at the end of the selection) is at the edge of the window, not in it.
+    let whole = selection.start == 0 && selection.end == len;
+    let focus = if whole { 0 } else { caret };
+    // Half before the focus and the rest after it; what one side lacks goes to the other.
+    let (mut start, before) = step_back(text, focus, limit / 2);
+    let (mut end, after) = step_forward(text, focus, limit - limit / 2);
     if before < limit / 2 {
         end = step_forward(text, end, limit / 2 - before).0;
     }
     if after < limit - limit / 2 {
         start = step_back(text, start, limit - limit / 2 - after).0;
     }
-    // Cut on cluster boundaries, moving inward so that the limit holds; the caret stays inside
+    // Cut on cluster boundaries, moving inward so that the limit holds; the focus stays inside
     // (a cluster too long to find a boundary near the cut is cut through).
     let inward_start = if start == 0 {
         0
@@ -136,18 +143,18 @@ pub fn window_around(text: &str, caret: usize, selection: Range<usize>, limit: u
     } else {
         boundary_before(text, end)
     };
-    let start = if inward_start <= caret {
+    let start = if inward_start <= focus {
         inward_start
     } else {
         start
     };
-    let end = if inward_end >= caret { inward_end } else { end };
+    let end = if inward_end >= focus { inward_end } else { end };
     let clamp = |at: usize| at.clamp(start, end) - start;
     Windowed {
         range: start..end,
         start_cut: start > 0,
         end_cut: end < len,
-        caret: caret - start,
+        caret: clamp(caret),
         selection: clamp(selection.start)..clamp(selection.end),
     }
 }
@@ -1008,6 +1015,44 @@ mod tests {
         let w = window_around(&kanji, caret, caret..caret, EDIT_WINDOW_CHARS);
         assert!(kanji.is_char_boundary(w.range.start) && kanji.is_char_boundary(w.range.end));
         assert!(kanji[w.range.clone()].chars().count() <= EDIT_WINDOW_CHARS);
+    }
+
+    /// R-8: ⌘L selects the whole address and puts the caret at its end; the field then shows the
+    /// START of it (what it shows when it is not being edited), not the 4,096 characters before the
+    /// caret. Only a selection of the whole buffer does this: with a caret, or a part selected, the
+    /// window is around the caret as before.
+    #[test]
+    fn a_buffer_that_is_all_selected_is_windowed_from_its_start() {
+        let head = "https://a.example/?";
+        let text = format!("{head}{}", "q".repeat(20 << 20));
+        let len = text.len();
+        let w = window_around(&text, len, 0..len, EDIT_WINDOW_CHARS);
+        assert_eq!(w.range.start, 0);
+        assert!(!w.start_cut && w.end_cut, "{w:?}");
+        assert!(text[w.range.clone()].starts_with(head));
+        let chars = text[w.range.clone()].chars().count();
+        assert!(
+            (EDIT_WINDOW_CHARS - 64..=EDIT_WINDOW_CHARS).contains(&chars),
+            "{chars}"
+        );
+        // Everything drawn is selected, and the caret (at the end, off the window) is at its edge.
+        assert_eq!(w.selection, 0..w.range.len());
+        assert_eq!(w.caret, w.range.len());
+        // The same with the caret at the start (a selection made backwards).
+        let back = window_around(&text, 0, 0..len, EDIT_WINDOW_CHARS);
+        assert_eq!((back.range.clone(), back.caret), (w.range.clone(), 0));
+        // A selection of all but one character, or an empty one, is around the caret.
+        let part = window_around(&text, len, 1..len, EDIT_WINDOW_CHARS);
+        assert_eq!(part.range.end, len);
+        assert!(part.start_cut && !part.end_cut, "{part:?}");
+        let at_end = window_around(&text, len, len..len, EDIT_WINDOW_CHARS);
+        assert_eq!(at_end.range, part.range);
+        // A buffer at or under the limit is still whole, selected or not.
+        let small = window_around("short", 5, 0..5, EDIT_WINDOW_CHARS);
+        assert_eq!(
+            (small.range, small.start_cut, small.end_cut),
+            (0..5, false, false)
+        );
     }
 
     /// B10: a buffer at or under the limit is drawn whole, with no ellipsis; one character more is

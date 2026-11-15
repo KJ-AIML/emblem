@@ -14,8 +14,9 @@
 //! The line shapes and draws what it shows, every frame, so it never shapes a long buffer whole:
 //! when the field is not being edited it shows at most `MAX_SHOWN_CHARS` of the address, and while
 //! it is being edited, a buffer over `EDIT_WINDOW_CHARS` (⌘L on an address of up to 2 MiB, a large
-//! paste) is drawn through a window of that many characters around the caret, with "…" on a cut
-//! side (`field_text::window_around`); the caret, the selection, the composing text and the mouse
+//! paste) is drawn through a window of that many characters around the caret (or from the start,
+//! when the whole buffer is selected, as ⌘L leaves it: the head is what the field shows when it is
+//! not being edited), with "…" on a cut side (`field_text::window_around`); the caret, the selection, the composing text and the mouse
 //! are placed through the window's offset (`Windowed`). The buffer itself is never cut: editing,
 //! copy and submit use all of it.
 
@@ -831,6 +832,22 @@ mod tests {
         let shown = shown_text(true, &short, String::new);
         assert_eq!(shown.text, "https://a.example/");
         assert!(shown.window.is_some_and(|w| !w.start_cut && !w.end_cut));
+    }
+
+    /// R-8: ⌘L on a long address (`begin` selects all) shows the start of it, with "…" after, as the
+    /// field shows the address when it is not being edited.
+    #[test]
+    fn a_long_address_that_starts_an_edit_shows_its_start() {
+        let address = format!("https://a.example/?{}", "q".repeat(2 << 20));
+        let buf = FieldText::with_all_selected(address);
+        let shown = shown_text(true, &buf, String::new);
+        assert!(
+            shown.text.starts_with("https://a.example/?qqq"),
+            "{}",
+            &shown.text[..40]
+        );
+        assert!(shown.text.ends_with('…'));
+        assert!(shown.text.chars().count() <= EDIT_WINDOW_CHARS + 1);
     }
 
     /// The new keys are bound once each, in the field's own context.
