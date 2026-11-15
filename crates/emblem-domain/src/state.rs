@@ -75,6 +75,11 @@ pub struct BrowserState {
     /// the rows go from the file too. Runtime only; it is the last event's, so read it right
     /// after `apply`.
     pub icons_dropped: Vec<IconKey>,
+    /// The sites whose pages the last `Event::HistoryCleared` took from the history: an icon that
+    /// lands for one of them with no page of it back in the history is the fetch of a page that was
+    /// loading when the person cleared, and is not stored (`icon_is_stale`). A visit takes a site off
+    /// it. Replaced at each clear (the race lasts a page load); runtime only.
+    pub icons_cleared: BTreeSet<IconKey>,
     /// The sites of `icons` whose icon is on disk: loaded from the store at start (the app sets
     /// it with `icons`), or stored this run for a tab that may persist. A site that is in `icons`
     /// and not here (a bench tab fetched it) is written when a normal tab visits it.
@@ -136,6 +141,7 @@ impl Default for BrowserState {
             icons: BTreeMap::new(),
             icon_recency: IconRecency::default(),
             icons_dropped: Vec::new(),
+            icons_cleared: BTreeSet::new(),
             icons_persisted: BTreeSet::new(),
             cert_bypass: BTreeSet::new(),
             downloads: Downloads::default(),
@@ -151,6 +157,23 @@ impl Default for BrowserState {
 }
 
 impl BrowserState {
+    /// Is an icon for `key`, stamped `at`, the leftover of a clear? True when no page on that site is
+    /// in the history and either the icon is stamped before the last clear (`cleared_at`) or the last
+    /// clear took pages of that site (`icons_cleared`): a page that was loading when the person
+    /// cleared has its icon fetched after the clear (and stamped when it lands, so after
+    /// `cleared_at`), and storing it would put a row in the `icons` table with no page behind it,
+    /// after the clear's compaction. `Persisted::from_event` asks it too (a tab that may persist).
+    pub fn icon_is_stale(&self, key: &IconKey, at: Millis) -> bool {
+        if at >= self.cleared_at && !self.icons_cleared.contains(key) {
+            return false;
+        }
+        !self
+            .history
+            .entries
+            .values()
+            .any(|entry| IconKey::of(&entry.url).as_ref() == Some(key))
+    }
+
     /// Drops the least recently stored or visited icons until `icons` is within `ICON_CAP` and
     /// `ICON_BYTES_BUDGET` (`icons::keep_count`), and notes in `icons_dropped` those that were in
     /// the store. `written` says whether the event that stored the icon is written: only then may an
@@ -313,10 +336,11 @@ impl BrowserState {
                     self.history.record(url, title, *at);
                     self.history_rev = self.history_rev.wrapping_add(1);
                     // The site's icon is in use: it is the last to be dropped for room.
-                    if let Some(site) = IconKey::of(url)
-                        && self.icons.contains_key(&site)
-                    {
-                        self.icon_recency.touch(&site);
+                    if let Some(site) = IconKey::of(url) {
+                        self.icons_cleared.remove(&site);
+                        if self.icons.contains_key(&site) {
+                            self.icon_recency.touch(&site);
+                        }
                     }
                 }
             }
@@ -346,6 +370,14 @@ impl BrowserState {
                 self.history_rev = self.history_rev.wrapping_add(1);
             }
             Event::HistoryCleared { since, at } => {
+                // The sites whose pages this clear takes (a page of them may still be loading).
+                self.icons_cleared = self
+                    .history
+                    .entries
+                    .values()
+                    .filter(|entry| entry.last >= *since)
+                    .filter_map(|entry| IconKey::of(&entry.url))
+                    .collect();
                 self.history.clear_since(*since);
                 // The tabs that were closed (⇧⌘T) hold addresses of pages visited: gone with any
                 // clear, whatever the range (they carry no date to cut by).
@@ -516,8 +548,12 @@ impl BrowserState {
             }
             // A private tab's icon is never kept, not even in memory (R4); a bench tab's is, for
             // this run. An icon for a tab that is not there changes nothing.
-            Event::IconStored { tab, key, png, .. } => {
+            Event::IconStored { tab, key, png, at } => {
                 self.icons_dropped.clear();
+                // The fetch of a page that was loading when the history was cleared: not stored.
+                if e.persistence(self) == Persistence::Always && self.icon_is_stale(key, *at) {
+                    return;
+                }
                 if self.strip.find(*tab).is_some_and(|t| !t.private) {
                     self.icons.insert(key.clone(), png.clone());
                     self.icon_recency.touch(key);
@@ -1106,6 +1142,59 @@ mod tests {
     /// Whole-branch review WA-9: icons loaded at start carry the order the store ranked them in
     /// (`IconRecency::seeded`, the most recent last), so the first evictions drop the least recently
     /// used, not the smallest key. Here the least recent is the LARGEST key.
+    /// Whole-branch review WA-10 (b): a page that was loading when the person cleared the history has
+    /// its icon fetched after the clear (stamped when it lands, so after `cleared_at`): for a site the
+    /// clear took, with no page of it left in the history, it is not stored (it would be a row in the
+    /// `icons` table with nothing behind it, written after the clear's compaction). A site that
+    /// still has a page, one visited again after the clear, a bench tab's memory-only icon, and a
+    /// site the clear did not touch store as before.
+    #[test]
+    fn an_icon_that_lands_after_a_clear_for_a_site_the_clear_took_is_not_stored() {
+        use crate::icons::IconKey;
+        use crate::tabs::TabOrigin;
+        let key = |site: &str| IconKey::of(&url(site)).unwrap();
+        let mut st = BrowserState::default();
+        open(&mut st, 1, Life::Record);
+        let mut bench = tab(2, Life::Record, 0);
+        bench.origin = TabOrigin::Bench;
+        st.apply(&Event::TabOpened(bench));
+        st.apply(&visited(1, "https://old.test/page", "Old", 100));
+        st.apply(&visited(1, "https://taken.test/page", "Taken", 200));
+        st.apply(&visited(1, "https://also-taken.test/page", "Also", 210));
+        st.apply(&Event::HistoryCleared {
+            since: Millis(150),
+            at: Millis(1_000),
+        });
+        // Landing after the clear (`at` 1,001), for the sites the clear took: not stored.
+        assert!(st.icon_is_stale(&key("https://taken.test/"), Millis(1_001)));
+        st.apply(&icon_of(1, "https://taken.test/", 200, 1_001));
+        assert!(!st.icons.contains_key(&key("https://taken.test/")));
+        assert!(st.icons_persisted.is_empty());
+        // Stamped before the clear, for a site with no page at all: the brief's own case.
+        st.apply(&icon_of(1, "https://never-visited.test/", 200, 900));
+        assert!(!st.icons.contains_key(&key("https://never-visited.test/")));
+        // The site that still has a page, and a site the clear did not touch (no clear in its way,
+        // stamped after it): stored.
+        st.apply(&icon_of(1, "https://old.test/", 200, 1_002));
+        assert!(st.icons.contains_key(&key("https://old.test/")));
+        st.apply(&icon_of(1, "https://fresh.test/", 200, 1_003));
+        assert!(st.icons.contains_key(&key("https://fresh.test/")));
+        // A bench tab's icon is memory only, and its pages are never in the history: kept.
+        st.apply(&icon_of(2, "https://taken.test/", 200, 1_004));
+        assert!(st.icons.contains_key(&key("https://taken.test/")));
+        assert!(!st.icons_persisted.contains(&key("https://taken.test/")));
+        let mut again = st.clone();
+        // Visited again after the clear: the site has a page, and its icon stores.
+        again.apply(&visited(1, "https://also-taken.test/page", "Again", 2_000));
+        assert!(!again.icon_is_stale(&key("https://also-taken.test/"), Millis(2_001)));
+        again.apply(&icon_of(1, "https://also-taken.test/", 200, 2_001));
+        assert!(
+            again
+                .icons_persisted
+                .contains(&key("https://also-taken.test/"))
+        );
+    }
+
     #[test]
     fn a_profile_loaded_at_the_cap_evicts_the_least_recently_used_not_the_smallest_key() {
         use crate::icons::{ICON_CAP, IconKey, IconRecency, test_png};
