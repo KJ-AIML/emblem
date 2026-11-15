@@ -46,7 +46,9 @@
 //! - The writer blocks on a bounded `std::sync::mpsc` receiver and writes each response line. It ends
 //!   when every `Responder` of the connection is gone, or when a write fails (it then closes the
 //!   connection).
-//! - A connection counts as open until both threads have ended (`Slot`), whatever way they end.
+//! - A connection counts as open until both threads have ended **and every request it queued has been
+//!   answered or dropped** (`Slot`, held by its `ConnState`, which every `Request` holds through its
+//!   `Responder`), whatever way it ends.
 //! - On the main thread, a task (`app::Browser::serve_script`) runs each request with
 //!   `Engine::execute(cmd, params, Call::script(), …)` through a `Router`: a `Ready` answer goes
 //!   back at once, a `Pending(id)` is parked until the host delivers the answer for `id`
@@ -63,7 +65,11 @@
 //!   one is answered, so the client's own writes wait (backpressure). So the queue from the reader
 //!   threads to the main thread holds at most 16 x 64 = 1,024 requests, and one connection parks at
 //!   most 64 requests. The global cap below can still be filled by one client over several
-//!   connections: the same user, accepted;
+//!   connections: the same user, accepted. A client that closes with requests still queued does not
+//!   free its place for the next one: the place (`Slot`) is given back when the main thread has
+//!   answered or dropped the last of them, so a client that connects, sends 64 requests and closes,
+//!   again and again, while the main thread lags, is told `busy` after 16 rounds (the arithmetic
+//!   below holds for it too: test `a_client_that_recycles_connections...`);
 //! - **the bytes of the request lines**: a line is at most `MAX_LINE` (32 KiB) bytes, longer closes the
 //!   connection. A request holds its command and its params as the text that came (`Wire::params` is a
 //!   `RawValue`: the reader checks that the line is a JSON object with `id`, `cmd` and `params` and
@@ -143,7 +149,8 @@ use crate::wiring::{AppHost, log};
 pub const MAX_LINE: usize = 32 * 1024;
 
 /// The most bytes the request lines the socket has read, is parsing or holds can come to, all
-/// connections together, whatever a client sends: on each of `MAX_CONNECTIONS` connections, the
+/// connections together, whatever a client sends (a connection counts until its last request is
+/// answered or dropped, closed or not, `Slot`): on each of `MAX_CONNECTIONS` connections, the
 /// `MAX_IN_FLIGHT` requests in flight (each holds its command and its params as the text they came
 /// in, at most `MAX_LINE`: `Wire::params` is a `RawValue`, so no JSON tree is built on a reader
 /// thread, where a line of `[0,0,...]` would have grown 18 times), plus three more lines: the one
@@ -272,6 +279,12 @@ pub struct ConnState {
     queued: AtomicUsize,
     /// The same for every connection of the process: one counter that all of them share.
     all: Arc<AtomicUsize>,
+    /// The connection's place in the live count (`Live`, the cap on connections). Every request of
+    /// the connection holds this state (through its `Responder`), so the place is given back when
+    /// the last of them is answered or dropped, not when the two threads end: a client that
+    /// connects, sends its requests and closes, again and again, is counted for as long as the
+    /// main thread has not dealt with what it queued. `None` in tests that have no socket.
+    _slot: Option<Slot>,
 }
 
 /// Takes `n` off `counter`, never below zero.
@@ -314,7 +327,7 @@ impl Queued {
 }
 
 impl ConnState {
-    fn new(stream: UnixStream, all: Arc<AtomicUsize>) -> Arc<ConnState> {
+    fn new(stream: UnixStream, all: Arc<AtomicUsize>, slot: Slot) -> Arc<ConnState> {
         Arc::new(ConnState {
             stream: Some(stream),
             in_flight: Mutex::new(0),
@@ -322,6 +335,7 @@ impl ConnState {
             closed: AtomicBool::new(false),
             queued: AtomicUsize::new(0),
             all,
+            _slot: Some(slot),
         })
     }
 
@@ -341,6 +355,7 @@ impl ConnState {
             closed: AtomicBool::new(false),
             queued: AtomicUsize::new(0),
             all,
+            _slot: None,
         })
     }
 
@@ -717,9 +732,11 @@ pub fn our_uid() -> u32 {
 /// How many connections are open (admitted and not ended): the count the cap is checked against.
 pub type Live = Arc<AtomicUsize>;
 
-/// One open connection's place in the count. Both of its threads hold it, so it is given back when
-/// the last of them ends, whichever way: a client that closes, an error, an oversized line, a
-/// browser that is gone, a thread that could not be started.
+/// One open connection's place in the count. The connection's `ConnState` holds it, and that is held
+/// by both of its threads and by every request of the connection that has not been answered or
+/// dropped, so it is given back when the last of them is gone, whichever way: a client that closes
+/// (once the main thread has dealt with what it queued), an error, an oversized line, a browser that
+/// is gone, a thread that could not be started.
 struct Slot(Arc<AtomicUsize>);
 
 impl Drop for Slot {
@@ -915,7 +932,7 @@ fn admit(
         return;
     }
     live.fetch_add(1, Ordering::SeqCst);
-    let slot = Arc::new(Slot(Arc::clone(live)));
+    let slot = Slot(Arc::clone(live));
     let writer = match stream.try_clone() {
         Ok(w) => w,
         Err(e) => {
@@ -925,7 +942,7 @@ fn admit(
         }
     };
     let state = match stream.try_clone() {
-        Ok(handle) => ConnState::new(handle, Arc::clone(queued_bytes)),
+        Ok(handle) => ConnState::new(handle, Arc::clone(queued_bytes), slot),
         Err(e) => {
             log(&format!("script socket: {e}"));
             close(&stream);
@@ -933,23 +950,15 @@ fn admit(
         }
     };
     let (to_writer, lines) = mpsc::sync_channel::<Queued>(WRITER_QUEUE);
-    let writer_slot = Arc::clone(&slot);
     let writer_state = Arc::clone(&state);
     let spawned = std::thread::Builder::new()
         .name("emblem-script-write".to_owned())
-        .spawn(move || {
-            let _slot = writer_slot;
-            write_loop(writer, &lines, &writer_state);
-        })
+        .spawn(move || write_loop(writer, &lines, &writer_state))
         .and_then(|_| {
             let forward = Arc::clone(forward);
-            let reader_slot = Arc::clone(&slot);
             std::thread::Builder::new()
                 .name("emblem-script-read".to_owned())
-                .spawn(move || {
-                    let _slot = reader_slot;
-                    read_loop(stream, conn, &to_writer, &forward, &state);
-                })
+                .spawn(move || read_loop(stream, conn, &to_writer, &forward, &state))
         });
     if let Err(e) = spawned {
         log(&format!("script socket: no thread for a connection: {e}"));
@@ -1518,8 +1527,15 @@ mod tests {
 
     impl Served {
         /// Waits until `what` holds (the threads end a moment after a client closes).
-        fn until(&self, what: &str, mut holds: impl FnMut(&Served) -> bool) {
-            let end = Instant::now() + Duration::from_secs(10);
+        fn until(&self, what: &str, holds: impl FnMut(&Served) -> bool) {
+            self.until_within(10, what, holds);
+        }
+
+        /// `until`, for up to `secs` seconds: a connection's slot is given back when the main
+        /// thread has dealt with everything the connection queued, which takes a while for
+        /// requests whose answers are page-sized (a debug build makes each one in milliseconds).
+        fn until_within(&self, secs: u64, what: &str, mut holds: impl FnMut(&Served) -> bool) {
+            let end = Instant::now() + Duration::from_secs(secs);
             while !holds(self) {
                 assert!(Instant::now() < end, "timed out waiting for: {what}");
                 std::thread::sleep(Duration::from_millis(5));
@@ -1919,6 +1935,64 @@ mod tests {
         }
     }
 
+    /// Whole-branch review WA-1: a client that sends 64 requests and a malformed line and closes,
+    /// again and again, while the main thread lags. The connection's slot used to be given back as
+    /// soon as its two threads ended, whatever was still queued for the main thread, so each cycle
+    /// queued 64 more requests (200 cycles: 12,800). The slot lives as long as the connection's
+    /// last request, so the queue holds what `MAX_CONNECTIONS` connections can have in flight and
+    /// the next connection is told `busy`.
+    #[test]
+    fn a_client_that_recycles_connections_cannot_queue_more_than_the_cap_while_the_main_thread_lags()
+     {
+        let s = served(peer_uid);
+        s.hold.store(true, Ordering::SeqCst);
+        let line = hostile_line(MAX_LINE);
+        let mut payload = format!("{line}\n").repeat(MAX_IN_FLIGHT);
+        payload.push_str("x\n");
+        // Polls `what` for `ms` milliseconds; did it hold?
+        let within = |ms: u64, what: &dyn Fn() -> bool| {
+            let end = Instant::now() + Duration::from_millis(ms);
+            while !what() {
+                if Instant::now() >= end {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            true
+        };
+        let mut cycles = 0_usize;
+        for _ in 0..200 {
+            // A server that stays full (its slots are held by queued requests) is the bound
+            // holding: the next connection would only be told `busy`.
+            if !within(50, &|| s.live() < MAX_CONNECTIONS) {
+                break;
+            }
+            let before = s.forwarded.load(Ordering::SeqCst);
+            let mut client = UnixStream::connect(&s.path).unwrap();
+            // The write may fail on a connection that is refused: that is the point.
+            let _written = client.write_all(payload.as_bytes());
+            // Closed for real, at once: the answer to the malformed line has nowhere to go.
+            drop(client);
+            // Its 64 requests are in, then the malformed line is answered into a closed socket.
+            let _in = within(200, &|| {
+                s.forwarded.load(Ordering::SeqCst) >= before + MAX_IN_FLIGHT
+            });
+            std::thread::sleep(Duration::from_millis(3));
+            cycles += 1;
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        let forwarded = s.forwarded.load(Ordering::SeqCst);
+        assert!(
+            forwarded <= MAX_CONNECTIONS * MAX_IN_FLIGHT,
+            "{forwarded} requests queued by connections that were closed ({cycles} cycles)"
+        );
+        let held = s.request_bytes.load(Ordering::SeqCst);
+        assert!(held <= MAX_REQUEST_BYTES, "{held} > {MAX_REQUEST_BYTES}");
+        // The main thread catches up: every request is answered or dropped and every slot is free.
+        s.hold.store(false, Ordering::SeqCst);
+        s.until("every slot is given back", |s| s.live() == 0);
+    }
+
     #[test]
     fn oversized_line_closes_connection() {
         let s = served(peer_uid);
@@ -2292,7 +2366,8 @@ mod tests {
             s.forwarded.load(Ordering::SeqCst) >= connections * MAX_IN_FLIGHT
         });
         s.hold.store(false, Ordering::SeqCst);
-        s.until("they are all closed", |s| s.live() == 0);
+        // Closed, and what each queued dealt with by the main thread (its slot is given back then).
+        s.until_within(120, "they are all closed", |s| s.live() == 0);
         let bound = MAX_QUEUED_BYTES_ALL + connections * size + 4096;
         assert!(
             s.peak() <= bound,
