@@ -22,6 +22,40 @@
 //!   page drawn (`pages`);
 //! - `pages`: the internal pages (`emblem://history`, ...), drawn by GPUI instead of a web view;
 //! - `theme`: the colours, light and dark.
+//!
+//! R5 and the listeners (F-5): GPUI's macOS layer does not catch a panic, so one that unwinds out
+//! of a listener leaves an AppKit-called `extern "C"` function and aborts the process. A listener
+//! that does more than forward to `Browser` (`with_browser` guards that) is wrapped in `guarded`:
+//! the address field's and the text input's editing listeners are, all of them. The other views
+//! guard their handlers where they are written (`trampoline::guard` around the body, or
+//! `with_browser`). The input-handler and element callbacks that GPUI makes into `Field` and
+//! `TextInput` (`EntityInputHandler`, `Element`) are not listeners and are not wrapped.
+
+use emblem_sys_mac::trampoline;
+use gpui::{Context, Window};
+
+/// `f` as a GPUI listener body that cannot unwind into AppKit: a panic in it is caught, reported
+/// once through the trampoline's sink, and the listener does nothing (R5). Use it as
+/// `cx.listener(guarded(Self::backspace))`; a closure needs its parameter types written out
+/// (`|this: &mut Field, _: &MouseDownEvent, window: &mut Window, cx: &mut Context<Field>|`).
+pub fn guarded<V: 'static, E: ?Sized>(
+    f: impl Fn(&mut V, &E, &mut Window, &mut Context<V>) + 'static,
+) -> impl Fn(&mut V, &E, &mut Window, &mut Context<V>) + 'static {
+    move |view, event, window, cx| guard_listener(&f, view, event, window, cx)
+}
+
+/// What `guarded` does on each call, with the window and the context left generic so that it can
+/// be tested without a window (GPUI's `Context` carries a lifetime that a generic parameter of the
+/// returned closure could not name).
+fn guard_listener<V, E: ?Sized, W: ?Sized, C: ?Sized>(
+    f: &impl Fn(&mut V, &E, &mut W, &mut C),
+    view: &mut V,
+    event: &E,
+    window: &mut W,
+    cx: &mut C,
+) {
+    trampoline::guard(|| f(view, event, window, cx));
+}
 
 pub mod blocked_popups;
 pub mod bookmarks_bar;
@@ -37,3 +71,49 @@ pub mod tab_row;
 pub mod text_input;
 pub mod theme;
 pub mod window;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    static LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    fn record(message: &str) {
+        if let Ok(mut log) = LOG.lock() {
+            log.push(message.to_owned());
+        }
+    }
+
+    /// R5: a panic in a listener body is a no-op and one log line, and the next call works.
+    #[test]
+    fn a_listener_that_panics_does_nothing_and_logs_one_line() {
+        trampoline::set_sink(record);
+        let body = |count: &mut u32, event: &&str, _: &mut (), _: &mut ()| {
+            *count += 1;
+            assert!(*event != "boom", "listener body: {event}");
+        };
+        let listener =
+            |count: &mut u32, event: &&str| guard_listener(&body, count, event, &mut (), &mut ());
+        let mut count = 0_u32;
+        listener(&mut count, &"fine");
+        assert_eq!(count, 1);
+        // The body ran up to its panic (it is half done, which is the price of not crashing), the
+        // caller got its thread back, and the report names the panic once.
+        listener(&mut count, &"boom");
+        assert_eq!(count, 2);
+        let seen: Vec<String> = LOG
+            .lock()
+            .map(|log| {
+                log.iter()
+                    .filter(|m| m.contains("listener body: boom"))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        // And the next event is handled as if nothing happened.
+        listener(&mut count, &"fine");
+        assert_eq!(count, 3);
+    }
+}

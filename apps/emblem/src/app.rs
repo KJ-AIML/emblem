@@ -58,8 +58,12 @@
 //! comes from a timer or a web event is answered without polling, and no other reply can push it
 //! out of the host.
 //!
-//! R5: everything here that GPUI or AppKit calls (actions, tasks, the pressure source) runs
-//! through `trampoline::guard`.
+//! R5: everything in this module that GPUI or AppKit calls (actions, tasks, the pressure source)
+//! runs through `trampoline::guard` (`with_browser`, `with_weak_browser`). GPUI's macOS layer does
+//! not catch a panic, so the views' listeners need the same: the address field's and the text
+//! input's editing listeners go through `ui::guarded`, and the other views wrap their handlers
+//! where they are written (`ui/mod.rs`). The `EntityInputHandler` and `Element` callbacks of
+//! `Field` and `TextInput` are not listeners and are not wrapped (F-5, listed in the devlog).
 
 use std::cell::Cell;
 use std::rc::Rc;

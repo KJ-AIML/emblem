@@ -16,12 +16,14 @@ use std::ops::Range;
 use gpui::{
     Action, App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler,
     Entity, EntityInputHandler, EventEmitter, FocusHandle, GlobalElementId, LayoutId, MouseButton,
-    PaintQuad, Pixels, ShapedLine, SharedString, Style, TextAlign, TextRun, UTF16Selection,
-    UnderlineStyle, Window, actions, div, fill, point, prelude::*, px, relative, size,
+    MouseDownEvent, PaintQuad, Pixels, ShapedLine, SharedString, Style, TextAlign, TextRun,
+    UTF16Selection, UnderlineStyle, Window, actions, div, fill, point, prelude::*, px, relative,
+    size,
 };
 
 use crate::app::{Browser, EditCopy, EditCut, EditPaste, EditSelectAll, FIELD_CONTEXT};
 use crate::ui::field_text::{FieldText, clip_display};
+use crate::ui::guarded;
 use crate::ui::theme::Theme;
 use crate::wiring::log;
 
@@ -419,35 +421,40 @@ impl Render for Field {
             .key_context(FIELD_CONTEXT)
             .track_focus(&self.focus)
             .cursor(CursorStyle::IBeam)
-            .on_action(cx.listener(Self::backspace))
-            .on_action(cx.listener(Self::delete))
-            .on_action(cx.listener(Self::left))
-            .on_action(cx.listener(Self::right))
-            .on_action(cx.listener(Self::home))
-            .on_action(cx.listener(Self::end_of_line))
-            .on_action(cx.listener(Self::word_left))
-            .on_action(cx.listener(Self::word_right))
-            .on_action(cx.listener(Self::select_left))
-            .on_action(cx.listener(Self::select_right))
-            .on_action(cx.listener(Self::select_home))
-            .on_action(cx.listener(Self::select_end))
-            .on_action(cx.listener(Self::select_word_left))
-            .on_action(cx.listener(Self::select_word_right))
-            .on_action(cx.listener(Self::select_all))
-            .on_action(cx.listener(Self::copy))
-            .on_action(cx.listener(Self::cut))
-            .on_action(cx.listener(Self::paste))
-            .on_action(cx.listener(Self::submit))
-            .on_action(cx.listener(Self::cancel))
-            .on_action(cx.listener(Self::up))
-            .on_action(cx.listener(Self::down))
-            .on_action(cx.listener(Self::focus_page))
+            .on_action(cx.listener(guarded(Self::backspace)))
+            .on_action(cx.listener(guarded(Self::delete)))
+            .on_action(cx.listener(guarded(Self::left)))
+            .on_action(cx.listener(guarded(Self::right)))
+            .on_action(cx.listener(guarded(Self::home)))
+            .on_action(cx.listener(guarded(Self::end_of_line)))
+            .on_action(cx.listener(guarded(Self::word_left)))
+            .on_action(cx.listener(guarded(Self::word_right)))
+            .on_action(cx.listener(guarded(Self::select_left)))
+            .on_action(cx.listener(guarded(Self::select_right)))
+            .on_action(cx.listener(guarded(Self::select_home)))
+            .on_action(cx.listener(guarded(Self::select_end)))
+            .on_action(cx.listener(guarded(Self::select_word_left)))
+            .on_action(cx.listener(guarded(Self::select_word_right)))
+            .on_action(cx.listener(guarded(Self::select_all)))
+            .on_action(cx.listener(guarded(Self::copy)))
+            .on_action(cx.listener(guarded(Self::cut)))
+            .on_action(cx.listener(guarded(Self::paste)))
+            .on_action(cx.listener(guarded(Self::submit)))
+            .on_action(cx.listener(guarded(Self::cancel)))
+            .on_action(cx.listener(guarded(Self::up)))
+            .on_action(cx.listener(guarded(Self::down)))
+            .on_action(cx.listener(guarded(Self::focus_page)))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
-                    window.focus(&this.focus, cx);
-                    cx.emit(FieldEvent::Clicked);
-                }),
+                cx.listener(guarded(
+                    |this: &mut Field,
+                     _: &MouseDownEvent,
+                     window: &mut Window,
+                     cx: &mut Context<Field>| {
+                        window.focus(&this.focus, cx);
+                        cx.emit(FieldEvent::Clicked);
+                    },
+                )),
             )
             .flex()
             .items_center()

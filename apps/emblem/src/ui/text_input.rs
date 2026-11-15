@@ -10,13 +10,14 @@ use std::ops::Range;
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
     EntityInputHandler, EventEmitter, FocusHandle, GlobalElementId, LayoutId, MouseButton,
-    PaintQuad, Pixels, ShapedLine, SharedString, Style, TextAlign, TextRun, UTF16Selection, Window,
-    div, fill, point, prelude::*, px, relative, size,
+    MouseDownEvent, PaintQuad, Pixels, ShapedLine, SharedString, Style, TextAlign, TextRun,
+    UTF16Selection, Window, div, fill, point, prelude::*, px, relative, size,
 };
 
 use crate::app::{EditCopy, EditCut, EditPaste, EditSelectAll};
 use crate::ui::field::{Backspace, Cancel, Delete, End, FocusPage, Home, Left, Right, Submit};
 use crate::ui::field_text::FieldText;
+use crate::ui::guarded;
 use crate::ui::theme::Theme;
 use crate::wiring::log;
 
@@ -315,22 +316,27 @@ impl Render for TextInput {
             .key_context(INPUT_CONTEXT)
             .track_focus(&self.focus)
             .cursor(CursorStyle::IBeam)
-            .on_action(cx.listener(Self::backspace))
-            .on_action(cx.listener(Self::delete))
-            .on_action(cx.listener(Self::left))
-            .on_action(cx.listener(Self::right))
-            .on_action(cx.listener(Self::home))
-            .on_action(cx.listener(Self::end_of_line))
-            .on_action(cx.listener(Self::select_all))
-            .on_action(cx.listener(Self::copy))
-            .on_action(cx.listener(Self::cut))
-            .on_action(cx.listener(Self::paste))
-            .on_action(cx.listener(Self::submit))
-            .on_action(cx.listener(Self::cancel))
-            .on_action(cx.listener(Self::next))
+            .on_action(cx.listener(guarded(Self::backspace)))
+            .on_action(cx.listener(guarded(Self::delete)))
+            .on_action(cx.listener(guarded(Self::left)))
+            .on_action(cx.listener(guarded(Self::right)))
+            .on_action(cx.listener(guarded(Self::home)))
+            .on_action(cx.listener(guarded(Self::end_of_line)))
+            .on_action(cx.listener(guarded(Self::select_all)))
+            .on_action(cx.listener(guarded(Self::copy)))
+            .on_action(cx.listener(guarded(Self::cut)))
+            .on_action(cx.listener(guarded(Self::paste)))
+            .on_action(cx.listener(guarded(Self::submit)))
+            .on_action(cx.listener(guarded(Self::cancel)))
+            .on_action(cx.listener(guarded(Self::next)))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, window, cx| window.focus(&this.focus, cx)),
+                cx.listener(guarded(
+                    |this: &mut TextInput,
+                     _: &MouseDownEvent,
+                     window: &mut Window,
+                     cx: &mut Context<TextInput>| window.focus(&this.focus, cx),
+                )),
             )
             .flex()
             .items_center()
