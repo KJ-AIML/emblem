@@ -16,5 +16,5 @@ pub use error::{DisabledReason, ErrorCode};
 pub use ids::{
     BookmarkId, DialogId, DownloadId, IdGen, PopupId, ReplyId, SurfaceId, TabId, WindowId,
 };
-pub use url::{SiteUrl, UrlError};
+pub use url::{MAX_URL_BYTES, SiteUrl, UrlError};
 pub use world::{World, WorldError, WorldName};

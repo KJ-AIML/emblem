@@ -23,6 +23,13 @@ const INTERNAL_HOSTS: [&str; 6] = [
     "reader",
 ];
 
+/// The longest address a tab may be given, in bytes: 2 MiB, Chrome's limit. An address (`as_str`) is
+/// ASCII, so a byte is a UTF-16 unit. The engine refuses a longer one at its door (`tab.navigate`,
+/// `tab.new`, `field.submit`) and the web engine cancels a navigation to one before it copies any of it
+/// (`emblem-web-wk`'s `MAX_COMMITTED_URL_UNITS`, the same number), so the tab's address and the page
+/// it shows cannot disagree because of it.
+pub const MAX_URL_BYTES: usize = 2 * 1024 * 1024;
+
 /// A URL with an allowed scheme. It wraps `url::Url`.
 ///
 /// `as_str` returns the URL exactly as parsed, credentials included, because navigation needs

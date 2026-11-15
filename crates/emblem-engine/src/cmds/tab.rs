@@ -95,10 +95,26 @@ pub(super) fn all() -> Vec<CommandSpec> {
 }
 
 /// A URL a caller typed or sent, checked (`SiteUrl::parse`: `BadParams` when it is not one, or
-/// has a scheme off the allow-list) and without its click IDs (`clean_link`).
+/// has a scheme off the allow-list, or is over 2 MiB: `check_address_len`) and without its click IDs
+/// (`clean_link`).
 fn clean_url(s: &str) -> Result<SiteUrl, CmdError> {
+    // The text first: it is never shorter than the address it makes, so a 20 MB paste is refused
+    // before it is parsed.
+    check_address_len(s.len())?;
     let url = SiteUrl::parse(s).map_err(|e| CmdError::bad_params(format!("url: {e}")))?;
     Ok(strip_click_ids(&url))
+}
+
+/// `BadParams` for an address (or the text it is made from) over `MAX_URL_BYTES`, 2 MiB. The web
+/// engine cancels a navigation to one without loading it, so an address the engine put on a tab
+/// would stay there while the view stayed on its old page: the door is here too, with the same limit.
+pub(super) fn check_address_len(len: usize) -> Result<(), CmdError> {
+    if len > emblem_primitives::MAX_URL_BYTES {
+        return Err(CmdError::bad_params(
+            "the address is longer than 2 MiB: it is not loaded",
+        ));
+    }
+    Ok(())
 }
 
 /// The answer of the commands that open a tab.
@@ -121,6 +137,9 @@ pub(super) fn open_tab(
     private: bool,
     background: bool,
 ) -> Result<Opened, CmdError> {
+    if let Some(url) = &url {
+        check_address_len(url.as_str().len())?;
+    }
     if let Some(page) = url.as_ref().map(page_of).transpose()?.flatten() {
         return Ok(Opened {
             id: open_page(ctx, page, background)?,
@@ -696,6 +715,7 @@ impl Command for TabNavigate {
 /// in the web engine, or the page's own tab is selected if another tab has it. An `emblem:` URL
 /// that is no page is `BadParams`. Answers the tab that shows the URL now.
 pub(super) fn navigate_tab(ctx: &mut Ctx<'_>, tab: &Tab, url: SiteUrl) -> Result<TabId, CmdError> {
+    check_address_len(url.as_str().len())?;
     if let Some(page) = page_of(&url)? {
         return Ok(show_page_in(ctx, tab, page, url));
     }

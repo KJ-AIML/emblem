@@ -350,6 +350,31 @@ impl<N: PartialEq> Loads<N> {
         }
     }
 
+    /// The policy cancelled a main-frame navigation before it started provisionally (an address over
+    /// 2 MiB): if the latest load is the engine's own and WebKit has not started it, that is the load
+    /// the cancel is for (the engine's `loadRequest` is decided before it starts), and it is over:
+    /// `true` says `LoadFinished` must go out, because WebKit reports nothing for a policy cancel.
+    /// The navigation is remembered as ended (`dead`) so a later failure report of it ends nothing
+    /// twice. Any other situation (nothing in flight, a load that started, a page's own navigation)
+    /// is not this load's to end: `false`, nothing changed.
+    pub(crate) fn cancelled_unstarted(&mut self) -> bool {
+        if !self.ours {
+            return false;
+        }
+        match self.latest.take() {
+            Some((nav, false)) => {
+                self.dead.push(nav);
+                self.main = None;
+                self.ours = false;
+                true
+            }
+            other => {
+                self.latest = other;
+                false
+            }
+        }
+    }
+
     fn is_latest(&self, nav: &N) -> bool {
         self.latest.as_ref().is_some_and(|(l, _)| l == nav)
     }
@@ -1570,6 +1595,17 @@ impl Delegate {
             // the page agree.
             Requested::TooLong(units) => {
                 crate::text::refuse_url("a navigation", units);
+                // The engine's own load that this cancels is over (WebKit says nothing for a policy
+                // cancel): `LoadFinished`, once, or the tab would show it loading for ever.
+                let over = is_main_frame(action)
+                    && self
+                        .ivars()
+                        .loads
+                        .try_borrow_mut()
+                        .is_ok_and(|mut loads| loads.cancelled_unstarted());
+                if over {
+                    self.load_over();
+                }
                 return WKNavigationActionPolicy::Cancel;
             }
         };
@@ -1778,6 +1814,45 @@ fn is_cancelled(error: &NSError) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// WC-2: a navigation the policy cancels before it ever started (an address over 2 MiB) ends the
+    /// load the engine asked for, once: the engine set the tab loading when it asked, and WebKit sends
+    /// nothing for a policy cancel (measured), so without this the tab shows a spinner for ever. Only
+    /// the engine's own load that has not started provisionally is ended; a started one, a page's own
+    /// navigation and nothing in flight are not, and a later failure report of the same navigation
+    /// does not end it a second time.
+    #[test]
+    fn a_navigation_cancelled_by_the_policy_before_it_started_ends_the_engines_load_once() {
+        // The engine's load, named by `loadRequest` and not yet started: cancelled, ended once.
+        let mut l = Loads::default();
+        l.requested(1);
+        assert!(l.cancelled_unstarted());
+        assert!(!l.engine_load());
+        assert!(
+            !l.ended(Some(1), true),
+            "a later report of it ends nothing more"
+        );
+        // Nothing in flight, or a load that has started: not this one's to end.
+        let mut none = Loads::<u32>::default();
+        assert!(!none.cancelled_unstarted());
+        let mut started = Loads::default();
+        started.requested(1);
+        started.started(Some(1));
+        assert!(!started.cancelled_unstarted());
+        assert!(started.engine_load(), "the started load goes on");
+        // A page's own navigation (a script's `location =`) is no load of the engine's.
+        let mut page = Loads::default();
+        page.will_start(false);
+        page.started(Some(2));
+        assert!(!page.cancelled_unstarted());
+        assert!(page.ended(Some(2), false));
+        // The engine's load goes on when the page's navigation is the one cancelled after it started.
+        let mut both = Loads::default();
+        both.requested(3);
+        both.started(Some(3));
+        both.started(Some(4));
+        assert!(!both.cancelled_unstarted());
+    }
 
     /// WA-2's backstop: an address that committed over the limit is reported as its site, read from
     /// the URL's own parts (never the whole text).

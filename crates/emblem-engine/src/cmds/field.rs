@@ -10,7 +10,7 @@ use emblem_primitives::{ErrorCode, TabId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::tab::{navigate_tab, open_tab};
+use super::tab::{check_address_len, navigate_tab, open_tab};
 use super::{NoParams, hidden_from_script, refuse_private_for_script};
 use crate::{
     Access, CmdError, Command, CommandSpec, Ctx, Effect, Example, Kind, Outcome, Surface, Surfaces,
@@ -266,6 +266,9 @@ impl Command for FieldSubmit {
         if p.private {
             refuse_private_for_script(ctx)?;
         }
+        // What is typed is never shorter than the address it makes: a 20 MB paste is refused before it
+        // is read (the address is checked again where the tab is given it).
+        check_address_len(p.text.len())?;
         let (url, intent) = match interpret(&p.text, st.settings.search_engine) {
             Intent::Go(url) => (strip_click_ids(&url), SubmitKind::Go),
             Intent::Search { url, .. } => (url, SubmitKind::Search),

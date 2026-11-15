@@ -67,7 +67,7 @@ pub(crate) fn text_of(s: &NSString, max_units: usize) -> Option<String> {
 /// navigation, a `window.open` and a commit over it are refused before any of the address is read
 /// (`within_url_limit`); one that commits anyway is reported as its site (`delegates::backstop_origin`).
 /// The tab, the session and the history copy an address, so the limit is the door.
-pub(crate) const MAX_COMMITTED_URL_UNITS: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_COMMITTED_URL_UNITS: usize = emblem_primitives::MAX_URL_BYTES;
 
 /// What `read_url` made of a committed address.
 #[derive(Debug)]

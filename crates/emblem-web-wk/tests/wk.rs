@@ -1406,11 +1406,19 @@ fn an_address_over_two_mib_is_refused_by_the_policy(
     h.spin(1500);
     let committed =
         h.count(|e| matches!(e, WebEvent::Committed { url, .. } if url.as_str().len() > two_mib));
+    let finished = h.count(|e| *e == WebEvent::LoadFinished { tab: T1 });
     let here = h.eval(T1, "location.pathname");
     r.check(
         "a navigation to an address over 2 MiB is cancelled: nothing commits, the page is the old one",
         committed == 0 && here.as_deref() == Ok("/start"),
         format!("committed {committed}, at {here:?}"),
+    );
+    // The engine set `loading` when it asked for the load: the cancelled one must end it, once, or
+    // the tab shows a spinner for ever (WC-2).
+    r.check(
+        "the cancelled load ends: exactly one LoadFinished",
+        finished == 1,
+        format!("{finished} LoadFinished, events {:?}", h.seen),
     );
 
     // A script's own `location = ...`.
@@ -1420,10 +1428,12 @@ fn an_address_over_two_mib_is_refused_by_the_policy(
     );
     h.spin(1500);
     let here = h.eval(T1, "location.pathname");
+    // It is the page's own navigation, not a load of the engine's: no second LoadFinished.
+    let finished_after = h.count(|e| *e == WebEvent::LoadFinished { tab: T1 });
     r.check(
-        "a script's location of one is cancelled too",
-        script.as_deref() == Ok("1") && here.as_deref() == Ok("/start"),
-        format!("{script:?}, at {here:?}"),
+        "a script's location of one is cancelled too, and ends no load of the engine's",
+        script.as_deref() == Ok("1") && here.as_deref() == Ok("/start") && finished_after == 1,
+        format!("{script:?}, at {here:?}, {finished_after} LoadFinished"),
     );
 
     // `window.open` of one, with a gesture: blocked, with no address and no view.
