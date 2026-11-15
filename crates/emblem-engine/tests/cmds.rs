@@ -7399,7 +7399,8 @@ fn settings_set_validates_kind() -> Res<()> {
         ("shield", json!(false)),
         ("flags.bookmarks_bar", json!(true)),
         ("script_socket", json!(true)),
-        ("tabs_position", json!("left")),
+        // `left` is the default now, so the change that is saved is `top`.
+        ("tabs_position", json!("top")),
         ("search_engine", json!("kagi")),
         ("sleep_after_ms", json!(1_800_000)),
         ("pressure_warning_ms", json!(600_000)),
@@ -7462,7 +7463,7 @@ fn settings_set_validates_kind() -> Res<()> {
     // Everything the person changed is still what they changed.
     assert_eq!(
         w.state().settings.tabs_position,
-        emblem_blueprint::TabsPosition::Left
+        emblem_blueprint::TabsPosition::Top
     );
     assert_eq!(w.state().settings.search_engine, SearchEngine::Kagi);
     Ok(())
@@ -7566,7 +7567,7 @@ fn a_stored_value_that_breaks_a_rule_does_not_lock_the_page() -> Res<()> {
         ..Settings::default()
     })?;
     set(&mut w, "shield", json!(false))?;
-    set(&mut w, "tabs_position", json!("left"))?;
+    set(&mut w, "tabs_position", json!("top"))?;
     assert_eq!(
         code(set(&mut w, "pressure_warning_ms", json!(60_000)))?,
         ErrorCode::BadParams,
@@ -7736,7 +7737,7 @@ fn settings_set_applies_the_shield_it_changes() -> Res<()> {
     // A setting that is not the Shield's leaves WebKit alone, and so does a value that is already
     // there.
     let applied = w.web.applied.len();
-    set(&mut w, "tabs_position", json!("left"))?;
+    set(&mut w, "tabs_position", json!("top"))?;
     set(&mut w, "search_engine", json!("google"))?;
     set(&mut w, "keep_awake_hosts", json!(["x.example"]))?;
     set(&mut w, "shield", json!(false))?;
@@ -7771,16 +7772,16 @@ fn settings_set_changes_nothing_when_the_value_is_already_there() -> Res<()> {
     w.open(json!({ "url": "https://a.example/" }))?;
     let written = w.host.persisted.len();
     set(&mut w, "shield", json!(true))?;
-    set(&mut w, "tabs_position", json!("top"))?;
+    set(&mut w, "tabs_position", json!("left"))?;
     set(&mut w, "keep_awake_hosts", json!([]))?;
     assert_eq!(
         w.host.persisted.len(),
         written,
         "an unchanged value writes nothing"
     );
-    set(&mut w, "tabs_position", json!("left"))?;
+    set(&mut w, "tabs_position", json!("top"))?;
     assert_eq!(w.host.persisted.len(), written + 1);
-    set(&mut w, "tabs_position", json!("left"))?;
+    set(&mut w, "tabs_position", json!("top"))?;
     assert_eq!(w.host.persisted.len(), written + 1);
     Ok(())
 }
@@ -7793,7 +7794,7 @@ fn settings_are_global_a_private_tab_changes_no_rule() -> Res<()> {
     w.open(json!({ "url": "https://a.example/" }))?;
     let p = w.open(json!({ "url": "https://p.example/", "private": true }))?;
     assert_eq!(w.selected(), Some(p));
-    set(&mut w, "tabs_position", json!("left"))?;
+    set(&mut w, "tabs_position", json!("top"))?;
     set(&mut w, "keep_awake_hosts", json!(["typed.example"]))?;
     assert_eq!(settings_records(&w).len(), 2);
     assert_eq!(settings_records(&w)[1], &w.state().settings);
