@@ -4,72 +4,72 @@
 //! - the traffic row: room for the window's three buttons (empty, and a place to drag the window
 //!   by), then ‹ › ↻ pushed to the right;
 //! - the address field at the sidebar's full width, with the loading line under it;
-//! - the pinned tabs, as tiles in rows of four;
-//! - the other tabs, a list that scrolls;
+//! - the pinned tabs, as tiles in rows of four (at most three rows show; more scroll);
+//! - the other tabs, a list that scrolls: a `uniform_list` of rows of one height, so only the rows
+//!   in view are built, whatever the tab count (500 tabs cost what 15 do);
 //! - a "New tab" row at the bottom of the sidebar (not of the list, so it never scrolls away).
 //!
-//! `split` and `selected_index` are the pure part (which tab is a tile, which a row, which row is
-//! selected); `parts` builds the elements of the tabs and `sidebar` puts them together. The window
-//! owns the field and the navigation buttons (they are views of its own) and hands them in.
+//! `split`, `selected_index` and `scroll_step` are the pure part (which tab is a tile, which a row,
+//! which row is selected, when the list scrolls to it); `parts` builds the elements of the tabs and
+//! `sidebar` puts them together. The window owns the field and the navigation buttons (they are
+//! views of its own) and hands them in.
 
-#![allow(dead_code, reason = "wired by the window at integration")]
+use std::cell::RefCell;
+use std::rc::Rc;
 
 use emblem_domain::{BrowserState, Strip};
 use emblem_primitives::TabId;
-use gpui::{AnyElement, Entity, MouseButton, WeakEntity, WindowControlArea, div, prelude::*, px};
+use gpui::{
+    AnyElement, Entity, MouseButton, UniformListScrollHandle, WeakEntity, div, prelude::*, px,
+    uniform_list,
+};
 use serde_json::json;
 
 use crate::app::Browser;
-use crate::ui::tab_row::{IconImages, Look, Place, SIDE_ROW_H, run, tab};
+use crate::ui::layout::{TRAFFIC_ROOM_W, TRAFFIC_ROW_H};
+use crate::ui::tab_row::{IconImages, Look, PIN_H, Place, SIDE_ROW_H, run, tab};
 use crate::ui::theme::Theme;
-use crate::ui::window::WindowView;
+use crate::ui::window::{WindowView, drag_area};
 
-/// The height of the traffic row. The same value as `layout::TRAFFIC_ROW_H`, which replaces this
-/// one when the window is wired to the layout.
-pub const TRAFFIC_ROW_H: f32 = 38.;
-/// The room the traffic lights take at the left of that row (`layout::TRAFFIC_ROOM_W`).
-pub const TRAFFIC_ROOM_W: f32 = 78.;
 /// Pinned tabs per row of tiles.
 pub const PIN_COLUMNS: usize = 4;
+/// The gap between rows of pinned tiles, and the padding above them.
+const PIN_GAP: f32 = 6.;
+const PIN_TOP: f32 = 8.;
+/// The pin block shows this many rows of tiles; more scroll inside it, so a hundred pins cannot
+/// squeeze the list to nothing or push "New tab" out of the window.
+pub const PIN_ROWS_SHOWN: f32 = 3.;
+/// The tallest the pin block gets: its rows, the gaps between them and the padding above.
+pub const PINS_MAX_H: f32 = PIN_ROWS_SHOWN * PIN_H + (PIN_ROWS_SHOWN - 1.) * PIN_GAP + PIN_TOP;
+/// The gap under each list row; a list row and its gap are one item of the `uniform_list`.
+pub const ROW_GAP: f32 = 2.;
+/// What one list item takes: the row and the gap under it.
+pub const ROW_PITCH: f32 = SIDE_ROW_H + ROW_GAP;
 /// What a sidebar is given when it is asked for a width that is no number or less than a point.
 const FALLBACK_WIDTH: f32 = 240.;
 
-/// What a row or a tile of the sidebar needs to know of its tab.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Entry {
-    pub id: TabId,
-    /// Its position in the strip (`tab.move` takes positions of the whole strip).
-    pub index: usize,
-    /// A private tab keeps its mark.
-    pub private: bool,
-}
-
-/// The strip as the sidebar shows it.
+/// The strip as the sidebar shows it: positions in the whole strip (`tab.move` takes positions of
+/// the whole strip), and the row or tile is drawn from the tab at that position.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Split {
     /// The pinned tabs, in rows of `PIN_COLUMNS` (the last row may be shorter).
-    pub pin_rows: Vec<Vec<Entry>>,
+    pub pin_rows: Vec<Vec<usize>>,
     /// The other tabs, in the strip's order.
-    pub list: Vec<Entry>,
+    pub list: Vec<usize>,
 }
 
 /// Which tabs are tiles and which are list rows; the order of the strip is kept in both.
 pub fn split(strip: &Strip) -> Split {
     let mut out = Split::default();
-    let mut pins: Vec<Entry> = Vec::new();
+    let mut pins: Vec<usize> = Vec::new();
     for (index, t) in strip.tabs.iter().enumerate() {
-        let entry = Entry {
-            id: t.id,
-            index,
-            private: t.private,
-        };
         if t.pinned {
-            pins.push(entry);
+            pins.push(index);
         } else {
-            out.list.push(entry);
+            out.list.push(index);
         }
     }
-    out.pin_rows = pins.chunks(PIN_COLUMNS).map(<[Entry]>::to_vec).collect();
+    out.pin_rows = pins.chunks(PIN_COLUMNS).map(<[usize]>::to_vec).collect();
     out
 }
 
@@ -84,6 +84,29 @@ pub fn selected_index(strip: &Strip) -> Option<usize> {
         .position(|t| t.id == selected)
 }
 
+/// What decides whether the list scrolls to the selected tab: which tab is selected and how many
+/// there are. A frame where neither changed scrolls nothing (the person's own scrolling stays).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScrollKey {
+    selected: Option<TabId>,
+    count: usize,
+}
+
+/// The row to scroll into view on this frame, and the key to remember for the next: a row only
+/// when the selected tab or the tab count differs from `last` (`None` the first time means "now").
+pub fn scroll_step(last: Option<ScrollKey>, strip: &Strip) -> (ScrollKey, Option<usize>) {
+    let key = ScrollKey {
+        selected: strip.selected,
+        count: strip.tabs.len(),
+    };
+    let row = if last == Some(key) {
+        None
+    } else {
+        selected_index(strip)
+    };
+    (key, row)
+}
+
 /// A width the layout can use.
 fn usable_width(width: f32) -> f32 {
     if width.is_finite() {
@@ -93,62 +116,104 @@ fn usable_width(width: f32) -> f32 {
     }
 }
 
-/// The elements of the tabs and of the "New tab" row, for the state as it is now; `icons` keeps
-/// the site icons' images between redraws.
+/// The elements of the tabs and of the "New tab" row, for the state as it is now.
 pub struct Parts {
     /// One element per row of pinned tiles.
     pub pins: Vec<AnyElement>,
-    /// One element per list row.
-    pub rows: Vec<AnyElement>,
+    /// The list of the other tabs: the rows in view only.
+    pub list: AnyElement,
     pub new_tab: AnyElement,
 }
 
+/// The sidebar's tabs. `icons` keeps the site icons' images between redraws (shared with the list's
+/// row builder, which runs when the list is laid out); `scroll` is the list's scroll handle, which
+/// the window keeps and scrolls (`scroll_step`).
 pub fn parts(
     state: &BrowserState,
     theme: Theme,
     browser: &Entity<Browser>,
     root: &WeakEntity<WindowView>,
-    icons: &mut IconImages,
+    icons: &Rc<RefCell<IconImages>>,
+    scroll: &UniformListScrollHandle,
 ) -> Parts {
-    icons.prune(state);
+    icons.borrow_mut().prune(state);
     let Split { pin_rows, list } = split(&state.strip);
     let selected = state.strip.selected;
-    let mut build = |entry: &Entry, look: Look| -> Option<AnyElement> {
-        let t = state.strip.tabs.get(entry.index)?;
-        let at = Place {
-            index: entry.index,
-            selected: selected == Some(t.id),
-            look,
-        };
-        Some(tab(t, at, theme, icons.of(state, t), browser, root))
-    };
     let pins = pin_rows
         .iter()
         .map(|row| {
             let tiles: Vec<AnyElement> = row
                 .iter()
-                .filter_map(|entry| build(entry, Look::Pin))
+                .filter_map(|&index| {
+                    let t = state.strip.tabs.get(index)?;
+                    let at = Place {
+                        index,
+                        selected: selected == Some(t.id),
+                        look: Look::Pin,
+                    };
+                    let icon = icons.borrow_mut().of(state, t);
+                    Some(tab(t, at, theme, icon, browser, root))
+                })
                 .collect();
             // A short row keeps the width of a tile: the gaps are the same as in a full one.
             let blanks = PIN_COLUMNS.saturating_sub(tiles.len());
             div()
                 .flex()
-                .gap(px(6.))
+                .gap(px(PIN_GAP))
                 .w_full()
                 .children(tiles)
                 .children((0..blanks).map(|_| div().flex_1().min_w(px(0.))))
                 .into_any_element()
         })
         .collect();
-    let rows = list
-        .iter()
-        .filter_map(|entry| build(entry, Look::Side))
-        .collect();
     Parts {
         pins,
-        rows,
+        list: rows(list, theme, browser, root, icons, scroll),
         new_tab: new_tab_row(theme, browser, root),
     }
+}
+
+/// The list of the unpinned tabs: one item per tab (`ROW_PITCH` high), built only while in view.
+/// The builder reads the strip again when the list is laid out, so what is drawn is what the state
+/// holds then; `list` is the strip positions of the rows (`split`).
+fn rows(
+    list: Vec<usize>,
+    theme: Theme,
+    browser: &Entity<Browser>,
+    root: &WeakEntity<WindowView>,
+    icons: &Rc<RefCell<IconImages>>,
+    scroll: &UniformListScrollHandle,
+) -> AnyElement {
+    let (browser, root, icons) = (browser.clone(), root.clone(), icons.clone());
+    let count = list.len();
+    uniform_list("tab-list", count, move |range, _, cx| {
+        let state = browser.read(cx).state();
+        range
+            .filter_map(|row| {
+                let index = *list.get(row)?;
+                let t = state.strip.tabs.get(index)?;
+                let at = Place {
+                    index,
+                    selected: state.strip.selected == Some(t.id),
+                    look: Look::Side,
+                };
+                let icon = icons.borrow_mut().of(state, t);
+                Some(
+                    div()
+                        .w_full()
+                        .h(px(ROW_PITCH))
+                        .pb(px(ROW_GAP))
+                        .child(tab(t, at, theme, icon, &browser, &root)),
+                )
+            })
+            .collect::<Vec<_>>()
+    })
+    .track_scroll(scroll)
+    .flex_1()
+    .min_h(px(0.))
+    .w_full()
+    .p(px(8.))
+    .into_any_element()
 }
 
 /// The "New tab" row: the +, and its label, the sidebar's whole width.
@@ -168,7 +233,7 @@ fn new_tab_row(
         .px(px(8.))
         .rounded(px(8.))
         .text_color(theme.ink_dim)
-        .hover(|s| s.bg(theme.tab_hover))
+        .hover(|s| s.bg(theme.side_hover))
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             run(&browser, &root, "tab.new", json!({}), window, cx);
         })
@@ -203,7 +268,7 @@ pub fn sidebar(
 ) -> AnyElement {
     let Parts {
         pins,
-        rows,
+        list,
         new_tab,
     } = parts;
     let loading = state.strip.selected_tab().is_some_and(|t| t.loading);
@@ -216,19 +281,8 @@ pub fn sidebar(
         .h(px(TRAFFIC_ROW_H))
         .pr(px(8.))
         // The window moves by what is left empty here: the room of its buttons, and the gap.
-        .child(
-            div()
-                .flex_none()
-                .w(px(TRAFFIC_ROOM_W))
-                .h_full()
-                .window_control_area(WindowControlArea::Drag),
-        )
-        .child(
-            div()
-                .flex_1()
-                .h_full()
-                .window_control_area(WindowControlArea::Drag),
-        )
+        .child(drag_area().flex_none().w(px(TRAFFIC_ROOM_W)).h_full())
+        .child(drag_area().flex_1().h_full())
         .children(nav);
     let field = div()
         .flex()
@@ -241,26 +295,18 @@ pub fn sidebar(
         .child(field);
     let pins = (!pins.is_empty()).then(|| {
         div()
+            .id("pins")
             .flex()
             .flex_col()
             .flex_none()
-            .gap(px(6.))
+            .gap(px(PIN_GAP))
             .w_full()
+            .max_h(px(PINS_MAX_H))
+            .overflow_y_scroll()
             .px(px(8.))
-            .pt(px(8.))
+            .pt(px(PIN_TOP))
             .children(pins)
     });
-    let list = div()
-        .id("tab-list")
-        .flex()
-        .flex_col()
-        .flex_1()
-        .min_h(px(0.))
-        .gap(px(2.))
-        .w_full()
-        .p(px(8.))
-        .overflow_y_scroll()
-        .children(rows);
     let new_tab = div()
         .flex()
         .flex_none()
@@ -273,9 +319,10 @@ pub fn sidebar(
         .flex()
         .flex_col()
         .flex_none()
+        .overflow_hidden()
         .w(px(usable_width(width)))
         .h_full()
-        .bg(theme.chrome)
+        .bg(theme.frame)
         .text_size(px(12.))
         .text_color(theme.ink)
         .child(traffic_row)
@@ -320,37 +367,32 @@ mod tests {
         strip_of(tabs, Some(9))
     }
 
-    fn ids(entries: &[Entry]) -> Vec<u64> {
-        entries.iter().map(|e| e.id.0).collect()
+    /// The tab ids at `positions` of `strip`.
+    fn ids(strip: &Strip, positions: &[usize]) -> Vec<u64> {
+        positions
+            .iter()
+            .filter_map(|&i| strip.tabs.get(i))
+            .map(|t| t.id.0)
+            .collect()
     }
 
     #[test]
     fn rows_split_pins_from_tabs() {
-        let got = split(&six_pins_four_tabs());
+        let strip = six_pins_four_tabs();
+        let got = split(&strip);
         // Pins are tiles, four to a row; the last row is what is left.
         assert_eq!(got.pin_rows.len(), 2);
-        assert_eq!(ids(&got.pin_rows[0]), [1, 2, 3, 4]);
-        assert_eq!(ids(&got.pin_rows[1]), [5, 6]);
+        assert_eq!(ids(&strip, &got.pin_rows[0]), [1, 2, 3, 4]);
+        assert_eq!(ids(&strip, &got.pin_rows[1]), [5, 6]);
         // The others are list rows, in the strip's order.
-        assert_eq!(ids(&got.list), [7, 8, 9, 10]);
+        assert_eq!(ids(&strip, &got.list), [7, 8, 9, 10]);
         // Each keeps its place in the whole strip (a drop on it moves a tab there).
-        let indexes: Vec<usize> = got.list.iter().map(|e| e.index).collect();
-        assert_eq!(indexes, [6, 7, 8, 9]);
-        assert_eq!(got.pin_rows[1][0].index, 4);
-        // A private tab keeps its mark, as a row and as a tile, and no other gets it.
-        let private: Vec<u64> = got
-            .pin_rows
-            .iter()
-            .flatten()
-            .chain(&got.list)
-            .filter(|e| e.private)
-            .map(|e| e.id.0)
-            .collect();
-        assert_eq!(private, [5, 9]);
+        assert_eq!(got.list, [6, 7, 8, 9]);
+        assert_eq!(got.pin_rows[1][0], 4);
         // Exactly four make a full row and no empty row follows; no tab makes no rows.
         let four = strip_of((1..=4).map(|n| tab_n(n, true, false)).collect(), None);
         assert_eq!(split(&four).pin_rows.len(), 1);
-        assert_eq!(split(&four).list, []);
+        assert_eq!(split(&four).list, Vec::<usize>::new());
         assert_eq!(split(&Strip::default()), Split::default());
         // Without pins there is no tile row.
         let plain = strip_of(
@@ -358,7 +400,7 @@ mod tests {
             Some(1),
         );
         assert!(split(&plain).pin_rows.is_empty());
-        assert_eq!(ids(&split(&plain).list), [1, 2]);
+        assert_eq!(ids(&plain, &split(&plain).list), [1, 2]);
     }
 
     #[test]
@@ -382,7 +424,77 @@ mod tests {
         // It agrees with the split: the row at that index is the selected tab.
         let strip = six_pins_four_tabs();
         let at = selected_index(&strip).and_then(|i| split(&strip).list.get(i).copied());
-        assert_eq!(at.map(|e| e.id), strip.selected);
+        assert_eq!(
+            at.and_then(|i| strip.tabs.get(i)).map(|t| t.id),
+            strip.selected
+        );
+    }
+
+    /// A strip of `n` tabs (every tenth pinned), the one with id `selected` selected.
+    fn many(n: u64, selected: u64) -> Strip {
+        strip_of(
+            (1..=n).map(|k| tab_n(k, k % 10 == 0, false)).collect(),
+            Some(selected),
+        )
+    }
+
+    /// Review Focus 5: the list scrolls to the selected tab when the selection or the number of
+    /// tabs changes, and on no other frame (a loading page or a hover redraws the window every few
+    /// milliseconds, and must not undo the person's own scrolling).
+    #[test]
+    fn the_list_scrolls_when_the_selection_or_the_count_changes_and_not_otherwise() {
+        let strip = many(500, 7);
+        // The first frame scrolls to the selected row (tab 7, the 7th row: no pin before it).
+        let (key, first) = scroll_step(None, &strip);
+        assert_eq!(first, Some(6));
+        // A frame where nothing changed scrolls nothing.
+        let (again, none) = scroll_step(Some(key), &strip);
+        assert_eq!((again, none), (key, None));
+        // ⌘1 to ⌘9, ⌃Tab and a click select another tab: scroll to it. Tab 495 is the 446th row
+        // (49 pins before it are not rows).
+        let moved = many(500, 495);
+        let (key, row) = scroll_step(Some(again), &moved);
+        assert_eq!(row, Some(495 - 49 - 1));
+        assert_eq!(selected_index(&moved), row);
+        // A new tab changes the count (and the selection): scroll to it, the last row.
+        let mut grown = many(500, 499);
+        grown.tabs.push(tab_n(501, false, false));
+        grown.selected = Some(TabId(501));
+        let (key, row) = scroll_step(Some(key), &grown);
+        assert_eq!(row, Some(grown.tabs.len() - 50 - 1));
+        // The count alone changing (a tab closed elsewhere) scrolls to the still selected tab.
+        let mut fewer = grown.clone();
+        fewer.tabs.remove(3);
+        assert_eq!(scroll_step(Some(key), &fewer).1, selected_index(&fewer));
+        // A pinned tab is selected: nothing to scroll to, but the key moves on, so the next frame
+        // does not scroll either.
+        let pinned = many(500, 10);
+        let (key, row) = scroll_step(Some(key), &pinned);
+        assert_eq!(row, None);
+        assert_eq!(scroll_step(Some(key), &pinned), (key, None));
+        // An empty strip has nothing selected.
+        assert_eq!(scroll_step(None, &Strip::default()).1, None);
+    }
+
+    /// Review Focus 5 at 500 tabs: the pure part of the list stays cheap and exact, and every
+    /// tab but the pins is one row of one height (so the list can build only the rows in view).
+    #[test]
+    fn five_hundred_tabs_make_four_hundred_fifty_rows_of_one_height() {
+        let strip = many(500, 499);
+        let got = split(&strip);
+        assert_eq!(got.list.len(), 450);
+        assert_eq!(got.pin_rows.len(), 13);
+        assert_eq!(got.pin_rows.iter().flatten().count(), 50);
+        assert_eq!(selected_index(&strip), Some(449));
+        assert_eq!(ROW_PITCH, SIDE_ROW_H + ROW_GAP);
+    }
+
+    /// L5: however many pins there are, the pin block takes three rows at most.
+    #[test]
+    fn the_pin_block_is_three_rows_at_most() {
+        assert_eq!(PINS_MAX_H, 3. * PIN_H + 2. * 6. + 8.);
+        let pins = strip_of((1..=100).map(|n| tab_n(n, true, false)).collect(), Some(1));
+        assert_eq!(split(&pins).pin_rows.len(), 25);
     }
 
     #[test]

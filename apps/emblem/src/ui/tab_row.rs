@@ -1,4 +1,5 @@
-//! The tab row, at the top of the window or down its left side (`settings.tabs_position`).
+//! The tab row across the top of the window (`settings.tabs_position` = top), and the tab itself,
+//! which the sidebar (`sidebar`) draws too, in its own `Look`s.
 //!
 //! - A pinned tab is its tile.
 //! - Another tab is its tile and its title.
@@ -11,23 +12,19 @@
 //! A tab whose page had pop-ups blocked shows "⧉ N" beside its title (`blocked_popups::badge`).
 //!
 //! **Titlebar (P3c).** The window's titlebar is transparent: the traffic lights are drawn over the
-//! window's top-left. At the top the window puts the lights' room before the row, and what is left
-//! of the row after the "+" is a drag area (`window::drag_area`) that moves the window. On the left
-//! the row fills the sidebar's rect under the window's traffic row, on the frame colour the card
-//! sits on.
+//! window's top-left. The window puts the lights' room before the row, and what is left of the row
+//! after the "+" is a drag area (`window::drag_area`) that moves the window.
 //!
 //! A click selects (`tab.select`), a middle click or the × closes (`tab.close`), dropping a tab
 //! on another moves it there (`tab.move`), and + opens a tab (`tab.new`). Everything goes through
 //! `Browser::ui`.
 //!
-//! The sidebar (`sidebar`) draws its pins and rows with the same `tab`, in the `Look`s `Pin` and
-//! `Side`; this file's own row is the top strip (and, until the window uses the sidebar, the old
-//! left column).
+//! The sidebar draws its pins and rows with the same `tab`, in the `Look`s `Pin` and `Side`, on the
+//! sidebar's own greys (`theme.side_*`); this file's own row is the top strip.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use emblem_blueprint::TabsPosition;
 use emblem_domain::{BrowserState, IconKey, Life, Tab, site_identity};
 use emblem_primitives::TabId;
 use emblem_sys_mac::trampoline;
@@ -42,7 +39,7 @@ use crate::ui::blocked_popups;
 use crate::ui::theme::Theme;
 use crate::ui::window::{WindowView, drag_area};
 
-/// The height of the row at the top (the column on the left has the width of the sidebar's rect).
+/// The height of the row at the top.
 pub const TOP_HEIGHT: f32 = 36.;
 
 /// What the row shows of a tab's site.
@@ -180,7 +177,8 @@ pub(super) fn run(
     });
 }
 
-/// The row, for the state as it is now; `icons` keeps the site icons' images between redraws.
+/// The row across the top, for the state as it is now; `icons` keeps the site icons' images between
+/// redraws.
 pub fn tab_row(
     state: &BrowserState,
     theme: Theme,
@@ -188,8 +186,6 @@ pub fn tab_row(
     root: WeakEntity<WindowView>,
     icons: &mut IconImages,
 ) -> AnyElement {
-    let vertical = state.settings.tabs_position == TabsPosition::Left;
-    let look = if vertical { Look::Left } else { Look::Top };
     let selected = state.strip.selected;
     icons.prune(state);
     let tabs: Vec<AnyElement> = state
@@ -201,7 +197,7 @@ pub fn tab_row(
             let at = Place {
                 index,
                 selected: selected == Some(t.id),
-                look,
+                look: Look::Top,
             };
             tab(t, at, theme, icons.of(state, t), browser, &root)
         })
@@ -223,42 +219,28 @@ pub fn tab_row(
             })
             .child("+")
     };
-    let row = div()
+    // A filler after the "+" that takes only what the tabs cannot: their grow factors are 1, so a
+    // filler this weak gets the space only once every tab is at its widest.
+    let mut filler = drag_area().h_full().min_w(px(0.));
+    filler.style().flex_grow = Some(FILLER_GROW);
+    div()
         .id("tab-row")
         .flex()
+        .flex_row()
+        .items_center()
         .gap(px(4.))
         .p(px(5.))
         .bg(theme.chrome)
         .text_size(px(12.))
-        .text_color(theme.ink);
-    if vertical {
-        // The window gives the column its width (the sidebar's rect) and what is left below its
-        // traffic row; it lies on the frame, beside the page's card, which has its own edge.
-        row.flex_col()
-            .w_full()
-            .flex_1()
-            .min_h(px(0.))
-            .bg(theme.frame)
-            .overflow_y_scroll()
-            .children(tabs)
-            .child(new_tab)
-            .into_any_element()
-    } else {
-        // A filler after the "+" that takes only what the tabs cannot: their grow factors are 1,
-        // so a filler this weak gets the space only once every tab is at its widest.
-        let mut filler = drag_area().h_full().min_w(px(0.));
-        filler.style().flex_grow = Some(FILLER_GROW);
-        row.flex_row()
-            .items_center()
-            .flex_1()
-            .min_w(px(0.))
-            .h(px(TOP_HEIGHT))
-            .overflow_hidden()
-            .children(tabs)
-            .child(new_tab)
-            .child(filler)
-            .into_any_element()
-    }
+        .text_color(theme.ink)
+        .flex_1()
+        .min_w(px(0.))
+        .h(px(TOP_HEIGHT))
+        .overflow_hidden()
+        .children(tabs)
+        .child(new_tab)
+        .child(filler)
+        .into_any_element()
 }
 
 /// How a tab is drawn.
@@ -266,8 +248,6 @@ pub fn tab_row(
 pub(super) enum Look {
     /// In the strip along the top: a share of the strip's width.
     Top,
-    /// In the old left column: the column's width, 26 points high.
-    Left,
     /// A list row of the sidebar: its whole width, tile, title and ×.
     Side,
     /// A pinned tab of the sidebar: a tile that takes its share of a row of four.
@@ -278,7 +258,7 @@ impl Look {
     /// The height of the tab, in points.
     fn height(self) -> f32 {
         match self {
-            Look::Top | Look::Left => 26.,
+            Look::Top => 26.,
             Look::Side => SIDE_ROW_H,
             Look::Pin => PIN_H,
         }
@@ -287,7 +267,7 @@ impl Look {
     /// The radius of its corners, in points.
     fn radius(self) -> f32 {
         match self {
-            Look::Top | Look::Left => 6.,
+            Look::Top => 6.,
             Look::Side | Look::Pin => 8.,
         }
     }
@@ -296,6 +276,47 @@ impl Look {
 /// The height of a list row of the sidebar, and of a pinned tile.
 pub(super) const SIDE_ROW_H: f32 = 32.;
 pub(super) const PIN_H: f32 = 40.;
+
+/// How a private tab is marked: the word "Private" after a row's title, a dot in the corner of a
+/// pinned tile. The top strip has no mark (it never had one).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mark {
+    Word,
+    Dot,
+}
+
+pub(super) fn mark(t: &Tab, look: Look) -> Option<Mark> {
+    match look {
+        Look::Side if t.private => Some(Mark::Word),
+        Look::Pin if t.private => Some(Mark::Dot),
+        _ => None,
+    }
+}
+
+/// The greys a tab is drawn on: the selected tab, one under the pointer, a tile resting. The
+/// sidebar lies on the frame and has its own (`theme.side_*`); the strip across the top keeps the
+/// chrome's.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Tints {
+    pub selected: gpui::Rgba,
+    pub hover: gpui::Rgba,
+    pub tile: gpui::Rgba,
+}
+
+pub(super) fn tints(look: Look, theme: Theme) -> Tints {
+    match look {
+        Look::Top => Tints {
+            selected: theme.tab_selected,
+            hover: theme.tab_hover,
+            tile: theme.tile,
+        },
+        Look::Side | Look::Pin => Tints {
+            selected: theme.side_selected,
+            hover: theme.side_hover,
+            tile: theme.side_tile,
+        },
+    }
+}
 
 /// The grow factor of the top row's drag filler, against 1 for every tab.
 const FILLER_GROW: f32 = 0.0001;
@@ -313,7 +334,7 @@ pub(super) fn letter_tile(
     letter: String,
     size: f32,
     pinned: bool,
-    theme: Theme,
+    ground: gpui::Rgba,
     ink: gpui::Rgba,
 ) -> AnyElement {
     div()
@@ -323,7 +344,7 @@ pub(super) fn letter_tile(
         .justify_center()
         .size(px(size))
         .rounded(px(5.))
-        .bg(theme.tile)
+        .bg(ground)
         .text_size(px(if pinned { 12. } else { 10. }))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(ink)
@@ -352,6 +373,7 @@ pub(super) fn tab(
     } else {
         theme.ink
     };
+    let tint = tints(look, theme);
     let tile_size = if t.pinned { 26. } else { 18. };
     let tile = match icon {
         // The icon, 16 points (18 pinned) inside the tile's square; the letter if GPUI cannot
@@ -369,12 +391,12 @@ pub(super) fn tab(
                         .size(px(if pinned { 18. } else { 16. }))
                         .object_fit(ObjectFit::Contain)
                         .with_fallback(move || {
-                            letter_tile(initial.clone(), tile_size, pinned, theme, ink)
+                            letter_tile(initial.clone(), tile_size, pinned, tint.tile, ink)
                         }),
                 )
                 .into_any_element()
         }
-        None => letter_tile(letter(t), tile_size, t.pinned, theme, ink),
+        None => letter_tile(letter(t), tile_size, t.pinned, tint.tile, ink),
     };
     let title: SharedString = match label(t, false) {
         Label::Title(s) | Label::Site { registrable: s, .. } => s.into(),
@@ -391,7 +413,7 @@ pub(super) fn tab(
     };
     // A pinned tile of the sidebar rests on a ground of its own, so it reads as a tile.
     let pin = look == Look::Pin;
-    let hover = if pin { theme.tile } else { theme.tab_hover };
+    let hover = tint.hover;
     let base = div()
         .id(("tab", id.0))
         .flex()
@@ -400,10 +422,9 @@ pub(super) fn tab(
         .h(px(look.height()))
         .rounded(px(look.radius()))
         .text_color(ink)
-        .when(selected, |d| d.bg(theme.tab_selected))
+        .when(selected, |d| d.bg(tint.selected))
         .when(!selected, |d| {
-            d.when(pin, |d| d.bg(theme.tab_hover))
-                .hover(|s| s.bg(hover))
+            d.when(pin, |d| d.bg(tint.tile)).hover(|s| s.bg(hover))
         })
         .drag_over::<DraggedTab>(move |s, _, _, _| s.bg(hover))
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
@@ -442,7 +463,9 @@ pub(super) fn tab(
                 .min_w(px(0.))
                 .justify_center()
                 .child(tile)
-                .when(t.private, |d| d.child(private_dot(theme)))
+                .when(mark(t, look) == Some(Mark::Dot), |d| {
+                    d.child(private_dot(theme))
+                })
                 .into_any_element();
         }
         return base
@@ -463,7 +486,7 @@ pub(super) fn tab(
             .size(px(16.))
             .rounded(px(4.))
             .text_color(theme.ink_dim)
-            .hover(|s| s.bg(theme.tab_hover))
+            .hover(|s| s.bg(hover))
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 cx.stop_propagation();
                 run(
@@ -510,13 +533,13 @@ pub(super) fn tab(
             }),
         Label::Title(title) => text.child(div().overflow_hidden().text_ellipsis().child(title)),
     };
-    let side = matches!(look, Look::Left | Look::Side | Look::Pin);
+    let side = matches!(look, Look::Side | Look::Pin);
     base.px(px(if look == Look::Side { 8. } else { 6. }))
         .when(side, |d| d.w_full())
         .when(!side, |d| d.flex_1().min_w(px(60.)).max_w(px(220.)))
         .child(tile)
         .child(text)
-        .when(look == Look::Side && t.private, |d| {
+        .when(mark(t, look) == Some(Mark::Word), |d| {
             d.child(
                 div()
                     .flex_none()
@@ -648,6 +671,38 @@ mod tests {
         images.prune(&state);
         assert!(images.images.is_empty());
         assert!(images.of(&state, &one).is_none());
+    }
+
+    /// L4: the mark of a private tab is what `tab()` draws, so it is tested where it is decided.
+    #[test]
+    fn a_private_tab_keeps_its_mark_in_the_sidebar_and_only_there() {
+        let mut t = tab_at(Some("https://a.test/"), "A");
+        assert_eq!(mark(&t, Look::Side), None);
+        assert_eq!(mark(&t, Look::Pin), None);
+        t.private = true;
+        assert_eq!(mark(&t, Look::Side), Some(Mark::Word));
+        assert_eq!(mark(&t, Look::Pin), Some(Mark::Dot));
+        assert_eq!(mark(&t, Look::Top), None);
+    }
+
+    /// The sidebar lies on the frame and uses its own greys; the strip keeps the chrome's.
+    #[test]
+    fn the_sidebar_is_drawn_on_its_own_greys() {
+        for dark in [false, true] {
+            let theme = Theme::new(dark);
+            for look in [Look::Side, Look::Pin] {
+                let t = tints(look, theme);
+                assert_eq!(
+                    (t.selected, t.hover, t.tile),
+                    (theme.side_selected, theme.side_hover, theme.side_tile)
+                );
+            }
+            let top = tints(Look::Top, theme);
+            assert_eq!(
+                (top.selected, top.hover, top.tile),
+                (theme.tab_selected, theme.tab_hover, theme.tile)
+            );
+        }
     }
 
     #[test]

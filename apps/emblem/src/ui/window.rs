@@ -37,9 +37,10 @@ use emblem_primitives::SurfaceId;
 use emblem_sys_mac::{HostView, Overlay, trampoline};
 use gpui::{
     App, AppContext as _, AsyncApp, AsyncWindowContext, BorderStyle, Bounds, Context, Div, Entity,
-    FocusHandle, Global, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Rgba, Subscription,
-    TitlebarOptions, Window, WindowBounds, WindowControlArea, WindowOptions, canvas, div, point,
-    prelude::*, px, quad, size, transparent_black,
+    FocusHandle, Global, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Rgba, ScrollStrategy,
+    Subscription, TitlebarOptions, UniformListScrollHandle, Window, WindowBounds,
+    WindowControlArea, WindowOptions, canvas, div, point, prelude::*, px, quad, size,
+    transparent_black,
 };
 use serde_json::json;
 
@@ -49,13 +50,14 @@ use crate::ui::bookmarks_bar::{self, BookmarksBar};
 use crate::ui::dialog_banner::{BannerEvent, DialogBanner};
 use crate::ui::field::{Field, FieldEvent};
 use crate::ui::find_bar::{FindBar, FindEvent};
-use crate::ui::layout::{self, TRAFFIC_ROW_H};
+use crate::ui::layout;
 use crate::ui::notice;
 use crate::ui::page_slot::{Radii, SharedHost, page_slot, prune_pages};
 use crate::ui::pages::bookmarks::BookmarksPage;
 use crate::ui::pages::history::HistoryPage;
 use crate::ui::pages::settings::SettingsPage;
 use crate::ui::pages::slot_page;
+use crate::ui::sidebar::{self, ScrollKey};
 use crate::ui::suggestions::{self, Line, Suggestions};
 use crate::ui::tab_row::{IconImages, TOP_HEIGHT, tab_row};
 use crate::ui::theme::Theme;
@@ -65,6 +67,10 @@ type SharedOverlay = Rc<RefCell<Option<Overlay<Suggestions>>>>;
 
 /// The gap between the field and the suggestions panel.
 const PANEL_GAP: f32 = 4.;
+
+/// The suggestions panel is at least this wide: the field in the sidebar is narrower than a line
+/// of suggestions needs, so the panel is left-aligned to the field and reaches out over the page.
+const PANEL_MIN_W: f32 = 420.;
 
 /// `DRAWABLES` on a GPUI window.
 fn limit_drawables(window: &Window) {
@@ -242,8 +248,12 @@ pub struct WindowView {
     overlay_place: SharedPlace,
     lines: Vec<Line>,
     chosen: Option<usize>,
-    /// The site icons' images, kept between redraws of the tab row.
-    icons: IconImages,
+    /// The site icons' images, kept between redraws of the tab row. Shared with the sidebar list's
+    /// row builder, which runs when the list is laid out.
+    icons: Rc<RefCell<IconImages>>,
+    /// The sidebar list's scroll state, and what the last frame scrolled it for (`scroll_step`).
+    tab_scroll: UniformListScrollHandle,
+    scroll_key: Option<ScrollKey>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -380,7 +390,9 @@ impl WindowView {
             overlay_place: SharedPlace::default(),
             lines: Vec::new(),
             chosen: None,
-            icons: IconImages::default(),
+            icons: Rc::default(),
+            tab_scroll: UniformListScrollHandle::new(),
+            scroll_key: None,
             _subscriptions: subscriptions,
         }
     }
@@ -614,7 +626,13 @@ impl WindowView {
         cx.notify();
     }
 
-    fn nav_button(&self, label: &'static str, id: &'static str, theme: Theme) -> impl IntoElement {
+    fn nav_button(
+        &self,
+        label: &'static str,
+        id: &'static str,
+        theme: Theme,
+        hover: Rgba,
+    ) -> impl IntoElement {
         let browser = self.browser.clone();
         div()
             .id(id)
@@ -625,7 +643,7 @@ impl WindowView {
             .size(px(26.))
             .rounded(px(6.))
             .text_color(theme.ink_dim)
-            .hover(|s| s.bg(theme.tab_hover))
+            .hover(|s| s.bg(hover))
             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                 with_browser(&browser, cx, |b, cx| b.ui(id, json!({}), cx));
             })
@@ -651,6 +669,19 @@ struct OverlayPlace {
 
 type SharedPlace = Rc<RefCell<OverlayPlace>>;
 
+/// Where the suggestions panel goes for a field at `field` and `rows` lines: right under the field,
+/// left-aligned to it, as wide as the field or `PANEL_MIN_W`, whichever is more (the field in the
+/// sidebar is narrower than a line of suggestions needs).
+fn panel_bounds(field: Bounds<Pixels>, rows: usize) -> Bounds<Pixels> {
+    Bounds::new(
+        point(field.left(), field.bottom() + px(PANEL_GAP)),
+        size(
+            field.size.width.max(px(PANEL_MIN_W)),
+            suggestions::panel_height(rows),
+        ),
+    )
+}
+
 /// Records where the panel should be: right under the field (`field` is its bounds) with `rows`
 /// lines, or hidden. Starts a task when that differs from what is applied, so a still window
 /// starts none.
@@ -661,12 +692,7 @@ fn want_overlay(
     rows: usize,
     cx: &mut App,
 ) {
-    let wanted = (rows > 0).then(|| {
-        Bounds::new(
-            point(field.left(), field.bottom() + px(PANEL_GAP)),
-            size(field.size.width, suggestions::panel_height(rows)),
-        )
-    });
+    let wanted = (rows > 0).then(|| panel_bounds(field, rows));
     let Ok(mut p) = place.try_borrow_mut() else {
         return;
     };
@@ -723,17 +749,9 @@ impl Render for WindowView {
         let state = self.browser.read(cx).state();
         let left = state.settings.tabs_position == TabsPosition::Left;
         let loading = state.strip.selected_tab().is_some_and(|t| t.loading);
-        let tabs = tab_row(
-            state,
-            theme,
-            &self.browser,
-            cx.weak_entity(),
-            &mut self.icons,
-        );
 
         // Where the parts go: the sidebar, the card, the lights' room (`layout`). A full screen
-        // change resizes the window, so the next frame is planned again. The fold arrives with
-        // the sidebar's own state (P3c Task 3): until then the sidebar is never folded.
+        // change resizes the window, so the next frame is planned again.
         let full_screen = emblem_sys_mac::is_full_screen(window);
         let viewport = window.viewport_size();
         let window_size = (f32::from(viewport.width), f32::from(viewport.height));
@@ -745,6 +763,14 @@ impl Render for WindowView {
             sidebar_w: layout::SIDEBAR_W,
         });
         let radii = page_radii(plan.radius, NATIVE_PAGE_RADIUS_ON);
+
+        // The list scrolls to the selected tab when the selection or the tab count changes, and
+        // on no other frame (`sidebar::scroll_step`).
+        let (key, row) = sidebar::scroll_step(self.scroll_key, &state.strip);
+        self.scroll_key = Some(key);
+        if let Some(row) = row {
+            self.tab_scroll.scroll_to_item(row, ScrollStrategy::Nearest);
+        }
 
         let field_focused = self.field.read(cx).focus_handle().is_focused(window);
         let rows = if field_focused { self.lines.len() } else { 0 };
@@ -766,36 +792,6 @@ impl Render for WindowView {
                 .left_0()
                 .size_full(),
             );
-        // The tab column is the sidebar and the toolbar sits above the card, so with the tabs on
-        // the left both are on the frame. The lights are not hidden yet while the sidebar is away
-        // (a narrow window folds it for the frame), so the toolbar then leaves them their room.
-        let toolbar_room = left && plan.sidebar.is_none() && !full_screen;
-        let toolbar = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(4.))
-            .h(px(40.))
-            .px(px(8.))
-            .bg(if left { theme.frame } else { theme.chrome })
-            .border_b_1()
-            .border_color(match (loading, left) {
-                (true, _) => theme.accent,
-                (false, true) => theme.frame,
-                (false, false) => theme.rule,
-            })
-            .when(toolbar_room, |d| {
-                d.child(
-                    drag_area()
-                        .flex_none()
-                        .w(px(layout::TRAFFIC_ROOM_W))
-                        .h_full(),
-                )
-            })
-            .child(self.nav_button("\u{2039}", "tab.back", theme))
-            .child(self.nav_button("\u{203a}", "tab.forward", theme))
-            .child(self.nav_button("\u{21bb}", "tab.reload", theme))
-            .child(field);
         let notice = self
             .browser
             .read(cx)
@@ -845,17 +841,27 @@ impl Render for WindowView {
                     d.child(card_overlay(plan.radius, theme.frame, theme.card_edge))
                 });
             // The sidebar fills its rect: the traffic row (the lights float over it, and it moves
-            // the window), then the tab column.
-            let sidebar = plan.sidebar.map(|rect| {
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_none()
-                    .w(px(rect.w))
-                    .h_full()
-                    .bg(theme.frame)
-                    .child(drag_area().flex_none().w_full().h(px(TRAFFIC_ROW_H)))
-                    .child(tabs)
+            // the window), the field, the pins, the tabs, "New tab".
+            let weak = cx.weak_entity();
+            let mut field = Some(field);
+            let sidebar = plan.sidebar.zip(field.take()).map(|(rect, field)| {
+                let parts = sidebar::parts(
+                    state,
+                    theme,
+                    &self.browser,
+                    &weak,
+                    &self.icons,
+                    &self.tab_scroll,
+                );
+                let nav = [
+                    self.nav_button("\u{2039}", "tab.back", theme, theme.side_hover)
+                        .into_any_element(),
+                    self.nav_button("\u{203a}", "tab.forward", theme, theme.side_hover)
+                        .into_any_element(),
+                    self.nav_button("\u{21bb}", "tab.reload", theme, theme.side_hover)
+                        .into_any_element(),
+                ];
+                sidebar::sidebar(state, theme, field.into_any_element(), nav, parts, rect.w)
             });
             root.flex_row().children(sidebar).child(
                 div()
@@ -864,7 +870,6 @@ impl Render for WindowView {
                     .flex_1()
                     .min_w(px(0.))
                     .h_full()
-                    .child(toolbar)
                     .children(notice)
                     .children(bookmarks_bar)
                     .children(blocked)
@@ -885,10 +890,31 @@ impl Render for WindowView {
             )
         } else {
             // The strip across the top: the lights' room first, then the row, which moves the
-            // window by its empty parts.
+            // window by its empty parts; under it the toolbar with the field.
+            let tabs = tab_row(
+                state,
+                theme,
+                &self.browser,
+                cx.weak_entity(),
+                &mut self.icons.borrow_mut(),
+            );
             let room = plan
                 .traffic_room
                 .map(|r| drag_area().flex_none().w(px(r.w)).h(px(TOP_HEIGHT)));
+            let toolbar = div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(4.))
+                .h(px(40.))
+                .px(px(8.))
+                .bg(theme.chrome)
+                .border_b_1()
+                .border_color(if loading { theme.accent } else { theme.rule })
+                .child(self.nav_button("\u{2039}", "tab.back", theme, theme.tab_hover))
+                .child(self.nav_button("\u{203a}", "tab.forward", theme, theme.tab_hover))
+                .child(self.nav_button("\u{21bb}", "tab.reload", theme, theme.tab_hover))
+                .child(field);
             root.flex_col()
                 .child(
                     div()
@@ -958,6 +984,21 @@ mod tests {
         assert_ne!(off, page_radii(10., true));
         // The shipped value of the switch is the card.
         assert_eq!(page_radii(10., NATIVE_PAGE_RADIUS_ON).native, 9.);
+    }
+
+    /// The panel hangs under the field, left-aligned to it, and is at least `PANEL_MIN_W` wide: the
+    /// field in the sidebar is narrower than a line of suggestions needs.
+    #[test]
+    fn the_suggestions_panel_is_left_aligned_to_the_field_and_at_least_420_wide() {
+        let narrow = Bounds::new(point(px(8.), px(46.)), size(px(224.), px(28.)));
+        let got = panel_bounds(narrow, 3);
+        assert_eq!(got.origin, point(px(8.), px(46. + 28. + PANEL_GAP)));
+        assert_eq!(got.size.width, px(420.));
+        assert_eq!(got.size.height, suggestions::panel_height(3));
+        // A field wider than that keeps its own width (the strip across the top).
+        let wide = Bounds::new(point(px(120.), px(46.)), size(px(700.), px(28.)));
+        assert_eq!(panel_bounds(wide, 1).size.width, px(700.));
+        assert_eq!(panel_bounds(wide, 1).origin.x, px(120.));
     }
 
     /// The window moves only when the pointer moves with the left button held, after a press on a

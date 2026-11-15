@@ -89,8 +89,8 @@ impl Command for SettingsSet {
         vec![
             Example::ok(p("shield", json!(false)), "turn the Shield off"),
             Example::ok(
-                p("tabs_position", json!("left")),
-                "the tab strip on the left",
+                p("tabs_position", json!("top")),
+                "the tab strip along the top",
             ),
             Example::ok(
                 p("sleep_after_ms", json!(1_800_000)),
