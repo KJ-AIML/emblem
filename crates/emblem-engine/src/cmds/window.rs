@@ -16,7 +16,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{NoParams, test_world_only};
 use crate::{
-    Access, CmdError, Command, CommandSpec, Ctx, Effect, Example, Kind, Outcome, Surfaces, spec,
+    Access, CmdError, Command, CommandSpec, Ctx, Effect, Example, Kind, Outcome, Surface, Surfaces,
+    spec,
 };
 
 pub(super) fn all() -> Vec<CommandSpec> {
@@ -131,8 +132,13 @@ impl Command for WindowSetSidebarWidth {
 /// lives in the sidebar, so a folded sidebar comes out first (`Event::SidebarFolded(false)`: the
 /// keyboard must not go to a field nobody can see, nor be left with the page), and the window is
 /// asked to put the keyboard in the field (`Effect::FocusField`). With the sidebar showing, only
-/// the effect. Not for a script: the commands that call it say so themselves.
+/// the effect. Only for the window (`Surface::Ui`): the sidebar and the keyboard are the person's,
+/// so a call from a script or the engine's own does nothing, whoever calls this (a bench tab takes
+/// no selection and no keyboard, and a script cannot fold the person's window).
 pub(super) fn give_field_the_keyboard(ctx: &mut Ctx<'_>) {
+    if ctx.surface() != Surface::Ui {
+        return;
+    }
     if ctx.state().sidebar_folded {
         ctx.emit(Event::SidebarFolded(false));
     }
@@ -346,5 +352,50 @@ impl Command for WindowResizeForTest {
             height: p.height,
         });
         Ok(Outcome::Ready(()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use emblem_primitives::{IdGen, Millis};
+
+    /// What `give_field_the_keyboard` collected for a call from `surface` on a window whose sidebar
+    /// is folded (or not).
+    fn collected(surface: Surface, folded: bool) -> (Vec<Event>, Vec<Effect>) {
+        let state = BrowserState {
+            sidebar_folded: folded,
+            ..BrowserState::default()
+        };
+        let mut ctx = Ctx::new(&state, Millis(0), surface, IdGen::new());
+        give_field_the_keyboard(&mut ctx);
+        let out = ctx.finish();
+        (out.events, out.effects)
+    }
+
+    #[test]
+    fn the_field_takes_the_keyboard_for_the_person_only() {
+        // The helper decides by itself who may use it: a call that does not come from the window
+        // (a script, the engine's own) neither folds nor unfolds the person's sidebar nor asks for
+        // the field, so a caller that forgets to check cannot hand a script the window.
+        for folded in [true, false] {
+            for surface in [Surface::Script, Surface::Internal] {
+                assert_eq!(
+                    collected(surface, folded),
+                    (Vec::new(), Vec::new()),
+                    "{surface:?} folded={folded}"
+                );
+            }
+        }
+        // From the window: a folded sidebar comes out first, then the field is asked for; with the
+        // sidebar showing, only the field.
+        assert_eq!(
+            collected(Surface::Ui, true),
+            (vec![Event::SidebarFolded(false)], vec![Effect::FocusField])
+        );
+        assert_eq!(
+            collected(Surface::Ui, false),
+            (Vec::new(), vec![Effect::FocusField])
+        );
     }
 }
