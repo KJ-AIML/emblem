@@ -9,6 +9,8 @@
 //! never restarts a running session: it is the launch that does the swap and the relaunch.
 //!
 //! The steps, in order (each failing one is `Applied::Refused` and nothing changed):
+//! 0. every private folder an earlier attempt left beside the app is swept (see below), before
+//!    anything looks at what is staged, so a launch that goes no further still does it;
 //! 1. the newest staged build under `Updates/` is chosen; older ones, and a build that is not newer
 //!    than the running one, are removed; a build that was already tried (`tried`) is removed;
 //! 2. a private folder is made next to the app, on the same volume (it is the proof that the
@@ -28,7 +30,7 @@
 //! 7. the old bundle, now in the private folder, is kept as `<name>.previous` beside the app (the
 //!    one from the update before it is removed), so a bad update can be undone by hand; if that
 //!    cannot be done the old bundle stays in the private folder, which is then not removed (and is
-//!    swept, with any other private folder an attempt left behind, at the next attempt: step 2).
+//!    swept, with any other private folder an attempt left behind, at the next launch: step 0).
 //!
 //! The old bundle is kept beside the app and not under `Updates/` because that is the one place that
 //! is on the app's volume for certain, so the last step is a rename that cannot half-succeed; the
@@ -213,8 +215,9 @@ fn is_private_folder_name(name: &str) -> bool {
 /// followed) owned by this user. Only called by the one process that holds the profile's lock.
 ///
 /// A leftover from an attempt that could not keep the old bundle (`keep_previous` failed) holds the
-/// only copy of the bundle before the installed one, and it is swept at the next attempt whatever
-/// that attempt does: the runbook says so.
+/// only copy of the bundle before the installed one, and it is swept at the next launch that holds
+/// the lock (the top of `apply`, before it looks at what is staged), whatever that launch does:
+/// the runbook says so.
 fn sweep_leftovers(parent: &Path) {
     let Ok(children) = std::fs::read_dir(parent) else {
         return;
@@ -253,6 +256,14 @@ pub fn apply_staged(install: &Install<'_>, ops: &dyn Ops) -> Applied {
 }
 
 fn apply(install: &Install<'_>, ops: &dyn Ops) -> Applied {
+    // The caller holds the profile's lock, so no other Emblem is swapping: any private folder an
+    // earlier attempt left beside the app (killed mid-unpack, or one that could not keep the old
+    // bundle) is stale. Swept on every launch, before anything else decides to return: a launch
+    // that finds nothing newer, or a build already tried, would otherwise leave it until the next
+    // release.
+    if let Some(parent) = install.target.parent() {
+        sweep_leftovers(parent);
+    }
     let Some(builds) = staged_builds(install.updates) else {
         return Applied::Nothing;
     };
@@ -279,10 +290,6 @@ fn apply(install: &Install<'_>, ops: &dyn Ops) -> Applied {
     let Some(parent) = install.target.parent() else {
         return Applied::Nothing;
     };
-    // The caller holds the profile's lock, so no other Emblem is swapping: any private folder an
-    // earlier attempt left beside the app (killed mid-unpack, or one that could not keep the old
-    // bundle) is stale. Swept before a new one is made.
-    sweep_leftovers(parent);
     // A private folder beside the app: the proof that its folder takes a rename.
     let Ok(temp) = ops.make_temp_dir(parent, build) else {
         return Applied::Nothing;
@@ -1028,7 +1035,7 @@ mod tests {
     }
 
     /// A private folder left in the app's folder by an earlier attempt that was killed, or that could
-    /// not keep the old bundle, is swept at the next attempt (this process holds the profile's lock,
+    /// not keep the old bundle, is swept at the next launch (this process holds the profile's lock,
     /// so none is in progress): only folders named like ours, that are real folders, owned by us.
     #[test]
     fn leftover_private_folders_are_swept_at_the_next_attempt() {
@@ -1097,6 +1104,78 @@ mod tests {
             "a link was removed (or followed)"
         );
         assert!(victim.join("keep").exists(), "a link was followed");
+    }
+
+    /// NET-7: a launch that finds nothing to apply sweeps the leftovers too, not only the one that
+    /// goes on to a new attempt: a kill after the private folder was made (power cut, `SIGKILL`)
+    /// would otherwise leave a hidden copy of a bundle beside the app until the next release.
+    #[test]
+    fn leftover_private_folders_are_swept_on_a_launch_that_applies_nothing() {
+        // A leftover with a partial bundle in it, and a folder that is not ours (the name's shape).
+        fn leave(home: &Home) -> (PathBuf, PathBuf) {
+            let ours = home.apps.join(".emblem-update-1001-4242-1");
+            std::fs::create_dir_all(ours.join("new/Emblem.app/Contents")).unwrap();
+            std::fs::write(ours.join("new/Emblem.app/Contents/partial"), b"half").unwrap();
+            let not_ours = home.apps.join(".emblem-update-1001-4242-1.bak");
+            std::fs::create_dir(&not_ours).unwrap();
+            std::fs::write(not_ours.join("mine"), b"mine").unwrap();
+            (ours, not_ours)
+        }
+        let check = |home: &Home, left: &(PathBuf, PathBuf), what: &str| {
+            assert!(!left.0.exists(), "{what}: the leftover was not swept");
+            assert!(
+                left.1.join("mine").exists(),
+                "{what}: a folder not named like ours was removed"
+            );
+            assert_eq!(home.exe(), b"OLD", "{what}: the app was touched");
+        };
+
+        // 1. Nothing staged at all (no `Updates` folder yet).
+        let home = Home::new();
+        let release = Release::good();
+        let left = leave(&home);
+        assert!(!home.updates.exists());
+        assert_eq!(
+            apply_staged(&home.install(&release, &running()), &Unsigned),
+            Applied::Nothing
+        );
+        check(&home, &left, "nothing staged, no folder");
+
+        // 2. An `Updates` folder with nothing in it.
+        let home = Home::new();
+        let left = leave(&home);
+        std::fs::create_dir_all(&home.updates).unwrap();
+        assert_eq!(
+            apply_staged(&home.install(&release, &running()), &Unsigned),
+            Applied::Nothing
+        );
+        check(&home, &left, "nothing staged, empty folder");
+
+        // 3. A staged build that is not newer than the one that runs.
+        let home = Home::new();
+        let left = leave(&home);
+        release.stage(&home.updates);
+        let current = Running {
+            build: 1_001,
+            ..running()
+        };
+        assert_eq!(
+            apply_staged(&home.install(&release, &current), &Unsigned),
+            Applied::Nothing
+        );
+        check(&home, &left, "staged build not newer");
+
+        // 4. A staged build that was already tried.
+        let home = Home::new();
+        let left = leave(&home);
+        let staged = release.stage(&home.updates);
+        staged::mark_tried(&staged).unwrap();
+        assert_eq!(
+            apply_staged(&home.install(&release, &running()), &Unsigned),
+            Applied::Nothing
+        );
+        check(&home, &left, "staged build already tried");
+        assert!(!staged.exists(), "the tried payload stays staged");
     }
 
     #[test]
