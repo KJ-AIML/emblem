@@ -92,11 +92,13 @@ fn f32_of(n: u32) -> f32 {
 
 /// Whether the traffic lights are hidden: only while the person has the sidebar folded away (Left
 /// mode: the plan keeps the lights no room), the window is not in full screen (macOS has none
-/// there), and the sidebar is not peeking over the page. A sidebar squeezed out by a narrow window
-/// is not a fold (the plan keeps their room, in the toolbar), and with the tabs across the top the
-/// strip keeps it too: they stay.
-fn lights_hidden(plan: &layout::Plan, full_screen: bool, peeking: bool) -> bool {
-    plan.traffic_room.is_none() && !full_screen && !peeking
+/// there). They stay hidden while the sidebar peeks: the peek's panel is a child window above them
+/// and covers them, and showing them for the length of a peek would put them over the page's corner
+/// for a frame when it closes. A sidebar squeezed out by a narrow window is not a fold (the plan
+/// keeps their room, in the toolbar), and with the tabs across the top the strip keeps it too: they
+/// stay.
+fn lights_hidden(plan: &layout::Plan, full_screen: bool) -> bool {
+    plan.traffic_room.is_none() && !full_screen
 }
 
 /// The call to make for the lights, if any: `Some(hidden)` when `wanted` is not what was applied
@@ -1060,10 +1062,14 @@ impl WindowView {
         cx.notify();
     }
 
+    /// Closes the panel's window (the plan's Task 4 step 4: made on the next peek, so a window
+    /// nobody sees holds no drawables or renderer buffers at idle). Closed after this update: the
+    /// panel's own window may be in the middle of one (a click in it ended the peek).
     fn peek_hide(&mut self, cx: &mut Context<WindowView>) {
-        if let Some(overlay) = self.peek_overlay.as_ref() {
+        if let Some(overlay) = self.peek_overlay.take() {
             overlay.give_key_back();
             overlay.hide();
+            cx.defer(move |cx| overlay.close(cx));
         }
         if self.peek_visible {
             self.peek_visible = false;
@@ -1382,10 +1388,8 @@ impl Render for WindowView {
             self.lights = None;
         }
         self.was_full_screen = full_screen;
-        if let Some(hidden) = lights_to_set(
-            &mut self.lights,
-            lights_hidden(&plan, full_screen, self.peek_visible),
-        ) && let Err(e) = emblem_sys_mac::set_traffic_lights_hidden(window, hidden)
+        if let Some(hidden) = lights_to_set(&mut self.lights, lights_hidden(&plan, full_screen))
+            && let Err(e) = emblem_sys_mac::set_traffic_lights_hidden(window, hidden)
         {
             log(&format!("traffic lights: {e}"));
         }
@@ -1777,49 +1781,24 @@ mod tests {
     }
 
     /// The lights are hidden exactly while the person has the sidebar folded (P3c Task 3 step 4),
-    /// in Left mode, and not in full screen or while the sidebar peeks over the page.
+    /// in Left mode, and not in full screen; they stay hidden while the sidebar peeks (the panel
+    /// covers them).
     #[test]
     fn the_lights_hide_with_a_folded_sidebar_and_only_then() {
-        // Open sidebar, folded, folded for the frame (a narrow window).
-        assert!(!lights_hidden(
-            &plan_of(true, false, false, 1200.),
-            false,
-            false
-        ));
-        assert!(lights_hidden(
-            &plan_of(true, true, false, 1200.),
-            false,
-            false
-        ));
+        let hidden = |left, folded, full_screen, width| {
+            lights_hidden(&plan_of(left, folded, full_screen, width), full_screen)
+        };
+        // Open sidebar, folded by the person.
+        assert!(!hidden(true, false, false, 1200.));
+        assert!(hidden(true, true, false, 1200.));
         // Squeezed out by a window too narrow for it: the person did not fold it, so the lights
         // stay (the plan keeps their room, in the toolbar).
-        assert!(!lights_hidden(
-            &plan_of(true, false, false, 480.),
-            false,
-            false
-        ));
-        // Peeking shows them, and so does full screen (macOS has its own there).
-        assert!(!lights_hidden(
-            &plan_of(true, true, false, 1200.),
-            false,
-            true
-        ));
-        assert!(!lights_hidden(
-            &plan_of(true, true, true, 1200.),
-            true,
-            false
-        ));
+        assert!(!hidden(true, false, false, 480.));
+        // Full screen has macOS's own.
+        assert!(!hidden(true, true, true, 1200.));
         // The strip across the top keeps their room: a fold left over from Left mode hides nothing.
-        assert!(!lights_hidden(
-            &plan_of(false, true, false, 1200.),
-            false,
-            false
-        ));
-        assert!(!lights_hidden(
-            &plan_of(false, false, false, 1200.),
-            false,
-            false
-        ));
+        assert!(!hidden(false, true, false, 1200.));
+        assert!(!hidden(false, false, false, 1200.));
     }
 
     /// The call is made when the wanted state changes, not on every frame.
