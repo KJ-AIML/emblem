@@ -1698,7 +1698,10 @@ fn kinds(answer: &Value) -> Res<Vec<String>> {
 
 #[test]
 fn suggest_has_no_effects() -> Res<()> {
-    let mut w = World::with_state(visited(&[("https://example.com/docs", "Example docs")])?)?;
+    // A test world: its script sees the history too (R9), so both surfaces get the same lines.
+    let mut state = visited(&[("https://example.com/docs", "Example docs")])?;
+    state.world_is_test = true;
+    let mut w = World::with_state(state)?;
     w.open(json!({ "url": "https://example.org/" }))?;
     let applied = w.web.applied.len();
     let persisted = w.host.persisted.len();
@@ -7080,6 +7083,33 @@ fn suggest_includes_bookmarks() -> Res<()> {
         (w.host.persisted.len(), w.web.applied.len()),
         (written, applied)
     );
+    Ok(())
+}
+
+#[test]
+fn suggest_hides_history_from_a_script_outside_a_test_world() -> Res<()> {
+    for (world_is_test, script_sees_it) in [(false, false), (true, true)] {
+        let mut state = visited(&[("https://history-marker.example/page", "Marker visit")])?;
+        state.world_is_test = world_is_test;
+        let mut w = World::with_state(state)?;
+        // The window sees it, whatever the world.
+        let ui = w.ui("field.suggest", json!({ "text": "history-marker" }))?;
+        assert_eq!(kinds(&ui)?, ["url", "search"], "{ui}");
+        // A script is told nothing of the person's history, except in a test world (R9): the
+        // `history.*` commands are UI only and this is the one other door into the same list.
+        let script = w.script("field.suggest", json!({ "text": "history-marker" }))?;
+        if script_sees_it {
+            assert_eq!(kinds(&script)?, ["url", "search"], "{script}");
+            assert_eq!(
+                script[0]["url"],
+                json!("https://history-marker.example/page")
+            );
+        } else {
+            assert_eq!(kinds(&script)?, ["search"], "{script}");
+            assert!(!script.to_string().contains("history-marker.example"));
+            assert!(!script.to_string().contains("Marker visit"));
+        }
+    }
     Ok(())
 }
 

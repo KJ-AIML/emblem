@@ -20,6 +20,11 @@
 //! Private and bench tabs have nothing here: their visits are never in the history (R4), and
 //! none of these commands is on the script surface (a bench tab is driven from it), but
 //! `history.clearForTest` in a test world.
+//!
+//! The one other door into the history is `field.suggest`, which offers history lines to the
+//! window. A script gets none of them on a real world, as it gets no bookmarks and no private tab
+//! (`cmds/field.rs`); a test world's script gets them (R9: the bench and the MCP server run
+//! there).
 
 use emblem_domain::history::{SEARCH_CAP, day_of};
 use emblem_domain::{BrowserState, Event, search};

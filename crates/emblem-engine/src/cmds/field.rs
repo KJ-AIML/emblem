@@ -5,7 +5,7 @@
 //! tabs (`rank`), the search text becomes a URL (`interpret`), and the only thing that ever goes
 //! out is the page the person asked for, loaded by their own tab.
 
-use emblem_domain::{BookmarkTree, Intent, Tab, interpret, rank, strip_click_ids};
+use emblem_domain::{BookmarkTree, History, Intent, Tab, interpret, rank, strip_click_ids};
 use emblem_primitives::{ErrorCode, TabId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -105,9 +105,11 @@ impl From<emblem_domain::Suggestion> for SuggestionLine {
 /// R4: a private tab is offered ("switch to it") to the window, which shows it anyway, and to a
 /// script only in a test world, like `window.probe`. Its page is never in the history.
 ///
-/// The bookmarks are the person's own and no script may read them (the `bookmark.*` commands are
-/// UI only): a script on a real world is offered none, as it is offered no private tab. The window
-/// always is, and a test world's script is too (R9). A private tab makes no difference to them.
+/// The bookmarks and the history are the person's own and no script may read them (the
+/// `bookmark.*` and `history.*` commands are UI only, and this is the one other door into the same
+/// lists): a script on a real world is offered none of either, as it is offered no private tab.
+/// The window always is, and a test world's script is too (R9: the bench and the MCP server run
+/// there). A private tab makes no difference to them.
 pub(crate) struct FieldSuggest;
 
 impl Command for FieldSuggest {
@@ -154,13 +156,14 @@ impl Command for FieldSuggest {
             .iter()
             .map(|(id, title, url)| (*id, *title, url.as_str()))
             .collect();
-        let none = BookmarkTree::new();
-        let bookmarks = if may_see_private {
-            &st.bookmarks
+        let no_bookmarks = BookmarkTree::new();
+        let no_history = History::default();
+        let (bookmarks, history) = if may_see_private {
+            (&st.bookmarks, &st.history)
         } else {
-            &none
+            (&no_bookmarks, &no_history)
         };
-        let lines = rank(&p.text, &st.history, &open, bookmarks, ctx.now())
+        let lines = rank(&p.text, history, &open, bookmarks, ctx.now())
             .into_iter()
             .map(SuggestionLine::from)
             .collect();
