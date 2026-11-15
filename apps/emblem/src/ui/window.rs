@@ -30,17 +30,18 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use emblem_blueprint::{SIDEBAR_WIDTH_DEFAULT, SIDEBAR_WIDTH_MAX, SIDEBAR_WIDTH_MIN, TabsPosition};
 use emblem_domain::Life;
 use emblem_primitives::SurfaceId;
-use emblem_sys_mac::{HostView, Overlay, trampoline};
+use emblem_sys_mac::{HostView, Overlay, Pointer, trampoline};
 use gpui::{
-    App, AppContext as _, AsyncApp, AsyncWindowContext, BorderStyle, Bounds, Context, CursorStyle,
-    Div, Entity, FocusHandle, Global, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    Pixels, Rgba, ScrollStrategy, Subscription, TitlebarOptions, UniformListScrollHandle, Window,
-    WindowBounds, WindowControlArea, WindowOptions, canvas, div, point, prelude::*, px, quad, size,
-    transparent_black,
+    AnyElement, App, AppContext as _, AsyncApp, AsyncWindowContext, BorderStyle, Bounds, Context,
+    CursorStyle, Div, Entity, FocusHandle, Global, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Rgba, ScrollStrategy, Subscription, TitlebarOptions,
+    UniformListScrollHandle, WeakEntity, Window, WindowBounds, WindowControlArea, WindowHandle,
+    WindowOptions, canvas, div, point, prelude::*, px, quad, size, transparent_black,
 };
 use serde_json::json;
 
@@ -58,13 +59,15 @@ use crate::ui::pages::bookmarks::BookmarksPage;
 use crate::ui::pages::history::HistoryPage;
 use crate::ui::pages::settings::SettingsPage;
 use crate::ui::pages::slot_page;
+use crate::ui::peek::{Outcome, PEEK_EDGE, PeekAction, Reporter};
+use crate::ui::peek_panel::{PeekOverlay, SidebarPanel};
 use crate::ui::sidebar::{self, ScrollKey};
 use crate::ui::suggestions::{self, Line, Suggestions};
 use crate::ui::tab_row::{IconImages, TOP_HEIGHT, tab_row};
 use crate::ui::theme::Theme;
 use crate::wiring::log;
 
-type SharedOverlay = Rc<RefCell<Option<Overlay<Suggestions>>>>;
+pub(super) type SharedOverlay = Rc<RefCell<Option<Overlay<Suggestions>>>>;
 
 /// The gap between the field and the suggestions panel.
 const PANEL_GAP: f32 = 4.;
@@ -110,6 +113,39 @@ fn lights_to_set(applied: &mut Option<bool>, wanted: bool) -> Option<bool> {
 /// sidebar folded the keyboard stays with the page, or typing would go into a field nobody sees.
 fn starts_in_field(blank: bool, field_visible: bool) -> bool {
     blank && field_visible
+}
+
+/// Milliseconds since `clock`, for the peek's machine.
+fn now_ms(clock: Instant) -> u64 {
+    u64::try_from(clock.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Whether a folded sidebar peeks over the page when the pointer rests at the window's left edge:
+/// a child window ([`SidebarPanel`] in an `Overlay`), made on the first peek and hidden after. This
+/// is the one switch of the plan's fallback for Task 4 (P3c): `false` makes no overlay window at
+/// all, no pointer monitor and no timer; the folded sidebar then comes back by a click on a strip
+/// of `PEEK_EDGE` points at the window's left edge (`edge_strip`) or by ⌘S. The controller decides
+/// it from the footprint with the overlay created and hidden. See the devlog.
+pub const PEEK_OVERLAY_ON: bool = true;
+
+/// How often the pointer is asked for while a dwell or a grace runs, in milliseconds.
+const PEEK_POLL_MS: u64 = 50;
+
+/// Whether the left edge is a strip to click: the fallback of the peek (no overlay, or one that
+/// could not be opened), in Left mode, with the sidebar away from the layout.
+fn edge_strip(overlay_on: bool, overlay_failed: bool, left: bool, sidebar_in_layout: bool) -> bool {
+    left && !sidebar_in_layout && (!overlay_on || overlay_failed)
+}
+
+/// Whether the peek is wanted: the overlay is on and works, the tabs are on the left and the
+/// sidebar is not in the layout (folded by the person or for the frame).
+fn peek_wanted(
+    overlay_on: bool,
+    overlay_failed: bool,
+    left: bool,
+    sidebar_in_layout: bool,
+) -> bool {
+    overlay_on && !overlay_failed && left && !sidebar_in_layout
 }
 
 /// The width of the handle on the sidebar's right edge, in points.
@@ -331,6 +367,18 @@ pub struct WindowView {
     /// `window.setSidebarWidth` when the button goes up, not one per move).
     edge_drag: Option<EdgeDrag>,
     live_width: Option<f32>,
+    /// The peek of a folded sidebar (P3c Task 4): the machine and what the window owes it, the
+    /// overlay (made on the first peek), whether it is on screen, and whether it could not be
+    /// opened (then the edge is a strip to click).
+    peek: Rc<RefCell<Reporter>>,
+    peek_overlay: Option<PeekOverlay>,
+    peek_visible: bool,
+    peek_failed: bool,
+    /// The window's size as the last frame saw it (the overlay is as high).
+    window_size: (f32, f32),
+    /// The main window's handle (a click in the peek's panel reports to this window).
+    main: Option<WindowHandle<WindowView>>,
+    clock: Instant,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -450,6 +498,9 @@ impl WindowView {
                 if let Some(panel) = panel {
                     panel.close(cx);
                 }
+                if let Some(panel) = this.peek_overlay.take() {
+                    panel.close(cx);
+                }
             }),
         ];
         WindowView {
@@ -474,6 +525,13 @@ impl WindowView {
             sidebar_drawn: layout::SIDEBAR_W,
             edge_drag: None,
             live_width: None,
+            peek: Rc::new(RefCell::new(Reporter::new(layout::SIDEBAR_W))),
+            peek_overlay: None,
+            peek_visible: false,
+            peek_failed: false,
+            window_size: (1., 1.),
+            main: None,
+            clock: Instant::now(),
             _subscriptions: subscriptions,
         }
     }
@@ -509,6 +567,39 @@ impl WindowView {
     fn opened(&mut self, window: &mut Window, cx: &mut Context<WindowView>) {
         let weak = cx.entity().downgrade();
         let async_cx = window.to_async(cx);
+        self.main = window.window_handle().downcast::<WindowView>();
+        if PEEK_OVERLAY_ON
+            && let Ok(mut host) = self.host.try_borrow_mut()
+            && let Some(host) = host.as_mut()
+        {
+            // Every mouse move over the window, the page included (a GPUI listener never hears
+            // one over a page): noted here, in the machine, and only a Show, a Hide or a timer to
+            // start is deferred to the GPUI side. A move when the peek is not wanted costs a
+            // borrow and a return.
+            let (peek, clock, weak, app) = (
+                self.peek.clone(),
+                self.clock,
+                weak.clone(),
+                async_cx.clone(),
+            );
+            host.on_pointer_move(move |p: Pointer| {
+                let Ok(mut reporter) = peek.try_borrow_mut() else {
+                    return;
+                };
+                let out = reporter.report(p.x, p.y, p.inside, now_ms(clock));
+                drop(reporter);
+                if out.action == PeekAction::None && !out.start_timer {
+                    return;
+                }
+                let weak = weak.clone();
+                app.spawn(async move |cx: &mut AsyncWindowContext| {
+                    trampoline::guard(|| {
+                        let _gone = weak.update(cx, |view, cx| view.peek_after(out, cx));
+                    });
+                })
+                .detach();
+            });
+        }
         if let Ok(mut host) = self.host.try_borrow_mut()
             && let Some(host) = host.as_mut()
         {
@@ -569,6 +660,9 @@ impl WindowView {
         let focus = self.field.read(cx).focus_handle().clone();
         window.focus(&focus, cx);
         self.with_host(|host| host.focus_gpui());
+        // The sidebar is peeking: the field is in the panel's window, so the keyboard goes there.
+        self.peek.borrow_mut().field_focused(true);
+        self.peek_take_keyboard(&focus, cx);
     }
 
     /// The find bar's field takes the keyboard from the page or the address field (⌘F), with its
@@ -634,6 +728,16 @@ impl WindowView {
     /// A tab in the row was clicked (selected, closed, or a new one): an edit in the field ends,
     /// with its suggestions, and the page has the keyboard.
     pub fn tab_clicked(&mut self, window: &mut Window, cx: &mut Context<WindowView>) {
+        // A click in the peek's panel comes from the panel's own window; the page is in this
+        // one, so the rest happens here, after the click's own update.
+        if let Some(main) = self.main
+            && window.window_handle() != main.into()
+        {
+            cx.defer(move |cx| {
+                let _gone = main.update(cx, |root, window, cx| root.tab_clicked(window, cx));
+            });
+            return;
+        }
         if self.field.read(cx).is_editing() {
             self.leave_field(cx);
             self.focus_page(window, cx);
@@ -716,6 +820,183 @@ impl WindowView {
         self.lines.clear();
         self.chosen = None;
         self.sync_overlay(cx);
+        // The keyboard goes back to the main window from the peek's panel, and the peek's grace
+        // starts if the pointer has left it.
+        self.peek_give_keyboard_back();
+        if self.peek.borrow_mut().field_focused(false) {
+            self.peek_timer(cx);
+        }
+    }
+
+    /// How many suggestion lines there are (the peek's panel places the suggestions panel under
+    /// its field with this count).
+    pub(super) fn suggestion_count(&self) -> usize {
+        self.lines.len()
+    }
+
+    // ---- the peek of a folded sidebar -----------------------------------------------------
+
+    /// What a pointer report asked: show or hide the overlay, and a timer to start.
+    fn peek_after(&mut self, out: Outcome, cx: &mut Context<WindowView>) {
+        if out.action != PeekAction::None {
+            self.peek_sync(cx);
+        }
+        if out.start_timer {
+            self.peek_timer(cx);
+        }
+    }
+
+    /// While a dwell or a grace runs the pointer is asked for every `PEEK_POLL_MS` (a resting
+    /// pointer sends no event); the timer ends by itself when nothing is pending, so an idle
+    /// window has none.
+    fn peek_timer(&mut self, cx: &mut Context<WindowView>) {
+        let executor = cx.background_executor().clone();
+        cx.spawn(
+            async move |this: WeakEntity<WindowView>, cx: &mut AsyncApp| {
+                loop {
+                    executor.timer(Duration::from_millis(PEEK_POLL_MS)).await;
+                    let keep = this
+                        .update(cx, |view, cx| trampoline::guard(|| view.peek_tick(cx)))
+                        .unwrap_or(false);
+                    if !keep {
+                        break;
+                    }
+                }
+            },
+        )
+        .detach();
+    }
+
+    /// One timer report: where the pointer is now, asked of AppKit. True while more are due.
+    fn peek_tick(&mut self, cx: &mut Context<WindowView>) -> bool {
+        let Some(p) =
+            self.with_host_value(|host| emblem_sys_mac::window::pointer_in(host.ns_window()))
+        else {
+            self.peek
+                .borrow_mut()
+                .set_wanted(false, false, layout::SIDEBAR_W);
+            return false;
+        };
+        let (action, keep) = self
+            .peek
+            .borrow_mut()
+            .tick(p.x, p.y, p.inside, now_ms(self.clock));
+        if action != PeekAction::None {
+            self.peek_sync(cx);
+        }
+        keep
+    }
+
+    /// Makes the overlay what the machine says: on screen while it is shown (and wanted), hidden
+    /// otherwise. Runs outside a frame (it resizes and orders windows).
+    fn peek_sync(&mut self, cx: &mut Context<WindowView>) {
+        let (shown, wanted) = {
+            let reporter = self.peek.borrow();
+            (reporter.peek.is_shown(), reporter.is_enabled())
+        };
+        if shown && wanted && PEEK_OVERLAY_ON && !self.peek_failed {
+            self.peek_show(cx);
+        } else {
+            self.peek_hide(cx);
+        }
+    }
+
+    fn peek_show(&mut self, cx: &mut Context<WindowView>) {
+        if self.peek_overlay.is_none() {
+            match self.open_peek_overlay(cx) {
+                Ok(overlay) => self.peek_overlay = Some(overlay),
+                Err(e) => {
+                    // The plan's fallback, at run time: the edge is a strip to click from now on.
+                    log(&format!("no peek panel: {e}"));
+                    self.peek_failed = true;
+                    self.peek.borrow_mut().peek.set_shown(false);
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+        let width = f32_of(self.browser.read(cx).state().settings.sidebar_width);
+        let rect = Bounds::new(
+            point(px(0.), px(0.)),
+            size(px(width), px(self.window_size.1)),
+        );
+        let Some(overlay) = self.peek_overlay.as_ref() else {
+            return;
+        };
+        overlay.show_at(rect);
+        let handle = overlay.handle();
+        // The suggestions panel stays over the peek where they overlap.
+        let suggestions = self.overlay.try_borrow().ok();
+        if let Some(Some(panel)) = suggestions.as_deref() {
+            panel.raise();
+        }
+        // The panel is told its size and redrawn: the resize came from outside a frame.
+        let _gone = handle.update(cx, |_, window, cx| {
+            window.bounds_changed(cx);
+            window.refresh();
+        });
+        self.peek_visible = true;
+        cx.notify();
+    }
+
+    fn peek_hide(&mut self, cx: &mut Context<WindowView>) {
+        if let Some(overlay) = self.peek_overlay.as_ref() {
+            overlay.give_key_back();
+            overlay.hide();
+        }
+        if self.peek_visible {
+            self.peek_visible = false;
+            cx.notify();
+        }
+    }
+
+    /// The panel, made once: the sidebar's view in a child window, with its drawables limited as
+    /// the other windows' are (it is hidden at idle, not closed).
+    fn open_peek_overlay(&self, cx: &mut Context<WindowView>) -> Result<PeekOverlay, String> {
+        let host = self.host.try_borrow().map_err(|e| e.to_string())?;
+        let host = host.as_ref().ok_or("no native view")?;
+        let panel = SidebarPanel {
+            browser: self.browser.clone(),
+            field: self.field.clone(),
+            root: cx.weak_entity(),
+            icons: self.icons.clone(),
+            suggestions: self.overlay.clone(),
+            place: self.overlay_place.clone(),
+            scroll: UniformListScrollHandle::new(),
+            scroll_key: None,
+        };
+        Overlay::open(cx, host, move |window, cx| {
+            limit_drawables(window);
+            cx.new(|_| panel)
+        })
+        .map_err(|e| e.to_string())
+    }
+
+    /// The field takes the keyboard: while the sidebar peeks it is in the panel's window, which
+    /// becomes the key window, with the field focused there.
+    fn peek_take_keyboard(&self, focus: &FocusHandle, cx: &mut Context<WindowView>) {
+        if !self.peek_visible {
+            return;
+        }
+        let Some(overlay) = self.peek_overlay.as_ref() else {
+            return;
+        };
+        overlay.make_key();
+        let focus = focus.clone();
+        let _gone = overlay
+            .handle()
+            .update(cx, |_, window, cx| window.focus(&focus, cx));
+    }
+
+    fn peek_give_keyboard_back(&self) {
+        if let Some(overlay) = self.peek_overlay.as_ref() {
+            overlay.give_key_back();
+        }
+    }
+
+    fn with_host_value<R>(&self, f: impl FnOnce(&HostView) -> R) -> Option<R> {
+        let host = self.host.try_borrow().ok()?;
+        host.as_ref().map(f)
     }
 
     /// Gives the overlay the lines, and redraws this window (whose canvas shows or hides it).
@@ -787,30 +1068,64 @@ impl WindowView {
             b.ui("window.setSidebarWidth", json!({ "width": width }), cx)
         });
     }
+}
 
-    fn nav_button(
-        &self,
-        label: &'static str,
-        id: &'static str,
-        theme: Theme,
-        hover: Rgba,
-    ) -> impl IntoElement {
-        let browser = self.browser.clone();
-        div()
-            .id(id)
-            .flex()
-            .flex_none()
-            .items_center()
-            .justify_center()
-            .size(px(26.))
-            .rounded(px(6.))
-            .text_color(theme.ink_dim)
-            .hover(|s| s.bg(hover))
-            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                with_browser(&browser, cx, |b, cx| b.ui(id, json!({}), cx));
-            })
-            .child(label)
-    }
+/// A navigation button of the toolbar or the sidebar's traffic row: `label`, running the command
+/// `id`, on `hover` under the pointer.
+pub(super) fn nav_button(
+    browser: &Entity<Browser>,
+    label: &'static str,
+    id: &'static str,
+    theme: Theme,
+    hover: Rgba,
+) -> impl IntoElement {
+    let browser = browser.clone();
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(26.))
+        .rounded(px(6.))
+        .text_color(theme.ink_dim)
+        .hover(|s| s.bg(hover))
+        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+            with_browser(&browser, cx, |b, cx| b.ui(id, json!({}), cx));
+        })
+        .child(label)
+}
+
+/// Back, forward and reload.
+pub(super) fn nav_buttons(browser: &Entity<Browser>, theme: Theme, hover: Rgba) -> [AnyElement; 3] {
+    [
+        nav_button(browser, "\u{2039}", "tab.back", theme, hover).into_any_element(),
+        nav_button(browser, "\u{203a}", "tab.forward", theme, hover).into_any_element(),
+        nav_button(browser, "\u{21bb}", "tab.reload", theme, hover).into_any_element(),
+    ]
+}
+
+/// The address field with the canvas that places the suggestions panel under it on every frame
+/// while it has `rows` lines. The window builds it, and so does the peek's panel (the same
+/// `Field` entity, in whichever window shows the sidebar).
+pub(super) fn field_box(
+    field: &Entity<Field>,
+    overlay: SharedOverlay,
+    place: SharedPlace,
+    rows: usize,
+) -> Div {
+    div().relative().flex().flex_1().child(field.clone()).child(
+        canvas(
+            move |bounds, _, cx| {
+                trampoline::guard(|| want_overlay(&overlay, &place, bounds, rows, cx));
+            },
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full(),
+    )
 }
 
 /// Where the suggestions panel should be. A frame decides it (`want_overlay`, from the field's
@@ -820,7 +1135,7 @@ impl WindowView {
 /// panel's GPUI view at once; GPUI then needs the `App`, which the main window's draw holds, so
 /// the panel never learnt its new size and laid out at its old one (1×1 pt at first).
 #[derive(Debug, Default)]
-struct OverlayPlace {
+pub(super) struct OverlayPlace {
     /// What the latest frame wants: the panel's rect, or `None` to hide it.
     wanted: Option<Bounds<Pixels>>,
     /// What was applied last (`None` before the first time).
@@ -829,7 +1144,7 @@ struct OverlayPlace {
     scheduled: bool,
 }
 
-type SharedPlace = Rc<RefCell<OverlayPlace>>;
+pub(super) type SharedPlace = Rc<RefCell<OverlayPlace>>;
 
 /// Where the suggestions panel goes for a field at `field` and `rows` lines: right under the field,
 /// left-aligned to it, as wide as the field or `PANEL_MIN_W`, whichever is more (the field in the
@@ -921,12 +1236,32 @@ impl Render for WindowView {
             self.sidebar_drawn = rect.w;
         }
 
+        // The peek of a folded sidebar: wanted while the sidebar is away from the layout. Whatever
+        // changed since the overlay was placed (the sidebar came back, the window was resized) is
+        // put right after this frame, not in it (it resizes and orders another window).
+        let resized = self.window_size != window_size;
+        self.window_size = window_size;
+        let wanted = peek_wanted(
+            PEEK_OVERLAY_ON,
+            self.peek_failed,
+            left,
+            plan.sidebar.is_some(),
+        );
+        let setting = f32_of(self.browser.read(cx).state().settings.sidebar_width);
+        self.peek
+            .borrow_mut()
+            .set_wanted(wanted, full_screen, setting);
+        if self.peek_visible && (!wanted || resized) {
+            cx.defer_in(window, |this, _, cx| this.peek_sync(cx));
+        }
+
         // The traffic lights go with the sidebar that holds them: hidden while it is folded away
         // (they would sit on the page), back when it is out and in full screen (macOS keeps its own
         // in the reveal bar). One AppKit call per change, not one per frame.
-        if let Some(hidden) =
-            lights_to_set(&mut self.lights, lights_hidden(&plan, full_screen, false))
-            && let Err(e) = emblem_sys_mac::set_traffic_lights_hidden(window, hidden)
+        if let Some(hidden) = lights_to_set(
+            &mut self.lights,
+            lights_hidden(&plan, full_screen, self.peek_visible),
+        ) && let Err(e) = emblem_sys_mac::set_traffic_lights_hidden(window, hidden)
         {
             log(&format!("traffic lights: {e}"));
         }
@@ -944,24 +1279,12 @@ impl Render for WindowView {
 
         let field_focused = self.field.read(cx).focus_handle().is_focused(window);
         let rows = if field_focused { self.lines.len() } else { 0 };
-        let (overlay, place) = (self.overlay.clone(), self.overlay_place.clone());
-        let field = div()
-            .relative()
-            .flex()
-            .flex_1()
-            .child(self.field.clone())
-            .child(
-                canvas(
-                    move |bounds, _, cx| {
-                        trampoline::guard(|| want_overlay(&overlay, &place, bounds, rows, cx));
-                    },
-                    |_, (), _, _| {},
-                )
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full(),
-            );
+        let field = field_box(
+            &self.field,
+            self.overlay.clone(),
+            self.overlay_place.clone(),
+            rows,
+        );
         let notice = self
             .browser
             .read(cx)
@@ -1023,14 +1346,7 @@ impl Render for WindowView {
                     &self.icons,
                     &self.tab_scroll,
                 );
-                let nav = [
-                    self.nav_button("\u{2039}", "tab.back", theme, theme.side_hover)
-                        .into_any_element(),
-                    self.nav_button("\u{203a}", "tab.forward", theme, theme.side_hover)
-                        .into_any_element(),
-                    self.nav_button("\u{21bb}", "tab.reload", theme, theme.side_hover)
-                        .into_any_element(),
-                ];
+                let nav = nav_buttons(&self.browser, theme, theme.side_hover);
                 sidebar::sidebar(state, theme, field.into_any_element(), nav, parts, rect.w)
             });
             // The handle on the sidebar's right edge: 5 points inside the sidebar, so it never lies
@@ -1133,6 +1449,33 @@ impl Render for WindowView {
                         ),
                 )
                 .children(drag_layer)
+                .children(
+                    edge_strip(
+                        PEEK_OVERLAY_ON,
+                        self.peek_failed,
+                        left,
+                        plan.sidebar.is_some(),
+                    )
+                    .then(|| {
+                        // The fallback of the peek: a strip at the left edge, inside the frame's gap (the
+                        // page is a native view and would cover anything GPUI draws over it). A click
+                        // brings the sidebar back, as ⌘S does.
+                        let browser = self.browser.clone();
+                        div()
+                            .id("peek-edge")
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .h_full()
+                            .w(px(PEEK_EDGE))
+                            .cursor(CursorStyle::PointingHand)
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                with_browser(&browser, cx, |b, cx| {
+                                    b.ui("window.toggleSidebar", json!({}), cx)
+                                });
+                            })
+                    }),
+                )
         } else {
             // The strip across the top: the lights' room first, then the row, which moves the
             // window by its empty parts; under it the toolbar with the field.
@@ -1156,9 +1499,7 @@ impl Render for WindowView {
                 .bg(theme.chrome)
                 .border_b_1()
                 .border_color(if loading { theme.accent } else { theme.rule })
-                .child(self.nav_button("\u{2039}", "tab.back", theme, theme.tab_hover))
-                .child(self.nav_button("\u{203a}", "tab.forward", theme, theme.tab_hover))
-                .child(self.nav_button("\u{21bb}", "tab.reload", theme, theme.tab_hover))
+                .children(nav_buttons(&self.browser, theme, theme.tab_hover))
                 .child(field);
             root.flex_col()
                 .child(
@@ -1354,6 +1695,41 @@ mod tests {
         // The edges of the range are reached exactly.
         assert_eq!(whole_width(layout::SIDEBAR_MIN), SIDEBAR_WIDTH_MIN);
         assert_eq!(whole_width(layout::SIDEBAR_MAX), SIDEBAR_WIDTH_MAX);
+    }
+
+    /// The two paths of the peek: the overlay (hover shows it, no strip) and the fallback (a strip to
+    /// click, no overlay), by the one switch and by an overlay that failed to open.
+    #[test]
+    fn the_peek_is_the_overlay_or_the_strip_never_both() {
+        // Overlay on and working: wanted while the sidebar is away in Left mode; no strip.
+        assert!(peek_wanted(true, false, true, false));
+        assert!(!edge_strip(true, false, true, false));
+        // The sidebar in the layout, or the tabs on top: neither.
+        for (left, in_layout) in [(true, true), (false, false), (false, true)] {
+            assert!(!peek_wanted(true, false, left, in_layout));
+            assert!(!edge_strip(true, false, left, in_layout));
+            assert!(!edge_strip(false, false, left, in_layout) || (left && !in_layout));
+        }
+        // Switched off: no overlay at all, a strip while the sidebar is away.
+        assert!(!peek_wanted(false, false, true, false));
+        assert!(edge_strip(false, false, true, false));
+        // An overlay that could not be opened falls back to the strip, at run time.
+        assert!(!peek_wanted(true, true, true, false));
+        assert!(edge_strip(true, true, true, false));
+        // Never both, for any input.
+        for bits in 0..16_u8 {
+            let (a, b, c, d) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0, bits & 8 != 0);
+            assert!(
+                !(peek_wanted(a, b, c, d) && edge_strip(a, b, c, d)),
+                "{bits}"
+            );
+        }
+    }
+
+    /// The shipped switch: the overlay, as the brief has it, with the fallback one constant away.
+    #[test]
+    fn the_overlay_is_on_in_this_build() {
+        assert!(PEEK_OVERLAY_ON);
     }
 
     /// The window moves only when the pointer moves with the left button held, after a press on a

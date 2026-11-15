@@ -50,6 +50,8 @@ use crate::{SysError, trampoline};
 pub struct Overlay<V: 'static> {
     handle: WindowHandle<V>,
     window: Retained<NSWindow>,
+    /// The overlay's own GPUIView, which [`Overlay::make_key`] makes the first responder.
+    view: Retained<NSView>,
     parent_view: Retained<NSView>,
     parent_window: Retained<NSWindow>,
 }
@@ -98,8 +100,8 @@ impl<V: 'static + Render> Overlay<V> {
                 build(window, cx)
             })
             .map_err(|e| SysError::Window(e.to_string()))?;
-        let window = match native {
-            Some(Ok((_, window))) => window,
+        let (view, window) = match native {
+            Some(Ok((view, window))) => (view, window),
             Some(Err(err)) => {
                 close_gpui_window(cx, handle);
                 return Err(err);
@@ -122,6 +124,7 @@ impl<V: 'static + Render> Overlay<V> {
         Ok(Overlay {
             handle,
             window,
+            view,
             parent_view: Retained::from(parent.gpui_view()),
             parent_window: Retained::from(parent.ns_window()),
         })
@@ -171,6 +174,40 @@ impl<V: 'static + Render> Overlay<V> {
             }
         }
         if !self.window.isVisible() {
+            self.window.orderFront(None);
+        }
+    }
+
+    /// The overlay takes the keyboard: it becomes the key window (the main window stays its
+    /// parent). For an overlay with a text field in it (the folded sidebar's peek). Does nothing
+    /// while the overlay is not on screen.
+    ///
+    /// A GPUI window's keys reach GPUI only when its GPUIView is the first responder (the same as
+    /// the main window, `HostView::focus_gpui`: AppKit does not make it one on a click), so it is
+    /// made one here.
+    pub fn make_key(&self) {
+        if self.is_shown() {
+            self.window.makeKeyWindow();
+            self.window.makeFirstResponder(Some(&self.view));
+        }
+    }
+
+    /// The keyboard goes back to the main window, if the overlay has it.
+    pub fn give_key_back(&self) {
+        if self.window.isKeyWindow() {
+            self.parent_window.makeKeyWindow();
+        }
+    }
+
+    /// Whether the overlay is the key window.
+    pub fn is_key(&self) -> bool {
+        self.window.isKeyWindow()
+    }
+
+    /// Puts the overlay above its sibling overlays (the later one covers the earlier where they
+    /// overlap): the suggestions panel must stay over the folded sidebar's peek.
+    pub fn raise(&self) {
+        if self.is_shown() {
             self.window.orderFront(None);
         }
     }

@@ -878,6 +878,56 @@ async fn run(handle: WindowHandle<Root>, host: Host, cx: &mut AsyncApp) -> Repor
         ),
     );
 
+    // The overlay can take the keyboard (the folded sidebar's peek has a text field in it), and
+    // gives it back.
+    overlay.make_key();
+    wait(cx, 150).await;
+    let responder = panel
+        .firstResponder()
+        .map(|responder| class_name(&responder));
+    r.check(
+        "make_key: the overlay is the key window and its GPUIView the first responder",
+        overlay.is_key() && !ns_window.isKeyWindow() && responder.as_deref() == Some("GPUIView"),
+        format!(
+            "overlay key {}, main key {}, first responder {responder:?}",
+            overlay.is_key(),
+            ns_window.isKeyWindow()
+        ),
+    );
+    overlay.give_key_back();
+    wait(cx, 150).await;
+    r.check(
+        "give_key_back: the main window is key again",
+        ns_window.isKeyWindow() && !overlay.is_key(),
+        format!(
+            "main key {}, overlay key {}",
+            ns_window.isKeyWindow(),
+            overlay.is_key()
+        ),
+    );
+
+    // The pointer monitor hears moves over the main window and over its overlay.
+    let heard: Rc<Cell<usize>> = Rc::default();
+    {
+        let heard = heard.clone();
+        if let Some(h) = host.borrow_mut().as_mut() {
+            h.on_pointer_move(move |_| heard.set(heard.get() + 1));
+        }
+    }
+    for window in [&*ns_window, &*panel] {
+        let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+            NSEventType::MouseMoved, NSPoint::new(30.0, 30.0), NSEventModifierFlags::empty(), uptime(), window.windowNumber(), None, 0, 0, 0.0,
+        );
+        if let Some(event) = event {
+            app.sendEvent(&event);
+        }
+    }
+    r.check(
+        "on_pointer_move: a move over the main window and one over its overlay are both reported",
+        heard.get() == 2,
+        format!("heard {}", heard.get()),
+    );
+
     // AppKit moves a child window with its parent.
     let before = panel.frame();
     let frame = ns_window.frame();

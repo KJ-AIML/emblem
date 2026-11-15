@@ -34,8 +34,6 @@
 //! red one (Search's Fold.swift, #241). The machine has no `y`: while the sidebar is hidden, the
 //! caller reports `inside_window = false` for the top 60 points of the left edge in full screen.
 
-#![allow(dead_code, reason = "wired by the window at integration")]
-
 /// How close to the window's left edge, in points, the pointer counts as at the edge (Search's,
 /// Fold.swift: 6).
 pub const PEEK_EDGE: f32 = 6.;
@@ -202,6 +200,116 @@ impl Peek {
             return PeekAction::Hide;
         }
         PeekAction::None
+    }
+}
+
+/// How far down the left edge, in points, the window's buttons reach in full screen (Search's
+/// Fold.swift, #241).
+pub const FULL_SCREEN_BUTTONS_H: f32 = 60.;
+
+/// What one pointer report asks of the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Outcome {
+    /// Show or hide the peek (or nothing).
+    pub action: PeekAction,
+    /// A dwell or a grace is running and no timer is: start one (reports every ~50 ms until
+    /// [`Reporter::tick`] says stop). True once per timer, not on every report.
+    pub start_timer: bool,
+}
+
+/// The window's side of the peek: a [`Peek`] plus what the machine leaves to its caller. It
+/// remembers where the previous report was (the machine's `from_inside`), applies the full-screen
+/// rule (the top of the left edge is not the edge), ignores reports while the peek is not wanted
+/// (the sidebar is in the layout, or the tabs are on top), and tracks whether a timer runs, so an
+/// idle window has none. No GPUI, no clock: the caller passes the time.
+#[derive(Debug, Clone)]
+pub struct Reporter {
+    pub peek: Peek,
+    /// The peek is wanted now: Left mode and the sidebar is not in the layout.
+    enabled: bool,
+    full_screen: bool,
+    last_inside: bool,
+    timer_running: bool,
+}
+
+impl Reporter {
+    pub fn new(width: f32) -> Reporter {
+        Reporter {
+            peek: Peek::new(width),
+            enabled: false,
+            full_screen: false,
+            last_inside: false,
+            timer_running: false,
+        }
+    }
+
+    /// Where things stand after a frame: whether the peek is wanted at all, whether the window is
+    /// in full screen, and the sidebar's width. Turning it off forgets a peek that was out (the
+    /// caller hides the overlay when `Peek::is_shown` was true).
+    pub fn set_wanted(&mut self, enabled: bool, full_screen: bool, width: f32) {
+        self.full_screen = full_screen;
+        self.peek.set_width(width);
+        if self.enabled && !enabled {
+            self.peek.set_shown(false);
+            self.timer_running = false;
+        }
+        self.enabled = enabled;
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// The pointer is at (`x`, `y`) points from the window's top-left, `inside` the window or not,
+    /// at `now_ms`.
+    pub fn report(&mut self, x: f32, y: f32, inside: bool, now_ms: u64) -> Outcome {
+        if !self.enabled {
+            return Outcome {
+                action: PeekAction::None,
+                start_timer: false,
+            };
+        }
+        // In full screen the top of the left edge belongs to the window's buttons: it is not
+        // the edge, and a sidebar that came out there would cover them.
+        let buttons = self.full_screen
+            && !self.peek.is_shown()
+            && x.is_finite()
+            && x <= PEEK_EDGE
+            && y < FULL_SCREEN_BUTTONS_H;
+        let inside = inside && !buttons;
+        let from_inside = self.last_inside;
+        self.last_inside = inside;
+        let action = self.peek.on_pointer(x, inside, from_inside, now_ms);
+        let start_timer = self.peek.pending() && !self.timer_running;
+        if start_timer {
+            self.timer_running = true;
+        }
+        Outcome {
+            action,
+            start_timer,
+        }
+    }
+
+    /// The timer's report. `keep` says whether the timer goes on: false once nothing is pending,
+    /// and then the next `report` that has something pending starts a new one.
+    pub fn tick(&mut self, x: f32, y: f32, inside: bool, now_ms: u64) -> (PeekAction, bool) {
+        let action = self.report(x, y, inside, now_ms).action;
+        let keep = self.enabled && self.peek.pending();
+        if !keep {
+            self.timer_running = false;
+        }
+        (action, keep)
+    }
+
+    /// The address field has the keyboard, or lets go. Returns whether a timer should start (the
+    /// grace begins when the field lets go of a peek the pointer has left).
+    pub fn field_focused(&mut self, focused: bool) -> bool {
+        self.peek.set_field_focused(focused);
+        let start = self.enabled && self.peek.pending() && !self.timer_running;
+        if start {
+            self.timer_running = true;
+        }
+        start
     }
 }
 
@@ -705,6 +813,132 @@ mod tests {
         assert_eq!(
             peek.on_pointer(2., true, true, 100 + PEEK_DWELL_MS),
             PeekAction::Show
+        );
+    }
+
+    // ---- the window's side of the peek (`Reporter`) ----
+
+    fn reporter() -> Reporter {
+        let mut r = Reporter::new(WIDTH);
+        r.set_wanted(true, false, WIDTH);
+        r
+    }
+
+    /// A rest at the edge: one timer is owed, and the ticks end in a Show after the dwell; the timer
+    /// stops once nothing is pending.
+    #[test]
+    fn a_rest_at_the_edge_owes_one_timer_and_ends_in_a_show() {
+        let mut r = reporter();
+        // The pointer is seen beyond the edge, then comes to rest at it.
+        assert_eq!(r.report(300., 200., true, 0).start_timer, false);
+        let first = r.report(2., 200., true, 10);
+        assert_eq!((first.action, first.start_timer), (PeekAction::None, true));
+        // A second report while the timer runs asks for no second timer.
+        assert!(!r.report(2., 200., true, 20).start_timer);
+        assert_eq!(r.tick(2., 200., true, 100), (PeekAction::None, true));
+        let (action, keep) = r.tick(2., 200., true, 10 + PEEK_DWELL_MS);
+        assert_eq!(action, PeekAction::Show);
+        // Shown with the pointer over the sidebar: nothing pending, the timer ends.
+        assert!(!keep);
+        assert!(r.peek.is_shown());
+        // The pointer leaves for the page: a grace is pending, a new timer starts and ends in Hide.
+        let out = r.report(700., 200., true, 1000);
+        assert_eq!((out.action, out.start_timer), (PeekAction::None, true));
+        assert_eq!(r.tick(700., 200., true, 1200), (PeekAction::None, true));
+        assert_eq!(
+            r.tick(700., 200., true, 1000 + PEEK_GRACE_MS),
+            (PeekAction::Hide, false)
+        );
+        assert!(!r.peek.is_shown());
+    }
+
+    /// Nothing runs while the peek is not wanted: the sidebar is in the layout, or the tabs are on
+    /// top. Wanting it again starts from nothing; not wanting it drops a peek that was out.
+    #[test]
+    fn reports_are_ignored_while_the_peek_is_not_wanted() {
+        let mut r = Reporter::new(WIDTH);
+        assert!(!r.is_enabled());
+        for t in [0, 10, 500, 1000] {
+            let out = r.report(1., 200., true, t);
+            assert_eq!((out.action, out.start_timer), (PeekAction::None, false));
+        }
+        assert!(!r.field_focused(true));
+        r.set_wanted(true, false, WIDTH);
+        assert_eq!(r.report(300., 200., true, 2000).action, PeekAction::None);
+        r.report(1., 200., true, 2010);
+        assert_eq!(
+            r.tick(1., 200., true, 2010 + PEEK_DWELL_MS).0,
+            PeekAction::Show
+        );
+        // The sidebar unfolds (⌘S, ⌘L): the peek that was out is forgotten, timer and all.
+        r.set_wanted(false, false, WIDTH);
+        assert!(!r.peek.is_shown());
+        assert_eq!(r.report(700., 200., true, 9000).action, PeekAction::None);
+    }
+
+    /// The top of the left edge is the window's buttons in full screen: not the edge.
+    #[test]
+    fn in_full_screen_the_top_of_the_left_edge_does_not_show_the_sidebar() {
+        let mut r = Reporter::new(WIDTH);
+        r.set_wanted(true, true, WIDTH);
+        r.report(300., 300., true, 0);
+        // At the edge but in the top 60 points: it never shows, however long.
+        for t in [10, 200, 400, 5000] {
+            let out = r.report(1., FULL_SCREEN_BUTTONS_H - 1., true, t);
+            assert_eq!(out.action, PeekAction::None);
+        }
+        assert!(!r.peek.is_shown());
+        // Lower on the edge it does, with the dwell. (The pointer was seen beyond the edge first.)
+        r.report(300., 400., true, 6000);
+        r.report(1., FULL_SCREEN_BUTTONS_H, true, 6010);
+        assert_eq!(
+            r.tick(1., FULL_SCREEN_BUTTONS_H, true, 6010 + PEEK_DWELL_MS)
+                .0,
+            PeekAction::Show
+        );
+        // Out of full screen the top of the edge is the edge again.
+        let mut r = Reporter::new(WIDTH);
+        r.set_wanted(true, false, WIDTH);
+        r.report(300., 30., true, 0);
+        r.report(1., 30., true, 10);
+        assert_eq!(
+            r.tick(1., 30., true, 10 + PEEK_DWELL_MS).0,
+            PeekAction::Show
+        );
+    }
+
+    /// A pointer that comes back from outside the window onto the edge is not a person reaching for
+    /// it (the previous report decides, as the machine's `from_inside`).
+    #[test]
+    fn a_pointer_back_from_outside_onto_the_edge_shows_nothing() {
+        let mut r = reporter();
+        r.report(300., 200., true, 0);
+        r.report(-200., 200., false, 100);
+        r.report(1., 200., true, 200);
+        r.report(1., 200., true, 400);
+        assert_eq!(r.tick(1., 200., true, 5000).0, PeekAction::None);
+        assert!(!r.peek.is_shown());
+    }
+
+    /// The field letting go of a peek the pointer has left starts the grace, and a timer for it.
+    #[test]
+    fn the_field_letting_go_owes_a_timer() {
+        let mut r = reporter();
+        r.report(300., 200., true, 0);
+        r.report(1., 200., true, 10);
+        assert_eq!(
+            r.tick(1., 200., true, 10 + PEEK_DWELL_MS).0,
+            PeekAction::Show
+        );
+        assert!(!r.field_focused(true));
+        // The pointer goes off the sidebar while the field has the keyboard: no timer needed.
+        assert!(!r.report(700., 200., true, 1000).start_timer);
+        // The field lets go: the grace is due, so a timer starts.
+        assert!(r.field_focused(false));
+        assert!(!r.field_focused(false));
+        assert_eq!(
+            r.tick(700., 200., true, 1000 + PEEK_GRACE_MS + 50),
+            (PeekAction::None, true)
         );
     }
 }

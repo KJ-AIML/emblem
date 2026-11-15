@@ -38,4 +38,4 @@ pub use host_view::HostView;
 pub use overlay::Overlay;
 pub use pressure::PressureSubscription;
 pub use user_temp::user_temp_dir;
-pub use window::{is_full_screen, set_traffic_lights_hidden};
+pub use window::{Pointer, is_full_screen, pointer, set_traffic_lights_hidden};

@@ -114,6 +114,8 @@ pub struct HostView {
     corner_radius: f64,
     /// The local event monitor of `on_page_click`, removed on drop.
     click_monitor: Option<Retained<AnyObject>>,
+    /// The local event monitor of `on_pointer_move`, removed on drop.
+    move_monitor: Option<Retained<AnyObject>>,
 }
 
 /// GPUI's AppKit view (GPUIView) and its NSWindow, from a GPUI window.
@@ -162,6 +164,7 @@ impl HostView {
             pages: Rc::default(),
             corner_radius: 0.0,
             click_monitor: None,
+            move_monitor: None,
         })
     }
 
@@ -353,6 +356,42 @@ impl HostView {
             unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &handler) };
     }
 
+    /// Calls `on(pointer)` for every mouse move over this window or a child window of it (an
+    /// overlay), before AppKit hands it on, wherever the pointer is: over GPUI's own drawing, or
+    /// over a page, which a GPUI listener would never hear. The pointer is where the mouse is now,
+    /// relative to this window ([`crate::Pointer`]). The handler runs inside `sendEvent:`, not in a
+    /// GPUI update: it should only note the position and defer anything else. A second call
+    /// replaces the first callback; dropping the host removes it. A pointer at rest or outside the
+    /// window sends nothing: ask [`crate::window::pointer`] on a timer for those.
+    pub fn on_pointer_move(&mut self, on: impl Fn(crate::Pointer) + 'static) {
+        self.remove_move_monitor();
+        let window = self.window.clone();
+        let handler = RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
+            trampoline::guard(|| {
+                // SAFETY: AppKit passes a valid NSEvent that lives for the whole call.
+                let event = unsafe { event.as_ref() };
+                if event_in_window_or_child(event, &window) {
+                    on(crate::window::pointer_in(&window));
+                }
+            });
+            // The event goes on to AppKit unchanged.
+            event.as_ptr()
+        });
+        // SAFETY: as for `on_page_click`: the handler returns the event it was given, AppKit runs
+        // local monitors on the main thread only, and the block is `'static` with a guarded body.
+        self.move_monitor = unsafe {
+            NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::MouseMoved, &handler)
+        };
+    }
+
+    fn remove_move_monitor(&mut self) {
+        if let Some(monitor) = self.move_monitor.take() {
+            // SAFETY: `monitor` is the object `addLocalMonitorForEventsMatchingMask:handler:`
+            // returned, removed once (it was taken out of the field).
+            unsafe { NSEvent::removeMonitor(&monitor) };
+        }
+    }
+
     fn remove_click_monitor(&mut self) {
         if let Some(monitor) = self.click_monitor.take() {
             // SAFETY: `monitor` is the object `addLocalMonitorForEventsMatchingMask:handler:`
@@ -360,6 +399,17 @@ impl HostView {
             unsafe { NSEvent::removeMonitor(&monitor) };
         }
     }
+}
+
+/// Whether `event` was delivered to `window` or to one of its child windows (an overlay).
+fn event_in_window_or_child(event: &NSEvent, window: &NSWindow) -> bool {
+    let Some(target) = event.window(window.mtm()) else {
+        return false;
+    };
+    std::ptr::eq(&*target, window)
+        || target
+            .parentWindow()
+            .is_some_and(|parent| std::ptr::eq(&*parent, window))
 }
 
 /// The visible page under a mouse-down in `window`, if any.
@@ -432,6 +482,7 @@ fn take_out(page: &Page) {
 impl Drop for HostView {
     fn drop(&mut self) {
         self.remove_click_monitor();
+        self.remove_move_monitor();
         let pages = std::mem::take(&mut *self.pages.borrow_mut());
         for page in pages.values() {
             take_out(page);
