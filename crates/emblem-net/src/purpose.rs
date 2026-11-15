@@ -23,6 +23,20 @@ pub enum Purpose {
     UpdateTestLoopback { port: u16 },
 }
 
+/// The alarm for the release side of the loopback seam (NET-4). In a release build `Purpose` has
+/// exactly two variants, and this `match` names exactly those two with no wildcard: a variant that
+/// reaches a release build (the seam without its `#[cfg(debug_assertions)]`, or a new purpose added
+/// without a decision here) makes the match non-exhaustive, and `cargo build --release` stops. A
+/// test cannot prove this: both sides of a `cfg!` comparison are the same cfg. The check is the
+/// compiler's, in the profile that matters: `cargo check -p emblem-net --release` runs it, and so
+/// does every release build (`cargo xtask bundle`). No CI step builds in release today.
+///
+/// Adding a purpose is adding it here on purpose, and in `allowed` and `redirect_allowed`.
+#[cfg(not(debug_assertions))]
+const _RELEASE_HAS_ONLY_THESE_PURPOSES: fn(&Purpose) -> bool = |purpose| match purpose {
+    Purpose::Favicon { .. } | Purpose::Update { .. } => true,
+};
+
 /// May a request for `purpose` go to `url`? `Err(ErrorCode::EgressDenied)` when not. A URL with
 /// credentials or without a host is never allowed.
 pub fn allowed(purpose: &Purpose, url: &SiteUrl) -> Result<(), ErrorCode> {
@@ -265,25 +279,19 @@ mod tests {
         ));
     }
 
-    /// In a release build nothing can open the loopback seam: the variant is not compiled at all
-    /// (see `Purpose::UpdateTestLoopback`), so there is no value to build. This test exists in
-    /// both profiles and says which one it ran in; `cargo test -p emblem-net --release` is the run
-    /// that proves the release side.
-    #[test]
-    fn the_loopback_seam_exists_only_in_a_debug_build() {
-        assert_eq!(cfg!(debug_assertions), seam_is_compiled());
-    }
-
+    /// The debug side of the seam: the variant exists, so the updater's tests can run against a
+    /// loopback feed. The release side is not a test (a `cfg!` compared with the same cfg proves
+    /// nothing, NET-4): it is `_RELEASE_HAS_ONLY_THESE_PURPOSES`, an exhaustive `match` that only
+    /// compiles in a release build while `Purpose` has no other variant than `Favicon` and
+    /// `Update`.
     #[cfg(debug_assertions)]
-    fn seam_is_compiled() -> bool {
-        // Only a debug build has the variant, so only it can say so.
-        let _seam = Purpose::UpdateTestLoopback { port: 1 };
-        true
-    }
-
-    #[cfg(not(debug_assertions))]
-    fn seam_is_compiled() -> bool {
-        false
+    #[test]
+    fn the_loopback_seam_exists_in_a_debug_build() {
+        let seam = Purpose::UpdateTestLoopback { port: 1 };
+        assert_eq!(
+            allowed(&seam, &url("http://127.0.0.1:1/appcast.json")),
+            Ok(())
+        );
     }
 
     #[cfg(debug_assertions)]
