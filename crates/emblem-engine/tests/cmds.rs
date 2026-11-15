@@ -1763,6 +1763,24 @@ fn a_tab_that_opens_a_page_leaves_a_folded_sidebar_alone() -> Res<()> {
 }
 
 #[test]
+fn a_blank_tab_opened_behind_leaves_a_folded_sidebar_alone() -> Res<()> {
+    // A tab the window opens in the background is not typed into: the page in front keeps the
+    // keyboard, the field is not asked for, and the sidebar stays folded (the blank-tab rule is
+    // for a tab that takes the selection).
+    for params in [
+        json!({ "background": true }),
+        json!({ "background": true, "private": true }),
+    ] {
+        let mut w = folded_world(false)?;
+        w.ui("tab.new", params.clone())?;
+        assert!(w.state().sidebar_folded, "{params}");
+        assert!(!w.web.applied.contains(&Effect::FocusField), "{params}");
+        assert_eq!(w.ids().len(), 1, "{params}: the tab was opened");
+    }
+    Ok(())
+}
+
+#[test]
 fn tab_new_from_a_script_unfolds_nothing() -> Res<()> {
     // A bench tab is the script's, not the person's: it takes no selection and no keyboard, and
     // the sidebar is the person's too.
