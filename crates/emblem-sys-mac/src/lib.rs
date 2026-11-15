@@ -1,5 +1,5 @@
 //! `emblem-sys-mac` (L5): the macOS system layer: NSView hosting in GPUI windows, overlay windows,
-//! memory pressure, process memory and CPU time, the GPUI window's drawable count (`window`), the
+//! memory pressure, process memory and CPU time, the GPUI window's drawable count, traffic lights and full-screen state (`window`), the
 //! Safari version, the time zone (`time_zone`), the Dock tile while downloads run (`dock`), and
 //! the running app (`app`: activate another instance, edit commands for the first responder), and
 //! the open and save panels for the bookmarks file (`panels`), and the updater's system half (F15):
@@ -38,3 +38,4 @@ pub use host_view::HostView;
 pub use overlay::Overlay;
 pub use pressure::PressureSubscription;
 pub use user_temp::user_temp_dir;
+pub use window::{is_full_screen, set_traffic_lights_hidden};

@@ -10,6 +10,12 @@
 //!
 //! A tab whose page had pop-ups blocked shows "⧉ N" beside its title (`blocked_popups::badge`).
 //!
+//! **Titlebar (P3c).** The window's titlebar is transparent: the traffic lights are drawn over the
+//! window's top-left. At the top the window puts the lights' room before the row, and what is left
+//! of the row after the "+" is a drag area (`window::drag_area`) that moves the window. On the left
+//! the row fills the sidebar's rect under the window's traffic row, on the frame colour the card
+//! sits on.
+//!
 //! A click selects (`tab.select`), a middle click or the × closes (`tab.close`), dropping a tab
 //! on another moves it there (`tab.move`), and + opens a tab (`tab.new`). Everything goes through
 //! `Browser::ui`.
@@ -34,11 +40,10 @@ use serde_json::{Value, json};
 use crate::app::{Browser, with_browser};
 use crate::ui::blocked_popups;
 use crate::ui::theme::Theme;
-use crate::ui::window::WindowView;
+use crate::ui::window::{WindowView, drag_area};
 
-/// The height of the row at the top, and the width of the column on the left.
+/// The height of the row at the top (the column on the left has the width of the sidebar's rect).
 pub const TOP_HEIGHT: f32 = 36.;
-pub const LEFT_WIDTH: f32 = 220.;
 
 /// What the row shows of a tab's site.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -227,25 +232,31 @@ pub fn tab_row(
         .text_size(px(12.))
         .text_color(theme.ink);
     if vertical {
+        // The window gives the column its width (the sidebar's rect) and what is left below its
+        // traffic row; it lies on the frame, beside the page's card, which has its own edge.
         row.flex_col()
-            .w(px(LEFT_WIDTH))
-            .h_full()
-            .flex_none()
-            .border_r_1()
-            .border_color(theme.rule)
+            .w_full()
+            .flex_1()
+            .min_h(px(0.))
+            .bg(theme.frame)
             .overflow_y_scroll()
             .children(tabs)
             .child(new_tab)
             .into_any_element()
     } else {
+        // A filler after the "+" that takes only what the tabs cannot: their grow factors are 1,
+        // so a filler this weak gets the space only once every tab is at its widest.
+        let mut filler = drag_area().h_full().min_w(px(0.));
+        filler.style().flex_grow = Some(FILLER_GROW);
         row.flex_row()
             .items_center()
-            .w_full()
+            .flex_1()
+            .min_w(px(0.))
             .h(px(TOP_HEIGHT))
-            .flex_none()
             .overflow_hidden()
             .children(tabs)
             .child(new_tab)
+            .child(filler)
             .into_any_element()
     }
 }
@@ -285,6 +296,9 @@ impl Look {
 /// The height of a list row of the sidebar, and of a pinned tile.
 pub(super) const SIDE_ROW_H: f32 = 32.;
 pub(super) const PIN_H: f32 = 40.;
+
+/// The grow factor of the top row's drag filler, against 1 for every tab.
+const FILLER_GROW: f32 = 0.0001;
 
 /// Where a tab sits in the row, and how it is drawn.
 #[derive(Debug, Clone, Copy)]

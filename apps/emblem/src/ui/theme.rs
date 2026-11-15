@@ -49,6 +49,26 @@ pub const PANEL: Pair = Pair::new(0xffffffff, 0x2c2c30ff);
 /// The chosen suggestion.
 pub const PANEL_CHOSEN: Pair = Pair::new(0xe8f0fcff, 0x33415aff);
 
+// The page as a card on a frame, with the tabs down the side (P3c). The greys are Search's
+// `Palette.NS` (`frame` 0.955/0.075, `sideWash` 0.895/0.155, `sideHover` 0.915/0.13, `sideTile`
+// 0.925/0.115 as 0 to 1 greys, light/dark), rounded to 8 bits.
+
+/// Around the page's card, behind the sidebar and the toolbar: a touch off the page's own colour,
+/// so the card reads as one.
+pub const FRAME: Pair = Pair::new(0xf4f4f4ff, 0x131313ff);
+/// The selected tab in the sidebar (Search `sideWash`).
+pub const SIDE_SELECTED: Pair = Pair::new(0xe4e4e4ff, 0x282828ff);
+/// A sidebar row under the pointer.
+pub const SIDE_HOVER: Pair = Pair::new(0xe9e9e9ff, 0x212121ff);
+/// The resting tile of a sidebar row (a letter, a pin's square).
+pub const SIDE_TILE: Pair = Pair::new(0xecececff, 0x1d1d1dff);
+/// The card's edge: the primary colour (black, white) at 8 % (Search `CardEdge.edge`), a veil that
+/// the frame shows through. A [decided-by-agent] choice: Search strokes it over the page; a web view
+/// covers anything GPUI paints inside the card, so the edge is a one-point ring around the page,
+/// painted by GPUI from this pair on every frame (`window::card_overlay`): an appearance change
+/// needs no layer colour.
+pub const CARD_EDGE: Pair = Pair::new(0x00000014, 0xffffff14);
+
 /// The colours for one appearance.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Theme {
@@ -67,6 +87,11 @@ pub struct Theme {
     pub warn: Rgba,
     pub panel: Rgba,
     pub panel_chosen: Rgba,
+    pub frame: Rgba,
+    pub side_selected: Rgba,
+    pub side_hover: Rgba,
+    pub side_tile: Rgba,
+    pub card_edge: Rgba,
 }
 
 impl Theme {
@@ -94,6 +119,11 @@ impl Theme {
             warn: WARN.pick(dark),
             panel: PANEL.pick(dark),
             panel_chosen: PANEL_CHOSEN.pick(dark),
+            frame: FRAME.pick(dark),
+            side_selected: SIDE_SELECTED.pick(dark),
+            side_hover: SIDE_HOVER.pick(dark),
+            side_tile: SIDE_TILE.pick(dark),
+            card_edge: CARD_EDGE.pick(dark),
         }
     }
 }
@@ -124,8 +154,30 @@ mod tests {
             WARN,
             PANEL,
             PANEL_CHOSEN,
+            FRAME,
+            SIDE_SELECTED,
+            SIDE_HOVER,
+            SIDE_TILE,
+            CARD_EDGE,
         ] {
             assert_ne!(pair.light, pair.dark, "{pair:?}");
+        }
+    }
+
+    /// The card must read as a card: the frame around it is not the page's own colour, in either
+    /// appearance, and the sidebar's greys are steps away from the frame they lie on.
+    #[test]
+    fn the_frame_is_not_the_page() {
+        assert_ne!(FRAME.light, PAGE.light);
+        assert_ne!(FRAME.dark, PAGE.dark);
+        for dark in [false, true] {
+            let theme = Theme::new(dark);
+            assert_ne!(theme.frame, theme.page, "dark {dark}");
+            for grey in [theme.side_selected, theme.side_hover, theme.side_tile] {
+                assert_ne!(grey, theme.frame, "dark {dark}");
+            }
+            // The edge is a veil over the frame, not a solid line.
+            assert!(theme.card_edge.a > 0. && theme.card_edge.a < 0.2);
         }
     }
 }
