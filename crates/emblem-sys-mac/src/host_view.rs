@@ -45,7 +45,7 @@ use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
     NSAutoresizingMaskOptions, NSEvent, NSEventMask, NSResponder, NSView, NSWindow,
 };
-use objc2_foundation::{NSPoint, NSRect, NSSize};
+use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::{SysError, trampoline};
@@ -109,6 +109,9 @@ pub struct HostView {
     gpui_view: Retained<NSView>,
     window: Retained<NSWindow>,
     pages: Pages,
+    /// The corner radius every page container gets (`set_corner_radius`), also the ones placed
+    /// later.
+    corner_radius: f64,
     /// The local event monitor of `on_page_click`, removed on drop.
     click_monitor: Option<Retained<AnyObject>>,
 }
@@ -157,6 +160,7 @@ impl HostView {
             gpui_view,
             window,
             pages: Rc::default(),
+            corner_radius: 0.0,
             click_monitor: None,
         })
     }
@@ -182,6 +186,7 @@ impl HostView {
         let mut pages = self.pages.borrow_mut();
         let page = pages.entry(surface).or_insert_with(|| {
             let container = PageContainer::new(self.mtm);
+            round_corners(&container, self.corner_radius);
             self.gpui_view.addSubview(&container);
             Page {
                 container,
@@ -213,6 +218,28 @@ impl HostView {
         if page.container.isHidden() {
             page.container.setHidden(false);
         }
+    }
+
+    /// Rounds the corners of every page (its container clips the web view to a rounded rectangle)
+    /// and of the pages placed later. `0` is square, and costs no mask. A radius that is not a
+    /// finite number, or is negative, is taken as `0` (R5: AppKit is never handed one). Call it
+    /// from the page slot's prepaint with the radius the layout wants: it changes nothing when the
+    /// radius is the one already set.
+    pub fn set_corner_radius(&mut self, radius: f64) {
+        let radius = sane_radius(radius);
+        // Equal on purpose: the stored value is always an exact copy of the last argument.
+        if radius.to_bits() == self.corner_radius.to_bits() {
+            return;
+        }
+        self.corner_radius = radius;
+        for page in self.pages.borrow().values() {
+            round_corners(&page.container, radius);
+        }
+    }
+
+    /// The corner radius pages get now.
+    pub fn corner_radius(&self) -> f64 {
+        self.corner_radius
     }
 
     /// Hides `surface`'s page (it stays placed, and `place` shows it again).
@@ -357,6 +384,43 @@ fn clicked_page(pages: &Pages, window: &NSWindow, event: &NSEvent) -> Option<Sur
         .map(|(surface, _)| *surface)
 }
 
+/// `radius` as a corner radius AppKit may be handed: finite and not negative, else `0`.
+fn sane_radius(radius: f64) -> f64 {
+    if radius.is_finite() && radius > 0.0 {
+        radius
+    } else {
+        0.0
+    }
+}
+
+/// Rounds `container`'s layer: `radius` points, the continuous (squircle) curve Apple uses for
+/// its own windows, and a mask so the web view inside is cut at the corners. At `0` the mask is
+/// off (a square page needs none).
+///
+/// The container is layer-backed from here on. The layer's colours are not touched, so nothing
+/// here needs redoing when the appearance changes.
+fn round_corners(container: &NSView, radius: f64) {
+    container.setWantsLayer(true);
+    // SAFETY: `layer` is NSView's property getter (`- (CALayer *)layer`), called on a live NSView;
+    // it returns the backing layer (autoreleased, retained here) or nil.
+    let layer: Option<Retained<AnyObject>> = unsafe { msg_send![container, layer] };
+    let Some(layer) = layer else {
+        return;
+    };
+    // The AppKit string `kCACornerCurveContinuous` is "continuous" (macOS 10.15 and later).
+    let continuous = NSString::from_str("continuous");
+    let mask = radius > 0.0;
+    // SAFETY: the layer is a CALayer, whose setters have these prototypes:
+    // `- (void)setCornerRadius:(CGFloat)`, `- (void)setCornerCurve:(CACornerCurve)` (an NSString),
+    // `- (void)setMasksToBounds:(BOOL)`. `radius` is finite and not negative (`sane_radius`), the
+    // curve is a live NSString, and the calls are on the main thread, where GPUI drives AppKit.
+    unsafe {
+        let () = msg_send![&*layer, setCornerRadius: radius];
+        let () = msg_send![&*layer, setCornerCurve: &*continuous];
+        let () = msg_send![&*layer, setMasksToBounds: mask];
+    }
+}
+
 /// `page`'s view (if it is still alive) out of its container, and the container out of the window.
 fn take_out(page: &Page) {
     if let Some(view) = page.view.load() {
@@ -371,6 +435,21 @@ impl Drop for HostView {
         let pages = std::mem::take(&mut *self.pages.borrow_mut());
         for page in pages.values() {
             take_out(page);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// R5: a radius AppKit would be handed is finite and not negative.
+    #[test]
+    fn a_corner_radius_is_finite_and_not_negative() {
+        assert_eq!(sane_radius(10.0), 10.0);
+        assert_eq!(sane_radius(0.0), 0.0);
+        for odd in [-1.0, -0.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(sane_radius(odd).to_bits(), 0.0_f64.to_bits(), "{odd}");
         }
     }
 }

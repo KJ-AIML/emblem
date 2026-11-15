@@ -1,5 +1,6 @@
 //! WindowServer test: a real GPUI window with a page view placed by `HostView`, the container's
-//! key swallowing, the focus helpers, the page-click report, and an `Overlay` child window.
+//! rounded corners, the traffic lights' visibility, the container's key swallowing, the focus
+//! helpers, the page-click report, and an `Overlay` child window.
 //!
 //! AppKit must run on the main thread, and libtest runs `#[test]`s on worker threads, so this
 //! target has `harness = false` and its own `main`. It behaves like an `#[ignore = "needs
@@ -29,7 +30,7 @@ use objc2::runtime::{AnyObject, NSObject};
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
     NSApplication, NSEvent, NSEventModifierFlags, NSEventType, NSResponder, NSView, NSWindow,
-    NSWindowStyleMask,
+    NSWindowButton, NSWindowStyleMask,
 };
 use objc2_foundation::{NSPoint, NSProcessInfo, NSRect, NSSize, NSString};
 
@@ -288,6 +289,29 @@ fn click(mtm: MainThreadMarker, gpui_view: &NSView, window: &NSWindow, at: NSPoi
     }
 }
 
+/// What `container`'s backing layer says about its corners: (cornerRadius, cornerCurve,
+/// masksToBounds). `None` when the view has no layer.
+fn corners_of(container: &NSView) -> Option<(f64, String, bool)> {
+    // SAFETY: `layer` is NSView's property getter, called on a live NSView; it returns the
+    // backing layer (autoreleased, retained here) or nil.
+    let layer: Option<Retained<AnyObject>> = unsafe { msg_send![container, layer] };
+    let layer = layer?;
+    // SAFETY: the layer is a CALayer: `cornerRadius` answers a CGFloat, `cornerCurve` an NSString
+    // (or nil), `masksToBounds` a BOOL.
+    let (radius, curve, masks): (f64, Option<Retained<NSString>>, bool) = unsafe {
+        (
+            msg_send![&*layer, cornerRadius],
+            msg_send![&*layer, cornerCurve],
+            msg_send![&*layer, masksToBounds],
+        )
+    };
+    Some((
+        radius,
+        curve.map(|c| c.to_string()).unwrap_or_default(),
+        masks,
+    ))
+}
+
 fn class_name(object: &AnyObject) -> String {
     object.class().name().to_string_lossy().into_owned()
 }
@@ -349,6 +373,10 @@ async fn run(handle: WindowHandle<Root>, host: Host, cx: &mut AsyncApp) -> Repor
 
     // ---- place: the slot's canvas places the probe on every frame ----
     let probe = KeyProbe::new_view(mtm);
+    // The radius is set before the first `place`: a container made later gets it.
+    if let Some(h) = host.borrow_mut().as_mut() {
+        h.set_corner_radius(10.0);
+    }
     let set_page = |page: Option<Retained<NSView>>, cx: &mut AsyncApp| {
         handle
             .update(cx, |root, _, cx| {
@@ -389,6 +417,104 @@ async fn run(handle: WindowHandle<Root>, host: Host, cx: &mut AsyncApp) -> Repor
         }
         None => r.check("place", false, "no container for the surface".into()),
     }
+
+    // ---- corner radius (P3c): the page is a rounded card ----
+    if let Some(container) = &container {
+        let corners = corners_of(container);
+        r.check(
+            "set_corner_radius: a container placed later has the radius, the continuous curve and a mask",
+            corners
+                .as_ref()
+                .is_some_and(|(radius, curve, masks)| *radius == 10.0 && curve == "continuous" && *masks),
+            format!("{corners:?}"),
+        );
+        let change = |radius: f64| {
+            if let Some(h) = host.borrow_mut().as_mut() {
+                h.set_corner_radius(radius);
+            }
+            corners_of(container)
+        };
+        let square = change(0.0);
+        r.check(
+            "set_corner_radius(0): the placed container is square, with no mask",
+            square
+                .as_ref()
+                .is_some_and(|(radius, _, masks)| *radius == 0.0 && !*masks),
+            format!("{square:?}"),
+        );
+        let again = change(7.5);
+        r.check(
+            "set_corner_radius: a container that is already placed follows a change",
+            again
+                .as_ref()
+                .is_some_and(|(radius, _, masks)| *radius == 7.5 && *masks),
+            format!("{again:?}"),
+        );
+        let odd = [f64::NAN, -3.0, f64::INFINITY].map(|bad| (bad, change(10.0), change(bad)));
+        r.check(
+            "set_corner_radius: NaN, a negative and infinity are taken as 0 (R5)",
+            odd.iter().all(|(_, _, got)| {
+                got.as_ref()
+                    .is_some_and(|(radius, _, masks)| *radius == 0.0 && !*masks)
+            }),
+            format!("{odd:?}"),
+        );
+        // Back to the card's radius for the rest of the run.
+        let kept = change(10.0);
+        r.check(
+            "set_corner_radius: the radius the host keeps is the one it was given last",
+            host.borrow()
+                .as_ref()
+                .is_some_and(|h| h.corner_radius() == 10.0)
+                && kept.is_some_and(|(radius, _, _)| radius == 10.0),
+            String::new(),
+        );
+    }
+
+    // ---- traffic lights and full screen (P3c): the window the test opened is titled ----
+    let button_hidden = |which: NSWindowButton| {
+        ns_window
+            .standardWindowButton(which)
+            .map(|button| button.isHidden())
+    };
+    let all_buttons = |hidden: bool| {
+        [
+            NSWindowButton::CloseButton,
+            NSWindowButton::MiniaturizeButton,
+            NSWindowButton::ZoomButton,
+        ]
+        .into_iter()
+        .all(|which| button_hidden(which) == Some(hidden))
+    };
+    let shown_first = all_buttons(false);
+    let hid = handle
+        .update(cx, |_, window, _| {
+            emblem_sys_mac::set_traffic_lights_hidden(window, true)
+        })
+        .is_ok_and(|result| result.is_ok());
+    let hidden = all_buttons(true);
+    let showed = handle
+        .update(cx, |_, window, _| {
+            emblem_sys_mac::set_traffic_lights_hidden(window, false)
+        })
+        .is_ok_and(|result| result.is_ok());
+    let shown_again = all_buttons(false);
+    r.check(
+        "set_traffic_lights_hidden: close, minimise and zoom hide, and show again",
+        shown_first && hid && hidden && showed && shown_again,
+        format!("before {shown_first}, hidden {hidden}, after {shown_again}"),
+    );
+    let full = handle
+        .update(cx, |_, window, _| emblem_sys_mac::is_full_screen(window))
+        .ok();
+    r.check(
+        "is_full_screen: an ordinary window is not in full screen",
+        full == Some(false)
+            && !ns_window
+                .styleMask()
+                .contains(NSWindowStyleMask::FullScreen),
+        format!("{full:?}"),
+    );
 
     // Resize the window: the next frame re-places the container.
     let frame = ns_window.frame();

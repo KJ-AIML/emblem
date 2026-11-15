@@ -13,6 +13,7 @@
 //! - `dialog_banner`: the selected tab's waiting dialog (a page's `alert`, a sign-in, a
 //!   certificate warning, "open this app?"), over the top of the page slot; `text_input` its
 //!   fields;
+//! - `layout`: where the sidebar, the page's card and the traffic-light room go (pure);
 //! - `window`: the root view; the tab row, the field and the page slot, the focus moves;
 //! - `tab_row`: the tabs, at the top or on the left (`settings.tabs_position`);
 //! - `field`: the address field, a single-line text input; `field_text` its text and caret maths;
@@ -63,6 +64,7 @@ pub mod dialog_banner;
 pub mod field;
 pub mod field_text;
 pub mod find_bar;
+pub mod layout;
 pub mod notice;
 pub mod page_slot;
 pub mod pages;

@@ -11,6 +11,18 @@
 //! - an internal page (`emblem://…`) is a GPUI view in the slot: "to the page" is GPUI focus on
 //!   the slot and `HostView::focus_gpui`, never a web view.
 //!
+//! **The window's parts (P3c).** The titlebar is transparent: the traffic lights float over the
+//! window's top-left, and GPUI draws everything else. `layout::plan` (pure) decides where the
+//! sidebar, the page's card and the lights' room go from the window's size, the tab position, the
+//! fold and full screen. With the tabs on the left the sidebar is the tab column, under a traffic
+//! row that moves the window; the toolbar and the other bars stay in the right-hand column above
+//! the card; the card is the page slot on the frame colour, with a one-point edge ring and rounded
+//! corners (`CARD_RADIUS`). With the tabs across the top nothing is framed: the strip keeps room
+//! for the lights and moves the window by its empty parts (`drag_area`). GPUI cannot clip
+//! children to rounded corners at the pinned revision, so the slot's own ground is rounded and a
+//! web view is clipped by its container's layer (`HostView::set_corner_radius`, see
+//! `NATIVE_PAGE_RADIUS_ON`).
+//!
 //! **Suggestions.** Each edit runs `field.suggest` (a query, from the window); the lines go to the
 //! `Suggestions` overlay, which a canvas under the field places right below it on every frame
 //! while it has lines (so it follows a resize). Up and Down choose a line, Enter or a click picks
@@ -24,9 +36,10 @@ use emblem_domain::Life;
 use emblem_primitives::SurfaceId;
 use emblem_sys_mac::{HostView, Overlay, trampoline};
 use gpui::{
-    App, AppContext as _, AsyncApp, AsyncWindowContext, Bounds, Context, Entity, FocusHandle,
-    MouseButton, Pixels, Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions,
-    canvas, div, point, prelude::*, px, size,
+    App, AppContext as _, AsyncApp, AsyncWindowContext, BorderStyle, Bounds, Context, Div, Entity,
+    FocusHandle, Global, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Rgba, Subscription,
+    TitlebarOptions, Window, WindowBounds, WindowControlArea, WindowOptions, canvas, div, point,
+    prelude::*, px, quad, size, transparent_black,
 };
 use serde_json::json;
 
@@ -36,14 +49,15 @@ use crate::ui::bookmarks_bar::{self, BookmarksBar};
 use crate::ui::dialog_banner::{BannerEvent, DialogBanner};
 use crate::ui::field::{Field, FieldEvent};
 use crate::ui::find_bar::{FindBar, FindEvent};
+use crate::ui::layout::{self, TRAFFIC_ROW_H};
 use crate::ui::notice;
-use crate::ui::page_slot::{SharedHost, page_slot, prune_pages};
+use crate::ui::page_slot::{Radii, SharedHost, page_slot, prune_pages};
 use crate::ui::pages::bookmarks::BookmarksPage;
 use crate::ui::pages::history::HistoryPage;
 use crate::ui::pages::settings::SettingsPage;
 use crate::ui::pages::slot_page;
 use crate::ui::suggestions::{self, Line, Suggestions};
-use crate::ui::tab_row::{IconImages, tab_row};
+use crate::ui::tab_row::{IconImages, TOP_HEIGHT, tab_row};
 use crate::ui::theme::Theme;
 use crate::wiring::log;
 
@@ -79,6 +93,134 @@ fn f32_of(n: u32) -> f32 {
 /// A resize and a self-scrolling page draw correctly with 2 (`footprint --smoke`).
 pub const DRAWABLES: usize = 2;
 
+/// Whether a web page is clipped to the card's rounded corners (`HostView::set_corner_radius`).
+/// This is the one switch of the plan's fallback (P3c Task 1 step 9): if the controller's
+/// measurements show that the layer mask costs idle CPU or footprint beyond the budget, set it to
+/// `false` and rebuild. The web page is then square inside the frame (the gap and the card's edge
+/// stay), and what GPUI draws (the slot's ground, an internal page) keeps its rounded corners.
+/// Nothing else changes. Not measured by this change.
+pub const NATIVE_PAGE_RADIUS_ON: bool = true;
+
+/// The width of the ring around the card, in points.
+const CARD_EDGE_W: f32 = 1.;
+
+/// The ring's width for a card of `card_radius`: none where the page is not a card.
+fn edge_width(card_radius: f32) -> f32 {
+    if card_radius > 0. { CARD_EDGE_W } else { 0. }
+}
+
+/// The corner radii of what is inside the card's ring, so the ring and the page are concentric.
+/// `native_on` is [`NATIVE_PAGE_RADIUS_ON`]; off, the web page stays square.
+fn page_radii(card_radius: f32, native_on: bool) -> Radii {
+    let inner = (card_radius - edge_width(card_radius)).max(0.);
+    Radii {
+        gpui: inner,
+        native: if native_on { inner } else { 0. },
+    }
+}
+
+/// Painted last inside the card, over the page: the card's corners and its edge. GPUI clips a
+/// child to a rectangle, never to rounded corners, so an internal page's own square ground would
+/// show at the four corners. A quad with a border wider than the corner reaches draws exactly the
+/// part outside a rounded rectangle of the card's size (its inner edge has the card's `radius`):
+/// in the frame colour, over the corners. The edge ring goes on top of that. Both are inside the
+/// card's box, outside the one-point padding the page sits in, so a web view (a native view that
+/// covers GPUI) leaves them visible; they are painted from the theme on every frame, so an
+/// appearance change needs nothing else.
+fn card_overlay(radius: f32, frame: Rgba, edge: Rgba) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            let reach = px(radius + 2.);
+            let around = Bounds::new(
+                point(bounds.origin.x - reach, bounds.origin.y - reach),
+                size(
+                    bounds.size.width + reach + reach,
+                    bounds.size.height + reach + reach,
+                ),
+            );
+            window.paint_quad(quad(
+                around,
+                px(radius) + reach,
+                transparent_black(),
+                reach,
+                frame,
+                BorderStyle::Solid,
+            ));
+            window.paint_quad(quad(
+                bounds,
+                px(radius),
+                transparent_black(),
+                px(CARD_EDGE_W),
+                edge,
+                BorderStyle::Solid,
+            ));
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
+/// Set by a press on a drag area until the pointer moves with the button held (the move starts)
+/// or the button goes up. A GPUI global, not a field: the areas are rebuilt on every frame.
+struct DragArmed(bool);
+
+impl Global for DragArmed {}
+
+fn arm_drag(cx: &mut App, on: bool) {
+    cx.set_global(DragArmed(on));
+}
+
+/// The window moves when the pointer moves with the left button held after a press on a drag
+/// area: a stale arm (the button went up elsewhere) cannot make a plain hover drag the window.
+fn drag_should_start(armed: bool, pressed: Option<MouseButton>) -> bool {
+    armed && pressed == Some(MouseButton::Left)
+}
+
+/// An empty part of the window's titlebar: dragged, it moves the window; a double click zooms it
+/// (as AppKit's own titlebar does). The window asks GPUI to leave the titlebar to the app
+/// (`app_owns_titlebar_drag`), so every part that must move the window is one of these: the
+/// traffic row of the sidebar, and the empty parts of the strip across the top.
+///
+/// The move starts on the first pointer move with the button held, not on the press, so a plain
+/// click or a double click is still a click (the way Zed's own title bar does it).
+pub fn drag_area() -> Div {
+    div()
+        .window_control_area(WindowControlArea::Drag)
+        .on_mouse_down(
+            MouseButton::Left,
+            |event: &MouseDownEvent, window: &mut Window, cx: &mut App| {
+                trampoline::guard(|| {
+                    if event.click_count >= 2 {
+                        arm_drag(cx, false);
+                        window.titlebar_double_click();
+                    } else {
+                        arm_drag(cx, true);
+                    }
+                });
+            },
+        )
+        .on_mouse_move(
+            |event: &MouseMoveEvent, window: &mut Window, cx: &mut App| {
+                trampoline::guard(|| {
+                    let armed = cx.try_global::<DragArmed>().is_some_and(|a| a.0);
+                    if drag_should_start(armed, event.pressed_button) {
+                        arm_drag(cx, false);
+                        window.start_window_move();
+                    }
+                });
+            },
+        )
+        .on_mouse_up(MouseButton::Left, |_, _, cx: &mut App| {
+            trampoline::guard(|| arm_drag(cx, false));
+        })
+        .on_mouse_down_out(|_, _, cx: &mut App| {
+            trampoline::guard(|| arm_drag(cx, false));
+        })
+}
+
 pub struct WindowView {
     browser: Entity<Browser>,
     field: Entity<Field>,
@@ -112,10 +254,16 @@ pub fn open(browser: Entity<Browser>, cx: &mut App) -> Result<(), String> {
     let bounds = Bounds::centered(None, size(px(1200.), px(800.)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
+        // A transparent titlebar: the page and the sidebar reach the window's top edge and the
+        // traffic lights float over them, 14 pt in and 13 pt down (P3c).
         titlebar: Some(TitlebarOptions {
             title: Some("Emblem".into()),
-            ..TitlebarOptions::default()
+            appears_transparent: true,
+            traffic_light_position: Some(point(px(14.), px(13.))),
         }),
+        // The titlebar is ours: AppKit neither drags the window from it nor holds back a click
+        // in it while it waits for a double click (macOS 27). `drag_area`s move the window.
+        app_owns_titlebar_drag: true,
         ..WindowOptions::default()
     };
     let (built_host, built_overlay) = (host.clone(), overlay.clone());
@@ -573,7 +721,7 @@ impl Render for WindowView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::for_appearance(window.appearance());
         let state = self.browser.read(cx).state();
-        let vertical = state.settings.tabs_position == TabsPosition::Left;
+        let left = state.settings.tabs_position == TabsPosition::Left;
         let loading = state.strip.selected_tab().is_some_and(|t| t.loading);
         let tabs = tab_row(
             state,
@@ -582,6 +730,21 @@ impl Render for WindowView {
             cx.weak_entity(),
             &mut self.icons,
         );
+
+        // Where the parts go: the sidebar, the card, the lights' room (`layout`). A full screen
+        // change resizes the window, so the next frame is planned again. The fold arrives with
+        // the sidebar's own state (P3c Task 3): until then the sidebar is never folded.
+        let full_screen = emblem_sys_mac::is_full_screen(window);
+        let viewport = window.viewport_size();
+        let window_size = (f32::from(viewport.width), f32::from(viewport.height));
+        let plan = layout::plan(layout::Input {
+            window: window_size,
+            left,
+            folded: false,
+            full_screen,
+            sidebar_w: layout::SIDEBAR_W,
+        });
+        let radii = page_radii(plan.radius, NATIVE_PAGE_RADIUS_ON);
 
         let field_focused = self.field.read(cx).focus_handle().is_focused(window);
         let rows = if field_focused { self.lines.len() } else { 0 };
@@ -603,6 +766,10 @@ impl Render for WindowView {
                 .left_0()
                 .size_full(),
             );
+        // The tab column is the sidebar and the toolbar sits above the card, so with the tabs on
+        // the left both are on the frame. The lights are not hidden yet while the sidebar is away
+        // (a narrow window folds it for the frame), so the toolbar then leaves them their room.
+        let toolbar_room = left && plan.sidebar.is_none() && !full_screen;
         let toolbar = div()
             .flex()
             .flex_none()
@@ -610,9 +777,21 @@ impl Render for WindowView {
             .gap(px(4.))
             .h(px(40.))
             .px(px(8.))
-            .bg(theme.chrome)
+            .bg(if left { theme.frame } else { theme.chrome })
             .border_b_1()
-            .border_color(if loading { theme.accent } else { theme.rule })
+            .border_color(match (loading, left) {
+                (true, _) => theme.accent,
+                (false, true) => theme.frame,
+                (false, false) => theme.rule,
+            })
+            .when(toolbar_room, |d| {
+                d.child(
+                    drag_area()
+                        .flex_none()
+                        .w(px(layout::TRAFFIC_ROOM_W))
+                        .h_full(),
+                )
+            })
             .child(self.nav_button("\u{2039}", "tab.back", theme))
             .child(self.nav_button("\u{203a}", "tab.forward", theme))
             .child(self.nav_button("\u{21bb}", "tab.reload", theme))
@@ -630,6 +809,7 @@ impl Render for WindowView {
             &self.host,
             &self.slot_focus,
             theme.page,
+            radii,
             slot_page(
                 state,
                 theme,
@@ -643,14 +823,46 @@ impl Render for WindowView {
         let root = div()
             .size_full()
             .flex()
-            .bg(theme.chrome)
+            .bg(if left { theme.frame } else { theme.chrome })
             .text_color(theme.ink);
-        if vertical {
-            root.flex_row().child(tabs).child(
+        if left {
+            // The card: the page slot inside one point of padding for the edge ring, with the
+            // frame around it as the plan leaves it (none on the sidebar side, none at all in full
+            // screen). Where the page is not a card (full screen) there is no padding and no
+            // overlay.
+            let gaps = plan.gaps(window_size);
+            let is_card = edge_width(plan.radius) > 0.;
+            let card = div()
+                .relative()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.))
+                .p(px(edge_width(plan.radius)))
+                .overflow_hidden()
+                .child(page)
+                .when(is_card, |d| {
+                    d.child(card_overlay(plan.radius, theme.frame, theme.card_edge))
+                });
+            // The sidebar fills its rect: the traffic row (the lights float over it, and it moves
+            // the window), then the tab column.
+            let sidebar = plan.sidebar.map(|rect| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_none()
+                    .w(px(rect.w))
+                    .h_full()
+                    .bg(theme.frame)
+                    .child(drag_area().flex_none().w_full().h(px(TRAFFIC_ROW_H)))
+                    .child(tabs)
+            });
+            root.flex_row().children(sidebar).child(
                 div()
                     .flex()
                     .flex_col()
                     .flex_1()
+                    .min_w(px(0.))
                     .h_full()
                     .child(toolbar)
                     .children(notice)
@@ -658,11 +870,35 @@ impl Render for WindowView {
                     .children(blocked)
                     .child(banner)
                     .child(self.find.clone())
-                    .child(page),
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_h(px(0.))
+                            .pl(px(gaps.left))
+                            .pt(px(gaps.top))
+                            .pr(px(gaps.right))
+                            .pb(px(gaps.bottom))
+                            .child(card),
+                    ),
             )
         } else {
+            // The strip across the top: the lights' room first, then the row, which moves the
+            // window by its empty parts.
+            let room = plan
+                .traffic_room
+                .map(|r| drag_area().flex_none().w(px(r.w)).h(px(TOP_HEIGHT)));
             root.flex_col()
-                .child(div().border_b_1().border_color(theme.rule).child(tabs))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .border_b_1()
+                        .border_color(theme.rule)
+                        .children(room)
+                        .child(tabs),
+                )
                 .child(toolbar)
                 .children(notice)
                 .children(bookmarks_bar)
@@ -671,5 +907,66 @@ impl Render for WindowView {
                 .child(self.find.clone())
                 .child(page)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A page with square corners (the tabs across the top; full screen).
+    const SQUARE: Radii = Radii {
+        gpui: 0.,
+        native: 0.,
+    };
+
+    /// The ring around the card is part of the card: what is inside it is one point rounder-in.
+    #[test]
+    fn the_page_is_one_edge_smaller_than_the_card() {
+        let r = page_radii(10., true);
+        assert_eq!(
+            r,
+            Radii {
+                gpui: 9.,
+                native: 9.
+            }
+        );
+        assert_eq!(edge_width(10.), 1.);
+    }
+
+    /// Full screen, and the tabs across the top: no card, no ring, no rounding.
+    #[test]
+    fn no_card_no_rounding() {
+        assert_eq!(page_radii(0., true), SQUARE);
+        assert_eq!(page_radii(0., false), SQUARE);
+        assert_eq!(edge_width(0.), 0.);
+        // A card too small for its ring does not go negative.
+        assert_eq!(page_radii(0.5, true), SQUARE);
+    }
+
+    /// The plan's fallback is one switch: the native page square, the GPUI drawn parts rounded.
+    #[test]
+    fn rounding_the_native_page_is_one_switch() {
+        let off = page_radii(10., false);
+        assert_eq!(
+            off,
+            Radii {
+                gpui: 9.,
+                native: 0.
+            }
+        );
+        assert_ne!(off, page_radii(10., true));
+        // The shipped value of the switch is the card.
+        assert_eq!(page_radii(10., NATIVE_PAGE_RADIUS_ON).native, 9.);
+    }
+
+    /// The window moves only when the pointer moves with the left button held, after a press on a
+    /// drag area (a stale arm cannot make a hover drag the window).
+    #[test]
+    fn a_drag_needs_a_press_here_and_the_button_still_down() {
+        assert!(drag_should_start(true, Some(MouseButton::Left)));
+        assert!(!drag_should_start(false, Some(MouseButton::Left)));
+        assert!(!drag_should_start(true, None));
+        assert!(!drag_should_start(true, Some(MouseButton::Right)));
     }
 }

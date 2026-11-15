@@ -15,6 +15,11 @@
 //! - if a page that had the keyboard was hidden or removed, the keyboard goes to the selected
 //!   page (or to GPUI when there is none).
 //!
+//! **Corners.** The page can be a rounded card (P3c). `Radii::gpui` rounds the slot's own
+//! background (so an internal page's ground has round corners) and `Radii::native` is the radius
+//! `HostView` clips every web view to; `place_pages` sets it before placing anything, from the same
+//! prepaint, so a web view never shows square for a frame.
+//!
 //! **Internal pages.** When the selected tab is an internal page (`Life::Internal`,
 //! `emblem://…`), the slot draws its GPUI view (`pages::selected_page`) and hosts no web view:
 //! the tab has no surface, so the reconcile above hides every page view, and a web view that had
@@ -27,12 +32,23 @@ use std::rc::Rc;
 use emblem_domain::Strip;
 use emblem_primitives::SurfaceId;
 use emblem_sys_mac::{HostView, trampoline};
-use gpui::{App, Bounds, Entity, FocusHandle, Pixels, Rgba, canvas, div, prelude::*};
+use gpui::{App, Bounds, Entity, FocusHandle, Pixels, Rgba, canvas, div, prelude::*, px};
 
 use crate::app::Browser;
 
 /// The window's `HostView`, shared by the window and the slot's canvas.
 pub type SharedHost = Rc<RefCell<Option<HostView>>>;
+
+/// The corner radii of the page, in points. They are two numbers because the two halves of the
+/// page are rounded by different hands: GPUI draws the slot's ground and the internal pages, and
+/// AppKit clips a web view (`HostView::set_corner_radius`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Radii {
+    /// The slot's own background.
+    pub gpui: f32,
+    /// What a web view is clipped to.
+    pub native: f32,
+}
 
 /// The slot element. `page` is the internal page to draw (`pages::slot_page`), `None` when
 /// the selected tab is a web page (or there is none).
@@ -41,6 +57,7 @@ pub fn page_slot(
     host: &SharedHost,
     focus: &FocusHandle,
     background: Rgba,
+    radii: Radii,
     page: Option<gpui::AnyElement>,
 ) -> impl IntoElement {
     let browser = browser.clone();
@@ -51,12 +68,13 @@ pub fn page_slot(
         .relative()
         .flex_1()
         .size_full()
+        .rounded(px(radii.gpui))
         .bg(background)
         .child(
             // It only measures the slot and reconciles the web views; it draws nothing.
             canvas(
                 move |bounds, _, cx| {
-                    trampoline::guard(|| place_pages(&browser, &host, bounds, cx));
+                    trampoline::guard(|| place_pages(&browser, &host, bounds, radii.native, cx));
                 },
                 |_, (), _, _| {},
             )
@@ -140,13 +158,22 @@ pub fn prune_pages(browser: &Entity<Browser>, host: &SharedHost, cx: &App) {
 }
 
 /// See the module docs.
-fn place_pages(browser: &Entity<Browser>, host: &SharedHost, bounds: Bounds<Pixels>, cx: &App) {
+fn place_pages(
+    browser: &Entity<Browser>,
+    host: &SharedHost,
+    bounds: Bounds<Pixels>,
+    native_radius: f32,
+    cx: &App,
+) {
     let Ok(mut host) = host.try_borrow_mut() else {
         return;
     };
     let Some(host) = host.as_mut() else {
         return;
     };
+    // Before any `place`: a container made now has the radius from its first frame, and a changed
+    // radius (full screen, a fold) reaches the pages already placed. No change, no work.
+    host.set_corner_radius(f64::from(native_radius));
     let b = browser.read(cx);
     let strip = &b.state().strip;
     let selected = strip.selected_tab().and_then(|t| t.surface);
