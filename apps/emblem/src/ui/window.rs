@@ -134,10 +134,22 @@ pub const PEEK_OVERLAY_ON: bool = true;
 /// How often the pointer is asked for while a dwell or a grace runs, in milliseconds.
 const PEEK_POLL_MS: u64 = 50;
 
+/// The strip lies in the frame's gap beside the card, which is `CARD_GAP` wide: a page is a native
+/// view and covers anything GPUI draws over it, so the strip must fit in the gap.
+const _: () = assert!(PEEK_EDGE <= layout::CARD_GAP);
+
 /// Whether the left edge is a strip to click: the fallback of the peek (no overlay, or one that
-/// could not be opened), in Left mode, with the sidebar away from the layout.
-fn edge_strip(overlay_on: bool, overlay_failed: bool, left: bool, sidebar_in_layout: bool) -> bool {
-    left && !sidebar_in_layout && (!overlay_on || overlay_failed)
+/// could not be opened), in Left mode, with the sidebar away from the layout. Not in full screen:
+/// the card has no gap there (the page reaches the edge and its native view would cover the strip),
+/// so a folded sidebar comes back with ⌘S only. A documented limit of the fallback.
+fn edge_strip(
+    overlay_on: bool,
+    overlay_failed: bool,
+    left: bool,
+    sidebar_in_layout: bool,
+    full_screen: bool,
+) -> bool {
+    left && !sidebar_in_layout && !full_screen && (!overlay_on || overlay_failed)
 }
 
 /// Whether the peek is wanted: the overlay is on and works, the tabs are on the left and the
@@ -1614,7 +1626,8 @@ impl Render for WindowView {
                         PEEK_OVERLAY_ON,
                         self.peek_failed,
                         left,
-                        plan.sidebar.is_some(),
+                        field_shown,
+                        full_screen,
                     )
                     .then(|| {
                         // The fallback of the peek: a strip at the left edge, inside the frame's gap (the
@@ -1899,26 +1912,30 @@ mod tests {
     fn the_peek_is_the_overlay_or_the_strip_never_both() {
         // Overlay on and working: wanted while the sidebar is away in Left mode; no strip.
         assert!(peek_wanted(true, false, true, false));
-        assert!(!edge_strip(true, false, true, false));
+        assert!(!edge_strip(true, false, true, false, false));
         // The sidebar in the layout, or the tabs on top: neither.
         for (left, in_layout) in [(true, true), (false, false), (false, true)] {
             assert!(!peek_wanted(true, false, left, in_layout));
-            assert!(!edge_strip(true, false, left, in_layout));
-            assert!(!edge_strip(false, false, left, in_layout) || (left && !in_layout));
+            assert!(!edge_strip(true, false, left, in_layout, false));
+            assert!(!edge_strip(false, false, left, in_layout, false) || (left && !in_layout));
         }
         // Switched off: no overlay at all, a strip while the sidebar is away.
         assert!(!peek_wanted(false, false, true, false));
-        assert!(edge_strip(false, false, true, false));
+        assert!(edge_strip(false, false, true, false, false));
+        // Full screen has no gap beside the card: no strip (⌘S only), a documented limit.
+        assert!(!edge_strip(false, false, true, false, true));
         // An overlay that could not be opened falls back to the strip, at run time.
         assert!(!peek_wanted(true, true, true, false));
-        assert!(edge_strip(true, true, true, false));
+        assert!(edge_strip(true, true, true, false, false));
         // Never both, for any input.
         for bits in 0..16_u8 {
             let (a, b, c, d) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0, bits & 8 != 0);
-            assert!(
-                !(peek_wanted(a, b, c, d) && edge_strip(a, b, c, d)),
-                "{bits}"
-            );
+            for full_screen in [false, true] {
+                assert!(
+                    !(peek_wanted(a, b, c, d) && edge_strip(a, b, c, d, full_screen)),
+                    "{bits}"
+                );
+            }
         }
     }
 
