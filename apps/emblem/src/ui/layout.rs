@@ -23,8 +23,7 @@
 //! - **The lights are visible exactly when `traffic_room` is `Some`:** not in full screen, and not
 //!   while folded by the person. The integration hides them (`set_traffic_lights_hidden`) when it
 //!   is `None` and `folded` (never because the sidebar is `None` alone, and never on `squeezed`),
-//!   and calls it again whenever the plan says "hidden" (AppKit may show them again after a
-//!   full-screen round trip). With a sidebar the room is the first row of the sidebar
+//!   and calls it again after a resize or a full-screen change (AppKit may show them again). With a sidebar the room is the first row of the sidebar
 //!   (`traffic_room`'s height, so none in full screen: an open sidebar there has no empty band);
 //!   without one, the first `TRAFFIC_ROOM_W` points of the toolbar (Left) or of the strip (Top).
 //! - **Top** (`!left`): no sidebar and no card; the page is not framed, so `radius` is 0. The strip

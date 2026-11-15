@@ -13,14 +13,15 @@
 //!   transparent titlebar, which still has a title-bar strip and traffic lights);
 //! - `becomesKeyOnlyIfNeeded`: a click in the overlay does not take key status from the main
 //!   window (GPUIView never asks for it), so the main window keeps the keyboard. An overlay that
-//!   needs typing is not supported yet;
+//!   needs typing asks for it with [`Overlay::make_key`] and gives it back with
+//!   [`Overlay::give_key_back`];
 //! - `hidesOnDeactivate = NO` (NSPanel's default hides it when the app deactivates), and the
 //!   window level of the main window instead of GPUI's `NSPopUpWindowLevel`, so the overlay does
 //!   not float over other apps' windows.
 //!
 //! **Redraw on show.** GPUI draws a window only while AppKit reports it visible (occlusion state),
 //! and paces a window that is not key at its inactive frame rate. The overlay is opened hidden
-//! and is never key, so a `show_at` that resized it often left the old (1×1 pt) frame on screen:
+//! and is not key unless it asked for the keyboard, so a `show_at` that resized it often left the old (1×1 pt) frame on screen:
 //! in a pixel probe, 5 of 20 runs showed an empty overlay although AppKit reported it visible.
 //! Two settings fix that, measured together (0 empty in 54 visible runs): the overlay window has
 //! no inactive frame limit (`inactive_frame_interval: None`), and it redraws (`refresh`) each time

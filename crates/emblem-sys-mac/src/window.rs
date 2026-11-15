@@ -69,8 +69,9 @@ fn on_main_thread() -> Result<MainThreadMarker, SysError> {
 /// (a panel has no zoom button) is not an error.
 ///
 /// **It sets the state on every call, changed or not.** AppKit may show the buttons again by
-/// itself (it rebuilds the titlebar when a window leaves full screen), so the caller applies the
-/// state it wants on every frame that needs it (a few messages), not only when it changes.
+/// itself (it rebuilds the titlebar when a window leaves full screen), so a caller that wants them
+/// hidden calls again after anything that can bring them back (a resize, a full-screen change), as
+/// the app does, and need not call on every frame.
 ///
 /// `Err(NotMainThread)` off the main thread; a panic in the AppKit calls is caught (R5) and is an
 /// `Err(Window)`.

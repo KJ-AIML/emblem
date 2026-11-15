@@ -219,10 +219,10 @@ pub fn tab_row(
             })
             .child("+")
     };
-    // A filler after the "+" that takes only what the tabs cannot: their grow factors are 1, so a
-    // filler this weak gets the space only once every tab is at its widest.
-    let mut filler = drag_area().h_full().min_w(px(0.));
-    filler.style().flex_grow = Some(FILLER_GROW);
+    // A filler after the "+" that takes only what the tabs cannot: a tab grows by `TAB_GROW`
+    // (1000), the filler by `FILLER_GROW` (1), so the filler gets the space only once every tab is
+    // at its widest.
+    let filler = grow_filler(drag_area().h_full().min_w(px(0.)));
     div()
         .id("tab-row")
         .flex()
@@ -327,6 +327,18 @@ pub(super) fn tints(look: Look, theme: Theme) -> Tints {
 pub const TAB_GROW: f32 = 1000.;
 pub const FILLER_GROW: f32 = 1.;
 // The filler alone must be able to take all that is left, and the tabs must still come first.
+/// A tab of the top strip grows by `TAB_GROW` (the wiring the strip's numbers are tested through).
+fn grow_top_tab<E: Styled>(mut tab: E) -> E {
+    tab.style().flex_grow = Some(TAB_GROW);
+    tab
+}
+
+/// The drag filler after the "+" grows by `FILLER_GROW`.
+fn grow_filler<E: Styled>(mut filler: E) -> E {
+    filler.style().flex_grow = Some(FILLER_GROW);
+    filler
+}
+
 const _: () = assert!(FILLER_GROW >= 1. && TAB_GROW >= 1000. * FILLER_GROW);
 /// A top-strip tab's narrowest and widest.
 const TAB_MIN_W: f32 = 60.;
@@ -548,9 +560,7 @@ pub(super) fn tab(
     base.px(px(if look == Look::Side { 8. } else { 6. }))
         .when(side, |d| d.w_full())
         .when(!side, |d| {
-            let mut d = d.flex_1().min_w(px(TAB_MIN_W)).max_w(px(TAB_MAX_W));
-            d.style().flex_grow = Some(TAB_GROW);
-            d
+            grow_top_tab(d.flex_1().min_w(px(TAB_MIN_W)).max_w(px(TAB_MAX_W)))
         })
         .child(tile)
         .child(text)
@@ -703,6 +713,16 @@ mod tests {
         images.prune(&state);
         assert!(images.images.is_empty());
         assert!(images.of(&state, &one).is_none());
+    }
+
+    /// L7c: the strip's tabs and its filler are given the numbers the WindowServer layout check
+    /// proves (a literal 1 in either place would give the filler the tabs' share again).
+    #[test]
+    fn the_strips_tabs_and_filler_are_wired_to_their_grow_numbers() {
+        let mut tab = grow_top_tab(div());
+        assert_eq!(tab.style().flex_grow, Some(TAB_GROW));
+        let mut filler = grow_filler(div());
+        assert_eq!(filler.style().flex_grow, Some(FILLER_GROW));
     }
 
     /// L4: the mark of a private tab is what `tab()` draws, so it is tested where it is decided.

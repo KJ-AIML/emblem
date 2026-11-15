@@ -14,8 +14,10 @@
 //!   certificate warning, "open this app?"), over the top of the page slot; `text_input` its
 //!   fields;
 //! - `layout`: where the sidebar, the page's card and the traffic-light room go (pure);
-//! - `window`: the root view; the tab row, the field and the page slot, the focus moves;
-//! - `tab_row`: the tabs, at the top or on the left (`settings.tabs_position`);
+//! - `window`: the root view; the sidebar or the strip, the fold, the peek, the width handle, the page
+//!   slot, the focus moves;
+//! - `tab_row`: the strip of tabs across the top (`settings.tabs_position`), and the tab itself,
+//!   which the sidebar draws too;
 //! - `sidebar`: the sidebar, which the tabs, the field and the navigation go in; its pure part says
 //!   which tabs are tiles and which rows;
 //! - `peek`: the state machine of a folded sidebar that comes out at the window's left edge;
