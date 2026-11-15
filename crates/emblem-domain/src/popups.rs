@@ -68,7 +68,10 @@ pub const MAX_KEPT_URL_BYTES: usize = 2_048;
 /// kept whole up to `MAX_KEPT_URL_BYTES` and as its origin past that: the page names it, and 20
 /// entries of a tab (each as long as the page likes) are held in memory.
 pub fn push_blocked(list: &mut Vec<BlockedPopup>, mut popup: BlockedPopup) {
-    popup.url = popup.url.map(|url| url.or_origin_over(MAX_KEPT_URL_BYTES));
+    // An address whose origin is over the limit too (a 20 MiB host) leaves no address at all.
+    popup.url = popup
+        .url
+        .and_then(|url| url.or_origin_over(MAX_KEPT_URL_BYTES));
     list.push(popup);
     if list.len() > BLOCKED_CAP {
         let extra = list.len() - BLOCKED_CAP;
@@ -218,6 +221,25 @@ mod tests {
             list[1].url.as_ref().map(SiteUrl::as_str),
             Some("https://ads.example:8443/")
         );
+    }
+
+    /// WA-3: `window.open('https://' + 'a'.repeat(20e6) + '.test/')` blocked: the origin is as long as
+    /// the address, so nothing of it is kept (a blocked pop-up with no address), whole or not.
+    #[test]
+    fn a_blocked_popup_with_a_20_mib_host_keeps_no_address() {
+        let mut list = Vec::new();
+        let host = SiteUrl::parse(&format!("https://{}.test/", "a".repeat(20 << 20))).unwrap();
+        for n in 0..3 {
+            push_blocked(
+                &mut list,
+                BlockedPopup {
+                    id: PopupId(n),
+                    url: Some(host.clone()),
+                },
+            );
+        }
+        assert_eq!(list.len(), 3);
+        assert!(list.iter().all(|p| p.url.is_none()));
     }
 
     #[test]

@@ -112,14 +112,17 @@ impl SiteUrl {
         SiteUrl(url)
     }
 
-    /// This URL if its text is at most `max_bytes` long, else its origin (`origin`): what a list
-    /// that a page can fill keeps, so that no entry is as long as the page made its address.
-    pub fn or_origin_over(&self, max_bytes: usize) -> SiteUrl {
+    /// This URL if its text is at most `max_bytes` long, else its origin (`origin`), and `None` when
+    /// the origin is over `max_bytes` too: a host has no length limit of its own (`parse` takes a
+    /// 20 MiB one), so a URL whose host is that long has an origin as long as itself, and there is
+    /// nothing short to keep. What a list that a page can fill keeps, so that no entry is as long as
+    /// the page made its address; the caller's "no address" is its answer to `None`.
+    pub fn or_origin_over(&self, max_bytes: usize) -> Option<SiteUrl> {
         if self.0.as_str().len() <= max_bytes {
-            self.clone()
-        } else {
-            self.origin()
+            return Some(self.clone());
         }
+        let origin = self.origin();
+        (origin.0.as_str().len() <= max_bytes).then_some(origin)
     }
 
     /// The host, lower case, if the URL has one (`about:blank` has none).
@@ -236,6 +239,35 @@ mod tests {
         assert_eq!(SiteUrl::parse(again.as_str()).unwrap(), again);
     }
 
+    /// Whole-branch review WA-3, the probe: the URL standard puts no length on a host, and neither
+    /// does `SiteUrl::parse`, so a URL with a 20 MiB host parses and its origin is as long as it.
+    #[test]
+    fn a_20_mib_host_is_a_url_and_its_origin_is_as_long_as_it() {
+        let long = format!("https://{}.test/path?q=1", "a".repeat(20 << 20));
+        let url = SiteUrl::parse(&long).unwrap();
+        assert!(url.origin().as_str().len() > 20 << 20);
+    }
+
+    #[test]
+    fn a_url_whose_origin_is_over_the_limit_too_has_nothing_to_keep() {
+        let host = |n: usize| format!("https://{}.test/", "a".repeat(n));
+        let max = 2_048;
+        // The origin fits: it is kept in place of the long path.
+        let long_path = SiteUrl::parse(&format!("https://a.test/{}", "x".repeat(10_000))).unwrap();
+        assert_eq!(
+            long_path.or_origin_over(max).as_ref().map(SiteUrl::as_str),
+            Some("https://a.test/")
+        );
+        // A host that makes the origin as long as the URL leaves nothing to keep.
+        let big = SiteUrl::parse(&host(20 << 20)).unwrap();
+        assert_eq!(big.or_origin_over(max), None);
+        // One that is just over the limit (origin and URL are the same text), and one just under.
+        let over = SiteUrl::parse(&host(max)).unwrap();
+        assert_eq!(over.or_origin_over(max), None);
+        let under = SiteUrl::parse(&host(max - 20)).unwrap();
+        assert_eq!(under.or_origin_over(max).as_ref(), Some(&under));
+    }
+
     #[test]
     fn a_url_over_the_limit_is_its_origin_and_one_at_it_is_itself() {
         let head = "https://a.com/";
@@ -243,9 +275,12 @@ mod tests {
         let over = format!("{at}x");
         let at = SiteUrl::parse(&at).unwrap();
         let over = SiteUrl::parse(&over).unwrap();
-        assert_eq!(at.or_origin_over(2_048), at);
-        assert_eq!(over.or_origin_over(2_048).as_str(), "https://a.com/");
-        assert_eq!(over.or_origin_over(usize::MAX), over);
+        assert_eq!(at.or_origin_over(2_048).as_ref(), Some(&at));
+        assert_eq!(
+            over.or_origin_over(2_048).as_ref().map(SiteUrl::as_str),
+            Some("https://a.com/")
+        );
+        assert_eq!(over.or_origin_over(usize::MAX).as_ref(), Some(&over));
     }
 
     #[test]

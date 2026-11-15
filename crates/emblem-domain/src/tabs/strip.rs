@@ -92,9 +92,10 @@ impl Strip {
             let mut kept = tab.clone();
             // The list is filled by what pages did: its address is kept whole up to 2,048 bytes
             // and as its origin past that (the tab that is returned keeps what it had).
+            // (An address whose origin is over the limit too leaves none: a blank tab.)
             kept.url = kept
                 .url
-                .map(|url| url.or_origin_over(crate::popups::MAX_KEPT_URL_BYTES));
+                .and_then(|url| url.or_origin_over(crate::popups::MAX_KEPT_URL_BYTES));
             kept.life = Life::dormant(kept.url.as_ref());
             kept.surface = None;
             kept.hold = Hold::default();
@@ -644,6 +645,26 @@ mod tests {
         s.get_mut(TabId(1)).unwrap().url = Some(SiteUrl::parse(&long).unwrap());
         let gone = s.close(TabId(1)).unwrap();
         assert_eq!(gone.url.as_ref().map(SiteUrl::as_str), Some(long.as_str()));
+    }
+
+    /// WA-3: a tab on an address with a 20 MiB host (pasted or scripted: it cannot resolve) is closed:
+    /// its origin is as long as the address, so the closed list keeps no address for it (reopened, it
+    /// is a blank tab), and the tab that is returned keeps what it had.
+    #[test]
+    fn a_closed_tab_with_a_20_mib_host_keeps_no_address() {
+        use emblem_primitives::SiteUrl;
+        let mut s = strip_of(1);
+        let long = format!("https://{}.test/", "a".repeat(20 << 20));
+        s.get_mut(TabId(1)).unwrap().url = Some(SiteUrl::parse(&long).unwrap());
+        let gone = s.close(TabId(1)).unwrap();
+        assert_eq!(
+            gone.url.as_ref().map(|u| u.as_str().len()),
+            Some(long.len())
+        );
+        assert_eq!(s.closed.len(), 1);
+        assert_eq!(s.closed[0].tab.url, None);
+        assert_eq!(s.reopen(), Some(TabId(1)));
+        assert_eq!(s.get(TabId(1)).unwrap().url, None);
     }
 
     #[test]
