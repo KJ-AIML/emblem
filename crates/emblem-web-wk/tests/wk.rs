@@ -50,6 +50,8 @@ const TESTS: &[&str] = &[
     "crash_then_reload_same_view",
     "every_load_ends",
     "an_address_over_two_mib_is_refused_by_the_policy",
+    #[cfg(debug_assertions)]
+    "an_address_over_two_mib_that_commits_is_reported_as_its_site",
     "same_document_and_empty_history_loads_end",
     "screenshot_refuses_symlink",
     "sleep_and_restore",
@@ -1470,6 +1472,90 @@ fn an_address_over_two_mib_is_refused_by_the_policy(
         format!("{pushed:?}"),
     );
     // The view is fine afterwards.
+    h.seen.clear();
+    let after = h.url("/fast/after");
+    let _ = h.apply(Effect::Navigate {
+        tab: T1,
+        url: after.clone(),
+    });
+    let next = h.wait(
+        10_000,
+        |e| matches!(e, WebEvent::Committed { url, .. } if *url == after),
+    );
+    r.check(
+        "the view goes on to the next address",
+        next.is_some(),
+        format!("{:?}", h.seen),
+    );
+}
+
+/// Whole-branch review WC-4: the commit backstop, driven for real. The two limits are moved apart for
+/// this test only (`wk::set_url_limits_for_test`, debug builds): the policy lets anything through and a
+/// commit accepts 64 KiB, so a 100 KiB address reaches WebKit, commits, and is over the limit THERE. (A
+/// real 2 MiB + 1 KiB address commits too, found while writing this: three runs in four; the fourth
+/// stalled in WebKit's network layer with 327 KB of the request line sent, so the scaled limit is what
+/// is kept.) The page is the long one, and the engine is told it is on its SITE (`Committed {origin}`:
+/// the tab, the field and the page agree, nothing is spoofed), the load is stopped and ends, one refusal
+/// is counted, and no event carries the long address.
+#[cfg(debug_assertions)]
+fn an_address_over_two_mib_that_commits_is_reported_as_its_site(
+    mtm: MainThreadMarker,
+    port: u16,
+    r: &mut Report,
+) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    h.open(T1, "/start", false);
+    h.seen.clear();
+    let commit_limit = 64 * 1024;
+    let refused_before = h.engine.urls_refused();
+    let long = h.url(&format!("/long?{}", "a".repeat(100 * 1024)));
+    let origin = h.url("/");
+    wk::set_url_limits_for_test(Some((usize::MAX, commit_limit)));
+    let _ = h.apply(Effect::Navigate { tab: T1, url: long });
+    // (`until`, not `wait`: `wait` takes the event out of `seen`, and it is looked at below.)
+    let committed = h.until(30_000, |h| {
+        h.seen
+            .iter()
+            .any(|e| matches!(e, WebEvent::Committed { .. }))
+    });
+    h.spin(1500);
+    wk::set_url_limits_for_test(None);
+    let reported: Vec<String> = h
+        .seen
+        .iter()
+        .filter_map(|e| match e {
+            WebEvent::Committed { url, .. } => Some(url.as_str().to_owned()),
+            _ => None,
+        })
+        .collect();
+    r.check(
+        "the page committed and the engine is told its site, once, never the long address",
+        committed && reported == [origin.as_str().to_owned()],
+        format!("{reported:?}"),
+    );
+    let here = h.eval(
+        T1,
+        "location.pathname + ' ' + (location.href.length > 100 * 1024)",
+    );
+    r.check(
+        "the page really is the long one (so the site, not the address, is what the tab says)",
+        here.as_deref() == Ok("/long true"),
+        format!("{here:?}"),
+    );
+    let finished = h.count(|e| *e == WebEvent::LoadFinished { tab: T1 });
+    r.check(
+        "the load was stopped and ended, once",
+        finished == 1,
+        format!("{finished} LoadFinished"),
+    );
+    r.check(
+        "the commit was counted as a refusal",
+        h.engine.urls_refused() == refused_before + 1,
+        format!("{} then {}", refused_before, h.engine.urls_refused()),
+    );
+    // And the view goes on.
     h.seen.clear();
     let after = h.url("/fast/after");
     let _ = h.apply(Effect::Navigate {
@@ -3573,6 +3659,10 @@ fn run(name: &str, mtm: MainThreadMarker, port: u16, r: &mut Report) {
         "every_load_ends" => every_load_ends(mtm, port, r),
         "an_address_over_two_mib_is_refused_by_the_policy" => {
             an_address_over_two_mib_is_refused_by_the_policy(mtm, port, r)
+        }
+        #[cfg(debug_assertions)]
+        "an_address_over_two_mib_that_commits_is_reported_as_its_site" => {
+            an_address_over_two_mib_that_commits_is_reported_as_its_site(mtm, port, r)
         }
         "same_document_and_empty_history_loads_end" => {
             same_document_and_empty_history_loads_end(mtm, port, r)

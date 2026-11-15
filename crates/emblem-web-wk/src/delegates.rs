@@ -1761,7 +1761,7 @@ fn request_url(action: &WKNavigationAction) -> Requested {
     let request = unsafe { action.request() };
     match request.URL().and_then(|u| u.absoluteString()) {
         None => Requested::Nothing,
-        Some(text) => match crate::text::url_text(&text) {
+        Some(text) => match crate::text::url_text_for_policy(&text) {
             Ok(text) => Requested::Text(text),
             Err(units) => Requested::TooLong(units),
         },

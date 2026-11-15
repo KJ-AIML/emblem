@@ -65,7 +65,7 @@ pub(crate) fn text_of(s: &NSString, max_units: usize) -> Option<String> {
 /// The longest address a page may ask for or commit, in UTF-16 units: 2 MiB of them, Chrome's
 /// limit. An address (`absoluteString`) is all ASCII, so a unit is a byte: 2 MiB of address. A
 /// navigation, a `window.open` and a commit over it are refused before any of the address is read
-/// (`within_url_limit`); one that commits anyway is reported as its site (`delegates::backstop_origin`).
+/// (`within_url_limit_of`); one that commits anyway is reported as its site (`delegates::backstop_origin`).
 /// The tab, the session and the history copy an address, so the limit is the door.
 pub(crate) const MAX_COMMITTED_URL_UNITS: usize = emblem_primitives::MAX_URL_BYTES;
 
@@ -80,11 +80,16 @@ pub(crate) enum UrlRead {
     Unusable,
 }
 
-/// `read()`'s answer if an address of `units` UTF-16 units is within `MAX_COMMITTED_URL_UNITS`, else
-/// `Err(units)` and `read` is not called: the length is the `NSString`'s own (`length`, no copy), so a
-/// 20 MB address is refused without a byte of it being touched.
-pub(crate) fn within_url_limit<T>(units: usize, read: impl FnOnce() -> T) -> Result<T, usize> {
-    if units > MAX_COMMITTED_URL_UNITS {
+/// `read()`'s answer if an address of `units` UTF-16 units is within `limit`, else `Err(units)` and `read`
+/// is not called: the length is the `NSString`'s own (`length`, no copy), so a 20 MB address is refused
+/// without a byte of it being touched. `limit` is `MAX_COMMITTED_URL_UNITS`, or what a debug build's tests
+/// moved it to (`set_url_limits`).
+pub(crate) fn within_url_limit_of<T>(
+    units: usize,
+    limit: usize,
+    read: impl FnOnce() -> T,
+) -> Result<T, usize> {
+    if units > limit {
         Err(units)
     } else {
         Ok(read())
@@ -93,15 +98,66 @@ pub(crate) fn within_url_limit<T>(units: usize, read: impl FnOnce() -> T) -> Res
 
 /// The text of the address `s`, or `Err(units)` when it is over the limit (nothing of it copied).
 pub(crate) fn url_text(s: &NSString) -> Result<String, usize> {
-    within_url_limit(s.length(), || {
-        text_of(s, MAX_COMMITTED_URL_UNITS).unwrap_or_default()
-    })
+    url_text_within(s, MAX_COMMITTED_URL_UNITS)
+}
+
+/// `url_text` for the address of a navigation a page or the engine asks for (the policy decision): the
+/// same limit, except that a debug build's tests can move it (`set_url_limits_for_test`) to let an
+/// over-limit address through to the commit and drive the backstop there.
+pub(crate) fn url_text_for_policy(s: &NSString) -> Result<String, usize> {
+    url_text_within(s, policy_limit())
+}
+
+fn url_text_within(s: &NSString, limit: usize) -> Result<String, usize> {
+    let units = s.length();
+    // Within the limit the length is known, so exactly that many units are copied.
+    within_url_limit_of(units, limit, || text_of(s, units).unwrap_or_default())
+}
+
+/// The limits the policy decision and the commit apply: `MAX_COMMITTED_URL_UNITS` for both; in a debug
+/// build a test can move them apart (`set_url_limits`): the policy's up, so an over-limit address reaches
+/// the commit, and the commit's down, so the backstop can be driven with an address a loopback server
+/// delivers reliably (WebKit's network layer sometimes stalls on a request line of 2 MiB).
+#[cfg(debug_assertions)]
+static POLICY_LIMIT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(MAX_COMMITTED_URL_UNITS);
+#[cfg(debug_assertions)]
+static COMMIT_LIMIT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(MAX_COMMITTED_URL_UNITS);
+
+#[cfg(debug_assertions)]
+fn policy_limit() -> usize {
+    POLICY_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(not(debug_assertions))]
+fn policy_limit() -> usize {
+    MAX_COMMITTED_URL_UNITS
+}
+
+#[cfg(debug_assertions)]
+fn commit_limit() -> usize {
+    COMMIT_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(not(debug_assertions))]
+fn commit_limit() -> usize {
+    MAX_COMMITTED_URL_UNITS
+}
+
+/// Sets (`Some((policy, commit))`) or restores (`None`) the two limits. A debug build only: a release
+/// build has no such switch.
+#[cfg(debug_assertions)]
+pub(crate) fn set_url_limits(limits: Option<(usize, usize)>) {
+    let (policy, commit) = limits.unwrap_or((MAX_COMMITTED_URL_UNITS, MAX_COMMITTED_URL_UNITS));
+    POLICY_LIMIT.store(policy, std::sync::atomic::Ordering::Relaxed);
+    COMMIT_LIMIT.store(commit, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The address `s` names, if it is a `SiteUrl` of at most `MAX_COMMITTED_URL_UNITS` units; a longer
 /// one is `TooLong` and nothing of it is copied.
 pub(crate) fn read_url(s: &NSString) -> UrlRead {
-    match url_text(s) {
+    match url_text_within(s, commit_limit()) {
         Err(units) => UrlRead::TooLong(units),
         Ok(text) => match emblem_primitives::SiteUrl::parse(&text) {
             Ok(url) => UrlRead::Url(url),
@@ -297,18 +353,21 @@ mod tests {
             copied.set(true);
             "copied".to_owned()
         };
-        assert_eq!(within_url_limit(3 << 20, read), Err(3 << 20));
+        assert_eq!(
+            within_url_limit_of(3 << 20, MAX_COMMITTED_URL_UNITS, read),
+            Err(3 << 20)
+        );
         assert!(
             !copied.get(),
             "the address was read although it is too long"
         );
         assert_eq!(
-            within_url_limit(MAX_COMMITTED_URL_UNITS + 1, read),
+            within_url_limit_of(MAX_COMMITTED_URL_UNITS + 1, MAX_COMMITTED_URL_UNITS, read),
             Err(MAX_COMMITTED_URL_UNITS + 1)
         );
         assert!(!copied.get());
         assert_eq!(
-            within_url_limit(MAX_COMMITTED_URL_UNITS, read).as_deref(),
+            within_url_limit_of(MAX_COMMITTED_URL_UNITS, MAX_COMMITTED_URL_UNITS, read).as_deref(),
             Ok("copied")
         );
         assert!(copied.get());
