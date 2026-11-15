@@ -381,8 +381,17 @@ fn fetchable(url: &SiteUrl) -> bool {
 /// `links` and then the page's own `/favicon.ico` (on the origin of `page`), which every site
 /// may serve without declaring it. Only the first `MAX_LINKS` of `links` are kept; nothing is
 /// added for a page that is not `http` or `https`, or when the page declared that URL itself.
+///
+/// For a page on `https` only `https` links are kept: the net layer refuses a plain-http icon for
+/// an https page (mixed content, `Purpose::Favicon`), and `pick` must choose among the links that
+/// can be fetched, or the best-ranked one is refused and the page gets no icon at all although its
+/// own `/favicon.ico` is there. The rest of that rule (a loopback, private or link-local literal
+/// host for a page that is not on one) is not mirrored here: it needs IP parsing, which this layer
+/// does not do (`std::net` is not allowed in L0 to L2), so such a link can still be picked and
+/// refused; it is a page that declares an icon on a LAN address, which is rare.
 pub fn with_fallback(page: &SiteUrl, mut links: Vec<IconLink>) -> Vec<IconLink> {
-    links.retain(|l| fetchable(&l.href));
+    let secure = page.scheme() == "https";
+    links.retain(|l| fetchable(&l.href) && (!secure || l.href.scheme() == "https"));
     links.truncate(MAX_LINKS);
     if let Some(fallback) = page
         .join(FALLBACK_PATH)
@@ -664,6 +673,43 @@ mod tests {
         let declared = vec![link("http://a.test:8080/favicon.ico", "icon", "", "")];
         assert_eq!(with_fallback(&page, declared).len(), 1);
         assert!(with_fallback(&url("about:blank"), Vec::new()).is_empty());
+    }
+
+    /// B5's rule, seen from the pick (R-2 of the review of part B): the net layer refuses a plain-http
+    /// icon for an https page, so such a link must not be the one `pick` chooses, or the page ends
+    /// with no icon when its own `/favicon.ico` was there.
+    #[test]
+    fn an_https_page_picks_among_https_links_only() {
+        let page = url("https://a.test/x");
+        let declared = vec![
+            link("http://cdn.test/best.png", "icon", "32x32", "image/png"),
+            link("https://cdn.test/ok.ico", "icon", "", ""),
+        ];
+        let links = with_fallback(&page, declared);
+        let hrefs: Vec<&str> = links.iter().map(|l| l.href.as_str()).collect();
+        assert_eq!(
+            hrefs,
+            ["https://cdn.test/ok.ico", "https://a.test/favicon.ico"]
+        );
+        assert_eq!(pick(&links), Some(url("https://cdn.test/ok.ico")));
+        // Only the http link declared: the page's own `/favicon.ico` is what is left.
+        let only_http = vec![link(
+            "http://cdn.test/best.png",
+            "icon",
+            "32x32",
+            "image/png",
+        )];
+        assert_eq!(
+            pick(&with_fallback(&page, only_http)),
+            Some(url("https://a.test/favicon.ico"))
+        );
+        // An http page may have both, as before.
+        let plain = url("http://a.test/x");
+        let declared = vec![
+            link("http://cdn.test/best.png", "icon", "32x32", "image/png"),
+            link("https://cdn.test/ok.ico", "icon", "", ""),
+        ];
+        assert_eq!(with_fallback(&plain, declared).len(), 3);
     }
 
     #[test]

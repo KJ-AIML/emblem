@@ -4336,6 +4336,42 @@ fn loaded_with_icons(w: &mut World, tab: TabId, page: &str, links: Vec<IconLink>
     Ok(())
 }
 
+/// R-2 of the review of part B: an https page whose best icon is on plain http (which the net layer
+/// refuses for it) is asked for the https one it has, not for the refused one, and falls back to its
+/// own `/favicon.ico` when that is all that is left.
+#[test]
+fn an_https_page_is_never_asked_for_a_plain_http_icon() -> Res<()> {
+    let mut w = World::new()?;
+    let tab = w.open(json!({ "url": "https://secure.test/" }))?;
+    let declared = vec![
+        IconLink::new(url("http://cdn.test/best.png")?, "icon"),
+        IconLink::new(url("https://cdn.test/ok.ico")?, "icon"),
+    ];
+    loaded_with_icons(&mut w, tab, "https://secure.test/", declared)?;
+    let asked = fetches(&w);
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert_eq!(asked[0].1, "https://cdn.test/ok.ico");
+    assert!(
+        asked[0].2.iter().all(|d| d.starts_with("https://")),
+        "{asked:?}"
+    );
+
+    // Only an http icon declared: the page's own `/favicon.ico`, over https.
+    let other = w.open(json!({ "url": "https://other.test/" }))?;
+    let declared = vec![IconLink::new(url("http://cdn.test/only.png")?, "icon")];
+    loaded_with_icons(&mut w, other, "https://other.test/", declared)?;
+    let asked = fetches(&w);
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert_eq!(asked[1].1, "https://other.test/favicon.ico");
+
+    // An http page is asked for the http icon, as before.
+    let plain = w.open(json!({ "url": "http://plain.test/" }))?;
+    let declared = vec![IconLink::new(url("http://cdn.test/best.png")?, "icon")];
+    loaded_with_icons(&mut w, plain, "http://plain.test/", declared)?;
+    assert_eq!(fetches(&w)[2].1, "http://cdn.test/best.png");
+    Ok(())
+}
+
 #[test]
 fn private_tab_never_fetches_icons() -> Res<()> {
     let mut w = World::new()?;
