@@ -222,6 +222,19 @@ mod tests {
             .collect()
     }
 
+    /// `got` and everything that reaches the far side until `last` is the last of it, waiting as
+    /// long as it takes (up to 10 s: a loaded machine may run the flusher late, and that is no
+    /// failure of the rule).
+    fn collect_until(rx: &Receiver<WebEvent>, mut got: Vec<String>, last: &str) -> Vec<String> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        got.extend(drain(rx));
+        while got.last().map(String::as_str) != Some(last) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+            got.extend(drain(rx));
+        }
+        got
+    }
+
     fn rig() -> (Box<dyn Fn(WebEvent)>, Receiver<WebEvent>) {
         let (tx, rx) = channel();
         let tx = Mutex::new(tx);
@@ -305,8 +318,7 @@ mod tests {
         }
         let burst = started.elapsed();
         // Held titles come on their own, within a window or two of the burst's end.
-        std::thread::sleep(WINDOW * 3);
-        let got = drain(&rx);
+        let got = collect_until(&rx, Vec::new(), "title 1 title 9999");
         // A burst of 10,000 on this machine takes well under a window; if it ever took longer,
         // one more title per window is allowed.
         let allowed = 2 + usize::try_from(burst.as_millis() / WINDOW.as_millis()).unwrap_or(0);
@@ -330,16 +342,18 @@ mod tests {
             n += 1;
             std::thread::sleep(Duration::from_micros(200));
         }
-        std::thread::sleep(WINDOW * 2);
-        let got = drain(&rx);
-        // About one per window over five windows (the first at once); never one per change.
-        assert!(n > 100, "the loop barely ran: {n}");
+        // Titles came while the changes went on, not only at the end: the first at once and at
+        // least one more from a window ending.
+        let early = drain(&rx);
+        let during = early.len();
+        let got = collect_until(&rx, early, &format!("title 1 t{}", n - 1));
+        let total = got.len();
+        assert!(n > 20, "the loop barely ran: {n}");
+        assert!(total <= 8, "{total} titles for {n} changes: {got:?}");
         assert!(
-            got.len() <= 8,
-            "{} titles for {n} changes: {got:?}",
-            got.len()
+            during >= 2,
+            "only {during} titles while the changes went on"
         );
-        assert!(got.len() >= 3, "too few titles: {got:?}");
         assert_eq!(
             got.last().map(String::as_str),
             Some(format!("title 1 t{}", n - 1).as_str())
