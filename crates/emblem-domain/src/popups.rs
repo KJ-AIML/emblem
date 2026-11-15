@@ -60,8 +60,15 @@ pub struct BlockedPopup {
     pub url: Option<SiteUrl>,
 }
 
-/// Adds `popup` to a tab's blocked list, dropping the oldest past `BLOCKED_CAP`.
-pub fn push_blocked(list: &mut Vec<BlockedPopup>, popup: BlockedPopup) {
+/// The longest address a list that a page can fill keeps whole, in bytes: a blocked pop-up's and a
+/// closed tab's (`Strip::close`), like the history's. A longer one is kept as its origin.
+pub const MAX_KEPT_URL_BYTES: usize = 2_048;
+
+/// Adds `popup` to a tab's blocked list, dropping the oldest past `BLOCKED_CAP`. Its address is
+/// kept whole up to `MAX_KEPT_URL_BYTES` and as its origin past that: the page names it, and 20
+/// entries of a tab (each as long as the page likes) are held in memory.
+pub fn push_blocked(list: &mut Vec<BlockedPopup>, mut popup: BlockedPopup) {
+    popup.url = popup.url.map(|url| url.or_origin_over(MAX_KEPT_URL_BYTES));
     list.push(popup);
     if list.len() > BLOCKED_CAP {
         let extra = list.len() - BLOCKED_CAP;
@@ -176,6 +183,41 @@ mod tests {
 
     fn url(s: &str) -> SiteUrl {
         SiteUrl::parse(s).unwrap()
+    }
+
+    #[test]
+    fn a_blocked_popup_keeps_at_most_two_kib_of_its_address() {
+        let mut list = Vec::new();
+        let at = |len: usize| {
+            let head = "https://ads.example:8443/";
+            Some(url(&format!("{head}{}", "x".repeat(len - head.len()))))
+        };
+        for (n, len) in [(1, 2_048), (2, 2_049), (3, 20 << 20)] {
+            push_blocked(
+                &mut list,
+                BlockedPopup {
+                    id: PopupId(n),
+                    url: at(len),
+                },
+            );
+        }
+        push_blocked(
+            &mut list,
+            BlockedPopup {
+                id: PopupId(4),
+                url: None,
+            },
+        );
+        let kept: Vec<Option<usize>> = list
+            .iter()
+            .map(|p| p.url.as_ref().map(|u| u.as_str().len()))
+            .collect();
+        // A longer address is stored as the site: it names where the window would have gone.
+        assert_eq!(kept, [Some(2_048), Some(25), Some(25), None]);
+        assert_eq!(
+            list[1].url.as_ref().map(SiteUrl::as_str),
+            Some("https://ads.example:8443/")
+        );
     }
 
     #[test]

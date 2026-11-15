@@ -21,7 +21,7 @@ use gpui::{
 };
 
 use crate::app::{Browser, EditCopy, EditCut, EditPaste, EditSelectAll, FIELD_CONTEXT};
-use crate::ui::field_text::FieldText;
+use crate::ui::field_text::{FieldText, clip_display};
 use crate::ui::theme::Theme;
 use crate::wiring::log;
 
@@ -143,7 +143,8 @@ impl Field {
         cx.notify();
     }
 
-    /// The selected tab's address, as the field shows it (and starts editing from).
+    /// The selected tab's address, all of it, without credentials: what editing starts from and
+    /// what a copy gives.
     pub fn address(&self, cx: &App) -> String {
         self.browser
             .read(cx)
@@ -153,6 +154,19 @@ impl Field {
             .and_then(|t| t.url.as_ref())
             .map(|u| u.display_without_credentials())
             .unwrap_or_default()
+    }
+
+    /// The selected tab's address as the line shows it when the field is not being edited: at most
+    /// `MAX_SHOWN_CHARS` characters (`shown_address_of`), drawn every frame.
+    fn shown_address(&self, cx: &App) -> String {
+        let browser = self.browser.read(cx);
+        shown_address_of(
+            browser
+                .state()
+                .strip
+                .selected_tab()
+                .and_then(|t| t.url.as_ref()),
+        )
     }
 
     /// After a change to the text: say so (the window asks for suggestions) and redraw.
@@ -474,6 +488,26 @@ impl IntoElement for TextLine {
 
 const PLACEHOLDER: &str = "Search or enter an address";
 
+/// The most characters of an address the line shows when the field is not being edited. The field
+/// is a few hundred points wide; a page can take a tab to an address of 2 MiB, and shaping that
+/// text on every frame stalls the window.
+const MAX_SHOWN_CHARS: usize = 2_048;
+
+/// An address as the line shows it: without credentials, and cut to `MAX_SHOWN_CHARS` characters
+/// with "…" (`clip_display`). The address is not changed.
+fn shown_address_of(url: Option<&emblem_primitives::SiteUrl>) -> String {
+    let Some(url) = url else {
+        return String::new();
+    };
+    // Credentials are rare: only an address with some is copied whole to take them off.
+    let text = if url.has_credentials() {
+        std::borrow::Cow::Owned(url.display_without_credentials())
+    } else {
+        std::borrow::Cow::Borrowed(url.as_str())
+    };
+    clip_display(&text, MAX_SHOWN_CHARS).into_owned()
+}
+
 /// What the field's line shows, and whether it is the dimmed placeholder: the text being edited;
 /// while editing an empty field, the placeholder (it stays while the field is focused and empty,
 /// behind the caret); when not editing, the address, or the placeholder if there is none.
@@ -531,7 +565,7 @@ impl Element for TextLine {
         let field = self.field.read(cx);
         let focused = field.focus.is_focused(window);
         let style = window.text_style();
-        let (shown, dim) = shown_text(field.editing, field.buf.text(), || field.address(cx));
+        let (shown, dim) = shown_text(field.editing, field.buf.text(), || field.shown_address(cx));
         let color = if dim {
             self.theme.ink_dim
         } else {
@@ -656,6 +690,26 @@ impl Element for TextLine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// F-3: the field shows at most 2,048 characters of an address, whatever the tab is on, and
+    /// the address itself is not changed.
+    #[test]
+    fn the_address_shown_is_clipped_and_the_address_is_not() {
+        use emblem_primitives::SiteUrl;
+        assert_eq!(shown_address_of(None), "");
+        let small = SiteUrl::parse("https://u:pw@a.example/x?y=1").unwrap();
+        assert_eq!(shown_address_of(Some(&small)), "https://a.example/x?y=1");
+        // 2 MiB, the most the web engine lets a page commit, with and without credentials.
+        for head in ["https://a.example/?", "https://u:pw@a.example/?"] {
+            let long = SiteUrl::parse(&format!("{head}{}", "q".repeat(2 << 20))).unwrap();
+            let shown = shown_address_of(Some(&long));
+            assert_eq!(shown.chars().count(), MAX_SHOWN_CHARS + 1, "{head}");
+            assert!(shown.starts_with("https://a.example/?qqq"), "{head}");
+            assert!(shown.ends_with("q…"), "{head}");
+            // What starts an edit and what a copy gives is still the whole address.
+            assert!(long.display_without_credentials().len() > 2 << 20);
+        }
+    }
 
     /// Task 17: the placeholder stays while the field is focused, being edited and empty.
     #[test]

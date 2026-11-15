@@ -14,7 +14,8 @@
 //! script's answers, page titles, dialog texts (alert, confirm, prompt and its default), a sign-in's
 //! realm, the `Content-Disposition` header, a download's suggested name, a script's result, its
 //! description and an exception's message. `to_string()` stays only on strings that cannot hold
-//! half a pair: URLs (`absoluteString`), hosts and schemes of a protection space or an origin, the
+//! half a pair: the URLs of a navigation request (`absoluteString`; the address a page *commits* is read
+//! by `read_url`, which refuses one over 2 MiB), hosts and schemes of a protection space or an origin, the
 //! key path of an observation, and the framework's own error descriptions (`rules.rs`).
 //!
 //! **Sizes (R1, R5).** None of them is read whole whatever its length: a page sets its title, its
@@ -30,6 +31,7 @@
 //! | exception message, error description | `MAX_MESSAGE_CHARS` (1,000) characters | cut, with "…" |
 //! | `Content-Disposition` | `MAX_DISPOSITION_UNITS` (8,192) units | is it an attachment: read from its first 8,192 units; its file name: none (the suggested name is used) |
 //! | a download's suggested name | `MAX_SUGGESTED_UNITS` (4,096) units | none (the fallback name, `downloads::sanitize`) |
+//! | the address a page commits | `MAX_COMMITTED_URL_UNITS` (2 MiB) units | not committed: the tab keeps its address, one log line (`read_url`) |
 //!
 //! Every cap is far above what a page shows for that string (a tab shows a few dozen characters of
 //! a title, history keeps 300; a file name is at most 255 bytes on APFS; servers refuse header lines
@@ -58,6 +60,35 @@ pub(crate) fn text_of(s: &NSString, max_units: usize) -> Option<String> {
         }
     }
     Some(String::from_utf16_lossy(&units))
+}
+
+/// The longest address a page may commit, in UTF-16 units: 2 MiB, Chrome's limit. An address is
+/// read for the engine (`WebEvent::Committed`), the tab keeps it, the session and the history copy
+/// it; one over this is not committed (`read_url`), so the tab keeps the address it had.
+pub(crate) const MAX_COMMITTED_URL_UNITS: usize = 2 * 1024 * 1024;
+
+/// What `read_url` made of a committed address.
+#[derive(Debug)]
+pub(crate) enum UrlRead {
+    /// An address a tab can have.
+    Url(emblem_primitives::SiteUrl),
+    /// Over `MAX_COMMITTED_URL_UNITS` UTF-16 units (this many): none of it was copied.
+    TooLong(usize),
+    /// Not a URL, or one whose scheme a tab cannot have.
+    Unusable,
+}
+
+/// The address `s` names, if it is a `SiteUrl` of at most `MAX_COMMITTED_URL_UNITS` units; a longer
+/// one is `TooLong` and nothing of it is copied (`text_of` looks at the length first).
+pub(crate) fn read_url(s: &NSString) -> UrlRead {
+    let units = s.length();
+    match text_of(s, MAX_COMMITTED_URL_UNITS) {
+        None => UrlRead::TooLong(units),
+        Some(text) => match emblem_primitives::SiteUrl::parse(&text) {
+            Ok(url) => UrlRead::Url(url),
+            Err(_) => UrlRead::Unusable,
+        },
+    }
 }
 
 /// The longest page title kept, in characters (more than any window shows).
@@ -179,6 +210,40 @@ mod tests {
             text_clip(&ns(&emoji[..2_000]), 1_000),
             "\u{1f600}".repeat(1_000)
         );
+    }
+
+    /// F-3: a page's committed address is refused over 2 MiB of UTF-16 units, before any of it is
+    /// copied; at the limit it is a `SiteUrl` like any other.
+    #[test]
+    fn a_committed_address_over_two_mib_is_refused_and_not_copied() {
+        let head = "https://a.example/?";
+        let at_limit = |extra: usize| {
+            let units: Vec<u16> = head
+                .encode_utf16()
+                .chain(std::iter::repeat_n(
+                    0x61,
+                    MAX_COMMITTED_URL_UNITS - head.len() + extra,
+                ))
+                .collect();
+            ns(&units)
+        };
+        assert_eq!(MAX_COMMITTED_URL_UNITS, 2 * 1024 * 1024);
+        match read_url(&at_limit(0)) {
+            UrlRead::Url(url) => assert_eq!(url.as_str().len(), MAX_COMMITTED_URL_UNITS),
+            other => panic!("not read: {other:?}"),
+        }
+        assert!(matches!(
+            read_url(&at_limit(1)),
+            UrlRead::TooLong(units) if units == MAX_COMMITTED_URL_UNITS + 1
+        ));
+        // 20 MB: refused by its length, on the object, without a copy (the units are what the
+        // string's `length` says, which is all that is looked at).
+        let huge = ns(&vec![0x61; 20 << 20]);
+        assert!(matches!(read_url(&huge), UrlRead::TooLong(units) if units == 20 << 20));
+        // Not a URL, and a scheme a tab cannot have: neither is refused for its length.
+        assert!(matches!(read_url(&ns(&[0x61, 0x62])), UrlRead::Unusable));
+        let js: Vec<u16> = "javascript:alert(1)".encode_utf16().collect();
+        assert!(matches!(read_url(&ns(&js)), UrlRead::Unusable));
     }
 
     #[test]

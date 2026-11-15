@@ -708,8 +708,23 @@ define_class!(
                 self.ivars().opener_gesture.take();
                 // SAFETY: a property read of a live view on the main thread.
                 let url = unsafe { web.URL() }.and_then(|u| u.absoluteString());
-                let url = url.and_then(|u| SiteUrl::parse(&u.to_string()).ok());
-                if let Ok(mut page) = self.ivars().page.try_borrow_mut() {
+                // An address over 2 MiB is not committed: the tab, the page's origin and the
+                // engine keep the address they had (one line says so), and nothing of it is
+                // copied.
+                let mut refused = false;
+                let url = match url.map(|u| crate::text::read_url(&u)) {
+                    Some(crate::text::UrlRead::Url(url)) => Some(url),
+                    Some(crate::text::UrlRead::TooLong(units)) => {
+                        refused = true;
+                        wk::report(&format!(
+                            "a page committed an address of {units} UTF-16 units, over the {} allowed: not committed, the tab keeps its address",
+                            crate::text::MAX_COMMITTED_URL_UNITS
+                        ));
+                        None
+                    }
+                    Some(crate::text::UrlRead::Unusable) | None => None,
+                };
+                if !refused && let Ok(mut page) = self.ivars().page.try_borrow_mut() {
                     page.clone_from(&url);
                 }
                 if self.ivars().reader {

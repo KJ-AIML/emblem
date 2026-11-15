@@ -90,6 +90,11 @@ impl Strip {
         let tab = self.tabs.remove(index);
         if tab.persistence() == Persistence::Always && !tab.is_reader() {
             let mut kept = tab.clone();
+            // The list is filled by what pages did: its address is kept whole up to 2,048 bytes
+            // and as its origin past that (the tab that is returned keeps what it had).
+            kept.url = kept
+                .url
+                .map(|url| url.or_origin_over(crate::popups::MAX_KEPT_URL_BYTES));
             kept.life = Life::dormant(kept.url.as_ref());
             kept.surface = None;
             kept.hold = Hold::default();
@@ -615,6 +620,30 @@ mod tests {
         assert_eq!(s.reopen(), Some(TabId(2)));
         assert_eq!(ids(&s), [2, 1, 3]);
         assert!(s.get(TabId(2)).unwrap().pinned);
+    }
+
+    #[test]
+    fn a_closed_tab_keeps_at_most_two_kib_of_its_address() {
+        use emblem_primitives::SiteUrl;
+        let mut s = strip_of(3);
+        let head = "https://closed.example:8443/";
+        for (id, len) in [(1, 2_048), (2, 2_049), (3, 20 << 20)] {
+            let long = format!("{head}{}", "x".repeat(len - head.len()));
+            s.get_mut(TabId(id)).unwrap().url = Some(SiteUrl::parse(&long).unwrap());
+            s.close(TabId(id));
+        }
+        let kept: Vec<usize> = s
+            .closed
+            .iter()
+            .map(|c| c.tab.url.as_ref().map_or(0, |u| u.as_str().len()))
+            .collect();
+        assert_eq!(kept, [2_048, head.len(), head.len()]);
+        // The tab that was closed is returned as it was: only the list's copy is cut.
+        let mut s = strip_of(1);
+        let long = format!("{head}{}", "x".repeat(10_000));
+        s.get_mut(TabId(1)).unwrap().url = Some(SiteUrl::parse(&long).unwrap());
+        let gone = s.close(TabId(1)).unwrap();
+        assert_eq!(gone.url.as_ref().map(SiteUrl::as_str), Some(long.as_str()));
     }
 
     #[test]

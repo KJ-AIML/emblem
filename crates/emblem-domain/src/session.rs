@@ -220,10 +220,18 @@ fn keeps(url: Option<&SiteUrl>) -> bool {
     }
 }
 
+/// The longest address a session keeps whole, in bytes: 32 KiB. A longer one is kept as its origin
+/// (`SiteUrl::origin`), so a tab that a page took to a very long address (the web engine refuses
+/// those over 2 MiB, which is still too big for a document of many tabs) cannot make the document
+/// too large to write (`StoreError::TooLarge`, over 16 MiB) and stop every other tab from being
+/// saved. History, bookmarks and the icon links already keep at most 2,048 bytes.
+pub const MAX_SESSION_URL_BYTES: usize = 32 * 1024;
+
 /// `url` without its username and password, or `None` if what is left will not parse (it always
 /// does: the parts removed are not what the scheme check looks at). The fallback is a blank tab,
-/// never a leak.
+/// never a leak. An address over `MAX_SESSION_URL_BYTES` is its origin, which has none of either.
 fn without_credentials(url: &SiteUrl) -> Option<SiteUrl> {
+    let url = url.or_origin_over(MAX_SESSION_URL_BYTES);
     SiteUrl::parse(&url.display_without_credentials()).ok()
 }
 
@@ -283,6 +291,38 @@ mod tests {
     fn titled(mut t: Tab, title: &str) -> Tab {
         t.title = title.to_owned();
         t
+    }
+
+    #[test]
+    fn a_tab_on_a_very_long_address_is_kept_by_its_origin() {
+        // `capture` keeps an address up to 32 KiB whole and a longer one as `scheme://host[:port]/`,
+        // so one hostile tab can never make the document too big to write.
+        let padded = |user: &str, len: usize| {
+            let head = format!("https://{user}long.example:8443/p?q=");
+            format!("{head}{}", "a".repeat(len - head.len()))
+        };
+        let long =
+            |n: u64, user: &str, len: usize| with_url(tab(n, Life::Record, 0), &padded(user, len));
+        let s = strip(
+            vec![
+                // 32 KiB exactly stays; one byte over is the origin; so is 20 MiB, credentials or not.
+                long(1, "", 32 * 1024),
+                long(2, "", 32 * 1024 + 1),
+                long(3, "", 20 << 20),
+                long(4, "user:pw@", 20 << 20),
+            ],
+            None,
+        );
+        let doc = SessionDoc::capture(&s);
+        let kept = urls(&doc);
+        assert_eq!(kept[0].as_deref().map(str::len), Some(32 * 1024));
+        for other in &kept[1..] {
+            assert_eq!(other.as_deref(), Some("https://long.example:8443/"));
+        }
+        // The written document is small, whatever the tabs were on, and no tab is lost.
+        let written = serde_json::to_vec(&doc).unwrap();
+        assert!(written.len() < 100 * 1024, "{} bytes", written.len());
+        assert_eq!(doc.tabs.len(), 4);
     }
 
     /// Reads a session from JSON text.

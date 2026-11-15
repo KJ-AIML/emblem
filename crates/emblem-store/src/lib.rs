@@ -682,6 +682,39 @@ mod tests {
     const TIMING_RATIO: u32 = 15;
 
     #[test]
+    fn a_session_with_a_tab_on_a_20_mib_address_is_still_written() {
+        // F-3 / C-4: the hostile tab's address was copied whole into the document, which went over
+        // the 16 MiB record limit, so no session was written for any tab while it was open.
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let mut b = Browser::new();
+        b.open(1, "https://fine.test/page", "Fine", false).unwrap();
+        b.open(2, "https://start.test/", "Hostile", false).unwrap();
+        let huge = format!("https://hostile.test:8443/?{}", "a".repeat(20 << 20));
+        let record = b
+            .emit(emblem_domain::Event::TabNavigated {
+                id: emblem_primitives::TabId(2),
+                url: url(&huge),
+            })
+            .unwrap();
+        store.write(|tx| tx.put(&record)).unwrap();
+        let doc = store.load_session(&FakeClock::new(0)).unwrap().unwrap();
+        let urls: Vec<_> = doc
+            .tabs
+            .iter()
+            .map(|t| t.url.as_ref().map(SiteUrl::as_str))
+            .collect();
+        // The hostile tab comes back on its site, the other one on its page.
+        assert_eq!(
+            urls,
+            [
+                Some("https://fine.test/page"),
+                Some("https://hostile.test:8443/")
+            ]
+        );
+    }
+
+    #[test]
     fn a_seeded_session_loads_back() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();

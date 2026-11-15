@@ -94,6 +94,34 @@ impl SiteUrl {
         url.into()
     }
 
+    /// The URL's origin as an address: `scheme://host[:port]/`, the port only when the URL names
+    /// one that is not the scheme's own, with no credentials, path, query or fragment
+    /// (`https://u:p@a.com:8443/x?y#z` is `https://a.com:8443/`; `file:///tmp/x` is `file:///`). A
+    /// URL that cannot be a base (`about:blank`, and what follows it) is `about:blank`.
+    pub fn origin(&self) -> SiteUrl {
+        let mut url = self.0.clone();
+        if url.cannot_be_a_base() {
+            return SiteUrl::parse("about:blank").unwrap_or_else(|_| self.clone());
+        }
+        // These only fail for a URL that cannot carry what is removed, and then it is not there.
+        let _ = url.set_username("");
+        let _ = url.set_password(None);
+        url.set_path("/");
+        url.set_query(None);
+        url.set_fragment(None);
+        SiteUrl(url)
+    }
+
+    /// This URL if its text is at most `max_bytes` long, else its origin (`origin`): what a list
+    /// that a page can fill keeps, so that no entry is as long as the page made its address.
+    pub fn or_origin_over(&self, max_bytes: usize) -> SiteUrl {
+        if self.0.as_str().len() <= max_bytes {
+            self.clone()
+        } else {
+            self.origin()
+        }
+    }
+
     /// The host, lower case, if the URL has one (`about:blank` has none).
     pub fn host_str(&self) -> Option<&str> {
         self.0.host_str()
@@ -184,6 +212,41 @@ impl JsonSchema for SiteUrl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_origin_is_the_site_without_credentials_path_query_or_fragment() {
+        let origin = |s: &str| SiteUrl::parse(s).unwrap().origin().as_str().to_owned();
+        assert_eq!(
+            origin("https://u:p@a.com:8443/x?y#z"),
+            "https://a.com:8443/"
+        );
+        assert_eq!(origin("http://A.com/x/y"), "http://a.com/");
+        // The scheme's own port is not written, as the URL standard says.
+        assert_eq!(origin("https://a.com:443/x"), "https://a.com/");
+        assert_eq!(origin("file:///tmp/x#y"), "file:///");
+        assert_eq!(origin("emblem://history?q=1"), "emblem://history/");
+        assert_eq!(origin("about:blank#frag"), "about:blank");
+        // A long `about:` URL, which has no host to keep, is blank.
+        assert_eq!(
+            origin(&format!("about:{}", "a".repeat(50_000))),
+            "about:blank"
+        );
+        // What it gives is a URL of the same kind: it parses back to itself.
+        let again = SiteUrl::parse("https://u:p@a.com:8443/x").unwrap().origin();
+        assert_eq!(SiteUrl::parse(again.as_str()).unwrap(), again);
+    }
+
+    #[test]
+    fn a_url_over_the_limit_is_its_origin_and_one_at_it_is_itself() {
+        let head = "https://a.com/";
+        let at = format!("{head}{}", "x".repeat(2_048 - head.len()));
+        let over = format!("{at}x");
+        let at = SiteUrl::parse(&at).unwrap();
+        let over = SiteUrl::parse(&over).unwrap();
+        assert_eq!(at.or_origin_over(2_048), at);
+        assert_eq!(over.or_origin_over(2_048).as_str(), "https://a.com/");
+        assert_eq!(over.or_origin_over(usize::MAX), over);
+    }
 
     #[test]
     fn url_hides_credentials() {

@@ -8,9 +8,30 @@
 //! and spaces separate words. The `select_*` moves (⇧ held) move the caret and keep the other end
 //! of the selection where it was.
 
+use std::borrow::Cow;
 use std::ops::Range;
 
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
+
+/// `text` as a line shows it: the first `max_chars` characters, then "…" when there were more,
+/// cut at a grapheme cluster boundary (the cut backs off over a cluster it would split, such as a
+/// family of emoji joined by U+200D), so at most `max_chars` characters are kept. `text` itself is
+/// not changed (what a copy gives is the whole). Only the start of `text` is looked at, so a
+/// 20 MiB address costs what a short one does.
+pub fn clip_display(text: &str, max_chars: usize) -> Cow<'_, str> {
+    // The first character that is over the cap: none when all of the text fits.
+    let Some((cut, _)) = text.char_indices().nth(max_chars) else {
+        return Cow::Borrowed(text);
+    };
+    // The last cluster start at or before it: `cut` itself when it is one.
+    let kept = text
+        .grapheme_indices(true)
+        .map(|(at, _)| at)
+        .take_while(|at| *at <= cut)
+        .last()
+        .unwrap_or(0);
+    Cow::Owned(format!("{}…", text.get(..kept).unwrap_or_default()))
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FieldText {
@@ -403,6 +424,55 @@ mod tests {
     const THAI: &str = "สวัสดี";
     /// A thumbs-up with a skin tone: two code points, 4 bytes and 2 units each.
     const THUMB: &str = "👍🏽";
+
+    /// A family of four: seven code points (four people, three joiners), 25 bytes, one cluster.
+    const FAMILY: &str = "👨\u{200d}👩\u{200d}👧\u{200d}👦";
+
+    #[test]
+    fn a_long_text_is_clipped_to_the_cap_with_an_ellipsis_on_a_cluster_boundary() {
+        let cap = 2_048;
+        // Short text is not touched, and not copied.
+        assert_eq!(
+            clip_display("https://a.example/", cap),
+            "https://a.example/"
+        );
+        assert!(matches!(
+            clip_display("abc", cap),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        let exact = "a".repeat(cap);
+        assert_eq!(clip_display(&exact, cap), exact);
+        // One more character, and it is cut: `cap` characters then "…".
+        let over = "a".repeat(cap + 1);
+        let clipped = clip_display(&over, cap);
+        assert_eq!(clipped.chars().count(), cap + 1);
+        assert!(clipped.ends_with("a…"));
+        // 20 MiB of address: the same, and nothing past the cap is looked at.
+        let huge = "a".repeat(20 << 20);
+        let clipped = clip_display(&huge, cap);
+        assert_eq!(clipped.chars().count(), cap + 1);
+        assert_eq!(&clipped[..cap], &huge[..cap]);
+        // A family emoji across the cut is left out whole, never split: the cut would fall after its
+        // second code point (2,046 letters, then the family: the 2,048th character is its second).
+        let text = format!("{}{FAMILY}{}", "a".repeat(cap - 2), "b".repeat(100));
+        let clipped = clip_display(&text, cap);
+        assert_eq!(clipped, format!("{}…", "a".repeat(cap - 2)));
+        // ...and one that ends exactly at the cap stays whole.
+        let text = format!("{}{FAMILY}{}", "a".repeat(cap - 7), "b".repeat(100));
+        assert_eq!(
+            clip_display(&text, cap),
+            format!("{}{FAMILY}…", "a".repeat(cap - 7))
+        );
+        // A cut that is a boundary needs no backing off, whatever the characters are (3-byte
+        // letters here: the cap counts characters, not bytes).
+        let thai = THAI.repeat(1_000);
+        let clipped = clip_display(&thai, cap);
+        assert!(clipped.ends_with('…'));
+        assert!(clipped.chars().count() <= cap + 1);
+        // Nothing to show is nothing, and a zero cap is only the ellipsis.
+        assert_eq!(clip_display("", cap), "");
+        assert_eq!(clip_display("abc", 0), "…");
+    }
 
     fn at_end(text: &str) -> FieldText {
         let mut t = FieldText::with_all_selected(text.to_owned());
