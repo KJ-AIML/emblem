@@ -101,6 +101,13 @@ pub const DRAWABLES: usize = 2;
 /// Nothing else changes. Not measured by this change.
 pub const NATIVE_PAGE_RADIUS_ON: bool = true;
 
+/// The window's content minimum (`layout::WINDOW_MIN_W` by `WINDOW_MIN_H`): the narrowest sidebar,
+/// the gap and the narrowest card fit in it, so a sidebar the person did not fold is never
+/// squeezed out by a resize, and the toolbar's controls fit (P3c review M2, L5).
+fn window_min_size() -> gpui::Size<Pixels> {
+    size(px(layout::WINDOW_MIN_W), px(layout::WINDOW_MIN_H))
+}
+
 /// The width of the ring around the card, in points.
 const CARD_EDGE_W: f32 = 1.;
 
@@ -261,6 +268,7 @@ pub fn open(browser: Entity<Browser>, cx: &mut App) -> Result<(), String> {
             appears_transparent: true,
             traffic_light_position: Some(point(px(14.), px(13.))),
         }),
+        window_min_size: Some(window_min_size()),
         // The titlebar is ours: AppKit neither drags the window from it nor holds back a click
         // in it while it waits for a double click (macOS 27). `drag_area`s move the window.
         app_owns_titlebar_drag: true,
@@ -956,8 +964,31 @@ mod tests {
             }
         );
         assert_ne!(off, page_radii(10., true));
-        // The shipped value of the switch is the card.
-        assert_eq!(page_radii(10., NATIVE_PAGE_RADIUS_ON).native, 9.);
+        // Both values of the helper are tested above, never the shipped value of the switch: the
+        // fallback (`NATIVE_PAGE_RADIUS_ON = false`) is a one-line change that must leave this
+        // suite green. Whatever the switch says, what GPUI draws stays rounded.
+        assert_eq!(page_radii(10., NATIVE_PAGE_RADIUS_ON).gpui, 9.);
+        assert!(page_radii(10., NATIVE_PAGE_RADIUS_ON).native <= 9.);
+    }
+
+    /// M2 and L5: the window cannot be made narrower than a sidebar, the gap and a card need, so
+    /// an unfolded sidebar is never squeezed out by a resize; `open` asks AppKit for this size.
+    #[test]
+    fn the_window_has_a_minimum_the_layout_can_live_with() {
+        let min = window_min_size();
+        assert_eq!(
+            min,
+            size(px(layout::WINDOW_MIN_W), px(layout::WINDOW_MIN_H))
+        );
+        let plan = layout::plan(layout::Input {
+            window: (f32::from(min.width), f32::from(min.height)),
+            left: true,
+            folded: false,
+            full_screen: false,
+            sidebar_w: layout::SIDEBAR_W,
+        });
+        assert!(!plan.squeezed && plan.sidebar.is_some(), "{plan:?}");
+        assert!(plan.card.w >= layout::MIN_CARD_W, "{plan:?}");
     }
 
     /// The window moves only when the pointer moves with the left button held, after a press on a
