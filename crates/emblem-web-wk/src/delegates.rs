@@ -1373,7 +1373,8 @@ impl Delegate {
     pub(crate) fn curtain_settle(&self, web: &WKWebView) {
         // SAFETY: a property read of a live view on the main thread.
         let url = unsafe { web.URL() }.and_then(|u| u.absoluteString());
-        let host = url.and_then(|u| curtain::host_of_text(&u.to_string()));
+        // An address over 2 MiB (a page's `pushState` can make one) is not copied: no host.
+        let host = url.and_then(|u| curtain::host_of_nsstring(&u));
         self.curtain_arm(web, host.as_deref());
     }
 

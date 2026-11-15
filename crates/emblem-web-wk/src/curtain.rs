@@ -275,6 +275,16 @@ pub(crate) fn host_of_text(url: &str) -> Option<String> {
         .and_then(|u| emblem_domain::curtain::host_of(&u))
 }
 
+/// `host_of_text` of the address in `url`, if it is within the limit (`text::url_text`): one over
+/// 2 MiB is not copied or scanned and names no host. The page's address is read here at every commit,
+/// finish and failure and at a wake, and a page can make its own address that long without a
+/// navigation (`history.pushState`).
+pub(crate) fn host_of_nsstring(url: &objc2_foundation::NSString) -> Option<String> {
+    crate::text::url_text(url)
+        .ok()
+        .and_then(|text| host_of_text(&text))
+}
+
 /// The picker, a function of the pick's token (see the module docs). One line per concern, no
 /// timers, no `eval`, nothing sent but the token and strings it checked.
 pub(crate) const PICKER_SCRIPT: &str = r#"(function (token) {
@@ -641,6 +651,29 @@ pub(crate) fn install(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// WC-3: the Curtain reads the page's address at every commit, finish and failure, and at a wake;
+    /// an address a page made over 2 MiB without a policy decision (`history.pushState`) must not be
+    /// copied and scanned each time: over the limit it names no host (no sheet change), and an
+    /// ordinary address is read as before.
+    #[test]
+    fn the_host_of_an_address_over_the_limit_is_not_read() {
+        use crate::text::{MAX_COMMITTED_URL_UNITS, ns};
+        let units = |text: &str, pad: usize| -> Vec<u16> {
+            text.encode_utf16()
+                .chain(std::iter::repeat_n(0x61, pad))
+                .collect()
+        };
+        let head = "https://a.example/?q=";
+        let at_limit = ns(&units(head, MAX_COMMITTED_URL_UNITS - head.len()));
+        assert_eq!(host_of_nsstring(&at_limit).as_deref(), Some("a.example"));
+        // One unit over, and 3 MiB: a valid address that names a host, and none is read.
+        let over = ns(&units(head, MAX_COMMITTED_URL_UNITS - head.len() + 1));
+        assert_eq!(host_of_nsstring(&over), None);
+        assert_eq!(host_of_nsstring(&ns(&units(head, 3 << 20))), None);
+        // Not an http(s) page, or no text: none, as before.
+        assert_eq!(host_of_nsstring(&ns(&units("about:blank", 0))), None);
+    }
 
     #[test]
     fn a_tab_gets_the_persons_sheet_and_then_its_own() {

@@ -649,7 +649,7 @@ impl WkEngine {
             &view.web,
             url.as_ref()
                 .and_then(|u| u.absoluteString())
-                .and_then(|u| curtain::host_of_text(&u.to_string()))
+                .and_then(|u| curtain::host_of_nsstring(&u))
                 .as_deref(),
         );
         if let Some(image) = &snapshot {

@@ -986,7 +986,9 @@ fn url_of(download: &WKDownload) -> Option<SiteUrl> {
     let text = unsafe { download.originalRequest() }
         .and_then(|r| r.URL())
         .and_then(|u| u.absoluteString())?;
-    SiteUrl::parse(&text.to_string()).ok()
+    // Over 2 MiB: not copied (the policy cancels such a navigation, so only a redirect or a script
+    // could get here).
+    SiteUrl::parse(&crate::text::url_text(&text).ok()?).ok()
 }
 
 pub(crate) struct DelegateIvars {

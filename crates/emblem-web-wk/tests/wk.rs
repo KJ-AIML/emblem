@@ -1454,6 +1454,21 @@ fn an_address_over_two_mib_is_refused_by_the_policy(
         format!("{} then {}", refused_before, h.engine.urls_refused()),
     );
 
+    // WC-3: a page can make its OWN address that long without a navigation (`pushState`: no policy
+    // decision). Nothing reads it whole afterwards (the Curtain's host read at commit and finish
+    // is by length first), and the view goes on to the next page.
+    let pushed = h.eval(
+        T1,
+        &format!(
+            "history.pushState('', '', '/long?' + 'a'.repeat({})); location.href.length",
+            two_mib + 1024
+        ),
+    );
+    r.check(
+        "a pushState address over 2 MiB stands in the page (the case the later reads must survive)",
+        pushed.as_deref().ok().and_then(|n| n.parse::<usize>().ok()) > Some(two_mib),
+        format!("{pushed:?}"),
+    );
     // The view is fine afterwards.
     h.seen.clear();
     let after = h.url("/fast/after");
