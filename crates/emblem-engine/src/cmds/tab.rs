@@ -155,11 +155,11 @@ pub(super) fn open_tab(
 
 /// A blank tab that the window opened (⌘T, the `+`, ⇧⌘N; not one opened behind the current tab) is
 /// typed into: the field takes the keyboard, and a folded sidebar, where the field lives, comes out
-/// (`give_field_the_keyboard`). A tab that opens a page is not (the page is the point), and a
-/// script's never is: a bench tab takes no selection and no keyboard, and the sidebar is the
-/// person's.
+/// (`give_field_the_keyboard`, which does nothing for a script: a bench tab takes no selection and
+/// no keyboard, and the sidebar is the person's). A tab that opens a page is not (the page is the
+/// point), and neither is one opened behind.
 fn blank_tab_takes_the_field(ctx: &mut Ctx<'_>, blank: bool, background: bool) {
-    if blank && !background && ctx.surface() == Surface::Ui {
+    if blank && !background {
         give_field_the_keyboard(ctx);
     }
 }

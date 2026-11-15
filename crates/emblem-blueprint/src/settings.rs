@@ -524,6 +524,9 @@ mod tests {
             "300.5",
             "[300]",
             r#"{"w":300}"#,
+            // One past `u64::MAX`: serde_json reads it as a float, which is no whole number, so
+            // it is the default and not the widest end (a choice, pinned here).
+            "18446744073709551616",
         ] {
             assert_eq!(read(stored), 240, "{stored}");
         }
@@ -897,9 +900,15 @@ mod tests {
         assert_eq!(f.section, Section::Advanced);
         assert_eq!(f.status, Status::Available);
         assert_eq!(f.warning, Some("Lets programs on this Mac drive Emblem."));
-        // Nothing else is read only at launch, and no other field warns.
+        // Nothing else is read only at launch but the sidebar flag (the sidebar starts folded
+        // when a window opens), and no other field warns.
         for other in Settings::every_field().filter(|o| o.key != "script_socket") {
-            assert!(!other.needs_restart, "{}", other.key);
+            assert_eq!(
+                other.needs_restart,
+                other.key == "flags.sidebar_hides",
+                "{}",
+                other.key
+            );
             assert!(other.warning.is_none(), "{}", other.key);
         }
     }
