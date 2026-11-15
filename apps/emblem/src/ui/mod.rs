@@ -17,6 +17,7 @@
 //! - `tab_row`: the tabs, at the top or on the left (`settings.tabs_position`);
 //! - `sidebar`: the sidebar, which the tabs, the field and the navigation go in; its pure part says
 //!   which tabs are tiles and which rows;
+//! - `peek`: the state machine of a folded sidebar that comes out at the window's left edge;
 //! - `field`: the address field, a single-line text input; `field_text` its text and caret maths;
 //! - `suggestions`: the list under the field, drawn in an `Overlay` child window because a page
 //!   covers anything GPUI paints in the main window;
@@ -68,6 +69,7 @@ pub mod find_bar;
 pub mod notice;
 pub mod page_slot;
 pub mod pages;
+pub mod peek;
 pub mod sidebar;
 pub mod suggestions;
 pub mod tab_row;
