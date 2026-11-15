@@ -149,6 +149,21 @@ fn peek_wanted(
     overlay_on && !overlay_failed && left && !sidebar_in_layout
 }
 
+/// The address field is being edited but is on no screen: the tabs are on the left and the sidebar
+/// that holds the field is away (folded with ⌘S or the menu, not peeking, not squeezed out: the
+/// toolbar has the field then). Its edit, its suggestions window and the peek's `field_focused`
+/// must end, or the keyboard goes to a field nobody sees and the suggestions window hangs over the
+/// page.
+fn field_off_screen(
+    editing: bool,
+    left: bool,
+    sidebar_in_layout: bool,
+    squeezed: bool,
+    peek_visible: bool,
+) -> bool {
+    editing && left && !sidebar_in_layout && !squeezed && !peek_visible
+}
+
 /// The height of the strip across the top of the Left window's right column that moves the window
 /// (`drag_area`): the card's top gap. With the sidebar folded nothing else up there can be grabbed
 /// (the traffic row went with the sidebar, the lights are hidden, the toolbar is Top mode's), and
@@ -910,11 +925,27 @@ impl WindowView {
         self.lines.clear();
         self.chosen = None;
         self.sync_overlay(cx);
+        // The canvas that hides the suggestions window is part of the field, which may be off the
+        // screen now (the sidebar folded): hide it here, and say it is hidden.
+        self.hide_suggestions_window();
         // The keyboard goes back to the main window from the peek's panel, and the peek's grace
         // starts if the pointer has left it.
         self.peek_give_keyboard_back();
         if self.peek.borrow_mut().field_focused(false) {
             self.peek_timer(cx);
+        }
+    }
+
+    fn hide_suggestions_window(&self) {
+        if let Ok(overlay) = self.overlay.try_borrow()
+            && let Some(panel) = overlay.as_ref()
+            && panel.is_shown()
+        {
+            panel.hide();
+        }
+        if let Ok(mut place) = self.overlay_place.try_borrow_mut() {
+            place.wanted = None;
+            place.applied = Some(None);
         }
     }
 
@@ -1327,6 +1358,20 @@ impl Render for WindowView {
             .set_wanted(wanted, full_screen, setting);
         if self.peek_visible && (!wanted || resized) {
             cx.defer_in(window, |this, _, cx| this.peek_sync(cx));
+        }
+        // ⌘S while the field is being edited: the sidebar goes and takes the field with it, so the
+        // edit ends and the page has the keyboard (after this frame).
+        if field_off_screen(
+            self.field.read(cx).is_editing(),
+            left,
+            plan.sidebar.is_some(),
+            plan.squeezed,
+            self.peek_visible,
+        ) {
+            cx.defer_in(window, |this, window, cx| {
+                this.leave_field(cx);
+                this.focus_page(window, cx);
+            });
         }
 
         // The traffic lights go with the sidebar that holds them: hidden while it is folded away
@@ -1896,6 +1941,22 @@ mod tests {
                 "{bits}"
             );
         }
+    }
+
+    /// M1: ⌘S while the field is edited ends the edit, but never while the field is on a screen:
+    /// in the sidebar, in the squeezed toolbar, in the peek's panel, or with the tabs on top.
+    #[test]
+    fn a_fold_during_an_edit_ends_the_edit_only_where_the_field_left_the_screen() {
+        // Folded Left window, nobody peeking: the field is nowhere.
+        assert!(field_off_screen(true, true, false, false, false));
+        // Not editing: nothing to end.
+        assert!(!field_off_screen(false, true, false, false, false));
+        // The sidebar is there, the toolbar has it (squeezed), the panel has it (peeking), or the
+        // tabs are on top (the toolbar has it).
+        assert!(!field_off_screen(true, true, true, false, false));
+        assert!(!field_off_screen(true, true, false, true, false));
+        assert!(!field_off_screen(true, true, false, false, true));
+        assert!(!field_off_screen(true, false, false, false, false));
     }
 
     /// H1: wherever the Left window has no other part that moves it (the sidebar's traffic row), a
