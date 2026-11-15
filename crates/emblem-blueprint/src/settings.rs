@@ -444,6 +444,7 @@ mod tests {
                 lite_tabs: true,
                 float_on_leave: true,
                 auto_update: true,
+                sidebar_hides: true,
             },
         };
         let json = serde_json::to_string(&s).unwrap();

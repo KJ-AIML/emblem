@@ -43,6 +43,10 @@ pub struct Flags {
     /// (R6): with it off an update is offered in Settings and installed when the person says so.
     /// Has no effect in a build with no update feed (`updates::FEED_URL`).
     pub auto_update: bool,
+    /// Open the window with the sidebar folded away (⌘S brings it back). Read once, when a window
+    /// opens: it is where the session-only fold (`BrowserState::sidebar_folded`) starts, not a
+    /// switch that folds an open window. Off by default (R6): with it off the sidebar is showing.
+    pub sidebar_hides: bool,
 }
 
 impl<'de> Deserialize<'de> for Flags {
@@ -85,6 +89,8 @@ struct Stored {
     float_on_leave: bool,
     #[serde(deserialize_with = "flag")]
     auto_update: bool,
+    #[serde(deserialize_with = "flag")]
+    sidebar_hides: bool,
 }
 
 impl From<Stored> for Flags {
@@ -96,6 +102,7 @@ impl From<Stored> for Flags {
             lite_tabs: stored.lite_tabs,
             float_on_leave: stored.float_on_leave,
             auto_update: stored.auto_update,
+            sidebar_hides: stored.sidebar_hides,
         }
     }
 }
@@ -125,6 +132,7 @@ impl Flags {
             ("lite_tabs", |f| f.lite_tabs),
             ("float_on_leave", |f| f.float_on_leave),
             ("auto_update", |f| f.auto_update),
+            ("sidebar_hides", |f| f.sidebar_hides),
         ];
         ALL
     }
@@ -177,6 +185,13 @@ impl Flags {
                 Section::Updates,
                 "Install updates automatically",
                 "Download new versions of Emblem without asking; they are installed the next time you open Emblem.",
+                FieldKind::Bool,
+            ),
+            FieldMeta::new(
+                "flags.sidebar_hides",
+                Section::Tabs,
+                "Start with the sidebar folded",
+                "Open each window with the sidebar folded away. Press ⌘S to bring it back.",
                 FieldKind::Bool,
             ),
         ];
@@ -272,6 +287,44 @@ mod tests {
         assert_eq!(field.section, crate::fields::Section::Updates);
         assert_eq!(field.label, "Install updates automatically");
         assert!(field.help.ends_with('.'));
+    }
+
+    #[test]
+    fn sidebar_hides_defaults_false() {
+        // R6: a window opens with its sidebar showing unless the person asked for it folded. Off in
+        // a new profile, in the flags, in the settings, and when what is stored is missing,
+        // mistyped or an odd value.
+        assert!(!Flags::default().sidebar_hides);
+        assert!(!crate::Settings::default().flags.sidebar_hides);
+        assert!(
+            Flags::all()
+                .iter()
+                .any(|(name, get)| *name == "sidebar_hides" && !get(&Flags::default())),
+            "sidebar_hides is not in Flags::all()"
+        );
+        for stored in [
+            r#"{}"#,
+            r#"{"sidebar_hides":"yes"}"#,
+            r#"{"sidebar_hides":1}"#,
+            r#"{"sidebar_hides":null}"#,
+            r#"{"sidebar_hides":[true]}"#,
+        ] {
+            let flags: Flags = serde_json::from_str(stored).unwrap();
+            assert!(!flags.sidebar_hides, "{stored}");
+        }
+        let on: Flags = serde_json::from_str(r#"{"sidebar_hides":true}"#).unwrap();
+        assert!(on.sidebar_hides);
+        // A real Settings switch (not "Not available yet"), among the tab settings, in plain words.
+        let field = Flags::fields()
+            .iter()
+            .find(|f| f.key == "flags.sidebar_hides")
+            .expect("a Settings field for sidebar_hides");
+        assert_eq!(field.kind, FieldKind::Bool);
+        assert_eq!(field.status, crate::fields::Status::Available);
+        assert_eq!(field.section, crate::fields::Section::Tabs);
+        assert_eq!(field.label, "Start with the sidebar folded");
+        assert!(field.help.ends_with('.'));
+        assert!(!field.needs_restart, "it is read at each launch, not live");
     }
 
     #[test]
