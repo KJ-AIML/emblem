@@ -5,9 +5,13 @@
 //! **Format and migrations.** The file carries a format number (`PROFILE_FORMAT`, 1: the `meta`
 //! table's `profile_format` row). A file without it is format 1 (every P2 and P3 file: P3's changes
 //! were all additive) and `Store::open` writes the stamp; a file stamped above this build's number
-//! is refused at open with `StoreError::NewerFormat` before anything is written (the app's open
-//! failure path logs it and exits; nothing is truncated), and one whose stamp is no number is
-//! `Corrupt`, likewise untouched. There are **no migrations yet**: the first change that an older
+//! is refused at open with `StoreError::NewerFormat` before this build writes any content (the app's
+//! open failure path logs it and exits; nothing is truncated), and one whose stamp is no number is
+//! `Corrupt`, likewise left as it is. "Left as it is" means: the stamp is read through a read-only
+//! open, so a file that was closed cleanly is left byte for byte; one that needs redb's own
+//! recovery (the newer Emblem was killed) cannot be read that way, and `Database::create` recovers
+//! it first (redb's repair, by the redb that wrote it: no content changes) before the refusal.
+//! There are **no migrations yet**: the first change that an older
 //! build cannot read must bump `PROFILE_FORMAT` and bring its own migration. Until a later build
 //! does, the row loaders of an older build still delete a history, icon or download row they cannot
 //! parse (`load_history`, `load_icons`, `load_downloads`): the stamp is what keeps them off a
@@ -77,7 +81,9 @@ pub enum StoreError {
     #[error("a record of {0} bytes is over the 16 MiB limit")]
     TooLarge(usize),
     /// The profile was written by a newer Emblem: its format stamp (`PROFILE_FORMAT`) is above
-    /// the one this build reads. The file was not opened for writing and not changed.
+    /// the one this build reads. This build wrote no content to it: a file that was closed cleanly is
+    /// byte for byte as it was (the stamp is read through a read-only open); one that needed redb's
+    /// own recovery was recovered first, which changes no content.
     #[error(
         "this profile was written by a newer Emblem (profile format {found}; this one reads format {supported} and below): it was not opened and nothing in it was changed. Open it with the newer Emblem, or update this one"
     )]
