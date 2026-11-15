@@ -1331,7 +1331,7 @@ mod tests {
     fn changed_settings() -> Persisted<Record> {
         let state = emblem_domain::BrowserState {
             settings: Settings {
-                tabs_position: emblem_blueprint::TabsPosition::Left,
+                tabs_position: emblem_blueprint::TabsPosition::Top,
                 ..Settings::default()
             },
             ..emblem_domain::BrowserState::default()
@@ -1431,7 +1431,7 @@ mod tests {
         let clock = emblem_testkit::FakeClock::new(0);
         let read = store.load_settings(&clock).unwrap();
         assert_ne!(read, Settings::default());
-        assert_eq!(read.tabs_position, emblem_blueprint::TabsPosition::Left);
+        assert_eq!(read.tabs_position, emblem_blueprint::TabsPosition::Top);
     }
 
     #[test]

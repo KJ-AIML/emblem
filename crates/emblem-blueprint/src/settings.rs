@@ -10,7 +10,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeSet;
 use std::fmt;
 
-/// Where the tab strip sits.
+/// Where the tab strip sits. `Left` (the sidebar) is the default; a stored `top` stays on top.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum TabsPosition {
@@ -83,7 +83,7 @@ impl SearchEngine {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(default)]
 pub struct Settings {
-    /// Where the tab strip sits.
+    /// Where the tab strip sits: `Left` (the sidebar, the default) or `Top`.
     pub tabs_position: TabsPosition,
     /// A background tab sleeps after this long unused.
     pub sleep_after_ms: u64,
@@ -115,7 +115,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
-            tabs_position: TabsPosition::Top,
+            tabs_position: TabsPosition::Left,
             sleep_after_ms: 900_000,
             pressure_warning_ms: 300_000,
             shield: true,
@@ -141,7 +141,7 @@ impl Settings {
                 "tabs_position",
                 Section::Tabs,
                 "Tab strip position",
-                "Where the tabs sit: along the top of the window or down its left side.",
+                "Where the tabs sit: down the left side of the window, in the sidebar (the default), or along the top.",
                 FieldKind::Choice(&[("top", "Top"), ("left", "Left")]),
             ),
             FieldMeta::new(
@@ -338,7 +338,7 @@ mod tests {
     #[test]
     fn defaults_match_design() {
         let s = Settings::default();
-        assert_eq!(s.tabs_position, TabsPosition::Top);
+        assert_eq!(s.tabs_position, TabsPosition::Left);
         assert_eq!(s.sleep_after_ms, 900_000);
         assert_eq!(s.pressure_warning_ms, 300_000);
         assert!(s.shield);
@@ -401,9 +401,35 @@ mod tests {
             r#"{"tabs_position":"bottom","script_socket":true,"search_engine":"kagi"}"#,
         )
         .unwrap();
-        assert_eq!(s.tabs_position, TabsPosition::Top);
+        assert_eq!(s.tabs_position, TabsPosition::Left);
         assert!(s.script_socket);
         assert_eq!(s.search_engine, SearchEngine::Kagi);
+    }
+
+    #[test]
+    fn default_tabs_position_is_left() {
+        // The sidebar is the window (P3c): a person who never chose gets the tabs down the left.
+        assert_eq!(Settings::default().tabs_position, TabsPosition::Left);
+    }
+
+    #[test]
+    fn stored_top_stays_top() {
+        // A file written when the top strip was the default, or by a person who chose it.
+        let s: Settings = serde_json::from_str(r#"{"tabs_position":"top"}"#).unwrap();
+        assert_eq!(s.tabs_position, TabsPosition::Top);
+        // The rest of the file is read as usual.
+        let s: Settings =
+            serde_json::from_str(r#"{"tabs_position":"top","shield":false}"#).unwrap();
+        assert_eq!(s.tabs_position, TabsPosition::Top);
+        assert!(!s.shield);
+    }
+
+    #[test]
+    fn missing_key_is_left() {
+        let s: Settings = serde_json::from_str(r#"{"shield":false}"#).unwrap();
+        assert_eq!(s.tabs_position, TabsPosition::Left);
+        let s: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(s.tabs_position, TabsPosition::Left);
     }
 
     #[test]
@@ -417,7 +443,7 @@ mod tests {
         assert!(s.shield);
         assert_eq!(s.sleep_after_ms, 900_000);
         assert_eq!(s.pressure_warning_ms, 1);
-        assert_eq!(s.tabs_position, TabsPosition::Top);
+        assert_eq!(s.tabs_position, TabsPosition::Left);
         assert_eq!(s.search_engine, SearchEngine::DuckDuckGo);
         assert_eq!(s.keep_awake_hosts, BTreeSet::from(["a.com".to_owned()]));
     }
@@ -534,7 +560,7 @@ mod tests {
     fn settings_round_trip_through_serde() {
         // Every field differs from its default, so a field `Stored` forgets to read fails here.
         let s = Settings {
-            tabs_position: TabsPosition::Left,
+            tabs_position: TabsPosition::Top,
             sleep_after_ms: 1,
             pressure_warning_ms: 2,
             shield: false,
@@ -576,8 +602,10 @@ mod tests {
     #[test]
     fn enums_use_lowercase_names_on_the_wire() {
         let json = serde_json::to_value(Settings::default()).unwrap();
-        assert_eq!(json["tabs_position"], "top");
+        assert_eq!(json["tabs_position"], "left");
         assert_eq!(json["search_engine"], "duckduckgo");
+        let top: TabsPosition = serde_json::from_str(r#""top""#).unwrap();
+        assert_eq!(top, TabsPosition::Top);
         let left: TabsPosition = serde_json::from_str(r#""left""#).unwrap();
         assert_eq!(left, TabsPosition::Left);
     }

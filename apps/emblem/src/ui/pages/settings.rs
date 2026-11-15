@@ -956,7 +956,7 @@ mod tests {
                 bookmarks_bar: true,
                 ..emblem_blueprint::Flags::default()
             },
-            tabs_position: emblem_blueprint::TabsPosition::Left,
+            tabs_position: emblem_blueprint::TabsPosition::Top,
             search_engine: emblem_blueprint::SearchEngine::Kagi,
             keep_awake_hosts: ["b.example".to_owned(), "a.example".to_owned()].into(),
             ..Settings::default()
@@ -983,7 +983,7 @@ mod tests {
         let Control::Picker { current, .. } = row(field("tabs_position"), &json).control else {
             panic!("a picker");
         };
-        assert_eq!(current, "Left");
+        assert_eq!(current, "Top");
         assert_eq!(
             row(field("keep_awake_hosts"), &json).control,
             Control::Hosts {
