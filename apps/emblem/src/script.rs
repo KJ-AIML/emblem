@@ -1607,6 +1607,13 @@ mod tests {
         gone: StdArc<AtomicBool>,
         /// While set, the main thread of the harness runs nothing: events wait in its queue.
         hold: StdArc<AtomicBool>,
+        /// How many connections' readers have ended (`Event::Closed`, counted on the reader's own
+        /// thread, as soon as the connection is closed, whatever the main thread has left to do).
+        closed: StdArc<AtomicUsize>,
+        /// While set, the harness's main thread drops what it is handed instead of running it (a
+        /// dropped request is answered `internal` and gives its connection's place back), so a test
+        /// that has seen what it came for does not leave a slow drain running behind it.
+        discard: StdArc<AtomicBool>,
     }
 
     impl Served {
@@ -1676,6 +1683,10 @@ mod tests {
         let counts = StdArc::new((AtomicUsize::new(0), AtomicUsize::new(0)));
         let gone = StdArc::new(AtomicBool::new(false));
         let count = StdArc::clone(&forwarded);
+        let closed = StdArc::new(AtomicUsize::new(0));
+        let closed_count = StdArc::clone(&closed);
+        let discard = StdArc::new(AtomicBool::new(false));
+        let discarding = StdArc::clone(&discard);
         let request_bytes = StdArc::new(AtomicUsize::new(0));
         let bytes = StdArc::clone(&request_bytes);
         let gone_flag = StdArc::clone(&gone);
@@ -1687,6 +1698,8 @@ mod tests {
             if let Event::Request(req) = &event {
                 count.fetch_add(1, Ordering::SeqCst);
                 bytes.fetch_add(req.cmd.len() + req.params.get().len(), Ordering::SeqCst);
+            } else if matches!(event, Event::Closed(_)) {
+                closed_count.fetch_add(1, Ordering::SeqCst);
             }
             forward_tx
                 .lock()
@@ -1729,6 +1742,10 @@ mod tests {
                     .collect();
                 ordered.sort_by_key(|(place, _)| *place);
                 for (_, heard) in ordered {
+                    if discarding.load(Ordering::SeqCst) {
+                        drop(heard);
+                        continue;
+                    }
                     match heard {
                         Heard::Event(event) => router.event(event, &mut fake),
                         Heard::Deliver(id, answer) => router.deliver(id, answer),
@@ -1752,6 +1769,8 @@ mod tests {
             inbox: tx,
             gone,
             hold,
+            closed,
+            discard,
         }
     }
 
@@ -2530,8 +2549,13 @@ mod tests {
             s.forwarded.load(Ordering::SeqCst) >= connections * MAX_IN_FLIGHT
         });
         s.hold.store(false, Ordering::SeqCst);
-        // Closed, and what each queued dealt with by the main thread (its slot is given back then).
-        s.until_within(120, "they are all closed", |s| s.live() == 0);
+        // What the test is about ends when the budgets have closed every connection (a closed one
+        // refuses what is made for it, so nothing more is queued: the peak is final). That takes the
+        // few answers each connection's 4 MiB holds, not the 768 requests still queued behind them, so
+        // the wait is on that event and not on how fast a debug build makes 384 MiB of answers.
+        s.until_within(60, "every connection was closed by a budget", |s| {
+            s.closed.load(Ordering::SeqCst) == connections
+        });
         let bound = MAX_QUEUED_BYTES_ALL + connections * size + 4096;
         assert!(
             s.peak() <= bound,
@@ -2540,7 +2564,12 @@ mod tests {
         );
         // The process's budget did something: the connections' own budgets together are more.
         assert!(connections * MAX_QUEUED_BYTES > MAX_QUEUED_BYTES_ALL);
-        s.until("everything is given back", |s| s.queued() == 0);
+        // The rest of the queue is dropped, not run: every request is answered `internal` into a
+        // closed connection and each connection's place is given back.
+        s.discard.store(true, Ordering::SeqCst);
+        s.until_within(30, "everything is given back", |s| {
+            s.queued() == 0 && s.live() == 0
+        });
         for (stream, sender) in floods {
             drop(stream);
             sender.join().unwrap();
