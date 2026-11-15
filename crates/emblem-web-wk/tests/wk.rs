@@ -49,6 +49,7 @@ const TESTS: &[&str] = &[
     "default_shield_rules_compile",
     "crash_then_reload_same_view",
     "every_load_ends",
+    "an_address_over_two_mib_is_refused_by_the_policy",
     "same_document_and_empty_history_loads_end",
     "screenshot_refuses_symlink",
     "sleep_and_restore",
@@ -1376,6 +1377,89 @@ fn every_load_ends(mtm: MainThreadMarker, port: u16, r: &mut Report) {
             format!("{more} more, {:?}", h.seen),
         );
     }
+}
+
+/// Whole-branch review WA-2: an address over 2 MiB is refused in the policy decision, before the
+/// network and before any copy: a navigation (the engine's, a script's) is cancelled and the view
+/// stays on its page, so the tab's address and the page agree; a `window.open` of one is blocked
+/// with no address. Nothing here reaches a server (the cancel is before the load), so it can be
+/// driven although WebKit does not load addresses of 512 KiB and more from the fixture.
+fn an_address_over_two_mib_is_refused_by_the_policy(
+    mtm: MainThreadMarker,
+    port: u16,
+    r: &mut Report,
+) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    h.open(T1, "/start", false);
+    h.seen.clear();
+    let two_mib = 2 * 1024 * 1024;
+    let refused_before = h.engine.urls_refused();
+
+    // The engine's own navigation (the address bar, a link the person clicked).
+    let long = h.url(&format!("/long?{}", "a".repeat(two_mib + 1024)));
+    let _ = h.apply(Effect::Navigate {
+        tab: T1,
+        url: long.clone(),
+    });
+    h.spin(1500);
+    let committed =
+        h.count(|e| matches!(e, WebEvent::Committed { url, .. } if url.as_str().len() > two_mib));
+    let here = h.eval(T1, "location.pathname");
+    r.check(
+        "a navigation to an address over 2 MiB is cancelled: nothing commits, the page is the old one",
+        committed == 0 && here.as_deref() == Ok("/start"),
+        format!("committed {committed}, at {here:?}"),
+    );
+
+    // A script's own `location = ...`.
+    let script = h.eval(
+        T1,
+        &format!("location = '/long?' + 'a'.repeat({}); 1", two_mib + 1024),
+    );
+    h.spin(1500);
+    let here = h.eval(T1, "location.pathname");
+    r.check(
+        "a script's location of one is cancelled too",
+        script.as_deref() == Ok("1") && here.as_deref() == Ok("/start"),
+        format!("{script:?}, at {here:?}"),
+    );
+
+    // `window.open` of one, with a gesture: blocked, with no address and no view.
+    let _ = h.apply(Effect::GestureForTest { tab: T1 });
+    let _ = h.eval(
+        T1,
+        &format!("window.open('/long?' + 'a'.repeat({})); 1", two_mib + 1024),
+    );
+    let opened = h.opened(3000).as_ref().and_then(parts);
+    r.check(
+        "a window.open of one is `Opened` with no address, no view and no gesture (it is blocked)",
+        opened == Some((T1, None, None, false, false)) && h.engine.pending_surfaces().is_empty(),
+        format!("{opened:?}, pending {:?}", h.engine.pending_surfaces()),
+    );
+    r.check(
+        "three refusals were counted",
+        h.engine.urls_refused() >= refused_before + 3,
+        format!("{} then {}", refused_before, h.engine.urls_refused()),
+    );
+
+    // The view is fine afterwards.
+    h.seen.clear();
+    let after = h.url("/fast/after");
+    let _ = h.apply(Effect::Navigate {
+        tab: T1,
+        url: after.clone(),
+    });
+    let next = h.wait(
+        10_000,
+        |e| matches!(e, WebEvent::Committed { url, .. } if *url == after),
+    );
+    r.check(
+        "the view goes on to the next address",
+        next.is_some(),
+        format!("{:?}", h.seen),
+    );
 }
 
 fn same_document_and_empty_history_loads_end(mtm: MainThreadMarker, port: u16, r: &mut Report) {
@@ -3462,6 +3546,9 @@ fn run(name: &str, mtm: MainThreadMarker, port: u16, r: &mut Report) {
         "default_shield_rules_compile" => default_shield_rules_compile(mtm, port, r),
         "crash_then_reload_same_view" => crash_then_reload_same_view(mtm, port, r),
         "every_load_ends" => every_load_ends(mtm, port, r),
+        "an_address_over_two_mib_is_refused_by_the_policy" => {
+            an_address_over_two_mib_is_refused_by_the_policy(mtm, port, r)
+        }
         "same_document_and_empty_history_loads_end" => {
             same_document_and_empty_history_loads_end(mtm, port, r)
         }

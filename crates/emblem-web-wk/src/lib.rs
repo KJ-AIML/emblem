@@ -261,6 +261,13 @@ impl WkEngine {
         self.downloads.refused()
     }
 
+    /// How many addresses over 2 MiB were refused so far (a navigation or a `window.open` that asked
+    /// for one, a page that committed one, a redirect to one; `text::MAX_COMMITTED_URL_UNITS`). For
+    /// tests and diagnostics.
+    pub fn urls_refused(&self) -> u64 {
+        text::urls_refused()
+    }
+
     /// How many finished files got `com.apple.quarantine` from us (WebKit had not set it). For
     /// tests and diagnostics.
     pub fn downloads_quarantined(&self) -> u64 {
