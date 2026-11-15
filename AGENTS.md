@@ -17,7 +17,7 @@ crates/
   L0 emblem-primitives  typed ids, SiteUrl, ErrorCode, Clock                          (pure)
   L1 emblem-blueprint   settings schema + defaults, feature flags, keymap, budgets    (pure)
   L2 emblem-domain      tabs < session < address < shield < ... history, bookmarks, vault offers   (pure)
-  L3 emblem-store       the only redb user: ProfileTx, migrations, the debounced writer
+  L3 emblem-store       the only redb user: ProfileTx, a profile format stamp (no migrations yet), the debounced writer
   L4 emblem-engine      Command trait, Registry, Engine::execute, surfaces, ports (traits only)
   L5 emblem-sys-mac     NSView hosting in GPUI windows, overlays, memory pressure, keychain   (unsafe allowed)
   L5 emblem-web-wk      WebEngine for macOS: WKWebView, rule lists, user scripts              (unsafe allowed)

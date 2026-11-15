@@ -1,6 +1,17 @@
 //! `emblem-store` (L3): the only `redb` user. `ProfileTx` (profile isolation is the store's type),
-//! migrations and the debounced writer. One file per profile; `compact()` after every clear
-//! (ADR-003).
+//! a profile format stamp and the debounced writer. One file per profile; `compact()` after every
+//! clear (ADR-003).
+//!
+//! **Format and migrations.** The file carries a format number (`PROFILE_FORMAT`, 1: the `meta`
+//! table's `profile_format` row). A file without it is format 1 (every P2 and P3 file: P3's changes
+//! were all additive) and `Store::open` writes the stamp; a file stamped above this build's number
+//! is refused at open with `StoreError::NewerFormat` before anything is written (the app's open
+//! failure path logs it and exits; nothing is truncated), and one whose stamp is no number is
+//! `Corrupt`, likewise untouched. There are **no migrations yet**: the first change that an older
+//! build cannot read must bump `PROFILE_FORMAT` and bring its own migration. Until a later build
+//! does, the row loaders of an older build still delete a history, icon or download row they cannot
+//! parse (`load_history`, `load_icons`, `load_downloads`): the stamp is what keeps them off a
+//! newer file.
 //!
 //! - `Store` opens one profile's file (`<profile folder>/emblem.redb`) and reads it back:
 //!   `load_session`, `load_history`, `load_settings`, `load_icons`, `load_downloads`,
@@ -65,6 +76,12 @@ pub enum StoreError {
     /// a read would set it aside.
     #[error("a record of {0} bytes is over the 16 MiB limit")]
     TooLarge(usize),
+    /// The profile was written by a newer Emblem: its format stamp (`PROFILE_FORMAT`) is above
+    /// the one this build reads. The file was not opened for writing and not changed.
+    #[error(
+        "this profile was written by a newer Emblem (profile format {found}; this one reads format {supported} and below): it was not opened and nothing in it was changed. Open it with the newer Emblem, or update this one"
+    )]
+    NewerFormat { found: u32, supported: u32 },
 }
 
 /// What reading the bookmarks took (`Store::load_bookmarks_report`).
@@ -87,6 +104,11 @@ pub struct BookmarksLoad {
     pub outcome: BookmarksOutcome,
 }
 
+/// The profile format this build reads and writes (the `meta` table's `profile_format` row): 1 is
+/// every P2 and P3 file, stamped or not. A build refuses a file stamped with a number above its
+/// own (`StoreError::NewerFormat`) and writes the stamp to a file that has none.
+pub const PROFILE_FORMAT: u32 = 1;
+
 /// The most passes `compact` makes over the file.
 const COMPACT_PASSES: usize = 64;
 
@@ -99,6 +121,40 @@ fn redb_err(e: impl Into<redb::Error>) -> StoreError {
         redb::Error::Corrupted(_) | redb::Error::UpgradeRequired(_) => StoreError::Corrupt,
         redb::Error::Io(e) if e.kind() == std::io::ErrorKind::InvalidData => StoreError::Corrupt,
         other => StoreError::Io(other.to_string()),
+    }
+}
+
+/// The number in a format stamp: ASCII digits and nothing else (`None` for anything else, which is
+/// a file this build cannot vouch for). A number too large for a `u32` reads as `u32::MAX`: it is
+/// above every format there is, which is all the caller asks.
+fn read_stamp(bytes: &[u8]) -> Option<u32> {
+    if bytes.is_empty() || !bytes.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    Some(text.parse::<u32>().unwrap_or(u32::MAX))
+}
+
+/// The stamp of the file at `path` as it can be read without opening it for writing: `None` when
+/// the file cannot be read that way or has no stamp (`Some(None)` is a stamp that is no number).
+fn peek_stamp(path: &Path) -> Option<Option<u32>> {
+    let db = redb::ReadOnlyDatabase::open(path).ok()?;
+    let txn = db.begin_read().ok()?;
+    let table = txn.open_table(tables::META).ok()?;
+    let row = table.get(tables::FORMAT_KEY).ok()??;
+    Some(read_stamp(row.value()))
+}
+
+/// What a stamp (`None`: there is none; `Some(None)`: it is no number) means for opening: a number
+/// above `PROFILE_FORMAT` is `NewerFormat`, one that is no number is `Corrupt`.
+fn refuse_unusable(stamp: Option<Option<u32>>) -> Result<(), StoreError> {
+    match stamp {
+        Some(None) => Err(StoreError::Corrupt),
+        Some(Some(found)) if found > PROFILE_FORMAT => Err(StoreError::NewerFormat {
+            found,
+            supported: PROFILE_FORMAT,
+        }),
+        _ => Ok(()),
     }
 }
 
@@ -130,13 +186,37 @@ impl Store {
     /// while the first `Store` lives fails with `StoreError::Locked`.
     pub fn open(dir: &Path) -> Result<Store, StoreError> {
         fs::create_dir_all(dir).map_err(|e| io_err(&e))?;
+        let path = dir.join(tables::FILE_NAME);
+        // The format is looked at first, with the file opened for reading only: opening a redb file
+        // for writing changes it even when nothing is written (its header, 14 KB of a 1 MB file
+        // in a test), and a profile from a newer Emblem must be left byte for byte as it is.
+        // Only what the stamp says is used; a file that cannot be read this way (it is locked, it
+        // needs redb's repair, it is new) goes on to the normal open, which looks again.
+        refuse_unusable(peek_stamp(&path))?;
         // `create` opens the file if it is a database and makes it if there is none. The file
         // lock is redb's: a second open while this one lives is `DatabaseAlreadyOpen`.
-        let db = Database::create(dir.join(tables::FILE_NAME)).map_err(redb_err)?;
-        // Every table exists from the first open, so a read never meets a missing one.
+        let db = Database::create(&path).map_err(redb_err)?;
         let txn = db.begin_write().map_err(redb_err)?;
+        // The same look inside the transaction (a file the peek could not read): the transaction
+        // is dropped when it refuses, so what `open_table` made in it is not kept.
+        let stamped = {
+            let meta = txn.open_table(tables::META).map_err(redb_err)?;
+            let row = meta.get(tables::FORMAT_KEY).map_err(redb_err)?;
+            row.map(|stamp| read_stamp(stamp.value()))
+        };
+        if let Err(refused) = refuse_unusable(stamped) {
+            let _ = txn.abort();
+            return Err(refused);
+        }
+        // Every table exists from the first open, so a read never meets a missing one.
         for table in tables::ALL {
             txn.open_table(table).map_err(redb_err)?;
+        }
+        // A file with no stamp is format 1 (P2, or P3 before the stamp): it gets one now.
+        if stamped != Some(Some(PROFILE_FORMAT)) {
+            let mut meta = txn.open_table(tables::META).map_err(redb_err)?;
+            meta.insert(tables::FORMAT_KEY, PROFILE_FORMAT.to_string().as_bytes())
+                .map_err(redb_err)?;
         }
         txn.commit().map_err(redb_err)?;
         Ok(Store {

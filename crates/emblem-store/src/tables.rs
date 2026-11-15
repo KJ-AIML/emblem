@@ -11,6 +11,7 @@
 //! | `bookmarks`  | `current`                    | the bookmarks document (`BookmarkTree`) |
 //! | `curtain`    | the host (`curtain::valid_host`) | `{"rules": [...]}`: what is hidden there |
 //! | `quarantine` | `<kind>.unreadable-<millis>` | the bytes of a record we could not use |
+//! | `meta`       | `profile_format`             | the profile format, ASCII digits (`1`) |
 //!
 //! Text keys and JSON values keep a profile readable with a dump helper and let a newer Emblem
 //! add fields without a table change (ADR-003: no SQL tooling, so a dump is the way in).
@@ -39,13 +40,22 @@ pub(crate) const BOOKMARKS: Table = TableDefinition::new("bookmarks");
 pub(crate) const CURTAIN: Table = TableDefinition::new("curtain");
 /// Records that could not be read, set aside whole (see `quarantine`).
 pub(crate) const QUARANTINE: Table = TableDefinition::new("quarantine");
+/// What describes the file itself: today one row, `FORMAT_KEY`, the profile format. A table of its
+/// own, and not a reserved key in another, because the loaders of the row tables (`visits`,
+/// `icons`, `downloads`) delete rows they cannot read, so a stray key there would be deleted by any
+/// build that does not know it; a table that a build does not name is never touched by it, so P2
+/// and earlier P3 builds ignore it and a P2 file gets it created empty like any new table.
+pub(crate) const META: Table = TableDefinition::new("meta");
+
+/// The key of the profile format row in `META`: the number as ASCII digits.
+pub(crate) const FORMAT_KEY: &str = "profile_format";
 
 /// The key of the one row in `SESSION`, `SETTINGS` and `BOOKMARKS`.
 pub(crate) const CURRENT: &str = "current";
 
 /// Every table, so `Store::open` can create them all and a read never meets a missing one.
-pub(crate) const ALL: [Table; 8] = [
-    SESSION, VISITS, SETTINGS, ICONS, DOWNLOADS, BOOKMARKS, CURTAIN, QUARANTINE,
+pub(crate) const ALL: [Table; 9] = [
+    SESSION, VISITS, SETTINGS, ICONS, DOWNLOADS, BOOKMARKS, CURTAIN, QUARANTINE, META,
 ];
 
 /// The key of download `id`'s row: its number with 20 digits, so the rows sort by id.
