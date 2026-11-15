@@ -60,8 +60,9 @@ pub struct BlockedPopup {
     pub url: Option<SiteUrl>,
 }
 
-/// The longest address a list that a page can fill keeps whole, in bytes: a blocked pop-up's and a
-/// closed tab's (`Strip::close`), like the history's. A longer one is kept as its origin.
+/// The longest address a blocked pop-up keeps whole, in bytes (the page names it, and 20 entries per
+/// tab are held in memory), like the history's. A longer one is kept as its origin, and none at all
+/// when that is over the limit too. (A closed tab keeps what a session keeps, `session::MAX_SESSION_URL_BYTES`.)
 pub const MAX_KEPT_URL_BYTES: usize = 2_048;
 
 /// Adds `popup` to a tab's blocked list, dropping the oldest past `BLOCKED_CAP`. Its address is

@@ -90,12 +90,14 @@ impl Strip {
         let tab = self.tabs.remove(index);
         if tab.persistence() == Persistence::Always && !tab.is_reader() {
             let mut kept = tab.clone();
-            // The list is filled by what pages did: its address is kept whole up to 2,048 bytes
-            // and as its origin past that (the tab that is returned keeps what it had).
+            // The list is filled by what pages did: its address is kept whole up to what the session
+            // keeps (32 KiB, for 20 entries at most: Reopen Closed Tab returns to the page, not the
+            // site, for the ordinary long addresses of a sign-in or a search) and as its origin
+            // past that (the tab that is returned keeps what it had).
             // (An address whose origin is over the limit too leaves none: a blank tab.)
             kept.url = kept
                 .url
-                .and_then(|url| url.or_origin_over(crate::popups::MAX_KEPT_URL_BYTES));
+                .and_then(|url| url.or_origin_over(crate::session::MAX_SESSION_URL_BYTES));
             kept.life = Life::dormant(kept.url.as_ref());
             kept.surface = None;
             kept.hold = Hold::default();
@@ -623,14 +625,30 @@ mod tests {
         assert!(s.get(TabId(2)).unwrap().pinned);
     }
 
+    /// WA-4: the closed list keeps what the session keeps (32 KiB; it has 20 entries), so Reopen Closed
+    /// Tab returns to the page for the ordinary long addresses (a sign-in or a search results page of
+    /// 3 KiB), and to the site for one past that.
     #[test]
-    fn a_closed_tab_keeps_at_most_two_kib_of_its_address() {
+    fn a_closed_tab_keeps_an_address_up_to_what_the_session_keeps() {
+        use crate::session::MAX_SESSION_URL_BYTES;
         use emblem_primitives::SiteUrl;
-        let mut s = strip_of(3);
         let head = "https://closed.example:8443/";
-        for (id, len) in [(1, 2_048), (2, 2_049), (3, 20 << 20)] {
-            let long = format!("{head}{}", "x".repeat(len - head.len()));
-            s.get_mut(TabId(id)).unwrap().url = Some(SiteUrl::parse(&long).unwrap());
+        let at = |len: usize| format!("{head}{}", "x".repeat(len - head.len()));
+        // A 3 KiB address: closed and reopened, it is the same page.
+        let mut s = strip_of(1);
+        let page = SiteUrl::parse(&at(3 * 1024)).unwrap();
+        s.get_mut(TabId(1)).unwrap().url = Some(page.clone());
+        s.close(TabId(1));
+        assert_eq!(s.reopen(), Some(TabId(1)));
+        assert_eq!(s.get(TabId(1)).unwrap().url, Some(page));
+        // The limit: 32 KiB stays whole, one byte more and 20 MiB are the site.
+        let mut s = strip_of(3);
+        for (id, len) in [
+            (1, MAX_SESSION_URL_BYTES),
+            (2, MAX_SESSION_URL_BYTES + 1),
+            (3, 20 << 20),
+        ] {
+            s.get_mut(TabId(id)).unwrap().url = Some(SiteUrl::parse(&at(len)).unwrap());
             s.close(TabId(id));
         }
         let kept: Vec<usize> = s
@@ -638,10 +656,10 @@ mod tests {
             .iter()
             .map(|c| c.tab.url.as_ref().map_or(0, |u| u.as_str().len()))
             .collect();
-        assert_eq!(kept, [2_048, head.len(), head.len()]);
+        assert_eq!(kept, [MAX_SESSION_URL_BYTES, head.len(), head.len()]);
         // The tab that was closed is returned as it was: only the list's copy is cut.
         let mut s = strip_of(1);
-        let long = format!("{head}{}", "x".repeat(10_000));
+        let long = at(100_000);
         s.get_mut(TabId(1)).unwrap().url = Some(SiteUrl::parse(&long).unwrap());
         let gone = s.close(TabId(1)).unwrap();
         assert_eq!(gone.url.as_ref().map(SiteUrl::as_str), Some(long.as_str()));
