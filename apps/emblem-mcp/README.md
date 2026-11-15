@@ -62,7 +62,7 @@ a command by name, so an agent cannot reach the window's own commands or the tes
 
 | tool | arguments | what it does | commands |
 |---|---|---|---|
-| `open_tab` | `url`, `private?` | Opens a page in a new background tab; returns `{"tab": id}`. `private: true` is refused. | `tab.new` |
+| `open_tab` | `url`, `private?` | Opens a page in a new background tab; returns `{"tab": id}`. `private: true` is refused. At most 64 such tabs can be open at once; the 65th is a tool error (`busy`, "close one first") until one is closed. | `tab.new` |
 | `navigate` | `tab`, `url` | Loads another page in a tab. | `tab.navigate` |
 | `read_page` | `tab`, `max_chars?` | The page's text, in an untrusted block (below). | `page.text` |
 | `wait_for` | `tab`, `timeout_ms?` | Waits until the tab has finished loading. The only wait there is. | `tab.wait` |

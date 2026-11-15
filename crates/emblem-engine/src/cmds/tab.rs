@@ -16,6 +16,15 @@
 //! *that* private tabs may exist (never their address, title, page or when they close). Hiding that
 //! would need ids that are not sequential (random or per-surface), which every test and the bench
 //! rely on; it is not done. The window shows every tab, so the person is never misled.
+//!
+//! **How many tabs a script keeps (NET-2).** A script's `tab.new` makes a live web view with its
+//! own web-content process, and nothing else limits how many: so the script surface may keep at
+//! most `MAX_SCRIPT_TABS` (64) tabs it opened. The 65th answers `busy` ("a script may keep at most
+//! 64 tabs it opened; close one first"). The count is the bench tabs now in the strip (they are
+//! the script's: `TabOrigin::Bench`, and a pop-up of one is one too), so closing one frees a place,
+//! whoever closes it, and a tab the person opened is never counted. An internal page opens no web
+//! view and there is one per page, so it takes no place. A closed bench tab is gone (it is never
+//! on the closed list), so `tab.reopen` is no way round the cap. The window is never refused.
 
 use emblem_domain::{
     Event, IconKey, IconLink, InternalPage, Life, Persistence, Png, Tab, TabOrigin, icons,
@@ -39,6 +48,29 @@ use crate::{
 };
 
 const UI_SCRIPT: Surfaces = Surfaces::UI.union(Surfaces::SCRIPT);
+
+/// The most tabs the script surface may keep open at once (see the module docs).
+pub(crate) const MAX_SCRIPT_TABS: usize = 64;
+
+/// Has the script surface a place for one more bench tab with a web view? `busy` when it has
+/// `MAX_SCRIPT_TABS` already. Counted from the strip, so there is no counter to keep in step with
+/// closes, crashes and restores.
+fn script_tab_room(ctx: &Ctx<'_>) -> Result<(), CmdError> {
+    let kept = ctx
+        .state()
+        .strip
+        .tabs
+        .iter()
+        .filter(|t| t.origin == TabOrigin::Bench && t.life != Life::Internal)
+        .count();
+    if kept >= MAX_SCRIPT_TABS {
+        return Err(CmdError::new(
+            ErrorCode::Busy,
+            format!("a script may keep at most {MAX_SCRIPT_TABS} tabs it opened; close one first"),
+        ));
+    }
+    Ok(())
+}
 
 pub(super) fn all() -> Vec<CommandSpec> {
     vec![
@@ -95,6 +127,9 @@ pub(super) fn open_tab(
         });
     }
     let bench = ctx.surface() == Surface::Script;
+    if bench {
+        script_tab_room(ctx)?;
+    }
     let id = ctx.next_tab_id();
     let mut tab = Tab::new(id, ctx.now());
     tab.url = url.clone();
@@ -131,7 +166,8 @@ pub(crate) struct NewParams {
 }
 
 /// `tab.new {url?, private?, background?}`: a new tab, with its web view. A script on a real world
-/// cannot open a private one (`refuse_private_for_script`).
+/// cannot open a private one (`refuse_private_for_script`), and may keep at most `MAX_SCRIPT_TABS`
+/// tabs it opened (`busy` past that, see the module docs).
 pub(crate) struct TabNew;
 
 impl Command for TabNew {

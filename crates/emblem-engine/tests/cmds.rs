@@ -1284,6 +1284,125 @@ fn script_new_tab_is_a_bench_tab_and_never_selected() -> Res<()> {
     Ok(())
 }
 
+/// The sentence a script gets for the 65th tab (NET-2).
+const SCRIPT_TABS_FULL: &str = "a script may keep at most 64 tabs it opened; close one first";
+
+/// `n` bench tabs opened through the script surface, with `tab.new`.
+fn script_tabs(w: &mut World, n: usize) -> Res<Vec<TabId>> {
+    (0..n)
+        .map(|i| {
+            let out = w.script(
+                "tab.new",
+                json!({ "url": format!("https://s-{i}.example/") }),
+            )?;
+            Ok(serde_json::from_value(out["id"].clone())?)
+        })
+        .collect()
+}
+
+#[test]
+fn a_script_may_keep_at_most_64_tabs_it_opened() -> Res<()> {
+    let mut w = World::new()?;
+    // The person's own tabs are not counted, however many.
+    let mine: Vec<TabId> = (0..3)
+        .map(|i| w.open(json!({ "url": format!("https://person-{i}.example/") })))
+        .collect::<Res<_>>()?;
+    let theirs = script_tabs(&mut w, 64)?;
+    assert_eq!(w.with_view().len(), 67);
+
+    // The 65th is `busy`, with one sentence, and opens nothing: no tab, no view.
+    let (ids, applied, persisted) = (w.ids(), w.web.applied.len(), w.host.persisted.len());
+    let refused = w
+        .script("tab.new", json!({ "url": "https://one-too-many.example/" }))
+        .err()
+        .ok_or("the 65th tab was opened")?;
+    assert_eq!(refused.code, ErrorCode::Busy);
+    assert_eq!(refused.message, SCRIPT_TABS_FULL);
+    assert_eq!(
+        (w.ids(), w.web.applied.len(), w.host.persisted.len()),
+        (ids.clone(), applied, persisted)
+    );
+    // The same for a blank tab and for the background flag.
+    for params in [json!({}), json!({ "background": true })] {
+        assert_eq!(code(w.script("tab.new", params))?, ErrorCode::Busy);
+    }
+    assert_eq!(w.ids(), ids);
+
+    // The window is never counted or refused, and what it opens does not use a script's place.
+    let extra = w.open(json!({ "url": "https://person-3.example/" }))?;
+    assert_eq!(w.tab(extra)?.origin, TabOrigin::User);
+    assert_eq!(
+        code(w.script("tab.new", json!({ "url": "https://x.example/" })))?,
+        ErrorCode::Busy
+    );
+    // Closing a tab the person opened frees nothing for the script.
+    w.ui("tab.close", json!({ "id": mine[0].0 }))?;
+    assert_eq!(
+        code(w.script("tab.new", json!({ "url": "https://x.example/" })))?,
+        ErrorCode::Busy
+    );
+
+    // Closing one of the script's tabs frees one place, and only one.
+    w.script("tab.close", json!({ "id": theirs[10].0 }))?;
+    script_tabs(&mut w, 1)?;
+    assert_eq!(
+        code(w.script("tab.new", json!({ "url": "https://x.example/" })))?,
+        ErrorCode::Busy
+    );
+    // The window may close a script's tab too: that frees a place as well.
+    w.ui("tab.close", json!({ "id": theirs[11].0 }))?;
+    script_tabs(&mut w, 1)?;
+    assert_eq!(
+        code(w.script("tab.new", json!({ "url": "https://x.example/" })))?,
+        ErrorCode::Busy
+    );
+
+    // A closed bench tab is gone for good (never on the closed list): `tab.reopen` brings back
+    // only the person's tabs, so it is no way round the cap.
+    w.script("tab.close", json!({ "id": theirs[12].0 }))?;
+    script_tabs(&mut w, 1)?;
+    let back = w.script("tab.reopen", json!({}))?;
+    assert_eq!(back["id"], json!(mine[0].0));
+    assert_eq!(w.tab(mine[0])?.origin, TabOrigin::User);
+    assert_eq!(
+        code(w.script("tab.new", json!({ "url": "https://x.example/" })))?,
+        ErrorCode::Busy
+    );
+    Ok(())
+}
+
+#[test]
+fn a_script_with_no_selected_tab_is_refused_by_field_submit_at_the_cap() -> Res<()> {
+    let mut w = World::new()?;
+    script_tabs(&mut w, 64)?;
+    assert_eq!(w.selected(), None);
+    let ids = w.ids();
+    assert_eq!(
+        code(w.script("field.submit", json!({ "text": "https://a.example/" })))?,
+        ErrorCode::Busy
+    );
+    assert_eq!(w.ids(), ids);
+    // The window's own `field.submit` opens a tab of the person's.
+    let out = w.ui("field.submit", json!({ "text": "https://a.example/" }))?;
+    assert!(w.ids().contains(&out["id"].as_u64().ok_or("no id")?));
+    Ok(())
+}
+
+#[test]
+fn an_internal_page_a_script_opens_takes_no_place() -> Res<()> {
+    let mut w = World::new()?;
+    script_tabs(&mut w, 64)?;
+    // No web view, one tab per page: nothing to cap.
+    let out = w.script("tab.new", json!({ "url": "emblem://history" }))?;
+    let page: TabId = serde_json::from_value(out["id"].clone())?;
+    assert_eq!(w.life(page)?, Life::Internal);
+    assert_eq!(
+        code(w.script("tab.new", json!({ "url": "https://x.example/" })))?,
+        ErrorCode::Busy
+    );
+    Ok(())
+}
+
 #[test]
 fn script_new_private_refused_on_real_world() -> Res<()> {
     let mut w = World::new()?;

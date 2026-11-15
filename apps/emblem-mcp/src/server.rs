@@ -821,6 +821,7 @@ mod tests {
                 10 => Reply::Line(
                     json!({ "id": null, "err": { "code": "busy", "message": "too many connections" } }).to_string(),
                 ),
+                12 => err(r, "busy", "a script may keep at most 64 tabs it opened; close one first"),
                 _ => err(r, "unavailable", "no view yet\u{1b}[31m"),
             }
             },
@@ -884,6 +885,15 @@ mod tests {
         set(11);
         let a = open(&mut rig.tools);
         assert_eq!(sentence(&a), "Emblem refused: unavailable: no view yet[31m");
+        // The script's tab cap is `busy` from the command: it reaches the agent as a tool error
+        // with its own sentence, not as "try again in a moment" (closing a tab is what helps).
+        set(12);
+        let a = open(&mut rig.tools);
+        assert!(is_error(&a));
+        assert_eq!(
+            sentence(&a),
+            "Emblem refused: busy: a script may keep at most 64 tabs it opened; close one first"
+        );
         // And after every one of those, the server still answers and still works.
         let a = one(&mut rig.tools, request(2, "ping", json!({})));
         assert_eq!(a["result"], json!({}));

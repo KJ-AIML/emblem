@@ -305,7 +305,10 @@ fn engine_error(err: &Value) -> CallError {
     ) else {
         return CallError::Malformed;
     };
-    if code == "busy" {
+    // The socket's own `busy` (`apps/emblem/src/script.rs`: "too many connections ...", "too many
+    // requests are waiting ...") passes by itself. A `busy` that a command gives (the script's 64
+    // tabs are open) does not: it keeps its sentence, as any other code does.
+    if code == "busy" && message.starts_with("too many ") {
         return CallError::Busy;
     }
     let code = CODES
@@ -362,6 +365,32 @@ mod tests {
         });
         let mut link = Link::new(socket);
         assert_eq!(link.call("x", json!({}), soon()), Ok(json!("mine")));
+    }
+
+    /// `busy` from the socket (its caps on connections and waiting requests: "too many ...") is
+    /// `CallError::Busy`, "try again in a moment". A `busy` from a command is a state that does not
+    /// pass by itself (the script's 64 tabs are open): it keeps its own sentence, so an agent is
+    /// not told to retry what only closing a tab will fix.
+    #[test]
+    fn a_busy_from_a_command_keeps_its_sentence_and_one_from_the_socket_does_not() {
+        let sentence = "a script may keep at most 64 tabs it opened; close one first";
+        assert_eq!(
+            engine_error(&json!({ "code": "busy", "message": sentence })),
+            CallError::Engine {
+                code: "busy",
+                message: sentence.to_owned()
+            }
+        );
+        for socket in [
+            "too many connections (16 are open): try again later",
+            "too many requests are waiting for an answer (256): try again later",
+        ] {
+            assert_eq!(
+                engine_error(&json!({ "code": "busy", "message": socket })),
+                CallError::Busy,
+                "{socket}"
+            );
+        }
     }
 
     /// Each failure has its own error, the connection is dropped after it, and the next call

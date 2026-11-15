@@ -267,7 +267,7 @@ pub fn definitions() -> Value {
     json!([
         {
             "name": "open_tab",
-            "description": "Opens a page in a new tab of the test world and returns its id. The tab loads in the background and does not take the selection; use wait_for to wait for it to load. Only http:// and https:// addresses (and about:blank), with no user name in them, are accepted; private tabs are not opened.",
+            "description": "Opens a page in a new tab of the test world and returns its id. The tab loads in the background and does not take the selection; use wait_for to wait for it to load. Only http:// and https:// addresses (and about:blank), with no user name in them, are accepted; private tabs are not opened. At most 64 tabs opened this way can be open at once: past that the call fails with `busy` until one is closed (close_tab).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
