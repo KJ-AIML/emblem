@@ -10,7 +10,9 @@
 //!
 //! The steps, in order (each failing one is `Applied::Refused` and nothing changed):
 //! 0. every private folder an earlier attempt left beside the app is swept (see below), before
-//!    anything looks at what is staged, so a launch that goes no further still does it;
+//!    anything looks at what is staged, so a launch that goes no further still does it. (The app
+//!    reaches this step only when a build folder is staged; a launch with none, the usual state
+//!    after such an attempt, sweeps through `sweep_leftovers_beside` itself, under the same lock.)
 //! 1. the newest staged build under `Updates/` is chosen; older ones, and a build that is not newer
 //!    than the running one, are removed; a build that was already tried (`tried`) is removed;
 //! 2. a private folder is made next to the app, on the same volume (it is the proof that the
@@ -210,27 +212,57 @@ fn is_private_folder_name(name: &str) -> bool {
             .all(|n| n.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))
 }
 
-/// Removes the private folders (`.emblem-update-<build>-<pid>-<time>`, see `is_private_folder_name`)
-/// in `parent` that an earlier attempt left: only real folders (a link is left alone, never
-/// followed) owned by this user. Only called by the one process that holds the profile's lock.
+/// The private folders (`.emblem-update-<build>-<pid>-<time>`, see `is_private_folder_name`) in
+/// `parent` that an earlier attempt left: only real folders (a link is left alone, never followed)
+/// owned by this user. One rule for `has_leftovers_beside` (asked without the lock) and
+/// `sweep_leftovers` (done under it).
+fn leftovers(parent: &Path) -> Vec<PathBuf> {
+    let Ok(children) = std::fs::read_dir(parent) else {
+        return Vec::new();
+    };
+    children
+        .flatten()
+        .filter(|child| {
+            child
+                .file_name()
+                .to_str()
+                .is_some_and(is_private_folder_name)
+        })
+        .map(|child| child.path())
+        .filter(|path| {
+            std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && m.uid() == euid())
+        })
+        .collect()
+}
+
+/// Removes the private folders an earlier attempt left in `parent` (`leftovers`). Only called by the
+/// one process that holds the profile's lock.
 ///
 /// A leftover from an attempt that could not keep the old bundle (`keep_previous` failed) holds the
 /// only copy of the bundle before the installed one, and it is swept at the next launch that holds
-/// the lock (the top of `apply`, before it looks at what is staged), whatever that launch does:
-/// the runbook says so.
+/// the lock, whatever that launch does: at the top of `apply` when a build is staged, and by the
+/// launch itself (`sweep_leftovers_beside`) when none is, which is the usual state after such an
+/// attempt (only the `<build>.tried` mark is left). The runbook says so.
 fn sweep_leftovers(parent: &Path) {
-    let Ok(children) = std::fs::read_dir(parent) else {
-        return;
-    };
-    for child in children.flatten() {
-        let name = child.file_name();
-        if !name.to_str().is_some_and(is_private_folder_name) {
-            continue;
-        }
-        let path = child.path();
-        if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir() && m.uid() == euid()) {
-            let _gone = std::fs::remove_dir_all(&path);
-        }
+    for path in leftovers(parent) {
+        let _gone = std::fs::remove_dir_all(&path);
+    }
+}
+
+/// Is there a private folder of an earlier attempt beside the app `target`? A listing of the app's
+/// folder and nothing else, with no lock: the launch asks it so that a launch with nothing to sweep
+/// (nearly every launch) takes no lock for it.
+pub fn has_leftovers_beside(target: &Path) -> bool {
+    target
+        .parent()
+        .is_some_and(|parent| !leftovers(parent).is_empty())
+}
+
+/// Sweeps the private folders of earlier attempts beside the app `target`. **Under the profile's
+/// lock only** (the caller holds it): no other Emblem is swapping, so none of them is in progress.
+pub fn sweep_leftovers_beside(target: &Path) {
+    if let Some(parent) = target.parent() {
+        sweep_leftovers(parent);
     }
 }
 
@@ -261,9 +293,7 @@ fn apply(install: &Install<'_>, ops: &dyn Ops) -> Applied {
     // bundle) is stale. Swept on every launch, before anything else decides to return: a launch
     // that finds nothing newer, or a build already tried, would otherwise leave it until the next
     // release.
-    if let Some(parent) = install.target.parent() {
-        sweep_leftovers(parent);
-    }
+    sweep_leftovers_beside(install.target);
     let Some(builds) = staged_builds(install.updates) else {
         return Applied::Nothing;
     };
@@ -1106,9 +1136,10 @@ mod tests {
         assert!(victim.join("keep").exists(), "a link was followed");
     }
 
-    /// NET-7: a launch that finds nothing to apply sweeps the leftovers too, not only the one that
-    /// goes on to a new attempt: a kill after the private folder was made (power cut, `SIGKILL`)
-    /// would otherwise leave a hidden copy of a bundle beside the app until the next release.
+    /// NET-7: `apply` sweeps the leftovers too when it finds nothing to apply, not only when it goes
+    /// on to a new attempt. This is the unit: cases 1 and 2 (no `Updates` folder, an empty one) are
+    /// states in which the app never calls `apply_staged` (`has_staged` is false); the app sweeps
+    /// there through `sweep_leftovers_beside`, tested in `update_flow_tests` on `launch_update`.
     #[test]
     fn leftover_private_folders_are_swept_on_a_launch_that_applies_nothing() {
         // A leftover with a partial bundle in it, and a folder that is not ours (the name's shape).
@@ -1176,6 +1207,39 @@ mod tests {
         );
         check(&home, &left, "staged build already tried");
         assert!(!staged.exists(), "the tried payload stays staged");
+    }
+
+    /// R-1: what the launch asks without the lock (`has_leftovers_beside`) and what it does under
+    /// it (`sweep_leftovers_beside`) are one rule: only an exact-shaped real folder of ours counts.
+    #[test]
+    fn leftovers_beside_the_app_are_found_and_swept_by_one_rule() {
+        let home = Home::new();
+        assert!(!has_leftovers_beside(&home.target));
+        // None of these is ours: look-alikes, a file and a link named exactly like ours.
+        for name in [
+            ".emblem-update-notes",
+            ".emblem-update-1001-4242",
+            "Emblem.app.previous",
+        ] {
+            std::fs::create_dir(home.apps.join(name)).unwrap();
+        }
+        std::fs::write(home.apps.join(".emblem-update-1001-4242-2"), b"file").unwrap();
+        std::os::unix::fs::symlink(&home.apps, home.apps.join(".emblem-update-1001-4242-3"))
+            .unwrap();
+        assert!(!has_leftovers_beside(&home.target));
+        sweep_leftovers_beside(&home.target);
+        assert_eq!(home.apps_listing().len(), 6, "{:?}", home.apps_listing());
+        // One that is.
+        let ours = home.apps.join(".emblem-update-1001-4242-1");
+        std::fs::create_dir_all(ours.join("new")).unwrap();
+        assert!(has_leftovers_beside(&home.target));
+        sweep_leftovers_beside(&home.target);
+        assert!(!ours.exists());
+        assert!(!has_leftovers_beside(&home.target));
+        assert_eq!(home.apps_listing().len(), 6);
+        // A target with no folder to look in finds nothing and does nothing.
+        assert!(!has_leftovers_beside(Path::new("/")));
+        sweep_leftovers_beside(Path::new("/"));
     }
 
     #[test]

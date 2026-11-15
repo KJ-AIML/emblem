@@ -29,7 +29,10 @@
 //! checks a staged update again and exchanges it for the bundle; the lock is **released before**
 //! the new app is opened with the old arguments (`open -n`, or the new executable directly if `open`
 //! fails), because the new Emblem takes it first thing; then this process exits. A test world, a
-//! debug build or an unbundled binary never gets here. It never restarts a running session.
+//! debug build or an unbundled binary never gets here. It never restarts a running session. A launch
+//! with no staged build does nothing but list two folders, except when an interrupted swap left a
+//! private folder beside the app: then it takes the lock, sweeps it and lets go
+//! (`sweep_beside_the_app`; a held lock means nothing is swept that time).
 //!
 //! **The network jobs (`Runtime`).** Both run on `emblem-net`'s pool (no thread of our own, none
 //! kept between checks): the feed check fetches `appcast.json` and its signature (at most 64 KiB and
@@ -232,9 +235,23 @@ pub fn apply_at_launch(
     })
 }
 
+/// Sweeps the private folders an interrupted swap left beside `target`, when there are any, under
+/// the profile's lock (taken only then, so an ordinary launch does not open the store here). A lock
+/// that is held means another Emblem is running, which may be mid-swap itself: nothing is swept, and
+/// the launch goes on as it always did (`open_profile` finds the lock held too). Released at once.
+fn sweep_beside_the_app(profile: &Path, target: &Path) {
+    if !relaunch::has_leftovers_beside(target) {
+        return;
+    }
+    if let Ok(lock) = emblem_store::Store::open(profile) {
+        relaunch::sweep_leftovers_beside(target);
+        drop(lock);
+    }
+}
+
 /// The swap at launch (see the module docs): only in the real world, from an installed bundle, and
-/// only when a build is staged. **Under the profile's lock**, the very one `open_profile` takes
-/// (redb's file lock): a running Emblem holds it for its whole life, and so a swap can never happen
+/// only when a build is staged (with none staged, only the sweep of `sweep_beside_the_app`).
+/// **Under the profile's lock**, the very one `open_profile` takes (redb's file lock): a running Emblem holds it for its whole life, and so a swap can never happen
 /// under a live session, and a stage that session is writing is never marked or removed by a second
 /// process. When the lock is held `Launch::InUse` is returned and nothing at all is done about
 /// updates. The lock is **released before** the new app is opened (`open`): a new process that found
@@ -252,8 +269,11 @@ pub fn launch_update(
     };
     let profile = emblem_store::profile_dir(home, world);
     let updates = staged::updates_dir(&profile);
-    // Most launches have nothing staged: they look at one folder listing and go on.
+    // Most launches have nothing staged: they look at two folder listings and go on. Nothing staged
+    // is also the usual state after a swap that could not keep the old bundle (only the `.tried`
+    // mark is left), which left a private folder beside the app: it is swept here, under the lock.
     if !relaunch::has_staged(&updates) {
+        sweep_beside_the_app(&profile, &target);
         return Launch::Start;
     }
     let Some((version, build)) = bundle_facts(&target) else {
