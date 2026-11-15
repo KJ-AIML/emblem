@@ -179,7 +179,12 @@ impl Downloads {
     /// cancelled; a running or paused row is never dropped (a view holds at most 16, so they are
     /// few). Returns the ids that had a row in the store (`written`), which are gone from the
     /// store with the record of the event that started the download.
-    pub fn evict(&mut self) -> Vec<DownloadId> {
+    ///
+    /// `may_drop_written` is whether that event is written. If it is not (a bench tab's download), no
+    /// row that is in the store is dropped (its delete would never reach the file, and the row
+    /// would be a ghost that memory has forgotten): only rows that are not in the store go, and the
+    /// list stays over the cap by what cannot be dropped, until the next download drops it.
+    pub fn evict(&mut self, may_drop_written: bool) -> Vec<DownloadId> {
         let excess = self.entries.len().saturating_sub(DOWNLOAD_CAP);
         if excess == 0 {
             return Vec::new();
@@ -187,6 +192,7 @@ impl Downloads {
         let mut over: Vec<(u8, Millis, DownloadId)> = self
             .entries
             .iter()
+            .filter(|(id, _)| may_drop_written || !self.written.contains(*id))
             .filter_map(|(id, e)| match e.state {
                 DownloadState::Finished => Some((0, e.at, *id)),
                 DownloadState::Failed { .. } | DownloadState::Cancelled => Some((1, e.at, *id)),

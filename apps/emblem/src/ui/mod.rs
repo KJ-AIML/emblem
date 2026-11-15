@@ -96,6 +96,32 @@ mod tests {
         }
     }
 
+    /// R-10 of the review of part B: nothing but review kept every listener of the two files under
+    /// `guarded`, and the xtask unsafe gate does not look at GPUI closures. This does: every
+    /// `cx.listener(` in `field.rs` and `text_input.rs` is directly followed by `guarded(`, so a new
+    /// listener that forgets it fails here. (The input-handler callbacks AppKit makes are not
+    /// listeners and are not in scope; `app.rs` says so.)
+    #[test]
+    fn every_listener_of_the_field_and_the_text_input_is_guarded() {
+        for (name, source) in [
+            ("field.rs", include_str!("field.rs")),
+            ("text_input.rs", include_str!("text_input.rs")),
+        ] {
+            let mut listeners = 0;
+            for (at, _) in source.match_indices("cx.listener(") {
+                listeners += 1;
+                let after = source[at + "cx.listener(".len()..].trim_start();
+                let line = source[..at].matches('\n').count() + 1;
+                assert!(
+                    after.starts_with("guarded("),
+                    "{name}:{line}: a listener that is not wrapped in `guarded(`"
+                );
+            }
+            // The scan found them (a rename of `cx.listener` would otherwise pass it empty).
+            assert!(listeners >= 14, "{name}: only {listeners} listeners found");
+        }
+    }
+
     /// R5: a panic in a listener body is a no-op and one log line, and the next call works.
     #[test]
     fn a_listener_that_panics_does_nothing_and_logs_one_line() {

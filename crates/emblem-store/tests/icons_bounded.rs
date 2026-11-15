@@ -241,3 +241,44 @@ fn icons_over_the_byte_budget_are_dropped_from_the_file_too() -> Res<()> {
     assert!(icons.values().map(|p| p.bytes().len()).sum::<usize>() <= ICON_BYTES_BUDGET);
     Ok(())
 }
+
+/// Whole-branch review WA-8: at the cap, a bench tab's icon (an event that is not written) must not
+/// drop a stored icon from memory, or its row is a ghost in the file that memory has forgotten. After
+/// it, memory and the table hold the same stored icons, and a restart loads them.
+#[test]
+fn a_bench_tabs_icons_at_the_cap_leave_no_ghost_row() -> Res<()> {
+    let dir = tempfile::tempdir()?;
+    let run = format!("g{:x}", std::process::id());
+    let png = png_of_len(PNG_1X1.len())?;
+    let mut e = Engine::new(dir.path())?;
+    for n in 0..ICON_CAP {
+        e.store_icon(&run, n, &png)?;
+    }
+    e.wait_for(u64::try_from(ICON_CAP)? + 1)?;
+    // A bench tab (a script's): its icons are memory only.
+    let mut bench = Tab::new(TabId(2), Millis(0));
+    bench.url = Some(url("https://bench-origin.test/")?);
+    bench.origin = emblem_domain::TabOrigin::Bench;
+    e.emit(Event::TabOpened(bench));
+    for n in 0..3 {
+        e.emit(Event::IconStored {
+            tab: TabId(2),
+            key: IconKey::of(&url(&format!("https://bench-{run}-{n}.test/"))?).ok_or("no key")?,
+            png: png.clone(),
+            at: Millis(50_000 + u64::try_from(n)?),
+        });
+    }
+    // Memory still has every stored icon, and none of the bench tab's is kept (the cache is full).
+    assert_eq!(e.state.icons_persisted.len(), ICON_CAP);
+    assert_eq!(e.state.icons.len(), ICON_CAP);
+    e.writer.shutdown()?;
+    assert_eq!(
+        shape(&rows_in_table(dir.path())?),
+        (Some(0), Some(ICON_CAP - 1), ICON_CAP),
+        "the table holds every stored icon, which memory does too"
+    );
+    let store = Store::open(dir.path())?;
+    let icons = store.load_icons(&FakeClock::new(0), &Default::default())?;
+    assert_eq!(icons.len(), ICON_CAP);
+    Ok(())
+}

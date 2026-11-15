@@ -46,6 +46,18 @@ struct Slot {
     held: Option<String>,
 }
 
+impl Slot {
+    /// Has the window that began when a title was last let through ended at `now` (or has none
+    /// been let through)?
+    fn window_ended(&self, now: Instant) -> bool {
+        self.last_sent
+            .is_none_or(|last| now.saturating_duration_since(last) >= WINDOW)
+    }
+}
+
+/// The map of tabs is pruned by `offer` once it holds more slots than this.
+const PRUNE_AT: usize = 256;
+
 /// The rule, with no clock and no thread: the caller says what time it is.
 #[derive(Debug, Default)]
 pub struct Titles {
@@ -55,10 +67,15 @@ pub struct Titles {
 impl Titles {
     /// `title` of `tab` came at `now`.
     pub fn offer(&mut self, now: Instant, tab: TabId, title: String) -> Offer {
+        // Tab ids are never reused, so a map that only a flush prunes would keep a slot for every tab
+        // that ever got a title: past `PRUNE_AT` slots, the ones that have nothing left to say go.
+        // (A slot dropped here is a tab that behaves as new, which is what an ended window means.)
+        if self.tabs.len() > PRUNE_AT {
+            self.tabs
+                .retain(|_, slot| slot.held.is_some() || !slot.window_ended(now));
+        }
         let slot = self.tabs.entry(tab).or_default();
-        let open = slot
-            .last_sent
-            .is_none_or(|last| now.saturating_duration_since(last) >= WINDOW);
+        let open = slot.window_ended(now);
         if open {
             // The newest goes; an older one that was held is stale.
             slot.held = None;
@@ -76,10 +93,7 @@ impl Titles {
     pub fn due(&mut self, now: Instant) -> Vec<(TabId, String)> {
         let mut out = Vec::new();
         self.tabs.retain(|tab, slot| {
-            let ended = slot
-                .last_sent
-                .is_none_or(|last| now.saturating_duration_since(last) >= WINDOW);
-            if !ended {
+            if !slot.window_ended(now) {
                 return true;
             }
             match slot.held.take() {
@@ -288,6 +302,37 @@ mod tests {
         assert!(t.tabs.is_empty(), "an idle tab was kept: {:?}", t.tabs);
     }
 
+    /// R-4: the map does not grow with the number of tabs that ever got a title: past `PRUNE_AT`
+    /// slots, one whose window has ended and that holds nothing is dropped by `offer` itself, with
+    /// no flush needed. A slot inside its window and one that holds a title are kept.
+    #[test]
+    fn the_tab_map_is_pruned_by_offer_when_it_passes_the_bound() {
+        let mut t = Titles::default();
+        let t0 = Instant::now();
+        // 400 tabs, each titled once, a window apart from the next batch.
+        for n in 0..400 {
+            assert_eq!(t.offer(t0, TabId(n), "x".into()), Offer::Now("x".into()));
+        }
+        // One of them also holds a title (a second inside its window).
+        assert_eq!(
+            t.offer(t0 + Duration::from_millis(5), TabId(0), "held".into()),
+            Offer::Held { newly: true }
+        );
+        // A window later a new tab is offered: the idle slots go, the held one and the new one stay.
+        let later = t0 + WINDOW * 2;
+        assert_eq!(
+            t.offer(later, TabId(1_000), "y".into()),
+            Offer::Now("y".into())
+        );
+        assert!(t.tabs.len() <= 2, "{} slots kept", t.tabs.len());
+        assert!(t.tabs.contains_key(&TabId(0)) && t.tabs.contains_key(&TabId(1_000)));
+        // Under the bound nothing is scanned or dropped: an idle slot stays until a flush or a prune.
+        let mut small = Titles::default();
+        small.offer(t0, TabId(1), "a".into());
+        small.offer(later, TabId(2), "b".into());
+        assert_eq!(small.tabs.len(), 2);
+    }
+
     #[test]
     fn what_is_held_goes_before_any_other_event() {
         let (sink, rx) = rig();
@@ -295,16 +340,20 @@ mod tests {
         sink(title(T1, "second"));
         sink(title(T2, "other tab"));
         sink(WebEvent::LoadFinished { tab: T1 });
-        // `second` was held; it passes before the event that came after it.
-        assert_eq!(
-            drain(&rx),
-            [
-                "title 1 first",
-                "title 2 other tab",
-                "title 1 second",
-                "loaded 1"
-            ]
+        let got = drain(&rx);
+        // `second` was held (it came inside the window) and goes before the event that came after
+        // it. Only the order is asserted, not the exact list: a machine that stalls the test for
+        // more than a window between two calls lets `second` through at once, which is the same
+        // order.
+        let at = |what: &str| got.iter().position(|e| e == what);
+        let (first, second, loaded) = (at("title 1 first"), at("title 1 second"), at("loaded 1"));
+        assert!(
+            first.is_some() && second.is_some() && loaded.is_some(),
+            "{got:?}"
         );
+        assert!(first < second && second < loaded, "{got:?}");
+        assert!(at("title 2 other tab") < loaded, "{got:?}");
+        assert_eq!(got.len(), 4, "{got:?}");
     }
 
     /// F-4: 10,000 titles in a burst reach the engine as a handful, the last one is the title the

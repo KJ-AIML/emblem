@@ -803,6 +803,58 @@ fn navigate_strips_click_ids() -> Res<()> {
     Ok(())
 }
 
+/// An address of exactly `len` bytes on a short host: `https://a.example/?q=aaaa...`.
+fn address_of(len: usize) -> String {
+    let head = "https://a.example/?q=";
+    format!("{head}{}", "a".repeat(len - head.len()))
+}
+
+/// Whole-branch review WC-2: the web side cancels a navigation to an address over 2 MiB (it never
+/// loads), so an address the ENGINE set on the tab would stay in `Tab::url` while the view stays on its
+/// old page. The door is the engine's too, with the same limit: the command answers an error and the
+/// tab keeps its address.
+#[test]
+fn an_address_over_two_mib_is_refused_by_the_commands_and_the_tab_keeps_its_address() -> Res<()> {
+    const LIMIT: usize = 2 * 1024 * 1024;
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    let before = w.tab(a)?.url.clone();
+    let applied = w.web.applied.len();
+    let records = w.host.persisted.len();
+    let long = address_of(LIMIT + 1);
+    let accents = format!("https://a.example/?q={}", "é".repeat(500_000));
+    assert!(accents.len() < LIMIT);
+    // tab.navigate (a script's or the window's), tab.new, field.submit: all refused.
+    for (cmd, params) in [
+        ("tab.navigate", json!({ "url": long })),
+        ("tab.new", json!({ "url": long })),
+        ("field.submit", json!({ "text": long })),
+        ("field.submit", json!({ "text": "x".repeat(LIMIT + 1) })),
+        // Under the limit as text, over it as an address: each `é` is six bytes once percent-encoded.
+        ("tab.navigate", json!({ "url": accents.clone() })),
+        ("tab.new", json!({ "url": accents })),
+    ] {
+        let err = w.ui(cmd, params).expect_err(cmd);
+        assert_eq!(err.code, ErrorCode::BadParams, "{cmd}");
+        assert!(err.message.contains("2 MiB"), "{cmd}: {}", err.message);
+    }
+    // Nothing changed: the tab has its address, no tab was opened, no effect was applied, nothing was
+    // written.
+    assert_eq!(w.tab(a)?.url, before);
+    assert_eq!(w.ids(), [1]);
+    assert_eq!(w.web.applied.len(), applied);
+    assert_eq!(w.host.persisted.len(), records);
+    // Exactly at the limit is an address like any other.
+    let at = address_of(LIMIT);
+    w.ui("tab.navigate", json!({ "url": at }))?;
+    assert_eq!(
+        w.tab(a)?.url.as_ref().map(|u| u.as_str().len()),
+        Some(LIMIT)
+    );
+    assert!(matches!(w.web.applied.last(), Some(Effect::Navigate { tab, .. }) if *tab == a));
+    Ok(())
+}
+
 #[test]
 fn close_selected_selects_neighbour() -> Res<()> {
     // Restored tabs are records: closing the selected one wakes its right-hand neighbour.
@@ -4600,6 +4652,42 @@ fn loaded_with_icons(w: &mut World, tab: TabId, page: &str, links: Vec<IconLink>
         page: url(page)?,
         links,
     })?;
+    Ok(())
+}
+
+/// R-2 of the review of part B: an https page whose best icon is on plain http (which the net layer
+/// refuses for it) is asked for the https one it has, not for the refused one, and falls back to its
+/// own `/favicon.ico` when that is all that is left.
+#[test]
+fn an_https_page_is_never_asked_for_a_plain_http_icon() -> Res<()> {
+    let mut w = World::new()?;
+    let tab = w.open(json!({ "url": "https://secure.test/" }))?;
+    let declared = vec![
+        IconLink::new(url("http://cdn.test/best.png")?, "icon"),
+        IconLink::new(url("https://cdn.test/ok.ico")?, "icon"),
+    ];
+    loaded_with_icons(&mut w, tab, "https://secure.test/", declared)?;
+    let asked = fetches(&w);
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert_eq!(asked[0].1, "https://cdn.test/ok.ico");
+    assert!(
+        asked[0].2.iter().all(|d| d.starts_with("https://")),
+        "{asked:?}"
+    );
+
+    // Only an http icon declared: the page's own `/favicon.ico`, over https.
+    let other = w.open(json!({ "url": "https://other.test/" }))?;
+    let declared = vec![IconLink::new(url("http://cdn.test/only.png")?, "icon")];
+    loaded_with_icons(&mut w, other, "https://other.test/", declared)?;
+    let asked = fetches(&w);
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert_eq!(asked[1].1, "https://other.test/favicon.ico");
+
+    // An http page is asked for the http icon, as before.
+    let plain = w.open(json!({ "url": "http://plain.test/" }))?;
+    let declared = vec![IconLink::new(url("http://cdn.test/best.png")?, "icon")];
+    loaded_with_icons(&mut w, plain, "http://plain.test/", declared)?;
+    assert_eq!(fetches(&w)[2].1, "http://cdn.test/best.png");
     Ok(())
 }
 

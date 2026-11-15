@@ -854,6 +854,10 @@ struct ScriptRun<'a, 'b> {
 }
 
 impl script::Runs for ScriptRun<'_, '_> {
+    fn knows(&self, cmd: &str) -> bool {
+        self.browser.engine.knows(cmd)
+    }
+
     fn run(&mut self, cmd: &str, params: Value) -> Result<Outcome<Value>, EngineError> {
         self.browser.run(cmd, params, Call::script(), self.cx)
     }

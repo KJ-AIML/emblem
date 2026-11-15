@@ -261,6 +261,13 @@ impl WkEngine {
         self.downloads.refused()
     }
 
+    /// How many addresses over 2 MiB were refused so far (a navigation or a `window.open` that asked
+    /// for one, a page that committed one, a redirect to one; `text::MAX_COMMITTED_URL_UNITS`). For
+    /// tests and diagnostics.
+    pub fn urls_refused(&self) -> u64 {
+        text::urls_refused()
+    }
+
     /// How many finished files got `com.apple.quarantine` from us (WebKit had not set it). For
     /// tests and diagnostics.
     pub fn downloads_quarantined(&self) -> u64 {
@@ -462,17 +469,19 @@ impl WkEngine {
         // Picture in picture: the view's pages may use it (SPI, only if this WebKit has it), and
         // the one-shot listener of a request that floated a video reports through this handler.
         // Normal views only: a reading view has no video and a page with JavaScript off.
-        //
-        // WebKit's Safe Browsing check (`WKPreferences.fraudulentWebsiteWarningEnabled`) is left at
-        // WebKit's default here, as Search leaves it (NET-6, a decision recorded in the devlog).
-        // With it on, loading a page may send a prefix of a hash of the page's address to the
-        // system's Safe Browsing service: a request that is neither Emblem's (R2's allow-list is
-        // `emblem-net`'s) nor the page's own, made by WebKit. Setting it to `false` on `prefs`
-        // (`setFraudulentWebsiteWarningEnabled:`) is the way to stop any lookup of a page's address
-        // by that service, at the price of the warning page; it is the owner's call, not made here.
         // SAFETY: a property read of a live configuration on the main thread.
         let prefs = unsafe { config.preferences() };
         spi::allow_picture_in_picture(&prefs);
+
+        // Safe Browsing (NET-6) is not touched on `prefs`: WebKit's check
+        // (`WKPreferences.fraudulentWebsiteWarningEnabled`) stays at WebKit's default, as Search
+        // leaves it (a decision recorded in the devlog). With it on, loading a page may send a
+        // prefix of a hash of the page's address to the system's Safe Browsing service: a request
+        // that is neither Emblem's (R2's allow-list is `emblem-net`'s) nor the page's own, made by
+        // WebKit. Setting it to `false` (`setFraudulentWebsiteWarningEnabled:`) is the way to stop
+        // any lookup of a page's address by that service, at the price of the warning page; it is
+        // the owner's call, not made here.
+
         pip::install(&controller, &self.pip_handler, &self.content_world);
         // The colours of find's highlights (a user style sheet: nothing is added to the page).
         if self.style_sheet_spi {
@@ -640,7 +649,7 @@ impl WkEngine {
             &view.web,
             url.as_ref()
                 .and_then(|u| u.absoluteString())
-                .and_then(|u| curtain::host_of_text(&u.to_string()))
+                .and_then(|u| curtain::host_of_nsstring(&u))
                 .as_deref(),
         );
         if let Some(image) = &snapshot {

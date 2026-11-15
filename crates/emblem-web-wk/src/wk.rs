@@ -24,6 +24,16 @@ pub type Sink = fn(&str);
 
 static SINK: OnceLock<Sink> = OnceLock::new();
 
+/// Moves apart (`Some((policy, commit))`, in UTF-16 units) or restores (`None`) the two address limits
+/// (2 MiB each, `text::MAX_COMMITTED_URL_UNITS`): what the policy decision accepts for the address of
+/// a navigation, and what a commit accepts. A test lifts the first and lowers the second so an address
+/// the policy lets through is over the limit at the commit and the backstop there
+/// (`delegates::did_commit`) runs. A debug build only: a release build has no such switch.
+#[cfg(debug_assertions)]
+pub fn set_url_limits_for_test(limits: Option<(usize, usize)>) {
+    crate::text::set_url_limits(limits);
+}
+
 /// Registers the sink for caught panics. The first call wins (`OnceLock`); a later call returns
 /// `false` and changes nothing.
 pub fn set_sink(sink: Sink) -> bool {

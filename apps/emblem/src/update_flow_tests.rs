@@ -1174,7 +1174,8 @@ fn after_a_swap_the_lock_is_free_when_open_is_spawned() -> Res<()> {
     Ok(())
 }
 
-/// A launch with nothing staged (nearly every launch) does not even look at the lock.
+/// A launch with nothing staged and nothing left beside the app (nearly every launch) does not even
+/// look at the lock.
 #[test]
 fn a_launch_with_nothing_staged_never_touches_the_lock() -> Res<()> {
     let l = launching()?;
@@ -1196,6 +1197,81 @@ fn a_launch_with_nothing_staged_never_touches_the_lock() -> Res<()> {
     assert_eq!(test_world, updater::Launch::Start);
     drop(running);
     assert!(l.old_is_intact());
+    Ok(())
+}
+
+/// A private folder an interrupted swap left beside the app (the shape `make_temp_dir` makes),
+/// with a half-unpacked bundle in it, and a folder that only looks like it.
+fn leave_a_private_folder(target: &Path) -> Res<(PathBuf, PathBuf)> {
+    let beside = target.parent().ok_or("no parent")?;
+    let ours = beside.join(".emblem-update-1001-4242-1");
+    std::fs::create_dir_all(ours.join("new/Emblem.app/Contents"))?;
+    std::fs::write(ours.join("new/Emblem.app/Contents/partial"), b"half")?;
+    let not_ours = beside.join(".emblem-update-notes");
+    std::fs::create_dir(&not_ours)?;
+    std::fs::write(not_ours.join("mine"), b"mine")?;
+    Ok((ours, not_ours))
+}
+
+/// NET-7 (R-1 of the review of part B): the sweep happens on the launches the app really makes. After
+/// a swap whose `keep_previous` failed the only thing left of the update is the private folder and
+/// the `<build>.tried` mark (or nothing at all), and `has_staged` is false from then on: such a launch
+/// returns before `apply_staged`, so the sweep has to be made here, under the lock, or the hidden copy
+/// of a bundle stays until some later update is staged.
+#[test]
+fn a_launch_with_nothing_staged_sweeps_what_an_interrupted_swap_left_beside_the_app() -> Res<()> {
+    // Nothing staged but a tombstone (what a failed swap leaves), and nothing at all.
+    for tombstone in [true, false] {
+        let l = launching()?;
+        std::fs::remove_dir_all(l.staged())?;
+        if tombstone {
+            staged::write_tombstone(&l.rig.updates_dir(), 1_001).map_err(|e| format!("{e:?}"))?;
+        }
+        assert!(!relaunch::has_staged(&l.rig.updates_dir()));
+        let (ours, not_ours) = leave_a_private_folder(&l.target)?;
+        assert_eq!(l.launch(&|_| Ok(())), updater::Launch::Start);
+        assert!(!ours.exists(), "tombstone {tombstone}: the leftover stayed");
+        assert!(
+            not_ours.join("mine").exists(),
+            "tombstone {tombstone}: a folder that is not ours was removed"
+        );
+        assert!(l.old_is_intact());
+    }
+
+    // A running Emblem holds the lock: nothing is swept (it may be mid-swap itself), and the launch
+    // goes on as it always did (`open_profile` finds the lock held and brings that Emblem forward).
+    let l = launching()?;
+    std::fs::remove_dir_all(l.staged())?;
+    let (ours, _) = leave_a_private_folder(&l.target)?;
+    let running = emblem_store::Store::open(&l.profile)?;
+    assert_eq!(l.launch(&|_| Ok(())), updater::Launch::Start);
+    assert!(ours.exists(), "swept under another Emblem's lock");
+    drop(running);
+    // The lock was free again, and the next launch sweeps.
+    assert_eq!(l.launch(&|_| Ok(())), updater::Launch::Start);
+    assert!(!ours.exists());
+
+    // A launch that finds nothing of the kind opens no store (the control: the lock is not taken).
+    let l = launching()?;
+    std::fs::remove_dir_all(l.staged())?;
+    let running = emblem_store::Store::open(&l.profile)?;
+    assert_eq!(l.launch(&|_| Ok(())), updater::Launch::Start);
+    drop(running);
+
+    // A test world never sweeps beside the installed app.
+    let l = launching()?;
+    std::fs::remove_dir_all(l.staged())?;
+    let (ours, _) = leave_a_private_folder(&l.target)?;
+    let got = updater::launch_update(
+        &World::parse("t1")?,
+        Some(&l.exe),
+        l.home.path(),
+        &l.rig.config,
+        &RealOps,
+        &|_| Ok(()),
+    );
+    assert_eq!(got, updater::Launch::Start);
+    assert!(ours.exists(), "a test world swept beside the installed app");
     Ok(())
 }
 

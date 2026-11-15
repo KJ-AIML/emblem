@@ -2,7 +2,10 @@
 //! `Purpose`, and each purpose has a fixed host rule (`allowed`): a request it does not allow is
 //! refused before any connection, with `ErrorCode::EgressDenied`.
 //!
-//! - `purpose`: `Purpose::{Favicon, Update}`, `allowed` (pure) and the redirect rule;
+//! - `purpose`: `Purpose::{Favicon, Update}`, `allowed` (pure) and the redirect rule. An icon
+//!   must suit the page that declared it: https only for an https page, and a loopback, private or
+//!   link-local literal host only for a page on the same kind of address (`Purpose::Favicon`: host
+//!   names are not resolved, so a name that points at a private address is not caught);
 //! - `fetch`: one blocking GET with an ephemeral agent: no cookies, the system's TLS and trust
 //!   store, the pages' own user agent, 8 s for the whole request (body included), no redirect to
 //!   another host (an `Update` redirect keeps scheme, host and port and passes `allowed` again),

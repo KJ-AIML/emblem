@@ -62,6 +62,11 @@ A reviewer read the branch at `63b8e10` (`review-int.md`: 0 blocker, 1 high, 4 m
 - **Not done, with why:** L5 (the monitor is installed for the window's life and asks AppKit for the pointer before the callback checks the peek is wanted: two cheap messages per mouse move, no cost at idle; measure CPU over a page first); L6 (the timer generation counter and the early-return branch of `peek_tick`: neither is reachable in a normal run); L10 (the drag layer's cursor over the native page; the live width past what the plan can show); a hole in the panel's top-left corner so the lights show while peeking.
 - **Numbers after the fixes:** `emblem` 326 passed / 5 ignored (320 / 5 before); `emblem-sys-mac` lib 90, WindowServer 52 checks (51); blueprint 66; engine unchanged; clippy and the five gates clean.
 
+## Merge of `main` (`dc6a807`)
+
+- **What conflicted:** `crates/emblem-domain/src/state.rs` (my `BrowserState::with_settings` and main's `icon_is_stale`, both added after `default()`) and `crates/emblem-engine/src/cmds/field.rs` (the imports: main's `check_address_len` and sb3's `give_field_the_keyboard`). Everything else (`app.rs`, `main.rs`, `wiring.rs`, `ui/mod.rs`, `tests/cmds.rs`, `persisted.rs`, `tab.rs`) merged on its own.
+- **How resolved:** both sides kept, nothing dropped. My listeners are all `cx.listener(guarded(` (window.rs), main's R10 test scans `field.rs` and `text_input.rs` only and stays green.
+
 ## Still open
 
 - **For a person at the screen:** drag the window by the sidebar's top row and by the Top strip; double-click zoom in both; a full-screen round trip with the sidebar open and folded (the plan's no-room-in-full-screen is pure-tested and `traffic_row_size` is tested, never driven: it switches the Space under other work); the peek with a real flick from another display or the desktop and with a window that is not at the screen's edge (overshoot); a live dark/light switch while the app runs (the two appearances were launched separately); the Edit menu (Copy/Paste) on the field while the panel is the key window; hover colours and the handle's feel.

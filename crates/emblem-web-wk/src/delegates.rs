@@ -3,13 +3,13 @@
 //!
 //! | WebKit                                             | `WebEvent`                           |
 //! |----------------------------------------------------|--------------------------------------|
-//! | `webView:didCommitNavigation:`                     | `Committed {url}` (+ `Title`)        |
+//! | `webView:didCommitNavigation:`                     | `Committed {url}` (+ `Title`); an address over 2 MiB that still commits (the backstop): the load is stopped and the page is reported as its site |
 //! | `title` (KVO), and read again at `didFinish`       | `Title` (only when it changed)       |
 //! | `webView:didFinishNavigation:`                     | `LoadFinished`, then `IconLinks` (`collect`; not for a private view) |
 //! | `webView:didFail(Provisional)Navigation:withError:`| `LoadFinished`, or nothing (below)   |
 //! | `_webView:navigation:didSameDocumentNavigation:`   | `LoadFinished` for a load we started |
 //! | `webViewWebContentProcessDidTerminate:`            | `ContentCrashed`                     |
-//! | `webView:decidePolicyForNavigationAction:decisionHandler:` | allow; `shouldPerformDownload` (`<a download>`): `.download`; a ⌘- or middle click on a link: cancel, `Opened {surface: None}`; a scheme for another app: cancel, `ExternalScheme` |
+//! | `webView:decidePolicyForNavigationAction:decisionHandler:` | allow; an address over 2 MiB (`text::MAX_COMMITTED_URL_UNITS`): cancel, before any copy; `shouldPerformDownload` (`<a download>`): `.download`; a ⌘- or middle click on a link: cancel, `Opened {surface: None}`; a scheme for another app: cancel, `ExternalScheme` |
 //! | (every main-frame navigation and its end)           | the Curtain's sheet for the page's host (`curtain`): put on at the policy decision of an allowed `http(s)` navigation, checked again at commit, at the end of a load and after a failed one |
 //! | `webView:decidePolicyForNavigationResponse:decisionHandler:` | a main-frame response the page cannot show, or `Content-Disposition: attachment`: `.download`; else allow |
 //! | `webView:navigation{Action,Response}:didBecomeDownload:` | the download is `download`'s (`DownloadStarted` when its file is chosen); a response's load ends there (`LoadFinished`, once) |
@@ -109,7 +109,7 @@ use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_clas
 use objc2_app_kit::{NSEventModifierFlags, NSView};
 use objc2_foundation::{
     NSDictionary, NSError, NSHTTPURLResponse, NSInteger, NSKeyValueObservingOptions,
-    NSObjectNSKeyValueObserverRegistration, NSString, NSURLAuthenticationChallenge,
+    NSObjectNSKeyValueObserverRegistration, NSString, NSURL, NSURLAuthenticationChallenge,
     NSURLAuthenticationMethodHTTPBasic, NSURLAuthenticationMethodHTTPDigest, NSURLCredential,
     NSURLErrorCancelled, NSURLErrorDomain, NSURLSessionAuthChallengeDisposition,
 };
@@ -347,6 +347,31 @@ impl<N: PartialEq> Loads<N> {
         } else {
             // An unnamed start cannot be told from the load in flight: it earns nothing.
             self.gesture = false;
+        }
+    }
+
+    /// The policy cancelled a main-frame navigation before it started provisionally (an address over
+    /// 2 MiB): if the latest load is the engine's own and WebKit has not started it, that is the load
+    /// the cancel is for (the engine's `loadRequest` is decided before it starts), and it is over:
+    /// `true` says `LoadFinished` must go out, because WebKit reports nothing for a policy cancel.
+    /// The navigation is remembered as ended (`dead`) so a later failure report of it ends nothing
+    /// twice. Any other situation (nothing in flight, a load that started, a page's own navigation)
+    /// is not this load's to end: `false`, nothing changed.
+    pub(crate) fn cancelled_unstarted(&mut self) -> bool {
+        if !self.ours {
+            return false;
+        }
+        match self.latest.take() {
+            Some((nav, false)) => {
+                self.dead.push(nav);
+                self.main = None;
+                self.ours = false;
+                true
+            }
+            other => {
+                self.latest = other;
+                false
+            }
         }
     }
 
@@ -709,24 +734,23 @@ define_class!(
                 // A window's blank first page is its opening navigation: the click's word is spent.
                 self.ivars().opener_gesture.take();
                 // SAFETY: a property read of a live view on the main thread.
-                let url = unsafe { web.URL() }.and_then(|u| u.absoluteString());
-                // An address over 2 MiB is not committed: the tab, the page's origin and the
-                // engine keep the address they had (one line says so), and nothing of it is
-                // copied.
-                let mut refused = false;
+                let nsurl = unsafe { web.URL() };
+                let url = nsurl.as_ref().and_then(|u| u.absoluteString());
+                // An address over 2 MiB is refused in the policy decision, before the page loads
+                // (`policy`); one that commits anyway is a backstop: the load is stopped and the
+                // page is reported as its site (not the address it came with, which is never copied),
+                // so the tab, the field and the page agree and nothing is spoofed.
                 let url = match url.map(|u| crate::text::read_url(&u)) {
                     Some(crate::text::UrlRead::Url(url)) => Some(url),
                     Some(crate::text::UrlRead::TooLong(units)) => {
-                        refused = true;
-                        wk::report(&format!(
-                            "a page committed an address of {units} UTF-16 units, over the {} allowed: not committed, the tab keeps its address",
-                            crate::text::MAX_COMMITTED_URL_UNITS
-                        ));
-                        None
+                        crate::text::refuse_url("a page committed", units);
+                        // SAFETY: `stopLoading` on a live view on the main thread.
+                        unsafe { web.stopLoading() };
+                        nsurl.as_deref().and_then(site_of_url)
                     }
                     Some(crate::text::UrlRead::Unusable) | None => None,
                 };
-                if !refused && let Ok(mut page) = self.ivars().page.try_borrow_mut() {
+                if let Ok(mut page) = self.ivars().page.try_borrow_mut() {
                     page.clone_from(&url);
                 }
                 if self.ivars().reader {
@@ -780,8 +804,11 @@ define_class!(
                 // certificate question may be about.
                 // SAFETY: a property read of a live view on the main thread.
                 let url = unsafe { web.URL() }.and_then(|u| u.absoluteString());
+                // An address over 2 MiB is read by no one: the policy decision that follows this
+                // redirect cancels it.
                 let server = url
-                    .and_then(|u| SiteUrl::parse(&u.to_string()).ok())
+                    .and_then(|u| crate::text::url_text(&u).ok())
+                    .and_then(|u| SiteUrl::parse(&u).ok())
                     .as_ref()
                     .and_then(server_of);
                 if let Ok(mut loads) = self.ivars().loads.try_borrow_mut() {
@@ -1346,7 +1373,8 @@ impl Delegate {
     pub(crate) fn curtain_settle(&self, web: &WKWebView) {
         // SAFETY: a property read of a live view on the main thread.
         let url = unsafe { web.URL() }.and_then(|u| u.absoluteString());
-        let host = url.and_then(|u| curtain::host_of_text(&u.to_string()));
+        // An address over 2 MiB (a page's `pushState` can make one) is not copied: no host.
+        let host = url.and_then(|u| curtain::host_of_nsstring(&u));
         self.curtain_arm(web, host.as_deref());
     }
 
@@ -1501,7 +1529,25 @@ impl Delegate {
         }
         let opener = self.tab()?;
         let popups = self.ivars().popups.upgrade()?;
-        let text = request_url(action);
+        let text = match request_url(action) {
+            Requested::Nothing => None,
+            Requested::Text(text) => Some(text),
+            Requested::TooLong(units) => {
+                // A window for an address over 2 MiB is blocked, with no address: nil for WebKit,
+                // no view, and the engine lists a pop-up with none (it is never opened, whatever the
+                // click: `gesture: false`). The click's word is spent as for any window.
+                crate::text::refuse_url("a window.open", units);
+                let _spent = self.take_gesture();
+                self.send(WebEvent::Opened {
+                    opener,
+                    surface: None,
+                    url: None,
+                    gesture: false,
+                    background: false,
+                });
+                return None;
+            }
+        };
         let gesture = self.take_gesture();
         if let Some(url) = text.as_deref().and_then(|t| ExternalUrl::parse(t).ok()) {
             self.send(WebEvent::ExternalScheme {
@@ -1542,8 +1588,27 @@ impl Delegate {
                 WKNavigationActionPolicy::Cancel
             };
         }
-        let Some(text) = request_url(action) else {
-            return WKNavigationActionPolicy::Allow;
+        let text = match request_url(action) {
+            Requested::Nothing => return WKNavigationActionPolicy::Allow,
+            Requested::Text(text) => text,
+            // Over 2 MiB: the navigation does not happen (Chrome's behaviour), in any frame. It was
+            // never copied, parsed or kept; the view stays on its page, so the tab's address and
+            // the page agree.
+            Requested::TooLong(units) => {
+                crate::text::refuse_url("a navigation", units);
+                // The engine's own load that this cancels is over (WebKit says nothing for a policy
+                // cancel): `LoadFinished`, once, or the tab would show it loading for ever.
+                let over = is_main_frame(action)
+                    && self
+                        .ivars()
+                        .loads
+                        .try_borrow_mut()
+                        .is_ok_and(|mut loads| loads.cancelled_unstarted());
+                if over {
+                    self.load_over();
+                }
+                return WKNavigationActionPolicy::Cancel;
+            }
         };
         let scheme = text
             .split_once(':')
@@ -1657,7 +1722,8 @@ fn origin_of(web: &WKWebView, frame: &WKFrameInfo) -> Option<SiteUrl> {
     }
     // SAFETY: a property read of a live view on the main thread.
     let page = unsafe { web.URL() }.and_then(|u| u.absoluteString());
-    page.and_then(|u| SiteUrl::parse(&u.to_string()).ok())
+    page.and_then(|u| crate::text::url_text(&u).ok())
+        .and_then(|u| SiteUrl::parse(&u).ok())
         .or_else(|| SiteUrl::parse("about:blank").ok())
 }
 
@@ -1678,14 +1744,65 @@ fn is_main_frame(action: &WKNavigationAction) -> bool {
     unsafe { action.targetFrame() }.is_some_and(|f| unsafe { f.isMainFrame() })
 }
 
-/// The URL a navigation action asks for, as text.
-fn request_url(action: &WKNavigationAction) -> Option<String> {
+/// What a navigation action asks for.
+enum Requested {
+    /// No address (a request without a URL).
+    Nothing,
+    /// The address, as text.
+    Text(String),
+    /// An address over `text::MAX_COMMITTED_URL_UNITS` UTF-16 units (this many), none of it copied.
+    TooLong(usize),
+}
+
+/// The URL a navigation action asks for. Its length is read first (`text::url_text`): one over the
+/// limit is `TooLong` and is never copied, parsed or kept.
+fn request_url(action: &WKNavigationAction) -> Requested {
     // SAFETY: property reads of a live navigation action and its request on the main thread.
     let request = unsafe { action.request() };
-    request
-        .URL()
-        .and_then(|u| u.absoluteString())
-        .map(|s| s.to_string())
+    match request.URL().and_then(|u| u.absoluteString()) {
+        None => Requested::Nothing,
+        Some(text) => match crate::text::url_text_for_policy(&text) {
+            Ok(text) => Requested::Text(text),
+            Err(units) => Requested::TooLong(units),
+        },
+    }
+}
+
+/// The site of a URL that is over the limit (`backstop_origin`), from its own scheme, host and port,
+/// each read with a cap: none of the address's text is copied.
+fn site_of_url(url: &NSURL) -> Option<SiteUrl> {
+    let (scheme, host, port) = (url.scheme(), url.host(), url.port());
+    backstop_origin(
+        scheme.and_then(|s| crate::text::text_of(&s, MAX_SCHEME_UNITS)),
+        host.and_then(|h| crate::text::text_of(&h, MAX_HOST_UNITS)),
+        port.and_then(|p| u16::try_from(p.as_i32()).ok())
+            .filter(|p| *p != 0),
+    )
+}
+
+/// The longest scheme and host `site_of_url` reads: a host name is at most 253 bytes.
+const MAX_SCHEME_UNITS: usize = 16;
+const MAX_HOST_UNITS: usize = 253;
+
+/// An address that committed over the limit, as the site it is on: `scheme://host[:port]/` from the
+/// URL's own scheme, host and port (read with caps, never the whole address), or `about:blank` when
+/// they do not make a site a tab can have. The tab shows this, and the view's page is on that site.
+fn backstop_origin(
+    scheme: Option<String>,
+    host: Option<String>,
+    port: Option<u16>,
+) -> Option<SiteUrl> {
+    let site = match (scheme, host) {
+        (Some(scheme), Some(host))
+            if !host.is_empty()
+                && host.len() <= MAX_HOST_UNITS
+                && scheme.len() <= MAX_SCHEME_UNITS =>
+        {
+            origin_for(&scheme, &host, port)
+        }
+        _ => None,
+    };
+    site.or_else(|| SiteUrl::parse("about:blank").ok())
 }
 
 /// `NSURLErrorCancelled` in `NSURLErrorDomain`: what a superseded navigation fails with.
@@ -1698,6 +1815,77 @@ fn is_cancelled(error: &NSError) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// WC-2: a navigation the policy cancels before it ever started (an address over 2 MiB) ends the
+    /// load the engine asked for, once: the engine set the tab loading when it asked, and WebKit sends
+    /// nothing for a policy cancel (measured), so without this the tab shows a spinner for ever. Only
+    /// the engine's own load that has not started provisionally is ended; a started one, a page's own
+    /// navigation and nothing in flight are not, and a later failure report of the same navigation
+    /// does not end it a second time.
+    #[test]
+    fn a_navigation_cancelled_by_the_policy_before_it_started_ends_the_engines_load_once() {
+        // The engine's load, named by `loadRequest` and not yet started: cancelled, ended once.
+        let mut l = Loads::default();
+        l.requested(1);
+        assert!(l.cancelled_unstarted());
+        assert!(!l.engine_load());
+        assert!(
+            !l.ended(Some(1), true),
+            "a later report of it ends nothing more"
+        );
+        // Nothing in flight, or a load that has started: not this one's to end.
+        let mut none = Loads::<u32>::default();
+        assert!(!none.cancelled_unstarted());
+        let mut started = Loads::default();
+        started.requested(1);
+        started.started(Some(1));
+        assert!(!started.cancelled_unstarted());
+        assert!(started.engine_load(), "the started load goes on");
+        // A page's own navigation (a script's `location =`) is no load of the engine's.
+        let mut page = Loads::default();
+        page.will_start(false);
+        page.started(Some(2));
+        assert!(!page.cancelled_unstarted());
+        assert!(page.ended(Some(2), false));
+        // The engine's load goes on when the page's navigation is the one cancelled after it started.
+        let mut both = Loads::default();
+        both.requested(3);
+        both.started(Some(3));
+        both.started(Some(4));
+        assert!(!both.cancelled_unstarted());
+    }
+
+    /// WA-2's backstop: an address that committed over the limit is reported as its site, read from
+    /// the URL's own parts (never the whole text).
+    #[test]
+    fn a_page_that_committed_too_long_an_address_is_reported_as_its_site() {
+        let origin = |s: Option<&str>, h: Option<&str>, p: Option<u16>| {
+            backstop_origin(s.map(str::to_owned), h.map(str::to_owned), p)
+                .map(|u| u.as_str().to_owned())
+                .unwrap_or_default()
+        };
+        assert_eq!(
+            origin(Some("https"), Some("evil.test"), Some(8443)),
+            "https://evil.test:8443/"
+        );
+        assert_eq!(origin(Some("http"), Some("a.test"), None), "http://a.test/");
+        assert_eq!(
+            origin(Some("https"), Some("::1"), Some(9)),
+            "https://[::1]:9/"
+        );
+        // No host, a scheme a tab cannot have, or a host no name can be: the blank page, never the
+        // old site and never part of the long address.
+        assert_eq!(origin(Some("https"), None, None), "about:blank");
+        assert_eq!(origin(None, Some("a.test"), None), "about:blank");
+        assert_eq!(
+            origin(Some("javascript"), Some("a.test"), None),
+            "about:blank"
+        );
+        assert_eq!(
+            origin(Some("https"), Some(&"a".repeat(300)), None),
+            "about:blank"
+        );
+    }
 
     #[test]
     fn a_load_ends_once() {

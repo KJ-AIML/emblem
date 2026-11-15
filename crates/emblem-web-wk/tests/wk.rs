@@ -49,6 +49,9 @@ const TESTS: &[&str] = &[
     "default_shield_rules_compile",
     "crash_then_reload_same_view",
     "every_load_ends",
+    "an_address_over_two_mib_is_refused_by_the_policy",
+    #[cfg(debug_assertions)]
+    "an_address_over_two_mib_that_commits_is_reported_as_its_site",
     "same_document_and_empty_history_loads_end",
     "screenshot_refuses_symlink",
     "sleep_and_restore",
@@ -1376,6 +1379,198 @@ fn every_load_ends(mtm: MainThreadMarker, port: u16, r: &mut Report) {
             format!("{more} more, {:?}", h.seen),
         );
     }
+}
+
+/// Whole-branch review WA-2: an address over 2 MiB is refused in the policy decision, before the
+/// network and before any copy: a navigation (the engine's, a script's) is cancelled and the view
+/// stays on its page, so the tab's address and the page agree; a `window.open` of one is blocked
+/// with no address. Nothing here reaches a server (the cancel is before the load), so it can be
+/// driven although WebKit does not load addresses of 512 KiB and more from the fixture.
+fn an_address_over_two_mib_is_refused_by_the_policy(
+    mtm: MainThreadMarker,
+    port: u16,
+    r: &mut Report,
+) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    h.open(T1, "/start", false);
+    h.seen.clear();
+    let two_mib = 2 * 1024 * 1024;
+    let refused_before = h.engine.urls_refused();
+
+    // The engine's own navigation (the address bar, a link the person clicked).
+    let long = h.url(&format!("/long?{}", "a".repeat(two_mib + 1024)));
+    let _ = h.apply(Effect::Navigate {
+        tab: T1,
+        url: long.clone(),
+    });
+    h.spin(1500);
+    let committed =
+        h.count(|e| matches!(e, WebEvent::Committed { url, .. } if url.as_str().len() > two_mib));
+    let finished = h.count(|e| *e == WebEvent::LoadFinished { tab: T1 });
+    let here = h.eval(T1, "location.pathname");
+    r.check(
+        "a navigation to an address over 2 MiB is cancelled: nothing commits, the page is the old one",
+        committed == 0 && here.as_deref() == Ok("/start"),
+        format!("committed {committed}, at {here:?}"),
+    );
+    // The engine set `loading` when it asked for the load: the cancelled one must end it, once, or
+    // the tab shows a spinner for ever (WC-2).
+    r.check(
+        "the cancelled load ends: exactly one LoadFinished",
+        finished == 1,
+        format!("{finished} LoadFinished, events {:?}", h.seen),
+    );
+
+    // A script's own `location = ...`.
+    let script = h.eval(
+        T1,
+        &format!("location = '/long?' + 'a'.repeat({}); 1", two_mib + 1024),
+    );
+    h.spin(1500);
+    let here = h.eval(T1, "location.pathname");
+    // It is the page's own navigation, not a load of the engine's: no second LoadFinished.
+    let finished_after = h.count(|e| *e == WebEvent::LoadFinished { tab: T1 });
+    r.check(
+        "a script's location of one is cancelled too, and ends no load of the engine's",
+        script.as_deref() == Ok("1") && here.as_deref() == Ok("/start") && finished_after == 1,
+        format!("{script:?}, at {here:?}, {finished_after} LoadFinished"),
+    );
+
+    // `window.open` of one, with a gesture: blocked, with no address and no view.
+    let _ = h.apply(Effect::GestureForTest { tab: T1 });
+    let _ = h.eval(
+        T1,
+        &format!("window.open('/long?' + 'a'.repeat({})); 1", two_mib + 1024),
+    );
+    let opened = h.opened(3000).as_ref().and_then(parts);
+    r.check(
+        "a window.open of one is `Opened` with no address, no view and no gesture (it is blocked)",
+        opened == Some((T1, None, None, false, false)) && h.engine.pending_surfaces().is_empty(),
+        format!("{opened:?}, pending {:?}", h.engine.pending_surfaces()),
+    );
+    r.check(
+        "three refusals were counted",
+        h.engine.urls_refused() >= refused_before + 3,
+        format!("{} then {}", refused_before, h.engine.urls_refused()),
+    );
+
+    // WC-3: a page can make its OWN address that long without a navigation (`pushState`: no policy
+    // decision). Nothing reads it whole afterwards (the Curtain's host read at commit and finish
+    // is by length first), and the view goes on to the next page.
+    let pushed = h.eval(
+        T1,
+        &format!(
+            "history.pushState('', '', '/long?' + 'a'.repeat({})); location.href.length",
+            two_mib + 1024
+        ),
+    );
+    r.check(
+        "a pushState address over 2 MiB stands in the page (the case the later reads must survive)",
+        pushed.as_deref().ok().and_then(|n| n.parse::<usize>().ok()) > Some(two_mib),
+        format!("{pushed:?}"),
+    );
+    // The view is fine afterwards.
+    h.seen.clear();
+    let after = h.url("/fast/after");
+    let _ = h.apply(Effect::Navigate {
+        tab: T1,
+        url: after.clone(),
+    });
+    let next = h.wait(
+        10_000,
+        |e| matches!(e, WebEvent::Committed { url, .. } if *url == after),
+    );
+    r.check(
+        "the view goes on to the next address",
+        next.is_some(),
+        format!("{:?}", h.seen),
+    );
+}
+
+/// Whole-branch review WC-4: the commit backstop, driven for real. The two limits are moved apart for
+/// this test only (`wk::set_url_limits_for_test`, debug builds): the policy lets anything through and a
+/// commit accepts 64 KiB, so a 100 KiB address reaches WebKit, commits, and is over the limit THERE. (A
+/// real 2 MiB + 1 KiB address commits too, found while writing this: three runs in four; the fourth
+/// stalled in WebKit's network layer with 327 KB of the request line sent, so the scaled limit is what
+/// is kept.) The page is the long one, and the engine is told it is on its SITE (`Committed {origin}`:
+/// the tab, the field and the page agree, nothing is spoofed), the load is stopped and ends, one refusal
+/// is counted, and no event carries the long address.
+#[cfg(debug_assertions)]
+fn an_address_over_two_mib_that_commits_is_reported_as_its_site(
+    mtm: MainThreadMarker,
+    port: u16,
+    r: &mut Report,
+) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    h.open(T1, "/start", false);
+    h.seen.clear();
+    let commit_limit = 64 * 1024;
+    let refused_before = h.engine.urls_refused();
+    let long = h.url(&format!("/long?{}", "a".repeat(100 * 1024)));
+    let origin = h.url("/");
+    wk::set_url_limits_for_test(Some((usize::MAX, commit_limit)));
+    let _ = h.apply(Effect::Navigate { tab: T1, url: long });
+    // (`until`, not `wait`: `wait` takes the event out of `seen`, and it is looked at below.)
+    let committed = h.until(30_000, |h| {
+        h.seen
+            .iter()
+            .any(|e| matches!(e, WebEvent::Committed { .. }))
+    });
+    h.spin(1500);
+    wk::set_url_limits_for_test(None);
+    let reported: Vec<String> = h
+        .seen
+        .iter()
+        .filter_map(|e| match e {
+            WebEvent::Committed { url, .. } => Some(url.as_str().to_owned()),
+            _ => None,
+        })
+        .collect();
+    r.check(
+        "the page committed and the engine is told its site, once, never the long address",
+        committed && reported == [origin.as_str().to_owned()],
+        format!("{reported:?}"),
+    );
+    let here = h.eval(
+        T1,
+        "location.pathname + ' ' + (location.href.length > 100 * 1024)",
+    );
+    r.check(
+        "the page really is the long one (so the site, not the address, is what the tab says)",
+        here.as_deref() == Ok("/long true"),
+        format!("{here:?}"),
+    );
+    let finished = h.count(|e| *e == WebEvent::LoadFinished { tab: T1 });
+    r.check(
+        "the load was stopped and ended, once",
+        finished == 1,
+        format!("{finished} LoadFinished"),
+    );
+    r.check(
+        "the commit was counted as a refusal",
+        h.engine.urls_refused() == refused_before + 1,
+        format!("{} then {}", refused_before, h.engine.urls_refused()),
+    );
+    // And the view goes on.
+    h.seen.clear();
+    let after = h.url("/fast/after");
+    let _ = h.apply(Effect::Navigate {
+        tab: T1,
+        url: after.clone(),
+    });
+    let next = h.wait(
+        10_000,
+        |e| matches!(e, WebEvent::Committed { url, .. } if *url == after),
+    );
+    r.check(
+        "the view goes on to the next address",
+        next.is_some(),
+        format!("{:?}", h.seen),
+    );
 }
 
 fn same_document_and_empty_history_loads_end(mtm: MainThreadMarker, port: u16, r: &mut Report) {
@@ -3462,6 +3657,13 @@ fn run(name: &str, mtm: MainThreadMarker, port: u16, r: &mut Report) {
         "default_shield_rules_compile" => default_shield_rules_compile(mtm, port, r),
         "crash_then_reload_same_view" => crash_then_reload_same_view(mtm, port, r),
         "every_load_ends" => every_load_ends(mtm, port, r),
+        "an_address_over_two_mib_is_refused_by_the_policy" => {
+            an_address_over_two_mib_is_refused_by_the_policy(mtm, port, r)
+        }
+        #[cfg(debug_assertions)]
+        "an_address_over_two_mib_that_commits_is_reported_as_its_site" => {
+            an_address_over_two_mib_that_commits_is_reported_as_its_site(mtm, port, r)
+        }
         "same_document_and_empty_history_loads_end" => {
             same_document_and_empty_history_loads_end(mtm, port, r)
         }

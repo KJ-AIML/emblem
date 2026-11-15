@@ -77,16 +77,48 @@ pub const POLL_SECONDS: f64 = 0.5;
 /// At most this many events are held for one pending view's downloads.
 const HELD_PER_VIEW: usize = 64;
 
-/// At most this many downloads web-wk holds for one view (running, paused, waiting on a question, or
-/// failed with resume data): the next one is cancelled at once (`Downloads::adopt`) and counted
-/// (`Downloads::refused`). The desk keeps at most `dialog::MAX_PER_VIEW` (16) questions per view
-/// as well; without this, a page that starts a download a script-click for a few hundred
-/// milliseconds would hold one `WKDownload` and one item for each.
+/// At most this many live downloads web-wk holds for one view (running, or waiting on a question):
+/// the next one is cancelled at once (`Downloads::adopt`), counted (`Downloads::refused`) and logged.
+/// The desk keeps at most `dialog::MAX_PER_VIEW` (16) questions per view as well; without this, a
+/// page that starts downloads by script-clicks for a few hundred milliseconds would hold one
+/// `WKDownload` and one item for each. A paused or failed one is not live (it holds resume data in
+/// memory and nothing runs): it does not count against these 16, so 16 interrupted downloads do not
+/// make the person's own next click fail, but `MAX_KEPT_PER_VIEW` bounds them.
 pub const MAX_HELD_PER_VIEW: usize = 16;
 
-/// Does a view that holds `held` downloads have room for one more?
-fn has_room(held: usize) -> bool {
-    held < MAX_HELD_PER_VIEW
+/// At most this many paused or failed-with-resume-data downloads web-wk keeps for one view; past it
+/// the next download is cancelled like one over `MAX_HELD_PER_VIEW`. The person's Cancel and Clear
+/// list free them.
+pub const MAX_KEPT_PER_VIEW: usize = 64;
+
+/// Whether a view has room for one more download, and if not, which limit it is at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Room {
+    Yes,
+    /// `MAX_HELD_PER_VIEW` live downloads.
+    TooManyLive,
+    /// `MAX_KEPT_PER_VIEW` paused or failed ones.
+    TooManyKept,
+}
+
+/// Room for one more download in a view whose downloads are in `phases`: only the running ones (and
+/// those waiting on a question, which are running as far as the item goes) count against 16; the
+/// paused and failed ones against 64.
+fn room_for_one_more(phases: impl IntoIterator<Item = Phase>) -> Room {
+    let (mut live, mut kept) = (0_usize, 0_usize);
+    for phase in phases {
+        match phase {
+            Phase::Running => live = live.saturating_add(1),
+            Phase::Paused | Phase::Failed => kept = kept.saturating_add(1),
+        }
+    }
+    if live >= MAX_HELD_PER_VIEW {
+        Room::TooManyLive
+    } else if kept >= MAX_KEPT_PER_VIEW {
+        Room::TooManyKept
+    } else {
+        Room::Yes
+    }
 }
 
 /// The extended attribute macOS reads to warn before a downloaded file is opened.
@@ -267,16 +299,31 @@ impl Downloads {
     pub(crate) fn adopt(&self, download: &WKDownload, source: Source) {
         // A view that holds its share already gets no more: cancelled before it has an id, a
         // delegate or an item, and counted.
-        let held = self.items.try_borrow().map_or(0, |items| {
-            items
-                .values()
-                .filter(|i| i.source.surface == source.surface)
-                .count()
+        let room = self.items.try_borrow().map_or(Room::Yes, |items| {
+            room_for_one_more(
+                items
+                    .values()
+                    .filter(|i| i.source.surface == source.surface)
+                    .map(|i| i.phase),
+            )
         });
-        if !has_room(held) {
+        if room != Room::Yes {
             // SAFETY: a live download on the main thread; nil handler.
             unsafe { download.cancel(None) };
-            self.refused.set(self.refused.get().saturating_add(1));
+            let refused = self.refused.get().saturating_add(1);
+            self.refused.set(refused);
+            // One line the first time and every hundredth, so a page that asks in a loop cannot fill
+            // the log. No event: a download that was never adopted has no row in the list to fail,
+            // and the person's notices answer commands, not web events.
+            if refused == 1 || refused.is_multiple_of(100) {
+                let limit = match room {
+                    Room::TooManyKept => format!("{MAX_KEPT_PER_VIEW} paused or interrupted"),
+                    _ => format!("{MAX_HELD_PER_VIEW} running"),
+                };
+                wk::report(&format!(
+                    "a view already has {limit} downloads: another was cancelled ({refused} refused so far)"
+                ));
+            }
             return;
         }
         let id = DownloadId(self.next.get());
@@ -939,7 +986,9 @@ fn url_of(download: &WKDownload) -> Option<SiteUrl> {
     let text = unsafe { download.originalRequest() }
         .and_then(|r| r.URL())
         .and_then(|u| u.absoluteString())?;
-    SiteUrl::parse(&text.to_string()).ok()
+    // Over 2 MiB: not copied (the policy cancels such a navigation, so only a redirect or a script
+    // could get here).
+    SiteUrl::parse(&crate::text::url_text(&text).ok()?).ok()
 }
 
 pub(crate) struct DelegateIvars {
@@ -1038,15 +1087,36 @@ pub(crate) fn is_attachment(disposition: Option<&str>) -> bool {
 mod tests {
     use super::*;
 
-    /// F-2: a view holds at most 16 downloads; the 17th is the one cancelled.
+    /// F-2, and WA-11: a view has at most 16 downloads that are live (running, or waiting on a
+    /// question: both are `Phase::Running`); the 17th is the one cancelled. A paused or failed one
+    /// (resume data in memory, nothing running) is not counted against the 16, so a flaky network
+    /// does not make the person's own click fail; they have a larger bound of their own.
     #[test]
-    fn a_view_with_sixteen_downloads_has_no_room_for_a_seventeenth() {
-        assert_eq!(MAX_HELD_PER_VIEW, 16);
-        assert!(has_room(0));
-        assert!(has_room(15));
-        assert!(!has_room(16));
-        assert!(!has_room(17));
-        assert!(!has_room(usize::MAX));
+    fn a_view_with_sixteen_live_downloads_has_no_room_for_a_seventeenth() {
+        use Phase::{Failed, Paused, Running};
+        assert_eq!((MAX_HELD_PER_VIEW, MAX_KEPT_PER_VIEW), (16, 64));
+        let room = |live: usize, paused: usize, failed: usize| {
+            room_for_one_more(
+                std::iter::repeat_n(Running, live)
+                    .chain(std::iter::repeat_n(Paused, paused))
+                    .chain(std::iter::repeat_n(Failed, failed)),
+            )
+        };
+        assert_eq!(room(0, 0, 0), Room::Yes);
+        assert_eq!(room(15, 0, 0), Room::Yes);
+        assert_eq!(room(16, 0, 0), Room::TooManyLive);
+        assert_eq!(room(17, 0, 0), Room::TooManyLive);
+        // 16 interrupted downloads with resume data (a flaky network): the next click is not refused.
+        assert_eq!(room(0, 0, 16), Room::Yes);
+        assert_eq!(room(3, 5, 30), Room::Yes);
+        assert_eq!(room(15, 0, 40), Room::Yes);
+        // The ones kept for a resume have a bound too: a page cannot pile them up for ever.
+        assert_eq!(room(0, 0, 63), Room::Yes);
+        assert_eq!(room(0, 30, 34), Room::TooManyKept);
+        assert_eq!(room(0, 0, 64), Room::TooManyKept);
+        assert_eq!(room(16, 0, 64), Room::TooManyLive);
+        // The counting is by phase, not by how many items there are.
+        assert_eq!(room_for_one_more(std::iter::empty()), Room::Yes);
     }
 
     #[test]
