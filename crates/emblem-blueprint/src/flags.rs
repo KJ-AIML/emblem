@@ -193,7 +193,8 @@ impl Flags {
                 "Start with the sidebar folded",
                 "Open each window with the sidebar folded away. Press ⌘S to bring it back.",
                 FieldKind::Bool,
-            ),
+            )
+            .restart(),
         ];
         FIELDS
     }
@@ -324,7 +325,10 @@ mod tests {
         assert_eq!(field.section, crate::fields::Section::Tabs);
         assert_eq!(field.label, "Start with the sidebar folded");
         assert!(field.help.ends_with('.'));
-        assert!(!field.needs_restart, "it is read at each launch, not live");
+        // Read when a window opens, not live: turning it on folds nothing that is open, so the page
+        // says it takes effect after a restart (as it does for the script socket).
+        assert!(field.needs_restart);
+        assert_eq!(field.warning, None);
     }
 
     #[test]
@@ -425,7 +429,9 @@ mod tests {
             assert_eq!(f.kind, FieldKind::Bool, "{}", f.key);
             assert!(!f.label.trim().is_empty(), "{}", f.key);
             assert!(!f.help.trim().is_empty(), "{}", f.key);
-            assert!(!f.needs_restart && f.warning.is_none(), "{}", f.key);
+            // The one flag read at launch only is `sidebar_hides`: its page row says "restart".
+            assert_eq!(f.needs_restart, f.key == "flags.sidebar_hides", "{}", f.key);
+            assert!(f.warning.is_none(), "{}", f.key);
         }
     }
 }
