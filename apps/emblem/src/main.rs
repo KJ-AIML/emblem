@@ -191,6 +191,7 @@ fn start(
         session,
         history,
         icons,
+        icon_order,
         downloads,
         bookmarks,
         bookmarks_outcome,
@@ -282,6 +283,8 @@ fn start(
         history,
         // What the store gave back is on disk already.
         icons_persisted: icons.keys().cloned().collect(),
+        // The order the store ranked them in: the first evictions drop the least recently used.
+        icon_recency: emblem_domain::icons::IconRecency::seeded(&icon_order),
         icons,
         downloads,
         bookmarks,

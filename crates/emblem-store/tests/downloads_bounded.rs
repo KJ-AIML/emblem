@@ -86,3 +86,82 @@ fn downloads_dropped_for_room_are_deleted_from_the_table_and_a_restart_loads_the
     assert!(!loaded.contains_key(&DownloadId(total - cap)));
     Ok(())
 }
+
+/// Whole-branch review WA-8: a bench tab's download (not written) at the cap must not drop a stored
+/// row from memory, or its row is a ghost in the file. Memory's stored rows and the table agree.
+#[test]
+fn a_bench_tabs_downloads_at_the_cap_leave_no_ghost_row() -> Res<()> {
+    let dir = tempfile::tempdir()?;
+    let mut state = BrowserState::default();
+    let writer = Writer::spawn(Store::open(dir.path())?, Duration::from_millis(20));
+    let mut emit = |event: Event| {
+        state.apply(&event);
+        if let Some(record) = Persisted::from_event(&event, &state) {
+            writer.submit(record);
+        }
+    };
+    let mut tab = Tab::new(TabId(1), Millis(0));
+    tab.url = Some(SiteUrl::parse("https://example.com/")?);
+    emit(Event::TabOpened(tab));
+    let mut bench = Tab::new(TabId(2), Millis(0));
+    bench.url = Some(SiteUrl::parse("https://bench.example/")?);
+    bench.origin = emblem_domain::TabOrigin::Bench;
+    emit(Event::TabOpened(bench));
+    let entry = |n: u64, state: DownloadState| -> Res<DownloadEntry> {
+        Ok(DownloadEntry {
+            name: format!("f{n}.bin"),
+            from: Some(SiteUrl::parse("https://a.example/f.bin")?),
+            path: format!("/Downloads/f{n}.bin"),
+            at: Millis(n),
+            state,
+            done: 1,
+            total: Some(1),
+            private: false,
+        })
+    };
+    let cap = u64::try_from(DOWNLOAD_CAP)?;
+    for n in 1..=cap {
+        emit(Event::DownloadStarted {
+            tab: TabId(1),
+            id: DownloadId(n),
+            entry: entry(n, DownloadState::Finished)?,
+        });
+    }
+    // Three downloads of the bench tab, each over before the next one starts.
+    for n in 0..3 {
+        let id = DownloadId(cap + 1 + n);
+        emit(Event::DownloadStarted {
+            tab: TabId(2),
+            id,
+            entry: entry(cap + 1 + n, DownloadState::Running)?,
+        });
+        emit(Event::DownloadChanged {
+            id,
+            state: DownloadState::Finished,
+        });
+    }
+    drop(emit);
+    // Every row that is in the table is in memory too.
+    let want: BTreeSet<u64> = (1..=cap).collect();
+    assert_eq!(
+        state
+            .downloads
+            .written
+            .iter()
+            .map(|id| id.0)
+            .collect::<BTreeSet<_>>(),
+        want
+    );
+    assert!(
+        want.iter()
+            .all(|n| state.downloads.entries.contains_key(&DownloadId(*n)))
+    );
+    writer.shutdown()?;
+    assert_eq!(rows_in_table(dir.path())?, want);
+    let store = Store::open(dir.path())?;
+    assert_eq!(
+        store.load_downloads(&FakeClock::new(0))?.len(),
+        DOWNLOAD_CAP
+    );
+    Ok(())
+}

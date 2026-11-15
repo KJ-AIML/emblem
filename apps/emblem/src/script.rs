@@ -22,7 +22,13 @@
 //!   "…"}}`, with the code of `ErrorCode::as_str`;
 //! - a line that is not JSON, or lacks one of the three fields, is answered `bad-params` with
 //!   `"id": null`, and the connection stays open;
-//! - a line longer than `MAX_LINE` bytes closes the connection;
+//! - a request whose params are JSON but cannot become a tree (nested past serde_json's 128 levels,
+//!   a number out of range) is answered `bad-params` with the request's own `id` by the router, which
+//!   builds the tree on the main thread after it has found the command; a command that is not there
+//!   is answered `not-found` before any params are read; the connection stays open;
+//! - a line longer than `MAX_LINE` bytes is answered `bad-params` with `"id": null` (it says the
+//!   limit), and the connection is closed after that answer, so the client reads why before it
+//!   sees the end;
 //! - `busy` (code `busy`) says a cap is reached and nothing was run: with `"id": null` as the only
 //!   line of a connection that was refused (more than `MAX_CONNECTIONS` are open; the connection
 //!   is closed), or with the request's id for a request refused because `MAX_PARKED` requests
@@ -46,7 +52,9 @@
 //! - The writer blocks on a bounded `std::sync::mpsc` receiver and writes each response line. It ends
 //!   when every `Responder` of the connection is gone, or when a write fails (it then closes the
 //!   connection).
-//! - A connection counts as open until both threads have ended (`Slot`), whatever way they end.
+//! - A connection counts as open until both threads have ended **and every request it queued has been
+//!   answered or dropped** (`Slot`, held by its `ConnState`, which every `Request` holds through its
+//!   `Responder`), whatever way it ends.
 //! - On the main thread, a task (`app::Browser::serve_script`) runs each request with
 //!   `Engine::execute(cmd, params, Call::script(), …)` through a `Router`: a `Ready` answer goes
 //!   back at once, a `Pending(id)` is parked until the host delivers the answer for `id`
@@ -55,20 +63,29 @@
 //!   is the `Ready` answer).
 //!
 //! **Caps and bounds.** These are the limits on what the browser holds for the clients of the
-//! socket (every one has a test that fails without it); the memory they allow is added up where each
-//! is named, and the request lines come to 33.5 MiB at most (below):
+//! socket (every one has a test that fails without it, but for one, the transient parse: that the
+//! reader builds no tree is by construction, because it scans the line and keeps the text, and a
+//! counting allocator needs `unsafe`, which R8 forbids in this crate; the tests show that the text
+//! is kept whole and what waits is bounded); the memory they allow is added up where each is named,
+//! and the request lines come to 33.5 MiB at most (below):
 //! - at most `MAX_CONNECTIONS` (16) open connections;
 //! - at most `MAX_IN_FLIGHT` (64) requests *in flight* on one connection: forwarded to the main
 //!   thread and not yet answered or dropped (`ConnState`). At that many its reader stops reading until
 //!   one is answered, so the client's own writes wait (backpressure). So the queue from the reader
 //!   threads to the main thread holds at most 16 x 64 = 1,024 requests, and one connection parks at
 //!   most 64 requests. The global cap below can still be filled by one client over several
-//!   connections: the same user, accepted;
+//!   connections: the same user, accepted. A client that closes with requests still queued does not
+//!   free its place for the next one: the place (`Slot`) is given back when the main thread has
+//!   answered or dropped the last of them, so a client that connects, sends 64 requests and closes,
+//!   again and again, while the main thread lags, is told `busy` after 16 rounds (the arithmetic
+//!   below holds for it too: test `a_client_that_recycles_connections...`);
 //! - **the bytes of the request lines**: a line is at most `MAX_LINE` (32 KiB) bytes, longer closes the
 //!   connection. A request holds its command and its params as the text that came (`Wire::params` is a
 //!   `RawValue`: the reader checks that the line is a JSON object with `id`, `cmd` and `params` and
-//!   builds no tree; the router builds one for the request that runs, on the main thread, and drops it
-//!   with the request), so what waits is counted in bytes, at most `MAX_LINE` each. Before this, `params`
+//!   builds no tree, only a scratch stack of one byte for each level of nesting, never more than the
+//!   line, with no recursion limit of its own; the router builds the tree for the request that runs,
+//!   on the main thread, and drops it with the request), so what waits is counted in bytes, at most
+//!   `MAX_LINE` each. Before this, `params`
 //!   was a `serde_json::Value`: a line of `[0,0,...]` within the old 1 MiB cap became 18 MiB on a reader
 //!   thread and about 35 MiB once copied again, 16 readers at a time (1.29 GiB measured on the parse
 //!   alone), and the requests waiting for a slow main thread held the same. Now, on each of the 16
@@ -134,16 +151,23 @@ use serde_json::{Value, json};
 
 use crate::wiring::{AppHost, log};
 
-/// The longest request line, in bytes (the newline not counted): 32 KiB. A longer one closes the
-/// connection. The biggest request a script has any reason to send is `download.startForTest` with
-/// every field at its cap, 13.4 KiB (23.7 KiB with every character escaped as `\uXXXX`), and
-/// `tab.new` with the longest address `emblem-mcp` allows is 2 KiB; the cap leaves more than twice
-/// the room to the first. It is as high as the bound in `MAX_REQUEST_BYTES` allows: 64 KiB would put
-/// the worst case at 67 MiB.
+/// The longest request line, in bytes (the newline not counted): 32 KiB. A longer one is answered
+/// `bad-params` and the connection is closed. The biggest request a script has any reason to send is
+/// `download.startForTest` with every field at its cap, 13.4 KiB (23.7 KiB with every character
+/// escaped as `\uXXXX`), and `tab.new` with the longest address `emblem-mcp` allows is 2 KiB; the
+/// cap leaves more than twice the room to the first. It is as high as the bound in
+/// `MAX_REQUEST_BYTES` allows: 64 KiB would put the worst case at 67 MiB.
+///
+/// What it leaves out, said plainly: `settings.setForTest` with a full set of 200 host names
+/// (`HOST_SET_MAX` entries, each a valid host of up to 253 bytes: up to 52 KiB) is over it when the
+/// names are long, and is answered `bad-params` like any line this long; a realistic set (200 names
+/// of about 25 bytes, 6 KiB) fits. The engine's entry length was not lowered to make the worst
+/// set fit.
 pub const MAX_LINE: usize = 32 * 1024;
 
 /// The most bytes the request lines the socket has read, is parsing or holds can come to, all
-/// connections together, whatever a client sends: on each of `MAX_CONNECTIONS` connections, the
+/// connections together, whatever a client sends (a connection counts until its last request is
+/// answered or dropped, closed or not, `Slot`): on each of `MAX_CONNECTIONS` connections, the
 /// `MAX_IN_FLIGHT` requests in flight (each holds its command and its params as the text they came
 /// in, at most `MAX_LINE`: `Wire::params` is a `RawValue`, so no JSON tree is built on a reader
 /// thread, where a line of `[0,0,...]` would have grown 18 times), plus three more lines: the one
@@ -272,6 +296,12 @@ pub struct ConnState {
     queued: AtomicUsize,
     /// The same for every connection of the process: one counter that all of them share.
     all: Arc<AtomicUsize>,
+    /// The connection's place in the live count (`Live`, the cap on connections). Every request of
+    /// the connection holds this state (through its `Responder`), so the place is given back when
+    /// the last of them is answered or dropped, not when the two threads end: a client that
+    /// connects, sends its requests and closes, again and again, is counted for as long as the
+    /// main thread has not dealt with what it queued. `None` in tests that have no socket.
+    _slot: Option<Slot>,
 }
 
 /// Takes `n` off `counter`, never below zero.
@@ -301,6 +331,9 @@ impl Drop for Charge {
 pub struct Queued {
     pub line: String,
     _charge: Option<Charge>,
+    /// The writer closes the connection after it has written this line (the last answer of a
+    /// connection that is being closed: a line over `MAX_LINE`).
+    then_close: bool,
 }
 
 impl Queued {
@@ -309,12 +342,22 @@ impl Queued {
         Queued {
             line,
             _charge: None,
+            then_close: false,
+        }
+    }
+
+    /// A line that is not charged and is the last: the writer closes the connection after it, so
+    /// the client reads why before it sees the end.
+    fn last(line: String) -> Queued {
+        Queued {
+            then_close: true,
+            ..Queued::uncharged(line)
         }
     }
 }
 
 impl ConnState {
-    fn new(stream: UnixStream, all: Arc<AtomicUsize>) -> Arc<ConnState> {
+    fn new(stream: UnixStream, all: Arc<AtomicUsize>, slot: Slot) -> Arc<ConnState> {
         Arc::new(ConnState {
             stream: Some(stream),
             in_flight: Mutex::new(0),
@@ -322,6 +365,7 @@ impl ConnState {
             closed: AtomicBool::new(false),
             queued: AtomicUsize::new(0),
             all,
+            _slot: Some(slot),
         })
     }
 
@@ -341,6 +385,7 @@ impl ConnState {
             closed: AtomicBool::new(false),
             queued: AtomicUsize::new(0),
             all,
+            _slot: None,
         })
     }
 
@@ -371,6 +416,7 @@ impl ConnState {
                 conn: Arc::clone(self),
                 bytes,
             }),
+            then_close: false,
         })
     }
 
@@ -539,6 +585,10 @@ pub enum Event {
 
 /// What the router runs requests on: the browser in the app, a fake in tests.
 pub trait Target {
+    /// Is `cmd` a command at all? The router asks before it builds the params tree, and answers an
+    /// unknown one `not-found` (the engine's own answer, the same words) without parsing anything.
+    fn knows(&self, cmd: &str) -> bool;
+
     /// `Engine::execute(cmd, params, Call::script(), …)`.
     ///
     /// A `Pending(id)` is a promise: when the answer for `id` lands, the target hands it to
@@ -552,6 +602,8 @@ pub trait Target {
 /// a script, and hold the host where answers land. The router's target over it is `Hosted`, which is
 /// the app's glue and is tested without a window.
 pub trait Runs {
+    /// Is `cmd` a command of the engine's registry (`Engine::knows`)?
+    fn knows(&self, cmd: &str) -> bool;
     /// `Engine::execute(cmd, params, Call::script(), …)` (and what the browser settles after it).
     fn run(&mut self, cmd: &str, params: Value) -> Result<Outcome<Value>, EngineError>;
     /// The host the engine's answers land in.
@@ -564,6 +616,10 @@ pub trait Runs {
 pub struct Hosted<R>(pub R);
 
 impl<R: Runs> Target for Hosted<R> {
+    fn knows(&self, cmd: &str) -> bool {
+        self.0.knows(cmd)
+    }
+
     fn execute(&mut self, cmd: &str, params: Value) -> Result<Outcome<Value>, EngineError> {
         let out = self.0.run(cmd, params);
         self.0.host().claim_outcome(out)
@@ -583,6 +639,9 @@ pub struct Router {
     /// the engine, so they count toward `MAX_PARKED` until the answer lands or `orphan_ttl` passes.
     orphans: HashMap<ReplyId, Instant>,
     orphan_ttl: Duration,
+    /// How many params trees `handle` has built (one for each request that runs): for tests.
+    #[cfg(test)]
+    trees: usize,
 }
 
 impl Default for Router {
@@ -597,6 +656,8 @@ impl Router {
             parked: HashMap::new(),
             orphans: HashMap::new(),
             orphan_ttl,
+            #[cfg(test)]
+            trees: 0,
         }
     }
 
@@ -622,7 +683,18 @@ impl Router {
             reply.answer(Err(busy_requests()));
             return;
         }
+        // A command that is not there is answered as the engine answers it, before any tree is
+        // built: a flood of `{"cmd":"x","params":[0,0,...]}` costs the main thread a lookup each.
+        if !target.knows(&cmd) {
+            let message = format!("no command `{cmd}`");
+            reply.answer(Err(EngineError::new(ErrorCode::NotFound, message)));
+            return;
+        }
         // The tree is built here, for the one request that runs now, and gone with it.
+        #[cfg(test)]
+        {
+            self.trees = self.trees.saturating_add(1);
+        }
         let params = match serde_json::from_str::<Value>(params.get()) {
             Ok(params) => params,
             Err(e) => {
@@ -681,6 +753,13 @@ impl Router {
         self.parked.len().saturating_add(self.orphans.len())
     }
 
+    /// How many params trees `handle` has built: one for each request that ran, none for one that
+    /// was refused first (an unknown command, the cap).
+    #[cfg(test)]
+    pub fn trees_built(&self) -> usize {
+        self.trees
+    }
+
     /// How many requests wait for an answer on a connection that is open.
     #[cfg(test)]
     pub fn parked(&self) -> usize {
@@ -717,9 +796,11 @@ pub fn our_uid() -> u32 {
 /// How many connections are open (admitted and not ended): the count the cap is checked against.
 pub type Live = Arc<AtomicUsize>;
 
-/// One open connection's place in the count. Both of its threads hold it, so it is given back when
-/// the last of them ends, whichever way: a client that closes, an error, an oversized line, a
-/// browser that is gone, a thread that could not be started.
+/// One open connection's place in the count. The connection's `ConnState` holds it, and that is held
+/// by both of its threads and by every request of the connection that has not been answered or
+/// dropped, so it is given back when the last of them is gone, whichever way: a client that closes
+/// (once the main thread has dealt with what it queued), an error, an oversized line, a browser that
+/// is gone, a thread that could not be started.
 struct Slot(Arc<AtomicUsize>);
 
 impl Drop for Slot {
@@ -915,7 +996,7 @@ fn admit(
         return;
     }
     live.fetch_add(1, Ordering::SeqCst);
-    let slot = Arc::new(Slot(Arc::clone(live)));
+    let slot = Slot(Arc::clone(live));
     let writer = match stream.try_clone() {
         Ok(w) => w,
         Err(e) => {
@@ -925,7 +1006,7 @@ fn admit(
         }
     };
     let state = match stream.try_clone() {
-        Ok(handle) => ConnState::new(handle, Arc::clone(queued_bytes)),
+        Ok(handle) => ConnState::new(handle, Arc::clone(queued_bytes), slot),
         Err(e) => {
             log(&format!("script socket: {e}"));
             close(&stream);
@@ -933,23 +1014,15 @@ fn admit(
         }
     };
     let (to_writer, lines) = mpsc::sync_channel::<Queued>(WRITER_QUEUE);
-    let writer_slot = Arc::clone(&slot);
     let writer_state = Arc::clone(&state);
     let spawned = std::thread::Builder::new()
         .name("emblem-script-write".to_owned())
-        .spawn(move || {
-            let _slot = writer_slot;
-            write_loop(writer, &lines, &writer_state);
-        })
+        .spawn(move || write_loop(writer, &lines, &writer_state))
         .and_then(|_| {
             let forward = Arc::clone(forward);
-            let reader_slot = Arc::clone(&slot);
             std::thread::Builder::new()
                 .name("emblem-script-read".to_owned())
-                .spawn(move || {
-                    let _slot = reader_slot;
-                    read_loop(stream, conn, &to_writer, &forward, &state);
-                })
+                .spawn(move || read_loop(stream, conn, &to_writer, &forward, &state))
         });
     if let Err(e) = spawned {
         log(&format!("script socket: no thread for a connection: {e}"));
@@ -982,12 +1055,13 @@ fn write_loop(mut stream: UnixStream, lines: &mpsc::Receiver<Queued>, state: &Co
         let Queued {
             line,
             _charge: charge,
+            then_close,
         } = queued;
         drop(charge);
         let written = stream
             .write_all(line.as_bytes())
             .and_then(|()| stream.write_all(b"\n"));
-        if written.is_err() {
+        if written.is_err() || then_close {
             state.close();
             return;
         }
@@ -1066,7 +1140,18 @@ fn read_loop(
                 log(&format!(
                     "script socket: a request line over {MAX_LINE} bytes; closing the connection"
                 ));
-                close(&stream);
+                // Told why first: `bad-params`, no id (it is not a request), and the writer closes
+                // the connection after this line. With no writer left to say it, closed here.
+                let bad = Err(EngineError::new(
+                    ErrorCode::BadParams,
+                    format!("a request line is over {MAX_LINE} bytes: closing the connection"),
+                ));
+                if to_writer
+                    .send(Queued::last(response_line(None, &bad)))
+                    .is_err()
+                {
+                    close(&stream);
+                }
                 return;
             }
         };
@@ -1126,6 +1211,10 @@ mod tests {
     }
 
     impl Target for Fake {
+        fn knows(&self, cmd: &str) -> bool {
+            matches!(cmd, "echo" | "big" | "later")
+        }
+
         fn execute(&mut self, cmd: &str, params: Value) -> Result<Outcome<Value>, EngineError> {
             self.ran.push(cmd.to_owned());
             match cmd {
@@ -1160,6 +1249,10 @@ mod tests {
     }
 
     impl Target for HostTarget {
+        fn knows(&self, cmd: &str) -> bool {
+            matches!(cmd, "echo" | "later" | "early")
+        }
+
         fn execute(&mut self, cmd: &str, params: Value) -> Result<Outcome<Value>, EngineError> {
             self.ran += 1;
             let out = match cmd {
@@ -1518,8 +1611,15 @@ mod tests {
 
     impl Served {
         /// Waits until `what` holds (the threads end a moment after a client closes).
-        fn until(&self, what: &str, mut holds: impl FnMut(&Served) -> bool) {
-            let end = Instant::now() + Duration::from_secs(10);
+        fn until(&self, what: &str, holds: impl FnMut(&Served) -> bool) {
+            self.until_within(10, what, holds);
+        }
+
+        /// `until`, for up to `secs` seconds: a connection's slot is given back when the main
+        /// thread has dealt with everything the connection queued, which takes a while for
+        /// requests whose answers are page-sized (a debug build makes each one in milliseconds).
+        fn until_within(&self, secs: u64, what: &str, mut holds: impl FnMut(&Served) -> bool) {
+            let end = Instant::now() + Duration::from_secs(secs);
             while !holds(self) {
                 assert!(Instant::now() < end, "timed out waiting for: {what}");
                 std::thread::sleep(Duration::from_millis(5));
@@ -1781,6 +1881,21 @@ mod tests {
         )
     }
 
+    /// The doc of `MAX_LINE` says what it leaves out: a full host set of long names is over it, a
+    /// realistic one is not. This keeps that sentence true.
+    #[test]
+    fn a_full_host_set_of_long_names_is_over_the_line_cap_and_a_realistic_one_is_not() {
+        let set = |len: usize| {
+            let host = format!("{}.test", "a".repeat(len - ".test".len()));
+            json!({ "id": 1, "cmd": "settings.setForTest",
+                    "params": { "key": "popup_sites", "value": vec![host; 200] } })
+            .to_string()
+        };
+        assert!(set(250).len() > MAX_LINE, "{}", set(250).len());
+        assert!(set(250).len() < 60 * 1024);
+        assert!(set(25).len() < MAX_LINE, "{}", set(25).len());
+    }
+
     #[test]
     fn the_line_cap_is_just_above_the_largest_legitimate_request() {
         let plain = largest_legitimate_request(false).len();
@@ -1817,6 +1932,10 @@ mod tests {
         format!("{line}{}", " ".repeat(len - line.len()))
     }
 
+    /// What this shows: the params come out as the exact text that went in (spacing and key order
+    /// kept, which a tree written back would lose), at most the line's length, and the line is
+    /// still checked to be JSON. What it cannot show: that no tree is built and dropped on the way
+    /// (that is by construction; a counting allocator needs `unsafe`, which R8 forbids here).
     #[test]
     fn the_params_of_a_request_are_kept_as_the_text_that_came_not_as_a_tree() {
         // Irregular spacing and key order survive: a `Value` written back would not have them.
@@ -1835,7 +1954,7 @@ mod tests {
         assert!(parse_line(br#"  [1,"x",{}]"#).is_err());
         assert!(parse_line(br#"{"id":1,"cmd":"x","params":{} } trailing"#).is_err());
         // Nesting past serde_json's limit of 128 is not looked at by the check that the text is
-        // JSON (it keeps no tree and no stack of frames), so the reader passes it on; the request
+        // JSON (it keeps no tree, only a scratch stack of a byte for each level), so the reader passes it on; the request
         // is refused where the tree is built, on the main thread, and the command never runs.
         let deep = format!(
             r#"{{"id":9,"cmd":"echo","params":{}{}}}"#,
@@ -1858,6 +1977,54 @@ mod tests {
             (json!(9), json!("bad-params"))
         );
         assert!(fake.ran.is_empty());
+    }
+
+    /// Whole-branch review WA-6: the main thread looks the command up before it builds a params tree,
+    /// so a flood of `{"cmd":"x","params":[0,0,...]}` costs it a lookup, not a parse each. A known
+    /// command builds exactly one tree.
+    #[test]
+    fn an_unknown_command_is_answered_before_any_params_tree_is_built() {
+        let hostile = hostile_line(MAX_LINE);
+        let wire = parse_line(hostile.as_bytes()).unwrap();
+        assert!(wire.params.get().len() > MAX_LINE / 2);
+        let (tx, rx) = mpsc::sync_channel(WRITER_QUEUE);
+        let req = Request {
+            conn: CONN,
+            cmd: wire.cmd,
+            params: wire.params,
+            reply: Responder::new(wire.id, tx, ConnState::detached()),
+        };
+        let mut fake = Fake::default();
+        let mut router = Router::default();
+        router.handle(req, &mut fake);
+        let got = line(&rx);
+        assert_eq!(
+            (got["id"].clone(), got["err"]["code"].clone()),
+            (json!(1), json!("not-found"))
+        );
+        assert_eq!(got["err"]["message"], "no command `x`");
+        assert_eq!(
+            router.trees_built(),
+            0,
+            "a tree was built for a command that is not there"
+        );
+        assert!(fake.ran.is_empty(), "the target was asked to run it");
+        // A command that is there: one tree, built for it alone.
+        let (req, rx) = request(2, "echo");
+        router.handle(req, &mut fake);
+        assert_eq!(line(&rx), json!({ "id": 2, "ok": { "n": 2 } }));
+        assert_eq!(router.trees_built(), 1);
+        // A request refused at the cap is not parsed either.
+        let mut full = Router::default();
+        for id in 0..parked_cap() {
+            let (req, _rx) = request(id, "later");
+            full.handle(req, &mut fake);
+        }
+        let before = full.trees_built();
+        let (req, rx) = request(9_999, "echo");
+        full.handle(req, &mut fake);
+        assert_eq!(line(&rx)["err"]["code"], "busy");
+        assert_eq!(full.trees_built(), before);
     }
 
     #[test]
@@ -1919,6 +2086,64 @@ mod tests {
         }
     }
 
+    /// Whole-branch review WA-1: a client that sends 64 requests and a malformed line and closes,
+    /// again and again, while the main thread lags. The connection's slot used to be given back as
+    /// soon as its two threads ended, whatever was still queued for the main thread, so each cycle
+    /// queued 64 more requests (200 cycles: 12,800). The slot lives as long as the connection's
+    /// last request, so the queue holds what `MAX_CONNECTIONS` connections can have in flight and
+    /// the next connection is told `busy`.
+    #[test]
+    fn a_client_that_recycles_connections_cannot_queue_more_than_the_cap_while_the_main_thread_lags()
+     {
+        let s = served(peer_uid);
+        s.hold.store(true, Ordering::SeqCst);
+        let line = hostile_line(MAX_LINE);
+        let mut payload = format!("{line}\n").repeat(MAX_IN_FLIGHT);
+        payload.push_str("x\n");
+        // Polls `what` for `ms` milliseconds; did it hold?
+        let within = |ms: u64, what: &dyn Fn() -> bool| {
+            let end = Instant::now() + Duration::from_millis(ms);
+            while !what() {
+                if Instant::now() >= end {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            true
+        };
+        let mut cycles = 0_usize;
+        for _ in 0..200 {
+            // A server that stays full (its slots are held by queued requests) is the bound
+            // holding: the next connection would only be told `busy`.
+            if !within(50, &|| s.live() < MAX_CONNECTIONS) {
+                break;
+            }
+            let before = s.forwarded.load(Ordering::SeqCst);
+            let mut client = UnixStream::connect(&s.path).unwrap();
+            // The write may fail on a connection that is refused: that is the point.
+            let _written = client.write_all(payload.as_bytes());
+            // Closed for real, at once: the answer to the malformed line has nowhere to go.
+            drop(client);
+            // Its 64 requests are in, then the malformed line is answered into a closed socket.
+            let _in = within(200, &|| {
+                s.forwarded.load(Ordering::SeqCst) >= before + MAX_IN_FLIGHT
+            });
+            std::thread::sleep(Duration::from_millis(3));
+            cycles += 1;
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        let forwarded = s.forwarded.load(Ordering::SeqCst);
+        assert!(
+            forwarded <= MAX_CONNECTIONS * MAX_IN_FLIGHT,
+            "{forwarded} requests queued by connections that were closed ({cycles} cycles)"
+        );
+        let held = s.request_bytes.load(Ordering::SeqCst);
+        assert!(held <= MAX_REQUEST_BYTES, "{held} > {MAX_REQUEST_BYTES}");
+        // The main thread catches up: every request is answered or dropped and every slot is free.
+        s.hold.store(false, Ordering::SeqCst);
+        s.until("every slot is given back", |s| s.live() == 0);
+    }
+
     #[test]
     fn oversized_line_closes_connection() {
         let s = served(peer_uid);
@@ -1929,7 +2154,8 @@ mod tests {
         assert_eq!(padded.len(), MAX_LINE);
         c.send(&padded);
         assert_eq!(c.recv(), Some(json!({ "id": 1, "ok": "max" })));
-        // One byte more, and the connection is closed: the next request is not answered.
+        // One byte more: the client is told why (`bad-params`, no id, a request that is not
+        // one), and then the connection is closed: the next request is not answered.
         let mut c = Client::connect(&s.path);
         let writer = c.stream.try_clone().unwrap();
         let sent = std::thread::spawn(move || {
@@ -1940,9 +2166,21 @@ mod tests {
                 .write_all(&long)
                 .and_then(|()| writer.write_all(b"\n{\"id\":2,\"cmd\":\"echo\",\"params\":2}\n"));
         });
-        assert_eq!(c.recv(), None);
+        let told = c.recv().expect("an answer before the close");
+        assert_eq!(told["id"], Value::Null);
+        assert_eq!(told["err"]["code"], "bad-params");
+        let why = told["err"]["message"].as_str().unwrap_or_default();
+        assert!(
+            why.contains("32768") && why.contains("closing"),
+            "the answer says why: {why}"
+        );
+        assert_eq!(c.recv(), None, "and then the connection is closed");
         sent.join().unwrap();
         assert_eq!(s.forwarded.load(Ordering::SeqCst), 1);
+        // The one that was closed gives its place back (the first client is still open).
+        s.until("the closed connection's slot is given back", |s| {
+            s.live() == 1
+        });
     }
 
     /// The 16th connection is admitted, the 17th is answered with one `busy` line and closed (its
@@ -2292,7 +2530,8 @@ mod tests {
             s.forwarded.load(Ordering::SeqCst) >= connections * MAX_IN_FLIGHT
         });
         s.hold.store(false, Ordering::SeqCst);
-        s.until("they are all closed", |s| s.live() == 0);
+        // Closed, and what each queued dealt with by the main thread (its slot is given back then).
+        s.until_within(120, "they are all closed", |s| s.live() == 0);
         let bound = MAX_QUEUED_BYTES_ALL + connections * size + 4096;
         assert!(
             s.peak() <= bound,
@@ -2791,6 +3030,10 @@ mod tests {
     }
 
     impl Runs for EngineRuns {
+        fn knows(&self, cmd: &str) -> bool {
+            self.engine.knows(cmd)
+        }
+
         fn run(&mut self, cmd: &str, params: Value) -> Result<Outcome<Value>, EngineError> {
             let web: &mut dyn WebEngine = &mut self.web;
             let host: &mut dyn Host = &mut self.host;
@@ -2904,10 +3147,37 @@ mod tests {
     }
 
     impl Target for EngineTarget {
+        fn knows(&self, cmd: &str) -> bool {
+            self.engine.knows(cmd)
+        }
+
         fn execute(&mut self, cmd: &str, params: Value) -> Result<Outcome<Value>, EngineError> {
             let web: &mut dyn WebEngine = &mut self.web;
             let host: &mut dyn Host = &mut self.host;
             self.engine.execute(cmd, params, Call::script(), web, host)
+        }
+    }
+
+    /// The router's lookup is the engine's registry: a command of any surface is known (the engine
+    /// answers `surface-denied` for one a script may not call, not `not-found`), one that is not
+    /// registered is not.
+    #[test]
+    fn the_router_knows_the_commands_the_engine_registers_and_only_those() {
+        let engine = Engine::new(
+            Registry::build(cmds::all()).unwrap(),
+            BrowserState::default(),
+            StdArc::new(FakeClock::new(1_000)),
+        );
+        let t = EngineTarget {
+            engine,
+            web: FakeWeb::new(),
+            host: FakeHost::new(),
+        };
+        for known in ["window.probe", "tab.new", "settings.set", "tab.webEvent"] {
+            assert!(t.knows(known), "{known}");
+        }
+        for unknown in ["x", "", "tab.nope", "window.probe ", "TAB.NEW"] {
+            assert!(!t.knows(unknown), "{unknown:?}");
         }
     }
 

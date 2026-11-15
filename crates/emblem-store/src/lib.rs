@@ -47,7 +47,7 @@ use std::path::{Path, PathBuf};
 
 use emblem_blueprint::Settings;
 use emblem_domain::history::{Entry, HISTORY_CAP};
-use emblem_domain::icons::{self, ICON_BYTES_BUDGET, ICON_CAP};
+use emblem_domain::icons;
 use emblem_domain::{BookmarkTree, DownloadEntry, History, IconKey, Png, SessionDoc};
 use emblem_primitives::{Clock, DownloadId, Millis, World};
 use redb::{Database, ReadableDatabase, ReadableTable};
@@ -467,12 +467,28 @@ impl Store {
     ///   has to a page on that site, so an icon fetched long ago for a site visited yesterday
     ///   stays. On a tie the larger key stays. The others are deleted from the table.
     ///
-    /// Call it after `load_history`, with the history it gave.
+    /// Call it after `load_history`, with the history it gave. `load_icons_ranked` is the same read
+    /// with the order kept.
     pub fn load_icons(
         &self,
         clock: &dyn Clock,
         history: &History,
     ) -> Result<BTreeMap<IconKey, Png>, StoreError> {
+        Ok(self
+            .load_icons_ranked(clock, history)?
+            .into_iter()
+            .collect())
+    }
+
+    /// `load_icons`, as a list with the most recently used site first (the rule that picks the ones
+    /// kept; the larger key first on a tie): the app seeds the recency of the icons it starts with
+    /// from it (`icons::IconRecency::seeded`), so the first evictions of a run drop the least
+    /// recently used and not the smallest keys.
+    pub fn load_icons_ranked(
+        &self,
+        clock: &dyn Clock,
+        history: &History,
+    ) -> Result<Vec<(IconKey, Png)>, StoreError> {
         let now = clock.now();
         let mut rows: Vec<(IconKey, IconRow)> = Vec::new();
         let mut remove: Vec<String> = Vec::new();
@@ -497,25 +513,21 @@ impl Store {
             }
         }
 
-        let bytes: usize = rows.iter().map(|(_, row)| row.png.bytes().len()).sum();
-        if rows.len() > ICON_CAP || bytes > ICON_BYTES_BUDGET {
-            // The last visit to each site, from the history.
-            let mut visited: HashMap<IconKey, Millis> = HashMap::new();
-            for entry in history.entries.values() {
-                if let Some(key) = IconKey::of(&entry.url) {
-                    let last = visited.entry(key).or_insert(entry.last);
-                    *last = (*last).max(entry.last);
-                }
+        // The last visit to each site, from the history.
+        let mut visited: HashMap<IconKey, Millis> = HashMap::new();
+        for entry in history.entries.values() {
+            if let Some(key) = IconKey::of(&entry.url) {
+                let last = visited.entry(key).or_insert(entry.last);
+                *last = (*last).max(entry.last);
             }
-            let recency = |(key, row): &(IconKey, IconRow)| {
-                visited.get(key).map_or(row.at, |v| (*v).max(row.at))
-            };
-            rows.sort_by(|a, b| recency(b).cmp(&recency(a)).then_with(|| b.0.cmp(&a.0)));
-            // The most recent run that fits both limits (`icons::keep_count`, the rule a run's
-            // `IconStored` follows too).
-            let kept = icons::keep_count(rows.iter().map(|(_, row)| row.png.bytes().len()));
-            remove.extend(rows.drain(kept..).map(|(key, _)| key.as_str().to_owned()));
         }
+        let recency =
+            |(key, row): &(IconKey, IconRow)| visited.get(key).map_or(row.at, |v| (*v).max(row.at));
+        rows.sort_by(|a, b| recency(b).cmp(&recency(a)).then_with(|| b.0.cmp(&a.0)));
+        // The most recent run that fits both limits (`icons::keep_count`, the rule a run's
+        // `IconStored` follows too).
+        let kept = icons::keep_count(rows.iter().map(|(_, row)| row.png.bytes().len()));
+        remove.extend(rows.drain(kept..).map(|(key, _)| key.as_str().to_owned()));
 
         if !remove.is_empty() || !oversized.is_empty() {
             self.write(|tx| {
@@ -1272,6 +1284,49 @@ mod tests {
         );
         assert!(!icons.keys().any(|k| k.as_str() == "https://site0.test:443"));
         assert_eq!(store.raw_keys(ICONS).len(), kept);
+    }
+
+    /// WA-9: `load_icons_ranked` gives the rows most recent first by the same rule that picks the ones
+    /// kept (the later of the row's time and the last visit to the site; the larger key first on a
+    /// tie), whether or not the table is over a limit.
+    #[test]
+    fn load_icons_ranked_gives_the_most_recent_first_under_the_cap_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let png = serde_json::to_string(&emblem_testkit::png_1x1().unwrap()).unwrap();
+        {
+            let txn = store.db.begin_write().unwrap();
+            {
+                let mut t = txn.open_table(ICONS).unwrap();
+                // Row times: a 30, b 10, c 20, d 20 (a tie with c), e 5.
+                for (site, at) in [("a", 30), ("b", 10), ("c", 20), ("d", 20), ("e", 5)] {
+                    let key = format!("https://{site}.test:443");
+                    let row = format!(r#"{{"png":{png},"at":{at}}}"#);
+                    t.insert(key.as_str(), row.as_bytes()).unwrap();
+                }
+            }
+            txn.commit().unwrap();
+        }
+        // `e` was visited last of all: the visit counts as use.
+        let mut history = History::default();
+        history.record(&url("https://e.test/page"), "", Millis(100));
+        let ranked = store
+            .load_icons_ranked(&FakeClock::new(0), &history)
+            .unwrap();
+        let order: Vec<&str> = ranked.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(
+            order,
+            [
+                "https://e.test:443",
+                "https://a.test:443",
+                "https://d.test:443",
+                "https://c.test:443",
+                "https://b.test:443"
+            ]
+        );
+        // The map form holds the same sites.
+        let map = store.load_icons(&FakeClock::new(0), &history).unwrap();
+        assert_eq!(map.len(), 5);
     }
 
     fn download_row(at: u64) -> Vec<u8> {

@@ -168,6 +168,9 @@ impl Persisted<Record> {
             Event::SettingsChanged(_)
             | Event::ShieldPaused { .. }
             | Event::PopupSiteAllowed { .. } => Record::Settings(state.settings.clone()),
+            // The fetch of a page that was loading when the history was cleared: the state did not
+            // keep it, and the store must not write it (`BrowserState::icon_is_stale`).
+            Event::IconStored { key, at, .. } if state.icon_is_stale(key, *at) => return None,
             Event::IconStored { key, png, at, .. } => Record::Icon {
                 site: key.clone(),
                 png: png.clone(),
@@ -501,6 +504,29 @@ mod tests {
             b.visit(1, "https://private-marker.test/", "secret", 2),
             None
         );
+    }
+
+    /// WA-10 (b): the icon that lands after a clear, for a site the clear took, has no record (the state
+    /// did not keep it, and the store must not write it either).
+    #[test]
+    fn an_icon_that_lands_after_a_clear_for_a_cleared_site_has_no_persisted() {
+        let mut b = Browser::new();
+        b.open(1, "https://start.test/", "", false).unwrap();
+        b.visit(1, "https://taken.test/page", "Taken", 200).unwrap();
+        b.emit(Event::HistoryCleared {
+            since: Millis(150),
+            at: Millis(1_000),
+        })
+        .unwrap();
+        let icon = |site: &str, at: u64| Event::IconStored {
+            tab: TabId(1),
+            key: emblem_domain::IconKey::of(&url(site)).unwrap(),
+            png: emblem_testkit::png_1x1().unwrap(),
+            at: Millis(at),
+        };
+        assert_eq!(b.emit(icon("https://taken.test/", 1_001)), None);
+        // A site the clear did not take is written as before.
+        assert!(b.emit(icon("https://fresh.test/", 1_002)).is_some());
     }
 
     #[test]

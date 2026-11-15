@@ -478,6 +478,13 @@ impl Engine {
         &self.state
     }
 
+    /// Is `id` a command of the registry at all (on any surface, available or not)? `execute` says
+    /// `NotFound` for one that is not, before it reads the params, so a caller that holds the params
+    /// as text (the script socket) can answer it without building them.
+    pub fn knows(&self, id: &str) -> bool {
+        self.registry.get(id).is_some()
+    }
+
     /// The ids of the commands exposed on `surface`, in registration order. It is the list of
     /// what may be called there, whatever the state (`available` is only looked at by `execute`,
     /// which says why a command is off), with one exception: on a real world the `Script` list

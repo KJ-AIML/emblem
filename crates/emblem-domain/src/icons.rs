@@ -272,8 +272,9 @@ const _: () = assert!(MAX_ICON_BYTES < ICON_BYTES_BUDGET);
 
 /// Which icon was stored or used last: a counter that goes up each time a site's icon is stored
 /// or its site is visited, and the number each site was given then. The icon with the lowest
-/// number is the first to go when a limit is passed. A site with no number (an icon the store
-/// gave at start) counts as the oldest. Runtime only.
+/// number is the first to go when a limit is passed. The icons the store gave at start are numbered
+/// in the order it ranked them (`IconRecency::seeded`); a site with no number (one nobody ranked)
+/// counts as the oldest. Runtime only.
 #[derive(Debug, Clone, Default)]
 pub struct IconRecency {
     last: u64,
@@ -281,6 +282,17 @@ pub struct IconRecency {
 }
 
 impl IconRecency {
+    /// The recency of icons the store ranked at start: `oldest_first` in the order they are given,
+    /// so the last one is the most recent (`Store::load_icons_ranked`, reversed). Without it every
+    /// loaded icon has no number and the first evictions would drop the smallest keys.
+    pub fn seeded(oldest_first: &[IconKey]) -> IconRecency {
+        let mut recency = IconRecency::default();
+        for key in oldest_first {
+            recency.touch(key);
+        }
+        recency
+    }
+
     /// `key` was stored or used now: it is the most recent.
     pub fn touch(&mut self, key: &IconKey) {
         self.last = self.last.wrapping_add(1);

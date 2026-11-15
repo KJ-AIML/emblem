@@ -231,7 +231,8 @@ pub const MAX_SESSION_URL_BYTES: usize = 32 * 1024;
 /// does: the parts removed are not what the scheme check looks at). The fallback is a blank tab,
 /// never a leak. An address over `MAX_SESSION_URL_BYTES` is its origin, which has none of either.
 fn without_credentials(url: &SiteUrl) -> Option<SiteUrl> {
-    let url = url.or_origin_over(MAX_SESSION_URL_BYTES);
+    // `None` for an address whose origin is over the limit too (a host of megabytes): a blank tab.
+    let url = url.or_origin_over(MAX_SESSION_URL_BYTES)?;
     SiteUrl::parse(&url.display_without_credentials()).ok()
 }
 
@@ -323,6 +324,28 @@ mod tests {
         let written = serde_json::to_vec(&doc).unwrap();
         assert!(written.len() < 100 * 1024, "{} bytes", written.len());
         assert_eq!(doc.tabs.len(), 4);
+    }
+
+    /// WA-3: a tab on an address whose HOST is 20 MiB has an origin as long as the address: over the
+    /// limit even as an origin, so the session keeps it as a blank tab, not as 20 MiB.
+    #[test]
+    fn a_tab_on_a_20_mib_host_is_kept_as_a_blank_tab() {
+        let long = format!("https://{}.test/", "a".repeat(20 << 20));
+        let s = strip(
+            vec![
+                with_url(tab(1, Life::Record, 0), "https://fine.example/page"),
+                with_url(tab(2, Life::Record, 0), &long),
+            ],
+            None,
+        );
+        let doc = SessionDoc::capture(&s);
+        assert_eq!(
+            urls(&doc),
+            [Some("https://fine.example/page".to_owned()), None]
+        );
+        let written = serde_json::to_vec(&doc).unwrap();
+        assert!(written.len() < 1024, "{} bytes", written.len());
+        assert_eq!(doc.tabs.len(), 2);
     }
 
     /// Reads a session from JSON text.

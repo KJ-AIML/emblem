@@ -413,6 +413,9 @@ pub struct Profile {
     pub history: History,
     /// The site icons (`Store::load_icons`).
     pub icons: BTreeMap<IconKey, Png>,
+    /// The sites of `icons`, the least recently used first (the order the store ranked them in): the
+    /// state starts its icon recency from it (`icons::IconRecency::seeded`).
+    pub icon_order: Vec<IconKey>,
     /// The downloads list (`Store::load_downloads`).
     pub downloads: BTreeMap<DownloadId, DownloadEntry>,
     /// The bookmarks (`Store::load_bookmarks_report`).
@@ -432,11 +435,12 @@ pub trait ProfileReads {
     fn load_settings(&self, clock: &dyn Clock) -> Result<Settings, StoreError>;
     fn load_session(&self, clock: &dyn Clock) -> Result<Option<SessionDoc>, StoreError>;
     fn load_history(&self, clock: &dyn Clock) -> Result<History, StoreError>;
+    /// The site icons, the most recently used first (`Store::load_icons_ranked`).
     fn load_icons(
         &self,
         clock: &dyn Clock,
         history: &History,
-    ) -> Result<BTreeMap<IconKey, Png>, StoreError>;
+    ) -> Result<Vec<(IconKey, Png)>, StoreError>;
     fn load_downloads(
         &self,
         clock: &dyn Clock,
@@ -459,8 +463,8 @@ impl ProfileReads for Store {
         &self,
         clock: &dyn Clock,
         history: &History,
-    ) -> Result<BTreeMap<IconKey, Png>, StoreError> {
-        Store::load_icons(self, clock, history)
+    ) -> Result<Vec<(IconKey, Png)>, StoreError> {
+        Store::load_icons_ranked(self, clock, history)
     }
     fn load_downloads(
         &self,
@@ -484,6 +488,8 @@ pub struct Loaded {
     pub session: Option<SessionDoc>,
     pub history: History,
     pub icons: BTreeMap<IconKey, Png>,
+    /// The sites of `icons`, the least recently used first (`Profile::icon_order`).
+    pub icon_order: Vec<IconKey>,
     pub downloads: BTreeMap<DownloadId, DownloadEntry>,
     pub bookmarks: BookmarkTree,
     pub bookmarks_outcome: BookmarksOutcome,
@@ -516,10 +522,13 @@ pub fn load_parts(store: &impl ProfileReads, clock: &dyn Clock) -> Loaded {
         log(&format!("history: {e}; starting empty"));
         History::default()
     });
-    let icons = store.load_icons(clock, &history).unwrap_or_else(|e| {
+    let ranked = store.load_icons(clock, &history).unwrap_or_else(|e| {
         log(&format!("icons: {e}; starting without"));
-        BTreeMap::new()
+        Vec::new()
     });
+    // Most recent first from the store; the state wants the least recent first.
+    let icon_order: Vec<IconKey> = ranked.iter().rev().map(|(key, _)| key.clone()).collect();
+    let icons: BTreeMap<IconKey, Png> = ranked.into_iter().collect();
     let downloads = store.load_downloads(clock).unwrap_or_else(|e| {
         log(&format!("downloads: {e}; starting with an empty list"));
         BTreeMap::new()
@@ -545,6 +554,7 @@ pub fn load_parts(store: &impl ProfileReads, clock: &dyn Clock) -> Loaded {
         session,
         history,
         icons,
+        icon_order,
         downloads,
         bookmarks,
         bookmarks_outcome,
@@ -590,6 +600,7 @@ pub fn open_profile(home: &Path, world: &World, clock: &dyn Clock) -> Result<Pro
         session,
         history,
         icons,
+        icon_order,
         downloads,
         bookmarks,
         bookmarks_outcome,
@@ -604,6 +615,7 @@ pub fn open_profile(home: &Path, world: &World, clock: &dyn Clock) -> Result<Pro
         session,
         history,
         icons,
+        icon_order,
         downloads,
         bookmarks,
         bookmarks_outcome,
@@ -840,6 +852,74 @@ mod tests {
         );
     }
 
+    /// Whole-branch review WA-9: a profile starts its icon recency from the order the store ranked the
+    /// icons in (the later of a row's time and the last visit to its site), least recent first, so
+    /// the first evictions of the run drop the least recently used and not the smallest keys.
+    #[test]
+    fn a_loaded_profile_starts_its_icon_recency_from_the_stores_ranking() {
+        use emblem_domain::icons::IconRecency;
+        use emblem_domain::{BrowserState, Event, Tab};
+        let dir = tempfile::tempdir().unwrap();
+        let png = emblem_testkit::png_1x1().unwrap();
+        let site = |name: &str| {
+            IconKey::of(&SiteUrl::parse(&format!("https://{name}.test/")).unwrap()).unwrap()
+        };
+        {
+            // Written the way the engine writes: apply, then the record, through the writer.
+            let writer = spawn_writer(Store::open(dir.path()).unwrap());
+            let mut state = BrowserState::default();
+            let mut tab = Tab::new(TabId(1), Millis(0));
+            tab.url = Some(SiteUrl::parse("https://start.test/").unwrap());
+            let mut emit = |event: Event| {
+                state.apply(&event);
+                if let Some(record) = emblem_store::Persisted::from_event(&event, &state) {
+                    writer.submit(record);
+                }
+            };
+            emit(Event::TabOpened(tab));
+            // Stored at 10, 20, 30: `a` is the smallest key and the oldest, `c` the newest.
+            for (name, at) in [("a", 10), ("b", 20), ("c", 30)] {
+                emit(Event::IconStored {
+                    tab: TabId(1),
+                    key: site(name),
+                    png: png.clone(),
+                    at: Millis(at),
+                });
+            }
+            // `a` was visited after all of them: the visit counts as use, so `a` is the newest.
+            emit(Event::Visited {
+                tab: TabId(1),
+                url: SiteUrl::parse("https://a.test/page").unwrap(),
+                title: String::new(),
+                at: Millis(100),
+            });
+            writer.shutdown().unwrap();
+        }
+        let store = Store::open(dir.path()).unwrap();
+        let loaded = load_parts(&store, &emblem_testkit::FakeClock::new(0));
+        let order: Vec<&str> = loaded.icon_order.iter().map(IconKey::as_str).collect();
+        assert_eq!(
+            order,
+            [
+                "https://b.test:443",
+                "https://c.test:443",
+                "https://a.test:443"
+            ],
+            "least recent first"
+        );
+        assert_eq!(loaded.icons.len(), 3);
+        // What the app does with it: the numbers follow the order.
+        let recency = IconRecency::seeded(&loaded.icon_order);
+        let (b, c, a) = (
+            recency.of(&site("b")),
+            recency.of(&site("c")),
+            recency.of(&site("a")),
+        );
+        assert!(0 < b && b < c && c < a, "{b} {c} {a}");
+        // A profile that could not read its icons starts with none, and no order.
+        assert_eq!(IconRecency::seeded(&[]).of(&site("a")), 0);
+    }
+
     #[test]
     fn the_pid_file_is_written_and_read_back() {
         let dir = tempfile::tempdir().unwrap();
@@ -904,8 +984,8 @@ mod tests {
             &self,
             clock: &dyn Clock,
             history: &History,
-        ) -> Result<BTreeMap<IconKey, Png>, StoreError> {
-            self.0.load_icons(clock, history)
+        ) -> Result<Vec<(IconKey, Png)>, StoreError> {
+            self.0.load_icons_ranked(clock, history)
         }
         fn load_downloads(
             &self,
@@ -943,6 +1023,7 @@ mod tests {
             settings: loaded.settings.clone(),
             history: loaded.history.clone(),
             icons: loaded.icons.clone(),
+            icon_recency: emblem_domain::icons::IconRecency::seeded(&loaded.icon_order),
             icons_persisted: loaded.icons.keys().cloned().collect(),
             ..BrowserState::default()
         };
@@ -1031,8 +1112,8 @@ mod tests {
             &self,
             clock: &dyn Clock,
             history: &History,
-        ) -> Result<BTreeMap<IconKey, Png>, StoreError> {
-            self.0.load_icons(clock, history)
+        ) -> Result<Vec<(IconKey, Png)>, StoreError> {
+            self.0.load_icons_ranked(clock, history)
         }
         fn load_downloads(
             &self,
@@ -1154,8 +1235,8 @@ mod tests {
             &self,
             clock: &dyn Clock,
             history: &History,
-        ) -> Result<BTreeMap<IconKey, Png>, StoreError> {
-            self.0.load_icons(clock, history)
+        ) -> Result<Vec<(IconKey, Png)>, StoreError> {
+            self.0.load_icons_ranked(clock, history)
         }
         fn load_downloads(
             &self,
