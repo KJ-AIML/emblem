@@ -75,10 +75,11 @@ pub struct BrowserState {
     /// the rows go from the file too. Runtime only; it is the last event's, so read it right
     /// after `apply`.
     pub icons_dropped: Vec<IconKey>,
-    /// The sites whose pages the last `Event::HistoryCleared` took from the history: an icon that
-    /// lands for one of them with no page of it back in the history is the fetch of a page that was
-    /// loading when the person cleared, and is not stored (`icon_is_stale`). A visit takes a site off
-    /// it. Replaced at each clear (the race lasts a page load); runtime only.
+    /// The sites whose pages the last `Event::HistoryCleared` took from the history, and those of a
+    /// visit it swallowed (a page that was loading when the person cleared: a first visit is on no
+    /// row the clear took): an icon that lands for one of them with no page of it back in the
+    /// history is the fetch of such a page, and is not stored (`icon_is_stale`). A recorded visit
+    /// takes a site off it. Replaced at each clear (the race lasts a page load); runtime only.
     pub icons_cleared: BTreeSet<IconKey>,
     /// The sites of `icons` whose icon is on disk: loaded from the store at start (the app sets
     /// it with `icons`), or stored this run for a tab that may persist. A site that is in `icons`
@@ -342,6 +343,14 @@ impl BrowserState {
                             self.icon_recency.touch(&site);
                         }
                     }
+                } else if before_clear
+                    && e.persistence(self) == Persistence::Always
+                    && let Some(site) = IconKey::of(url)
+                {
+                    // A page that was loading when the history was cleared: its visit is swallowed, and
+                    // so is the icon it fetches after the clear (a first visit is on no row the clear
+                    // took, so it is added here: `icon_is_stale`).
+                    self.icons_cleared.insert(site);
                 }
             }
             // The title of a page whose visit was recorded when it was committed. Kept out of the
@@ -1137,6 +1146,52 @@ mod tests {
         }
         assert_eq!(busy.downloads.entries.len(), DOWNLOAD_CAP + 5);
         assert!(busy.downloads_dropped.is_empty());
+    }
+
+    /// Whole-branch review WC-1: the commonest instance of the C9 race is a FIRST visit: the person types
+    /// a site the history does not have, clears while it loads, it commits after the clear (its
+    /// `Visited` is swallowed by the in-flight rule, `before_clear`), and its icon lands. The clear took
+    /// no row of that site, so `icons_cleared` did not hold it and the icon was stored with no page
+    /// behind it. A swallowed visit now puts its site in `icons_cleared`.
+    #[test]
+    fn the_icon_of_a_first_visit_that_was_loading_during_a_clear_is_not_stored() {
+        use crate::icons::IconKey;
+        let key = |site: &str| IconKey::of(&url(site)).unwrap();
+        let mut st = BrowserState::default();
+        open(&mut st, 1, Life::Record);
+        st.apply(&Event::TabLoadBegan {
+            id: TabId(1),
+            at: Millis(100),
+        });
+        st.apply(&Event::HistoryCleared {
+            since: Millis(0),
+            at: Millis(500),
+        });
+        // The page commits after the clear: not a visit; and the site is not one to keep an icon for.
+        st.apply(&visited(1, "https://new.test/page", "New", 900));
+        assert!(st.history.is_empty());
+        assert!(st.icon_is_stale(&key("https://new.test/"), Millis(950)));
+        st.apply(&icon_of(1, "https://new.test/", 200, 950));
+        assert!(st.icons.is_empty() && st.icons_persisted.is_empty());
+        // A load that began after the clear is a visit, and its icon stores (the site is off the set).
+        st.apply(&Event::TabLoadBegan {
+            id: TabId(1),
+            at: Millis(1_000),
+        });
+        st.apply(&visited(1, "https://new.test/page", "New", 1_100));
+        assert!(!st.icon_is_stale(&key("https://new.test/"), Millis(1_150)));
+        st.apply(&icon_of(1, "https://new.test/", 200, 1_150));
+        assert!(st.icons_persisted.contains(&key("https://new.test/")));
+        // A swallowed visit of a private tab adds nothing (it is no persisted tab's).
+        let mut private = tab(2, Life::Record, 0);
+        private.private = true;
+        st.apply(&Event::TabOpened(private));
+        st.apply(&Event::TabLoadBegan {
+            id: TabId(2),
+            at: Millis(100),
+        });
+        st.apply(&visited(2, "https://secret.test/page", "S", 1_200));
+        assert!(st.icons_cleared.is_empty());
     }
 
     /// Whole-branch review WA-9: icons loaded at start carry the order the store ranked them in
