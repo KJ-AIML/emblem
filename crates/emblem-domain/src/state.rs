@@ -153,8 +153,11 @@ impl Default for BrowserState {
 impl BrowserState {
     /// Drops the least recently stored or visited icons until `icons` is within `ICON_CAP` and
     /// `ICON_BYTES_BUDGET` (`icons::keep_count`), and notes in `icons_dropped` those that were in
-    /// the store.
-    fn evict_icons(&mut self) {
+    /// the store. `written` says whether the event that stored the icon is written: only then may an
+    /// icon that is in the store be dropped (its delete travels with that event's record). An event
+    /// that is not written (a bench tab's) drops the rows that are not in the store, the new icon
+    /// among them, so no row is left in the file that memory has forgotten.
+    fn evict_icons(&mut self, written: bool) {
         let bytes: usize = self.icons.values().map(|png| png.bytes().len()).sum();
         if self.icons.len() <= icons::ICON_CAP && bytes <= icons::ICON_BYTES_BUDGET {
             return;
@@ -166,12 +169,30 @@ impl BrowserState {
             .map(|(key, png)| (self.icon_recency.of(key), key, png.bytes().len()))
             .collect();
         order.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(a.1)));
-        let kept = icons::keep_count(order.iter().map(|(_, _, size)| *size));
-        let dropped: Vec<IconKey> = order
-            .split_off(kept)
-            .into_iter()
-            .map(|(_, key, _)| key.clone())
-            .collect();
+        let dropped: Vec<IconKey> = if written {
+            let kept = icons::keep_count(order.iter().map(|(_, _, size)| *size));
+            order
+                .split_off(kept)
+                .into_iter()
+                .map(|(_, key, _)| key.clone())
+                .collect()
+        } else {
+            // From the least recent: only a row that is not in the store goes, until it fits.
+            let mut count = order.len();
+            let mut total = bytes;
+            let mut gone = Vec::new();
+            for (_, key, size) in order.iter().rev() {
+                if count <= icons::ICON_CAP && total <= icons::ICON_BYTES_BUDGET {
+                    break;
+                }
+                if !self.icons_persisted.contains(*key) {
+                    gone.push((*key).clone());
+                    count -= 1;
+                    total = total.saturating_sub(*size);
+                }
+            }
+            gone
+        };
         for key in dropped {
             self.icons.remove(&key);
             if self.icons_persisted.remove(&key) {
@@ -393,7 +414,9 @@ impl BrowserState {
                         self.downloads.written.insert(*id);
                     }
                     // The list holds at most `DOWNLOAD_CAP` rows, whatever a page started.
-                    self.downloads_dropped = self.downloads.evict();
+                    self.downloads_dropped = self
+                        .downloads
+                        .evict(e.persistence(self) == Persistence::Always);
                 }
             }
             Event::DownloadProgress { id, done, total } => {
@@ -501,7 +524,7 @@ impl BrowserState {
                     if e.persistence(self) == Persistence::Always {
                         self.icons_persisted.insert(key.clone());
                     }
-                    self.evict_icons();
+                    self.evict_icons(e.persistence(self) == Persistence::Always);
                 }
             }
         }
@@ -1078,6 +1101,116 @@ mod tests {
         }
         assert_eq!(busy.downloads.entries.len(), DOWNLOAD_CAP + 5);
         assert!(busy.downloads_dropped.is_empty());
+    }
+
+    /// Whole-branch review WA-8: an event that is not written (a bench tab's) must not drop a row that
+    /// is in the file from memory, or its delete never reaches the store and the row is a ghost that
+    /// neither a clear nor the list knows. It goes for the rows that are not in the file; a row that
+    /// is, goes only with an event that is written.
+    #[test]
+    fn a_bench_tabs_icon_at_the_cap_drops_no_stored_icon() {
+        use crate::icons::{ICON_CAP, IconKey};
+        use crate::tabs::TabOrigin;
+        let cap = u64::try_from(ICON_CAP).unwrap();
+        let key = |site: &str| IconKey::of(&url(site)).unwrap();
+        let mut st = BrowserState::default();
+        open(&mut st, 1, Life::Record);
+        let mut bench = tab(2, Life::Record, 0);
+        bench.origin = TabOrigin::Bench;
+        st.apply(&Event::TabOpened(bench));
+        // 1,990 stored icons, then ten of a bench tab's (memory only): the cache is full.
+        for i in 0..cap - 10 {
+            st.apply(&icon_of(1, &format!("https://h{i}.test/"), 200, i));
+        }
+        for i in 0..10_u64 {
+            st.apply(&icon_of(
+                2,
+                &format!("https://bench{i}.test/"),
+                200,
+                5_000 + i,
+            ));
+        }
+        assert_eq!(
+            (st.icons.len(), st.icons_persisted.len()),
+            (ICON_CAP, ICON_CAP - 10)
+        );
+        // One more of the bench tab's: the oldest bench icon goes, not a stored one, and nothing
+        // is carried for the store.
+        st.apply(&icon_of(2, "https://bench-next.test/", 200, 6_000));
+        assert_eq!(
+            (st.icons.len(), st.icons_persisted.len()),
+            (ICON_CAP, ICON_CAP - 10)
+        );
+        assert!(st.icons.contains_key(&key("https://h0.test/")));
+        assert!(!st.icons.contains_key(&key("https://bench0.test/")));
+        assert!(st.icons.contains_key(&key("https://bench-next.test/")));
+        assert!(st.icons_dropped.is_empty());
+        // With no bench icon to drop, the bench tab's new icon is the one that is not kept: the
+        // stored ones stay.
+        let mut full = BrowserState::default();
+        open(&mut full, 1, Life::Record);
+        let mut bench = tab(2, Life::Record, 0);
+        bench.origin = TabOrigin::Bench;
+        full.apply(&Event::TabOpened(bench));
+        for i in 0..cap {
+            full.apply(&icon_of(1, &format!("https://h{i}.test/"), 200, i));
+        }
+        full.apply(&icon_of(2, "https://bench.test/", 200, 9_000));
+        assert_eq!(
+            (full.icons.len(), full.icons_persisted.len()),
+            (ICON_CAP, ICON_CAP)
+        );
+        assert!(full.icons.contains_key(&key("https://h0.test/")));
+        assert!(!full.icons.contains_key(&key("https://bench.test/")));
+        assert!(full.icons_dropped.is_empty());
+        // A stored icon's event still drops the oldest of all, and carries it.
+        full.apply(&icon_of(1, "https://new.test/", 200, 9_001));
+        assert_eq!(full.icons_dropped, [key("https://h0.test/")]);
+    }
+
+    #[test]
+    fn a_bench_tabs_download_at_the_cap_drops_no_stored_row() {
+        use crate::DownloadState::{Finished, Running};
+        use crate::downloads::DOWNLOAD_CAP;
+        use crate::tabs::TabOrigin;
+        use emblem_primitives::DownloadId;
+        let cap = u64::try_from(DOWNLOAD_CAP).unwrap();
+        let mut st = BrowserState::default();
+        open(&mut st, 1, Life::Record);
+        let mut bench = tab(2, Life::Record, 0);
+        bench.origin = TabOrigin::Bench;
+        st.apply(&Event::TabOpened(bench));
+        for n in 1..=cap {
+            start_download(&mut st, 1, n, Finished);
+        }
+        assert_eq!(
+            (st.downloads.entries.len(), st.downloads.written.len()),
+            (DOWNLOAD_CAP, DOWNLOAD_CAP)
+        );
+        // A bench tab's download starts: no stored row is dropped, so none is left a ghost in the
+        // file; the list is one over while that one runs.
+        start_download(&mut st, 2, 10_000, Running);
+        assert!(st.downloads_dropped.is_empty());
+        assert_eq!(st.downloads.written.len(), DOWNLOAD_CAP);
+        assert!(st.downloads.entries.contains_key(&DownloadId(1)));
+        assert!(st.downloads.entries.contains_key(&DownloadId(10_000)));
+        // It is over; the next bench download drops it (a row that is not in the file) rather than a
+        // stored one.
+        st.apply(&Event::DownloadChanged {
+            id: DownloadId(10_000),
+            state: Finished,
+        });
+        start_download(&mut st, 2, 10_001, Running);
+        assert!(st.downloads_dropped.is_empty());
+        assert!(!st.downloads.entries.contains_key(&DownloadId(10_000)));
+        assert!(st.downloads.entries.contains_key(&DownloadId(1)));
+        assert_eq!(st.downloads.entries.len(), DOWNLOAD_CAP + 1);
+        // A stored download's event drops the oldest stored rows, as many as the list is over by (the
+        // bench download that still runs counts), and carries them.
+        start_download(&mut st, 1, 10_002, Running);
+        assert_eq!(st.downloads_dropped, [DownloadId(1), DownloadId(2)]);
+        assert!(!st.downloads.written.contains(&DownloadId(1)));
+        assert_eq!(st.downloads.entries.len(), DOWNLOAD_CAP);
     }
 
     #[test]
