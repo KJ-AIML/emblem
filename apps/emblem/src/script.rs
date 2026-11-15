@@ -554,6 +554,10 @@ pub enum Event {
 
 /// What the router runs requests on: the browser in the app, a fake in tests.
 pub trait Target {
+    /// Is `cmd` a command at all? The router asks before it builds the params tree, and answers an
+    /// unknown one `not-found` (the engine's own answer, the same words) without parsing anything.
+    fn knows(&self, cmd: &str) -> bool;
+
     /// `Engine::execute(cmd, params, Call::script(), …)`.
     ///
     /// A `Pending(id)` is a promise: when the answer for `id` lands, the target hands it to
@@ -567,6 +571,8 @@ pub trait Target {
 /// a script, and hold the host where answers land. The router's target over it is `Hosted`, which is
 /// the app's glue and is tested without a window.
 pub trait Runs {
+    /// Is `cmd` a command of the engine's registry (`Engine::knows`)?
+    fn knows(&self, cmd: &str) -> bool;
     /// `Engine::execute(cmd, params, Call::script(), …)` (and what the browser settles after it).
     fn run(&mut self, cmd: &str, params: Value) -> Result<Outcome<Value>, EngineError>;
     /// The host the engine's answers land in.
@@ -579,6 +585,10 @@ pub trait Runs {
 pub struct Hosted<R>(pub R);
 
 impl<R: Runs> Target for Hosted<R> {
+    fn knows(&self, cmd: &str) -> bool {
+        self.0.knows(cmd)
+    }
+
     fn execute(&mut self, cmd: &str, params: Value) -> Result<Outcome<Value>, EngineError> {
         let out = self.0.run(cmd, params);
         self.0.host().claim_outcome(out)
@@ -598,6 +608,9 @@ pub struct Router {
     /// the engine, so they count toward `MAX_PARKED` until the answer lands or `orphan_ttl` passes.
     orphans: HashMap<ReplyId, Instant>,
     orphan_ttl: Duration,
+    /// How many params trees `handle` has built (one for each request that runs): for tests.
+    #[cfg(test)]
+    trees: usize,
 }
 
 impl Default for Router {
@@ -612,6 +625,8 @@ impl Router {
             parked: HashMap::new(),
             orphans: HashMap::new(),
             orphan_ttl,
+            #[cfg(test)]
+            trees: 0,
         }
     }
 
@@ -637,7 +652,18 @@ impl Router {
             reply.answer(Err(busy_requests()));
             return;
         }
+        // A command that is not there is answered as the engine answers it, before any tree is
+        // built: a flood of `{"cmd":"x","params":[0,0,...]}` costs the main thread a lookup each.
+        if !target.knows(&cmd) {
+            let message = format!("no command `{cmd}`");
+            reply.answer(Err(EngineError::new(ErrorCode::NotFound, message)));
+            return;
+        }
         // The tree is built here, for the one request that runs now, and gone with it.
+        #[cfg(test)]
+        {
+            self.trees = self.trees.saturating_add(1);
+        }
         let params = match serde_json::from_str::<Value>(params.get()) {
             Ok(params) => params,
             Err(e) => {
@@ -694,6 +720,13 @@ impl Router {
         let ttl = self.orphan_ttl;
         self.orphans.retain(|_, since| since.elapsed() < ttl);
         self.parked.len().saturating_add(self.orphans.len())
+    }
+
+    /// How many params trees `handle` has built: one for each request that ran, none for one that
+    /// was refused first (an unknown command, the cap).
+    #[cfg(test)]
+    pub fn trees_built(&self) -> usize {
+        self.trees
     }
 
     /// How many requests wait for an answer on a connection that is open.
@@ -1135,6 +1168,10 @@ mod tests {
     }
 
     impl Target for Fake {
+        fn knows(&self, cmd: &str) -> bool {
+            matches!(cmd, "echo" | "big" | "later")
+        }
+
         fn execute(&mut self, cmd: &str, params: Value) -> Result<Outcome<Value>, EngineError> {
             self.ran.push(cmd.to_owned());
             match cmd {
@@ -1169,6 +1206,10 @@ mod tests {
     }
 
     impl Target for HostTarget {
+        fn knows(&self, cmd: &str) -> bool {
+            matches!(cmd, "echo" | "later" | "early")
+        }
+
         fn execute(&mut self, cmd: &str, params: Value) -> Result<Outcome<Value>, EngineError> {
             self.ran += 1;
             let out = match cmd {
@@ -1874,6 +1915,54 @@ mod tests {
             (json!(9), json!("bad-params"))
         );
         assert!(fake.ran.is_empty());
+    }
+
+    /// Whole-branch review WA-6: the main thread looks the command up before it builds a params tree,
+    /// so a flood of `{"cmd":"x","params":[0,0,...]}` costs it a lookup, not a parse each. A known
+    /// command builds exactly one tree.
+    #[test]
+    fn an_unknown_command_is_answered_before_any_params_tree_is_built() {
+        let hostile = hostile_line(MAX_LINE);
+        let wire = parse_line(hostile.as_bytes()).unwrap();
+        assert!(wire.params.get().len() > MAX_LINE / 2);
+        let (tx, rx) = mpsc::sync_channel(WRITER_QUEUE);
+        let req = Request {
+            conn: CONN,
+            cmd: wire.cmd,
+            params: wire.params,
+            reply: Responder::new(wire.id, tx, ConnState::detached()),
+        };
+        let mut fake = Fake::default();
+        let mut router = Router::default();
+        router.handle(req, &mut fake);
+        let got = line(&rx);
+        assert_eq!(
+            (got["id"].clone(), got["err"]["code"].clone()),
+            (json!(1), json!("not-found"))
+        );
+        assert_eq!(got["err"]["message"], "no command `x`");
+        assert_eq!(
+            router.trees_built(),
+            0,
+            "a tree was built for a command that is not there"
+        );
+        assert!(fake.ran.is_empty(), "the target was asked to run it");
+        // A command that is there: one tree, built for it alone.
+        let (req, rx) = request(2, "echo");
+        router.handle(req, &mut fake);
+        assert_eq!(line(&rx), json!({ "id": 2, "ok": { "n": 2 } }));
+        assert_eq!(router.trees_built(), 1);
+        // A request refused at the cap is not parsed either.
+        let mut full = Router::default();
+        for id in 0..parked_cap() {
+            let (req, _rx) = request(id, "later");
+            full.handle(req, &mut fake);
+        }
+        let before = full.trees_built();
+        let (req, rx) = request(9_999, "echo");
+        full.handle(req, &mut fake);
+        assert_eq!(line(&rx)["err"]["code"], "busy");
+        assert_eq!(full.trees_built(), before);
     }
 
     #[test]
@@ -2866,6 +2955,10 @@ mod tests {
     }
 
     impl Runs for EngineRuns {
+        fn knows(&self, cmd: &str) -> bool {
+            self.engine.knows(cmd)
+        }
+
         fn run(&mut self, cmd: &str, params: Value) -> Result<Outcome<Value>, EngineError> {
             let web: &mut dyn WebEngine = &mut self.web;
             let host: &mut dyn Host = &mut self.host;
@@ -2979,10 +3072,37 @@ mod tests {
     }
 
     impl Target for EngineTarget {
+        fn knows(&self, cmd: &str) -> bool {
+            self.engine.knows(cmd)
+        }
+
         fn execute(&mut self, cmd: &str, params: Value) -> Result<Outcome<Value>, EngineError> {
             let web: &mut dyn WebEngine = &mut self.web;
             let host: &mut dyn Host = &mut self.host;
             self.engine.execute(cmd, params, Call::script(), web, host)
+        }
+    }
+
+    /// The router's lookup is the engine's registry: a command of any surface is known (the engine
+    /// answers `surface-denied` for one a script may not call, not `not-found`), one that is not
+    /// registered is not.
+    #[test]
+    fn the_router_knows_the_commands_the_engine_registers_and_only_those() {
+        let engine = Engine::new(
+            Registry::build(cmds::all()).unwrap(),
+            BrowserState::default(),
+            StdArc::new(FakeClock::new(1_000)),
+        );
+        let t = EngineTarget {
+            engine,
+            web: FakeWeb::new(),
+            host: FakeHost::new(),
+        };
+        for known in ["window.probe", "tab.new", "settings.set", "tab.webEvent"] {
+            assert!(t.knows(known), "{known}");
+        }
+        for unknown in ["x", "", "tab.nope", "window.probe ", "TAB.NEW"] {
+            assert!(!t.knows(unknown), "{unknown:?}");
         }
     }
 
