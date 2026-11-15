@@ -39,9 +39,10 @@
 //! **Threads.** Nothing polls; an idle socket costs no CPU.
 //! - The accept thread blocks in `accept`. It checks the peer's uid, refuses the connection beyond
 //!   `MAX_CONNECTIONS` with one `busy` line, and starts two threads for each other one.
-//! - The reader blocks in `read`, parses each line, waits for room (`MAX_IN_FLIGHT`) and hands the
-//!   request to the GPUI main thread through `forward` (a `futures` channel in the app). Malformed
-//!   lines are answered from here. When it ends it tells the main thread (`Event::Closed`).
+//! - The reader blocks in `read`, checks each line (`parse_line`: a JSON object with `id`, `cmd` and
+//!   `params`, the params kept as text), waits for room (`MAX_IN_FLIGHT`) and hands the request to
+//!   the GPUI main thread through `forward` (a `futures` channel in the app). Malformed lines are
+//!   answered from here. When it ends it tells the main thread (`Event::Closed`).
 //! - The writer blocks on a bounded `std::sync::mpsc` receiver and writes each response line. It ends
 //!   when every `Responder` of the connection is gone, or when a write fails (it then closes the
 //!   connection).
@@ -53,16 +54,33 @@
 //!   router, however many other answers land meanwhile; one that landed before `execute` returned
 //!   is the `Ready` answer).
 //!
-//! **Caps and bounds.** Nothing a client sends or fails to read can make the browser hold more than
-//! these (every one has a test that fails without it):
+//! **Caps and bounds.** These are the limits on what the browser holds for the clients of the
+//! socket (every one has a test that fails without it); the memory they allow is added up where each
+//! is named, and the request lines come to 33.5 MiB at most (below):
 //! - at most `MAX_CONNECTIONS` (16) open connections;
 //! - at most `MAX_IN_FLIGHT` (64) requests *in flight* on one connection: forwarded to the main
 //!   thread and not yet answered or dropped (`ConnState`). At that many its reader stops reading until
 //!   one is answered, so the client's own writes wait (backpressure). So the queue from the reader
-//!   threads to the main thread holds at most 16 x 64 = 1,024 requests, each a line of at most
-//!   `MAX_LINE` (1 MiB) bytes (a few hundred bytes in practice), and one connection parks at most 64
-//!   requests. The global cap below can still be filled by one client over several connections: the
-//!   same user, accepted;
+//!   threads to the main thread holds at most 16 x 64 = 1,024 requests, and one connection parks at
+//!   most 64 requests. The global cap below can still be filled by one client over several
+//!   connections: the same user, accepted;
+//! - **the bytes of the request lines**: a line is at most `MAX_LINE` (32 KiB) bytes, longer closes the
+//!   connection. A request holds its command and its params as the text that came (`Wire::params` is a
+//!   `RawValue`: the reader checks that the line is a JSON object with `id`, `cmd` and `params` and
+//!   builds no tree; the router builds one for the request that runs, on the main thread, and drops it
+//!   with the request), so what waits is counted in bytes, at most `MAX_LINE` each. Before this, `params`
+//!   was a `serde_json::Value`: a line of `[0,0,...]` within the old 1 MiB cap became 18 MiB on a reader
+//!   thread and about 35 MiB once copied again, 16 readers at a time (1.29 GiB measured on the parse
+//!   alone), and the requests waiting for a slow main thread held the same. Now, on each of the 16
+//!   connections: the 64 requests in flight (64 lines), the request the reader has parsed and waits with for
+//!   room (one line), and the line being read, which sits in a buffer that may have doubled (two lines)
+//!   next to the request made from it (one line), of which the reader keeps only the request while it
+//!   waits (`read_loop` drops the line before it waits): in the worst instant 64 + 3 lines. So
+//!   `MAX_REQUEST_BYTES` = 16 x (64 + 3) x 32 KiB = 33.5 MiB, held to 64 MiB by a compile-time
+//!   assertion, and the largest request a script has a reason to send (`download.startForTest` with
+//!   every field at its cap) is 13.4 KiB, 23.7 KiB with every character escaped, so the cap has more
+//!   than twice the room the plain one needs and holds the escaped one. The tree built on the main thread for the request that runs is at most
+//!   about 18 times its line, 0.6 MiB, and gone when the command has run;
 //! - at most `WRITER_QUEUE` (128) answers waiting for one connection's writer, and at most
 //!   `MAX_QUEUED_BYTES` (4 MiB) of them per connection and `MAX_QUEUED_BYTES_ALL` (16 MiB) for the
 //!   whole process. The line limit alone bounded nothing: an answer can be as long as a page's text,
@@ -111,13 +129,30 @@ use std::time::{Duration, Instant};
 use emblem_engine::{EngineError, Outcome};
 use emblem_primitives::{ErrorCode, ReplyId, World};
 use serde::Deserialize;
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
 
 use crate::wiring::{AppHost, log};
 
-/// The longest request line, in bytes (the newline not counted). A longer one closes the
-/// connection.
-pub const MAX_LINE: usize = 1 << 20;
+/// The longest request line, in bytes (the newline not counted): 32 KiB. A longer one closes the
+/// connection. The biggest request a script has any reason to send is `download.startForTest` with
+/// every field at its cap, 13.4 KiB (23.7 KiB with every character escaped as `\uXXXX`), and
+/// `tab.new` with the longest address `emblem-mcp` allows is 2 KiB; the cap leaves more than twice
+/// the room to the first. It is as high as the bound in `MAX_REQUEST_BYTES` allows: 64 KiB would put
+/// the worst case at 67 MiB.
+pub const MAX_LINE: usize = 32 * 1024;
+
+/// The most bytes the request lines the socket has read, is parsing or holds can come to, all
+/// connections together, whatever a client sends: on each of `MAX_CONNECTIONS` connections, the
+/// `MAX_IN_FLIGHT` requests in flight (each holds its command and its params as the text they came
+/// in, at most `MAX_LINE`: `Wire::params` is a `RawValue`, so no JSON tree is built on a reader
+/// thread, where a line of `[0,0,...]` would have grown 18 times), plus three more lines: the one
+/// the reader is parsing is in a buffer that may have doubled (two lines), next to the request it
+/// makes (one). 16 x (64 + 3) x 32 KiB = 33.5 MiB, under the 64 MiB this is held to.
+pub const MAX_REQUEST_BYTES: usize = MAX_CONNECTIONS * (MAX_IN_FLIGHT + 3) * MAX_LINE;
+
+// The claim above, checked by the compiler: a cap raised past it does not build.
+const _: () = assert!(MAX_REQUEST_BYTES <= 64 << 20);
 
 /// The socket's file mode: the owner only.
 pub const SOCKET_MODE: u32 = 0o600;
@@ -173,23 +208,27 @@ pub fn allowed(world: &World, script_socket: bool) -> bool {
 
 // ---- the protocol -----------------------------------------------------------------------------
 
-/// One request line, as read.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+/// One request line, as read. `params` is the text of the value as it came, checked to be JSON
+/// but not built into a tree: a line within `MAX_LINE` can be 20 times its size as a
+/// `serde_json::Value`, and a request holds its params for as long as it waits for the main
+/// thread, so what waits is bounded by bytes (`MAX_REQUEST_BYTES`). The router parses it where the
+/// command runs (`Router::handle`).
+#[derive(Debug, Clone, Deserialize)]
 pub struct Wire {
     pub id: u64,
     pub cmd: String,
-    pub params: Value,
+    pub params: Box<RawValue>,
 }
 
-/// Reads one request line. `Err` is the message of the `bad-params` answer.
+/// Reads one request line. `Err` is the message of the `bad-params` answer. Memory: the params
+/// are copied once (at most the line's own length) and validated without a tree.
 pub fn parse_line(line: &[u8]) -> Result<Wire, String> {
     let bad = |e: serde_json::Error| format!("not a request: {e}");
-    let v: Value = serde_json::from_slice(line).map_err(bad)?;
     // An object only: serde would also read a struct from an array.
-    if !v.is_object() {
+    if line.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
         return Err("not a request: a request is a JSON object {id, cmd, params}".to_owned());
     }
-    serde_json::from_value::<Wire>(v).map_err(bad)
+    serde_json::from_slice::<Wire>(line).map_err(bad)
 }
 
 /// The response line (without its newline) for request `id`.
@@ -484,7 +523,8 @@ pub struct ConnId(pub u64);
 pub struct Request {
     pub conn: ConnId,
     pub cmd: String,
-    pub params: Value,
+    /// The params as the client wrote them (see `Wire`).
+    pub params: Box<RawValue>,
     pub reply: Responder,
 }
 
@@ -582,6 +622,15 @@ impl Router {
             reply.answer(Err(busy_requests()));
             return;
         }
+        // The tree is built here, for the one request that runs now, and gone with it.
+        let params = match serde_json::from_str::<Value>(params.get()) {
+            Ok(params) => params,
+            Err(e) => {
+                let message = format!("not a request: params: {e}");
+                reply.answer(Err(EngineError::new(ErrorCode::BadParams, message)));
+                return;
+            }
+        };
         match target.execute(&cmd, params) {
             Ok(Outcome::Ready(v)) => reply.answer(Ok(v)),
             Ok(Outcome::Pending(id)) => {
@@ -1024,7 +1073,10 @@ fn read_loop(
         if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        match parse_line(&line) {
+        let parsed = parse_line(&line);
+        // What the reader holds while it waits for room is the request, not the line it came in.
+        drop(line);
+        match parsed {
             Ok(Wire { id, cmd, params }) => {
                 // Room for one more request in flight, or wait for it (nothing more is read
                 // meanwhile: the client's writes wait too). Closed while waiting: end.
@@ -1128,6 +1180,11 @@ mod tests {
 
     const CONN: ConnId = ConnId(1);
 
+    /// `params` as a request holds it: the text of the value.
+    fn raw(params: Value) -> Box<RawValue> {
+        serde_json::value::to_raw_value(&params).unwrap()
+    }
+
     /// `MAX_PARKED` as a request number.
     fn parked_cap() -> u64 {
         u64::try_from(MAX_PARKED).unwrap()
@@ -1138,7 +1195,7 @@ mod tests {
         let req = Request {
             conn,
             cmd: cmd.to_owned(),
-            params: json!({ "n": id }),
+            params: raw(json!({ "n": id })),
             reply: Responder::new(id, tx, ConnState::detached()),
         };
         (req, rx)
@@ -1392,13 +1449,11 @@ mod tests {
 
     #[test]
     fn requests_parse_and_responses_carry_the_wire_codes() {
+        let wire =
+            parse_line(br#"{"id":1,"cmd":"window.probe","params":{},"extra":true}"#).unwrap();
         assert_eq!(
-            parse_line(br#"{"id":1,"cmd":"window.probe","params":{},"extra":true}"#),
-            Ok(Wire {
-                id: 1,
-                cmd: "window.probe".to_owned(),
-                params: json!({}),
-            })
+            (wire.id, wire.cmd.as_str(), wire.params.get()),
+            (1, "window.probe", "{}")
         );
         for bad in [
             &b"not json"[..],
@@ -1450,6 +1505,8 @@ mod tests {
         /// The most of it the main thread saw right after running an event.
         peak: StdArc<AtomicUsize>,
         forwarded: StdArc<AtomicUsize>,
+        /// The bytes of the requests forwarded so far: each one's command and params text.
+        request_bytes: StdArc<AtomicUsize>,
         /// `(parked, outstanding)` after the latest event.
         counts: StdArc<(AtomicUsize, AtomicUsize)>,
         inbox: mpsc::Sender<Heard>,
@@ -1519,14 +1576,17 @@ mod tests {
         let counts = StdArc::new((AtomicUsize::new(0), AtomicUsize::new(0)));
         let gone = StdArc::new(AtomicBool::new(false));
         let count = StdArc::clone(&forwarded);
+        let request_bytes = StdArc::new(AtomicUsize::new(0));
+        let bytes = StdArc::clone(&request_bytes);
         let gone_flag = StdArc::clone(&gone);
         let forward_tx = Mutex::new(tx.clone());
         let forward: Forward = Arc::new(move |event| {
             if gone_flag.load(Ordering::SeqCst) {
                 return false;
             }
-            if matches!(event, Event::Request(_)) {
+            if let Event::Request(req) = &event {
                 count.fetch_add(1, Ordering::SeqCst);
+                bytes.fetch_add(req.cmd.len() + req.params.get().len(), Ordering::SeqCst);
             }
             forward_tx
                 .lock()
@@ -1587,6 +1647,7 @@ mod tests {
             queued,
             peak,
             forwarded,
+            request_bytes,
             counts,
             inbox: tx,
             gone,
@@ -1698,6 +1759,164 @@ mod tests {
         c.send("");
         c.send(r#"{"id":8,"cmd":"echo","params":"still here"}"#);
         assert_eq!(c.recv(), Some(json!({ "id": 8, "ok": "still here" })));
+    }
+
+    /// The biggest request a script has any reason to send: `download.startForTest` with every
+    /// field at its cap (`from` 8 KiB, `name` 1 KiB, `path` 4 KiB, the engine's `MAX_*_BYTES`). With
+    /// `escaped`, the name and path are two-byte characters each written as a six-byte `\uXXXX`
+    /// escape, as a client that escapes everything would (a worst case no real client sends).
+    fn largest_legitimate_request(escaped: bool) -> String {
+        let text = |bytes: usize| {
+            if escaped {
+                "\\u00e9".repeat(bytes / 2)
+            } else {
+                "n".repeat(bytes)
+            }
+        };
+        format!(
+            r#"{{"id":18446744073709551615,"cmd":"download.startForTest","params":{{"from":"https://a.example/{}","name":"{}","path":"{}"}}}}"#,
+            "x".repeat(8 * 1024 - 22),
+            text(1024),
+            text(4 * 1024),
+        )
+    }
+
+    #[test]
+    fn the_line_cap_is_just_above_the_largest_legitimate_request() {
+        let plain = largest_legitimate_request(false).len();
+        let escaped = largest_legitimate_request(true).len();
+        assert!(
+            plain > 13 * 1024 && escaped > 23 * 1024,
+            "{plain} {escaped}"
+        );
+        // The worst request fits, even all escaped; the plain one with more than twice the room.
+        assert!(MAX_LINE > escaped, "{MAX_LINE} <= {escaped}");
+        assert!(MAX_LINE >= 2 * plain, "{MAX_LINE} < 2 x {plain}");
+        // And the cap is small enough that the requests the socket can hold fit in 64 MiB: on each
+        // connection, the `MAX_IN_FLIGHT` requests in flight, the request parsed and waiting for
+        // room, and the line being read (a buffer that may have doubled) next to the request
+        // parsed from it, which are three more lines at most.
+        let per_connection = MAX_IN_FLIGHT * MAX_LINE + 3 * MAX_LINE;
+        assert!(
+            MAX_CONNECTIONS * per_connection <= 64 << 20,
+            "{} bytes",
+            MAX_CONNECTIONS * per_connection
+        );
+        assert_eq!(MAX_REQUEST_BYTES, MAX_CONNECTIONS * per_connection);
+    }
+
+    /// A request line of exactly `len` bytes whose params are an array of zeros, with the spacing
+    /// of a client that is not careful: `[0, 0, 0, ...]`. Parsed into a `serde_json::Value` it is
+    /// 16 times its size (a `Value` is 32 bytes for each 3-byte element) and built twice.
+    fn hostile_line(len: usize) -> String {
+        let head = r#"{"id":1,"cmd":"x","params":["#;
+        let tail = "0]}";
+        let zeros = (len - head.len() - tail.len()) / 3;
+        let line = format!("{head}{}{tail}", "0, ".repeat(zeros));
+        // Pad with JSON whitespace to the exact length.
+        format!("{line}{}", " ".repeat(len - line.len()))
+    }
+
+    #[test]
+    fn the_params_of_a_request_are_kept_as_the_text_that_came_not_as_a_tree() {
+        // Irregular spacing and key order survive: a `Value` written back would not have them.
+        let params = r#"{ "b" : [1 ,2,  3] ,"a":  null }"#;
+        let text = format!(r#"{{"id":3,"cmd":"echo","params":{params} }}"#);
+        let wire = parse_line(text.as_bytes()).unwrap();
+        assert_eq!(wire.params.get(), params);
+        // The hostile line at the cap: the params are text of at most the line's own length.
+        let hostile = hostile_line(MAX_LINE);
+        assert_eq!(hostile.len(), MAX_LINE);
+        let wire = parse_line(hostile.as_bytes()).unwrap();
+        assert!(wire.params.get().len() < MAX_LINE);
+        assert!(wire.params.get().starts_with("[0, 0, 0,"));
+        // Still checked to be JSON, and only an object is a request.
+        assert!(parse_line(br#"{"id":1,"cmd":"x","params":[0,}"#).is_err());
+        assert!(parse_line(br#"  [1,"x",{}]"#).is_err());
+        assert!(parse_line(br#"{"id":1,"cmd":"x","params":{} } trailing"#).is_err());
+        // Nesting past serde_json's limit of 128 is not looked at by the check that the text is
+        // JSON (it keeps no tree and no stack of frames), so the reader passes it on; the request
+        // is refused where the tree is built, on the main thread, and the command never runs.
+        let deep = format!(
+            r#"{{"id":9,"cmd":"echo","params":{}{}}}"#,
+            "[".repeat(200),
+            "]".repeat(200)
+        );
+        let wire = parse_line(deep.as_bytes()).unwrap();
+        let (tx, rx) = mpsc::sync_channel(WRITER_QUEUE);
+        let req = Request {
+            conn: CONN,
+            cmd: wire.cmd,
+            params: wire.params,
+            reply: Responder::new(wire.id, tx, ConnState::detached()),
+        };
+        let mut fake = Fake::default();
+        Router::default().handle(req, &mut fake);
+        let got = line(&rx);
+        assert_eq!(
+            (got["id"].clone(), got["err"]["code"].clone()),
+            (json!(9), json!("bad-params"))
+        );
+        assert!(fake.ran.is_empty());
+    }
+
+    #[test]
+    fn a_hostile_line_at_the_cap_is_answered_and_the_connection_goes_on() {
+        let s = served(peer_uid);
+        let mut c = Client::connect(&s.path);
+        c.send(&hostile_line(MAX_LINE));
+        // The command is unknown to the fake browser, so the tree is built on the main thread and
+        // the request is refused there, not on the reader.
+        let got = c.recv().unwrap();
+        assert_eq!(got["id"], 1);
+        assert_eq!(got["err"]["code"], "not-found");
+        c.send(r#"{"id":2,"cmd":"echo","params":[1, 2]}"#);
+        assert_eq!(c.recv(), Some(json!({ "id": 2, "ok": [1, 2] })));
+    }
+
+    /// Sixteen connections each send hostile lines at the cap while the main thread runs nothing:
+    /// each connection gets 64 requests in, and no more are read. What is held is what
+    /// `MAX_REQUEST_BYTES` says: the text of 64 requests on each connection.
+    #[test]
+    fn requests_waiting_for_the_main_thread_hold_at_most_the_documented_bytes() {
+        let s = served(peer_uid);
+        s.hold.store(true, Ordering::SeqCst);
+        let line = hostile_line(MAX_LINE);
+        let mut clients: Vec<UnixStream> = Vec::new();
+        for _ in 0..MAX_CONNECTIONS {
+            let stream = UnixStream::connect(&s.path).unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            let payload = format!("{line}\n").repeat(MAX_IN_FLIGHT + 40);
+            // Blocks once the server stops reading (that is the backpressure); ends when the
+            // connection is closed at the end of the test.
+            std::thread::spawn(move || {
+                let _closed = writer.write_all(payload.as_bytes());
+            });
+            clients.push(stream);
+        }
+        let per_connection = MAX_IN_FLIGHT;
+        s.until("every connection has its 64 requests in", |s| {
+            s.forwarded.load(Ordering::SeqCst) >= MAX_CONNECTIONS * per_connection
+        });
+        // No more come while they wait: give the readers time to prove it.
+        std::thread::sleep(Duration::from_millis(300));
+        let forwarded = s.forwarded.load(Ordering::SeqCst);
+        assert_eq!(forwarded, MAX_CONNECTIONS * per_connection);
+        let held = s.request_bytes.load(Ordering::SeqCst);
+        assert!(
+            held <= MAX_CONNECTIONS * per_connection * MAX_LINE,
+            "{held}"
+        );
+        assert!(held <= MAX_REQUEST_BYTES, "{held} > {MAX_REQUEST_BYTES}");
+        // The requests really are the size of the lines (the text is kept whole).
+        assert!(
+            held > MAX_CONNECTIONS * per_connection * (MAX_LINE - 100),
+            "{held}"
+        );
+        s.hold.store(false, Ordering::SeqCst);
+        for client in &clients {
+            let _closed = client.shutdown(Shutdown::Both);
+        }
     }
 
     #[test]
@@ -2618,7 +2837,7 @@ mod tests {
             Request {
                 conn,
                 cmd: "tab.new".to_owned(),
-                params: json!({ "url": "https://page.example/" }),
+                params: raw(json!({ "url": "https://page.example/" })),
                 reply,
             },
             &mut target,
@@ -2631,7 +2850,7 @@ mod tests {
             Request {
                 conn,
                 cmd: "page.text".to_owned(),
-                params: json!({ "id": tab }),
+                params: raw(json!({ "id": tab })),
                 reply,
             },
             &mut target,
@@ -2727,7 +2946,7 @@ mod tests {
             Request {
                 conn: CONN,
                 cmd: "tab.new".to_owned(),
-                params: json!({ "url": "https://bench.example/" }),
+                params: raw(json!({ "url": "https://bench.example/" })),
                 reply: Responder::new(1, tx, ConnState::detached()),
             },
             &mut t,
