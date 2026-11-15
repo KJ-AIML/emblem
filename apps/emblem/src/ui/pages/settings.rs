@@ -1047,8 +1047,15 @@ mod tests {
             Note::Restart.text(),
             "Takes effect after you restart Emblem"
         );
+        // The sidebar switch is read at launch only: it says so, and nothing else.
+        assert_eq!(
+            row(field("flags.sidebar_hides"), &json).notes,
+            [Note::Restart]
+        );
         // No other row carries a note.
-        for f in Settings::every_field().filter(|f| f.key != "script_socket") {
+        for f in Settings::every_field()
+            .filter(|f| f.key != "script_socket" && f.key != "flags.sidebar_hides")
+        {
             assert!(row(f, &json).notes.is_empty(), "{}", f.key);
         }
     }
