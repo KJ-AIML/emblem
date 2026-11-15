@@ -13,6 +13,10 @@
 //! A click selects (`tab.select`), a middle click or the × closes (`tab.close`), dropping a tab
 //! on another moves it there (`tab.move`), and + opens a tab (`tab.new`). Everything goes through
 //! `Browser::ui`.
+//!
+//! The sidebar (`sidebar`) draws its pins and rows with the same `tab`, in the `Look`s `Pin` and
+//! `Side`; this file's own row is the top strip (and, until the window uses the sidebar, the old
+//! left column).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -157,7 +161,7 @@ impl Render for DraggedTab {
 
 /// Runs a tab command from the row (R5: under `with_browser`), then tells the window, which ends
 /// an edit in the field (`WindowView::tab_clicked`).
-fn run(
+pub(super) fn run(
     browser: &Entity<Browser>,
     root: &WeakEntity<WindowView>,
     id: &'static str,
@@ -180,6 +184,7 @@ pub fn tab_row(
     icons: &mut IconImages,
 ) -> AnyElement {
     let vertical = state.settings.tabs_position == TabsPosition::Left;
+    let look = if vertical { Look::Left } else { Look::Top };
     let selected = state.strip.selected;
     icons.prune(state);
     let tabs: Vec<AnyElement> = state
@@ -191,7 +196,7 @@ pub fn tab_row(
             let at = Place {
                 index,
                 selected: selected == Some(t.id),
-                vertical,
+                look,
             };
             tab(t, at, theme, icons.of(state, t), browser, &root)
         })
@@ -245,16 +250,52 @@ pub fn tab_row(
     }
 }
 
-/// Where a tab sits in the row.
+/// How a tab is drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Look {
+    /// In the strip along the top: a share of the strip's width.
+    Top,
+    /// In the old left column: the column's width, 26 points high.
+    Left,
+    /// A list row of the sidebar: its whole width, tile, title and ×.
+    Side,
+    /// A pinned tab of the sidebar: a tile that takes its share of a row of four.
+    Pin,
+}
+
+impl Look {
+    /// The height of the tab, in points.
+    fn height(self) -> f32 {
+        match self {
+            Look::Top | Look::Left => 26.,
+            Look::Side => SIDE_ROW_H,
+            Look::Pin => PIN_H,
+        }
+    }
+
+    /// The radius of its corners, in points.
+    fn radius(self) -> f32 {
+        match self {
+            Look::Top | Look::Left => 6.,
+            Look::Side | Look::Pin => 8.,
+        }
+    }
+}
+
+/// The height of a list row of the sidebar, and of a pinned tile.
+pub(super) const SIDE_ROW_H: f32 = 32.;
+pub(super) const PIN_H: f32 = 40.;
+
+/// Where a tab sits in the row, and how it is drawn.
 #[derive(Debug, Clone, Copy)]
-struct Place {
-    index: usize,
-    selected: bool,
-    vertical: bool,
+pub(super) struct Place {
+    pub index: usize,
+    pub selected: bool,
+    pub look: Look,
 }
 
 /// The tile of a tab: its site's `letter` on a rounded square of `size` points.
-fn letter_tile(
+pub(super) fn letter_tile(
     letter: String,
     size: f32,
     pinned: bool,
@@ -276,7 +317,7 @@ fn letter_tile(
         .into_any_element()
 }
 
-fn tab(
+pub(super) fn tab(
     t: &Tab,
     at: Place,
     theme: Theme,
@@ -287,7 +328,7 @@ fn tab(
     let Place {
         index,
         selected,
-        vertical,
+        look,
     } = at;
     let id = t.id;
     // An internal page has no web view either, but it is never asleep: the window draws it.
@@ -334,17 +375,23 @@ fn tab(
         title: title.clone(),
         theme,
     };
+    // A pinned tile of the sidebar rests on a ground of its own, so it reads as a tile.
+    let pin = look == Look::Pin;
+    let hover = if pin { theme.tile } else { theme.tab_hover };
     let base = div()
         .id(("tab", id.0))
         .flex()
         .items_center()
         .gap(px(6.))
-        .h(px(26.))
-        .rounded(px(6.))
+        .h(px(look.height()))
+        .rounded(px(look.radius()))
         .text_color(ink)
         .when(selected, |d| d.bg(theme.tab_selected))
-        .when(!selected, |d| d.hover(|s| s.bg(theme.tab_hover)))
-        .drag_over::<DraggedTab>(move |s, _, _, _| s.bg(theme.tab_hover))
+        .when(!selected, |d| {
+            d.when(pin, |d| d.bg(theme.tab_hover))
+                .hover(|s| s.bg(hover))
+        })
+        .drag_over::<DraggedTab>(move |s, _, _, _| s.bg(hover))
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             run(
                 &select.0,
@@ -373,6 +420,17 @@ fn tab(
             }
         });
     if t.pinned {
+        if pin {
+            // A private tab keeps a mark in the corner of its tile.
+            return base
+                .relative()
+                .flex_1()
+                .min_w(px(0.))
+                .justify_center()
+                .child(tile)
+                .when(t.private, |d| d.child(private_dot(theme)))
+                .into_any_element();
+        }
         return base
             .flex_none()
             .w(px(30.))
@@ -438,13 +496,35 @@ fn tab(
             }),
         Label::Title(title) => text.child(div().overflow_hidden().text_ellipsis().child(title)),
     };
-    base.px(px(6.))
-        .when(vertical, |d| d.w_full())
-        .when(!vertical, |d| d.flex_1().min_w(px(60.)).max_w(px(220.)))
+    let side = matches!(look, Look::Left | Look::Side | Look::Pin);
+    base.px(px(if look == Look::Side { 8. } else { 6. }))
+        .when(side, |d| d.w_full())
+        .when(!side, |d| d.flex_1().min_w(px(60.)).max_w(px(220.)))
         .child(tile)
         .child(text)
+        .when(look == Look::Side && t.private, |d| {
+            d.child(
+                div()
+                    .flex_none()
+                    .text_size(px(10.))
+                    .text_color(theme.ink_dim)
+                    .child("Private"),
+            )
+        })
         .children(blocked_popups::badge(t, theme))
         .child(close)
+        .into_any_element()
+}
+
+/// The mark of a private tab's tile in the sidebar: a small dot in its top right corner.
+fn private_dot(theme: Theme) -> AnyElement {
+    div()
+        .absolute()
+        .top(px(5.))
+        .right(px(5.))
+        .size(px(5.))
+        .rounded_full()
+        .bg(theme.ink_dim)
         .into_any_element()
 }
 
