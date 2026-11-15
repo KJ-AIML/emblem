@@ -12,7 +12,7 @@ use crate::dialogs::{self, Dialog};
 use crate::downloads::{DownloadState, Downloads};
 use crate::events::Event;
 use crate::history::History;
-use crate::icons::{IconKey, Png};
+use crate::icons::{self, IconKey, IconRecency, Png};
 use crate::popups;
 use crate::reader::Readers;
 use crate::shield::Rule;
@@ -62,10 +62,19 @@ pub struct BrowserState {
     /// The app sets it only in a test world, and the Shield commands ignore it unless
     /// `world_is_test` is set too.
     pub shield_test_extra: Vec<Rule>,
-    /// The site icons known this run, by site: the store's (loaded at start, at most
-    /// `icons::ICON_CAP` of them) and those fetched since, a bench tab's included (memory only).
-    /// Never a private tab's (R4).
+    /// The site icons known this run, by site: the store's (loaded at start) and those fetched
+    /// since, a bench tab's included (memory only). Never a private tab's (R4). At most
+    /// `icons::ICON_CAP` of them and `icons::ICON_BYTES_BUDGET` bytes: `Event::IconStored` drops
+    /// the least recently stored or visited ones when it passes either.
     pub icons: BTreeMap<IconKey, Png>,
+    /// Which of `icons` was stored or used last (its site visited by a tab that may persist), so
+    /// the first to go is known. Runtime only.
+    pub icon_recency: IconRecency,
+    /// The sites whose icon the last `Event::IconStored` dropped to stay within the limits and
+    /// that had a row in the store: `Persisted::from_event` puts them in that event's record, so
+    /// the rows go from the file too. Runtime only; it is the last event's, so read it right
+    /// after `apply`.
+    pub icons_dropped: Vec<IconKey>,
     /// The sites of `icons` whose icon is on disk: loaded from the store at start (the app sets
     /// it with `icons`), or stored this run for a tab that may persist. A site that is in `icons`
     /// and not here (a bench tab fetched it) is written when a normal tab visits it.
@@ -120,6 +129,8 @@ impl Default for BrowserState {
             pip_missing: false,
             shield_test_extra: Vec::new(),
             icons: BTreeMap::new(),
+            icon_recency: IconRecency::default(),
+            icons_dropped: Vec::new(),
             icons_persisted: BTreeSet::new(),
             cert_bypass: BTreeSet::new(),
             downloads: Downloads::default(),
@@ -134,6 +145,37 @@ impl Default for BrowserState {
 }
 
 impl BrowserState {
+    /// Drops the least recently stored or visited icons until `icons` is within `ICON_CAP` and
+    /// `ICON_BYTES_BUDGET` (`icons::keep_count`), and notes in `icons_dropped` those that were in
+    /// the store.
+    fn evict_icons(&mut self) {
+        let bytes: usize = self.icons.values().map(|png| png.bytes().len()).sum();
+        if self.icons.len() <= icons::ICON_CAP && bytes <= icons::ICON_BYTES_BUDGET {
+            return;
+        }
+        // The most recent first; on a tie the larger key stays (as `Store::load_icons` does).
+        let mut order: Vec<(u64, &IconKey, usize)> = self
+            .icons
+            .iter()
+            .map(|(key, png)| (self.icon_recency.of(key), key, png.bytes().len()))
+            .collect();
+        order.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(a.1)));
+        let kept = icons::keep_count(order.iter().map(|(_, _, size)| *size));
+        let dropped: Vec<IconKey> = order
+            .split_off(kept)
+            .into_iter()
+            .map(|(_, key, _)| key.clone())
+            .collect();
+        for key in dropped {
+            self.icons.remove(&key);
+            if self.icons_persisted.remove(&key) {
+                self.icons_dropped.push(key);
+            }
+        }
+        let icons = &self.icons;
+        self.icon_recency.retain(|key| icons.contains_key(key));
+    }
+
     /// The dialog the window shows now: the selected tab's first one (`dialogs`). A dialog of a
     /// tab that is not selected waits until it is.
     pub fn shown_dialog(&self) -> Option<&Dialog> {
@@ -243,6 +285,12 @@ impl BrowserState {
                 if !before_clear && e.persistence(self) == Persistence::Always {
                     self.history.record(url, title, *at);
                     self.history_rev = self.history_rev.wrapping_add(1);
+                    // The site's icon is in use: it is the last to be dropped for room.
+                    if let Some(site) = IconKey::of(url)
+                        && self.icons.contains_key(&site)
+                    {
+                        self.icon_recency.touch(&site);
+                    }
                 }
             }
             // The title of a page whose visit was recorded when it was committed. Kept out of the
@@ -438,11 +486,14 @@ impl BrowserState {
             // A private tab's icon is never kept, not even in memory (R4); a bench tab's is, for
             // this run. An icon for a tab that is not there changes nothing.
             Event::IconStored { tab, key, png, .. } => {
+                self.icons_dropped.clear();
                 if self.strip.find(*tab).is_some_and(|t| !t.private) {
                     self.icons.insert(key.clone(), png.clone());
+                    self.icon_recency.touch(key);
                     if e.persistence(self) == Persistence::Always {
                         self.icons_persisted.insert(key.clone());
                     }
+                    self.evict_icons();
                 }
             }
         }
@@ -789,6 +840,155 @@ mod tests {
         // Only the normal tab's icon is on disk.
         let saved: Vec<&str> = st.icons_persisted.iter().map(IconKey::as_str).collect();
         assert_eq!(saved, ["https://normal.test:443"]);
+    }
+
+    /// The icon of `site` stored for tab `tab`, `bytes` long, at `at`.
+    fn icon_of(tab: u64, site: &str, bytes: usize, at: u64) -> Event {
+        use crate::icons::{IconKey, test_png_of_len};
+        Event::IconStored {
+            tab: TabId(tab),
+            key: IconKey::of(&url(site)).unwrap(),
+            png: test_png_of_len(bytes),
+            at: Millis(at),
+        }
+    }
+
+    fn icon_bytes(st: &BrowserState) -> usize {
+        st.icons.values().map(|p| p.bytes().len()).sum()
+    }
+
+    #[test]
+    fn icons_stored_in_a_run_stay_within_the_count_cap_and_the_newest_stay() {
+        use crate::icons::{ICON_CAP, IconKey};
+        let mut st = BrowserState::default();
+        open(&mut st, 1, Life::Record);
+        let sites = 3_000_u64;
+        for i in 0..sites {
+            st.apply(&icon_of(1, &format!("https://h{i}.test/"), 200, i));
+        }
+        assert_eq!(st.icons.len(), ICON_CAP);
+        assert_eq!(st.icons_persisted.len(), ICON_CAP);
+        let key = |i: u64| IconKey::of(&url(&format!("https://h{i}.test/"))).unwrap();
+        // The newest 2,000 are here, the oldest 1,000 are not.
+        let first_kept = sites - u64::try_from(ICON_CAP).unwrap();
+        for i in 0..sites {
+            let kept = i >= first_kept;
+            assert_eq!(st.icons.contains_key(&key(i)), kept, "site {i}");
+            assert_eq!(st.icons_persisted.contains(&key(i)), kept, "site {i}");
+        }
+    }
+
+    #[test]
+    fn icons_stored_in_a_run_stay_within_the_byte_budget() {
+        use crate::icons::{ICON_BYTES_BUDGET, ICON_CAP, IconKey, MAX_ICON_BYTES};
+        let mut st = BrowserState::default();
+        open(&mut st, 1, Life::Record);
+        // 400 icons of the largest size a page can have: 25 MiB if nothing held them back.
+        for i in 0..400_u64 {
+            st.apply(&icon_of(
+                1,
+                &format!("https://big{i}.test/"),
+                MAX_ICON_BYTES,
+                i,
+            ));
+        }
+        assert!(
+            icon_bytes(&st) <= ICON_BYTES_BUDGET,
+            "{} bytes",
+            icon_bytes(&st)
+        );
+        assert!(st.icons.len() < ICON_CAP);
+        // Still as many as the budget allows, and they are the newest.
+        assert_eq!(st.icons.len(), ICON_BYTES_BUDGET / MAX_ICON_BYTES);
+        let newest = IconKey::of(&url("https://big399.test/")).unwrap();
+        let oldest = IconKey::of(&url("https://big0.test/")).unwrap();
+        assert!(st.icons.contains_key(&newest));
+        assert!(!st.icons.contains_key(&oldest));
+    }
+
+    #[test]
+    fn the_sites_an_icon_dropped_are_named_for_the_store_only_when_they_were_in_it() {
+        use crate::icons::{ICON_CAP, IconKey};
+        use crate::tabs::TabOrigin;
+        let mut st = BrowserState::default();
+        open(&mut st, 1, Life::Record);
+        let mut bench = tab(2, Life::Record, 0);
+        bench.origin = TabOrigin::Bench;
+        st.apply(&Event::TabOpened(bench));
+        // A bench tab's icon is the oldest: in memory, never in the store.
+        st.apply(&icon_of(2, "https://bench.test/", 200, 0));
+        // The sites `h1` to `h1999` fill the 2,000 with the bench icon; the first of them is `h1`.
+        for i in 1..u64::try_from(ICON_CAP).unwrap() {
+            st.apply(&icon_of(1, &format!("https://h{i}.test/"), 200, i));
+            assert!(st.icons_dropped.is_empty());
+        }
+        assert_eq!(st.icons.len(), ICON_CAP);
+        // One more: the bench icon goes, and it had no row.
+        st.apply(&icon_of(1, "https://next0.test/", 200, 5_000));
+        assert!(st.icons_dropped.is_empty());
+        assert!(
+            !st.icons
+                .contains_key(&IconKey::of(&url("https://bench.test/")).unwrap())
+        );
+        // One more: the oldest stored site goes, and it had one.
+        st.apply(&icon_of(1, "https://next1.test/", 200, 5_001));
+        let gone: Vec<&str> = st.icons_dropped.iter().map(IconKey::as_str).collect();
+        assert_eq!(gone, ["https://h1.test:443"]);
+        // The list is the last event's: an event that drops nothing empties it.
+        st.apply(&icon_of(1, "https://next1.test/", 200, 5_002));
+        assert!(st.icons_dropped.is_empty());
+        // The recency of a site that is gone is gone with it.
+        assert!(
+            st.icon_recency
+                .of(&IconKey::of(&url("https://h0.test/")).unwrap())
+                == 0
+        );
+    }
+
+    #[test]
+    fn a_visited_site_keeps_its_icon_longer_than_one_that_was_only_stored() {
+        use crate::icons::{ICON_CAP, IconKey};
+        let mut st = BrowserState::default();
+        open(&mut st, 1, Life::Record);
+        for i in 0..u64::try_from(ICON_CAP).unwrap() {
+            st.apply(&icon_of(1, &format!("https://h{i}.test/"), 200, i));
+        }
+        // The oldest site is visited again: it is now the most recent one.
+        st.apply(&Event::Visited {
+            tab: TabId(1),
+            url: url("https://h0.test/page"),
+            title: String::new(),
+            at: Millis(9_000),
+        });
+        st.apply(&icon_of(1, "https://next.test/", 200, 9_001));
+        let has = |site: &str| st.icons.contains_key(&IconKey::of(&url(site)).unwrap());
+        assert!(has("https://h0.test/"));
+        assert!(!has("https://h1.test/"));
+        assert_eq!(st.icons.len(), ICON_CAP);
+    }
+
+    #[test]
+    fn a_private_tabs_visit_does_not_make_an_icon_younger() {
+        use crate::icons::{ICON_CAP, IconKey};
+        let mut st = BrowserState::default();
+        open(&mut st, 1, Life::Record);
+        let mut private = tab(2, Life::Record, 0);
+        private.private = true;
+        st.apply(&Event::TabOpened(private));
+        for i in 0..u64::try_from(ICON_CAP).unwrap() {
+            st.apply(&icon_of(1, &format!("https://h{i}.test/"), 200, i));
+        }
+        st.apply(&Event::Visited {
+            tab: TabId(2),
+            url: url("https://h0.test/page"),
+            title: String::new(),
+            at: Millis(9_000),
+        });
+        st.apply(&icon_of(1, "https://next.test/", 200, 9_001));
+        assert!(
+            !st.icons
+                .contains_key(&IconKey::of(&url("https://h0.test/")).unwrap())
+        );
     }
 
     #[test]

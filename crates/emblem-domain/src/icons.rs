@@ -15,6 +15,7 @@
 //! Pure: decoding is the `image` crate's (PNG and ICO only), from memory.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::io::Cursor;
 
@@ -29,8 +30,11 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 pub const MAX_ICON_BYTES: usize = 64 * 1024;
 /// The longest side, in pixels, of an icon that is kept.
 pub const MAX_ICON_SIDE: u32 = 256;
-/// The most sites whose icon the store keeps; the least recent go first, on load.
+/// The most sites whose icon is kept, in memory and in the store; the least recent go first, when
+/// an icon is stored (`BrowserState::apply`) and when the store is loaded (`Store::load_icons`).
 pub const ICON_CAP: usize = 2_000;
+/// The most bytes all the kept icons have together: 8 MiB.
+pub const ICON_BYTES_BUDGET: usize = 8 * 1024 * 1024;
 /// The most links a page's report is read for.
 pub const MAX_LINKS: usize = 16;
 /// The longest `href` read from a page's report, in bytes.
@@ -238,6 +242,62 @@ fn decode(bytes: &[u8], format: image::ImageFormat) -> Option<image::DynamicImag
     (image.width() <= MAX_ICON_SIDE && image.height() <= MAX_ICON_SIDE).then_some(image)
 }
 
+// ---- limits -------------------------------------------------------------------------------------
+
+/// How many of the icons, taken in the order given (the most wanted first), the two limits allow:
+/// the longest run from the start that is at most `ICON_CAP` icons and `ICON_BYTES_BUDGET` bytes
+/// (`sizes` are the icons' byte lengths). One rule for the three places that bound the icons: a
+/// run's `IconStored`, and the store's load (`Store::load_icons`).
+///
+/// The budget is 8 MiB because a typical favicon is 1 to 5 KiB (so the count cap of 2,000 is what
+/// bounds a normal profile, at about 8 MiB when every icon is 4 KiB), an apple-touch-icon of
+/// 180 px is 5 to 30 KiB (the budget holds some 400 of those), and a hostile page can make each
+/// 64 KiB (`MAX_ICON_BYTES`; the budget then holds 128). That is a seventh of the 60 MB footprint
+/// at the worst, where the count cap alone allowed 128 MiB.
+pub fn keep_count(sizes: impl IntoIterator<Item = usize>) -> usize {
+    let mut bytes = 0_usize;
+    let mut kept = 0_usize;
+    for size in sizes {
+        bytes = bytes.saturating_add(size);
+        if kept == ICON_CAP || bytes > ICON_BYTES_BUDGET {
+            break;
+        }
+        kept += 1;
+    }
+    kept
+}
+
+// One icon always fits the budget, so the newest icon is never the one `keep_count` drops.
+const _: () = assert!(MAX_ICON_BYTES < ICON_BYTES_BUDGET);
+
+/// Which icon was stored or used last: a counter that goes up each time a site's icon is stored
+/// or its site is visited, and the number each site was given then. The icon with the lowest
+/// number is the first to go when a limit is passed. A site with no number (an icon the store
+/// gave at start) counts as the oldest. Runtime only.
+#[derive(Debug, Clone, Default)]
+pub struct IconRecency {
+    last: u64,
+    of: BTreeMap<IconKey, u64>,
+}
+
+impl IconRecency {
+    /// `key` was stored or used now: it is the most recent.
+    pub fn touch(&mut self, key: &IconKey) {
+        self.last = self.last.wrapping_add(1);
+        self.of.insert(key.clone(), self.last);
+    }
+
+    /// The number `key` was given the last time; 0 when it has none.
+    pub fn of(&self, key: &IconKey) -> u64 {
+        self.of.get(key).copied().unwrap_or(0)
+    }
+
+    /// Forgets the sites `keep` says no to (their icon is gone).
+    pub fn retain(&mut self, mut keep: impl FnMut(&IconKey) -> bool) {
+        self.of.retain(|key, _| keep(key));
+    }
+}
+
 // ---- links ------------------------------------------------------------------------------------
 
 /// One icon a page declared (`<link rel="icon" href=… sizes=… type=…>`), as the isolated-world
@@ -405,12 +465,44 @@ pub(crate) fn test_png() -> Png {
     Png::from_png(out.into_inner()).unwrap()
 }
 
+/// A `Png` of exactly `len` bytes (at least `test_png`'s, at most `MAX_ICON_BYTES`): the header
+/// is a real one, the rest is padding after the image, which `Png::from_png` does not look at.
+#[cfg(test)]
+pub(crate) fn test_png_of_len(len: usize) -> Png {
+    let mut bytes = test_png().bytes().to_vec();
+    assert!(len >= bytes.len());
+    bytes.resize(len, 0);
+    Png::from_png(bytes).unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn url(s: &str) -> SiteUrl {
         SiteUrl::parse(s).unwrap()
+    }
+
+    #[test]
+    fn keep_count_stops_at_the_count_cap_or_the_byte_budget_whichever_comes_first() {
+        // Small icons: the count cap.
+        assert_eq!(
+            keep_count(std::iter::repeat_n(100, ICON_CAP + 50)),
+            ICON_CAP
+        );
+        assert_eq!(keep_count(std::iter::repeat_n(100, 7)), 7);
+        assert_eq!(keep_count([]), 0);
+        // Large icons: the budget. 128 of 64 KiB fill 8 MiB exactly; the 129th does not fit.
+        assert_eq!(
+            keep_count(std::iter::repeat_n(MAX_ICON_BYTES, 500)),
+            ICON_BYTES_BUDGET / MAX_ICON_BYTES
+        );
+        // A run, not a pick: a small icon after the one that does not fit is not kept.
+        assert_eq!(keep_count([ICON_BYTES_BUDGET, 1]), 1);
+        assert_eq!(keep_count([ICON_BYTES_BUDGET - 10, 11, 1]), 1);
+        assert_eq!(keep_count([ICON_BYTES_BUDGET - 10, 10, 1]), 2);
+        // Sizes that would overflow a sum do not wrap into the budget.
+        assert_eq!(keep_count([usize::MAX, usize::MAX]), 0);
     }
 
     fn link(href: &str, rel: &str, sizes: &str, mime: &str) -> IconLink {

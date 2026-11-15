@@ -31,8 +31,16 @@ pub enum Record {
     /// The settings (the whole record; the latest one wins).
     Settings(Settings),
     /// The icon of one site, fetched at `at`; a later record for the same `site` replaces an
-    /// earlier one.
-    Icon { site: IconKey, png: Png, at: Millis },
+    /// earlier one. `evicted` are the sites whose icon the state dropped to make room for this one
+    /// (`BrowserState::icons_dropped`, the count cap and the byte budget): their rows go from the
+    /// store with it. `ProfileTx::put` writes the row only; the writer deletes the rows of
+    /// `evicted` (`ProfileTx::remove_icons`) before it writes the icons that wait.
+    Icon {
+        site: IconKey,
+        png: Png,
+        at: Millis,
+        evicted: Vec<IconKey>,
+    },
     /// One download's row as the list holds it after the event; `entry: None` removes the row
     /// (`download.remove`, `download.clear`). A later record for the same `id` replaces an
     /// earlier one. Never made for a private or bench tab's download (R4).
@@ -113,7 +121,8 @@ impl Persisted<Record> {
     ///   the hosts where the Shield is paused and the sites allowed to open pop-ups are part of
     ///   `Settings`.
     /// - `IconStored` gives `Record::Icon`, from the event itself (only for a tab that may
-    ///   persist: a bench tab's icon stays in memory, R4).
+    ///   persist: a bench tab's icon stays in memory, R4), with the sites the state dropped for it
+    ///   (`BrowserState::icons_dropped`).
     /// - `DownloadStarted` and `DownloadChanged` give `Record::Download` with the row as the list
     ///   holds it now (`None` when the list does not have it: a late report about a removed
     ///   row); `DownloadRemoved` gives `Record::Download {entry: None}`; `DownloadProgress` gives
@@ -157,6 +166,7 @@ impl Persisted<Record> {
                 site: key.clone(),
                 png: png.clone(),
                 at: *at,
+                evicted: state.icons_dropped.clone(),
             },
             Event::DownloadStarted { id, .. } | Event::DownloadChanged { id, .. } => {
                 Record::Download {

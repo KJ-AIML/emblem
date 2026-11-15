@@ -41,8 +41,19 @@ fn on_disk_text(record: &Persisted<Record>) -> Res<String> {
         Record::Session(doc) => serde_json::to_string(doc)?,
         Record::Settings(settings) => serde_json::to_string(settings)?,
         Record::Visit { key, entry } => format!("{key} {}", serde_json::to_string(entry)?),
-        Record::Icon { site, png, at } => {
-            format!("{} {} {}", site.as_str(), serde_json::to_string(png)?, at.0)
+        Record::Icon {
+            site,
+            png,
+            at,
+            evicted,
+        } => {
+            let evicted: Vec<&str> = evicted.iter().map(emblem_domain::IconKey::as_str).collect();
+            format!(
+                "{} {} {} {evicted:?}",
+                site.as_str(),
+                serde_json::to_string(png)?,
+                at.0
+            )
         }
         Record::Download { id, entry } => format!("{} {}", id.0, serde_json::to_string(entry)?),
         Record::Bookmarks(tree) => serde_json::to_string(tree)?,

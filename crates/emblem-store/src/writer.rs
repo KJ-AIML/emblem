@@ -30,13 +30,14 @@
 //!   settings record replaces the old one on the way). The first error is kept and comes back
 //!   from `shutdown`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use emblem_domain::IconKey;
 use emblem_primitives::Millis;
 
 use crate::persisted::{Persisted, Record};
@@ -184,6 +185,10 @@ struct Pending {
     visits: BTreeMap<String, Persisted<Record>>,
     /// The latest icon of each site, by its key.
     icons: BTreeMap<String, Persisted<Record>>,
+    /// The sites whose icon the state dropped for room (`Record::Icon::evicted`) and whose row
+    /// has not been deleted yet. Deleted first in a write; a site stored again after that is
+    /// taken out of it (its new icon replaces the row).
+    icons_dropped: BTreeSet<IconKey>,
     /// The latest record of each download, by its id.
     downloads: BTreeMap<emblem_primitives::DownloadId, Persisted<Record>>,
     /// The latest row of each host of the Curtain.
@@ -202,7 +207,15 @@ impl Pending {
                 let key = key.clone();
                 self.visits.insert(key, record);
             }
-            Record::Icon { site, .. } => {
+            Record::Icon { site, evicted, .. } => {
+                // A dropped site's icon that waits for its write is not written; its row, if it
+                // has one, is deleted. (A pending record's own `evicted` is not kept with it:
+                // what it dropped is in `icons_dropped` already.)
+                for gone in evicted {
+                    self.icons.remove(gone.as_str());
+                    self.icons_dropped.insert(gone.clone());
+                }
+                self.icons_dropped.remove(site);
                 let key = site.as_str().to_owned();
                 self.icons.insert(key, record);
             }
@@ -230,6 +243,7 @@ impl Pending {
         });
         if since == Millis(0) {
             self.icons.clear();
+            self.icons_dropped.clear();
             self.downloads.retain(|_, record| {
                 !matches!(record.get(), Record::Download { entry: Some(e), .. } if e.from.is_some())
             });
@@ -253,6 +267,7 @@ impl Pending {
             && self.bookmarks.is_none()
             && self.visits.is_empty()
             && self.icons.is_empty()
+            && self.icons_dropped.is_empty()
             && self.downloads.is_empty()
             && self.curtain.is_empty()
     }
@@ -367,6 +382,8 @@ impl Core {
         let mut refused = Vec::new();
         let pending = &self.pending;
         let result = self.store().write(|tx: &mut ProfileTx| {
+            // The rows of the icons dropped for room go before the icons that replace them.
+            tx.remove_icons(&pending.icons_dropped)?;
             for record in pending.iter() {
                 match tx.put(record) {
                     Ok(()) => wrote += 1,
@@ -1098,6 +1115,112 @@ mod tests {
         let store = Store::open(dir.path()).unwrap();
         assert!(store.raw_keys(VISITS).is_empty());
         assert_eq!(store.raw_keys(QUARANTINE), ["settings.unreadable-5000"]);
+    }
+
+    /// The record of an icon for `page` that the state dropped `dropped` for (the state's own
+    /// limits are far above what a test stores, so the list is set by hand).
+    fn icon_dropping(b: &mut Browser, page: &str, dropped: &[&str]) -> Persisted<Record> {
+        let event = Event::IconStored {
+            tab: emblem_primitives::TabId(1),
+            key: IconKey::of(&url(page)).unwrap(),
+            png: png_1x1().unwrap(),
+            at: Millis(5),
+        };
+        b.state.apply(&event);
+        b.state.icons_dropped = dropped
+            .iter()
+            .map(|site| IconKey::of(&url(site)).unwrap())
+            .collect();
+        Persisted::from_event(&event, &b.state).unwrap()
+    }
+
+    fn icon_key(page: &str) -> String {
+        IconKey::of(&url(page)).unwrap().as_str().to_owned()
+    }
+
+    #[test]
+    fn the_icons_a_record_dropped_for_room_are_deleted_by_the_write_that_stores_it() {
+        let (dir, store) = temp_store();
+        let mut b = Browser::new();
+        b.open(1, "https://a.test/", "A", false).unwrap();
+        let writer = Writer::spawn(store, Duration::ZERO);
+        writer.submit(icon_dropping(&mut b, "https://one.test/", &[]));
+        writer.submit(icon_dropping(&mut b, "https://two.test/", &[]));
+        writer.shutdown().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        assert_eq!(
+            store.raw_keys(ICONS),
+            [icon_key("https://one.test/"), icon_key("https://two.test/")]
+        );
+        // The next icon drops `one`: its row goes in the write of the new one.
+        let writer = Writer::spawn(store, Duration::ZERO);
+        writer.submit(icon_dropping(
+            &mut b,
+            "https://three.test/",
+            &["https://one.test/"],
+        ));
+        writer.shutdown().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        assert_eq!(
+            store.raw_keys(ICONS),
+            [
+                icon_key("https://three.test/"),
+                icon_key("https://two.test/")
+            ]
+        );
+    }
+
+    #[test]
+    fn an_icon_dropped_while_it_waits_for_its_write_is_never_written() {
+        let (dir, store) = temp_store();
+        let mut b = Browser::new();
+        b.open(1, "https://a.test/", "A", false).unwrap();
+        // Everything below is in one window.
+        let writer = Writer::spawn(store, Duration::from_secs(60));
+        writer.submit(icon_dropping(&mut b, "https://one.test/", &[]));
+        writer.submit(icon_dropping(
+            &mut b,
+            "https://two.test/",
+            &["https://one.test/"],
+        ));
+        // A chain: `two` is dropped in its turn, and what `two`'s record dropped is still dropped.
+        writer.submit(icon_dropping(
+            &mut b,
+            "https://three.test/",
+            &["https://two.test/"],
+        ));
+        writer.shutdown().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        assert_eq!(store.raw_keys(ICONS), [icon_key("https://three.test/")]);
+    }
+
+    #[test]
+    fn a_site_stored_again_after_its_icon_was_dropped_has_its_row() {
+        let (dir, store) = temp_store();
+        let mut b = Browser::new();
+        b.open(1, "https://a.test/", "A", false).unwrap();
+        let writer = Writer::spawn(store, Duration::ZERO);
+        writer.submit(icon_dropping(&mut b, "https://a-site.test/", &[]));
+        writer.shutdown().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        // One window: `z` drops `a-site`, then `a-site` is fetched again. (The rows are written
+        // in key order, `a-site` before `z`: the drop must not take the new row.)
+        let writer = Writer::spawn(store, Duration::from_secs(60));
+        writer.submit(icon_dropping(
+            &mut b,
+            "https://z-site.test/",
+            &["https://a-site.test/"],
+        ));
+        writer.submit(icon_dropping(&mut b, "https://a-site.test/", &[]));
+        writer.shutdown().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        assert_eq!(
+            store.raw_keys(ICONS),
+            [
+                icon_key("https://a-site.test/"),
+                icon_key("https://z-site.test/")
+            ]
+        );
     }
 
     #[test]

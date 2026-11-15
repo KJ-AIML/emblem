@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 
 use emblem_blueprint::Settings;
 use emblem_domain::history::{Entry, HISTORY_CAP};
-use emblem_domain::icons::ICON_CAP;
+use emblem_domain::icons::{self, ICON_BYTES_BUDGET, ICON_CAP};
 use emblem_domain::{BookmarkTree, DownloadEntry, History, IconKey, Png, SessionDoc};
 use emblem_primitives::{Clock, DownloadId, Millis, World};
 use redb::{Database, ReadableDatabase, ReadableTable};
@@ -376,10 +376,10 @@ impl Store {
     ///   `{png, at}` with a PNG that passes `Png`'s check (64 KiB, 256 px a side). Any other row is
     ///   deleted. A row over `MAX_ICON_ROW_BYTES` is not parsed: it is moved to the quarantine
     ///   table under `icon.oversized-<millis>` (`millis` is `clock.now()`).
-    /// - At most `ICON_CAP` sites are kept, the most recent: a site's time is the later of its
-    ///   row's `at` and the last visit `history` has to a page on that site, so an icon fetched
-    ///   long ago for a site visited yesterday stays. On a tie the larger key stays. The others are
-    ///   deleted from the table.
+    /// - At most `ICON_CAP` sites and `ICON_BYTES_BUDGET` bytes of icons are kept (`icons::keep_count`),
+    ///   the most recent: a site's time is the later of its row's `at` and the last visit `history`
+    ///   has to a page on that site, so an icon fetched long ago for a site visited yesterday
+    ///   stays. On a tie the larger key stays. The others are deleted from the table.
     ///
     /// Call it after `load_history`, with the history it gave.
     pub fn load_icons(
@@ -411,7 +411,8 @@ impl Store {
             }
         }
 
-        if rows.len() > ICON_CAP {
+        let bytes: usize = rows.iter().map(|(_, row)| row.png.bytes().len()).sum();
+        if rows.len() > ICON_CAP || bytes > ICON_BYTES_BUDGET {
             // The last visit to each site, from the history.
             let mut visited: HashMap<IconKey, Millis> = HashMap::new();
             for entry in history.entries.values() {
@@ -424,10 +425,10 @@ impl Store {
                 visited.get(key).map_or(row.at, |v| (*v).max(row.at))
             };
             rows.sort_by(|a, b| recency(b).cmp(&recency(a)).then_with(|| b.0.cmp(&a.0)));
-            remove.extend(
-                rows.drain(ICON_CAP..)
-                    .map(|(key, _)| key.as_str().to_owned()),
-            );
+            // The most recent run that fits both limits (`icons::keep_count`, the rule a run's
+            // `IconStored` follows too).
+            let kept = icons::keep_count(rows.iter().map(|(_, row)| row.png.bytes().len()));
+            remove.extend(rows.drain(kept..).map(|(key, _)| key.as_str().to_owned()));
         }
 
         if !remove.is_empty() || !oversized.is_empty() {
@@ -1110,6 +1111,48 @@ mod tests {
         assert!(icons.keys().any(|k| k.as_str() == "https://site0.test:443"));
         // The table was pruned to match.
         assert_eq!(store.raw_keys(ICONS).len(), cap);
+    }
+
+    #[test]
+    fn load_icons_keeps_the_most_recent_sites_up_to_the_byte_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let big = {
+            let mut bytes = emblem_testkit::PNG_1X1.to_vec();
+            bytes.resize(emblem_domain::icons::MAX_ICON_BYTES, 0);
+            Png::from_png(bytes).unwrap()
+        };
+        let png = serde_json::to_string(&big).unwrap();
+        // 200 sites of 64 KiB, 12.5 MiB in all: the budget holds 128 of them.
+        {
+            let txn = store.db.begin_write().unwrap();
+            {
+                let mut t = txn.open_table(ICONS).unwrap();
+                for i in 0..200 {
+                    let key = format!("https://site{i}.test:443");
+                    let row = format!(r#"{{"png":{png},"at":{}}}"#, 100 + i);
+                    t.insert(key.as_str(), row.as_bytes()).unwrap();
+                }
+            }
+            txn.commit().unwrap();
+        }
+        let icons = store
+            .load_icons(&FakeClock::new(0), &History::default())
+            .unwrap();
+        let kept = emblem_domain::icons::ICON_BYTES_BUDGET / emblem_domain::icons::MAX_ICON_BYTES;
+        assert_eq!(icons.len(), kept);
+        assert!(
+            icons.values().map(|p| p.bytes().len()).sum::<usize>()
+                <= emblem_domain::icons::ICON_BYTES_BUDGET
+        );
+        // The newest are the ones kept, and the table was pruned to match.
+        assert!(
+            icons
+                .keys()
+                .any(|k| k.as_str() == "https://site199.test:443")
+        );
+        assert!(!icons.keys().any(|k| k.as_str() == "https://site0.test:443"));
+        assert_eq!(store.raw_keys(ICONS).len(), kept);
     }
 
     fn download_row(at: u64) -> Vec<u8> {

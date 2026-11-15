@@ -2,8 +2,8 @@
 //! type, as `TenantTx` was in Mesh). No store function takes anything else, and `redb` appears
 //! nowhere in its public surface.
 
-use emblem_domain::Png;
 use emblem_domain::history::Entry;
+use emblem_domain::{IconKey, Png};
 use emblem_primitives::Millis;
 use redb::{ReadableTable, WriteTransaction};
 use serde::{Deserialize, Serialize};
@@ -81,7 +81,9 @@ impl ProfileTx {
             Record::Session(doc) => (tables::SESSION, tables::CURRENT, encode(doc)?),
             Record::Settings(settings) => (tables::SETTINGS, tables::CURRENT, encode(settings)?),
             Record::Visit { key, entry } => (tables::VISITS, key.as_str(), encode(entry)?),
-            Record::Icon { site, png, at } => (
+            // The rows of `evicted` are the writer's to delete (`remove_icons`): a later icon of
+            // one of those sites in the same window must not be deleted by this record.
+            Record::Icon { site, png, at, .. } => (
                 tables::ICONS,
                 site.as_str(),
                 encode(&IconRow {
@@ -144,6 +146,19 @@ impl ProfileTx {
         if all {
             self.drop_icons()?;
             self.forget_download_origins()?;
+        }
+        Ok(())
+    }
+
+    /// Deletes the `icons` rows of `sites` (the icons the state dropped for room); a site with
+    /// no row is skipped.
+    pub(crate) fn remove_icons<'a>(
+        &mut self,
+        sites: impl IntoIterator<Item = &'a IconKey>,
+    ) -> Result<(), StoreError> {
+        let mut icons = self.txn.open_table(tables::ICONS).map_err(redb_err)?;
+        for site in sites {
+            icons.remove(site.as_str()).map_err(redb_err)?;
         }
         Ok(())
     }
