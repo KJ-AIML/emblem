@@ -1119,6 +1119,7 @@ fn menus() -> Vec<Menu> {
             bound("Hide Part of the Page\u{2026}", CURTAIN_PICK, "cmd-shift-h"),
             bound("Show What I Hid", "curtain.list", "cmd-shift-u"),
             MenuItem::separator(),
+            bound("Show or Hide Sidebar", "window.toggleSidebar", "cmd-s"),
             command("Move Tabs to the Side or Top", "window.toggleTabsPosition"),
             MenuItem::separator(),
             bound("Show Downloads", "page.open", "cmd-shift-j"),
@@ -1282,6 +1283,36 @@ mod tests {
             .map(|(a, _)| a)
             .collect();
         assert_eq!(keys, ["cmd-shift-r"]);
+    }
+
+    #[test]
+    fn the_view_menu_has_the_sidebar_toggle_with_its_shortcut() {
+        let mut found = Vec::new();
+        for menu in menus() {
+            for item in menu.items {
+                if let MenuItem::Action { action, name, .. } = item
+                    && let Some(command) = action.as_any().downcast_ref::<RunCommand>()
+                    && command.id == "window.toggleSidebar"
+                {
+                    found.push((menu.name.to_string(), name.to_string(), command.params()));
+                }
+            }
+        }
+        assert_eq!(
+            found,
+            [(
+                "View".to_owned(),
+                "Show or Hide Sidebar".to_owned(),
+                json!({})
+            )]
+        );
+        // ⌘S is the one key for it, and it takes no params.
+        let keys: Vec<_> = keymap_commands(&Keymap::default())
+            .into_iter()
+            .filter(|(_, c)| c.id == "window.toggleSidebar")
+            .map(|(a, _)| a)
+            .collect();
+        assert_eq!(keys, ["cmd-s"]);
     }
 
     #[test]

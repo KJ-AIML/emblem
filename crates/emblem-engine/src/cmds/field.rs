@@ -11,10 +11,10 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::tab::{navigate_tab, open_tab};
+use super::window::give_field_the_keyboard;
 use super::{NoParams, hidden_from_script, refuse_private_for_script};
 use crate::{
-    Access, CmdError, Command, CommandSpec, Ctx, Effect, Example, Kind, Outcome, Surface, Surfaces,
-    spec,
+    Access, CmdError, Command, CommandSpec, Ctx, Example, Kind, Outcome, Surface, Surfaces, spec,
 };
 
 pub(super) fn all() -> Vec<CommandSpec> {
@@ -29,7 +29,8 @@ const UI_SCRIPT: Surfaces = Surfaces::UI.union(Surfaces::SCRIPT);
 
 // ---- field.focus ------------------------------------------------------------------------------
 
-/// `field.focus {}`, UI only (cmd-L): puts the keyboard focus in the address field.
+/// `field.focus {}`, UI only (cmd-L): puts the keyboard focus in the address field. The field lives
+/// in the sidebar, so a folded sidebar comes out first (`give_field_the_keyboard`).
 pub(crate) struct FieldFocus;
 
 impl Command for FieldFocus {
@@ -45,7 +46,7 @@ impl Command for FieldFocus {
     }
 
     fn run(ctx: &mut Ctx<'_>, _: NoParams) -> Result<Outcome<()>, CmdError> {
-        ctx.effect(Effect::FocusField);
+        give_field_the_keyboard(ctx);
         Ok(Outcome::Ready(()))
     }
 }

@@ -1,5 +1,11 @@
-//! `window.*`: the window. `window.toggleTabsPosition` (the window only), `window.probe` (what
-//! a script sees of the tabs) and `window.resizeForTest` (test worlds: `cargo xtask bench`).
+//! `window.*`: the window. `window.toggleTabsPosition` and `window.toggleSidebar` (the window
+//! only), `window.probe` (what a script sees of the tabs) and `window.resizeForTest` (test worlds:
+//! `cargo xtask bench`).
+//!
+//! The sidebar's fold (`BrowserState::sidebar_folded`) is the window's own and lasts one run: it is
+//! never written (`Event::SidebarFolded` is `Persistence::Never`). The address field lives in the
+//! sidebar, so whatever gives the field the keyboard brings a folded sidebar out first
+//! (`give_field_the_keyboard`).
 
 use emblem_blueprint::TabsPosition;
 use emblem_domain::{BrowserState, Event, IconKey, Life};
@@ -15,6 +21,7 @@ use crate::{
 pub(super) fn all() -> Vec<CommandSpec> {
     vec![
         spec::<WindowToggleTabsPosition>(),
+        spec::<WindowToggleSidebar>(),
         spec::<WindowProbe>(),
         spec::<WindowResizeForTest>(),
     ]
@@ -46,6 +53,44 @@ impl Command for WindowToggleTabsPosition {
         ctx.emit(Event::SettingsChanged(settings));
         Ok(Outcome::Ready(now))
     }
+}
+
+/// `window.toggleSidebar {}`, UI only (⌘S): the sidebar folds away, or comes back. The fold is
+/// this run's only, so nothing is saved (`Event::SidebarFolded`). Answers the new `folded`.
+pub(crate) struct WindowToggleSidebar;
+
+impl Command for WindowToggleSidebar {
+    const ID: &'static str = "window.toggleSidebar";
+    const KIND: Kind = Kind::Action;
+    const ACCESS: Access = Access::Open;
+    const SURFACES: Surfaces = Surfaces::UI;
+    type Params = NoParams;
+    type Output = bool;
+
+    fn examples() -> Vec<Example<NoParams>> {
+        vec![Example::ok(
+            NoParams {},
+            "⌘S: fold the sidebar away, or bring it back",
+        )]
+    }
+
+    fn run(ctx: &mut Ctx<'_>, _: NoParams) -> Result<Outcome<bool>, CmdError> {
+        let folded = !ctx.state().sidebar_folded;
+        ctx.emit(Event::SidebarFolded(folded));
+        Ok(Outcome::Ready(folded))
+    }
+}
+
+/// The address field is about to take the keyboard (⌘L, or a blank tab the person opened). It
+/// lives in the sidebar, so a folded sidebar comes out first (`Event::SidebarFolded(false)`: the
+/// keyboard must not go to a field nobody can see, nor be left with the page), and the window is
+/// asked to put the keyboard in the field (`Effect::FocusField`). With the sidebar showing, only
+/// the effect. Not for a script: the commands that call it say so themselves.
+pub(super) fn give_field_the_keyboard(ctx: &mut Ctx<'_>) {
+    if ctx.state().sidebar_folded {
+        ctx.emit(Event::SidebarFolded(false));
+    }
+    ctx.effect(Effect::FocusField);
 }
 
 /// A tab's life on the wire: the same form as `Life`'s own (`"active"`,

@@ -760,10 +760,11 @@ fn new_tab_creates_view_immediately() -> Res<()> {
     assert_eq!(w.life(b)?, Life::Background);
     assert_eq!(w.selected(), Some(a));
 
-    // A private tab's view is private.
+    // A private tab's view is private. (A blank tab the window opens also asks for the field, so
+    // the view is the last one created, not the last effect.)
     let p = w.open(json!({ "private": true }))?;
     assert_eq!(
-        w.web.applied.last(),
+        w.web.applied.iter().rfind(|e| is_create(e)),
         Some(&Effect::CreateView {
             tab: p,
             url: None,
@@ -1636,6 +1637,161 @@ fn toggle_tabs_position_is_ui_only_and_saves_settings() -> Res<()> {
         code(w.ui("window.probe", json!({})))?,
         ErrorCode::SurfaceDenied
     );
+    Ok(())
+}
+
+// ---- the sidebar's fold (window.toggleSidebar, and what brings the sidebar out) ----------------
+
+/// A world whose window has the sidebar folded away (`test`: a test world too).
+fn folded_world(test: bool) -> Res<World> {
+    World::with_state(BrowserState {
+        sidebar_folded: true,
+        world_is_test: test,
+        ..BrowserState::default()
+    })
+}
+
+#[test]
+fn toggle_sidebar_flips() -> Res<()> {
+    let mut w = World::new()?;
+    assert!(!w.state().sidebar_folded);
+    let written = w.host.persisted.len();
+    // The answer is the new `folded`: folded now, then shown again.
+    assert_eq!(w.ui("window.toggleSidebar", json!({}))?, json!(true));
+    assert!(w.state().sidebar_folded);
+    assert_eq!(w.ui("window.toggleSidebar", json!({}))?, json!(false));
+    assert!(!w.state().sidebar_folded);
+    // Session only: nothing was written, and no setting moved.
+    assert_eq!(w.host.persisted.len(), written);
+    assert_eq!(w.state().settings, Settings::default());
+    Ok(())
+}
+
+#[test]
+fn toggle_sidebar_is_ui_only() -> Res<()> {
+    let mut w = World::new()?;
+    assert_eq!(
+        code(w.script("window.toggleSidebar", json!({})))?,
+        ErrorCode::SurfaceDenied
+    );
+    assert_eq!(
+        code(w.internal("window.toggleSidebar", json!({})))?,
+        ErrorCode::SurfaceDenied
+    );
+    assert!(!w.state().sidebar_folded);
+    // Params are `{}`: anything else is refused.
+    assert_eq!(
+        code(w.ui("window.toggleSidebar", json!({ "folded": true })))?,
+        ErrorCode::BadParams
+    );
+    assert!(!w.state().sidebar_folded);
+    Ok(())
+}
+
+#[test]
+fn focus_field_unfolds_the_sidebar() -> Res<()> {
+    // Review Focus 1: the field lives in the sidebar, so ⌘L with the sidebar folded brings the
+    // sidebar out and the field takes the keyboard (the window maps `FocusField` to it).
+    let mut w = folded_world(false)?;
+    let written = w.host.persisted.len();
+    w.ui("field.focus", json!({}))?;
+    assert!(!w.state().sidebar_folded);
+    assert_eq!(w.web.applied, [Effect::FocusField]);
+    assert_eq!(w.host.persisted.len(), written, "the fold is never saved");
+    // With the sidebar showing, ⌘L leaves it showing.
+    w.ui("field.focus", json!({}))?;
+    assert!(!w.state().sidebar_folded);
+    // A script cannot focus the field, so it cannot unfold anything.
+    let mut w = folded_world(true)?;
+    assert_eq!(
+        code(w.script("field.focus", json!({})))?,
+        ErrorCode::SurfaceDenied
+    );
+    assert!(w.state().sidebar_folded);
+    Ok(())
+}
+
+#[test]
+fn a_blank_tab_from_the_window_unfolds_the_sidebar_and_asks_for_the_field() -> Res<()> {
+    // ⌘T, the `+` and ⇧⌘N with the sidebar folded: the new tab is blank, its address is typed in
+    // the field, so the sidebar comes out and the field takes the keyboard.
+    for (id, params) in [
+        ("tab.new", json!({})),
+        ("tab.new", json!({ "private": true })),
+        ("tab.newPrivate", json!({})),
+    ] {
+        let mut w = folded_world(false)?;
+        w.ui(id, params.clone())?;
+        assert!(!w.state().sidebar_folded, "{id} {params}");
+        assert!(
+            w.web.applied.contains(&Effect::FocusField),
+            "{id} {params}: the field did not take the keyboard"
+        );
+    }
+    // With the sidebar showing it stays showing, and the field still takes the keyboard.
+    let mut w = World::new()?;
+    w.ui("tab.new", json!({}))?;
+    assert!(!w.state().sidebar_folded);
+    assert!(w.web.applied.contains(&Effect::FocusField));
+    // Nothing of the fold is written: the only records are the new tab's session.
+    assert!(
+        w.host
+            .persisted
+            .iter()
+            .all(|r| matches!(r, Record::Session(_))),
+        "{:?}",
+        w.host.persisted
+    );
+    Ok(())
+}
+
+#[test]
+fn a_tab_that_opens_a_page_leaves_a_folded_sidebar_alone() -> Res<()> {
+    // The person typed nothing: the page is the point, so the sidebar stays folded and the page
+    // keeps the keyboard. A page for the window's own lists, or one opened behind, is the same.
+    let mut w = folded_world(false)?;
+    for params in [
+        json!({ "url": "https://example.com/" }),
+        json!({ "url": "https://example.org/", "background": true }),
+        json!({ "url": "emblem://history" }),
+    ] {
+        w.ui("tab.new", params.clone())?;
+        assert!(w.state().sidebar_folded, "{params}");
+    }
+    assert!(!w.web.applied.contains(&Effect::FocusField));
+    Ok(())
+}
+
+#[test]
+fn tab_new_from_a_script_unfolds_nothing() -> Res<()> {
+    // A bench tab is the script's, not the person's: it takes no selection and no keyboard, and
+    // the sidebar is the person's too.
+    let mut w = folded_world(true)?;
+    for (id, params) in [
+        ("tab.new", json!({})),
+        ("tab.new", json!({ "url": "https://bench.example/" })),
+        ("tab.newPrivate", json!({})),
+    ] {
+        w.script(id, params.clone())?;
+        assert!(w.state().sidebar_folded, "{id} {params}");
+    }
+    assert!(!w.web.applied.contains(&Effect::FocusField));
+    Ok(())
+}
+
+#[test]
+fn restoring_a_session_leaves_the_fold_to_the_launch_rule() -> Res<()> {
+    // The fold is not in the session: a restored session starts unfolded, unless `sidebar_hides`
+    // is on, and then it starts (and stays) folded.
+    for hides in [false, true] {
+        let mut settings = Settings::default();
+        settings.flags.sidebar_hides = hides;
+        let mut w = World::with_state(BrowserState::with_settings(settings))?;
+        assert_eq!(w.state().sidebar_folded, hides);
+        w.restore(&[("https://a.example/", false)], Some(0))?;
+        assert_eq!(w.state().sidebar_folded, hides, "after the restore");
+        assert_eq!(w.ids().len(), 1);
+    }
     Ok(())
 }
 
@@ -3787,6 +3943,7 @@ const EXPECTED: &[(&str, &[Surface])] = &[
     ("tabs.memoryPressure", &[Surface::Internal]),
     ("tabs.pressureForTest", &[Surface::Script]),
     ("window.toggleTabsPosition", &[Surface::Ui]),
+    ("window.toggleSidebar", &[Surface::Ui]),
     ("window.probe", &[Surface::Script]),
     ("window.resizeForTest", &[Surface::Script]),
     ("session.restore", &[Surface::Internal]),
