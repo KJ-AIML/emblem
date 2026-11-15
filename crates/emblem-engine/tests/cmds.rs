@@ -5655,7 +5655,7 @@ fn download_records(w: &World) -> Vec<(u64, bool)> {
         .persisted
         .iter()
         .filter_map(|r| match r {
-            Record::Download { id, entry } => Some((id.0, entry.is_some())),
+            Record::Download { id, entry, .. } => Some((id.0, entry.is_some())),
             _ => None,
         })
         .collect()

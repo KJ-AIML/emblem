@@ -255,6 +255,12 @@ impl WkEngine {
         self.downloads.held()
     }
 
+    /// How many downloads were cancelled at once because their view already had
+    /// `download::MAX_HELD_PER_VIEW` (16) in flight. For tests and diagnostics.
+    pub fn downloads_refused(&self) -> u64 {
+        self.downloads.refused()
+    }
+
     /// How many finished files got `com.apple.quarantine` from us (WebKit had not set it). For
     /// tests and diagnostics.
     pub fn downloads_quarantined(&self) -> u64 {

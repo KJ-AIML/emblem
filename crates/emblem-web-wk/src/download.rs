@@ -77,6 +77,18 @@ pub const POLL_SECONDS: f64 = 0.5;
 /// At most this many events are held for one pending view's downloads.
 const HELD_PER_VIEW: usize = 64;
 
+/// At most this many downloads web-wk holds for one view (running, paused, waiting on a question, or
+/// failed with resume data): the next one is cancelled at once (`Downloads::adopt`) and counted
+/// (`Downloads::refused`). The desk keeps at most `dialog::MAX_PER_VIEW` (16) questions per view
+/// as well; without this, a page that starts a download a script-click for a few hundred
+/// milliseconds would hold one `WKDownload` and one item for each.
+pub const MAX_HELD_PER_VIEW: usize = 16;
+
+/// Does a view that holds `held` downloads have room for one more?
+fn has_room(held: usize) -> bool {
+    held < MAX_HELD_PER_VIEW
+}
+
 /// The extended attribute macOS reads to warn before a downloaded file is opened.
 pub const QUARANTINE_XATTR: &str = "com.apple.quarantine";
 
@@ -177,6 +189,8 @@ pub(crate) struct Downloads {
     polls: Cell<u64>,
     /// How many finished files got their quarantine attribute from us (WebKit had not set it).
     quarantined: Cell<u64>,
+    /// How many downloads `adopt` cancelled because their view already had `MAX_PER_VIEW`.
+    refused: Cell<u64>,
     me: RefCell<Weak<Downloads>>,
 }
 
@@ -200,6 +214,7 @@ impl Downloads {
             timer: RefCell::new(None),
             polls: Cell::new(0),
             quarantined: Cell::new(0),
+            refused: Cell::new(0),
             me: RefCell::new(Weak::new()),
         });
         if let Ok(mut me) = this.me.try_borrow_mut() {
@@ -250,6 +265,20 @@ impl Downloads {
 
     /// `download` is ours now (`source` says from where): an id and our delegate.
     pub(crate) fn adopt(&self, download: &WKDownload, source: Source) {
+        // A view that holds its share already gets no more: cancelled before it has an id, a
+        // delegate or an item, and counted.
+        let held = self.items.try_borrow().map_or(0, |items| {
+            items
+                .values()
+                .filter(|i| i.source.surface == source.surface)
+                .count()
+        });
+        if !has_room(held) {
+            // SAFETY: a live download on the main thread; nil handler.
+            unsafe { download.cancel(None) };
+            self.refused.set(self.refused.get().saturating_add(1));
+            return;
+        }
         let id = DownloadId(self.next.get());
         self.next.set(id.0.saturating_add(1));
         let delegate = DownloadDelegate::new(self.mtm, id, self.weak());
@@ -799,6 +828,11 @@ impl Downloads {
         self.items.try_borrow().map_or(0, |i| i.len())
     }
 
+    /// How many downloads `adopt` cancelled for the cap per view. (Tests and diagnostics.)
+    pub(crate) fn refused(&self) -> u64 {
+        self.refused.get()
+    }
+
     /// How many finished files got their quarantine attribute from us. (Tests and diagnostics.)
     pub(crate) fn quarantined(&self) -> u64 {
         self.quarantined.get()
@@ -1003,6 +1037,17 @@ pub(crate) fn is_attachment(disposition: Option<&str>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// F-2: a view holds at most 16 downloads; the 17th is the one cancelled.
+    #[test]
+    fn a_view_with_sixteen_downloads_has_no_room_for_a_seventeenth() {
+        assert_eq!(MAX_HELD_PER_VIEW, 16);
+        assert!(has_room(0));
+        assert!(has_room(15));
+        assert!(!has_room(16));
+        assert!(!has_room(17));
+        assert!(!has_room(usize::MAX));
+    }
 
     #[test]
     fn no_timer_when_idle() {

@@ -1,6 +1,7 @@
 //! The downloads page (`emblem://downloads`, ⇧⌘J): the list, newest first. Each row shows the
 //! file's name, the site it came from, its size and its state, with the buttons its state allows
-//! (`Row::buttons`): pause, resume, cancel, show in Finder, remove. **Clear list** removes the
+//! (`Row::buttons`): pause, resume, cancel, show in Finder, remove. At most `MAX_ROWS` (200) rows are
+//! drawn, the newest, with a line that counts the rest. **Clear list** removes the
 //! rows that are over; it never deletes a file. A private tab's download is marked "Private" and
 //! is listed only while it runs or is paused (R4).
 //!
@@ -33,14 +34,38 @@ pub struct Row {
     pub buttons: Vec<(&'static str, &'static str)>,
 }
 
-/// The rows of `state`'s list, newest first.
-pub fn rows(state: &BrowserState) -> Vec<Row> {
-    state
-        .downloads
-        .newest_first()
-        .into_iter()
-        .map(|(id, d)| row(id, d))
-        .collect()
+/// The most rows drawn at once (the list holds up to `downloads::DOWNLOAD_CAP`); the rest are
+/// counted, as on the bookmarks page.
+pub const MAX_ROWS: usize = 200;
+
+/// What the page lists: the newest `MAX_ROWS` rows of the state's list, and how many more there are.
+pub struct Listing {
+    pub rows: Vec<Row>,
+    pub more: usize,
+}
+
+/// The rows of `state`'s list, newest first, at most `MAX_ROWS`.
+pub fn listing(state: &BrowserState) -> Listing {
+    let all = state.downloads.newest_first();
+    let more = all.len().saturating_sub(MAX_ROWS);
+    Listing {
+        rows: all
+            .into_iter()
+            .take(MAX_ROWS)
+            .map(|(id, d)| row(id, d))
+            .collect(),
+        more,
+    }
+}
+
+/// The line under the rows when some are not shown.
+fn more_text(more: usize) -> Option<String> {
+    (more > 0).then(|| format!("{more} more are not shown."))
+}
+
+/// Is any row over (finished, failed or cancelled), shown or not: what **Clear list** removes?
+fn has_rows_over(state: &BrowserState) -> bool {
+    state.downloads.entries.values().any(|d| !d.state.is_live())
 }
 
 fn row(id: DownloadId, d: &DownloadEntry) -> Row {
@@ -135,10 +160,8 @@ fn button(
 
 /// The page for `state`.
 pub fn page(state: &BrowserState, theme: Theme, browser: &Entity<Browser>) -> AnyElement {
-    let rows = rows(state);
-    let any_over = rows
-        .iter()
-        .any(|r| r.buttons.iter().all(|(_, c)| *c != "download.cancel"));
+    let Listing { rows, more } = listing(state);
+    let any_over = has_rows_over(state);
     let mut header = div()
         .flex()
         .items_center()
@@ -230,6 +253,15 @@ pub fn page(state: &BrowserState, theme: Theme, browser: &Entity<Browser>) -> An
                 .child(buttons),
         );
     }
+    if let Some(text) = more_text(more) {
+        list = list.child(
+            div()
+                .py(px(12.))
+                .text_size(px(12.))
+                .text_color(theme.ink_dim)
+                .child(text),
+        );
+    }
     div()
         .id("downloads-page")
         .size_full()
@@ -270,6 +302,41 @@ mod tests {
         }
     }
 
+    /// F-2: the page draws at most 200 rows, the newest, and says how many more there are.
+    #[test]
+    fn at_most_so_many_rows_are_drawn_and_the_rest_are_counted() {
+        let mut st = BrowserState::default();
+        for n in 1..=250_u64 {
+            let mut e = entry(DownloadState::Finished);
+            e.at = Millis(n);
+            st.downloads.entries.insert(DownloadId(n), e);
+        }
+        let l = listing(&st);
+        assert_eq!(l.rows.len(), MAX_ROWS);
+        assert_eq!(MAX_ROWS, 200);
+        assert_eq!(l.more, 50);
+        // The newest 200: 250 down to 51.
+        assert_eq!(l.rows.first().map(|r| r.id.0), Some(250));
+        assert_eq!(l.rows.last().map(|r| r.id.0), Some(51));
+        assert_eq!(more_text(l.more).as_deref(), Some("50 more are not shown."));
+        // Nothing over the cap: nothing said.
+        let mut few = BrowserState::default();
+        few.downloads
+            .entries
+            .insert(DownloadId(1), entry(DownloadState::Finished));
+        let l = listing(&few);
+        assert_eq!((l.rows.len(), l.more), (1, 0));
+        assert_eq!(more_text(0), None);
+        // Clear list is offered when any row, shown or not, is over.
+        assert!(has_rows_over(&st));
+        let mut running = BrowserState::default();
+        running
+            .downloads
+            .entries
+            .insert(DownloadId(1), entry(DownloadState::Running));
+        assert!(!has_rows_over(&running));
+    }
+
     #[test]
     fn rows_are_newest_first_with_their_buttons() {
         let mut st = BrowserState::default();
@@ -280,7 +347,7 @@ mod tests {
         new.private = true;
         st.downloads.entries.insert(DownloadId(1), old);
         st.downloads.entries.insert(DownloadId(2), new);
-        let rows = rows(&st);
+        let rows = listing(&st).rows;
         assert_eq!(rows.iter().map(|r| r.id.0).collect::<Vec<_>>(), [2, 1]);
         assert_eq!(
             rows[0].buttons,

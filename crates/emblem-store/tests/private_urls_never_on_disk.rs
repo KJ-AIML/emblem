@@ -55,7 +55,10 @@ fn on_disk_text(record: &Persisted<Record>) -> Res<String> {
                 at.0
             )
         }
-        Record::Download { id, entry } => format!("{} {}", id.0, serde_json::to_string(entry)?),
+        Record::Download { id, entry, evicted } => {
+            let evicted: Vec<u64> = evicted.iter().map(|id| id.0).collect();
+            format!("{} {} {evicted:?}", id.0, serde_json::to_string(entry)?)
+        }
         Record::Bookmarks(tree) => serde_json::to_string(tree)?,
         Record::CurtainHost { host, rules } => format!("{host} {}", serde_json::to_string(rules)?),
         Record::VisitRemoved { key } => key.clone(),

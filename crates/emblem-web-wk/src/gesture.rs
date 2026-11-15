@@ -18,6 +18,12 @@
 //!   `gesture: true` spends the mark (`Ledger::take`): one pop-up (or other app) per click or
 //!   key, as in Chrome, so a page cannot turn one click into a hundred windows.
 //!
+//! - A gesture vouches for **one** page download (`Ledger::take_download`; whole-branch review F-2):
+//!   a script can click any number of `<a download>` links inside the window, and the first is the
+//!   person's, the others ask. It does not spend the mark for a pop-up, so one click may still open
+//!   a window and download a file. A navigation that follows a gesture takes the download too
+//!   (`Loads::will_start`), so one click is one navigation or one file.
+//!
 //! The handler's callback runs inside `wk::guard` (R5).
 
 #![allow(unsafe_code)]
@@ -61,16 +67,37 @@ pub(crate) const GESTURE_SCRIPT: &str = r#"(() => {
   }
 })();"#;
 
+/// The page downloads one gesture vouches for: one click, one download (whole-branch review F-2).
+/// A page can make any number of `<a download>` activations inside the window; the first is the
+/// person's, the others ask (`dialog::Desk`, at most `MAX_PER_VIEW` of them).
+const TRUSTED_DOWNLOADS_PER_GESTURE: u32 = 1;
+
 /// When a view last saw a gesture. Main thread only (a `Cell`).
 #[derive(Debug, Default)]
 pub(crate) struct Ledger {
     last: Cell<Option<Instant>>,
+    /// How many page downloads the last gesture has vouched for (`take_download`).
+    downloads: Cell<u32>,
 }
 
 impl Ledger {
-    /// The person clicked or pressed a key at `now`.
+    /// The person clicked or pressed a key at `now`: a new gesture, with none of its downloads
+    /// used.
     pub(crate) fn mark(&self, now: Instant) {
         self.last.set(Some(now));
+        self.downloads.set(0);
+    }
+
+    /// May a page download (or a navigation that may become one) start with the person's word?
+    /// Yes for the first one within `GESTURE_WINDOW_MS` of the last gesture, no for the second
+    /// and later ones of the same gesture, which ask. It does not spend the gesture for a
+    /// pop-up: one click may open a window and download a file (`take` is the pop-up's).
+    pub(crate) fn take_download(&self, now: Instant) -> bool {
+        if !self.recent(now) || self.downloads.get() >= TRUSTED_DOWNLOADS_PER_GESTURE {
+            return false;
+        }
+        self.downloads.set(self.downloads.get().saturating_add(1));
+        true
     }
 
     /// Was the last gesture within `GESTURE_WINDOW_MS` of `now`? If so it is spent: the next
@@ -198,6 +225,53 @@ mod tests {
         // A stale mark is not taken, and stays stale.
         ledger.mark(t0);
         assert!(!ledger.take(t0 + Duration::from_millis(GESTURE_WINDOW_MS + 1)));
+    }
+
+    /// Whole-branch review F-2: within the window, a gesture vouches for one page download, not for
+    /// every `<a download>` a script clicks.
+    #[test]
+    fn a_gesture_vouches_for_one_trusted_download() {
+        let ledger = Ledger::default();
+        let t0 = Instant::now();
+        assert!(!ledger.take_download(t0), "no gesture, no download");
+        ledger.mark(t0);
+        assert!(ledger.take_download(t0 + Duration::from_millis(10)));
+        // The other 199 clicks of the same gesture are not the person's.
+        for n in 0..199 {
+            assert!(
+                !ledger.take_download(t0 + Duration::from_millis(20 + n)),
+                "the second and later downloads of one gesture"
+            );
+        }
+        // A new click, a new one (and only one).
+        ledger.mark(t0 + Duration::from_millis(300));
+        assert!(ledger.take_download(t0 + Duration::from_millis(310)));
+        assert!(!ledger.take_download(t0 + Duration::from_millis(320)));
+        // A stale gesture vouches for nothing.
+        ledger.mark(t0 + Duration::from_millis(400));
+        assert!(!ledger.take_download(t0 + Duration::from_millis(400 + GESTURE_WINDOW_MS + 1)));
+    }
+
+    /// The ruling that a click may open a pop-up and start a download stays: a trusted download
+    /// does not spend the gesture, so the pop-up after it still has it. (A pop-up first spends it,
+    /// as before: the download after it asks.)
+    #[test]
+    fn a_trusted_download_leaves_the_gesture_for_a_popup() {
+        let ledger = Ledger::default();
+        let t0 = Instant::now();
+        ledger.mark(t0);
+        assert!(ledger.take_download(t0 + Duration::from_millis(10)));
+        assert!(
+            ledger.take(t0 + Duration::from_millis(20)),
+            "the pop-up of the same click"
+        );
+        assert!(!ledger.take(t0 + Duration::from_millis(30)), "one pop-up");
+        ledger.mark(t0 + Duration::from_millis(40));
+        assert!(ledger.take(t0 + Duration::from_millis(50)));
+        assert!(
+            !ledger.take_download(t0 + Duration::from_millis(60)),
+            "a pop-up that took the gesture first leaves the download to ask"
+        );
     }
 
     #[test]

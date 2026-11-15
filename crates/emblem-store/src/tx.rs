@@ -31,7 +31,8 @@ impl ProfileTx {
     pub fn put(&mut self, record: &Persisted<Record>) -> Result<(), StoreError> {
         let download_key;
         let (table, key, bytes) = match record.get() {
-            Record::Download { id, entry } => {
+            // The rows of `evicted` are the writer's to delete (`remove_downloads`), as for icons.
+            Record::Download { id, entry, .. } => {
                 download_key = tables::download_key(*id);
                 let Some(entry) = entry else {
                     let mut table = self.txn.open_table(tables::DOWNLOADS).map_err(redb_err)?;
@@ -167,6 +168,21 @@ impl ProfileTx {
         let mut icons = self.txn.open_table(tables::ICONS).map_err(redb_err)?;
         for site in sites {
             icons.remove(site.as_str()).map_err(redb_err)?;
+        }
+        Ok(())
+    }
+
+    /// Deletes the `downloads` rows of `ids` (the downloads the state dropped for room); an id with
+    /// no row is skipped.
+    pub(crate) fn remove_downloads<'a>(
+        &mut self,
+        ids: impl IntoIterator<Item = &'a emblem_primitives::DownloadId>,
+    ) -> Result<(), StoreError> {
+        let mut table = self.txn.open_table(tables::DOWNLOADS).map_err(redb_err)?;
+        for id in ids {
+            table
+                .remove(tables::download_key(*id).as_str())
+                .map_err(redb_err)?;
         }
         Ok(())
     }

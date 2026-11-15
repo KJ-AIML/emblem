@@ -79,6 +79,7 @@ const TESTS: &[&str] = &[
     "concurrent_same_name_downloads",
     "popup_download_lands_under_its_tab",
     "gestureless_download_asks_first",
+    "one_click_is_one_trusted_download",
     "blank_popup_delayed_download_asks",
     "stalled_popup_script_navigation_asks",
     "gestured_download_and_redirect_need_no_question",
@@ -289,6 +290,19 @@ fn answer(mut stream: TcpStream) {
             "<!doctype html><title>dllink</title><body style=\"margin:0\">\
              <a href=\"/attach\" style=\"position:absolute;left:0;top:0;width:800px;height:600px;\
              display:block\">get</a></body>",
+        );
+    }
+    if path.starts_with("/dlflood") {
+        // One click; its script clicks 200 `<a download>` links, one every 3 ms (WebKit lets only
+        // the first of a burst inside one task through, so they are spread over the gesture's
+        // window, 600 ms).
+        return reply(
+            &mut stream,
+            "<!doctype html><title>dlflood</title><body style=\"margin:0\">\
+             <button style=\"position:absolute;left:0;top:0;width:800px;height:600px\" \
+             onclick=\"for (let i = 0; i < 200; i++) setTimeout(() => { \
+             const a = document.createElement('a'); a.href = '/attach?n=' + i; a.download = ''; \
+             document.body.appendChild(a); a.click(); }, 3 * i);\">get</button></body>",
         );
     }
     if path.starts_with("/redirbtn") {
@@ -3493,6 +3507,7 @@ fn run(name: &str, mtm: MainThreadMarker, port: u16, r: &mut Report) {
         "concurrent_same_name_downloads" => concurrent_same_name_downloads(mtm, port, r),
         "popup_download_lands_under_its_tab" => popup_download_lands_under_its_tab(mtm, port, r),
         "gestureless_download_asks_first" => gestureless_download_asks_first(mtm, port, r),
+        "one_click_is_one_trusted_download" => one_click_is_one_trusted_download(mtm, port, r),
         "blank_popup_delayed_download_asks" => blank_popup_delayed_download_asks(mtm, port, r),
         "stalled_popup_script_navigation_asks" => {
             stalled_popup_script_navigation_asks(mtm, port, r)
@@ -4061,6 +4076,81 @@ fn gestureless_download_asks_first(mtm: MainThreadMarker, port: u16, r: &mut Rep
         "a private tab still asks",
         private.is_some(),
         format!("{:?}", h.seen),
+    );
+}
+
+/// Whole-branch review F-2: one real click, whose script clicks 200 `<a download>` links, starts
+/// one download without a question (the click is the person's word for one file); the others are
+/// questions, at most `Desk::MAX_PER_VIEW` of them, and the web engine holds no more than that many
+/// downloads for the view, cancelling the rest.
+fn one_click_is_one_trusted_download(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    /// `dialog::Desk`'s `MAX_PER_VIEW`.
+    const MAX_QUESTIONS_PER_VIEW: usize = 16;
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    h.open(T1, "/dlflood", false);
+    h.seen.clear();
+    let clicked = h.click(T1, 400.0, 300.0, NSEventModifierFlags::empty());
+    // Everything the 200 links do has come by now.
+    h.spin(4000);
+    let started = h.count(|e| started_id(e).is_some());
+    let ask = |e: &WebEvent| {
+        matches!(
+            e,
+            WebEvent::Dialog {
+                kind: DialogKind::Download { .. },
+                ..
+            }
+        )
+    };
+    let questions = h.count(ask);
+    r.check(
+        "one click, 200 download links: one download starts, with no question",
+        clicked && started == 1,
+        format!("clicked {clicked}, started {started}, questions {questions}"),
+    );
+    r.check(
+        "the others are questions, and no more than the desk holds per view",
+        (1..=MAX_QUESTIONS_PER_VIEW).contains(&questions),
+        format!("{questions} questions"),
+    );
+    // How many of the 200 WebKit hands over as downloads varies from run to run (it lets some
+    // through and not others), so the cap is checked as a bound, and its count is only reported.
+    r.check(
+        "the web engine holds at most 16 downloads for the view",
+        h.engine.downloads_held() <= 16,
+        format!(
+            "held {}, refused {}",
+            h.engine.downloads_held(),
+            h.engine.downloads_refused()
+        ),
+    );
+    // Cancelling every question, until the questions stop coming (answering one makes room for
+    // the next held download's), leaves nothing running and one download in all.
+    let mut answered = 0;
+    let quiet = Instant::now() + Duration::from_millis(1500);
+    while Instant::now() < quiet {
+        let ids: Vec<DialogId> = h.engine.pending_dialogs();
+        for id in &ids {
+            h.apply(Effect::AnswerDialog {
+                id: *id,
+                answer: DialogAnswer::Cancel,
+            })
+            .ok();
+        }
+        answered += ids.len();
+        h.spin(100);
+    }
+    h.spin(500);
+    r.check(
+        "all cancelled: still one download in all, nothing held",
+        h.count(|e| started_id(e).is_some()) == 1 && h.engine.downloads_held() == 0,
+        format!(
+            "answered {answered}, started {}, held {}",
+            h.count(|e| started_id(e).is_some()),
+            h.engine.downloads_held()
+        ),
     );
 }
 

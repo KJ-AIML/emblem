@@ -618,9 +618,11 @@ define_class!(
             download: &WKDownload,
         ) {
             // A click on `<a download>`: the page's own load (if one is in flight) goes on. It is
-            // the person's only with a gesture on the page just before.
+            // the person's only with a gesture on the page just before, and one gesture vouches
+            // for one download: a script that clicks 200 links inside the window gets one file,
+            // and the others ask (`Ledger::take_download`).
             wk::guard(|| {
-                let trusted = self.ivars().ledger.recent(Instant::now());
+                let trusted = self.ivars().ledger.take_download(Instant::now());
                 self.adopt_download(download, trusted);
             });
         }
@@ -1583,7 +1585,9 @@ impl Delegate {
                             // inherited from the load in flight: a script's `location = …`
                             // while a page is still loading is a navigation of its own (a
                             // redirect is the same navigation as its start: `Loads::gesture`).
-                            let recent = self.ivars().ledger.recent(Instant::now());
+                            // The navigation takes the gesture's one trusted download, whether
+                            // or not it becomes one: a click is one navigation or one file.
+                            let recent = self.ivars().ledger.take_download(Instant::now());
                             loads.will_start(recent);
                             loads.main_target(server);
                         }

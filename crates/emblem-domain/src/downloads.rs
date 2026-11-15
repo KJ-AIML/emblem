@@ -20,7 +20,8 @@ use emblem_primitives::{DownloadId, Millis, SiteUrl};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-/// The most rows the store keeps; the oldest go first, on load.
+/// The most rows the list and the store keep: when a download starts past it, the oldest finished
+/// rows go first (`Downloads::evict`, with their rows in the store), and on load the oldest go.
 pub const DOWNLOAD_CAP: usize = 1_000;
 /// The longest file name, in bytes (UTF-8), the copy number included.
 pub const MAX_NAME_BYTES: usize = 200;
@@ -171,6 +172,36 @@ impl Downloads {
         for e in self.entries.values_mut().filter(|e| e.at >= since) {
             e.from = None;
         }
+    }
+
+    /// Drops rows until at most `DOWNLOAD_CAP` are left, called when a download starts: the oldest
+    /// (by `at`, then the smaller id) of the finished ones first, then those that failed or were
+    /// cancelled; a running or paused row is never dropped (a view holds at most 16, so they are
+    /// few). Returns the ids that had a row in the store (`written`), which are gone from the
+    /// store with the record of the event that started the download.
+    pub fn evict(&mut self) -> Vec<DownloadId> {
+        let excess = self.entries.len().saturating_sub(DOWNLOAD_CAP);
+        if excess == 0 {
+            return Vec::new();
+        }
+        let mut over: Vec<(u8, Millis, DownloadId)> = self
+            .entries
+            .iter()
+            .filter_map(|(id, e)| match e.state {
+                DownloadState::Finished => Some((0, e.at, *id)),
+                DownloadState::Failed { .. } | DownloadState::Cancelled => Some((1, e.at, *id)),
+                DownloadState::Running | DownloadState::Paused => None,
+            })
+            .collect();
+        over.sort();
+        let mut stored = Vec::new();
+        for (_, _, id) in over.into_iter().take(excess) {
+            self.entries.remove(&id);
+            if self.written.remove(&id) {
+                stored.push(id);
+            }
+        }
+        stored
     }
 
     /// The first id the web engine may hand out: one past the largest known.

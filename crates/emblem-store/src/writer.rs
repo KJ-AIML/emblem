@@ -191,6 +191,9 @@ struct Pending {
     icons_dropped: BTreeSet<IconKey>,
     /// The latest record of each download, by its id.
     downloads: BTreeMap<emblem_primitives::DownloadId, Persisted<Record>>,
+    /// The downloads whose row the state dropped for room (`Record::Download::evicted`) and which
+    /// has not been deleted yet: deleted first in a write, as `icons_dropped`.
+    downloads_dropped: BTreeSet<emblem_primitives::DownloadId>,
     /// The latest row of each host of the Curtain.
     curtain: BTreeMap<String, Persisted<Record>>,
 }
@@ -219,8 +222,15 @@ impl Pending {
                 let key = site.as_str().to_owned();
                 self.icons.insert(key, record);
             }
-            Record::Download { id, .. } => {
+            Record::Download { id, evicted, .. } => {
+                // As for icons: a dropped download's record that waits is not written, and its row
+                // is deleted if it has one; a download that starts again after that is kept.
+                for gone in evicted {
+                    self.downloads.remove(gone);
+                    self.downloads_dropped.insert(*gone);
+                }
                 let id = *id;
+                self.downloads_dropped.remove(&id);
                 self.downloads.insert(id, record);
             }
             Record::CurtainHost { host, .. } => {
@@ -273,6 +283,7 @@ impl Pending {
             && self.icons.is_empty()
             && self.icons_dropped.is_empty()
             && self.downloads.is_empty()
+            && self.downloads_dropped.is_empty()
             && self.curtain.is_empty()
     }
 
@@ -388,6 +399,7 @@ impl Core {
         let result = self.store().write(|tx: &mut ProfileTx| {
             // The rows of the icons dropped for room go before the icons that replace them.
             tx.remove_icons(&pending.icons_dropped)?;
+            tx.remove_downloads(&pending.downloads_dropped)?;
             for record in pending.iter() {
                 match tx.put(record) {
                     Ok(()) => wrote += 1,
@@ -1225,6 +1237,90 @@ mod tests {
                 icon_key("https://z-site.test/")
             ]
         );
+    }
+
+    /// The record of a download `id` that started, which the state dropped `dropped` for (the
+    /// state's own cap is far above what a test starts, so the list is set by hand).
+    fn download_dropping(b: &mut Browser, id: u64, dropped: &[u64]) -> Persisted<Record> {
+        let event = Event::DownloadStarted {
+            tab: emblem_primitives::TabId(1),
+            id: DownloadId(id),
+            entry: DownloadEntry {
+                name: format!("f{id}.bin"),
+                from: None,
+                path: format!("/d/f{id}.bin"),
+                at: Millis(id),
+                state: DownloadState::Finished,
+                done: 1,
+                total: Some(1),
+                private: false,
+            },
+        };
+        b.state.apply(&event);
+        b.state.downloads_dropped = dropped.iter().map(|n| DownloadId(*n)).collect();
+        Persisted::from_event(&event, &b.state).unwrap()
+    }
+
+    fn download_keys(store: &Store) -> Vec<String> {
+        store.raw_keys(DOWNLOADS)
+    }
+
+    fn key_of(id: u64) -> String {
+        crate::tables::download_key(DownloadId(id))
+    }
+
+    #[test]
+    fn the_downloads_a_record_dropped_for_room_are_deleted_by_the_write_that_stores_it() {
+        let (dir, store) = temp_store();
+        let mut b = Browser::new();
+        b.open(1, "https://a.test/", "A", false).unwrap();
+        let writer = Writer::spawn(store, Duration::ZERO);
+        writer.submit(download_dropping(&mut b, 1, &[]));
+        writer.submit(download_dropping(&mut b, 2, &[]));
+        writer.shutdown().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        assert_eq!(download_keys(&store), [key_of(1), key_of(2)]);
+        // Download 3 drops download 1: its row goes in the write of the new one.
+        let writer = Writer::spawn(store, Duration::ZERO);
+        writer.submit(download_dropping(&mut b, 3, &[1]));
+        writer.shutdown().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        assert_eq!(download_keys(&store), [key_of(2), key_of(3)]);
+    }
+
+    #[test]
+    fn a_download_dropped_while_its_row_waits_for_its_write_is_never_written() {
+        let (dir, store) = temp_store();
+        let mut b = Browser::new();
+        b.open(1, "https://a.test/", "A", false).unwrap();
+        // One window: 1, then 2 dropping 1, then 3 dropping 2 (a chain), then 1 again.
+        let writer = Writer::spawn(store, Duration::from_secs(60));
+        writer.submit(download_dropping(&mut b, 1, &[]));
+        writer.submit(download_dropping(&mut b, 2, &[1]));
+        writer.submit(download_dropping(&mut b, 3, &[2]));
+        writer.shutdown().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        assert_eq!(download_keys(&store), [key_of(3)]);
+    }
+
+    #[test]
+    fn a_download_row_that_was_dropped_and_started_again_is_kept() {
+        let (dir, store) = temp_store();
+        let mut b = Browser::new();
+        b.open(1, "https://a.test/", "A", false).unwrap();
+        let writer = Writer::spawn(store, Duration::ZERO);
+        writer.submit(download_dropping(&mut b, 1, &[]));
+        writer.shutdown().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        // One window: 9 drops 1, then 1 is written again (the rows are written in key order, 1
+        // before 9: the drop must not take the new row).
+        let writer = Writer::spawn(store, Duration::from_secs(60));
+        writer.submit(download_dropping(&mut b, 9, &[1]));
+        b.state.downloads.entries.remove(&DownloadId(1));
+        writer.submit(download_dropping(&mut b, 1, &[]));
+        writer.shutdown().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        assert_eq!(download_keys(&store), [key_of(1), key_of(9)]);
     }
 
     #[test]

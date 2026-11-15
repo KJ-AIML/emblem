@@ -86,6 +86,11 @@ pub struct BrowserState {
     /// The downloads (F8): the store's rows (loaded at start, `Downloads::restored`) and those
     /// started since. A private tab's is here only while it runs or is paused (R4).
     pub downloads: Downloads,
+    /// The downloads whose row the last `Event::DownloadStarted` dropped to stay within
+    /// `downloads::DOWNLOAD_CAP` and that had a row in the store: `Persisted::from_event` puts them
+    /// in that event's record, so the rows go from the file too. Runtime only; it is the last
+    /// event's, so read it right after `apply`.
+    pub downloads_dropped: Vec<emblem_primitives::DownloadId>,
     /// The sites (registrable domains) the person let download without a gesture this run
     /// (`Event::DownloadSiteAllowed`), each for private tabs (`true`) or for the others. Never
     /// written.
@@ -134,6 +139,7 @@ impl Default for BrowserState {
             icons_persisted: BTreeSet::new(),
             cert_bypass: BTreeSet::new(),
             downloads: Downloads::default(),
+            downloads_dropped: Vec::new(),
             download_allow: BTreeSet::new(),
             readers: Readers::default(),
             curtain: Curtain::default(),
@@ -380,11 +386,14 @@ impl BrowserState {
                 self.cert_bypass.insert((*private, site.clone()));
             }
             Event::DownloadStarted { id, entry, .. } => {
+                self.downloads_dropped.clear();
                 if !self.downloads.entries.contains_key(id) {
                     self.downloads.entries.insert(*id, entry.clone());
                     if e.persistence(self) == Persistence::Always {
                         self.downloads.written.insert(*id);
                     }
+                    // The list holds at most `DOWNLOAD_CAP` rows, whatever a page started.
+                    self.downloads_dropped = self.downloads.evict();
                 }
             }
             Event::DownloadProgress { id, done, total } => {
@@ -988,6 +997,87 @@ mod tests {
             !st.icons
                 .contains_key(&IconKey::of(&url("https://h0.test/")).unwrap())
         );
+    }
+
+    /// A download row of `state` started at `at`.
+    fn download_row(state: crate::downloads::DownloadState, at: u64) -> crate::DownloadEntry {
+        crate::DownloadEntry {
+            name: format!("f{at}.bin"),
+            from: Some(url("https://a.example/f.bin")),
+            path: format!("/d/f{at}.bin"),
+            at: Millis(at),
+            state,
+            done: 1,
+            total: Some(1),
+            private: false,
+        }
+    }
+
+    fn start_download(st: &mut BrowserState, tab: u64, n: u64, state: crate::DownloadState) {
+        st.apply(&Event::DownloadStarted {
+            tab: TabId(tab),
+            id: emblem_primitives::DownloadId(n),
+            entry: download_row(state, n),
+        });
+    }
+
+    #[test]
+    fn downloads_started_in_a_run_stay_within_the_cap_and_the_oldest_finished_go_first() {
+        use crate::DownloadState::{Cancelled, Failed, Finished, Running};
+        use crate::downloads::DOWNLOAD_CAP;
+        use emblem_primitives::DownloadId;
+        let mut st = BrowserState::default();
+        open(&mut st, 1, Life::Record);
+        // Row 1 is the oldest and failed; rows 2 and up finished; row 3 is cancelled; 4 is running.
+        start_download(&mut st, 1, 1, Failed { resumable: false });
+        start_download(&mut st, 1, 2, Finished);
+        start_download(&mut st, 1, 3, Cancelled);
+        start_download(&mut st, 1, 4, Running);
+        for n in 5..=u64::try_from(DOWNLOAD_CAP).unwrap() {
+            start_download(&mut st, 1, n, Finished);
+        }
+        assert_eq!(st.downloads.entries.len(), DOWNLOAD_CAP);
+        assert!(st.downloads_dropped.is_empty());
+        // One more: the oldest FINISHED row goes (2), not the older failed one, nor the running one.
+        start_download(&mut st, 1, 10_000, Running);
+        assert_eq!(st.downloads.entries.len(), DOWNLOAD_CAP);
+        assert!(!st.downloads.entries.contains_key(&DownloadId(2)));
+        assert!(st.downloads.entries.contains_key(&DownloadId(1)));
+        assert!(st.downloads.entries.contains_key(&DownloadId(4)));
+        assert!(st.downloads.entries.contains_key(&DownloadId(10_000)));
+        assert!(!st.downloads.written.contains(&DownloadId(2)));
+        assert_eq!(st.downloads_dropped, [DownloadId(2)]);
+        // The list is the last event's.
+        start_download(&mut st, 1, 10_001, Running);
+        assert_eq!(st.downloads_dropped, [DownloadId(5)]);
+    }
+
+    #[test]
+    fn three_thousand_downloads_started_leave_a_thousand_and_never_a_running_one_out() {
+        use crate::DownloadState::Running;
+        use crate::downloads::DOWNLOAD_CAP;
+        let mut st = BrowserState::default();
+        open(&mut st, 1, Life::Record);
+        for n in 1..=3_000_u64 {
+            start_download(&mut st, 1, n, Running);
+            // Each is over before the next: the rows are finished ones, and the oldest go.
+            st.apply(&Event::DownloadChanged {
+                id: emblem_primitives::DownloadId(n),
+                state: crate::DownloadState::Finished,
+            });
+        }
+        assert_eq!(st.downloads.entries.len(), DOWNLOAD_CAP);
+        assert_eq!(st.downloads.written.len(), DOWNLOAD_CAP);
+        let oldest = st.downloads.entries.keys().next().map(|id| id.0);
+        assert_eq!(oldest, Some(2_001));
+        // With nothing but running rows there is nothing to drop: they all stay (a view holds 16).
+        let mut busy = BrowserState::default();
+        open(&mut busy, 1, Life::Record);
+        for n in 1..=(u64::try_from(DOWNLOAD_CAP).unwrap() + 5) {
+            start_download(&mut busy, 1, n, Running);
+        }
+        assert_eq!(busy.downloads.entries.len(), DOWNLOAD_CAP + 5);
+        assert!(busy.downloads_dropped.is_empty());
     }
 
     #[test]

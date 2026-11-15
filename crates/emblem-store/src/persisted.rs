@@ -44,9 +44,15 @@ pub enum Record {
     /// One download's row as the list holds it after the event; `entry: None` removes the row
     /// (`download.remove`, `download.clear`). A later record for the same `id` replaces an
     /// earlier one. Never made for a private or bench tab's download (R4).
+    ///
+    /// `evicted` are the downloads whose row the state dropped to make room for this one
+    /// (`BrowserState::downloads_dropped`, the cap of `downloads::DOWNLOAD_CAP`): their rows go
+    /// from the store with it. As for `Icon`, `ProfileTx::put` writes this row only and the writer
+    /// deletes the rows of `evicted` (`ProfileTx::remove_downloads`) before the rows that wait.
     Download {
         id: DownloadId,
         entry: Option<DownloadEntry>,
+        evicted: Vec<DownloadId>,
     },
     /// The person's bookmarks, the whole tree (the latest one wins). A document of more than 4 MiB
     /// is refused on write (`StoreError::TooLarge`): the next read would set it aside.
@@ -168,15 +174,20 @@ impl Persisted<Record> {
                 at: *at,
                 evicted: state.icons_dropped.clone(),
             },
-            Event::DownloadStarted { id, .. } | Event::DownloadChanged { id, .. } => {
-                Record::Download {
-                    id: *id,
-                    entry: Some(state.downloads.entries.get(id)?.clone()),
-                }
-            }
+            Event::DownloadStarted { id, .. } => Record::Download {
+                id: *id,
+                entry: Some(state.downloads.entries.get(id)?.clone()),
+                evicted: state.downloads_dropped.clone(),
+            },
+            Event::DownloadChanged { id, .. } => Record::Download {
+                id: *id,
+                entry: Some(state.downloads.entries.get(id)?.clone()),
+                evicted: Vec::new(),
+            },
             Event::DownloadRemoved { id } => Record::Download {
                 id: *id,
                 entry: None,
+                evicted: Vec::new(),
             },
             Event::BookmarksChanged(_) => Record::Bookmarks(state.bookmarks.clone()),
             Event::HiddenAdded { host, .. } | Event::HiddenRemoved { host, .. } => {
