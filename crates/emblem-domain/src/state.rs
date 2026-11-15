@@ -1103,6 +1103,48 @@ mod tests {
         assert!(busy.downloads_dropped.is_empty());
     }
 
+    /// Whole-branch review WA-9: icons loaded at start carry the order the store ranked them in
+    /// (`IconRecency::seeded`, the most recent last), so the first evictions drop the least recently
+    /// used, not the smallest key. Here the least recent is the LARGEST key.
+    #[test]
+    fn a_profile_loaded_at_the_cap_evicts_the_least_recently_used_not_the_smallest_key() {
+        use crate::icons::{ICON_CAP, IconKey, IconRecency, test_png};
+        let key = |i: usize| IconKey::of(&url(&format!("https://h{i:05}.test/"))).unwrap();
+        // Loaded: 2,000 sites; the store ranked them h01999 (least recent) .. h00000 (most recent).
+        let ranked_oldest_first: Vec<IconKey> = (0..ICON_CAP).rev().map(key).collect();
+        let mut st = BrowserState::default();
+        for k in &ranked_oldest_first {
+            st.icons.insert(k.clone(), test_png());
+            st.icons_persisted.insert(k.clone());
+        }
+        st.icon_recency = IconRecency::seeded(&ranked_oldest_first);
+        open(&mut st, 1, Life::Record);
+        st.apply(&icon_of(1, "https://fresh.test/", 200, 1));
+        assert_eq!(st.icons.len(), ICON_CAP);
+        assert_eq!(
+            st.icons_dropped,
+            [key(ICON_CAP - 1)],
+            "the least recent goes"
+        );
+        assert!(
+            st.icons.contains_key(&key(0)),
+            "the smallest key stays: it was used last"
+        );
+        // The next one drops the next least recent.
+        st.apply(&icon_of(1, "https://fresher.test/", 200, 2));
+        assert_eq!(st.icons_dropped, [key(ICON_CAP - 2)]);
+        // Without the order (a state that was not seeded) the smallest keys go: the behaviour this
+        // replaces, kept as the fallback for icons nobody ranked.
+        let mut plain = BrowserState::default();
+        for k in &ranked_oldest_first {
+            plain.icons.insert(k.clone(), test_png());
+            plain.icons_persisted.insert(k.clone());
+        }
+        open(&mut plain, 1, Life::Record);
+        plain.apply(&icon_of(1, "https://fresh.test/", 200, 1));
+        assert_eq!(plain.icons_dropped, [key(0)]);
+    }
+
     /// Whole-branch review WA-8: an event that is not written (a bench tab's) must not drop a row that
     /// is in the file from memory, or its delete never reaches the store and the row is a ghost that
     /// neither a clear nor the list knows. It goes for the rows that are not in the file; a row that
