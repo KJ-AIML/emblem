@@ -90,10 +90,11 @@ fn f32_of(n: u32) -> f32 {
     u16::try_from(n).map_or(f32::from(u16::MAX), f32::from)
 }
 
-/// Whether the traffic lights are hidden: only where the sidebar that holds them is away (folded by
-/// the person or for the frame, in Left mode: the plan keeps them no room), the window is not in
-/// full screen (macOS has none there), and the sidebar is not peeking over the page. With the tabs
-/// across the top the strip keeps their room, so they stay.
+/// Whether the traffic lights are hidden: only while the person has the sidebar folded away (Left
+/// mode: the plan keeps the lights no room), the window is not in full screen (macOS has none
+/// there), and the sidebar is not peeking over the page. A sidebar squeezed out by a narrow window
+/// is not a fold (the plan keeps their room, in the toolbar), and with the tabs across the top the
+/// strip keeps it too: they stay.
 fn lights_hidden(plan: &layout::Plan, full_screen: bool, peeking: bool) -> bool {
     plan.traffic_room.is_none() && !full_screen && !peeking
 }
@@ -202,6 +203,13 @@ pub const DRAWABLES: usize = 2;
 /// stay), and what GPUI draws (the slot's ground, an internal page) keeps its rounded corners.
 /// Nothing else changes. Not measured by this change.
 pub const NATIVE_PAGE_RADIUS_ON: bool = true;
+
+/// The window's content minimum (`layout::WINDOW_MIN_W` by `WINDOW_MIN_H`): the narrowest sidebar,
+/// the gap and the narrowest card fit in it, so a sidebar the person did not fold is never
+/// squeezed out by a resize, and the toolbar's controls fit (P3c review M2, L5).
+fn window_min_size() -> gpui::Size<Pixels> {
+    size(px(layout::WINDOW_MIN_W), px(layout::WINDOW_MIN_H))
+}
 
 /// The width of the ring around the card, in points.
 const CARD_EDGE_W: f32 = 1.;
@@ -361,6 +369,9 @@ pub struct WindowView {
     /// Whether the traffic lights were last hidden or shown (`None`: not set yet), so the AppKit
     /// call is made when the wanted state changes and not on every frame.
     lights: Option<bool>,
+    /// Whether the last frame was in full screen: a change forgets `lights` (AppKit may show the
+    /// buttons again by itself on the way out, or after a resize).
+    was_full_screen: bool,
     /// The sidebar's width as the last frame drew it (the plan may have narrowed it).
     sidebar_drawn: f32,
     /// The edge being dragged, and the width the drag shows meanwhile (view state: one
@@ -396,6 +407,7 @@ pub fn open(browser: Entity<Browser>, cx: &mut App) -> Result<(), String> {
             appears_transparent: true,
             traffic_light_position: Some(point(px(14.), px(13.))),
         }),
+        window_min_size: Some(window_min_size()),
         // The titlebar is ours: AppKit neither drags the window from it nor holds back a click
         // in it while it waits for a double click (macOS 27). `drag_area`s move the window.
         app_owns_titlebar_drag: true,
@@ -522,6 +534,7 @@ impl WindowView {
             tab_scroll: UniformListScrollHandle::new(),
             scroll_key: None,
             lights: None,
+            was_full_screen: false,
             sidebar_drawn: layout::SIDEBAR_W,
             edge_drag: None,
             live_width: None,
@@ -632,7 +645,10 @@ impl WindowView {
             .selected_tab()
             .is_none_or(|t| t.url.is_none());
         let planned = self.planned(window, cx);
-        if starts_in_field(blank, !planned.left || planned.plan.sidebar.is_some()) {
+        if starts_in_field(
+            blank,
+            !planned.left || planned.plan.sidebar.is_some() || planned.plan.squeezed,
+        ) {
             self.focus_field(window, cx);
         } else {
             self.focus_page(window, cx);
@@ -1241,12 +1257,10 @@ impl Render for WindowView {
         // put right after this frame, not in it (it resizes and orders another window).
         let resized = self.window_size != window_size;
         self.window_size = window_size;
-        let wanted = peek_wanted(
-            PEEK_OVERLAY_ON,
-            self.peek_failed,
-            left,
-            plan.sidebar.is_some(),
-        );
+        // The field is on screen when the sidebar is in the layout, or squeezed out (the toolbar
+        // has it then): the peek is for the person's fold only.
+        let field_shown = plan.sidebar.is_some() || plan.squeezed;
+        let wanted = peek_wanted(PEEK_OVERLAY_ON, self.peek_failed, left, field_shown);
         let setting = f32_of(self.browser.read(cx).state().settings.sidebar_width);
         self.peek
             .borrow_mut()
@@ -1257,7 +1271,12 @@ impl Render for WindowView {
 
         // The traffic lights go with the sidebar that holds them: hidden while it is folded away
         // (they would sit on the page), back when it is out and in full screen (macOS keeps its own
-        // in the reveal bar). One AppKit call per change, not one per frame.
+        // in the reveal bar). One AppKit call per change, not one per frame; a resize or a full
+        // screen round trip makes it again (AppKit may show the buttons by itself then).
+        if self.was_full_screen != full_screen || resized {
+            self.lights = None;
+        }
+        self.was_full_screen = full_screen;
         if let Some(hidden) = lights_to_set(
             &mut self.lights,
             lights_hidden(&plan, full_screen, self.peek_visible),
@@ -1337,7 +1356,8 @@ impl Render for WindowView {
             // the window), the field, the pins, the tabs, "New tab".
             let weak = cx.weak_entity();
             let mut field = Some(field);
-            let sidebar = plan.sidebar.zip(field.take()).map(|(rect, field)| {
+            let sidebar = plan.sidebar.and_then(|rect| {
+                let field = field.take()?;
                 let parts = sidebar::parts(
                     state,
                     theme,
@@ -1347,8 +1367,36 @@ impl Render for WindowView {
                     &self.tab_scroll,
                 );
                 let nav = nav_buttons(&self.browser, theme, theme.side_hover);
-                sidebar::sidebar(state, theme, field.into_any_element(), nav, parts, rect.w)
+                Some(sidebar::sidebar(
+                    state,
+                    theme,
+                    field.into_any_element(),
+                    nav,
+                    parts,
+                    rect.w,
+                    plan.traffic_room,
+                ))
             });
+            // A window too narrow for the sidebar, which the person did not fold (the minimum size
+            // makes it a defensive path): the toolbar has the field, the lights keep their room in
+            // it, and it moves the window.
+            let squeezed_toolbar = (plan.sidebar.is_none() && plan.squeezed)
+                .then(|| field.take())
+                .flatten()
+                .map(|field| {
+                    let room = plan.traffic_room.map_or(0., |r| r.w);
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(4.))
+                        .h(px(layout::TRAFFIC_ROW_H))
+                        .px(px(8.))
+                        .bg(theme.frame)
+                        .child(drag_area().flex_none().w(px(room)).h_full())
+                        .children(nav_buttons(&self.browser, theme, theme.side_hover))
+                        .child(field)
+                });
             // The handle on the sidebar's right edge: 5 points inside the sidebar, so it never lies
             // over the page. While it is held a transparent layer over the whole window takes the
             // moves and the release (the pointer passes over the page, a native view that would
@@ -1430,6 +1478,7 @@ impl Render for WindowView {
                         .flex_1()
                         .min_w(px(0.))
                         .h_full()
+                        .children(squeezed_toolbar)
                         .children(notice)
                         .children(bookmarks_bar)
                         .children(blocked)
@@ -1568,8 +1617,31 @@ mod tests {
             }
         );
         assert_ne!(off, page_radii(10., true));
-        // The shipped value of the switch is the card.
-        assert_eq!(page_radii(10., NATIVE_PAGE_RADIUS_ON).native, 9.);
+        // Both values of the helper are tested above, never the shipped value of the switch: the
+        // fallback (`NATIVE_PAGE_RADIUS_ON = false`) is a one-line change that must leave this
+        // suite green. Whatever the switch says, what GPUI draws stays rounded.
+        assert_eq!(page_radii(10., NATIVE_PAGE_RADIUS_ON).gpui, 9.);
+        assert!(page_radii(10., NATIVE_PAGE_RADIUS_ON).native <= 9.);
+    }
+
+    /// M2 and L5: the window cannot be made narrower than a sidebar, the gap and a card need, so
+    /// an unfolded sidebar is never squeezed out by a resize; `open` asks AppKit for this size.
+    #[test]
+    fn the_window_has_a_minimum_the_layout_can_live_with() {
+        let min = window_min_size();
+        assert_eq!(
+            min,
+            size(px(layout::WINDOW_MIN_W), px(layout::WINDOW_MIN_H))
+        );
+        let plan = layout::plan(layout::Input {
+            window: (f32::from(min.width), f32::from(min.height)),
+            left: true,
+            folded: false,
+            full_screen: false,
+            sidebar_w: layout::SIDEBAR_W,
+        });
+        assert!(!plan.squeezed && plan.sidebar.is_some(), "{plan:?}");
+        assert!(plan.card.w >= layout::MIN_CARD_W, "{plan:?}");
     }
 
     /// The panel hangs under the field, left-aligned to it, and is at least `PANEL_MIN_W` wide: the
@@ -1597,9 +1669,8 @@ mod tests {
         })
     }
 
-    /// The lights are hidden exactly where the sidebar that holds them is away (P3c Task 3 step 4):
-    /// folded, or too narrow a window for it, in Left mode, and not in full screen or while the
-    /// sidebar peeks over the page.
+    /// The lights are hidden exactly while the person has the sidebar folded (P3c Task 3 step 4),
+    /// in Left mode, and not in full screen or while the sidebar peeks over the page.
     #[test]
     fn the_lights_hide_with_a_folded_sidebar_and_only_then() {
         // Open sidebar, folded, folded for the frame (a narrow window).
@@ -1613,7 +1684,9 @@ mod tests {
             false,
             false
         ));
-        assert!(lights_hidden(
+        // Squeezed out by a window too narrow for it: the person did not fold it, so the lights
+        // stay (the plan keeps their room, in the toolbar).
+        assert!(!lights_hidden(
             &plan_of(true, false, false, 480.),
             false,
             false

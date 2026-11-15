@@ -1,6 +1,7 @@
 //! WindowServer test: a real GPUI window with a page view placed by `HostView`, the container's
-//! rounded corners, the traffic lights' visibility, the container's key swallowing, the focus
-//! helpers, the page-click report, and an `Overlay` child window.
+//! rounded corners, the traffic lights' visibility, the top tab strip's drag filler (laid out with
+//! the app's flex numbers), the container's key swallowing, the focus helpers, the page-click
+//! report, and an `Overlay` child window.
 //!
 //! AppKit must run on the main thread, and libtest runs `#[test]`s on worker threads, so this
 //! target has `harness = false` and its own `main`. It behaves like an `#[ignore = "needs
@@ -20,9 +21,9 @@ use std::time::Duration;
 use emblem_primitives::SurfaceId;
 use emblem_sys_mac::{HostView, Overlay, pressure, trampoline};
 use gpui::{
-    App, AppContext, AsyncApp, Bounds, Context, FocusHandle, KeyBinding, KeyDownEvent, MouseButton,
-    Pixels, Render, Window, WindowBounds, WindowHandle, WindowOptions, actions, canvas, div, point,
-    prelude::*, px, rgb, size,
+    App, AppContext, AsyncApp, Bounds, Context, Div, FocusHandle, KeyBinding, KeyDownEvent,
+    MouseButton, MouseMoveEvent, Pixels, Render, Window, WindowBounds, WindowHandle, WindowOptions,
+    actions, canvas, div, point, prelude::*, px, rgb, size,
 };
 use gpui_platform::application;
 use objc2::rc::Retained;
@@ -143,6 +144,122 @@ impl Render for Painted {
             .on_mouse_down(MouseButton::Left, move |_, _, _| {
                 clicks.set(clicks.get() + 1)
             })
+    }
+}
+
+/// Where the strip's parts were laid out on the latest frame (window coordinates).
+#[derive(Default)]
+struct Laid {
+    row: Option<Bounds<Pixels>>,
+    tabs: Vec<Bounds<Pixels>>,
+    plus: Option<Bounds<Pixels>>,
+    filler: Option<Bounds<Pixels>>,
+}
+
+/// The top strip of the app (`apps/emblem` `ui::tab_row`, top mode) in a window of its own: the
+/// lights' room (78 pt) before a row of `tabs` tabs (60 to 220 pt wide), the "+" (26 pt) and the
+/// drag filler, with the row's 5 pt padding and 4 pt gaps. `tab_grow` and `filler_grow` are the
+/// flex-grow factors: the app's are `TAB_GROW` 1000 and `FILLER_GROW` 1 (a unit test in the app pins
+/// them: change them together). The test cannot lay out the app's own `tab_row` (apps/emblem is a
+/// binary crate); it lays out the same numbers with the same GPUI and Taffy.
+struct Strip {
+    tabs: u16,
+    tab_grow: f32,
+    filler_grow: f32,
+    laid: Rc<RefCell<Laid>>,
+    /// Presses on the filler, and moves with the left button held after one (the drag logic of
+    /// the app's `drag_area`, counting where the app calls `Window::start_window_move`).
+    downs: Rc<Cell<usize>>,
+    armed: Rc<Cell<bool>>,
+    drags: Rc<Cell<usize>>,
+}
+
+/// `el` with a canvas over it that reports its bounds on every frame.
+fn recorded(el: Div, report: impl Fn(Bounds<Pixels>) + 'static) -> Div {
+    el.relative().child(
+        canvas(move |bounds, _, _| report(bounds), |_, (), _, _| {})
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full(),
+    )
+}
+
+impl Render for Strip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        *self.laid.borrow_mut() = Laid::default();
+        let tabs: Vec<Div> = (0..self.tabs)
+            .map(|_| {
+                let laid = self.laid.clone();
+                let mut tab = recorded(
+                    div()
+                        .flex()
+                        .flex_1()
+                        .h(px(26.))
+                        .min_w(px(60.))
+                        .max_w(px(220.)),
+                    move |b| laid.borrow_mut().tabs.push(b),
+                );
+                tab.style().flex_grow = Some(self.tab_grow);
+                tab
+            })
+            .collect();
+        let plus = {
+            let laid = self.laid.clone();
+            recorded(div().flex_none().size(px(26.)), move |b| {
+                laid.borrow_mut().plus = Some(b);
+            })
+        };
+        let filler = {
+            let laid = self.laid.clone();
+            let (downs, armed, drags, up) = (
+                self.downs.clone(),
+                self.armed.clone(),
+                self.drags.clone(),
+                self.armed.clone(),
+            );
+            let mut filler = recorded(div().h_full().min_w(px(0.)), move |b| {
+                laid.borrow_mut().filler = Some(b);
+            })
+            .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                downs.set(downs.get() + 1);
+                armed.set(true);
+            })
+            .on_mouse_move({
+                let armed = self.armed.clone();
+                move |event: &MouseMoveEvent, _, _| {
+                    if armed.get() && event.pressed_button == Some(MouseButton::Left) {
+                        armed.set(false);
+                        drags.set(drags.get() + 1);
+                    }
+                }
+            })
+            .on_mouse_up(MouseButton::Left, move |_, _, _| up.set(false));
+            filler.style().flex_grow = Some(self.filler_grow);
+            filler
+        };
+        let row_laid = self.laid.clone();
+        div().size_full().bg(rgb(0xf2f2f4)).child(
+            recorded(div().flex().flex_row().w_full().h(px(36.)), move |b| {
+                row_laid.borrow_mut().row = Some(b);
+            })
+            .child(div().flex_none().w(px(78.)).h(px(36.)))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .h(px(36.))
+                    .gap(px(4.))
+                    .p(px(5.))
+                    .overflow_hidden()
+                    .children(tabs)
+                    .child(plus)
+                    .child(filler),
+            ),
+        )
     }
 }
 
@@ -312,6 +429,26 @@ fn corners_of(container: &NSView) -> Option<(f64, String, bool)> {
     ))
 }
 
+/// Mouse events of the given kinds at a point in GPUIView coordinates, through `NSApp sendEvent:`.
+fn mouse(
+    mtm: MainThreadMarker,
+    gpui_view: &NSView,
+    window: &NSWindow,
+    kinds: &[NSEventType],
+    at: NSPoint,
+) {
+    let app = NSApplication::sharedApplication(mtm);
+    let in_window = gpui_view.convertPoint_toView(at, None);
+    for kind in kinds {
+        let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+            *kind, in_window, NSEventModifierFlags::empty(), uptime(), window.windowNumber(), None, 0, 1, 1.0,
+        );
+        if let Some(event) = event {
+            app.sendEvent(&event);
+        }
+    }
+}
+
 fn class_name(object: &AnyObject) -> String {
     object.class().name().to_string_lossy().into_owned()
 }
@@ -343,6 +480,224 @@ fn expected_screen(window: &NSWindow, rect: Bounds<Pixels>) -> NSRect {
         ),
         NSSize::new(w, h),
     )
+}
+
+/// H1: the top strip's empty tail has a width, so it can be hit (and move the window), once the
+/// tabs are at their widest; the tabs share the row before it; and with the old numbers (tabs 1,
+/// filler 0.0001) the same harness sees a 0 pt filler. A press and a drag on the filler reach it.
+/// Not driven: `Window::start_window_move` itself (`performWindowDragWithEvent:` hands the pointer
+/// to AppKit until the button goes up, which synthetic events cannot end) and the app's own
+/// `tab_row`.
+async fn strip_checks(cx: &mut AsyncApp, mtm: MainThreadMarker, r: &mut Report) {
+    let laid: Rc<RefCell<Laid>> = Rc::default();
+    let downs: Rc<Cell<usize>> = Rc::default();
+    let armed: Rc<Cell<bool>> = Rc::default();
+    let drags: Rc<Cell<usize>> = Rc::default();
+    let host: Host = Rc::default();
+    let opened = cx.update(|cx| {
+        let bounds = Bounds::centered(None, size(px(1000.0), px(300.0)), cx);
+        let (built_laid, built_downs, built_armed, built_drags, built_host) = (
+            laid.clone(),
+            downs.clone(),
+            armed.clone(),
+            drags.clone(),
+            host.clone(),
+        );
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                // What the app asks for (`ui::layout::WINDOW_MIN_W` by `WINDOW_MIN_H`).
+                window_min_size: Some(size(px(520.0), px(360.0))),
+                ..WindowOptions::default()
+            },
+            move |window, cx| {
+                if let Ok(view) = HostView::attach(window) {
+                    *built_host.borrow_mut() = Some(view);
+                }
+                cx.new(|_| Strip {
+                    tabs: 0,
+                    tab_grow: 1000.0,
+                    filler_grow: 1.0,
+                    laid: built_laid,
+                    downs: built_downs,
+                    armed: built_armed,
+                    drags: built_drags,
+                })
+            },
+        )
+    });
+    let handle = match opened {
+        Ok(handle) => handle,
+        Err(err) => {
+            r.check("strip: open a window", false, err.to_string());
+            return;
+        }
+    };
+    wait(cx, 400).await;
+    let set = |tabs: u16, tab_grow: f32, filler_grow: f32, cx: &mut AsyncApp| {
+        handle
+            .update(cx, |strip, _, cx| {
+                strip.tabs = tabs;
+                strip.tab_grow = tab_grow;
+                strip.filler_grow = filler_grow;
+                cx.notify();
+            })
+            .is_ok()
+    };
+    let width = |b: Bounds<Pixels>| f32::from(b.size.width);
+    // What fits: the row's padding (5 pt each side) and the lights' room (78 pt) come off the
+    // row; a tab is at most 220 pt, the "+" 26 pt, and there is a 4 pt gap between the parts.
+    let content_of = |l: &Laid| l.row.map_or(0.0, width) - 78.0 - 10.0;
+
+    for n in 1..=3_u16 {
+        set(n, 1000.0, 1.0, cx);
+        wait(cx, 300).await;
+        let l = laid.borrow();
+        let tabs: Vec<f32> = l.tabs.iter().map(|b| width(*b)).collect();
+        let filler = l.filler.map_or(-1.0, width);
+        let expected = content_of(&l) - 220.0 * f32::from(n) - 26.0 - 4.0 * f32::from(n + 1);
+        r.check(
+            &format!("strip: with {n} tab(s) at their widest the filler takes the rest"),
+            tabs.len() == usize::from(n)
+                && tabs.iter().all(|w| (w - 220.0).abs() < 0.5)
+                && filler > 1.0
+                && (filler - expected).abs() < 1.0,
+            format!("tabs {tabs:?}, filler {filler}, expected {expected}"),
+        );
+    }
+
+    set(4, 1000.0, 1.0, cx);
+    wait(cx, 300).await;
+    {
+        let l = laid.borrow();
+        let tabs: Vec<f32> = l.tabs.iter().map(|b| width(*b)).collect();
+        let filler = l.filler.map_or(-1.0, width);
+        r.check(
+            "strip: when the tabs fill the row they share it and the filler takes nothing from them",
+            tabs.len() == 4
+                && tabs
+                    .iter()
+                    .all(|w| (w - tabs[0]).abs() < 0.5 && *w < 220.0 && *w > 200.0)
+                && (0.0..1.0).contains(&filler),
+            format!("tabs {tabs:?}, filler {filler}"),
+        );
+    }
+
+    set(30, 1000.0, 1.0, cx);
+    wait(cx, 300).await;
+    {
+        let l = laid.borrow();
+        let tabs: Vec<f32> = l.tabs.iter().map(|b| width(*b)).collect();
+        let filler = l.filler.map_or(-1.0, width);
+        r.check(
+            "strip: 30 tabs keep their narrowest, 60 pt, and the filler is empty",
+            tabs.len() == 30 && tabs.iter().all(|w| (w - 60.0).abs() < 0.5) && filler < 1.0,
+            format!(
+                "first tabs {:?}, filler {filler}",
+                &tabs[..tabs.len().min(3)]
+            ),
+        );
+    }
+
+    // The control: the numbers of the first version (tabs 1, filler 0.0001) in the same harness.
+    set(2, 1.0, 0.0001, cx);
+    wait(cx, 300).await;
+    {
+        let l = laid.borrow();
+        let filler = l.filler.map_or(-1.0, width);
+        r.check(
+            "strip, control: with the old numbers (tabs 1, filler 0.0001) the filler is 0 pt wide",
+            (0.0..1.0).contains(&filler),
+            format!("filler {filler}"),
+        );
+    }
+
+    // `window_min_size` reaches AppKit: the content minimum is what a user's resize obeys.
+    let min = host
+        .borrow()
+        .as_ref()
+        .map(|h| h.ns_window().contentMinSize());
+    r.check(
+        "window_min_size: the window's content minimum is 520 x 360 pt",
+        min.is_some_and(|m| (m.width - 520.0).abs() < 0.5 && (m.height - 360.0).abs() < 0.5),
+        format!("{min:?}"),
+    );
+
+    // A press, then a drag, on the filler reach it; on a tab they do not.
+    set(2, 1000.0, 1.0, cx);
+    wait(cx, 300).await;
+    let natives = host.borrow().as_ref().map(|h| {
+        let view: Retained<NSView> = Retained::from(h.gpui_view());
+        let window: Retained<NSWindow> = Retained::from(h.ns_window());
+        (view, window)
+    });
+    let spots = {
+        let l = laid.borrow();
+        l.filler.zip(l.tabs.first().copied())
+    };
+    if let (Some((gpui_view, ns_window)), Some((filler, tab))) = (natives, spots) {
+        let view_h = gpui_view.bounds().size.height;
+        let centre = |b: Bounds<Pixels>| {
+            let c = b.center();
+            NSPoint::new(
+                f64::from(f32::from(c.x)),
+                view_h - f64::from(f32::from(c.y)),
+            )
+        };
+        let nudged = |p: NSPoint| NSPoint::new(p.x + 6.0, p.y);
+        let (on_filler, on_tab) = (centre(filler), centre(tab));
+        let drag_on = |at: NSPoint| {
+            mouse(
+                mtm,
+                &gpui_view,
+                &ns_window,
+                &[NSEventType::LeftMouseDown],
+                at,
+            );
+            mouse(
+                mtm,
+                &gpui_view,
+                &ns_window,
+                &[NSEventType::LeftMouseDragged],
+                nudged(at),
+            );
+            mouse(
+                mtm,
+                &gpui_view,
+                &ns_window,
+                &[NSEventType::LeftMouseUp],
+                nudged(at),
+            );
+        };
+        drag_on(on_tab);
+        wait(cx, 150).await;
+        let (d0, m0) = (downs.get(), drags.get());
+        r.check(
+            "strip: a press and a drag on a tab do not reach the filler",
+            d0 == 0 && m0 == 0,
+            format!("presses {d0}, drags {m0}"),
+        );
+        drag_on(on_filler);
+        wait(cx, 150).await;
+        r.check(
+            "strip: a press and a drag on the filler reach it, once (a drag starts the window move)",
+            downs.get() == 1 && drags.get() == 1 && !armed.get(),
+            format!(
+                "presses {}, drags {}, armed {}",
+                downs.get(),
+                drags.get(),
+                armed.get()
+            ),
+        );
+    } else {
+        r.check(
+            "strip: the window and the filler are there",
+            false,
+            String::new(),
+        );
+    }
+    let _closed = handle.update(cx, |_, window, _| window.remove_window());
+    wait(cx, 200).await;
 }
 
 async fn run(handle: WindowHandle<Root>, host: Host, cx: &mut AsyncApp) -> Report {
@@ -531,6 +886,28 @@ async fn run(handle: WindowHandle<Root>, host: Host, cx: &mut AsyncApp) -> Repor
         "set_traffic_lights_hidden: hidden after a fold, shown after an unfold, the buttons where they were",
         folded && unfolded && frames_before == frames_after && frames_before.iter().all(Option::is_some),
         format!("folded {folded}, unfolded {unfolded}, frames {frames_before:?} -> {frames_after:?}"),
+    );
+    // AppKit can show the buttons again by itself (leaving full screen): the next call that
+    // says "hidden" hides them even though the last call already said so.
+    let set_hidden = |hidden: bool, cx: &mut AsyncApp| {
+        handle
+            .update(cx, |_, window, _| {
+                emblem_sys_mac::set_traffic_lights_hidden(window, hidden)
+            })
+            .is_ok_and(|result| result.is_ok())
+    };
+    let first = set_hidden(true, cx);
+    if let Some(button) = ns_window.standardWindowButton(NSWindowButton::CloseButton) {
+        button.setHidden(false);
+    }
+    let shown_by_appkit = button_hidden(NSWindowButton::CloseButton) == Some(false);
+    let again = set_hidden(true, cx);
+    let reapplied = all_buttons(true);
+    set_hidden(false, cx);
+    r.check(
+        "set_traffic_lights_hidden: sets the state on every call (AppKit may show the buttons again)",
+        first && shown_by_appkit && again && reapplied && all_buttons(false),
+        format!("shown by AppKit {shown_by_appkit}, hidden again {reapplied}"),
     );
     let full = handle
         .update(cx, |_, window, _| emblem_sys_mac::is_full_screen(window))
@@ -977,6 +1354,9 @@ async fn run(handle: WindowHandle<Root>, host: Host, cx: &mut AsyncApp) -> Repor
         !panel.isVisible() && panel.parentWindow().is_none(),
         String::new(),
     );
+
+    // ---- the top strip's drag filler (P3c, H1) ----
+    strip_checks(cx, mtm, &mut r).await;
 
     // ---- memory pressure on the main thread ----
     let subscription = pressure::subscribe(|level| println!("  pressure event: {level:?}"));

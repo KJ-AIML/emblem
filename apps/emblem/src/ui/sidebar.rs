@@ -26,7 +26,7 @@ use gpui::{
 use serde_json::json;
 
 use crate::app::Browser;
-use crate::ui::layout::{TRAFFIC_ROOM_W, TRAFFIC_ROW_H};
+use crate::ui::layout::Rect;
 use crate::ui::tab_row::{IconImages, Look, PIN_H, Place, SIDE_ROW_H, run, tab};
 use crate::ui::theme::Theme;
 use crate::ui::window::{WindowView, drag_area};
@@ -45,6 +45,16 @@ pub const PINS_MAX_H: f32 = PIN_ROWS_SHOWN * PIN_H + (PIN_ROWS_SHOWN - 1.) * PIN
 pub const ROW_GAP: f32 = 2.;
 /// What one list item takes: the row and the gap under it.
 pub const ROW_PITCH: f32 = SIDE_ROW_H + ROW_GAP;
+/// The height of the top row where the lights have no room (full screen): it still holds ‹ › ↻.
+pub const NAV_ROW_H: f32 = 34.;
+
+/// The top row's size: the lights' room (`Plan::traffic_room`) when there is one, else the row of
+/// the three buttons alone (full screen: an open sidebar there has no empty band where the
+/// lights are not).
+pub fn traffic_row_size(room: Option<Rect>) -> (f32, f32) {
+    room.map_or((0., NAV_ROW_H), |r| (r.w.max(0.), r.h.max(NAV_ROW_H)))
+}
+
 /// What a sidebar is given when it is asked for a width that is no number or less than a point.
 const FALLBACK_WIDTH: f32 = 240.;
 
@@ -250,7 +260,8 @@ fn new_tab_row(
         .into_any_element()
 }
 
-/// The sidebar, `width` points wide and as high as its parent.
+/// The sidebar, `width` points wide and as high as its parent. `traffic_room` is where the window's
+/// buttons are (`Plan::traffic_room`): the first row has their room, or none in full screen.
 ///
 /// `field` is the address field (the window's own, with its suggestions canvas) and `nav` the
 /// back, forward and reload buttons. `parts` are the tabs and the "New tab" row (`parts()`). The
@@ -265,6 +276,7 @@ pub fn sidebar(
     nav: [AnyElement; 3],
     parts: Parts,
     width: f32,
+    traffic_room: Option<Rect>,
 ) -> AnyElement {
     let Parts {
         pins,
@@ -272,16 +284,17 @@ pub fn sidebar(
         new_tab,
     } = parts;
     let loading = state.strip.selected_tab().is_some_and(|t| t.loading);
+    let (room_w, row_h) = traffic_row_size(traffic_room);
     let traffic_row = div()
         .flex()
         .flex_none()
         .items_center()
         .gap(px(2.))
         .w_full()
-        .h(px(TRAFFIC_ROW_H))
+        .h(px(row_h))
         .pr(px(8.))
         // The window moves by what is left empty here: the room of its buttons, and the gap.
-        .child(drag_area().flex_none().w(px(TRAFFIC_ROOM_W)).h_full())
+        .child(drag_area().flex_none().w(px(room_w)).h_full())
         .child(drag_area().flex_1().h_full())
         .children(nav);
     let field = div()
@@ -495,6 +508,40 @@ mod tests {
         assert_eq!(PINS_MAX_H, 3. * PIN_H + 2. * 6. + 8.);
         let pins = strip_of((1..=100).map(|n| tab_n(n, true, false)).collect(), Some(1));
         assert_eq!(split(&pins).pin_rows.len(), 25);
+    }
+
+    /// L1: the top row's size comes from the plan: the lights' room when they are there, the row of
+    /// buttons alone when they are not (full screen).
+    #[test]
+    fn the_top_row_is_sized_by_the_lights_room() {
+        let room = Rect {
+            x: 0.,
+            y: 0.,
+            w: 78.,
+            h: 38.,
+        };
+        assert_eq!(traffic_row_size(Some(room)), (78., 38.));
+        assert_eq!(traffic_row_size(None), (0., NAV_ROW_H));
+        // A room smaller than the buttons' own row does not squash them.
+        let small = Rect { h: 10., ..room };
+        assert_eq!(traffic_row_size(Some(small)).1, NAV_ROW_H);
+        // The plan's own: full screen has no room, a window has.
+        use crate::ui::layout::{Input, plan};
+        let input = |full_screen| Input {
+            window: (1200., 800.),
+            left: true,
+            folded: false,
+            full_screen,
+            sidebar_w: 240.,
+        };
+        assert_eq!(
+            traffic_row_size(plan(input(false)).traffic_room),
+            (78., 38.)
+        );
+        assert_eq!(
+            traffic_row_size(plan(input(true)).traffic_room),
+            (0., NAV_ROW_H)
+        );
     }
 
     #[test]

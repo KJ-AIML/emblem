@@ -11,9 +11,22 @@
 //!   with `CARD_RADIUS` corners. The sidebar's first `TRAFFIC_ROW_H` points hold the window's
 //!   traffic lights (`traffic_room`).
 //! - **The card keeps at least `MIN_CARD_W`.** The sidebar gives way first (down to `SIDEBAR_MIN`);
-//!   when even that leaves the card narrower, the sidebar folds for that frame.
-//! - **Folded** (`folded`, or folded for the frame): no sidebar; the card has the frame on all four
-//!   sides, and no traffic-light room (the window hides the buttons while the sidebar is away).
+//!   when even that leaves the card narrower, the sidebar is **squeezed out** for that frame
+//!   (`Plan::squeezed`). The window's minimum size (`WINDOW_MIN_W`) makes that impossible in
+//!   practice; the rule stays as the defensive path.
+//! - **Folded by the person** (`folded`): no sidebar; the card has the frame on all four sides,
+//!   and no traffic-light room: the window hides the buttons while the person has the sidebar away.
+//! - **Squeezed out** is not folded: the sidebar is missing but the person did not fold it, so the
+//!   lights stay visible and keep their room (`traffic_room` is `Some`), which the toolbar gives
+//!   them and makes a drag area. A later change of `folded` is the person's: ⌘S or a peek must
+//!   still be able to act on a window that is wide again.
+//! - **The lights are visible exactly when `traffic_room` is `Some`:** not in full screen, and not
+//!   while folded by the person. The integration hides them (`set_traffic_lights_hidden`) when it
+//!   is `None` and `folded` (never because the sidebar is `None` alone, and never on `squeezed`),
+//!   and calls it again whenever the plan says "hidden" (AppKit may show them again after a
+//!   full-screen round trip). With a sidebar the room is the first row of the sidebar
+//!   (`traffic_room`'s height, so none in full screen: an open sidebar there has no empty band);
+//!   without one, the first `TRAFFIC_ROOM_W` points of the toolbar (Left) or of the strip (Top).
 //! - **Top** (`!left`): no sidebar and no card; the page is not framed, so `radius` is 0. The strip
 //!   across the top reserves `TRAFFIC_ROOM_W` for the lights; `card` is the whole window (the
 //!   window lays the strip, the toolbar and the page out itself).
@@ -51,6 +64,16 @@ pub const TRAFFIC_ROW_H: f32 = 38.;
 pub const TRAFFIC_ROOM_W: f32 = 78.;
 /// The card is never narrower than this: the sidebar shrinks, then folds, to keep it.
 pub const MIN_CARD_W: f32 = 320.;
+/// The window's content minimum (`window::open`): the narrowest sidebar, the gap and the narrowest
+/// card fit in it, so a sidebar the person has not folded is never squeezed out.
+pub const WINDOW_MIN_W: f32 = 520.;
+pub const WINDOW_MIN_H: f32 = 360.;
+// The minimum holds the narrowest sidebar, the gap and the narrowest card, and not much more (a
+// minimum that kept a wider card than needed would only take room from the person); the toolbar's
+// lights' room, three buttons and a usable field fit in it too.
+const _: () = assert!(WINDOW_MIN_W >= SIDEBAR_MIN + CARD_GAP + MIN_CARD_W);
+const _: () = assert!(WINDOW_MIN_W < SIDEBAR_MIN + CARD_GAP + MIN_CARD_W + 20.);
+const _: () = assert!(WINDOW_MIN_W >= TRAFFIC_ROOM_W + 3. * 30. + 200.);
 
 /// What the window looks like now.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -87,6 +110,9 @@ pub struct Plan {
     pub traffic_room: Option<Rect>,
     /// The card's corner radius, 0 where the page is not a card.
     pub radius: f32,
+    /// The sidebar is missing only because the window is too narrow for it (the person did not
+    /// fold it).
+    pub squeezed: bool,
 }
 
 /// What is left of the frame around the card, per side, in points. The window turns it into the
@@ -149,14 +175,16 @@ pub fn plan(i: Input) -> Plan {
             card: Rect { x: 0., y: 0., w, h },
             traffic_room: traffic_room(i.full_screen, w, h),
             radius,
+            squeezed: false,
         };
     }
 
     // The widest sidebar that still leaves the card its minimum and the frame on the right. If
-    // even the narrowest does not fit, the sidebar folds for this frame.
+    // even the narrowest does not fit, the sidebar folds for this frame: squeezed out, which is
+    // not the person's fold (the lights stay, and so does their room).
     let room = w - gap - MIN_CARD_W;
-    let sidebar_w =
-        (!i.folded && room >= SIDEBAR_MIN).then(|| asked_sidebar(i.sidebar_w).min(room));
+    let fits = room >= SIDEBAR_MIN;
+    let sidebar_w = (!i.folded && fits).then(|| asked_sidebar(i.sidebar_w).min(room));
     let left_gap = if sidebar_w.is_some() { 0. } else { gap };
     let card_x = sidebar_w.unwrap_or(left_gap);
     let card_w = (w - card_x - gap).max(1.);
@@ -174,9 +202,16 @@ pub fn plan(i: Input) -> Plan {
             w: card_w,
             h: card_h,
         },
-        // While the sidebar is away the buttons are hidden, so nothing is kept for them.
-        traffic_room: sidebar_w.and_then(|_| traffic_room(i.full_screen, w, h)),
+        // The lights are hidden only while the person has the sidebar folded: then nothing is kept
+        // for them. Otherwise they are visible (not in full screen), in the sidebar's row, or,
+        // with the sidebar squeezed out, in the toolbar's.
+        traffic_room: if i.folded {
+            None
+        } else {
+            traffic_room(i.full_screen, w, h)
+        },
         radius: radius.min(card_w.min(card_h) / 2.),
+        squeezed: !i.folded && !fits,
     }
 }
 
@@ -277,13 +312,128 @@ mod tests {
         let p = plan(input(480., 800.));
         assert_eq!(p.sidebar, None);
         assert!(p.card.w >= MIN_CARD_W, "{p:?}");
-        assert_eq!(p.traffic_room, None);
+        // The person did not fold it, so the lights are still there and keep their room.
+        assert!(p.squeezed);
+        assert_eq!(p.traffic_room, Some(rect(0., 0., 78., 38.)));
         // Just wide enough for the narrowest sidebar: it stays.
         let edge = plan(input(SIDEBAR_MIN + CARD_GAP + MIN_CARD_W, 800.));
         assert_eq!(edge.sidebar.map(|s| s.w), Some(SIDEBAR_MIN));
         assert_eq!(edge.card.w, MIN_CARD_W);
         let under = plan(input(SIDEBAR_MIN + CARD_GAP + MIN_CARD_W - 1., 800.));
         assert_eq!(under.sidebar, None);
+    }
+
+    /// M2: a sidebar folded by the person and one squeezed out by a narrow window are two states.
+    /// The lights are hidden only for the first; the integration reads `squeezed` (or
+    /// `traffic_room`) and never mistakes the second for the first.
+    #[test]
+    fn folded_by_the_person_is_not_squeezed_out() {
+        // Narrow and folded by the person: not squeezed, the lights are hidden, no room.
+        let folded_narrow = plan(Input {
+            folded: true,
+            ..input(480., 800.)
+        });
+        assert!(!folded_narrow.squeezed);
+        assert_eq!(folded_narrow.sidebar, None);
+        assert_eq!(folded_narrow.traffic_room, None);
+        // Wide and folded: the same.
+        let folded = plan(Input {
+            folded: true,
+            ..input(1200., 800.)
+        });
+        assert!(!folded.squeezed);
+        assert_eq!(folded.traffic_room, None);
+        // Open: not squeezed. Squeezed, lights visible, no sidebar, room for them.
+        assert!(!plan(input(1200., 800.)).squeezed);
+        let squeezed = plan(input(500., 800.));
+        assert!(squeezed.squeezed && squeezed.sidebar.is_none());
+        assert_eq!(squeezed.traffic_room, Some(rect(0., 0., 78., 38.)));
+        // The edge: 506 holds the narrowest sidebar, 505 does not.
+        assert!(!plan(input(506., 800.)).squeezed);
+        assert!(plan(input(505., 800.)).squeezed);
+        // Top mode has no sidebar to be squeezed out of.
+        for w in [100., 480., 1200.] {
+            let top = plan(Input {
+                left: false,
+                ..input(w, 800.)
+            });
+            assert!(!top.squeezed, "{w}");
+        }
+    }
+
+    /// M2: wherever the lights are visible (not full screen, not folded by the person) and no
+    /// sidebar holds them, the plan keeps their room: the toolbar or the strip gives it to them and
+    /// makes it a drag area. Where they are hidden, or gone (full screen), there is none.
+    #[test]
+    fn the_lights_have_room_whenever_they_are_visible() {
+        for w in (0..2000_u16).step_by(37).map(f32::from) {
+            for left in [true, false] {
+                for folded in [false, true] {
+                    for full_screen in [false, true] {
+                        let p = plan(Input {
+                            left,
+                            folded,
+                            full_screen,
+                            ..input(w, 600.)
+                        });
+                        let hidden_by_the_person = left && folded;
+                        let visible = !full_screen && !hidden_by_the_person;
+                        assert_eq!(
+                            p.traffic_room.is_some(),
+                            visible,
+                            "{w} left {left} folded {folded} full {full_screen}: {p:?}"
+                        );
+                        // `squeezed` is what a missing sidebar is when the person did not fold.
+                        assert_eq!(
+                            p.squeezed,
+                            left && !folded && p.sidebar.is_none(),
+                            "{w} left {left} folded {folded} full {full_screen}: {p:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// L5 and M2: at the window's minimum a sidebar that was not folded is never squeezed out and
+    /// the card keeps `MIN_CARD_W`; the minimum is exactly what the rule needs, no more.
+    #[test]
+    fn the_window_minimum_never_squeezes() {
+        for w in (500..2400_u16)
+            .step_by(3)
+            .map(f32::from)
+            .filter(|w| *w >= WINDOW_MIN_W)
+        {
+            let p = plan(input(w, WINDOW_MIN_H));
+            assert!(!p.squeezed && p.sidebar.is_some(), "{w}: {p:?}");
+            assert!(p.card.w >= MIN_CARD_W, "{w}: {p:?}");
+        }
+    }
+
+    /// L1: the traffic row at the top of the sidebar is `traffic_room`'s height where there is a
+    /// sidebar, and nothing where the lights are not (full screen: an open sidebar keeps its tabs
+    /// but not an empty band where the lights were). The window sizes the row from it.
+    #[test]
+    fn the_sidebar_row_is_only_there_for_the_lights() {
+        let row_h = |p: &Plan| p.sidebar.and(p.traffic_room).map_or(0., |r| r.h);
+        assert_eq!(row_h(&plan(input(1200., 800.))), TRAFFIC_ROW_H);
+        let full = plan(Input {
+            full_screen: true,
+            ..input(1200., 800.)
+        });
+        assert!(full.sidebar.is_some());
+        assert_eq!(row_h(&full), 0.);
+        // No sidebar, no row (the room is then the toolbar's or the strip's).
+        let folded = plan(Input {
+            folded: true,
+            ..input(1200., 800.)
+        });
+        assert_eq!(row_h(&folded), 0.);
+        let squeezed = plan(input(480., 800.));
+        assert_eq!(
+            (row_h(&squeezed), squeezed.traffic_room.is_some()),
+            (0., true)
+        );
     }
 
     #[test]

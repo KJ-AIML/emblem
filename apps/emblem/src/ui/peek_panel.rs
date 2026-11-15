@@ -19,6 +19,7 @@ use gpui::{Context, Entity, UniformListScrollHandle, WeakEntity, Window, div, pr
 
 use crate::app::Browser;
 use crate::ui::field::Field;
+use crate::ui::layout::{self, Rect};
 use crate::ui::sidebar::{self, ScrollKey};
 use crate::ui::tab_row::IconImages;
 use crate::ui::theme::Theme;
@@ -93,6 +94,14 @@ impl Render for SidebarPanel {
                 nav,
                 parts,
                 width,
+                // The lights' place is under the panel (it covers them); in full screen there is
+                // none.
+                (!emblem_sys_mac::is_full_screen(window)).then_some(Rect {
+                    x: 0.,
+                    y: 0.,
+                    w: layout::TRAFFIC_ROOM_W,
+                    h: layout::TRAFFIC_ROW_H,
+                }),
             ))
             .child(div().flex_none().w(px(EDGE_W)).h_full().bg(theme.rule))
     }

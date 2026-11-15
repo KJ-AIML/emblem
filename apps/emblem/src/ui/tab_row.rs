@@ -318,8 +318,19 @@ pub(super) fn tints(look: Look, theme: Theme) -> Tints {
     }
 }
 
-/// The grow factor of the top row's drag filler, against 1 for every tab.
-const FILLER_GROW: f32 = 0.0001;
+/// The top strip's flex numbers. A tab grows by `TAB_GROW`, the drag filler after the "+" by
+/// `FILLER_GROW`; so the tabs share the row first (the filler gets `1 / (1000 n + 1)` of it while a
+/// tab can still grow, under a point), and once every tab is at `TAB_MAX_W` the filler, alone,
+/// takes the rest. Not a filler of grow 0.0001 against tabs of 1: when the unfrozen grow factors
+/// sum to less than 1 the free space is scaled by that sum, so a filler alone got a tenth of a
+/// point, 0 pt wide, and the strip's empty tail did not move the window.
+pub const TAB_GROW: f32 = 1000.;
+pub const FILLER_GROW: f32 = 1.;
+// The filler alone must be able to take all that is left, and the tabs must still come first.
+const _: () = assert!(FILLER_GROW >= 1. && TAB_GROW >= 1000. * FILLER_GROW);
+/// A top-strip tab's narrowest and widest.
+const TAB_MIN_W: f32 = 60.;
+const TAB_MAX_W: f32 = 220.;
 
 /// Where a tab sits in the row, and how it is drawn.
 #[derive(Debug, Clone, Copy)]
@@ -536,7 +547,11 @@ pub(super) fn tab(
     let side = matches!(look, Look::Side | Look::Pin);
     base.px(px(if look == Look::Side { 8. } else { 6. }))
         .when(side, |d| d.w_full())
-        .when(!side, |d| d.flex_1().min_w(px(60.)).max_w(px(220.)))
+        .when(!side, |d| {
+            let mut d = d.flex_1().min_w(px(TAB_MIN_W)).max_w(px(TAB_MAX_W));
+            d.style().flex_grow = Some(TAB_GROW);
+            d
+        })
         .child(tile)
         .child(text)
         .when(mark(t, look) == Some(Mark::Word), |d| {
@@ -569,6 +584,23 @@ fn private_dot(theme: Theme) -> AnyElement {
 mod tests {
     use super::*;
     use emblem_primitives::{Millis, SiteUrl};
+
+    /// H1: the strip's empty tail is a drag area only if it has a width. In a flex row, when the
+    /// unfrozen items' grow factors sum to less than 1 the free space is scaled by that sum (CSS
+    /// flexbox, and Taffy 0.15.0, probed): once the tabs are frozen at their widest the filler is
+    /// alone, and with a grow of 0.0001 it got about 0.1 pt, which rounds to nothing. So the
+    /// filler's grow is at least 1, and the tabs' is far larger so that they still share the row
+    /// first.
+    #[test]
+    fn the_strips_empty_tail_has_a_width_once_the_tabs_are_at_their_widest() {
+        // (`FILLER_GROW >= 1` and the tabs' lead are also a compile-time assertion beside them.)
+        // The numbers the WindowServer test of emblem-sys-mac (`tests/window.rs`, `strip`) lays
+        // out in a real window: change them together.
+        assert_eq!(
+            (TAB_GROW, FILLER_GROW, TAB_MIN_W, TAB_MAX_W),
+            (1000., 1., 60., 220.)
+        );
+    }
 
     fn tab_at(url: Option<&str>, title: &str) -> Tab {
         let mut t = Tab::new(TabId(1), Millis(0));
