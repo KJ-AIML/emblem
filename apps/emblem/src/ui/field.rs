@@ -10,6 +10,14 @@
 //! Enter, Escape, Up and Down (the suggestions), and Tab (back to the page). The caret steps by
 //! grapheme cluster (`FieldText`). While the field is being edited and is empty, the placeholder
 //! stays, dimmed, behind the caret.
+//!
+//! The line shapes and draws what it shows, every frame, so it never shapes a long buffer whole:
+//! when the field is not being edited it shows at most `MAX_SHOWN_CHARS` of the address, and while
+//! it is being edited, a buffer over `EDIT_WINDOW_CHARS` (⌘L on an address of up to 2 MiB, a large
+//! paste) is drawn through a window of that many characters around the caret, with "…" on a cut
+//! side (`field_text::window_around`); the caret, the selection, the composing text and the mouse
+//! are placed through the window's offset (`Windowed`). The buffer itself is never cut: editing,
+//! copy and submit use all of it.
 
 use std::ops::Range;
 
@@ -22,7 +30,7 @@ use gpui::{
 };
 
 use crate::app::{Browser, EditCopy, EditCut, EditPaste, EditSelectAll, FIELD_CONTEXT};
-use crate::ui::field_text::{FieldText, clip_display};
+use crate::ui::field_text::{EDIT_WINDOW_CHARS, FieldText, Windowed, clip_display, window_around};
 use crate::ui::guarded;
 use crate::ui::theme::Theme;
 use crate::wiring::log;
@@ -107,6 +115,9 @@ pub struct Field {
     editing: bool,
     layout: Option<ShapedLine>,
     bounds: Option<Bounds<Pixels>>,
+    /// The window of the buffer that `layout` was shaped from, while the buffer is over
+    /// `EDIT_WINDOW_CHARS` (or has been drawn whole: then the offsets map to themselves).
+    windowed: Option<Windowed>,
 }
 
 impl EventEmitter<FieldEvent> for Field {}
@@ -120,6 +131,7 @@ impl Field {
             editing: false,
             layout: None,
             bounds: None,
+            windowed: None,
         }
     }
 
@@ -388,13 +400,15 @@ impl EntityInputHandler for Field {
     ) -> Option<Bounds<Pixels>> {
         let layout = self.layout.as_ref()?;
         let range = self.buf.bytes_range_of_utf16(&range_utf16);
+        // The line shows a window of a long buffer: the offsets are in the buffer's.
+        let shown = |at: usize| self.windowed.as_ref().map_or(at, |w| w.to_shown(at));
         Some(Bounds::from_corners(
             point(
-                bounds.left() + layout.x_for_index(range.start),
+                bounds.left() + layout.x_for_index(shown(range.start)),
                 bounds.top(),
             ),
             point(
-                bounds.left() + layout.x_for_index(range.end),
+                bounds.left() + layout.x_for_index(shown(range.end)),
                 bounds.bottom(),
             ),
         ))
@@ -408,7 +422,10 @@ impl EntityInputHandler for Field {
     ) -> Option<usize> {
         let local = self.bounds?.localize(&at)?;
         let layout = self.layout.as_ref()?;
-        Some(self.buf.utf16_at_bytes(layout.closest_index_for_x(local.x)))
+        let shown = layout.closest_index_for_x(local.x);
+        // An index into the window that the line shows is an offset of the buffer.
+        let bytes = self.windowed.as_ref().map_or(shown, |w| w.to_buffer(shown));
+        Some(self.buf.utf16_at_bytes(bytes))
     }
 }
 
@@ -483,6 +500,7 @@ struct Prepainted {
     line: Option<ShapedLine>,
     caret: Option<PaintQuad>,
     selection: Option<PaintQuad>,
+    window: Option<Windowed>,
 }
 
 impl IntoElement for TextLine {
@@ -515,22 +533,48 @@ fn shown_address_of(url: Option<&emblem_primitives::SiteUrl>) -> String {
     clip_display(&text, MAX_SHOWN_CHARS).into_owned()
 }
 
-/// What the field's line shows, and whether it is the dimmed placeholder: the text being edited;
-/// while editing an empty field, the placeholder (it stays while the field is focused and empty,
-/// behind the caret); when not editing, the address, or the placeholder if there is none.
-fn shown_text(editing: bool, text: &str, address: impl FnOnce() -> String) -> (String, bool) {
+/// What the field's line shows.
+struct Shown {
+    /// The text to shape: while editing, the buffer, or a window of it when it is over
+    /// `EDIT_WINDOW_CHARS` (B10: the line shapes what it draws, not a 20 MiB paste every frame).
+    text: String,
+    /// It is the dimmed placeholder.
+    dim: bool,
+    /// The window of the buffer that `text` is, when the line is drawing the buffer: the caret, the
+    /// selection and the composing text are placed through it.
+    window: Option<Windowed>,
+}
+
+/// What the field's line shows: the text being edited (through a window when it is long); while
+/// editing an empty field, the placeholder (it stays while the field is focused and empty, behind
+/// the caret); when not editing, the address, or the placeholder if there is none.
+fn shown_text(editing: bool, buf: &FieldText, address: impl FnOnce() -> String) -> Shown {
+    let placeholder = || Shown {
+        text: PLACEHOLDER.to_owned(),
+        dim: true,
+        window: None,
+    };
     if editing {
-        if text.is_empty() {
-            (PLACEHOLDER.to_owned(), true)
+        if buf.text().is_empty() {
+            placeholder()
         } else {
-            (text.to_owned(), false)
+            let window = window_around(buf.text(), buf.caret(), buf.selected(), EDIT_WINDOW_CHARS);
+            Shown {
+                text: window.shown(buf.text()),
+                dim: false,
+                window: Some(window),
+            }
         }
     } else {
         let address = address();
         if address.is_empty() {
-            (PLACEHOLDER.to_owned(), true)
+            placeholder()
         } else {
-            (address, false)
+            Shown {
+                text: address,
+                dim: false,
+                window: None,
+            }
         }
     }
 }
@@ -572,7 +616,13 @@ impl Element for TextLine {
         let field = self.field.read(cx);
         let focused = field.focus.is_focused(window);
         let style = window.text_style();
-        let (shown, dim) = shown_text(field.editing, field.buf.text(), || field.shown_address(cx));
+        let Shown {
+            text: shown,
+            dim,
+            window: cut,
+        } = shown_text(field.editing, &field.buf, || field.shown_address(cx));
+        // A byte offset of the buffer as an index into what is shaped.
+        let place = |at: usize| cut.as_ref().map_or(at, |w| w.to_shown(at));
         let color = if dim {
             self.theme.ink_dim
         } else {
@@ -590,11 +640,11 @@ impl Element for TextLine {
         let runs = match field.buf.marked().filter(|_| field.editing) {
             Some(marked) => [
                 TextRun {
-                    len: marked.start,
+                    len: place(marked.start),
                     ..base.clone()
                 },
                 TextRun {
-                    len: marked.end.saturating_sub(marked.start),
+                    len: place(marked.end).saturating_sub(place(marked.start)),
                     underline: Some(UnderlineStyle {
                         color: Some(color.into()),
                         thickness: px(1.),
@@ -603,7 +653,7 @@ impl Element for TextLine {
                     ..base.clone()
                 },
                 TextRun {
-                    len: shown.len().saturating_sub(marked.end),
+                    len: shown.len().saturating_sub(place(marked.end)),
                     ..base
                 },
             ]
@@ -620,7 +670,7 @@ impl Element for TextLine {
         let (caret, selection) = if !(field.editing && focused) {
             (None, None)
         } else if selected.is_empty() {
-            let x = line.x_for_index(field.buf.caret());
+            let x = line.x_for_index(place(field.buf.caret()));
             let caret = fill(
                 Bounds::new(
                     point(bounds.left() + x, bounds.top()),
@@ -633,11 +683,11 @@ impl Element for TextLine {
             let selection = fill(
                 Bounds::from_corners(
                     point(
-                        bounds.left() + line.x_for_index(selected.start),
+                        bounds.left() + line.x_for_index(place(selected.start)),
                         bounds.top(),
                     ),
                     point(
-                        bounds.left() + line.x_for_index(selected.end),
+                        bounds.left() + line.x_for_index(place(selected.end)),
                         bounds.bottom(),
                     ),
                 ),
@@ -649,6 +699,7 @@ impl Element for TextLine {
             line: Some(line),
             caret,
             selection,
+            window: cut,
         }
     }
 
@@ -687,9 +738,11 @@ impl Element for TextLine {
         if let Some(caret) = prepainted.caret.take() {
             window.paint_quad(caret);
         }
+        let window = prepainted.window.take();
         self.field.update(cx, |field, _| {
             field.layout = Some(line);
             field.bounds = Some(bounds);
+            field.windowed = window;
         });
     }
 }
@@ -722,18 +775,62 @@ mod tests {
     #[test]
     fn the_placeholder_stays_while_editing_an_empty_field() {
         let none = String::new;
-        assert_eq!(shown_text(true, "", none), (PLACEHOLDER.to_owned(), true));
+        let empty = FieldText::default();
+        let typed = FieldText::with_all_selected("ab".to_owned());
+        let placeholder = |s: Shown| (s.text, s.dim);
         assert_eq!(
-            shown_text(true, "", || "https://a.example/".to_owned()),
+            placeholder(shown_text(true, &empty, none)),
+            (PLACEHOLDER.to_owned(), true)
+        );
+        assert_eq!(
+            placeholder(shown_text(true, &empty, || "https://a.example/".to_owned())),
             (PLACEHOLDER.to_owned(), true),
             "the address is not shown while editing"
         );
-        assert_eq!(shown_text(true, "ab", none), ("ab".to_owned(), false));
-        assert_eq!(shown_text(false, "", none), (PLACEHOLDER.to_owned(), true));
         assert_eq!(
-            shown_text(false, "", || "https://a.example/".to_owned()),
+            placeholder(shown_text(true, &typed, none)),
+            ("ab".to_owned(), false)
+        );
+        assert_eq!(
+            placeholder(shown_text(false, &empty, none)),
+            (PLACEHOLDER.to_owned(), true)
+        );
+        assert_eq!(
+            placeholder(shown_text(false, &empty, || "https://a.example/".to_owned())),
             ("https://a.example/".to_owned(), false)
         );
+    }
+
+    /// B10: while editing, what the line shapes is a window of at most `EDIT_WINDOW_CHARS` (and
+    /// two ellipses) however long the buffer is; the buffer itself, what a copy and Enter use, is
+    /// the whole text.
+    #[test]
+    fn the_line_shapes_a_window_of_a_long_buffer_and_the_buffer_is_whole() {
+        let mut buf = FieldText::with_all_selected("x".repeat(20 << 20));
+        buf.home();
+        for caret_at in ["start", "end"] {
+            if caret_at == "end" {
+                buf.end();
+            }
+            let shown = shown_text(true, &buf, String::new);
+            let chars = shown.text.chars().count();
+            assert!(
+                chars <= EDIT_WINDOW_CHARS + 2,
+                "{caret_at}: {chars} characters"
+            );
+            assert!(!shown.dim);
+            let window = shown.window.as_ref().expect("a window");
+            assert!(window.range.start <= buf.caret() && buf.caret() <= window.range.end);
+        }
+        // The whole buffer is still there for the edit, the copy and the submit.
+        assert_eq!(buf.text().len(), 20 << 20);
+        buf.select_all();
+        assert_eq!(buf.selected_text().map(str::len), Some(20 << 20));
+        // A short buffer is shaped whole, with no ellipsis.
+        let short = FieldText::with_all_selected("https://a.example/".to_owned());
+        let shown = shown_text(true, &short, String::new);
+        assert_eq!(shown.text, "https://a.example/");
+        assert!(shown.window.is_some_and(|w| !w.start_cut && !w.end_cut));
     }
 
     /// The new keys are bound once each, in the field's own context.

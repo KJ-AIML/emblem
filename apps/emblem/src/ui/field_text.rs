@@ -33,6 +33,188 @@ pub fn clip_display(text: &str, max_chars: usize) -> Cow<'_, str> {
     Cow::Owned(format!("{}…", text.get(..kept).unwrap_or_default()))
 }
 
+/// The most characters of the editing buffer that are shaped and drawn in one frame (B10). A
+/// buffer over it is drawn through a window of this many characters around the caret.
+pub const EDIT_WINDOW_CHARS: usize = 4_096;
+
+/// How far (in characters) `window_around` looks on either side of a cut for a cluster boundary.
+const LOOK: usize = 32;
+
+/// The ellipsis that marks a cut side of the window.
+pub const ELLIPSIS: &str = "…";
+
+/// The part of an editing buffer that is shaped and drawn (see `window_around`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Windowed {
+    /// The bytes of the buffer that are drawn.
+    pub range: Range<usize>,
+    /// "…" is drawn before the window (the buffer goes on to the left of it).
+    pub start_cut: bool,
+    /// "…" is drawn after the window.
+    pub end_cut: bool,
+    /// The caret, in bytes from the start of `range`.
+    pub caret: usize,
+    /// The selection, in bytes from the start of `range`, cut to the window.
+    pub selection: Range<usize>,
+}
+
+impl Windowed {
+    /// How many bytes of "…" come before the window in what is shaped.
+    fn lead(&self) -> usize {
+        if self.start_cut { ELLIPSIS.len() } else { 0 }
+    }
+
+    /// What is shaped and drawn: the window of `text`, with "…" on a cut side.
+    pub fn shown(&self, text: &str) -> String {
+        let window = text.get(self.range.clone()).unwrap_or_default();
+        format!(
+            "{}{window}{}",
+            if self.start_cut { ELLIPSIS } else { "" },
+            if self.end_cut { ELLIPSIS } else { "" }
+        )
+    }
+
+    /// A byte offset of the buffer as an index into what is shaped; an offset outside the window
+    /// is the edge of it (the ellipsis is not part of the window).
+    pub fn to_shown(&self, buffer: usize) -> usize {
+        let at = buffer.clamp(self.range.start, self.range.end);
+        self.lead() + (at - self.range.start)
+    }
+
+    /// An index into what is shaped (a click, a point) as a byte offset of the buffer: on or before
+    /// the leading "…" is the start of the window, on or after the trailing one is its end.
+    pub fn to_buffer(&self, shown: usize) -> usize {
+        let inside = shown.saturating_sub(self.lead());
+        self.range.start + inside.min(self.range.len())
+    }
+}
+
+/// The part of `text` to shape and draw: all of it when it has at most `limit` characters, else a
+/// window of at most `limit` characters around `caret` (half before it and half after, the share
+/// one side cannot use going to the other), cut on cluster boundaries so that a cluster such as a
+/// family of emoji joined by U+200D is not split, and moved inward so the limit holds. The caret
+/// is always inside the window; `selection` is cut to it. Costs `limit` steps, not the length of
+/// `text`: the buffer can be megabytes. A cluster longer than `LOOK` characters at a cut is cut
+/// through (a base with thousands of combining marks), which is only ugly.
+pub fn window_around(text: &str, caret: usize, selection: Range<usize>, limit: usize) -> Windowed {
+    let len = text.len();
+    // Not a char boundary (no caller passes one): the one before it.
+    let mut caret = caret.min(len);
+    while !text.is_char_boundary(caret) {
+        caret -= 1;
+    }
+    // Over the limit only if there is a character past `limit`: costs `limit` steps. (No more bytes
+    // than the limit is under it whatever they are.)
+    let over = len > limit && text.char_indices().nth(limit).is_some();
+    if !over {
+        return Windowed {
+            range: 0..len,
+            start_cut: false,
+            end_cut: false,
+            caret,
+            selection,
+        };
+    }
+    // Half before the caret and the rest after it; what one side lacks goes to the other.
+    let (mut start, before) = step_back(text, caret, limit / 2);
+    let (mut end, after) = step_forward(text, caret, limit - limit / 2);
+    if before < limit / 2 {
+        end = step_forward(text, end, limit / 2 - before).0;
+    }
+    if after < limit - limit / 2 {
+        start = step_back(text, start, limit - limit / 2 - after).0;
+    }
+    // Cut on cluster boundaries, moving inward so that the limit holds; the caret stays inside
+    // (a cluster too long to find a boundary near the cut is cut through).
+    let inward_start = if start == 0 {
+        0
+    } else {
+        boundary_after(text, start)
+    };
+    let inward_end = if end == len {
+        len
+    } else {
+        boundary_before(text, end)
+    };
+    let start = if inward_start <= caret {
+        inward_start
+    } else {
+        start
+    };
+    let end = if inward_end >= caret { inward_end } else { end };
+    let clamp = |at: usize| at.clamp(start, end) - start;
+    Windowed {
+        range: start..end,
+        start_cut: start > 0,
+        end_cut: end < len,
+        caret: caret - start,
+        selection: clamp(selection.start)..clamp(selection.end),
+    }
+}
+
+/// The byte offset `n` characters before `from` (0 at the most), and how many it stepped.
+fn step_back(text: &str, from: usize, n: usize) -> (usize, usize) {
+    let head = text.get(..from).unwrap_or_default();
+    let mut at = from;
+    let mut stepped = 0;
+    for (i, _) in head.char_indices().rev().take(n) {
+        at = i;
+        stepped += 1;
+    }
+    (at, stepped)
+}
+
+/// The byte offset `n` characters after `from` (the end at the most), and how many it stepped.
+fn step_forward(text: &str, from: usize, n: usize) -> (usize, usize) {
+    let tail = text.get(from..).unwrap_or_default();
+    let mut at = from;
+    let mut stepped = 0;
+    for (i, c) in tail.char_indices().take(n) {
+        at = from + i + c.len_utf8();
+        stepped += 1;
+    }
+    (at, stepped)
+}
+
+/// The cluster boundaries near `at`: those of the text from `LOOK` characters before it to `LOOK`
+/// after it (the cluster rules need a few characters of context, not the whole text), and the
+/// start and end of that stretch.
+fn boundaries_near(text: &str, at: usize) -> (usize, usize, Vec<usize>) {
+    let lo = step_back(text, at, LOOK).0;
+    let hi = step_forward(text, at, LOOK).0;
+    let local = text.get(lo..hi).unwrap_or_default();
+    let starts = local.grapheme_indices(true).map(|(i, _)| lo + i).collect();
+    (lo, hi, starts)
+}
+
+/// The first cluster boundary at or after `at`; `at` itself when there is none within `LOOK`
+/// characters (a cluster that long).
+fn boundary_after(text: &str, at: usize) -> usize {
+    let (lo, hi, starts) = boundaries_near(text, at);
+    // The first start is the stretch's own start, not a boundary unless the text starts there.
+    let found = starts
+        .into_iter()
+        .filter(|b| *b > lo || lo == 0)
+        .find(|b| *b >= at);
+    match found {
+        Some(boundary) => boundary,
+        None if hi == text.len() => hi,
+        None => at,
+    }
+}
+
+/// The last cluster boundary at or before `at`; `at` itself when there is none within `LOOK`
+/// characters.
+fn boundary_before(text: &str, at: usize) -> usize {
+    let (lo, _, starts) = boundaries_near(text, at);
+    starts
+        .into_iter()
+        .filter(|b| *b > lo || lo == 0)
+        .take_while(|b| *b <= at)
+        .last()
+        .unwrap_or(at)
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FieldText {
     text: String,
@@ -764,5 +946,196 @@ mod tests {
         assert_eq!(t.caret(), 12);
         t.set_selection_utf16(&(1..3));
         assert_eq!(t.selected_text(), Some("วั"));
+    }
+
+    /// The family's cluster boundaries in `text`, as the whole text says them.
+    fn cluster_starts(text: &str) -> std::collections::BTreeSet<usize> {
+        text.grapheme_indices(true)
+            .map(|(i, _)| i)
+            .chain(std::iter::once(text.len()))
+            .collect()
+    }
+
+    /// B10: a buffer over the limit is shaped through a window of at most the limit around the
+    /// caret, wherever the caret is, and the caret and the selection stay inside it.
+    #[test]
+    fn a_huge_buffer_is_drawn_through_a_window_of_at_most_the_limit_around_the_caret() {
+        // 20 MiB: the window is the limit, not the buffer, and costs what a small buffer does.
+        let text = "ab".repeat(10 << 20);
+        let len = text.len();
+        for (name, caret) in [("start", 0), ("middle", len / 2), ("end", len)] {
+            let w = window_around(&text, caret, caret..caret, EDIT_WINDOW_CHARS);
+            let chars = text[w.range.clone()].chars().count();
+            assert!(chars <= EDIT_WINDOW_CHARS, "{name}: {chars} characters");
+            assert!(
+                chars >= EDIT_WINDOW_CHARS - 2 * LOOK,
+                "{name}: only {chars} characters"
+            );
+            assert!(
+                w.range.start <= caret && caret <= w.range.end,
+                "{name}: {w:?}"
+            );
+            assert_eq!(w.caret, caret - w.range.start, "{name}");
+            assert_eq!(w.selection, w.caret..w.caret, "{name}");
+            assert_eq!(w.start_cut, w.range.start > 0, "{name}");
+            assert_eq!(w.end_cut, w.range.end < len, "{name}");
+            // At the ends the window is all on one side of the caret.
+            if name == "start" {
+                assert_eq!((w.range.start, w.start_cut, w.end_cut), (0, false, true));
+            }
+            if name == "end" {
+                assert_eq!((w.range.end, w.start_cut, w.end_cut), (len, true, false));
+            }
+            if name == "middle" {
+                assert!(w.start_cut && w.end_cut);
+                // About half on each side.
+                assert!(
+                    w.caret.abs_diff(w.range.len() - w.caret) <= 2 * LOOK,
+                    "{w:?}"
+                );
+            }
+        }
+        // A selection that is much larger than the window is cut to it, and stays ordered.
+        let w = window_around(&text, len / 2, 0..len, EDIT_WINDOW_CHARS);
+        assert_eq!(w.selection, 0..w.range.len());
+        // A selection that ends in the window and starts far before it.
+        let caret = len / 2;
+        let w = window_around(&text, caret, 10..caret + 5, EDIT_WINDOW_CHARS);
+        assert_eq!(w.selection, 0..(caret + 5 - w.range.start));
+        // Multi-byte text: the window is in characters, not bytes, and on char boundaries.
+        let kanji = "漢字".repeat(100_000);
+        let caret = kanji.len() / 2 - kanji.len() / 2 % 3;
+        let w = window_around(&kanji, caret, caret..caret, EDIT_WINDOW_CHARS);
+        assert!(kanji.is_char_boundary(w.range.start) && kanji.is_char_boundary(w.range.end));
+        assert!(kanji[w.range.clone()].chars().count() <= EDIT_WINDOW_CHARS);
+    }
+
+    /// B10: a buffer at or under the limit is drawn whole, with no ellipsis; one character more is
+    /// windowed.
+    #[test]
+    fn a_buffer_at_or_under_the_limit_is_returned_unchanged() {
+        for text in [
+            "",
+            "a",
+            "https://a.example/path",
+            &"x".repeat(EDIT_WINDOW_CHARS),
+        ] {
+            for caret in [0, text.len() / 2, text.len()] {
+                let selection = 0..caret;
+                let w = window_around(text, caret, selection.clone(), EDIT_WINDOW_CHARS);
+                assert_eq!(
+                    w,
+                    Windowed {
+                        range: 0..text.len(),
+                        start_cut: false,
+                        end_cut: false,
+                        caret,
+                        selection,
+                    }
+                );
+            }
+        }
+        // Characters are what count, not bytes: a text of limit multi-byte characters is whole.
+        let wide = "é".repeat(EDIT_WINDOW_CHARS);
+        let w = window_around(&wide, 0, 0..0, EDIT_WINDOW_CHARS);
+        assert_eq!(
+            (w.range, w.start_cut, w.end_cut),
+            (0..wide.len(), false, false)
+        );
+        // One more character and it is a window.
+        let over = "x".repeat(EDIT_WINDOW_CHARS + 1);
+        let w = window_around(&over, 0, 0..0, EDIT_WINDOW_CHARS);
+        assert_eq!(
+            (w.range, w.start_cut, w.end_cut),
+            (0..EDIT_WINDOW_CHARS, false, true)
+        );
+    }
+
+    /// B10: a cluster at either cut is never split: a family of four joined by U+200D, placed so
+    /// that the raw cut falls at every place inside it.
+    #[test]
+    fn a_cluster_at_the_cut_is_never_split() {
+        let limit = 200;
+        for family_at in 0..FAMILY.chars().count() + 4 {
+            // The caret is in the middle; the family sits on the start cut, then on the end cut.
+            for side in ["start", "end"] {
+                let before = 500;
+                let after = 500;
+                let cut_from_caret = limit / 2;
+                let offset = match side {
+                    "start" => before - cut_from_caret + family_at - 3,
+                    _ => before + cut_from_caret + family_at - 3,
+                };
+                let mut chars: Vec<char> = "a".repeat(before + after).chars().collect();
+                let family: Vec<char> = FAMILY.chars().collect();
+                for (k, c) in family.iter().enumerate() {
+                    chars[offset + k] = *c;
+                }
+                let text: String = chars.iter().collect();
+                // The caret is `before` characters in (all of them are `a` or in the family, and
+                // the family is far from it).
+                let caret = text
+                    .char_indices()
+                    .nth(before)
+                    .map_or(text.len(), |(i, _)| i);
+                let w = window_around(&text, caret, caret..caret, limit);
+                let starts = cluster_starts(&text);
+                assert!(
+                    starts.contains(&w.range.start),
+                    "{side} {family_at}: start {w:?}"
+                );
+                assert!(
+                    starts.contains(&w.range.end),
+                    "{side} {family_at}: end {w:?}"
+                );
+                assert!(
+                    text[w.range.clone()].chars().count() <= limit,
+                    "{side} {family_at}"
+                );
+                assert!(w.range.start <= caret && caret <= w.range.end);
+            }
+        }
+        // A cluster that is far longer than the lookahead (a base with thousands of combining
+        // marks) cannot be kept whole: the cut falls inside it, but the caret is in the window
+        // and the window is still at most the limit.
+        let long = format!("a{}b", "\u{301}".repeat(10_000));
+        let caret = long.len() / 2 - (long.len() / 2) % 2;
+        let caret = (0..=caret)
+            .rev()
+            .find(|c| long.is_char_boundary(*c))
+            .unwrap_or(0);
+        let w = window_around(&long, caret, caret..caret, limit);
+        assert!(w.range.start <= caret && caret <= w.range.end, "{w:?}");
+        assert!(long[w.range.clone()].chars().count() <= limit);
+    }
+
+    /// B10: the offsets map both ways, through the ellipsis, for the shaped text.
+    #[test]
+    fn offsets_map_between_the_buffer_and_what_is_shaped() {
+        let text = "0123456789".repeat(100);
+        let caret = 500;
+        let w = window_around(&text, caret, caret..caret, 100);
+        assert!(w.start_cut && w.end_cut);
+        let shown = w.shown(&text);
+        assert!(shown.starts_with(ELLIPSIS) && shown.ends_with(ELLIPSIS));
+        assert_eq!(shown.chars().count(), 100 + 2);
+        // The caret, in the buffer, is the same character in what is shaped.
+        let at = w.to_shown(caret);
+        assert_eq!(shown[at..].chars().next(), text[caret..].chars().next());
+        // And back, for every offset of the window; the ellipsis ends map to the window's ends.
+        for buffer in w.range.clone() {
+            assert_eq!(w.to_buffer(w.to_shown(buffer)), buffer);
+        }
+        assert_eq!(w.to_buffer(0), w.range.start);
+        assert_eq!(w.to_buffer(ELLIPSIS.len() - 1), w.range.start);
+        assert_eq!(w.to_buffer(shown.len()), w.range.end);
+        assert_eq!(w.to_buffer(shown.len() - 1), w.range.end);
+        // An offset outside the window is the edge of it.
+        assert_eq!(w.to_shown(0), ELLIPSIS.len());
+        assert_eq!(w.to_shown(text.len()), shown.len() - ELLIPSIS.len());
+        // A whole buffer maps to itself.
+        let whole = window_around("abc", 1, 1..1, 100);
+        assert_eq!(whole.shown("abc"), "abc");
+        assert_eq!((whole.to_shown(2), whole.to_buffer(2)), (2, 2));
     }
 }
