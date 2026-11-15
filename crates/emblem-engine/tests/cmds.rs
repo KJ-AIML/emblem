@@ -6375,7 +6375,7 @@ fn clear_ranges_take_the_pages_of_that_time() -> Res<()> {
 }
 
 #[test]
-fn clear_all_drops_orphan_icons() -> Res<()> {
+fn a_clear_drops_the_icons_of_sites_with_no_page_left() -> Res<()> {
     let png = png_1x1().ok_or("no png")?;
     let (a_site, b_site) = (
         icon_key("https://a.example/")?,
@@ -6391,9 +6391,14 @@ fn clear_all_drops_orphan_icons() -> Res<()> {
     visit_at(&mut w, t, 10 * DAY - 60_000, "https://b.example/", "B")?;
     w.clock.set(10 * DAY);
 
-    // A part of the history: the icons stay (the sites may still be visited and open).
+    // A part of the history: the page of `b` (a minute old) goes, and with it the only page of
+    // its site, so its icon goes; the page of `a` is left, so its icon stays.
     w.ui("history.clear", json!({ "range": "hour" }))?;
-    assert_eq!(w.state().icons.len(), 2);
+    assert_eq!(w.state().icons.keys().collect::<Vec<_>>(), [&a_site]);
+    assert_eq!(
+        w.state().icons_persisted.iter().collect::<Vec<_>>(),
+        [&a_site]
+    );
     // All of it: no site has a page left, so no icon stays, in memory or on disk (the store is
     // told by the same record).
     visit_at(

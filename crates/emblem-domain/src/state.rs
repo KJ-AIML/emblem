@@ -325,20 +325,19 @@ impl BrowserState {
                 self.strip.closed.clear();
                 self.history_rev = self.history_rev.wrapping_add(1);
                 self.cleared_at = self.cleared_at.max(*at);
-                // Everything: what the person did not want kept goes with it. An icon stays only
-                // for a site a page of the history is still on (none, after this), and a
-                // download no longer says where it came from.
-                if *since == Millis(0) {
-                    let sites: BTreeSet<IconKey> = self
-                        .history
-                        .entries
-                        .values()
-                        .filter_map(|e| IconKey::of(&e.url))
-                        .collect();
-                    self.icons.retain(|key, _| sites.contains(key));
-                    self.icons_persisted.retain(|key| sites.contains(key));
-                    self.downloads.forget_origins();
-                }
+                // What the person did not want kept goes with it: an icon stays only for a site a
+                // page of the history that is left is still on (none, for everything), and a
+                // download that started in the range no longer says where it came from.
+                let sites: BTreeSet<IconKey> = self
+                    .history
+                    .entries
+                    .values()
+                    .filter_map(|e| IconKey::of(&e.url))
+                    .collect();
+                self.icons.retain(|key, _| sites.contains(key));
+                self.icons_persisted.retain(|key| sites.contains(key));
+                self.icon_recency.retain(|key| sites.contains(key));
+                self.downloads.forget_origins_since(*since);
             }
             Event::BookmarksChanged(tree) => {
                 self.bookmarks = (**tree).clone();
@@ -1426,7 +1425,7 @@ mod tests {
     }
 
     #[test]
-    fn clearing_everything_drops_icons_of_unvisited_sites_and_download_origins() {
+    fn a_clear_drops_icons_of_sites_with_no_page_left_and_the_origins_of_downloads_in_its_range() {
         use crate::downloads::{DownloadEntry, DownloadState};
         use crate::icons::IconKey;
         let mut st = visit_state();
@@ -1453,12 +1452,38 @@ mod tests {
         );
         st.apply(&visited(1, "https://a.example/", "A", 10));
         st.apply(&visited(1, "https://b.example/", "B", 20));
-        // A part of the history changes neither.
+        // A range takes the icon of a site with no page left in the history (`b`'s only page was
+        // visited at 20), keeps that of a site a page of the history that is left is on (`a`'s,
+        // at 10), and blanks the origin only of a download that started in the range (this one
+        // started at 1).
         st.apply(&Event::HistoryCleared {
             since: Millis(15),
             at: Millis(100),
         });
-        assert_eq!(st.icons.len(), 2);
+        let sites: Vec<&IconKey> = st.icons.keys().collect();
+        assert_eq!(sites, [&a]);
+        assert_eq!(st.icons_persisted.iter().collect::<Vec<_>>(), [&a]);
+        assert_eq!(st.icon_recency.of(&b), 0);
+        assert!(
+            st.downloads.entries[&emblem_primitives::DownloadId(1)]
+                .from
+                .is_some()
+        );
+        // A download that started in the range loses its origin, and keeps its row.
+        let mut late = st.downloads.entries[&emblem_primitives::DownloadId(1)].clone();
+        late.at = Millis(50);
+        st.downloads
+            .entries
+            .insert(emblem_primitives::DownloadId(2), late);
+        st.apply(&Event::HistoryCleared {
+            since: Millis(40),
+            at: Millis(150),
+        });
+        assert!(
+            st.downloads.entries[&emblem_primitives::DownloadId(2)]
+                .from
+                .is_none()
+        );
         assert!(
             st.downloads.entries[&emblem_primitives::DownloadId(1)]
                 .from

@@ -2,6 +2,8 @@
 //! type, as `TenantTx` was in Mesh). No store function takes anything else, and `redb` appears
 //! nowhere in its public surface.
 
+use std::collections::BTreeSet;
+
 use emblem_domain::history::Entry;
 use emblem_domain::{IconKey, Png};
 use emblem_primitives::Millis;
@@ -108,22 +110,30 @@ impl ProfileTx {
     /// - `quarantine`: the rows of kind `visit.*`, `session.*` and `download.*` (their bytes hold
     ///   addresses) set aside at or after `since` (the number in the key; a key with none counts
     ///   only for a clear of everything). `settings.*` rows stay.
-    /// - `since` 0 (everything): `icons` (no page is left to have a site), the `icon.*` rows of
-    ///   the quarantine (images of sites visited, whatever their age) and the `from` of the rows
-    ///   of `downloads` (a row that cannot be read is deleted: it may hold the address).
+    /// - `icons`: the rows of every site that no page left in `visits` is on (for everything, all
+    ///   of them).
+    /// - `downloads`: the `from` of the rows that started at or after `since` (a row that cannot
+    ///   be read is deleted: it may hold the address).
+    /// - `since` 0 (everything): also the `icon.*` rows of the quarantine (images of sites
+    ///   visited, whatever their age).
     pub(crate) fn clear_history(&mut self, since: Millis) -> Result<(), StoreError> {
         let all = since == Millis(0);
         let mut doomed: Vec<String> = Vec::new();
+        // The sites of the pages that are left: an icon stays only for one of them.
+        let mut surviving: BTreeSet<IconKey> = BTreeSet::new();
         {
             let mut visits = self.txn.open_table(tables::VISITS).map_err(redb_err)?;
             for row in visits.iter().map_err(redb_err)? {
                 let (key, value) = row.map_err(redb_err)?;
                 let bytes = value.value();
-                let goes = all
-                    || bytes.len() > MAX_RECORD_BYTES
-                    || serde_json::from_slice::<Entry>(bytes).map_or(true, |e| e.last >= since);
-                if goes {
-                    doomed.push(key.value().to_owned());
+                let entry = (!all && bytes.len() <= MAX_RECORD_BYTES)
+                    .then(|| serde_json::from_slice::<Entry>(bytes).ok())
+                    .flatten();
+                match entry {
+                    Some(e) if e.last < since => {
+                        surviving.extend(IconKey::of(&e.url));
+                    }
+                    _ => doomed.push(key.value().to_owned()),
                 }
             }
             for key in &doomed {
@@ -143,10 +153,8 @@ impl ProfileTx {
                 quarantine.remove(key.as_str()).map_err(redb_err)?;
             }
         }
-        if all {
-            self.drop_icons()?;
-            self.forget_download_origins()?;
-        }
+        self.drop_icons_except(&surviving)?;
+        self.forget_download_origins(since)?;
         Ok(())
     }
 
@@ -163,12 +171,14 @@ impl ProfileTx {
         Ok(())
     }
 
-    fn drop_icons(&mut self) -> Result<(), StoreError> {
+    /// Deletes every `icons` row whose site is not in `keep`.
+    fn drop_icons_except(&mut self, keep: &BTreeSet<IconKey>) -> Result<(), StoreError> {
         let mut icons = self.txn.open_table(tables::ICONS).map_err(redb_err)?;
         let keys: Vec<String> = icons
             .iter()
             .map_err(redb_err)?
             .filter_map(|row| row.ok().map(|(key, _)| key.value().to_owned()))
+            .filter(|key| !IconKey::parse(key).is_some_and(|site| keep.contains(&site)))
             .collect();
         for key in keys {
             icons.remove(key.as_str()).map_err(redb_err)?;
@@ -176,8 +186,9 @@ impl ProfileTx {
         Ok(())
     }
 
-    /// Every row of `downloads` with `from` null; a row that is not a JSON object is deleted.
-    fn forget_download_origins(&mut self) -> Result<(), StoreError> {
+    /// Every row of `downloads` that started at or after `since` with `from` null; a row that is
+    /// not a JSON object is deleted.
+    fn forget_download_origins(&mut self, since: Millis) -> Result<(), StoreError> {
         let mut table = self.txn.open_table(tables::DOWNLOADS).map_err(redb_err)?;
         let mut rewrite: Vec<(String, Vec<u8>)> = Vec::new();
         let mut delete: Vec<String> = Vec::new();
@@ -190,7 +201,13 @@ impl ProfileTx {
                 .flatten();
             match parsed {
                 Some(mut row) if row.is_object() => {
-                    if let Some(from) = row.get_mut("from")
+                    // A row with no readable start time is taken to be in the range.
+                    let started = row
+                        .get("at")
+                        .and_then(serde_json::Value::as_u64)
+                        .map_or(Millis(u64::MAX), Millis);
+                    if started >= since
+                        && let Some(from) = row.get_mut("from")
                         && !from.is_null()
                     {
                         *from = serde_json::Value::Null;

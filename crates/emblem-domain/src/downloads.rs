@@ -162,7 +162,13 @@ impl Downloads {
 
     /// Clearing the history forgets where each download came from (Task 6).
     pub fn forget_origins(&mut self) {
-        for e in self.entries.values_mut() {
+        self.forget_origins_since(Millis(0));
+    }
+
+    /// Clearing the history from `since` on forgets where the downloads that started at or after
+    /// it came from: the rows stay, the address goes (a clear of everything is `Millis(0)`).
+    pub fn forget_origins_since(&mut self, since: Millis) {
+        for e in self.entries.values_mut().filter(|e| e.at >= since) {
             e.from = None;
         }
     }

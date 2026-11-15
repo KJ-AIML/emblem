@@ -65,10 +65,10 @@ pub enum Record {
     VisitRemoved { key: String },
     /// The history was cleared from `since` on (`history.clear`; 0 is everything): the rows of the
     /// pages last visited at or after `since` are deleted, and so are the quarantined records that
-    /// held addresses and were set aside since (`visit.*`, `session.*`, `download.*`). Clearing
-    /// everything also deletes the icons (no page is left to have a site) and the `from` of the
-    /// download rows. The writer does it on its own thread, in order with the records around it,
-    /// and then compacts the file (`Store::clear_history`): the deleted bytes do not stay in it.
+    /// held addresses and were set aside since (`visit.*`, `session.*`, `download.*`). The
+    /// icons of the sites no page is left on (for everything, all of them) go too, and so does the
+    /// `from` of the download rows that started at or after `since`. The writer does it on its own
+    /// thread, in order with the records around it, and then compacts the file (`Store::clear_history`): the deleted bytes do not stay in it.
     HistoryCleared { since: Millis },
 }
 

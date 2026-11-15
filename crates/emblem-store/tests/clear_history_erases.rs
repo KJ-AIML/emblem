@@ -215,37 +215,57 @@ fn a_range_clear_takes_what_is_in_the_range_and_leaves_the_rest() -> Res<()> {
     let new_host = format!("new-marker-{id}.test");
     let new_title = format!("New title {id}");
     let new_query = format!("new-query-{id}");
+    // A third site, visited before and inside the range: it stays on a page of the old part.
+    let both_host = format!("both-marker-{id}.test");
     let mut e = Engine::new(dir.path())?;
 
     let mut tab = Tab::new(TabId(1), Millis(0));
     tab.url = Some(url("https://example.com/")?);
     e.emit(Event::TabOpened(tab));
-    // A page from before the range, with its icon and a download from it; a page inside it.
+    let download = |id: u64, name: &str, from: &str, at: u64| -> Res<Event> {
+        Ok(Event::DownloadStarted {
+            tab: TabId(1),
+            id: DownloadId(id),
+            entry: DownloadEntry {
+                name: name.to_owned(),
+                from: Some(url(from)?),
+                path: format!("/Downloads/{name}"),
+                at: Millis(at),
+                state: DownloadState::Finished,
+                done: 10,
+                total: Some(10),
+                private: false,
+            },
+        })
+    };
+    let icon = |host: &str, at: u64| -> Res<Event> {
+        Ok(Event::IconStored {
+            tab: TabId(1),
+            key: IconKey::of(&url(&format!("https://{host}/"))?).ok_or("no icon key")?,
+            png: png_1x1().ok_or("no png")?,
+            at: Millis(at),
+        })
+    };
+    // A page from before the range, with its icon and a download from it; a page inside it, with
+    // its icon and a download; a site with a page on both sides, and its icon.
     e.emit(Event::Visited {
         tab: TabId(1),
         url: url(&format!("https://{old_host}/page"))?,
         title: old_title.clone(),
         at: Millis(100),
     });
-    e.emit(Event::IconStored {
+    e.emit(icon(&old_host, 110)?);
+    e.emit(download(
+        1,
+        "old.pdf",
+        &format!("https://{old_host}/old.pdf"),
+        120,
+    )?);
+    e.emit(Event::Visited {
         tab: TabId(1),
-        key: IconKey::of(&url(&format!("https://{old_host}/"))?).ok_or("no icon key")?,
-        png: png_1x1().ok_or("no png")?,
-        at: Millis(110),
-    });
-    e.emit(Event::DownloadStarted {
-        tab: TabId(1),
-        id: DownloadId(1),
-        entry: DownloadEntry {
-            name: "old.pdf".to_owned(),
-            from: Some(url(&format!("https://{old_host}/old.pdf"))?),
-            path: "/Downloads/old.pdf".to_owned(),
-            at: Millis(120),
-            state: DownloadState::Finished,
-            done: 10,
-            total: Some(10),
-            private: false,
-        },
+        url: url(&format!("https://{both_host}/early"))?,
+        title: "Both early".to_owned(),
+        at: Millis(130),
     });
     e.emit(Event::Visited {
         tab: TabId(1),
@@ -253,9 +273,32 @@ fn a_range_clear_takes_what_is_in_the_range_and_leaves_the_rest() -> Res<()> {
         title: new_title.clone(),
         at: Millis(5_000),
     });
+    e.emit(icon(&new_host, 5_010)?);
+    e.emit(download(
+        2,
+        "new.pdf",
+        &format!("https://{new_host}/new.pdf"),
+        5_100,
+    )?);
+    e.emit(Event::Visited {
+        tab: TabId(1),
+        url: url(&format!("https://{both_host}/late"))?,
+        title: "Both late".to_owned(),
+        at: Millis(5_200),
+    });
+    e.emit(icon(&both_host, 5_210)?);
     e.settle()?;
     // Every marker is on disk before the clear, so a scan that finds one gone means something.
-    for marker in [&old_host, &old_title, &new_host, &new_title, &new_query] {
+    for marker in [
+        &old_host,
+        &old_title,
+        &new_host,
+        &new_title,
+        &new_query,
+        &format!("{new_host}:443"),
+        &format!("{old_host}:443"),
+        &both_host,
+    ] {
         assert!(
             !found_in(dir.path(), marker)?.is_empty(),
             "{marker} should be on disk before the clear"
@@ -267,18 +310,46 @@ fn a_range_clear_takes_what_is_in_the_range_and_leaves_the_rest() -> Res<()> {
         since: Millis(1_000),
         at: Millis(6_000),
     });
-    assert_eq!(e.state.history.len(), 1);
+    assert_eq!(e.state.history.len(), 2);
+    // In memory too: the icon of the site with no page left, and the origin of the download
+    // that started in the range, are gone; the rest stay.
+    let sites: Vec<&str> = e.state.icons.keys().map(IconKey::as_str).collect();
+    let mut want = vec![
+        format!("https://{both_host}:443"),
+        format!("https://{old_host}:443"),
+    ];
+    want.sort();
+    assert_eq!(sites, want);
+    assert_eq!(e.state.icons_persisted.len(), 2);
+    assert!(e.state.downloads.entries[&DownloadId(1)].from.is_some());
+    assert!(e.state.downloads.entries[&DownloadId(2)].from.is_none());
     e.writer.shutdown()?;
+    // The writer compacted after the clear; do it once more on the closed file, as a restart
+    // would, so the scan reads what the file keeps.
+    let mut store = Store::open(dir.path())?;
+    store.compact()?;
+    drop(store);
 
-    for marker in [&new_host, &new_title, &new_query] {
+    for marker in [
+        &new_host,
+        &new_title,
+        &new_query,
+        &format!("{new_host}:443"),
+    ] {
         assert_eq!(
             found_in(dir.path(), marker)?,
             Vec::<String>::new(),
             "{marker} is still on disk"
         );
     }
-    // What is before the range is still there: the page, its icon and the download's origin.
-    for marker in [&old_host, &old_title] {
+    // What is before the range is still there: the page, its icon, the download's origin, and
+    // the site that has a page on each side.
+    for marker in [
+        &old_host,
+        &old_title,
+        &format!("{old_host}:443"),
+        &both_host,
+    ] {
         assert!(
             !found_in(dir.path(), marker)?.is_empty(),
             "{marker} went with a clear that did not reach it"
@@ -287,14 +358,21 @@ fn a_range_clear_takes_what_is_in_the_range_and_leaves_the_rest() -> Res<()> {
     let store = Store::open(dir.path())?;
     let clock = FakeClock::new(0);
     let history = store.load_history(&clock)?;
-    assert_eq!(history.len(), 1);
+    assert_eq!(history.len(), 2);
     assert!(
         history
             .get(&url(&format!("https://{old_host}/page"))?)
             .is_some()
     );
-    assert_eq!(store.load_icons(&clock, &history)?.len(), 1);
-    assert!(store.load_downloads(&clock)?[&DownloadId(1)].from.is_some());
+    let icons = store.load_icons(&clock, &history)?;
+    let mut kept: Vec<&str> = icons.keys().map(IconKey::as_str).collect();
+    kept.sort();
+    assert_eq!(kept, want);
+    let downloads = store.load_downloads(&clock)?;
+    assert!(downloads[&DownloadId(1)].from.is_some());
+    // The download in the range keeps its row and its name, and loses where it came from.
+    assert_eq!(downloads[&DownloadId(2)].from, None);
+    assert_eq!(downloads[&DownloadId(2)].name, "new.pdf");
     Ok(())
 }
 

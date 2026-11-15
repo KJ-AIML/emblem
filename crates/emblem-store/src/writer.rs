@@ -234,20 +234,24 @@ impl Pending {
     }
 
     /// Drops what a clear from `since` on takes from the records that wait: the visits of the
-    /// pages last visited at or after it, and for everything the icons and the download rows
-    /// that name their origin. (They are only still here when their write failed.)
+    /// pages last visited at or after it, the download rows that name an origin they started in
+    /// the range with, and the icons (for everything, all of them; for a range, all that wait: the
+    /// pages that are left are in the file, where this cannot see them, and an icon is only a
+    /// cache that the next visit fetches again). (They are only still here when their write
+    /// failed.)
     fn forget_cleared(&mut self, since: Millis) {
         self.visits.retain(|_, record| match record.get() {
             Record::Visit { entry, .. } => entry.last < since,
             _ => true,
         });
+        self.icons.clear();
         if since == Millis(0) {
-            self.icons.clear();
             self.icons_dropped.clear();
-            self.downloads.retain(|_, record| {
-                !matches!(record.get(), Record::Download { entry: Some(e), .. } if e.from.is_some())
-            });
         }
+        self.downloads.retain(|_, record| {
+            !matches!(record.get(), Record::Download { entry: Some(e), .. }
+                if e.from.is_some() && e.at >= since)
+        });
     }
 
     fn iter(&self) -> impl Iterator<Item = &Persisted<Record>> {
@@ -1224,7 +1228,7 @@ mod tests {
     }
 
     #[test]
-    fn clear_all_drops_orphan_icons() {
+    fn a_clear_drops_the_icons_of_sites_with_no_page_left() {
         let (dir, store) = temp_store();
         let writer = Writer::spawn(store, Duration::from_secs(60));
         let mut b = Browser::new();
@@ -1244,16 +1248,16 @@ mod tests {
         writer.submit(icon(&mut b, "https://two.test/"));
         writer.shutdown().unwrap();
         let one = IconKey::of(&url("https://one.test/")).unwrap();
-        let two = IconKey::of(&url("https://two.test/")).unwrap();
 
-        // Part of the history: the page of `two` went (visited at 20, since 15); the icons stay.
+        // Part of the history: the page of `two` went (visited at 20, since 15), and with it the
+        // only page of its site: its icon goes; the icon of `one`, whose page is left, stays.
         let store = Store::open(dir.path()).unwrap();
         let writer = Writer::spawn(store, Duration::from_secs(60));
         writer.submit(cleared(&mut b, 15, 100));
         writer.shutdown().unwrap();
         let store = Store::open(dir.path()).unwrap();
         assert_eq!(store.raw_keys(VISITS), ["https://one.test/page"]);
-        assert_eq!(store.raw_keys(ICONS), [one.as_str(), two.as_str()]);
+        assert_eq!(store.raw_keys(ICONS), [one.as_str()]);
 
         // All of it: no page of either site is left, so no icon is.
         let writer = Writer::spawn(store, Duration::from_secs(60));

@@ -182,8 +182,8 @@ pub enum Event {
     },
     /// The person cleared the history from `since` on (`history.clear`: the last hour, the last
     /// day, or everything, `since` 0) at time `at`. Every page last visited at or after `since`
-    /// goes; clearing everything also takes the icons of sites no page is left on and the
-    /// addresses of the downloads (`BrowserState::apply`). `at` is when it happened:
+    /// goes, with the icons of the sites no page is left on and the addresses of the downloads
+    /// that started at or after `since` (`BrowserState::apply`). `at` is when it happened:
     /// `BrowserState::cleared_at` keeps it, and the visit of a load that began before it is not
     /// recorded. Written (`Record::HistoryCleared`: the store erases and compacts). It belongs to
     /// no tab (see `HistoryRemoved`).
