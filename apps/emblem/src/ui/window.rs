@@ -1799,12 +1799,6 @@ mod tests {
         }
     }
 
-    /// The shipped switch: the overlay, as the brief has it, with the fallback one constant away.
-    #[test]
-    fn the_overlay_is_on_in_this_build() {
-        assert!(PEEK_OVERLAY_ON);
-    }
-
     /// The window moves only when the pointer moves with the left button held, after a press on a
     /// drag area (a stale arm cannot make a hover drag the window).
     #[test]

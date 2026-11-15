@@ -830,7 +830,7 @@ mod tests {
     fn a_rest_at_the_edge_owes_one_timer_and_ends_in_a_show() {
         let mut r = reporter();
         // The pointer is seen beyond the edge, then comes to rest at it.
-        assert_eq!(r.report(300., 200., true, 0).start_timer, false);
+        assert!(!r.report(300., 200., true, 0).start_timer);
         let first = r.report(2., 200., true, 10);
         assert_eq!((first.action, first.start_timer), (PeekAction::None, true));
         // A second report while the timer runs asks for no second timer.
