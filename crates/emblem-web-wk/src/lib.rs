@@ -462,6 +462,14 @@ impl WkEngine {
         // Picture in picture: the view's pages may use it (SPI, only if this WebKit has it), and
         // the one-shot listener of a request that floated a video reports through this handler.
         // Normal views only: a reading view has no video and a page with JavaScript off.
+        //
+        // WebKit's Safe Browsing check (`WKPreferences.fraudulentWebsiteWarningEnabled`) is left at
+        // WebKit's default here, as Search leaves it (NET-6, a decision recorded in the devlog).
+        // With it on, loading a page may send a prefix of a hash of the page's address to the
+        // system's Safe Browsing service: a request that is neither Emblem's (R2's allow-list is
+        // `emblem-net`'s) nor the page's own, made by WebKit. Setting it to `false` on `prefs`
+        // (`setFraudulentWebsiteWarningEnabled:`) is the way to stop any lookup of a page's address
+        // by that service, at the price of the warning page; it is the owner's call, not made here.
         // SAFETY: a property read of a live configuration on the main thread.
         let prefs = unsafe { config.preferences() };
         spi::allow_picture_in_picture(&prefs);
