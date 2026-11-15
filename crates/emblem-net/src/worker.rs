@@ -107,9 +107,10 @@ impl Fetcher<'_> {
 /// A closure the pool runs with a `Fetcher`.
 type Job = Box<dyn for<'a> FnOnce(&Fetcher<'a>) + Send>;
 
-/// What the pool's queue carries: a request to answer through `on_done`, or a job.
+/// What the pool's queue carries: a request to answer through `on_done`, or a job. The request is
+/// boxed so that the two are about the same size (an icon request holds two page URLs).
 enum Work {
-    Request(NetRequest),
+    Request(Box<NetRequest>),
     Job(Job),
 }
 
@@ -162,7 +163,7 @@ impl NetWorker {
     pub fn fetch(&self, req: NetRequest) {
         // Err only when every thread has ended, which `spawn` never lets happen while `self`
         // lives (they end when `requests` is dropped).
-        let _gone = self.requests.send(Work::Request(req));
+        let _gone = self.requests.send(Work::Request(Box::new(req)));
     }
 
     /// Queues `job`, which runs on a pool thread with a `Fetcher` and reports however it likes

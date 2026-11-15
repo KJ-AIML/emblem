@@ -1,8 +1,9 @@
 //! The app's network bridge (R2): the `NetWorker` the app owns, and the way its answers come back.
 //!
 //! - `Effect::FetchIcon` (collected by `AppWeb`) becomes one `emblem-net` request with the purpose
-//!   `Favicon { page_declared }`: the net crate refuses any URL the page did not declare
-//!   (`EgressDenied`), before any connection.
+//!   `Favicon { page, page_declared }`: the net crate refuses any URL the page did not declare, a
+//!   plain-http icon for an https page, and a loopback, private or link-local address for a page
+//!   that is not on one (`EgressDenied`), before any connection. `page` is the site of the key.
 //! - The answer is read on the worker's thread: `icons::accept` keeps a PNG or an ICO (as a PNG)
 //!   within the limits, and `WebEvent::IconFetched { key, png }` goes into the same queue as
 //!   WebKit's events (`send`), which the browser's task hands to the engine. Nothing polls: an
@@ -128,6 +129,13 @@ impl NetBridge {
     /// the site is in flight already, when `url` gave nothing earlier this run, or when
     /// `MAX_TRIES_PER_SITE` of the site's addresses did.
     pub fn fetch_icon(&mut self, key: IconKey, url: SiteUrl, declared: Vec<SiteUrl>) {
+        // The page that declared the icons is the site the key names (`IconKey::of(page)`, and the
+        // engine checks that the tab is still on it): its scheme, host and port are what the
+        // purpose needs to refuse a plain-http icon for an https page and a private address for a
+        // public one. A key that is not an address cannot happen; it is dropped, never asked.
+        let Ok(page) = SiteUrl::parse(key.as_str()) else {
+            return;
+        };
         let Ok(mut shared) = self.shared.lock() else {
             return;
         };
@@ -144,6 +152,7 @@ impl NetBridge {
         self.worker.fetch(NetRequest {
             id: self.next_id,
             purpose: Purpose::Favicon {
+                page,
                 page_declared: declared,
             },
             url,
@@ -315,15 +324,51 @@ mod tests {
 
     #[test]
     fn what_is_not_an_icon_is_none() {
-        let (port, _seen) = serve();
+        let (port, seen) = serve();
         let (mut b, rx) = bridge();
+        // A page on the fixture's own address (as the test worlds' pages are), so it may use it.
         for (n, path) in ["/page.html", "/missing.ico"].iter().enumerate() {
-            let site = SiteUrl::parse(&format!("http://site{n}.test/")).unwrap();
+            let site = SiteUrl::parse(&format!("http://127.0.0.{}:{port}/", n + 1)).unwrap();
             let key = IconKey::of(&site).unwrap();
             let u = url(port, path);
             b.fetch_icon(key.clone(), u.clone(), vec![u]);
             assert_eq!(next(&rx), (key.as_str().to_owned(), None), "{path}");
         }
+        // Both were asked: the answer was "not an icon", not a refusal.
+        assert_eq!(*seen.lock().unwrap(), ["/page.html", "/missing.ico"]);
+    }
+
+    /// NET-5 through the bridge: the page is the site the key names. A page on a public name (or
+    /// on https) cannot make the browser ask `127.0.0.1`, even for an address it declared; a page on
+    /// `127.0.0.1` can, and that is what the test worlds do.
+    #[test]
+    fn the_page_of_the_key_decides_what_may_be_asked() {
+        let (port, seen) = serve();
+        let (mut b, rx) = bridge();
+        let icon = url(port, "/icon.png");
+        for site in [
+            "http://page.test/",
+            "https://page.test/",
+            "http://192.168.0.9/",
+            &format!("https://127.0.0.1:{port}/"),
+        ] {
+            let key = IconKey::of(&SiteUrl::parse(site).unwrap()).unwrap();
+            b.fetch_icon(key.clone(), icon.clone(), vec![icon.clone()]);
+            assert_eq!(next(&rx), (key.as_str().to_owned(), None), "{site}");
+        }
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "a refused address was asked: {:?}",
+            seen.lock().unwrap()
+        );
+        // The page on the same kind of address gets its icon.
+        let key = IconKey::of(&url(port, "/")).unwrap();
+        b.fetch_icon(key.clone(), icon.clone(), vec![icon]);
+        assert_eq!(
+            next(&rx),
+            (key.as_str().to_owned(), Some(emblem_testkit::PNG_1X1.len()))
+        );
+        assert_eq!(*seen.lock().unwrap(), ["/icon.png"]);
     }
 
     #[test]

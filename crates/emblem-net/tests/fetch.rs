@@ -95,10 +95,13 @@ fn worker() -> (NetWorker, Receiver<NetDone>) {
     (w, rx)
 }
 
-fn favicon(declared: &[&SiteUrl]) -> Purpose {
-    Purpose::Favicon {
+/// The icon purpose of a page on the fixture's own address (`127.0.0.1`, as the test worlds and
+/// the bench fixtures have it), which declared `declared`.
+fn favicon(declared: &[&SiteUrl]) -> Res<Purpose> {
+    Ok(Purpose::Favicon {
+        page: SiteUrl::parse("http://127.0.0.1/")?,
         page_declared: declared.iter().map(|u| (*u).clone()).collect(),
-    }
+    })
 }
 
 fn get(
@@ -143,7 +146,7 @@ fn fetch_refuses_cross_host_redirect() -> Res<()> {
     let server = Fixture::start(routes)?;
     let (w, rx) = worker();
     let away = server.url("127.0.0.1", "/away")?;
-    let done = get(&w, &rx, favicon(&[&away]), away, 64 * 1024)?;
+    let done = get(&w, &rx, favicon(&[&away])?, away, 64 * 1024)?;
     assert_eq!(done.id, 7);
     assert_eq!(done.result, Err(NetError::Denied));
     assert_eq!(
@@ -162,7 +165,7 @@ fn a_same_host_redirect_is_followed_and_the_body_comes_back() -> Res<()> {
     let server = Fixture::start(routes)?;
     let (w, rx) = worker();
     let same = server.url("127.0.0.1", "/same")?;
-    let done = get(&w, &rx, favicon(&[&same]), same, 64 * 1024)?;
+    let done = get(&w, &rx, favicon(&[&same])?, same, 64 * 1024)?;
     assert_eq!(done.result, Ok(b"PNGBYTES".to_vec()));
     let seen = server.requests();
     assert_eq!(seen.len(), 2, "{seen:?}");
@@ -190,9 +193,40 @@ fn an_undeclared_url_opens_no_connection() -> Res<()> {
     let (w, rx) = worker();
     let declared = server.url("127.0.0.1", "/icon.png")?;
     let other = server.url("127.0.0.1", "/big")?;
-    let done = get(&w, &rx, favicon(&[&declared]), other, 64 * 1024)?;
+    let done = get(&w, &rx, favicon(&[&declared])?, other, 64 * 1024)?;
     assert_eq!(done.result, Err(NetError::Denied));
     assert!(server.requests().is_empty());
+    Ok(())
+}
+
+/// NET-5 on a real socket: a page that cannot have this icon opens no connection for it. The fixture
+/// is on `127.0.0.1` over plain http.
+#[test]
+fn an_icon_the_page_may_not_have_opens_no_connection() -> Res<()> {
+    let server = Fixture::start(routes)?;
+    let (w, rx) = worker();
+    let icon = server.url("127.0.0.1", "/icon.png")?;
+    for page in [
+        // Mixed content: an https page and a plain-http icon.
+        "https://page.test/",
+        "https://127.0.0.1/",
+        // A public page and an address of this machine, over http, declared by the page.
+        "http://page.test/",
+        // A page on another kind of address.
+        "http://192.168.0.9/",
+    ] {
+        let purpose = Purpose::Favicon {
+            page: SiteUrl::parse(page)?,
+            page_declared: vec![icon.clone()],
+        };
+        let done = get(&w, &rx, purpose, icon.clone(), 64 * 1024)?;
+        assert_eq!(done.result, Err(NetError::Denied), "{page}");
+    }
+    assert!(server.requests().is_empty(), "{:?}", server.requests());
+    // The page on the fixture's own address gets it.
+    let done = get(&w, &rx, favicon(&[&icon])?, icon, 64 * 1024)?;
+    assert_eq!(done.result, Ok(b"PNGBYTES".to_vec()));
+    assert_eq!(server.requests().len(), 1);
     Ok(())
 }
 
@@ -201,22 +235,22 @@ fn a_body_past_max_bytes_fails_and_errors_are_reported() -> Res<()> {
     let server = Fixture::start(routes)?;
     let (w, rx) = worker();
     let big = server.url("127.0.0.1", "/big")?;
-    let done = get(&w, &rx, favicon(&[&big]), big.clone(), 999)?;
+    let done = get(&w, &rx, favicon(&[&big])?, big.clone(), 999)?;
     assert_eq!(done.result, Err(NetError::TooLarge));
-    let done = get(&w, &rx, favicon(&[&big]), big, 1000)?;
+    let done = get(&w, &rx, favicon(&[&big])?, big, 1000)?;
     assert_eq!(done.result.map(|b| b.len()), Ok(1000));
     let missing = server.url("127.0.0.1", "/missing")?;
-    let done = get(&w, &rx, favicon(&[&missing]), missing, 1000)?;
+    let done = get(&w, &rx, favicon(&[&missing])?, missing, 1000)?;
     assert_eq!(done.result, Err(NetError::Status(404)));
     let looping = server.url("127.0.0.1", "/loop")?;
-    let done = get(&w, &rx, favicon(&[&looping]), looping, 1000)?;
+    let done = get(&w, &rx, favicon(&[&looping])?, looping, 1000)?;
     assert_eq!(done.result, Err(NetError::TooManyRedirects));
     // Nothing listens there any more: a failure, not a hang.
     let closed = {
         let l = TcpListener::bind("127.0.0.1:0")?;
         SiteUrl::parse(&format!("http://127.0.0.1:{}/", l.local_addr()?.port()))?
     };
-    let done = get(&w, &rx, favicon(&[&closed]), closed, 1000)?;
+    let done = get(&w, &rx, favicon(&[&closed])?, closed, 1000)?;
     assert!(matches!(done.result, Err(NetError::Failed(_))), "{done:?}");
     Ok(())
 }
@@ -229,7 +263,7 @@ fn requests_run_side_by_side() -> Res<()> {
     for id in 0..8 {
         w.fetch(NetRequest {
             id,
-            purpose: favicon(&[&url]),
+            purpose: favicon(&[&url])?,
             url: url.clone(),
             max_bytes: 1024,
             accept: ACCEPT,
@@ -280,7 +314,7 @@ fn at_most_max_concurrent_requests_are_open_at_once() -> Res<()> {
     for id in 0..12 {
         w.fetch(NetRequest {
             id,
-            purpose: favicon(&[&url]),
+            purpose: favicon(&[&url])?,
             url: url.clone(),
             max_bytes: 1024,
             accept: ACCEPT,

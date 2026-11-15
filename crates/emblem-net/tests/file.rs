@@ -152,10 +152,12 @@ fn download(w: &NetWorker, req: FileRequest) -> Res<Result<Received, NetError>> 
     Ok(rx.recv_timeout(Duration::from_secs(30))?)
 }
 
-fn favicon(url: &SiteUrl) -> Purpose {
-    Purpose::Favicon {
+/// The icon purpose of a page on the fixture's own address (`127.0.0.1`).
+fn favicon(url: &SiteUrl) -> Res<Purpose> {
+    Ok(Purpose::Favicon {
+        page: SiteUrl::parse("http://127.0.0.1/")?,
         page_declared: vec![url.clone()],
-    }
+    })
 }
 
 fn request(purpose: Purpose, url: SiteUrl, dest: &Path, max: u64) -> FileRequest {
@@ -180,7 +182,7 @@ fn the_body_lands_in_the_file_with_its_hash_and_a_private_mode() -> Res<()> {
     let url = server.url("127.0.0.1", "/ok")?;
     let got = download(
         &worker(),
-        request(favicon(&url), url, &dest(&dir), 1_000_000),
+        request(favicon(&url)?, url, &dest(&dir), 1_000_000),
     )?;
     let want = body(100_000);
     assert_eq!(
@@ -208,7 +210,7 @@ fn an_empty_body_is_an_empty_file() -> Res<()> {
     let server = Fixture::start()?;
     let dir = tempfile::tempdir()?;
     let url = server.url("127.0.0.1", "/empty")?;
-    let got = download(&worker(), request(favicon(&url), url, &dest(&dir), 10))?;
+    let got = download(&worker(), request(favicon(&url)?, url, &dest(&dir), 10))?;
     assert_eq!(
         got,
         Ok(Received {
@@ -227,10 +229,13 @@ fn a_body_past_the_cap_is_refused_and_no_file_is_left() -> Res<()> {
     // The cap is exact: 100,000 bytes fit under 100,000, not under 99,999.
     let url = server.url("127.0.0.1", "/ok")?;
     let w = worker();
-    let got = download(&w, request(favicon(&url), url.clone(), &dest(&dir), 99_999))?;
+    let got = download(
+        &w,
+        request(favicon(&url)?, url.clone(), &dest(&dir), 99_999),
+    )?;
     assert_eq!(got, Err(NetError::TooLarge));
     assert!(!dest(&dir).exists(), "a partial file was left");
-    let got = download(&w, request(favicon(&url), url, &dest(&dir), 100_000))?;
+    let got = download(&w, request(favicon(&url)?, url, &dest(&dir), 100_000))?;
     assert_eq!(got.map(|r| r.bytes), Ok(100_000));
     Ok(())
 }
@@ -242,7 +247,7 @@ fn a_server_that_announces_too_much_makes_no_file_at_all() -> Res<()> {
     let url = server.url("127.0.0.1", "/announced-big")?;
     let got = download(
         &worker(),
-        request(favicon(&url), url, &dest(&dir), 1_000_000),
+        request(favicon(&url)?, url, &dest(&dir), 1_000_000),
     )?;
     assert_eq!(got, Err(NetError::TooLarge));
     assert!(!dest(&dir).exists());
@@ -254,7 +259,7 @@ fn a_body_with_no_length_is_cut_off_at_the_cap_and_the_partial_file_removed() ->
     let server = Fixture::start()?;
     let dir = tempfile::tempdir()?;
     let url = server.url("127.0.0.1", "/stream-big")?;
-    let got = download(&worker(), request(favicon(&url), url, &dest(&dir), 50_000))?;
+    let got = download(&worker(), request(favicon(&url)?, url, &dest(&dir), 50_000))?;
     assert_eq!(got, Err(NetError::TooLarge));
     assert!(!dest(&dir).exists(), "the partial file was left");
     Ok(())
@@ -267,7 +272,7 @@ fn a_connection_that_drops_mid_body_leaves_no_file() -> Res<()> {
     let url = server.url("127.0.0.1", "/short")?;
     let got = download(
         &worker(),
-        request(favicon(&url), url, &dest(&dir), 1_000_000),
+        request(favicon(&url)?, url, &dest(&dir), 1_000_000),
     )?;
     assert!(
         matches!(got, Err(NetError::Failed(_) | NetError::Timeout)),
@@ -282,7 +287,7 @@ fn a_status_that_is_not_a_success_is_refused_and_no_file_is_made() -> Res<()> {
     let server = Fixture::start()?;
     let dir = tempfile::tempdir()?;
     let url = server.url("127.0.0.1", "/missing")?;
-    let got = download(&worker(), request(favicon(&url), url, &dest(&dir), 1_000))?;
+    let got = download(&worker(), request(favicon(&url)?, url, &dest(&dir), 1_000))?;
     assert_eq!(got, Err(NetError::Status(404)));
     assert!(!dest(&dir).exists());
     Ok(())
@@ -295,7 +300,7 @@ fn a_redirect_to_another_host_is_refused_and_never_followed() -> Res<()> {
     let away = server.url("127.0.0.1", "/away")?;
     let got = download(
         &worker(),
-        request(favicon(&away), away, &dest(&dir), 1_000_000),
+        request(favicon(&away)?, away, &dest(&dir), 1_000_000),
     )?;
     assert_eq!(got, Err(NetError::Denied));
     assert!(!dest(&dir).exists());
@@ -313,7 +318,7 @@ fn a_same_host_redirect_is_followed() -> Res<()> {
     let same = server.url("127.0.0.1", "/same")?;
     let got = download(
         &worker(),
-        request(favicon(&same), same, &dest(&dir), 1_000_000),
+        request(favicon(&same)?, same, &dest(&dir), 1_000_000),
     )?;
     assert_eq!(got.map(|r| r.bytes), Ok(100_000));
     assert_eq!(server.requests().len(), 2);
@@ -328,7 +333,7 @@ fn a_url_the_purpose_does_not_allow_opens_no_connection() -> Res<()> {
     let other = server.url("127.0.0.1", "/empty")?;
     let got = download(
         &worker(),
-        request(favicon(&declared), other, &dest(&dir), 1_000),
+        request(favicon(&declared)?, other, &dest(&dir), 1_000),
     )?;
     assert_eq!(got, Err(NetError::Denied));
     assert!(server.requests().is_empty());
@@ -354,7 +359,7 @@ fn a_file_that_is_already_there_is_never_overwritten() -> Res<()> {
     let url = server.url("127.0.0.1", "/ok")?;
     let got = download(
         &worker(),
-        request(favicon(&url), url, &dest(&dir), 1_000_000),
+        request(favicon(&url)?, url, &dest(&dir), 1_000_000),
     )?;
     assert!(matches!(got, Err(NetError::Disk(_))), "{got:?}");
     assert_eq!(std::fs::read(dest(&dir))?, b"precious");
@@ -371,7 +376,7 @@ fn a_link_at_the_destination_is_not_followed() -> Res<()> {
     let url = server.url("127.0.0.1", "/ok")?;
     let got = download(
         &worker(),
-        request(favicon(&url), url, &dest(&dir), 1_000_000),
+        request(favicon(&url)?, url, &dest(&dir), 1_000_000),
     )?;
     assert!(matches!(got, Err(NetError::Disk(_))), "{got:?}");
     assert_eq!(std::fs::read(&target)?, b"victim");
@@ -382,7 +387,7 @@ fn a_link_at_the_destination_is_not_followed() -> Res<()> {
     let url = server.url("127.0.0.1", "/ok")?;
     let got = download(
         &worker(),
-        request(favicon(&url), url, &dest(&dir2), 1_000_000),
+        request(favicon(&url)?, url, &dest(&dir2), 1_000_000),
     )?;
     assert!(matches!(got, Err(NetError::Disk(_))), "{got:?}");
     assert!(!nowhere.exists());
@@ -395,7 +400,7 @@ fn a_folder_that_is_not_there_is_a_disk_error() -> Res<()> {
     let dir = tempfile::tempdir()?;
     let url = server.url("127.0.0.1", "/ok")?;
     let missing = dir.path().join("no-such-folder").join("Emblem.zip");
-    let got = download(&worker(), request(favicon(&url), url, &missing, 1_000_000))?;
+    let got = download(&worker(), request(favicon(&url)?, url, &missing, 1_000_000))?;
     assert!(matches!(got, Err(NetError::Disk(_))), "{got:?}");
     assert!(!missing.exists());
     Ok(())
@@ -412,16 +417,17 @@ fn a_job_can_do_a_sequence_and_runs_beside_others() -> Res<()> {
     let (tx, rx) = channel();
     for n in 0..3_u8 {
         let (tx, url, path) = (tx.clone(), url.clone(), dir.path().join(format!("f{n}")));
+        let purpose = favicon(&url)?;
         w.run(move |fetcher| {
             let small = fetcher.get(&NetRequest {
                 id: 0,
-                purpose: favicon(&url),
+                purpose: purpose.clone(),
                 url: url.clone(),
                 max_bytes: 10,
                 accept: ACCEPT,
             });
             let big = fetcher.get_to_file(&FileRequest {
-                purpose: favicon(&url),
+                purpose,
                 url: url.clone(),
                 dest: path,
                 max_bytes: 1_000_000,
@@ -443,7 +449,7 @@ fn a_job_can_do_a_sequence_and_runs_beside_others() -> Res<()> {
     let url2 = server.url("127.0.0.1", "/ok")?;
     let got = download(
         &w,
-        request(favicon(&url2), url2, &dir.path().join("after"), 1_000_000),
+        request(favicon(&url2)?, url2, &dir.path().join("after"), 1_000_000),
     )?;
     assert_eq!(got.map(|r| r.bytes), Ok(100_000));
     Ok(())

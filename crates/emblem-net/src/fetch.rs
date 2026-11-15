@@ -298,6 +298,7 @@ mod tests {
         let req = NetRequest {
             id: 1,
             purpose: Purpose::Favicon {
+                page: url.clone(),
                 page_declared: vec![url.clone()],
             },
             url,
@@ -414,6 +415,7 @@ mod tests {
         let url = SiteUrl::parse(&format!("http://127.0.0.1:{port}/slow.zip")).unwrap();
         let req = FileRequest {
             purpose: Purpose::Favicon {
+                page: url.clone(),
                 page_declared: vec![url.clone()],
             },
             url,
