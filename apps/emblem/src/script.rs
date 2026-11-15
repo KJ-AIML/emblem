@@ -22,7 +22,13 @@
 //!   "…"}}`, with the code of `ErrorCode::as_str`;
 //! - a line that is not JSON, or lacks one of the three fields, is answered `bad-params` with
 //!   `"id": null`, and the connection stays open;
-//! - a line longer than `MAX_LINE` bytes closes the connection;
+//! - a request whose params are JSON but cannot become a tree (nested past serde_json's 128 levels,
+//!   a number out of range) is answered `bad-params` with the request's own `id` by the router, which
+//!   builds the tree on the main thread after it has found the command; a command that is not there
+//!   is answered `not-found` before any params are read; the connection stays open;
+//! - a line longer than `MAX_LINE` bytes is answered `bad-params` with `"id": null` (it says the
+//!   limit), and the connection is closed after that answer, so the client reads why before it
+//!   sees the end;
 //! - `busy` (code `busy`) says a cap is reached and nothing was run: with `"id": null` as the only
 //!   line of a connection that was refused (more than `MAX_CONNECTIONS` are open; the connection
 //!   is closed), or with the request's id for a request refused because `MAX_PARKED` requests
@@ -57,8 +63,11 @@
 //!   is the `Ready` answer).
 //!
 //! **Caps and bounds.** These are the limits on what the browser holds for the clients of the
-//! socket (every one has a test that fails without it); the memory they allow is added up where each
-//! is named, and the request lines come to 33.5 MiB at most (below):
+//! socket (every one has a test that fails without it, but for one, the transient parse: that the
+//! reader builds no tree is by construction, because it scans the line and keeps the text, and a
+//! counting allocator needs `unsafe`, which R8 forbids in this crate; the tests show that the text
+//! is kept whole and what waits is bounded); the memory they allow is added up where each is named,
+//! and the request lines come to 33.5 MiB at most (below):
 //! - at most `MAX_CONNECTIONS` (16) open connections;
 //! - at most `MAX_IN_FLIGHT` (64) requests *in flight* on one connection: forwarded to the main
 //!   thread and not yet answered or dropped (`ConnState`). At that many its reader stops reading until
@@ -73,8 +82,10 @@
 //! - **the bytes of the request lines**: a line is at most `MAX_LINE` (32 KiB) bytes, longer closes the
 //!   connection. A request holds its command and its params as the text that came (`Wire::params` is a
 //!   `RawValue`: the reader checks that the line is a JSON object with `id`, `cmd` and `params` and
-//!   builds no tree; the router builds one for the request that runs, on the main thread, and drops it
-//!   with the request), so what waits is counted in bytes, at most `MAX_LINE` each. Before this, `params`
+//!   builds no tree, only a scratch stack of one byte for each level of nesting, never more than the
+//!   line, with no recursion limit of its own; the router builds the tree for the request that runs,
+//!   on the main thread, and drops it with the request), so what waits is counted in bytes, at most
+//!   `MAX_LINE` each. Before this, `params`
 //!   was a `serde_json::Value`: a line of `[0,0,...]` within the old 1 MiB cap became 18 MiB on a reader
 //!   thread and about 35 MiB once copied again, 16 readers at a time (1.29 GiB measured on the parse
 //!   alone), and the requests waiting for a slow main thread held the same. Now, on each of the 16
@@ -140,12 +151,18 @@ use serde_json::{Value, json};
 
 use crate::wiring::{AppHost, log};
 
-/// The longest request line, in bytes (the newline not counted): 32 KiB. A longer one closes the
-/// connection. The biggest request a script has any reason to send is `download.startForTest` with
-/// every field at its cap, 13.4 KiB (23.7 KiB with every character escaped as `\uXXXX`), and
-/// `tab.new` with the longest address `emblem-mcp` allows is 2 KiB; the cap leaves more than twice
-/// the room to the first. It is as high as the bound in `MAX_REQUEST_BYTES` allows: 64 KiB would put
-/// the worst case at 67 MiB.
+/// The longest request line, in bytes (the newline not counted): 32 KiB. A longer one is answered
+/// `bad-params` and the connection is closed. The biggest request a script has any reason to send is
+/// `download.startForTest` with every field at its cap, 13.4 KiB (23.7 KiB with every character
+/// escaped as `\uXXXX`), and `tab.new` with the longest address `emblem-mcp` allows is 2 KiB; the
+/// cap leaves more than twice the room to the first. It is as high as the bound in
+/// `MAX_REQUEST_BYTES` allows: 64 KiB would put the worst case at 67 MiB.
+///
+/// What it leaves out, said plainly: `settings.setForTest` with a full set of 200 host names
+/// (`HOST_SET_MAX` entries, each a valid host of up to 253 bytes: up to 52 KiB) is over it when the
+/// names are long, and is answered `bad-params` like any line this long; a realistic set (200 names
+/// of about 25 bytes, 6 KiB) fits. The engine's entry length was not lowered to make the worst
+/// set fit.
 pub const MAX_LINE: usize = 32 * 1024;
 
 /// The most bytes the request lines the socket has read, is parsing or holds can come to, all
@@ -314,6 +331,9 @@ impl Drop for Charge {
 pub struct Queued {
     pub line: String,
     _charge: Option<Charge>,
+    /// The writer closes the connection after it has written this line (the last answer of a
+    /// connection that is being closed: a line over `MAX_LINE`).
+    then_close: bool,
 }
 
 impl Queued {
@@ -322,6 +342,16 @@ impl Queued {
         Queued {
             line,
             _charge: None,
+            then_close: false,
+        }
+    }
+
+    /// A line that is not charged and is the last: the writer closes the connection after it, so
+    /// the client reads why before it sees the end.
+    fn last(line: String) -> Queued {
+        Queued {
+            then_close: true,
+            ..Queued::uncharged(line)
         }
     }
 }
@@ -386,6 +416,7 @@ impl ConnState {
                 conn: Arc::clone(self),
                 bytes,
             }),
+            then_close: false,
         })
     }
 
@@ -1024,12 +1055,13 @@ fn write_loop(mut stream: UnixStream, lines: &mpsc::Receiver<Queued>, state: &Co
         let Queued {
             line,
             _charge: charge,
+            then_close,
         } = queued;
         drop(charge);
         let written = stream
             .write_all(line.as_bytes())
             .and_then(|()| stream.write_all(b"\n"));
-        if written.is_err() {
+        if written.is_err() || then_close {
             state.close();
             return;
         }
@@ -1108,7 +1140,18 @@ fn read_loop(
                 log(&format!(
                     "script socket: a request line over {MAX_LINE} bytes; closing the connection"
                 ));
-                close(&stream);
+                // Told why first: `bad-params`, no id (it is not a request), and the writer closes
+                // the connection after this line. With no writer left to say it, closed here.
+                let bad = Err(EngineError::new(
+                    ErrorCode::BadParams,
+                    format!("a request line is over {MAX_LINE} bytes: closing the connection"),
+                ));
+                if to_writer
+                    .send(Queued::last(response_line(None, &bad)))
+                    .is_err()
+                {
+                    close(&stream);
+                }
                 return;
             }
         };
@@ -1838,6 +1881,21 @@ mod tests {
         )
     }
 
+    /// The doc of `MAX_LINE` says what it leaves out: a full host set of long names is over it, a
+    /// realistic one is not. This keeps that sentence true.
+    #[test]
+    fn a_full_host_set_of_long_names_is_over_the_line_cap_and_a_realistic_one_is_not() {
+        let set = |len: usize| {
+            let host = format!("{}.test", "a".repeat(len - ".test".len()));
+            json!({ "id": 1, "cmd": "settings.setForTest",
+                    "params": { "key": "popup_sites", "value": vec![host; 200] } })
+            .to_string()
+        };
+        assert!(set(250).len() > MAX_LINE, "{}", set(250).len());
+        assert!(set(250).len() < 60 * 1024);
+        assert!(set(25).len() < MAX_LINE, "{}", set(25).len());
+    }
+
     #[test]
     fn the_line_cap_is_just_above_the_largest_legitimate_request() {
         let plain = largest_legitimate_request(false).len();
@@ -1874,6 +1932,10 @@ mod tests {
         format!("{line}{}", " ".repeat(len - line.len()))
     }
 
+    /// What this shows: the params come out as the exact text that went in (spacing and key order
+    /// kept, which a tree written back would lose), at most the line's length, and the line is
+    /// still checked to be JSON. What it cannot show: that no tree is built and dropped on the way
+    /// (that is by construction; a counting allocator needs `unsafe`, which R8 forbids here).
     #[test]
     fn the_params_of_a_request_are_kept_as_the_text_that_came_not_as_a_tree() {
         // Irregular spacing and key order survive: a `Value` written back would not have them.
@@ -1892,7 +1954,7 @@ mod tests {
         assert!(parse_line(br#"  [1,"x",{}]"#).is_err());
         assert!(parse_line(br#"{"id":1,"cmd":"x","params":{} } trailing"#).is_err());
         // Nesting past serde_json's limit of 128 is not looked at by the check that the text is
-        // JSON (it keeps no tree and no stack of frames), so the reader passes it on; the request
+        // JSON (it keeps no tree, only a scratch stack of a byte for each level), so the reader passes it on; the request
         // is refused where the tree is built, on the main thread, and the command never runs.
         let deep = format!(
             r#"{{"id":9,"cmd":"echo","params":{}{}}}"#,
@@ -2092,7 +2154,8 @@ mod tests {
         assert_eq!(padded.len(), MAX_LINE);
         c.send(&padded);
         assert_eq!(c.recv(), Some(json!({ "id": 1, "ok": "max" })));
-        // One byte more, and the connection is closed: the next request is not answered.
+        // One byte more: the client is told why (`bad-params`, no id, a request that is not
+        // one), and then the connection is closed: the next request is not answered.
         let mut c = Client::connect(&s.path);
         let writer = c.stream.try_clone().unwrap();
         let sent = std::thread::spawn(move || {
@@ -2103,9 +2166,21 @@ mod tests {
                 .write_all(&long)
                 .and_then(|()| writer.write_all(b"\n{\"id\":2,\"cmd\":\"echo\",\"params\":2}\n"));
         });
-        assert_eq!(c.recv(), None);
+        let told = c.recv().expect("an answer before the close");
+        assert_eq!(told["id"], Value::Null);
+        assert_eq!(told["err"]["code"], "bad-params");
+        let why = told["err"]["message"].as_str().unwrap_or_default();
+        assert!(
+            why.contains("32768") && why.contains("closing"),
+            "the answer says why: {why}"
+        );
+        assert_eq!(c.recv(), None, "and then the connection is closed");
         sent.join().unwrap();
         assert_eq!(s.forwarded.load(Ordering::SeqCst), 1);
+        // The one that was closed gives its place back (the first client is still open).
+        s.until("the closed connection's slot is given back", |s| {
+            s.live() == 1
+        });
     }
 
     /// The 16th connection is admitted, the 17th is answered with one `busy` line and closed (its
