@@ -486,6 +486,15 @@ async fn run(handle: WindowHandle<Root>, host: Host, cx: &mut AsyncApp) -> Repor
         .into_iter()
         .all(|which| button_hidden(which) == Some(hidden))
     };
+    let button_frames = || {
+        [
+            NSWindowButton::CloseButton,
+            NSWindowButton::MiniaturizeButton,
+            NSWindowButton::ZoomButton,
+        ]
+        .map(|which| ns_window.standardWindowButton(which).map(|b| b.frame()))
+    };
+    let frames_before = button_frames();
     let shown_first = all_buttons(false);
     let hid = handle
         .update(cx, |_, window, _| {
@@ -503,6 +512,25 @@ async fn run(handle: WindowHandle<Root>, host: Host, cx: &mut AsyncApp) -> Repor
         "set_traffic_lights_hidden: close, minimise and zoom hide, and show again",
         shown_first && hid && hidden && showed && shown_again,
         format!("before {shown_first}, hidden {hidden}, after {shown_again}"),
+    );
+    // A fold then an unfold (and a repeated call: the window only calls on a change, but a second
+    // call must not hurt) leaves the buttons where they were, hidden after the fold, shown after.
+    let twice = |hide: bool, cx: &mut AsyncApp| {
+        (0..2).all(|_| {
+            handle
+                .update(cx, |_, window, _| {
+                    emblem_sys_mac::set_traffic_lights_hidden(window, hide)
+                })
+                .is_ok_and(|result| result.is_ok())
+        })
+    };
+    let folded = twice(true, cx) && all_buttons(true);
+    let unfolded = twice(false, cx) && all_buttons(false);
+    let frames_after = button_frames();
+    r.check(
+        "set_traffic_lights_hidden: hidden after a fold, shown after an unfold, the buttons where they were",
+        folded && unfolded && frames_before == frames_after && frames_before.iter().all(Option::is_some),
+        format!("folded {folded}, unfolded {unfolded}, frames {frames_before:?} -> {frames_after:?}"),
     );
     let full = handle
         .update(cx, |_, window, _| emblem_sys_mac::is_full_screen(window))

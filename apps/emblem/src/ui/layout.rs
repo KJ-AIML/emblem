@@ -22,11 +22,25 @@
 //!   (Search #607). The sidebar, if it is open, stays beside the page: the tabs and the field live
 //!   in it.
 
-/// The sidebar's width when nothing else says.
-pub const SIDEBAR_W: f32 = 240.;
-/// The narrowest and the widest the sidebar may be.
-pub const SIDEBAR_MIN: f32 = 180.;
-pub const SIDEBAR_MAX: f32 = 420.;
+use emblem_blueprint::{SIDEBAR_WIDTH_DEFAULT, SIDEBAR_WIDTH_MAX, SIDEBAR_WIDTH_MIN};
+
+/// `n` points as an `f32`, for a constant: `as` is not allowed in this code base and `f32::from`
+/// is not `const`, so it counts. The sidebar's limits are the blueprint's (one source) and are a
+/// few hundred, so the count is short and done at compile time.
+const fn points(n: u32) -> f32 {
+    let (mut points, mut i) = (0., 0);
+    while i < n {
+        points += 1.;
+        i += 1;
+    }
+    points
+}
+
+/// The sidebar's width when nothing else says (`Settings::sidebar_width`'s default).
+pub const SIDEBAR_W: f32 = points(SIDEBAR_WIDTH_DEFAULT);
+/// The narrowest and the widest the sidebar may be (the blueprint's limits of `sidebar_width`).
+pub const SIDEBAR_MIN: f32 = points(SIDEBAR_WIDTH_MIN);
+pub const SIDEBAR_MAX: f32 = points(SIDEBAR_WIDTH_MAX);
 /// The corner radius of the page's card.
 pub const CARD_RADIUS: f32 = 10.;
 /// The frame left visible around the card (top, right, bottom; the sidebar side has none).
@@ -318,6 +332,36 @@ mod tests {
         let back = plan(input(1200., 800.));
         assert_eq!(back.traffic_room, Some(rect(0., 0., 78., 38.)));
         assert_eq!(back.radius, 10.);
+    }
+
+    /// One source for the sidebar's limits: the blueprint's, which the setting is read and the
+    /// command clamps with.
+    #[test]
+    fn the_sidebars_limits_are_the_blueprints() {
+        assert_eq!(SIDEBAR_W, 240.);
+        assert_eq!(SIDEBAR_MIN, 180.);
+        assert_eq!(SIDEBAR_MAX, 420.);
+        assert_eq!(points(0), 0.);
+        assert_eq!(points(SIDEBAR_WIDTH_MIN), f32::from(180_u16));
+        assert_eq!(points(SIDEBAR_WIDTH_MAX), f32::from(420_u16));
+        assert_eq!(points(SIDEBAR_WIDTH_DEFAULT), f32::from(240_u16));
+    }
+
+    /// The layout folds the sidebar for a frame by itself; the person's fold is another thing,
+    /// which `plan` only reads (it has no way to write it).
+    #[test]
+    fn a_narrow_window_folds_the_frame_not_the_persons_fold() {
+        let narrow = Input {
+            folded: false,
+            ..input(480., 800.)
+        };
+        assert_eq!(plan(narrow).sidebar, None);
+        // The same input, a wider window again: the sidebar is back with no one having unfolded it.
+        let wide = Input {
+            window: (1200., 800.),
+            ..narrow
+        };
+        assert!(plan(wide).sidebar.is_some());
     }
 
     #[test]

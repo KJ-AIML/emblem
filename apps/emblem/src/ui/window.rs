@@ -86,6 +86,31 @@ fn f32_of(n: u32) -> f32 {
     u16::try_from(n).map_or(f32::from(u16::MAX), f32::from)
 }
 
+/// Whether the traffic lights are hidden: only where the sidebar that holds them is away (folded by
+/// the person or for the frame, in Left mode: the plan keeps them no room), the window is not in
+/// full screen (macOS has none there), and the sidebar is not peeking over the page. With the tabs
+/// across the top the strip keeps their room, so they stay.
+fn lights_hidden(plan: &layout::Plan, full_screen: bool, peeking: bool) -> bool {
+    plan.traffic_room.is_none() && !full_screen && !peeking
+}
+
+/// The call to make for the lights, if any: `Some(hidden)` when `wanted` is not what was applied
+/// last (`None` before the first time), and remembers it. A frame that wants what is already
+/// there makes no call.
+fn lights_to_set(applied: &mut Option<bool>, wanted: bool) -> Option<bool> {
+    if *applied == Some(wanted) {
+        return None;
+    }
+    *applied = Some(wanted);
+    Some(wanted)
+}
+
+/// A blank tab starts in the address field, but only where the field can be seen: with the
+/// sidebar folded the keyboard stays with the page, or typing would go into a field nobody sees.
+fn starts_in_field(blank: bool, field_visible: bool) -> bool {
+    blank && field_visible
+}
+
 /// How many drawables each GPUI window's `CAMetalLayer` may hold (GPUI asks for 3), the main
 /// window's and the suggestions overlay's (`emblem_sys_mac::window::limit_drawables`). Each is a
 /// window-sized `IOSurface` in our own footprint: 15 MB at 1200×800 pt on a 2× display.
@@ -227,6 +252,14 @@ pub fn drag_area() -> Div {
         })
 }
 
+/// `WindowView::planned`: the layout of this frame and what it came from.
+struct Planned {
+    plan: layout::Plan,
+    size: (f32, f32),
+    left: bool,
+    full_screen: bool,
+}
+
 pub struct WindowView {
     browser: Entity<Browser>,
     field: Entity<Field>,
@@ -254,6 +287,9 @@ pub struct WindowView {
     /// The sidebar list's scroll state, and what the last frame scrolled it for (`scroll_step`).
     tab_scroll: UniformListScrollHandle,
     scroll_key: Option<ScrollKey>,
+    /// Whether the traffic lights were last hidden or shown (`None`: not set yet), so the AppKit
+    /// call is made when the wanted state changes and not on every frame.
+    lights: Option<bool>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -393,7 +429,33 @@ impl WindowView {
             icons: Rc::default(),
             tab_scroll: UniformListScrollHandle::new(),
             scroll_key: None,
+            lights: None,
             _subscriptions: subscriptions,
+        }
+    }
+
+    /// Where the parts go now (`layout::plan`), with the window's size and whether it is in full
+    /// screen. The fold is the person's (`BrowserState::sidebar_folded`, which this only reads: a
+    /// window too narrow for the sidebar folds it for the frame and leaves the state alone), the
+    /// width the setting's.
+    fn planned(&self, window: &Window, cx: &App) -> Planned {
+        let state = self.browser.read(cx).state();
+        let left = state.settings.tabs_position == TabsPosition::Left;
+        let full_screen = emblem_sys_mac::is_full_screen(window);
+        let viewport = window.viewport_size();
+        let size = (f32::from(viewport.width), f32::from(viewport.height));
+        let plan = layout::plan(layout::Input {
+            window: size,
+            left,
+            folded: state.sidebar_folded,
+            full_screen,
+            sidebar_w: f32_of(state.settings.sidebar_width),
+        });
+        Planned {
+            plan,
+            size,
+            left,
+            full_screen,
         }
     }
 
@@ -423,7 +485,8 @@ impl WindowView {
             trampoline::guard(|| Browser::quit(&browser, cx));
             true
         });
-        // A blank tab starts in the field, a page with the keyboard.
+        // A blank tab starts in the field, a page with the keyboard; a folded sidebar hides the
+        // field, so then the page keeps it (⌘L or the edge brings the field).
         let blank = self
             .browser
             .read(cx)
@@ -431,7 +494,8 @@ impl WindowView {
             .strip
             .selected_tab()
             .is_none_or(|t| t.url.is_none());
-        if blank {
+        let planned = self.planned(window, cx);
+        if starts_in_field(blank, !planned.left || planned.plan.sidebar.is_some()) {
             self.focus_field(window, cx);
         } else {
             self.focus_page(window, cx);
@@ -746,23 +810,28 @@ fn apply_overlay(overlay: &SharedOverlay, place: &SharedPlace, cx: &mut AsyncApp
 impl Render for WindowView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::for_appearance(window.appearance());
-        let state = self.browser.read(cx).state();
-        let left = state.settings.tabs_position == TabsPosition::Left;
-        let loading = state.strip.selected_tab().is_some_and(|t| t.loading);
-
         // Where the parts go: the sidebar, the card, the lights' room (`layout`). A full screen
         // change resizes the window, so the next frame is planned again.
-        let full_screen = emblem_sys_mac::is_full_screen(window);
-        let viewport = window.viewport_size();
-        let window_size = (f32::from(viewport.width), f32::from(viewport.height));
-        let plan = layout::plan(layout::Input {
-            window: window_size,
+        let Planned {
+            plan,
+            size: window_size,
             left,
-            folded: false,
             full_screen,
-            sidebar_w: layout::SIDEBAR_W,
-        });
+        } = self.planned(window, cx);
         let radii = page_radii(plan.radius, NATIVE_PAGE_RADIUS_ON);
+
+        // The traffic lights go with the sidebar that holds them: hidden while it is folded away
+        // (they would sit on the page), back when it is out and in full screen (macOS keeps its own
+        // in the reveal bar). One AppKit call per change, not one per frame.
+        if let Some(hidden) =
+            lights_to_set(&mut self.lights, lights_hidden(&plan, full_screen, false))
+            && let Err(e) = emblem_sys_mac::set_traffic_lights_hidden(window, hidden)
+        {
+            log(&format!("traffic lights: {e}"));
+        }
+
+        let state = self.browser.read(cx).state();
+        let loading = state.strip.selected_tab().is_some_and(|t| t.loading);
 
         // The list scrolls to the selected tab when the selection or the tab count changes, and
         // on no other frame (`sidebar::scroll_step`).
@@ -999,6 +1068,84 @@ mod tests {
         let wide = Bounds::new(point(px(120.), px(46.)), size(px(700.), px(28.)));
         assert_eq!(panel_bounds(wide, 1).size.width, px(700.));
         assert_eq!(panel_bounds(wide, 1).origin.x, px(120.));
+    }
+
+    fn plan_of(left: bool, folded: bool, full_screen: bool, window: f32) -> layout::Plan {
+        layout::plan(layout::Input {
+            window: (window, 800.),
+            left,
+            folded,
+            full_screen,
+            sidebar_w: layout::SIDEBAR_W,
+        })
+    }
+
+    /// The lights are hidden exactly where the sidebar that holds them is away (P3c Task 3 step 4):
+    /// folded, or too narrow a window for it, in Left mode, and not in full screen or while the
+    /// sidebar peeks over the page.
+    #[test]
+    fn the_lights_hide_with_a_folded_sidebar_and_only_then() {
+        // Open sidebar, folded, folded for the frame (a narrow window).
+        assert!(!lights_hidden(
+            &plan_of(true, false, false, 1200.),
+            false,
+            false
+        ));
+        assert!(lights_hidden(
+            &plan_of(true, true, false, 1200.),
+            false,
+            false
+        ));
+        assert!(lights_hidden(
+            &plan_of(true, false, false, 480.),
+            false,
+            false
+        ));
+        // Peeking shows them, and so does full screen (macOS has its own there).
+        assert!(!lights_hidden(
+            &plan_of(true, true, false, 1200.),
+            false,
+            true
+        ));
+        assert!(!lights_hidden(
+            &plan_of(true, true, true, 1200.),
+            true,
+            false
+        ));
+        // The strip across the top keeps their room: a fold left over from Left mode hides nothing.
+        assert!(!lights_hidden(
+            &plan_of(false, true, false, 1200.),
+            false,
+            false
+        ));
+        assert!(!lights_hidden(
+            &plan_of(false, false, false, 1200.),
+            false,
+            false
+        ));
+    }
+
+    /// The call is made when the wanted state changes, not on every frame.
+    #[test]
+    fn the_lights_are_set_only_when_the_wanted_state_changes() {
+        let mut applied = None;
+        // The first frame sets what it wants, even "shown" (the buttons may be hidden already).
+        assert_eq!(lights_to_set(&mut applied, false), Some(false));
+        for _ in 0..3 {
+            assert_eq!(lights_to_set(&mut applied, false), None);
+        }
+        assert_eq!(lights_to_set(&mut applied, true), Some(true));
+        assert_eq!(lights_to_set(&mut applied, true), None);
+        assert_eq!(lights_to_set(&mut applied, false), Some(false));
+    }
+
+    /// S3-1: a blank tab starts in the field only where the field is on screen.
+    #[test]
+    fn a_blank_tab_does_not_start_in_a_field_nobody_sees() {
+        assert!(starts_in_field(true, true));
+        assert!(!starts_in_field(true, false));
+        assert!(!starts_in_field(false, true));
+        assert!(!starts_in_field(false, false));
     }
 
     /// The window moves only when the pointer moves with the left button held, after a press on a
