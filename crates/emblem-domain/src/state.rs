@@ -1194,9 +1194,6 @@ mod tests {
         assert!(st.icons_cleared.is_empty());
     }
 
-    /// Whole-branch review WA-9: icons loaded at start carry the order the store ranked them in
-    /// (`IconRecency::seeded`, the most recent last), so the first evictions drop the least recently
-    /// used, not the smallest key. Here the least recent is the LARGEST key.
     /// Whole-branch review WA-10 (b): a page that was loading when the person cleared the history has
     /// its icon fetched after the clear (stamped when it lands, so after `cleared_at`): for a site the
     /// clear took, with no page of it left in the history, it is not stored (it would be a row in the
@@ -1250,6 +1247,9 @@ mod tests {
         );
     }
 
+    /// Whole-branch review WA-9: icons loaded at start carry the order the store ranked them in
+    /// (`IconRecency::seeded`, the most recent last), so the first evictions drop the least recently
+    /// used, not the smallest key. Here the least recent is the LARGEST key.
     #[test]
     fn a_profile_loaded_at_the_cap_evicts_the_least_recently_used_not_the_smallest_key() {
         use crate::icons::{ICON_CAP, IconKey, IconRecency, test_png};
@@ -1354,6 +1354,7 @@ mod tests {
         assert_eq!(full.icons_dropped, [key("https://h0.test/")]);
     }
 
+    /// WA-8 for downloads: a bench tab's download at the cap drops no row that is in the file.
     #[test]
     fn a_bench_tabs_download_at_the_cap_drops_no_stored_row() {
         use crate::DownloadState::{Finished, Running};
