@@ -39,6 +39,7 @@ mod net;
 mod replies;
 mod script;
 mod timers;
+mod titles;
 mod ui;
 #[cfg(test)]
 mod update_flow_tests;
@@ -259,10 +260,12 @@ fn start(
         let _gone = net_events.unbounded_send(e);
     })
     .with_updates(update_runtime);
-    let sink: EventSink = Box::new(move |e| {
+    // Titles are let through at most every `titles::WINDOW` per tab (F-4); every other event as
+    // it comes.
+    let sink: EventSink = titles::gate(Arc::new(move |e| {
         // Err only once the browser (the receiver) is gone, at shutdown.
         let _gone = events_in.unbounded_send(e);
-    });
+    }));
     let downloads = emblem_domain::Downloads::restored(downloads);
     let home = wiring::home().map_err(|_| "HOME is not set".to_owned())?;
     let download_setup = emblem_web_wk::DownloadSetup {

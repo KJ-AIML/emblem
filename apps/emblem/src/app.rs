@@ -46,7 +46,8 @@
 //! - notifies its observers, so the window redraws from `engine.snapshot()`.
 //!
 //! WebKit's events reach the engine through a queue: the sink given to `WkEngine` only pushes
-//! into a `futures` channel, and one task awaits it and calls `Engine::on_web_event`. An event
+//! into a `futures` channel (page titles first go through `titles::gate`, at most one per tab
+//! every 100 ms, F-4), and one task awaits it and calls `Engine::on_web_event`. An event
 //! raised while `execute` runs (a delegate that fires inside `CreateView`) is handled after it
 //! returns; the engine is never re-entered from a delegate, and nothing polls.
 //!
