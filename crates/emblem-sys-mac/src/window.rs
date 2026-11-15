@@ -13,7 +13,7 @@
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject};
-use objc2::{msg_send, sel};
+use objc2::{MainThreadMarker, msg_send, sel};
 use objc2_app_kit::{NSWindowButton, NSWindowStyleMask};
 
 use crate::host_view::native_of;
@@ -55,29 +55,55 @@ pub fn limit_drawables(window: &gpui::Window, count: usize) -> Result<bool, SysE
     Ok(true)
 }
 
+/// `Ok` on the main thread, where AppKit may be called, else `SysError::NotMainThread` (as
+/// `HostView::attach`).
+fn on_main_thread() -> Result<MainThreadMarker, SysError> {
+    MainThreadMarker::new().ok_or(SysError::NotMainThread)
+}
+
 /// Hides (or shows) the window's three traffic-light buttons: close, minimise and zoom. Their
 /// positions are GPUI's (`TitlebarOptions::traffic_light_position`); this changes only whether they
 /// are drawn, so hiding then showing puts them back where they were. A window without one of them
-/// (a panel has no zoom button) is not an error. Call it on the main thread.
+/// (a panel has no zoom button) is not an error.
+///
+/// **It sets the state on every call, changed or not.** AppKit may show the buttons again by
+/// itself (it rebuilds the titlebar when a window leaves full screen), so the caller applies the
+/// state it wants on every frame that needs it (a few messages), not only when it changes.
+///
+/// `Err(NotMainThread)` off the main thread; a panic in the AppKit calls is caught (R5) and is an
+/// `Err(Window)`.
 pub fn set_traffic_lights_hidden(window: &gpui::Window, hidden: bool) -> Result<(), SysError> {
+    on_main_thread()?;
     let (_, ns_window) = native_of(window)?;
-    for which in [
-        NSWindowButton::CloseButton,
-        NSWindowButton::MiniaturizeButton,
-        NSWindowButton::ZoomButton,
-    ] {
-        if let Some(button) = ns_window.standardWindowButton(which) {
-            button.setHidden(hidden);
+    let done = trampoline::guard(|| {
+        for which in [
+            NSWindowButton::CloseButton,
+            NSWindowButton::MiniaturizeButton,
+            NSWindowButton::ZoomButton,
+        ] {
+            if let Some(button) = ns_window.standardWindowButton(which) {
+                button.setHidden(hidden);
+            }
         }
+        true
+    });
+    if done {
+        Ok(())
+    } else {
+        Err(SysError::Window(
+            "the traffic lights could not be changed (a panic was caught)".to_owned(),
+        ))
     }
-    Ok(())
 }
 
 /// Whether the window is in macOS full screen (or on its way in or out: the style mask changes
-/// when the transition starts). `false` when the window has no AppKit window yet.
+/// when the transition starts). `false` when the window has no AppKit window yet, and off the
+/// main thread.
 pub fn is_full_screen(window: &gpui::Window) -> bool {
     trampoline::guard(|| {
-        native_of(window).is_ok_and(|(_, ns_window)| mask_is_full_screen(ns_window.styleMask()))
+        on_main_thread().is_ok()
+            && native_of(window)
+                .is_ok_and(|(_, ns_window)| mask_is_full_screen(ns_window.styleMask()))
     })
 }
 
@@ -88,6 +114,12 @@ fn mask_is_full_screen(mask: NSWindowStyleMask) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A libtest worker is not the main thread: AppKit calls are refused there (R5).
+    #[test]
+    fn appkit_is_refused_off_the_main_thread() {
+        assert!(matches!(on_main_thread(), Err(SysError::NotMainThread)));
+    }
 
     #[test]
     fn only_the_full_screen_bit_means_full_screen() {

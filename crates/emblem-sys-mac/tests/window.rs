@@ -506,6 +506,8 @@ async fn strip_checks(cx: &mut AsyncApp, mtm: MainThreadMarker, r: &mut Report) 
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                // What the app asks for (`ui::layout::WINDOW_MIN_W` by `WINDOW_MIN_H`).
+                window_min_size: Some(size(px(520.0), px(360.0))),
                 ..WindowOptions::default()
             },
             move |window, cx| {
@@ -609,6 +611,17 @@ async fn strip_checks(cx: &mut AsyncApp, mtm: MainThreadMarker, r: &mut Report) 
             format!("filler {filler}"),
         );
     }
+
+    // `window_min_size` reaches AppKit: the content minimum is what a user's resize obeys.
+    let min = host
+        .borrow()
+        .as_ref()
+        .map(|h| h.ns_window().contentMinSize());
+    r.check(
+        "window_min_size: the window's content minimum is 520 x 360 pt",
+        min.is_some_and(|m| (m.width - 520.0).abs() < 0.5 && (m.height - 360.0).abs() < 0.5),
+        format!("{min:?}"),
+    );
 
     // A press, then a drag, on the filler reach it; on a tab they do not.
     set(2, 1000.0, 1.0, cx);
@@ -845,6 +858,28 @@ async fn run(handle: WindowHandle<Root>, host: Host, cx: &mut AsyncApp) -> Repor
         "set_traffic_lights_hidden: close, minimise and zoom hide, and show again",
         shown_first && hid && hidden && showed && shown_again,
         format!("before {shown_first}, hidden {hidden}, after {shown_again}"),
+    );
+    // AppKit can show the buttons again by itself (leaving full screen): the next call that
+    // says "hidden" hides them even though the last call already said so.
+    let set_hidden = |hidden: bool, cx: &mut AsyncApp| {
+        handle
+            .update(cx, |_, window, _| {
+                emblem_sys_mac::set_traffic_lights_hidden(window, hidden)
+            })
+            .is_ok_and(|result| result.is_ok())
+    };
+    let first = set_hidden(true, cx);
+    if let Some(button) = ns_window.standardWindowButton(NSWindowButton::CloseButton) {
+        button.setHidden(false);
+    }
+    let shown_by_appkit = button_hidden(NSWindowButton::CloseButton) == Some(false);
+    let again = set_hidden(true, cx);
+    let reapplied = all_buttons(true);
+    set_hidden(false, cx);
+    r.check(
+        "set_traffic_lights_hidden: sets the state on every call (AppKit may show the buttons again)",
+        first && shown_by_appkit && again && reapplied && all_buttons(false),
+        format!("shown by AppKit {shown_by_appkit}, hidden again {reapplied}"),
     );
     let full = handle
         .update(cx, |_, window, _| emblem_sys_mac::is_full_screen(window))
