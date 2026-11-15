@@ -103,6 +103,8 @@ impl Default for Keymap {
                 key("tab.back", "cmd-["),
                 key("tab.forward", "cmd-]"),
                 key("window.toggleTabsPosition", "cmd-shift-s"),
+                // Fold the sidebar away, and bring it back (the window's state, this run only).
+                key("window.toggleSidebar", "cmd-s"),
                 // Bookmarks: shift-cmd-B adds the selected tab; alt-cmd-B (with the pages, below)
                 // shows the bookmarks page.
                 key("bookmark.add", "cmd-shift-b"),
@@ -301,9 +303,38 @@ mod tests {
     }
 
     #[test]
+    fn cmd_s_is_toggle_sidebar() {
+        // ⌘S folds and unfolds the sidebar (Zen, Arc and Search all do). Emblem has no Save, so the
+        // chord is free; no other binding or window key uses it, and it takes no params. ⇧⌘S stays
+        // the move of the tab strip.
+        assert_eq!(accel("window.toggleSidebar"), ["cmd-s"]);
+        let b = bound("cmd-s");
+        assert_eq!((b.id, b.params), ("window.toggleSidebar", None));
+        assert_eq!(
+            Keymap::default().command_for("cmd-s"),
+            Some("window.toggleSidebar")
+        );
+        assert_eq!(
+            Keymap::default()
+                .bindings()
+                .iter()
+                .filter(|b| b.accel == "cmd-s")
+                .count(),
+            1
+        );
+        assert!(
+            Keymap::default()
+                .window_keys()
+                .iter()
+                .all(|k| k.accel != "cmd-s")
+        );
+        assert_eq!(accel("window.toggleTabsPosition"), ["cmd-shift-s"]);
+    }
+
+    #[test]
     fn exactly_the_designed_bindings_exist() {
-        // Sixteen single bindings, the nine `tab.selectIndex` ones and the four pages.
-        assert_eq!(Keymap::default().bindings().len(), 16 + 9 + 4);
+        // Seventeen single bindings, the nine `tab.selectIndex` ones and the four pages.
+        assert_eq!(Keymap::default().bindings().len(), 17 + 9 + 4);
     }
 
     #[test]

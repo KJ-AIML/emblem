@@ -142,7 +142,8 @@ impl Persisted<Record> {
     ///   `PipChanged` (a tab floats a video) give `None`.
     /// - `HistoryRemoved` gives `Record::VisitRemoved`; `HistoryCleared` gives
     ///   `Record::HistoryCleared {since}` (neither names a tab: the history is the person's).
-    ///   `TabLoadBegan` gives `None` (this run only).
+    ///   `TabLoadBegan` gives `None` (this run only). So does `SidebarFolded` (the window's fold, this
+    ///   run only).
     /// - `TabLife` and `TabHold` give `None`: a session keeps neither (a restored tab is a
     ///   `Record` with no holds), so there is nothing to write. `PressureChanged`,
     ///   `TabCrashReloaded`, `TabLoading`, `PopupBlocked`, `PopupTaken`, `DialogQueued`,
@@ -215,6 +216,7 @@ impl Persisted<Record> {
             | Event::PickEnded { .. }
             | Event::PipChanged { .. }
             | Event::UpdateChanged { .. }
+            | Event::SidebarFolded(_)
             | Event::TabLoadBegan { .. } => {
                 return None;
             }
@@ -821,6 +823,25 @@ mod tests {
                     ..Hold::default()
                 }
             }),
+            None
+        );
+    }
+
+    #[test]
+    fn a_sidebar_fold_has_no_record() {
+        // The fold is this window's, this run's (R4 holds trivially): no `Persisted` is made for
+        // it, with a normal tab selected, a private one, or no tab at all.
+        let mut b = Browser::new();
+        for folded in [true, false] {
+            assert_eq!(b.emit(Event::SidebarFolded(folded)), None, "{folded}");
+        }
+        b.open(1, "https://a.test/", "A", false).unwrap();
+        b.open(2, "https://private-marker.test/", "secret", true);
+        for folded in [true, false] {
+            assert_eq!(b.emit(Event::SidebarFolded(folded)), None, "{folded}");
+        }
+        assert_eq!(
+            Persisted::from_event(&Event::SidebarFolded(true), &BrowserState::default()),
             None
         );
     }

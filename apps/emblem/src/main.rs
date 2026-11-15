@@ -278,7 +278,6 @@ fn start(
 
     // 6, 7.
     let state = BrowserState {
-        settings,
         history,
         // What the store gave back is on disk already.
         icons_persisted: icons.keys().cloned().collect(),
@@ -297,7 +296,9 @@ fn start(
             apply_here: setup.apply_here,
             ..emblem_domain::update::UpdateRuntime::default()
         },
-        ..BrowserState::default()
+        // The settings, and with them where the sidebar starts: folded exactly when the
+        // `sidebar_hides` flag is on (the fold itself is never saved).
+        ..BrowserState::with_settings(settings)
     };
     let registry = Registry::build(cmds::all()).map_err(|e| e.to_string())?;
     let engine = Engine::new(registry, state, Arc::new(SystemClock))

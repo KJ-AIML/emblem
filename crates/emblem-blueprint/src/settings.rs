@@ -18,6 +18,21 @@ pub enum TabsPosition {
     Left,
 }
 
+/// The width of the sidebar in points when the person has not dragged it: 240.
+pub const SIDEBAR_WIDTH_DEFAULT: u32 = 240;
+/// The narrowest the sidebar can be kept: 180 points.
+pub const SIDEBAR_WIDTH_MIN: u32 = 180;
+/// The widest the sidebar can be kept: 420 points.
+pub const SIDEBAR_WIDTH_MAX: u32 = 420;
+
+/// `width` kept within `SIDEBAR_WIDTH_MIN..=SIDEBAR_WIDTH_MAX`: what reading a stored width and
+/// `window.setSidebarWidth` both do, so a width in `Settings` is never a sliver or the screen.
+pub fn clamp_sidebar_width(width: u64) -> u32 {
+    let kept = width.clamp(u64::from(SIDEBAR_WIDTH_MIN), u64::from(SIDEBAR_WIDTH_MAX));
+    // Within the two limits, which are `u32`s: the conversion cannot fail.
+    u32::try_from(kept).unwrap_or(SIDEBAR_WIDTH_DEFAULT)
+}
+
 /// The engine the field sends a search to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -87,6 +102,11 @@ pub struct Settings {
     /// Sites (registrable domains, `example.com`) whose pages may open a tab without a click or
     /// a key first (inv #9: the pop-up ledger). Added by "Always allow" (`popup.allowSite`).
     pub popup_sites: BTreeSet<String>,
+    /// How wide the sidebar is, in points: 240 until the person drags its edge
+    /// (`window.setSidebarWidth`). Read within 180 to 420 (`clamp_sidebar_width`); a value that is
+    /// not a whole number takes the default. Not on the Settings page: it has no control there, the
+    /// drag handle is its control.
+    pub sidebar_width: u32,
     /// One switch per add-on, all off until turned on (R6). The Settings page lists them from
     /// the schema, so a flag cannot exist without its switch.
     pub flags: Flags,
@@ -104,6 +124,7 @@ impl Default for Settings {
             script_socket: false,
             keep_awake_hosts: BTreeSet::new(),
             popup_sites: BTreeSet::new(),
+            sidebar_width: SIDEBAR_WIDTH_DEFAULT,
             flags: Flags::default(),
         }
     }
@@ -258,6 +279,9 @@ struct Stored {
     keep_awake_hosts: Option<BTreeSet<String>>,
     #[serde(deserialize_with = "tolerant")]
     popup_sites: Option<BTreeSet<String>>,
+    /// Read as the widest whole number there is, so a width past `u32` is clamped, not defaulted.
+    #[serde(deserialize_with = "tolerant")]
+    sidebar_width: Option<u64>,
     #[serde(deserialize_with = "tolerant")]
     flags: Option<Flags>,
 }
@@ -279,6 +303,9 @@ impl From<Stored> for Settings {
             script_socket: stored.script_socket.unwrap_or(default.script_socket),
             keep_awake_hosts: stored.keep_awake_hosts.unwrap_or(default.keep_awake_hosts),
             popup_sites: stored.popup_sites.unwrap_or(default.popup_sites),
+            sidebar_width: stored
+                .sidebar_width
+                .map_or(default.sidebar_width, clamp_sidebar_width),
             flags: stored.flags.unwrap_or(default.flags),
         }
     }
@@ -425,6 +452,85 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_width_defaults_to_240() {
+        assert_eq!(Settings::default().sidebar_width, 240);
+        assert_eq!(Settings::default().sidebar_width, SIDEBAR_WIDTH_DEFAULT);
+        assert!((SIDEBAR_WIDTH_MIN..=SIDEBAR_WIDTH_MAX).contains(&SIDEBAR_WIDTH_DEFAULT));
+        // A file without the key gets it, and so does an empty one.
+        for text in ["{}", r#"{"shield":false}"#] {
+            let s: Settings = serde_json::from_str(text).unwrap();
+            assert_eq!(s.sidebar_width, 240, "{text}");
+        }
+    }
+
+    #[test]
+    fn sidebar_width_clamps_on_read() {
+        let read = |stored: &str| -> u32 {
+            let text = format!(r#"{{"sidebar_width":{stored},"shield":false}}"#);
+            let s: Settings = serde_json::from_str(&text).unwrap();
+            // The other fields are still read.
+            assert!(!s.shield, "{stored}");
+            s.sidebar_width
+        };
+        // In range: as it is, the ends included.
+        for (stored, width) in [("180", 180), ("300", 300), ("420", 420), ("240", 240)] {
+            assert_eq!(read(stored), width, "{stored}");
+        }
+        // A number outside it is pulled to the nearest end: a file edited by hand, or another
+        // version's range, must not give the window a sliver or the whole screen.
+        for (stored, width) in [
+            ("50", 180),
+            ("0", 180),
+            ("179", 180),
+            ("421", 420),
+            ("9999", 420),
+            ("5000000000", 420),
+        ] {
+            assert_eq!(read(stored), width, "{stored}");
+        }
+        // Anything that is not a whole number of points takes the default, not an end.
+        for stored in [
+            r#""wide""#,
+            r#""300""#,
+            "null",
+            "true",
+            "-5",
+            "300.5",
+            "[300]",
+            r#"{"w":300}"#,
+        ] {
+            assert_eq!(read(stored), 240, "{stored}");
+        }
+        // And the clamp is the one function the command uses too.
+        assert_eq!(clamp_sidebar_width(0), SIDEBAR_WIDTH_MIN);
+        assert_eq!(clamp_sidebar_width(u64::MAX), SIDEBAR_WIDTH_MAX);
+        assert_eq!(clamp_sidebar_width(333), 333);
+    }
+
+    /// The settings the page has no control for, on purpose: the window writes each by direct
+    /// manipulation, through its own command, which checks the value (`settings.set` does not know
+    /// them: "there is no setting"). The page lists `Settings::fields()`, and a pixel width has no
+    /// kind of control there (a stepper over a time is the nearest), so a field left out has to be
+    /// named here, with its reason.
+    const NOT_ON_THE_PAGE: &[&str] = &[
+        // Dragged on the sidebar's edge (`window.setSidebarWidth`); double-click resets it.
+        "sidebar_width",
+    ];
+
+    #[test]
+    fn a_setting_left_off_the_page_is_named_on_purpose() {
+        let json = serde_json::to_value(Settings::default()).unwrap();
+        for key in NOT_ON_THE_PAGE {
+            assert!(json.get(key).is_some(), "{key} is no setting any more");
+            assert!(Settings::field(key).is_none(), "{key} has a FieldMeta");
+        }
+        assert_eq!(
+            NOT_ON_THE_PAGE.len(),
+            NOT_ON_THE_PAGE.iter().collect::<BTreeSet<_>>().len()
+        );
+    }
+
+    #[test]
     fn settings_round_trip_through_serde() {
         // Every field differs from its default, so a field `Stored` forgets to read fails here.
         let s = Settings {
@@ -437,6 +543,7 @@ mod tests {
             script_socket: true,
             keep_awake_hosts: BTreeSet::from(["meet.example".to_owned()]),
             popup_sites: BTreeSet::from(["popups.example".to_owned()]),
+            sidebar_width: 300,
             flags: Flags {
                 search_suggest: true,
                 bookmarks_bar: true,
@@ -444,6 +551,7 @@ mod tests {
                 lite_tabs: true,
                 float_on_leave: true,
                 auto_update: true,
+                sidebar_hides: true,
             },
         };
         let json = serde_json::to_string(&s).unwrap();
@@ -598,7 +706,7 @@ mod tests {
             .as_object()
             .unwrap()
             .keys()
-            .filter(|k| *k != "flags")
+            .filter(|k| *k != "flags" && !NOT_ON_THE_PAGE.contains(&k.as_str()))
             .cloned()
             .collect();
         keys.extend(

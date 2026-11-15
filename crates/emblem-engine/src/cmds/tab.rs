@@ -38,6 +38,7 @@ use super::dialog;
 use super::download;
 use super::internal::{open_page, page_of, tab_of};
 use super::popup;
+use super::window::give_field_the_keyboard;
 use super::{
     MaybeTab, NoParams, OneTab, refuse_private_for_script, script_on_real_world, select_and_wake,
     target, test_world_only, visible_strip, wake, wake_effect,
@@ -152,6 +153,17 @@ pub(super) fn open_tab(
 
 // ---- tab.new, tab.newPrivate ------------------------------------------------------------------
 
+/// A blank tab that the window opened (⌘T, the `+`, ⇧⌘N; not one opened behind the current tab) is
+/// typed into: the field takes the keyboard, and a folded sidebar, where the field lives, comes out
+/// (`give_field_the_keyboard`). A tab that opens a page is not (the page is the point), and a
+/// script's never is: a bench tab takes no selection and no keyboard, and the sidebar is the
+/// person's.
+fn blank_tab_takes_the_field(ctx: &mut Ctx<'_>, blank: bool, background: bool) {
+    if blank && !background && ctx.surface() == Surface::Ui {
+        give_field_the_keyboard(ctx);
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub(crate) struct NewParams {
@@ -212,7 +224,10 @@ impl Command for TabNew {
             refuse_private_for_script(ctx)?;
         }
         let url = p.url.as_deref().map(clean_url).transpose()?;
-        Ok(Outcome::Ready(open_tab(ctx, url, p.private, p.background)?))
+        let blank = url.is_none();
+        let opened = open_tab(ctx, url, p.private, p.background)?;
+        blank_tab_takes_the_field(ctx, blank, p.background);
+        Ok(Outcome::Ready(opened))
     }
 }
 
@@ -234,7 +249,9 @@ impl Command for TabNewPrivate {
 
     fn run(ctx: &mut Ctx<'_>, _: NoParams) -> Result<Outcome<Opened>, CmdError> {
         refuse_private_for_script(ctx)?;
-        Ok(Outcome::Ready(open_tab(ctx, None, true, false)?))
+        let opened = open_tab(ctx, None, true, false)?;
+        blank_tab_takes_the_field(ctx, true, false);
+        Ok(Outcome::Ready(opened))
     }
 }
 

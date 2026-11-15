@@ -262,6 +262,11 @@ pub enum Event {
         /// The daily check's timer is armed (`update.start` ran): it is never armed twice.
         scheduled: bool,
     },
+    /// The sidebar was folded away (`true`) or brought back (`false`): `window.toggleSidebar`, and
+    /// the commands that give the keyboard to the address field, which lives in the sidebar
+    /// (`field.focus`, a blank tab from the window). It is about this window in this run, so it
+    /// is never written (`BrowserState::sidebar_folded`).
+    SidebarFolded(bool),
 }
 
 impl Event {
@@ -270,7 +275,7 @@ impl Event {
     /// `HistoryRemoved` and `HistoryCleared` are `Always` (the last two belong to the person, not
     /// to a tab); `PressureChanged`, `TabCrashReloaded`, `TabLoading`, `TabLoadBegan`,
     /// `PopupBlocked` and `PopupTaken`, `DialogQueued`, `DialogClosed`, `ReaderOpened`, `PickBegan`,
-    /// `PickEnded`, `PipChanged`, `UpdateChanged` and `CertBypassed` are
+    /// `PickEnded`, `PipChanged`, `UpdateChanged`, `SidebarFolded` and `CertBypassed` are
     /// `Never` (they belong to this run). An event about a tab the
     /// state does not know is `Never`, so a mistake can only lose a write, not leak a private
     /// tab.
@@ -307,6 +312,7 @@ impl Event {
             | Event::PickEnded { .. }
             | Event::PipChanged { .. }
             | Event::UpdateChanged { .. }
+            | Event::SidebarFolded(_)
             | Event::TabLoadBegan { .. } => Persistence::Never,
             Event::TabClosed(id)
             | Event::TabSelected { id, .. }
@@ -492,6 +498,22 @@ mod tests {
                     active,
                 };
                 assert_eq!(e.persistence(&st), Persistence::Never, "{tab} {active}");
+                let json = serde_json::to_string(&e).unwrap();
+                assert_eq!(serde_json::from_str::<Event>(&json).unwrap(), e, "{json}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_sidebars_fold_is_this_runs_only_whatever_the_state() {
+        // R4 holds trivially: whether the sidebar is folded is a fact about this window in this
+        // run, never written, with a private tab selected or with no tab at all.
+        let mut with_private = state();
+        with_private.strip.select(TabId(2));
+        for st in [state(), with_private, BrowserState::default()] {
+            for folded in [true, false] {
+                let e = Event::SidebarFolded(folded);
+                assert_eq!(e.persistence(&st), Persistence::Never, "{folded}");
                 let json = serde_json::to_string(&e).unwrap();
                 assert_eq!(serde_json::from_str::<Event>(&json).unwrap(), e, "{json}");
             }
