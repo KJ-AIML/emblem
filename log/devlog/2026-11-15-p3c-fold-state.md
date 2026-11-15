@@ -1,0 +1,50 @@
+# 2026-11-15: P3c sidebar, stream sb3 (the non-UI half of Tasks 3 and 5)
+
+Branch `p3x-sb3`, from `p3-review-fixes @ 05f0655`. One of four parallel streams of the P3c plan (`docs/emblem/2026-11-15-emblem-p3c-sidebar-plan.md`): the fold state, its command and key, the unfold rule of Review Focus 1, the flag, and the sidebar's width. Nothing under `apps/emblem/src/ui/**` is touched (another stream changes `window.rs`, `theme.rs` and `sidebar.rs`); the window wiring (the fold in `render`, the traffic lights, the drag handle, the field's keyboard) is the integration step, and everything it needs from the engine is here.
+
+## What landed
+
+- **The flag `sidebar_hides` (R6).** `Flags::sidebar_hides`, off by default, read tolerantly like the others, with its Settings switch ("Start with the sidebar folded", Tabs, a real switch, not "not yet"). It is read at launch only: a window that is open is not folded by turning it on.
+- **The fold is session state.** `Event::SidebarFolded(bool)` (`Persistence::Never`; `Persisted::from_event` gives `None`, so R4 holds trivially, with a private tab selected or none), `BrowserState::sidebar_folded` (false by default), and `BrowserState::with_settings(settings)`, the launch rule: a new state starts folded exactly when `settings.flags.sidebar_hides` is on. `apps/emblem/src/main.rs` builds its state with it (`..BrowserState::with_settings(settings)`), so the rule is live. The session document carries no trace of the fold, so a restored session starts unfolded unless the flag says so.
+- **`window.toggleSidebar {}`** (UI only, `Kind::Action`, `Access::Open`, `Output = bool`: the new `folded`), the key `cmd-s` (free: no binding, no window key; ⇧⌘S stays `window.toggleTabsPosition`) and a View menu item "Show or Hide Sidebar" (`app.rs`, from the keymap's own binding, as the other shortcuts have one).
+- **Review Focus 1, the engine half.** The address field lives in the sidebar, so the commands that give it the keyboard bring a folded sidebar out first. `give_field_the_keyboard` (in `cmds/window.rs`) emits `SidebarFolded(false)` when folded and asks for `Effect::FocusField`. `field.focus` (⌘L) calls it. So do `tab.new` and `tab.newPrivate` when the tab is blank, opened from the UI surface and not in the background (⌘T, the `+`, ⇧⌘N). A tab that opens a page, one opened behind, an internal page (`emblem://history`) and everything a script opens leave the fold and the keyboard alone.
+- **`Settings.sidebar_width: u32`** (default 240, `SIDEBAR_WIDTH_DEFAULT/MIN/MAX` = 240/180/420, `clamp_sidebar_width`), read within 180..=420: 50 gives 180, 9999 and 5,000,000,000 give 420, a string, `null`, `true`, a negative, a fraction, an array or an object give 240. And **`window.setSidebarWidth {width: u32}`** (UI only): it clamps (not refuses), saves through `SettingsChanged`, writes nothing when the width is already there (a double-click that resets to 240 on a 240-wide sidebar), and answers the width kept. A negative, fractional, text or missing width is `bad-params`.
+
+## Numbers
+
+Tests before (this branch at `05f0655`, `cargo test --no-fail-fast` on the five crates) and after:
+
+| crate / test binary | before | after |
+|---|---|---|
+| emblem-blueprint (lib) | 58 | 63 |
+| emblem-domain (lib) | 456 | 459 |
+| emblem-store (lib) | 113 (1 timing test failed under load) | 114 |
+| emblem-engine (lib) | 63 | 63 |
+| emblem-engine `tests/cmds.rs` | 183 | 192 |
+| emblem-engine other test binaries (curtain 40, execute 37, pip 42, reader 30, update 21) | 170 | 170 |
+| emblem (bin) `app::tests` | 12 | 13 |
+| emblem (bin), whole suite | not run before | 256 passed, 4 ignored, 0 failed |
+
+`cargo xtask verify` (layers, never-abort, purity, unsafe, commands-complete): ok, 82 commands (80 before; `window.toggleSidebar` and `window.setSidebarWidth` are the two new ones). `cargo fmt --all` and `cargo clippy --workspace --all-targets -- -D warnings` are clean. Three timing tests failed in the baseline run, with five other builds on the machine, and are not this stream's: `emblem-domain --test rank_perf` (it fails in the after run too), `emblem-domain --test reader` (`the_hostile_shapes_are_read_in_linear_time_with_no_clock_but_one`) and `emblem-store` `load_history_of_30k_rows_does_not_scale_with_rows_times_cap` (both pass in the after run: the machine was quieter).
+
+One mutation of each fix at least, every one killed (the list is in `.superpowers/sdd/2026-11-15-emblem-p3c-sidebar-plan/checklist-sb3.md`): the unfold removed from `give_field_the_keyboard` (`focus_field_unfolds_the_sidebar` and the blank-tab test fail); the surface check removed from the blank-tab rule (`tab_new_from_a_script_unfolds_nothing` fails); `SidebarFolded` made `Persistence::Always` (`the_sidebars_fold_is_this_runs_only_whatever_the_state` fails); `with_settings` ignoring the flag (`a_new_state_starts_folded_exactly_when_sidebar_hides_is_on` fails); the key removed (`cmd_s_is_toggle_sidebar` and the binding count fail); the clamp removed from the command and from the reading (`set_sidebar_width_clamps_and_saves` and `sidebar_width_clamps_on_read` fail).
+
+## Decided by the agent
+
+- **A blank tab from the window now asks for the field (`Effect::FocusField`), not only the unfold.** Today nothing gives the field the keyboard after ⌘T (the window focuses it only when it opens on a blank tab), so "⌘T unfolds the sidebar and the field takes the keyboard" (Review Focus 1) needs the effect too, or the sidebar would come out with the keyboard still on the blank page. The window already maps `Effect::FocusField` to `focus_field`. One existing test, `new_tab_creates_view_immediately`, asserted that the last effect of a blank private tab was its `CreateView`; it now looks for the last `CreateView`. `[decided-by-agent]`
+- **`tab.newPrivate` and `tab.new {private: true}` are in, not only `tab.new`.** They are the same blank tab typed into the same field (⇧⌘N). `[decided-by-agent]`
+- **`sidebar_width` has no `FieldMeta`, on purpose.** `FieldKind` has no whole-number control (a stepper over a time is the nearest), a new kind needs a change in the Settings page (`ui/pages/settings.rs`, an exhaustive match in `apps/emblem/src/ui/**`, which this stream may not touch), and the drag handle is the width's control anyway. The test that ties every serialised key to a `FieldMeta` (`every_setting_has_field_meta`) now skips the keys of one named list, `NOT_ON_THE_PAGE` (`sidebar_width`, with its reason), and a second test (`a_setting_left_off_the_page_is_named_on_purpose`) checks that each key on that list is a real setting and has no `FieldMeta`, so the list cannot go stale or hide a field by accident. `settings.set {key: "sidebar_width"}` is `bad-params` ("there is no setting"), so the clamp cannot be bypassed from the page's command. If the owner wants a number box on the page, add `FieldKind::Number` and the control in the integration step. `[decided-by-agent]`
+- **Out-of-range reads clamp, non-numbers default.** A width past `u32` (5,000,000,000) is read as a `u64`, so it clamps to 420 like 9999 does, instead of falling to 240. A negative or fractional number is not "a width", and takes the default. `[decided-by-agent]`
+- **`window.setSidebarWidth` clamps instead of refusing.** The plan says "clamps"; the window sends the width of a drag, and a drag past the limit should stop at the limit. Answering the width kept lets the window show it. `[decided-by-agent]`
+- **`BrowserState::with_settings` instead of a rule inside `Engine::new`.** The launch rule is explicit where the state is built (`main.rs`), so a test that builds a state with `sidebar_folded: true` is not overwritten. `[decided-by-agent]`
+- **Names.** The three limits are `SIDEBAR_WIDTH_*` in the blueprint (the plan's `SIDEBAR_W/MIN/MAX` are the window's, in `layout.rs`, and are the same numbers). `layout.rs` should take them from the blueprint, or a test there should pin that they agree. `[decided-by-agent]`
+- **Menu wording.** "Show or Hide Sidebar", beside "Move Tabs to the Side or Top" in the View menu. `[decided-by-agent]`
+- **Field order.** `sidebar_width` is the last setting before `flags`, not next to `tabs_position`, so this branch and the one that flips `tabs_position`'s default touch different lines of `settings.rs`.
+
+## Still open
+
+- **The window's half of Tasks 3 and 5** (integration step): `render` passes `state.sidebar_folded` to `layout::plan`; the traffic lights hide while folded; `Effect::FocusField` and `SidebarFolded(false)` arrive together (the engine emits both), so the window needs nothing more than reading the state; `full_screen_toggle_keeps_fold_state`; the drag handle calls `window.setSidebarWidth` once per drag and with 240 on a double-click; `layout::plan`'s `sidebar_w` is `settings.sidebar_width`.
+- **Files outside the brief's list, kept to a few lines each** (drop them at the merge if they conflict): `apps/emblem/src/main.rs` (the launch rule, 4 lines), `apps/emblem/src/app.rs` (the View menu item and its test), `crates/emblem-store/src/persisted.rs` (the exhaustive match over `Event` needs the new variant: one arm, a doc line, one test), `crates/emblem-blueprint/src/lib.rs` (the new exports).
+- **The peek (Task 4)** will want to unfold-or-peek on `FocusField`: the engine's unfold is the simple form (fold off). If the peek lands, the window may show the sidebar as a peek and leave `sidebar_folded` true; then `give_field_the_keyboard` should keep emitting the unfold only when the field has to stay visible. Not decided here.
+- **A page link that opens a tab while folded** (Review Focus 1 names it): a page's `window.open` or `target=_blank` becomes a tab through `tab.webEvent`, with a page, so it unfolds nothing and the page keeps the keyboard. That follows the rule above (the page is the point); the owner may want otherwise.
+- **The per-launch timing tests** (`rank_perf`, the domain `reader` hostile shapes, the store's 30k-row load) fail when the machine is loaded; the controller's integration run is the one that counts.
