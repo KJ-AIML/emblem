@@ -1795,6 +1795,97 @@ fn restoring_a_session_leaves_the_fold_to_the_launch_rule() -> Res<()> {
     Ok(())
 }
 
+// ---- the sidebar's width (window.setSidebarWidth) ---------------------------------------------
+
+/// The width in the last settings record the host was asked to write.
+fn written_sidebar_width(w: &World) -> Option<u32> {
+    w.host.persisted.iter().rev().find_map(|r| match r {
+        Record::Settings(s) => Some(s.sidebar_width),
+        _ => None,
+    })
+}
+
+#[test]
+fn set_sidebar_width_clamps_and_saves() -> Res<()> {
+    let mut w = World::new()?;
+    assert_eq!(w.state().settings.sidebar_width, 240);
+    // A width in range is kept and saved, whole settings (`SettingsChanged`), the answer is it.
+    assert_eq!(
+        w.ui("window.setSidebarWidth", json!({ "width": 300 }))?,
+        json!(300)
+    );
+    assert_eq!(w.state().settings.sidebar_width, 300);
+    assert_eq!(written_sidebar_width(&w), Some(300));
+    // Too narrow and too wide are pulled to the ends, and that is what is saved and answered.
+    for (asked, kept) in [(50, 180), (0, 180), (9999, 420), (u32::MAX, 420)] {
+        assert_eq!(
+            w.ui("window.setSidebarWidth", json!({ "width": asked }))?,
+            json!(kept),
+            "{asked}"
+        );
+        assert_eq!(w.state().settings.sidebar_width, kept, "{asked}");
+        assert_eq!(written_sidebar_width(&w), Some(kept), "{asked}");
+    }
+    // The ends themselves are in range.
+    for width in [180, 420] {
+        w.ui("window.setSidebarWidth", json!({ "width": width }))?;
+        assert_eq!(w.state().settings.sidebar_width, width);
+    }
+    // One write per change: the width already there writes nothing (a double-click that resets
+    // to 240 on a sidebar that is 240 wide).
+    w.ui("window.setSidebarWidth", json!({ "width": 240 }))?;
+    let written = w.host.persisted.len();
+    w.ui("window.setSidebarWidth", json!({ "width": 240 }))?;
+    assert_eq!(w.host.persisted.len(), written);
+    assert_eq!(written_sidebar_width(&w), Some(240));
+    // Only the width moved: the rest of the settings are what they were.
+    let expected = Settings {
+        sidebar_width: 240,
+        ..Settings::default()
+    };
+    assert_eq!(w.state().settings, expected);
+    Ok(())
+}
+
+#[test]
+fn set_sidebar_width_is_ui_only_and_refuses_what_is_no_width() -> Res<()> {
+    let mut w = World::new()?;
+    assert_eq!(
+        code(w.script("window.setSidebarWidth", json!({ "width": 300 })))?,
+        ErrorCode::SurfaceDenied
+    );
+    assert_eq!(
+        code(w.internal("window.setSidebarWidth", json!({ "width": 300 })))?,
+        ErrorCode::SurfaceDenied
+    );
+    for params in [
+        json!({}),
+        json!({ "width": -5 }),
+        json!({ "width": 300.5 }),
+        json!({ "width": "wide" }),
+        json!({ "width": null }),
+        json!({ "width": 300, "folded": true }),
+    ] {
+        assert_eq!(
+            code(w.ui("window.setSidebarWidth", params.clone()))?,
+            ErrorCode::BadParams,
+            "{params}"
+        );
+    }
+    assert_eq!(w.state().settings, Settings::default());
+    assert!(w.host.persisted.is_empty());
+    // The Settings page's command does not know the width, so it cannot be set past the clamp.
+    assert_eq!(
+        code(w.ui(
+            "settings.set",
+            json!({ "key": "sidebar_width", "value": 9999 })
+        ))?,
+        ErrorCode::BadParams
+    );
+    assert_eq!(w.state().settings.sidebar_width, 240);
+    Ok(())
+}
+
 #[test]
 fn select_index_is_one_based_nine_is_last_zero_is_nothing() -> Res<()> {
     let mut w = World::new()?;
@@ -3944,6 +4035,7 @@ const EXPECTED: &[(&str, &[Surface])] = &[
     ("tabs.pressureForTest", &[Surface::Script]),
     ("window.toggleTabsPosition", &[Surface::Ui]),
     ("window.toggleSidebar", &[Surface::Ui]),
+    ("window.setSidebarWidth", &[Surface::Ui]),
     ("window.probe", &[Surface::Script]),
     ("window.resizeForTest", &[Surface::Script]),
     ("session.restore", &[Surface::Internal]),

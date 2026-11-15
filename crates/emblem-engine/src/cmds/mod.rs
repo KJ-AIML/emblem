@@ -8,7 +8,8 @@
 //! - `tab`: one tab (`tab.new`, `tab.close`, `tab.select`, `tab.navigate`, ..., and the internal
 //!   `tab.webEvent`, which turns what the web engine reports into events: crash recovery, R5);
 //! - `tabs`: the lifecycle of all of them (`tabs.tick`, `tabs.memoryPressure`, R1);
-//! - `window`: the window (`window.toggleTabsPosition`, `window.probe`);
+//! - `window`: the window (`window.toggleTabsPosition`, `window.toggleSidebar`,
+//!   `window.setSidebarWidth`, `window.probe`);
 //! - `session`: `session.restore`, the strip at start;
 //! - `field`: the address field (`field.focus`, `field.suggest`, `field.submit`);
 //! - `shield`: `shield.pause` and `shield.install` (the Shield rules, `InstallRules` or

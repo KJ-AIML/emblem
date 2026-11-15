@@ -16,5 +16,8 @@ pub use budgets::Budgets;
 pub use fields::{FLAG_PREFIX, FieldKind, FieldMeta, HOST_SET_MAX, Section, Status, duration_text};
 pub use flags::{FlagGetter, Flags};
 pub use keymap::{KeyBinding, Keymap, WindowAction, WindowKey};
-pub use settings::{SearchEngine, Settings, TabsPosition};
+pub use settings::{
+    SIDEBAR_WIDTH_DEFAULT, SIDEBAR_WIDTH_MAX, SIDEBAR_WIDTH_MIN, SearchEngine, Settings,
+    TabsPosition, clamp_sidebar_width,
+};
 pub use updates::{FEED_URL, UPDATE_KEY};

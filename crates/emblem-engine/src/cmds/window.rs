@@ -1,13 +1,14 @@
-//! `window.*`: the window. `window.toggleTabsPosition` and `window.toggleSidebar` (the window
-//! only), `window.probe` (what a script sees of the tabs) and `window.resizeForTest` (test worlds:
-//! `cargo xtask bench`).
+//! `window.*`: the window. `window.toggleTabsPosition`, `window.toggleSidebar` and
+//! `window.setSidebarWidth` (the window only), `window.probe` (what a script sees of the tabs) and
+//! `window.resizeForTest` (test worlds: `cargo xtask bench`).
 //!
 //! The sidebar's fold (`BrowserState::sidebar_folded`) is the window's own and lasts one run: it is
 //! never written (`Event::SidebarFolded` is `Persistence::Never`). The address field lives in the
 //! sidebar, so whatever gives the field the keyboard brings a folded sidebar out first
-//! (`give_field_the_keyboard`).
+//! (`give_field_the_keyboard`). The sidebar's width is a setting (`Settings::sidebar_width`, saved
+//! through `SettingsChanged`): dragging its edge ends in one `window.setSidebarWidth`.
 
-use emblem_blueprint::TabsPosition;
+use emblem_blueprint::{TabsPosition, clamp_sidebar_width};
 use emblem_domain::{BrowserState, Event, IconKey, Life};
 use emblem_primitives::{DisabledReason, DownloadId, ErrorCode, TabId};
 use schemars::JsonSchema;
@@ -22,6 +23,7 @@ pub(super) fn all() -> Vec<CommandSpec> {
     vec![
         spec::<WindowToggleTabsPosition>(),
         spec::<WindowToggleSidebar>(),
+        spec::<WindowSetSidebarWidth>(),
         spec::<WindowProbe>(),
         spec::<WindowResizeForTest>(),
     ]
@@ -78,6 +80,50 @@ impl Command for WindowToggleSidebar {
         let folded = !ctx.state().sidebar_folded;
         ctx.emit(Event::SidebarFolded(folded));
         Ok(Outcome::Ready(folded))
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SidebarWidthParams {
+    /// The sidebar's width in points, a whole number. Below 180 it is kept at 180, and above 420 at
+    /// 420.
+    pub width: u32,
+}
+
+/// `window.setSidebarWidth {width}`, UI only: the sidebar is `width` points wide from now on,
+/// kept within 180 to 420 (`clamp_sidebar_width`: a width outside is pulled to the nearest end, not
+/// refused), and saved (`SettingsChanged`). The window calls it once, when a drag of the sidebar's
+/// edge ends (or on a double-click, with 240): the width while dragging is the window's own. A
+/// width that is already there writes nothing. Answers the width kept.
+pub(crate) struct WindowSetSidebarWidth;
+
+impl Command for WindowSetSidebarWidth {
+    const ID: &'static str = "window.setSidebarWidth";
+    const KIND: Kind = Kind::Action;
+    const ACCESS: Access = Access::Open;
+    const SURFACES: Surfaces = Surfaces::UI;
+    type Params = SidebarWidthParams;
+    type Output = u32;
+
+    fn examples() -> Vec<Example<SidebarWidthParams>> {
+        vec![
+            Example::ok(SidebarWidthParams { width: 300 }, "a wider sidebar"),
+            Example::ok(
+                SidebarWidthParams { width: 50 },
+                "narrower than the least: kept at 180",
+            ),
+        ]
+    }
+
+    fn run(ctx: &mut Ctx<'_>, p: SidebarWidthParams) -> Result<Outcome<u32>, CmdError> {
+        let width = clamp_sidebar_width(u64::from(p.width));
+        let mut settings = ctx.state().settings.clone();
+        if settings.sidebar_width != width {
+            settings.sidebar_width = width;
+            ctx.emit(Event::SettingsChanged(settings));
+        }
+        Ok(Outcome::Ready(width))
     }
 }
 
