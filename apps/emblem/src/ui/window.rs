@@ -149,6 +149,22 @@ fn peek_wanted(
     overlay_on && !overlay_failed && left && !sidebar_in_layout
 }
 
+/// The height of the strip across the top of the Left window's right column that moves the window
+/// (`drag_area`): the card's top gap. With the sidebar folded nothing else up there can be grabbed
+/// (the traffic row went with the sidebar, the lights are hidden, the toolbar is Top mode's), and
+/// the window has `app_owns_titlebar_drag`, so without it the window could neither be moved nor
+/// zoomed by a double click. Search keeps an 8 pt strip for the same reason (Fold.swift DragStrip).
+/// None in full screen (the card has no gap there, and macOS owns the window's position), in Top
+/// mode (the tab strip has its own drag areas) and when the sidebar is squeezed out (the toolbar
+/// has the lights' room, a drag area).
+fn top_drag_height(plan: &layout::Plan, window: (f32, f32), left: bool) -> f32 {
+    if left && !plan.squeezed {
+        plan.gaps(window).top
+    } else {
+        0.
+    }
+}
+
 /// The width of the handle on the sidebar's right edge, in points.
 const HANDLE_W: f32 = 5.;
 
@@ -181,6 +197,60 @@ fn whole_width(w: f32) -> u32 {
 struct EdgeDrag {
     start_x: f32,
     start_w: f32,
+}
+
+/// The sidebar's width handle as a state machine: what the pointer did to it and which
+/// `window.setSidebarWidth` that asks for. Pure, so "one command per drag, none per move" is a
+/// test and not a promise.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct EdgeResize {
+    drag: Option<EdgeDrag>,
+    /// The width the drag shows meanwhile: view state, never saved until the button goes up.
+    live: Option<f32>,
+}
+
+impl EdgeResize {
+    fn is_dragging(&self) -> bool {
+        self.drag.is_some()
+    }
+
+    /// A press at `x`: a drag begins (the edge is `drawn` points out now); a double click puts the
+    /// width back to the default instead, which is the one command it asks for.
+    fn press(&mut self, click_count: usize, x: f32, drawn: f32) -> Option<u32> {
+        if click_count >= 2 {
+            *self = EdgeResize::default();
+            return Some(SIDEBAR_WIDTH_DEFAULT);
+        }
+        self.drag = Some(EdgeDrag {
+            start_x: x,
+            start_w: drawn,
+        });
+        None
+    }
+
+    /// The pointer is at `x`: the live width follows it (`.0` says it changed, so the window
+    /// redraws). A move with the button no longer down (it went up where no one heard) ends the
+    /// drag as a release does (`.1`). No command on any other move.
+    fn moved(&mut self, x: f32, left_down: bool) -> (bool, Option<u32>) {
+        let Some(drag) = self.drag else {
+            return (false, None);
+        };
+        if !left_down {
+            return (true, self.release());
+        }
+        let width = drag_width(drag.start_w, drag.start_x, x);
+        let changed = self.live != Some(width);
+        self.live = Some(width);
+        (changed, None)
+    }
+
+    /// The button goes up: the one command of the drag, with the width shown, if the pointer moved
+    /// at all; the live width is view state no more.
+    fn release(&mut self) -> Option<u32> {
+        let was = self.drag.take();
+        let live = self.live.take();
+        was.and(live).map(whole_width)
+    }
 }
 
 /// How many drawables each GPUI window's `CAMetalLayer` may hold (GPUI asks for 3), the main
@@ -376,8 +446,7 @@ pub struct WindowView {
     sidebar_drawn: f32,
     /// The edge being dragged, and the width the drag shows meanwhile (view state: one
     /// `window.setSidebarWidth` when the button goes up, not one per move).
-    edge_drag: Option<EdgeDrag>,
-    live_width: Option<f32>,
+    resize: EdgeResize,
     /// The peek of a folded sidebar (P3c Task 4): the machine and what the window owes it, the
     /// overlay (made on the first peek), whether it is on screen, and whether it could not be
     /// opened (then the edge is a strip to click).
@@ -394,25 +463,30 @@ pub struct WindowView {
 }
 
 /// Opens the browser window (and its suggestions overlay, hidden).
-pub fn open(browser: Entity<Browser>, cx: &mut App) -> Result<(), String> {
-    let host: SharedHost = Rc::default();
-    let overlay: SharedOverlay = Rc::default();
-    let bounds = Bounds::centered(None, size(px(1200.), px(800.)), cx);
-    let options = WindowOptions {
+/// The browser window's options: a transparent titlebar (the page and the sidebar reach the
+/// window's top edge and the traffic lights float over them, 14 pt in and 13 pt down), a minimum
+/// size the sidebar and the card fit in, and the titlebar left to the app: AppKit neither drags the
+/// window from it nor holds back a click in it while it waits for a double click (macOS 27), so
+/// `drag_area`s move the window.
+fn window_options(bounds: Bounds<Pixels>) -> WindowOptions {
+    WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
-        // A transparent titlebar: the page and the sidebar reach the window's top edge and the
-        // traffic lights float over them, 14 pt in and 13 pt down (P3c).
         titlebar: Some(TitlebarOptions {
             title: Some("Emblem".into()),
             appears_transparent: true,
             traffic_light_position: Some(point(px(14.), px(13.))),
         }),
         window_min_size: Some(window_min_size()),
-        // The titlebar is ours: AppKit neither drags the window from it nor holds back a click
-        // in it while it waits for a double click (macOS 27). `drag_area`s move the window.
         app_owns_titlebar_drag: true,
         ..WindowOptions::default()
-    };
+    }
+}
+
+pub fn open(browser: Entity<Browser>, cx: &mut App) -> Result<(), String> {
+    let host: SharedHost = Rc::default();
+    let overlay: SharedOverlay = Rc::default();
+    let bounds = Bounds::centered(None, size(px(1200.), px(800.)), cx);
+    let options = window_options(bounds);
     let (built_host, built_overlay) = (host.clone(), overlay.clone());
     let handle = cx
         .open_window(options, move |window, cx| {
@@ -536,8 +610,7 @@ impl WindowView {
             lights: None,
             was_full_screen: false,
             sidebar_drawn: layout::SIDEBAR_W,
-            edge_drag: None,
-            live_width: None,
+            resize: EdgeResize::default(),
             peek: Rc::new(RefCell::new(Reporter::new(layout::SIDEBAR_W))),
             peek_overlay: None,
             peek_visible: false,
@@ -565,7 +638,8 @@ impl WindowView {
             folded: state.sidebar_folded,
             full_screen,
             sidebar_w: self
-                .live_width
+                .resize
+                .live
                 .unwrap_or_else(|| f32_of(state.settings.sidebar_width)),
         });
         Planned {
@@ -1037,44 +1111,30 @@ impl WindowView {
 
     /// A press on the handle: a drag begins; a double click puts the width back to the default.
     fn edge_pressed(&mut self, event: &MouseDownEvent, cx: &mut Context<WindowView>) {
-        if event.click_count >= 2 {
-            self.edge_drag = None;
-            self.live_width = None;
-            self.set_sidebar_width(SIDEBAR_WIDTH_DEFAULT, cx);
-        } else {
-            self.edge_drag = Some(EdgeDrag {
-                start_x: f32::from(event.position.x),
-                start_w: self.sidebar_drawn,
-            });
+        let drawn = self.sidebar_drawn;
+        if let Some(width) =
+            self.resize
+                .press(event.click_count, f32::from(event.position.x), drawn)
+        {
+            self.set_sidebar_width(width, cx);
         }
         cx.notify();
     }
 
-    /// The pointer moves while the edge is held: the live width follows it. A move with the button
-    /// no longer down (it went up where no one heard) ends the drag.
     fn edge_moved(&mut self, event: &MouseMoveEvent, cx: &mut Context<WindowView>) {
-        let Some(drag) = self.edge_drag else {
-            return;
-        };
-        if event.pressed_button != Some(MouseButton::Left) {
-            self.edge_released(cx);
-            return;
+        let down = event.pressed_button == Some(MouseButton::Left);
+        let (redraw, set) = self.resize.moved(f32::from(event.position.x), down);
+        if let Some(width) = set {
+            self.set_sidebar_width(width, cx);
         }
-        let width = drag_width(drag.start_w, drag.start_x, f32::from(event.position.x));
-        if self.live_width != Some(width) {
-            self.live_width = Some(width);
+        if redraw {
             cx.notify();
         }
     }
 
-    /// The button goes up: one `window.setSidebarWidth` with the width shown, and the live width
-    /// is view state no more.
     fn edge_released(&mut self, cx: &mut Context<WindowView>) {
-        if self.edge_drag.take().is_none() {
-            return;
-        }
-        if let Some(width) = self.live_width.take() {
-            self.set_sidebar_width(whole_width(width), cx);
+        if let Some(width) = self.resize.release() {
+            self.set_sidebar_width(width, cx);
         }
         cx.notify();
     }
@@ -1339,6 +1399,8 @@ impl Render for WindowView {
             // screen). Where the page is not a card (full screen) there is no padding and no
             // overlay.
             let gaps = plan.gaps(window_size);
+            // The card's top gap is the drag strip (above the bars, which then sit under it).
+            let top_strip = top_drag_height(&plan, window_size, left);
             let is_card = edge_width(plan.radius) > 0.;
             let card = div()
                 .relative()
@@ -1430,7 +1492,7 @@ impl Render for WindowView {
                     .child(sidebar)
                     .child(handle(cx))
             });
-            let drag_layer = self.edge_drag.is_some().then(|| {
+            let drag_layer = self.resize.is_dragging().then(|| {
                 div()
                     .id("sidebar-drag")
                     .absolute()
@@ -1491,7 +1553,7 @@ impl Render for WindowView {
                                 .flex_1()
                                 .min_h(px(0.))
                                 .pl(px(gaps.left))
-                                .pt(px(gaps.top))
+                                .pt(px(gaps.top - top_strip))
                                 .pr(px(gaps.right))
                                 .pb(px(gaps.bottom))
                                 .child(card),
@@ -1755,6 +1817,43 @@ mod tests {
         assert_eq!(drag_width(240., f32::INFINITY, 10.), layout::SIDEBAR_W);
     }
 
+    /// I3's central claim: a drag asks for one `window.setSidebarWidth`, on release, and none per
+    /// move; a double click asks for the default at once and starts no drag.
+    #[test]
+    fn a_drag_of_the_edge_sends_one_command_on_release_and_none_per_move() {
+        let mut edge = EdgeResize::default();
+        assert_eq!(edge.press(1, 237., 240.), None);
+        assert!(edge.is_dragging());
+        // Many moves: the live width follows, no command.
+        for x in [240., 260., 300., 340., 357.] {
+            let (_, set) = edge.moved(x, true);
+            assert_eq!(set, None, "{x}");
+        }
+        assert_eq!(edge.live, Some(360.));
+        assert_eq!(edge.release(), Some(360));
+        // After the release the live width is view state no more, and a second release is nothing.
+        assert!(!edge.is_dragging());
+        assert_eq!(edge.live, None);
+        assert_eq!(edge.release(), None);
+        // A press and release with no move sends nothing (a click on the handle).
+        assert_eq!(edge.press(1, 237., 240.), None);
+        assert_eq!(edge.release(), None);
+        // A move with the button no longer down ends the drag with its one command.
+        edge.press(1, 237., 240.);
+        edge.moved(277., true);
+        let (redraw, set) = edge.moved(300., false);
+        assert!(redraw);
+        assert_eq!(set, Some(280));
+        assert!(!edge.is_dragging());
+        // Moves with no drag do nothing.
+        assert_eq!(edge.moved(500., true), (false, None));
+        // A double click: the default at once, no drag left over.
+        edge.press(1, 237., 320.);
+        edge.moved(300., true);
+        assert_eq!(edge.press(2, 237., 320.), Some(SIDEBAR_WIDTH_DEFAULT));
+        assert_eq!(edge, EdgeResize::default());
+    }
+
     /// One whole number of points goes to the command: the nearest, within the limits.
     #[test]
     fn the_width_sent_is_a_whole_number_within_the_limits() {
@@ -1797,6 +1896,62 @@ mod tests {
                 "{bits}"
             );
         }
+    }
+
+    /// H1: wherever the Left window has no other part that moves it (the sidebar's traffic row), a
+    /// strip across the top does, in every state but full screen (where macOS owns the window).
+    #[test]
+    fn the_left_window_always_has_a_part_that_moves_it_except_in_full_screen() {
+        for (folded, width) in [(false, 1200.), (true, 1200.), (false, 480.), (true, 480.)] {
+            for sidebar_w in [180., 240., 420.] {
+                let plan = layout::plan(layout::Input {
+                    window: (width, 800.),
+                    left: true,
+                    folded,
+                    full_screen: false,
+                    sidebar_w,
+                });
+                let strip = top_drag_height(&plan, (width, 800.), true);
+                if plan.squeezed {
+                    // The toolbar's 78 pt room is a drag area instead.
+                    assert_eq!(strip, 0.);
+                    assert!(plan.traffic_room.is_some());
+                    continue;
+                }
+                assert!(strip >= 6., "folded {folded}, width {width}: {strip}");
+                // The strip is the card's gap, so the card does not move down for it.
+                assert_eq!(strip, plan.card.y, "folded {folded}, width {width}");
+            }
+        }
+        // Full screen: no gap, no strip (the window is not moved there); Top: its own strip.
+        let full = layout::plan(layout::Input {
+            window: (1200., 800.),
+            left: true,
+            folded: true,
+            full_screen: true,
+            sidebar_w: 240.,
+        });
+        assert_eq!(top_drag_height(&full, (1200., 800.), true), 0.);
+        let top = layout::plan(layout::Input {
+            window: (1200., 800.),
+            left: false,
+            folded: false,
+            full_screen: false,
+            sidebar_w: 240.,
+        });
+        assert_eq!(top_drag_height(&top, (1200., 800.), false), 0.);
+    }
+
+    /// L7b: `open` hands the window the minimum size and the titlebar the layout relies on.
+    #[test]
+    fn the_browser_window_opens_with_its_minimum_size_and_its_own_titlebar() {
+        let options = window_options(Bounds::new(
+            point(px(0.), px(0.)),
+            size(px(1200.), px(800.)),
+        ));
+        assert_eq!(options.window_min_size, Some(window_min_size()));
+        assert!(options.app_owns_titlebar_drag);
+        assert!(options.titlebar.is_some_and(|t| t.appears_transparent));
     }
 
     /// The window moves only when the pointer moves with the left button held, after a press on a
