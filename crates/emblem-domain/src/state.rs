@@ -114,6 +114,11 @@ pub struct BrowserState {
     /// before the engine starts; only `Event::UpdateChanged` changes the rest. Runtime only: a
     /// staged update is on disk, and the next launch finds it.
     pub update: UpdateRuntime,
+    /// The sidebar is folded away (⌘S, `window.toggleSidebar`). The window's, for this run only:
+    /// never written, so a restored session starts unfolded, except that a launch with the
+    /// `sidebar_hides` flag on starts folded (`BrowserState::with_settings`). Only
+    /// `Event::SidebarFolded` changes it.
+    pub sidebar_folded: bool,
 }
 
 impl Default for BrowserState {
@@ -146,11 +151,23 @@ impl Default for BrowserState {
             curtain_tabs: BTreeMap::new(),
             picks: BTreeMap::new(),
             update: UpdateRuntime::default(),
+            sidebar_folded: false,
         }
     }
 }
 
 impl BrowserState {
+    /// The state of a launch whose settings are `settings`: the sidebar starts folded exactly when
+    /// the `sidebar_hides` flag is on, and every other field is what `default()` gives. (The flag is
+    /// read here and never again, so turning it on later does not fold a window that is open.)
+    pub fn with_settings(settings: Settings) -> BrowserState {
+        BrowserState {
+            sidebar_folded: settings.flags.sidebar_hides,
+            settings,
+            ..BrowserState::default()
+        }
+    }
+
     /// Drops the least recently stored or visited icons until `icons` is within `ICON_CAP` and
     /// `ICON_BYTES_BUDGET` (`icons::keep_count`), and notes in `icons_dropped` those that were in
     /// the store.
@@ -486,6 +503,7 @@ impl BrowserState {
                 }
             }
             Event::PressureChanged(pressure) => self.pressure = *pressure,
+            Event::SidebarFolded(folded) => self.sidebar_folded = *folded,
             Event::TabCrashReloaded(id) => {
                 if let Some(tab) = self.strip.get_mut(*id) {
                     tab.reload_spent = true;
@@ -1772,6 +1790,53 @@ mod tests {
         assert_eq!(st.pressure, Pressure::Normal);
         assert_eq!(st.strip, strip);
         assert_eq!(st.settings, Settings::default());
+    }
+
+    #[test]
+    fn sidebar_folded_is_session_only() {
+        // The fold is this window's, this run's: the state starts unfolded, the event flips it and
+        // nothing else (not the strip, not the settings), and the saved session carries no trace of
+        // it, so a restored session starts unfolded unless the setting says otherwise.
+        let mut st = BrowserState::default();
+        assert!(!st.sidebar_folded);
+        open(&mut st, 1, Life::Active);
+        let strip = st.strip.clone();
+        let session = crate::SessionDoc::capture(&st.strip);
+        st.apply(&Event::SidebarFolded(true));
+        assert!(st.sidebar_folded);
+        st.apply(&Event::SidebarFolded(true));
+        assert!(
+            st.sidebar_folded,
+            "folding a folded sidebar changes nothing"
+        );
+        assert_eq!(st.strip, strip);
+        assert_eq!(st.settings, Settings::default());
+        assert_eq!(crate::SessionDoc::capture(&st.strip), session);
+        st.apply(&Event::SidebarFolded(false));
+        assert!(!st.sidebar_folded);
+        assert_eq!(
+            Event::SidebarFolded(true).persistence(&st),
+            Persistence::Never
+        );
+    }
+
+    #[test]
+    fn a_new_state_starts_folded_exactly_when_sidebar_hides_is_on() {
+        let off = BrowserState::with_settings(Settings::default());
+        assert!(!off.sidebar_folded);
+        assert_eq!(off.settings, Settings::default());
+        let mut settings = Settings::default();
+        settings.flags.sidebar_hides = true;
+        let on = BrowserState::with_settings(settings.clone());
+        assert!(on.sidebar_folded);
+        assert_eq!(on.settings, settings);
+        // Nothing else of the state moves with the flag.
+        assert_eq!(on.strip, off.strip);
+        assert!(!BrowserState::default().sidebar_folded);
+        // The flag is read at launch only: turning it on later does not fold a window that is open.
+        let mut open_window = BrowserState::default();
+        open_window.apply(&Event::SettingsChanged(settings));
+        assert!(!open_window.sidebar_folded);
     }
 
     #[test]
