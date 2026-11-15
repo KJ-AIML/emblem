@@ -502,6 +502,60 @@ mod tests {
         assert_eq!(ROW_PITCH, SIDE_ROW_H + ROW_GAP);
     }
 
+    /// A helper, not a check: writes a session of `EMBLEM_SEED_TABS` tabs (default 500, every tenth
+    /// pinned, the `EMBLEM_SEED_SELECTED`th selected, default the first) into the test world named
+    /// by `EMBLEM_SEED_WORLD`, the way a person's quit would (each tab's `TabOpened` and the last
+    /// `TabSelected` through `Persisted::from_event`), so a window run of that world restores
+    /// them as sleeping records: the realistic 500 tabs. The script socket cannot do this: it caps
+    /// the tabs a script opens at 64. Run it before the app, with the world not running:
+    /// `EMBLEM_SEED_WORLD=t3cint500 cargo test -p emblem seed_a_world_with_many_tabs -- --ignored`.
+    #[test]
+    #[ignore = "a helper: seeds the test world named by EMBLEM_SEED_WORLD"]
+    fn seed_a_world_with_many_tabs() {
+        use emblem_domain::Event;
+        use emblem_primitives::{SiteUrl, World};
+        use emblem_store::{Persisted, Store, profile_dir};
+        let Ok(name) = std::env::var("EMBLEM_SEED_WORLD") else {
+            return;
+        };
+        let number = |key: &str, default: u64| {
+            std::env::var(key)
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(default)
+        };
+        let (count, selected) = (
+            number("EMBLEM_SEED_TABS", 500),
+            number("EMBLEM_SEED_SELECTED", 1),
+        );
+        let world = World::parse(&name).unwrap();
+        assert!(world.is_test(), "only a test world is seeded");
+        let dir = profile_dir(&crate::wiring::home().unwrap(), &world);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir).unwrap();
+        let mut state = BrowserState::default();
+        let mut last = None;
+        let mut apply = |state: &mut BrowserState, event: Event| {
+            state.apply(&event);
+            if let Some(p) = Persisted::from_event(&event, state) {
+                last = Some(p);
+            }
+        };
+        for k in 1..=count {
+            let id = state.ids.next_tab();
+            let mut t = Tab::new(id, Millis(0));
+            t.url = Some(SiteUrl::parse(&format!("https://site{k}.example/")).unwrap());
+            t.title = format!("Tab {k}");
+            t.pinned = k % 10 == 0;
+            apply(&mut state, Event::TabOpened(t));
+            if k == selected {
+                apply(&mut state, Event::TabSelected { id, at: Millis(0) });
+            }
+        }
+        let record = last.unwrap();
+        store.write(|tx| tx.put(&record)).unwrap();
+    }
+
     /// L5: however many pins there are, the pin block takes three rows at most.
     #[test]
     fn the_pin_block_is_three_rows_at_most() {

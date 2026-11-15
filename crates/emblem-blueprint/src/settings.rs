@@ -141,7 +141,7 @@ impl Settings {
                 "tabs_position",
                 Section::Tabs,
                 "Tab strip position",
-                "Where the tabs sit: down the left side of the window, in the sidebar (the default), or along the top.",
+                "Where the tabs sit: down the left side of the window, in the sidebar with the address field (the default; \u{2318}S folds it away, and the window's left edge brings it back), or along the top.",
                 FieldKind::Choice(&[("top", "Top"), ("left", "Left")]),
             ),
             FieldMeta::new(
