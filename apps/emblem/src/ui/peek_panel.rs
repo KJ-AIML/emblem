@@ -15,18 +15,25 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use emblem_sys_mac::Overlay;
-use gpui::{Context, Entity, UniformListScrollHandle, WeakEntity, Window, div, prelude::*, px};
+use gpui::{
+    Context, Entity, ScrollHandle, UniformListScrollHandle, WeakEntity, Window, div, prelude::*, px,
+};
 
 use crate::app::Browser;
 use crate::ui::field::Field;
 use crate::ui::layout::{self, Rect};
-use crate::ui::sidebar::{self, ScrollKey};
+use crate::ui::sidebar::{self, Frame, ScrollKey};
 use crate::ui::tab_row::IconImages;
 use crate::ui::theme::Theme;
 use crate::ui::window::{SharedOverlay, SharedPlace, WindowView, field_box, nav_buttons};
 
 /// The overlay that holds the panel.
 pub type PeekOverlay = Overlay<SidebarPanel>;
+
+/// The radius of the panel's left corners, in points: the window's own corners are rounded and the
+/// panel is a rectangle over them, so its corners are cut to the window's (the window's radius on
+/// macOS is about this; the area outside the radius is transparent).
+const PANEL_CORNER_R: f32 = 16.;
 
 /// The width of the line on the panel's right edge, in points: it lies on the page, so it needs
 /// an edge of its own.
@@ -44,6 +51,7 @@ pub struct SidebarPanel {
     pub(super) suggestions: SharedOverlay,
     pub(super) place: SharedPlace,
     pub(super) scroll: UniformListScrollHandle,
+    pub(super) pin_scroll: ScrollHandle,
     pub(super) scroll_key: Option<ScrollKey>,
 }
 
@@ -54,8 +62,18 @@ impl Render for SidebarPanel {
         let width = f32::from(window.viewport_size().width) - EDGE_W;
         // The list scrolls to the selected tab when the panel first draws it and when the
         // selection or the tab count changes, as the window's does.
+        let pin_row = sidebar::pin_row_to_scroll(self.scroll_key, &state.strip);
         let (key, row) = sidebar::scroll_step(self.scroll_key, &state.strip);
         self.scroll_key = Some(key);
+        if let Some(pin_row) = pin_row {
+            // As the window's: asked again on the next frame, once the block has been laid out.
+            self.pin_scroll.scroll_to_item(pin_row);
+            let again = self.pin_scroll.clone();
+            cx.on_next_frame(window, move |_, window, _| {
+                again.scroll_to_item(pin_row);
+                window.refresh();
+            });
+        }
         if let Some(row) = row {
             self.scroll
                 .scroll_to_item(row, gpui::ScrollStrategy::Nearest);
@@ -81,28 +99,37 @@ impl Render for SidebarPanel {
             &self.root,
             &self.icons,
             &self.scroll,
+            &self.pin_scroll,
         );
         let nav = nav_buttons(&self.browser, theme, theme.side_hover);
-        div()
-            .size_full()
-            .flex()
-            .bg(theme.frame)
-            .child(sidebar::sidebar(
-                state,
-                theme,
-                field.into_any_element(),
-                nav,
-                parts,
+        let sidebar = sidebar::sidebar(
+            state,
+            theme,
+            field.into_any_element(),
+            nav,
+            parts,
+            Frame {
                 width,
                 // The lights' place is under the panel (it covers them); in full screen there is
                 // none.
-                (!emblem_sys_mac::is_full_screen(window)).then_some(Rect {
+                traffic_room: (!emblem_sys_mac::is_full_screen(window)).then_some(Rect {
                     x: 0.,
                     y: 0.,
                     w: layout::TRAFFIC_ROOM_W,
                     h: layout::TRAFFIC_ROW_H,
                 }),
-            ))
+                // The panel is a child window: it cannot move the window it lies on.
+                drags: false,
+                corner: PANEL_CORNER_R,
+            },
+        );
+        div()
+            .size_full()
+            .flex()
+            .rounded_tl(px(PANEL_CORNER_R))
+            .rounded_bl(px(PANEL_CORNER_R))
+            .bg(theme.frame)
+            .child(sidebar)
             .child(div().flex_none().w(px(EDGE_W)).h_full().bg(theme.rule))
     }
 }

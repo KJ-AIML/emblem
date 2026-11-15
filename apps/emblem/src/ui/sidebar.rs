@@ -20,8 +20,8 @@ use std::rc::Rc;
 use emblem_domain::{BrowserState, Strip};
 use emblem_primitives::TabId;
 use gpui::{
-    AnyElement, Entity, MouseButton, UniformListScrollHandle, WeakEntity, div, prelude::*, px,
-    uniform_list,
+    AnyElement, Entity, MouseButton, ScrollHandle, UniformListScrollHandle, WeakEntity, div,
+    prelude::*, px, uniform_list,
 };
 use serde_json::json;
 
@@ -117,6 +117,27 @@ pub fn scroll_step(last: Option<ScrollKey>, strip: &Strip) -> (ScrollKey, Option
     (key, row)
 }
 
+/// The row of the pin block to scroll into view on this frame: the one that holds the selected tab
+/// when it is a pin, and only when the selection or the tab count changed (as `scroll_step`). The
+/// block shows three rows and scrolls inside itself, so a selected pin in a hidden row would be
+/// nowhere on screen otherwise.
+pub fn pin_row_to_scroll(last: Option<ScrollKey>, strip: &Strip) -> Option<usize> {
+    let key = ScrollKey {
+        selected: strip.selected,
+        count: strip.tabs.len(),
+    };
+    if last == Some(key) {
+        return None;
+    }
+    let selected = strip.selected?;
+    strip
+        .tabs
+        .iter()
+        .filter(|t| t.pinned)
+        .position(|t| t.id == selected)
+        .map(|n| n / PIN_COLUMNS)
+}
+
 /// A width the layout can use.
 fn usable_width(width: f32) -> f32 {
     if width.is_finite() {
@@ -133,6 +154,14 @@ pub struct Parts {
     /// The list of the other tabs: the rows in view only.
     pub list: AnyElement,
     pub new_tab: AnyElement,
+    /// The pin block's scroll state (it shows three rows).
+    pub pin_scroll: ScrollHandle,
+}
+
+/// A part of the traffic row that moves the window (`drag_area`), or a plain one where the sidebar
+/// is not in the window it would move.
+fn grab(drags: bool) -> gpui::Div {
+    if drags { drag_area() } else { div() }
 }
 
 /// The sidebar's tabs. `icons` keeps the site icons' images between redraws (shared with the list's
@@ -145,6 +174,7 @@ pub fn parts(
     root: &WeakEntity<WindowView>,
     icons: &Rc<RefCell<IconImages>>,
     scroll: &UniformListScrollHandle,
+    pin_scroll: &ScrollHandle,
 ) -> Parts {
     icons.borrow_mut().prune(state);
     let Split { pin_rows, list } = split(&state.strip);
@@ -180,6 +210,7 @@ pub fn parts(
         pins,
         list: rows(list, theme, browser, root, icons, scroll),
         new_tab: new_tab_row(theme, browser, root),
+        pin_scroll: pin_scroll.clone(),
     }
 }
 
@@ -260,8 +291,19 @@ fn new_tab_row(
         .into_any_element()
 }
 
-/// The sidebar, `width` points wide and as high as its parent. `traffic_room` is where the window's
-/// buttons are (`Plan::traffic_room`): the first row has their room, or none in full screen.
+/// How a sidebar sits where it is drawn: its width, where the window's buttons are
+/// (`Plan::traffic_room`: the first row has their room, or none in full screen), whether its top row
+/// moves the window (the main window's does; the peek's panel is a child window and cannot), and
+/// the radius of its left corners (the peek's panel lies over the window's own rounded corners).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Frame {
+    pub width: f32,
+    pub traffic_room: Option<Rect>,
+    pub drags: bool,
+    pub corner: f32,
+}
+
+/// The sidebar, as high as its parent.
 ///
 /// `field` is the address field (the window's own, with its suggestions canvas) and `nav` the
 /// back, forward and reload buttons. `parts` are the tabs and the "New tab" row (`parts()`). The
@@ -275,14 +317,20 @@ pub fn sidebar(
     field: AnyElement,
     nav: [AnyElement; 3],
     parts: Parts,
-    width: f32,
-    traffic_room: Option<Rect>,
+    frame: Frame,
 ) -> AnyElement {
     let Parts {
         pins,
         list,
         new_tab,
+        pin_scroll,
     } = parts;
+    let Frame {
+        width,
+        traffic_room,
+        drags,
+        corner,
+    } = frame;
     let loading = state.strip.selected_tab().is_some_and(|t| t.loading);
     let (room_w, row_h) = traffic_row_size(traffic_room);
     let traffic_row = div()
@@ -294,8 +342,8 @@ pub fn sidebar(
         .h(px(row_h))
         .pr(px(8.))
         // The window moves by what is left empty here: the room of its buttons, and the gap.
-        .child(drag_area().flex_none().w(px(room_w)).h_full())
-        .child(drag_area().flex_1().h_full())
+        .child(grab(drags).flex_none().w(px(room_w)).h_full())
+        .child(grab(drags).flex_1().h_full())
         .children(nav);
     let field = div()
         .flex()
@@ -316,6 +364,7 @@ pub fn sidebar(
             .w_full()
             .max_h(px(PINS_MAX_H))
             .overflow_y_scroll()
+            .track_scroll(&pin_scroll)
             .px(px(8.))
             .pt(px(PIN_TOP))
             .children(pins)
@@ -335,6 +384,8 @@ pub fn sidebar(
         .overflow_hidden()
         .w(px(usable_width(width)))
         .h_full()
+        .rounded_tl(px(corner))
+        .rounded_bl(px(corner))
         .bg(theme.frame)
         .text_size(px(12.))
         .text_color(theme.ink)
@@ -529,8 +580,14 @@ mod tests {
             number("EMBLEM_SEED_SELECTED", 1),
         );
         let world = World::parse(&name).unwrap();
-        assert!(world.is_test(), "only a test world is seeded");
         let dir = profile_dir(&crate::wiring::home().unwrap(), &world);
+        // Not the debug build's own world, and not a world that already holds a store (unless
+        // `EMBLEM_SEED_REPLACE=1` says to replace its session).
+        assert!(name != "dev", "the world `dev` is not seeded");
+        assert!(
+            !dir.join("emblem.redb").exists() || std::env::var("EMBLEM_SEED_REPLACE").is_ok(),
+            "{name} already has a store: EMBLEM_SEED_REPLACE=1 replaces its session"
+        );
         std::fs::create_dir_all(&dir).unwrap();
         let store = Store::open(&dir).unwrap();
         let mut state = BrowserState::default();
@@ -554,6 +611,21 @@ mod tests {
         }
         let record = last.unwrap();
         store.write(|tx| tx.put(&record)).unwrap();
+    }
+
+    /// L1: a selected pin in a row of the pin block that is out of view is scrolled to, once.
+    #[test]
+    fn a_selected_pin_in_a_hidden_row_is_scrolled_to_once() {
+        // Pins are tabs 10, 20, ... 500: 50 of them, four to a row.
+        let strip = many(500, 130);
+        // Tab 130 is the 13th pin: row 3 (the fourth row, hidden under the three that show).
+        assert_eq!(pin_row_to_scroll(None, &strip), Some(3));
+        let (key, _) = scroll_step(None, &strip);
+        assert_eq!(pin_row_to_scroll(Some(key), &strip), None);
+        // A pin in the first row, or a tab that is not a pin: nothing past row 0 / no row.
+        assert_eq!(pin_row_to_scroll(None, &many(500, 20)), Some(0));
+        assert_eq!(pin_row_to_scroll(None, &many(500, 7)), None);
+        assert_eq!(pin_row_to_scroll(None, &Strip::default()), None);
     }
 
     /// L5: however many pins there are, the pin block takes three rows at most.

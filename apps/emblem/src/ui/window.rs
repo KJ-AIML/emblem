@@ -1,4 +1,6 @@
-//! The window: the tab row (top or left), the toolbar with the address field, and the page slot.
+//! The window: the sidebar (tabs left: the tabs, the address field and the navigation) or the tab
+//! strip and toolbar (tabs on top), the fold and the peek of the sidebar, the width handle, and the
+//! page slot.
 //! It renders `engine.snapshot()` and redraws only when the browser notifies (a command ran, a
 //! web event came) or the system appearance changes.
 //!
@@ -14,14 +16,22 @@
 //! **The window's parts (P3c).** The titlebar is transparent: the traffic lights float over the
 //! window's top-left, and GPUI draws everything else. `layout::plan` (pure) decides where the
 //! sidebar, the page's card and the lights' room go from the window's size, the tab position, the
-//! fold and full screen. With the tabs on the left the sidebar is the tab column, under a traffic
-//! row that moves the window; the toolbar and the other bars stay in the right-hand column above
-//! the card; the card is the page slot on the frame colour, with a one-point edge ring and rounded
-//! corners (`CARD_RADIUS`). With the tabs across the top nothing is framed: the strip keeps room
-//! for the lights and moves the window by its empty parts (`drag_area`). GPUI cannot clip
-//! children to rounded corners at the pinned revision, so the slot's own ground is rounded and a
-//! web view is clipped by its container's layer (`HostView::set_corner_radius`, see
-//! `NATIVE_PAGE_RADIUS_ON`).
+//! fold and full screen. With the tabs on the left the sidebar (`sidebar::sidebar`) holds the
+//! traffic row that moves the window, the address field, the pins, the tab list and "New tab"; the
+//! right-hand column holds the notice and the bars above the card (and, in a window too narrow for
+//! the sidebar, a toolbar with the field); the card is the page slot on the frame colour, with a
+//! one-point edge ring and rounded corners (`CARD_RADIUS`). The toolbar of ‹ › ↻ and the field is
+//! Top mode's, under the tab strip, which keeps room for the lights and moves the window by its
+//! empty parts (`drag_area`). GPUI cannot clip children to rounded corners at the pinned revision,
+//! so the slot's own ground is rounded and a web view is clipped by its container's layer
+//! (`HostView::set_corner_radius`, see `NATIVE_PAGE_RADIUS_ON`).
+//!
+//! **Fold, peek, width.** ⌘S folds the sidebar (`BrowserState::sidebar_folded`): the lights hide
+//! with it, and a `drag_area` across the card's top gap keeps the window movable. A folded
+//! sidebar comes out over the page when the pointer rests at the left edge (the peek: a child
+//! window, `peek_panel`, made on the peek and closed after, its machine in `peek`), or, with
+//! `PEEK_OVERLAY_ON` off, by a click on a strip at the edge. The width is dragged by a handle on the
+//! sidebar's right edge (`EdgeResize`: one `window.setSidebarWidth` on release).
 //!
 //! **Suggestions.** Each edit runs `field.suggest` (a query, from the window); the lines go to the
 //! `Suggestions` overlay, which a canvas under the field places right below it on every frame
@@ -39,7 +49,7 @@ use emblem_sys_mac::{HostView, Overlay, Pointer, trampoline};
 use gpui::{
     AnyElement, App, AppContext as _, AsyncApp, AsyncWindowContext, BorderStyle, Bounds, Context,
     CursorStyle, Div, Entity, FocusHandle, Global, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Rgba, ScrollStrategy, Subscription, TitlebarOptions,
+    MouseUpEvent, Pixels, Rgba, ScrollHandle, ScrollStrategy, Subscription, TitlebarOptions,
     UniformListScrollHandle, WeakEntity, Window, WindowBounds, WindowControlArea, WindowHandle,
     WindowOptions, canvas, div, point, prelude::*, px, quad, size, transparent_black,
 };
@@ -464,6 +474,7 @@ pub struct WindowView {
     icons: Rc<RefCell<IconImages>>,
     /// The sidebar list's scroll state, and what the last frame scrolled it for (`scroll_step`).
     tab_scroll: UniformListScrollHandle,
+    pin_scroll: ScrollHandle,
     scroll_key: Option<ScrollKey>,
     /// Whether the traffic lights were last hidden or shown (`None`: not set yet), so the AppKit
     /// call is made when the wanted state changes and not on every frame.
@@ -635,6 +646,7 @@ impl WindowView {
             chosen: None,
             icons: Rc::default(),
             tab_scroll: UniformListScrollHandle::new(),
+            pin_scroll: ScrollHandle::new(),
             scroll_key: None,
             lights: None,
             was_full_screen: false,
@@ -1102,6 +1114,7 @@ impl WindowView {
             suggestions: self.overlay.clone(),
             place: self.overlay_place.clone(),
             scroll: UniformListScrollHandle::new(),
+            pin_scroll: ScrollHandle::new(),
             scroll_key: None,
         };
         Overlay::open(cx, host, move |window, cx| {
@@ -1411,8 +1424,20 @@ impl Render for WindowView {
 
         // The list scrolls to the selected tab when the selection or the tab count changes, and
         // on no other frame (`sidebar::scroll_step`).
+        let pin_row = sidebar::pin_row_to_scroll(self.scroll_key, &state.strip);
         let (key, row) = sidebar::scroll_step(self.scroll_key, &state.strip);
         self.scroll_key = Some(key);
+        if let Some(pin_row) = pin_row {
+            // GPUI takes the request in the block's prepaint, where the block's own size and
+            // overflow are those of the frame before: on its first frame the request is spent on
+            // nothing. Asked again on the next frame (and a frame drawn), it lands.
+            self.pin_scroll.scroll_to_item(pin_row);
+            let again = self.pin_scroll.clone();
+            cx.on_next_frame(window, move |_, window, _| {
+                again.scroll_to_item(pin_row);
+                window.refresh();
+            });
+        }
         if let Some(row) = row {
             self.tab_scroll.scroll_to_item(row, ScrollStrategy::Nearest);
         }
@@ -1488,6 +1513,7 @@ impl Render for WindowView {
                     &weak,
                     &self.icons,
                     &self.tab_scroll,
+                    &self.pin_scroll,
                 );
                 let nav = nav_buttons(&self.browser, theme, theme.side_hover);
                 Some(sidebar::sidebar(
@@ -1496,8 +1522,12 @@ impl Render for WindowView {
                     field.into_any_element(),
                     nav,
                     parts,
-                    rect.w,
-                    plan.traffic_room,
+                    sidebar::Frame {
+                        width: rect.w,
+                        traffic_room: plan.traffic_room,
+                        drags: true,
+                        corner: 0.,
+                    },
                 ))
             });
             // A window too narrow for the sidebar, which the person did not fold (the minimum size
