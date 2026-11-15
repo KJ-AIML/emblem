@@ -1644,6 +1644,13 @@ impl Delegate {
                             self.curtain_arm(web, curtain::host_of_text(&text).as_deref());
                         }
                         let server = SiteUrl::parse(&text).ok().as_ref().and_then(server_of);
+                        // SAFETY: a property read of a live view on the main thread.
+                        let current = unsafe { web.URL() }
+                            .and_then(|u| u.absoluteString())
+                            .and_then(|u| crate::text::url_text(&u).ok());
+                        let same_document = current
+                            .as_deref()
+                            .is_some_and(|current| is_fragment_change(current, &text));
                         if let Ok(mut loads) = self.ivars().loads.try_borrow_mut() {
                             // The navigation that starts from this decision follows a gesture
                             // if the person clicked or typed on the page just before. Nothing is
@@ -1651,8 +1658,12 @@ impl Delegate {
                             // while a page is still loading is a navigation of its own (a
                             // redirect is the same navigation as its start: `Loads::gesture`).
                             // The navigation takes the gesture's one trusted download, whether
-                            // or not it becomes one: a click is one navigation or one file.
-                            let recent = self.ivars().ledger.take_download(Instant::now());
+                            // or not it becomes one: a click is one navigation or one file. Not a
+                            // change of the page's own fragment: nothing loads, it is not the
+                            // click's navigation, and the page's script (a bench page that clicks
+                            // its own link on `hashchange`) still has the gesture for its download.
+                            let recent =
+                                !same_document && self.ivars().ledger.take_download(Instant::now());
                             loads.will_start(recent);
                             loads.main_target(server);
                         }
@@ -1768,6 +1779,18 @@ fn request_url(action: &WKNavigationAction) -> Requested {
     }
 }
 
+/// Is a navigation to `requested` only a change of the fragment of the page at `current`? That is a
+/// same-document navigation (nothing loads, `didSameDocumentNavigation`): the two are the same address
+/// but for the fragment, and `requested` has one. A request with no fragment is a load of the page
+/// (a reload, the address bar), even of the very address it is on.
+fn is_fragment_change(current: &str, requested: &str) -> bool {
+    let Some((requested_base, _fragment)) = requested.split_once('#') else {
+        return false;
+    };
+    let current_base = current.split_once('#').map_or(current, |(base, _)| base);
+    !current_base.is_empty() && requested_base == current_base
+}
+
 /// The site of a URL that is over the limit (`backstop_origin`), from its own scheme, host and port,
 /// each read with a cap: none of the address's text is copied.
 fn site_of_url(url: &NSURL) -> Option<SiteUrl> {
@@ -1815,6 +1838,43 @@ fn is_cancelled(error: &NSError) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bench check 2 (a regression of A5): a navigation that only changes the fragment of the page the
+    /// view is on is a SAME-DOCUMENT navigation (nothing loads; `didSameDocumentNavigation`), not the
+    /// click's navigation, and must not take the gesture's one trusted download. Anything else does:
+    /// another page, another query, a navigation with no fragment (a load of the page itself).
+    #[test]
+    fn only_a_change_of_the_fragment_of_the_page_it_is_on_is_a_same_document_navigation() {
+        let page = "https://a.example/x?q=1";
+        for (current, requested, same) in [
+            (page, "https://a.example/x?q=1#go-1", true),
+            (
+                "https://a.example/x?q=1#go-1",
+                "https://a.example/x?q=1#go-2",
+                true,
+            ),
+            (page, "https://a.example/x?q=1#", true),
+            // Not the same document: another path, query, host, scheme or port.
+            (page, "https://a.example/y?q=1#go-1", false),
+            (page, "https://a.example/x?q=2#go-1", false),
+            (page, "https://a.example/x#go-1", false),
+            (page, "https://b.example/x?q=1#go-1", false),
+            (page, "http://a.example/x?q=1#go-1", false),
+            (page, "https://a.example:8443/x?q=1#go-1", false),
+            // No fragment in the request: a load of the page (a reload, the address bar), whatever
+            // the page it is on.
+            (page, page, false),
+            ("https://a.example/x?q=1#go-1", page, false),
+            // Nothing to compare with.
+            ("", "https://a.example/x#go", false),
+        ] {
+            assert_eq!(
+                is_fragment_change(current, requested),
+                same,
+                "{current:?} -> {requested:?}"
+            );
+        }
+    }
 
     /// WC-2: a navigation the policy cancels before it ever started (an address over 2 MiB) ends the
     /// load the engine asked for, once: the engine set the tab loading when it asked, and WebKit sends

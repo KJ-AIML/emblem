@@ -83,6 +83,7 @@ const TESTS: &[&str] = &[
     "popup_download_lands_under_its_tab",
     "gestureless_download_asks_first",
     "one_click_is_one_trusted_download",
+    "a_fragment_change_does_not_spend_the_download_gesture",
     "blank_popup_delayed_download_asks",
     "stalled_popup_script_navigation_asks",
     "gestured_download_and_redirect_need_no_question",
@@ -293,6 +294,19 @@ fn answer(mut stream: TcpStream) {
             "<!doctype html><title>dllink</title><body style=\"margin:0\">\
              <a href=\"/attach\" style=\"position:absolute;left:0;top:0;width:800px;height:600px;\
              display:block\">get</a></body>",
+        );
+    }
+    if path.starts_with("/dlfrag") {
+        // What the bench's download page does (`xtask/fixtures/download.html`): it cannot be clicked,
+        // so it is sent to `#go-<n>` (a change of its fragment, the page stays) and answers by
+        // clicking its own `<a download>` link.
+        return reply(
+            &mut stream,
+            "<!doctype html><title>dlfrag</title><body>\
+             <a id=\"get\" href=\"/attach\" download>get</a>\
+             <script>window.addEventListener('hashchange', function () { \
+             if (location.hash.indexOf('#go') === 0) { document.getElementById('get').click(); } \
+             });</script></body>",
         );
     }
     if path.starts_with("/dlflood") {
@@ -3710,6 +3724,9 @@ fn run(name: &str, mtm: MainThreadMarker, port: u16, r: &mut Report) {
         "popup_download_lands_under_its_tab" => popup_download_lands_under_its_tab(mtm, port, r),
         "gestureless_download_asks_first" => gestureless_download_asks_first(mtm, port, r),
         "one_click_is_one_trusted_download" => one_click_is_one_trusted_download(mtm, port, r),
+        "a_fragment_change_does_not_spend_the_download_gesture" => {
+            a_fragment_change_does_not_spend_the_download_gesture(mtm, port, r)
+        }
         "blank_popup_delayed_download_asks" => blank_popup_delayed_download_asks(mtm, port, r),
         "stalled_popup_script_navigation_asks" => {
             stalled_popup_script_navigation_asks(mtm, port, r)
@@ -4353,6 +4370,67 @@ fn one_click_is_one_trusted_download(mtm: MainThreadMarker, port: u16, r: &mut R
             h.count(|e| started_id(e).is_some()),
             h.engine.downloads_held()
         ),
+    );
+}
+
+/// Bench check 2 (a regression of A5): the harness marks a gesture (`GestureForTest`) and sends the page
+/// to `#go-<n>`, a change of its FRAGMENT only (the page stays; nothing loads), and the page answers by
+/// clicking its own `<a download>` link. A fragment change is no navigation of the click's: it must not
+/// spend the gesture's one trusted download, or the page's click right after it is a question and nothing
+/// is saved. Two such rounds start two downloads, each with no question, the second under a name of its
+/// own.
+fn a_fragment_change_does_not_spend_the_download_gesture(
+    mtm: MainThreadMarker,
+    port: u16,
+    r: &mut Report,
+) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    h.open(T1, "/dlfrag", false);
+    let ask = |e: &WebEvent| {
+        matches!(
+            e,
+            WebEvent::Dialog {
+                kind: DialogKind::Download { .. },
+                ..
+            }
+        )
+    };
+    for (n, name) in [(1, "x.bin"), (2, "x (2).bin")] {
+        h.seen.clear();
+        let _ = h.apply(Effect::GestureForTest { tab: T1 });
+        let url = h.url(&format!("/dlfrag#go-{n}"));
+        let _ = h.apply(Effect::Navigate { tab: T1, url });
+        let started = h.wait(5000, |e| started_id(e).is_some());
+        let done = h.wait(5000, |e| matches!(e, WebEvent::DownloadFinished { .. }));
+        let right = matches!(&started, Some(WebEvent::DownloadStarted { tab, name: got, .. })
+            if *tab == T1 && got == name);
+        r.check(
+            &format!("round {n}: a gesture, then a fragment change, then the page's click: {name} is saved with no question"),
+            right && done.is_some() && h.count(ask) == 0,
+            format!("{started:?} {:?}", h.seen),
+        );
+    }
+    // The property of A5 stays: a gesture still vouches for ONE download. The page clicks its link
+    // three times (spread over the window); the first is saved, the others are questions.
+    h.seen.clear();
+    let _ = h.eval(
+        T1,
+        "window.addEventListener('hashchange', function () { \
+           if (location.hash === '#three') { for (let i = 0; i < 3; i++) { \
+             setTimeout(function () { document.getElementById('get').click(); }, 20 * i); } } }); 1",
+    );
+    let _ = h.apply(Effect::GestureForTest { tab: T1 });
+    let url = h.url("/dlfrag#three");
+    let _ = h.apply(Effect::Navigate { tab: T1, url });
+    h.spin(1500);
+    let questions = h.count(ask);
+    // `#three` starts with `#t`, not `#go`: only the added listener clicks, three times.
+    r.check(
+        "a gesture still vouches for one download: of three clicks one is saved, the others ask",
+        h.count(|e| started_id(e).is_some()) == 1 && (1..=2).contains(&questions),
+        format!("{questions} questions, {:?}", h.seen),
     );
 }
 
