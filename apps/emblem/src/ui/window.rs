@@ -31,15 +31,15 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use emblem_blueprint::TabsPosition;
+use emblem_blueprint::{SIDEBAR_WIDTH_DEFAULT, SIDEBAR_WIDTH_MAX, SIDEBAR_WIDTH_MIN, TabsPosition};
 use emblem_domain::Life;
 use emblem_primitives::SurfaceId;
 use emblem_sys_mac::{HostView, Overlay, trampoline};
 use gpui::{
-    App, AppContext as _, AsyncApp, AsyncWindowContext, BorderStyle, Bounds, Context, Div, Entity,
-    FocusHandle, Global, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Rgba, ScrollStrategy,
-    Subscription, TitlebarOptions, UniformListScrollHandle, Window, WindowBounds,
-    WindowControlArea, WindowOptions, canvas, div, point, prelude::*, px, quad, size,
+    App, AppContext as _, AsyncApp, AsyncWindowContext, BorderStyle, Bounds, Context, CursorStyle,
+    Div, Entity, FocusHandle, Global, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    Pixels, Rgba, ScrollStrategy, Subscription, TitlebarOptions, UniformListScrollHandle, Window,
+    WindowBounds, WindowControlArea, WindowOptions, canvas, div, point, prelude::*, px, quad, size,
     transparent_black,
 };
 use serde_json::json;
@@ -50,6 +50,7 @@ use crate::ui::bookmarks_bar::{self, BookmarksBar};
 use crate::ui::dialog_banner::{BannerEvent, DialogBanner};
 use crate::ui::field::{Field, FieldEvent};
 use crate::ui::find_bar::{FindBar, FindEvent};
+use crate::ui::guarded;
 use crate::ui::layout;
 use crate::ui::notice;
 use crate::ui::page_slot::{Radii, SharedHost, page_slot, prune_pages};
@@ -109,6 +110,40 @@ fn lights_to_set(applied: &mut Option<bool>, wanted: bool) -> Option<bool> {
 /// sidebar folded the keyboard stays with the page, or typing would go into a field nobody sees.
 fn starts_in_field(blank: bool, field_visible: bool) -> bool {
     blank && field_visible
+}
+
+/// The width of the handle on the sidebar's right edge, in points.
+const HANDLE_W: f32 = 5.;
+
+/// The sidebar's width while its edge is dragged: where it was when the press began plus how far
+/// the pointer has moved since, kept within the limits. A pointer or a start that is not a number
+/// leaves the default (R5: nothing here may hand the layout a NaN).
+fn drag_width(start_w: f32, start_x: f32, x: f32) -> f32 {
+    let w = start_w + (x - start_x);
+    if w.is_finite() {
+        w.clamp(layout::SIDEBAR_MIN, layout::SIDEBAR_MAX)
+    } else {
+        layout::SIDEBAR_W
+    }
+}
+
+/// The whole number of points `window.setSidebarWidth` takes for a live width: the nearest one
+/// within the limits (the command clamps again; this is where a float becomes a number of points).
+fn whole_width(w: f32) -> u32 {
+    if !w.is_finite() {
+        return SIDEBAR_WIDTH_DEFAULT;
+    }
+    let w = w.round();
+    (SIDEBAR_WIDTH_MIN..=SIDEBAR_WIDTH_MAX)
+        .find(|n| f32_of(*n) >= w)
+        .unwrap_or(SIDEBAR_WIDTH_MAX)
+}
+
+/// A drag of the sidebar's edge: where the pointer and the edge were when the press began.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct EdgeDrag {
+    start_x: f32,
+    start_w: f32,
 }
 
 /// How many drawables each GPUI window's `CAMetalLayer` may hold (GPUI asks for 3), the main
@@ -290,6 +325,12 @@ pub struct WindowView {
     /// Whether the traffic lights were last hidden or shown (`None`: not set yet), so the AppKit
     /// call is made when the wanted state changes and not on every frame.
     lights: Option<bool>,
+    /// The sidebar's width as the last frame drew it (the plan may have narrowed it).
+    sidebar_drawn: f32,
+    /// The edge being dragged, and the width the drag shows meanwhile (view state: one
+    /// `window.setSidebarWidth` when the button goes up, not one per move).
+    edge_drag: Option<EdgeDrag>,
+    live_width: Option<f32>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -430,6 +471,9 @@ impl WindowView {
             tab_scroll: UniformListScrollHandle::new(),
             scroll_key: None,
             lights: None,
+            sidebar_drawn: layout::SIDEBAR_W,
+            edge_drag: None,
+            live_width: None,
             _subscriptions: subscriptions,
         }
     }
@@ -449,7 +493,9 @@ impl WindowView {
             left,
             folded: state.sidebar_folded,
             full_screen,
-            sidebar_w: f32_of(state.settings.sidebar_width),
+            sidebar_w: self
+                .live_width
+                .unwrap_or_else(|| f32_of(state.settings.sidebar_width)),
         });
         Planned {
             plan,
@@ -690,6 +736,58 @@ impl WindowView {
         cx.notify();
     }
 
+    // ---- the sidebar's width handle ---------------------------------------------------------
+
+    /// A press on the handle: a drag begins; a double click puts the width back to the default.
+    fn edge_pressed(&mut self, event: &MouseDownEvent, cx: &mut Context<WindowView>) {
+        if event.click_count >= 2 {
+            self.edge_drag = None;
+            self.live_width = None;
+            self.set_sidebar_width(SIDEBAR_WIDTH_DEFAULT, cx);
+        } else {
+            self.edge_drag = Some(EdgeDrag {
+                start_x: f32::from(event.position.x),
+                start_w: self.sidebar_drawn,
+            });
+        }
+        cx.notify();
+    }
+
+    /// The pointer moves while the edge is held: the live width follows it. A move with the button
+    /// no longer down (it went up where no one heard) ends the drag.
+    fn edge_moved(&mut self, event: &MouseMoveEvent, cx: &mut Context<WindowView>) {
+        let Some(drag) = self.edge_drag else {
+            return;
+        };
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.edge_released(cx);
+            return;
+        }
+        let width = drag_width(drag.start_w, drag.start_x, f32::from(event.position.x));
+        if self.live_width != Some(width) {
+            self.live_width = Some(width);
+            cx.notify();
+        }
+    }
+
+    /// The button goes up: one `window.setSidebarWidth` with the width shown, and the live width
+    /// is view state no more.
+    fn edge_released(&mut self, cx: &mut Context<WindowView>) {
+        if self.edge_drag.take().is_none() {
+            return;
+        }
+        if let Some(width) = self.live_width.take() {
+            self.set_sidebar_width(whole_width(width), cx);
+        }
+        cx.notify();
+    }
+
+    fn set_sidebar_width(&mut self, width: u32, cx: &mut Context<WindowView>) {
+        with_browser(&self.browser, cx, |b, cx| {
+            b.ui("window.setSidebarWidth", json!({ "width": width }), cx)
+        });
+    }
+
     fn nav_button(
         &self,
         label: &'static str,
@@ -819,6 +917,9 @@ impl Render for WindowView {
             full_screen,
         } = self.planned(window, cx);
         let radii = page_radii(plan.radius, NATIVE_PAGE_RADIUS_ON);
+        if let Some(rect) = plan.sidebar {
+            self.sidebar_drawn = rect.w;
+        }
 
         // The traffic lights go with the sidebar that holds them: hidden while it is folded away
         // (they would sit on the page), back when it is out and in full screen (macOS keeps its own
@@ -932,31 +1033,106 @@ impl Render for WindowView {
                 ];
                 sidebar::sidebar(state, theme, field.into_any_element(), nav, parts, rect.w)
             });
-            root.flex_row().children(sidebar).child(
+            // The handle on the sidebar's right edge: 5 points inside the sidebar, so it never lies
+            // over the page. While it is held a transparent layer over the whole window takes the
+            // moves and the release (the pointer passes over the page, a native view that would
+            // keep them from GPUI), and the cursor stays a resize one.
+            let handle = |cx: &mut Context<Self>| {
                 div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w(px(0.))
+                    .id("sidebar-handle")
+                    .absolute()
+                    .top_0()
+                    .right_0()
                     .h_full()
-                    .children(notice)
-                    .children(bookmarks_bar)
-                    .children(blocked)
-                    .child(banner)
-                    .child(self.find.clone())
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_h(px(0.))
-                            .pl(px(gaps.left))
-                            .pt(px(gaps.top))
-                            .pr(px(gaps.right))
-                            .pb(px(gaps.bottom))
-                            .child(card),
-                    ),
-            )
+                    .w(px(HANDLE_W))
+                    .cursor(CursorStyle::ResizeLeftRight)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(guarded(
+                            |this: &mut WindowView,
+                             event: &MouseDownEvent,
+                             _: &mut Window,
+                             cx: &mut Context<WindowView>| {
+                                this.edge_pressed(event, cx)
+                            },
+                        )),
+                    )
+            };
+            let sidebar = sidebar.map(|sidebar| {
+                div()
+                    .relative()
+                    .flex_none()
+                    .h_full()
+                    .child(sidebar)
+                    .child(handle(cx))
+            });
+            let drag_layer = self.edge_drag.is_some().then(|| {
+                div()
+                    .id("sidebar-drag")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .cursor(CursorStyle::ResizeLeftRight)
+                    .on_mouse_move(cx.listener(guarded(
+                        |this: &mut WindowView,
+                         event: &MouseMoveEvent,
+                         _: &mut Window,
+                         cx: &mut Context<WindowView>| {
+                            this.edge_moved(event, cx)
+                        },
+                    )))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(guarded(
+                            |this: &mut WindowView,
+                             _: &MouseUpEvent,
+                             _: &mut Window,
+                             cx: &mut Context<WindowView>| {
+                                this.edge_released(cx)
+                            },
+                        )),
+                    )
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        cx.listener(guarded(
+                            |this: &mut WindowView,
+                             _: &MouseUpEvent,
+                             _: &mut Window,
+                             cx: &mut Context<WindowView>| {
+                                this.edge_released(cx)
+                            },
+                        )),
+                    )
+            });
+            root.flex_row()
+                .children(sidebar)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .h_full()
+                        .children(notice)
+                        .children(bookmarks_bar)
+                        .children(blocked)
+                        .child(banner)
+                        .child(self.find.clone())
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_h(px(0.))
+                                .pl(px(gaps.left))
+                                .pt(px(gaps.top))
+                                .pr(px(gaps.right))
+                                .pb(px(gaps.bottom))
+                                .child(card),
+                        ),
+                )
+                .children(drag_layer)
         } else {
             // The strip across the top: the lights' room first, then the row, which moves the
             // window by its empty parts; under it the toolbar with the field.
@@ -1146,6 +1322,38 @@ mod tests {
         assert!(!starts_in_field(true, false));
         assert!(!starts_in_field(false, true));
         assert!(!starts_in_field(false, false));
+    }
+
+    /// The live width follows the pointer from where the edge was and stays within the limits.
+    #[test]
+    fn dragging_the_edge_moves_it_by_the_pointers_travel_within_the_limits() {
+        // From 240 at x = 240, 30 points right and 20 left.
+        assert_eq!(drag_width(240., 240., 270.), 270.);
+        assert_eq!(drag_width(240., 240., 220.), 220.);
+        // A press inside the handle (x = 237) and no travel keeps the width.
+        assert_eq!(drag_width(240., 237., 237.), 240.);
+        // The limits: the narrowest, the widest.
+        assert_eq!(drag_width(240., 240., 0.), layout::SIDEBAR_MIN);
+        assert_eq!(drag_width(240., 240., 5000.), layout::SIDEBAR_MAX);
+        // Not a number: the default, never NaN into the layout.
+        assert_eq!(drag_width(240., 240., f32::NAN), layout::SIDEBAR_W);
+        assert_eq!(drag_width(f32::NAN, 0., 10.), layout::SIDEBAR_W);
+        assert_eq!(drag_width(240., f32::INFINITY, 10.), layout::SIDEBAR_W);
+    }
+
+    /// One whole number of points goes to the command: the nearest, within the limits.
+    #[test]
+    fn the_width_sent_is_a_whole_number_within_the_limits() {
+        assert_eq!(whole_width(240.), 240);
+        assert_eq!(whole_width(300.4), 300);
+        assert_eq!(whole_width(300.6), 301);
+        assert_eq!(whole_width(100.), SIDEBAR_WIDTH_MIN);
+        assert_eq!(whole_width(9000.), SIDEBAR_WIDTH_MAX);
+        assert_eq!(whole_width(f32::NAN), SIDEBAR_WIDTH_DEFAULT);
+        assert_eq!(whole_width(f32::INFINITY), SIDEBAR_WIDTH_DEFAULT);
+        // The edges of the range are reached exactly.
+        assert_eq!(whole_width(layout::SIDEBAR_MIN), SIDEBAR_WIDTH_MIN);
+        assert_eq!(whole_width(layout::SIDEBAR_MAX), SIDEBAR_WIDTH_MAX);
     }
 
     /// The window moves only when the pointer moves with the left button held, after a press on a
