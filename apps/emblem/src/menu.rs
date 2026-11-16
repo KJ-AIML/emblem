@@ -114,25 +114,15 @@ pub fn install_handlers(browser: &gpui::Entity<Browser>, cx: &mut App) {
         trampoline::guard(|| cx.unhide_other_apps());
     });
     cx.on_action(|_: &Minimize, cx: &mut App| {
-        trampoline::guard(|| {
-            if let Some(main) = main_window(cx) {
-                let _gone = main.update(cx, |_, window, _| window.minimize_window());
-            }
-        });
+        trampoline::guard(|| on_main_window(cx, |window| window.minimize_window()));
     });
     cx.on_action(|_: &Zoom, cx: &mut App| {
-        trampoline::guard(|| {
-            if let Some(main) = main_window(cx) {
-                let _gone = main.update(cx, |_, window, _| window.zoom_window());
-            }
-        });
+        trampoline::guard(|| on_main_window(cx, |window| window.zoom_window()));
     });
     cx.on_action(|_: &BringAllToFront, cx: &mut App| {
         trampoline::guard(|| {
             cx.activate(true);
-            if let Some(main) = main_window(cx) {
-                let _gone = main.update(cx, |_, window, _| window.activate_window());
-            }
+            on_main_window(cx, |window| window.activate_window());
         });
     });
     // The red button's path: Emblem has one window, and closing it quits (`Browser::quit` writes
@@ -147,8 +137,21 @@ pub fn install_handlers(browser: &gpui::Entity<Browser>, cx: &mut App) {
     });
 }
 
-/// The browser's window (the suggestions and the sidebar's peek are windows too, and may be the
-/// active one).
+/// Runs `f` on the browser's window (the suggestions and the sidebar's peek are windows too, and
+/// may be the active one). An action runs while GPUI is updating the window the key or the menu
+/// reached, and a window cannot be updated again inside its own update (the call would fail
+/// without a word), so it is done at the end of the turn, `defer`red.
+fn on_main_window(cx: &mut App, f: impl FnOnce(&mut gpui::Window) + 'static) {
+    let Some(main) = main_window(cx) else {
+        return;
+    };
+    cx.defer(move |cx| {
+        trampoline::guard(|| {
+            let _gone = main.update(cx, |_, window, _| f(window));
+        });
+    });
+}
+
 fn main_window(cx: &App) -> Option<WindowHandle<WindowView>> {
     cx.windows()
         .into_iter()
