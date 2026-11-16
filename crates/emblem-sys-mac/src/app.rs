@@ -3,6 +3,11 @@
 //! another app to macOS (`open_external`), and name the app that would take it (`app_name_for`,
 //! for "Open <app> to handle this link?").
 //!
+//! The standard menus' two AppKit halves that GPUI at the pinned revision does not do: the About
+//! panel (`show_about`) and the Help menu (`set_help_menu`, which makes AppKit put its search field
+//! in the menu the app names "Help"). Hide, Hide Others, Show All, Minimize and Zoom are GPUI's own
+//! (`App::hide`, `Window::minimize_window`, ...), so the app does them without AppKit calls.
+//!
 //! GPUI builds the menu bar (`set_menus`). Its `OsAction` items send `cut:`, `copy:`, `paste:` and
 //! `selectAll:` down the responder chain, so a page that has the keyboard gets them. Undo and redo
 //! are GPUI actions there instead (`handleGPUIMenuItem:`); [`send_edit`] is how the app passes
@@ -11,12 +16,17 @@
 #![allow(unsafe_code)]
 
 use emblem_domain::ExternalUrl;
-use objc2::MainThreadMarker;
-use objc2::sel;
+use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
+use objc2::{MainThreadMarker, sel};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationOptions, NSRunningApplication, NSWorkspace,
+    NSAboutPanelOptionApplicationName, NSAboutPanelOptionApplicationVersion,
+    NSAboutPanelOptionCredits, NSAboutPanelOptionKey, NSApplication, NSApplicationActivationOptions,
+    NSRunningApplication, NSWorkspace,
 };
-use objc2_foundation::{NSFileManager, NSString, NSURL};
+use objc2_foundation::{
+    NSAttributedString, NSBundle, NSDictionary, NSFileManager, NSString, NSURL,
+};
 
 /// The bundle identifier of Emblem's app bundle.
 pub const BUNDLE_ID: &str = "app.emblem.Emblem";
@@ -121,6 +131,93 @@ pub fn send_edit(edit: Edit) -> bool {
     unsafe { app.sendAction_to_from(action, None, None) }
 }
 
+/// What the standard About panel shows. The panel reads the app's name, version and icon from the
+/// bundle's `Info.plist`; an unbundled run (`cargo run`) has none, so the version is given here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AboutInfo<'a> {
+    /// The name in the panel's title line.
+    pub name: &'a str,
+    /// The version shown when the app is not in a bundle (a bundled app shows its own
+    /// `CFBundleShortVersionString` and `CFBundleVersion`, which the update check reads too).
+    pub unbundled_version: &'a str,
+    /// The text under the name: what Emblem owes Search (its MIT notice). Plain text.
+    pub credits: &'a str,
+}
+
+/// The keys of the About panel's options dictionary: name, credits, marketing version.
+fn about_keys() -> [&'static NSAboutPanelOptionKey; 3] {
+    // SAFETY: these are AppKit's own constant strings (`extern` statics); AppKit is linked, and
+    // each is a valid, immutable `NSString` for the life of the process.
+    unsafe {
+        [
+            NSAboutPanelOptionApplicationName,
+            NSAboutPanelOptionCredits,
+            NSAboutPanelOptionApplicationVersion,
+        ]
+    }
+}
+
+/// The options of `orderFrontStandardAboutPanelWithOptions:`: the name, the credits (an attributed
+/// string, as AppKit wants) and, with `with_version`, the version. Made from plain values: it needs
+/// no AppKit session, so a test reads it on any thread.
+fn about_options(
+    info: &AboutInfo<'_>,
+    with_version: bool,
+) -> Retained<NSDictionary<NSAboutPanelOptionKey, AnyObject>> {
+    let [name_key, credits_key, version_key] = about_keys();
+    let name = NSString::from_str(info.name);
+    let credits = NSAttributedString::from_nsstring(&NSString::from_str(info.credits));
+    let mut keys = vec![name_key, credits_key];
+    let mut values: Vec<Retained<AnyObject>> = vec![
+        Retained::into_super(Retained::into_super(name)),
+        Retained::into_super(Retained::into_super(credits)),
+    ];
+    if with_version {
+        keys.push(version_key);
+        values.push(Retained::into_super(Retained::into_super(
+            NSString::from_str(info.unbundled_version),
+        )));
+    }
+    NSDictionary::from_retained_objects(&keys, &values)
+}
+
+/// Shows the standard About panel (the app's name, version and icon, and `info.credits` under
+/// them). A bundled app shows what its `Info.plist` says; an unbundled one gets the name and
+/// `info.unbundled_version`. `false` off the main thread.
+pub fn show_about(info: &AboutInfo<'_>) -> bool {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return false;
+    };
+    let bundled = NSBundle::mainBundle().bundleIdentifier().is_some();
+    let options = about_options(info, !bundled);
+    let app = NSApplication::sharedApplication(mtm);
+    // SAFETY: on the main thread (checked above); `options` has the key and value types AppKit
+    // documents for `NSAboutPanelOptionKey`s (NSString names and versions, an NSAttributedString
+    // for the credits).
+    unsafe { app.orderFrontStandardAboutPanelWithOptions(&options) };
+    true
+}
+
+/// Makes the menu titled `title` in the app's menu bar the Help menu (`NSApp.helpMenu`), so AppKit
+/// puts its search field at the top: typing there finds any menu item of the app. GPUI at the
+/// pinned revision builds the menu but never names it (it does name "Window" and "Services").
+/// Call it after `set_menus`. `false` off the main thread, or when the bar has no such menu.
+pub fn set_help_menu(title: &str) -> bool {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return false;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    let Some(menu) = app
+        .mainMenu()
+        .and_then(|bar| bar.itemWithTitle(&NSString::from_str(title)))
+        .and_then(|item| item.submenu())
+    else {
+        return false;
+    };
+    app.setHelpMenu(Some(&menu));
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -188,6 +285,48 @@ mod tests {
         assert!(!is_emblem(None, Some("emblem-bench")));
         assert!(!is_emblem(None, Some("Emblem")));
         assert!(!is_emblem(None, None));
+    }
+
+    #[test]
+    fn the_about_panel_gets_a_name_credits_and_an_unbundled_version() {
+        let info = AboutInfo {
+            name: "Emblem",
+            unbundled_version: "9.8.7",
+            credits: "Ported from Search (MIT)",
+        };
+        let [name, credits, version] = about_keys();
+        let with = about_options(&info, true);
+        assert_eq!(with.count(), 3);
+        let text = |key: &NSAboutPanelOptionKey| {
+            with.objectForKey(key)
+                .and_then(|v| v.downcast::<NSString>().ok())
+                .map(|s| s.to_string())
+        };
+        assert_eq!(text(name).as_deref(), Some("Emblem"));
+        assert_eq!(text(version).as_deref(), Some("9.8.7"));
+        // The credits are an attributed string, which carries the text.
+        let shown = with
+            .objectForKey(credits)
+            .and_then(|v| v.downcast::<NSAttributedString>().ok())
+            .map(|s| s.string().to_string());
+        assert_eq!(shown.as_deref(), Some("Ported from Search (MIT)"));
+        // A bundled app keeps the version its Info.plist gives.
+        let without = about_options(&info, false);
+        assert_eq!(without.count(), 2);
+        assert!(without.objectForKey(version).is_none());
+        assert!(without.objectForKey(name).is_some());
+    }
+
+    #[test]
+    fn the_about_panel_and_the_help_menu_are_main_thread_only() {
+        // libtest runs tests on worker threads.
+        let info = AboutInfo {
+            name: "Emblem",
+            unbundled_version: "0",
+            credits: "",
+        };
+        assert!(!show_about(&info));
+        assert!(!set_help_menu("Help"));
     }
 
     #[test]
