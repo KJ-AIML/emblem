@@ -771,6 +771,10 @@ mod tests {
         ),
         ("history.remove", "the History page"),
         ("history.search", "the History page's search field"),
+        (
+            "page.editing",
+            "Paste and Go asks it of the page before it opens the clipboard",
+        ),
         ("popup.allowSite", "the blocked-popups banner"),
         ("popup.open", "the blocked-popups banner"),
         ("settings.set", "the Settings page"),

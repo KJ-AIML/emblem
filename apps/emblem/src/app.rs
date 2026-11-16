@@ -154,6 +154,9 @@ pub struct Browser {
     pick_wait: Option<ReplyId>,
     /// The reply of the `pip.toggle` that is out, until its answer is taken (`reap_pip`).
     pip_wait: Option<ReplyId>,
+    /// Paste and Go, while the page is asked whether it is being typed in: the question's reply
+    /// and the `field.submit` params it waits to run (the clipboard's text: never logged).
+    paste_wait: Option<(ReplyId, Value)>,
     /// The reply of the `update.checkNow` or `update.install` that is out, with the command that
     /// asked, until its answer is taken (`reap_update`). The engine refuses a second one while it
     /// runs, so there is at most one.
@@ -207,6 +210,7 @@ impl Browser {
             reader_wait: None,
             pick_wait: None,
             pip_wait: None,
+            paste_wait: None,
             update_wait: None,
         }
     }
@@ -449,16 +453,65 @@ impl Browser {
         self.ui("tab.pin", params, cx);
     }
 
-    /// Paste and Go (⇧⌘V): what the clipboard holds (`clipboard`, read by the window on the key
-    /// press or the menu click, never otherwise: R7) goes to `field.submit`, as if it were typed in
-    /// the address field. No text, or one too long to be an address, is said in the notice bar.
+    /// Paste and Go (⇧⌘V or the menu item): what the clipboard holds (`clipboard`, read by the
+    /// window on the key press or the menu click, never otherwise: R7) goes to `field.submit`, as if
+    /// it were typed in the address field. No text, or one too long to be an address, is said in the
+    /// notice bar. **It yields to a page that is being typed in** (`paste_and_go_step`): with a web
+    /// page selected the page is asked first (`page.editing`), and only a page that says it is not
+    /// being typed in gets its tab navigated. One question at a time: a repeat of the key while one is
+    /// out is dropped.
     pub fn paste_and_go(&mut self, clipboard: Option<&str>, cx: &mut Context<Browser>) {
         match paste_and_go_params(clipboard) {
-            PasteGo::Run(params) => {
-                self.ui("field.submit", params, cx);
-            }
             PasteGo::Empty => self.show_notice(Notice::info(notice::PASTE_EMPTY), cx),
             PasteGo::TooLong => self.show_notice(Notice::info(notice::PASTE_TOO_LONG), cx),
+            PasteGo::Run(params) => {
+                if self.paste_wait.is_some() {
+                    return;
+                }
+                let web = has_web_page(self.state().strip.selected_tab());
+                match paste_and_go_step(web, PageSaid::NotYet) {
+                    PasteStep::Ask => self.ask_the_page_before_pasting(params, cx),
+                    PasteStep::Go => {
+                        self.ui("field.submit", params, cx);
+                    }
+                    PasteStep::Nothing => {}
+                }
+            }
+        }
+    }
+
+    /// Asks the selected page whether the person is typing in it; the answer is taken in
+    /// `reap_paste`. A page that cannot be asked (its view went since) is not being typed in.
+    fn ask_the_page_before_pasting(&mut self, params: Value, cx: &mut Context<Browser>) {
+        match self.run("page.editing", json!({}), Call::ui(), cx) {
+            Ok(Outcome::Pending(reply)) => {
+                self.paste_wait = Some((reply, params));
+                self.reap_paste(cx);
+            }
+            Ok(Outcome::Ready(_)) | Err(_) => {
+                self.ui("field.submit", params, cx);
+            }
+        }
+    }
+
+    /// The page's answer to the question Paste and Go asked, if it has come: only a page that says
+    /// it is not being typed in is navigated. An editable page, a slow one, a crashed one and a
+    /// refusal all leave the page as it is and the clipboard unopened.
+    fn reap_paste(&mut self, cx: &mut Context<Browser>) {
+        let Some((reply, _)) = &self.paste_wait else {
+            return;
+        };
+        let Some(answer) = self.host.take_reply(*reply) else {
+            return;
+        };
+        let Some((_, params)) = self.paste_wait.take() else {
+            return;
+        };
+        if let Err(e) = &answer {
+            log(&format!("page.editing: {e}"));
+        }
+        if paste_and_go_step(true, page_said(&answer)) == PasteStep::Go {
+            self.ui("field.submit", params, cx);
         }
     }
 
@@ -718,6 +771,7 @@ impl Browser {
         self.reap_reader(cx);
         self.reap_pick(cx);
         self.reap_pip(cx);
+        self.reap_paste(cx);
         self.reap_update(cx);
         cx.notify();
     }
@@ -818,7 +872,7 @@ pub(crate) fn can_pin(state: &BrowserState) -> bool {
 /// What Paste and Go does with the clipboard.
 #[derive(Debug, PartialEq)]
 pub(crate) enum PasteGo {
-    /// `field.submit`'s params: the text, trimmed.
+    /// `field.submit`'s params: the text as one line, trimmed.
     Run(Value),
     /// There is no text, or only blanks.
     Empty,
@@ -826,16 +880,88 @@ pub(crate) enum PasteGo {
     TooLong,
 }
 
-/// `field.submit`'s params for the clipboard's `text` (`None`: it holds no text).
+/// `field.submit`'s params for the clipboard's `text` (`None`: it holds no text). The bound comes
+/// first, on the text as it is (nothing is copied or scanned to find out that it is too long); then
+/// line breaks become spaces, as the address field's own paste makes them, so two lines are a search
+/// and never two addresses glued into one; then it is trimmed. (GPUI hands over the whole clipboard
+/// text, so the read itself cannot be bounded.)
 pub(crate) fn paste_and_go_params(text: Option<&str>) -> PasteGo {
-    let Some(text) = text.map(str::trim).filter(|t| !t.is_empty()) else {
+    let Some(text) = text else {
         return PasteGo::Empty;
     };
     if text.len() > emblem_primitives::MAX_URL_BYTES {
         return PasteGo::TooLong;
     }
-    PasteGo::Run(json!({ "text": text }))
+    let line = text.replace(['\r', '\n'], " ");
+    let line = line.trim();
+    if line.is_empty() {
+        return PasteGo::Empty;
+    }
+    PasteGo::Run(json!({ "text": line }))
 }
+
+/// What Paste and Go does next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PasteStep {
+    /// Ask the page whether the person is typing in it (`page.editing`) before anything else.
+    Ask,
+    /// Open what the clipboard holds (`field.submit`).
+    Go,
+    /// Do nothing: the key was the page's, or the page could not say.
+    Nothing,
+}
+
+/// What the page said when it was asked (`page.editing`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PageSaid {
+    /// Not asked yet.
+    NotYet,
+    /// Focus is in a field the person types in (or a frame, which a page cannot look into).
+    Editable,
+    /// Focus is on something that is not a field, or nowhere.
+    NotEditable,
+    /// The page did not answer in time, crashed or refused.
+    Failed,
+}
+
+/// ⇧⌘V is a global key (ADR-001 F3), and it means "paste without formatting" in the web editors
+/// people use, so Paste and Go yields to a page that is being typed in. A text input of Emblem's own
+/// never gets here: it has the key's own bindings (`PLAIN_PASTE_CONTEXTS`: a plain paste). With a web
+/// page that may own the key (`has_web_page`: the selected tab has a web view that is not a reading
+/// view), the page is asked first; editable or silent means nothing happens (a loss pages that
+/// paste with ⇧⌘V now have: owner decision). With no web page (a blank tab, an Emblem page), or one
+/// that says it is not being typed in, the clipboard is opened.
+pub(crate) fn paste_and_go_step(has_web_page: bool, said: PageSaid) -> PasteStep {
+    match (has_web_page, said) {
+        (false, _) | (true, PageSaid::NotEditable) => PasteStep::Go,
+        (true, PageSaid::NotYet) => PasteStep::Ask,
+        (true, PageSaid::Editable | PageSaid::Failed) => PasteStep::Nothing,
+    }
+}
+
+/// What `page.editing` answered, as `PageSaid`.
+pub(crate) fn page_said(answer: &Result<Value, EngineError>) -> PageSaid {
+    match answer {
+        Ok(Value::String(word)) if word == "editable" => PageSaid::Editable,
+        Ok(Value::String(word)) if word == "no" => PageSaid::NotEditable,
+        _ => PageSaid::Failed,
+    }
+}
+
+/// Does the web engine hold a page the person may be typing in, for the selected tab `tab`?
+pub(crate) fn has_web_page(tab: Option<&emblem_domain::Tab>) -> bool {
+    tab.is_some_and(|t| t.life.has_view() && !t.is_reader())
+}
+
+/// The key contexts of Emblem's own text inputs: in each of them ⇧⌘V is a plain paste into the
+/// input (the field's own `EditPaste`, which makes the text one line), bound deeper than the global
+/// Paste and Go, so it wins (GPUI prefers the deepest context). The address field, a dialog's or a
+/// page's text input, and the find bar.
+pub(crate) const PLAIN_PASTE_CONTEXTS: [&str; 3] = [
+    FIELD_CONTEXT,
+    crate::ui::text_input::INPUT_CONTEXT,
+    crate::ui::find_bar::FIND_CONTEXT,
+];
 
 /// Does `Effect::CopyText` reach the person's clipboard? Not from a test world: a test run never
 /// replaces what the person copied (R9), as it never opens Mail.
@@ -1112,6 +1238,19 @@ pub fn install_keys_and_menus(browser: &Entity<Browser>, cx: &mut App) {
         }
         Err(e) => log(&format!("the dialog fields' key context: {e}")),
     }
+    // ⇧⌘V in a text input of ours is a plain paste, not Paste and Go.
+    for context in PLAIN_PASTE_CONTEXTS {
+        match KeyBindingContextPredicate::parse(context) {
+            Ok(predicate) => push_binding(
+                &mut bindings,
+                "cmd-shift-v",
+                Box::new(EditPaste),
+                Some(Rc::new(predicate)),
+                cx,
+            ),
+            Err(e) => log(&format!("the key context {context}: {e}")),
+        }
+    }
     cx.bind_keys(bindings);
 
     let runner = browser.clone();
@@ -1363,7 +1502,7 @@ mod tests {
     }
 
     #[test]
-    fn paste_and_go_sends_the_trimmed_text_to_the_field_and_refuses_nothing_to_send() {
+    fn paste_and_go_sends_one_trimmed_line_to_the_field_and_refuses_nothing_to_send() {
         assert_eq!(
             paste_and_go_params(Some("  example.com/a?b=1 \n")),
             PasteGo::Run(json!({ "text": "example.com/a?b=1" }))
@@ -1373,15 +1512,130 @@ mod tests {
             paste_and_go_params(Some("rust lifetimes")),
             PasteGo::Run(json!({ "text": "rust lifetimes" }))
         );
-        for nothing in [None, Some(""), Some("  \n\t ")] {
+        // Line breaks become spaces, as the field's own paste makes them: two lines are a search,
+        // never two addresses run together into one.
+        assert_eq!(
+            paste_and_go_params(Some("https://a.example/\r\nhttps://b.example/\n")),
+            PasteGo::Run(json!({ "text": "https://a.example/  https://b.example/" }))
+        );
+        for nothing in [None, Some(""), Some("  \n\t "), Some("\r\n")] {
             assert_eq!(paste_and_go_params(nothing), PasteGo::Empty, "{nothing:?}");
         }
+        // The bound comes first: text over it is too long whatever it holds, blanks included.
         let long = "a".repeat(emblem_primitives::MAX_URL_BYTES + 1);
         assert_eq!(paste_and_go_params(Some(&long)), PasteGo::TooLong);
+        let blanks = " ".repeat(emblem_primitives::MAX_URL_BYTES + 1);
+        assert_eq!(paste_and_go_params(Some(&blanks)), PasteGo::TooLong);
         // The params pass `field.submit`'s own check.
         let registry = Registry::build(cmds::all()).unwrap();
         let spec = registry.get("field.submit").unwrap();
         assert!(spec.check_params(&json!({ "text": "example.com" })).is_ok());
+    }
+
+    #[test]
+    fn paste_and_go_yields_to_a_page_that_is_being_typed_in() {
+        use PageSaid::*;
+        use PasteStep::*;
+        // With a web page that may own the key: ask first; only "not a field" opens the clipboard.
+        assert_eq!(paste_and_go_step(true, NotYet), Ask);
+        assert_eq!(paste_and_go_step(true, NotEditable), Go);
+        assert_eq!(paste_and_go_step(true, Editable), Nothing);
+        // A page that cannot say (slow, crashed, refused) is not navigated.
+        assert_eq!(paste_and_go_step(true, Failed), Nothing);
+        // No web page (a blank tab, an Emblem page, a reading view): nothing to ask.
+        for said in [NotYet, Editable, NotEditable, Failed] {
+            assert_eq!(paste_and_go_step(false, said), Go, "{said:?}");
+        }
+    }
+
+    #[test]
+    fn what_the_page_answers_is_read_strictly() {
+        let said = |v: Value| page_said(&Ok(v));
+        assert_eq!(said(json!("editable")), PageSaid::Editable);
+        assert_eq!(said(json!("no")), PageSaid::NotEditable);
+        // Anything else is no leave to navigate: another word, a number, a truncated answer.
+        for odd in [
+            json!("yes"),
+            json!(""),
+            json!(1),
+            json!({ "text": "no", "truncated": true }),
+        ] {
+            assert_eq!(said(odd.clone()), PageSaid::Failed, "{odd}");
+        }
+        let failed = Err(EngineError::new(
+            emblem_primitives::ErrorCode::Timeout,
+            "slow",
+        ));
+        assert_eq!(page_said(&failed), PageSaid::Failed);
+    }
+
+    #[test]
+    fn only_a_selected_web_view_is_a_page_to_ask() {
+        use emblem_domain::{Life, Tab};
+        use emblem_primitives::{Millis, SurfaceId, TabId};
+        assert!(!has_web_page(None));
+        let mut tab = Tab::new(TabId(1), Millis(0));
+        assert!(!has_web_page(Some(&tab)), "a record has no view");
+        tab.life = Life::Active;
+        tab.surface = Some(SurfaceId(1));
+        assert!(has_web_page(Some(&tab)));
+        tab.life = Life::Internal;
+        tab.surface = None;
+        assert!(!has_web_page(Some(&tab)), "an Emblem page is the window's");
+        let mut reader = Tab::new(TabId(2), Millis(0));
+        reader.url = emblem_primitives::SiteUrl::parse("emblem://reader?tab=1").ok();
+        reader.life = Life::Active;
+        reader.surface = Some(SurfaceId(2));
+        assert!(reader.is_reader());
+        assert!(!has_web_page(Some(&reader)), "a reading view is not asked");
+    }
+
+    #[test]
+    fn a_text_input_that_has_the_keyboard_pastes_plain_text_on_shift_cmd_v() {
+        // The real GPUI keymap: the global Paste and Go, and in each text input's context a plain
+        // paste. The deepest context wins, so a field, a dialog's input and the find bar never
+        // navigate; anywhere else the key is Paste and Go.
+        use gpui::{KeyBinding, KeyContext, Keymap, Keystroke};
+        let mut bindings = vec![KeyBinding::new("cmd-shift-v", PasteAndGo, None)];
+        for context in PLAIN_PASTE_CONTEXTS {
+            bindings.push(KeyBinding::new("cmd-shift-v", EditPaste, Some(context)));
+        }
+        let keymap = Keymap::new(bindings);
+        let key = [Keystroke::parse("cmd-shift-v").unwrap()];
+        let action_in = |contexts: &[&str]| -> String {
+            let stack: Vec<KeyContext> = contexts
+                .iter()
+                .map(|c| KeyContext::parse(c).unwrap())
+                .collect();
+            let (found, _) = keymap.bindings_for_input(&key, &stack);
+            found
+                .first()
+                .map(|b| b.action().name().to_owned())
+                .unwrap_or_default()
+        };
+        for context in PLAIN_PASTE_CONTEXTS {
+            assert_eq!(
+                action_in(&["Workspace", context]),
+                "emblem::EditPaste",
+                "{context}"
+            );
+        }
+        // The find bar's field is an input inside the bar: either way it is a plain paste.
+        assert_eq!(
+            action_in(&["EmblemFind", "EmblemInput"]),
+            "emblem::EditPaste"
+        );
+        // The page, the sidebar, the strip: Paste and Go.
+        assert_eq!(action_in(&[]), "emblem::PasteAndGo");
+        assert_eq!(action_in(&["Workspace"]), "emblem::PasteAndGo");
+        // Every one of Emblem's text-input contexts is covered.
+        for owned in [
+            FIELD_CONTEXT,
+            crate::ui::text_input::INPUT_CONTEXT,
+            crate::ui::find_bar::FIND_CONTEXT,
+        ] {
+            assert!(PLAIN_PASTE_CONTEXTS.contains(&owned), "{owned}");
+        }
     }
 
     #[test]

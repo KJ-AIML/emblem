@@ -48,7 +48,9 @@ pub enum WindowAction {
     FindPrev,
     /// Paste and Go: open what the clipboard holds in the selected tab, as if it were typed in the
     /// address field and Enter pressed. The window reads the clipboard (the engine does no I/O),
-    /// and only on the person's key press or menu click (R7: nothing fills itself).
+    /// and only on the person's key press or menu click (R7: nothing fills itself). It yields to
+    /// typing: in a text input of the app's own the key is a plain paste, and a web page that is
+    /// being typed in keeps it (the app decides; see `app::paste_and_go_step`).
     PasteAndGo,
 }
 
