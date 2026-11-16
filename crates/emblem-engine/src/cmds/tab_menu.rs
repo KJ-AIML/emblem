@@ -10,9 +10,12 @@
 //!   (`clean_link`). The command does no I/O: it asks the app to write the clipboard
 //!   (`Effect::CopyText`).
 //! - `tab.closeOthers {id?}`: every tab but the one named (the selected one by default) and the pinned
-//!   ones, which are places kept, not pages open. Each closes as `tab.close` closes it, so a normal
-//!   tab goes on the closed list and ⇧⌘T brings it back (that is why nothing asks first); a private tab
-//!   is gone for good, as it is with `tab.close` (R4). The tab that stays is selected first.
+//!   ones, which are places kept, not pages open. Each closes as `tab.close` closes it: a normal
+//!   tab goes on the closed list, which holds the last `CLOSED_CAP` (20), so ⇧⌘T brings back no more
+//!   than that many (the app says so when more were closed); a private tab and a reading view are
+//!   gone for good, as with `tab.close` (R4). **Nothing asks first** (`[decided-by-agent]`): Search
+//!   asks nothing either, the pages stay in History, and a confirmation is the owner's call. The tab
+//!   that stays is selected first.
 
 use emblem_domain::{Event, Strip, Tab, strip_click_ids};
 use emblem_primitives::{ErrorCode, SiteUrl};

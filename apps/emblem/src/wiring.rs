@@ -307,7 +307,7 @@ pub struct Owed {
     /// `Effect::RevealInFinder`: files to show in the Finder (`emblem_sys_mac::reveal_in_finder`).
     pub reveals: Vec<PathBuf>,
     /// `Effect::CopyText`: text for the clipboard, in order (the last one wins).
-    pub copies: Vec<String>,
+    pub copies: Vec<emblem_engine::ClipText>,
     /// `Effect::UpdateFetchFeed` and `Effect::UpdateStage`: for the network bridge.
     pub updates: Vec<UpdateRequest>,
 }
@@ -375,7 +375,7 @@ impl<P: WebEngine> WebEngine for AppWeb<P> {
                 Ok(None)
             }
             Effect::CopyText { text } => {
-                self.owed.copies.push(text.as_str().to_owned());
+                self.owed.copies.push(text.clone());
                 Ok(None)
             }
             Effect::UpdateFetchFeed {
@@ -833,7 +833,7 @@ mod tests {
                 }],
                 externals: vec![(mail, false)],
                 reveals: vec![],
-                copies: vec!["https://a.test/".to_owned()],
+                copies: vec![emblem_engine::ClipText::from("https://a.test/")],
                 updates: vec![],
             }
         );

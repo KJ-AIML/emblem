@@ -684,10 +684,12 @@ impl Browser {
         for (url, confirmed) in owed.externals {
             open_external(&url, confirmed, self.engine.snapshot().world_is_test);
         }
-        // The last copy of a call is what stays on the clipboard.
-        if let Some(text) = owed.copies.last() {
-            copy_text(text, self.engine.snapshot().world_is_test, cx);
-        }
+        apply_copies(
+            &owed.copies,
+            self.engine.snapshot().world_is_test,
+            &mut |text| cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.to_owned())),
+            &mut |line| log(&line),
+        );
         for path in owed.reveals {
             reveal(
                 &path,
@@ -841,15 +843,24 @@ fn writes_clipboard(world_is_test: bool) -> bool {
     !world_is_test
 }
 
-/// `Effect::CopyText`: `text` goes on the clipboard (GPUI's), unless it is a test world's, which
-/// only says how much it would have copied (never what: it may be a private tab's address, R4).
-fn copy_text(text: &str, world_is_test: bool, cx: &mut App) {
+/// `Effect::CopyText`, as a call left them: the last copy is what stays on the clipboard, written
+/// by `write` (GPUI's clipboard in the app, a fake in the tests). A test world writes nothing: it
+/// only `say`s how much it would have copied, never what (it may be a private tab's address, R4).
+fn apply_copies(
+    copies: &[emblem_engine::ClipText],
+    world_is_test: bool,
+    write: &mut dyn FnMut(&str),
+    say: &mut dyn FnMut(String),
+) {
+    let Some(text) = copies.last() else {
+        return;
+    };
     if writes_clipboard(world_is_test) {
-        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.to_owned()));
+        write(text.as_str());
     } else {
-        log(&format!(
+        say(format!(
             "copy (test world, clipboard untouched): {} bytes",
-            text.len()
+            text.as_str().len()
         ));
     }
 }
@@ -1391,6 +1402,45 @@ mod tests {
     fn a_test_world_never_replaces_the_persons_clipboard() {
         assert!(writes_clipboard(false));
         assert!(!writes_clipboard(true));
+    }
+
+    #[test]
+    fn the_copies_of_a_call_reach_the_clipboard_only_from_the_real_world_and_the_last_one_stays() {
+        use emblem_engine::ClipText;
+        let copies = [
+            ClipText::from("https://first.example/"),
+            ClipText::from("https://private.example/secret?token=abc"),
+        ];
+        // The real world: one write, the last copy.
+        let (mut written, mut said) = (Vec::new(), Vec::new());
+        apply_copies(
+            &copies,
+            false,
+            &mut |t| written.push(t.to_owned()),
+            &mut |l| said.push(l),
+        );
+        assert_eq!(written, ["https://private.example/secret?token=abc"]);
+        assert!(said.is_empty());
+        // A test world: no write at all, and what it says is a count, never the text.
+        let (mut written, mut said) = (Vec::new(), Vec::new());
+        apply_copies(
+            &copies,
+            true,
+            &mut |t| written.push(t.to_owned()),
+            &mut |l| said.push(l),
+        );
+        assert!(written.is_empty());
+        assert_eq!(
+            said,
+            ["copy (test world, clipboard untouched): 40 bytes".to_owned()]
+        );
+        assert!(!said[0].contains("private.example"));
+        // No copy, nothing.
+        let (mut written, mut said) = (Vec::new(), Vec::new());
+        apply_copies(&[], false, &mut |t| written.push(t.to_owned()), &mut |l| {
+            said.push(l)
+        });
+        assert!(written.is_empty() && said.is_empty());
     }
 
     #[test]

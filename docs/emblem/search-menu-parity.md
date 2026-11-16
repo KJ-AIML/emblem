@@ -87,7 +87,7 @@ Keys that differ: Search has `⌘1` to `⌘9` for tabs too (`Shortcuts.swift` re
 | Copy Address | `⇧⌘C` | added in round 2 | `tab.copyAddress`: the address without a user name and password. Says "Address copied". |
 | Copy as Markdown Link | none | buildable now | `Effect::CopyText` exists; it needs a `tab.copyMarkdownLink` that escapes the title (Search's `markdownLink`). |
 | Paste and Go | `⇧⌘V` | added in round 2 | The window reads the clipboard on the key press or the menu click (nothing fills itself, R7) and runs `field.submit {text}`: an address or a search, in the selected tab. In the address field `⇧⌘V` does this too. |
-| Close Other Tabs | none | added in round 2 | `tab.closeOthers`: every tab but the selected one and the pinned ones, each closed as `tab.close` closes it (a normal tab can be reopened with `⇧⌘T`, so nothing asks first; a private tab is gone, R4). |
+| Close Other Tabs | none | added in round 2 | `tab.closeOthers`: every tab but the selected one and the pinned ones, each closed as `tab.close` closes it (a normal tab goes on the reopen list, which holds the last 20, so `⇧⌘T` brings back no more than that, and the notice says so when more were closed; a private tab and a reading view are gone, R4). Nothing asks first, as in Search; a confirmation is the owner's call. |
 | Stop Sound in Tab | `⇧⌘M` | needs feature: tab audio | `⌘M` is Minimize, so this one is `⇧⌘M`. |
 | Space 1 to Space 9 | `⌃1` to `⌃9` | P5 | Spaces. |
 | Tab 1 to Tab 8, Last Tab (Search has the keys, no items) | `⌘1` to `⌘9` | has | ADR-001 F1; Emblem also shows them as menu items. |

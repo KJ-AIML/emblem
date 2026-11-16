@@ -13,7 +13,7 @@ use crate::internal::InternalPage;
 use crate::popups::BlockedPopup;
 
 pub use lifecycle::{Pressure, Transition, on_select, tick};
-pub use strip::{ClosedTab, Strip};
+pub use strip::{CLOSED_CAP, ClosedTab, Strip};
 
 /// Who opened a tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
