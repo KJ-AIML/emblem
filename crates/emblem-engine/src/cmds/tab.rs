@@ -293,6 +293,13 @@ impl Command for TabNewPrivate {
 /// snapshot), and the dialogs its page waits on (answered with a cancel). A record or a crashed
 /// tab has nothing there. When it was the selected tab, the tab whose page opened it is selected
 /// if it is still there, else its neighbour (right, else left), and woken (`close_tab`).
+///
+/// **The last tab, from the window** (⌘W, the × on the last row): the window is never left with no
+/// tab, as in Search. The tab goes to the reopen list as any other does, and a blank tab opens in its
+/// place, as ⌘T opens one: its view at once, the sidebar out and the keyboard in the address field.
+/// A last tab that is blank already stays (nothing closes, so a held ⌘W does not fill the reopen
+/// list with blanks) and the field gets the keyboard. A script's `tab.close` of the last tab is
+/// what it was: the strip is empty (the bench closes every tab that way).
 pub(crate) struct TabClose;
 
 impl Command for TabClose {
@@ -319,7 +326,17 @@ impl Command for TabClose {
 
     fn run(ctx: &mut Ctx<'_>, p: MaybeTab) -> Result<Outcome<()>, CmdError> {
         let tab = target(ctx, p.id)?;
+        let last_of_the_window = ctx.surface() == Surface::Ui && ctx.state().strip.tabs.len() == 1;
+        if last_of_the_window && tab.url.is_none() {
+            // Already the blank tab a close would leave: nothing to close.
+            give_field_the_keyboard(ctx);
+            return Ok(Outcome::Ready(()));
+        }
         close_tab(ctx, tab);
+        if last_of_the_window {
+            open_tab(ctx, None, false, false)?;
+            blank_tab_takes_the_field(ctx, true, false);
+        }
         Ok(Outcome::Ready(()))
     }
 }

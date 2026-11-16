@@ -2099,8 +2099,9 @@ fn closing_a_tab_drops_what_the_web_engine_keeps() -> Res<()> {
     let n = w.web.applied.len();
     w.ui("tab.close", json!({ "id": c.0 }))?;
     assert_eq!(w.web.applied.len(), n);
-    // Closing the last tab leaves an empty strip and no view.
-    w.ui("tab.close", json!({}))?;
+    // A script that closes the last tab leaves an empty strip and no view (the window opens a blank
+    // tab instead: `closing_the_last_tab_from_the_window_opens_a_blank_one_with_the_field_focused`).
+    w.script("tab.close", json!({}))?;
     assert!(w.state().strip.tabs.is_empty());
     assert_eq!(w.selected(), None);
     assert_eq!(code(w.ui("tab.close", json!({})))?, ErrorCode::NotFound);
@@ -8997,5 +8998,107 @@ fn zoom_is_for_a_web_page_in_the_window_only() -> Res<()> {
     w.ui("tab.close", json!({ "id": a.0 }))?;
     assert_eq!(w.state().zoom.tab_count(), 0);
     assert_eq!(w.state().zoom.of_site(false, "a.example"), 1210);
+    Ok(())
+}
+
+// ---- closing the last tab -----------------------------------------------------------------------
+
+/// How many times the web engine was asked to put the keyboard in the address field.
+fn field_asks(w: &World) -> usize {
+    w.count(|e| matches!(e, Effect::FocusField))
+}
+
+#[test]
+fn closing_the_last_tab_from_the_window_opens_a_blank_one_with_the_field_focused() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    let asked = field_asks(&w);
+    w.ui("tab.close", json!({}))?;
+    // Exactly one tab: blank, selected, with its view made at once, and the field has the keyboard.
+    assert_eq!(w.ids().len(), 1);
+    let blank = w.selected().ok_or("no tab selected")?;
+    assert_ne!(blank, a);
+    assert!(w.tab(blank)?.url.is_none());
+    assert!(w.life(blank)?.has_view());
+    assert_eq!(
+        w.web.applied.iter().rev().find(|e| is_create(e)),
+        Some(&Effect::CreateView {
+            tab: blank,
+            url: None,
+            private: false,
+            share_store_with: None
+        })
+    );
+    assert_eq!(field_asks(&w), asked + 1);
+    // The tab that was closed can be brought back (⇧⌘T), and the blank one is not in the way.
+    assert_eq!(w.state().strip.closed.len(), 1);
+    assert_eq!(w.state().strip.closed.last().map(|c| c.tab.id), Some(a));
+    w.ui("tab.reopen", json!({}))?;
+    assert_eq!(w.selected(), Some(a));
+    Ok(())
+}
+
+#[test]
+fn the_blank_tab_comes_with_the_sidebar_unfolded_like_a_new_tab() -> Res<()> {
+    let mut w = World::with_state(BrowserState {
+        sidebar_folded: true,
+        ..BrowserState::default()
+    })?;
+    w.restore(&[("https://a.example/", false)], Some(0))?;
+    assert!(w.state().sidebar_folded);
+    w.ui("tab.close", json!({}))?;
+    // The field lives in the sidebar: it comes out so the keyboard has somewhere to go.
+    assert!(!w.state().sidebar_folded);
+    assert_eq!(w.ids().len(), 1);
+    assert_eq!(field_asks(&w), 1);
+    Ok(())
+}
+
+#[test]
+fn the_blank_tab_after_a_private_last_tab_is_not_private_and_nothing_is_kept() -> Res<()> {
+    let mut w = World::new()?;
+    w.open(json!({ "url": "https://p.example/", "private": true }))?;
+    w.ui("tab.close", json!({}))?;
+    let blank = w.selected().ok_or("no tab selected")?;
+    assert!(!w.tab(blank)?.private && w.tab(blank)?.url.is_none());
+    assert!(w.state().strip.closed.is_empty());
+    Ok(())
+}
+
+#[test]
+fn closing_a_last_tab_that_is_blank_changes_nothing_but_the_keyboard() -> Res<()> {
+    // Pressing ⌘W on the blank tab again and again must not fill the reopen list with blanks.
+    let mut w = World::new()?;
+    let blank = w.open(json!({}))?;
+    let asked = field_asks(&w);
+    for _ in 0..3 {
+        w.ui("tab.close", json!({}))?;
+    }
+    assert_eq!(w.ids(), [blank.0]);
+    assert!(w.state().strip.closed.is_empty());
+    assert_eq!(field_asks(&w), asked + 3);
+    Ok(())
+}
+
+#[test]
+fn closing_one_of_several_tabs_opens_nothing() -> Res<()> {
+    let mut w = World::new()?;
+    let urls = pages(2);
+    w.restore(&unpinned(&urls), Some(0))?;
+    w.ui("tab.close", json!({}))?;
+    assert_eq!(w.ids(), [2]);
+    Ok(())
+}
+
+#[test]
+fn a_script_that_closes_the_last_tab_leaves_the_strip_empty() -> Res<()> {
+    // The bench and the scripts count on it (`close all`): no blank tab, no keyboard.
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    let asked = field_asks(&w);
+    w.script("tab.close", json!({ "id": a.0 }))?;
+    assert!(w.ids().is_empty());
+    assert_eq!(field_asks(&w), asked);
+    assert_eq!(w.state().strip.closed.len(), 1);
     Ok(())
 }
