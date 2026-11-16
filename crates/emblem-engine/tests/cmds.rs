@@ -8746,6 +8746,29 @@ fn copying_needs_a_page_with_an_address() -> Res<()> {
 }
 
 #[test]
+fn copying_the_address_of_a_private_tab_is_allowed_and_nothing_is_written_down() -> Res<()> {
+    // The person asked for the copy of the page they are looking at: allowed, as in Search. What R4
+    // protects is the disk and the logs: no record is written, and the effect shows no address.
+    let mut w = World::new()?;
+    w.open(json!({ "url": "https://private.example/inbox?id=7", "private": true }))?;
+    let written = w.host.persisted.len();
+    w.ui("tab.copyAddress", json!({}))?;
+    assert_eq!(
+        copied(&w).as_deref(),
+        Some("https://private.example/inbox?id=7")
+    );
+    w.ui("tab.copyCleanLink", json!({}))?;
+    assert_eq!(
+        copied(&w).as_deref(),
+        Some("https://private.example/inbox?id=7")
+    );
+    assert_eq!(w.host.persisted.len(), written);
+    let shown = format!("{:?}", w.web.applied.last());
+    assert!(!shown.contains("private.example"), "{shown}");
+    Ok(())
+}
+
+#[test]
 fn what_is_copied_never_shows_in_a_debug_line() {
     let effect = Effect::CopyText {
         text: "https://private.example/secret?token=abc".into(),
@@ -8884,7 +8907,7 @@ fn a_zoomed_site_is_remembered_for_its_other_tabs_and_pages() -> Res<()> {
     let mut w = World::new()?;
     let a = w.open(json!({ "url": "https://a.example/" }))?;
     zoom(&mut w, "in")?;
-    assert_eq!(w.state().zoom.of_site(false, "a.example"), 1100);
+    assert_eq!(w.state().zoom.of_site("a.example"), 1100);
     // Another tab commits a page on the site: its view is given the site's level.
     let b = w.open(json!({ "url": "https://a.example/other" }))?;
     w.web_event(WebEvent::Committed {
@@ -8919,47 +8942,114 @@ fn a_zoomed_site_is_remembered_for_its_other_tabs_and_pages() -> Res<()> {
 }
 
 #[test]
-fn a_view_that_was_made_again_is_given_its_level_again() -> Res<()> {
-    // A tab that slept and woke has a new view at actual size; its first commit on the zoomed site
-    // asks for the level again even though the state already says so.
+fn every_view_a_tab_gets_is_given_the_level_it_belongs_at() -> Res<()> {
+    // A web view is made at actual size, so each path that makes one (a new tab, a copy, a tab
+    // that slept and woke, a closed tab brought back, a crashed page loaded again) follows it
+    // with the tab's level, and the state says what the view shows.
     let mut w = World::new()?;
     let a = w.open(json!({ "url": "https://a.example/" }))?;
-    zoom(&mut w, "in")?;
-    let before = zoom_effects(&w, a).len();
-    w.web_event(WebEvent::Committed {
-        tab: a,
-        url: url("https://a.example/again")?,
-    })?;
-    assert_eq!(zoom_effects(&w, a).len(), before + 1);
-    assert_eq!(zoom_effects(&w, a).last(), Some(&1100));
+    zoom(&mut w, "in")?; // a.example is at 110 %
+    // A new tab on the site.
+    let b = w.open(json!({ "url": "https://a.example/new" }))?;
+    assert_eq!(zoom_effects(&w, b), [1100]);
+    assert_eq!(w.state().zoom.of_tab(b), 1100);
+    // A copy of a tab.
+    let out = w.ui("tab.duplicate", json!({ "id": a.0 }))?;
+    let copy: TabId = serde_json::from_value(out["id"].clone())?;
+    assert_eq!(zoom_effects(&w, copy), [1100]);
+    // A tab on a site nobody zoomed is left at actual size, and nothing is sent.
+    let c = w.open(json!({ "url": "https://c.example/" }))?;
+    assert!(zoom_effects(&w, c).is_empty());
+    assert_eq!(w.state().zoom.of_tab(c), 1000);
+    // A tab that slept wakes at the level its site has now, not the one it had.
+    let d = w.open(json!({ "url": "https://a.example/slept", "background": true }))?;
+    assert_eq!(zoom_effects(&w, d), [1100]);
+    w.ui("tab.select", json!({ "id": a.0 }))?;
+    w.clock.set(SLEEP_AFTER);
+    w.internal("tabs.tick", json!({}))?;
+    assert_eq!(w.life(d)?, Life::Sleeping);
+    w.ui("tab.select", json!({ "id": a.0 }))?;
+    zoom(&mut w, "in")?; // the site is at 121 % while d sleeps
+    w.ui("tab.select", json!({ "id": d.0 }))?;
+    assert_eq!(w.count(is_restore), 1);
+    assert_eq!(zoom_effects(&w, d).last(), Some(&1210));
+    assert_eq!(w.state().zoom.of_tab(d), 1210);
+    // A closed tab brought back.
+    w.ui("tab.close", json!({ "id": d.0 }))?;
+    w.ui("tab.reopen", json!({}))?;
+    assert_eq!(zoom_effects(&w, d).last(), Some(&1210));
+    // A crashed page loaded again.
+    w.crash(d)?;
+    w.ui("tab.reload", json!({}))?;
+    assert_eq!(zoom_effects(&w, d).last(), Some(&1210));
+    assert_eq!(w.state().zoom.of_tab(d), 1210);
     Ok(())
 }
 
 #[test]
-fn a_private_tab_and_a_normal_tab_do_not_share_a_sites_zoom() -> Res<()> {
+fn a_page_that_commits_on_another_site_gets_that_sites_level() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    zoom(&mut w, "in")?;
+    // Same site: nothing to say (the view already shows it).
+    let before = zoom_effects(&w, a).len();
+    w.web_event(WebEvent::Committed {
+        tab: a,
+        url: url("https://a.example/next")?,
+    })?;
+    assert_eq!(zoom_effects(&w, a).len(), before);
+    // Another site at actual size: the view is put back to it, and the state follows.
+    w.web_event(WebEvent::Committed {
+        tab: a,
+        url: url("https://c.example/")?,
+    })?;
+    assert_eq!(zoom_effects(&w, a).last(), Some(&1000));
+    assert_eq!(w.state().zoom.of_tab(a), 1000);
+    // Back on the zoomed site it is zoomed again.
+    w.web_event(WebEvent::Committed {
+        tab: a,
+        url: url("https://a.example/back")?,
+    })?;
+    assert_eq!(zoom_effects(&w, a).last(), Some(&1100));
+    assert_eq!(w.state().zoom.of_tab(a), 1100);
+    Ok(())
+}
+
+#[test]
+fn a_private_tabs_zoom_is_the_tabs_alone_and_nothing_outlives_it() -> Res<()> {
     let mut w = World::new()?;
     let normal = w.open(json!({ "url": "https://a.example/" }))?;
     let private = w.open(json!({ "url": "https://a.example/", "private": true }))?;
-    // The private tab is selected: its zoom is the private level of the site.
+    // The private tab is selected: its level is its own, and no site remembers it.
     zoom(&mut w, "in")?;
     zoom(&mut w, "in")?;
-    assert_eq!(w.state().zoom.of_site(true, "a.example"), 1210);
-    assert_eq!(w.state().zoom.of_site(false, "a.example"), 1000);
-    w.web_event(WebEvent::Committed {
-        tab: normal,
-        url: url("https://a.example/more")?,
-    })?;
-    assert!(zoom_effects(&w, normal).is_empty());
-    // And the other way round.
-    w.ui("tab.select", json!({ "id": normal.0 }))?;
-    zoom(&mut w, "out")?;
-    assert_eq!(w.state().zoom.of_site(false, "a.example"), 909);
-    assert_eq!(w.state().zoom.of_site(true, "a.example"), 1210);
+    assert_eq!(w.state().zoom.of_tab(private), 1210);
+    assert_eq!(w.state().zoom.site_count(), 0);
+    // It keeps its level through its own navigations (the view keeps it) and sends nothing more.
+    let sent = zoom_effects(&w, private).len();
     w.web_event(WebEvent::Committed {
         tab: private,
-        url: url("https://a.example/more")?,
+        url: url("https://b.example/")?,
     })?;
+    assert_eq!(zoom_effects(&w, private).len(), sent);
+    assert_eq!(w.state().zoom.of_tab(private), 1210);
+    // A normal tab on the same site is untouched, and zooming it is remembered for the site.
+    assert!(zoom_effects(&w, normal).is_empty());
+    w.ui("tab.select", json!({ "id": normal.0 }))?;
+    zoom(&mut w, "out")?;
+    assert_eq!(w.state().zoom.of_site("a.example"), 909);
+    assert_eq!(w.state().zoom.of_tab(private), 1210);
+    // A private tab that slept wakes at its own level, not the site's.
+    w.clock.set(SLEEP_AFTER);
+    w.internal("tabs.tick", json!({}))?;
+    assert_eq!(w.life(private)?, Life::Sleeping);
+    w.ui("tab.select", json!({ "id": private.0 }))?;
     assert_eq!(zoom_effects(&w, private).last(), Some(&1210));
+    // Closing it leaves nothing: no level of the tab, and no site it zoomed.
+    w.ui("tab.close", json!({}))?;
+    assert_eq!(w.state().zoom.of_tab(private), 1000);
+    assert_eq!(w.state().zoom.site_count(), 1); // the normal tab's a.example, not the private one's
+    assert_eq!(w.state().zoom.of_site("b.example"), 1000);
     Ok(())
 }
 
@@ -8997,7 +9087,7 @@ fn zoom_is_for_a_web_page_in_the_window_only() -> Res<()> {
     // The tab's level goes with the tab; the site's stays.
     w.ui("tab.close", json!({ "id": a.0 }))?;
     assert_eq!(w.state().zoom.tab_count(), 0);
-    assert_eq!(w.state().zoom.of_site(false, "a.example"), 1210);
+    assert_eq!(w.state().zoom.of_site("a.example"), 1210);
     Ok(())
 }
 

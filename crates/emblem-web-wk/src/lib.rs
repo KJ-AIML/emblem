@@ -933,12 +933,21 @@ impl WebEngine for WkEngine {
     }
 }
 
+/// The `pageZoom` factor for `permille` thousandths: kept within the domain's range (30 % to 500 %)
+/// here too, so an effect that asks for 0 or 65,535 never reaches WebKit as it is, and 1.0 for
+/// anything that is not a finite number.
+fn page_zoom_factor(permille: u16) -> f64 {
+    let level = permille.clamp(emblem_domain::zoom::MIN, emblem_domain::zoom::MAX);
+    let factor = f64::from(level) / 1000.0;
+    if factor.is_finite() { factor } else { 1.0 }
+}
+
 /// Shows the page of `web` at `permille` thousandths of its size (`WKWebView.pageZoom`, macOS 11
 /// and up: the whole page scales, as a browser's zoom does, and the layout width follows).
 fn set_page_zoom(web: &WKWebView, permille: u16) {
     // SAFETY: `setPageZoom:` takes a `CGFloat` (a `f64`) and has no other precondition; `web` is a
     // live view and effects are applied on the main thread.
-    unsafe { web.setPageZoom(f64::from(permille) / 1000.0) };
+    unsafe { web.setPageZoom(page_zoom_factor(permille)) };
 }
 
 /// Opens (creating its folder) the profile's rule list store.
@@ -992,4 +1001,28 @@ fn take_picture(
     // SAFETY: a live view and handler on the main thread; WebKit copies the handler and calls
     // it once.
     unsafe { web.takeSnapshotWithConfiguration_completionHandler(None, &done) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_page_zoom_asked_of_webkit_stays_between_thirty_and_five_hundred_percent() {
+        // A level the domain would never send is pulled in at the port too.
+        assert!((page_zoom_factor(0) - 0.3).abs() < f64::EPSILON);
+        assert!((page_zoom_factor(u16::MAX) - 5.0).abs() < f64::EPSILON);
+        assert!((page_zoom_factor(299) - 0.3).abs() < f64::EPSILON);
+        assert!((page_zoom_factor(5001) - 5.0).abs() < f64::EPSILON);
+        // And an ordinary one is the thousandths as they are.
+        assert!((page_zoom_factor(1000) - 1.0).abs() < f64::EPSILON);
+        assert!((page_zoom_factor(1210) - 1.21).abs() < 1e-9);
+        for permille in [0, 1, 300, 1000, 5000, u16::MAX] {
+            let factor = page_zoom_factor(permille);
+            assert!(
+                factor.is_finite() && (0.3..=5.0).contains(&factor),
+                "{permille}"
+            );
+        }
+    }
 }

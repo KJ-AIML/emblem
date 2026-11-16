@@ -273,10 +273,9 @@ pub enum Event {
         id: TabId,
         permille: u16,
     },
-    /// The site `host` is zoomed to `permille` for private tabs (`private`) or the others, from now
-    /// on; 1000 forgets it. Runtime only, never written (`zoom`).
+    /// The site `host` is zoomed to `permille` from now on (set from a normal tab only: a private
+    /// tab remembers no site); 1000 forgets it. Runtime only, never written (`zoom`).
     SiteZoomed {
-        private: bool,
         host: String,
         permille: u16,
     },
@@ -549,16 +548,13 @@ mod tests {
             let json = serde_json::to_string(&e).unwrap();
             assert_eq!(serde_json::from_str::<Event>(&json).unwrap(), e, "{json}");
         }
-        for private in [true, false] {
-            let e = Event::SiteZoomed {
-                private,
-                host: "a.example".to_owned(),
-                permille: 1500,
-            };
-            assert_eq!(e.persistence(&st), Persistence::Never, "{private}");
-            let json = serde_json::to_string(&e).unwrap();
-            assert_eq!(serde_json::from_str::<Event>(&json).unwrap(), e, "{json}");
-        }
+        let e = Event::SiteZoomed {
+            host: "a.example".to_owned(),
+            permille: 1500,
+        };
+        assert_eq!(e.persistence(&st), Persistence::Never);
+        let json = serde_json::to_string(&e).unwrap();
+        assert_eq!(serde_json::from_str::<Event>(&json).unwrap(), e, "{json}");
     }
 
     fn download_entry() -> DownloadEntry {

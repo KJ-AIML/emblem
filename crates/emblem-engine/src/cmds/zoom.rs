@@ -2,12 +2,15 @@
 //! given when it commits.
 //!
 //! The levels, the steps and what is remembered are `emblem_domain::zoom` (a tenth bigger or
-//! smaller a press, 30 % to 500 %, per tab and per site, in memory only: a private tab has a level
-//! of its own for a site). The command changes the tab's level and its site's, and asks the web
-//! engine to show it (`Effect::SetPageZoom`, `WKWebView.pageZoom`). A page that commits (a tab
-//! that went to another site, a view that was made again after the tab slept) is given its site's
-//! level (`on_commit`): sent whenever either the site or the view is off actual size, never for a
-//! page at actual size in a view that was already there.
+//! smaller a press, 30 % to 500 %, per tab and per site, in memory only). The command changes the
+//! tab's level and, for a normal tab, its site's, and asks the web engine to show it
+//! (`Effect::SetPageZoom`, `WKWebView.pageZoom`). **A private tab remembers no site**: its level is
+//! the tab's own (the view keeps it through the tab's navigations), and nothing outlives the tab.
+//!
+//! A view is made at actual size, so the engine follows every view it makes (`CreateView`,
+//! `RestoreView`, `AdoptView`, `CreateReaderView`) with the level the tab belongs at
+//! (`Engine::zoom_a_new_view`): a normal tab's site's, a private tab's own. A page that commits on
+//! another site in a normal tab is given that site's level (`on_commit`).
 //!
 //! An Emblem page (history, settings, ...) is drawn by the window and has no web page to zoom:
 //! `Unavailable`. A reading view is a web view, and zooms (for the tab only: it has no site).
@@ -134,9 +137,11 @@ impl Command for PageZoom {
                 id: tab.id,
                 permille: want,
             });
-            if let Some(host) = site_of(tab) {
+            // A private tab remembers no site.
+            if !tab.private
+                && let Some(host) = site_of(tab)
+            {
                 ctx.emit(Event::SiteZoomed {
-                    private: tab.private,
                     host: host.to_owned(),
                     permille: want,
                 });
@@ -152,24 +157,36 @@ impl Command for PageZoom {
     }
 }
 
-/// The page of `tab` committed at `url` (`tab.webEvent`): it gets the level of its site. The tab's
-/// level follows it, and the view is asked for it whenever the site or the view is off actual size
-/// (see the module docs).
+/// The page of `tab` committed at `url` (`tab.webEvent`): a normal tab's page gets the level of its
+/// site, and the tab's level follows it. A private tab keeps its own (the view does, across its
+/// navigations). A view that was just made has its level already (`Engine::zoom_a_new_view`).
 pub(super) fn on_commit(ctx: &mut Ctx<'_>, tab: &Tab, url: &SiteUrl) {
+    if tab.private {
+        return;
+    }
     let want = url
         .host_str()
-        .map_or(DEFAULT, |host| ctx.state().zoom.of_site(tab.private, host));
-    let have = ctx.state().zoom.of_tab(tab.id);
-    if want != have {
-        ctx.emit(Event::TabZoomed {
-            id: tab.id,
-            permille: want,
-        });
+        .map_or(DEFAULT, |host| ctx.state().zoom.of_site(host));
+    if want == ctx.state().zoom.of_tab(tab.id) {
+        return;
     }
-    if (want != DEFAULT || have != DEFAULT) && tab.life.has_view() {
+    ctx.emit(Event::TabZoomed {
+        id: tab.id,
+        permille: want,
+    });
+    if tab.life.has_view() {
         ctx.effect(Effect::SetPageZoom {
             tab: tab.id,
             permille: want,
         });
     }
+}
+
+/// The level a new view of `tab` belongs at: a normal tab's site's (a tab with no web address, a
+/// reading view, is at its own level), a private tab's own.
+pub(crate) fn level_for_new_view(state: &emblem_domain::BrowserState, tab: &Tab) -> u16 {
+    if tab.private || tab.is_reader() {
+        return state.zoom.of_tab(tab.id);
+    }
+    site_of(tab).map_or(DEFAULT, |host| state.zoom.of_site(host))
 }

@@ -642,6 +642,7 @@ impl Engine {
                         surface: Some(surface),
                     };
                     self.apply_event(&event, host);
+                    self.zoom_a_new_view(*tab, web, host);
                 }
                 // After the view, so the tab has one when it is marked: only a tab with a view
                 // is loading.
@@ -677,6 +678,37 @@ impl Engine {
             }
         }
         false
+    }
+
+    /// A view was just made for `tab`, and a view is made at actual size: it is given the level the
+    /// tab belongs at (`cmds::level_for_new_view`: its site's, or the tab's own if it is private),
+    /// and the state says what the view shows. Every path that makes a view comes through here (a
+    /// new tab, a copy, a tab that woke, one that came back, a crashed page loaded again), so none
+    /// of them can leave a zoomed site at actual size.
+    fn zoom_a_new_view(&mut self, tab: TabId, web: &mut dyn WebEngine, host: &mut dyn Host) {
+        let Some(t) = self.state.strip.get(tab) else {
+            return;
+        };
+        let level = crate::cmds::level_for_new_view(&self.state, t);
+        if self.state.zoom.of_tab(tab) != level {
+            self.apply_event(
+                &Event::TabZoomed {
+                    id: tab,
+                    permille: level,
+                },
+                host,
+            );
+        }
+        if level != emblem_domain::zoom::DEFAULT {
+            self.run_effect(
+                &Effect::SetPageZoom {
+                    tab,
+                    permille: level,
+                },
+                web,
+                host,
+            );
+        }
     }
 
     /// `Some` (an `Internal` error whose message starts with `INTERNAL_PAGE_REFUSED`) for an

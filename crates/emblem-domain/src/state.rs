@@ -579,11 +579,7 @@ impl BrowserState {
                     self.zoom.set_tab(*id, *permille);
                 }
             }
-            Event::SiteZoomed {
-                private,
-                host,
-                permille,
-            } => self.zoom.set_site(*private, host, *permille),
+            Event::SiteZoomed { host, permille } => self.zoom.set_site(host, *permille),
             Event::TabCrashReloaded(id) => {
                 if let Some(tab) = self.strip.get_mut(*id) {
                     tab.reload_spent = true;
@@ -2422,12 +2418,11 @@ mod tests {
             permille: 1210,
         });
         st.apply(&Event::SiteZoomed {
-            private: false,
             host: "a.example".to_owned(),
             permille: 1210,
         });
         assert_eq!(st.zoom.of_tab(TabId(1)), 1210);
-        assert_eq!(st.zoom.of_site(false, "a.example"), 1210);
+        assert_eq!(st.zoom.of_site("a.example"), 1210);
         // A level for a tab that is not there is dropped, not kept for a tab that may come.
         st.apply(&Event::TabZoomed {
             id: TabId(9),
@@ -2437,9 +2432,8 @@ mod tests {
         // The site's level outlives the tab; the tab's does not.
         st.apply(&Event::TabClosed(TabId(1)));
         assert_eq!(st.zoom.tab_count(), 0);
-        assert_eq!(st.zoom.of_site(false, "a.example"), 1210);
+        assert_eq!(st.zoom.of_site("a.example"), 1210);
         st.apply(&Event::SiteZoomed {
-            private: false,
             host: "a.example".to_owned(),
             permille: 1000,
         });

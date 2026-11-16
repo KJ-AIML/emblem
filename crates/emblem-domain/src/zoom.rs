@@ -4,13 +4,14 @@
 //! is kept: `⌘+` makes it a tenth bigger (`× 1.1`, as Search does), `⌘-` a tenth smaller, `⌘0`
 //! puts it back, always inside `MIN`..=`MAX` (30 % to 500 %).
 //!
-//! **What is remembered.** A level is per tab (what its view shows) and per site (the host of the
-//! page it is on): a page that commits on a site gets that site's level, so a site you zoomed stays
-//! zoomed in every tab and every page of it. A private tab and a normal one have a site's level
-//! each (`(private, host)`, as `BrowserState::cert_bypass` does), so what you do in a private tab
-//! never changes a normal one and the reverse. **Runtime only: nothing here is written** (R4 holds
-//! trivially, and a zoom is forgotten at quit; keeping it would be a new table, not done yet).
-//! The sites map holds at most `MAX_SITES`; past that a new site's level lasts for the tab only.
+//! **What is remembered.** A level is per tab (what its view shows) and, for a normal tab, per site
+//! (the host of the page it is on): a view that is made, and a page that commits on another site,
+//! get that site's level, so a site you zoomed stays zoomed in every tab and every page of it. **A
+//! private tab remembers no site** (as Search keeps none): its level is the tab's own, goes with the
+//! tab, and no host of private browsing is left behind when the last private tab closes. **Runtime
+//! only: nothing here is written** (R4 holds trivially, and a zoom is forgotten at quit; keeping it
+//! would be a new table, not done yet). The sites map holds at most `MAX_SITES`; past that a new
+//! site's level lasts for the tab only.
 
 use std::collections::BTreeMap;
 
@@ -51,9 +52,8 @@ pub fn stepped(current: u16, step: Step) -> u16 {
 /// What is zoomed. See the module docs.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Zoom {
-    /// The level of each site, for private tabs (`true`) or the others; a site at `DEFAULT` is not
-    /// here.
-    sites: BTreeMap<(bool, String), u16>,
+    /// The level of each site, set from normal tabs only; a site at `DEFAULT` is not here.
+    sites: BTreeMap<String, u16>,
     /// The level each tab's page was last given, for a tab not at `DEFAULT`.
     tabs: BTreeMap<TabId, u16>,
 }
@@ -64,12 +64,9 @@ impl Zoom {
         self.tabs.get(&tab).copied().unwrap_or(DEFAULT)
     }
 
-    /// The level of the site `host` for private tabs (`private`) or the others.
-    pub fn of_site(&self, private: bool, host: &str) -> u16 {
-        self.sites
-            .get(&(private, host.to_owned()))
-            .copied()
-            .unwrap_or(DEFAULT)
+    /// The level of the site `host`.
+    pub fn of_site(&self, host: &str) -> u16 {
+        self.sites.get(host).copied().unwrap_or(DEFAULT)
     }
 
     /// `tab`'s page is at `level` now.
@@ -84,13 +81,12 @@ impl Zoom {
 
     /// The site `host` is at `level` from now on; `DEFAULT` forgets it. A new site past
     /// `MAX_SITES` is not remembered.
-    pub(crate) fn set_site(&mut self, private: bool, host: &str, level: u16) {
-        let key = (private, host.to_owned());
+    pub(crate) fn set_site(&mut self, host: &str, level: u16) {
         let level = level.clamp(MIN, MAX);
         if level == DEFAULT {
-            self.sites.remove(&key);
-        } else if self.sites.contains_key(&key) || self.sites.len() < MAX_SITES {
-            self.sites.insert(key, level);
+            self.sites.remove(host);
+        } else if self.sites.contains_key(host) || self.sites.len() < MAX_SITES {
+            self.sites.insert(host.to_owned(), level);
         }
     }
 
@@ -164,42 +160,28 @@ mod tests {
     fn a_level_at_default_is_not_kept() {
         let mut zoom = Zoom::default();
         zoom.set_tab(TabId(1), 1210);
-        zoom.set_site(false, "a.example", 1210);
+        zoom.set_site("a.example", 1210);
         assert_eq!(zoom.of_tab(TabId(1)), 1210);
-        assert_eq!(zoom.of_site(false, "a.example"), 1210);
+        assert_eq!(zoom.of_site("a.example"), 1210);
         assert_eq!((zoom.tab_count(), zoom.site_count()), (1, 1));
         zoom.set_tab(TabId(1), DEFAULT);
-        zoom.set_site(false, "a.example", DEFAULT);
+        zoom.set_site("a.example", DEFAULT);
         assert_eq!(zoom, Zoom::default());
         assert_eq!(zoom.of_tab(TabId(9)), DEFAULT);
-        assert_eq!(zoom.of_site(true, "nowhere.example"), DEFAULT);
-    }
-
-    #[test]
-    fn a_private_tab_and_a_normal_one_have_a_level_each_for_a_site() {
-        let mut zoom = Zoom::default();
-        zoom.set_site(true, "a.example", 1500);
-        assert_eq!(zoom.of_site(true, "a.example"), 1500);
-        assert_eq!(zoom.of_site(false, "a.example"), DEFAULT);
-        zoom.set_site(false, "a.example", 700);
-        assert_eq!(zoom.of_site(true, "a.example"), 1500);
-        assert_eq!(zoom.of_site(false, "a.example"), 700);
+        assert_eq!(zoom.of_site("nowhere.example"), DEFAULT);
     }
 
     #[test]
     fn at_most_a_thousand_sites_are_remembered_and_a_known_one_can_still_change() {
         let mut zoom = Zoom::default();
         for n in 0..MAX_SITES + 50 {
-            zoom.set_site(false, &format!("site-{n}.example"), 1100);
+            zoom.set_site(&format!("site-{n}.example"), 1100);
         }
         assert_eq!(zoom.site_count(), MAX_SITES);
-        assert_eq!(
-            zoom.of_site(false, &format!("site-{}.example", MAX_SITES)),
-            DEFAULT
-        );
-        zoom.set_site(false, "site-0.example", 1210);
-        assert_eq!(zoom.of_site(false, "site-0.example"), 1210);
-        zoom.set_site(false, "site-0.example", DEFAULT);
+        assert_eq!(zoom.of_site(&format!("site-{MAX_SITES}.example")), DEFAULT);
+        zoom.set_site("site-0.example", 1210);
+        assert_eq!(zoom.of_site("site-0.example"), 1210);
+        zoom.set_site("site-0.example", DEFAULT);
         assert_eq!(zoom.site_count(), MAX_SITES - 1);
     }
 
@@ -207,9 +189,9 @@ mod tests {
     fn a_level_outside_the_range_is_pulled_in() {
         let mut zoom = Zoom::default();
         zoom.set_tab(TabId(1), u16::MAX);
-        zoom.set_site(false, "a.example", 0);
+        zoom.set_site("a.example", 0);
         assert_eq!(zoom.of_tab(TabId(1)), MAX);
-        assert_eq!(zoom.of_site(false, "a.example"), MIN);
+        assert_eq!(zoom.of_site("a.example"), MIN);
     }
 
     #[test]
