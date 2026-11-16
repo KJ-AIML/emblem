@@ -67,7 +67,7 @@ Keys that differ: Search has `⌘1` to `⌘9` for tabs too (`Shortcuts.swift` re
 | Summarize Page, Ask About This Page… | none | needs feature: AI | R6: a flag off by default, and R2 for the network. |
 | Hide Elements… | `⇧⌘H` | has | "Hide Part of the Page…", `curtain.pick`. |
 | Hidden on This Site… | `⇧⌘U` | has | "Show What I Hid", `curtain.list`. |
-| Zoom In, Zoom Out, Actual Size | `⌘+`, `⌘-`, `⌘0` | added in round 2 | `page.zoom {step}`: a tenth a press (×1.1, as Search), 30 % to 500 % (Search: 40 % to 300 %), `WKWebView.pageZoom`. Remembered **per site in memory** (a private tab has its own level for a site); a zoom is forgotten at quit: keeping it is needs feature: a store table for per-site zoom. `⌘=` also zooms in. |
+| Zoom In, Zoom Out, Actual Size | `⌘+`, `⌘-`, `⌘0` | added in round 2 | `page.zoom {step}`: a tenth a press (×1.1, as Search), 30 % to 500 % (Search: 40 % to 300 %), `WKWebView.pageZoom`. Remembered **per site in memory** for normal tabs (a private tab remembers no site: its level is the tab's own and goes with it); every view a tab gets (a new tab, a copy, a woken or reopened tab) is given its site's level; a zoom is forgotten at quit: keeping it is needs feature: a store table for per-site zoom. `⌘=` also zooms in. |
 | Web Inspector, JavaScript Console, Inspect Element | `⌥⌘I`, `⌥⌘J`, `⌥⌘C` | needs feature: web inspector | |
 | (AppKit) Enter Full Screen | none | AppKit adds it | Seen in the View menu of the running app. |
 
