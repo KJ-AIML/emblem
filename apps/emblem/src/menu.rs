@@ -26,8 +26,8 @@ use gpui::{App, Menu, MenuItem, OsAction, SystemMenuType, WindowHandle, actions}
 
 use crate::app::{
     Browser, CURTAIN_PICK, EditCopy, EditCut, EditPaste, EditRedo, EditSelectAll, EditUndo,
-    FindNext, FindOpen, FindPrev, PIP_TOGGLE, PasteAndGo, Quit, READER_TOGGLE, RunCommand,
-    UPDATE_CHECK_NOW,
+    FindNext, FindOpen, FindPrev, PIP_TOGGLE, PasteAndGo, PasteAndGoMenu, Quit, READER_TOGGLE,
+    RunCommand, UPDATE_CHECK_NOW,
 };
 use crate::ui::window::WindowView;
 
@@ -260,7 +260,7 @@ pub fn menus() -> Vec<Menu> {
             MenuItem::action("Pin or Unpin Tab", TogglePin),
             command("Duplicate Tab", "tab.duplicate"),
             command("Copy Address", "tab.copyAddress"),
-            MenuItem::action("Paste and Go", PasteAndGo),
+            MenuItem::action("Paste and Go", PasteAndGoMenu),
             MenuItem::separator(),
             command("Close Other Tabs", "tab.closeOthers"),
         ]),
@@ -316,6 +316,16 @@ mod tests {
             }
         }
         found
+    }
+
+    /// The action a chord's menu item runs: the same, except Paste and Go, whose chord asks the
+    /// page first and whose menu item (`PasteAndGoMenu`) does not.
+    fn menu_form(action: Box<dyn gpui::Action>) -> Box<dyn gpui::Action> {
+        if action.partial_eq(&PasteAndGo) {
+            Box::new(PasteAndGoMenu)
+        } else {
+            action
+        }
     }
 
     /// The menu items that have no shortcut, and why. Anything else without one is a mistake.
@@ -491,7 +501,9 @@ mod tests {
             .into_iter()
             .find(|(_, n, _)| n == "Paste and Go")
             .unwrap();
-        assert!(paste.2.partial_eq(&PasteAndGo));
+        // The item has an action of its own (it does not ask the page: a person who clicks a menu
+        // item is not typing into a page); the chord is the guarded `PasteAndGo`.
+        assert!(paste.2.partial_eq(&PasteAndGoMenu));
         assert!(
             global_bindings(&keymap)
                 .iter()
@@ -592,6 +604,7 @@ mod tests {
     fn every_shortcut_is_a_menu_item() {
         let items = action_items();
         for (accelerator, action) in global_bindings(&Keymap::default()) {
+            let action = menu_form(action);
             assert!(
                 items.iter().any(|(_, _, a)| a.partial_eq(action.as_ref())),
                 "{accelerator} ({}) has no menu item",
@@ -607,7 +620,7 @@ mod tests {
         for (menu, name, action) in action_items() {
             let keyed = bindings
                 .iter()
-                .any(|(_, bound)| bound.partial_eq(action.as_ref()));
+                .any(|(_, bound)| menu_form(bound.boxed_clone()).partial_eq(action.as_ref()));
             let by_design = unkeyed.iter().any(|a| a.partial_eq(action.as_ref()));
             assert!(
                 keyed != by_design,

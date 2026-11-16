@@ -72,7 +72,7 @@ use std::rc::Rc;
 use emblem_blueprint::{Keymap, WindowAction};
 use emblem_domain::{BrowserState, FindStatus, FindStep, Pressure};
 use emblem_engine::{Call, Engine, EngineError, Outcome, WebEvent};
-use emblem_primitives::ReplyId;
+use emblem_primitives::{ReplyId, TabId};
 use emblem_sys_mac::{Edit, PressureSubscription, pressure, trampoline};
 use emblem_web_wk::WkEngine;
 use futures::StreamExt as _;
@@ -154,9 +154,10 @@ pub struct Browser {
     pick_wait: Option<ReplyId>,
     /// The reply of the `pip.toggle` that is out, until its answer is taken (`reap_pip`).
     pip_wait: Option<ReplyId>,
-    /// Paste and Go, while the page is asked whether it is being typed in: the question's reply
-    /// and the `field.submit` params it waits to run (the clipboard's text: never logged).
-    paste_wait: Option<(ReplyId, Value)>,
+    /// Paste and Go, while the page is asked whether it is being typed in: the question's reply, the
+    /// tab that was asked, and the `field.submit` params it waits to run (the clipboard's text: never
+    /// logged).
+    paste_wait: Option<PasteWait>,
     /// The reply of the `update.checkNow` or `update.install` that is out, with the command that
     /// asked, until its answer is taken (`reap_update`). The engine refuses a second one while it
     /// runs, so there is at most one.
@@ -453,65 +454,94 @@ impl Browser {
         self.ui("tab.pin", params, cx);
     }
 
-    /// Paste and Go (⇧⌘V or the menu item): what the clipboard holds (`clipboard`, read by the
-    /// window on the key press or the menu click, never otherwise: R7) goes to `field.submit`, as if
-    /// it were typed in the address field. No text, or one too long to be an address, is said in the
-    /// notice bar. **It yields to a page that is being typed in** (`paste_and_go_step`): with a web
-    /// page selected the page is asked first (`page.editing`), and only a page that says it is not
-    /// being typed in gets its tab navigated. One question at a time: a repeat of the key while one is
-    /// out is dropped.
-    pub fn paste_and_go(&mut self, clipboard: Option<&str>, cx: &mut Context<Browser>) {
+    /// Paste and Go: what the clipboard holds (`clipboard`, read by the window on the key press or
+    /// the menu click, never otherwise: R7) goes to `field.submit`, as if it were typed in the address
+    /// field. No text, text of more than one line, or text too long to be an address is said in the
+    /// notice bar. With `ask_page` (the ⇧⌘V chord: a page may own that key) **it yields to a page that
+    /// is being typed in** (`paste_and_go_step`): with a web page selected the page is asked first
+    /// (`page.editing`), and only a page that says it is not being typed in gets its tab navigated; a
+    /// page that is, or cannot say, is left alone and the notice bar says why. Without it (the menu
+    /// item: a person who clicks a menu item is not typing into a page) the clipboard is opened at
+    /// once. One question at a time: a repeat of the key while one is out is dropped.
+    pub fn paste_and_go(
+        &mut self,
+        clipboard: Option<&str>,
+        ask_page: bool,
+        cx: &mut Context<Browser>,
+    ) {
         match paste_and_go_params(clipboard) {
             PasteGo::Empty => self.show_notice(Notice::info(notice::PASTE_EMPTY), cx),
             PasteGo::TooLong => self.show_notice(Notice::info(notice::PASTE_TOO_LONG), cx),
+            PasteGo::ManyLines => self.show_notice(Notice::info(notice::PASTE_MANY_LINES), cx),
             PasteGo::Run(params) => {
                 if self.paste_wait.is_some() {
                     return;
                 }
-                let web = has_web_page(self.state().strip.selected_tab());
-                match paste_and_go_step(web, PageSaid::NotYet) {
-                    PasteStep::Ask => self.ask_the_page_before_pasting(params, cx),
-                    PasteStep::Go => {
+                let selected = self.state().strip.selected_tab();
+                let web = ask_page && has_web_page(selected);
+                let asked = selected.map(|t| t.id);
+                match (paste_and_go_step(web, PageSaid::NotYet), asked) {
+                    (PasteStep::Ask, Some(asked)) => {
+                        self.ask_the_page_before_pasting(asked, params, cx);
+                    }
+                    (PasteStep::Go, _) => {
                         self.ui("field.submit", params, cx);
                     }
-                    PasteStep::Nothing => {}
+                    (PasteStep::Ask | PasteStep::Nothing, _) => {}
                 }
             }
         }
     }
 
-    /// Asks the selected page whether the person is typing in it; the answer is taken in
-    /// `reap_paste`. A page that cannot be asked (its view went since) is not being typed in.
-    fn ask_the_page_before_pasting(&mut self, params: Value, cx: &mut Context<Browser>) {
-        match self.run("page.editing", json!({}), Call::ui(), cx) {
+    /// Asks the page of the selected tab `asked` whether the person is typing in it; the answer is
+    /// taken in `reap_paste`. A page that cannot be asked is not navigated either (fail closed).
+    fn ask_the_page_before_pasting(
+        &mut self,
+        asked: TabId,
+        params: Value,
+        cx: &mut Context<Browser>,
+    ) {
+        match self.run("page.editing", json!({ "id": asked.0 }), Call::ui(), cx) {
             Ok(Outcome::Pending(reply)) => {
-                self.paste_wait = Some((reply, params));
+                self.paste_wait = Some(PasteWait {
+                    reply,
+                    asked,
+                    params,
+                });
                 self.reap_paste(cx);
             }
             Ok(Outcome::Ready(_)) | Err(_) => {
-                self.ui("field.submit", params, cx);
+                self.show_notice(Notice::info(notice::PASTE_UNASKED), cx);
             }
         }
     }
 
     /// The page's answer to the question Paste and Go asked, if it has come: only a page that says
-    /// it is not being typed in is navigated. An editable page, a slow one, a crashed one and a
-    /// refusal all leave the page as it is and the clipboard unopened.
+    /// it is not being typed in is navigated, and only while the tab that was asked is still the
+    /// selected one (a late answer after a switch to another tab does nothing: that tab was never
+    /// asked). An editable page, a slow one, a crashed one and a refusal leave the page as it is, the
+    /// clipboard unopened and a line in the notice bar.
     fn reap_paste(&mut self, cx: &mut Context<Browser>) {
-        let Some((reply, _)) = &self.paste_wait else {
+        let Some(wait) = &self.paste_wait else {
             return;
         };
-        let Some(answer) = self.host.take_reply(*reply) else {
+        let Some(answer) = self.host.take_reply(wait.reply) else {
             return;
         };
-        let Some((_, params)) = self.paste_wait.take() else {
+        let Some(PasteWait { asked, params, .. }) = self.paste_wait.take() else {
             return;
         };
         if let Err(e) = &answer {
             log(&format!("page.editing: {e}"));
         }
-        if paste_and_go_step(true, page_said(&answer)) == PasteStep::Go {
+        if !answer_still_applies(asked, self.state().strip.selected) {
+            return;
+        }
+        let said = page_said(&answer);
+        if paste_and_go_step(true, said) == PasteStep::Go {
             self.ui("field.submit", params, cx);
+        } else if let Some(line) = paste_refusal(said) {
+            self.show_notice(Notice::info(line), cx);
         }
     }
 
@@ -869,6 +899,32 @@ pub(crate) fn can_pin(state: &BrowserState) -> bool {
     state.strip.selected_tab().is_some()
 }
 
+/// A Paste and Go that waits for the page's answer.
+struct PasteWait {
+    /// The reply of `page.editing`.
+    reply: ReplyId,
+    /// The tab that was asked: the answer is about its page and no other.
+    asked: TabId,
+    /// What `field.submit` will run, the clipboard's text in it (never logged).
+    params: Value,
+}
+
+/// Does the answer of the page of tab `asked` still mean something? Only while that tab is the
+/// selected one: the person may have moved to another tab while the page was thinking, and that tab
+/// (a form, an editor) was never asked.
+pub(crate) fn answer_still_applies(asked: TabId, selected: Option<TabId>) -> bool {
+    selected == Some(asked)
+}
+
+/// The line the notice bar says when Paste and Go did nothing for `said`, so it is never silent.
+pub(crate) fn paste_refusal(said: PageSaid) -> Option<&'static str> {
+    match said {
+        PageSaid::Editable => Some(notice::PASTE_TYPING),
+        PageSaid::Failed => Some(notice::PASTE_UNASKED),
+        PageSaid::NotYet | PageSaid::NotEditable => None,
+    }
+}
+
 /// What Paste and Go does with the clipboard.
 #[derive(Debug, PartialEq)]
 pub(crate) enum PasteGo {
@@ -878,13 +934,17 @@ pub(crate) enum PasteGo {
     Empty,
     /// More text than an address may be (`MAX_URL_BYTES`): it is not even read as one.
     TooLong,
+    /// More than one line: an address is one line, and the lines of a copied paragraph would run
+    /// into one `http(s)` address with blanks in it (the first line's host, a junk path). The field's
+    /// own paste makes them one line of text that the person reads and sends; Paste and Go has no
+    /// such look, so it does nothing and says so.
+    ManyLines,
 }
 
 /// `field.submit`'s params for the clipboard's `text` (`None`: it holds no text). The bound comes
 /// first, on the text as it is (nothing is copied or scanned to find out that it is too long); then
-/// line breaks become spaces, as the address field's own paste makes them, so two lines are a search
-/// and never two addresses glued into one; then it is trimmed. (GPUI hands over the whole clipboard
-/// text, so the read itself cannot be bounded.)
+/// the text is trimmed, and what is left must be one line (`ManyLines` otherwise). (GPUI hands over
+/// the whole clipboard text, so the read itself cannot be bounded.)
 pub(crate) fn paste_and_go_params(text: Option<&str>) -> PasteGo {
     let Some(text) = text else {
         return PasteGo::Empty;
@@ -892,10 +952,12 @@ pub(crate) fn paste_and_go_params(text: Option<&str>) -> PasteGo {
     if text.len() > emblem_primitives::MAX_URL_BYTES {
         return PasteGo::TooLong;
     }
-    let line = text.replace(['\r', '\n'], " ");
-    let line = line.trim();
+    let line = text.trim();
     if line.is_empty() {
         return PasteGo::Empty;
+    }
+    if line.contains(['\r', '\n', '\u{2028}', '\u{2029}', '\u{85}']) {
+        return PasteGo::ManyLines;
     }
     PasteGo::Run(json!({ "text": line }))
 }
@@ -952,6 +1014,11 @@ pub(crate) fn page_said(answer: &Result<Value, EngineError>) -> PageSaid {
 pub(crate) fn has_web_page(tab: Option<&emblem_domain::Tab>) -> bool {
     tab.is_some_and(|t| t.life.has_view() && !t.is_reader())
 }
+
+/// A key context no element of the window has. A binding in it never fires; it exists so that the
+/// menu item "Paste and Go" (`PasteAndGoMenu`) shows the key of the chord (GPUI writes the first
+/// binding of an item's action beside it, matching or not).
+pub(crate) const MENU_ONLY_CONTEXT: &str = "EmblemMenuOnly";
 
 /// The key contexts of Emblem's own text inputs: in each of them ⇧⌘V is a plain paste into the
 /// input (the field's own `EditPaste`, which makes the text one line), bound deeper than the global
@@ -1139,7 +1206,8 @@ actions!(
         FindOpen,
         FindNext,
         FindPrev,
-        PasteAndGo
+        PasteAndGo,
+        PasteAndGoMenu
     ]
 );
 
@@ -1251,6 +1319,19 @@ pub fn install_keys_and_menus(browser: &Entity<Browser>, cx: &mut App) {
             Err(e) => log(&format!("the key context {context}: {e}")),
         }
     }
+    // The menu item "Paste and Go" has an action of its own (it does not ask the page), and shows
+    // ⇧⌘V through a binding in a context no window ever has, so the chord itself stays the guarded
+    // `PasteAndGo` (`MENU_ONLY_CONTEXT`).
+    match KeyBindingContextPredicate::parse(MENU_ONLY_CONTEXT) {
+        Ok(never) => push_binding(
+            &mut bindings,
+            "cmd-shift-v",
+            Box::new(PasteAndGoMenu),
+            Some(Rc::new(never)),
+            cx,
+        ),
+        Err(e) => log(&format!("the menu-only key context: {e}")),
+    }
     cx.bind_keys(bindings);
 
     let runner = browser.clone();
@@ -1269,12 +1350,15 @@ pub fn install_keys_and_menus(browser: &Entity<Browser>, cx: &mut App) {
     cx.on_action(move |_: &FindPrev, cx: &mut App| {
         with_browser(&finder, cx, |b, cx| b.find_step(FindStep::Prev, cx));
     });
+    // The chord yields to a page that is being typed in; the menu item does not (a person who
+    // clicks a menu item is not typing into a page).
     let paster = browser.clone();
     cx.on_action(move |_: &PasteAndGo, cx: &mut App| {
-        let clipboard = cx.read_from_clipboard().and_then(|item| item.text());
-        with_browser(&paster, cx, |b, cx| {
-            b.paste_and_go(clipboard.as_deref(), cx)
-        });
+        paste_and_go_from_clipboard(&paster, true, cx);
+    });
+    let paster = browser.clone();
+    cx.on_action(move |_: &PasteAndGoMenu, cx: &mut App| {
+        paste_and_go_from_clipboard(&paster, false, cx);
     });
     let quitter = browser.clone();
     cx.on_action(move |_: &Quit, cx: &mut App| {
@@ -1293,6 +1377,15 @@ pub fn install_keys_and_menus(browser: &Entity<Browser>, cx: &mut App) {
     if !trampoline::guard(|| emblem_sys_mac::set_help_menu(crate::menu::HELP_MENU)) {
         log("the Help menu could not be named to AppKit");
     }
+}
+
+/// Paste and Go from the person's key press or menu click: the clipboard is read here, and nowhere
+/// else (R7).
+fn paste_and_go_from_clipboard(browser: &Entity<Browser>, ask_page: bool, cx: &mut App) {
+    let clipboard = cx.read_from_clipboard().and_then(|item| item.text());
+    with_browser(browser, cx, |b, cx| {
+        b.paste_and_go(clipboard.as_deref(), ask_page, cx);
+    });
 }
 
 fn push_binding(
@@ -1512,11 +1605,26 @@ mod tests {
             paste_and_go_params(Some("rust lifetimes")),
             PasteGo::Run(json!({ "text": "rust lifetimes" }))
         );
-        // Line breaks become spaces, as the field's own paste makes them: two lines are a search,
-        // never two addresses run together into one.
+        // More than one line is not an address or a search: it would be one `http(s)` address with
+        // blanks in it (the first line's host and a junk path). A single trailing line break is
+        // only trimmed.
+        for lines in [
+            "https://a.example/\r\nhttps://b.example/",
+            "https://a.example/\nsecond",
+            "one\u{2028}two",
+            "one\u{2029}two",
+            "one\u{85}two",
+            "  a\n\n b  ",
+        ] {
+            assert_eq!(
+                paste_and_go_params(Some(lines)),
+                PasteGo::ManyLines,
+                "{lines:?}"
+            );
+        }
         assert_eq!(
-            paste_and_go_params(Some("https://a.example/\r\nhttps://b.example/\n")),
-            PasteGo::Run(json!({ "text": "https://a.example/  https://b.example/" }))
+            paste_and_go_params(Some("https://a.example/\r\n")),
+            PasteGo::Run(json!({ "text": "https://a.example/" }))
         );
         for nothing in [None, Some(""), Some("  \n\t "), Some("\r\n")] {
             assert_eq!(paste_and_go_params(nothing), PasteGo::Empty, "{nothing:?}");
@@ -1545,6 +1653,77 @@ mod tests {
         // No web page (a blank tab, an Emblem page, a reading view): nothing to ask.
         for said in [NotYet, Editable, NotEditable, Failed] {
             assert_eq!(paste_and_go_step(false, said), Go, "{said:?}");
+        }
+    }
+
+    #[test]
+    fn a_late_answer_is_for_the_tab_that_was_asked_and_for_no_other() {
+        use emblem_primitives::TabId;
+        // The page of tab 4 was asked; the person moved to tab 5 while it thought.
+        assert!(answer_still_applies(TabId(4), Some(TabId(4))));
+        assert!(!answer_still_applies(TabId(4), Some(TabId(5))));
+        // Tab 4 closed, or nothing is selected: nothing to navigate.
+        assert!(!answer_still_applies(TabId(4), None));
+    }
+
+    #[test]
+    fn paste_and_go_that_does_nothing_says_why() {
+        use PageSaid::*;
+        assert_eq!(paste_refusal(Editable), Some(notice::PASTE_TYPING));
+        assert_eq!(paste_refusal(Failed), Some(notice::PASTE_UNASKED));
+        assert_eq!(paste_refusal(NotEditable), None);
+        assert_eq!(paste_refusal(NotYet), None);
+        for line in [
+            notice::PASTE_TYPING,
+            notice::PASTE_UNASKED,
+            notice::PASTE_MANY_LINES,
+        ] {
+            assert!(
+                line.starts_with("Paste and Go") || line.starts_with("The clipboard"),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_menu_item_shows_the_chord_but_never_fires_on_it() {
+        // GPUI writes the first binding of an item's action beside it, matching its context or not;
+        // the binding of `PasteAndGoMenu` is in a context no window has, so the chord itself is the
+        // guarded `PasteAndGo` in every real stack and the menu item still shows ⇧⌘V.
+        use gpui::{KeyBinding, KeyContext, Keymap, Keystroke};
+        let keymap = Keymap::new(vec![
+            KeyBinding::new("cmd-shift-v", PasteAndGo, None),
+            KeyBinding::new("cmd-shift-v", PasteAndGoMenu, Some(MENU_ONLY_CONTEXT)),
+        ]);
+        let shown = keymap
+            .bindings_for_action(&PasteAndGoMenu)
+            .next()
+            .map(|b| b.keystrokes().to_vec())
+            .unwrap_or_default();
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].key(), "v");
+        assert!(shown[0].modifiers().platform && shown[0].modifiers().shift);
+        let key = [Keystroke::parse("cmd-shift-v").unwrap()];
+        for stack in [
+            vec![],
+            vec!["Workspace"],
+            vec!["EmblemField"],
+            vec!["EmblemInput"],
+            vec!["EmblemFind", "EmblemInput"],
+        ] {
+            let contexts: Vec<KeyContext> = stack
+                .iter()
+                .map(|c| KeyContext::parse(c).unwrap())
+                .collect();
+            let (found, _) = keymap.bindings_for_input(&key, &contexts);
+            assert_eq!(
+                found
+                    .first()
+                    .map(|b| b.action().name().to_owned())
+                    .as_deref(),
+                Some("emblem::PasteAndGo"),
+                "{stack:?}"
+            );
         }
     }
 

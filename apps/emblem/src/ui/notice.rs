@@ -117,6 +117,17 @@ pub const NO_WEB_PAGE: &str = "This tab has no web page to copy.";
 /// What is said when Paste and Go finds no text on the clipboard.
 pub const PASTE_EMPTY: &str = "The clipboard has no address or search to open.";
 
+/// What is said when the clipboard holds more than one line.
+pub const PASTE_MANY_LINES: &str =
+    "The clipboard has more than one line. Paste and Go opens one address or one search.";
+
+/// What is said when Paste and Go leaves the page alone because a text field of it has the keyboard.
+pub const PASTE_TYPING: &str =
+    "Paste and Go did nothing: a text field on the page has the keyboard.";
+
+/// What is said when Paste and Go could not ask the page whether a text field has the keyboard.
+pub const PASTE_UNASKED: &str = "Paste and Go did nothing: the page could not be asked.";
+
 /// What is said when the clipboard's text is longer than any address.
 pub const PASTE_TOO_LONG: &str = "The clipboard's text is too long to open.";
 
