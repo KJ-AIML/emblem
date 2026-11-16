@@ -174,8 +174,22 @@ const EDITING_PAGE: &str = "<!doctype html><html><body>\
 <div id='rich' contenteditable='true' tabindex='0'>x</div><div id='plain' tabindex='0'>x</div>\
 <button id='button'>b</button><a id='link' href='#top'>l</a><div id='host'></div>\
 <iframe id='frame' src='about:blank'></iframe>\
+<closed-host id='closedhost'></closed-host>\
+<button id='openclosed' onclick=\"window.__closed.focus()\">c</button><div id='n0'></div>\
 <script>var r = document.getElementById('host').attachShadow({mode: 'open'});\
-r.innerHTML = \"<input id='inner' type='text'>\";</script></body></html>";
+r.innerHTML = \"<input id='inner' type='text'>\";\
+var cr = document.getElementById('closedhost').attachShadow({mode: 'closed'});\
+window.__closed = document.createElement('input'); cr.appendChild(window.__closed);\
+var h = document.getElementById('n0');\
+for (var i = 1; i <= 9; i++) {\
+  var sr = h.attachShadow({mode: 'open'});\
+  var next = document.createElement(i < 9 ? 'div' : 'input'); sr.appendChild(next); h = next;\
+}\
+</script></body></html>";
+
+/// A page that is one big editor: the body itself is content-editable.
+const EDITING_BODY_PAGE: &str =
+    "<!doctype html><html><body contenteditable='true'>notes</body></html>";
 
 fn serve() -> std::io::Result<u16> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
@@ -225,6 +239,9 @@ fn answer(mut stream: TcpStream) {
     let path = first.split(' ').nth(1).unwrap_or("/").to_owned();
     if path.starts_with("/curtain") {
         return reply_curtain(&mut stream, &path);
+    }
+    if path.starts_with("/editing-body") {
+        return reply(&mut stream, EDITING_BODY_PAGE);
     }
     if path.starts_with("/editing") {
         return reply(&mut stream, EDITING_PAGE);
@@ -1300,6 +1317,21 @@ fn page_editing_tells_a_field_from_a_page(mtm: MainThreadMarker, port: u16, r: &
     h.open(T1, "/editing", false);
     let script = emblem_engine::cmds::page_editing_script();
     let ask = |h: &mut H| h.eval(T1, script);
+    // The harness window is never key, so the page does not have the keyboard: whatever element is
+    // focused in it, the person is not typing there (`document.hasFocus()` is false).
+    let _ = h.eval(T1, "document.getElementById('text').focus()");
+    let unfocused = ask(&mut h);
+    r.check(
+        "a page that does not have the keyboard: no, even with a field focused in it",
+        unfocused.as_deref() == Ok("no"),
+        format!("{unfocused:?}"),
+    );
+    // From here the page is told it has the keyboard (the window is never key in this harness).
+    let _ = h.eval(T1, "document.hasFocus = function () { return true; }");
+    let _ = h.eval(
+        T1,
+        "document.activeElement && document.activeElement.blur()",
+    );
     let nothing = ask(&mut h);
     r.check(
         "nothing focused: no",
@@ -1317,6 +1349,14 @@ fn page_editing_tells_a_field_from_a_page(mtm: MainThreadMarker, port: u16, r: &
             "editable",
         ),
         ("document.getElementById('frame').focus()", "editable"),
+        // A field in a closed shadow root cannot be looked into: its custom element host is
+        // assumed to hold one (fail closed).
+        ("document.getElementById('openclosed').click()", "editable"),
+        // Nine open shadow roots deep: past what is looked into, so fail closed too.
+        (
+            "(function () { var e = document.getElementById('n0'); for (var i = 0; i < 9; i++) { e = e.shadowRoot.firstElementChild; } e.focus(); })()",
+            "editable",
+        ),
         ("document.getElementById('box').focus()", "no"),
         ("document.getElementById('send').focus()", "no"),
         ("document.getElementById('button').focus()", "no"),
@@ -1331,6 +1371,27 @@ fn page_editing_tells_a_field_from_a_page(mtm: MainThreadMarker, port: u16, r: &
             format!("{got:?}"),
         );
     }
+    // A page in design mode is one big editor too (the body has the focus).
+    let _ = h.eval(
+        T1,
+        "document.activeElement.blur(); document.designMode = 'on'",
+    );
+    let design = ask(&mut h);
+    r.check(
+        "designMode on: editable",
+        design.as_deref() == Ok("editable"),
+        format!("{design:?}"),
+    );
+    let _ = h.eval(T1, "document.designMode = 'off'");
+    // A content-editable body is an editor from the start.
+    h.open(T1, "/editing-body", false);
+    let _ = h.eval(T1, "document.hasFocus = function () { return true; }");
+    let body = ask(&mut h);
+    r.check(
+        "a content-editable body: editable",
+        body.as_deref() == Ok("editable"),
+        format!("{body:?}"),
+    );
 }
 
 /// The layout width of `tab`'s page in CSS pixels (`window.innerWidth`), which page zoom divides by

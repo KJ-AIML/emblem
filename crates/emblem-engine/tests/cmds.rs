@@ -9216,7 +9216,9 @@ fn page_editing_asks_the_page_and_answers_what_it_says() -> Res<()> {
     assert_eq!((*tab, *asked), (a, reply));
     assert!(*max_units <= 16, "{max_units}");
     for must in [
+        "document.hasFocus()",
         "document.activeElement",
+        "designMode",
         "isContentEditable",
         "textarea",
         "shadowRoot",
@@ -9265,7 +9267,11 @@ fn page_editing_asks_the_page_and_answers_what_it_says() -> Res<()> {
 #[test]
 fn page_editing_is_for_the_window_and_for_a_tab_with_a_web_page() -> Res<()> {
     let mut w = World::new()?;
+    // A blank tab has a web view (⌘T makes it at once), so it can be asked: an `about:blank` page
+    // that says "no". An Emblem page and a tab with no view cannot.
     let blank = w.open(json!({}))?;
+    let reply = w.pending("page.editing", json!({}), Call::ui())?;
+    assert!(w.answers(reply).is_empty());
     assert_eq!(
         code(w.ui("page.editing", json!({ "id": 99 })))?,
         ErrorCode::NotFound
@@ -9279,13 +9285,14 @@ fn page_editing_is_for_the_window_and_for_a_tab_with_a_web_page() -> Res<()> {
         code(w.ui("page.editing", json!({})))?,
         ErrorCode::Unavailable
     );
-    // Nothing was asked of any page.
-    assert!(
-        !w.web
-            .applied
-            .iter()
-            .any(|e| matches!(e, Effect::Eval { .. }))
-    );
+    // Only the blank tab's page was asked, and nothing for the Emblem page.
+    let asked = w
+        .web
+        .applied
+        .iter()
+        .filter(|e| matches!(e, Effect::Eval { .. }))
+        .count();
+    assert_eq!(asked, 1);
     assert!(w.tab(blank).is_ok());
     Ok(())
 }

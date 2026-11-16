@@ -165,17 +165,26 @@ impl Command for PageText {
 /// waits 10 s). A page that is slower than this is not asked again: the window does nothing.
 pub const EDITING_TIMEOUT_MS: u64 = 2_000;
 
-/// What `page.editing` runs in the page's isolated world: `'editable'` when the element that has
-/// the focus is one the person types in (a text field, a text area, a content-editable element, an
-/// open shadow root's focused one), or a frame, whose inside a page cannot be looked into (it may be
-/// an editor: Google Docs types in one), and `'no'` for anything else, a button, a link, a check
-/// box, the body.
+/// What `page.editing` runs in the page's isolated world: `'editable'` when the person may be typing
+/// in the page, `'no'` when they are not. A page that does not have the keyboard (the person clicked
+/// the sidebar or the address field: `document.hasFocus()` is false) has no active editable, however
+/// stale its `activeElement` is. Otherwise the element that has the focus decides: a text field, a
+/// text area, a content-editable element (the body of a content-editable page, or one in
+/// `designMode`, included) or an open shadow root's focused one is editable; so is whatever a page
+/// cannot be looked into for, which fails closed: a frame (Google Docs types in one), a custom
+/// element (it may hold a field in a closed shadow root) and shadow roots nested deeper than eight.
+/// A button, a link, a check box and the like, and a body that is not editable, are `'no'`.
 const EDITING_SCRIPT: &str = "(function () {\
+ if (!document.hasFocus()) { return 'no'; }\
  var e = document.activeElement, depth = 0;\
  while (e && e.shadowRoot && e.shadowRoot.activeElement && depth < 8) { e = e.shadowRoot.activeElement; depth++; }\
- if (!e || e === document.body || e === document.documentElement) { return 'no'; }\
+ if (!e) { return 'no'; }\
+ if (e.shadowRoot && e.shadowRoot.activeElement) { return 'editable'; }\
+ if (e === document.body || e === document.documentElement) {\
+  return (document.designMode === 'on' || e.isContentEditable) ? 'editable' : 'no';\
+ }\
  var tag = (e.tagName || '').toLowerCase();\
- if (tag === 'iframe' || tag === 'frame' || tag === 'textarea') { return 'editable'; }\
+ if (tag.indexOf('-') > 0 || tag === 'iframe' || tag === 'frame' || tag === 'textarea') { return 'editable'; }\
  if (tag === 'input') {\
   var t = (e.type || 'text').toLowerCase();\
   var not = ['button', 'checkbox', 'radio', 'submit', 'reset', 'image', 'file', 'range', 'color', 'hidden'];\
