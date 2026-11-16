@@ -18,11 +18,13 @@
 use emblem_domain::ExternalUrl;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2::{MainThreadMarker, sel};
+use objc2::{AnyThread, MainThreadMarker, sel};
 use objc2_app_kit::{
     NSAboutPanelOptionApplicationName, NSAboutPanelOptionApplicationVersion,
     NSAboutPanelOptionCredits, NSAboutPanelOptionKey, NSApplication,
-    NSApplicationActivationOptions, NSRunningApplication, NSWorkspace,
+    NSApplicationActivationOptions, NSColor, NSFont, NSFontAttributeName,
+    NSForegroundColorAttributeName, NSMutableParagraphStyle, NSParagraphStyleAttributeName,
+    NSRunningApplication, NSTextAlignment, NSWorkspace,
 };
 use objc2_foundation::{
     NSAttributedString, NSBundle, NSDictionary, NSFileManager, NSString, NSURL,
@@ -157,6 +159,44 @@ fn about_keys() -> [&'static NSAboutPanelOptionKey; 3] {
     }
 }
 
+/// The point size of the credits: small, as the licence text of any About panel is.
+const CREDITS_POINTS: f64 = 10.0;
+
+/// `text` as the About panel's credits: centred, small and in the label colour (so it reads in the
+/// light and the dark appearance alike; an attributed string with no colour is drawn in black).
+fn styled_credits(text: &str) -> Retained<NSAttributedString> {
+    let centred = NSMutableParagraphStyle::new();
+    centred.setAlignment(NSTextAlignment::Center);
+    let font = NSFont::systemFontOfSize(CREDITS_POINTS);
+    let colour = NSColor::labelColor();
+    // SAFETY: the keys are AppKit's own constant strings (`extern` statics, valid and immutable for
+    // the process).
+    let (font_key, colour_key, style_key) = unsafe {
+        (
+            NSFontAttributeName,
+            NSForegroundColorAttributeName,
+            NSParagraphStyleAttributeName,
+        )
+    };
+    let keys = [font_key, colour_key, style_key];
+    let values: [Retained<AnyObject>; 3] = [
+        Retained::into_super(Retained::into_super(font)),
+        Retained::into_super(Retained::into_super(colour)),
+        Retained::into_super(Retained::into_super(Retained::into_super(centred))),
+    ];
+    let attributes = NSDictionary::from_retained_objects(&keys, &values);
+    let string = NSString::from_str(text);
+    // SAFETY: `attributes` maps attribute names (`NSString`) to the values AppKit documents for
+    // them: an `NSFont`, an `NSColor` and an `NSParagraphStyle`.
+    unsafe {
+        NSAttributedString::initWithString_attributes(
+            NSAttributedString::alloc(),
+            &string,
+            Some(&attributes),
+        )
+    }
+}
+
 /// The options of `orderFrontStandardAboutPanelWithOptions:`: the name, the credits (an attributed
 /// string, as AppKit wants) and, with `with_version`, the version. Made from plain values: it needs
 /// no AppKit session, so a test reads it on any thread.
@@ -166,7 +206,7 @@ fn about_options(
 ) -> Retained<NSDictionary<NSAboutPanelOptionKey, AnyObject>> {
     let [name_key, credits_key, version_key] = about_keys();
     let name = NSString::from_str(info.name);
-    let credits = NSAttributedString::from_nsstring(&NSString::from_str(info.credits));
+    let credits = styled_credits(info.credits);
     let mut keys = vec![name_key, credits_key];
     let mut values: Vec<Retained<AnyObject>> = vec![
         Retained::into_super(Retained::into_super(name)),
@@ -315,6 +355,43 @@ mod tests {
         assert_eq!(without.count(), 2);
         assert!(without.objectForKey(version).is_none());
         assert!(without.objectForKey(name).is_some());
+    }
+
+    #[test]
+    fn the_credits_are_centred_small_text_in_the_label_colour() {
+        let credits = styled_credits("MIT License\n\nCopyright (c) 2026 Office Commun");
+        assert_eq!(
+            credits.string().to_string(),
+            "MIT License\n\nCopyright (c) 2026 Office Commun"
+        );
+        // SAFETY: AppKit's constant strings (see `styled_credits`); `attribute:atIndex:
+        // effectiveRange:` takes a null range pointer.
+        let (style, font, colour) = unsafe {
+            (
+                credits.attribute_atIndex_effectiveRange(
+                    NSParagraphStyleAttributeName,
+                    0,
+                    std::ptr::null_mut(),
+                ),
+                credits.attribute_atIndex_effectiveRange(
+                    NSFontAttributeName,
+                    0,
+                    std::ptr::null_mut(),
+                ),
+                credits.attribute_atIndex_effectiveRange(
+                    NSForegroundColorAttributeName,
+                    0,
+                    std::ptr::null_mut(),
+                ),
+            )
+        };
+        let style = style
+            .and_then(|v| v.downcast::<objc2_app_kit::NSParagraphStyle>().ok())
+            .unwrap();
+        assert_eq!(style.alignment(), NSTextAlignment::Center);
+        let font = font.and_then(|v| v.downcast::<NSFont>().ok()).unwrap();
+        assert!((font.pointSize() - CREDITS_POINTS).abs() < f64::EPSILON);
+        assert!(colour.is_some_and(|v| v.downcast::<NSColor>().is_ok()));
     }
 
     #[test]

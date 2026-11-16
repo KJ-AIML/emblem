@@ -54,13 +54,11 @@ pub const WINDOW_MENU: &str = "Window";
 /// The name of the menu that becomes `NSApp.helpMenu` (`emblem_sys_mac::set_help_menu`).
 pub const HELP_MENU: &str = "Help";
 
-/// The text under the name in the About panel. Emblem ports ideas and algorithms of the Search
-/// browser, which is MIT licensed: its copyright line stays where the person can read it, and the
-/// full notice is `THIRD_PARTY_NOTICES.md`.
-pub const ABOUT_CREDITS: &str = "A light, fast browser for the Mac.\n\n\
-    Emblem studies the Search browser and ports some of its ideas and algorithms to Rust. \
-    Search is released under the MIT licence: Copyright (c) 2026 Office Commun. \
-    The full licence notice is in THIRD_PARTY_NOTICES.md.";
+/// The text under the name in the About panel (`about_credits.txt`): what Emblem is, what it owes
+/// the Search browser, and Search's MIT notice itself (the copyright line and the whole permission
+/// notice), so it travels in the app: the bundle does not ship `THIRD_PARTY_NOTICES.md`. A test
+/// compares it, word for word, with that file's "Search" section.
+pub const ABOUT_CREDITS: &str = include_str!("about_credits.txt");
 
 /// What the About panel is given.
 pub fn about_info() -> AboutInfo<'static> {
@@ -517,19 +515,54 @@ mod tests {
         }
     }
 
+    /// A text with its runs of white space made one space, so a hard-wrapped notice and the same
+    /// words in paragraphs compare equal.
+    fn words(text: &str) -> String {
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    /// The MIT notice of Search as `THIRD_PARTY_NOTICES.md` keeps it: the indented block of its
+    /// "Search" section, from "MIT License" to the end of the warranty paragraph.
+    fn search_notice() -> String {
+        let notices = include_str!("../../../THIRD_PARTY_NOTICES.md");
+        let section = notices
+            .split("## Search")
+            .nth(1)
+            .and_then(|rest| rest.split("## Dependencies").next())
+            .unwrap();
+        let block: Vec<&str> = section
+            .lines()
+            .filter_map(|l| l.strip_prefix("    "))
+            .collect();
+        words(&block.join("\n"))
+    }
+
     #[test]
-    fn the_about_panel_says_what_emblem_owes_search() {
+    fn the_about_panel_carries_search_s_mit_notice_itself() {
         let info = about_info();
         assert_eq!(info.name, "Emblem");
         assert_eq!(info.unbundled_version, env!("CARGO_PKG_VERSION"));
-        for must in [
-            "Search",
-            "MIT",
-            "Copyright (c) 2026 Office Commun",
-            "THIRD_PARTY_NOTICES.md",
-        ] {
-            assert!(info.credits.contains(must), "credits lack {must}");
-        }
+        let credits = words(info.credits);
+        // The notice that travels with the app: the copyright line and the permission sentence,
+        // and all of it, word for word as the notices file has it.
+        assert!(credits.contains("Copyright (c) 2026 Office Commun"));
+        assert!(credits.contains(
+            "Permission is hereby granted, free of charge, to any person obtaining a copy"
+        ));
+        assert!(credits.contains(
+            "The above copyright notice and this permission notice shall be included in all \
+             copies or substantial portions of the Software."
+        ));
+        let notice = search_notice();
+        assert!(notice.starts_with("MIT License Copyright (c) 2026 Office Commun"));
+        assert!(notice.ends_with("OTHER DEALINGS IN THE SOFTWARE."));
+        assert!(
+            credits.contains(&notice),
+            "the credits drifted from the notices file"
+        );
+        // It does not point at a file the bundle lacks, and it uses Search's name only as credit.
+        assert!(!credits.contains("THIRD_PARTY_NOTICES"));
+        assert!(credits.contains("Emblem studies"));
     }
 
     #[test]
