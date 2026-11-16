@@ -22,13 +22,11 @@
 
 use emblem_blueprint::{Keymap, SystemAction};
 use emblem_sys_mac::{AboutInfo, trampoline};
-use gpui::{
-    App, Menu, MenuItem, OsAction, SystemMenuType, WindowHandle, actions,
-};
+use gpui::{App, Menu, MenuItem, OsAction, SystemMenuType, WindowHandle, actions};
 
 use crate::app::{
     Browser, CURTAIN_PICK, EditCopy, EditCut, EditPaste, EditRedo, EditSelectAll, EditUndo,
-    FindNext, FindOpen, FindPrev, PIP_TOGGLE, READER_TOGGLE, Quit, RunCommand, UPDATE_CHECK_NOW,
+    FindNext, FindOpen, FindPrev, PIP_TOGGLE, Quit, READER_TOGGLE, RunCommand, UPDATE_CHECK_NOW,
     with_browser,
 };
 use crate::ui::window::WindowView;
@@ -420,7 +418,10 @@ mod tests {
     #[test]
     fn the_tabs_menu_pins_and_unpins_the_selected_tab() {
         let tabs = menu_named("Tabs");
-        assert_eq!(lines(&tabs).last().map(String::as_str), Some("Pin or Unpin Tab"));
+        assert_eq!(
+            lines(&tabs).last().map(String::as_str),
+            Some("Pin or Unpin Tab")
+        );
         let found: Vec<_> = action_items()
             .into_iter()
             .filter(|(_, _, a)| a.partial_eq(&TogglePin))
@@ -460,7 +461,10 @@ mod tests {
     #[test]
     fn no_chord_is_bound_twice_across_the_menus() {
         let bindings = global_bindings(&Keymap::default());
-        let mut chords: Vec<&str> = bindings.iter().map(|(accelerator, _)| *accelerator).collect();
+        let mut chords: Vec<&str> = bindings
+            .iter()
+            .map(|(accelerator, _)| *accelerator)
+            .collect();
         let all = chords.len();
         chords.sort_unstable();
         chords.dedup();
@@ -546,8 +550,14 @@ mod tests {
     /// The window's commands that no menu item runs, and where the person has them instead. A new
     /// command on the window's surface is either a menu item or one more line here.
     const NOT_IN_THE_MENUS: &[(&str, &str)] = &[
-        ("bookmark.export", "the Bookmarks page (it runs the file panel)"),
-        ("bookmark.import", "the Bookmarks page (it runs the file panel)"),
+        (
+            "bookmark.export",
+            "the Bookmarks page (it runs the file panel)",
+        ),
+        (
+            "bookmark.import",
+            "the Bookmarks page (it runs the file panel)",
+        ),
         ("bookmark.move", "dragging on the Bookmarks page"),
         ("bookmark.newFolder", "the Bookmarks page"),
         ("bookmark.remove", "the Bookmarks page"),
@@ -562,7 +572,10 @@ mod tests {
         ("download.reveal", "the Downloads page"),
         ("field.submit", "Enter in the address field"),
         ("field.suggest", "typing in the address field"),
-        ("history.clear", "the History page's Clear\u{2026} (a menu item needs a sheet to ask first)"),
+        (
+            "history.clear",
+            "the History page's Clear\u{2026} (a menu item needs a sheet to ask first)",
+        ),
         ("history.remove", "the History page"),
         ("history.search", "the History page's search field"),
         ("popup.allowSite", "the blocked-popups banner"),
@@ -572,7 +585,10 @@ mod tests {
         ("tab.move", "dragging a tab"),
         ("tab.navigate", "the address field"),
         ("tab.select", "clicking a tab"),
-        ("update.install", "the Settings page, by design: never a key press mid-session"),
+        (
+            "update.install",
+            "the Settings page, by design: never a key press mid-session",
+        ),
         ("window.setSidebarWidth", "dragging the sidebar's edge"),
     ];
 

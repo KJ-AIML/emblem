@@ -975,13 +975,13 @@ pub fn keymap_commands(keymap: &Keymap) -> Vec<(&'static str, RunCommand)> {
 /// and the Mac's standard keys, as `(accelerator, action)`. The menu bar's shortcuts come from
 /// these bindings, and the tests read the same list.
 pub fn global_bindings(keymap: &Keymap) -> Vec<(&'static str, Box<dyn gpui::Action>)> {
-    let commands = keymap_commands(keymap)
-        .into_iter()
-        .map(|(accelerator, command)| (accelerator, Box::new(command) as Box<dyn gpui::Action>));
-    commands
-        .chain(window_actions(keymap))
-        .chain(crate::menu::system_actions(keymap))
-        .collect()
+    let mut all: Vec<(&'static str, Box<dyn gpui::Action>)> = Vec::new();
+    for (accelerator, command) in keymap_commands(keymap) {
+        all.push((accelerator, Box::new(command)));
+    }
+    all.extend(window_actions(keymap));
+    all.extend(crate::menu::system_actions(keymap));
+    all
 }
 
 /// The key context of the address field: plain keys (Enter, Escape, arrows) are bound only in

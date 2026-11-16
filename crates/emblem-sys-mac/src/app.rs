@@ -21,8 +21,8 @@ use objc2::runtime::AnyObject;
 use objc2::{MainThreadMarker, sel};
 use objc2_app_kit::{
     NSAboutPanelOptionApplicationName, NSAboutPanelOptionApplicationVersion,
-    NSAboutPanelOptionCredits, NSAboutPanelOptionKey, NSApplication, NSApplicationActivationOptions,
-    NSRunningApplication, NSWorkspace,
+    NSAboutPanelOptionCredits, NSAboutPanelOptionKey, NSApplication,
+    NSApplicationActivationOptions, NSRunningApplication, NSWorkspace,
 };
 use objc2_foundation::{
     NSAttributedString, NSBundle, NSDictionary, NSFileManager, NSString, NSURL,
