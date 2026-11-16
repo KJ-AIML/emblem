@@ -1,4 +1,5 @@
-//! `Browser`: the engine as a GPUI entity, and the menus and keys that run its commands.
+//! `Browser`: the engine as a GPUI entity, and the keys that run its commands (the menu bar is
+//! `menu`).
 //!
 //! Every action is `Engine::execute` (`Browser::run`). After each call the browser:
 //! - logs what the ports refused (`Engine::last_effect_errors`);
@@ -804,6 +805,14 @@ pub(crate) fn pin_toggle_params(tab: &emblem_domain::Tab) -> Value {
     json!({ "id": tab.id.0, "pinned": !tab.pinned })
 }
 
+/// Can "Pin or Unpin Tab" do anything now? It needs a selected tab (any tab can be pinned: an
+/// Emblem page, a private tab, a reading view). The window listens for the action only while this
+/// is true (`WindowView::render`), and GPUI greys a menu item whose action nobody listens for
+/// (`is_action_available`), so the item is enabled exactly then.
+pub(crate) fn can_pin(state: &BrowserState) -> bool {
+    state.strip.selected_tab().is_some()
+}
+
 /// What Paste and Go does with the clipboard.
 #[derive(Debug, PartialEq)]
 pub(crate) enum PasteGo {
@@ -1131,7 +1140,7 @@ pub fn install_keys_and_menus(browser: &Entity<Browser>, cx: &mut App) {
     crate::menu::install_handlers(browser, cx);
     cx.set_menus(crate::menu::menus());
     // After the bar is set: AppKit puts its search field in the Help menu.
-    if !emblem_sys_mac::set_help_menu(crate::menu::HELP_MENU) {
+    if !trampoline::guard(|| emblem_sys_mac::set_help_menu(crate::menu::HELP_MENU)) {
         log("the Help menu could not be named to AppKit");
     }
 }
@@ -1362,6 +1371,20 @@ mod tests {
         let registry = Registry::build(cmds::all()).unwrap();
         let spec = registry.get("field.submit").unwrap();
         assert!(spec.check_params(&json!({ "text": "example.com" })).is_ok());
+    }
+
+    #[test]
+    fn pin_or_unpin_needs_a_selected_tab() {
+        let mut state = BrowserState::default();
+        assert!(!can_pin(&state));
+        state.strip.tabs.push(emblem_domain::Tab::new(
+            emblem_primitives::TabId(1),
+            emblem_primitives::Millis(0),
+        ));
+        // A tab that is not selected is not the one Pin or Unpin acts on.
+        assert!(!can_pin(&state));
+        state.strip.selected = Some(emblem_primitives::TabId(1));
+        assert!(can_pin(&state));
     }
 
     #[test]

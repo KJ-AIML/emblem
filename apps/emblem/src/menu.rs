@@ -27,7 +27,7 @@ use gpui::{App, Menu, MenuItem, OsAction, SystemMenuType, WindowHandle, actions}
 use crate::app::{
     Browser, CURTAIN_PICK, EditCopy, EditCut, EditPaste, EditRedo, EditSelectAll, EditUndo,
     FindNext, FindOpen, FindPrev, PIP_TOGGLE, PasteAndGo, Quit, READER_TOGGLE, RunCommand,
-    UPDATE_CHECK_NOW, with_browser,
+    UPDATE_CHECK_NOW,
 };
 use crate::ui::window::WindowView;
 
@@ -127,10 +127,8 @@ pub fn install_handlers(browser: &gpui::Entity<Browser>, cx: &mut App) {
     cx.on_action(move |_: &CloseWindow, cx: &mut App| {
         trampoline::guard(|| Browser::quit(&closer, cx));
     });
-    let pinner = browser.clone();
-    cx.on_action(move |_: &TogglePin, cx: &mut App| {
-        with_browser(&pinner, cx, |b, cx| b.toggle_pin(cx));
-    });
+    // `TogglePin` is the window's (`WindowView::render` listens for it while a tab is selected), so
+    // GPUI greys the menu item when none is.
 }
 
 /// Runs `f` on the browser's window (the suggestions and the sidebar's peek are windows too, and
@@ -535,6 +533,59 @@ mod tests {
         assert_eq!(keys("reset"), ["cmd-0"]);
         assert_eq!(keys("out"), ["cmd--"]);
         assert_eq!(keys("in"), ["cmd-+", "cmd-="]);
+    }
+
+    /// The four edit items are `OsAction`s: a focused field handles them itself, and with a page
+    /// focused AppKit sends `cut:`, `copy:`, `paste:` and `selectAll:` down the responder chain, so
+    /// no `on_action` of the app's is for them.
+    const HANDLED_BY_THE_OS: [&str; 4] = [
+        "emblem::EditCut",
+        "emblem::EditCopy",
+        "emblem::EditPaste",
+        "emblem::EditSelectAll",
+    ];
+
+    #[test]
+    fn every_menu_action_has_a_handler_or_gpui_would_grey_it() {
+        // GPUI enables a menu item only when some listener takes its action
+        // (`App::is_action_available`), so a handler deleted from the source leaves a dead,
+        // greyed item that no table test sees. The sources that register listeners are read for
+        // each action's `&Action,` closure parameter (a command is `RunCommand`'s, one handler).
+        let sources = [
+            include_str!("app.rs"),
+            include_str!("menu.rs"),
+            include_str!("ui/window.rs"),
+        ];
+        let mut names: Vec<String> = action_items()
+            .into_iter()
+            .map(|(_, _, a)| a.name().to_owned())
+            .collect();
+        names.sort();
+        names.dedup();
+        assert!(names.len() > 15, "{names:?}");
+        for name in names {
+            if HANDLED_BY_THE_OS.contains(&name.as_str()) {
+                continue;
+            }
+            let short = name.rsplit("::").next().unwrap();
+            let needle = format!("{short},");
+            let listeners: usize = sources
+                .iter()
+                .map(|source| {
+                    source
+                        .lines()
+                        .filter(|line| {
+                            (line.contains(&format!("&{needle}"))
+                                || line.contains(&format!("::{needle}")))
+                                && !line.trim_start().starts_with("//")
+                        })
+                        .count()
+                })
+                .sum();
+            // Counted over the real listeners: this test's own needle is a format string, so it is
+            // not counted as one.
+            assert!(listeners >= 1, "no listener takes {name}");
+        }
     }
 
     #[test]

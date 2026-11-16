@@ -1474,11 +1474,21 @@ impl Render for WindowView {
             ),
         );
 
+        // "Pin or Unpin Tab" is answered here and only while a tab is selected: GPUI enables a menu
+        // item exactly when somebody listens for its action.
+        let can_pin = crate::app::can_pin(self.browser.read(cx).state());
         let root = div()
             .size_full()
             .flex()
             .bg(if left { theme.frame } else { theme.chrome })
-            .text_color(theme.ink);
+            .text_color(theme.ink)
+            .when(can_pin, |d| {
+                d.on_action(cx.listener(|this, _: &crate::menu::TogglePin, _, cx| {
+                    trampoline::guard(|| {
+                        with_browser(&this.browser, cx, |b, cx| b.toggle_pin(cx));
+                    });
+                }))
+            });
         if left {
             // The card: the page slot inside one point of padding for the edge ring, with the
             // frame around it as the plan leaves it (none on the sidebar side, none at all in full
