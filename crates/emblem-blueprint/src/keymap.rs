@@ -55,16 +55,71 @@ pub struct WindowKey {
     pub accel: &'static str,
 }
 
+/// What a standard Mac key does. Not a command either: these are the keys every Mac app has
+/// (the edit keys, Hide, Hide Others, Minimize, Close Window, Quit), which AppKit, the page or the
+/// window answer, so the engine never sees them. They are in the keymap so that it is the one table
+/// of every accelerator the app has: the menu bar shows these keys and the tests check that none
+/// is bound twice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SystemAction {
+    Undo,
+    Redo,
+    Cut,
+    Copy,
+    Paste,
+    SelectAll,
+    /// Hide Emblem (⌘H): every window of the app goes away, the app keeps running.
+    Hide,
+    /// Hide Others (⌥⌘H): every other app goes away.
+    HideOthers,
+    /// Minimize the window (⌘M).
+    Minimize,
+    /// Close Window (⇧⌘W): what the red button does (with one window, that quits).
+    CloseWindow,
+    Quit,
+}
+
+/// A shortcut for a `SystemAction`; `accel` is written as in `KeyBinding`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SystemKey {
+    pub action: SystemAction,
+    pub accel: &'static str,
+}
+
 /// The default bindings (`Keymap::default()`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Keymap {
     bindings: Vec<KeyBinding>,
     window_keys: Vec<WindowKey>,
+    system_keys: Vec<SystemKey>,
+}
+
+/// A `SystemKey`.
+const fn system(action: SystemAction, accel: &'static str) -> SystemKey {
+    SystemKey { action, accel }
 }
 
 impl Default for Keymap {
     fn default() -> Self {
         Keymap {
+            system_keys: vec![
+                // The edit keys: in a field they edit the field; with a page focused the menu item
+                // sends them to the page.
+                system(SystemAction::Undo, "cmd-z"),
+                system(SystemAction::Redo, "cmd-shift-z"),
+                system(SystemAction::Cut, "cmd-x"),
+                system(SystemAction::Copy, "cmd-c"),
+                system(SystemAction::Paste, "cmd-v"),
+                system(SystemAction::SelectAll, "cmd-a"),
+                // The app menu's: macOS's own chords, which Emblem's keys (⇧⌘H is the Curtain's)
+                // keep clear of.
+                system(SystemAction::Hide, "cmd-h"),
+                system(SystemAction::HideOthers, "cmd-alt-h"),
+                system(SystemAction::Quit, "cmd-q"),
+                // The window's: ⌘W closes a tab, so the window is ⇧⌘W (Search's key too).
+                system(SystemAction::Minimize, "cmd-m"),
+                system(SystemAction::CloseWindow, "cmd-shift-w"),
+            ],
             window_keys: vec![
                 // Find on page: ⌘F opens the bar, ⌘G and ⇧⌘G go on (Esc and Enter are the bar's own).
                 WindowKey {
@@ -137,6 +192,22 @@ impl Keymap {
     /// The window's own shortcuts (`WindowAction`), which are not commands.
     pub fn window_keys(&self) -> &[WindowKey] {
         &self.window_keys
+    }
+
+    /// The standard Mac keys (`SystemAction`), which are not commands.
+    pub fn system_keys(&self) -> &[SystemKey] {
+        &self.system_keys
+    }
+
+    /// Every accelerator of the app's keymap: the commands', the window's and the Mac's standard
+    /// ones, in that order. The one list the no-duplicates check reads.
+    pub fn accelerators(&self) -> Vec<&'static str> {
+        self.bindings
+            .iter()
+            .map(|b| b.accel)
+            .chain(self.window_keys.iter().map(|k| k.accel))
+            .chain(self.system_keys.iter().map(|k| k.accel))
+            .collect()
     }
 
     /// The command an accelerator runs, if it is bound.
@@ -363,6 +434,58 @@ mod tests {
     }
 
     #[test]
+    fn the_mac_standard_keys_are_the_ones_every_mac_app_has() {
+        let keymap = Keymap::default();
+        let key = |action| {
+            keymap
+                .system_keys()
+                .iter()
+                .filter(|k| k.action == action)
+                .map(|k| k.accel)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(key(SystemAction::Undo), ["cmd-z"]);
+        assert_eq!(key(SystemAction::Redo), ["cmd-shift-z"]);
+        assert_eq!(key(SystemAction::Cut), ["cmd-x"]);
+        assert_eq!(key(SystemAction::Copy), ["cmd-c"]);
+        assert_eq!(key(SystemAction::Paste), ["cmd-v"]);
+        assert_eq!(key(SystemAction::SelectAll), ["cmd-a"]);
+        assert_eq!(key(SystemAction::Hide), ["cmd-h"]);
+        assert_eq!(key(SystemAction::HideOthers), ["cmd-alt-h"]);
+        assert_eq!(key(SystemAction::Minimize), ["cmd-m"]);
+        assert_eq!(key(SystemAction::CloseWindow), ["cmd-shift-w"]);
+        assert_eq!(key(SystemAction::Quit), ["cmd-q"]);
+        assert_eq!(keymap.system_keys().len(), 11);
+    }
+
+    #[test]
+    fn close_window_is_shift_cmd_w_and_cmd_w_still_closes_a_tab() {
+        // Search's two keys: ⌘W closes the tab, ⇧⌘W the window.
+        assert_eq!(accel("tab.close"), ["cmd-w"]);
+        assert_eq!(Keymap::default().command_for("cmd-shift-w"), None);
+        assert!(
+            Keymap::default()
+                .system_keys()
+                .iter()
+                .any(|k| (k.action, k.accel) == (SystemAction::CloseWindow, "cmd-shift-w"))
+        );
+    }
+
+    #[test]
+    fn no_accelerator_is_bound_twice_anywhere_in_the_keymap() {
+        // The commands', the window's and the Mac's keys are one table to the menu bar, so one
+        // chord must not be two things.
+        let keymap = Keymap::default();
+        let all = keymap.accelerators();
+        assert_eq!(
+            all.len(),
+            keymap.bindings().len() + keymap.window_keys().len() + keymap.system_keys().len()
+        );
+        let unique: BTreeSet<&str> = all.iter().copied().collect();
+        assert_eq!(unique.len(), all.len(), "{all:?}");
+    }
+
+    #[test]
     fn a_window_key_never_shares_an_accelerator_with_a_command() {
         let keymap = Keymap::default();
         for key in keymap.window_keys() {
@@ -393,8 +516,12 @@ mod tests {
             .window_keys()
             .iter()
             .map(|k| (format!("{:?}", k.action), k.accel));
+        let system = keymap
+            .system_keys()
+            .iter()
+            .map(|k| (format!("{:?}", k.action), k.accel));
         let commands = keymap.bindings().iter().map(|b| (b.id.to_owned(), b.accel));
-        for (id, accel) in commands.chain(window) {
+        for (id, accel) in commands.chain(window).chain(system) {
             assert_eq!(
                 *accel,
                 accel.to_lowercase(),
