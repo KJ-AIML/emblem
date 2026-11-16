@@ -35,6 +35,7 @@
 //! and then the window (`ui::window`).
 
 mod app;
+mod menu;
 mod net;
 mod replies;
 mod script;

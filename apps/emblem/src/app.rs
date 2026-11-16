@@ -78,7 +78,7 @@ use futures::StreamExt as _;
 use futures::channel::mpsc::UnboundedReceiver;
 use gpui::{
     App, AppContext, AsyncApp, Context, Entity, EventEmitter, KeyBinding,
-    KeyBindingContextPredicate, Menu, MenuItem, OsAction, Task, WeakEntity, actions,
+    KeyBindingContextPredicate, Task, WeakEntity, actions,
 };
 use serde_json::{Value, json};
 
@@ -90,13 +90,13 @@ use crate::ui::notice::{self, Board, Down, Notice};
 use crate::wiring::{AppHost, RecordKind, Web, log};
 
 /// The command ⇧⌘R runs: pending while the page is asked for its HTML (`Browser::reap_reader`).
-const READER_TOGGLE: &str = "reader.toggle";
+pub(crate) const READER_TOGGLE: &str = "reader.toggle";
 
 /// The command ⇧⌘H runs: pending while the person chooses an element (`Browser::reap_pick`).
-const CURTAIN_PICK: &str = "curtain.pick";
+pub(crate) const CURTAIN_PICK: &str = "curtain.pick";
 
 /// The command ⇧⌘P runs: pending while the page floats its video (`Browser::reap_pip`).
-const PIP_TOGGLE: &str = "pip.toggle";
+pub(crate) const PIP_TOGGLE: &str = "pip.toggle";
 
 /// The command "Check for Updates…" and the Settings button run: pending while the feed is fetched
 /// (`Browser::reap_update`).
@@ -439,6 +439,15 @@ impl Browser {
         self.engine.snapshot()
     }
 
+    /// "Pin or Unpin Tab" (the Tabs menu): `tab.pin` for the selected tab, with the opposite of
+    /// what it is now. With no tab selected nothing happens.
+    pub fn toggle_pin(&mut self, cx: &mut Context<Browser>) {
+        let Some(params) = self.state().strip.selected_tab().map(pin_toggle_params) else {
+            return;
+        };
+        self.ui("tab.pin", params, cx);
+    }
+
     /// The page side, for the page slot to find a surface's view.
     pub fn wk(&self) -> &WkEngine {
         &self.web.page
@@ -773,6 +782,11 @@ impl Browser {
     }
 }
 
+/// `tab.pin`'s params that flip `tab`: pinned if it is not, unpinned if it is.
+pub(crate) fn pin_toggle_params(tab: &emblem_domain::Tab) -> Value {
+    json!({ "id": tab.id.0, "pinned": !tab.pinned })
+}
+
 /// `Effect::OpenExternal`: the app macOS has for the scheme opens `url`. A test world only logs
 /// it (`[decided-by-agent]`): a test run never opens Mail or FaceTime on the person's Mac (R9).
 /// `confirmed`: the person said **Open** to "Open <app> to handle this link?".
@@ -957,30 +971,29 @@ pub fn keymap_commands(keymap: &Keymap) -> Vec<(&'static str, RunCommand)> {
         .collect()
 }
 
+/// Every key the whole app answers (no key context): the keymap's commands, the window's own keys
+/// and the Mac's standard keys, as `(accelerator, action)`. The menu bar's shortcuts come from
+/// these bindings, and the tests read the same list.
+pub fn global_bindings(keymap: &Keymap) -> Vec<(&'static str, Box<dyn gpui::Action>)> {
+    let commands = keymap_commands(keymap)
+        .into_iter()
+        .map(|(accelerator, command)| (accelerator, Box::new(command) as Box<dyn gpui::Action>));
+    commands
+        .chain(window_actions(keymap))
+        .chain(crate::menu::system_actions(keymap))
+        .collect()
+}
+
 /// The key context of the address field: plain keys (Enter, Escape, arrows) are bound only in
 /// it, so they never fire for a focused page (P0 finding 5).
 pub const FIELD_CONTEXT: &str = "EmblemField";
 
-/// Binds the keymap, the edit and quit keys and the field's keys, registers what they do, and
-/// builds the menu bar from them (GPUI takes each item's shortcut from its binding).
+/// Binds the keymap (commands, the window's keys and the Mac's standard keys) and the field's
+/// keys, registers what they do, and builds the menu bar from them (GPUI takes each item's
+/// shortcut from its binding).
 pub fn install_keys_and_menus(browser: &Entity<Browser>, cx: &mut App) {
     let mut bindings = Vec::new();
-    for (accelerator, command) in keymap_commands(&Keymap::default()) {
-        push_binding(&mut bindings, accelerator, Box::new(command), None, cx);
-    }
-    let edits: [(&str, Box<dyn gpui::Action>); 7] = [
-        ("cmd-x", Box::new(EditCut)),
-        ("cmd-c", Box::new(EditCopy)),
-        ("cmd-v", Box::new(EditPaste)),
-        ("cmd-a", Box::new(EditSelectAll)),
-        ("cmd-z", Box::new(EditUndo)),
-        ("cmd-shift-z", Box::new(EditRedo)),
-        ("cmd-q", Box::new(Quit)),
-    ];
-    for (accelerator, action) in edits {
-        push_binding(&mut bindings, accelerator, action, None, cx);
-    }
-    for (accelerator, action) in window_actions(&Keymap::default()) {
+    for (accelerator, action) in global_bindings(&Keymap::default()) {
         push_binding(&mut bindings, accelerator, action, None, cx);
     }
     // ⇧Enter in the find bar goes to the previous match (Enter, Escape and Tab are its field's).
@@ -1048,7 +1061,12 @@ pub fn install_keys_and_menus(browser: &Entity<Browser>, cx: &mut App) {
     cx.on_action(|_: &EditRedo, _: &mut App| {
         trampoline::guard(|| emblem_sys_mac::send_edit(Edit::Redo));
     });
-    cx.set_menus(menus());
+    crate::menu::install_handlers(browser, cx);
+    cx.set_menus(crate::menu::menus());
+    // After the bar is set: AppKit puts its search field in the Help menu.
+    if !emblem_sys_mac::set_help_menu(crate::menu::HELP_MENU) {
+        log("the Help menu could not be named to AppKit");
+    }
 }
 
 fn push_binding(
@@ -1064,104 +1082,11 @@ fn push_binding(
     }
 }
 
-fn command(name: &'static str, id: &'static str) -> MenuItem {
-    MenuItem::action(name, RunCommand::new(id))
-}
-
-/// A menu item for the keymap's binding at `accelerator`, so the item runs exactly what the
-/// shortcut does (and the menu shows the shortcut). An accelerator the keymap does not bind
-/// gives an item that runs `id` with no params, which `every_menu_command_is_known` catches.
-fn bound(name: &'static str, id: &'static str, accelerator: &str) -> MenuItem {
-    let params = Keymap::default()
-        .bindings()
-        .iter()
-        .find(|b| b.id == id && b.accel == accelerator)
-        .and_then(|b| b.params);
-    MenuItem::action(name, RunCommand { id, params })
-}
-
-fn tab_number(name: &'static str, n: u8) -> MenuItem {
-    bound(name, "tab.selectIndex", &format!("cmd-{n}"))
-}
-
-/// The menu bar. Every keymap shortcut is also a menu item (ADR-001), and the edit items are
-/// `OsAction`s so a focused page gets them.
-fn menus() -> Vec<Menu> {
-    vec![
-        Menu::new("Emblem").items([
-            command("Check for Updates\u{2026}", UPDATE_CHECK_NOW),
-            MenuItem::separator(),
-            bound("Settings…", "page.open", "cmd-,"),
-            MenuItem::separator(),
-            MenuItem::action("Quit Emblem", Quit),
-        ]),
-        Menu::new("File").items([
-            command("New Tab", "tab.new"),
-            command("New Private Tab", "tab.newPrivate"),
-            command("Reopen Closed Tab", "tab.reopen"),
-            MenuItem::separator(),
-            command("Close Tab", "tab.close"),
-        ]),
-        Menu::new("Edit").items([
-            MenuItem::os_action("Undo", EditUndo, OsAction::Undo),
-            MenuItem::os_action("Redo", EditRedo, OsAction::Redo),
-            MenuItem::separator(),
-            MenuItem::os_action("Cut", EditCut, OsAction::Cut),
-            MenuItem::os_action("Copy", EditCopy, OsAction::Copy),
-            MenuItem::os_action("Paste", EditPaste, OsAction::Paste),
-            MenuItem::os_action("Select All", EditSelectAll, OsAction::SelectAll),
-            MenuItem::separator(),
-            MenuItem::action("Find\u{2026}", FindOpen),
-            MenuItem::action("Find Next", FindNext),
-            MenuItem::action("Find Previous", FindPrev),
-        ]),
-        Menu::new("View").items([
-            command("Reload Page", "tab.reload"),
-            bound("Show Reader", READER_TOGGLE, "cmd-shift-r"),
-            bound("Picture in Picture", PIP_TOGGLE, "cmd-shift-p"),
-            MenuItem::separator(),
-            bound("Hide Part of the Page\u{2026}", CURTAIN_PICK, "cmd-shift-h"),
-            bound("Show What I Hid", "curtain.list", "cmd-shift-u"),
-            MenuItem::separator(),
-            bound("Show or Hide Sidebar", "window.toggleSidebar", "cmd-s"),
-            command("Move Tabs to the Side or Top", "window.toggleTabsPosition"),
-            MenuItem::separator(),
-            bound("Show Downloads", "page.open", "cmd-shift-j"),
-        ]),
-        Menu::new("History").items([
-            command("Back", "tab.back"),
-            command("Forward", "tab.forward"),
-            MenuItem::separator(),
-            bound("Show All History", "page.open", "cmd-y"),
-        ]),
-        Menu::new("Bookmarks").items([
-            bound("Add Bookmark", "bookmark.add", "cmd-shift-b"),
-            MenuItem::separator(),
-            bound("Show Bookmarks", "page.open", "cmd-alt-b"),
-        ]),
-        Menu::new("Tabs").items([
-            command("Open Location…", "field.focus"),
-            MenuItem::separator(),
-            command("Next Tab", "tab.selectNext"),
-            command("Previous Tab", "tab.selectPrev"),
-            MenuItem::separator(),
-            tab_number("Tab 1", 1),
-            tab_number("Tab 2", 2),
-            tab_number("Tab 3", 3),
-            tab_number("Tab 4", 4),
-            tab_number("Tab 5", 5),
-            tab_number("Tab 6", 6),
-            tab_number("Tab 7", 7),
-            tab_number("Tab 8", 8),
-            tab_number("Last Tab", 9),
-        ]),
-    ]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use emblem_engine::{Registry, cmds};
+    use gpui::MenuItem;
 
     #[test]
     fn keymap_installs_all_commands_known() {
@@ -1252,7 +1177,7 @@ mod tests {
     #[test]
     fn the_edit_menu_has_find() {
         let mut found = Vec::new();
-        for menu in menus() {
+        for menu in crate::menu::menus() {
             for item in menu.items {
                 if let MenuItem::Action { action, name, .. } = item
                     && (action.as_any().is::<FindOpen>()
@@ -1269,7 +1194,7 @@ mod tests {
     #[test]
     fn the_view_menu_has_the_reader_with_its_shortcut() {
         let mut found = Vec::new();
-        for menu in menus() {
+        for menu in crate::menu::menus() {
             for item in menu.items {
                 if let MenuItem::Action { action, name, .. } = item
                     && let Some(command) = action.as_any().downcast_ref::<RunCommand>()
@@ -1292,7 +1217,7 @@ mod tests {
     #[test]
     fn the_view_menu_has_the_sidebar_toggle_with_its_shortcut() {
         let mut found = Vec::new();
-        for menu in menus() {
+        for menu in crate::menu::menus() {
             for item in menu.items {
                 if let MenuItem::Action { action, name, .. } = item
                     && let Some(command) = action.as_any().downcast_ref::<RunCommand>()
@@ -1322,7 +1247,7 @@ mod tests {
     #[test]
     fn the_view_menu_has_picture_in_picture_with_its_shortcut() {
         let mut found = Vec::new();
-        for menu in menus() {
+        for menu in crate::menu::menus() {
             for item in menu.items {
                 if let MenuItem::Action { action, name, .. } = item
                     && let Some(command) = action.as_any().downcast_ref::<RunCommand>()
@@ -1366,7 +1291,7 @@ mod tests {
     #[test]
     fn the_app_menu_checks_for_updates_with_no_shortcut() {
         let mut found = Vec::new();
-        for menu in menus() {
+        for menu in crate::menu::menus() {
             for item in menu.items {
                 if let MenuItem::Action { action, name, .. } = item
                     && let Some(command) = action.as_any().downcast_ref::<RunCommand>()
@@ -1396,7 +1321,7 @@ mod tests {
     fn every_menu_command_is_known() {
         let registry = Registry::build(cmds::all()).unwrap();
         let keymap = keymap_commands(&Keymap::default());
-        for menu in menus() {
+        for menu in crate::menu::menus() {
             for item in menu.items {
                 if let MenuItem::Action { action, .. } = item
                     && let Some(command) = action.as_any().downcast_ref::<RunCommand>()
@@ -1417,7 +1342,7 @@ mod tests {
     #[test]
     fn the_view_menu_hides_and_shows_what_was_hidden_with_their_shortcuts() {
         let mut found: Vec<(String, String)> = Vec::new();
-        for menu in menus() {
+        for menu in crate::menu::menus() {
             for item in menu.items {
                 if let MenuItem::Action { action, name, .. } = item
                     && let Some(command) = action.as_any().downcast_ref::<RunCommand>()
@@ -1449,7 +1374,7 @@ mod tests {
     #[test]
     fn every_page_has_a_menu_item() {
         let mut pages = Vec::new();
-        for menu in menus() {
+        for menu in crate::menu::menus() {
             for item in menu.items {
                 if let MenuItem::Action { action, .. } = item
                     && let Some(command) = action.as_any().downcast_ref::<RunCommand>()

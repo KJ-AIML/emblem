@@ -1,0 +1,611 @@
+//! The menu bar, as a Mac app has it, and what its standard items do.
+//!
+//! The menus are data (`menus()`): GPUI builds the NSMenu from them (`set_menus`), and takes each
+//! item's shortcut from the key binding of its action, so the shortcuts come from the one key
+//! table (`emblem_blueprint::Keymap`): commands, the window's keys and the Mac's standard keys.
+//! The tests read the same data: every shortcut is a menu item and every menu item that has no
+//! shortcut says why, and no chord is bound twice.
+//!
+//! - **Emblem**: About, Check for Updates…, Settings…, Services (AppKit fills it), Hide Emblem
+//!   ⌘H, Hide Others ⌥⌘H, Show All, Quit Emblem ⌘Q.
+//! - **File**, **Edit**, **View**, **History**, **Bookmarks**, **Tabs**: Emblem's commands.
+//! - **Window**: Minimize ⌘M, Zoom, Bring All to Front. GPUI names a menu called "Window" as
+//!   `NSApp.windowsMenu`, so AppKit appends the list of windows.
+//! - **Help**: nothing of its own. `emblem_sys_mac::set_help_menu` names it `NSApp.helpMenu`, so
+//!   AppKit gives it its search field, which finds any menu item of the app.
+//!
+//! The standard items are GPUI actions with no command behind them (the engine never sees them):
+//! `About` is AppKit's about panel, `Hide`, `HideOthers` and `ShowAll` are GPUI's own calls
+//! (`App::hide`, `hide_other_apps`, `unhide_other_apps`), `Minimize`, `Zoom` and `BringAllToFront`
+//! act on the browser window, `CloseWindow` does what the red button does. Each handler runs under
+//! `trampoline::guard` (R5).
+
+use emblem_blueprint::{Keymap, SystemAction};
+use emblem_sys_mac::{AboutInfo, trampoline};
+use gpui::{
+    App, Menu, MenuItem, OsAction, SystemMenuType, WindowHandle, actions,
+};
+
+use crate::app::{
+    Browser, CURTAIN_PICK, EditCopy, EditCut, EditPaste, EditRedo, EditSelectAll, EditUndo,
+    FindNext, FindOpen, FindPrev, PIP_TOGGLE, READER_TOGGLE, Quit, RunCommand, UPDATE_CHECK_NOW,
+    with_browser,
+};
+use crate::ui::window::WindowView;
+
+// The standard Mac items that are not commands. `Quit` and the edit actions are in `app`, where
+// the fields use them.
+actions!(
+    emblem,
+    [
+        About,
+        Hide,
+        HideOthers,
+        ShowAll,
+        Minimize,
+        Zoom,
+        BringAllToFront,
+        CloseWindow,
+        TogglePin
+    ]
+);
+
+/// The name of the menu GPUI hands to AppKit as `NSApp.windowsMenu` (it looks for this exact name).
+pub const WINDOW_MENU: &str = "Window";
+
+/// The name of the menu that becomes `NSApp.helpMenu` (`emblem_sys_mac::set_help_menu`).
+pub const HELP_MENU: &str = "Help";
+
+/// The text under the name in the About panel. Emblem ports ideas and algorithms of the Search
+/// browser, which is MIT licensed: its copyright line stays where the person can read it, and the
+/// full notice is `THIRD_PARTY_NOTICES.md`.
+pub const ABOUT_CREDITS: &str = "A light, fast browser for the Mac.\n\n\
+    Emblem studies the Search browser and ports some of its ideas and algorithms to Rust. \
+    Search is released under the MIT licence: Copyright (c) 2026 Office Commun. \
+    The full licence notice is in THIRD_PARTY_NOTICES.md.";
+
+/// What the About panel is given.
+pub fn about_info() -> AboutInfo<'static> {
+    AboutInfo {
+        name: "Emblem",
+        unbundled_version: env!("CARGO_PKG_VERSION"),
+        credits: ABOUT_CREDITS,
+    }
+}
+
+/// The Mac's standard keys (`Keymap::system_keys`) as GPUI actions.
+pub fn system_actions(keymap: &Keymap) -> Vec<(&'static str, Box<dyn gpui::Action>)> {
+    keymap
+        .system_keys()
+        .iter()
+        .map(|key| {
+            let action: Box<dyn gpui::Action> = match key.action {
+                SystemAction::Undo => Box::new(EditUndo),
+                SystemAction::Redo => Box::new(EditRedo),
+                SystemAction::Cut => Box::new(EditCut),
+                SystemAction::Copy => Box::new(EditCopy),
+                SystemAction::Paste => Box::new(EditPaste),
+                SystemAction::SelectAll => Box::new(EditSelectAll),
+                SystemAction::Hide => Box::new(Hide),
+                SystemAction::HideOthers => Box::new(HideOthers),
+                SystemAction::Minimize => Box::new(Minimize),
+                SystemAction::CloseWindow => Box::new(CloseWindow),
+                SystemAction::Quit => Box::new(Quit),
+            };
+            (key.accel, action)
+        })
+        .collect()
+}
+
+/// Registers what the standard items do. `Quit` and the edit items are `app`'s.
+pub fn install_handlers(browser: &gpui::Entity<Browser>, cx: &mut App) {
+    cx.on_action(|_: &About, _: &mut App| {
+        trampoline::guard(|| {
+            emblem_sys_mac::show_about(&about_info());
+        });
+    });
+    cx.on_action(|_: &Hide, cx: &mut App| {
+        trampoline::guard(|| cx.hide());
+    });
+    cx.on_action(|_: &HideOthers, cx: &mut App| {
+        trampoline::guard(|| cx.hide_other_apps());
+    });
+    cx.on_action(|_: &ShowAll, cx: &mut App| {
+        trampoline::guard(|| cx.unhide_other_apps());
+    });
+    cx.on_action(|_: &Minimize, cx: &mut App| {
+        trampoline::guard(|| {
+            if let Some(main) = main_window(cx) {
+                let _gone = main.update(cx, |_, window, _| window.minimize_window());
+            }
+        });
+    });
+    cx.on_action(|_: &Zoom, cx: &mut App| {
+        trampoline::guard(|| {
+            if let Some(main) = main_window(cx) {
+                let _gone = main.update(cx, |_, window, _| window.zoom_window());
+            }
+        });
+    });
+    cx.on_action(|_: &BringAllToFront, cx: &mut App| {
+        trampoline::guard(|| {
+            cx.activate(true);
+            if let Some(main) = main_window(cx) {
+                let _gone = main.update(cx, |_, window, _| window.activate_window());
+            }
+        });
+    });
+    // The red button's path: Emblem has one window, and closing it quits (`Browser::quit` writes
+    // what is pending first).
+    let closer = browser.clone();
+    cx.on_action(move |_: &CloseWindow, cx: &mut App| {
+        trampoline::guard(|| Browser::quit(&closer, cx));
+    });
+    let pinner = browser.clone();
+    cx.on_action(move |_: &TogglePin, cx: &mut App| {
+        with_browser(&pinner, cx, |b, cx| b.toggle_pin(cx));
+    });
+}
+
+/// The browser's window (the suggestions and the sidebar's peek are windows too, and may be the
+/// active one).
+fn main_window(cx: &App) -> Option<WindowHandle<WindowView>> {
+    cx.windows()
+        .into_iter()
+        .find_map(|w| w.downcast::<WindowView>())
+}
+
+fn command(name: &'static str, id: &'static str) -> MenuItem {
+    MenuItem::action(name, RunCommand::new(id))
+}
+
+/// A menu item for the keymap's binding at `accelerator`, so the item runs exactly what the
+/// shortcut does (and the menu shows the shortcut). An accelerator the keymap does not bind
+/// gives an item that runs `id` with no params, which `every_menu_command_is_known` catches.
+fn bound(name: &'static str, id: &'static str, accelerator: &str) -> MenuItem {
+    let params = Keymap::default()
+        .bindings()
+        .iter()
+        .find(|b| b.id == id && b.accel == accelerator)
+        .and_then(|b| b.params);
+    MenuItem::action(name, RunCommand { id, params })
+}
+
+fn tab_number(name: &'static str, n: u8) -> MenuItem {
+    bound(name, "tab.selectIndex", &format!("cmd-{n}"))
+}
+
+/// The menu bar. Every keymap shortcut is also a menu item (ADR-001), and the edit items are
+/// `OsAction`s so a focused page gets them.
+pub fn menus() -> Vec<Menu> {
+    vec![
+        Menu::new("Emblem").items([
+            MenuItem::action("About Emblem", About),
+            command("Check for Updates\u{2026}", UPDATE_CHECK_NOW),
+            MenuItem::separator(),
+            bound("Settings\u{2026}", "page.open", "cmd-,"),
+            MenuItem::separator(),
+            MenuItem::os_submenu("Services", SystemMenuType::Services),
+            MenuItem::separator(),
+            MenuItem::action("Hide Emblem", Hide),
+            MenuItem::action("Hide Others", HideOthers),
+            MenuItem::action("Show All", ShowAll),
+            MenuItem::separator(),
+            MenuItem::action("Quit Emblem", Quit),
+        ]),
+        Menu::new("File").items([
+            command("New Tab", "tab.new"),
+            command("New Private Tab", "tab.newPrivate"),
+            command("Reopen Closed Tab", "tab.reopen"),
+            MenuItem::separator(),
+            command("Close Tab", "tab.close"),
+            MenuItem::action("Close Window", CloseWindow),
+        ]),
+        Menu::new("Edit").items([
+            MenuItem::os_action("Undo", EditUndo, OsAction::Undo),
+            MenuItem::os_action("Redo", EditRedo, OsAction::Redo),
+            MenuItem::separator(),
+            MenuItem::os_action("Cut", EditCut, OsAction::Cut),
+            MenuItem::os_action("Copy", EditCopy, OsAction::Copy),
+            MenuItem::os_action("Paste", EditPaste, OsAction::Paste),
+            MenuItem::os_action("Select All", EditSelectAll, OsAction::SelectAll),
+            MenuItem::separator(),
+            MenuItem::action("Find\u{2026}", FindOpen),
+            MenuItem::action("Find Next", FindNext),
+            MenuItem::action("Find Previous", FindPrev),
+        ]),
+        Menu::new("View").items([
+            command("Reload Page", "tab.reload"),
+            bound("Show Reader", READER_TOGGLE, "cmd-shift-r"),
+            bound("Picture in Picture", PIP_TOGGLE, "cmd-shift-p"),
+            MenuItem::separator(),
+            bound("Hide Part of the Page\u{2026}", CURTAIN_PICK, "cmd-shift-h"),
+            bound("Show What I Hid", "curtain.list", "cmd-shift-u"),
+            MenuItem::separator(),
+            bound("Show or Hide Sidebar", "window.toggleSidebar", "cmd-s"),
+            command("Move Tabs to the Side or Top", "window.toggleTabsPosition"),
+            MenuItem::separator(),
+            bound("Show Downloads", "page.open", "cmd-shift-j"),
+        ]),
+        Menu::new("History").items([
+            command("Back", "tab.back"),
+            command("Forward", "tab.forward"),
+            MenuItem::separator(),
+            bound("Show All History", "page.open", "cmd-y"),
+        ]),
+        Menu::new("Bookmarks").items([
+            bound("Add Bookmark", "bookmark.add", "cmd-shift-b"),
+            MenuItem::separator(),
+            bound("Show Bookmarks", "page.open", "cmd-alt-b"),
+        ]),
+        Menu::new("Tabs").items([
+            command("Open Location\u{2026}", "field.focus"),
+            MenuItem::separator(),
+            command("Next Tab", "tab.selectNext"),
+            command("Previous Tab", "tab.selectPrev"),
+            MenuItem::separator(),
+            tab_number("Tab 1", 1),
+            tab_number("Tab 2", 2),
+            tab_number("Tab 3", 3),
+            tab_number("Tab 4", 4),
+            tab_number("Tab 5", 5),
+            tab_number("Tab 6", 6),
+            tab_number("Tab 7", 7),
+            tab_number("Tab 8", 8),
+            tab_number("Last Tab", 9),
+            MenuItem::separator(),
+            MenuItem::action("Pin or Unpin Tab", TogglePin),
+        ]),
+        Menu::new(WINDOW_MENU).items([
+            MenuItem::action("Minimize", Minimize),
+            MenuItem::action("Zoom", Zoom),
+            MenuItem::separator(),
+            MenuItem::action("Bring All to Front", BringAllToFront),
+        ]),
+        // AppKit fills it: the search field (`set_help_menu`).
+        Menu::new(HELP_MENU),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::{global_bindings, pin_toggle_params};
+    use emblem_domain::Tab;
+    use emblem_engine::{Registry, cmds};
+    use emblem_primitives::{Millis, TabId};
+    use serde_json::json;
+
+    /// How a menu reads: its items' names, `-` for a separator, `>Name` for a submenu the system
+    /// fills.
+    fn lines(menu: &Menu) -> Vec<String> {
+        menu.items
+            .iter()
+            .map(|item| match item {
+                MenuItem::Separator => "-".to_owned(),
+                MenuItem::Submenu(sub) => format!(">{}", sub.name),
+                MenuItem::SystemMenu(os) => format!(">{}", os.name),
+                MenuItem::Action { name, .. } => name.to_string(),
+            })
+            .collect()
+    }
+
+    fn menu_named(name: &str) -> Menu {
+        menus()
+            .into_iter()
+            .find(|m| m.name == name)
+            .unwrap_or_else(|| panic!("no {name} menu"))
+    }
+
+    /// The items that run an action, as (menu, name, action).
+    fn action_items() -> Vec<(String, String, Box<dyn gpui::Action>)> {
+        let mut found = Vec::new();
+        for menu in menus() {
+            for item in menu.items {
+                if let MenuItem::Action { name, action, .. } = item {
+                    found.push((menu.name.to_string(), name.to_string(), action));
+                }
+            }
+        }
+        found
+    }
+
+    /// The menu items that have no shortcut, and why. Anything else without one is a mistake.
+    fn unkeyed_by_design() -> Vec<Box<dyn gpui::Action>> {
+        vec![
+            // macOS apps leave Check for Updates… unbound, and an update is never installed by a
+            // key press mid-session.
+            Box::new(RunCommand::new(UPDATE_CHECK_NOW)),
+            // The standard app and window items macOS leaves unbound.
+            Box::new(About),
+            Box::new(ShowAll),
+            Box::new(Zoom),
+            Box::new(BringAllToFront),
+            // Search has no key for pinning either.
+            Box::new(TogglePin),
+        ]
+    }
+
+    #[test]
+    fn the_app_menu_has_exactly_the_standard_entries_in_order() {
+        assert_eq!(
+            lines(&menu_named("Emblem")),
+            [
+                "About Emblem",
+                "Check for Updates\u{2026}",
+                "-",
+                "Settings\u{2026}",
+                "-",
+                ">Services",
+                "-",
+                "Hide Emblem",
+                "Hide Others",
+                "Show All",
+                "-",
+                "Quit Emblem",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_app_menu_is_the_first_and_the_menus_come_in_this_order() {
+        let names: Vec<String> = menus().iter().map(|m| m.name.to_string()).collect();
+        assert_eq!(
+            names,
+            [
+                "Emblem",
+                "File",
+                "Edit",
+                "View",
+                "History",
+                "Bookmarks",
+                "Tabs",
+                "Window",
+                "Help"
+            ]
+        );
+    }
+
+    #[test]
+    fn services_is_the_system_menu_appkit_fills() {
+        let items = menu_named("Emblem").items;
+        let services = items
+            .iter()
+            .find_map(|i| match i {
+                MenuItem::SystemMenu(os) => Some(os),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(services.name, "Services");
+        assert!(services.menu_type == SystemMenuType::Services);
+    }
+
+    #[test]
+    fn the_window_menu_has_minimize_zoom_and_bring_all_to_front() {
+        // GPUI hands the menu with this exact name to AppKit as the windows menu, which then adds
+        // the list of windows.
+        assert_eq!(WINDOW_MENU, "Window");
+        assert_eq!(
+            lines(&menu_named(WINDOW_MENU)),
+            ["Minimize", "Zoom", "-", "Bring All to Front"]
+        );
+    }
+
+    #[test]
+    fn the_help_menu_is_named_for_appkit_and_has_no_items_of_its_own() {
+        // `set_help_menu` finds it by this title; AppKit puts the search field in it.
+        assert_eq!(HELP_MENU, "Help");
+        assert!(menu_named(HELP_MENU).items.is_empty());
+    }
+
+    #[test]
+    fn the_file_menu_closes_the_tab_then_the_window() {
+        let file = lines(&menu_named("File"));
+        assert_eq!(
+            file,
+            [
+                "New Tab",
+                "New Private Tab",
+                "Reopen Closed Tab",
+                "-",
+                "Close Tab",
+                "Close Window"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_tabs_menu_pins_and_unpins_the_selected_tab() {
+        let tabs = menu_named("Tabs");
+        assert_eq!(lines(&tabs).last().map(String::as_str), Some("Pin or Unpin Tab"));
+        let found: Vec<_> = action_items()
+            .into_iter()
+            .filter(|(_, _, a)| a.partial_eq(&TogglePin))
+            .map(|(menu, name, _)| (menu, name))
+            .collect();
+        assert_eq!(found, [("Tabs".to_owned(), "Pin or Unpin Tab".to_owned())]);
+    }
+
+    #[test]
+    fn every_shortcut_is_a_menu_item() {
+        let items = action_items();
+        for (accelerator, action) in global_bindings(&Keymap::default()) {
+            assert!(
+                items.iter().any(|(_, _, a)| a.partial_eq(action.as_ref())),
+                "{accelerator} ({}) has no menu item",
+                action.name()
+            );
+        }
+    }
+
+    #[test]
+    fn every_menu_item_has_a_shortcut_or_is_one_that_has_none_by_design() {
+        let bindings = global_bindings(&Keymap::default());
+        let unkeyed = unkeyed_by_design();
+        for (menu, name, action) in action_items() {
+            let keyed = bindings
+                .iter()
+                .any(|(_, bound)| bound.partial_eq(action.as_ref()));
+            let by_design = unkeyed.iter().any(|a| a.partial_eq(action.as_ref()));
+            assert!(
+                keyed != by_design,
+                "{menu} > {name}: keyed {keyed}, listed as having none {by_design}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_chord_is_bound_twice_across_the_menus() {
+        let bindings = global_bindings(&Keymap::default());
+        let mut chords: Vec<&str> = bindings.iter().map(|(accelerator, _)| *accelerator).collect();
+        let all = chords.len();
+        chords.sort_unstable();
+        chords.dedup();
+        assert_eq!(chords.len(), all);
+    }
+
+    #[test]
+    fn next_and_previous_tab_show_the_mac_chords_and_keep_control_tab() {
+        let bindings = global_bindings(&Keymap::default());
+        let chords = |id: &'static str| -> Vec<&str> {
+            bindings
+                .iter()
+                .filter(|(_, a)| a.partial_eq(&RunCommand::new(id)))
+                .map(|(accelerator, _)| *accelerator)
+                .collect()
+        };
+        // The first chord is the one GPUI writes beside the menu item.
+        assert_eq!(chords("tab.selectNext"), ["cmd-shift-]", "ctrl-tab"]);
+        assert_eq!(chords("tab.selectPrev"), ["cmd-shift-[", "ctrl-shift-tab"]);
+    }
+
+    #[test]
+    fn the_standard_keys_run_the_standard_actions() {
+        let actions = system_actions(&Keymap::default());
+        assert_eq!(actions.len(), Keymap::default().system_keys().len());
+        let named: Vec<(&str, &str)> = actions
+            .iter()
+            .map(|(accelerator, action)| (*accelerator, action.name()))
+            .collect();
+        for expected in [
+            ("cmd-h", "emblem::Hide"),
+            ("cmd-alt-h", "emblem::HideOthers"),
+            ("cmd-m", "emblem::Minimize"),
+            ("cmd-shift-w", "emblem::CloseWindow"),
+            ("cmd-q", "emblem::Quit"),
+            ("cmd-z", "emblem::EditUndo"),
+            ("cmd-shift-z", "emblem::EditRedo"),
+            ("cmd-x", "emblem::EditCut"),
+            ("cmd-c", "emblem::EditCopy"),
+            ("cmd-v", "emblem::EditPaste"),
+            ("cmd-a", "emblem::EditSelectAll"),
+        ] {
+            assert!(named.contains(&expected), "{expected:?} in {named:?}");
+        }
+        for (accelerator, _) in &actions {
+            assert!(
+                gpui::Keystroke::parse(accelerator).is_ok(),
+                "{accelerator} is not a GPUI keystroke"
+            );
+        }
+    }
+
+    #[test]
+    fn the_about_panel_says_what_emblem_owes_search() {
+        let info = about_info();
+        assert_eq!(info.name, "Emblem");
+        assert_eq!(info.unbundled_version, env!("CARGO_PKG_VERSION"));
+        for must in [
+            "Search",
+            "MIT",
+            "Copyright (c) 2026 Office Commun",
+            "THIRD_PARTY_NOTICES.md",
+        ] {
+            assert!(info.credits.contains(must), "credits lack {must}");
+        }
+    }
+
+    #[test]
+    fn pin_or_unpin_flips_what_the_selected_tab_is() {
+        let mut tab = Tab::new(TabId(7), Millis(0));
+        tab.pinned = false;
+        assert_eq!(pin_toggle_params(&tab), json!({ "id": 7, "pinned": true }));
+        tab.pinned = true;
+        assert_eq!(pin_toggle_params(&tab), json!({ "id": 7, "pinned": false }));
+        // Both pass `tab.pin`'s own params check.
+        let registry = Registry::build(cmds::all()).unwrap();
+        let spec = registry.get("tab.pin").unwrap();
+        assert!(spec.check_params(&pin_toggle_params(&tab)).is_ok());
+        tab.pinned = false;
+        assert!(spec.check_params(&pin_toggle_params(&tab)).is_ok());
+    }
+
+    /// The window's commands that no menu item runs, and where the person has them instead. A new
+    /// command on the window's surface is either a menu item or one more line here.
+    const NOT_IN_THE_MENUS: &[(&str, &str)] = &[
+        ("bookmark.export", "the Bookmarks page (it runs the file panel)"),
+        ("bookmark.import", "the Bookmarks page (it runs the file panel)"),
+        ("bookmark.move", "dragging on the Bookmarks page"),
+        ("bookmark.newFolder", "the Bookmarks page"),
+        ("bookmark.remove", "the Bookmarks page"),
+        ("bookmark.rename", "the Bookmarks page"),
+        ("curtain.remove", "the Hidden page"),
+        ("dialog.answer", "the banner a page's dialog puts up"),
+        ("download.cancel", "the Downloads page"),
+        ("download.clear", "the Downloads page"),
+        ("download.pause", "the Downloads page"),
+        ("download.remove", "the Downloads page"),
+        ("download.resume", "the Downloads page"),
+        ("download.reveal", "the Downloads page"),
+        ("field.submit", "Enter in the address field"),
+        ("field.suggest", "typing in the address field"),
+        ("history.clear", "the History page's Clear\u{2026} (a menu item needs a sheet to ask first)"),
+        ("history.remove", "the History page"),
+        ("history.search", "the History page's search field"),
+        ("popup.allowSite", "the blocked-popups banner"),
+        ("popup.open", "the blocked-popups banner"),
+        ("settings.set", "the Settings page"),
+        ("shield.pause", "nothing yet: no control runs it"),
+        ("tab.move", "dragging a tab"),
+        ("tab.navigate", "the address field"),
+        ("tab.select", "clicking a tab"),
+        ("update.install", "the Settings page, by design: never a key press mid-session"),
+        ("window.setSidebarWidth", "dragging the sidebar's edge"),
+    ];
+
+    #[test]
+    fn every_window_command_is_in_a_menu_or_listed_with_where_it_is() {
+        let registry = Registry::build(cmds::all()).unwrap();
+        let on_window: Vec<&str> = registry
+            .iter()
+            .filter(|s| s.surfaces().contains(emblem_engine::Surface::Ui))
+            .map(|s| s.id())
+            .collect();
+        // What the menu items run: commands, and the items that run one with the window's state
+        // (Pin or Unpin runs `tab.pin`, Find runs `page.find` and `page.findEnd`).
+        let mut reached: Vec<String> = Vec::new();
+        for (_, _, action) in action_items() {
+            if let Some(command) = action.as_any().downcast_ref::<RunCommand>() {
+                reached.push(command.id.to_owned());
+            }
+            if action.partial_eq(&TogglePin) {
+                reached.push("tab.pin".to_owned());
+            }
+            if action.partial_eq(&FindOpen) {
+                reached.extend(["page.find".to_owned(), "page.findEnd".to_owned()]);
+            }
+        }
+        for id in &on_window {
+            let listed = NOT_IN_THE_MENUS.iter().any(|(listed, _)| listed == id);
+            assert!(
+                reached.iter().any(|r| r == id) != listed,
+                "{id}: in a menu {}, listed {listed}",
+                !listed
+            );
+        }
+        // No stale line: each listed id is a command on the window's surface.
+        for (id, _) in NOT_IN_THE_MENUS {
+            assert!(on_window.contains(id), "{id} is not a window command");
+        }
+    }
+}

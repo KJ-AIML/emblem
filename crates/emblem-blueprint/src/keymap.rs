@@ -152,7 +152,11 @@ impl Default for Keymap {
                 with("tab.selectIndex", "cmd-7", r#"{"index":7}"#),
                 with("tab.selectIndex", "cmd-8", r#"{"index":8}"#),
                 with("tab.selectIndex", "cmd-9", r#"{"index":9}"#),
+                // Next and previous tab: ⇧⌘] and ⇧⌘[ (Search's, Safari's; the first of each is the
+                // one the menu shows) and ⌃Tab (the design's).
+                key("tab.selectNext", "cmd-shift-]"),
                 key("tab.selectNext", "ctrl-tab"),
+                key("tab.selectPrev", "cmd-shift-["),
                 key("tab.selectPrev", "ctrl-shift-tab"),
                 key("tab.reload", "cmd-r"),
                 key("tab.back", "cmd-["),
@@ -249,8 +253,9 @@ mod tests {
         assert_eq!(accel("tab.reopen"), ["cmd-shift-t"]);
         assert_eq!(accel("field.focus"), ["cmd-l"]);
         assert_eq!(accel("tab.newPrivate"), ["cmd-shift-n"]);
-        assert_eq!(accel("tab.selectNext"), ["ctrl-tab"]);
-        assert_eq!(accel("tab.selectPrev"), ["ctrl-shift-tab"]);
+        // Two keys each: the Mac's (and Search's) ⇧⌘] and ⇧⌘[, which the menu shows, and ⌃Tab.
+        assert_eq!(accel("tab.selectNext"), ["cmd-shift-]", "ctrl-tab"]);
+        assert_eq!(accel("tab.selectPrev"), ["cmd-shift-[", "ctrl-shift-tab"]);
         assert_eq!(accel("tab.reload"), ["cmd-r"]);
         assert_eq!(accel("tab.back"), ["cmd-["]);
         assert_eq!(accel("tab.forward"), ["cmd-]"]);
@@ -404,8 +409,8 @@ mod tests {
 
     #[test]
     fn exactly_the_designed_bindings_exist() {
-        // Seventeen single bindings, the nine `tab.selectIndex` ones and the four pages.
-        assert_eq!(Keymap::default().bindings().len(), 17 + 9 + 4);
+        // Nineteen single bindings, the nine `tab.selectIndex` ones and the four pages.
+        assert_eq!(Keymap::default().bindings().len(), 19 + 9 + 4);
     }
 
     #[test]
