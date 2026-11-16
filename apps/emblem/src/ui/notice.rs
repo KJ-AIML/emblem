@@ -318,11 +318,11 @@ pub fn for_result(command: &str, result: &Result<Value, EngineError>) -> Option<
         .then(|| Notice::info(HIDDEN)),
         // Picture in picture: only the words above, chosen by the engine's own fixed answer.
         ("tab.closeOthers", Ok(answer)) => {
-            let closed = answer.get("closed").and_then(Value::as_u64).unwrap_or(0);
-            let kept = u64::try_from(emblem_domain::tabs::CLOSED_CAP).unwrap_or(u64::MAX);
-            (closed > kept).then(|| {
+            let count = |key: &str| answer.get(key).and_then(Value::as_u64).unwrap_or(0);
+            let (closed, lost) = (count("closed"), count("lost"));
+            (lost > 0).then(|| {
                 Notice::info(format!(
-                    "Closed {closed} tabs. Reopen Closed Tab brings back the last {kept}."
+                    "Closed {closed} tabs. {lost} of them can't be brought back with Reopen Closed Tab."
                 ))
             })
         }
@@ -1071,11 +1071,22 @@ mod tests {
         // Opening and closing say nothing when they work (the window changes), except that
         // Reopen Closed Tab keeps the last 20: more closed than that is said once.
         assert_eq!(say("tab.duplicate", &Ok(json!({ "id": 4 }))), None);
-        assert_eq!(say("tab.closeOthers", &Ok(json!({ "closed": 2 }))), None);
-        assert_eq!(say("tab.closeOthers", &Ok(json!({ "closed": 20 }))), None);
+        // Close Other Tabs says only what cannot be reopened: nothing when the list holds them all.
         assert_eq!(
-            say("tab.closeOthers", &Ok(json!({ "closed": 29 }))).as_deref(),
-            Some("Closed 29 tabs. Reopen Closed Tab brings back the last 20.")
+            say("tab.closeOthers", &Ok(json!({ "closed": 2, "lost": 0 }))),
+            None
+        );
+        assert_eq!(
+            say("tab.closeOthers", &Ok(json!({ "closed": 20, "lost": 0 }))),
+            None
+        );
+        assert_eq!(
+            say("tab.closeOthers", &Ok(json!({ "closed": 21, "lost": 1 }))).as_deref(),
+            Some("Closed 21 tabs. 1 of them can't be brought back with Reopen Closed Tab.")
+        );
+        assert_eq!(
+            say("tab.closeOthers", &Ok(json!({ "closed": 29, "lost": 9 }))).as_deref(),
+            Some("Closed 29 tabs. 9 of them can't be brought back with Reopen Closed Tab.")
         );
     }
 

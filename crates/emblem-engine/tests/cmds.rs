@@ -8797,7 +8797,7 @@ fn close_others_keeps_the_pins_and_the_chosen_tab() -> Res<()> {
         Some(2),
     )?;
     let out = w.ui("tab.closeOthers", json!({}))?;
-    assert_eq!(out, json!({ "closed": 3 }));
+    assert_eq!(out, json!({ "closed": 3, "lost": 0 }));
     assert_eq!(w.ids(), [1, 3]);
     assert_eq!(w.selected(), Some(TabId(3)));
     assert!(w.tab(TabId(1))?.pinned);
@@ -8834,6 +8834,30 @@ fn close_others_follows_the_rules_of_close_for_private_tabs() -> Res<()> {
     assert_eq!(w.state().strip.closed.len(), 1);
     assert_eq!(w.state().strip.closed.last().map(|c| c.tab.id), Some(a));
     assert!(w.state().strip.get(p).is_none());
+    Ok(())
+}
+
+#[test]
+fn close_others_counts_what_the_reopen_list_cannot_bring_back() -> Res<()> {
+    // The list holds the last 20: of 20 closed tabs none is lost, of 21 one is.
+    for (others, lost) in [(19, 0), (20, 0), (21, 1), (29, 9)] {
+        let mut w = World::new()?;
+        let urls = pages(others + 1);
+        w.restore(&unpinned(&urls), Some(0))?;
+        let out = w.ui("tab.closeOthers", json!({}))?;
+        assert_eq!(out, json!({ "closed": others, "lost": lost }), "{others}");
+        assert_eq!(w.state().strip.closed.len(), others.min(20), "{others}");
+    }
+    // A private tab is never on the list: it counts as lost however few tabs there are.
+    let mut w = World::new()?;
+    let keep = w.open(json!({ "url": "https://a.example/" }))?;
+    w.open(json!({ "url": "https://b.example/" }))?;
+    w.open(json!({ "url": "https://p1.example/", "private": true }))?;
+    w.open(json!({ "url": "https://p2.example/", "private": true }))?;
+    w.ui("tab.select", json!({ "id": keep.0 }))?;
+    let out = w.ui("tab.closeOthers", json!({}))?;
+    assert_eq!(out, json!({ "closed": 3, "lost": 2 }));
+    assert_eq!(w.state().strip.closed.len(), 1);
     Ok(())
 }
 

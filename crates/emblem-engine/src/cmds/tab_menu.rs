@@ -17,7 +17,8 @@
 //!   asks nothing either, the pages stay in History, and a confirmation is the owner's call. The tab
 //!   that stays is selected first.
 
-use emblem_domain::{Event, Strip, Tab, strip_click_ids};
+use emblem_domain::tabs::CLOSED_CAP;
+use emblem_domain::{Event, Persistence, Strip, Tab, strip_click_ids};
 use emblem_primitives::{ErrorCode, SiteUrl};
 use schemars::JsonSchema;
 use serde::Serialize;
@@ -187,6 +188,9 @@ impl Command for TabCopyCleanLink {
 pub(crate) struct ClosedOthers {
     /// How many tabs were closed.
     pub closed: usize,
+    /// How many of them `tab.reopen` cannot bring back: the private and reading tabs (never on the
+    /// reopen list) and the normal ones past the `CLOSED_CAP` it holds.
+    pub lost: usize,
 }
 
 /// The tabs `tab.closeOthers` closes with `keep` staying: every one but it and the pinned ones.
@@ -252,8 +256,14 @@ impl Command for TabCloseOthers {
         for tab in &going {
             close_tab_events(ctx, tab);
         }
+        let listed = going
+            .iter()
+            .filter(|t| t.persistence() == Persistence::Always && !t.is_reader())
+            .count();
+        let lost = going.len() - listed + listed.saturating_sub(CLOSED_CAP);
         Ok(Outcome::Ready(ClosedOthers {
             closed: going.len(),
+            lost,
         }))
     }
 }
