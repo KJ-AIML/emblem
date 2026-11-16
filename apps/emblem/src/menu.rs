@@ -26,8 +26,8 @@ use gpui::{App, Menu, MenuItem, OsAction, SystemMenuType, WindowHandle, actions}
 
 use crate::app::{
     Browser, CURTAIN_PICK, EditCopy, EditCut, EditPaste, EditRedo, EditSelectAll, EditUndo,
-    FindNext, FindOpen, FindPrev, PIP_TOGGLE, PasteAndGo, PasteAndGoMenu, Quit, READER_TOGGLE,
-    RunCommand, UPDATE_CHECK_NOW,
+    FindNext, FindOpen, FindPrev, PIP_TOGGLE, PasteAndGoMenu, Quit, READER_TOGGLE, RunCommand,
+    UPDATE_CHECK_NOW,
 };
 use crate::ui::window::WindowView;
 
@@ -278,7 +278,7 @@ pub fn menus() -> Vec<Menu> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::{global_bindings, pin_toggle_params};
+    use crate::app::{PasteAndGo, global_bindings, pin_toggle_params};
     use emblem_domain::Tab;
     use emblem_engine::{Registry, cmds};
     use emblem_primitives::{Millis, TabId};
