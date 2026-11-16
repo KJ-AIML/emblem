@@ -4101,6 +4101,7 @@ const EXPECTED: &[(&str, &[Surface])] = &[
     ("tab.copyCleanLink", &[Surface::Ui]),
     ("tab.closeOthers", &[Surface::Ui]),
     ("page.zoom", &[Surface::Ui]),
+    ("page.editing", &[Surface::Ui]),
     ("tab.navigate", &[Surface::Ui, Surface::Script]),
     ("tab.reload", &[Surface::Ui, Surface::Script]),
     ("tab.back", &[Surface::Ui, Surface::Script]),
@@ -9190,5 +9191,101 @@ fn a_script_that_closes_the_last_tab_leaves_the_strip_empty() -> Res<()> {
     assert!(w.ids().is_empty());
     assert_eq!(field_asks(&w), asked);
     assert_eq!(w.state().strip.closed.len(), 1);
+    Ok(())
+}
+
+// ---- page.editing: is the person typing in the page (Paste and Go asks before it goes) --------
+
+#[test]
+fn page_editing_asks_the_page_and_answers_what_it_says() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    let reply = w.pending("page.editing", json!({}), Call::ui())?;
+    // The question is a script in the page's isolated world, its answer cut at a few units, and a
+    // short timer bounds the wait: one reply id for both.
+    let n = w.web.applied.len();
+    let Some(Effect::Eval {
+        tab,
+        script,
+        reply: asked,
+        max_units,
+    }) = w.web.applied.get(n - 2)
+    else {
+        return Err("no Eval".into());
+    };
+    assert_eq!((*tab, *asked), (a, reply));
+    assert!(*max_units <= 16, "{max_units}");
+    for must in [
+        "document.activeElement",
+        "isContentEditable",
+        "textarea",
+        "shadowRoot",
+        "iframe",
+        "'editable'",
+    ] {
+        assert!(script.contains(must), "the script lacks {must}: {script}");
+    }
+    assert_eq!(
+        w.web.applied.get(n - 1),
+        Some(&Effect::Timer {
+            after_ms: cmds::EDITING_TIMEOUT_MS,
+            reply
+        })
+    );
+    assert!(cmds::EDITING_TIMEOUT_MS <= 3_000);
+    assert!(w.answers(reply).is_empty(), "not answered yet");
+    w.web_event(WebEvent::EvalResult {
+        reply,
+        value: Ok("editable".to_owned()),
+    })?;
+    assert_eq!(w.answers(reply), [&Ok(json!("editable"))]);
+    let reply = w.pending("page.editing", json!({}), Call::ui())?;
+    w.web_event(WebEvent::EvalResult {
+        reply,
+        value: Ok("no".to_owned()),
+    })?;
+    assert_eq!(w.answers(reply), [&Ok(json!("no"))]);
+    // A page that cannot say is an error (the window then does nothing), and so is one that is
+    // too slow.
+    let reply = w.pending("page.editing", json!({}), Call::ui())?;
+    w.web_event(WebEvent::EvalResult {
+        reply,
+        value: Err("TypeError".to_owned()),
+    })?;
+    assert!(matches!(w.answers(reply)[..], [Err(_)]));
+    let reply = w.pending("page.editing", json!({}), Call::ui())?;
+    w.web_event(WebEvent::TimerFired { reply })?;
+    let [Err(e)] = w.answers(reply)[..] else {
+        return Err("no timeout answer".into());
+    };
+    assert_eq!(e.code, ErrorCode::Timeout);
+    Ok(())
+}
+
+#[test]
+fn page_editing_is_for_the_window_and_for_a_tab_with_a_web_page() -> Res<()> {
+    let mut w = World::new()?;
+    let blank = w.open(json!({}))?;
+    assert_eq!(
+        code(w.ui("page.editing", json!({ "id": 99 })))?,
+        ErrorCode::NotFound
+    );
+    assert_eq!(
+        code(w.script("page.editing", json!({})))?,
+        ErrorCode::SurfaceDenied
+    );
+    w.ui("page.open", json!({ "page": "history" }))?;
+    assert_eq!(
+        code(w.ui("page.editing", json!({})))?,
+        ErrorCode::Unavailable
+    );
+    // Nothing was asked of any page.
+    assert!(
+        !w.web
+            .applied
+            .iter()
+            .any(|e| matches!(e, Effect::Eval { .. }))
+    );
+    assert!(w.tab(blank).is_ok());
     Ok(())
 }

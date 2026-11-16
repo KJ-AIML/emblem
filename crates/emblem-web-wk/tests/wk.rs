@@ -49,6 +49,7 @@ const TESTS: &[&str] = &[
     "default_shield_rules_compile",
     "crash_then_reload_same_view",
     "page_zoom_scales_the_page_and_follows_the_level",
+    "page_editing_tells_a_field_from_a_page",
     "every_load_ends",
     "an_address_over_two_mib_is_refused_by_the_policy",
     #[cfg(debug_assertions)]
@@ -165,6 +166,17 @@ const T3: TabId = TabId(3);
 /// `localhost` on it).
 static SERVER_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
 
+/// The page `page.editing`'s script is run on: a field of each kind, things that are not fields,
+/// an open shadow root with a field in it, and a frame.
+const EDITING_PAGE: &str = "<!doctype html><html><body>\
+<input id='text' type='text'><input id='email' type='email'><input id='box' type='checkbox'>\
+<input id='send' type='submit' value='go'><textarea id='area'></textarea>\
+<div id='rich' contenteditable='true' tabindex='0'>x</div><div id='plain' tabindex='0'>x</div>\
+<button id='button'>b</button><a id='link' href='#top'>l</a><div id='host'></div>\
+<iframe id='frame' src='about:blank'></iframe>\
+<script>var r = document.getElementById('host').attachShadow({mode: 'open'});\
+r.innerHTML = \"<input id='inner' type='text'>\";</script></body></html>";
+
 fn serve() -> std::io::Result<u16> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let port = listener.local_addr()?.port();
@@ -213,6 +225,9 @@ fn answer(mut stream: TcpStream) {
     let path = first.split(' ').nth(1).unwrap_or("/").to_owned();
     if path.starts_with("/curtain") {
         return reply_curtain(&mut stream, &path);
+    }
+    if path.starts_with("/editing") {
+        return reply(&mut stream, EDITING_PAGE);
     }
     if path.starts_with("/find-plain") {
         return reply_plain(&mut stream, &find_long_text());
@@ -1276,6 +1291,46 @@ fn default_shield_rules_compile(mtm: MainThreadMarker, port: u16, r: &mut Report
     );
     let opened = h.open(T1, "/shield", false);
     r.check("a page loads under it", opened.is_some(), "");
+}
+
+fn page_editing_tells_a_field_from_a_page(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    h.open(T1, "/editing", false);
+    let script = emblem_engine::cmds::page_editing_script();
+    let ask = |h: &mut H| h.eval(T1, script);
+    let nothing = ask(&mut h);
+    r.check(
+        "nothing focused: no",
+        nothing.as_deref() == Ok("no"),
+        format!("{nothing:?}"),
+    );
+    // Each element is focused, then asked about.
+    for (focus, want) in [
+        ("document.getElementById('text').focus()", "editable"),
+        ("document.getElementById('email').focus()", "editable"),
+        ("document.getElementById('area').focus()", "editable"),
+        ("document.getElementById('rich').focus()", "editable"),
+        (
+            "document.getElementById('host').shadowRoot.getElementById('inner').focus()",
+            "editable",
+        ),
+        ("document.getElementById('frame').focus()", "editable"),
+        ("document.getElementById('box').focus()", "no"),
+        ("document.getElementById('send').focus()", "no"),
+        ("document.getElementById('button').focus()", "no"),
+        ("document.getElementById('link').focus()", "no"),
+        ("document.getElementById('plain').focus()", "no"),
+    ] {
+        let _ = h.eval(T1, focus);
+        let got = ask(&mut h);
+        r.check(
+            &format!("{focus} -> {want}"),
+            got.as_deref() == Ok(want),
+            format!("{got:?}"),
+        );
+    }
 }
 
 /// The layout width of `tab`'s page in CSS pixels (`window.innerWidth`), which page zoom divides by
@@ -3745,6 +3800,9 @@ fn run(name: &str, mtm: MainThreadMarker, port: u16, r: &mut Report) {
         "rules_compile_once_then_cache_hit" => rules_compile_once_then_cache_hit(mtm, port, r),
         "default_shield_rules_compile" => default_shield_rules_compile(mtm, port, r),
         "crash_then_reload_same_view" => crash_then_reload_same_view(mtm, port, r),
+        "page_editing_tells_a_field_from_a_page" => {
+            page_editing_tells_a_field_from_a_page(mtm, port, r)
+        }
         "page_zoom_scales_the_page_and_follows_the_level" => {
             page_zoom_scales_the_page_and_follows_the_level(mtm, port, r);
         }

@@ -19,7 +19,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::tab::require_view;
-use super::{OneTab, target};
+use super::{MaybeTab, OneTab, target};
 use crate::{
     Access, CmdError, Command, CommandSpec, Ctx, Effect, Example, Kind, Outcome, Surfaces, Wait,
     spec,
@@ -28,6 +28,7 @@ use crate::{
 pub(super) fn all() -> Vec<CommandSpec> {
     vec![
         spec::<PageText>(),
+        spec::<PageEditing>(),
         spec::<PageScreenshot>(),
         spec::<TabWait>(),
     ]
@@ -152,6 +153,94 @@ impl Command for PageText {
         });
         ctx.effect(Effect::Timer {
             after_ms: PAGE_TIMEOUT_MS,
+            reply,
+        });
+        Ok(Outcome::Pending(reply))
+    }
+}
+
+// ---- page.editing -----------------------------------------------------------------------------
+
+/// How long `page.editing` waits for the page: short, because a key press waits for it (`page.text`
+/// waits 10 s). A page that is slower than this is not asked again: the window does nothing.
+pub const EDITING_TIMEOUT_MS: u64 = 2_000;
+
+/// What `page.editing` runs in the page's isolated world: `'editable'` when the element that has
+/// the focus is one the person types in (a text field, a text area, a content-editable element, an
+/// open shadow root's focused one), or a frame, whose inside a page cannot be looked into (it may be
+/// an editor: Google Docs types in one), and `'no'` for anything else, a button, a link, a check
+/// box, the body.
+const EDITING_SCRIPT: &str = "(function () {\
+ var e = document.activeElement, depth = 0;\
+ while (e && e.shadowRoot && e.shadowRoot.activeElement && depth < 8) { e = e.shadowRoot.activeElement; depth++; }\
+ if (!e || e === document.body || e === document.documentElement) { return 'no'; }\
+ var tag = (e.tagName || '').toLowerCase();\
+ if (tag === 'iframe' || tag === 'frame' || tag === 'textarea') { return 'editable'; }\
+ if (tag === 'input') {\
+  var t = (e.type || 'text').toLowerCase();\
+  var not = ['button', 'checkbox', 'radio', 'submit', 'reset', 'image', 'file', 'range', 'color', 'hidden'];\
+  return not.indexOf(t) < 0 ? 'editable' : 'no';\
+ }\
+ return e.isContentEditable ? 'editable' : 'no';\
+})()";
+
+/// What `page.editing` asks the page (public so the web engine's window test can run the very
+/// script).
+pub fn page_editing_script() -> &'static str {
+    EDITING_SCRIPT
+}
+
+/// The most units of the page's answer that cross into the browser (`'editable'` is eight).
+const EDITING_MAX_UNITS: usize = 16;
+
+/// `page.editing {id?}`, UI only: is the person typing in the page of the tab (the selected one by
+/// default)? Answers `"editable"` or `"no"`, later, from the page (`Wait::Eval`, like `page.text`):
+/// Paste and Go asks it before it goes, so ⇧⌘V never navigates away from a page being edited.
+/// `Unavailable` for a tab with no web page (blank, an Emblem page, a reading view); `Timeout` after
+/// `EDITING_TIMEOUT_MS`.
+pub(crate) struct PageEditing;
+
+impl Command for PageEditing {
+    const ID: &'static str = "page.editing";
+    const KIND: Kind = Kind::Action;
+    const ACCESS: Access = Access::Open;
+    const SURFACES: Surfaces = Surfaces::UI;
+    type Params = MaybeTab;
+    type Output = PageTextAnswer;
+
+    fn examples() -> Vec<Example<MaybeTab>> {
+        vec![
+            Example::ok(
+                MaybeTab { id: None },
+                "is the selected page being typed in?",
+            ),
+            Example::err(
+                MaybeTab {
+                    id: Some(TabId(99)),
+                },
+                ErrorCode::NotFound,
+                "no such tab",
+            ),
+        ]
+    }
+
+    fn run(ctx: &mut Ctx<'_>, p: MaybeTab) -> Result<Outcome<PageTextAnswer>, CmdError> {
+        let tab = require_view(target(ctx, p.id)?)?;
+        if tab.is_reader() {
+            return Err(CmdError::new(
+                ErrorCode::Unavailable,
+                "a reading view has no field to type in",
+            ));
+        }
+        let reply = ctx.pending(Wait::Eval(tab.id));
+        ctx.effect(Effect::Eval {
+            tab: tab.id,
+            script: EDITING_SCRIPT.to_owned(),
+            reply,
+            max_units: EDITING_MAX_UNITS,
+        });
+        ctx.effect(Effect::Timer {
+            after_ms: EDITING_TIMEOUT_MS,
             reply,
         });
         Ok(Outcome::Pending(reply))

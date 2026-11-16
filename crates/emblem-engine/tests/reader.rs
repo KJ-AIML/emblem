@@ -1154,7 +1154,12 @@ fn a_reading_view_is_not_duplicated_and_has_no_address_to_copy() -> Res<()> {
     let reader = opened_id(&toggled)?;
     assert!(w.state().strip.get(reader).is_some_and(|t| t.is_reader()));
     // The reader tab is selected: it has no page of its own to copy or to name.
-    for id in ["tab.duplicate", "tab.copyAddress", "tab.copyCleanLink"] {
+    for id in [
+        "tab.duplicate",
+        "tab.copyAddress",
+        "tab.copyCleanLink",
+        "page.editing",
+    ] {
         let got = w.ui(id, json!({}));
         assert_eq!(error_code(&got), Some(ErrorCode::Unavailable), "{id}");
     }
