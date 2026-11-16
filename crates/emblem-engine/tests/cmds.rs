@@ -9232,7 +9232,7 @@ fn page_editing_asks_the_page_and_answers_what_it_says() -> Res<()> {
             reply
         })
     );
-    assert!(cmds::EDITING_TIMEOUT_MS <= 3_000);
+    const { assert!(cmds::EDITING_TIMEOUT_MS <= 3_000) };
     assert!(w.answers(reply).is_empty(), "not answered yet");
     w.web_event(WebEvent::EvalResult {
         reply,
