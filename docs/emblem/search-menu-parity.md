@@ -2,16 +2,18 @@
 
 This plans the tasks that follow P3d. Search's menus are the spec: `Sources/Search/App.swift` (the menus) and `Sources/Search/Shortcuts.swift` (the shortcut of each item, `Command.all`). Emblem's menus are `apps/emblem/src/menu.rs` and every key is in `crates/emblem-blueprint/src/keymap.rs` (the one table: commands, the window's keys and the Mac's standard keys).
 
-Status words: **has** (was there before P3d), **added in P3d**, **needs feature X** (a new command, effect or view; not a menu job), **P5** (spaces, profiles, several windows), **not planned**.
+Status words: **has** (was there before P3d), **added in P3d** (the first round: the standard menus, Close Window, Pin or Unpin, next and previous tab), **added in round 2** (Duplicate Tab, Copy Address, Copy Clean Link, Paste and Go, Close Other Tabs, page zoom), **buildable now** (every part exists; a small task), **needs feature X** (a new view or system call), **P5** (spaces, profiles, several windows), **not planned**.
 
-Emblem's own keys that Search does not have: `⌘1` to `⌘9` (ADR-001 F1: Search uses `⌃1` to `⌃9` for spaces), `⌃Tab` as plain next tab, `⌥⌘B` for the bookmarks page.
+Keys that differ: Search has `⌘1` to `⌘9` for tabs too (`Shortcuts.swift` reserves them; it has no menu items for them, Emblem shows "Tab 1" to "Last Tab"), and uses `⌃1` to `⌃9` for spaces. Search's `⌃Tab` is the recent-tab switcher (most recently used first); Emblem's is plain next tab, and `⇧⌘]` and `⇧⌘[` are the linear steps in both. `⌥⌘B` for the bookmarks page is Emblem's (Safari's; Search has no key for it).
+
+**Menu order.** Search's order is File, Edit, View, Tabs, Bookmarks, History (Back and Forward are in Tabs); Emblem's is File, Edit, View, History, Bookmarks, Tabs, then Window and Help. Moving them is a one-line reorder in `menu.rs` if the owner wants it.
 
 ## Emblem (the app menu; Search's "Search")
 
 | Search menu item | Search shortcut | Emblem status | Note |
 |---|---|---|---|
 | About Search | none | added in P3d | AppKit's standard panel with the name, the version and the MIT credit line for Search; the bundled app shows its own icon and `Info.plist` version. |
-| Check for Updates… | none | has | `update.checkNow`. No key, as in any Mac app. |
+| Check for Updates… | none | has (one state) | `update.checkNow`. No key, as in any Mac app. Search's item changes with the updater (Checking…, Install Update, Downloading Update…, Restart to Update, Download Update…, `App.swift` `UpdateMenuItem`); Emblem's is one static line and the states are on the Settings page (needs feature: dynamic menu state). |
 | Settings… | `⌘,` | has | `page.open {settings}`. |
 | Welcome… | none | needs feature: a Welcome page | No such page in Emblem yet. |
 | Passwords… | `⌥⌘L` | needs feature: the password manager's view | The vault only offers (R7); the manager is a later view. |
@@ -24,7 +26,7 @@ Emblem's own keys that Search does not have: `⌘1` to `⌘9` (ADR-001 F1: Searc
 
 | Search menu item | Search shortcut | Emblem status | Note |
 |---|---|---|---|
-| New Window | `⌘N` | P5 | One window by design (ADR-001 F1; several windows are F14). |
+| New Window | `⌘N` | P5 | One window by design (ADR-001 F1; several windows are F14). Search's Dock menu has New Window too (`Links.swift`); Emblem has no Dock menu. |
 | Profile > (profiles), New Profile… | none | P5 | Search shows it once there is more than one profile. |
 | New Tab | `⌘T` | has | `tab.new`. |
 | New Private Tab | `⇧⌘N` | has | `tab.newPrivate`. |
@@ -43,7 +45,7 @@ Emblem's own keys that Search does not have: `⌘1` to `⌘9` (ADR-001 F1: Searc
 | Search menu item | Search shortcut | Emblem status | Note |
 |---|---|---|---|
 | Undo, Redo, Cut, Copy, Paste, Select All | `⌘Z`, `⇧⌘Z`, `⌘X`, `⌘C`, `⌘V`, `⌘A` | has | Now in the keymap table (`SystemAction`), not hard-coded in the app. AppKit adds AutoFill, Start Dictation and Emoji & Symbols. |
-| Copy Clean Link | `⌥⇧⌘C` | needs feature: a clipboard write (an effect and a command) | `strip_click_ids` exists in `emblem-domain` and `tab.navigate` uses it. |
+| Copy Clean Link | `⌥⇧⌘C` | added in round 2 | `tab.copyCleanLink`: the address without a user name and password and without click IDs (`strip_click_ids`), put on the clipboard by the app (`Effect::CopyText`; a test world never touches the clipboard). Says "Clean link copied". |
 | Find on Page… | `⌘F` | has | The find bar. |
 | Find Next, Find Previous | `⌘G`, `⇧⌘G` | has | |
 | Substitutions, Spelling and Grammar | none | needs feature: text-checking settings | Per-page WebKit preferences; low priority. |
@@ -57,7 +59,7 @@ Emblem's own keys that Search does not have: `⌘1` to `⌘9` (ADR-001 F1: Searc
 | Tabs Wear (the glyph picker) | none | needs feature: tab glyph styles | |
 | Fold All Groups, Unfold All Groups | `⌥⌘[`, `⌥⌘]` | needs feature: tab groups | ADR-001 F1 lists groups as a non-goal for now. |
 | Reload Page | `⌘R` | has | `tab.reload`. |
-| Reload Page From Origin | `⌥⌘R` | needs feature: a from-origin reload | `tab.reload` has no such parameter. |
+| Reload Page From Origin | `⌥⌘R` | buildable now | A `fromOrigin` parameter on `tab.reload` and `WKWebView.reloadFromOrigin`; the key is free. |
 | Reading Mode | `⇧⌘R` | has | "Show Reader", `reader.toggle`. |
 | Float Video | `⇧⌘P` | has | "Picture in Picture", `pip.toggle`. |
 | Side Panel > … | none | needs feature: websites in a side panel | Off by default in Search too. |
@@ -65,7 +67,7 @@ Emblem's own keys that Search does not have: `⌘1` to `⌘9` (ADR-001 F1: Searc
 | Summarize Page, Ask About This Page… | none | needs feature: AI | R6: a flag off by default, and R2 for the network. |
 | Hide Elements… | `⇧⌘H` | has | "Hide Part of the Page…", `curtain.pick`. |
 | Hidden on This Site… | `⇧⌘U` | has | "Show What I Hid", `curtain.list`. |
-| Zoom In, Zoom Out, Actual Size | `⌘+`, `⌘-`, `⌘0` | needs feature: page zoom | `⌘0`, `⌘-` and `⌘=` are free in the keymap. |
+| Zoom In, Zoom Out, Actual Size | `⌘+`, `⌘-`, `⌘0` | added in round 2 | `page.zoom {step}`: a tenth a press (×1.1, as Search), 30 % to 500 % (Search: 40 % to 300 %), `WKWebView.pageZoom`. Remembered **per site in memory** (a private tab has its own level for a site); a zoom is forgotten at quit: keeping it is needs feature: a store table for per-site zoom. `⌘=` also zooms in. |
 | Web Inspector, JavaScript Console, Inspect Element | `⌥⌘I`, `⌥⌘J`, `⌥⌘C` | needs feature: web inspector | |
 | (AppKit) Enter Full Screen | none | AppKit adds it | Seen in the View menu of the running app. |
 
@@ -74,21 +76,21 @@ Emblem's own keys that Search does not have: `⌘1` to `⌘9` (ADR-001 F1: Searc
 | Search menu item | Search shortcut | Emblem status | Note |
 |---|---|---|---|
 | Back, Forward | `⌘[`, `⌘]` | has | In Emblem's History menu (Search puts them in Tabs). |
-| Next Tab, Previous Tab | `⇧⌘]`, `⇧⌘[` | added in P3d | The menu shows these; `⌃Tab` and `⌃⇧Tab` still work (the same commands). |
+| Next Tab, Previous Tab | `⇧⌘]`, `⇧⌘[` | added in P3d | The menu shows these; `⌃Tab` and `⌃⇧Tab` still work (the same commands). Not yet driven with a page focused. |
 | Switch to Recent Tab | `⌃Tab` | needs feature: the recent-tab switcher | In Emblem `⌃Tab` is plain next tab, not most-recent-first. |
 | Search Tabs… | `⌘K` | needs feature: tab search | |
 | Split Current Page, Focus Left Page, Focus Right Page, Focus Other Page, Swap Pages, Separate Split Tabs, Close Both Pages | `⌥⌘N`, `⌃←`, `⌃→`, none, none, none, none | needs feature: split view | Off by default in Search too. |
-| Pin Tab, Unpin Tab | none | added in P3d | One item, "Pin or Unpin Tab": it runs the engine's `tab.pin` for the selected tab with the opposite of what it is. Nothing in the window ran `tab.pin` before. |
+| Pin Tab, Unpin Tab | none | added in P3d | One item, "Pin or Unpin Tab": it runs the engine's `tab.pin` for the selected tab with the opposite of what it is. Nothing in the window ran `tab.pin` before. Greyed when no tab is selected (see "Dynamic menu state" below). |
 | Pin Tab as Row, Show Pin as Square or Row, Change Letter | none | needs feature: pin rows and letters | |
 | Rename Tab | none | needs feature: tab rename | |
-| Duplicate Tab | `⌘D` | needs feature: `tab.duplicate` | `⌘D` is free in Emblem's keymap. |
-| Copy Address | `⇧⌘C` | needs feature: a clipboard write | |
-| Copy as Markdown Link | none | needs feature: a clipboard write | |
-| Paste and Go | `⇧⌘V` | needs feature: a clipboard read into the address field | |
-| Close Other Tabs | none | needs feature: `tab.closeOthers` | |
+| Duplicate Tab | `⌘D` | added in round 2 | `tab.duplicate`: the same page in a new tab beside it, selected; a private tab is copied as a private tab on its own store (a sign-in carries over, R4). A blank tab, an Emblem page and a reading view say "This tab has no web page to copy." |
+| Copy Address | `⇧⌘C` | added in round 2 | `tab.copyAddress`: the address without a user name and password. Says "Address copied". |
+| Copy as Markdown Link | none | buildable now | `Effect::CopyText` exists; it needs a `tab.copyMarkdownLink` that escapes the title (Search's `markdownLink`). |
+| Paste and Go | `⇧⌘V` | added in round 2 | The window reads the clipboard on the key press or the menu click (nothing fills itself, R7) and runs `field.submit {text}`: an address or a search, in the selected tab. In the address field `⇧⌘V` does this too. |
+| Close Other Tabs | none | added in round 2 | `tab.closeOthers`: every tab but the selected one and the pinned ones, each closed as `tab.close` closes it (a normal tab can be reopened with `⇧⌘T`, so nothing asks first; a private tab is gone, R4). |
 | Stop Sound in Tab | `⇧⌘M` | needs feature: tab audio | `⌘M` is Minimize, so this one is `⇧⌘M`. |
 | Space 1 to Space 9 | `⌃1` to `⌃9` | P5 | Spaces. |
-| (Emblem only) Tab 1 to Tab 8, Last Tab | `⌘1` to `⌘9` | has | ADR-001 F1. |
+| Tab 1 to Tab 8, Last Tab (Search has the keys, no items) | `⌘1` to `⌘9` | has | ADR-001 F1; Emblem also shows them as menu items. |
 
 ## Bookmarks
 
@@ -137,11 +139,24 @@ The test `every_window_command_is_in_a_menu_or_listed_with_where_it_is` (`apps/e
 | `tab.move`, `tab.select`, `window.setSidebarWidth` | dragging and clicking |
 | `update.install` | the Settings page, by design |
 
+## Dynamic menu state (what GPUI gives for free)
+
+GPUI enables a menu item exactly when some listener takes its action (`App::is_action_available`: the window's focus path, or a global listener). Two things follow, both used in P3d:
+
+- A menu item whose action has nobody listening is greyed. The test `every_menu_action_has_a_handler_or_gpui_would_grey_it` reads the sources for each action's listener.
+- An item can be enabled by state when the window listens for its action only then: "Pin or Unpin Tab" is answered by the window root only while a tab is selected, so it is greyed with none. The same would grey Copy Address and Duplicate Tab on a blank tab, Back and Forward at the ends of the history, and Reopen Closed Tab with nothing closed. Changing an item's *words* (Search's "Hide Sidebar" or "Show Sidebar", "Edit Bookmark…" or "Add This Page") still needs the menu rebuilt (`set_menus`), which is the real "dynamic menu state" task, together with lists built from state (Recently Visited, Recently Closed, bookmarks).
+
+## Not done on purpose
+
+- **Print `⌘P`** needs `NSPrintOperation` on the page's view (and the print settings); Save Page As, Export as PDF, Share, the web inspector, split view, the side panel, AI, dark pages, profiles and new windows are later tasks, listed above.
+- **Per-site zoom on disk** needs a store table (format stamp) and a Settings entry to clear it.
+- **Clear History `⇧⌘⌫`** has no key until the clear sheet can be opened from the menu (see History).
+
 ## Next tasks this suggests
 
-1. **Clipboard**: one effect and port for writing text (and reading it into the field) unlocks Copy Address `⇧⌘C`, Copy Clean Link `⌥⇧⌘C`, Copy as Markdown Link and Paste and Go `⇧⌘V`.
-2. **Tab commands**: `tab.duplicate` `⌘D`, `tab.closeOthers`, rename, and a from-origin reload `⌥⌘R`.
-3. **Page zoom** `⌘+`, `⌘-`, `⌘0`; **print, save and PDF**; **the web inspector** `⌥⌘I`, `⌥⌘J`, `⌥⌘C`.
-4. **A menu-reachable clear sheet** (History `⇧⌘⌫`), and **toggle-a-setting menu items** (Show Bookmarks Bar).
-5. **Dynamic menu state**: enabling and renaming items from the window's state (Reopen Closed Tab, Back, Forward, Pin or Unpin), and lists built from state (Recently Visited, Recently Closed, bookmarks).
+1. **Small commands, parts exist**: Copy as Markdown Link (`Effect::CopyText` is there), a from-origin reload `⌥⌘R`, Rename Tab.
+2. **Page zoom on disk** (a store table), and **print, save and PDF**, and **the web inspector** `⌥⌘I`, `⌥⌘J`, `⌥⌘C`.
+3. **A menu-reachable clear sheet** (History `⇧⌘⌫`), and **toggle-a-setting menu items** (Show Bookmarks Bar).
+4. **Dynamic menu state**: items greyed by state through listeners (above), items renamed by state, and lists built from state (Recently Visited, Recently Closed, bookmarks).
+5. **Search Tabs `⌘K`**, the recent-tab switcher for `⌃Tab`, pin rows and letters, tab groups.
 6. **P5**: New Window `⌘N`, Profile, Spaces `⌃1` to `⌃9`.
