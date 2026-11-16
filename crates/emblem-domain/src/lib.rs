@@ -40,6 +40,7 @@ pub mod state;
 pub mod tabs;
 pub mod update;
 pub mod user_agent;
+pub mod zoom;
 
 pub use address::{Intent, Search, Suggestion, interpret, rank, search};
 pub use bookmarks::{BookmarkError, BookmarkTree};
@@ -59,3 +60,4 @@ pub use shield::{Rule, RuleSet};
 pub use site_identity::Identity;
 pub use state::BrowserState;
 pub use tabs::{ClosedTab, Hold, Life, Pressure, Strip, Tab, TabOrigin, Transition};
+pub use zoom::Zoom;

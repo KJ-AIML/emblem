@@ -220,6 +220,8 @@ impl Persisted<Record> {
             | Event::PipChanged { .. }
             | Event::UpdateChanged { .. }
             | Event::SidebarFolded(_)
+            | Event::TabZoomed { .. }
+            | Event::SiteZoomed { .. }
             | Event::TabLoadBegan { .. } => {
                 return None;
             }

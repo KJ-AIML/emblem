@@ -196,6 +196,12 @@ impl Default for Keymap {
                 with("page.open", "cmd-shift-j", r#"{"page":"downloads"}"#),
                 with("page.open", "cmd-,", r#"{"page":"settings"}"#),
                 with("page.open", "cmd-alt-b", r#"{"page":"bookmarks"}"#),
+                // Page zoom, Search's keys: ⌘+ (the menu shows it; ⌘= is the same key without the
+                // shift, as in every browser), ⌘- and ⌘0.
+                with("page.zoom", "cmd-+", r#"{"step":"in"}"#),
+                with("page.zoom", "cmd-=", r#"{"step":"in"}"#),
+                with("page.zoom", "cmd--", r#"{"step":"out"}"#),
+                with("page.zoom", "cmd-0", r#"{"step":"reset"}"#),
             ],
         }
     }
@@ -310,7 +316,7 @@ mod tests {
     #[test]
     fn only_select_index_and_page_open_take_params() {
         for b in Keymap::default().bindings() {
-            let takes = matches!(b.id, "tab.selectIndex" | "page.open");
+            let takes = matches!(b.id, "tab.selectIndex" | "page.open" | "page.zoom");
             assert_eq!(b.params.is_some(), takes, "{}", b.accel);
         }
     }
@@ -423,8 +429,9 @@ mod tests {
 
     #[test]
     fn exactly_the_designed_bindings_exist() {
-        // Twenty-two single bindings, the nine `tab.selectIndex` ones and the four pages.
-        assert_eq!(Keymap::default().bindings().len(), 22 + 9 + 4);
+        // Twenty-two single bindings, the nine `tab.selectIndex` ones, the four pages and the four
+        // zoom keys.
+        assert_eq!(Keymap::default().bindings().len(), 22 + 9 + 4 + 4);
     }
 
     #[test]
@@ -451,6 +458,26 @@ mod tests {
         assert_eq!(key(WindowAction::FindPrev), ["cmd-shift-g"]);
         assert_eq!(key(WindowAction::PasteAndGo), ["cmd-shift-v"]);
         assert_eq!(keymap.window_keys().len(), 4);
+    }
+
+    #[test]
+    fn the_zoom_keys_are_searchs_and_take_their_step() {
+        // ⌘+ (and ⌘=), ⌘- and ⌘0, as in Search (`view.zoomIn`, `zoomOut`, `actualSize`).
+        for (accelerator, step) in [
+            ("cmd-+", "in"),
+            ("cmd-=", "in"),
+            ("cmd--", "out"),
+            ("cmd-0", "reset"),
+        ] {
+            let b = bound(accelerator);
+            let params = format!("{{\"step\":\"{step}\"}}");
+            assert_eq!(
+                (b.id, b.params),
+                ("page.zoom", Some(params.as_str())),
+                "{accelerator}"
+            );
+        }
+        assert_eq!(accel("page.zoom"), ["cmd-+", "cmd-=", "cmd--", "cmd-0"]);
     }
 
     #[test]
@@ -564,7 +591,11 @@ mod tests {
                 accel.to_lowercase(),
                 "{id}: {accel} is not lowercase"
             );
-            let segments: Vec<&str> = accel.split('-').collect();
+            // The minus key is written `cmd--`: modifiers, a separator and `-` itself.
+            let segments: Vec<&str> = match accel.strip_suffix("--") {
+                Some(head) => head.split('-').chain(std::iter::once("-")).collect(),
+                None => accel.split('-').collect(),
+            };
             assert!(
                 segments.iter().all(|s| !s.is_empty()),
                 "{id}: {accel} has an empty segment"

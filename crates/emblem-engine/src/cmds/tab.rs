@@ -1201,6 +1201,8 @@ impl Command for TabWebEvent {
                         id: tab,
                         url: url.clone(),
                     });
+                    // The page gets the zoom of its site.
+                    super::zoom::on_commit(ctx, t, &url);
                     // A new document: the video that floated was the page before's, and its window
                     // goes with it. (`Committed` is main-frame and cross-document only: a
                     // `#fragment` or `pushState` of the same page never gets here, and a navigation

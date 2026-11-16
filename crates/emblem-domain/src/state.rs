@@ -18,6 +18,7 @@ use crate::reader::Readers;
 use crate::shield::Rule;
 use crate::tabs::{Life, Pressure, Strip};
 use crate::update::UpdateRuntime;
+use crate::zoom::Zoom;
 
 /// The state the engine owns. Commands read it; only `apply` changes it.
 #[derive(Debug, Clone)]
@@ -125,6 +126,8 @@ pub struct BrowserState {
     /// `sidebar_hides` flag on starts folded (`BrowserState::with_settings`). Only
     /// `Event::SidebarFolded` changes it.
     pub sidebar_folded: bool,
+    /// How big each page is shown (`page.zoom`): per tab and per site. Runtime only: never written.
+    pub zoom: Zoom,
 }
 
 impl Default for BrowserState {
@@ -159,6 +162,7 @@ impl Default for BrowserState {
             picks: BTreeMap::new(),
             update: UpdateRuntime::default(),
             sidebar_folded: false,
+            zoom: Zoom::default(),
         }
     }
 }
@@ -261,6 +265,7 @@ impl BrowserState {
                 self.readers.drop_tab(*id);
                 self.curtain_tabs.remove(id);
                 self.picks.remove(id);
+                self.zoom.forget_tab(*id);
             }
             Event::TabSelected { id, at } => {
                 let before = self.strip.selected;
@@ -568,6 +573,17 @@ impl BrowserState {
             }
             Event::PressureChanged(pressure) => self.pressure = *pressure,
             Event::SidebarFolded(folded) => self.sidebar_folded = *folded,
+            // A zoom for a tab that is not there (it closed first) changes nothing.
+            Event::TabZoomed { id, permille } => {
+                if self.strip.get(*id).is_some() {
+                    self.zoom.set_tab(*id, *permille);
+                }
+            }
+            Event::SiteZoomed {
+                private,
+                host,
+                permille,
+            } => self.zoom.set_site(*private, host, *permille),
             Event::TabCrashReloaded(id) => {
                 if let Some(tab) = self.strip.get_mut(*id) {
                     tab.reload_spent = true;
@@ -2395,5 +2411,38 @@ mod tests {
         });
         assert_eq!(st.update.state.word(), "upToDate");
         assert!(!st.update.busy && st.update.scheduled);
+    }
+
+    #[test]
+    fn zoom_events_change_the_tab_and_the_site_and_a_closed_tab_forgets_its_level() {
+        let mut st = BrowserState::default();
+        open(&mut st, 1, Life::Record);
+        st.apply(&Event::TabZoomed {
+            id: TabId(1),
+            permille: 1210,
+        });
+        st.apply(&Event::SiteZoomed {
+            private: false,
+            host: "a.example".to_owned(),
+            permille: 1210,
+        });
+        assert_eq!(st.zoom.of_tab(TabId(1)), 1210);
+        assert_eq!(st.zoom.of_site(false, "a.example"), 1210);
+        // A level for a tab that is not there is dropped, not kept for a tab that may come.
+        st.apply(&Event::TabZoomed {
+            id: TabId(9),
+            permille: 1500,
+        });
+        assert_eq!(st.zoom.tab_count(), 1);
+        // The site's level outlives the tab; the tab's does not.
+        st.apply(&Event::TabClosed(TabId(1)));
+        assert_eq!(st.zoom.tab_count(), 0);
+        assert_eq!(st.zoom.of_site(false, "a.example"), 1210);
+        st.apply(&Event::SiteZoomed {
+            private: false,
+            host: "a.example".to_owned(),
+            permille: 1000,
+        });
+        assert_eq!(st.zoom.site_count(), 0);
     }
 }

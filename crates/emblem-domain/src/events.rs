@@ -267,6 +267,19 @@ pub enum Event {
     /// (`field.focus`, a blank tab from the window). It is about this window in this run, so it
     /// is never written (`BrowserState::sidebar_folded`).
     SidebarFolded(bool),
+    /// The page of tab `id` is shown at `permille` thousandths (page zoom, `zoom::stepped`): 1000 is
+    /// actual size. Runtime only: a zoom is never written.
+    TabZoomed {
+        id: TabId,
+        permille: u16,
+    },
+    /// The site `host` is zoomed to `permille` for private tabs (`private`) or the others, from now
+    /// on; 1000 forgets it. Runtime only, never written (`zoom`).
+    SiteZoomed {
+        private: bool,
+        host: String,
+        permille: u16,
+    },
 }
 
 impl Event {
@@ -275,7 +288,7 @@ impl Event {
     /// `HistoryRemoved` and `HistoryCleared` are `Always` (the last two belong to the person, not
     /// to a tab); `PressureChanged`, `TabCrashReloaded`, `TabLoading`, `TabLoadBegan`,
     /// `PopupBlocked` and `PopupTaken`, `DialogQueued`, `DialogClosed`, `ReaderOpened`, `PickBegan`,
-    /// `PickEnded`, `PipChanged`, `UpdateChanged`, `SidebarFolded` and `CertBypassed` are
+    /// `PickEnded`, `PipChanged`, `UpdateChanged`, `SidebarFolded`, `TabZoomed`, `SiteZoomed` and `CertBypassed` are
     /// `Never` (they belong to this run). An event about a tab the
     /// state does not know is `Never`, so a mistake can only lose a write, not leak a private
     /// tab.
@@ -313,6 +326,8 @@ impl Event {
             | Event::PipChanged { .. }
             | Event::UpdateChanged { .. }
             | Event::SidebarFolded(_)
+            | Event::TabZoomed { .. }
+            | Event::SiteZoomed { .. }
             | Event::TabLoadBegan { .. } => Persistence::Never,
             Event::TabClosed(id)
             | Event::TabSelected { id, .. }
@@ -517,6 +532,32 @@ mod tests {
                 let json = serde_json::to_string(&e).unwrap();
                 assert_eq!(serde_json::from_str::<Event>(&json).unwrap(), e, "{json}");
             }
+        }
+    }
+
+    #[test]
+    fn a_zoom_is_this_runs_only_whatever_the_tab() {
+        // R4 holds trivially: how big a page is shown, and how big a site is, are never written,
+        // private tab or not, and the events keep their wire form.
+        let st = state();
+        for tab in [1, 2, 3, 99] {
+            let e = Event::TabZoomed {
+                id: TabId(tab),
+                permille: 1210,
+            };
+            assert_eq!(e.persistence(&st), Persistence::Never, "{tab}");
+            let json = serde_json::to_string(&e).unwrap();
+            assert_eq!(serde_json::from_str::<Event>(&json).unwrap(), e, "{json}");
+        }
+        for private in [true, false] {
+            let e = Event::SiteZoomed {
+                private,
+                host: "a.example".to_owned(),
+                permille: 1500,
+            };
+            assert_eq!(e.persistence(&st), Persistence::Never, "{private}");
+            let json = serde_json::to_string(&e).unwrap();
+            assert_eq!(serde_json::from_str::<Event>(&json).unwrap(), e, "{json}");
         }
     }
 

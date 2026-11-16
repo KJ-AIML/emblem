@@ -10,6 +10,8 @@
 //! - `tab_menu`: the Tabs and Edit menus' own commands, for the window only (`tab.duplicate`,
 //!   `tab.copyAddress`, `tab.copyCleanLink`, `tab.closeOthers`); the two copies ask the app to write
 //!   the clipboard (`Effect::CopyText`);
+//! - `zoom`: page zoom (`page.zoom {step, id?}`, UI only, `⌘+` `⌘-` `⌘0`), per tab and per site in
+//!   memory (`emblem_domain::zoom`); the web engine shows the level (`Effect::SetPageZoom`);
 //! - `tabs`: the lifecycle of all of them (`tabs.tick`, `tabs.memoryPressure`, R1);
 //! - `window`: the window (`window.toggleTabsPosition`, `window.toggleSidebar`,
 //!   `window.setSidebarWidth`, `window.probe`);
@@ -84,6 +86,7 @@ mod tab_menu;
 mod tabs;
 mod update;
 mod window;
+mod zoom;
 
 pub(crate) use curtain::{MAX_LABEL_BYTES, PickResult};
 pub(crate) use page::text_answer;
@@ -129,6 +132,7 @@ pub fn all() -> Vec<Vec<CommandSpec>> {
         history::all(),
         bookmark::all(),
         settings::all(),
+        zoom::all(),
     ]
 }
 

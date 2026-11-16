@@ -48,6 +48,7 @@ const TESTS: &[&str] = &[
     "rules_compile_once_then_cache_hit",
     "default_shield_rules_compile",
     "crash_then_reload_same_view",
+    "page_zoom_scales_the_page_and_follows_the_level",
     "every_load_ends",
     "an_address_over_two_mib_is_refused_by_the_policy",
     #[cfg(debug_assertions)]
@@ -1275,6 +1276,80 @@ fn default_shield_rules_compile(mtm: MainThreadMarker, port: u16, r: &mut Report
     );
     let opened = h.open(T1, "/shield", false);
     r.check("a page loads under it", opened.is_some(), "");
+}
+
+/// The layout width of `tab`'s page in CSS pixels (`window.innerWidth`), which page zoom divides by
+/// the level.
+fn layout_width(h: &mut H, tab: TabId) -> Option<f64> {
+    h.eval(tab, "String(window.innerWidth)")
+        .ok()
+        .and_then(|w| w.parse::<f64>().ok())
+}
+
+fn page_zoom_scales_the_page_and_follows_the_level(
+    mtm: MainThreadMarker,
+    port: u16,
+    r: &mut Report,
+) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    h.open(T1, "/crash", false);
+    let actual = layout_width(&mut h, T1);
+    r.check(
+        "the page has a layout width at actual size",
+        actual.is_some_and(|w| w > 100.0),
+        format!("{actual:?}"),
+    );
+    let Some(actual) = actual else {
+        return;
+    };
+    // 200 %: the same window holds half as many CSS pixels.
+    let zoomed = h.apply(Effect::SetPageZoom {
+        tab: T1,
+        permille: 2000,
+    });
+    h.spin(300);
+    let at_200 = layout_width(&mut h, T1);
+    r.check(
+        "SetPageZoom 2000 halves the layout width",
+        zoomed == Ok(None) && at_200.is_some_and(|w| (w * 2.0 - actual).abs() <= 2.0),
+        format!("{zoomed:?} {actual} -> {at_200:?}"),
+    );
+    // 50 %: twice as many.
+    let _ = h.apply(Effect::SetPageZoom {
+        tab: T1,
+        permille: 500,
+    });
+    h.spin(300);
+    let at_50 = layout_width(&mut h, T1);
+    r.check(
+        "SetPageZoom 500 doubles the layout width",
+        at_50.is_some_and(|w| (w / 2.0 - actual).abs() <= 2.0),
+        format!("{actual} -> {at_50:?}"),
+    );
+    // Back to actual size; and the level is the view's: a tab with no view takes the effect and
+    // does nothing.
+    let _ = h.apply(Effect::SetPageZoom {
+        tab: T1,
+        permille: 1000,
+    });
+    h.spin(300);
+    let back = layout_width(&mut h, T1);
+    r.check(
+        "SetPageZoom 1000 is actual size again",
+        back.is_some_and(|w| (w - actual).abs() <= 1.0),
+        format!("{actual} -> {back:?}"),
+    );
+    let none = h.apply(Effect::SetPageZoom {
+        tab: T2,
+        permille: 1500,
+    });
+    r.check(
+        "a tab with no view is left alone",
+        none == Ok(None),
+        format!("{none:?}"),
+    );
 }
 
 fn crash_then_reload_same_view(mtm: MainThreadMarker, port: u16, r: &mut Report) {
@@ -3670,6 +3745,9 @@ fn run(name: &str, mtm: MainThreadMarker, port: u16, r: &mut Report) {
         "rules_compile_once_then_cache_hit" => rules_compile_once_then_cache_hit(mtm, port, r),
         "default_shield_rules_compile" => default_shield_rules_compile(mtm, port, r),
         "crash_then_reload_same_view" => crash_then_reload_same_view(mtm, port, r),
+        "page_zoom_scales_the_page_and_follows_the_level" => {
+            page_zoom_scales_the_page_and_follows_the_level(mtm, port, r);
+        }
         "every_load_ends" => every_load_ends(mtm, port, r),
         "an_address_over_two_mib_is_refused_by_the_policy" => {
             an_address_over_two_mib_is_refused_by_the_policy(mtm, port, r)

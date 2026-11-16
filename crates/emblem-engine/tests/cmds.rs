@@ -4099,6 +4099,7 @@ const EXPECTED: &[(&str, &[Surface])] = &[
     ("tab.copyAddress", &[Surface::Ui]),
     ("tab.copyCleanLink", &[Surface::Ui]),
     ("tab.closeOthers", &[Surface::Ui]),
+    ("page.zoom", &[Surface::Ui]),
     ("tab.navigate", &[Surface::Ui, Surface::Script]),
     ("tab.reload", &[Surface::Ui, Surface::Script]),
     ("tab.back", &[Surface::Ui, Surface::Script]),
@@ -8829,5 +8830,172 @@ fn close_others_has_nothing_to_do_alone_or_with_only_pins_left() -> Res<()> {
         code(w.script("tab.closeOthers", json!({})))?,
         ErrorCode::SurfaceDenied
     );
+    Ok(())
+}
+
+// ---- page zoom (page.zoom, and the level a page gets when it commits) --------------------------
+
+/// The `SetPageZoom` effects the web engine got for `tab`, as thousandths, in order.
+fn zoom_effects(w: &World, tab: TabId) -> Vec<u16> {
+    w.web
+        .applied
+        .iter()
+        .filter_map(|e| match e {
+            Effect::SetPageZoom { tab: t, permille } if *t == tab => Some(*permille),
+            _ => None,
+        })
+        .collect()
+}
+
+fn zoom(w: &mut World, step: &str) -> Res<Value> {
+    Ok(w.ui("page.zoom", json!({ "step": step }))?)
+}
+
+#[test]
+fn zoom_steps_a_tenth_at_a_time_inside_thirty_and_five_hundred_percent() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    assert_eq!(zoom(&mut w, "in")?, json!({ "percent": 110 }));
+    assert_eq!(zoom(&mut w, "in")?, json!({ "percent": 121 }));
+    assert_eq!(zoom(&mut w, "out")?, json!({ "percent": 110 }));
+    assert_eq!(zoom_effects(&w, a), [1100, 1210, 1100]);
+    assert_eq!(w.state().zoom.of_tab(a), 1100);
+    assert_eq!(zoom(&mut w, "reset")?, json!({ "percent": 100 }));
+    assert_eq!(w.state().zoom.of_tab(a), 1000);
+    assert_eq!(zoom_effects(&w, a).last(), Some(&1000));
+    // The ends hold, and a press at an end asks nothing of the page.
+    for _ in 0..60 {
+        zoom(&mut w, "in")?;
+    }
+    assert_eq!(zoom(&mut w, "in")?, json!({ "percent": 500 }));
+    let asked = zoom_effects(&w, a).len();
+    zoom(&mut w, "in")?;
+    assert_eq!(zoom_effects(&w, a).len(), asked);
+    for _ in 0..60 {
+        zoom(&mut w, "out")?;
+    }
+    assert_eq!(zoom(&mut w, "out")?, json!({ "percent": 30 }));
+    Ok(())
+}
+
+#[test]
+fn a_zoomed_site_is_remembered_for_its_other_tabs_and_pages() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    zoom(&mut w, "in")?;
+    assert_eq!(w.state().zoom.of_site(false, "a.example"), 1100);
+    // Another tab commits a page on the site: its view is given the site's level.
+    let b = w.open(json!({ "url": "https://a.example/other" }))?;
+    w.web_event(WebEvent::Committed {
+        tab: b,
+        url: url("https://a.example/other")?,
+    })?;
+    assert_eq!(zoom_effects(&w, b), [1100]);
+    assert_eq!(w.state().zoom.of_tab(b), 1100);
+    // A tab on a site nobody zoomed is left alone: nothing is sent, nothing kept.
+    let c = w.open(json!({ "url": "https://c.example/" }))?;
+    w.web_event(WebEvent::Committed {
+        tab: c,
+        url: url("https://c.example/")?,
+    })?;
+    assert!(zoom_effects(&w, c).is_empty());
+    assert_eq!(w.state().zoom.of_tab(c), 1000);
+    // The zoomed tab goes to a site at actual size: the view is put back to it.
+    w.web_event(WebEvent::Committed {
+        tab: a,
+        url: url("https://c.example/next")?,
+    })?;
+    assert_eq!(zoom_effects(&w, a).last(), Some(&1000));
+    assert_eq!(w.state().zoom.of_tab(a), 1000);
+    // And back on the zoomed site it is zoomed again.
+    w.web_event(WebEvent::Committed {
+        tab: a,
+        url: url("https://a.example/back")?,
+    })?;
+    assert_eq!(zoom_effects(&w, a).last(), Some(&1100));
+    assert_eq!(w.state().zoom.of_tab(a), 1100);
+    Ok(())
+}
+
+#[test]
+fn a_view_that_was_made_again_is_given_its_level_again() -> Res<()> {
+    // A tab that slept and woke has a new view at actual size; its first commit on the zoomed site
+    // asks for the level again even though the state already says so.
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    zoom(&mut w, "in")?;
+    let before = zoom_effects(&w, a).len();
+    w.web_event(WebEvent::Committed {
+        tab: a,
+        url: url("https://a.example/again")?,
+    })?;
+    assert_eq!(zoom_effects(&w, a).len(), before + 1);
+    assert_eq!(zoom_effects(&w, a).last(), Some(&1100));
+    Ok(())
+}
+
+#[test]
+fn a_private_tab_and_a_normal_tab_do_not_share_a_sites_zoom() -> Res<()> {
+    let mut w = World::new()?;
+    let normal = w.open(json!({ "url": "https://a.example/" }))?;
+    let private = w.open(json!({ "url": "https://a.example/", "private": true }))?;
+    // The private tab is selected: its zoom is the private level of the site.
+    zoom(&mut w, "in")?;
+    zoom(&mut w, "in")?;
+    assert_eq!(w.state().zoom.of_site(true, "a.example"), 1210);
+    assert_eq!(w.state().zoom.of_site(false, "a.example"), 1000);
+    w.web_event(WebEvent::Committed {
+        tab: normal,
+        url: url("https://a.example/more")?,
+    })?;
+    assert!(zoom_effects(&w, normal).is_empty());
+    // And the other way round.
+    w.ui("tab.select", json!({ "id": normal.0 }))?;
+    zoom(&mut w, "out")?;
+    assert_eq!(w.state().zoom.of_site(false, "a.example"), 909);
+    assert_eq!(w.state().zoom.of_site(true, "a.example"), 1210);
+    w.web_event(WebEvent::Committed {
+        tab: private,
+        url: url("https://a.example/more")?,
+    })?;
+    assert_eq!(zoom_effects(&w, private).last(), Some(&1210));
+    Ok(())
+}
+
+#[test]
+fn zoom_is_for_a_web_page_in_the_window_only() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    assert_eq!(
+        code(w.ui("page.zoom", json!({ "step": "in", "id": 99 })))?,
+        ErrorCode::NotFound
+    );
+    assert_eq!(
+        code(w.script("page.zoom", json!({ "step": "in" })))?,
+        ErrorCode::SurfaceDenied
+    );
+    assert_eq!(
+        code(w.ui("page.zoom", json!({ "step": "bigger" })))?,
+        ErrorCode::BadParams
+    );
+    // A tab can be named; an Emblem page has no web page to zoom.
+    assert_eq!(
+        w.ui("page.zoom", json!({ "step": "in", "id": a.0 }))?,
+        json!({ "percent": 110 })
+    );
+    w.ui("page.open", json!({ "page": "history" }))?;
+    assert_eq!(
+        code(w.ui("page.zoom", json!({ "step": "in" })))?,
+        ErrorCode::Unavailable
+    );
+    // A zoom is never written.
+    w.ui("tab.select", json!({ "id": a.0 }))?;
+    let written = w.host.persisted.len();
+    zoom(&mut w, "in")?;
+    assert_eq!(w.host.persisted.len(), written);
+    // The tab's level goes with the tab; the site's stays.
+    w.ui("tab.close", json!({ "id": a.0 }))?;
+    assert_eq!(w.state().zoom.tab_count(), 0);
+    assert_eq!(w.state().zoom.of_site(false, "a.example"), 1210);
     Ok(())
 }

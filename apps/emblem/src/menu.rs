@@ -220,6 +220,10 @@ pub fn menus() -> Vec<Menu> {
             bound("Show Reader", READER_TOGGLE, "cmd-shift-r"),
             bound("Picture in Picture", PIP_TOGGLE, "cmd-shift-p"),
             MenuItem::separator(),
+            bound("Zoom In", "page.zoom", "cmd-+"),
+            bound("Zoom Out", "page.zoom", "cmd--"),
+            bound("Actual Size", "page.zoom", "cmd-0"),
+            MenuItem::separator(),
             bound("Hide Part of the Page\u{2026}", CURTAIN_PICK, "cmd-shift-h"),
             bound("Show What I Hid", "curtain.list", "cmd-shift-u"),
             MenuItem::separator(),
@@ -495,6 +499,42 @@ mod tests {
                 .iter()
                 .any(|(accelerator, a)| *accelerator == "cmd-shift-v" && a.partial_eq(&PasteAndGo))
         );
+    }
+
+    #[test]
+    fn the_view_menu_zooms_with_searchs_keys() {
+        let view = lines(&menu_named("View"));
+        let at = view.iter().position(|l| l == "Zoom In").unwrap();
+        assert_eq!(view[at..at + 3], ["Zoom In", "Zoom Out", "Actual Size"]);
+        let found: Vec<(String, serde_json::Value)> = action_items()
+            .into_iter()
+            .filter_map(|(_, name, action)| {
+                action
+                    .as_any()
+                    .downcast_ref::<RunCommand>()
+                    .filter(|c| c.id == "page.zoom")
+                    .map(|c| (name, c.params()))
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("Zoom In".to_owned(), json!({ "step": "in" })),
+                ("Zoom Out".to_owned(), json!({ "step": "out" })),
+                ("Actual Size".to_owned(), json!({ "step": "reset" })),
+            ]
+        );
+        // ⌘0 is the one key of Actual Size, and ⌘+ is the first of Zoom In (the one the menu shows).
+        let keys = |step: &str| -> Vec<&'static str> {
+            crate::app::keymap_commands(&Keymap::default())
+                .into_iter()
+                .filter(|(_, c)| c.id == "page.zoom" && c.params()["step"] == step)
+                .map(|(a, _)| a)
+                .collect()
+        };
+        assert_eq!(keys("reset"), ["cmd-0"]);
+        assert_eq!(keys("out"), ["cmd--"]);
+        assert_eq!(keys("in"), ["cmd-+", "cmd-="]);
     }
 
     #[test]

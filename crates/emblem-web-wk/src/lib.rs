@@ -30,6 +30,7 @@
 //! | `PauseDownload`, `ResumeDownload`, `CancelDownload` | `cancel:` with a resume-data handler (memory only); `resumeDownloadFromResumeData:` on the tab's view or a hidden one on its store; `cancel:` (`download`) |
 //! | `SetHidden`            | what the Curtain hides on a host (`curtain`): the sheet table is updated, and every view on that host (every view of that tab, for a tab's own) gets its sheet again at once, with no reload. A sheet is a per-host user style sheet (`spi::host_sheet`); a view carries one only while its page is on a host that has rules |
 //! | `StartPick`, `EndPick` | the element picker is run in, or taken out of, the isolated world of the tab's page (`curtain`); its answer is `WebEvent::Picked` or `PickEnded` through a script message handler of that world |
+//! | `SetPageZoom`          | `WKWebView.pageZoom` of the tab's view, in thousandths (page zoom; a tab with no view does nothing): the whole page scales and its layout width follows |
 //! | `PictureInPicture`     | the request script of `pip` run once in the isolated world (`callAsyncJavaScript`, `onlyStart` as an argument): float the largest playing video of the main frame, or put the floating one back; the answer is one of five words, `WebEvent::PipResult`; a one-shot listener reports the video leaving picture in picture as `WebEvent::PipChanged`. Every normal view's preferences allow picture in picture (SPI `_setAllowsPictureInPictureMediaPlayback:` on `WKPreferences`, `spi`) |
 //! | (`pip_active`, not an effect) | `WebEngine::pip_active(tab)`: does the view's page float a video now? `-[WKWebView _allMediaPresentationsClosed]`, `_isInFullscreen`, `_isPictureInPictureActive` (`spi`), asked only when the engine's sleeper is about to run |
 //! | `FocusField`, `Timer`, `FetchIcon`, `OpenExternal`, `RevealInFinder`, `CopyText`, `UpdateFetchFeed`, `UpdateStage` | nothing: the app's, not the page's (`Ok(None)`) |
@@ -905,6 +906,13 @@ impl WebEngine for WkEngine {
                 );
                 Ok(None)
             }
+            Effect::SetPageZoom { tab, permille } => {
+                // A tab with no view has nothing to zoom: its next commit gives the level again.
+                if let Some(view) = self.views.get(tab) {
+                    set_page_zoom(&view.web, *permille);
+                }
+                Ok(None)
+            }
             Effect::EndPick { tab } => {
                 // A tab with no view has no picker to take out.
                 if let Some(view) = self.views.get(tab) {
@@ -923,6 +931,14 @@ impl WebEngine for WkEngine {
             | Effect::CopyText { .. } => Ok(None),
         }
     }
+}
+
+/// Shows the page of `web` at `permille` thousandths of its size (`WKWebView.pageZoom`, macOS 11
+/// and up: the whole page scales, as a browser's zoom does, and the layout width follows).
+fn set_page_zoom(web: &WKWebView, permille: u16) {
+    // SAFETY: `setPageZoom:` takes a `CGFloat` (a `f64`) and has no other precondition; `web` is a
+    // live view and effects are applied on the main thread.
+    unsafe { web.setPageZoom(f64::from(permille) / 1000.0) };
 }
 
 /// Opens (creating its folder) the profile's rule list store.

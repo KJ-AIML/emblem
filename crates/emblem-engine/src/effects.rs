@@ -255,6 +255,13 @@ pub enum Effect {
     RevealInFinder {
         path: String,
     },
+    /// Show the page of `tab` at `permille` thousandths of its size (1000 is actual size): page
+    /// zoom (`WKWebView.pageZoom`). A tab with no view does nothing (the level is given again when its
+    /// next page commits).
+    SetPageZoom {
+        tab: TabId,
+        permille: u16,
+    },
     /// Put `text` on the clipboard, replacing what was there (Copy Address, Copy Clean Link). The
     /// app does it (GPUI's clipboard); the web engine has nothing to do, and a test world does not
     /// touch the person's clipboard (R9), as it does not open Mail.
