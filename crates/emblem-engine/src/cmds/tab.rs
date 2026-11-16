@@ -138,6 +138,18 @@ pub(super) fn open_tab(
     private: bool,
     background: bool,
 ) -> Result<Opened, CmdError> {
+    open_tab_sharing(ctx, url, private, background, None)
+}
+
+/// `open_tab` for a tab that goes on the data store of `share_store_with` (a private copy of a
+/// private tab: see `Effect::CreateView`).
+pub(super) fn open_tab_sharing(
+    ctx: &mut Ctx<'_>,
+    url: Option<SiteUrl>,
+    private: bool,
+    background: bool,
+    share_store_with: Option<TabId>,
+) -> Result<Opened, CmdError> {
     if let Some(url) = &url {
         check_address_len(url.as_str().len())?;
     }
@@ -165,7 +177,7 @@ pub(super) fn open_tab(
         tab: id,
         url,
         private,
-        share_store_with: None,
+        share_store_with,
     });
     Ok(Opened { id })
 }
@@ -320,16 +332,7 @@ impl Command for TabClose {
 pub(super) fn close_tab(ctx: &mut Ctx<'_>, tab: &Tab) {
     let strip = &ctx.state().strip;
     let was_selected = strip.selected == Some(tab.id);
-    dialog::drop_dialogs(ctx, tab);
-    // What a private or bench tab hid for itself goes with it (the web engine forgets it too).
-    super::curtain::forget_tab(ctx, tab);
-    ctx.emit(Event::TabClosed(tab.id));
-    if tab.life.has_view() || tab.life == Life::Sleeping {
-        ctx.effect(Effect::DestroyView {
-            tab: tab.id,
-            snapshot: false,
-        });
-    }
+    close_tab_events(ctx, tab);
     if was_selected {
         // The strip picks the neighbour when the event is applied; work it out the same way.
         let mut after = strip.clone();
@@ -346,6 +349,23 @@ pub(super) fn close_tab(ctx: &mut Ctx<'_>, tab: &Tab) {
             });
             wake(ctx, None, next);
         }
+    }
+}
+
+/// What closing `tab` takes with it, and nothing about the selection: its dialogs are answered,
+/// what it hid for itself is forgotten, `TabClosed`, and its view or kept state is dropped.
+/// `close_tab` adds the choice of the next selected tab; `tab.closeOthers` never closes the
+/// selected tab, so it has none to choose.
+pub(super) fn close_tab_events(ctx: &mut Ctx<'_>, tab: &Tab) {
+    dialog::drop_dialogs(ctx, tab);
+    // What a private or bench tab hid for itself goes with it (the web engine forgets it too).
+    super::curtain::forget_tab(ctx, tab);
+    ctx.emit(Event::TabClosed(tab.id));
+    if tab.life.has_view() || tab.life == Life::Sleeping {
+        ctx.effect(Effect::DestroyView {
+            tab: tab.id,
+            snapshot: false,
+        });
     }
 }
 

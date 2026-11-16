@@ -26,8 +26,8 @@ use gpui::{App, Menu, MenuItem, OsAction, SystemMenuType, WindowHandle, actions}
 
 use crate::app::{
     Browser, CURTAIN_PICK, EditCopy, EditCut, EditPaste, EditRedo, EditSelectAll, EditUndo,
-    FindNext, FindOpen, FindPrev, PIP_TOGGLE, Quit, READER_TOGGLE, RunCommand, UPDATE_CHECK_NOW,
-    with_browser,
+    FindNext, FindOpen, FindPrev, PIP_TOGGLE, PasteAndGo, Quit, READER_TOGGLE, RunCommand,
+    UPDATE_CHECK_NOW, with_browser,
 };
 use crate::ui::window::WindowView;
 
@@ -209,6 +209,8 @@ pub fn menus() -> Vec<Menu> {
             MenuItem::os_action("Paste", EditPaste, OsAction::Paste),
             MenuItem::os_action("Select All", EditSelectAll, OsAction::SelectAll),
             MenuItem::separator(),
+            command("Copy Clean Link", "tab.copyCleanLink"),
+            MenuItem::separator(),
             MenuItem::action("Find\u{2026}", FindOpen),
             MenuItem::action("Find Next", FindNext),
             MenuItem::action("Find Previous", FindPrev),
@@ -254,6 +256,11 @@ pub fn menus() -> Vec<Menu> {
             tab_number("Last Tab", 9),
             MenuItem::separator(),
             MenuItem::action("Pin or Unpin Tab", TogglePin),
+            command("Duplicate Tab", "tab.duplicate"),
+            command("Copy Address", "tab.copyAddress"),
+            MenuItem::action("Paste and Go", PasteAndGo),
+            MenuItem::separator(),
+            command("Close Other Tabs", "tab.closeOthers"),
         ]),
         Menu::new(WINDOW_MENU).items([
             MenuItem::action("Minimize", Minimize),
@@ -320,8 +327,9 @@ mod tests {
             Box::new(ShowAll),
             Box::new(Zoom),
             Box::new(BringAllToFront),
-            // Search has no key for pinning either.
+            // Search has no key for pinning, or for Close Other Tabs, either.
             Box::new(TogglePin),
+            Box::new(RunCommand::new("tab.closeOthers")),
         ]
     }
 
@@ -416,16 +424,77 @@ mod tests {
     #[test]
     fn the_tabs_menu_pins_and_unpins_the_selected_tab() {
         let tabs = menu_named("Tabs");
-        assert_eq!(
-            lines(&tabs).last().map(String::as_str),
-            Some("Pin or Unpin Tab")
-        );
+        assert!(lines(&tabs).iter().any(|l| l == "Pin or Unpin Tab"));
         let found: Vec<_> = action_items()
             .into_iter()
             .filter(|(_, _, a)| a.partial_eq(&TogglePin))
             .map(|(menu, name, _)| (menu, name))
             .collect();
         assert_eq!(found, [("Tabs".to_owned(), "Pin or Unpin Tab".to_owned())]);
+    }
+
+    #[test]
+    fn the_tabs_menu_has_what_search_has_for_a_tab() {
+        let tabs = lines(&menu_named("Tabs"));
+        let tail: Vec<&str> = tabs
+            .iter()
+            .rev()
+            .take(7)
+            .rev()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            tail,
+            [
+                "-",
+                "Pin or Unpin Tab",
+                "Duplicate Tab",
+                "Copy Address",
+                "Paste and Go",
+                "-",
+                "Close Other Tabs"
+            ]
+        );
+        // Copy Clean Link is Search's Edit menu item, after the pasteboard group.
+        let edit = lines(&menu_named("Edit"));
+        let at = edit.iter().position(|l| l == "Copy Clean Link").unwrap();
+        assert_eq!(edit[at - 2], "Select All");
+        // Each runs the command its name says, with the key the keymap gives it.
+        let keymap = Keymap::default();
+        for (name, id, key) in [
+            ("Duplicate Tab", "tab.duplicate", Some("cmd-d")),
+            ("Copy Address", "tab.copyAddress", Some("cmd-shift-c")),
+            (
+                "Copy Clean Link",
+                "tab.copyCleanLink",
+                Some("cmd-alt-shift-c"),
+            ),
+            ("Close Other Tabs", "tab.closeOthers", None),
+        ] {
+            let item = action_items()
+                .into_iter()
+                .find(|(_, n, _)| n == name)
+                .unwrap_or_else(|| panic!("no {name}"));
+            assert!(item.2.partial_eq(&RunCommand::new(id)), "{name}");
+            let keys: Vec<&str> = keymap
+                .bindings()
+                .iter()
+                .filter(|b| b.id == id)
+                .map(|b| b.accel)
+                .collect();
+            assert_eq!(keys.first().copied(), key, "{name}");
+        }
+        // Paste and Go is the window's own action (it reads the clipboard), on ⇧⌘V.
+        let paste = action_items()
+            .into_iter()
+            .find(|(_, n, _)| n == "Paste and Go")
+            .unwrap();
+        assert!(paste.2.partial_eq(&PasteAndGo));
+        assert!(
+            global_bindings(&keymap)
+                .iter()
+                .any(|(accelerator, a)| *accelerator == "cmd-shift-v" && a.partial_eq(&PasteAndGo))
+        );
     }
 
     #[test]

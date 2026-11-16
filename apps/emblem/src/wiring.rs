@@ -306,12 +306,14 @@ pub struct Owed {
     pub externals: Vec<(ExternalUrl, bool)>,
     /// `Effect::RevealInFinder`: files to show in the Finder (`emblem_sys_mac::reveal_in_finder`).
     pub reveals: Vec<PathBuf>,
+    /// `Effect::CopyText`: text for the clipboard, in order (the last one wins).
+    pub copies: Vec<String>,
     /// `Effect::UpdateFetchFeed` and `Effect::UpdateStage`: for the network bridge.
     pub updates: Vec<UpdateRequest>,
 }
 
 /// The `WebEngine` the engine runs: `Effect::Timer`, `Effect::FocusField`, `Effect::FetchIcon`,
-/// `Effect::OpenExternal`, `Effect::RevealInFinder`, `Effect::UpdateFetchFeed` and
+/// `Effect::OpenExternal`, `Effect::RevealInFinder`, `Effect::CopyText`, `Effect::UpdateFetchFeed` and
 /// `Effect::UpdateStage` are the app's (they are kept for `app` to act on once `execute` returns), every other effect
 /// goes to the page side, `P` (WebKit in the app).
 pub struct AppWeb<P> {
@@ -370,6 +372,10 @@ impl<P: WebEngine> WebEngine for AppWeb<P> {
             }
             Effect::RevealInFinder { path } => {
                 self.owed.reveals.push(PathBuf::from(path));
+                Ok(None)
+            }
+            Effect::CopyText { text } => {
+                self.owed.copies.push(text.as_str().to_owned());
                 Ok(None)
             }
             Effect::UpdateFetchFeed {
@@ -806,9 +812,13 @@ mod tests {
             confirmed: false,
         };
         assert_eq!(web.apply(&open), Ok(None));
+        let copy = Effect::CopyText {
+            text: "https://a.test/".into(),
+        };
+        assert_eq!(web.apply(&copy), Ok(None));
         let reload = Effect::Reload { tab: TabId(1) };
         assert_eq!(web.apply(&reload), Ok(Some(SurfaceId(7))));
-        // The page side never sees a fetch (R2: only the bridge's NetWorker does).
+        // The page side never sees a fetch (R2: only the bridge's NetWorker does), nor a copy.
         assert_eq!(web.page.0, vec![reload]);
         assert_eq!(
             web.take_owed(),
@@ -823,6 +833,7 @@ mod tests {
                 }],
                 externals: vec![(mail, false)],
                 reveals: vec![],
+                copies: vec!["https://a.test/".to_owned()],
                 updates: vec![],
             }
         );

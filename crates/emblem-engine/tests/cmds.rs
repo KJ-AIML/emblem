@@ -4094,6 +4094,11 @@ const EXPECTED: &[(&str, &[Surface])] = &[
     ("tab.selectPrev", &[Surface::Ui, Surface::Script]),
     ("tab.move", &[Surface::Ui, Surface::Script]),
     ("tab.pin", &[Surface::Ui, Surface::Script]),
+    // P3d round 2: the Tabs menu's own commands, for the window only.
+    ("tab.duplicate", &[Surface::Ui]),
+    ("tab.copyAddress", &[Surface::Ui]),
+    ("tab.copyCleanLink", &[Surface::Ui]),
+    ("tab.closeOthers", &[Surface::Ui]),
     ("tab.navigate", &[Surface::Ui, Surface::Script]),
     ("tab.reload", &[Surface::Ui, Surface::Script]),
     ("tab.back", &[Surface::Ui, Surface::Script]),
@@ -8578,5 +8583,251 @@ fn find_commands_are_for_the_window_and_scripts_only() -> Res<()> {
     w.ui("page.findEnd", json!({ "id": a.0 }))?;
     assert_eq!(w.host.persisted.len(), before);
     assert_eq!(w.state().history_rev, rev);
+    Ok(())
+}
+
+// ---- the Tabs menu's commands: duplicate, copy address, copy clean link, close others ----------
+
+/// The text the last effect asked to put on the clipboard.
+fn copied(w: &World) -> Option<String> {
+    match w.web.applied.last() {
+        Some(Effect::CopyText { text }) => Some(text.as_str().to_owned()),
+        _ => None,
+    }
+}
+
+#[test]
+fn duplicate_opens_the_same_page_in_a_new_tab_beside_it() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/page?x=1#top" }))?;
+    let b = w.open(json!({ "url": "https://b.example/" }))?;
+    w.ui("tab.select", json!({ "id": a.0 }))?;
+    let out = w.ui("tab.duplicate", json!({}))?;
+    let copy: TabId = serde_json::from_value(out["id"].clone())?;
+    // Beside the page it copies, selected, with a view of its own at the same address.
+    assert_eq!(w.ids(), [a.0, copy.0, b.0]);
+    assert_eq!(w.selected(), Some(copy));
+    assert_eq!(
+        w.tab(copy)?.url.as_ref().map(SiteUrl::as_str),
+        Some("https://a.example/page?x=1#top")
+    );
+    assert!(!w.tab(copy)?.private && !w.tab(copy)?.pinned);
+    assert_eq!(
+        w.web.applied.iter().rev().find(|e| is_create(e)),
+        Some(&Effect::CreateView {
+            tab: copy,
+            url: Some(url("https://a.example/page?x=1#top")?),
+            private: false,
+            share_store_with: None
+        })
+    );
+    // A named tab that is not the selected one: the copy still goes beside the named one.
+    let out = w.ui("tab.duplicate", json!({ "id": b.0 }))?;
+    let second: TabId = serde_json::from_value(out["id"].clone())?;
+    assert_eq!(w.ids(), [a.0, copy.0, b.0, second.0]);
+    Ok(())
+}
+
+#[test]
+fn duplicating_a_private_tab_makes_a_private_tab_on_the_same_store() -> Res<()> {
+    let mut w = World::new()?;
+    let p = w.open(json!({ "url": "https://a.example/", "private": true }))?;
+    let out = w.ui("tab.duplicate", json!({}))?;
+    let copy: TabId = serde_json::from_value(out["id"].clone())?;
+    assert!(w.tab(copy)?.private);
+    assert_eq!(
+        w.web.applied.iter().rev().find(|e| is_create(e)),
+        Some(&Effect::CreateView {
+            tab: copy,
+            url: Some(url("https://a.example/")?),
+            private: true,
+            // A sign-in in the private tab is still there in its copy (inv #9); the world's own
+            // store is never used for a private tab (R4).
+            share_store_with: Some(p)
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn a_tab_with_no_page_of_its_own_is_not_duplicated() -> Res<()> {
+    let mut w = World::new()?;
+    let blank = w.open(json!({}))?;
+    assert_eq!(
+        code(w.ui("tab.duplicate", json!({})))?,
+        ErrorCode::Unavailable
+    );
+    w.ui("page.open", json!({ "page": "history" }))?;
+    assert_eq!(
+        code(w.ui("tab.duplicate", json!({})))?,
+        ErrorCode::Unavailable
+    );
+    // Nothing was opened, and a tab that is not there is not found.
+    assert_eq!(w.ids().len(), 2);
+    assert_eq!(
+        code(w.ui("tab.duplicate", json!({ "id": 99 })))?,
+        ErrorCode::NotFound
+    );
+    assert!(w.tab(blank).is_ok());
+    // A script cannot duplicate: the window's key does.
+    assert_eq!(
+        code(w.script("tab.duplicate", json!({})))?,
+        ErrorCode::SurfaceDenied
+    );
+    Ok(())
+}
+
+#[test]
+fn copy_address_puts_the_address_without_credentials_on_the_clipboard() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/p?q=1&gclid=zz#frag" }))?;
+    // `tab.new` took the click id off (as every typed address does).
+    w.ui("tab.copyAddress", json!({}))?;
+    assert_eq!(copied(&w).as_deref(), Some("https://a.example/p?q=1#frag"));
+    // A page that navigated itself to an address with a click id and a name: the address is shown
+    // and copied as it is, without the name and password.
+    w.web_event(WebEvent::Committed {
+        tab: a,
+        url: url("https://user:secret@a.example/p?q=1&gclid=zz")?,
+    })?;
+    w.ui("tab.copyAddress", json!({}))?;
+    assert_eq!(
+        copied(&w).as_deref(),
+        Some("https://a.example/p?q=1&gclid=zz")
+    );
+    Ok(())
+}
+
+#[test]
+fn copy_clean_link_takes_the_click_ids_off_too() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    w.web_event(WebEvent::Committed {
+        tab: a,
+        url: url("https://user:secret@a.example/p?q=1&gclid=zz&fbclid=yy#f")?,
+    })?;
+    w.ui("tab.copyCleanLink", json!({}))?;
+    assert_eq!(copied(&w).as_deref(), Some("https://a.example/p?q=1#f"));
+    Ok(())
+}
+
+#[test]
+fn copying_needs_a_page_with_an_address() -> Res<()> {
+    let mut w = World::new()?;
+    w.open(json!({}))?;
+    for id in ["tab.copyAddress", "tab.copyCleanLink"] {
+        assert_eq!(code(w.ui(id, json!({})))?, ErrorCode::Unavailable, "{id}");
+        assert_eq!(
+            code(w.ui(id, json!({ "id": 99 })))?,
+            ErrorCode::NotFound,
+            "{id}"
+        );
+        assert_eq!(
+            code(w.script(id, json!({})))?,
+            ErrorCode::SurfaceDenied,
+            "{id}"
+        );
+    }
+    w.ui("page.open", json!({ "page": "settings" }))?;
+    assert_eq!(
+        code(w.ui("tab.copyAddress", json!({})))?,
+        ErrorCode::Unavailable
+    );
+    // Nothing reached the clipboard.
+    assert!(
+        !w.web
+            .applied
+            .iter()
+            .any(|e| matches!(e, Effect::CopyText { .. }))
+    );
+    Ok(())
+}
+
+#[test]
+fn what_is_copied_never_shows_in_a_debug_line() {
+    let effect = Effect::CopyText {
+        text: "https://private.example/secret?token=abc".into(),
+    };
+    let shown = format!("{effect:?}");
+    assert!(
+        !shown.contains("private.example") && !shown.contains("token"),
+        "{shown}"
+    );
+}
+
+#[test]
+fn close_others_keeps_the_pins_and_the_chosen_tab() -> Res<()> {
+    let mut w = World::new()?;
+    let urls = pages(5);
+    // Tab 1 is pinned; tab 3 is selected.
+    w.restore(
+        &[
+            (&urls[0], true),
+            (&urls[1], false),
+            (&urls[2], false),
+            (&urls[3], false),
+            (&urls[4], false),
+        ],
+        Some(2),
+    )?;
+    let out = w.ui("tab.closeOthers", json!({}))?;
+    assert_eq!(out, json!({ "closed": 3 }));
+    assert_eq!(w.ids(), [1, 3]);
+    assert_eq!(w.selected(), Some(TabId(3)));
+    assert!(w.tab(TabId(1))?.pinned);
+    // Closed tabs come back, one ⇧⌘T at a time (that is why nothing asks first).
+    assert_eq!(w.state().strip.closed.len(), 3);
+    w.ui("tab.reopen", json!({}))?;
+    assert_eq!(w.ids().len(), 3);
+    Ok(())
+}
+
+#[test]
+fn close_others_of_a_tab_that_is_not_selected_selects_it_first() -> Res<()> {
+    let mut w = World::new()?;
+    let urls = pages(4);
+    w.restore(&unpinned(&urls), Some(3))?;
+    w.ui("tab.closeOthers", json!({ "id": 2 }))?;
+    assert_eq!(w.ids(), [2]);
+    // The chosen tab is the selected one and holds the only view (R1: `views_agree` ran too).
+    assert_eq!(w.selected(), Some(TabId(2)));
+    assert_eq!(w.with_view(), [TabId(2)]);
+    Ok(())
+}
+
+#[test]
+fn close_others_follows_the_rules_of_close_for_private_tabs() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    let p = w.open(json!({ "url": "https://p.example/", "private": true }))?;
+    let b = w.open(json!({ "url": "https://b.example/" }))?;
+    w.ui("tab.select", json!({ "id": b.0 }))?;
+    w.ui("tab.closeOthers", json!({}))?;
+    assert_eq!(w.ids(), [b.0]);
+    // The private tab is gone for good; the other one can be reopened.
+    assert_eq!(w.state().strip.closed.len(), 1);
+    assert_eq!(w.state().strip.closed.last().map(|c| c.tab.id), Some(a));
+    assert!(w.state().strip.get(p).is_none());
+    Ok(())
+}
+
+#[test]
+fn close_others_has_nothing_to_do_alone_or_with_only_pins_left() -> Res<()> {
+    let mut w = World::new()?;
+    let urls = pages(2);
+    w.restore(&[(&urls[0], true), (&urls[1], false)], Some(1))?;
+    assert_eq!(
+        code(w.ui("tab.closeOthers", json!({})))?,
+        ErrorCode::Unavailable
+    );
+    assert_eq!(w.ids(), [1, 2]);
+    assert_eq!(
+        code(w.ui("tab.closeOthers", json!({ "id": 9 })))?,
+        ErrorCode::NotFound
+    );
+    assert_eq!(
+        code(w.script("tab.closeOthers", json!({})))?,
+        ErrorCode::SurfaceDenied
+    );
     Ok(())
 }

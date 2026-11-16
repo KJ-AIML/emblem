@@ -7,6 +7,9 @@
 //!
 //! - `tab`: one tab (`tab.new`, `tab.close`, `tab.select`, `tab.navigate`, ..., and the internal
 //!   `tab.webEvent`, which turns what the web engine reports into events: crash recovery, R5);
+//! - `tab_menu`: the Tabs and Edit menus' own commands, for the window only (`tab.duplicate`,
+//!   `tab.copyAddress`, `tab.copyCleanLink`, `tab.closeOthers`); the two copies ask the app to write
+//!   the clipboard (`Effect::CopyText`);
 //! - `tabs`: the lifecycle of all of them (`tabs.tick`, `tabs.memoryPressure`, R1);
 //! - `window`: the window (`window.toggleTabsPosition`, `window.toggleSidebar`,
 //!   `window.setSidebarWidth`, `window.probe`);
@@ -77,6 +80,7 @@ mod session;
 mod settings;
 mod shield;
 mod tab;
+mod tab_menu;
 mod tabs;
 mod update;
 mod window;
@@ -106,6 +110,7 @@ use crate::{CmdError, CommandSpec, Ctx, Effect, Surface};
 pub fn all() -> Vec<Vec<CommandSpec>> {
     vec![
         tab::all(),
+        tab_menu::all(),
         tabs::all(),
         window::all(),
         session::all(),

@@ -32,7 +32,7 @@
 //! | `StartPick`, `EndPick` | the element picker is run in, or taken out of, the isolated world of the tab's page (`curtain`); its answer is `WebEvent::Picked` or `PickEnded` through a script message handler of that world |
 //! | `PictureInPicture`     | the request script of `pip` run once in the isolated world (`callAsyncJavaScript`, `onlyStart` as an argument): float the largest playing video of the main frame, or put the floating one back; the answer is one of five words, `WebEvent::PipResult`; a one-shot listener reports the video leaving picture in picture as `WebEvent::PipChanged`. Every normal view's preferences allow picture in picture (SPI `_setAllowsPictureInPictureMediaPlayback:` on `WKPreferences`, `spi`) |
 //! | (`pip_active`, not an effect) | `WebEngine::pip_active(tab)`: does the view's page float a video now? `-[WKWebView _allMediaPresentationsClosed]`, `_isInFullscreen`, `_isPictureInPictureActive` (`spi`), asked only when the engine's sleeper is about to run |
-//! | `FocusField`, `Timer`, `FetchIcon`, `OpenExternal`, `RevealInFinder`, `UpdateFetchFeed`, `UpdateStage` | nothing: the app's, not the page's (`Ok(None)`) |
+//! | `FocusField`, `Timer`, `FetchIcon`, `OpenExternal`, `RevealInFinder`, `CopyText`, `UpdateFetchFeed`, `UpdateStage` | nothing: the app's, not the page's (`Ok(None)`) |
 //!
 //! No page dialog, sign-in or certificate question is shown here, and none blocks: each becomes
 //! `WebEvent::Dialog` and waits for `AnswerDialog` (`dialog`).
@@ -919,7 +919,8 @@ impl WebEngine for WkEngine {
             | Effect::UpdateFetchFeed { .. }
             | Effect::UpdateStage { .. }
             | Effect::OpenExternal { .. }
-            | Effect::RevealInFinder { .. } => Ok(None),
+            | Effect::RevealInFinder { .. }
+            | Effect::CopyText { .. } => Ok(None),
         }
     }
 }

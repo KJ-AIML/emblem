@@ -448,6 +448,19 @@ impl Browser {
         self.ui("tab.pin", params, cx);
     }
 
+    /// Paste and Go (⇧⌘V): what the clipboard holds (`clipboard`, read by the window on the key
+    /// press or the menu click, never otherwise: R7) goes to `field.submit`, as if it were typed in
+    /// the address field. No text, or one too long to be an address, is said in the notice bar.
+    pub fn paste_and_go(&mut self, clipboard: Option<&str>, cx: &mut Context<Browser>) {
+        match paste_and_go_params(clipboard) {
+            PasteGo::Run(params) => {
+                self.ui("field.submit", params, cx);
+            }
+            PasteGo::Empty => self.show_notice(Notice::info(notice::PASTE_EMPTY), cx),
+            PasteGo::TooLong => self.show_notice(Notice::info(notice::PASTE_TOO_LONG), cx),
+        }
+    }
+
     /// The page side, for the page slot to find a surface's view.
     pub fn wk(&self) -> &WkEngine {
         &self.web.page
@@ -670,6 +683,10 @@ impl Browser {
         for (url, confirmed) in owed.externals {
             open_external(&url, confirmed, self.engine.snapshot().world_is_test);
         }
+        // The last copy of a call is what stays on the clipboard.
+        if let Some(text) = owed.copies.last() {
+            copy_text(text, self.engine.snapshot().world_is_test, cx);
+        }
         for path in owed.reveals {
             reveal(
                 &path,
@@ -785,6 +802,47 @@ impl Browser {
 /// `tab.pin`'s params that flip `tab`: pinned if it is not, unpinned if it is.
 pub(crate) fn pin_toggle_params(tab: &emblem_domain::Tab) -> Value {
     json!({ "id": tab.id.0, "pinned": !tab.pinned })
+}
+
+/// What Paste and Go does with the clipboard.
+#[derive(Debug, PartialEq)]
+pub(crate) enum PasteGo {
+    /// `field.submit`'s params: the text, trimmed.
+    Run(Value),
+    /// There is no text, or only blanks.
+    Empty,
+    /// More text than an address may be (`MAX_URL_BYTES`): it is not even read as one.
+    TooLong,
+}
+
+/// `field.submit`'s params for the clipboard's `text` (`None`: it holds no text).
+pub(crate) fn paste_and_go_params(text: Option<&str>) -> PasteGo {
+    let Some(text) = text.map(str::trim).filter(|t| !t.is_empty()) else {
+        return PasteGo::Empty;
+    };
+    if text.len() > emblem_primitives::MAX_URL_BYTES {
+        return PasteGo::TooLong;
+    }
+    PasteGo::Run(json!({ "text": text }))
+}
+
+/// Does `Effect::CopyText` reach the person's clipboard? Not from a test world: a test run never
+/// replaces what the person copied (R9), as it never opens Mail.
+fn writes_clipboard(world_is_test: bool) -> bool {
+    !world_is_test
+}
+
+/// `Effect::CopyText`: `text` goes on the clipboard (GPUI's), unless it is a test world's, which
+/// only says how much it would have copied (never what: it may be a private tab's address, R4).
+fn copy_text(text: &str, world_is_test: bool, cx: &mut App) {
+    if writes_clipboard(world_is_test) {
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.to_owned()));
+    } else {
+        log(&format!(
+            "copy (test world, clipboard untouched): {} bytes",
+            text.len()
+        ));
+    }
 }
 
 /// `Effect::OpenExternal`: the app macOS has for the scheme opens `url`. A test world only logs
@@ -934,7 +992,8 @@ actions!(
         Quit,
         FindOpen,
         FindNext,
-        FindPrev
+        FindPrev,
+        PasteAndGo
     ]
 );
 
@@ -948,6 +1007,7 @@ pub fn window_actions(keymap: &Keymap) -> Vec<(&'static str, Box<dyn gpui::Actio
                 WindowAction::FindOpen => Box::new(FindOpen),
                 WindowAction::FindNext => Box::new(FindNext),
                 WindowAction::FindPrev => Box::new(FindPrev),
+                WindowAction::PasteAndGo => Box::new(PasteAndGo),
             };
             (key.accel, action)
         })
@@ -1049,6 +1109,13 @@ pub fn install_keys_and_menus(browser: &Entity<Browser>, cx: &mut App) {
     let finder = browser.clone();
     cx.on_action(move |_: &FindPrev, cx: &mut App| {
         with_browser(&finder, cx, |b, cx| b.find_step(FindStep::Prev, cx));
+    });
+    let paster = browser.clone();
+    cx.on_action(move |_: &PasteAndGo, cx: &mut App| {
+        let clipboard = cx.read_from_clipboard().and_then(|item| item.text());
+        with_browser(&paster, cx, |b, cx| {
+            b.paste_and_go(clipboard.as_deref(), cx)
+        });
     });
     let quitter = browser.clone();
     cx.on_action(move |_: &Quit, cx: &mut App| {
@@ -1160,7 +1227,8 @@ mod tests {
             [
                 ("cmd-f", "emblem::FindOpen"),
                 ("cmd-g", "emblem::FindNext"),
-                ("cmd-shift-g", "emblem::FindPrev")
+                ("cmd-shift-g", "emblem::FindPrev"),
+                ("cmd-shift-v", "emblem::PasteAndGo")
             ]
         );
         for (accelerator, _) in &actions {
@@ -1275,6 +1343,34 @@ mod tests {
     }
 
     #[test]
+    fn paste_and_go_sends_the_trimmed_text_to_the_field_and_refuses_nothing_to_send() {
+        assert_eq!(
+            paste_and_go_params(Some("  example.com/a?b=1 \n")),
+            PasteGo::Run(json!({ "text": "example.com/a?b=1" }))
+        );
+        // Words are a search, as typed in the field.
+        assert_eq!(
+            paste_and_go_params(Some("rust lifetimes")),
+            PasteGo::Run(json!({ "text": "rust lifetimes" }))
+        );
+        for nothing in [None, Some(""), Some("  \n\t ")] {
+            assert_eq!(paste_and_go_params(nothing), PasteGo::Empty, "{nothing:?}");
+        }
+        let long = "a".repeat(emblem_primitives::MAX_URL_BYTES + 1);
+        assert_eq!(paste_and_go_params(Some(&long)), PasteGo::TooLong);
+        // The params pass `field.submit`'s own check.
+        let registry = Registry::build(cmds::all()).unwrap();
+        let spec = registry.get("field.submit").unwrap();
+        assert!(spec.check_params(&json!({ "text": "example.com" })).is_ok());
+    }
+
+    #[test]
+    fn a_test_world_never_replaces_the_persons_clipboard() {
+        assert!(writes_clipboard(false));
+        assert!(!writes_clipboard(true));
+    }
+
+    #[test]
     fn params_that_are_not_json_are_null_so_the_command_refuses_them() {
         let broken = RunCommand {
             id: "tab.selectIndex",
@@ -1285,8 +1381,8 @@ mod tests {
     }
 
     /// The menu items that have no keyboard shortcut on purpose: the app menu's "Check for
-    /// Updates…" (macOS apps leave it unbound).
-    const NO_SHORTCUT_BY_CONVENTION: &[&str] = &[UPDATE_CHECK_NOW];
+    /// Updates…" (macOS apps leave it unbound) and Close Other Tabs (Search has no key for it).
+    const NO_SHORTCUT_BY_CONVENTION: &[&str] = &[UPDATE_CHECK_NOW, "tab.closeOthers"];
 
     #[test]
     fn the_app_menu_checks_for_updates_with_no_shortcut() {

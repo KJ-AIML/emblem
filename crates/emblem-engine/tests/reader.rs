@@ -1145,3 +1145,21 @@ fn a_page_read_out_of_time_still_gives_what_was_read() -> Res<()> {
     assert!(kept.html.contains("Paragraph number 4"));
     Ok(())
 }
+
+#[test]
+fn a_reading_view_is_not_duplicated_and_has_no_address_to_copy() -> Res<()> {
+    let mut w = W::new()?;
+    let source = w.open(PAGE_URL, false)?;
+    let toggled = w.toggle_with(source, &page(PAGE_URL, &article_html("Lighthouse")))?;
+    let reader = opened_id(&toggled)?;
+    assert!(w.state().strip.get(reader).is_some_and(|t| t.is_reader()));
+    // The reader tab is selected: it has no page of its own to copy or to name.
+    for id in ["tab.duplicate", "tab.copyAddress", "tab.copyCleanLink"] {
+        let got = w.ui(id, json!({}));
+        assert_eq!(error_code(&got), Some(ErrorCode::Unavailable), "{id}");
+    }
+    // The page it was made from can be.
+    let copy = w.ui("tab.duplicate", json!({ "id": source.0 }))?;
+    assert!(copy["id"].is_number());
+    Ok(())
+}

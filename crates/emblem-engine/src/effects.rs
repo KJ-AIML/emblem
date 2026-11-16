@@ -6,6 +6,37 @@ use emblem_domain::update::Offer;
 use emblem_domain::{DialogAnswer, ExternalUrl, FindQuery, FindStep, IconKey};
 use emblem_primitives::{DialogId, DownloadId, ReplyId, SiteUrl, SurfaceId, TabId};
 
+/// Text for the clipboard (`Effect::CopyText`). Its `Debug` shows only how long it is: it is an
+/// address the person copied, a private tab's included (R4), and an effect may be printed when a
+/// port refuses it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ClipText(String);
+
+impl ClipText {
+    /// The text itself, for the app to put on the clipboard.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<String> for ClipText {
+    fn from(text: String) -> ClipText {
+        ClipText(text)
+    }
+}
+
+impl From<&str> for ClipText {
+    fn from(text: &str) -> ClipText {
+        ClipText(text.to_owned())
+    }
+}
+
+impl std::fmt::Debug for ClipText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ClipText(<{} bytes>)", self.0.len())
+    }
+}
+
 /// One request to the web engine (or the app). Run in the order the command returned them.
 ///
 /// **Loads.** `Navigate`, `Reload`, `Back`, `Forward`, `CreateView` with a URL and `RestoreView`
@@ -223,6 +254,12 @@ pub enum Effect {
     /// Show the file at `path` in the Finder (the app does it, `emblem-sys-mac`).
     RevealInFinder {
         path: String,
+    },
+    /// Put `text` on the clipboard, replacing what was there (Copy Address, Copy Clean Link). The
+    /// app does it (GPUI's clipboard); the web engine has nothing to do, and a test world does not
+    /// touch the person's clipboard (R9), as it does not open Mail.
+    CopyText {
+        text: ClipText,
     },
     /// What to hide on the pages of `host` (the Curtain): `css` is the whole sheet for it
     /// (`curtain::css_of`, one `SEL{display:none!important}` per rule), or empty for nothing. It

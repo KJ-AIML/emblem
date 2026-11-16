@@ -110,6 +110,19 @@ pub const HIDDEN: &str = "Hidden. \u{21e7}\u{2318}U shows what you have hidden."
 /// What is said when ⇧⌘P finds no playing video on the page.
 pub const PIP_NO_VIDEO: &str = "No playing video on this page.";
 
+/// What is said when Duplicate Tab or a Copy item finds no web page in the tab (a blank tab, an
+/// Emblem page, a reading view).
+pub const NO_WEB_PAGE: &str = "This tab has no web page to copy.";
+
+/// What is said when Paste and Go finds no text on the clipboard.
+pub const PASTE_EMPTY: &str = "The clipboard has no address or search to open.";
+
+/// What is said when the clipboard's text is longer than any address.
+pub const PASTE_TOO_LONG: &str = "The clipboard's text is too long to open.";
+
+/// What is said when Close Other Tabs finds none to close.
+pub const NO_OTHER_TAB: &str = "There is no other tab to close.";
+
 /// What is said when the page refused to float its video, or did not answer.
 pub const PIP_FAILED: &str = "Couldn't start picture in picture.";
 
@@ -249,6 +262,16 @@ pub fn error_text(command: &str, code: ErrorCode, message: &str) -> Option<Strin
     {
         return Some(READER_BY_ADDRESS.to_owned());
     }
+    // The Tabs menu's commands refuse with one fixed sentence each.
+    if code == ErrorCode::Unavailable {
+        match command {
+            "tab.duplicate" | "tab.copyAddress" | "tab.copyCleanLink" => {
+                return Some(NO_WEB_PAGE.to_owned());
+            }
+            "tab.closeOthers" => return Some(NO_OTHER_TAB.to_owned()),
+            _ => {}
+        }
+    }
     Some(match command {
         // The bookmark commands' messages are short reasons written for a person.
         "bookmark.add" => format!("Can't bookmark this page: {}.", reason(message)),
@@ -283,6 +306,8 @@ pub fn for_result(command: &str, result: &Result<Value, EngineError>) -> Option<
             == Some("hidden"))
         .then(|| Notice::info(HIDDEN)),
         // Picture in picture: only the words above, chosen by the engine's own fixed answer.
+        ("tab.copyAddress", Ok(_)) => Some(Notice::info("Address copied")),
+        ("tab.copyCleanLink", Ok(_)) => Some(Notice::info("Clean link copied")),
         ("update.checkNow" | "update.install", Ok(report)) => update_notice(report),
         ("pip.toggle", Ok(answer)) => match answer.get("outcome").and_then(Value::as_str) {
             Some("none") => Some(Notice::info(PIP_NO_VIDEO)),
@@ -990,6 +1015,42 @@ mod tests {
 
     fn err(code: ErrorCode, message: &str) -> Result<Value, EngineError> {
         Err(EngineError::new(code, message))
+    }
+
+    #[test]
+    fn copying_says_so_and_a_tab_with_no_page_says_that() {
+        let say = |id: &str, r: &Result<Value, EngineError>| for_result(id, r).map(|n| n.text);
+        assert_eq!(
+            say("tab.copyAddress", &Ok(Value::Null)).as_deref(),
+            Some("Address copied")
+        );
+        assert_eq!(
+            say("tab.copyCleanLink", &Ok(Value::Null)).as_deref(),
+            Some("Clean link copied")
+        );
+        // The engine's words are never shown: the sentence is ours.
+        for id in ["tab.duplicate", "tab.copyAddress", "tab.copyCleanLink"] {
+            assert_eq!(
+                say(
+                    id,
+                    &err(ErrorCode::Unavailable, "duplicate: this is not a web page")
+                )
+                .as_deref(),
+                Some(NO_WEB_PAGE),
+                "{id}"
+            );
+        }
+        assert_eq!(
+            say(
+                "tab.closeOthers",
+                &err(ErrorCode::Unavailable, "no other tab to close")
+            )
+            .as_deref(),
+            Some(NO_OTHER_TAB)
+        );
+        // Opening and closing say nothing when they work (the window changes).
+        assert_eq!(say("tab.duplicate", &Ok(json!({ "id": 4 }))), None);
+        assert_eq!(say("tab.closeOthers", &Ok(json!({ "closed": 2 }))), None);
     }
 
     #[test]

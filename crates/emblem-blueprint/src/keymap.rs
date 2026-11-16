@@ -46,6 +46,10 @@ pub enum WindowAction {
     FindNext,
     /// Go to the previous match.
     FindPrev,
+    /// Paste and Go: open what the clipboard holds in the selected tab, as if it were typed in the
+    /// address field and Enter pressed. The window reads the clipboard (the engine does no I/O),
+    /// and only on the person's key press or menu click (R7: nothing fills itself).
+    PasteAndGo,
 }
 
 /// A shortcut for a `WindowAction`; `accel` is written as in `KeyBinding`.
@@ -134,6 +138,11 @@ impl Default for Keymap {
                     action: WindowAction::FindPrev,
                     accel: "cmd-shift-g",
                 },
+                // Paste and Go: ⇧⌘V (Search's, and ADR-001 F3's).
+                WindowKey {
+                    action: WindowAction::PasteAndGo,
+                    accel: "cmd-shift-v",
+                },
             ],
             bindings: vec![
                 key("tab.new", "cmd-t"),
@@ -159,6 +168,11 @@ impl Default for Keymap {
                 key("tab.selectPrev", "cmd-shift-["),
                 key("tab.selectPrev", "ctrl-shift-tab"),
                 key("tab.reload", "cmd-r"),
+                // The Tabs menu's: Duplicate Tab ⌘D, Copy Address ⇧⌘C, Copy Clean Link ⌥⇧⌘C (Search's
+                // keys; Close Other Tabs has none there either).
+                key("tab.duplicate", "cmd-d"),
+                key("tab.copyAddress", "cmd-shift-c"),
+                key("tab.copyCleanLink", "cmd-alt-shift-c"),
                 key("tab.back", "cmd-["),
                 key("tab.forward", "cmd-]"),
                 key("window.toggleTabsPosition", "cmd-shift-s"),
@@ -409,8 +423,8 @@ mod tests {
 
     #[test]
     fn exactly_the_designed_bindings_exist() {
-        // Nineteen single bindings, the nine `tab.selectIndex` ones and the four pages.
-        assert_eq!(Keymap::default().bindings().len(), 19 + 9 + 4);
+        // Twenty-two single bindings, the nine `tab.selectIndex` ones and the four pages.
+        assert_eq!(Keymap::default().bindings().len(), 22 + 9 + 4);
     }
 
     #[test]
@@ -435,7 +449,25 @@ mod tests {
         assert_eq!(key(WindowAction::FindOpen), ["cmd-f"]);
         assert_eq!(key(WindowAction::FindNext), ["cmd-g"]);
         assert_eq!(key(WindowAction::FindPrev), ["cmd-shift-g"]);
-        assert_eq!(keymap.window_keys().len(), 3);
+        assert_eq!(key(WindowAction::PasteAndGo), ["cmd-shift-v"]);
+        assert_eq!(keymap.window_keys().len(), 4);
+    }
+
+    #[test]
+    fn the_tabs_menu_keys_are_searchs() {
+        // Duplicate Tab ⌘D, Copy Address ⇧⌘C, Copy Clean Link ⌥⇧⌘C, Paste and Go ⇧⌘V
+        // (`Shortcuts.swift`); Close Other Tabs has no key there. None takes params, and none is
+        // bound to anything else.
+        assert_eq!(accel("tab.duplicate"), ["cmd-d"]);
+        assert_eq!(accel("tab.copyAddress"), ["cmd-shift-c"]);
+        assert_eq!(accel("tab.copyCleanLink"), ["cmd-alt-shift-c"]);
+        assert!(accel("tab.closeOthers").is_empty());
+        for accelerator in ["cmd-d", "cmd-shift-c", "cmd-alt-shift-c"] {
+            assert_eq!(bound(accelerator).params, None, "{accelerator}");
+        }
+        // ⌘C stays Copy (a system key), and ⇧⌘V is the window's, not a command's.
+        assert_eq!(Keymap::default().command_for("cmd-c"), None);
+        assert_eq!(Keymap::default().command_for("cmd-shift-v"), None);
     }
 
     #[test]

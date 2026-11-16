@@ -308,6 +308,7 @@ impl WebEngine for FakeWeb {
                 None
             }
             Effect::RevealInFinder { .. }
+            | Effect::CopyText { .. }
             | Effect::Navigate { .. }
             | Effect::Reload { .. }
             | Effect::Back { .. }

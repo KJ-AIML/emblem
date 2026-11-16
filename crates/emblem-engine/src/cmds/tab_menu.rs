@@ -1,0 +1,256 @@
+//! The Tabs and Edit menus' own commands, for the window only (`Surfaces::UI`: a script has no
+//! clipboard to fill and no reason to copy a tab):
+//!
+//! - `tab.duplicate {id?}` (⌘D): the same page in a new tab beside it. A private tab is copied as a
+//!   private tab on its own data store (`share_store_with`), so a sign-in carries over; the world's
+//!   store is never used for it (R4). A blank tab, an internal page and a reading view have no page
+//!   of their own to copy (`Unavailable`).
+//! - `tab.copyAddress {id?}` (⇧⌘C) and `tab.copyCleanLink {id?}` (⌥⇧⌘C): the tab's address on the
+//!   clipboard, without a user name and password, and for the second one without click IDs
+//!   (`clean_link`). The command does no I/O: it asks the app to write the clipboard
+//!   (`Effect::CopyText`).
+//! - `tab.closeOthers {id?}`: every tab but the one named (the selected one by default) and the pinned
+//!   ones, which are places kept, not pages open. Each closes as `tab.close` closes it, so a normal
+//!   tab goes on the closed list and ⇧⌘T brings it back (that is why nothing asks first); a private tab
+//!   is gone for good, as it is with `tab.close` (R4). The tab that stays is selected first.
+
+use emblem_domain::{Event, Strip, Tab, strip_click_ids};
+use emblem_primitives::{ErrorCode, SiteUrl};
+use schemars::JsonSchema;
+use serde::Serialize;
+
+use super::tab::{Opened, close_tab_events, open_tab_sharing};
+use super::{MaybeTab, select_and_wake, target};
+use crate::{
+    Access, CmdError, Command, CommandSpec, Ctx, Effect, Example, Kind, Outcome, Surfaces, spec,
+};
+use emblem_primitives::{DisabledReason, TabId};
+
+pub(super) fn all() -> Vec<CommandSpec> {
+    vec![
+        spec::<TabDuplicate>(),
+        spec::<TabCopyAddress>(),
+        spec::<TabCopyCleanLink>(),
+        spec::<TabCloseOthers>(),
+    ]
+}
+
+/// The address of `tab` as a page of the web: `Unavailable` for a tab that has none (blank) or is
+/// not a web page (an internal page, a reading view), with `what` the person tried to do.
+fn web_address<'a>(tab: &'a Tab, what: &str) -> Result<&'a SiteUrl, CmdError> {
+    match &tab.url {
+        Some(url) if !url.is_internal() => Ok(url),
+        Some(_) => Err(CmdError::new(
+            ErrorCode::Unavailable,
+            format!("{what}: this is not a web page"),
+        )),
+        None => Err(CmdError::new(
+            ErrorCode::Unavailable,
+            format!("{what}: this tab has no page yet"),
+        )),
+    }
+}
+
+// ---- tab.duplicate ----------------------------------------------------------------------------
+
+/// `tab.duplicate {id?}`: see the module docs. Answers the new tab, which is selected.
+pub(crate) struct TabDuplicate;
+
+impl Command for TabDuplicate {
+    const ID: &'static str = "tab.duplicate";
+    const KIND: Kind = Kind::Action;
+    const ACCESS: Access = Access::Open;
+    const SURFACES: Surfaces = Surfaces::UI;
+    type Params = MaybeTab;
+    type Output = Opened;
+
+    fn examples() -> Vec<Example<MaybeTab>> {
+        vec![
+            Example::ok(
+                MaybeTab { id: None },
+                "the selected tab's page, in a new tab",
+            ),
+            Example::err(
+                MaybeTab {
+                    id: Some(TabId(99)),
+                },
+                ErrorCode::NotFound,
+                "no such tab",
+            ),
+        ]
+    }
+
+    fn run(ctx: &mut Ctx<'_>, p: MaybeTab) -> Result<Outcome<Opened>, CmdError> {
+        let tab = target(ctx, p.id)?;
+        let url = web_address(tab, "duplicate")?.clone();
+        let strip = &ctx.state().strip;
+        // Where `TabOpened` puts it (after the selected tab), and where it belongs (after the tab
+        // it copies).
+        let lands = strip
+            .selected
+            .and_then(|s| strip.position(s))
+            .map_or(strip.tabs.len(), |i| i + 1);
+        let belongs = strip.position(tab.id).map(|i| i + 1);
+        let share = tab.private.then_some(tab.id);
+        let opened = open_tab_sharing(ctx, Some(url), tab.private, false, share)?;
+        if let Some(to) = belongs
+            && to != lands
+        {
+            ctx.emit(Event::TabMoved { id: opened.id, to });
+        }
+        Ok(Outcome::Ready(opened))
+    }
+}
+
+// ---- tab.copyAddress, tab.copyCleanLink -------------------------------------------------------
+
+/// Asks the app to copy `text`.
+fn copy(ctx: &mut Ctx<'_>, text: String) {
+    ctx.effect(Effect::CopyText { text: text.into() });
+}
+
+/// `tab.copyAddress {id?}`: see the module docs.
+pub(crate) struct TabCopyAddress;
+
+impl Command for TabCopyAddress {
+    const ID: &'static str = "tab.copyAddress";
+    const KIND: Kind = Kind::Action;
+    const ACCESS: Access = Access::Open;
+    const SURFACES: Surfaces = Surfaces::UI;
+    type Params = MaybeTab;
+    type Output = ();
+
+    fn examples() -> Vec<Example<MaybeTab>> {
+        vec![
+            Example::ok(MaybeTab { id: None }, "the selected tab's address, copied"),
+            Example::err(
+                MaybeTab {
+                    id: Some(TabId(99)),
+                },
+                ErrorCode::NotFound,
+                "no such tab",
+            ),
+        ]
+    }
+
+    fn run(ctx: &mut Ctx<'_>, p: MaybeTab) -> Result<Outcome<()>, CmdError> {
+        let tab = target(ctx, p.id)?;
+        let text = web_address(tab, "copy the address")?.display_without_credentials();
+        copy(ctx, text);
+        Ok(Outcome::Ready(()))
+    }
+}
+
+/// `tab.copyCleanLink {id?}`: see the module docs.
+pub(crate) struct TabCopyCleanLink;
+
+impl Command for TabCopyCleanLink {
+    const ID: &'static str = "tab.copyCleanLink";
+    const KIND: Kind = Kind::Action;
+    const ACCESS: Access = Access::Open;
+    const SURFACES: Surfaces = Surfaces::UI;
+    type Params = MaybeTab;
+    type Output = ();
+
+    fn examples() -> Vec<Example<MaybeTab>> {
+        vec![
+            Example::ok(
+                MaybeTab { id: None },
+                "the selected tab's address without click IDs, copied",
+            ),
+            Example::err(
+                MaybeTab {
+                    id: Some(TabId(99)),
+                },
+                ErrorCode::NotFound,
+                "no such tab",
+            ),
+        ]
+    }
+
+    fn run(ctx: &mut Ctx<'_>, p: MaybeTab) -> Result<Outcome<()>, CmdError> {
+        let tab = target(ctx, p.id)?;
+        let url = web_address(tab, "copy the clean link")?;
+        let text = strip_click_ids(url).display_without_credentials();
+        copy(ctx, text);
+        Ok(Outcome::Ready(()))
+    }
+}
+
+// ---- tab.closeOthers --------------------------------------------------------------------------
+
+/// What `tab.closeOthers` answers.
+#[derive(Debug, Clone, Copy, Serialize, JsonSchema)]
+pub(crate) struct ClosedOthers {
+    /// How many tabs were closed.
+    pub closed: usize,
+}
+
+/// The tabs `tab.closeOthers` closes with `keep` staying: every one but it and the pinned ones.
+fn others_to_close(strip: &Strip, keep: TabId) -> Vec<&Tab> {
+    strip
+        .tabs
+        .iter()
+        .filter(|t| t.id != keep && !t.pinned)
+        .collect()
+}
+
+/// `tab.closeOthers {id?}`: see the module docs.
+pub(crate) struct TabCloseOthers;
+
+const NO_OTHER_TAB: DisabledReason = DisabledReason {
+    code: ErrorCode::Unavailable,
+    message: "no other tab to close",
+};
+
+impl Command for TabCloseOthers {
+    const ID: &'static str = "tab.closeOthers";
+    const KIND: Kind = Kind::Action;
+    const ACCESS: Access = Access::Open;
+    const SURFACES: Surfaces = Surfaces::UI;
+    type Params = MaybeTab;
+    type Output = ClosedOthers;
+
+    fn available(s: &emblem_domain::BrowserState) -> Result<(), DisabledReason> {
+        if s.strip.tabs.len() < 2 {
+            Err(NO_OTHER_TAB)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn examples() -> Vec<Example<MaybeTab>> {
+        vec![
+            Example::ok(
+                MaybeTab { id: None },
+                "close every tab but the selected one",
+            ),
+            Example::err(
+                MaybeTab {
+                    id: Some(TabId(99)),
+                },
+                ErrorCode::NotFound,
+                "no such tab",
+            ),
+        ]
+    }
+
+    fn run(ctx: &mut Ctx<'_>, p: MaybeTab) -> Result<Outcome<ClosedOthers>, CmdError> {
+        let keep = target(ctx, p.id)?;
+        let going = others_to_close(&ctx.state().strip, keep.id);
+        if going.is_empty() {
+            return Err(CmdError::new(NO_OTHER_TAB.code, NO_OTHER_TAB.message));
+        }
+        // The tab that stays is selected first, so closing the selected one among the others has
+        // no neighbour to pick and wake (it would be a view made for nothing, R1).
+        if ctx.state().strip.selected != Some(keep.id) {
+            select_and_wake(ctx, keep);
+        }
+        for tab in &going {
+            close_tab_events(ctx, tab);
+        }
+        Ok(Outcome::Ready(ClosedOthers {
+            closed: going.len(),
+        }))
+    }
+}
