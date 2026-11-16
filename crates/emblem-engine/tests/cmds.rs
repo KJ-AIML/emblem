@@ -8999,13 +8999,31 @@ fn every_view_a_tab_gets_is_given_the_level_it_belongs_at() -> Res<()> {
     assert_eq!(w.count(is_restore), 1);
     assert_eq!(zoom_effects(&w, d).last(), Some(&1210));
     assert_eq!(w.state().zoom.of_tab(d), 1210);
-    // A closed tab brought back.
+    // A closed tab brought back: a new view, so one more `SetPageZoom` (counted, not just "the last
+    // one is still 1210", which was true before).
+    let given = zoom_effects(&w, d).len();
     w.ui("tab.close", json!({ "id": d.0 }))?;
+    assert_eq!(w.state().zoom.of_tab(d), 1000);
     w.ui("tab.reopen", json!({}))?;
+    assert_eq!(zoom_effects(&w, d).len(), given + 1);
     assert_eq!(zoom_effects(&w, d).last(), Some(&1210));
-    // A crashed page loaded again.
+    assert_eq!(w.state().zoom.of_tab(d), 1210);
+    // A page that crashes on screen is reloaded in the view it has (that view keeps its level: no new
+    // view, nothing sent); one that crashes again loses its view (`Crashed`), and the next load makes
+    // a NEW view, which is given the level again.
     w.crash(d)?;
+    assert_eq!(zoom_effects(&w, d).len(), given + 1);
+    w.crash(d)?;
+    assert!(matches!(w.life(d)?, Life::Crashed { .. }));
+    assert!(w.tab(d)?.surface.is_none());
+    let creates = w.count(is_create);
     w.ui("tab.reload", json!({}))?;
+    assert_eq!(
+        w.count(is_create),
+        creates + 1,
+        "the reload made a new view"
+    );
+    assert_eq!(zoom_effects(&w, d).len(), given + 2);
     assert_eq!(zoom_effects(&w, d).last(), Some(&1210));
     assert_eq!(w.state().zoom.of_tab(d), 1210);
     Ok(())
