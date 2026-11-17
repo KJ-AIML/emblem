@@ -48,12 +48,14 @@ use std::path::{Path, PathBuf};
 use emblem_blueprint::Settings;
 use emblem_domain::history::{Entry, HISTORY_CAP};
 use emblem_domain::icons;
-use emblem_domain::{BookmarkTree, DownloadEntry, History, IconKey, Png, SessionDoc};
+use emblem_domain::{
+    BookmarkTree, DownloadEntry, History, IconKey, Png, Profiles, SessionDoc, Spaces,
+};
 use emblem_primitives::{Clock, DownloadId, Millis, World};
 use redb::{Database, ReadableDatabase, ReadableTable};
 
 pub use curtain::CurtainLoad;
-pub use persisted::{Persisted, Record};
+pub use persisted::{Persisted, ProfilesDoc, Record, SpacesDoc};
 pub use socket::{
     MAX_SOCKET_PATH, SCRIPT_SOCKET_FILE, SOCKET_DIR_MODE, SocketDirProblem, SocketPlace,
     check_socket_dir, client_socket_path, script_socket_path, script_socket_place,
@@ -277,6 +279,41 @@ impl Store {
             clock,
             |bytes| SessionDoc::from_json(bytes).ok(),
         )
+    }
+
+    /// The spaces that were stored (the `spaces` table), repaired by `Spaces::from_parts`, or
+    /// `Spaces::default()` (one Personal space) when there are none: a profile written before spaces
+    /// existed has no row, and opens as one space. A record that cannot be read (not a spaces
+    /// document, or over 16 MiB) is moved to the quarantine table under `spaces.unreadable-<millis>`
+    /// and the default comes back; it is not written until a new `Record::Spaces` is.
+    pub fn load_spaces(&self, clock: &dyn Clock) -> Result<Spaces, StoreError> {
+        let stored = self.load_current(
+            tables::SPACES,
+            "spaces",
+            quarantine::MAX_RECORD_BYTES,
+            clock,
+            |bytes| serde_json::from_slice::<SpacesDoc>(bytes).ok(),
+        )?;
+        Ok(stored.map_or_else(Spaces::default, |doc| {
+            Spaces::from_parts(doc.list, doc.current)
+        }))
+    }
+
+    /// The profiles that were stored (the `profiles` table of the world's file), repaired by
+    /// `Profiles::from_parts` (Personal first and present), or `Profiles::default()` (Personal
+    /// alone) when there are none. An unreadable record is set aside as for `load_spaces`, under
+    /// `profiles.unreadable-<millis>`.
+    pub fn load_profiles(&self, clock: &dyn Clock) -> Result<Profiles, StoreError> {
+        let stored = self.load_current(
+            tables::PROFILES,
+            "profiles",
+            quarantine::MAX_RECORD_BYTES,
+            clock,
+            |bytes| serde_json::from_slice::<ProfilesDoc>(bytes).ok(),
+        )?;
+        Ok(stored.map_or_else(Profiles::default, |doc| {
+            Profiles::from_parts(doc.list, doc.current)
+        }))
     }
 
     /// The settings that were stored, or `Settings::default()` when there are none. A record

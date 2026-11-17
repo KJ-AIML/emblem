@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use emblem_blueprint::Settings;
-use emblem_primitives::{IdGen, Millis, TabId};
+use emblem_primitives::{IdGen, Millis, SpaceId, TabId};
 
 use crate::Persistence;
 use crate::bookmarks::BookmarkTree;
@@ -14,8 +14,10 @@ use crate::events::Event;
 use crate::history::History;
 use crate::icons::{self, IconKey, IconRecency, Png};
 use crate::popups;
+use crate::profiles::Profiles;
 use crate::reader::Readers;
 use crate::shield::Rule;
+use crate::spaces::Spaces;
 use crate::tabs::{Life, Pressure, Strip};
 use crate::update::UpdateRuntime;
 use crate::zoom::Zoom;
@@ -23,7 +25,19 @@ use crate::zoom::Zoom;
 /// The state the engine owns. Commands read it; only `apply` changes it.
 #[derive(Debug, Clone)]
 pub struct BrowserState {
+    /// The tabs of the current space (`spaces.current()`): what every command and every view of
+    /// the window means by "the tabs". The other spaces' tabs are in `parked`.
     pub strip: Strip,
+    /// The current profile's spaces and which one is current. With the `spaces` flag off the
+    /// state still holds them (one Personal space), and nothing shows them.
+    pub spaces: Spaces,
+    /// The person's profiles and which one is current (the world's file). One Personal profile
+    /// until a second one is made.
+    pub profiles: Profiles,
+    /// The strips of the spaces that are not current, by space. Empty with one
+    /// space. `strip_holding` finds a tab in them. Their tabs are asleep or records (R1): the
+    /// leaving rules of a switch and the normal sleep timer see to it.
+    pub parked: BTreeMap<SpaceId, Strip>,
     pub settings: Settings,
     pub ids: IdGen,
     pub pressure: Pressure,
@@ -134,6 +148,9 @@ impl Default for BrowserState {
     fn default() -> Self {
         BrowserState {
             strip: Strip::default(),
+            spaces: Spaces::default(),
+            profiles: Profiles::default(),
+            parked: BTreeMap::new(),
             settings: Settings::default(),
             ids: IdGen::new(),
             pressure: Pressure::Normal,
@@ -246,6 +263,27 @@ impl BrowserState {
         }
         let icons = &self.icons;
         self.icon_recency.retain(|key| icons.contains_key(key));
+    }
+
+    /// The strip that holds the tab `tab` (an open one: not a tab in a closed list): the current
+    /// strip first, then the parked ones. `None` when no strip has it. A report about a tab that
+    /// is not in a space the person is looking at (a title, a load, a sound) is about the tab in
+    /// the strip this finds, never about the current strip's selection.
+    pub fn strip_holding(&self, tab: TabId) -> Option<&Strip> {
+        if self.strip.get(tab).is_some() {
+            return Some(&self.strip);
+        }
+        self.parked.values().find(|strip| strip.get(tab).is_some())
+    }
+
+    /// `strip_holding`, to change the tab.
+    pub fn strip_holding_mut(&mut self, tab: TabId) -> Option<&mut Strip> {
+        if self.strip.get(tab).is_some() {
+            return Some(&mut self.strip);
+        }
+        self.parked
+            .values_mut()
+            .find(|strip| strip.get(tab).is_some())
     }
 
     /// The dialog the window shows now: the selected tab's first one (`dialogs`). A dialog of a
@@ -587,6 +625,18 @@ impl BrowserState {
             }
             // A private tab's icon is never kept, not even in memory (R4); a bench tab's is, for
             // this run. An icon for a tab that is not there changes nothing.
+            // The spaces and the profiles: the shapes are here, the behaviour is not yet.
+            Event::SpaceAdded { .. } => {}      // S1 implements
+            Event::SpaceRenamed { .. } => {}    // S1 implements
+            Event::SpaceIconSet { .. } => {}    // S1 implements
+            Event::SpaceMoved { .. } => {}      // S1 implements
+            Event::SpaceRemoved { .. } => {}    // S1 implements
+            Event::SpaceEntered { .. } => {}    // S1 implements
+            Event::TabMovedToSpace { .. } => {} // S1 implements
+            Event::ProfileAdded { .. } => {}    // S3 implements
+            Event::ProfileRenamed { .. } => {}  // S3 implements
+            Event::ProfileRemoved { .. } => {}  // S3 implements
+            Event::ProfileSwitched { .. } => {} // S3 implements
             Event::IconStored { tab, key, png, at } => {
                 self.icons_dropped.clear();
                 // The fetch of a page that was loading when the history was cleared: not stored.
@@ -2438,5 +2488,83 @@ mod tests {
             permille: 1000,
         });
         assert_eq!(st.zoom.site_count(), 0);
+    }
+
+    #[test]
+    fn a_fresh_state_has_one_personal_space_one_personal_profile_and_nothing_parked() {
+        for st in [
+            BrowserState::default(),
+            BrowserState::with_settings(Settings::default()),
+        ] {
+            assert_eq!(st.spaces, crate::Spaces::default());
+            assert_eq!(st.spaces.current(), emblem_primitives::SpaceId::FIRST);
+            assert_eq!(st.profiles, crate::Profiles::default());
+            assert!(st.profiles.current().is_personal());
+            assert!(st.parked.is_empty());
+            assert!(st.strip.tabs.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_tab_is_found_in_the_current_strip_first_and_then_in_a_parked_one() {
+        use emblem_primitives::SpaceId;
+        let mut st = BrowserState {
+            strip: strip(
+                vec![tab(1, Life::Active, 0), tab(2, Life::Background, 0)],
+                Some(1),
+            ),
+            ..BrowserState::default()
+        };
+        st.parked.insert(
+            SpaceId::from_raw(2),
+            strip(vec![tab(3, Life::Sleeping, 0)], Some(3)),
+        );
+        st.parked.insert(
+            SpaceId::from_raw(3),
+            strip(vec![tab(4, Life::Record, 0), tab(5, Life::Record, 0)], None),
+        );
+        // The current strip: tabs 1 and 2.
+        assert_eq!(ids(st.strip_holding(TabId(2)).unwrap()), [1, 2]);
+        // A parked one: the strip that holds the tab, not the first parked.
+        assert_eq!(ids(st.strip_holding(TabId(3)).unwrap()), [3]);
+        assert_eq!(ids(st.strip_holding(TabId(5)).unwrap()), [4, 5]);
+        // No strip holds a tab that does not exist, or one that was closed.
+        assert!(st.strip_holding(TabId(9)).is_none());
+        st.apply(&Event::TabClosed(TabId(2)));
+        assert!(st.strip_holding(TabId(2)).is_none());
+        // The mutable form reaches the same strips: the change lands in the strip that holds it.
+        st.strip_holding_mut(TabId(5))
+            .and_then(|strip| strip.get_mut(TabId(5)))
+            .unwrap()
+            .title = "five".to_owned();
+        assert_eq!(
+            st.parked[&SpaceId::from_raw(3)]
+                .get(TabId(5))
+                .unwrap()
+                .title,
+            "five"
+        );
+        assert_eq!(st.strip.get(TabId(1)).unwrap().title, "");
+        st.strip_holding_mut(TabId(1))
+            .and_then(|strip| strip.get_mut(TabId(1)))
+            .unwrap()
+            .title = "one".to_owned();
+        assert_eq!(st.strip.get(TabId(1)).unwrap().title, "one");
+        assert!(st.strip_holding_mut(TabId(9)).is_none());
+    }
+
+    #[test]
+    fn the_current_strip_wins_when_a_tab_id_is_in_two_strips() {
+        use emblem_primitives::SpaceId;
+        // It cannot happen (ids are unique), but the order is the contract: current first.
+        let mut st = BrowserState {
+            strip: strip(vec![tab(1, Life::Active, 0)], Some(1)),
+            ..BrowserState::default()
+        };
+        st.parked.insert(
+            SpaceId::from_raw(2),
+            strip(vec![tab(1, Life::Record, 0), tab(7, Life::Record, 0)], None),
+        );
+        assert_eq!(ids(st.strip_holding(TabId(1)).unwrap()), [1]);
     }
 }

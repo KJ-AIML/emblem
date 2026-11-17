@@ -10,8 +10,13 @@
 //! | `downloads`  | the id, 20 digits            | the `DownloadEntry`                    |
 //! | `bookmarks`  | `current`                    | the bookmarks document (`BookmarkTree`) |
 //! | `curtain`    | the host (`curtain::valid_host`) | `{"rules": [...]}`: what is hidden there |
+//! | `spaces`     | `current`                    | the profile's spaces and the current one (`SpacesDoc`) |
+//! | `profiles`   | `current`                    | the person's profiles and the current one (`ProfilesDoc`) |
 //! | `quarantine` | `<kind>.unreadable-<millis>` | the bytes of a record we could not use |
 //! | `meta`       | `profile_format`             | the profile format, ASCII digits (`1`) |
+//!
+//! Every file has every table, but `profiles` is read from the world's file only and `spaces` from
+//! the file of the profile that is current (P5; `Personal` is the world's own file).
 //!
 //! Text keys and JSON values keep a profile readable with a dump helper and let a newer Emblem
 //! add fields without a table change (ADR-003: no SQL tooling, so a dump is the way in).
@@ -38,6 +43,11 @@ pub(crate) const SETTINGS: Table = TableDefinition::new("settings");
 pub(crate) const BOOKMARKS: Table = TableDefinition::new("bookmarks");
 /// What the person hid on sites (the Curtain): one row per host.
 pub(crate) const CURTAIN: Table = TableDefinition::new("curtain");
+/// The profile's spaces: one row, `CURRENT`, the whole list and which space is current.
+pub(crate) const SPACES: Table = TableDefinition::new("spaces");
+/// The person's profiles: one row, `CURRENT`, the whole list and which profile is current. Read from
+/// the world's file only; the other profiles' files have the table too, empty.
+pub(crate) const PROFILES: Table = TableDefinition::new("profiles");
 /// Records that could not be read, set aside whole (see `quarantine`).
 pub(crate) const QUARANTINE: Table = TableDefinition::new("quarantine");
 /// What describes the file itself: today one row, `FORMAT_KEY`, the profile format. A table of its
@@ -50,12 +60,13 @@ pub(crate) const META: Table = TableDefinition::new("meta");
 /// The key of the profile format row in `META`: the number as ASCII digits.
 pub(crate) const FORMAT_KEY: &str = "profile_format";
 
-/// The key of the one row in `SESSION`, `SETTINGS` and `BOOKMARKS`.
+/// The key of the one row in `SESSION`, `SETTINGS`, `BOOKMARKS`, `SPACES` and `PROFILES`.
 pub(crate) const CURRENT: &str = "current";
 
 /// Every table, so `Store::open` can create them all and a read never meets a missing one.
-pub(crate) const ALL: [Table; 9] = [
-    SESSION, VISITS, SETTINGS, ICONS, DOWNLOADS, BOOKMARKS, CURTAIN, QUARANTINE, META,
+pub(crate) const ALL: [Table; 11] = [
+    SESSION, VISITS, SETTINGS, ICONS, DOWNLOADS, BOOKMARKS, CURTAIN, SPACES, PROFILES, QUARANTINE,
+    META,
 ];
 
 /// The key of download `id`'s row: its number with 20 digits, so the rows sort by id.

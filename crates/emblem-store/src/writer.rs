@@ -2,7 +2,7 @@
 //! at most once per debounce interval.
 //!
 //! - It runs on one `std::thread`, fed through a `std::sync::mpsc` channel.
-//! - **A session, a settings and a bookmarks record coalesce**: only the latest of each is kept
+//! - **A session, a settings, a bookmarks, a spaces and a profiles record coalesce**: only the latest of each is kept
 //!   while it waits (each is a whole document). **A visit is kept per page**: a visit record holds the page's whole history entry,
 //!   so the later record of a page says everything the earlier one did, and the disk gets the
 //!   same rows as if each had been written in turn. That bounds what waits (the pages visited,
@@ -181,6 +181,10 @@ struct Pending {
     settings: Option<Persisted<Record>>,
     /// Only the latest bookmarks.
     bookmarks: Option<Persisted<Record>>,
+    /// Only the latest list of spaces (a whole document, like the session).
+    spaces: Option<Persisted<Record>>,
+    /// Only the latest list of profiles.
+    profiles: Option<Persisted<Record>>,
     /// The latest record of each page, by `History::key`.
     visits: BTreeMap<String, Persisted<Record>>,
     /// The latest icon of each site, by its key.
@@ -204,6 +208,8 @@ impl Pending {
             Record::Session(_) => self.session = Some(record),
             Record::Settings(_) => self.settings = Some(record),
             Record::Bookmarks(_) => self.bookmarks = Some(record),
+            Record::Spaces(_) => self.spaces = Some(record),
+            Record::Profiles(_) => self.profiles = Some(record),
             // A removal and a visit of one page replace each other: the later one is the page's
             // state.
             Record::Visit { key, .. } | Record::VisitRemoved { key } => {
@@ -269,6 +275,8 @@ impl Pending {
             .iter()
             .chain(self.settings.iter())
             .chain(self.bookmarks.iter())
+            .chain(self.spaces.iter())
+            .chain(self.profiles.iter())
             .chain(self.visits.values())
             .chain(self.icons.values())
             .chain(self.downloads.values())
@@ -279,6 +287,8 @@ impl Pending {
         self.session.is_none()
             && self.settings.is_none()
             && self.bookmarks.is_none()
+            && self.spaces.is_none()
+            && self.profiles.is_none()
             && self.visits.is_empty()
             && self.icons.is_empty()
             && self.icons_dropped.is_empty()

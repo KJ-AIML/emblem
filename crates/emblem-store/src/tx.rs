@@ -21,7 +21,7 @@ pub struct ProfileTx {
 }
 
 impl ProfileTx {
-    /// Writes `record`: a session, the settings or the bookmarks replace the one that was there, a visit
+    /// Writes `record`: a session, the settings, the bookmarks, the spaces or the profiles replace the one that was there, a visit
     /// replaces the row of its page, a download its row (or removes it). The value is JSON.
     ///
     /// It takes a `Persisted<Record>` and nothing else (R4). A record that would be over 16 MiB
@@ -82,6 +82,8 @@ impl ProfileTx {
                 (tables::BOOKMARKS, tables::CURRENT, bytes)
             }
             Record::Session(doc) => (tables::SESSION, tables::CURRENT, encode(doc)?),
+            Record::Spaces(doc) => (tables::SPACES, tables::CURRENT, encode(doc)?),
+            Record::Profiles(doc) => (tables::PROFILES, tables::CURRENT, encode(doc)?),
             Record::Settings(settings) => (tables::SETTINGS, tables::CURRENT, encode(settings)?),
             Record::Visit { key, entry } => (tables::VISITS, key.as_str(), encode(entry)?),
             // The rows of `evicted` are the writer's to delete (`remove_icons`): a later icon of

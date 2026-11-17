@@ -118,6 +118,9 @@ impl RecordKind {
             | Record::HistoryCleared { .. }
             | Record::Icon { .. }
             | Record::Download { .. } => None,
+            // S1 (spaces) and S3 (profiles) decide whether a failed read of these makes them
+            // read-only; until a load exists there is nothing to protect.
+            Record::Spaces(_) | Record::Profiles(_) => None,
         }
     }
 

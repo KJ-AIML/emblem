@@ -4,7 +4,9 @@
 //! `BrowserState::apply` and then asks `Event::persistence` whether the store may write them.
 
 use emblem_blueprint::Settings;
-use emblem_primitives::{DialogId, DownloadId, Millis, PopupId, SiteUrl, SurfaceId, TabId};
+use emblem_primitives::{
+    DialogId, DownloadId, Millis, PopupId, ProfileId, SiteUrl, SpaceId, SurfaceId, TabId,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::Persistence;
@@ -14,6 +16,8 @@ use crate::dialogs::Dialog;
 use crate::downloads::{DownloadEntry, DownloadState};
 use crate::icons::{IconKey, Png};
 use crate::popups::BlockedPopup;
+use crate::profiles::Profile;
+use crate::spaces::Space;
 use crate::state::BrowserState;
 use crate::tabs::{Hold, Life, Pressure, Tab};
 use crate::update::UpdateState;
@@ -279,13 +283,74 @@ pub enum Event {
         host: String,
         permille: u16,
     },
+    /// A space was made (`space.new`): it joins the list, after the others. The profile's whole
+    /// list of spaces is written (`Record::Spaces`). Applied by S1.
+    SpaceAdded {
+        space: Space,
+    },
+    /// The space `space` is called `name` now (already checked by `spaces::clean_name`). Written
+    /// with the whole list of spaces.
+    SpaceRenamed {
+        space: SpaceId,
+        name: String,
+    },
+    /// The space `space` has the icon `icon` now (already checked by `spaces::valid_icon`).
+    /// Written with the whole list of spaces.
+    SpaceIconSet {
+        space: SpaceId,
+        icon: String,
+    },
+    /// The space `space` moved to index `to` of the list. Written with the whole list of spaces.
+    SpaceMoved {
+        space: SpaceId,
+        to: usize,
+    },
+    /// The space `space` was deleted, with its tabs (they are not reopenable). Written with the
+    /// whole list of spaces.
+    SpaceRemoved {
+        space: SpaceId,
+    },
+    /// The person went to the space `space`: its strip is the current one now and the leaving
+    /// space's is parked. Written (the list says which space is current), so the next launch
+    /// opens it.
+    SpaceEntered {
+        space: SpaceId,
+    },
+    /// The tab `tab` moved to the end of the strip of the space `space`, without going there.
+    /// Written with the whole list of spaces; the tabs themselves are the session's.
+    TabMovedToSpace {
+        tab: TabId,
+        space: SpaceId,
+    },
+    /// A profile was made (`profile.new`). The world's whole list of profiles is written
+    /// (`Record::Profiles`). Applied by S3.
+    ProfileAdded {
+        profile: Profile,
+    },
+    /// The profile `profile` is called `name` now. Written with the whole list of profiles.
+    ProfileRenamed {
+        profile: ProfileId,
+        name: String,
+    },
+    /// The profile `profile` was deleted, with its folder. Written with the whole list of
+    /// profiles.
+    ProfileRemoved {
+        profile: ProfileId,
+    },
+    /// The person went to the profile `profile`: the state is that profile's now. Written (the
+    /// list says which profile is current), so the next launch opens it.
+    ProfileSwitched {
+        profile: ProfileId,
+    },
 }
 
 impl Event {
     /// Whether the store may write this event (R4). An event about a tab (`IconStored` too) takes
     /// the answer from that tab; `SettingsChanged`, `ShieldPaused`, `PopupSiteAllowed`,
     /// `HistoryRemoved` and `HistoryCleared` are `Always` (the last two belong to the person, not
-    /// to a tab); `PressureChanged`, `TabCrashReloaded`, `TabLoading`, `TabLoadBegan`,
+    /// to a tab), and so are the eleven events of spaces and profiles (`Space*`, `TabMovedToSpace`,
+    /// `Profile*`: they write the lists, which hold no tab; a private tab is never moved or
+    /// listed, and what a space holds of it is in memory only); `PressureChanged`, `TabCrashReloaded`, `TabLoading`, `TabLoadBegan`,
     /// `PopupBlocked` and `PopupTaken`, `DialogQueued`, `DialogClosed`, `ReaderOpened`, `PickBegan`,
     /// `PickEnded`, `PipChanged`, `UpdateChanged`, `SidebarFolded`, `TabZoomed`, `SiteZoomed` and `CertBypassed` are
     /// `Never` (they belong to this run). An event about a tab the
@@ -309,7 +374,18 @@ impl Event {
             | Event::HistoryRemoved { .. }
             | Event::HistoryCleared { .. }
             | Event::BookmarksChanged(_)
-            | Event::HiddenRemoved { .. } => Persistence::Always,
+            | Event::HiddenRemoved { .. }
+            | Event::SpaceAdded { .. }
+            | Event::SpaceRenamed { .. }
+            | Event::SpaceIconSet { .. }
+            | Event::SpaceMoved { .. }
+            | Event::SpaceRemoved { .. }
+            | Event::SpaceEntered { .. }
+            | Event::TabMovedToSpace { .. }
+            | Event::ProfileAdded { .. }
+            | Event::ProfileRenamed { .. }
+            | Event::ProfileRemoved { .. }
+            | Event::ProfileSwitched { .. } => Persistence::Always,
             Event::PressureChanged(_)
             | Event::TabCrashReloaded(_)
             | Event::TabLoading { .. }
@@ -783,6 +859,91 @@ mod tests {
         assert_eq!(closed_user.persistence(&st), Persistence::Always);
         assert_eq!(closed_private.persistence(&st), Persistence::Never);
         assert_eq!(closed_bench.persistence(&st), Persistence::Never);
+    }
+
+    /// The eleven events of spaces and profiles, with values that mean something.
+    fn space_and_profile_events() -> Vec<Event> {
+        use crate::{Profile, Space};
+        use emblem_primitives::{ProfileId, SpaceId};
+        let space = SpaceId::from_raw(2);
+        vec![
+            Event::SpaceAdded {
+                space: Space {
+                    id: space,
+                    name: "Work".to_owned(),
+                    icon: "💼".to_owned(),
+                    shares_sign_ins: false,
+                },
+            },
+            Event::SpaceRenamed {
+                space,
+                name: "Job".to_owned(),
+            },
+            Event::SpaceIconSet {
+                space,
+                icon: "🚀".to_owned(),
+            },
+            Event::SpaceMoved { space, to: 0 },
+            Event::SpaceRemoved { space },
+            Event::SpaceEntered { space },
+            Event::TabMovedToSpace {
+                tab: TabId(1),
+                space,
+            },
+            Event::ProfileAdded {
+                profile: Profile {
+                    id: ProfileId::parse("p2").unwrap(),
+                    name: "School".to_owned(),
+                },
+            },
+            Event::ProfileRenamed {
+                profile: ProfileId::parse("p2").unwrap(),
+                name: "Uni".to_owned(),
+            },
+            Event::ProfileRemoved {
+                profile: ProfileId::parse("p2").unwrap(),
+            },
+            Event::ProfileSwitched {
+                profile: ProfileId::parse("p2").unwrap(),
+            },
+        ]
+    }
+
+    #[test]
+    fn space_and_profile_events_are_the_persons_own_and_always_written() {
+        // They belong to the profile, not to a tab: whichever tabs the state has, and for a tab
+        // it does not know (a private tab is never moved, S1 refuses it before the event).
+        for st in [state(), BrowserState::default()] {
+            for e in space_and_profile_events() {
+                assert_eq!(e.persistence(&st), Persistence::Always, "{e:?}");
+            }
+        }
+        assert_eq!(space_and_profile_events().len(), 11);
+    }
+
+    #[test]
+    fn space_and_profile_events_round_trip_through_json() {
+        for e in space_and_profile_events() {
+            let json = serde_json::to_string(&e).unwrap();
+            assert_eq!(serde_json::from_str::<Event>(&json).unwrap(), e, "{json}");
+        }
+        // A profile id that is no id does not come back from a file or a socket.
+        let bad = r#"{"ProfileSwitched":{"profile":"../x"}}"#;
+        assert!(serde_json::from_str::<Event>(bad).is_err());
+    }
+
+    #[test]
+    fn space_and_profile_events_change_nothing_until_their_tasks_implement_them() {
+        // Task 0 lands the shapes only. S1 (spaces) and S3 (profiles) give each its `apply`.
+        let mut st = state();
+        let before = st.clone();
+        for e in space_and_profile_events() {
+            st.apply(&e);
+        }
+        assert_eq!(st.spaces, before.spaces);
+        assert_eq!(st.profiles, before.profiles);
+        assert_eq!(st.strip, before.strip);
+        assert_eq!(st.parked, before.parked);
     }
 
     #[test]

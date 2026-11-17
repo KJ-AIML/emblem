@@ -14,7 +14,8 @@
 //! of folders and links, the Bar behind the bookmarks bar, the Netscape file other browsers read),
 //! and `find` (the words of a find-on-page search: the query, its step, the page's answer),
 //! `reader` (reading mode: the article of a page's HTML, and the page that shows it), and `curtain`
-//! (hide anything: the selector grammar, the rules per site, the sheet and the stored row).
+//! (hide anything: the selector grammar, the rules per site, the sheet and the stored row), and
+//! `spaces` and `profiles` (named sets of tabs, and separate sign-ins, history and bookmarks).
 //!
 //! Layer rules: ADR-001 "Crate tree"; checked by `cargo xtask verify` (layers, purity).
 //! Pure crate: no IO, no wall clock, no threads, no tokio, no redb, no gpui, no objc2.
@@ -32,10 +33,12 @@ pub mod icons;
 pub mod internal;
 mod persistence;
 pub mod popups;
+pub mod profiles;
 pub mod reader;
 pub mod session;
 pub mod shield;
 pub mod site_identity;
+pub mod spaces;
 pub mod state;
 pub mod tabs;
 pub mod update;
@@ -54,10 +57,12 @@ pub use icons::{IconKey, IconLink, Png};
 pub use internal::InternalPage;
 pub use persistence::Persistence;
 pub use popups::{BlockedPopup, ExternalUrl};
+pub use profiles::{Profile, Profiles};
 pub use reader::{Article, Block, ReaderPage, ReaderTheme, Readers};
 pub use session::{SessionDoc, SessionError, SessionTab};
 pub use shield::{Rule, RuleSet};
 pub use site_identity::Identity;
+pub use spaces::{Space, Spaces};
 pub use state::BrowserState;
 pub use tabs::{ClosedTab, Hold, Life, Pressure, Strip, Tab, TabOrigin, Transition};
 pub use zoom::Zoom;

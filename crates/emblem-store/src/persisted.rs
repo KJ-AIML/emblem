@@ -9,12 +9,38 @@
 
 use emblem_domain::history::Entry;
 use emblem_domain::{
-    BookmarkTree, BrowserState, DownloadEntry, Event, History, IconKey, Persistence, Png,
-    SessionDoc,
+    BookmarkTree, BrowserState, DownloadEntry, Event, History, IconKey, Persistence, Png, Profile,
+    SessionDoc, Space,
 };
-use emblem_primitives::{DownloadId, Millis};
+use emblem_primitives::{DownloadId, Millis, ProfileId, SpaceId};
+use serde::{Deserialize, Serialize};
 
 use emblem_blueprint::Settings;
+
+/// The profile's spaces, whole: what the `spaces` table keeps. `current` is the space the next
+/// launch opens. A stored document is read tolerantly (`Store::load_spaces`): a missing field is
+/// the first space, a wrong list is mended (`Spaces::from_parts`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpacesDoc {
+    #[serde(default)]
+    pub list: Vec<Space>,
+    #[serde(default = "first_space")]
+    pub current: SpaceId,
+}
+
+fn first_space() -> SpaceId {
+    SpaceId::FIRST
+}
+
+/// The person's profiles, whole: what the `profiles` table of the world's file keeps. `current` is
+/// the profile the next launch opens (`Store::load_profiles` reads it as `SpacesDoc` is read).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfilesDoc {
+    #[serde(default)]
+    pub list: Vec<Profile>,
+    #[serde(default = "ProfileId::personal")]
+    pub current: ProfileId,
+}
 
 /// What the store keeps, one row's worth.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,6 +102,14 @@ pub enum Record {
     /// `from` of the download rows that started at or after `since`. The writer does it on its own
     /// thread, in order with the records around it, and then compacts the file (`Store::clear_history`): the deleted bytes do not stay in it.
     HistoryCleared { since: Millis },
+    /// The profile's spaces, the whole list and which is current (the latest one wins). Made by
+    /// `SpaceAdded`, `SpaceRenamed`, `SpaceIconSet`, `SpaceMoved`, `SpaceRemoved`, `SpaceEntered` and
+    /// `TabMovedToSpace`. It holds no tab, so no private tab can be in it (R4).
+    Spaces(SpacesDoc),
+    /// The person's profiles, the whole list and which is current (the latest one wins). Made by
+    /// `ProfileAdded`, `ProfileRenamed`, `ProfileRemoved` and `ProfileSwitched`. It goes to the
+    /// world's file (the app routes it there); the spaces of each profile are in that profile's own.
+    Profiles(ProfilesDoc),
 }
 
 /// A value that may be written to disk. Only `Persisted::from_event` makes one.
@@ -142,6 +176,10 @@ impl Persisted<Record> {
     ///   `PipChanged` (a tab floats a video) give `None`.
     /// - `HistoryRemoved` gives `Record::VisitRemoved`; `HistoryCleared` gives
     ///   `Record::HistoryCleared {since}` (neither names a tab: the history is the person's).
+    /// - `SpaceAdded`, `SpaceRenamed`, `SpaceIconSet`, `SpaceMoved`, `SpaceRemoved`, `SpaceEntered`
+    ///   and `TabMovedToSpace` give `Record::Spaces`, the list as the state holds it now;
+    ///   `ProfileAdded`, `ProfileRenamed`, `ProfileRemoved` and `ProfileSwitched` give
+    ///   `Record::Profiles`, likewise. None names a tab that the record holds.
     ///   `TabLoadBegan` gives `None` (this run only). So does `SidebarFolded` (the window's fold, this
     ///   run only).
     /// - `TabLife` and `TabHold` give `None`: a session keeps neither (a restored tab is a
@@ -200,6 +238,23 @@ impl Persisted<Record> {
                     rules: state.curtain.rules(host).to_vec(),
                 }
             }
+            Event::SpaceAdded { .. }
+            | Event::SpaceRenamed { .. }
+            | Event::SpaceIconSet { .. }
+            | Event::SpaceMoved { .. }
+            | Event::SpaceRemoved { .. }
+            | Event::SpaceEntered { .. }
+            | Event::TabMovedToSpace { .. } => Record::Spaces(SpacesDoc {
+                list: state.spaces.list().to_vec(),
+                current: state.spaces.current(),
+            }),
+            Event::ProfileAdded { .. }
+            | Event::ProfileRenamed { .. }
+            | Event::ProfileRemoved { .. }
+            | Event::ProfileSwitched { .. } => Record::Profiles(ProfilesDoc {
+                list: state.profiles.list().to_vec(),
+                current: state.profiles.current().clone(),
+            }),
             Event::HistoryRemoved { key } => Record::VisitRemoved { key: key.clone() },
             Event::HistoryCleared { since, .. } => Record::HistoryCleared { since: *since },
             Event::DownloadProgress { .. }

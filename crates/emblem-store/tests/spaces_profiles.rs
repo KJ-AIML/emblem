@@ -1,0 +1,440 @@
+//! Spaces and profiles in the file (P5): the two tables (`spaces` in a profile's file, `profiles` in
+//! the world's), the records that write them and the loaders that read them back.
+//!
+//! The old file here is built with `redb` directly, so the test does not take the store's word for
+//! what an older Emblem left: a profile with the tables of P3 and none of the P5 ones.
+
+use std::error::Error;
+use std::path::Path;
+use std::time::Duration;
+
+use emblem_domain::{
+    BrowserState, Event, Persistence, Profile, Profiles, SessionDoc, Space, Spaces,
+};
+use emblem_primitives::{ProfileId, SpaceId};
+use emblem_store::{Persisted, Record, Store, Writer};
+use emblem_testkit::FakeClock;
+use redb::{
+    Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition, TableHandle,
+};
+
+type Res<T> = Result<T, Box<dyn Error>>;
+type Table = TableDefinition<'static, &'static str, &'static [u8]>;
+
+const OLD_TABLES: [&str; 9] = [
+    "session",
+    "visits",
+    "settings",
+    "icons",
+    "downloads",
+    "bookmarks",
+    "curtain",
+    "quarantine",
+    "meta",
+];
+const SESSION: Table = TableDefinition::new("session");
+const SPACES: Table = TableDefinition::new("spaces");
+const PROFILES: Table = TableDefinition::new("profiles");
+const QUARANTINE: Table = TableDefinition::new("quarantine");
+const META: Table = TableDefinition::new("meta");
+
+fn file(dir: &Path) -> std::path::PathBuf {
+    dir.join("emblem.redb")
+}
+
+fn space(id: u64, name: &str, icon: &str) -> Space {
+    Space {
+        id: SpaceId::from_raw(id),
+        name: name.to_owned(),
+        icon: icon.to_owned(),
+        shares_sign_ins: id % 2 == 1,
+    }
+}
+
+fn profile(id: &str, name: &str) -> Profile {
+    Profile {
+        id: ProfileId::parse(id).unwrap_or_else(|_| ProfileId::personal()),
+        name: name.to_owned(),
+    }
+}
+
+/// A state with three spaces (the second current) and two profiles (the second current).
+fn state() -> BrowserState {
+    BrowserState {
+        spaces: Spaces::from_parts(
+            vec![
+                space(1, "Personal", "🏠"),
+                space(2, "Work", "💼"),
+                space(5, "Fun", "🎮"),
+            ],
+            SpaceId::from_raw(2),
+        ),
+        profiles: Profiles::from_parts(
+            vec![profile("personal", "Personal"), profile("p2", "School")],
+            ProfileId::parse("p2").unwrap_or_else(|_| ProfileId::personal()),
+        ),
+        ..BrowserState::default()
+    }
+}
+
+/// The record `event` leaves, asked as the engine asks: after the event is applied.
+fn record(event: &Event, st: &mut BrowserState) -> Res<Persisted<Record>> {
+    st.apply(event);
+    Persisted::from_event(event, st).ok_or_else(|| format!("no record for {event:?}").into())
+}
+
+fn table_names(dir: &Path) -> Res<Vec<String>> {
+    let db = Database::open(file(dir))?;
+    let txn = db.begin_read()?;
+    let mut names: Vec<String> = txn.list_tables()?.map(|t| t.name().to_owned()).collect();
+    names.sort();
+    Ok(names)
+}
+
+/// A profile as P3 left it: the nine tables it had, a stamp, and a session of two tabs.
+fn write_p3_file(dir: &Path) -> Res<()> {
+    std::fs::create_dir_all(dir)?;
+    let db = Database::create(file(dir))?;
+    let txn = db.begin_write()?;
+    for name in OLD_TABLES {
+        txn.open_table(TableDefinition::<&str, &[u8]>::new(name))?;
+    }
+    txn.open_table(META)?
+        .insert("profile_format", b"1".as_slice())?;
+    let mut strip = emblem_domain::Strip::default();
+    for (n, title) in [(1, "One"), (2, "Two")] {
+        let mut tab =
+            emblem_domain::Tab::new(emblem_primitives::TabId(n), emblem_primitives::Millis(0));
+        tab.title = title.to_owned();
+        tab.url = Some(emblem_primitives::SiteUrl::parse(&format!(
+            "https://t{n}.test/"
+        ))?);
+        strip.insert_after_selected(tab);
+    }
+    strip.selected = Some(emblem_primitives::TabId(2));
+    let doc = serde_json::to_vec(&SessionDoc::capture(&strip))?;
+    txn.open_table(SESSION)?.insert("current", doc.as_slice())?;
+    txn.commit()?;
+    Ok(())
+}
+
+#[test]
+fn the_two_tables_exist_in_a_new_file_and_the_format_is_still_1() -> Res<()> {
+    let dir = tempfile::tempdir()?;
+    drop(Store::open(dir.path())?);
+    let names = table_names(dir.path())?;
+    assert!(names.iter().any(|n| n == "spaces"), "{names:?}");
+    assert!(names.iter().any(|n| n == "profiles"), "{names:?}");
+    assert_eq!(names.len(), 11, "{names:?}");
+    let db = Database::open(file(dir.path()))?;
+    let txn = db.begin_read()?;
+    let stamp = txn
+        .open_table(META)?
+        .get("profile_format")?
+        .map(|row| row.value().to_vec());
+    assert_eq!(stamp.as_deref(), Some(b"1".as_slice()));
+    assert_eq!(emblem_store::PROFILE_FORMAT, 1);
+    Ok(())
+}
+
+#[test]
+fn an_old_profile_with_no_spaces_or_profiles_table_opens_with_the_defaults_and_its_session()
+-> Res<()> {
+    let dir = tempfile::tempdir()?;
+    write_p3_file(dir.path())?;
+    let names = table_names(dir.path())?;
+    assert!(
+        !names.iter().any(|n| n == "spaces" || n == "profiles"),
+        "{names:?}"
+    );
+
+    let store = Store::open(dir.path())?;
+    let clock = FakeClock::new(10_000);
+    // One Personal space and one Personal profile, and nothing was set aside for the missing rows.
+    assert_eq!(store.load_spaces(&clock)?, Spaces::default());
+    assert_eq!(store.load_profiles(&clock)?, Profiles::default());
+    // The session of the old file is intact: its two tabs and the selection.
+    let session = store.load_session(&clock)?.ok_or("no session")?;
+    assert_eq!(session.tabs.len(), 2);
+    assert_eq!(session.selected, Some(1));
+    drop(store);
+    // Opening created the tables (empty) and wrote no row of either.
+    let db = Database::open(file(dir.path()))?;
+    let txn = db.begin_read()?;
+    assert_eq!(txn.open_table(SPACES)?.len()?, 0);
+    assert_eq!(txn.open_table(PROFILES)?.len()?, 0);
+    assert_eq!(txn.open_table(QUARANTINE)?.len()?, 0);
+    Ok(())
+}
+
+/// The eleven events of spaces and profiles.
+fn the_eleven_events() -> Vec<Event> {
+    let two = SpaceId::from_raw(2);
+    let p2 = ProfileId::parse("p2").unwrap_or_else(|_| ProfileId::personal());
+    vec![
+        Event::SpaceAdded {
+            space: space(9, "New", "🚀"),
+        },
+        Event::SpaceRenamed {
+            space: two,
+            name: "Job".to_owned(),
+        },
+        Event::SpaceIconSet {
+            space: two,
+            icon: "🎮".to_owned(),
+        },
+        Event::SpaceMoved { space: two, to: 0 },
+        Event::SpaceRemoved { space: two },
+        Event::SpaceEntered { space: two },
+        Event::TabMovedToSpace {
+            tab: emblem_primitives::TabId(1),
+            space: two,
+        },
+        Event::ProfileAdded {
+            profile: profile("p3", "New"),
+        },
+        Event::ProfileRenamed {
+            profile: p2.clone(),
+            name: "Uni".to_owned(),
+        },
+        Event::ProfileRemoved {
+            profile: p2.clone(),
+        },
+        Event::ProfileSwitched { profile: p2 },
+    ]
+}
+
+#[test]
+fn each_of_the_eleven_events_leaves_the_whole_list_of_its_kind_as_the_state_holds_it() -> Res<()> {
+    let events = the_eleven_events();
+    assert_eq!(events.len(), 11);
+    for event in events {
+        // `apply` does nothing yet (S1 and S3 implement it), so the lists are the state's own.
+        let mut st = state();
+        let p = record(&event, &mut st)?;
+        let is_space_event = matches!(
+            event,
+            Event::SpaceAdded { .. }
+                | Event::SpaceRenamed { .. }
+                | Event::SpaceIconSet { .. }
+                | Event::SpaceMoved { .. }
+                | Event::SpaceRemoved { .. }
+                | Event::SpaceEntered { .. }
+                | Event::TabMovedToSpace { .. }
+        );
+        match p.get() {
+            Record::Spaces(doc) if is_space_event => {
+                assert_eq!(doc.list, st.spaces.list(), "{event:?}");
+                assert_eq!(doc.current, st.spaces.current(), "{event:?}");
+            }
+            Record::Profiles(doc) if !is_space_event => {
+                assert_eq!(doc.list, st.profiles.list(), "{event:?}");
+                assert_eq!(&doc.current, st.profiles.current(), "{event:?}");
+            }
+            other => return Err(format!("{event:?} gave {other:?}").into()),
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn the_records_are_written_to_their_tables_and_load_back_after_a_reopen() -> Res<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Store::open(dir.path())?;
+    let clock = FakeClock::new(1);
+    let mut st = state();
+    for event in [
+        Event::SpaceEntered {
+            space: SpaceId::from_raw(5),
+        },
+        Event::ProfileSwitched {
+            profile: ProfileId::personal(),
+        },
+    ] {
+        let p = record(&event, &mut st)?;
+        store.write(|tx| tx.put(&p))?;
+    }
+    // The state's own lists, not the defaults: three spaces, two profiles, in order, current kept.
+    assert_eq!(store.load_spaces(&clock)?, st.spaces);
+    assert_eq!(store.load_profiles(&clock)?, st.profiles);
+    let spaces = store.load_spaces(&clock)?;
+    let names: Vec<_> = spaces.list().iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["Personal", "Work", "Fun"]);
+    assert_eq!(spaces.current(), SpaceId::from_raw(2));
+    assert!(!spaces.list()[1].shares_sign_ins);
+    drop(store);
+
+    // After a reopen too.
+    let store = Store::open(dir.path())?;
+    assert_eq!(store.load_spaces(&clock)?, st.spaces);
+    assert_eq!(store.load_profiles(&clock)?.list().len(), 2);
+    assert_eq!(
+        store.load_profiles(&clock)?.current(),
+        st.profiles.current()
+    );
+    Ok(())
+}
+
+#[test]
+fn the_row_is_plain_json_a_dump_can_read() -> Res<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Store::open(dir.path())?;
+    let mut st = BrowserState::default();
+    let p = record(
+        &Event::SpaceEntered {
+            space: SpaceId::FIRST,
+        },
+        &mut st,
+    )?;
+    store.write(|tx| tx.put(&p))?;
+    let p = record(
+        &Event::ProfileSwitched {
+            profile: ProfileId::personal(),
+        },
+        &mut st,
+    )?;
+    store.write(|tx| tx.put(&p))?;
+    drop(store);
+    let db = Database::open(file(dir.path()))?;
+    let txn = db.begin_read()?;
+    let spaces = txn
+        .open_table(SPACES)?
+        .get("current")?
+        .map(|r| r.value().to_vec());
+    assert_eq!(
+        spaces.as_deref().map(String::from_utf8_lossy).as_deref(),
+        Some(
+            r#"{"list":[{"id":1,"name":"Personal","icon":"🏠","shares_sign_ins":true}],"current":1}"#
+        )
+    );
+    let profiles = txn
+        .open_table(PROFILES)?
+        .get("current")?
+        .map(|r| r.value().to_vec());
+    assert_eq!(
+        profiles.as_deref().map(String::from_utf8_lossy).as_deref(),
+        Some(r#"{"list":[{"id":"personal","name":"Personal"}],"current":"personal"}"#)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_row_that_cannot_be_read_is_set_aside_and_the_default_comes_back() -> Res<()> {
+    let dir = tempfile::tempdir()?;
+    drop(Store::open(dir.path())?);
+    {
+        let db = Database::open(file(dir.path()))?;
+        let txn = db.begin_write()?;
+        txn.open_table(SPACES)?
+            .insert("current", b"not json".as_slice())?;
+        // A profile id that is no id: the whole document is unreadable, not half of it.
+        txn.open_table(PROFILES)?.insert(
+            "current",
+            br#"{"list":[{"id":"../x","name":"W"}],"current":"personal"}"#.as_slice(),
+        )?;
+        txn.commit()?;
+    }
+    let store = Store::open(dir.path())?;
+    let clock = FakeClock::new(777);
+    assert_eq!(store.load_spaces(&clock)?, Spaces::default());
+    assert_eq!(store.load_profiles(&clock)?, Profiles::default());
+    drop(store);
+    let db = Database::open(file(dir.path()))?;
+    let txn = db.begin_read()?;
+    let quarantine = txn.open_table(QUARANTINE)?;
+    let keys: Vec<String> = quarantine
+        .iter()?
+        .map(|row| row.map(|(k, _)| k.value().to_owned()))
+        .collect::<Result<_, _>>()?;
+    assert_eq!(keys, ["profiles.unreadable-777", "spaces.unreadable-777"]);
+    // The rows left their tables, so the next load finds none and nothing is read twice.
+    assert_eq!(txn.open_table(SPACES)?.len()?, 0);
+    assert_eq!(txn.open_table(PROFILES)?.len()?, 0);
+    Ok(())
+}
+
+#[test]
+fn a_stored_list_that_is_wrong_is_mended_on_load() -> Res<()> {
+    let dir = tempfile::tempdir()?;
+    drop(Store::open(dir.path())?);
+    {
+        let db = Database::open(file(dir.path()))?;
+        let txn = db.begin_write()?;
+        // No first space, a name of white space, an id twice, a current space that is not there,
+        // and fields a later build may add.
+        txn.open_table(SPACES)?.insert(
+            "current",
+            r#"{"list":[{"id":3,"name":"  ","icon":"x"},{"id":3,"name":"Again","icon":"🎮"}],"current":9,"later":true}"#
+                .as_bytes(),
+        )?;
+        // Personal missing, current missing.
+        txn.open_table(PROFILES)?.insert(
+            "current",
+            br#"{"list":[{"id":"p2","name":"Work"}]}"#.as_slice(),
+        )?;
+        txn.commit()?;
+    }
+    let store = Store::open(dir.path())?;
+    let clock = FakeClock::new(5);
+    let spaces = store.load_spaces(&clock)?;
+    let shape: Vec<_> = spaces
+        .list()
+        .iter()
+        .map(|s| (s.id.get(), s.name.as_str()))
+        .collect();
+    assert_eq!(shape, [(1, "Personal"), (3, "Space")]);
+    assert_eq!(spaces.current(), SpaceId::FIRST);
+    assert!(emblem_domain::spaces::valid_icon(&spaces.list()[1].icon));
+    let profiles = store.load_profiles(&clock)?;
+    let ids: Vec<_> = profiles.list().iter().map(|p| p.id.as_str()).collect();
+    assert_eq!(ids, ["personal", "p2"]);
+    assert!(profiles.current().is_personal());
+    Ok(())
+}
+
+#[test]
+fn the_writer_keeps_only_the_latest_list_of_each_and_writes_it_on_shutdown() -> Res<()> {
+    let dir = tempfile::tempdir()?;
+    let writer = Writer::spawn(Store::open(dir.path())?, Duration::from_secs(60));
+    let stats = writer.stats();
+    let mut st = state();
+    // Three spaces records and two profiles records in a burst; only the last of each is written.
+    for space in [1, 2, 5] {
+        st.spaces = Spaces::from_parts(st.spaces.list().to_vec(), SpaceId::from_raw(space));
+        writer.submit(record(
+            &Event::SpaceEntered {
+                space: SpaceId::from_raw(space),
+            },
+            &mut st,
+        )?);
+    }
+    for profile in ["p2", "personal"] {
+        let profile = ProfileId::parse(profile)?;
+        st.profiles = Profiles::from_parts(st.profiles.list().to_vec(), profile.clone());
+        writer.submit(record(&Event::ProfileSwitched { profile }, &mut st)?);
+    }
+    writer.shutdown()?;
+    assert_eq!((stats.writes(), stats.records()), (1, 2));
+    let store = Store::open(dir.path())?;
+    let clock = FakeClock::new(0);
+    assert_eq!(store.load_spaces(&clock)?.current(), SpaceId::from_raw(5));
+    assert!(store.load_profiles(&clock)?.current().is_personal());
+    Ok(())
+}
+
+#[test]
+fn the_events_are_written_whatever_tab_they_name() {
+    // R4: nothing in a list holds a tab, so a record of the lists cannot hold a private one; the
+    // event is `Always` and the record is the lists as the state has them.
+    let mut st = state();
+    let moved = Event::TabMovedToSpace {
+        tab: emblem_primitives::TabId(404),
+        space: SpaceId::FIRST,
+    };
+    assert_eq!(moved.persistence(&st), Persistence::Always);
+    let p = record(&moved, &mut st);
+    assert!(matches!(
+        p.as_ref().map(Persisted::get),
+        Ok(Record::Spaces(_))
+    ));
+}

@@ -63,6 +63,8 @@ fn on_disk_text(record: &Persisted<Record>) -> Res<String> {
         Record::CurtainHost { host, rules } => format!("{host} {}", serde_json::to_string(rules)?),
         Record::VisitRemoved { key } => key.clone(),
         Record::HistoryCleared { since } => since.0.to_string(),
+        Record::Spaces(doc) => serde_json::to_string(doc)?,
+        Record::Profiles(doc) => serde_json::to_string(doc)?,
     })
 }
 
