@@ -15,7 +15,7 @@
 //! `left_for` and `width_for` are the pure geometry (the panel stays inside the sidebar's width);
 //! `panel` and `menu` are the GPUI elements. A tab's context menu will use the same pieces.
 
-use gpui::{Div, Stateful, div, prelude::*, px};
+use gpui::{Div, ScrollHandle, Stateful, div, prelude::*, px};
 
 use crate::ui::theme::Theme;
 
@@ -29,6 +29,10 @@ pub const MENU_W: f32 = 212.;
 pub const ROW_H: f32 = 26.;
 /// A status line's height.
 pub const STATUS_H: f32 = 22.;
+/// A rule's height with the room above and below it (a 1 pt line, 3 pt each side).
+pub const RULE_H: f32 = 7.;
+/// The panel's edge, one point each side.
+const BORDER: f32 = 1.;
 /// The padding between the panel's edge and its rows. A row's corners are `ROW_R`, the panel's are
 /// `RADIUS`: concentric (the inner radius plus the gap is the outer).
 pub const PAD: f32 = 4.;
@@ -59,6 +63,9 @@ pub struct Row<A> {
     pub enabled: bool,
     /// The row opens something more (a chevron after the label).
     pub more: bool,
+    /// The row stays in view when the menu scrolls (the actions under a long list: `New
+    /// Profile…`). Pinned rows are the last ones of a menu, in order.
+    pub pinned: bool,
     pub action: Option<A>,
 }
 
@@ -71,6 +78,7 @@ impl<A> Row<A> {
             checked: false,
             enabled: true,
             more: false,
+            pinned: false,
             action: Some(action),
         }
     }
@@ -83,6 +91,7 @@ impl<A> Row<A> {
             checked: false,
             enabled: false,
             more: false,
+            pinned: false,
             action: None,
         }
     }
@@ -95,6 +104,7 @@ impl<A> Row<A> {
             checked: false,
             enabled: false,
             more: false,
+            pinned: false,
             action: None,
         }
     }
@@ -107,6 +117,21 @@ impl<A> Row<A> {
     pub fn more(mut self) -> Row<A> {
         self.more = true;
         self
+    }
+
+    /// Keeps the row in view when the menu scrolls.
+    pub fn pinned(mut self) -> Row<A> {
+        self.pinned = true;
+        self
+    }
+
+    /// This row's height in a menu.
+    pub fn height(&self) -> f32 {
+        match self.kind {
+            RowKind::Item => ROW_H,
+            RowKind::Status => STATUS_H,
+            RowKind::Rule => RULE_H,
+        }
     }
 
     /// Can the focus rest on it and can it be chosen?
@@ -354,6 +379,40 @@ pub fn max_height(window_h: f32, bottom: f32) -> f32 {
     (usable(window_h) - usable(bottom) - TOP_CLEAR).max(MIN_H)
 }
 
+/// How a menu of rows fits the room it has: how tall its scrolling part may be, and whether the
+/// rows need it. The pinned rows (the last ones) take their own height and never scroll; the rest
+/// scroll in what is left.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MenuFit {
+    /// The tallest the scrolling part may be, in points.
+    pub scroll_max: f32,
+    /// The unpinned rows are taller than that: the part scrolls.
+    pub scrolls: bool,
+    /// How many rows scroll (the others are pinned): the focus is scrolled into view only for these.
+    pub scrolling_rows: usize,
+}
+
+/// Where row `row` is among the rows that scroll: the index the scroll area knows it by (a pinned
+/// row is not in it, and is always in view), or `None` for a pinned row or one that is not there.
+pub fn scroll_index<A>(rows: &[Row<A>], row: usize) -> Option<usize> {
+    let this = rows.get(row)?;
+    (!this.pinned).then(|| rows[..row].iter().filter(|r| !r.pinned).count())
+}
+
+/// How `rows` fit a panel at most `max_h` points tall (`max_height`): the panel's border and the
+/// padding around the rows come off, the pinned rows are kept, and what is left is the scrolling
+/// part's room (never less than one row, so a tiny window still shows something to scroll).
+pub fn fit<A>(rows: &[Row<A>], max_h: f32) -> MenuFit {
+    let pinned_h: f32 = rows.iter().filter(|r| r.pinned).map(Row::height).sum();
+    let loose_h: f32 = rows.iter().filter(|r| !r.pinned).map(Row::height).sum();
+    let room = (usable(max_h) - 2. * BORDER - 2. * PAD - pinned_h).max(ROW_H);
+    MenuFit {
+        scroll_max: room,
+        scrolls: loose_h > room,
+        scrolling_rows: rows.iter().filter(|r| !r.pinned).count(),
+    }
+}
+
 /// The panel's frame: where it hangs (`bottom` points above the foot's bottom edge, `left` from
 /// the sidebar's left), how wide and at most how tall, and how it looks: the suggestions panel's
 /// surface (`theme.panel`, a one-point rule, concentric corners) with a shadow so that it reads as
@@ -381,89 +440,126 @@ pub fn panel(left: f32, width: f32, bottom: f32, max_h: f32, theme: Theme) -> Di
 
 /// The rows of a menu. `attach` puts the owner's handlers on row `index` (the pointer resting on
 /// it, a click on it): the owner has the view context, this has none.
+///
+/// A menu taller than the room scrolls (`fit`): its rows are in a scroll area that `scroll` keeps
+/// (the owner scrolls the focused row into view), and the pinned rows (`Row::pinned`: the actions
+/// under a long list) sit under it and stay in reach.
 pub fn menu<A>(
     rows: &[Row<A>],
     focus: Option<usize>,
     theme: Theme,
+    scroll: &ScrollHandle,
+    max_h: f32,
     attach: impl Fn(usize, Stateful<Div>) -> Stateful<Div>,
 ) -> Div {
     let checks = rows.iter().any(|r| r.checked);
-    let built = rows.iter().enumerate().map(|(i, row)| match row.kind {
-        RowKind::Rule => div()
-            .id(("pop-rule", i))
-            .flex_none()
-            .h(px(1.))
-            .mx(px(4.))
-            .my(px(3.))
-            .bg(theme.rule)
-            .into_any_element(),
-        RowKind::Status => div()
-            .id(("pop-status", i))
-            .flex()
-            .flex_none()
-            .items_center()
-            .h(px(STATUS_H))
-            .px(px(8.))
-            .text_size(px(11.))
-            .text_color(theme.ink_dim)
-            .whitespace_nowrap()
-            .overflow_hidden()
-            .text_ellipsis()
-            .child(row.label.clone())
-            .into_any_element(),
-        RowKind::Item => {
-            let ink = if row.enabled {
-                theme.ink
-            } else {
-                theme.ink_dim
-            };
-            let base = div()
-                .id(("pop-row", i))
+    let build = |i: usize, row: &Row<A>| -> gpui::AnyElement {
+        match row.kind {
+            RowKind::Rule => div()
+                .id(("pop-rule", i))
+                .flex_none()
+                .h(px(1.))
+                .mx(px(4.))
+                .my(px(3.))
+                .bg(theme.rule)
+                .into_any_element(),
+            RowKind::Status => div()
+                .id(("pop-status", i))
                 .flex()
                 .flex_none()
                 .items_center()
-                .gap(px(4.))
-                .h(px(ROW_H))
+                .h(px(STATUS_H))
                 .px(px(8.))
-                .rounded(px(ROW_R))
-                .text_color(ink)
-                .when(focus == Some(i) && row.selectable(), |d| {
-                    d.bg(theme.panel_chosen)
-                })
-                .when(checks, |d| {
-                    d.child(
+                .text_size(px(11.))
+                .text_color(theme.ink_dim)
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .text_ellipsis()
+                .child(row.label.clone())
+                .into_any_element(),
+            RowKind::Item => {
+                let ink = if row.enabled {
+                    theme.ink
+                } else {
+                    theme.ink_dim
+                };
+                let base = div()
+                    .id(("pop-row", i))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(4.))
+                    .h(px(ROW_H))
+                    .px(px(8.))
+                    .rounded(px(ROW_R))
+                    .text_color(ink)
+                    .when(focus == Some(i) && row.selectable(), |d| {
+                        d.bg(theme.panel_chosen)
+                    })
+                    .when(checks, |d| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .w(px(CHECK_W))
+                                .text_color(theme.ink)
+                                .child(if row.checked { "\u{2713}" } else { "" }),
+                        )
+                    })
+                    .child(
                         div()
-                            .flex_none()
-                            .w(px(CHECK_W))
-                            .text_color(theme.ink)
-                            .child(if row.checked { "\u{2713}" } else { "" }),
+                            .flex_1()
+                            .min_w(px(0.))
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .child(row.label.clone()),
                     )
-                })
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .whitespace_nowrap()
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .child(row.label.clone()),
-                )
-                .when(row.more, |d| {
-                    d.child(
-                        div()
-                            .flex_none()
-                            .text_color(theme.ink_dim)
-                            .child("\u{203a}"),
-                    )
-                });
-            attach(i, base).into_any_element()
+                    .when(row.more, |d| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .text_color(theme.ink_dim)
+                                .child("\u{203a}"),
+                        )
+                    });
+                attach(i, base).into_any_element()
+            }
         }
-    });
+    };
+    let fit = fit(rows, max_h);
+    let (loose, pinned): (Vec<_>, Vec<_>) = rows.iter().enumerate().partition(|(_, r)| !r.pinned);
+    let loose: Vec<gpui::AnyElement> = loose.iter().map(|(i, r)| build(*i, r)).collect();
+    let pinned: Vec<gpui::AnyElement> = pinned.iter().map(|(i, r)| build(*i, r)).collect();
+    let has_pinned = !pinned.is_empty();
+    // The scroll area carries the padding above (and below, when nothing is pinned under it).
+    let pad_below = if has_pinned { 0. } else { PAD };
     div()
         .flex()
         .flex_col()
-        .p(px(PAD))
-        .children(built.collect::<Vec<_>>())
+        .child(
+            div()
+                .id("pop-scroll")
+                .flex()
+                .flex_col()
+                .px(px(PAD))
+                .pt(px(PAD))
+                .when(!has_pinned, |d| d.pb(px(PAD)))
+                .max_h(px(fit.scroll_max + PAD + pad_below))
+                .overflow_y_scroll()
+                .track_scroll(scroll)
+                .children(loose),
+        )
+        .when(has_pinned, |d| {
+            d.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_none()
+                    .px(px(PAD))
+                    .pb(px(PAD))
+                    .children(pinned),
+            )
+        })
 }
 
 #[cfg(test)]
@@ -693,5 +789,148 @@ mod tests {
         assert_eq!(left_for(f32::NAN, 100., 240.), MARGIN);
         assert_eq!(left_for(50., f32::NAN, f32::NAN), MARGIN);
         assert_eq!(left_for(50., 300., 100.), MARGIN);
+    }
+
+    // ---- M2: a menu taller than the room scrolls, and its actions stay in reach -----------------
+
+    fn spaces_menu(n: usize) -> Vec<Row<&'static str>> {
+        (0..n).map(|_| Row::item("Space", "enter")).collect()
+    }
+
+    /// 32 spaces (the most there are) at the narrowest sidebar: 3 icons show and the "…" menu has
+    /// 29 rows, 29 * 26 + 8 = 762 pt against the 710 pt a window 800 high gives it. The old menu
+    /// cut off the last three; now it scrolls, and keeps scrolling at 600 pt and at the smallest
+    /// window.
+    #[test]
+    fn a_menu_of_29_rows_scrolls_in_every_window_that_cannot_hold_it() {
+        let rows = spaces_menu(29);
+        let tall = fit(&rows, max_height(800., 42.));
+        assert_eq!(max_height(800., 42.), 710.);
+        assert!(tall.scrolls, "{tall:?}");
+        assert_eq!(tall.scroll_max, 710. - 2. - 2. * PAD);
+        assert_eq!(tall.scrolling_rows, 29);
+        assert!(fit(&rows, max_height(600., 42.)).scrolls);
+        assert!(fit(&rows, max_height(360., 42.)).scrolls);
+        // A window that holds all 29 rows does not scroll.
+        assert!(!fit(&rows, 29. * ROW_H + 2. * PAD + 2.).scrolls);
+        assert!(fit(&rows, 29. * ROW_H + 2. * PAD + 1.).scrolls);
+        // A short menu never does.
+        assert!(!fit(&spaces_menu(4), max_height(360., 42.)).scrolls);
+    }
+
+    /// The pinned rows keep their own room: whatever the menu and the window, the scrolling part
+    /// plus the pinned rows plus the chrome never go past the panel's height (the minimum of one
+    /// row left to scroll aside, for a window too small to matter).
+    #[test]
+    fn the_scrolling_part_and_the_pinned_rows_never_exceed_the_panel() {
+        for pinned in [0_usize, 1, 3] {
+            for n in 0..=40_usize {
+                let mut rows = spaces_menu(n);
+                if pinned > 0 {
+                    rows.push(Row::rule().pinned());
+                    rows.extend((0..pinned).map(|_| Row::item("Action", "act").pinned()));
+                }
+                for window in (360..=1200).step_by(60) {
+                    let max_h = max_height(f32::from(u16::try_from(window).unwrap()), 42.);
+                    let f = fit(&rows, max_h);
+                    let loose: f32 = rows.iter().filter(|r| !r.pinned).map(Row::height).sum();
+                    let held: f32 = rows.iter().filter(|r| r.pinned).map(Row::height).sum();
+                    let drawn = 2. + 2. * PAD + loose.min(f.scroll_max) + held;
+                    assert!(
+                        drawn <= max_h + ROW_H,
+                        "{n} rows, {pinned} pinned, window {window}: {drawn} > {max_h}"
+                    );
+                    assert_eq!(f.scrolls, loose > f.scroll_max);
+                    assert_eq!(f.scrolling_rows, n);
+                    assert!(f.scroll_max >= ROW_H);
+                }
+            }
+        }
+    }
+
+    /// 16 profiles (the most there are) in a 600 pt window: the list scrolls and the three
+    /// actions under it, with their rule, stay pinned in full.
+    #[test]
+    fn the_actions_under_a_long_list_stay_in_reach() {
+        let mut rows = spaces_menu(16);
+        rows.push(Row::rule().pinned());
+        rows.push(Row::item("New Profile\u{2026}", "new").pinned());
+        rows.push(Row::item("Rename Profile\u{2026}", "rename").pinned());
+        rows.push(Row::item("Delete Profile\u{2026}", "delete").pinned());
+        let f = fit(&rows, max_height(600., 42.));
+        assert!(f.scrolls);
+        assert_eq!(f.scrolling_rows, 16);
+        // The pinned rows' 7 + 3 * 26 points come off what the list may take.
+        assert_eq!(f.scroll_max, 510. - 2. - 2. * PAD - (RULE_H + 3. * ROW_H));
+        // The menu is all the rows in order: the keyboard walks them as one list.
+        let mut pop = Popover::<&str, &str>::default();
+        pop.open_menu(40., rows);
+        assert_eq!(pop.key(Key::End), Outcome::Moved);
+        assert_eq!(pop.focus(), Some(19));
+    }
+
+    /// Nothing, or a number that is none, leaves a row to scroll.
+    #[test]
+    fn a_window_too_small_or_not_a_number_still_gets_a_row_to_scroll() {
+        let rows = spaces_menu(10);
+        assert_eq!(fit(&rows, 0.).scroll_max, ROW_H);
+        assert_eq!(fit(&rows, f32::NAN).scroll_max, ROW_H);
+        assert_eq!(fit(&rows, f32::NEG_INFINITY).scroll_max, ROW_H);
+        assert!(fit(&rows, 0.).scrolls);
+        assert!(!fit::<&str>(&[], 0.).scrolls);
+    }
+
+    #[test]
+    fn a_rows_height_is_what_the_menu_draws() {
+        assert_eq!(Row::item("x", 1).height(), ROW_H);
+        assert_eq!(Row::<u8>::status("x").height(), STATUS_H);
+        assert_eq!(Row::<u8>::rule().height(), RULE_H);
+        // A rule is a 1 pt line with 3 pt above and below.
+        assert_eq!(RULE_H, 1. + 2. * 3.);
+        assert!(Row::item("x", 1).pinned().pinned);
+        assert!(!Row::item("x", 1).pinned);
+    }
+
+    /// Source: the rows scroll in an area the owner can scroll to the focused row, and the pinned
+    /// rows are not inside it.
+    #[test]
+    fn the_menu_scrolls_its_loose_rows_and_not_its_pinned_ones() {
+        let source = include_str!("popover.rs");
+        let menu = between(source, "pub fn menu<A>(", "#[cfg(test)]");
+        assert!(menu.contains(".overflow_y_scroll()"));
+        assert!(menu.contains(".track_scroll(scroll)"));
+        assert!(menu.contains(".max_h(px(fit.scroll_max"));
+        let scroll_at = menu.find(".track_scroll(scroll)").unwrap();
+        let pinned_at = menu.find(".children(pinned)").unwrap();
+        assert!(
+            scroll_at < pinned_at,
+            "the pinned rows come after the scroll area"
+        );
+        assert!(menu.contains(".children(loose)"));
+    }
+
+    fn between<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
+        let from = source.find(start).unwrap_or(0);
+        let rest = &source[from..];
+        let to = rest.find(end).unwrap_or(rest.len());
+        &rest[..to]
+    }
+
+    #[test]
+    fn the_focused_row_is_scrolled_to_by_its_place_among_the_rows_that_scroll() {
+        let mut rows = spaces_menu(5);
+        rows.push(Row::rule().pinned());
+        rows.push(Row::item("New", "new").pinned());
+        for i in 0..5 {
+            assert_eq!(scroll_index(&rows, i), Some(i));
+        }
+        // A pinned row is always in view; a row that is not there has no place.
+        assert_eq!(scroll_index(&rows, 5), None);
+        assert_eq!(scroll_index(&rows, 6), None);
+        assert_eq!(scroll_index(&rows, 7), None);
+        // With a status line and a rule on top of the list they count as rows of the area.
+        let mut head = vec![Row::status("Signed in"), Row::rule()];
+        head.extend(spaces_menu(2));
+        assert_eq!(scroll_index(&head, 3), Some(3));
     }
 }

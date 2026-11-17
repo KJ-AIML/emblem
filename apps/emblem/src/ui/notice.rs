@@ -306,6 +306,11 @@ pub fn error_text(command: &str, code: ErrorCode, message: &str) -> Option<Strin
     })
 }
 
+/// What is said when a tab was moved to the space called `name`.
+pub fn moved_to(name: &str) -> String {
+    format!("Moved to {name}")
+}
+
 /// What the person is told of an answer to a command the window ran (see the module docs); `None`
 /// when there is nothing to say (most successes).
 pub fn for_result(command: &str, result: &Result<Value, EngineError>) -> Option<Notice> {
@@ -334,6 +339,12 @@ pub fn for_result(command: &str, result: &Result<Value, EngineError>) -> Option<
                 ))
             })
         }
+        // A tab moved to another space (the Tabs menu's Move Tab to Space): the person stays where
+        // they are, so the move is told. The space's name is the engine's own answer.
+        ("tab.moveToSpace", Ok(answer)) => answer
+            .get("name")
+            .and_then(Value::as_str)
+            .map(|name| Notice::info(moved_to(name))),
         ("tab.copyAddress", Ok(_)) => Some(Notice::info("Address copied")),
         ("tab.copyCleanLink", Ok(_)) => Some(Notice::info("Clean link copied")),
         ("update.checkNow" | "update.install", Ok(report)) => update_notice(report),
@@ -1701,6 +1712,51 @@ mod tests {
             .map(|n| n.text)
             .as_deref(),
             Some("There is no update to install.")
+        );
+    }
+
+    /// `tab.moveToSpace` answers `{tab, space, name}` for this notice: "Moved to <name>", the
+    /// name exactly as the engine gave it (it is the space's own, already cleaned).
+    #[test]
+    fn moving_a_tab_to_a_space_says_where_it_went() {
+        let answer = |name: &str| Ok(json!({ "tab": 7, "space": 3, "name": name }));
+        let said = for_result("tab.moveToSpace", &answer("Work")).unwrap();
+        assert_eq!(said.text, "Moved to Work");
+        assert_eq!(said.kind, NoticeKind::Info);
+        assert_eq!(said.hold, HOLD);
+        for name in [
+            "Banking \u{1f3e6}",
+            r#"The "big" one"#,
+            r"a\b",
+            "\u{4f5c}\u{696d}",
+        ] {
+            let said = for_result("tab.moveToSpace", &answer(name)).unwrap();
+            assert_eq!(said.text, format!("Moved to {name}"));
+        }
+        // An answer with no name (a script's older shape) says nothing rather than "Moved to ".
+        assert_eq!(
+            for_result("tab.moveToSpace", &Ok(json!({ "tab": 7, "space": 3 }))),
+            None
+        );
+        assert_eq!(
+            for_result("tab.moveToSpace", &Ok(json!({ "name": 5 }))),
+            None
+        );
+        // A refusal says what refusals say (the generic sentence), never "Moved".
+        let refused = for_result(
+            "tab.moveToSpace",
+            &Err(EngineError::new(
+                ErrorCode::Unavailable,
+                "a private tab belongs to no space",
+            )),
+        )
+        .unwrap();
+        assert_eq!(refused.kind, NoticeKind::Problem);
+        assert!(!refused.text.contains("Moved"), "{}", refused.text);
+        // Only that command says it: a space switch is silent as before.
+        assert_eq!(
+            for_result("space.enter", &Ok(json!({ "name": "Work" }))),
+            None
         );
     }
 }

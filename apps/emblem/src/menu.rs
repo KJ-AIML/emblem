@@ -58,16 +58,13 @@ actions!(
 );
 
 /// The card a menu item asks the window to open. A menu cannot ask for a name, so the items that
-/// need one (New Space…, New Profile…, Rename Profile…, Delete Profile…) open a card of the sidebar
-/// foot's instead (`app::open_space_card`).
+/// need one (New Space…, Rename “X”…, New Profile…, Rename Profile…, Delete Profile…) open a card of
+/// the sidebar foot's instead (`app::open_space_card`), the same card the foot opens
+/// (`space_forms::card_for`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CardKind {
     NewSpace,
-    /// The foot's right-click menu asks for it; no menu item does.
-    #[allow(
-        dead_code,
-        reason = "asked for by the sidebar foot's menu (S4), not by a menu item"
-    )]
+    /// Renames the current space (Search's "Rename “X”…").
     RenameSpace,
     NewProfile,
     /// Renames the current profile.
@@ -133,6 +130,13 @@ impl MenuModel {
                 .collect(),
             profile: state.profiles.current().clone(),
         }
+    }
+}
+
+impl MenuModel {
+    /// Is the `spaces` flag on? (The keys for spaces are bound only while it is.)
+    pub fn spaces_on(&self) -> bool {
+        self.on
     }
 }
 
@@ -233,7 +237,7 @@ pub fn install_handlers(browser: &gpui::Entity<Browser>, cx: &mut App) {
     });
     // The items that need a name open a card of the sidebar foot's.
     cx.on_action(|card: &OpenSpaceCard, cx: &mut App| {
-        trampoline::guard(|| crate::app::open_space_card(card.kind, cx));
+        trampoline::guard(|| open_card_item(card, |kind| crate::app::open_space_card(kind, cx)));
     });
     // `TogglePin` is the window's (`WindowView::render` listens for it while a tab is selected), so
     // GPUI greys the menu item when none is.
@@ -288,8 +292,14 @@ fn run_with(name: impl Into<SharedString>, id: &'static str, params: &Value) -> 
 }
 
 /// A menu item that opens a card.
-fn card(name: &'static str, kind: CardKind) -> MenuItem {
+fn card(name: impl Into<SharedString>, kind: CardKind) -> MenuItem {
     MenuItem::action(name, OpenSpaceCard { kind })
+}
+
+/// What an item that opens a card does: asks `open` for the card of the item's own kind. (The
+/// handler passes `app::open_space_card`; a test passes a closure and sees which kind it got.)
+pub fn open_card_item(item: &OpenSpaceCard, open: impl FnOnce(CardKind)) {
+    open(item.kind);
 }
 
 fn tab_number(name: &'static str, n: u8) -> MenuItem {
@@ -300,7 +310,8 @@ fn tab_number(name: &'static str, n: u8) -> MenuItem {
 const KEYED_SPACES: usize = 9;
 
 /// **Tabs > Space**: New Space…, Next Space, Previous Space, then each space (a check on the
-/// current one; ⌃1 to ⌃9 on the first nine, which run what the keys run).
+/// current one; ⌃1 to ⌃9 on the first nine, which run what the keys run), then Rename “X”… for the
+/// current space (as Search's space menu has it).
 fn space_submenu(model: &MenuModel) -> MenuItem {
     let several = model.spaces.len() > 1;
     let mut items = vec![
@@ -320,6 +331,13 @@ fn space_submenu(model: &MenuModel) -> MenuItem {
             run_with(name.clone(), "space.enter", &json!({ "space": id.get() }))
         };
         items.push(item.checked(*id == model.space));
+    }
+    if let Some((_, name)) = model.spaces.iter().find(|(id, _)| *id == model.space) {
+        items.push(MenuItem::separator());
+        items.push(card(
+            format!("Rename \u{201c}{name}\u{201d}\u{2026}"),
+            CardKind::RenameSpace,
+        ));
     }
     MenuItem::submenu(Menu::new("Space").items(items))
 }
@@ -592,12 +610,15 @@ mod tests {
             Box::new(TogglePin),
             Box::new(RunCommand::new("tab.closeOthers")),
             // Spaces and profiles (P5): the keys are ctrl-1 to ctrl-9 (Search's) and nothing else.
-            // Next and Previous Space have none (ctrl-Tab is the tabs'), and the four items that
+            // Next and Previous Space have none (ctrl-Tab is the tabs'), and the five items that
             // open a card (a name is typed there) have none in Search either.
             Box::new(RunCommand::new("space.next")),
             Box::new(RunCommand::new("space.prev")),
             Box::new(OpenSpaceCard {
                 kind: CardKind::NewSpace,
+            }),
+            Box::new(OpenSpaceCard {
+                kind: CardKind::RenameSpace,
             }),
             Box::new(OpenSpaceCard {
                 kind: CardKind::NewProfile,
@@ -842,6 +863,8 @@ mod tests {
                 "Previous Space = space.prev (off)",
                 "-",
                 r#"Personal = space.enterIndex {"index":1} [x]"#,
+                "-",
+                "Rename \u{201c}Personal\u{201d}\u{2026} = card RenameSpace",
             ]
         );
         // Nothing to move a tab to.
@@ -870,6 +893,9 @@ mod tests {
                 r#"Personal = space.enterIndex {"index":1}"#,
                 r#"Work = space.enterIndex {"index":2} [x]"#,
                 r#"Play = space.enterIndex {"index":3}"#,
+                "-",
+                // The current space's own name.
+                "Rename \u{201c}Work\u{201d}\u{2026} = card RenameSpace",
             ]
         );
         // Every space but the current one.
@@ -893,7 +919,7 @@ mod tests {
             .iter()
             .position(|l| l == ">Move Tab to Space")
             .unwrap();
-        assert_eq!(moves, last + 2 + 8, "Space has 7 items after its own line");
+        assert_eq!(moves, last + 2 + 10, "Space has 9 items after its own line");
         assert_eq!(lines[moves + 3], "-");
         assert!(lines[moves + 4].starts_with("Pin or Unpin Tab"));
     }
@@ -904,9 +930,15 @@ mod tests {
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
         let ten = bar(&state(true, &names, 9, &["Personal"], 0));
         let lines = submenu(&ten, "Tabs", "Space");
-        // After New Space..., Next, Previous and the separator: ten spaces.
+        // After New Space..., Next, Previous and the separator: ten spaces, then a separator and
+        // Rename “Space 10”….
         let spaces = &lines[4..];
-        assert_eq!(spaces.len(), 10);
+        assert_eq!(spaces.len(), 12);
+        assert_eq!(spaces[10], "-");
+        assert_eq!(
+            spaces[11],
+            "Rename \u{201c}Space 10\u{201d}\u{2026} = card RenameSpace"
+        );
         for (n, line) in spaces.iter().take(9).enumerate() {
             let want = format!("Space {} = space.enterIndex {{\"index\":{}}}", n + 1, n + 1);
             assert_eq!(*line, want);
@@ -974,7 +1006,7 @@ mod tests {
     }
 
     #[test]
-    fn the_four_prompt_items_open_the_card_of_their_kind() {
+    fn the_prompt_items_open_the_card_of_their_kind() {
         let two = bar(&state(
             true,
             &["Personal", "Work"],
@@ -1000,14 +1032,18 @@ mod tests {
                 ("Rename Profile\u{2026}".to_owned(), CardKind::RenameProfile),
                 ("Delete Profile\u{2026}".to_owned(), CardKind::DeleteProfile),
                 ("New Space\u{2026}".to_owned(), CardKind::NewSpace),
+                (
+                    "Rename \u{201c}Personal\u{201d}\u{2026}".to_owned(),
+                    CardKind::RenameSpace
+                ),
             ]
         );
     }
 
+    /// The path from a menu item to the card: the item's own kind reaches `open_space_card`
+    /// (S5 review L1: a handler that passed a constant kind passed every test).
     #[test]
-    fn the_card_seam_records_the_kind_it_was_asked_for() {
-        // The stub S4's card replaces: what it was asked for waits to be taken, once.
-        assert_eq!(crate::app::take_card_request(), None);
+    fn the_handler_passes_the_items_own_kind_to_the_seam() {
         for kind in [
             CardKind::NewSpace,
             CardKind::RenameSpace,
@@ -1015,10 +1051,37 @@ mod tests {
             CardKind::RenameProfile,
             CardKind::DeleteProfile,
         ] {
-            crate::app::request_card(kind);
-            assert_eq!(crate::app::take_card_request(), Some(kind));
-            assert_eq!(crate::app::take_card_request(), None);
+            let mut got = None;
+            open_card_item(&OpenSpaceCard { kind }, |k| got = Some(k));
+            assert_eq!(got, Some(kind));
         }
+        // And the handler is that function, with the real seam: source-level.
+        let source = include_str!("menu.rs");
+        let handler = &source[source.find("cx.on_action(|card: &OpenSpaceCard").unwrap()..];
+        let handler = &handler[..handler.find("// `TogglePin`").unwrap()];
+        assert!(
+            handler.contains("open_card_item(card, |kind| crate::app::open_space_card(kind, cx))"),
+            "{handler}"
+        );
+    }
+
+    /// The seam reaches the window (it is not a stub that records a request for nobody): the
+    /// foot's card is opened by `WindowView::open_space_card`, deferred to the end of the turn.
+    #[test]
+    fn the_seam_opens_the_card_in_the_main_window() {
+        let app = include_str!("app.rs");
+        let seam = &app[app.find("pub fn open_space_card(").unwrap()..];
+        let seam = &seam[..seam.find("// The edit commands.").unwrap()];
+        assert!(seam.contains("downcast::<WindowView>()"), "{seam}");
+        assert!(seam.contains("cx.defer("), "{seam}");
+        assert!(
+            seam.contains("root.open_space_card(kind, window, cx)"),
+            "{seam}"
+        );
+        // No cell, no thread-local, no `allow`: nothing is recorded for a reader that is not there.
+        assert!(!app.contains("CARD_REQUEST"));
+        assert!(!app.contains("take_card_request"));
+        assert!(!app.contains("request_card"));
     }
 
     #[test]
@@ -1539,13 +1602,11 @@ mod tests {
         ("window.setSidebarWidth", "dragging the sidebar's edge"),
     ];
 
-    /// P5's: the space and profile commands that no menu item runs. They are S1's and S3's, so a
-    /// branch that has none of them has none of these ids, and a line is checked only when the
-    /// space commands exist.
+    /// P5's: the space and profile commands that no menu item runs. Each is a window command (S1
+    /// and S3 are merged), and the test checks every line.
     const SPACES_NOT_IN_THE_MENUS: &[(&str, &str)] = &[
         ("space.delete", "the sidebar foot's right-click menu"),
         ("space.move", "dragging a space in the sidebar foot"),
-        ("space.rename", "the sidebar foot's right-click menu"),
         ("space.setIcon", "the sidebar foot's right-click menu"),
     ];
 
@@ -1558,7 +1619,7 @@ mod tests {
             .map(|s| s.id())
             .collect();
         // What the menu items run: commands, and the items that run one with the window's state
-        // (Pin or Unpin runs `tab.pin`, Find runs `page.find` and `page.findEnd`; the four items
+        // (Pin or Unpin runs `tab.pin`, Find runs `page.find` and `page.findEnd`; the five items
         // that open a card end in the card's command, and a space or profile named at run time is
         // `RunCommandWith`). The flag-on bar is read too.
         let mut reached: Vec<String> = Vec::new();
@@ -1606,10 +1667,8 @@ mod tests {
         for (id, _) in NOT_IN_THE_MENUS {
             assert!(on_window.contains(id), "{id} is not a window command");
         }
-        if on_window.iter().any(|id| id.starts_with("space.")) {
-            for (id, _) in SPACES_NOT_IN_THE_MENUS {
-                assert!(on_window.contains(id), "{id} is not a window command");
-            }
+        for (id, _) in SPACES_NOT_IN_THE_MENUS {
+            assert!(on_window.contains(id), "{id} is not a window command");
         }
     }
 }

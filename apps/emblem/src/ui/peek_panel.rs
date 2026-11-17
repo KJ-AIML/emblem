@@ -9,7 +9,9 @@
 //! The panel is a window of its own, so its clicks are its own: a tab clicked here ends an edit of
 //! the field and gives the page the keyboard in the main window (`WindowView::tab_clicked` looks
 //! at which window the click came from), and the address field here takes the keyboard by making
-//! the panel the key window (`Overlay::make_key`, from `WindowView::focus_field`).
+//! the panel the key window (`Overlay::make_key`, from `WindowView::focus_field`). A popover of the
+//! foot open here does the same (`BrowserEvent::FootOpened { panel: true }`) and holds the panel
+//! out while it is open, as the focused field does.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -62,7 +64,7 @@ impl Render for SidebarPanel {
         let width = f32::from(window.viewport_size().width) - EDGE_W;
         // The foot (P5): this window's own view of it (a popover open here is the panel's), made
         // before the frame reads the state.
-        let foot = foot::entity(window, cx, &self.browser, self.root.clone(), width);
+        let foot = foot::entity(window, cx, &self.browser, self.root.clone(), width, true);
         let state = self.browser.read(cx).state();
         // The list scrolls to the selected tab when the panel first draws it and when the
         // selection or the tab count changes, as the window's does.
