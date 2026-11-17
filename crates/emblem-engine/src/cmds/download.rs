@@ -83,7 +83,7 @@ pub(super) fn on_event(ctx: &mut Ctx<'_>, e: WebEvent) {
                 return;
             }
             // A tab that is not there (closed, or a pending view's): private, to be safe.
-            let private = ctx.state().strip.find(tab).is_none_or(|t| t.private);
+            let private = ctx.state().find_tab(tab).is_none_or(|t| t.private);
             // A row stays well inside the store's 64 KiB: a long address is not kept, a long
             // name or path is cut.
             let from = url

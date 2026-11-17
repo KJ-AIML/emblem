@@ -1,12 +1,12 @@
 //! `session.restore`: the strip at start, from the session document the store kept.
 
-use emblem_domain::{BrowserState, Event, SessionDoc, Tab};
-use emblem_primitives::{DisabledReason, ErrorCode, TabId};
+use emblem_domain::{BrowserState, Event, SessionDoc, Strip, Tab};
+use emblem_primitives::{DisabledReason, ErrorCode, SpaceId, TabId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::select_and_wake;
+use super::select_and_wake_in;
 use crate::{Access, CmdError, Command, CommandSpec, Ctx, Example, Kind, Outcome, Surfaces, spec};
 
 pub(super) fn all() -> Vec<CommandSpec> {
@@ -38,6 +38,13 @@ pub(crate) struct Restored {
 /// - The selected tab is the document's; with none, the first unpinned tab, or the first tab
 ///   when all are pinned. With no tab at all, one blank tab is opened.
 /// - R1: only the selected tab gets a web view (`CreateView`); 50 restored tabs make one view.
+/// - **Spaces (P5).** The document keeps the tabs of every space (`SessionDoc::capture_all`); an
+///   old one is the first space's. Each space the state has (`BrowserState::spaces`, which the app
+///   loads from the profile) gets its strip, made by entering it and opening its tabs, so every
+///   one of them is parked but the space the document says is current (the first space when that
+///   one is gone, or when the `spaces` flag is off: the other spaces stay parked, are written back
+///   on the next save, and come back when the flag is turned on). Only the selected tab of that
+///   space gets a view, wherever the others are, and on the data store of its space.
 pub(crate) struct SessionRestore;
 
 impl Command for SessionRestore {
@@ -49,7 +56,7 @@ impl Command for SessionRestore {
     type Output = Restored;
 
     fn available(s: &BrowserState) -> Result<(), DisabledReason> {
-        if s.strip.tabs.is_empty() {
+        if s.strip.tabs.is_empty() && s.parked.values().all(|strip| strip.tabs.is_empty()) {
             Ok(())
         } else {
             Err(DisabledReason {
@@ -95,25 +102,72 @@ impl Command for SessionRestore {
             serde_json::to_vec(&p.doc).map_err(|e| CmdError::bad_params(format!("doc: {e}")))?;
         let doc =
             SessionDoc::from_json(&bytes).map_err(|e| CmdError::bad_params(format!("doc: {e}")))?;
+        let st = ctx.state();
         let now = ctx.now();
-        let mut strip = doc.restore(ctx.ids_mut(), now);
+        let mut restored = doc.restore_spaces(ctx.ids_mut(), now, &st.spaces);
+        // The space to show: the one the document says, but with the flag off the first one (the
+        // others stay parked, and are written back whole).
+        let show = if st.settings.flags.spaces {
+            restored.current
+        } else {
+            SpaceId::FIRST
+        };
+        // The spaces that are not shown are filled first: each is entered, its tabs opened and its
+        // remembered tab selected (no view: a `Record` is selected without being woken), and the
+        // space left. The events apply in order, so the strips trade places as they do for a person.
+        let mut here = st.spaces.current();
+        let others: Vec<SpaceId> = restored
+            .strips
+            .keys()
+            .copied()
+            .filter(|space| *space != show)
+            .collect();
+        for space in others {
+            let Some(strip) = restored.strips.remove(&space) else {
+                continue;
+            };
+            if here != space {
+                ctx.emit(Event::SpaceEntered { space });
+                here = space;
+            }
+            open_strip(ctx, &strip);
+            if let Some(selected) = strip.selected {
+                ctx.emit(Event::TabSelected {
+                    id: selected,
+                    at: now,
+                });
+            }
+        }
+        if here != show {
+            ctx.emit(Event::SpaceEntered { space: show });
+        }
+        let mut strip = restored.strips.remove(&show).unwrap_or_default();
         if strip.tabs.is_empty() {
             strip.tabs.push(Tab::new(ctx.next_tab_id(), now));
         }
         // The strip is empty and nothing is selected, so each tab is put at the end: the
         // document's order, pins first.
-        for tab in &strip.tabs {
-            ctx.emit(Event::TabOpened(tab.clone()));
-        }
+        open_strip(ctx, &strip);
         let chosen = strip
             .selected_tab()
             .or_else(|| strip.tabs.iter().find(|t| !t.pinned))
             .or_else(|| strip.tabs.first())
             .ok_or_else(|| CmdError::new(ErrorCode::Internal, "a restored strip with no tab"))?;
-        select_and_wake(ctx, chosen);
+        let space = st
+            .spaces
+            .get(show)
+            .unwrap_or_else(|| st.spaces.current_space());
+        select_and_wake_in(ctx, chosen, space);
         Ok(Outcome::Ready(Restored {
             tabs: strip.tabs.len(),
             selected: chosen.id,
         }))
+    }
+}
+
+/// Opens each tab of `strip`, in order, in the current space.
+fn open_strip(ctx: &mut Ctx<'_>, strip: &Strip) {
+    for tab in &strip.tabs {
+        ctx.emit(Event::TabOpened(tab.clone()));
     }
 }

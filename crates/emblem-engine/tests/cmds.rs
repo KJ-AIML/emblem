@@ -4205,6 +4205,17 @@ const EXPECTED: &[(&str, &[Surface])] = &[
     ("update.install", &[Surface::Ui]),
     ("update.installForTest", &[Surface::Script]),
     ("update.finish", &[Surface::Internal]),
+    // P5: spaces, behind the `spaces` flag: the window and the script socket both.
+    ("space.new", &[Surface::Ui, Surface::Script]),
+    ("space.rename", &[Surface::Ui, Surface::Script]),
+    ("space.setIcon", &[Surface::Ui, Surface::Script]),
+    ("space.move", &[Surface::Ui, Surface::Script]),
+    ("space.delete", &[Surface::Ui, Surface::Script]),
+    ("space.enter", &[Surface::Ui, Surface::Script]),
+    ("space.enterIndex", &[Surface::Ui, Surface::Script]),
+    ("space.next", &[Surface::Ui, Surface::Script]),
+    ("space.prev", &[Surface::Ui, Surface::Script]),
+    ("tab.moveToSpace", &[Surface::Ui, Surface::Script]),
 ];
 
 #[test]
