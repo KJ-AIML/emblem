@@ -287,3 +287,153 @@ fn a_profiles_record_is_the_world_files_and_reads_back_there() -> Res<()> {
     assert_eq!(profile_store.load_profiles(&clock)?.list().len(), 1);
     Ok(())
 }
+
+// ---- a removal that failed is tried again at the next launch (P5 F1) -----------------------------
+
+use emblem_store::{
+    MAX_PENDING_REMOVES, PENDING_REMOVE_FILE, note_pending_remove, pending_removes,
+    retry_pending_removes,
+};
+
+fn list_file(world: &Path) -> std::path::PathBuf {
+    world.join(PENDING_REMOVE_FILE)
+}
+
+#[test]
+fn a_folder_that_could_not_be_removed_is_kept_in_a_small_list_in_the_worlds_folder() -> Res<()> {
+    let world = tempfile::tempdir()?;
+    assert!(pending_removes(world.path()).is_empty(), "no file, no list");
+    note_pending_remove(world.path(), &pid("p2"))?;
+    note_pending_remove(world.path(), &pid("p7"))?;
+    note_pending_remove(world.path(), &pid("p2"))?;
+    assert_eq!(
+        fs::read_to_string(list_file(world.path()))?,
+        "p2\np7\n",
+        "one id a line, no id twice"
+    );
+    assert_eq!(pending_removes(world.path()), [pid("p2"), pid("p7")]);
+    // Nothing but that file was made, and no temporary file is left.
+    let names: Vec<String> = fs::read_dir(world.path())?
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, [PENDING_REMOVE_FILE]);
+    // Personal is never listed.
+    let refused = note_pending_remove(world.path(), &ProfileId::personal());
+    assert!(matches!(refused, Err(StoreError::Io(_))), "{refused:?}");
+    assert_eq!(pending_removes(world.path()), [pid("p2"), pid("p7")]);
+    Ok(())
+}
+
+#[test]
+fn the_next_launch_removes_a_listed_folder_and_the_list_goes_with_the_last_one() -> Res<()> {
+    let world = tempfile::tempdir()?;
+    drop(Store::open(world.path())?);
+    profile_with_a_space(world.path(), "p2", "Work")?;
+    let folder = world.path().join("Profiles").join("p2");
+    // The removal that failed: the file was open in another Emblem.
+    let open = Store::open_profile(world.path(), &pid("p2"))?;
+    assert_eq!(
+        emblem_store::remove_profile(world.path(), &pid("p2")).err(),
+        Some(StoreError::Locked)
+    );
+    note_pending_remove(world.path(), &pid("p2"))?;
+
+    // The next launch, with the file still open (another Emblem): it fails again and stays listed.
+    let tried = retry_pending_removes(world.path(), |_| false);
+    assert_eq!(tried.len(), 1);
+    assert_eq!(tried[0].0, pid("p2"));
+    assert_eq!(tried[0].1, Err(StoreError::Locked));
+    assert!(file_of(&folder).is_file());
+    assert_eq!(pending_removes(world.path()), [pid("p2")], "still listed");
+
+    // The launch after that, the file free: the folder goes and so does the list.
+    drop(open);
+    let tried = retry_pending_removes(world.path(), |_| false);
+    assert_eq!(tried, [(pid("p2"), Ok(()))]);
+    assert!(!folder.exists());
+    assert!(
+        !list_file(world.path()).exists(),
+        "an empty list is no file"
+    );
+    assert!(file_of(world.path()).is_file(), "the world's file stays");
+    // Nothing listed: nothing to do.
+    assert!(retry_pending_removes(world.path(), |_| false).is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_line_that_is_not_a_profile_id_is_skipped_and_only_checked_ids_are_removed() -> Res<()> {
+    let world = tempfile::tempdir()?;
+    drop(Store::open(world.path())?);
+    profile_with_a_space(world.path(), "p2", "Work")?;
+    profile_with_a_space(world.path(), "p3", "School")?;
+    profile_with_a_space(world.path(), "p4", "Other")?;
+    // Things that must survive: a folder beside `Profiles`, a file, and the world's own file.
+    fs::create_dir_all(world.path().join("keep"))?;
+    fs::write(world.path().join("keep").join("x.txt"), b"mine")?;
+    fs::write(world.path().join("Profiles").join("loose.txt"), b"mine")?;
+    fs::write(
+        list_file(world.path()),
+        "p2\n\npersonal\n../keep\nKeep\nP3\np 3\n/etc\n..\n  p4  \np2/../p3\n\u{0}\np\u{e9}\n",
+    )?;
+
+    // Only `p2` and `p4` are ids (a line is trimmed); `personal` is refused; the rest is skipped.
+    assert_eq!(pending_removes(world.path()), [pid("p2"), pid("p4")]);
+    let tried = retry_pending_removes(world.path(), |_| false);
+    assert_eq!(tried, [(pid("p2"), Ok(())), (pid("p4"), Ok(()))]);
+
+    let profiles = world.path().join("Profiles");
+    assert!(!profiles.join("p2").exists() && !profiles.join("p4").exists());
+    assert!(file_of(&profiles.join("p3")).is_file(), "p3 was not listed");
+    assert!(file_of(world.path()).is_file(), "Personal's file stays");
+    assert_eq!(fs::read(world.path().join("keep").join("x.txt"))?, b"mine");
+    assert_eq!(fs::read(profiles.join("loose.txt"))?, b"mine");
+    Ok(())
+}
+
+#[test]
+fn a_listed_id_the_caller_still_has_is_not_removed_and_leaves_the_list() -> Res<()> {
+    // The id of a profile that exists again (a registry that lost its mark made `p2` anew) must not
+    // have its new folder removed by the old note.
+    let world = tempfile::tempdir()?;
+    profile_with_a_space(world.path(), "p2", "New Work")?;
+    note_pending_remove(world.path(), &pid("p2"))?;
+    let tried = retry_pending_removes(world.path(), |id| *id == pid("p2"));
+    assert!(tried.is_empty(), "not even tried: {tried:?}");
+    assert!(file_of(&world.path().join("Profiles").join("p2")).is_file());
+    assert!(!list_file(world.path()).exists(), "the old note is dropped");
+    Ok(())
+}
+
+#[test]
+fn a_leftover_that_holds_no_database_any_more_is_not_listed_again() -> Res<()> {
+    // A folder with a stray file loses its database and stays: the data is gone, so the retry
+    // clears the note instead of keeping it for ever.
+    let world = tempfile::tempdir()?;
+    profile_with_a_space(world.path(), "p2", "Work")?;
+    let folder = world.path().join("Profiles").join("p2");
+    fs::write(folder.join("note.txt"), b"mine")?;
+    note_pending_remove(world.path(), &pid("p2"))?;
+    let tried = retry_pending_removes(world.path(), |_| false);
+    assert_eq!(tried.len(), 1);
+    assert!(tried[0].1.is_err(), "the folder is not empty");
+    assert!(!file_of(&folder).exists());
+    assert_eq!(fs::read(folder.join("note.txt"))?, b"mine");
+    assert!(!list_file(world.path()).exists());
+    Ok(())
+}
+
+#[test]
+fn the_list_is_bounded_when_it_is_written_and_when_it_is_read() -> Res<()> {
+    let world = tempfile::tempdir()?;
+    for n in 0..MAX_PENDING_REMOVES + 10 {
+        let _ = note_pending_remove(world.path(), &pid(&format!("p{}", n + 2)));
+    }
+    assert_eq!(pending_removes(world.path()).len(), MAX_PENDING_REMOVES);
+    // A file that is not ours (far too big) is not read at all.
+    let big: String = (0..5_000).map(|n| format!("p{n}\n")).collect();
+    fs::write(list_file(world.path()), big)?;
+    assert!(pending_removes(world.path()).is_empty());
+    Ok(())
+}
