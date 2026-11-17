@@ -17,7 +17,11 @@
 //! 4. `Store::open`, then our pid in `<profile>/emblem.pid` (removed on a clean quit). Another
 //!    Emblem on this world holds the store's lock (`StoreError::Locked`): bring the process its
 //!    pid file names to the front (`activate_pid`) and exit 0. Any other failure exits 1;
-//! 5. settings, session, history, site icons, downloads, bookmarks and hidden items; a part that cannot be read is logged
+//! 5. the settings and the list of profiles (the world's file), then, when the `spaces` flag is on and
+//!    the current profile is not Personal, that profile's own file (`<world>/Profiles/<id>/emblem.redb`,
+//!    opened now and no other: the rest are opened when the person enters them; a profile that cannot be
+//!    opened leaves the run in Personal and says so); then the open profile's session, history, site icons,
+//!    downloads, bookmarks, hidden items and spaces; a part that cannot be read is logged
 //!    and starts
 //!    at its defaults. A session or settings the store failed to read (an error, not a record it set
 //!    aside) is read-only for the run: `AppHost` drops its records, so the stored one survives;
@@ -42,6 +46,8 @@ mod script;
 mod timers;
 mod titles;
 mod ui;
+#[cfg(test)]
+mod profile_tests;
 #[cfg(test)]
 mod update_flow_tests;
 mod updater;
@@ -188,23 +194,25 @@ fn start(
         dir,
         pid_file,
         store,
+        other,
         settings,
-        session,
-        history,
-        icons,
-        icon_order,
-        downloads,
-        bookmarks,
-        bookmarks_outcome,
-        curtain,
+        profiles,
+        part,
+        fell_back,
         read_only,
     } = profile;
 
-    // Read before the settings move into the state.
-    let startup_notice = ui::notice::startup_with_curtain(&read_only, bookmarks_outcome, &curtain);
+    // Read before the settings and the part move into the state.
+    let startup_notice = ui::notice::with_profile_fallback(
+        ui::notice::startup_with_curtain(&read_only, part.bookmarks_outcome, &part.curtain),
+        fell_back
+            .as_ref()
+            .map(|(id, _)| profiles.get(id).map_or(id.as_str(), |p| p.name.as_str())),
+    );
     let announced = ui::notice::announced(&read_only);
     let script_on = script::allowed(world, settings.script_socket);
     let profile_dir = dir.clone();
+    let current_profile = profiles.current_profile().clone();
 
     // Updates (F15): on only with a feed and a key (the blueprint's, in the real world and an
     // installed bundle; a debug build's test world has its own). Otherwise nothing runs (R6).
@@ -268,27 +276,21 @@ fn start(
         // Err only once the browser (the receiver) is gone, at shutdown.
         let _gone = events_in.unbounded_send(e);
     }));
-    let downloads = emblem_domain::Downloads::restored(downloads);
+    // The first download id the web engine hands out: after the ones the open profile has.
+    let first_download_id = emblem_domain::Downloads::restored(part.downloads.clone()).next_id();
     let home = wiring::home().map_err(|_| "HOME is not set".to_owned())?;
     let download_setup = emblem_web_wk::DownloadSetup {
         dir: wiring::downloads_dir(&home, world, &dir),
-        first_id: downloads.next_id(),
+        first_id: first_download_id,
     };
     let wk = WkEngine::new(world, dir, safari_version, sink, download_setup)
         .map_err(|e| e.to_string())?;
     let caps = wk.capabilities();
 
-    // 6, 7.
+    // 6, 7. The browser's own facts, then the open profile's data put in the way a switch puts it
+    // (`BrowserState::enter_profile`), so launch and switch cannot drift apart.
+    let (parts, session) = part.into_parts(&current_profile);
     let state = BrowserState {
-        history,
-        // What the store gave back is on disk already.
-        icons_persisted: icons.keys().cloned().collect(),
-        // The order the store ranked them in: the first evictions drop the least recently used.
-        icon_recency: emblem_domain::icons::IconRecency::seeded(&icon_order),
-        icons,
-        downloads,
-        bookmarks,
-        curtain: curtain.curtain,
         world_is_test: world.is_test(),
         kill_for_test: caps.kill_for_test,
         sheets_missing: !caps.host_style_sheets,
@@ -300,14 +302,20 @@ fn start(
             apply_here: setup.apply_here,
             ..emblem_domain::update::UpdateRuntime::default()
         },
+        profiles,
         // The settings, and with them where the sidebar starts: folded exactly when the
         // `sidebar_hides` flag is on (the fold itself is never saved).
         ..BrowserState::with_settings(settings)
-    };
+    }
+    .enter_profile(parts);
     let registry = Registry::build(cmds::all()).map_err(|e| e.to_string())?;
     let engine = Engine::new(registry, state, Arc::new(SystemClock))
         .with_stopwatch(Arc::new(wiring::InstantStopwatch));
-    let mut host = AppHost::new(wiring::spawn_writer(store), pid_file, read_only);
+    let mut host = AppHost::new(wiring::spawn_writer(store), pid_file, read_only)
+        .with_world_dir(profile_dir.clone());
+    if let Some((id, profile_store)) = other {
+        host = host.with_open_profile(id, wiring::spawn_writer(profile_store));
+    }
     // The launch notice says these kinds are not saved: a dropped record of one is no news.
     host.announce(&announced);
     let browser = cx.new(|cx| Browser::new(engine, AppWeb::new(wk), host, net, events_out, cx));

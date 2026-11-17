@@ -273,6 +273,14 @@ pub fn error_text(command: &str, code: ErrorCode, message: &str) -> Option<Strin
     {
         return Some(READER_BY_ADDRESS.to_owned());
     }
+    // A profile switch (or a new profile, or deleting the current one) while a private tab is open:
+    // the engine's one fixed sentence, which is ours to show (no word of a page is in it).
+    if code == ErrorCode::Unavailable
+        && matches!(command, "profile.new" | "profile.switch" | "profile.delete")
+        && message == emblem_engine::cmds::CLOSE_PRIVATE_FIRST
+    {
+        return Some(emblem_engine::cmds::CLOSE_PRIVATE_FIRST.to_owned());
+    }
     // The Tabs menu's commands refuse with one fixed sentence each.
     if code == ErrorCode::Unavailable {
         match command {
@@ -362,6 +370,8 @@ fn kind_word(kind: RecordKind) -> &'static str {
         RecordKind::Settings => "settings",
         RecordKind::Bookmarks => "bookmarks",
         RecordKind::Curtain => "hidden items",
+        RecordKind::Spaces => "spaces",
+        RecordKind::Profiles => "profiles",
     }
 }
 
@@ -508,6 +518,23 @@ pub fn startup_with_curtain(
     (!parts.is_empty()).then(|| Notice::problem(parts.join(" ")).held_for(STARTUP_HOLD))
 }
 
+/// `startup` with a sentence in front when a profile could not be opened and the browser is in
+/// another one (`name` is the profile's name): at launch it is Personal, after a switch it is where
+/// the person was. `startup` is what is said of the file that was opened, if anything.
+pub fn with_profile_fallback(startup: Option<Notice>, name: Option<&str>) -> Option<Notice> {
+    let Some(name) = name else {
+        return startup;
+    };
+    let sentence = format!("Couldn't open the profile {name}, so Emblem stayed in another one.");
+    Some(match startup {
+        Some(mut notice) => {
+            notice.text = format!("{sentence} {}", notice.text);
+            notice
+        }
+        None => Notice::problem(sentence).held_for(STARTUP_HOLD),
+    })
+}
+
 fn startup_parts(read_only: &BTreeSet<RecordKind>, bookmarks: BookmarksOutcome) -> Vec<String> {
     // `RecordKind` is ordered tabs, settings, bookmarks, hidden items: the order the sentence lists
     // them in.
@@ -589,6 +616,54 @@ mod tests {
 
     fn failed(code: ErrorCode) -> Result<Value, EngineError> {
         Err(EngineError::new(code, "for developers"))
+    }
+
+    #[test]
+    fn a_profile_switch_refused_for_a_private_tab_says_so_in_the_engines_one_sentence() {
+        let refused = |command: &str, message: &str| {
+            for_result(
+                command,
+                &Err(EngineError::new(ErrorCode::Unavailable, message)),
+            )
+        };
+        for command in ["profile.switch", "profile.new", "profile.delete"] {
+            let said = refused(command, emblem_engine::cmds::CLOSE_PRIVATE_FIRST).unwrap();
+            assert_eq!(said.text, "Close private tabs first", "{command}");
+            assert_eq!(said.kind, NoticeKind::Problem);
+        }
+        // Any other words, from a command that is not one of those, are never echoed.
+        assert_eq!(
+            refused("profile.switch", "for developers").unwrap().text,
+            generic(ErrorCode::Unavailable)
+        );
+        assert_eq!(
+            refused("tab.close", emblem_engine::cmds::CLOSE_PRIVATE_FIRST)
+                .unwrap()
+                .text,
+            generic(ErrorCode::Unavailable)
+        );
+    }
+
+    #[test]
+    fn a_profile_that_could_not_be_opened_is_named_before_what_else_the_launch_says() {
+        assert_eq!(with_profile_fallback(None, None), None);
+        let lone = with_profile_fallback(None, Some("Work")).unwrap();
+        assert_eq!(
+            lone.text,
+            "Couldn't open the profile Work, so Emblem stayed in another one."
+        );
+        assert_eq!(lone.kind, NoticeKind::Problem);
+        let read_only = BTreeSet::from([RecordKind::Session]);
+        let startup = startup(&read_only, BookmarksOutcome::Clean);
+        let both = with_profile_fallback(startup.clone(), Some("Work")).unwrap();
+        assert!(both.text.starts_with("Couldn't open the profile Work"));
+        assert!(both.text.ends_with(&startup.unwrap().text));
+    }
+
+    #[test]
+    fn the_new_kinds_have_words() {
+        let said = withheld(&[RecordKind::Profiles, RecordKind::Spaces]).unwrap();
+        assert!(said.text.contains("spaces") && said.text.contains("profiles"), "{}", said.text);
     }
 
     #[test]
