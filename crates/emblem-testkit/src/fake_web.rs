@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use emblem_domain::{DialogAnswer, ExternalUrl};
 use emblem_engine::{Capabilities, Effect, WebEngine, WebError};
-use emblem_primitives::{DialogId, SurfaceId, TabId};
+use emblem_primitives::{DialogId, StoreKey, SurfaceId, TabId};
 
 /// A web engine for tests. `apply` pushes every effect onto `applied` (in the order received,
 /// including one it then fails) and answers the way a real engine does: `CreateView`,
@@ -18,6 +18,14 @@ use emblem_primitives::{DialogId, SurfaceId, TabId};
 /// `CreateView` or `RestoreView` that succeeds adds the tab, a `DestroyView` removes it. A test
 /// compares it with the tabs the state says have a view (R1), and `overwritten` with nothing: a
 /// view made for a tab that already had one is a view the state lost track of.
+///
+/// **Data stores** (P5): it keeps the `StoreKey` each tab's view was made with (`stores`: a
+/// `CreateView` that is not private; a private tab and a reader view have none), the key a sleeping
+/// tab will wake on (`naps`: `DestroyView {snapshot: true}` moves it there, `RestoreView` moves it
+/// back, a forgotten or replaced tab loses it), and the `EraseStore` effects it was given
+/// (`erased`). The real engine refuses to erase `StoreKey::World`; so does this one. An erase of a
+/// key a live view still uses is noted in `erased_in_use`: the engine sends `DestroyView` for
+/// every tab of a store first.
 ///
 /// **Pending views** (a page that opened a window, `WebEvent::Opened`): a test that sends an
 /// `Opened` with a surface first registers it (`open_pending`), as the real engine makes it
@@ -97,6 +105,15 @@ pub struct FakeWeb {
     /// While true, every `pip_active` panics (after recording the tab in `pip_asked`): a test shows
     /// that the engine survives a web engine whose native read crashes (R5).
     pub pip_panics: bool,
+    /// The data store key of each tab's live view (see the type's docs).
+    pub stores: BTreeMap<TabId, StoreKey>,
+    /// The data store key each sleeping tab will wake on.
+    pub naps: BTreeMap<TabId, StoreKey>,
+    /// The `EraseStore` effects that succeeded: the keys, in order.
+    pub erased: Vec<StoreKey>,
+    /// The keys of the `EraseStore` effects made while a live view still used the store, in order.
+    /// Empty in a browser that destroys every view of a store before it erases it.
+    pub erased_in_use: Vec<StoreKey>,
 }
 
 impl FakeWeb {
@@ -131,6 +148,10 @@ impl FakeWeb {
             pip_native: BTreeMap::new(),
             pip_asked: RefCell::new(Vec::new()),
             pip_panics: false,
+            stores: BTreeMap::new(),
+            naps: BTreeMap::new(),
+            erased: Vec::new(),
+            erased_in_use: Vec::new(),
         }
     }
 
@@ -181,11 +202,19 @@ impl FakeWeb {
         self.live.iter().copied().collect()
     }
 
-    /// A view was made for `tab`.
+    /// A view was made for `tab` (it had a view or a nap before: both are gone, as in the real
+    /// engine; `RestoreView` takes its nap first).
     fn made_view(&mut self, tab: TabId) {
         if !self.live.insert(tab) {
             self.overwritten.push(tab);
         }
+        self.stores.remove(&tab);
+        self.naps.remove(&tab);
+    }
+
+    /// The data store key `tab`'s live view uses, if it has one made with a key.
+    pub fn store_of(&self, tab: TabId) -> Option<&StoreKey> {
+        self.stores.get(&tab)
     }
 
     fn new_surface(&mut self) -> SurfaceId {
@@ -231,14 +260,26 @@ impl WebEngine for FakeWeb {
             return Err(WebError::new("FakeWeb::refuse"));
         }
         Ok(match e {
-            Effect::CreateView { tab, .. } => {
+            Effect::CreateView {
+                tab,
+                private,
+                store,
+                ..
+            } => {
                 self.created.push(*tab);
                 self.made_view(*tab);
+                if !*private {
+                    self.stores.insert(*tab, store.clone());
+                }
                 Some(self.new_surface())
             }
             Effect::RestoreView { tab } => {
                 self.restored.push(*tab);
+                let nap = self.naps.remove(tab);
                 self.made_view(*tab);
+                if let Some(key) = nap {
+                    self.stores.insert(*tab, key);
+                }
                 Some(self.new_surface())
             }
             Effect::CreateReaderView { tab, .. } => {
@@ -246,10 +287,21 @@ impl WebEngine for FakeWeb {
                 self.made_view(*tab);
                 Some(self.new_surface())
             }
-            Effect::DestroyView { tab, .. } => {
+            Effect::DestroyView { tab, snapshot } => {
                 self.destroyed.push(*tab);
                 self.live.remove(tab);
                 self.cancel_dialogs_of(*tab);
+                // A sleeping tab keeps the store it had; a forgotten one keeps nothing. A tab with
+                // no live view leaves what was kept as it was (the real engine does too).
+                if let Some(key) = self.stores.remove(tab) {
+                    if *snapshot {
+                        self.naps.insert(*tab, key);
+                    } else {
+                        self.naps.remove(tab);
+                    }
+                } else if !*snapshot {
+                    self.naps.remove(tab);
+                }
                 None
             }
             Effect::AnswerDialog { id, answer } => {
@@ -329,7 +381,16 @@ impl WebEngine for FakeWeb {
             | Effect::UpdateFetchFeed { .. }
             | Effect::UpdateStage { .. }
             | Effect::FetchIcon { .. } => None,
-            Effect::EraseStore { .. } => None, // S2 implements
+            Effect::EraseStore { key } => {
+                if matches!(key, StoreKey::World) {
+                    return Err(WebError::new("the world's own data store is never erased"));
+                }
+                if self.stores.values().any(|used| used == key) {
+                    self.erased_in_use.push(key.clone());
+                }
+                self.erased.push(key.clone());
+                None
+            }
             Effect::SwitchProfile { .. } | Effect::DeleteProfile { .. } => None, // S3 implements
         })
     }
@@ -371,6 +432,110 @@ mod tests {
         assert_eq!(w.live(), [TabId(1)]);
         assert_eq!(w.created, [TabId(1)]);
         assert!(w.destroyed.is_empty());
+    }
+
+    fn create_on(tab: u64, key: StoreKey) -> Effect {
+        Effect::CreateView {
+            tab: TabId(tab),
+            url: None,
+            private: false,
+            share_store_with: None,
+            store: key,
+        }
+    }
+
+    fn space(n: u64) -> StoreKey {
+        StoreKey::Space(
+            emblem_primitives::ProfileId::personal(),
+            emblem_primitives::SpaceId::from_raw(n),
+        )
+    }
+
+    fn destroy(tab: u64, snapshot: bool) -> Effect {
+        Effect::DestroyView {
+            tab: TabId(tab),
+            snapshot,
+        }
+    }
+
+    #[test]
+    fn a_view_keeps_the_store_key_it_was_made_with_through_sleep_and_restore() {
+        let mut w = FakeWeb::new();
+        w.apply(&create_on(1, space(2))).unwrap();
+        w.apply(&create(2)).unwrap();
+        assert_eq!(w.store_of(TabId(1)), Some(&space(2)));
+        assert_eq!(w.store_of(TabId(2)), Some(&StoreKey::World));
+        // Asleep: the view is gone, the key is kept for the wake.
+        w.apply(&destroy(1, true)).unwrap();
+        assert_eq!(w.store_of(TabId(1)), None);
+        assert_eq!(w.naps.get(&TabId(1)), Some(&space(2)));
+        w.apply(&Effect::RestoreView { tab: TabId(1) }).unwrap();
+        assert_eq!(w.store_of(TabId(1)), Some(&space(2)), "woke on the same store");
+        assert!(w.naps.is_empty());
+        // Forgotten: nothing is kept.
+        w.apply(&destroy(2, true)).unwrap();
+        w.apply(&destroy(2, false)).unwrap();
+        assert!(w.naps.is_empty() && w.store_of(TabId(2)).is_none());
+        // Destroying a tab that has no view leaves a nap as it was.
+        w.apply(&destroy(1, true)).unwrap();
+        w.apply(&destroy(1, true)).unwrap();
+        assert_eq!(w.naps.get(&TabId(1)), Some(&space(2)));
+    }
+
+    #[test]
+    fn a_second_create_view_replaces_the_key_and_drops_the_nap() {
+        let mut w = FakeWeb::new();
+        w.apply(&create_on(1, space(2))).unwrap();
+        // The tab moves to another space while it has a view: noted, and the key follows.
+        w.apply(&create_on(1, space(3))).unwrap();
+        assert_eq!(w.store_of(TabId(1)), Some(&space(3)));
+        assert_eq!(w.overwritten, [TabId(1)]);
+        // While it sleeps: the nap goes, the new view is on the new key.
+        w.apply(&destroy(1, true)).unwrap();
+        w.apply(&create_on(1, space(4))).unwrap();
+        assert!(w.naps.is_empty());
+        assert_eq!(w.store_of(TabId(1)), Some(&space(4)));
+    }
+
+    #[test]
+    fn private_and_reader_views_have_no_store_key() {
+        let mut w = FakeWeb::new();
+        w.apply(&Effect::CreateView {
+            tab: TabId(1),
+            url: None,
+            private: true,
+            share_store_with: None,
+            store: space(2),
+        })
+        .unwrap();
+        assert_eq!(w.store_of(TabId(1)), None, "a private tab ignores the key");
+        w.apply(&create_on(2, space(2))).unwrap();
+        w.apply(&Effect::CreateReaderView {
+            tab: TabId(2),
+            source: emblem_primitives::SiteUrl::parse("https://example.com/").unwrap(),
+            html: String::new(),
+        })
+        .unwrap();
+        assert_eq!(w.store_of(TabId(2)), None, "a reading view has its own store");
+    }
+
+    #[test]
+    fn erase_is_recorded_the_world_is_refused_and_a_store_in_use_is_noted() {
+        let mut w = FakeWeb::new();
+        w.apply(&create_on(1, space(2))).unwrap();
+        // The order the engine uses: every view of the store goes first.
+        w.apply(&destroy(1, false)).unwrap();
+        assert_eq!(w.apply(&Effect::EraseStore { key: space(2) }), Ok(None));
+        assert_eq!(w.erased, [space(2)]);
+        assert!(w.erased_in_use.is_empty());
+        // A store a live view still uses is noted (the real engine would be refused by WebKit).
+        w.apply(&create_on(2, space(3))).unwrap();
+        w.apply(&Effect::EraseStore { key: space(3) }).unwrap();
+        assert_eq!(w.erased_in_use, [space(3)]);
+        // The world's own store is never erased.
+        let refused = w.apply(&Effect::EraseStore { key: StoreKey::World });
+        assert!(refused.is_err());
+        assert_eq!(w.erased, [space(2), space(3)]);
     }
 
     #[test]
