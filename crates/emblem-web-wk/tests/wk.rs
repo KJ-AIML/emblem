@@ -36,8 +36,8 @@ use objc2_app_kit::{
     NSEventModifierFlags, NSEventType, NSImageView, NSView, NSWindow, NSWindowStyleMask,
 };
 use objc2_foundation::{
-    NSArray, NSDate, NSDefaultRunLoopMode, NSError, NSPoint, NSProcessInfo, NSRect, NSRunLoop,
-    NSSize, NSString, NSURL, NSUUID,
+    NSArray, NSDate, NSDefaultRunLoopMode, NSError, NSHTTPCookie, NSPoint, NSProcessInfo, NSRect,
+    NSRunLoop, NSSize, NSString, NSURL, NSUUID,
 };
 use objc2_web_kit::{
     WKContentRuleListStore, WKContentWorld, WKUserScript, WKUserScriptInjectionTime, WKWebView,
@@ -52,8 +52,8 @@ const TESTS: &[&str] = &[
     "a_slept_tab_wakes_on_its_own_store",
     "a_popup_opens_on_its_openers_store",
     "a_second_create_view_replaces_the_first",
-    "erase_waits_for_the_views_then_removes_the_store",
-    "erase_after_destroy_removes_the_cookie_and_refuses_the_world",
+    "erase_empties_the_data_at_once_and_keeps_the_store_listed",
+    "erase_refuses_the_world_and_removes_an_unused_store_at_once",
     "an_erase_is_cancelled_when_its_key_is_wanted_again",
     "an_erase_left_in_the_file_is_retried_at_the_next_launch",
     "rules_compile_once_then_cache_hit",
@@ -3911,17 +3911,21 @@ fn spin_ms(ms: u64) {
 const SET_COOKIE_A: &str = "document.cookie = 'k=a; path=/'; document.cookie";
 
 /// Asks WebKit to remove the identified store `id` (cleanup of what a test made), again while it
-/// refuses (a view still lives), for about 25 s. True when it is gone.
-fn remove_identified_store(mtm: MainThreadMarker, id: &[u8; 16]) -> bool {
+/// refuses (a view still lives), for about 25 s. `Ok` when it is gone, else WebKit's last reason.
+fn remove_identified_store(mtm: MainThreadMarker, id: &[u8; 16]) -> Result<(), String> {
     let Some(uuid) = NSUUID::from_string(&NSString::from_str(&config::uuid_text(id))) else {
-        return false;
+        return Err("no NSUUID".to_owned());
     };
+    let mut last = "no answer".to_owned();
     for _ in 0..5 {
-        let answer: Rc<RefCell<Option<bool>>> = Rc::new(RefCell::new(None));
+        let answer: Rc<RefCell<Option<Option<String>>>> = Rc::new(RefCell::new(None));
         let slot = Rc::clone(&answer);
         let done = RcBlock::new(move |error: *mut NSError| {
             wk::guard(|| {
-                *slot.borrow_mut() = Some(error.is_null());
+                // SAFETY: WebKit passes a valid NSError or nil, alive for the call.
+                let reason =
+                    unsafe { error.as_ref() }.map(|e| e.localizedDescription().to_string());
+                *slot.borrow_mut() = Some(reason);
             })
         });
         // SAFETY: a live NSUUID and block on the main thread; WebKit copies the handler and calls
@@ -3933,12 +3937,14 @@ fn remove_identified_store(mtm: MainThreadMarker, id: &[u8; 16]) -> bool {
         while answer.borrow().is_none() && Instant::now() < until {
             spin_ms(20);
         }
-        if *answer.borrow() == Some(true) {
-            return true;
+        match answer.borrow().clone() {
+            Some(None) => return Ok(()),
+            Some(Some(reason)) => last = reason,
+            None => {}
         }
         spin_ms(3000);
     }
-    false
+    Err(last)
 }
 
 /// The identifiers WebKit lists as persistent data stores now (lower-case text).
@@ -3964,23 +3970,151 @@ fn listed_store_ids(mtm: MainThreadMarker) -> Vec<String> {
     answer.borrow().clone().unwrap_or_default()
 }
 
-/// Removes what a store test of `world` left in WebKit: its own store and those of `keys`. Call
-/// after the harness is dropped (no view, no engine). Reports a store it could not remove.
-fn scrub_world(mtm: MainThreadMarker, world: &World, keys: &[StoreKey], r: &mut Report) {
-    spin_ms(500);
-    let mut left = Vec::new();
+/// The identifiers (text) of the stores the tests made, for the sweep at the end of the run.
+static SWEEP: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Notes what a store test of `world` left in WebKit (its own store and those of `keys`) for the
+/// sweep at the end of the run (`s2_sweep`). WebKit will not remove a store that a view of this
+/// process used, for the rest of the process, so this cannot remove them now: a fresh process
+/// does, at the end. Call after the harness is dropped.
+fn scrub_world(world: &World, keys: &[StoreKey]) {
     for key in std::iter::once(&StoreKey::World).chain(keys) {
         if let Some(id) = config::key_store_id(world, key)
-            && !remove_identified_store(mtm, &id)
+            && let Ok(mut list) = SWEEP.lock()
         {
-            left.push(config::uuid_text(&id));
+            list.push(config::uuid_text(&id));
         }
     }
-    r.check(
-        "cleanup: the test world's stores are removed",
-        left.is_empty(),
-        format!("{left:?}"),
+}
+
+/// A child of this test binary (`--s2-child <mode> …`): it runs one job in a fresh process, where
+/// WebKit holds none of the stores of this one. Modes: `remove <uuid>…` (remove those stores) and
+/// `launch <world> <dir>` (start an engine on the folder, as the next launch of the app does).
+/// Prints its checks like a test; the exit code says whether all passed.
+fn s2_child(mtm: MainThreadMarker, args: &[String]) -> i32 {
+    let app = NSApplication::sharedApplication(mtm);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    let mut r = Report {
+        passed: 0,
+        failed: 0,
+    };
+    match args.first().map(String::as_str) {
+        Some("remove") => {
+            // WebKit crashes removing a store in a process that has made none (see
+            // `config::remove_store`): the engine's own store is what a launch has; here the
+            // default one.
+            // SAFETY: a class property read on the main thread.
+            std::mem::forget(unsafe { WKWebsiteDataStore::defaultDataStore(mtm) });
+            for text in &args[1..] {
+                let id = parse_uuid(text);
+                let outcome = id.map_or(Err("not a uuid".to_owned()), |id| {
+                    remove_identified_store(mtm, &id)
+                });
+                r.check(
+                    &format!("removed {text}"),
+                    outcome.is_ok(),
+                    format!("{outcome:?}"),
+                );
+            }
+        }
+        Some("launch") if args.len() == 3 => {
+            let (world, dir) = (&args[1], std::path::PathBuf::from(&args[2]));
+            let a = s2_key("personal", Some(2));
+            let Ok(world) = World::parse(world) else {
+                return 2;
+            };
+            let id = config::key_store_id(&world, &a).map(|b| config::uuid_text(&b));
+            let before = listed_store_ids(mtm);
+            r.check(
+                "a fresh process: WebKit lists the store the last run left",
+                id.as_ref().is_some_and(|id| before.contains(id)),
+                format!("{id:?} in {} stores", before.len()),
+            );
+            let Some(mut h) = H::at_world(mtm, 0, &args[1], dir, None, &mut r) else {
+                return 2;
+            };
+            let listed = h.engine.erase_pending();
+            let done = h.until(20_000, |h| h.engine.erase_pending().is_empty());
+            let counts = h.engine.erase_counts();
+            r.check(
+                "the engine read the file at launch and tried the key once, and WebKit removed it",
+                listed == [a.clone()] && done && counts.tries == 1 && counts.erased == 1,
+                format!("{listed:?} {counts:?}"),
+            );
+            let after = listed_store_ids(mtm);
+            r.check(
+                "WebKit no longer lists the store",
+                id.as_ref().is_some_and(|id| !after.contains(id)),
+                format!("{id:?}"),
+            );
+            r.check(
+                "and pending-erase.txt is gone",
+                !h.dir.join(emblem_web_wk::erase::PENDING_FILE).exists(),
+                "",
+            );
+        }
+        _ => return 2,
+    }
+    i32::from(r.failed > 0 || r.passed == 0)
+}
+
+/// Runs a child of this binary and reports its checks as ours. True when it passed.
+fn run_child(args: &[&str], r: &mut Report) -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        r.check("child: current_exe", false, "");
+        return false;
+    };
+    let out = std::process::Command::new(exe)
+        .arg("--s2-child")
+        .args(args)
+        .output();
+    let Ok(out) = out else {
+        r.check("child: spawn", false, "");
+        return false;
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text
+        .lines()
+        .filter(|l| l.starts_with("  ok") || l.starts_with("  FAIL"))
+    {
+        println!("  [child] {}", line.trim_start());
+        if line.starts_with("  ok") {
+            r.passed += 1;
+        } else {
+            r.failed += 1;
+        }
+    }
+    if !out.status.success() {
+        r.check("child: exit status", false, format!("{:?}", out.status));
+    }
+    out.status.success()
+}
+
+/// The end of the run: the stores the tests made are removed by a fresh process.
+fn s2_sweep(r: &mut Report) {
+    let ids: Vec<String> = SWEEP.lock().map(|l| l.clone()).unwrap_or_default();
+    if ids.is_empty() {
+        return;
+    }
+    let mut args = vec!["remove"];
+    args.extend(ids.iter().map(String::as_str));
+    println!(
+        "sweep: removing {} test stores in a fresh process",
+        ids.len()
     );
+    run_child(&args, r);
+}
+
+fn parse_uuid(text: &str) -> Option<[u8; 16]> {
+    let hex: String = text.chars().filter(|c| *c != '-').collect();
+    if hex.len() != 32 {
+        return None;
+    }
+    let mut out = [0_u8; 16];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(hex.get(i * 2..i * 2 + 2)?, 16).ok()?;
+    }
+    Some(out)
 }
 
 fn stores_keep_cookies_apart(mtm: MainThreadMarker, port: u16, r: &mut Report) {
@@ -4070,7 +4204,7 @@ fn stores_keep_cookies_apart(mtm: MainThreadMarker, port: u16, r: &mut Report) {
         format!("{set_b:?} {set_w:?} {a_now:?}"),
     );
     drop(h);
-    scrub_world(mtm, &world, &[a, b], r);
+    scrub_world(&world, &[a, b]);
 }
 
 fn a_slept_tab_wakes_on_its_own_store(mtm: MainThreadMarker, port: u16, r: &mut Report) {
@@ -4143,7 +4277,7 @@ fn a_slept_tab_wakes_on_its_own_store(mtm: MainThreadMarker, port: u16, r: &mut 
         "",
     );
     drop(h);
-    scrub_world(mtm, &world, &[a], r);
+    scrub_world(&world, &[a]);
 }
 
 fn a_popup_opens_on_its_openers_store(mtm: MainThreadMarker, port: u16, r: &mut Report) {
@@ -4199,7 +4333,7 @@ fn a_popup_opens_on_its_openers_store(mtm: MainThreadMarker, port: u16, r: &mut 
         format!("{after:?}"),
     );
     drop(h);
-    scrub_world(mtm, &world, &[a], r);
+    scrub_world(&world, &[a]);
 }
 
 fn a_second_create_view_replaces_the_first(mtm: MainThreadMarker, port: u16, r: &mut Report) {
@@ -4270,10 +4404,30 @@ fn a_second_create_view_replaces_the_first(mtm: MainThreadMarker, port: u16, r: 
         format!("{private_cookie:?}, stores {}", h.engine.stores_held()),
     );
     drop(h);
-    scrub_world(mtm, &world, &[a, b], r);
+    scrub_world(&world, &[a, b]);
 }
 
-fn erase_waits_for_the_views_then_removes_the_store(
+/// How many cookies `store` holds, asked of WebKit (`None` when it does not answer in 5 s).
+fn cookies_in(store: &Retained<WKWebsiteDataStore>) -> Option<usize> {
+    let answer: Rc<RefCell<Option<usize>>> = Rc::new(RefCell::new(None));
+    let slot = Rc::clone(&answer);
+    let done = RcBlock::new(move |cookies: std::ptr::NonNull<NSArray<NSHTTPCookie>>| {
+        wk::guard(|| {
+            // SAFETY: WebKit passes a valid array, alive for the call.
+            *slot.borrow_mut() = Some(unsafe { cookies.as_ref() }.len());
+        })
+    });
+    // SAFETY: a live store and block on the main thread; WebKit copies the handler and calls it
+    // once.
+    unsafe { store.httpCookieStore().getAllCookies(&done) };
+    let until = Instant::now() + Duration::from_secs(5);
+    while answer.borrow().is_none() && Instant::now() < until {
+        spin_ms(20);
+    }
+    *answer.borrow()
+}
+
+fn erase_empties_the_data_at_once_and_keeps_the_store_listed(
     mtm: MainThreadMarker,
     port: u16,
     r: &mut Report,
@@ -4288,66 +4442,63 @@ fn erase_waits_for_the_views_then_removes_the_store(
     let a = s2_key("personal", Some(2));
     h.open_on(T1, "/p", false, a.clone());
     let set = h.eval(T1, SET_COOKIE_A);
+    // The test keeps the store to look into it after the erase (the engine lets go of its own).
+    let held = h.engine.store_for(&a);
+    let before = held.as_ref().and_then(cookies_in);
     let file = h.dir.join(emblem_web_wk::erase::PENDING_FILE);
-    // The engine destroys the views first; here the view is still alive, so WebKit refuses.
-    let started = h.apply(Effect::EraseStore { key: a.clone() });
-    r.check(
-        "the key is listed in pending-erase.txt at once, and WebKit is asked",
-        set.as_deref() == Ok("k=a")
-            && started == Ok(None)
-            && h.engine.erase_pending() == [a.clone()]
-            && std::fs::read_to_string(&file).ok().as_deref() == Some("space:personal:2\n")
-            && h.engine.erase_counts().0 == 1,
-        format!(
-            "{started:?} {:?} {:?}",
-            h.engine.erase_pending(),
-            h.engine.erase_counts()
-        ),
-    );
-    h.spin(1500);
-    let still = h.eval(T1, "document.cookie");
-    r.check(
-        "while a view uses the store WebKit refuses: nothing erased, the key still listed",
-        h.engine.erase_counts().1 == 0
-            && h.engine.erase_pending() == [a.clone()]
-            && still.as_deref() == Ok("k=a")
-            && file.exists(),
-        format!("{:?} {still:?}", h.engine.erase_counts()),
-    );
+    // The engine destroys the views first, then erases.
     let destroyed = h.apply(Effect::DestroyView {
         tab: T1,
         snapshot: false,
     });
-    let began = Instant::now();
-    let gone = h.until(25_000, |h| h.engine.erase_pending().is_empty());
-    let (tries, erased) = h.engine.erase_counts();
+    let started = h.apply(Effect::EraseStore { key: a.clone() });
     r.check(
-        "after the view is destroyed a later try (3 s or 15 s) removes it, and the file goes",
-        destroyed == Ok(None) && gone && erased == 1 && tries >= 2 && !file.exists(),
+        "the key is listed in pending-erase.txt at once, WebKit asked, the engine lets go of the store",
+        set.as_deref() == Ok("k=a")
+            && before == Some(1)
+            && destroyed == Ok(None)
+            && started == Ok(None)
+            && h.engine.erase_pending() == [a.clone()]
+            && std::fs::read_to_string(&file).ok().as_deref() == Some("space:personal:2\n")
+            && h.engine.erase_counts().tries == 1
+            && h.engine.store_for(&a).is_none()
+            && h.engine.stores_held() == 1,
+        format!("{started:?} {:?} {:?}", h.engine.erase_pending(), h.engine.erase_counts()),
+    );
+    let emptied = h.until(10_000, |h| h.engine.erase_counts().emptied >= 1);
+    let after = held.as_ref().and_then(cookies_in);
+    r.check(
+        "the cookie is gone at once, before the store can be removed",
+        emptied && after == Some(0),
         format!(
-            "tries {tries}, erased {erased}, after {} ms",
+            "cookies {before:?} -> {after:?}, {:?}",
+            h.engine.erase_counts()
+        ),
+    );
+    // Three tries at 0, 3 and 15 s. WebKit keeps a store a view used for the rest of the run
+    // ("Data store is in use"), so the key stays listed for the next launch; a WebKit that does
+    // remove it ends with the key unlisted and the file gone. Either way both agree.
+    drop(held);
+    let began = Instant::now();
+    let tried = h.until(25_000, |h| h.engine.erase_counts().tries >= 3);
+    h.spin(1500);
+    let counts = h.engine.erase_counts();
+    let pending = h.engine.erase_pending();
+    let kept = pending == [a.clone()] && file.exists() && counts.erased == 0;
+    let removed = pending.is_empty() && !file.exists() && counts.erased == 1;
+    r.check(
+        "the tries end after 15 s: the store is removed, or stays listed for the next launch",
+        tried && (kept || removed) && began.elapsed() >= Duration::from_secs(14),
+        format!(
+            "{counts:?} {pending:?} after {} ms",
             began.elapsed().as_millis()
         ),
     );
-    let listed = listed_store_ids(mtm);
-    let id = config::key_store_id(&world, &a).map(|b| config::uuid_text(&b));
-    r.check(
-        "WebKit no longer lists the store",
-        id.as_ref().is_some_and(|id| !listed.contains(id)),
-        format!("{id:?}"),
-    );
-    h.open_on(T2, "/p", false, a.clone());
-    let fresh = h.eval(T2, "document.cookie");
-    r.check(
-        "a new view on the key sees no cookie",
-        fresh.as_deref() == Ok(""),
-        format!("{fresh:?}"),
-    );
     drop(h);
-    scrub_world(mtm, &world, &[a], r);
+    scrub_world(&world, &[a]);
 }
 
-fn erase_after_destroy_removes_the_cookie_and_refuses_the_world(
+fn erase_refuses_the_world_and_removes_an_unused_store_at_once(
     mtm: MainThreadMarker,
     port: u16,
     r: &mut Report,
@@ -4359,23 +4510,9 @@ fn erase_after_destroy_removes_the_cookie_and_refuses_the_world(
     let Ok(world) = World::parse(&name) else {
         return;
     };
-    let (a, never_made) = (s2_key("personal", Some(2)), s2_key("p9", None));
-    h.open_on(T1, "/p", false, a.clone());
+    let never_made = s2_key("p9", None);
     h.open_on(T2, "/p", false, StoreKey::World);
-    let set_a = h.eval(T1, SET_COOKIE_A);
     let set_w = h.eval(T2, "document.cookie = 'k=w; path=/'; document.cookie");
-    // The order the engine uses: every view of the store goes first, then the erase.
-    let _ = h.apply(Effect::DestroyView {
-        tab: T1,
-        snapshot: false,
-    });
-    let started = h.apply(Effect::EraseStore { key: a.clone() });
-    let gone = h.until(25_000, |h| h.engine.erase_pending().is_empty());
-    r.check(
-        "destroy, then erase: the store is removed",
-        started == Ok(None) && gone && h.engine.erase_counts().1 == 1,
-        format!("{:?}", h.engine.erase_counts()),
-    );
     let world_refused = h.apply(Effect::EraseStore {
         key: StoreKey::World,
     });
@@ -4385,29 +4522,29 @@ fn erase_after_destroy_removes_the_cookie_and_refuses_the_world(
         world_refused.is_err()
             && h.engine.erase_pending().is_empty()
             && !h.dir.join(emblem_web_wk::erase::PENDING_FILE).exists()
+            && h.engine.stores_held() == 1
             && set_w.as_deref() == Ok("k=w")
             && in_world.as_deref() == Ok("k=w"),
         format!("{world_refused:?} {in_world:?}"),
     );
-    h.open_on(T3, "/p", false, a.clone());
-    let fresh = h.eval(T3, "document.cookie");
-    r.check(
-        "the erased key's cookie is gone",
-        set_a.as_deref() == Ok("k=a") && fresh.as_deref() == Ok(""),
-        format!("{set_a:?} {fresh:?}"),
-    );
-    // A key that never had a store: nothing to remove, and it does not stay listed.
+    // A key no view of this run used: WebKit removes it by identifier at once.
     let none = h.apply(Effect::EraseStore {
         key: never_made.clone(),
     });
-    let cleared = h.until(25_000, |h| h.engine.erase_pending().is_empty());
+    let cleared = h.until(10_000, |h| h.engine.erase_pending().is_empty());
+    let counts = h.engine.erase_counts();
     r.check(
-        "a key with no store is accepted and does not stay listed",
-        none == Ok(None) && cleared,
-        format!("{none:?} {:?}", h.engine.erase_counts()),
+        "a key no view used is removed at the first try and is not left listed",
+        none == Ok(None)
+            && cleared
+            && counts.tries == 1
+            && counts.erased == 1
+            && counts.emptied == 0
+            && !h.dir.join(emblem_web_wk::erase::PENDING_FILE).exists(),
+        format!("{none:?} {counts:?}"),
     );
     drop(h);
-    scrub_world(mtm, &world, &[a, never_made], r);
+    scrub_world(&world, &[never_made]);
 }
 
 fn an_erase_is_cancelled_when_its_key_is_wanted_again(
@@ -4426,6 +4563,10 @@ fn an_erase_is_cancelled_when_its_key_is_wanted_again(
     h.open_on(T1, "/p", false, a.clone());
     let _set = h.eval(T1, SET_COOKIE_A);
     let file = h.dir.join(emblem_web_wk::erase::PENDING_FILE);
+    let _ = h.apply(Effect::DestroyView {
+        tab: T1,
+        snapshot: false,
+    });
     let started = h.apply(Effect::EraseStore { key: a.clone() });
     let listed = h.engine.erase_pending() == [a.clone()] && file.exists();
     // A space with the same key is made before the erase went through (ids can be reused).
@@ -4435,16 +4576,16 @@ fn an_erase_is_cancelled_when_its_key_is_wanted_again(
         started == Ok(None) && listed && h.engine.erase_pending().is_empty() && !file.exists(),
         format!("{:?}", h.engine.erase_pending()),
     );
-    // Past the 3 s and 15 s tries nothing is erased: the store is in use and wanted.
+    // Past the 3 s and 15 s tries WebKit is not asked again: the store is in use and wanted.
     h.spin(4500);
-    let in_new = h.eval(T2, "document.cookie");
+    let works = h.eval(T2, SET_COOKIE_A);
     r.check(
-        "the later tries do nothing: no further ask of WebKit, the cookie is there",
-        h.engine.erase_counts() == (1, 0) && in_new.as_deref() == Ok("k=a"),
-        format!("{:?} {in_new:?}", h.engine.erase_counts()),
+        "the later tries do nothing: no further ask of WebKit, the new view works",
+        h.engine.erase_counts().tries == 1 && works.as_deref() == Ok("k=a"),
+        format!("{:?} {works:?}", h.engine.erase_counts()),
     );
     drop(h);
-    scrub_world(mtm, &world, &[a], r);
+    scrub_world(&world, &[a]);
 }
 
 fn an_erase_left_in_the_file_is_retried_at_the_next_launch(
@@ -4461,8 +4602,10 @@ fn an_erase_left_in_the_file_is_retried_at_the_next_launch(
     };
     let profile = dir.path().to_path_buf();
     let a = s2_key("personal", Some(2));
-    // The first run: the store has a cookie, its views are gone, and the run ends with the key
-    // still listed (and some lines no run wrote).
+    let file = profile.join(emblem_web_wk::erase::PENDING_FILE);
+    // This run: the store has a cookie, its view is gone, the data is erased, and WebKit will
+    // not remove the store in this run. The run ends (here: the engine is dropped) with the key
+    // still listed, and a file with lines no run of ours wrote.
     {
         let Some(mut h) = H::at_world(mtm, port, &name, profile.clone(), None, r) else {
             return;
@@ -4473,42 +4616,23 @@ fn an_erase_left_in_the_file_is_retried_at_the_next_launch(
             tab: T1,
             snapshot: false,
         });
-        h.spin(1500);
+        let _ = h.apply(Effect::EraseStore { key: a.clone() });
+        h.until(10_000, |h| h.engine.erase_counts().emptied >= 1);
         r.check(
-            "the first run set the cookie",
-            set.as_deref() == Ok("k=a"),
+            "the first run set the cookie and the erase listed the key",
+            set.as_deref() == Ok("k=a") && h.engine.erase_pending() == [a.clone()],
             format!("{set:?}"),
         );
     }
-    spin_ms(1500);
-    let file = profile.join(emblem_web_wk::erase::PENDING_FILE);
     let wrote = std::fs::write(
         &file,
         "garbage\nspace:personal:2\nworld\nspace:personal:2\n",
     );
-    let Some(mut h) = H::at_world(mtm, port, &name, profile.clone(), None, r) else {
-        return;
-    };
-    let listed = h.engine.erase_pending();
-    let done = h.until(20_000, |h| h.engine.erase_pending().is_empty());
-    r.check(
-        "the next launch reads the file (junk and `world` skipped), tries the key once, and the file goes",
-        wrote.is_ok()
-            && listed == [a.clone()]
-            && done
-            && h.engine.erase_counts() == (1, 1)
-            && !file.exists(),
-        format!("{listed:?} {:?}", h.engine.erase_counts()),
-    );
-    h.open_on(T1, "/p", false, a.clone());
-    let fresh = h.eval(T1, "document.cookie");
-    r.check(
-        "the launch erase removed the cookie",
-        fresh.as_deref() == Ok(""),
-        format!("{fresh:?}"),
-    );
-    drop(h);
-    scrub_world(mtm, &world, &[a], r);
+    r.check("the file has junk lines too", wrote.is_ok(), "");
+    // The next launch is a fresh process (WebKit there holds none of this process's stores).
+    let child = run_child(&["launch", &name, &profile.to_string_lossy()], r);
+    r.check("the next launch's checks passed", child, "");
+    scrub_world(&world, &[a]);
 }
 
 fn run(name: &str, mtm: MainThreadMarker, port: u16, r: &mut Report) {
@@ -4519,11 +4643,11 @@ fn run(name: &str, mtm: MainThreadMarker, port: u16, r: &mut Report) {
         "a_second_create_view_replaces_the_first" => {
             a_second_create_view_replaces_the_first(mtm, port, r)
         }
-        "erase_waits_for_the_views_then_removes_the_store" => {
-            erase_waits_for_the_views_then_removes_the_store(mtm, port, r)
+        "erase_empties_the_data_at_once_and_keeps_the_store_listed" => {
+            erase_empties_the_data_at_once_and_keeps_the_store_listed(mtm, port, r)
         }
-        "erase_after_destroy_removes_the_cookie_and_refuses_the_world" => {
-            erase_after_destroy_removes_the_cookie_and_refuses_the_world(mtm, port, r)
+        "erase_refuses_the_world_and_removes_an_unused_store_at_once" => {
+            erase_refuses_the_world_and_removes_an_unused_store_at_once(mtm, port, r)
         }
         "an_erase_is_cancelled_when_its_key_is_wanted_again" => {
             an_erase_is_cancelled_when_its_key_is_wanted_again(mtm, port, r)
@@ -9458,6 +9582,12 @@ fn pip_ignores_boxes_that_are_not_positive_and_finite(
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("--s2-child") {
+        let Some(mtm) = MainThreadMarker::new() else {
+            std::process::exit(1);
+        };
+        std::process::exit(s2_child(mtm, &args[1..]));
+    }
     let filter: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).collect();
     let chosen: Vec<&str> = TESTS
         .iter()
@@ -9525,7 +9655,9 @@ fn main() {
         total.passed += r.passed;
         total.failed += r.failed;
     }
-    let ok = failed_tests == 0;
+    // The stores the store tests made are removed by a fresh process (see `scrub_world`).
+    s2_sweep(&mut total);
+    let ok = failed_tests == 0 && total.failed == 0;
     println!(
         "\ntest result: {}. {} passed; {} failed; {} checks passed; {} checks failed\n",
         if ok { "ok" } else { "FAILED" },

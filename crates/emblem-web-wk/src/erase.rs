@@ -1,28 +1,35 @@
 //! Erasing a data store (P5): `Effect::EraseStore { key }`, the data of a deleted space that was
 //! signed out of everything, or of a deleted profile's stores.
 //!
-//! WebKit removes a persistent store by identifier (`removeDataStoreForIdentifier:completion
-//! Handler:`) and **refuses while a web view still uses it** (the engine sends `DestroyView` for
-//! every tab of the store first, but a view is released a moment later: a sleeping tab's lives on
-//! until its snapshot is taken, and WebKit's own teardown is asynchronous). So an erase is a chain
-//! of tries at **0, 3 and 15 seconds** after the effect (`wait_before`), each started by a one-shot
-//! `NSTimer` on the main run loop (the mechanism of `download`'s progress timer; no thread), and
-//! the outcome of each is one line in the log (`wk::report`: a log line, never an
-//! `ErrorCode::Internal`: a store that could not be erased yet is not a bug).
+//! **The data goes at once.** When the engine holds the store of the key it is emptied
+//! (`removeDataOfTypes:` all types, since the dawn of time: cookies, sign-ins, local storage,
+//! caches), and again 2 seconds later for what its closing views were still writing (the store is
+//! held until then). This works while the store is in use.
+//!
+//! **The store itself goes when WebKit lets it.** WebKit removes a persistent store by identifier
+//! (`removeDataStoreForIdentifier:completionHandler:`) and refuses ("Data store is in use") while
+//! any web view uses it, and, measured here and found by Search before: for the rest of the run
+//! once any view has used it, however closed its tabs are and even with the engine gone (WebKit's
+//! own process caches keep the store; 40 s later it still refused). A store no view of this run
+//! used is removed at once. So an erase is a chain of tries at **0, 3 and 15 seconds** after the
+//! effect (`wait_before`), each started by a one-shot `NSTimer` on the main run loop (the mechanism
+//! of `download`'s progress timer; no thread), and the outcome of the chain is one line in the log
+//! (`wk::report`: a log line, never an `ErrorCode::Internal`: a store that cannot be removed yet
+//! is not a bug).
 //!
 //! **The next launch tries once more.** The key is written to `pending-erase.txt` in the world's
 //! folder *before* the first try and taken out when WebKit says it is gone, so a quit or a crash
 //! in between, or three refusals, leave it there. [`Erasures::new`] reads the file and
-//! [`Erasures::retry_at_launch`] tries each key once: that is the last try, whatever its answer
-//! (the line is dropped and the outcome logged), so a store that WebKit cannot remove is not tried
-//! at every launch for ever. One line per key, its `StoreKey::text`; a line that is not a key
-//! (damaged, from a newer build, `world`) is skipped and gone at the next write. The file is
-//! read to at most 64 KiB.
+//! [`Erasures::retry_at_launch`] tries each key once, before any view is made (so nothing of the
+//! new run holds the store): that is the last try, whatever its answer (the line is dropped and the
+//! outcome logged), so a store that WebKit cannot remove is not tried at every launch for ever.
+//! One line per key, its `StoreKey::text`; a line that is not a key (damaged, from a newer build,
+//! `world`) is skipped and gone at the next write. The file is read to at most 64 KiB.
 //!
 //! **A key a view is made on again is not erased** (`Erasures::cancel`): the engine asked for a
 //! store of that key after the effect, so the key is wanted (space ids can be reused after a
-//! delete), and wiping a store that is in use would lose the new space's sign-ins. Its old data,
-//! if the erase never got to it, stays in the store.
+//! delete), and removing a store that is in use again would lose the new space's sign-ins. Its data
+//! was emptied already; only the removal of the identifier is given up.
 //!
 //! `StoreKey::World` is refused: the world's own store is never erased this way.
 
@@ -40,7 +47,9 @@ use block2::RcBlock;
 use emblem_engine::WebError;
 use emblem_primitives::{ProfileId, SpaceId, StoreKey, World};
 use objc2::MainThreadMarker;
+use objc2::rc::Retained;
 use objc2_foundation::{NSRunLoop, NSRunLoopCommonModes, NSTimer};
+use objc2_web_kit::WKWebsiteDataStore;
 
 use crate::{config, wk};
 
@@ -55,6 +64,9 @@ const MAX_FILE_BYTES: u64 = 64 * 1024;
 
 /// How many keys the file may hold (the rest are dropped).
 const MAX_KEYS: usize = 256;
+
+/// How long after the first emptying of a store it is emptied again.
+const EMPTY_AGAIN: Duration = Duration::from_secs(2);
 
 /// How long to wait after try `attempt - 1` before try `attempt` (0, 1, 2), so that the tries fall
 /// at 0, 3 and 15 seconds after the effect: 0 s, 3 s and 12 s. `None` after the last.
@@ -141,9 +153,20 @@ struct State {
     /// (the key was erased again, or wanted again) finds it changed and does nothing.
     active: HashMap<StoreKey, u64>,
     next_chain: u64,
-    /// How many tries WebKit was asked for, and how many keys it erased. For tests.
     tries: u64,
     erased: u64,
+    emptied: u64,
+}
+
+/// What the erases did so far. For tests and diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EraseCounts {
+    /// How many times WebKit was asked to remove a store by identifier.
+    pub tries: u64,
+    /// How many stores it removed (by identifier).
+    pub erased: u64,
+    /// How many times it was asked to empty a store held by the engine, and said it had.
+    pub emptied: u64,
 }
 
 /// The erases of one engine (see the module docs).
@@ -151,19 +174,28 @@ pub(crate) struct Erasures {
     mtm: MainThreadMarker,
     world: World,
     dir: PathBuf,
+    /// A data store that exists while any removal runs (`config::remove_store`): the world's.
+    anchor: Retained<WKWebsiteDataStore>,
     state: RefCell<State>,
     me: Weak<Erasures>,
 }
 
 impl Erasures {
     /// The erases of `world`, whose folder is `dir`: the keys the last run left in
-    /// `pending-erase.txt` are read (and tried by `retry_at_launch`).
-    pub(crate) fn new(mtm: MainThreadMarker, world: &World, dir: &Path) -> Rc<Erasures> {
+    /// `pending-erase.txt` are read (and tried by `retry_at_launch`). `anchor` is the world's data
+    /// store, made already (see `config::remove_store`).
+    pub(crate) fn new(
+        mtm: MainThreadMarker,
+        world: &World,
+        dir: &Path,
+        anchor: Retained<WKWebsiteDataStore>,
+    ) -> Rc<Erasures> {
         let pending = read_pending(dir);
         Rc::new_cyclic(|me| Erasures {
             mtm,
             world: world.clone(),
             dir: dir.to_path_buf(),
+            anchor,
             state: RefCell::new(State {
                 pending,
                 ..State::default()
@@ -187,6 +219,7 @@ impl Erasures {
             let me = self.me.clone();
             let named = key.clone();
             let asked = config::remove_store(
+                &self.anchor,
                 &id,
                 move |reason| {
                     if let Some(me) = me.upgrade() {
@@ -205,12 +238,29 @@ impl Erasures {
         }
     }
 
-    /// `Effect::EraseStore`: the key is written to the file, and the first try is made now; the
-    /// next ones follow at 3 and 15 seconds unless WebKit has erased it by then. `Err` for
-    /// `StoreKey::World` and on a WebKit that cannot remove a store.
-    pub(crate) fn start(&self, key: &StoreKey) -> Result<(), WebError> {
+    /// `Effect::EraseStore`: `store` (the engine's store of the key, if it had one) is emptied now
+    /// and again in 2 seconds; the key is written to the file, and the first try to remove the
+    /// store is made now; the next ones follow at 3 and 15 seconds unless WebKit has removed it by
+    /// then. `Err` for `StoreKey::World` and on a WebKit that cannot remove a store.
+    pub(crate) fn start(
+        &self,
+        key: &StoreKey,
+        store: Option<Retained<WKWebsiteDataStore>>,
+    ) -> Result<(), WebError> {
         if matches!(key, StoreKey::World) {
             return Err(WebError::new("the world's own data store is never erased"));
+        }
+        if let Some(store) = store {
+            self.empty(&store);
+            // Held until then: what the closing views were still writing goes too.
+            self.after(EMPTY_AGAIN, {
+                let me = self.me.clone();
+                move || {
+                    if let Some(me) = me.upgrade() {
+                        me.empty(&store);
+                    }
+                }
+            });
         }
         let chain = {
             let mut state = self
@@ -257,12 +307,36 @@ impl Erasures {
             .unwrap_or_default()
     }
 
-    /// How many times WebKit was asked to remove a store, and how many it did. For tests and
-    /// diagnostics.
-    pub(crate) fn counts(&self) -> (u64, u64) {
-        self.state
-            .try_borrow()
-            .map_or((0, 0), |s| (s.tries, s.erased))
+    /// What the erases did so far. For tests and diagnostics.
+    pub(crate) fn counts(&self) -> EraseCounts {
+        self.state.try_borrow().map_or(
+            EraseCounts {
+                tries: 0,
+                erased: 0,
+                emptied: 0,
+            },
+            |s| EraseCounts {
+                tries: s.tries,
+                erased: s.erased,
+                emptied: s.emptied,
+            },
+        )
+    }
+
+    /// Asks WebKit to empty `store`; the count of those it did goes up when it says so.
+    fn empty(&self, store: &WKWebsiteDataStore) {
+        let me = self.me.clone();
+        config::empty_store(
+            store,
+            move || {
+                if let Some(me) = me.upgrade()
+                    && let Ok(mut state) = me.state.try_borrow_mut()
+                {
+                    state.emptied = state.emptied.saturating_add(1);
+                }
+            },
+            self.mtm,
+        );
     }
 
     /// Does `chain` still run for `key`?
@@ -307,6 +381,7 @@ impl Erasures {
         let named = key.clone();
         self.count_try();
         config::remove_store(
+            &self.anchor,
             &id,
             move |reason| {
                 if let Some(me) = me.upgrade() {

@@ -102,6 +102,16 @@ impl Stores {
         self.world_store.clone()
     }
 
+    /// Lets go of the store of `key` (an erase: the engine must not be what keeps it) and hands it
+    /// back. `StoreKey::World` is never let go. The next `get` of the key asks WebKit again, which
+    /// answers the same object while anything still holds it.
+    pub(crate) fn release(&mut self, key: &StoreKey) -> Option<Retained<WKWebsiteDataStore>> {
+        if matches!(key, StoreKey::World) {
+            return None;
+        }
+        self.registry.remove(key)
+    }
+
     /// The store of `key` if one was made, without making it.
     pub(crate) fn peek(&self, key: &StoreKey) -> Option<&Retained<WKWebsiteDataStore>> {
         self.registry.get(key)

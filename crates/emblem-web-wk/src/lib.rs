@@ -34,7 +34,7 @@
 //! | `PictureInPicture`     | the request script of `pip` run once in the isolated world (`callAsyncJavaScript`, `onlyStart` as an argument): float the largest playing video of the main frame, or put the floating one back; the answer is one of five words, `WebEvent::PipResult`; a one-shot listener reports the video leaving picture in picture as `WebEvent::PipChanged`. Every normal view's preferences allow picture in picture (SPI `_setAllowsPictureInPictureMediaPlayback:` on `WKPreferences`, `spi`) |
 //! | (`pip_active`, not an effect) | `WebEngine::pip_active(tab)`: does the view's page float a video now? `-[WKWebView _allMediaPresentationsClosed]`, `_isInFullscreen`, `_isPictureInPictureActive` (`spi`), asked only when the engine's sleeper is about to run |
 //! | `FocusField`, `Timer`, `FetchIcon`, `OpenExternal`, `RevealInFinder`, `CopyText`, `UpdateFetchFeed`, `UpdateStage` | nothing: the app's, not the page's (`Ok(None)`) |
-//! | `EraseStore`            | the key is written to `pending-erase.txt`, and WebKit is asked to remove its data store (`removeDataStoreForIdentifier:`) at 0, 3 and 15 s (it refuses while a view uses it); the outcome is a log line; what is still listed at the next launch is tried once more (`erase`). `Err` for `StoreKey::World`, never erased this way |
+//! | `EraseStore`            | the engine's store of the key is emptied at once (`removeDataOfTypes:`) and 2 s later; the key is written to `pending-erase.txt`, and WebKit is asked to remove the store itself (`removeDataStoreForIdentifier:`) at 0, 3 and 15 s (it refuses while a view uses it, and for the rest of the run once one has); the outcome is a log line; what is still listed at the next launch is tried once more, before any view (`erase`). `Err` for `StoreKey::World`, never erased this way |
 //! | `SwitchProfile`, `DeleteProfile` | nothing: the app's (it owns the profile files), not the page's (`Ok(None)`) |
 //!
 //! No page dialog, sign-in or certificate question is shown here, and none blocks: each becomes
@@ -188,7 +188,7 @@ impl WkEngine {
             Rc::downgrade(&downloads),
             Rc::downgrade(&curtain),
         );
-        let erasures = Erasures::new(mtm, world, &profile_dir);
+        let erasures = Erasures::new(mtm, world, &profile_dir, stores.world());
         let engine = WkEngine {
             downloads,
             mtm,
@@ -478,9 +478,9 @@ impl WkEngine {
         self.erasures.pending()
     }
 
-    /// How many times WebKit was asked to remove a data store, and how many it removed. For tests
+    /// What the erases did so far: removals asked and done, stores emptied (`erase`). For tests
     /// and diagnostics.
-    pub fn erase_counts(&self) -> (u64, u64) {
+    pub fn erase_counts(&self) -> erase::EraseCounts {
         self.erasures.counts()
     }
 
@@ -1002,7 +1002,11 @@ impl WebEngine for WkEngine {
             | Effect::OpenExternal { .. }
             | Effect::RevealInFinder { .. }
             | Effect::CopyText { .. } => Ok(None),
-            Effect::EraseStore { key } => self.erasures.start(key).map(|()| None),
+            Effect::EraseStore { key } => {
+                // The engine must not be what keeps the store: its object is let go (and emptied).
+                let store = self.stores.release(key);
+                self.erasures.start(key, store).map(|()| None)
+            }
             // The app swaps the profile; the web engine has nothing to do (S3 implements).
             Effect::SwitchProfile { .. } | Effect::DeleteProfile { .. } => Ok(None),
         }

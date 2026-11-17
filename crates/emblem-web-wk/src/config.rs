@@ -25,7 +25,7 @@ use emblem_engine::WebError;
 use emblem_primitives::{StoreKey, World};
 use objc2::rc::Retained;
 use objc2::{ClassType, MainThreadMarker, sel};
-use objc2_foundation::{NSString, NSUUID};
+use objc2_foundation::{NSDate, NSString, NSUUID};
 use objc2_web_kit::{WKWebViewConfiguration, WKWebsiteDataStore};
 
 use crate::wk;
@@ -147,7 +147,14 @@ pub(crate) fn key_store(
 /// and calls `done` with `None` once it has, or with WebKit's reason when it refused (it does while
 /// a web view still uses the store). `Err` when this WebKit cannot (before macOS 14), and `done` is
 /// not called then.
+///
+/// `anchor` is a data store object that exists (the engine's own, the world's): WebKit crashes on
+/// its IO queue, after the removal, when it is asked to remove a store in a process that has not
+/// made one yet (a fresh launch; found in the live suite: `SIGSEGV` in `os_unfair_lock_lock` on
+/// `com.apple.WebKit.WebsiteDataStoreIO`). With one made, as here, it does not. Taking it as an
+/// argument keeps a call from being added without one.
 pub(crate) fn remove_store(
+    _anchor: &WKWebsiteDataStore,
     bytes: &[u8; 16],
     done: impl Fn(Option<String>) + 'static,
     mtm: MainThreadMarker,
@@ -171,6 +178,25 @@ pub(crate) fn remove_store(
         WKWebsiteDataStore::removeDataStoreForIdentifier_completionHandler(&id, &handler, mtm)
     };
     Ok(())
+}
+
+/// Empties `store` now: every kind of website data (cookies, sign-ins, local storage, caches, ...)
+/// of every age. `done` is called once WebKit has. This works while the store is in use, which is
+/// what `remove_store` cannot do.
+pub(crate) fn empty_store(
+    store: &WKWebsiteDataStore,
+    done: impl Fn() + 'static,
+    mtm: MainThreadMarker,
+) {
+    // SAFETY: a class method that makes a set, on the main thread (`mtm`).
+    let types = unsafe { WKWebsiteDataStore::allWebsiteDataTypes(mtm) };
+    let since = NSDate::distantPast();
+    let handler = block2::RcBlock::new(move || {
+        wk::guard(|| done());
+    });
+    // SAFETY: `store`, the set, the date and the handler are live; WebKit copies the handler and
+    // calls it once, on the main thread.
+    unsafe { store.removeDataOfTypes_modifiedSince_completionHandler(&types, &since, &handler) };
 }
 
 /// A fresh, empty, in-memory data store for one private tab.
