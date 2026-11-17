@@ -7,16 +7,22 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use emblem_blueprint::Settings;
 use emblem_domain::reader::Budget;
 use emblem_domain::shield::Rule;
-use emblem_domain::{BookmarkTree, DownloadEntry, ExternalUrl, History, IconKey, Png, SessionDoc};
-use emblem_engine::{
-    Capabilities, Effect, EngineError, Host, Outcome, Stopwatch, WebEngine, WebError,
+use emblem_domain::{
+    BookmarkTree, DownloadEntry, Event, ExternalUrl, History, IconKey, Png, ProfileParts, Profiles,
+    SessionDoc, Spaces, home_spaces,
 };
-use emblem_primitives::{Clock, DownloadId, Millis, ReplyId, SiteUrl, SurfaceId, TabId, World};
+use emblem_engine::{
+    Call, Capabilities, Effect, Engine, EngineError, Host, Outcome, Stopwatch, WebEngine, WebError,
+};
+use emblem_primitives::{
+    Clock, DownloadId, Millis, ProfileId, ReplyId, SiteUrl, StoreKey, SurfaceId, TabId, World,
+};
 use emblem_store::{
     BookmarksLoad, BookmarksOutcome, CurtainLoad, Persisted, Record, Store, StoreError, Writer,
     WriterHandle,
@@ -102,6 +108,14 @@ pub enum RecordKind {
     /// a failed read of the table means the rows on disk were not seen, and a row written from the
     /// empty list the run started with would replace a host's real one (I2).
     Curtain,
+    /// The profile's spaces (`Record::Spaces`, a whole document in the profile's own file): a failed
+    /// read means the list on disk was not seen, and a default list written from it would replace
+    /// the person's spaces.
+    Spaces,
+    /// The list of profiles (`Record::Profiles`, a whole document in the world's file): a failed read
+    /// would let the one-profile default replace the real list and leave the other profiles' files
+    /// with no way in.
+    Profiles,
 }
 
 impl RecordKind {
@@ -118,9 +132,8 @@ impl RecordKind {
             | Record::HistoryCleared { .. }
             | Record::Icon { .. }
             | Record::Download { .. } => None,
-            // S1 (spaces) and S3 (profiles) decide whether a failed read of these makes them
-            // read-only; until a load exists there is nothing to protect.
-            Record::Spaces(_) | Record::Profiles(_) => None,
+            Record::Spaces(_) => Some(RecordKind::Spaces),
+            Record::Profiles(_) => Some(RecordKind::Profiles),
         }
     }
 
@@ -130,13 +143,70 @@ impl RecordKind {
             RecordKind::Settings => "settings",
             RecordKind::Bookmarks => "bookmarks",
             RecordKind::Curtain => "curtain",
+            RecordKind::Spaces => "spaces",
+            RecordKind::Profiles => "profiles",
         }
+    }
+
+    /// Is the kind kept in the world's file (so a failed read of the world's file makes it
+    /// read-only), and not in a profile's own? The settings and the list of profiles are; every other
+    /// kind is the current profile's.
+    fn is_world(self) -> bool {
+        matches!(self, RecordKind::Settings | RecordKind::Profiles)
     }
 }
 
-/// The app side of the engine: records go to the profile writer, replies wait for whoever asked
+/// Which file a record goes to (P5): the world's (`Settings` and `Profiles`: global, the same
+/// whichever profile is open) or the current profile's (everything else, `Spaces` and `Session`
+/// included). Personal's file is the world's, so for Personal both are one file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dest {
+    World,
+    Profile,
+}
+
+/// The file `record` is written to. A `match` with no wildcard: a kind of record added to the store
+/// is a compile error here until someone decides whose file it belongs in.
+pub fn dest_of(record: &Record) -> Dest {
+    match record {
+        Record::Settings(_) | Record::Profiles(_) => Dest::World,
+        Record::Session(_)
+        | Record::Visit { .. }
+        | Record::Icon { .. }
+        | Record::Download { .. }
+        | Record::Bookmarks(_)
+        | Record::CurtainHost { .. }
+        | Record::VisitRemoved { .. }
+        | Record::HistoryCleared { .. }
+        | Record::Spaces(_) => Dest::Profile,
+    }
+}
+
+/// The profile whose file is open besides the world's: any profile but Personal (Personal's file is
+/// the world's, so it has no writer of its own). Only one is open at a time.
+struct OpenProfile {
+    id: ProfileId,
+    writer: WriterHandle,
+}
+
+/// What `AppHost::delete_profile` did: the WebKit stores to erase (`Effect::EraseStore`), and how
+/// removing the files went.
+#[derive(Debug)]
+pub struct DeleteOutcome {
+    pub stores: Vec<StoreKey>,
+    pub result: Result<(), StoreError>,
+}
+
+/// The app side of the engine: records go to the writers, replies wait for whoever asked
 /// (`replies::Replies`: the window takes its own out by id, `take_reply`; the script socket's router
 /// claims the ids of the requests it parks and has them delivered straight to it, `claim_outcome`).
+///
+/// **Two files (P5).** The world's file takes the settings and the list of profiles (`Dest::World`)
+/// and, while Personal is the current profile, everything else too: Personal's file *is* the world's,
+/// one file, one lock, one writer. While another profile is current, its own file, opened on first
+/// use and held until the person leaves it (one at a time), takes everything else (`Dest::Profile`).
+/// A record for a profile that has no open file is dropped, never sent to the world's file (that
+/// would write one profile's history into another's). `enter_profile` changes which one is current.
 ///
 /// A kind in `read_only` (its load at launch failed with a store error, so what is on disk was
 /// not read and may well be good) is never written this run: each such record is dropped, and
@@ -145,7 +215,18 @@ impl RecordKind {
 /// per run). Without this, the blank tab the app opens in place of an
 /// unreadable session would overwrite the stored session within a second (I2).
 pub struct AppHost {
-    writer: Option<WriterHandle>,
+    /// The world's file's writer.
+    world: Option<WriterHandle>,
+    /// The open file of the current profile when it is not Personal.
+    other: Option<OpenProfile>,
+    /// The current profile: where `Dest::Profile` records go.
+    current: ProfileId,
+    /// No profile's file is open to write to (the last resort of a switch that could not even go
+    /// back): `Dest::Profile` records are dropped, never sent to the world's file.
+    detached: bool,
+    /// The world's folder, where `Profiles/<id>` is. `None` for a host that has no profiles (a
+    /// test of something else): `enter_profile` then fails.
+    world_dir: Option<PathBuf>,
     read_only: BTreeSet<RecordKind>,
     /// The read-only kinds whose first dropped record was logged.
     told: BTreeSet<RecordKind>,
@@ -162,13 +243,19 @@ pub struct AppHost {
 }
 
 impl AppHost {
+    /// A host over the world's writer, with Personal current. (`with_world_dir` and
+    /// `with_open_profile` say more.)
     pub fn new(
         writer: WriterHandle,
         pid_file: Option<PathBuf>,
         read_only: BTreeSet<RecordKind>,
     ) -> AppHost {
         AppHost {
-            writer: Some(writer),
+            world: Some(writer),
+            other: None,
+            current: ProfileId::personal(),
+            detached: false,
+            world_dir: None,
             read_only,
             told: BTreeSet::new(),
             withheld: Vec::new(),
@@ -177,6 +264,27 @@ impl AppHost {
             replies: Replies::default(),
             pid_file,
         }
+    }
+
+    /// Says where the world's folder is, so that `enter_profile` can open another profile's file in
+    /// `<dir>/Profiles/<id>`.
+    pub fn with_world_dir(mut self, dir: PathBuf) -> AppHost {
+        self.world_dir = Some(dir);
+        self
+    }
+
+    /// The host starts with profile `id` (not Personal) current, its file open under `writer`.
+    pub fn with_open_profile(mut self, id: ProfileId, writer: WriterHandle) -> AppHost {
+        if !id.is_personal() {
+            self.current = id.clone();
+            self.other = Some(OpenProfile { id, writer });
+        }
+        self
+    }
+
+    /// The profile whose file takes the records that are not the world's.
+    pub fn current_profile(&self) -> &ProfileId {
+        &self.current
     }
 
     /// From now on the answers of the ids the script router claims (`claim_outcome`) go to `sink`.
@@ -219,17 +327,157 @@ impl AppHost {
         self.replies.take(id)
     }
 
-    /// Removes the pid file, then writes what is pending and stops the writer, which frees the
-    /// profile's lock. The pid file goes first: once the lock is free another Emblem may take
-    /// the world and write its own, which ours must not remove. Records that come after are
-    /// dropped. Safe to call twice.
+    /// The writer of the current profile's file: the world's for Personal, the open profile's for
+    /// any other, and none (records are dropped) for a profile with no open file.
+    fn profile_writer(&self) -> Option<&WriterHandle> {
+        if self.detached {
+            None
+        } else if self.current.is_personal() {
+            self.world.as_ref()
+        } else {
+            self.other
+                .as_ref()
+                .filter(|open| open.id == self.current)
+                .map(|open| &open.writer)
+        }
+    }
+
+    /// Lets go of the open non-Personal profile: its pending records are written, its writer stops
+    /// and its file's lock is freed (so another Emblem, or this one later, can open it).
+    fn close_other(&mut self) {
+        if let Some(open) = self.other.take()
+            && let Err(e) = open.writer.shutdown()
+        {
+            log(&format!("the writer of profile {} failed: {e}", open.id));
+        }
+    }
+
+    /// Makes `target` the current profile: from now on the records that are not the world's go to its
+    /// file. The file of a profile other than Personal is opened here, for the first time or again
+    /// (`Store::open_profile`: the same lock, format stamp and refusal of a newer file as any open),
+    /// and what it holds is read (`load_profile_part`); Personal's is the world's file, which stays
+    /// open for the whole run, so it is read through its writer, after what the writer holds is
+    /// written. The profile that is left has its pending records written first and, unless it is
+    /// Personal, its file closed: only one other file is open at a time.
+    ///
+    /// On `Err` nothing changed: the host still writes to the profile it did. The file that could
+    /// not be opened is untouched (a newer Emblem's is refused before any write).
+    pub fn enter_profile(
+        &mut self,
+        target: &ProfileId,
+        clock: &Arc<dyn Clock + Send + Sync>,
+    ) -> Result<ProfilePart, StoreError> {
+        let world_dir = self
+            .world_dir
+            .clone()
+            .ok_or_else(|| StoreError::Io("no world folder to find the profile in".to_owned()))?;
+        let part = if target.is_personal() {
+            let world = self
+                .world
+                .as_ref()
+                .ok_or_else(|| StoreError::Io("the world's writer is gone".to_owned()))?;
+            let clock = Arc::clone(clock);
+            let part = world.with_store(move |store| load_profile_part(store, clock.as_ref()))?;
+            self.close_other();
+            part
+        } else {
+            // Coming back to the profile that is open: its file is closed (and so written) first, or
+            // the open below would be refused as a second open.
+            if self.other.as_ref().is_some_and(|open| open.id == *target) {
+                self.close_other();
+            }
+            let store = Store::open_profile(&world_dir, target)?;
+            let part = load_profile_part(&store, clock.as_ref());
+            let writer = spawn_writer(store);
+            self.close_other();
+            self.other = Some(OpenProfile {
+                id: target.clone(),
+                writer,
+            });
+            part
+        };
+        self.current = target.clone();
+        self.detached = false;
+        // The world's kinds are what this host read at launch; the profile's are the ones its
+        // file just gave (a failed read there is read-only for as long as this profile is current).
+        self.read_only.retain(|kind| kind.is_world());
+        self.read_only.extend(part.read_only.iter().copied());
+        // A kind told about before is told again if it is dropped again in another profile.
+        self.told.retain(|kind| kind.is_world());
+        Ok(part)
+    }
+
+    /// Nothing but this host's own pending records can be written to any profile's file until
+    /// `enter_profile` succeeds: the last resort when a switch could not even go back to where it
+    /// was. The open profile's file is closed; Personal's (the world's) stays for the settings and
+    /// the list of profiles.
+    pub(crate) fn detach(&mut self) {
+        self.close_other();
+        self.current = ProfileId::personal();
+        self.detached = true;
+    }
+
+    /// Takes away a profile that is not current: reads its signed-out spaces from its file, removes
+    /// the file and its folder (`emblem_store::remove_profile`: single-file removes, never recursive,
+    /// never Personal), and says which WebKit stores to erase: the profile's own, and each of its
+    /// spaces that was signed out (`Space::shares_sign_ins` false). The caller sends the
+    /// `Effect::EraseStore`s. A profile whose file cannot be read still has its folder removed and its
+    /// own store erased; its signed-out spaces' stores cannot be named then, and the log says so.
+    ///
+    /// Refuses (`result` is `Err`, nothing removed, no store to erase) the current profile and
+    /// Personal. A file that could not be removed (it is open somewhere) has its stores kept too.
+    pub fn delete_profile(&mut self, id: &ProfileId, clock: &dyn Clock) -> DeleteOutcome {
+        let refused = |why: &str| DeleteOutcome {
+            stores: Vec::new(),
+            result: Err(StoreError::Io(why.to_owned())),
+        };
+        let Some(world_dir) = self.world_dir.clone() else {
+            return refused("no world folder to find the profile in");
+        };
+        if id.is_personal() || *id == self.current {
+            return refused("the current profile and Personal are not deleted");
+        }
+        let mut stores = vec![StoreKey::Profile(id.clone())];
+        let file = emblem_store::profile_folder(&world_dir, id).join("emblem.redb");
+        if file.exists() {
+            let spaces = Store::open_profile(&world_dir, id)
+                .and_then(|store| store.load_spaces_stored(clock));
+            match spaces {
+                Ok(Some(spaces)) => stores.extend(
+                    spaces
+                        .list()
+                        .iter()
+                        .filter(|space| !space.shares_sign_ins)
+                        .map(|space| StoreKey::Space(id.clone(), space.id)),
+                ),
+                Ok(None) => {}
+                Err(e) => log(&format!(
+                    "profile {id}: its spaces could not be read ({e}); the stores of its \
+                     signed-out spaces are not erased"
+                )),
+            }
+        }
+        let result = emblem_store::remove_profile(&world_dir, id);
+        // A file that is still there (open elsewhere) is a profile that was not deleted: its
+        // sign-ins stay, and so do the stores that hold them.
+        if file.exists() {
+            stores.clear();
+        }
+        DeleteOutcome { stores, result }
+    }
+
+    /// Removes the pid file, then writes what is pending and stops the writers (the open profile's
+    /// first), which frees the files' locks. The pid file goes first: once the lock is free another
+    /// Emblem may take the world and write its own, which ours must not remove. Records that come
+    /// after are dropped. Safe to call twice.
     pub fn shutdown(&mut self) {
         if let Some(file) = self.pid_file.take()
             && let Err(e) = std::fs::remove_file(&file)
         {
             log(&format!("{}: {e}", file.display()));
         }
-        if let Some(writer) = self.writer.take()
+        self.close_other();
+        if let Some(writer) = self.world.take()
             && let Err(e) = writer.shutdown()
         {
             log(&format!("the profile writer failed: {e}"));
@@ -255,7 +503,11 @@ impl Host for AppHost {
             }
             return;
         }
-        if let Some(writer) = &self.writer {
+        let writer = match dest_of(p.get()) {
+            Dest::World => self.world.as_ref(),
+            Dest::Profile => self.profile_writer(),
+        };
+        if let Some(writer) = writer {
             writer.submit(p);
         }
     }
@@ -313,11 +565,23 @@ pub struct Owed {
     pub copies: Vec<emblem_engine::ClipText>,
     /// `Effect::UpdateFetchFeed` and `Effect::UpdateStage`: for the network bridge.
     pub updates: Vec<UpdateRequest>,
+    /// `Effect::SwitchProfile` and `Effect::DeleteProfile`, in the order the engine sent them: the
+    /// app owns the stores and the profile folders (`apply_profile_ops`).
+    pub profile_ops: Vec<ProfileOp>,
+}
+
+/// What the engine asked of the app about profiles (P5): enter a profile (`Effect::SwitchProfile`),
+/// or take one away (`Effect::DeleteProfile`). Deleting the current profile arrives as a switch to
+/// Personal and then the delete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProfileOp {
+    Switch(ProfileId),
+    Delete(ProfileId),
 }
 
 /// The `WebEngine` the engine runs: `Effect::Timer`, `Effect::FocusField`, `Effect::FetchIcon`,
-/// `Effect::OpenExternal`, `Effect::RevealInFinder`, `Effect::CopyText`, `Effect::UpdateFetchFeed` and
-/// `Effect::UpdateStage` are the app's (they are kept for `app` to act on once `execute` returns), every other effect
+/// `Effect::OpenExternal`, `Effect::RevealInFinder`, `Effect::CopyText`, `Effect::UpdateFetchFeed`,
+/// `Effect::UpdateStage`, `Effect::SwitchProfile` and `Effect::DeleteProfile` are the app's (they are kept for `app` to act on once `execute` returns), every other effect
 /// goes to the page side, `P` (WebKit in the app).
 pub struct AppWeb<P> {
     pub page: P,
@@ -401,9 +665,20 @@ impl<P: WebEngine> WebEngine for AppWeb<P> {
                 });
                 Ok(None)
             }
-            // The app owns the stores and the profile folders; the page side has nothing to do
-            // (S3 implements them here).
-            Effect::SwitchProfile { .. } | Effect::DeleteProfile { .. } => Ok(None),
+            // The app owns the stores and the profile folders; the page side has nothing to do.
+            // The browser acts on them once `execute` returns (`apply_profile_ops`), in order.
+            Effect::SwitchProfile { profile } => {
+                self.owed
+                    .profile_ops
+                    .push(ProfileOp::Switch(profile.clone()));
+                Ok(None)
+            }
+            Effect::DeleteProfile { profile } => {
+                self.owed
+                    .profile_ops
+                    .push(ProfileOp::Delete(profile.clone()));
+                Ok(None)
+            }
             other => self.page.apply(other),
         }
     }
@@ -414,31 +689,28 @@ pub type Web = AppWeb<WkEngine>;
 
 // ---- the profile, before the window ----------------------------------------------------------
 
-/// The profile as it was on disk at launch.
+/// The profile as it was on disk at launch: the world's file, the current profile's file when it is
+/// not Personal, and what they held.
 pub struct Profile {
+    /// The world's folder (`profile_dir`): the world's file, the pid file, the script socket and the
+    /// `Profiles/<id>` folders are in it.
     pub dir: PathBuf,
     /// Our pid file, when it could be written.
     pub pid_file: Option<PathBuf>,
+    /// The world's file.
     pub store: Store,
+    /// The file of the current profile when it is not Personal (Personal's is `store`).
+    pub other: Option<(ProfileId, Store)>,
     pub settings: Settings,
-    pub session: Option<SessionDoc>,
-    pub history: History,
-    /// The site icons (`Store::load_icons`).
-    pub icons: BTreeMap<IconKey, Png>,
-    /// The sites of `icons`, the least recently used first (the order the store ranked them in): the
-    /// state starts its icon recency from it (`icons::IconRecency::seeded`).
-    pub icon_order: Vec<IconKey>,
-    /// The downloads list (`Store::load_downloads`).
-    pub downloads: BTreeMap<DownloadId, DownloadEntry>,
-    /// The bookmarks (`Store::load_bookmarks_report`).
-    pub bookmarks: BookmarkTree,
-    /// What reading the bookmarks took: clean, mended (a copy of the original kept), or set aside.
-    pub bookmarks_outcome: BookmarksOutcome,
-    /// What the person hid on sites (`Store::load_curtain`), and how many rows were mended or set
-    /// aside.
-    pub curtain: CurtainLoad,
-    /// The kinds whose load failed (a store error, not a record set aside): `AppHost` writes
-    /// none of them this run.
+    /// The list of profiles, with the profile that was opened as current.
+    pub profiles: Profiles,
+    /// What the open profile's file held (the world's file for Personal).
+    pub part: ProfilePart,
+    /// A profile that was to be opened and could not be (the reason is the text): the run is in
+    /// Personal, and the person is told.
+    pub fell_back: Option<(ProfileId, String)>,
+    /// The kinds whose load failed (a store error, not a record set aside): `AppHost` writes none of
+    /// them this run. The world's kinds and the open profile's together.
     pub read_only: BTreeSet<RecordKind>,
 }
 
@@ -459,6 +731,16 @@ pub trait ProfileReads {
     ) -> Result<BTreeMap<DownloadId, DownloadEntry>, StoreError>;
     fn load_bookmarks(&self, clock: &dyn Clock) -> Result<BookmarksLoad, StoreError>;
     fn load_curtain(&self, clock: &dyn Clock) -> Result<CurtainLoad, StoreError>;
+    /// The profile's spaces, or `None` when its file has no usable spaces row (`Store::load_spaces_stored`).
+    /// The default is none, for a reader that does not know spaces.
+    fn load_spaces(&self, _clock: &dyn Clock) -> Result<Option<Spaces>, StoreError> {
+        Ok(None)
+    }
+    /// The list of profiles (the world's file), `Profiles::default()` when there is none. The default
+    /// is that, for a reader that does not know profiles.
+    fn load_profiles(&self, _clock: &dyn Clock) -> Result<Profiles, StoreError> {
+        Ok(Profiles::default())
+    }
 }
 
 impl ProfileReads for Store {
@@ -490,41 +772,153 @@ impl ProfileReads for Store {
     fn load_curtain(&self, clock: &dyn Clock) -> Result<CurtainLoad, StoreError> {
         Store::load_curtain(self, clock)
     }
+    fn load_spaces(&self, clock: &dyn Clock) -> Result<Option<Spaces>, StoreError> {
+        Store::load_spaces_stored(self, clock)
+    }
+    fn load_profiles(&self, clock: &dyn Clock) -> Result<Profiles, StoreError> {
+        Store::load_profiles(self, clock)
+    }
+}
+
+/// What a profile's own file holds, read (`load_profile_part`).
+#[derive(Debug)]
+pub struct ProfilePart {
+    pub session: Option<SessionDoc>,
+    pub history: History,
+    /// The site icons (`Store::load_icons`).
+    pub icons: BTreeMap<IconKey, Png>,
+    /// The sites of `icons`, the least recently used first (the order the store ranked them in): the
+    /// state starts its icon recency from it (`icons::IconRecency::seeded`).
+    pub icon_order: Vec<IconKey>,
+    /// The downloads list (`Store::load_downloads`).
+    pub downloads: BTreeMap<DownloadId, DownloadEntry>,
+    /// The bookmarks (`Store::load_bookmarks_report`).
+    pub bookmarks: BookmarkTree,
+    /// What reading the bookmarks took: clean, mended (a copy of the original kept), or set aside.
+    pub bookmarks_outcome: BookmarksOutcome,
+    /// What the person hid on sites (`Store::load_curtain`), and how many rows were mended or set
+    /// aside.
+    pub curtain: CurtainLoad,
+    /// The profile's spaces, or `None` when its file has none yet (a new profile, or one written before
+    /// spaces): the state then starts with `home_spaces`.
+    pub spaces: Option<Spaces>,
+    /// The kinds of this profile's file whose load failed.
+    pub read_only: BTreeSet<RecordKind>,
+}
+
+impl ProfilePart {
+    /// A profile with nothing in it, for when no file could be read at all.
+    pub fn empty() -> ProfilePart {
+        ProfilePart {
+            session: None,
+            history: History::default(),
+            icons: BTreeMap::new(),
+            icon_order: Vec::new(),
+            downloads: BTreeMap::new(),
+            bookmarks: BookmarkTree::new(),
+            bookmarks_outcome: BookmarksOutcome::Clean,
+            curtain: CurtainLoad::default(),
+            spaces: None,
+            read_only: BTreeSet::new(),
+        }
+    }
+
+    /// The domain's view of it, for `BrowserState::enter_profile`, and the session to restore. The
+    /// spaces are the stored ones, or one home space named after `profile`.
+    pub fn into_parts(
+        self,
+        profile: &emblem_domain::Profile,
+    ) -> (ProfileParts, Option<SessionDoc>) {
+        let ProfilePart {
+            session,
+            history,
+            icons,
+            icon_order,
+            downloads,
+            bookmarks,
+            bookmarks_outcome: _,
+            curtain,
+            spaces,
+            read_only: _,
+        } = self;
+        let parts = ProfileParts {
+            spaces: spaces.unwrap_or_else(|| home_spaces(profile)),
+            history,
+            icons,
+            icon_order,
+            downloads,
+            bookmarks,
+            curtain: curtain.curtain,
+        };
+        (parts, session)
+    }
+}
+
+/// What the world's file holds: the settings (global), the list of profiles, and which of them could
+/// not be read.
+#[derive(Debug)]
+pub struct WorldPart {
+    pub settings: Settings,
+    pub profiles: Profiles,
+    pub read_only: BTreeSet<RecordKind>,
 }
 
 /// The settings, session, history, icons, downloads and bookmarks of a profile, and which of them
-/// must not be written.
+/// must not be written: the world's part and the profile's together, for Personal (whose file is the
+/// world's). The launch reads the two parts one at a time (`open_profile_in`: the profile's file is
+/// not always the world's); this is how the tests read a world as one.
+#[cfg(test)]
 #[derive(Debug)]
 pub struct Loaded {
     pub settings: Settings,
+    pub profiles: Profiles,
     pub session: Option<SessionDoc>,
     pub history: History,
     pub icons: BTreeMap<IconKey, Png>,
-    /// The sites of `icons`, the least recently used first (`Profile::icon_order`).
+    /// The sites of `icons`, the least recently used first (`ProfilePart::icon_order`).
     pub icon_order: Vec<IconKey>,
     pub downloads: BTreeMap<DownloadId, DownloadEntry>,
     pub bookmarks: BookmarkTree,
     pub bookmarks_outcome: BookmarksOutcome,
     pub curtain: CurtainLoad,
+    pub spaces: Option<Spaces>,
     pub read_only: BTreeSet<RecordKind>,
 }
 
-/// Loads the parts. A part that cannot be read is logged and starts empty (or at its defaults). A
-/// record the store could read but not parse was set aside by the store and comes back `Ok`
-/// (empty), so its kind stays writable; a store *error* (`Err`) means what is on disk was not read
-/// at all, so the session, the settings or the bookmarks become read-only for the run (I2): the
-/// empty tree the app starts with must never overwrite the person's bookmarks.
-/// History, icons and downloads are written per row, never as a whole document, so they stay
-/// writable. The Curtain's rows are written per row too, but a store *error* reading the table means
-/// the hidden items on disk were not seen: it is read-only as well (a new rule for a host would
-/// replace that host's real row with a list that is missing what was there).
-pub fn load_parts(store: &impl ProfileReads, clock: &dyn Clock) -> Loaded {
+/// Loads the world's part: the settings and the list of profiles. A part that cannot be read is
+/// logged and starts at its default; a store *error* (`Err`, not a record the store set aside) makes
+/// the kind read-only for the run (I2): the default settings must never overwrite the person's, nor
+/// the one-profile list the real one (the other profiles' files would have no way in).
+pub fn load_world_part(store: &impl ProfileReads, clock: &dyn Clock) -> WorldPart {
     let mut read_only = BTreeSet::new();
     let settings = store.load_settings(clock).unwrap_or_else(|e| {
         log(&format!("settings: {e}; using the defaults"));
         read_only.insert(RecordKind::Settings);
         Settings::default()
     });
+    let profiles = store.load_profiles(clock).unwrap_or_else(|e| {
+        log(&format!("profiles: {e}; using Personal alone"));
+        read_only.insert(RecordKind::Profiles);
+        Profiles::default()
+    });
+    WorldPart {
+        settings,
+        profiles,
+        read_only,
+    }
+}
+
+/// Loads a profile's own part. A part that cannot be read is logged and starts empty (or at its
+/// defaults). A record the store could read but not parse was set aside by the store and comes back
+/// `Ok` (empty), so its kind stays writable; a store *error* (`Err`) means what is on disk was not
+/// read at all, so the session, the bookmarks, the spaces or the Curtain become read-only for the
+/// run (I2): the empty tree the app starts with must never overwrite the person's bookmarks.
+/// History, icons and downloads are written per row, never as a whole document, so they stay
+/// writable. The Curtain's rows are written per row too, but a store *error* reading the table means
+/// the hidden items on disk were not seen: it is read-only as well (a new rule for a host would
+/// replace that host's real row with a list that is missing what was there).
+pub fn load_profile_part(store: &impl ProfileReads, clock: &dyn Clock) -> ProfilePart {
+    let mut read_only = BTreeSet::new();
     let session = store.load_session(clock).unwrap_or_else(|e| {
         log(&format!("session: {e}; starting with one blank tab"));
         read_only.insert(RecordKind::Session);
@@ -561,8 +955,12 @@ pub fn load_parts(store: &impl ProfileReads, clock: &dyn Clock) -> Loaded {
         read_only.insert(RecordKind::Curtain);
         CurtainLoad::default()
     });
-    Loaded {
-        settings,
+    let spaces = store.load_spaces(clock).unwrap_or_else(|e| {
+        log(&format!("spaces: {e}; starting with the default"));
+        read_only.insert(RecordKind::Spaces);
+        None
+    });
+    ProfilePart {
         session,
         history,
         icons,
@@ -571,6 +969,45 @@ pub fn load_parts(store: &impl ProfileReads, clock: &dyn Clock) -> Loaded {
         bookmarks,
         bookmarks_outcome,
         curtain,
+        spaces,
+        read_only,
+    }
+}
+
+/// Loads the world's part and the profile's part from one file, as for Personal (whose file is the
+/// world's): see `load_world_part` and `load_profile_part`.
+#[cfg(test)]
+pub fn load_parts(store: &impl ProfileReads, clock: &dyn Clock) -> Loaded {
+    let WorldPart {
+        settings,
+        profiles,
+        mut read_only,
+    } = load_world_part(store, clock);
+    let ProfilePart {
+        session,
+        history,
+        icons,
+        icon_order,
+        downloads,
+        bookmarks,
+        bookmarks_outcome,
+        curtain,
+        spaces,
+        read_only: profile_read_only,
+    } = load_profile_part(store, clock);
+    read_only.extend(profile_read_only);
+    Loaded {
+        settings,
+        profiles,
+        session,
+        history,
+        icons,
+        icon_order,
+        downloads,
+        bookmarks,
+        bookmarks_outcome,
+        curtain,
+        spaces,
         read_only,
     }
 }
@@ -592,11 +1029,36 @@ pub fn home() -> Result<PathBuf, OpenError> {
         .ok_or_else(|| OpenError::Failed("HOME is not set".to_owned()))
 }
 
-/// Opens the world's profile under `home` and loads it (`load_parts`: a part that cannot be read
-/// is logged and starts empty, and a session or settings the store failed to read is never
-/// overwritten this run).
+/// Which profile this launch opens (P5): the one the list says is current, but only while the
+/// `spaces` flag is on. With the flag off the browser is as it was before profiles existed, so it
+/// opens Personal, the world's own file, whatever the list says (it keeps saying it, and turning the
+/// flag on again brings that profile back).
+pub fn profile_to_open(settings: &Settings, profiles: &Profiles) -> ProfileId {
+    if settings.flags.spaces {
+        profiles.current().clone()
+    } else {
+        ProfileId::personal()
+    }
+}
+
+/// `profiles` with `current` as the current profile (the list is the same).
+fn entered(profiles: &Profiles, current: &ProfileId) -> Profiles {
+    Profiles::from_parts(profiles.list().to_vec(), current.clone())
+}
+
+/// Opens the world's profile under `home` and loads it (`open_profile_in`).
 pub fn open_profile(home: &Path, world: &World, clock: &dyn Clock) -> Result<Profile, OpenError> {
-    let dir = emblem_store::profile_dir(home, world);
+    open_profile_in(emblem_store::profile_dir(home, world), clock)
+}
+
+/// Opens the world whose folder is `dir`: its file, then the list of profiles, then the file of the
+/// profile that is current when it is not Personal (only that one, and only now: another profile's
+/// file is opened when the person enters it). A part that cannot be read is logged and starts empty
+/// (or at its defaults), and a session or settings the store failed to read is never overwritten this
+/// run (`load_world_part`, `load_profile_part`). A profile that cannot be opened (its file is locked
+/// or from a newer Emblem, or damaged) leaves the run in Personal and is named in `fell_back`; its
+/// file is not touched, so the next launch tries it again.
+pub fn open_profile_in(dir: PathBuf, clock: &dyn Clock) -> Result<Profile, OpenError> {
     std::fs::create_dir_all(&dir)
         .map_err(|e| OpenError::Failed(format!("{}: {e}", dir.display())))?;
     let store = match Store::open(&dir) {
@@ -607,33 +1069,232 @@ pub fn open_profile(home: &Path, world: &World, clock: &dyn Clock) -> Result<Pro
     let pid_file = write_pid_file(&dir, std::process::id())
         .map_err(|e| log(&format!("{PID_FILE}: {e}")))
         .ok();
-    let Loaded {
+    let WorldPart {
         settings,
-        session,
-        history,
-        icons,
-        icon_order,
-        downloads,
-        bookmarks,
-        bookmarks_outcome,
-        curtain,
-        read_only,
-    } = load_parts(&store, clock);
+        profiles,
+        mut read_only,
+    } = load_world_part(&store, clock);
+    let wanted = profile_to_open(&settings, &profiles);
+    let mut fell_back = None;
+    let mut open = None;
+    if !wanted.is_personal() {
+        match Store::open_profile(&dir, &wanted) {
+            Ok(profile_store) => open = Some((wanted.clone(), profile_store)),
+            Err(e) => {
+                log(&format!(
+                    "profile {wanted} could not be opened ({e}); starting in Personal"
+                ));
+                fell_back = Some((wanted.clone(), e.to_string()));
+            }
+        }
+    }
+    let part = match &open {
+        Some((_, profile_store)) => load_profile_part(profile_store, clock),
+        None => load_profile_part(&store, clock),
+    };
+    read_only.extend(part.read_only.iter().copied());
+    let current = open
+        .as_ref()
+        .map_or_else(ProfileId::personal, |(id, _)| id.clone());
+    let profiles = entered(&profiles, &current);
     Ok(Profile {
         dir,
         pid_file,
         store,
+        other: open,
         settings,
-        session,
-        history,
-        icons,
-        icon_order,
-        downloads,
-        bookmarks,
-        bookmarks_outcome,
-        curtain,
+        profiles,
+        part,
+        fell_back,
         read_only,
     })
+}
+
+// ---- switching and deleting profiles ----------------------------------------------------------
+
+/// A profile the host entered, with what it held.
+struct Entered {
+    /// The profile that is current now: `target`, or the one the host stayed in when `target` could
+    /// not be opened.
+    id: ProfileId,
+    part: ProfilePart,
+    /// `target` and why it could not be opened, when `id` is not it.
+    failed: Option<(ProfileId, String)>,
+}
+
+/// Enters `target`. When that cannot be done (its file is open elsewhere, from a newer Emblem or
+/// damaged), the profile the host was in is entered again from its file, so the person is where they
+/// were, with their tabs; and if even that fails, it is Personal with nothing in it and no file to
+/// write to (`AppHost::detach`: nothing of it reaches any file). The caller puts the registry right
+/// when `id` is not `target`.
+fn enter_with_fallback(
+    host: &mut AppHost,
+    target: &ProfileId,
+    clock: &Arc<dyn Clock + Send + Sync>,
+) -> Entered {
+    let why = match host.enter_profile(target, clock) {
+        Ok(part) => {
+            return Entered {
+                id: target.clone(),
+                part,
+                failed: None,
+            };
+        }
+        Err(e) => e.to_string(),
+    };
+    log(&format!(
+        "profile {target} could not be opened ({why}); staying where you were"
+    ));
+    let back = host.current_profile().clone();
+    match host.enter_profile(&back, clock) {
+        Ok(part) => Entered {
+            id: back,
+            part,
+            failed: Some((target.clone(), why)),
+        },
+        Err(again) => {
+            log(&format!(
+                "profile {back} could not be read again either ({again}); nothing is saved until \
+                 Emblem is opened again"
+            ));
+            host.detach();
+            Entered {
+                id: ProfileId::personal(),
+                part: ProfilePart::empty(),
+                failed: Some((target.clone(), why)),
+            }
+        }
+    }
+}
+
+/// What the browser tells the person after a switch (the launch notice's inputs, for the profile that
+/// was entered, and a profile that could not be).
+#[derive(Debug)]
+pub struct SwitchReport {
+    /// The profile asked for and why it could not be entered, when the browser stayed where it was.
+    pub failed: Option<(ProfileId, String)>,
+    /// The kinds of the entered profile's file that could not be read.
+    pub read_only: BTreeSet<RecordKind>,
+    pub bookmarks: BookmarksOutcome,
+    pub curtain: CurtainLoad,
+}
+
+/// The app's half of `Effect::SwitchProfile` (the engine's half destroyed the leaving profile's
+/// views): the host enters `target` (`enter_with_fallback`), the engine takes the state built from
+/// what that profile's file held (`Engine::install_state`, `BrowserState::enter_profile`), what the
+/// leaving profile hid on its sites is taken off the pages (`SetHidden` with no rules for each
+/// host), the new profile's is sent (`curtain.sync`), and the session is restored as at launch
+/// (`session.restore`: R1, one view, the selected tab's).
+pub fn switch_profile(
+    engine: &mut Engine,
+    web: &mut dyn WebEngine,
+    host: &mut AppHost,
+    target: &ProfileId,
+    clock: &Arc<dyn Clock + Send + Sync>,
+) -> SwitchReport {
+    let old_hosts: Vec<String> = engine
+        .snapshot()
+        .curtain
+        .hosts()
+        .map(|(name, _)| name.to_owned())
+        .collect();
+    let Entered { id, part, failed } = enter_with_fallback(host, target, clock);
+    let report = SwitchReport {
+        failed,
+        read_only: part.read_only.clone(),
+        bookmarks: part.bookmarks_outcome,
+        curtain: part.curtain.clone(),
+    };
+    let profile = engine
+        .snapshot()
+        .profiles
+        .get(&id)
+        .cloned()
+        .unwrap_or_else(|| emblem_domain::Profile {
+            id: id.clone(),
+            name: id.to_string(),
+        });
+    let (parts, session) = part.into_parts(&profile);
+    // The engine's registry already says `target` is current; when the browser could not go there,
+    // it says where the browser is (and the world's file is told, which has the other one).
+    let corrected = id != *target;
+    let back = Event::ProfileSwitched { profile: id };
+    let applied = back.clone();
+    engine.install_state(
+        move |old| {
+            let mut next = old.enter_profile(parts);
+            if corrected {
+                next.apply(&applied);
+            }
+            next
+        },
+        web,
+        host,
+    );
+    if corrected && let Some(record) = Persisted::from_event(&back, engine.snapshot()) {
+        host.persist(record);
+    }
+    for name in old_hosts {
+        let clear = Effect::SetHidden {
+            tab: None,
+            host: name,
+            css: String::new(),
+        };
+        if let Err(e) = web.apply(&clear) {
+            log(&format!("profile switch: {e}"));
+        }
+    }
+    for (command, params) in [
+        ("curtain.sync", serde_json::json!({})),
+        ("session.restore", restore_params(session.as_ref())),
+    ] {
+        if let Err(e) = engine.execute(command, params, Call::internal(), web, host) {
+            log(&format!("profile switch: {command}: {e}"));
+        }
+    }
+    report
+}
+
+/// The app's half of `Effect::DeleteProfile`: the profile's file and folder are removed
+/// (`AppHost::delete_profile`) and the WebKit stores it had are erased (`Effect::EraseStore`, which
+/// the web engine retries while a view still uses a store). The profile was left first (the engine
+/// orders a switch to Personal before the delete).
+pub fn delete_profile(
+    web: &mut dyn WebEngine,
+    host: &mut AppHost,
+    id: &ProfileId,
+    clock: &dyn Clock,
+) {
+    let DeleteOutcome { stores, result } = host.delete_profile(id, clock);
+    if let Err(e) = result {
+        log(&format!("profile {id} was not fully removed: {e}"));
+    }
+    for key in stores {
+        if let Err(e) = web.apply(&Effect::EraseStore { key }) {
+            log(&format!("profile {id}: erasing a WebKit store: {e}"));
+        }
+    }
+}
+
+/// Does what the engine asked of the app about profiles, in order (`Owed::profile_ops`); one report
+/// for each switch.
+pub fn apply_profile_ops(
+    engine: &mut Engine,
+    web: &mut dyn WebEngine,
+    host: &mut AppHost,
+    ops: Vec<ProfileOp>,
+    clock: &Arc<dyn Clock + Send + Sync>,
+) -> Vec<SwitchReport> {
+    let mut reports = Vec::new();
+    for op in ops {
+        match op {
+            ProfileOp::Switch(target) => {
+                reports.push(switch_profile(engine, web, host, &target, clock));
+            }
+            ProfileOp::Delete(id) => delete_profile(web, host, &id, clock.as_ref()),
+        }
+    }
+    reports
 }
 
 /// Writes `pid` to the pid file in `dir` (replacing a stale one) and returns its path.
@@ -861,6 +1522,7 @@ mod tests {
                 reveals: vec![],
                 copies: vec![emblem_engine::ClipText::from("https://a.test/")],
                 updates: vec![],
+                profile_ops: vec![],
             }
         );
         assert_eq!(web.take_owed(), Owed::default());

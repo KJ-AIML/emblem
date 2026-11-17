@@ -5,10 +5,19 @@
 //! is built only by `Profiles::default` and `Profiles::from_parts`, which repair what a file got
 //! wrong, so Personal is always there, first, and the current profile is always one of the list.
 
-use emblem_primitives::ProfileId;
+use std::collections::BTreeMap;
+
+use emblem_primitives::{DownloadId, ProfileId, SpaceId};
 use serde::{Deserialize, Serialize};
 
-use crate::spaces::{HOME_NAME, repair_name};
+use crate::bookmarks::BookmarkTree;
+use crate::curtain::Curtain;
+use crate::downloads::DownloadEntry;
+use crate::downloads::Downloads;
+use crate::history::History;
+use crate::icons::{IconKey, IconRecency, Png};
+use crate::spaces::{HOME_NAME, SPACE_ICONS, Space, Spaces, repair_name};
+use crate::state::BrowserState;
 
 /// One profile.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,6 +122,187 @@ impl Profiles {
     /// Is there more than one profile? (With one, the sidebar shows no profile badge.)
     pub fn several(&self) -> bool {
         self.list.len() > 1
+    }
+
+    /// `ProfileAdded`: `profile` goes to the end of the list. An id that is there already (Personal
+    /// included) changes nothing, so a replayed event cannot make two of one. The name is repaired
+    /// as `from_parts` repairs one. It does not become current.
+    pub(crate) fn add(&mut self, mut profile: Profile) {
+        if self.get(&profile.id).is_some() {
+            return;
+        }
+        profile.name = repair_name(&profile.name, profile.id.as_str());
+        self.list.push(profile);
+    }
+
+    /// `ProfileRenamed`: the profile `id` is called `name` (repaired as `from_parts` repairs one:
+    /// nothing left of it keeps the old name). One that is not there changes nothing.
+    pub(crate) fn rename(&mut self, id: &ProfileId, name: &str) {
+        if let Some(profile) = self.list.iter_mut().find(|p| p.id == *id) {
+            profile.name = repair_name(name, &profile.name);
+        }
+    }
+
+    /// `ProfileRemoved`: `id` leaves the list. Personal never does, and one that is not there
+    /// changes nothing. When it was the current profile, Personal is.
+    pub(crate) fn remove(&mut self, id: &ProfileId) {
+        if id.is_personal() {
+            return;
+        }
+        self.list.retain(|p| p.id != *id);
+        if self.current == *id {
+            self.current = ProfileId::personal();
+        }
+    }
+
+    /// `ProfileSwitched`: `id` is the current profile, when it is one of the list.
+    pub(crate) fn switch(&mut self, id: &ProfileId) {
+        if self.get(id).is_some() {
+            self.current = id.clone();
+        }
+    }
+}
+
+/// What a profile's own file holds, as the app read it (the store's loaders): everything of
+/// `BrowserState` that belongs to one profile and not to the browser. `BrowserState::enter_profile`
+/// puts it in a state. The tabs are not here: the session restore makes them, from the session the
+/// same file holds.
+#[derive(Debug, Clone)]
+pub struct ProfileParts {
+    pub spaces: Spaces,
+    pub history: History,
+    pub icons: BTreeMap<IconKey, Png>,
+    /// The sites of `icons`, the least recently used first (the order the store ranked them in).
+    pub icon_order: Vec<IconKey>,
+    pub downloads: BTreeMap<DownloadId, DownloadEntry>,
+    pub bookmarks: BookmarkTree,
+    pub curtain: Curtain,
+}
+
+impl ProfileParts {
+    /// The parts of a profile with nothing stored (a profile made a moment ago): its spaces are one
+    /// home space named after the profile (`home_spaces`), and the rest is empty.
+    pub fn empty(profile: &Profile) -> ProfileParts {
+        ProfileParts {
+            spaces: home_spaces(profile),
+            history: History::default(),
+            icons: BTreeMap::new(),
+            icon_order: Vec::new(),
+            downloads: BTreeMap::new(),
+            bookmarks: BookmarkTree::new(),
+            curtain: Curtain::default(),
+        }
+    }
+}
+
+/// The spaces a profile starts with when its file has none: one space, the first, named after the
+/// profile (the person's own profile keeps "Personal"), with the house icon, sharing the profile's
+/// sign-ins. Personal's is `Spaces::default()` exactly.
+pub fn home_spaces(profile: &Profile) -> Spaces {
+    if profile.id.is_personal() {
+        return Spaces::default();
+    }
+    Spaces::from_parts(
+        vec![Space {
+            id: SpaceId::FIRST,
+            name: profile.name.clone(),
+            icon: SPACE_ICONS[0].to_owned(),
+            shares_sign_ins: true,
+        }],
+        SpaceId::FIRST,
+    )
+}
+
+impl BrowserState {
+    /// The state of the browser after it has entered another profile (the app calls this when the
+    /// person switches, with what it read from that profile's file): the browser's own fields stay
+    /// as they were and everything that belonged to the profile you leave is dropped, so nothing of
+    /// one profile can be seen from another.
+    ///
+    /// - **Kept:** the settings (global, the world's file), the id counters (a tab id is never
+    ///   given twice in a run, so a late event of a view the old profile had destroyed names no tab
+    ///   of this one), the pressure, the world and engine facts the app set at start (`world_is_test`,
+    ///   `kill_for_test`, `sheets_missing`, `pip_missing`, `shield_test_extra`), the updater, the
+    ///   sidebar fold and the profiles registry (with its current profile).
+    /// - **Replaced by `parts`:** the spaces, the history, the icons and their order, the
+    ///   downloads, the bookmarks and the Curtain's rules.
+    /// - **Emptied:** the tabs and the parked strips (the session restore fills them), what only
+    ///   the tabs had (readers, picks, a private or bench tab's hidden rules, zoom) and the
+    ///   run's choices about sites (certificate bypasses, downloads allowed without a gesture).
+    ///   `history_rev` and `bookmarks_rev` move on, so a view that shows them asks again.
+    ///
+    /// Every field of the state is named below with no `..`, so a field added to the state is a
+    /// compile error here until someone decides which of these it is.
+    pub fn enter_profile(self, parts: ProfileParts) -> BrowserState {
+        let BrowserState {
+            strip: _,
+            spaces: _,
+            profiles,
+            parked: _,
+            settings,
+            ids,
+            pressure,
+            history: _,
+            cleared_at: _,
+            history_rev,
+            bookmarks: _,
+            bookmarks_rev,
+            world_is_test,
+            kill_for_test,
+            sheets_missing,
+            pip_missing,
+            shield_test_extra,
+            icons: _,
+            icon_recency: _,
+            icons_dropped: _,
+            icons_cleared: _,
+            icons_persisted: _,
+            cert_bypass: _,
+            downloads: _,
+            downloads_dropped: _,
+            download_allow: _,
+            readers: _,
+            curtain: _,
+            curtain_tabs: _,
+            picks: _,
+            update,
+            sidebar_folded,
+            zoom: _,
+        } = self;
+        let ProfileParts {
+            spaces,
+            history,
+            icons,
+            icon_order,
+            downloads,
+            bookmarks,
+            curtain,
+        } = parts;
+        BrowserState {
+            spaces,
+            profiles,
+            settings,
+            ids,
+            pressure,
+            history,
+            history_rev: history_rev.saturating_add(1),
+            bookmarks,
+            bookmarks_rev: bookmarks_rev.saturating_add(1),
+            world_is_test,
+            kill_for_test,
+            sheets_missing,
+            pip_missing,
+            shield_test_extra,
+            // What the store gave back is on disk already.
+            icons_persisted: icons.keys().cloned().collect(),
+            icon_recency: IconRecency::seeded(&icon_order),
+            icons,
+            downloads: Downloads::restored(downloads),
+            curtain,
+            update,
+            sidebar_folded,
+            ..BrowserState::default()
+        }
     }
 }
 
@@ -224,6 +414,224 @@ mod tests {
         assert_eq!(name(3), "Badname");
         let nameless = Profiles::from_parts(vec![profile("personal", "")], ProfileId::personal());
         assert_eq!(nameless.list()[0].name, "Personal");
+    }
+
+    // ---- the events (S3) --------------------------------------------------------------------
+
+    fn state_with(profiles: &[(&str, &str)], current: &str) -> crate::BrowserState {
+        let mut list = vec![personal()];
+        list.extend(profiles.iter().map(|(id, name)| profile(id, name)));
+        crate::BrowserState {
+            profiles: Profiles::from_parts(list, pid(current)),
+            ..crate::BrowserState::default()
+        }
+    }
+
+    fn names(state: &crate::BrowserState) -> Vec<(String, String)> {
+        state
+            .profiles
+            .list()
+            .iter()
+            .map(|p| (p.id.to_string(), p.name.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn a_profile_added_goes_to_the_end_and_a_repeat_or_a_second_personal_changes_nothing() {
+        let mut st = state_with(&[], "personal");
+        st.apply(&crate::Event::ProfileAdded {
+            profile: profile("p2", "Work"),
+        });
+        st.apply(&crate::Event::ProfileAdded {
+            profile: profile("p3", "School"),
+        });
+        assert_eq!(ids(&st.profiles), ["personal", "p2", "p3"]);
+        // Adding does not switch.
+        assert_eq!(st.profiles.current(), &ProfileId::personal());
+        // The same id twice, and a second Personal, are ignored (the first one stays).
+        st.apply(&crate::Event::ProfileAdded {
+            profile: profile("p2", "Other"),
+        });
+        st.apply(&crate::Event::ProfileAdded {
+            profile: profile("personal", "Me"),
+        });
+        assert_eq!(
+            names(&st),
+            [
+                ("personal".to_owned(), "Personal".to_owned()),
+                ("p2".to_owned(), "Work".to_owned()),
+                ("p3".to_owned(), "School".to_owned())
+            ]
+        );
+    }
+
+    #[test]
+    fn a_profile_renamed_takes_the_new_name_and_one_that_is_not_there_changes_nothing() {
+        let mut st = state_with(&[("p2", "Work")], "personal");
+        st.apply(&crate::Event::ProfileRenamed {
+            profile: pid("p2"),
+            name: "  Office ".to_owned(),
+        });
+        assert_eq!(st.profiles.get(&pid("p2")).unwrap().name, "Office");
+        // Personal can be renamed too (it is a name, not an id).
+        st.apply(&crate::Event::ProfileRenamed {
+            profile: ProfileId::personal(),
+            name: "Me".to_owned(),
+        });
+        assert_eq!(st.profiles.list()[0].name, "Me");
+        let before = names(&st);
+        st.apply(&crate::Event::ProfileRenamed {
+            profile: pid("p9"),
+            name: "Nobody".to_owned(),
+        });
+        assert_eq!(names(&st), before);
+    }
+
+    #[test]
+    fn a_profile_removed_leaves_the_list_and_personal_cannot_be_removed() {
+        let mut st = state_with(&[("p2", "Work"), ("p3", "School")], "personal");
+        st.apply(&crate::Event::ProfileRemoved { profile: pid("p2") });
+        assert_eq!(ids(&st.profiles), ["personal", "p3"]);
+        st.apply(&crate::Event::ProfileRemoved {
+            profile: ProfileId::personal(),
+        });
+        assert_eq!(ids(&st.profiles), ["personal", "p3"]);
+        // A profile that is not there: nothing.
+        st.apply(&crate::Event::ProfileRemoved { profile: pid("p9") });
+        assert_eq!(ids(&st.profiles), ["personal", "p3"]);
+    }
+
+    #[test]
+    fn removing_the_current_profile_makes_personal_current() {
+        let mut st = state_with(&[("p2", "Work"), ("p3", "School")], "p3");
+        // Removing another one leaves the current one alone.
+        st.apply(&crate::Event::ProfileRemoved { profile: pid("p2") });
+        assert_eq!(st.profiles.current(), &pid("p3"));
+        st.apply(&crate::Event::ProfileRemoved { profile: pid("p3") });
+        assert_eq!(st.profiles.current(), &ProfileId::personal());
+        assert_eq!(ids(&st.profiles), ["personal"]);
+    }
+
+    #[test]
+    fn a_profile_switched_sets_the_current_one_only_if_it_exists() {
+        let mut st = state_with(&[("p2", "Work")], "personal");
+        st.apply(&crate::Event::ProfileSwitched { profile: pid("p2") });
+        assert_eq!(st.profiles.current(), &pid("p2"));
+        st.apply(&crate::Event::ProfileSwitched { profile: pid("p9") });
+        assert_eq!(st.profiles.current(), &pid("p2"));
+        st.apply(&crate::Event::ProfileSwitched {
+            profile: ProfileId::personal(),
+        });
+        assert_eq!(st.profiles.current(), &ProfileId::personal());
+    }
+
+    #[test]
+    fn the_events_of_a_new_profile_leave_the_tabs_and_the_history_alone() {
+        use crate::{Event, Tab};
+        use emblem_primitives::{Millis, SiteUrl, TabId};
+        let mut st = state_with(&[], "personal");
+        st.apply(&Event::TabOpened(Tab::new(TabId(1), Millis(0))));
+        st.history
+            .record(&SiteUrl::parse("https://a.test/").unwrap(), "A", Millis(5));
+        let (tabs, history) = (st.strip.clone(), st.history.clone());
+        st.apply(&Event::ProfileAdded {
+            profile: profile("p2", "Work"),
+        });
+        st.apply(&Event::ProfileSwitched { profile: pid("p2") });
+        assert_eq!(st.strip, tabs);
+        assert_eq!(st.history, history);
+    }
+
+    // ---- entering a profile (S3) ------------------------------------------------------------
+
+    fn parts_with_history(url: &str) -> ProfileParts {
+        use emblem_primitives::{Millis, SiteUrl};
+        let mut history = crate::History::default();
+        history.record(&SiteUrl::parse(url).unwrap(), "Page", Millis(7));
+        ProfileParts {
+            history,
+            ..ProfileParts::empty(&profile("p2", "Work"))
+        }
+    }
+
+    #[test]
+    fn a_profile_with_no_data_starts_with_one_home_space_named_after_it() {
+        let parts = ProfileParts::empty(&profile("p2", "Work"));
+        let spaces = &parts.spaces;
+        assert_eq!(spaces.list().len(), 1);
+        let home = spaces.current_space();
+        assert_eq!(home.id, emblem_primitives::SpaceId::FIRST);
+        assert_eq!(home.name, "Work");
+        assert_eq!(home.icon, crate::spaces::SPACE_ICONS[0]);
+        assert!(home.shares_sign_ins);
+        // Personal's own is the plain default.
+        assert_eq!(
+            ProfileParts::empty(&personal()).spaces,
+            crate::Spaces::default()
+        );
+    }
+
+    #[test]
+    fn entering_a_profile_swaps_what_is_the_profiles_and_keeps_what_is_the_browsers() {
+        use crate::{Event, Tab};
+        use emblem_primitives::{Millis, SiteUrl, TabId};
+        let mut old = state_with(&[("p2", "Work")], "p2");
+        old.settings.flags.spaces = true;
+        old.world_is_test = true;
+        old.sidebar_folded = true;
+        old.kill_for_test = true;
+        old.apply(&Event::TabOpened(Tab::new(TabId(1), Millis(0))));
+        old.apply(&Event::TabOpened(Tab::new(TabId(2), Millis(0))));
+        old.history.record(
+            &SiteUrl::parse("https://old.test/").unwrap(),
+            "Old",
+            Millis(1),
+        );
+        old.cert_bypass.insert((false, "old.test".to_owned()));
+        old.download_allow.insert((false, "old.test".to_owned()));
+        old.bookmarks
+            .add(
+                crate::BookmarkTree::BAR,
+                "Old",
+                &SiteUrl::parse("https://old.test/").unwrap(),
+            )
+            .unwrap();
+        old.bookmarks_rev = 4;
+        old.history_rev = 9;
+        // Three ids were handed out; the fourth is the next one in the new profile too.
+        for _ in 0..3 {
+            old.ids.next_tab();
+        }
+        let next_tab = old.ids.clone().next_tab();
+        assert_eq!(next_tab, TabId(4));
+
+        let new = old.enter_profile(parts_with_history("https://new.test/"));
+
+        // The browser's own: settings, the world's flags, the registry (with the current profile),
+        // the id counters (a tab id is never given twice, so a late event of a destroyed view
+        // names no tab of the new profile).
+        assert!(new.settings.flags.spaces);
+        assert!(new.world_is_test && new.sidebar_folded && new.kill_for_test);
+        assert_eq!(new.profiles.current(), &pid("p2"));
+        assert_eq!(ids(&new.profiles), ["personal", "p2"]);
+        assert_eq!(new.ids.clone().next_tab(), next_tab);
+        // The profile's: no tab (the session restore makes them), its history, nothing carried.
+        assert!(new.strip.tabs.is_empty() && new.strip.selected.is_none());
+        assert!(new.parked.is_empty());
+        assert!(
+            new.history
+                .entries
+                .keys()
+                .all(|k| k.contains("new.test") && !k.contains("old.test"))
+                && new.history.entries.len() == 1
+        );
+        assert!(new.cert_bypass.is_empty() && new.download_allow.is_empty());
+        assert_eq!(new.bookmarks.len(), crate::BookmarkTree::new().len());
+        // What a view of the history or the bookmarks asks "did it change" with has moved.
+        assert_eq!(new.history_rev, 10);
+        assert_eq!(new.bookmarks_rev, 5);
+        // Its spaces are the ones it was given.
+        assert_eq!(new.spaces.current_space().name, "Work");
     }
 
     #[test]

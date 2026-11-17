@@ -494,6 +494,58 @@ impl Engine {
         &self.state
     }
 
+    /// Puts the state that `next` makes of the current one in its place: the browser has entered
+    /// another profile (`Effect::SwitchProfile`, which the app answers by opening that profile's
+    /// file and calling this with `BrowserState::enter_profile`). The engine reads nothing from a
+    /// file and names no store type; the app builds the new state.
+    ///
+    /// What was pending for the tabs of the state that goes (a `tab.wait`, a find, a read, a pick, a
+    /// floating request) is answered at once with `Unavailable`, "the profile changed": those tabs
+    /// are gone and nothing would ever answer. What does not belong to a tab (the update check's
+    /// timers, a timer) is kept. The downloads page's watch is turned off if it was on (the new
+    /// state has no tab yet; the restore turns it on again if the person's selected tab is the
+    /// downloads page). The web views of the old state were destroyed by the command that asked for
+    /// the switch (`profile.switch`), so there is none to drop here.
+    ///
+    /// Run `session.restore` next, as the launch does (R1: it makes one view, the selected tab's).
+    pub fn install_state(
+        &mut self,
+        next: impl FnOnce(BrowserState) -> BrowserState,
+        web: &mut dyn WebEngine,
+        host: &mut dyn Host,
+    ) {
+        self.effect_errors.clear();
+        let doomed: Vec<ReplyId> = self
+            .waits
+            .iter()
+            .filter(|(_, w)| {
+                matches!(
+                    w,
+                    Wait::Loaded(_)
+                        | Wait::Eval(_)
+                        | Wait::Find(_)
+                        | Wait::Pick(_)
+                        | Wait::Reader { .. }
+                        | Wait::Pip { .. }
+                )
+            })
+            .map(|(reply, _)| *reply)
+            .collect();
+        for reply in doomed {
+            self.fail_wait(
+                reply,
+                EngineError::new(ErrorCode::Unavailable, "the profile changed"),
+                host,
+            );
+        }
+        let old = std::mem::take(&mut self.state);
+        self.state = next(old);
+        if self.watching_downloads {
+            self.watching_downloads = false;
+            self.run_effect(&Effect::WatchDownloads { on: false }, web, host);
+        }
+    }
+
     /// Is `id` a command of the registry at all (on any surface, available or not)? `execute` says
     /// `NotFound` for one that is not, before it reads the params, so a caller that holds the params
     /// as text (the script socket) can answer it without building them.

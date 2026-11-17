@@ -4132,6 +4132,11 @@ const EXPECTED: &[(&str, &[Surface])] = &[
     ("window.probe", &[Surface::Script]),
     ("window.resizeForTest", &[Surface::Script]),
     ("session.restore", &[Surface::Internal]),
+    // P5 S3: profiles, behind the `spaces` flag.
+    ("profile.new", &[Surface::Ui, Surface::Script]),
+    ("profile.rename", &[Surface::Ui, Surface::Script]),
+    ("profile.switch", &[Surface::Ui, Surface::Script]),
+    ("profile.delete", &[Surface::Ui, Surface::Script]),
     // Task 14.
     ("field.focus", &[Surface::Ui]),
     ("field.suggest", &[Surface::Ui, Surface::Script]),

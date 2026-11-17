@@ -35,6 +35,7 @@
 
 mod curtain;
 mod persisted;
+mod profile_files;
 mod quarantine;
 mod socket;
 mod tables;
@@ -56,6 +57,7 @@ use redb::{Database, ReadableDatabase, ReadableTable};
 
 pub use curtain::CurtainLoad;
 pub use persisted::{Persisted, ProfilesDoc, Record, SpacesDoc};
+pub use profile_files::{profile_folder, remove_profile};
 pub use socket::{
     MAX_SOCKET_PATH, SCRIPT_SOCKET_FILE, SOCKET_DIR_MODE, SocketDirProblem, SocketPlace,
     check_socket_dir, client_socket_path, script_socket_path, script_socket_place,
@@ -287,6 +289,16 @@ impl Store {
     /// document, or over 16 MiB) is moved to the quarantine table under `spaces.unreadable-<millis>`
     /// and the default comes back; it is not written until a new `Record::Spaces` is.
     pub fn load_spaces(&self, clock: &dyn Clock) -> Result<Spaces, StoreError> {
+        Ok(self
+            .load_spaces_stored(clock)?
+            .unwrap_or_else(Spaces::default))
+    }
+
+    /// `load_spaces`, but `None` when the file has no usable spaces row (a profile that was just made,
+    /// or written before spaces existed, or whose row was unreadable and set aside), so the caller
+    /// can tell "no spaces yet" from "one space the person kept": the app starts a new profile with
+    /// a home space named after the profile, and any other file with `Spaces::default()`.
+    pub fn load_spaces_stored(&self, clock: &dyn Clock) -> Result<Option<Spaces>, StoreError> {
         let stored = self.load_current(
             tables::SPACES,
             "spaces",
@@ -294,9 +306,7 @@ impl Store {
             clock,
             |bytes| serde_json::from_slice::<SpacesDoc>(bytes).ok(),
         )?;
-        Ok(stored.map_or_else(Spaces::default, |doc| {
-            Spaces::from_parts(doc.list, doc.current)
-        }))
+        Ok(stored.map(|doc| Spaces::from_parts(doc.list, doc.current)))
     }
 
     /// The profiles that were stored (the `profiles` table of the world's file), repaired by

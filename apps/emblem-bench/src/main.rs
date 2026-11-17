@@ -73,6 +73,10 @@ curtain.hideForTest
 pip.toggleForTest
 update.checkForTest
 update.installForTest
+profile.new
+profile.rename
+profile.switch
+profile.delete
 tabs.pressureForTest
 window.probe
 window.resizeForTest

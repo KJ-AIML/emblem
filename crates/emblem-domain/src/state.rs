@@ -768,10 +768,12 @@ impl BrowserState {
             Event::SpaceRemoved { space } => self.remove_space(*space),
             Event::SpaceEntered { space } => self.enter_space(*space),
             Event::TabMovedToSpace { tab, space } => self.move_tab_to_space(*tab, *space),
-            Event::ProfileAdded { .. } => {}    // S3 implements
-            Event::ProfileRenamed { .. } => {}  // S3 implements
-            Event::ProfileRemoved { .. } => {}  // S3 implements
-            Event::ProfileSwitched { .. } => {} // S3 implements
+            // The profiles are the world's list; the data of a profile is not in this state's
+            // tabs, so none of these touches a tab (the app swaps the rest, `enter_profile`).
+            Event::ProfileAdded { profile } => self.profiles.add(profile.clone()),
+            Event::ProfileRenamed { profile, name } => self.profiles.rename(profile, name),
+            Event::ProfileRemoved { profile } => self.profiles.remove(profile),
+            Event::ProfileSwitched { profile } => self.profiles.switch(profile),
             // A private tab's icon is never kept, not even in memory (R4); a bench tab's is, for
             // this run. An icon for a tab that is not there changes nothing.
             Event::IconStored { tab, key, png, at } => {

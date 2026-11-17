@@ -68,11 +68,12 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use emblem_blueprint::{Keymap, WindowAction};
 use emblem_domain::{BrowserState, FindStatus, FindStep, Pressure};
 use emblem_engine::{Call, Engine, EngineError, Outcome, WebEvent};
-use emblem_primitives::{ReplyId, TabId};
+use emblem_primitives::{Clock, ReplyId, TabId};
 use emblem_sys_mac::{Edit, PressureSubscription, pressure, trampoline};
 use emblem_web_wk::WkEngine;
 use futures::StreamExt as _;
@@ -88,7 +89,7 @@ use crate::script::{self, Router};
 use crate::timers;
 use crate::ui::find_bar::{self, Anchor, FindEdit, FindModel, Search};
 use crate::ui::notice::{self, Board, Down, Notice};
-use crate::wiring::{AppHost, RecordKind, Web, log};
+use crate::wiring::{self, AppHost, ProfileOp, RecordKind, SystemClock, Web, log};
 
 /// The command ⇧⌘R runs: pending while the page is asked for its HTML (`Browser::reap_reader`).
 pub(crate) const READER_TOGGLE: &str = "reader.toggle";
@@ -780,6 +781,11 @@ impl Browser {
                 self.engine.snapshot().world_is_test,
             );
         }
+        // A profile switched or deleted (P5): the engine's half is done (the leaving profile's views
+        // are gone); the app opens the files and gives the engine the new profile's state.
+        if !owed.profile_ops.is_empty() {
+            self.run_profile_ops(owed.profile_ops, cx);
+        }
         // The Dock follows the downloads list (no timer: only after a call or an event).
         let downloads = &self.engine.snapshot().downloads;
         self.dock.show(downloads.running(), downloads.progress());
@@ -804,6 +810,35 @@ impl Browser {
         self.reap_paste(cx);
         self.reap_update(cx);
         cx.notify();
+    }
+
+    /// What the engine asked of the app about profiles, done in order (`wiring::apply_profile_ops`):
+    /// a switch opens the target's file and installs its state, as the launch does; a delete removes
+    /// the folder and erases the WebKit stores. What the entered profile's file said at load (a part
+    /// that could not be read, a profile that could not be opened) is told in the notice bar, as at
+    /// launch. The restore leaves work of its own (a timer, the focus), which `settle` takes.
+    fn run_profile_ops(&mut self, ops: Vec<ProfileOp>, cx: &mut Context<Browser>) {
+        let clock: Arc<dyn Clock + Send + Sync> = Arc::new(SystemClock);
+        let reports =
+            wiring::apply_profile_ops(&mut self.engine, &mut self.web, &mut self.host, ops, &clock);
+        for report in reports {
+            let failed = report.failed.as_ref().map(|(id, _)| {
+                self.engine
+                    .snapshot()
+                    .profiles
+                    .get(id)
+                    .map_or_else(|| id.to_string(), |p| p.name.clone())
+            });
+            self.host.announce(&notice::announced(&report.read_only));
+            let said = notice::with_profile_fallback(
+                notice::startup_with_curtain(&report.read_only, report.bookmarks, &report.curtain),
+                failed.as_deref(),
+            );
+            if let Some(said) = said {
+                self.show_notice(said, cx);
+            }
+        }
+        self.settle("profile switch", cx);
     }
 
     /// Subscribes to the OS memory signal: each change runs `tabs.memoryPressure`.
