@@ -56,6 +56,7 @@ const TESTS: &[&str] = &[
     "erase_refuses_the_world_and_removes_an_unused_store_at_once",
     "an_erase_is_cancelled_when_its_key_is_wanted_again",
     "an_erase_left_in_the_file_is_retried_at_the_next_launch",
+    "a_launch_with_a_file_of_unknown_keys_comes_through",
     "rules_compile_once_then_cache_hit",
     "default_shield_rules_compile",
     "crash_then_reload_same_view",
@@ -4018,18 +4019,17 @@ fn s2_child(mtm: MainThreadMarker, args: &[String]) -> i32 {
             }
         }
         Some("launch") if args.len() == 3 => {
+            // The engine is the FIRST WebKit call of this process, as in the app: WebKit crashes
+            // (SIGSEGV on its IO queue) when `fetchAllDataStoreIdentifiers` or a store removal is
+            // the first call, before anything of WebKit exists (see `config::remove_store`), so
+            // nothing of the harness may ask WebKit anything before the engine is made. What the
+            // last run left is checked by the parent; this child checks it is gone.
             let (world, dir) = (&args[1], std::path::PathBuf::from(&args[2]));
             let a = s2_key("personal", Some(2));
             let Ok(world) = World::parse(world) else {
                 return 2;
             };
             let id = config::key_store_id(&world, &a).map(|b| config::uuid_text(&b));
-            let before = listed_store_ids(mtm);
-            r.check(
-                "a fresh process: WebKit lists the store the last run left",
-                id.as_ref().is_some_and(|id| before.contains(id)),
-                format!("{id:?} in {} stores", before.len()),
-            );
             let Some(mut h) = H::at_world(mtm, 0, &args[1], dir, None, &mut r) else {
                 return 2;
             };
@@ -4051,6 +4051,44 @@ fn s2_child(mtm: MainThreadMarker, args: &[String]) -> i32 {
                 "and pending-erase.txt is gone",
                 !h.dir.join(emblem_web_wk::erase::PENDING_FILE).exists(),
                 "",
+            );
+        }
+        Some("launch-unknown") if args.len() == 4 => {
+            // A file full of well-formed keys whose stores never existed (a copied file, a store
+            // already removed by hand): each is one removal WebKit has nothing to do for. The
+            // launch must come through (R5: a crash here is a crash at every launch) and empty
+            // the file.
+            let (world, dir) = (&args[1], std::path::PathBuf::from(&args[2]));
+            let Ok(count) = args[3].parse::<u64>() else {
+                return 2;
+            };
+            let Some(mut h) = H::at_world(mtm, 0, world, dir, None, &mut r) else {
+                return 2;
+            };
+            let listed = h.engine.erase_pending().len();
+            let done = h.until(60_000, |h| h.engine.erase_pending().is_empty());
+            let counts = h.engine.erase_counts();
+            r.check(
+                "every listed key was tried once and the list is empty",
+                done && u64::try_from(listed) == Ok(count) && counts.tries == count,
+                format!("{listed} listed, {counts:?}"),
+            );
+            r.check(
+                "the file is gone",
+                !h.dir.join(emblem_web_wk::erase::PENDING_FILE).exists(),
+                "",
+            );
+            let works = h.apply(Effect::CreateView {
+                tab: T1,
+                url: None,
+                private: false,
+                share_store_with: None,
+                store: StoreKey::World,
+            });
+            r.check(
+                "and the engine still makes views",
+                matches!(works, Ok(Some(_))),
+                format!("{works:?}"),
             );
         }
         _ => return 2,
@@ -4629,14 +4667,60 @@ fn an_erase_left_in_the_file_is_retried_at_the_next_launch(
         "garbage\nspace:personal:2\nworld\nspace:personal:2\n",
     );
     r.check("the file has junk lines too", wrote.is_ok(), "");
+    // The store is on disk (WebKit lists it: this is what the next launch has to remove).
+    let id = config::key_store_id(&world, &a).map(|b| config::uuid_text(&b));
+    let listed = listed_store_ids(mtm);
+    r.check(
+        "WebKit lists the store the run left",
+        id.as_ref().is_some_and(|id| listed.contains(id)),
+        format!("{id:?} in {} stores", listed.len()),
+    );
     // The next launch is a fresh process (WebKit there holds none of this process's stores).
     let child = run_child(&["launch", &name, &profile.to_string_lossy()], r);
     r.check("the next launch's checks passed", child, "");
     scrub_world(&world, &[a]);
 }
 
+/// R5: a file of well-formed keys whose stores never existed, and junk, at a launch: the fresh
+/// process comes through, tries each key once and empties the file.
+fn a_launch_with_a_file_of_unknown_keys_comes_through(
+    _mtm: MainThreadMarker,
+    _port: u16,
+    r: &mut Report,
+) {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let mut text = String::from("garbage\nworld\n\u{0}\nspace:ghost:03\n");
+    let mut count = 0_u64;
+    for n in 0..128_u64 {
+        text.push_str(&format!("space:ghost{n}:{n}\nprofile:ghost{n}\n"));
+        count += 2;
+    }
+    let wrote = std::fs::write(dir.path().join(emblem_web_wk::erase::PENDING_FILE), text);
+    r.check("a file of 256 unknown keys and junk", wrote.is_ok(), "");
+    let name = s2_world_name();
+    let child = run_child(
+        &[
+            "launch-unknown",
+            &name,
+            &dir.path().to_string_lossy(),
+            &count.to_string(),
+        ],
+        r,
+    );
+    r.check("the launch came through", child, "");
+    // The world's own store is left behind by the child (its engine made it).
+    if let Ok(world) = World::parse(&name) {
+        scrub_world(&world, &[]);
+    }
+}
+
 fn run(name: &str, mtm: MainThreadMarker, port: u16, r: &mut Report) {
     match name {
+        "a_launch_with_a_file_of_unknown_keys_comes_through" => {
+            a_launch_with_a_file_of_unknown_keys_comes_through(mtm, port, r)
+        }
         "stores_keep_cookies_apart" => stores_keep_cookies_apart(mtm, port, r),
         "a_slept_tab_wakes_on_its_own_store" => a_slept_tab_wakes_on_its_own_store(mtm, port, r),
         "a_popup_opens_on_its_openers_store" => a_popup_opens_on_its_openers_store(mtm, port, r),

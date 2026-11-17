@@ -148,11 +148,15 @@ pub(crate) fn key_store(
 /// a web view still uses the store). `Err` when this WebKit cannot (before macOS 14), and `done` is
 /// not called then.
 ///
-/// `anchor` is a data store object that exists (the engine's own, the world's): WebKit crashes on
-/// its IO queue, after the removal, when it is asked to remove a store in a process that has not
-/// made one yet (a fresh launch; found in the live suite: `SIGSEGV` in `os_unfair_lock_lock` on
-/// `com.apple.WebKit.WebsiteDataStoreIO`). With one made, as here, it does not. Taking it as an
-/// argument keeps a call from being added without one.
+/// `anchor` is a data store object that exists (the engine's own, the world's). WebKit crashes
+/// when a store removal (or `fetchAllDataStoreIdentifiers`) is the FIRST WebKit call of a process:
+/// the reply is posted to WebKit's main run loop, which does not exist until some WebKit object
+/// has been made (`SIGSEGV`, `os_unfair_lock_lock` from `RunLoop::dispatch` on
+/// `com.apple.WebKit.WebsiteDataStoreIO`, address `0x48`). Found in the live suite, and measured
+/// with a bare process: with no WebKit object made both calls crash; after any one (the default
+/// store, a store by identifier, a non-persistent store, even a bare `WKWebViewConfiguration`) both
+/// work. Taking the anchor as an argument keeps a call from being added without one: the engine
+/// makes its world store before its launch retry.
 pub(crate) fn remove_store(
     _anchor: &WKWebsiteDataStore,
     bytes: &[u8; 16],
