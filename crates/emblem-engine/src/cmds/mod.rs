@@ -460,33 +460,36 @@ mod tests {
     /// Spaces 1 (current, shares), 2 (parked, signed out), 3 (parked, shares). Tab 1 is in space 1,
     /// tab 2 (and the private tab 5) in space 2, tab 3 in space 3.
     fn state_of(profile: ProfileId) -> BrowserState {
-        let mut st = BrowserState::default();
-        st.spaces = Spaces::from_parts(
-            vec![
-                space_with(1, true),
-                space_with(2, false),
-                space_with(3, true),
-            ],
-            SpaceId::FIRST,
-        );
-        st.profiles = Profiles::from_parts(
-            vec![
-                Profile {
-                    id: ProfileId::personal(),
-                    name: "Personal".to_owned(),
-                },
-                Profile {
-                    id: p2(),
-                    name: "School".to_owned(),
-                },
-            ],
-            profile,
-        );
         let mut private = Tab::new(TabId(5), emblem_primitives::Millis(0));
         private.private = true;
-        st.strip
-            .tabs
-            .push(Tab::new(TabId(1), emblem_primitives::Millis(0)));
+        let mut st = BrowserState {
+            strip: emblem_domain::Strip {
+                tabs: vec![Tab::new(TabId(1), emblem_primitives::Millis(0))],
+                ..emblem_domain::Strip::default()
+            },
+            spaces: Spaces::from_parts(
+                vec![
+                    space_with(1, true),
+                    space_with(2, false),
+                    space_with(3, true),
+                ],
+                SpaceId::FIRST,
+            ),
+            profiles: Profiles::from_parts(
+                vec![
+                    Profile {
+                        id: ProfileId::personal(),
+                        name: "Personal".to_owned(),
+                    },
+                    Profile {
+                        id: p2(),
+                        name: "School".to_owned(),
+                    },
+                ],
+                profile,
+            ),
+            ..BrowserState::default()
+        };
         st.parked.insert(
             SpaceId::from_raw(2),
             emblem_domain::Strip {
