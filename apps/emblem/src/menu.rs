@@ -368,7 +368,9 @@ fn profile_submenu(model: &MenuModel) -> MenuItem {
     MenuItem::submenu(Menu::new("Profile").items(items))
 }
 
-/// The menu bar with spaces and profiles off, as it always was (`menus_for(&MenuModel::off())`).
+/// The menu bar with spaces and profiles off, as it always was (`menus_for(&MenuModel::off())`):
+/// what the tests of today's menus read.
+#[cfg(test)]
 pub fn menus() -> Vec<Menu> {
     menus_for(&MenuModel::off())
 }
