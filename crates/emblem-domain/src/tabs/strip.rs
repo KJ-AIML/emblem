@@ -220,6 +220,52 @@ impl Strip {
         self.select(id).then_some(id)
     }
 
+    /// The person leaves the space this strip belongs to: the selected tab steps back from
+    /// `Active` to `Background` (only the strip on screen has an `Active` tab), and the strip
+    /// still remembers which tab it was (`selected`), for `arrive`.
+    pub fn leave(&mut self) {
+        if let Some(tab) = self.selected.and_then(|id| self.get_mut(id))
+            && tab.life == Life::Active
+        {
+            tab.life = Life::Background;
+        }
+    }
+
+    /// The person comes back to the space this strip belongs to: the remembered tab, if it has a
+    /// view, is the one on screen (`Active`). A tab without one stays as it is: the engine wakes
+    /// it (`lifecycle::on_select`).
+    pub fn arrive(&mut self) {
+        if let Some(tab) = self.selected.and_then(|id| self.get_mut(id))
+            && tab.life == Life::Background
+        {
+            tab.life = Life::Active;
+        }
+    }
+
+    /// Takes the tab out of the strip and returns it as it is, for a move to another strip (it is
+    /// not a closed tab: it is not put on `closed`). When it was the selected tab, the one to its
+    /// right is selected, else the one to its left, as a close does.
+    pub fn take(&mut self, id: TabId) -> Option<Tab> {
+        let index = self.position(id)?;
+        let tab = self.tabs.remove(index);
+        if self.selected == Some(id) {
+            let neighbour = self
+                .tabs
+                .get(index)
+                .or_else(|| index.checked_sub(1).and_then(|left| self.tabs.get(left)))
+                .map(|t| t.id);
+            self.switch_to(neighbour);
+        }
+        Some(tab)
+    }
+
+    /// Puts a tab that came from another strip at the end of the pins when it is a pin, at the end
+    /// of the strip otherwise. It does not select the tab. A tab id that is open already is refused
+    /// (false).
+    pub fn push_moved(&mut self, tab: Tab) -> bool {
+        self.insert_at(tab, usize::MAX)
+    }
+
     /// Records that the tab was in use at `now`. A time before the tab's last use is taken as
     /// it is: the clock moved, and the tab counts from the new reading.
     pub fn touch(&mut self, id: TabId, now: Millis) {
@@ -759,5 +805,84 @@ mod tests {
                 |c| c.tab.persistence() == Persistence::Always && c.tab.hold == Hold::default()
             )
         );
+    }
+    #[test]
+    fn leaving_steps_the_selected_tab_back_and_keeps_the_selection() {
+        let mut s = strip(
+            vec![tab(1, Life::Background, 0), tab(2, Life::Active, 0)],
+            Some(2),
+        );
+        s.leave();
+        assert_eq!(s.selected, Some(TabId(2)), "the strip remembers it");
+        assert_eq!(s.get(TabId(2)).unwrap().life, Life::Background);
+        // A selected tab with no view is left as it is, and so is a strip with no selection.
+        let mut asleep = strip(vec![tab(1, Life::Sleeping, 0)], Some(1));
+        asleep.leave();
+        assert_eq!(asleep.get(TabId(1)).unwrap().life, Life::Sleeping);
+        let mut none = strip_of(2);
+        none.leave();
+        assert!(none.tabs.iter().all(|t| t.life == Life::Record));
+    }
+
+    #[test]
+    fn arriving_makes_the_remembered_tab_active_when_it_has_a_view() {
+        let mut s = strip(
+            vec![tab(1, Life::Background, 0), tab(2, Life::Background, 0)],
+            Some(2),
+        );
+        s.arrive();
+        assert_eq!(s.get(TabId(2)).unwrap().life, Life::Active);
+        assert_eq!(s.get(TabId(1)).unwrap().life, Life::Background);
+        // No view: the engine wakes it, this does not.
+        let mut record = strip(vec![tab(1, Life::Record, 0)], Some(1));
+        record.arrive();
+        assert_eq!(record.get(TabId(1)).unwrap().life, Life::Record);
+    }
+
+    #[test]
+    fn take_removes_a_tab_without_listing_it_closed_and_selects_a_neighbour() {
+        let mut s = strip(
+            vec![
+                tab(1, Life::Background, 0),
+                tab(2, Life::Active, 0),
+                tab(3, Life::Background, 0),
+            ],
+            Some(2),
+        );
+        let taken = s.take(TabId(2)).unwrap();
+        assert_eq!(taken.id, TabId(2));
+        assert!(s.closed.is_empty(), "a tab that moved is not a closed tab");
+        assert_eq!(ids(&s), [1, 3]);
+        assert_eq!(
+            s.selected,
+            Some(TabId(3)),
+            "the right neighbour, as a close"
+        );
+        assert_eq!(s.get(TabId(3)).unwrap().life, Life::Active);
+        assert!(s.take(TabId(9)).is_none());
+        // Another tab leaving keeps the selection.
+        s.take(TabId(1));
+        assert_eq!(s.selected, Some(TabId(3)));
+    }
+
+    #[test]
+    fn a_tab_pushed_in_lands_at_the_end_of_the_pins_or_the_end() {
+        let mut s = strip(
+            vec![
+                pinned(tab(1, Life::Record, 0)),
+                pinned(tab(2, Life::Record, 0)),
+                tab(3, Life::Record, 0),
+            ],
+            None,
+        );
+        assert!(s.push_moved(pinned(tab(4, Life::Record, 0))));
+        assert_eq!(ids(&s), [1, 2, 4, 3], "a pin stays a pin: after the pins");
+        assert!(s.push_moved(tab(5, Life::Record, 0)));
+        assert_eq!(ids(&s), [1, 2, 4, 3, 5], "any other tab: the end");
+        assert!(
+            !s.push_moved(tab(5, Life::Record, 0)),
+            "a tab id twice is refused"
+        );
+        assert_eq!(s.selected, None, "pushing in selects nothing");
     }
 }

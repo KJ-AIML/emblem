@@ -18,7 +18,7 @@ use crate::profiles::Profiles;
 use crate::reader::Readers;
 use crate::shield::Rule;
 use crate::spaces::Spaces;
-use crate::tabs::{Life, Pressure, Strip};
+use crate::tabs::{Life, Pressure, Strip, Tab};
 use crate::update::UpdateRuntime;
 use crate::zoom::Zoom;
 
@@ -286,6 +286,123 @@ impl BrowserState {
             .find(|strip| strip.get(tab).is_some())
     }
 
+    /// The tab with this id in any strip, open or in a closed list (`Strip::find`): the current
+    /// strip first, then the parked ones. `Event::persistence` asks it after an event is applied, so
+    /// a tab that was just closed, in whichever space, is still found.
+    pub fn find_tab(&self, tab: TabId) -> Option<&Tab> {
+        self.strip
+            .find(tab)
+            .or_else(|| self.parked.values().find_map(|strip| strip.find(tab)))
+    }
+
+    /// The space whose strip holds the open tab `tab`: the current space for a tab in the current
+    /// strip, a parked one's own. `None` for a tab that is no strip's (closed, or not yet opened).
+    pub fn space_holding(&self, tab: TabId) -> Option<SpaceId> {
+        if self.strip.get(tab).is_some() {
+            return Some(self.spaces.current());
+        }
+        self.parked
+            .iter()
+            .find(|(_, strip)| strip.get(tab).is_some())
+            .map(|(space, _)| *space)
+    }
+
+    /// Every open tab of every space: the current strip's, then the parked strips' in the order of
+    /// their space ids.
+    pub fn tabs_everywhere(&self) -> impl Iterator<Item = &Tab> {
+        self.strip
+            .tabs
+            .iter()
+            .chain(self.parked.values().flat_map(|strip| strip.tabs.iter()))
+    }
+
+    /// The open tab `tab`, to change it, wherever it is (`strip_holding_mut`).
+    fn tab_mut(&mut self, tab: TabId) -> Option<&mut Tab> {
+        self.strip_holding_mut(tab)
+            .and_then(|strip| strip.get_mut(tab))
+    }
+
+    /// The person goes to the space `space` (`Event::SpaceEntered`): the current strip is parked
+    /// under the space it belonged to (its selected tab steps back to `Background`, the selection is
+    /// remembered), and the strip of `space` is the current one (its remembered tab is the one on
+    /// screen when it has a view). A space with no parked strip gets an empty one; an empty strip is
+    /// not parked. The current space and a space that is not there change nothing.
+    fn enter_space(&mut self, space: SpaceId) {
+        let from = self.spaces.current();
+        if space == from || self.spaces.get(space).is_none() {
+            return;
+        }
+        let mut leaving = std::mem::take(&mut self.strip);
+        leaving.leave();
+        if !(leaving.tabs.is_empty() && leaving.closed.is_empty()) {
+            self.parked.insert(from, leaving);
+        }
+        self.strip = self.parked.remove(&space).unwrap_or_default();
+        self.strip.arrive();
+        self.spaces.set_current(space);
+    }
+
+    /// The space `space` is deleted (`Event::SpaceRemoved`) with its tabs. The first space cannot be
+    /// (nothing happens), and a space that is not there is nothing. Should it be the current one the
+    /// first space is entered first, so there is always a current space that is there. What the state
+    /// kept for the tabs it held (readers, hidden elements, picks, zoom) goes with them. Its closed
+    /// tabs are not offered to `reopen`: they went with it.
+    fn remove_space(&mut self, space: SpaceId) {
+        if space == SpaceId::FIRST || self.spaces.get(space).is_none() {
+            return;
+        }
+        if space == self.spaces.current() {
+            self.enter_space(SpaceId::FIRST);
+        }
+        if let Some(strip) = self.parked.remove(&space) {
+            for tab in strip.tabs.iter().chain(strip.closed.iter().map(|c| &c.tab)) {
+                self.readers.drop_tab(tab.id);
+                self.curtain_tabs.remove(&tab.id);
+                self.picks.remove(&tab.id);
+                self.zoom.forget_tab(tab.id);
+            }
+        }
+        self.spaces.remove(space);
+    }
+
+    /// The tab `tab` moves to the end of the strip of `space` (`Event::TabMovedToSpace`), pins to the
+    /// end of that strip's pins, without going there: from the current strip or a parked one, into a
+    /// parked one or the current one. A tab that is on screen steps back to `Background` (only the
+    /// strip on screen has an `Active` tab), and the strip it left selects a neighbour. A private
+    /// tab never moves (R4: it belongs to no space), nor does a tab into the space it is in, or one
+    /// that is not there, or into a space that is not there.
+    fn move_tab_to_space(&mut self, tab: TabId, space: SpaceId) {
+        let Some(from) = self.space_holding(tab) else {
+            return;
+        };
+        if from == space || self.spaces.get(space).is_none() {
+            return;
+        }
+        let source = if from == self.spaces.current() {
+            Some(&mut self.strip)
+        } else {
+            self.parked.get_mut(&from)
+        };
+        let Some(source) = source else {
+            return;
+        };
+        if source.get(tab).is_none_or(|t| t.private) {
+            return;
+        }
+        let Some(mut moved) = source.take(tab) else {
+            return;
+        };
+        if moved.life == Life::Active {
+            moved.life = Life::Background;
+        }
+        let dest = if space == self.spaces.current() {
+            &mut self.strip
+        } else {
+            self.parked.entry(space).or_default()
+        };
+        dest.push_moved(moved);
+    }
+
     /// The dialog the window shows now: the selected tab's first one (`dialogs`). A dialog of a
     /// tab that is not selected waits until it is.
     pub fn shown_dialog(&self) -> Option<&Dialog> {
@@ -299,7 +416,10 @@ impl BrowserState {
                 self.strip.insert_after_selected(tab.clone());
             }
             Event::TabClosed(id) => {
-                self.strip.close(*id);
+                // In whichever space the tab is: a parked tab closes into its own strip's list.
+                if let Some(strip) = self.strip_holding_mut(*id) {
+                    strip.close(*id);
+                }
                 self.readers.drop_tab(*id);
                 self.curtain_tabs.remove(id);
                 self.picks.remove(id);
@@ -318,7 +438,7 @@ impl BrowserState {
             Event::TabPinned { id, pinned: true } => self.strip.pin(*id),
             Event::TabPinned { id, pinned: false } => self.strip.unpin(*id),
             Event::TabNavigated { id, url } => {
-                if let Some(tab) = self.strip.get_mut(*id) {
+                if let Some(tab) = self.tab_mut(*id) {
                     tab.url = Some(url.clone());
                     tab.navs = tab.navs.wrapping_add(1);
                     // The blocked pop-ups and the dialogs were the page before's.
@@ -333,18 +453,24 @@ impl BrowserState {
                 self.picks.remove(id);
                 // A reader tab that goes to another page is a tab like any other: its kept page
                 // goes (the engine gives it a view of the new page).
-                if !self.strip.get(*id).is_some_and(|t| t.is_reader()) {
+                if !self
+                    .strip_holding(*id)
+                    .and_then(|strip| strip.get(*id))
+                    .is_some_and(|t| t.is_reader())
+                {
                     self.readers.drop_tab(*id);
                 }
             }
             Event::TabTitle { id, title } => {
-                if let Some(tab) = self.strip.get_mut(*id) {
+                if let Some(tab) = self.tab_mut(*id) {
                     tab.title.clone_from(title);
                 }
             }
             Event::TabLife { id, life, surface } => {
+                // Only the strip on screen has a selected tab that is `Active`: a parked strip
+                // remembers its selection, but its tabs are all `Background` when they have a view.
                 let selected = self.strip.selected == Some(*id);
-                if let Some(tab) = self.strip.get_mut(*id) {
+                if let Some(tab) = self.tab_mut(*id) {
                     // A late event must not strand a view: with a view, the selected tab is
                     // `Active` and every other tab `Background` (the only life `tick` sleeps).
                     // A life without a view is taken as stated.
@@ -374,7 +500,7 @@ impl BrowserState {
                 }
             }
             Event::TabHold { id, hold } => {
-                if let Some(tab) = self.strip.get_mut(*id) {
+                if let Some(tab) = self.tab_mut(*id) {
                     tab.hold = *hold;
                 }
             }
@@ -387,7 +513,7 @@ impl BrowserState {
                 at,
             } => {
                 // The load that made this commit is over, whatever becomes of its visit.
-                let began = self.strip.get_mut(*tab).and_then(|t| t.load_began.take());
+                let began = self.tab_mut(*tab).and_then(|t| t.load_began.take());
                 // A clear wins over what was in flight: a stamp before it, or a load that
                 // began before it, is not a visit (a newer commit, one that began or happened
                 // since, is).
@@ -422,7 +548,7 @@ impl BrowserState {
                 }
             }
             Event::TabLoading { id, loading } => {
-                if let Some(tab) = self.strip.get_mut(*id) {
+                if let Some(tab) = self.tab_mut(*id) {
                     tab.loading = *loading && tab.life.has_view();
                     if !tab.loading {
                         tab.load_began = None;
@@ -430,7 +556,7 @@ impl BrowserState {
                 }
             }
             Event::TabLoadBegan { id, at } => {
-                if let Some(tab) = self.strip.get_mut(*id) {
+                if let Some(tab) = self.tab_mut(*id) {
                     tab.load_began = Some(*at);
                 }
             }
@@ -451,6 +577,9 @@ impl BrowserState {
                 // The tabs that were closed (⇧⌘T) hold addresses of pages visited: gone with any
                 // clear, whatever the range (they carry no date to cut by).
                 self.strip.closed.clear();
+                for parked in self.parked.values_mut() {
+                    parked.closed.clear();
+                }
                 self.history_rev = self.history_rev.wrapping_add(1);
                 self.cleared_at = self.cleared_at.max(*at);
                 // What the person did not want kept goes with it: an icon stays only for a site a
@@ -482,12 +611,12 @@ impl BrowserState {
             }
             Event::SettingsChanged(settings) => self.settings = settings.clone(),
             Event::PopupBlocked { tab, popup } => {
-                if let Some(tab) = self.strip.get_mut(*tab) {
+                if let Some(tab) = self.tab_mut(*tab) {
                     popups::push_blocked(&mut tab.blocked, popup.clone());
                 }
             }
             Event::PopupTaken { tab, id } => {
-                if let Some(tab) = self.strip.get_mut(*tab) {
+                if let Some(tab) = self.tab_mut(*tab) {
                     tab.blocked.retain(|p| p.id != *id);
                 }
             }
@@ -495,12 +624,12 @@ impl BrowserState {
                 self.settings.popup_sites.insert(site.clone());
             }
             Event::DialogQueued { tab, dialog } => {
-                if let Some(tab) = self.strip.get_mut(*tab) {
+                if let Some(tab) = self.tab_mut(*tab) {
                     dialogs::push_dialog(&mut tab.dialogs, dialog.clone());
                 }
             }
             Event::DialogClosed { tab, id } => {
-                if let Some(tab) = self.strip.get_mut(*tab) {
+                if let Some(tab) = self.tab_mut(*tab) {
                     tab.dialogs.retain(|d| d.id != *id);
                 }
             }
@@ -558,7 +687,7 @@ impl BrowserState {
                 url,
                 html,
             } => {
-                if self.strip.get(*tab).is_some() {
+                if self.strip_holding(*tab).is_some() {
                     self.readers.keep(*source, *tab, url, html);
                 }
             }
@@ -568,7 +697,7 @@ impl BrowserState {
                 // is already there.
                 if e.persistence(self) == Persistence::Always {
                     let _kept = self.curtain.add(host, rule.clone());
-                } else if self.strip.find(*tab).is_some() {
+                } else if self.find_tab(*tab).is_some() {
                     let _kept = self
                         .curtain_tabs
                         .entry(*tab)
@@ -587,7 +716,7 @@ impl BrowserState {
                 }
             }
             Event::PickBegan { tab, pick } => {
-                if self.strip.get(*tab).is_some() {
+                if self.strip_holding(*tab).is_some() {
                     self.picks.insert(*tab, pick.clone());
                 }
             }
@@ -605,7 +734,7 @@ impl BrowserState {
             }
             Event::PipChanged { tab, active } => {
                 // Only a tab with a view floats: a report that comes after the view went is late.
-                if let Some(tab) = self.strip.get_mut(*tab) {
+                if let Some(tab) = self.tab_mut(*tab) {
                     tab.pip = *active && tab.life.has_view();
                 }
             }
@@ -613,37 +742,45 @@ impl BrowserState {
             Event::SidebarFolded(folded) => self.sidebar_folded = *folded,
             // A zoom for a tab that is not there (it closed first) changes nothing.
             Event::TabZoomed { id, permille } => {
-                if self.strip.get(*id).is_some() {
+                if self.strip_holding(*id).is_some() {
                     self.zoom.set_tab(*id, *permille);
                 }
             }
             Event::SiteZoomed { host, permille } => self.zoom.set_site(host, *permille),
             Event::TabCrashReloaded(id) => {
-                if let Some(tab) = self.strip.get_mut(*id) {
+                if let Some(tab) = self.tab_mut(*id) {
                     tab.reload_spent = true;
                 }
             }
-            // A private tab's icon is never kept, not even in memory (R4); a bench tab's is, for
-            // this run. An icon for a tab that is not there changes nothing.
-            // The spaces and the profiles: the shapes are here, the behaviour is not yet.
-            Event::SpaceAdded { .. } => {}      // S1 implements
-            Event::SpaceRenamed { .. } => {}    // S1 implements
-            Event::SpaceIconSet { .. } => {}    // S1 implements
-            Event::SpaceMoved { .. } => {}      // S1 implements
-            Event::SpaceRemoved { .. } => {}    // S1 implements
-            Event::SpaceEntered { .. } => {}    // S1 implements
-            Event::TabMovedToSpace { .. } => {} // S1 implements
+            // The spaces: a list of them, and a strip for each (the current one's is `strip`).
+            Event::SpaceAdded { space } => {
+                self.spaces.add(space.clone());
+            }
+            Event::SpaceRenamed { space, name } => {
+                self.spaces.rename(*space, name);
+            }
+            Event::SpaceIconSet { space, icon } => {
+                self.spaces.set_icon(*space, icon);
+            }
+            Event::SpaceMoved { space, to } => {
+                self.spaces.move_to(*space, *to);
+            }
+            Event::SpaceRemoved { space } => self.remove_space(*space),
+            Event::SpaceEntered { space } => self.enter_space(*space),
+            Event::TabMovedToSpace { tab, space } => self.move_tab_to_space(*tab, *space),
             Event::ProfileAdded { .. } => {}    // S3 implements
             Event::ProfileRenamed { .. } => {}  // S3 implements
             Event::ProfileRemoved { .. } => {}  // S3 implements
             Event::ProfileSwitched { .. } => {} // S3 implements
+            // A private tab's icon is never kept, not even in memory (R4); a bench tab's is, for
+            // this run. An icon for a tab that is not there changes nothing.
             Event::IconStored { tab, key, png, at } => {
                 self.icons_dropped.clear();
                 // The fetch of a page that was loading when the history was cleared: not stored.
                 if e.persistence(self) == Persistence::Always && self.icon_is_stale(key, *at) {
                     return;
                 }
-                if self.strip.find(*tab).is_some_and(|t| !t.private) {
+                if self.find_tab(*tab).is_some_and(|t| !t.private) {
                     self.icons.insert(key.clone(), png.clone());
                     self.icon_recency.touch(key);
                     if e.persistence(self) == Persistence::Always {
@@ -2566,5 +2703,452 @@ mod tests {
             strip(vec![tab(1, Life::Record, 0), tab(7, Life::Record, 0)], None),
         );
         assert_eq!(ids(st.strip_holding(TabId(1)).unwrap()), [1]);
+    }
+
+    // ---- spaces (P5): the swap, the list events, the tab that moves ------------------------------
+
+    fn space_of(id: u64, name: &str) -> crate::Space {
+        crate::Space {
+            id: emblem_primitives::SpaceId::from_raw(id),
+            name: name.to_owned(),
+            icon: "💼".to_owned(),
+            shares_sign_ins: true,
+        }
+    }
+
+    fn sid(n: u64) -> emblem_primitives::SpaceId {
+        emblem_primitives::SpaceId::from_raw(n)
+    }
+
+    /// Three spaces, the first current with tabs 1 (a pin, `Background`) and 2 (selected, `Active`).
+    /// Space 2 holds tabs 3 (selected, `Background`) and 4 (`Sleeping`); space 3 holds nothing.
+    fn three_spaces() -> BrowserState {
+        let mut pin = tab(1, Life::Background, 0);
+        pin.pinned = true;
+        let mut st = BrowserState {
+            strip: strip(vec![pin, tab(2, Life::Active, 0)], Some(2)),
+            spaces: crate::Spaces::from_parts(
+                vec![
+                    space_of(1, "Personal"),
+                    space_of(2, "Work"),
+                    space_of(3, "Play"),
+                ],
+                sid(1),
+            ),
+            ..BrowserState::default()
+        };
+        st.parked.insert(
+            sid(2),
+            strip(
+                vec![tab(3, Life::Background, 0), tab(4, Life::Sleeping, 0)],
+                Some(3),
+            ),
+        );
+        st
+    }
+
+    fn enter(st: &mut BrowserState, n: u64) {
+        st.apply(&Event::SpaceEntered { space: sid(n) });
+    }
+
+    #[test]
+    fn entering_a_space_swaps_the_strips_and_each_keeps_its_tabs_and_selection() {
+        let mut st = three_spaces();
+        enter(&mut st, 2);
+        assert_eq!(st.spaces.current(), sid(2));
+        assert_eq!(ids(&st.strip), [3, 4]);
+        assert_eq!(st.strip.selected, Some(TabId(3)));
+        assert_eq!(ids(&st.parked[&sid(1)]), [1, 2]);
+        assert_eq!(st.parked[&sid(1)].selected, Some(TabId(2)));
+        // And back: the first space's tabs, its selection, its pin.
+        enter(&mut st, 1);
+        assert_eq!(st.spaces.current(), sid(1));
+        assert_eq!(ids(&st.strip), [1, 2]);
+        assert_eq!(st.strip.selected, Some(TabId(2)));
+        assert!(st.strip.get(TabId(1)).unwrap().pinned);
+        assert_eq!(ids(&st.parked[&sid(2)]), [3, 4]);
+        assert_eq!(st.parked[&sid(2)].selected, Some(TabId(3)));
+    }
+
+    #[test]
+    fn the_selected_tab_of_the_space_left_goes_to_the_background_and_the_one_entered_comes_up() {
+        let mut st = three_spaces();
+        assert_eq!(life(&st, 2), Life::Active);
+        enter(&mut st, 2);
+        assert_eq!(
+            st.parked[&sid(1)].get(TabId(2)).unwrap().life,
+            Life::Background,
+            "the tab left is no longer on screen"
+        );
+        assert_eq!(
+            life(&st, 3),
+            Life::Active,
+            "the remembered tab is on screen"
+        );
+        assert_eq!(
+            life(&st, 4),
+            Life::Sleeping,
+            "a tab without a view is the engine's"
+        );
+    }
+
+    #[test]
+    fn entering_a_space_that_has_no_strip_gives_an_empty_one_and_keeps_the_old() {
+        let mut st = three_spaces();
+        enter(&mut st, 3);
+        assert_eq!(st.spaces.current(), sid(3));
+        assert!(st.strip.tabs.is_empty());
+        assert_eq!(st.strip.selected, None);
+        assert_eq!(ids(&st.parked[&sid(1)]), [1, 2]);
+        assert_eq!(ids(&st.parked[&sid(2)]), [3, 4]);
+        // Leaving an empty space parks nothing.
+        enter(&mut st, 1);
+        assert!(!st.parked.contains_key(&sid(3)));
+    }
+
+    #[test]
+    fn entering_the_current_space_or_one_that_is_not_there_changes_nothing() {
+        let mut st = three_spaces();
+        let before = st.clone();
+        enter(&mut st, 1);
+        enter(&mut st, 9);
+        assert_eq!(st.strip, before.strip);
+        assert_eq!(st.parked, before.parked);
+        assert_eq!(st.spaces, before.spaces);
+    }
+
+    #[test]
+    fn the_closed_tabs_of_a_space_wait_for_it() {
+        let mut st = three_spaces();
+        st.apply(&Event::TabClosed(TabId(1)));
+        assert_eq!(st.strip.closed.len(), 1);
+        enter(&mut st, 2);
+        assert!(
+            st.strip.closed.is_empty(),
+            "the reopen list is this space's"
+        );
+        enter(&mut st, 1);
+        assert_eq!(st.strip.closed.len(), 1);
+    }
+
+    #[test]
+    fn a_space_is_added_renamed_given_an_icon_and_moved() {
+        let mut st = BrowserState::default();
+        st.apply(&Event::SpaceAdded {
+            space: space_of(2, "Work"),
+        });
+        st.apply(&Event::SpaceAdded {
+            space: space_of(3, "Play"),
+        });
+        assert_eq!(st.spaces.list().len(), 3);
+        assert_eq!(st.spaces.current(), sid(1), "adding does not enter");
+        st.apply(&Event::SpaceRenamed {
+            space: sid(2),
+            name: " Study ".to_owned(),
+        });
+        st.apply(&Event::SpaceIconSet {
+            space: sid(2),
+            icon: "🚀".to_owned(),
+        });
+        let two = st.spaces.get(sid(2)).unwrap();
+        assert_eq!((two.name.as_str(), two.icon.as_str()), ("Study", "🚀"));
+        st.apply(&Event::SpaceMoved {
+            space: sid(3),
+            to: 0,
+        });
+        let order: Vec<u64> = st.spaces.list().iter().map(|s| s.id.get()).collect();
+        assert_eq!(order, [3, 1, 2]);
+        // An event about a space that is not there changes nothing.
+        let before = st.spaces.clone();
+        st.apply(&Event::SpaceRenamed {
+            space: sid(9),
+            name: "x".to_owned(),
+        });
+        st.apply(&Event::SpaceMoved {
+            space: sid(9),
+            to: 0,
+        });
+        assert_eq!(st.spaces, before);
+    }
+
+    #[test]
+    fn removing_a_space_drops_its_parked_strip_and_what_the_state_kept_for_its_tabs() {
+        let mut st = three_spaces();
+        st.apply(&Event::TabZoomed {
+            id: TabId(3),
+            permille: 1210,
+        });
+        assert_eq!(
+            st.zoom.tab_count(),
+            1,
+            "a parked tab's zoom is kept like any tab's"
+        );
+        st.apply(&Event::SpaceRemoved { space: sid(2) });
+        assert!(st.spaces.get(sid(2)).is_none());
+        assert!(!st.parked.contains_key(&sid(2)));
+        assert!(st.strip_holding(TabId(3)).is_none());
+        assert_eq!(ids(&st.strip), [1, 2], "the current strip is untouched");
+        assert_eq!(
+            st.zoom.tab_count(),
+            0,
+            "what the state kept for its tabs goes with them"
+        );
+    }
+
+    #[test]
+    fn the_first_space_cannot_be_removed() {
+        let mut st = three_spaces();
+        enter(&mut st, 2);
+        let before = st.clone();
+        st.apply(&Event::SpaceRemoved {
+            space: emblem_primitives::SpaceId::FIRST,
+        });
+        assert_eq!(st.spaces, before.spaces);
+        assert_eq!(st.parked, before.parked);
+        assert_eq!(st.strip, before.strip);
+    }
+
+    #[test]
+    fn removing_the_current_space_leaves_the_first_one_current_and_loses_no_other_tab() {
+        let mut st = three_spaces();
+        enter(&mut st, 2);
+        st.apply(&Event::SpaceRemoved { space: sid(2) });
+        assert_eq!(
+            st.spaces.current(),
+            sid(1),
+            "never a current space that is not there"
+        );
+        assert_eq!(ids(&st.strip), [1, 2]);
+        assert!(
+            st.parked.is_empty(),
+            "the removed space's strip is gone with it"
+        );
+        assert!(st.spaces.get(sid(2)).is_none());
+        assert!(st.strip_holding(TabId(3)).is_none());
+    }
+
+    #[test]
+    fn a_tab_moves_to_another_space_without_going_there() {
+        let mut st = three_spaces();
+        st.apply(&Event::TabMovedToSpace {
+            tab: TabId(2),
+            space: sid(2),
+        });
+        assert_eq!(st.spaces.current(), sid(1), "moving does not switch");
+        assert_eq!(ids(&st.strip), [1]);
+        assert_eq!(
+            st.strip.selected,
+            Some(TabId(1)),
+            "the neighbour is selected here"
+        );
+        assert_eq!(ids(&st.parked[&sid(2)]), [3, 4, 2], "appended");
+        assert_eq!(
+            st.parked[&sid(2)].selected,
+            Some(TabId(3)),
+            "their selection is theirs"
+        );
+        assert_eq!(
+            st.parked[&sid(2)].get(TabId(2)).unwrap().life,
+            Life::Background,
+            "a tab in another space is not the one on screen"
+        );
+    }
+
+    #[test]
+    fn a_pin_that_moves_is_still_a_pin_and_lands_at_the_end_of_the_pins() {
+        let mut st = three_spaces();
+        let mut other = tab(5, Life::Record, 0);
+        other.pinned = true;
+        st.parked.get_mut(&sid(2)).unwrap().tabs.insert(0, other);
+        st.apply(&Event::TabMovedToSpace {
+            tab: TabId(1),
+            space: sid(2),
+        });
+        let dest = &st.parked[&sid(2)];
+        assert_eq!(ids(dest), [5, 1, 3, 4]);
+        assert!(dest.get(TabId(1)).unwrap().pinned);
+        assert!(dest.tabs[..2].iter().all(|t| t.pinned));
+        assert!(dest.tabs[2..].iter().all(|t| !t.pinned));
+    }
+
+    #[test]
+    fn a_tab_moves_to_a_space_that_had_no_strip_and_a_private_tab_never_moves() {
+        let mut st = three_spaces();
+        let mut private = tab(6, Life::Background, 0);
+        private.private = true;
+        st.apply(&Event::TabOpened(private));
+        st.apply(&Event::TabMovedToSpace {
+            tab: TabId(6),
+            space: sid(3),
+        });
+        assert_eq!(
+            ids(&st.strip),
+            [1, 2, 6],
+            "a private tab belongs to no space"
+        );
+        assert!(!st.parked.contains_key(&sid(3)));
+        st.apply(&Event::TabMovedToSpace {
+            tab: TabId(2),
+            space: sid(3),
+        });
+        assert_eq!(ids(&st.parked[&sid(3)]), [2]);
+        // Into the space it is in, to a space that is not there, a tab that is not there: nothing.
+        let before = st.clone();
+        st.apply(&Event::TabMovedToSpace {
+            tab: TabId(1),
+            space: sid(1),
+        });
+        st.apply(&Event::TabMovedToSpace {
+            tab: TabId(1),
+            space: sid(9),
+        });
+        st.apply(&Event::TabMovedToSpace {
+            tab: TabId(99),
+            space: sid(3),
+        });
+        assert_eq!(st.strip, before.strip);
+        assert_eq!(st.parked, before.parked);
+    }
+
+    #[test]
+    fn a_tab_of_a_parked_space_can_move_to_the_current_one() {
+        let mut st = three_spaces();
+        st.apply(&Event::TabMovedToSpace {
+            tab: TabId(4),
+            space: sid(1),
+        });
+        assert_eq!(ids(&st.strip), [1, 2, 4]);
+        assert_eq!(ids(&st.parked[&sid(2)]), [3]);
+    }
+
+    #[test]
+    fn a_parked_tabs_title_loading_audio_crash_and_load_events_reach_that_tab() {
+        let mut st = three_spaces();
+        // Tab 3 is in the parked space 2; a tab with the same events in the current strip is 2.
+        st.apply(&Event::TabTitle {
+            id: TabId(3),
+            title: "Parked".to_owned(),
+        });
+        st.apply(&Event::TabLoading {
+            id: TabId(3),
+            loading: true,
+        });
+        st.apply(&Event::TabHold {
+            id: TabId(3),
+            hold: Hold {
+                audio: true,
+                ..Hold::default()
+            },
+        });
+        st.apply(&Event::TabLoadBegan {
+            id: TabId(3),
+            at: Millis(5),
+        });
+        st.apply(&Event::PipChanged {
+            tab: TabId(3),
+            active: true,
+        });
+        let parked = st.parked[&sid(2)].get(TabId(3)).unwrap();
+        assert_eq!(parked.title, "Parked");
+        assert!(parked.loading, "it has a view, so it loads");
+        assert!(parked.hold.audio);
+        assert_eq!(parked.load_began, Some(Millis(5)));
+        assert!(parked.pip);
+        // The current space's tabs were not the ones that changed.
+        assert_eq!(st.strip.get(TabId(2)).unwrap().title, "");
+        assert!(!st.strip.get(TabId(2)).unwrap().loading);
+        assert!(!st.strip.get(TabId(2)).unwrap().hold.audio);
+        // A crash, and a sleep: the life of the parked tab changes, the current selection does not.
+        st.apply(&Event::TabLife {
+            id: TabId(3),
+            life: Life::Crashed {
+                auto_reloaded: false,
+            },
+            surface: None,
+        });
+        st.apply(&Event::TabCrashReloaded(TabId(4)));
+        assert_eq!(
+            st.parked[&sid(2)].get(TabId(3)).unwrap().life,
+            Life::Crashed {
+                auto_reloaded: false
+            }
+        );
+        assert!(
+            !st.parked[&sid(2)].get(TabId(3)).unwrap().loading,
+            "no view, no load"
+        );
+        assert!(st.parked[&sid(2)].get(TabId(4)).unwrap().reload_spent);
+        assert_eq!(st.strip.selected, Some(TabId(2)));
+        assert_eq!(life(&st, 2), Life::Active);
+    }
+
+    #[test]
+    fn a_new_view_for_a_parked_tab_is_a_background_view_whatever_the_event_says() {
+        let mut st = three_spaces();
+        st.apply(&Event::TabLife {
+            id: TabId(4),
+            life: Life::Active,
+            surface: Some(SurfaceId(40)),
+        });
+        let t = st.parked[&sid(2)].get(TabId(4)).unwrap();
+        assert_eq!(
+            t.life,
+            Life::Background,
+            "only the strip on screen has an Active tab"
+        );
+        assert_eq!(t.surface, Some(SurfaceId(40)));
+    }
+
+    #[test]
+    fn a_parked_tab_is_closed_into_its_own_strips_reopen_list() {
+        let mut st = three_spaces();
+        st.apply(&Event::TabClosed(TabId(4)));
+        assert_eq!(ids(&st.parked[&sid(2)]), [3]);
+        assert_eq!(st.parked[&sid(2)].closed.len(), 1);
+        assert!(
+            st.strip.closed.is_empty(),
+            "the current space's list is its own"
+        );
+        assert!(st.strip_holding(TabId(4)).is_none());
+    }
+
+    #[test]
+    fn clearing_the_history_empties_every_spaces_reopen_list() {
+        let mut st = three_spaces();
+        st.apply(&Event::TabClosed(TabId(4)));
+        st.apply(&Event::TabClosed(TabId(1)));
+        assert_eq!(st.parked[&sid(2)].closed.len(), 1);
+        assert_eq!(st.strip.closed.len(), 1);
+        st.apply(&Event::HistoryCleared {
+            since: Millis(0),
+            at: Millis(10),
+        });
+        assert!(st.strip.closed.is_empty());
+        assert!(
+            st.parked[&sid(2)].closed.is_empty(),
+            "addresses of pages visited go with a clear"
+        );
+    }
+
+    #[test]
+    fn the_whole_state_finds_a_tab_in_any_strip_and_in_any_closed_list() {
+        let mut st = three_spaces();
+        st.apply(&Event::TabClosed(TabId(4)));
+        assert_eq!(st.find_tab(TabId(3)).unwrap().id, TabId(3));
+        assert_eq!(
+            st.find_tab(TabId(4)).unwrap().id,
+            TabId(4),
+            "closed, in a parked strip"
+        );
+        assert!(st.find_tab(TabId(99)).is_none());
+        assert_eq!(st.space_holding(TabId(2)), Some(sid(1)));
+        assert_eq!(st.space_holding(TabId(3)), Some(sid(2)));
+        assert_eq!(
+            st.space_holding(TabId(4)),
+            None,
+            "a closed tab is in no space"
+        );
+        let all: Vec<u64> = st.tabs_everywhere().map(|t| t.id.0).collect();
+        assert_eq!(all, [1, 2, 3]);
     }
 }
