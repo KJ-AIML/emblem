@@ -234,8 +234,9 @@ pub struct Foot {
     /// The sidebar's width as the window drew it, for what fits and for the popover's clamp.
     width: f32,
     pop: Popover<Action, Card>,
-    /// What the open popover hangs from.
-    anchor: Option<Anchor>,
+    /// What the open popover hangs from, and the x of it. Kept past a pick (which closes the state
+    /// machine), so that the card a menu row opens hangs from the same place.
+    anchor: Option<(Anchor, f32)>,
     /// The open card's view and its subscription.
     card: Option<Entity<CardView>>,
     _card: Option<Subscription>,
@@ -357,7 +358,7 @@ impl Foot {
         self.card = None;
         self._card = None;
         self.pop.open_menu(x, rows);
-        self.anchor = Some(anchor);
+        self.anchor = Some((anchor, x));
         self.take_keyboard(window, cx);
         cx.notify();
     }
@@ -381,11 +382,17 @@ impl Foot {
         self.card = Some(view);
         self._card = Some(sub);
         self.pop.open_card(x, card.clone());
-        self.anchor = Some(anchor);
+        self.anchor = Some((anchor, x));
         if !window.is_window_active() {
             window.activate_window();
         }
         cx.notify();
+    }
+
+    /// Opens `card` where the popover that is open (or was, a moment ago) hangs from.
+    fn open_here(&mut self, card: &Card, window: &mut Window, cx: &mut Context<Foot>) {
+        let (anchor, x) = self.anchor.unwrap_or((Anchor::Plus, center_x(0)));
+        self.open_card(anchor, x, card, window, cx);
     }
 
     /// What a card said.
@@ -398,10 +405,7 @@ impl Foot {
                 self.run(command, window, cx);
             }
             CardEvent::Close => self.finish(cx),
-            CardEvent::Open(card) => {
-                let (anchor, x) = (self.anchor.unwrap_or(Anchor::Plus), self.pop.anchor());
-                self.open_card(anchor, x.unwrap_or(center_x(0)), card, window, cx);
-            }
+            CardEvent::Open(card) => self.open_here(card, window, cx),
         }
     }
 
@@ -419,10 +423,7 @@ impl Foot {
     /// A row of the menu was chosen (clicked, or Return on it).
     fn act(&mut self, action: Action, window: &mut Window, cx: &mut Context<Foot>) {
         match &action {
-            Action::Open(card) => {
-                let (anchor, x) = (self.anchor.unwrap_or(Anchor::Plus), self.pop.anchor());
-                self.open_card(anchor, x.unwrap_or(center_x(0)), card, window, cx);
-            }
+            Action::Open(card) => self.open_here(card, window, cx),
             other => {
                 self.finish(cx);
                 if let Some(command) = other.command() {
@@ -486,7 +487,7 @@ impl Foot {
     /// A press outside the popover: it closes, and a button that the same press lands on does not
     /// open it again.
     fn pressed_outside(&mut self, window: &mut Window, cx: &mut Context<Foot>) {
-        self.closed_by_press = self.anchor;
+        self.closed_by_press = self.anchor.map(|(anchor, _)| anchor);
         self.dismiss(cx);
         cx.defer_in(window, |this, _, _| this.closed_by_press = None);
     }
@@ -554,10 +555,11 @@ impl Foot {
     }
 
     /// The popover over the row, when one is open.
-    fn popover(&self, theme: Theme, cx: &mut Context<Foot>) -> Option<AnyElement> {
+    fn popover(&self, theme: Theme, window: &Window, cx: &mut Context<Foot>) -> Option<AnyElement> {
         let anchor = self.pop.anchor()?;
         let sidebar = self.sidebar_w();
         let bottom = FOOT_H + GAP_ABOVE;
+        let max_h = popover::max_height(f32::from(window.viewport_size().height), bottom);
         let frame = match self.pop.content()? {
             Content::Menu { rows, .. } => {
                 let width = width_for(MENU_W, sidebar);
@@ -585,11 +587,24 @@ impl Foot {
                         )),
                     )
                 });
-                popover::panel(left_for(anchor, width, sidebar), width, bottom, theme).child(body)
+                popover::panel(
+                    left_for(anchor, width, sidebar),
+                    width,
+                    bottom,
+                    max_h,
+                    theme,
+                )
+                .child(body)
             }
             Content::Card(_) => {
                 let width = width_for(space_forms::CARD_W, sidebar);
-                let panel = popover::panel(left_for(anchor, width, sidebar), width, bottom, theme);
+                let panel = popover::panel(
+                    left_for(anchor, width, sidebar),
+                    width,
+                    bottom,
+                    max_h,
+                    theme,
+                );
                 match &self.card {
                     Some(card) => panel.child(card.clone()),
                     None => panel,
@@ -693,7 +708,7 @@ impl Render for Foot {
             .w_full()
             .h(px(FOOT_H))
             .child(row)
-            .children(self.popover(theme, cx))
+            .children(self.popover(theme, window, cx))
     }
 }
 

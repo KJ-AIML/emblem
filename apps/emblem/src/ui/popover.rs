@@ -342,18 +342,33 @@ pub fn left_for(anchor: f32, width: f32, sidebar: f32) -> f32 {
     (anchor - usable(width) / 2.).clamp(MARGIN, widest)
 }
 
+/// What is kept clear above a panel, at the sidebar's top: the traffic row (where the window's
+/// buttons are) and a margin.
+pub const TOP_CLEAR: f32 = 48.;
+/// The least tall a panel may be made, however small the window.
+const MIN_H: f32 = 120.;
+
+/// The tallest a panel may be in a window `window_h` high, when it hangs `bottom` points above the
+/// window's bottom edge: it stops short of the traffic row. A card taller than that scrolls.
+pub fn max_height(window_h: f32, bottom: f32) -> f32 {
+    (usable(window_h) - usable(bottom) - TOP_CLEAR).max(MIN_H)
+}
+
 /// The panel's frame: where it hangs (`bottom` points above the foot's bottom edge, `left` from
-/// the sidebar's left), how wide, and how it looks: the suggestions panel's surface (`theme.panel`,
-/// a one-point rule, concentric corners) with a shadow so that it reads as above the list. It
-/// takes the mouse (`occlude`): what it covers does not hover or click through it.
-pub fn panel(left: f32, width: f32, bottom: f32, theme: Theme) -> Div {
+/// the sidebar's left), how wide and at most how tall, and how it looks: the suggestions panel's
+/// surface (`theme.panel`, a one-point rule, concentric corners) with a shadow so that it reads as
+/// above the list. It takes the mouse (`occlude`): what it covers does not hover or click through
+/// it.
+pub fn panel(left: f32, width: f32, bottom: f32, max_h: f32, theme: Theme) -> Div {
     div()
         .absolute()
         .bottom(px(bottom))
         .left(px(left))
         .w(px(width))
+        .max_h(px(max_h))
         .flex()
         .flex_col()
+        .overflow_hidden()
         .bg(theme.panel)
         .border_1()
         .border_color(theme.rule)
@@ -650,6 +665,17 @@ mod tests {
         // Pushed in from the left and from the right.
         assert_eq!(left_for(20., 200., 420.), MARGIN);
         assert_eq!(left_for(400., 200., 420.), 420. - MARGIN - 200.);
+    }
+
+    #[test]
+    fn a_tall_panel_stops_short_of_the_traffic_row_and_never_below_its_minimum() {
+        // 800 high, hanging 42 above the bottom: up to 48 from the top.
+        assert_eq!(max_height(800., 42.), 800. - 42. - TOP_CLEAR);
+        // At the window's minimum height (360) a New Space card scrolls.
+        assert_eq!(max_height(360., 42.), 270.);
+        assert_eq!(max_height(100., 42.), MIN_H);
+        assert_eq!(max_height(f32::NAN, 42.), MIN_H);
+        assert_eq!(max_height(800., f32::NAN), 800. - TOP_CLEAR);
     }
 
     #[test]

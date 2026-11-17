@@ -815,7 +815,9 @@ impl Render for CardView {
             .flex()
             .flex_col()
             .items_center()
-            .w_full();
+            .w_full()
+            .min_h(px(0.))
+            .overflow_y_scroll();
         // The Icon card, and the grid of New Space's icon button: the icons alone.
         if self.choosing {
             return root.p(px(GRID_PAD)).child(self.grid(theme, cx));
