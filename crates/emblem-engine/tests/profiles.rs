@@ -1157,3 +1157,212 @@ fn deleting_the_current_profile_stops_its_downloads_but_deleting_another_does_no
     assert!(w.state().downloads.entries[&DownloadId(7)].state.is_live());
     Ok(())
 }
+
+// ---- the flag turned off inside another profile (P5 F1) --------------------------------------------
+
+fn spaces_flag(w: &mut Phone, on: bool) -> Result<Value, EngineError> {
+    w.ui(
+        "settings.set",
+        json!({ "key": "flags.spaces", "value": on }),
+    )
+}
+
+#[test]
+fn turning_the_flag_off_inside_another_profile_goes_back_to_personal_the_way_a_switch_does()
+-> Res<()> {
+    let mut w = Phone::new()?;
+    w.open("https://personal.example/")?;
+    w.ui("profile.new", json!({ "name": "Work" }))?;
+    let work_tab = w.state().strip.tabs[0].id;
+    let t = w.open("https://work.example/")?;
+    w.visit(t, "https://work.example/", "Work page")?;
+    // A running download of the profile that is left stops with it.
+    start_download(&mut w, t, 1)?;
+    let from = w.web.applied.len();
+    let records = w.host.world.len();
+
+    spaces_flag(&mut w, false)?;
+
+    assert_eq!(w.current(), &ProfileId::personal(), "Personal is current");
+    assert!(!w.state().settings.flags.spaces);
+    assert_eq!(w.switched, [pid("p2"), ProfileId::personal()]);
+    assert_eq!(w.urls(), ["https://personal.example/"]);
+    assert!(w.history_urls().is_empty(), "p2's history is not in sight");
+    assert_eq!(w.web.live().len(), 1, "R1: one view");
+    // The views of the profile that was left went, without a picture.
+    let mut gone = w.destroyed_since(from);
+    gone.sort();
+    assert!(gone.contains(&work_tab) && gone.contains(&t), "{gone:?}");
+    // The download stopped and its row says so, in the file of the profile that was left.
+    assert!(
+        w.host
+            .files
+            .get(&pid("p2"))
+            .into_iter()
+            .flatten()
+            .any(|r| matches!(
+                r,
+                Record::Download { id, entry: Some(e), .. }
+                    if *id == DownloadId(1) && e.state == emblem_domain::DownloadState::Cancelled
+            ))
+    );
+    // The registry says Personal is current, in the world's file.
+    let registry = w.host.world[records..]
+        .iter()
+        .rev()
+        .find_map(|r| match r {
+            Record::Profiles(doc) => Some(doc.clone()),
+            _ => None,
+        })
+        .ok_or("the registry was not written")?;
+    assert_eq!(registry.current, ProfileId::personal());
+    assert_eq!(registry.list.len(), 2, "Work is still in the list");
+    // With the flag off the profile commands say so.
+    let got = w.ui("profile.switch", json!({ "profile": "p2" }));
+    assert_eq!(code(got)?, ErrorCode::Unavailable);
+    Ok(())
+}
+
+#[test]
+fn turning_the_flag_off_inside_another_profile_with_a_private_tab_open_is_refused_and_the_flag_stays_on()
+-> Res<()> {
+    let mut w = Phone::new()?;
+    w.ui("profile.new", json!({ "name": "Work" }))?;
+    w.ui("tab.newPrivate", json!({}))?;
+    let effects = w.web.applied.len();
+    let records = w.host.world.len();
+
+    let got = spaces_flag(&mut w, false);
+
+    assert_eq!(message(got)?, emblem_engine::cmds::CLOSE_PRIVATE_FIRST);
+    assert!(w.state().settings.flags.spaces, "the flag was not changed");
+    assert_eq!(w.current(), &pid("p2"));
+    assert_eq!(w.web.applied.len(), effects, "nothing was destroyed");
+    assert_eq!(w.host.world.len(), records, "nothing was written");
+
+    // Closed, the same change is made.
+    let private = w
+        .state()
+        .strip
+        .tabs
+        .iter()
+        .find(|t| t.private)
+        .map(|t| t.id)
+        .ok_or("no private tab")?;
+    w.ui("tab.close", json!({ "id": private.0 }))?;
+    spaces_flag(&mut w, false)?;
+    assert_eq!(w.current(), &ProfileId::personal());
+    Ok(())
+}
+
+#[test]
+fn a_private_tab_in_a_parked_space_of_the_profile_also_stops_the_flag_from_going_off() -> Res<()> {
+    let mut w = Phone::new()?;
+    w.ui("profile.new", json!({ "name": "Work" }))?;
+    w.ui("tab.newPrivate", json!({}))?;
+    w.ui("space.new", json!({}))?;
+    let got = spaces_flag(&mut w, false);
+    assert_eq!(message(got)?, emblem_engine::cmds::CLOSE_PRIVATE_FIRST);
+    assert!(w.state().settings.flags.spaces);
+    Ok(())
+}
+
+#[test]
+fn turning_the_flag_on_again_moves_nothing_and_turning_it_off_in_personal_switches_nothing()
+-> Res<()> {
+    let mut w = Phone::new()?;
+    w.ui("profile.new", json!({ "name": "Work" }))?;
+    spaces_flag(&mut w, false)?;
+    assert_eq!(w.current(), &ProfileId::personal());
+    let switches = w.switched.len();
+    let effects = w.web.applied.len();
+
+    // On again: the person stays in Personal.
+    spaces_flag(&mut w, true)?;
+    assert_eq!(w.current(), &ProfileId::personal());
+    assert_eq!(w.switched.len(), switches);
+    assert_eq!(w.web.applied.len(), effects, "no view was touched");
+
+    // Off in Personal: no profile to leave, so nothing is switched or destroyed.
+    spaces_flag(&mut w, false)?;
+    assert_eq!(w.switched.len(), switches);
+    assert!(
+        w.web.applied[effects..]
+            .iter()
+            .all(|e| !matches!(e, Effect::SwitchProfile { .. } | Effect::DestroyView { .. })),
+        "{:?}",
+        &w.web.applied[effects..]
+    );
+    Ok(())
+}
+
+// ---- a switch frees what sleeping tabs kept (P5 F1) ----------------------------------------------
+
+/// Tab `keep` is on screen and `sleeper` has been put to sleep by memory pressure, with its picture
+/// kept (`naps`).
+fn put_to_sleep(w: &mut Phone, sleeper: &str, keep: &str) -> Res<TabId> {
+    let sleeper = w.open(sleeper)?;
+    w.open(keep)?;
+    w.exec(
+        "tabs.memoryPressure",
+        json!({ "level": "critical" }),
+        Call::internal(),
+    )?;
+    assert!(
+        w.state()
+            .strip
+            .get(sleeper)
+            .is_some_and(|t| t.life == emblem_domain::Life::Sleeping),
+        "the setup: the tab sleeps"
+    );
+    assert!(w.web.naps.contains_key(&sleeper), "the setup: it has a nap");
+    Ok(sleeper)
+}
+
+#[test]
+fn a_switch_frees_the_pictures_and_back_forward_lists_of_sleeping_tabs() -> Res<()> {
+    let mut w = Phone::new()?;
+    put_to_sleep(&mut w, "https://sleeper.example/", "https://shown.example/")?;
+    w.ui("profile.new", json!({ "name": "Work" }))?;
+    assert!(
+        w.web.naps.is_empty(),
+        "no nap of the profile that was left is kept: {:?}",
+        w.web.naps
+    );
+    // Sleeping tabs of the profile just entered, then back: the same.
+    put_to_sleep(
+        &mut w,
+        "https://work-sleeper.example/",
+        "https://work.example/",
+    )?;
+    w.ui("profile.switch", json!({ "profile": "personal" }))?;
+    assert!(w.web.naps.is_empty(), "{:?}", w.web.naps);
+    Ok(())
+}
+
+#[test]
+fn a_sleeping_tab_in_a_parked_space_is_freed_by_a_switch_too() -> Res<()> {
+    let mut w = Phone::new()?;
+    let pin = w.open("https://pin.example/")?;
+    w.ui("tab.pin", json!({ "id": pin.0, "pinned": true }))?;
+    // Leaving the space puts the pin to sleep at once, with its picture.
+    w.ui("space.new", json!({}))?;
+    assert!(
+        w.web.naps.contains_key(&pin),
+        "the setup: the pin has a nap"
+    );
+    w.ui("profile.new", json!({ "name": "Work" }))?;
+    assert!(w.web.naps.is_empty(), "{:?}", w.web.naps);
+    Ok(())
+}
+
+#[test]
+fn deleting_the_current_profile_frees_the_naps_of_its_sleeping_tabs() -> Res<()> {
+    let mut w = Phone::new()?;
+    w.ui("profile.new", json!({ "name": "Work" }))?;
+    put_to_sleep(&mut w, "https://sleeper.example/", "https://shown.example/")?;
+    w.ui("profile.delete", json!({}))?;
+    assert!(w.web.naps.is_empty(), "{:?}", w.web.naps);
+    assert_eq!(w.deleted, [pid("p2")]);
+    Ok(())
+}

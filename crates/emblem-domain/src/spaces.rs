@@ -77,20 +77,43 @@ fn yes() -> bool {
     true
 }
 
-/// `raw` as a space or profile name: trimmed, 1 to 40 characters, no control character. `None` for
-/// anything else, so a command can refuse it and say why; `repair_name` is what a stored name gets.
+/// Characters that draw nothing and are not control characters (category Cf): the zero-width
+/// space, joiners and direction marks (U+200B to U+200F), the embedding and override controls
+/// (U+202A to U+202E), the word joiner and the invisible operators (U+2060 to U+2064), the
+/// isolates (U+2066 to U+2069), the byte-order mark (U+FEFF) and the soft hyphen (U+00AD). In a
+/// name they would make it look blank or read the wrong way round, so a name never keeps them.
+fn is_format_mark(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+            | '\u{00AD}'
+    )
+}
+
+/// `raw` as a space or profile name: the zero-width and direction characters taken out
+/// (`is_format_mark`), then trimmed, 1 to 40 characters, no control character. `None` for anything
+/// else (a name that is nothing but white space or such characters has nothing to show), so a
+/// command can refuse it and say why; `repair_name` is what a stored name gets.
 pub fn clean_name(raw: &str) -> Option<String> {
-    let name = raw.trim();
+    let shown: String = raw.chars().filter(|c| !is_format_mark(*c)).collect();
+    let name = shown.trim();
     let fits = !name.is_empty()
         && name.chars().count() <= MAX_NAME_CHARS
         && !name.chars().any(char::is_control);
     fits.then(|| name.to_owned())
 }
 
-/// A stored name made fit for use: control characters dropped, trimmed, cut to 40 characters, and
-/// `fallback` when nothing is left.
+/// A stored name made fit for use: control characters and the invisible ones (`is_format_mark`)
+/// dropped, trimmed, cut to 40 characters, and `fallback` when nothing is left.
 pub(crate) fn repair_name(raw: &str, fallback: &str) -> String {
-    let kept: String = raw.chars().filter(|c| !c.is_control()).collect();
+    let kept: String = raw
+        .chars()
+        .filter(|c| !c.is_control() && !is_format_mark(*c))
+        .collect();
     let name: String = kept.trim().chars().take(MAX_NAME_CHARS).collect();
     // A cut can leave a space at the end.
     let name = name.trim_end();
@@ -516,6 +539,54 @@ mod tests {
         assert_eq!(clean_name(&"\u{e9}".repeat(41)), None);
         // The 40 are counted after the trim.
         assert!(clean_name(&format!("  {}  ", "a".repeat(40))).is_some());
+    }
+
+    #[test]
+    fn zero_width_and_direction_characters_never_make_a_name_look_blank_or_spoofed() {
+        // The ranges of the brief, one by one.
+        let invisible: Vec<char> = ('\u{200B}'..='\u{200F}')
+            .chain('\u{202A}'..='\u{202E}')
+            .chain('\u{2060}'..='\u{2064}')
+            .chain('\u{2066}'..='\u{2069}')
+            .chain(['\u{FEFF}', '\u{00AD}'])
+            .collect();
+        for c in &invisible {
+            // Alone, or with white space around it, nothing is left to see: refused.
+            assert_eq!(clean_name(&c.to_string()), None, "{c:?}");
+            assert_eq!(clean_name(&format!(" {c} \t")), None, "{c:?}");
+            // Inside a name it is taken out.
+            assert_eq!(
+                clean_name(&format!("Wo{c}rk")).as_deref(),
+                Some("Work"),
+                "{c:?}"
+            );
+        }
+        // A name of nothing but them, in any number.
+        let all: String = invisible.iter().collect();
+        assert_eq!(clean_name(&all), None);
+        // A right-to-left override at the front cannot turn the name round.
+        assert_eq!(clean_name("\u{202E}krow").as_deref(), Some("krow"));
+        // What is not in the list stays: a space inside a name, a non-ASCII letter, an emoji.
+        assert_eq!(clean_name("a  b").as_deref(), Some("a  b"));
+        assert_eq!(
+            clean_name("\u{e9}t\u{e9}").as_deref(),
+            Some("\u{e9}t\u{e9}")
+        );
+        assert_eq!(
+            clean_name("\u{1F4BC} Work").as_deref(),
+            Some("\u{1F4BC} Work")
+        );
+        // The 40 characters are counted after they are taken out.
+        let padded = format!("\u{200B}{}\u{200B}", "a".repeat(40));
+        assert_eq!(
+            clean_name(&padded).as_deref(),
+            Some("a".repeat(40).as_str())
+        );
+        assert_eq!(clean_name(&format!("{padded}a")), None);
+        // A stored name is mended the same way.
+        assert_eq!(repair_name("\u{200B}Wo\u{202E}rk", "Fallback"), "Work");
+        assert_eq!(repair_name("\u{200B}\u{FEFF}", "Fallback"), "Fallback");
+        assert_eq!(repair_name(" \u{00AD} ", "Fallback"), "Fallback");
     }
 
     #[test]

@@ -864,6 +864,81 @@ fn there_is_a_limit_to_the_spaces_a_script_can_make() -> Res<()> {
 }
 
 #[test]
+fn the_cap_on_a_scripts_tabs_counts_every_space_not_only_the_one_shown() -> Res<()> {
+    // Three spaces, a script keeps tabs in each (63 with the blank tabs it makes by entering the two
+    // empty spaces, which are bench tabs too), opens a 64th, and the 65th is refused wherever the
+    // script is: the cap is 64 for the whole window, not 64 for each space.
+    let mut w = W::new(true)?;
+    w.restore(session(1, &[("a.test", false)], Some(0), vec![]))?;
+    let mut opened = 0;
+    for (space, tabs) in [(1, 21), (2, 20), (3, 20)] {
+        w.script("space.enter", json!({ "space": space }))?;
+        for _ in 0..tabs {
+            w.script(
+                "tab.new",
+                json!({ "url": format!("https://s-{opened}.test/") }),
+            )?;
+            opened += 1;
+        }
+    }
+    w.script("tab.new", json!({ "url": "https://s-64.test/" }))?;
+    for space in [3, 1, 2] {
+        w.script("space.enter", json!({ "space": space }))?;
+        let refused = w
+            .script("tab.new", json!({ "url": "https://one-too-many.test/" }))
+            .err()
+            .ok_or("the 65th tab was opened")?;
+        assert_eq!(refused.code, ErrorCode::Busy, "in space {space}");
+    }
+    // A tab the script closes in one space gives its place back in another.
+    w.script("space.enter", json!({ "space": 1 }))?;
+    let mine = w
+        .state()
+        .strip
+        .tabs
+        .iter()
+        .find(|t| t.host() == Some("s-0.test"))
+        .map(|t| t.id)
+        .ok_or("no tab s-0")?;
+    w.script("tab.close", json!({ "id": mine.0 }))?;
+    w.script("space.enter", json!({ "space": 3 }))?;
+    w.script("tab.new", json!({ "url": "https://fits-now.test/" }))?;
+    assert_eq!(
+        code(w.script("tab.new", json!({ "url": "https://again.test/" })))?,
+        ErrorCode::Busy
+    );
+    Ok(())
+}
+
+#[test]
+fn a_name_made_of_zero_width_characters_is_refused_and_one_with_them_is_cleaned() -> Res<()> {
+    let mut w = W::standard()?;
+    for blank in ["\u{200B}", "\u{202E}", "\u{FEFF}", " \u{2060}\u{00AD} "] {
+        let before = w.state().spaces.list().len();
+        assert_eq!(
+            code(w.ui("space.new", json!({ "name": blank })))?,
+            ErrorCode::BadParams,
+            "{blank:?}"
+        );
+        assert_eq!(
+            code(w.ui("space.rename", json!({ "space": 2, "name": blank })))?,
+            ErrorCode::BadParams,
+            "{blank:?}"
+        );
+        assert_eq!(w.state().spaces.list().len(), before);
+    }
+    w.ui(
+        "space.rename",
+        json!({ "space": 2, "name": "\u{202E}Wo\u{200B}rk\u{200D}" }),
+    )?;
+    assert_eq!(
+        w.state().spaces.get(sid(2)).map(|s| s.name.as_str()),
+        Some("Work")
+    );
+    Ok(())
+}
+
+#[test]
 fn a_space_is_renamed_given_an_icon_and_moved_and_the_list_is_written() -> Res<()> {
     let mut w = W::standard()?;
     w.ui("space.rename", json!({ "space": 2, "name": " Job " }))?;
@@ -1379,6 +1454,75 @@ fn a_title_a_load_and_a_crash_of_a_parked_page_reach_that_tab() -> Res<()> {
 }
 
 #[test]
+fn a_pop_up_closed_by_its_page_in_a_parked_space_leaves_its_neighbour_for_the_sleeper() -> Res<()> {
+    // A sign-in pop-up of `a.test` (space 1) is selected; the person goes to space 2 while it waits;
+    // its page then calls `window.close()`. The tab the strip remembers next is `a.test`: it must be
+    // an ordinary background tab of a parked strip (`views_agree` fails on an `Active` one there),
+    // and the timer and the memory pressure must be able to put it to sleep.
+    let mut w = W::standard()?;
+    let a = w.id("a.test")?;
+    let surface = emblem_primitives::SurfaceId(900);
+    w.web.open_pending(surface);
+    w.web_event(WebEvent::Opened {
+        opener: a,
+        surface: Some(surface),
+        url: Some(emblem_primitives::SiteUrl::parse("https://login.test/")?),
+        gesture: true,
+        background: false,
+    })?;
+    let pop = w.id("login.test")?;
+    assert_eq!(w.selected().as_deref(), Some("login.test"));
+    w.ui("space.enter", json!({ "space": 2 }))?;
+    assert_eq!(w.life("login.test")?, Life::Background);
+
+    w.web_event(WebEvent::CloseRequested { tab: pop })?;
+    assert_eq!(w.parked(1), ["pin1.test", "a.test"], "the pop-up is gone");
+    assert_eq!(
+        w.life("a.test")?,
+        Life::Background,
+        "the remembered tab of a parked strip is not on screen"
+    );
+    assert_eq!(
+        w.state().parked.get(&sid(1)).and_then(|s| s.selected),
+        Some(a),
+        "and it is the one that is remembered"
+    );
+    assert!(!w.web.live().contains(&pop), "the pop-up's view went");
+
+    // The sleeper reaches it, by the timer and by memory pressure.
+    w.clock.advance(15 * MIN);
+    let slept = w.internal("tabs.tick", json!({}))?;
+    let slept: Vec<u64> = serde_json::from_value(slept["slept"].clone())?;
+    assert!(slept.contains(&a.0), "the timer sleeps it: {slept:?}");
+    assert_eq!(w.life("a.test")?, Life::Sleeping);
+    assert!(!w.web.live().contains(&a), "no live view is left behind");
+    Ok(())
+}
+
+#[test]
+fn the_pressure_sleeper_reaches_the_neighbour_of_a_tab_closed_in_a_parked_space() -> Res<()> {
+    let mut w = W::standard()?;
+    let a = w.id("a.test")?;
+    let surface = emblem_primitives::SurfaceId(901);
+    w.web.open_pending(surface);
+    w.web_event(WebEvent::Opened {
+        opener: a,
+        surface: Some(surface),
+        url: Some(emblem_primitives::SiteUrl::parse("https://login.test/")?),
+        gesture: true,
+        background: false,
+    })?;
+    let pop = w.id("login.test")?;
+    w.ui("space.enter", json!({ "space": 2 }))?;
+    w.web_event(WebEvent::CloseRequested { tab: pop })?;
+    w.internal("tabs.memoryPressure", json!({ "level": "critical" }))?;
+    assert_eq!(w.life("a.test")?, Life::Sleeping);
+    assert!(!w.web.live().contains(&a));
+    assert_eq!(w.life("b2.test")?, Life::Active, "the shown tab stays");
+    Ok(())
+}
+
+#[test]
 fn a_download_a_parked_tab_starts_is_listed_as_the_person_s_not_a_private_one() -> Res<()> {
     let mut w = W::standard()?;
     w.ui("space.enter", json!({ "space": 2 }))?;
@@ -1430,18 +1574,102 @@ fn a_page_in_a_parked_space_can_get_its_icon() -> Res<()> {
 
 #[test]
 fn rapid_switching_keeps_every_view_true() -> Res<()> {
-    // Entering and leaving fast: each step checks the views of every space.
+    // Entering and leaving fast while the pages go on talking: each round every page that has a view
+    // gets a title and a navigation (some still loading when the person leaves), a page opens a
+    // pop-up that its own page closes after the person has gone to another space, and a
+    // report arrives for a tab that was just parked. Each step checks the views of every space.
     let mut w = W::standard()?;
-    for _ in 0..10 {
+    let mut surface = 900;
+    for round in 0..12_u64 {
+        // Every page with a view reports: the title, then a navigation that finishes in the even
+        // rounds and is still going when the space changes in the odd ones.
+        let live = w.web.live();
+        for tab in &live {
+            w.web_event(WebEvent::Title {
+                tab: *tab,
+                title: format!("round {round}"),
+            })?;
+            w.web_event(WebEvent::Committed {
+                tab: *tab,
+                url: emblem_primitives::SiteUrl::parse(&format!("https://r{round}.test/"))?,
+            })?;
+            if round % 2 == 0 {
+                w.web_event(WebEvent::LoadFinished { tab: *tab })?;
+            }
+        }
+        // A pop-up of the tab on screen, selected at once.
+        let shown = w.state().strip.selected;
+        let opener = shown.filter(|id| w.web.live().contains(id));
+        let mut popup = None;
+        if round % 3 == 0
+            && let Some(opener) = opener
+        {
+            surface += 1;
+            w.web.open_pending(emblem_primitives::SurfaceId(surface));
+            w.web_event(WebEvent::Opened {
+                opener,
+                surface: Some(emblem_primitives::SurfaceId(surface)),
+                url: Some(emblem_primitives::SiteUrl::parse("https://pop.test/")?),
+                gesture: true,
+                background: false,
+            })?;
+            popup = w.state().strip.selected;
+        }
+        let left = w.state().strip.selected;
         w.ui("space.next", json!({}))?;
         w.clock.advance(100);
+        // The page of the tab just left (now parked) reports late, and finishes its load. The tab
+        // on screen keeps its own title through it.
+        let on_screen = w.state().strip.selected_tab().map(|t| t.title.clone());
+        if let Some(left) = left.filter(|id| w.web.live().contains(id)) {
+            w.web_event(WebEvent::Title {
+                tab: left,
+                title: format!("late {round}"),
+            })?;
+            w.web_event(WebEvent::LoadFinished { tab: left })?;
+            assert_eq!(
+                w.state()
+                    .tabs_everywhere()
+                    .find(|t| t.id == left)
+                    .map(|t| t.title.clone())
+                    .as_deref(),
+                Some(format!("late {round}").as_str()),
+                "the title of a parked tab reaches that tab"
+            );
+        }
+        assert_eq!(
+            w.state().strip.selected_tab().map(|t| t.title.clone()),
+            on_screen,
+            "a report for a parked tab did not land on the one on screen"
+        );
+        // The pop-up closes itself from the strip it is parked in.
+        if let Some(pop) = popup.filter(|id| Some(*id) != w.state().strip.selected) {
+            w.web_event(WebEvent::CloseRequested { tab: pop })?;
+            assert!(
+                w.state().tabs_everywhere().all(|t| t.id != pop),
+                "the pop-up is gone from every space"
+            );
+        }
     }
-    assert_eq!(w.current(), sid(2), "ten steps round three spaces");
-    assert_eq!(
-        w.state().tabs_everywhere().count(),
-        5 + 1,
-        "five restored, one blank for space 3"
-    );
+    assert_eq!(w.current(), sid(1), "twelve steps round three spaces");
+    // No tab is in two places (checked after every step either).
+    let ids: Vec<TabId> = w.state().tabs_everywhere().map(|t| t.id).collect();
+    let unique: BTreeSet<TabId> = ids.iter().copied().collect();
+    assert_eq!(ids.len(), unique.len());
+    // The pages finish what they were loading; then the timer sleeps every parked page, whatever the
+    // pages did in between.
+    for tab in w.web.live() {
+        w.web_event(WebEvent::LoadFinished { tab })?;
+    }
+    w.clock.advance(15 * MIN);
+    w.internal("tabs.tick", json!({}))?;
+    let st = w.state();
+    for (space, strip) in &st.parked {
+        assert!(
+            strip.tabs.iter().all(|t| !t.life.has_view()),
+            "space {space}: a parked tab is awake after the tick"
+        );
+    }
     Ok(())
 }
 

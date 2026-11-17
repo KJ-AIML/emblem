@@ -54,14 +54,13 @@ const UI_SCRIPT: Surfaces = Surfaces::UI.union(Surfaces::SCRIPT);
 pub(crate) const MAX_SCRIPT_TABS: usize = 64;
 
 /// Has the script surface a place for one more bench tab with a web view? `busy` when it has
-/// `MAX_SCRIPT_TABS` already. Counted from the strip, so there is no counter to keep in step with
-/// closes, crashes and restores.
+/// `MAX_SCRIPT_TABS` already. Counted from the strips of every space (the shown one and the parked
+/// ones: a script that goes from space to space has one cap, not one for each), so there is no
+/// counter to keep in step with closes, crashes and restores.
 fn script_tab_room(ctx: &Ctx<'_>) -> Result<(), CmdError> {
     let kept = ctx
         .state()
-        .strip
-        .tabs
-        .iter()
+        .tabs_everywhere()
         .filter(|t| t.origin == TabOrigin::Bench && t.life != Life::Internal)
         .count();
     if kept >= MAX_SCRIPT_TABS {

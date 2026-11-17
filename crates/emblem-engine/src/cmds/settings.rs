@@ -46,11 +46,12 @@ use emblem_blueprint::{
 };
 use emblem_domain::shield::plain_host;
 use emblem_domain::{BrowserState, Event, popups};
-use emblem_primitives::{DisabledReason, ErrorCode, SiteUrl};
+use emblem_primitives::{DisabledReason, ErrorCode, ProfileId, SiteUrl};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use super::profiles::{leave, refuse_private};
 use super::shield::shield_effect;
 use super::spaces::enter_first_space;
 use super::test_world_only;
@@ -161,13 +162,28 @@ impl Command for SettingsSet {
                 None
             };
         // Spaces turned off while a later space is shown: the first space is entered (the person
-        // would otherwise be left on tabs with no way to switch). Turned on again, nothing moves.
-        if old.flags.spaces && !new.flags.spaces {
+        // would otherwise be left on tabs with no way to switch). Turned off inside a profile other
+        // than Personal, the window goes back to Personal the way `profile.switch` does (the
+        // profile commands are dark with the flag off, so there would be no way back, and the
+        // browser would keep writing into that profile); a private tab open refuses the change,
+        // as it refuses a switch. Turned on again, nothing moves.
+        let back_to_personal =
+            old.flags.spaces && !new.flags.spaces && !ctx.state().profiles.current().is_personal();
+        if back_to_personal {
+            refuse_private(ctx.state())?;
+        } else if old.flags.spaces && !new.flags.spaces {
             enter_first_space(ctx);
         }
         ctx.emit(Event::SettingsChanged(new));
         if let Some(effect) = effect {
             ctx.effect(effect);
+        }
+        if back_to_personal {
+            let personal = ProfileId::personal();
+            ctx.emit(Event::ProfileSwitched {
+                profile: personal.clone(),
+            });
+            leave(ctx, &personal);
         }
         Ok(Outcome::Ready(()))
     }
