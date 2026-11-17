@@ -316,7 +316,10 @@ mod tests {
         for n in 1..=9 {
             let b = bound(&format!("ctrl-{n}"));
             let params = format!("{{\"index\":{n}}}");
-            assert_eq!((b.id, b.params), ("space.enterIndex", Some(params.as_str())));
+            assert_eq!(
+                (b.id, b.params),
+                ("space.enterIndex", Some(params.as_str()))
+            );
         }
         assert_eq!(
             Keymap::default().command_for("ctrl-4"),
