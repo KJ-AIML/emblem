@@ -30,7 +30,7 @@ use emblem_domain::{
     Event, IconKey, IconLink, InternalPage, Life, Persistence, Png, Tab, TabOrigin, icons,
     strip_click_ids,
 };
-use emblem_primitives::{DisabledReason, ErrorCode, SiteUrl, StoreKey, TabId};
+use emblem_primitives::{DisabledReason, ErrorCode, SiteUrl, TabId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -41,7 +41,7 @@ use super::popup;
 use super::window::give_field_the_keyboard;
 use super::{
     MaybeTab, NoParams, OneTab, refuse_private_for_script, script_on_real_world, select_and_wake,
-    target, test_world_only, visible_strip, wake, wake_effect,
+    store_key_for, target, test_world_only, visible_strip, wake, wake_effect,
 };
 use crate::{
     Access, CmdError, Command, CommandSpec, Ctx, Effect, Example, Kind, Outcome, Surface, Surfaces,
@@ -169,6 +169,8 @@ pub(super) fn open_tab_sharing(
     if bench {
         tab.origin = TabOrigin::Bench;
     }
+    // A new tab opens in the current space, so its page is on that space's store.
+    let store = store_key_for(ctx.state(), &tab);
     ctx.emit(Event::TabOpened(tab));
     if !(background || bench) {
         ctx.emit(Event::TabSelected { id, at: ctx.now() });
@@ -178,7 +180,7 @@ pub(super) fn open_tab_sharing(
         url,
         private,
         share_store_with,
-        store: StoreKey::World,
+        store,
     });
     Ok(Opened { id })
 }
@@ -802,7 +804,7 @@ pub(super) fn navigate_tab(ctx: &mut Ctx<'_>, tab: &Tab, url: SiteUrl) -> Result
                 url: Some(url),
                 private: tab.private,
                 share_store_with: None,
-                store: StoreKey::World,
+                store: store_key_for(ctx.state(), tab),
             });
         }
     } else if tab.life.has_view() {
@@ -817,7 +819,7 @@ pub(super) fn navigate_tab(ctx: &mut Ctx<'_>, tab: &Tab, url: SiteUrl) -> Result
             url: Some(url),
             private: tab.private,
             share_store_with: None,
-            store: StoreKey::World,
+            store: store_key_for(ctx.state(), tab),
         });
     } else if tab.life == Life::Sleeping {
         ctx.emit(Event::TabLife {
@@ -866,7 +868,7 @@ fn leave_reader(ctx: &mut Ctx<'_>, tab: &Tab, url: SiteUrl) -> TabId {
             url: Some(url),
             private: tab.private,
             share_store_with: None,
-            store: StoreKey::World,
+            store: store_key_for(ctx.state(), tab),
         });
     }
     tab.id
@@ -1179,11 +1181,14 @@ impl Command for TabWebEvent {
             download::on_event(ctx, p.event);
             return Ok(Outcome::Ready(()));
         }
-        let strip = &ctx.state().strip;
+        let state = ctx.state();
+        // A page reports from whatever space its tab is in: the one the person is looking at, or a
+        // parked one (a title, a load, a crash of a page that is not on screen is about that tab).
+        let find = |id: TabId| state.strip_holding(id).and_then(|strip| strip.get(id));
         // An internal tab has no web view; a report about it is a late one from the view it had
         // before it showed the page, and changes nothing.
         if event_tab(&p.event)
-            .and_then(|t| strip.get(t))
+            .and_then(find)
             .is_some_and(|t| t.life == Life::Internal)
         {
             return Ok(Outcome::Ready(()));
@@ -1192,12 +1197,12 @@ impl Command for TabWebEvent {
         // None of that is the tab's (it stays at its reader address, titled with the article, with
         // no visit and no icon), so only what is about the view itself counts.
         if event_tab(&p.event)
-            .and_then(|t| strip.get(t))
+            .and_then(find)
             .is_some_and(Tab::is_reader)
         {
             match p.event {
                 WebEvent::LoadFinished { tab } => {
-                    if strip.get(tab).is_some_and(|t| t.loading) {
+                    if find(tab).is_some_and(|t| t.loading) {
                         ctx.emit(Event::TabLoading {
                             id: tab,
                             loading: false,
@@ -1205,8 +1210,8 @@ impl Command for TabWebEvent {
                     }
                 }
                 WebEvent::ContentCrashed { tab } => {
-                    if let Some(t) = strip.get(tab) {
-                        on_crash(ctx, t, strip.selected == Some(tab));
+                    if let Some(t) = find(tab) {
+                        on_crash(ctx, t, state.strip.selected == Some(tab));
                     }
                 }
                 _ => {}
@@ -1217,7 +1222,7 @@ impl Command for TabWebEvent {
             // A web view never shows an internal page, whatever it says.
             WebEvent::Committed { url, .. } if url.is_internal() => {}
             WebEvent::Committed { tab, url } => {
-                if let Some(t) = strip.get(tab) {
+                if let Some(t) = find(tab) {
                     ctx.emit(Event::TabNavigated {
                         id: tab,
                         url: url.clone(),
@@ -1257,7 +1262,7 @@ impl Command for TabWebEvent {
                 }
             }
             WebEvent::Title { tab, title } => {
-                if let Some(t) = strip.get(tab) {
+                if let Some(t) = find(tab) {
                     // The title is the one of the page the tab is on now, so it goes on that
                     // page's history entry (not on an `about:` page, which has none).
                     if let Some(page) = &t.url
@@ -1275,7 +1280,7 @@ impl Command for TabWebEvent {
             }
             WebEvent::LoadFinished { tab } => {
                 // The waits for it were resolved by the engine, before this command.
-                if strip.get(tab).is_some_and(|t| t.loading) {
+                if find(tab).is_some_and(|t| t.loading) {
                     ctx.emit(Event::TabLoading {
                         id: tab,
                         loading: false,
@@ -1287,12 +1292,12 @@ impl Command for TabWebEvent {
                 if ctx.state().picks.contains_key(&tab) {
                     ctx.emit(Event::PickEnded { tab });
                 }
-                if let Some(t) = strip.get(tab) {
-                    on_crash(ctx, t, strip.selected == Some(tab));
+                if let Some(t) = find(tab) {
+                    on_crash(ctx, t, state.strip.selected == Some(tab));
                 }
             }
             WebEvent::IconLinks { tab, page, links } => {
-                if let Some(t) = strip.get(tab) {
+                if let Some(t) = find(tab) {
                     icon_links(ctx, t, &page, links);
                 }
             }
@@ -1318,7 +1323,7 @@ impl Command for TabWebEvent {
             | WebEvent::UpdateStaged { .. }
             | WebEvent::UpdateFailed { .. } => {}
             WebEvent::PipChanged { tab, active } => {
-                if strip.get(tab).is_some() {
+                if find(tab).is_some() {
                     ctx.emit(Event::PipChanged { tab, active });
                 }
             }
@@ -1327,7 +1332,7 @@ impl Command for TabWebEvent {
             }
             // Only a tab a page opened may be closed by its page.
             WebEvent::CloseRequested { tab } => {
-                if let Some(t) = strip.get(tab).filter(|t| t.opener.is_some()) {
+                if let Some(t) = find(tab).filter(|t| t.opener.is_some()) {
                     close_tab(ctx, t);
                 }
             }
@@ -1380,10 +1385,9 @@ fn icon_fetched(ctx: &mut Ctx<'_>, key: IconKey, png: Png) {
     let on_site =
         |t: &&Tab| !t.private && t.url.as_ref().and_then(IconKey::of).as_ref() == Some(&key);
     // `false` sorts first: a tab that may persist is preferred.
+    // A tab of any space: the page may be in one the person is not looking at.
     let Some(tab) = state
-        .strip
-        .tabs
-        .iter()
+        .tabs_everywhere()
         .filter(on_site)
         .min_by_key(|t| t.persistence() != Persistence::Always)
     else {

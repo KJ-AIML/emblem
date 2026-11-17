@@ -1726,6 +1726,7 @@ mod tests {
             version: 1,
             tabs: Vec::new(),
             selected: None,
+            ..SessionDoc::default()
         };
         assert_eq!(restore_params(Some(&doc))["doc"]["version"], 1);
     }

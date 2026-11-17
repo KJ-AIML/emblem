@@ -82,6 +82,16 @@ page.text
 page.screenshot
 page.find
 page.findEnd
+space.new
+space.rename
+space.setIcon
+space.move
+space.delete
+space.enter
+space.enterIndex
+space.next
+space.prev
+tab.moveToSpace
 ";
 
 /// `wait`'s timeout when none is given, in milliseconds.

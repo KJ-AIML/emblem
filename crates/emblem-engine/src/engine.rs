@@ -63,11 +63,13 @@ use emblem_domain::curtain::MAX_SELECTOR_CHARS;
 use emblem_domain::tabs::lifecycle;
 use emblem_domain::update::{UpdateFailure, UpdateStep};
 use emblem_domain::{BrowserState, Event, Life, Pressure};
-use emblem_primitives::{Clock, ErrorCode, Millis, ReplyId, SiteUrl, StoreKey, TabId};
+use emblem_primitives::{Clock, ErrorCode, Millis, ReplyId, SiteUrl, TabId};
 use emblem_store::Persisted;
 use serde_json::Value;
 
-use crate::cmds::{Finished, MAX_LABEL_BYTES, ONLY_IN_A_TEST_WORLD, PickResult, UpdateReport};
+use crate::cmds::{
+    Finished, MAX_LABEL_BYTES, ONLY_IN_A_TEST_WORLD, PickResult, UpdateReport, store_key_for,
+};
 use crate::command::{Access, Call, Surface};
 use crate::ctx::{Ctx, CtxOutput};
 use crate::effects::Effect;
@@ -368,18 +370,32 @@ impl Engine {
             }
             _ => return,
         };
-        let due = lifecycle::due_if_nothing_floated(
+        let mut due = lifecycle::due_if_nothing_floated(
             &self.state.strip,
             now,
             &self.state.settings,
             pressure,
         );
+        // The tabs of the spaces that are not shown are slept by the same call: a floating video
+        // there is kept the same way.
+        for strip in self.state.parked.values() {
+            due.extend(lifecycle::due_parked_if_nothing_floated(
+                strip,
+                now,
+                &self.state.settings,
+                pressure,
+            ));
+        }
         for tab in due {
             // A port call like any other (R5): a panic in it is no answer.
             let Ok(Some(floats)) = guarded("WebEngine::pip_active", || web.pip_active(tab)) else {
                 continue;
             };
-            let believed = self.state.strip.get(tab).is_some_and(|t| t.pip);
+            let believed = self
+                .state
+                .strip_holding(tab)
+                .and_then(|strip| strip.get(tab))
+                .is_some_and(|t| t.pip);
             if floats != believed {
                 self.apply_event(
                     &Event::PipChanged {
@@ -570,10 +586,17 @@ impl Engine {
     /// `Unavailable`, "the tab is an internal page now").
     fn apply_event(&mut self, e: &Event, host: &mut dyn Host) {
         self.state.apply(e);
-        if let Some(record) = Persisted::from_event(e, &self.state)
-            && let Err(failed) = guarded("Host::persist", || host.persist(record))
-        {
-            self.effect_errors.push(failed);
+        // The record the event leaves, and for a switch of space or a deleted space the session
+        // too (`Persisted::companion`): the list first, so a reader of the file never sees a
+        // session newer than the list it belongs to.
+        let records = [
+            Persisted::from_event(e, &self.state),
+            Persisted::companion(e, &self.state),
+        ];
+        for record in records.into_iter().flatten() {
+            if let Err(failed) = guarded("Host::persist", || host.persist(record)) {
+                self.effect_errors.push(failed);
+            }
         }
         if let Event::TabClosed(tab) = e {
             self.fail_waits_of(*tab, ErrorCode::NotFound, "tab closed", host);
@@ -792,7 +815,7 @@ impl Engine {
             url: then_navigate.cloned().or_else(|| t.url.clone()),
             private: t.private,
             share_store_with: None,
-            store: StoreKey::World,
+            store: store_key_for(&self.state, t),
         };
         self.run_effect(&fresh, web, host);
         then_navigate.is_some()
@@ -834,7 +857,7 @@ impl Engine {
             url: t.url.clone(),
             private: t.private,
             share_store_with: t.opener,
-            store: StoreKey::World,
+            store: store_key_for(&self.state, t),
         };
         self.run_effect(&fresh, web, host);
     }

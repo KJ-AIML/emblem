@@ -103,8 +103,9 @@ pub enum Record {
     /// thread, in order with the records around it, and then compacts the file (`Store::clear_history`): the deleted bytes do not stay in it.
     HistoryCleared { since: Millis },
     /// The profile's spaces, the whole list and which is current (the latest one wins). Made by
-    /// `SpaceAdded`, `SpaceRenamed`, `SpaceIconSet`, `SpaceMoved`, `SpaceRemoved`, `SpaceEntered` and
-    /// `TabMovedToSpace`. It holds no tab, so no private tab can be in it (R4).
+    /// `SpaceAdded`, `SpaceRenamed`, `SpaceIconSet`, `SpaceMoved`, `SpaceRemoved` and `SpaceEntered`.
+    /// It holds no tab, so no private tab can be in it (R4); the tabs of every space are in the
+    /// session (`SessionDoc::capture_all`), see `Persisted::companion`.
     Spaces(SpacesDoc),
     /// The person's profiles, the whole list and which is current (the latest one wins). Made by
     /// `ProfileAdded`, `ProfileRenamed`, `ProfileRemoved` and `ProfileSwitched`. It goes to the
@@ -152,8 +153,10 @@ impl Persisted<Record> {
     /// - `None` whenever `event.persistence(state)` is `Never` (R4). That covers `TabOpened` of a
     ///   private or bench tab and every later event about it.
     /// - A tab event that the session document shows (`TabOpened`, `TabClosed`, `TabSelected`,
-    ///   `TabMoved`, `TabPinned`, `TabNavigated`, `TabTitle`) gives `Record::Session`. A private
-    ///   tab is not in it (`SessionDoc::capture` leaves it out) even while it is selected.
+    ///   `TabMoved`, `TabPinned`, `TabNavigated`, `TabTitle`, `TabMovedToSpace`) gives
+    ///   `Record::Session`: the session of the whole state, the tabs of every space
+    ///   (`SessionDoc::capture_all`), whichever space the tab is in. A private tab is not in it
+    ///   (`capture` leaves it out) even while it is selected, in any space.
     /// - `Visited` and `VisitTitled` give `Record::Visit` from the history entry of that page
     ///   (after the visit, or after the title was set); `None` if the history does not have the
     ///   page (an `about:` page, a key that is too long, a title for a page never visited).
@@ -176,10 +179,10 @@ impl Persisted<Record> {
     ///   `PipChanged` (a tab floats a video) give `None`.
     /// - `HistoryRemoved` gives `Record::VisitRemoved`; `HistoryCleared` gives
     ///   `Record::HistoryCleared {since}` (neither names a tab: the history is the person's).
-    /// - `SpaceAdded`, `SpaceRenamed`, `SpaceIconSet`, `SpaceMoved`, `SpaceRemoved`, `SpaceEntered`
-    ///   and `TabMovedToSpace` give `Record::Spaces`, the list as the state holds it now;
-    ///   `ProfileAdded`, `ProfileRenamed`, `ProfileRemoved` and `ProfileSwitched` give
-    ///   `Record::Profiles`, likewise. None names a tab that the record holds.
+    /// - `SpaceAdded`, `SpaceRenamed`, `SpaceIconSet`, `SpaceMoved`, `SpaceRemoved` and `SpaceEntered`
+    ///   give `Record::Spaces`, the list as the state holds it now (the last two also have a
+    ///   session, `companion`); `ProfileAdded`, `ProfileRenamed`, `ProfileRemoved` and
+    ///   `ProfileSwitched` give `Record::Profiles`, likewise. None names a tab that the record holds.
     ///   `TabLoadBegan` gives `None` (this run only). So does `SidebarFolded` (the window's fold, this
     ///   run only).
     /// - `TabLife` and `TabHold` give `None`: a session keeps neither (a restored tab is a
@@ -199,7 +202,8 @@ impl Persisted<Record> {
             | Event::TabMoved { .. }
             | Event::TabPinned { .. }
             | Event::TabNavigated { .. }
-            | Event::TabTitle { .. } => Record::Session(SessionDoc::capture(&state.strip)),
+            | Event::TabTitle { .. }
+            | Event::TabMovedToSpace { .. } => Record::Session(SessionDoc::capture_all(state)),
             Event::Visited { url, .. } | Event::VisitTitled { url, .. } => Record::Visit {
                 key: History::key(url),
                 entry: state.history.get(url)?.clone(),
@@ -243,8 +247,7 @@ impl Persisted<Record> {
             | Event::SpaceIconSet { .. }
             | Event::SpaceMoved { .. }
             | Event::SpaceRemoved { .. }
-            | Event::SpaceEntered { .. }
-            | Event::TabMovedToSpace { .. } => Record::Spaces(SpacesDoc {
+            | Event::SpaceEntered { .. } => Record::Spaces(SpacesDoc {
                 list: state.spaces.list().to_vec(),
                 current: state.spaces.current(),
             }),
@@ -282,6 +285,26 @@ impl Persisted<Record> {
             }
         };
         Some(Persisted(record))
+    }
+
+    /// The second record an event leaves, for the two events that change the list of spaces and the
+    /// tabs together: `SpaceEntered` (the current space's tabs and a parked space's trade places, and
+    /// `current_space` moves) and `SpaceRemoved` (a space's tabs are gone). The first record
+    /// (`from_event`) is the list of spaces; this is the session of the whole state
+    /// (`SessionDoc::capture_all`, private and bench tabs left out), so what is on disk never keeps a
+    /// deleted space's tabs, and the saved current space is the one the person left open. `None` for
+    /// any other event. Call it after `state.apply(event)`, like `from_event`, and hand both to the
+    /// writer, the list first.
+    pub fn companion(event: &Event, state: &BrowserState) -> Option<Persisted<Record>> {
+        if event.persistence(state) == Persistence::Never {
+            return None;
+        }
+        match event {
+            Event::SpaceEntered { .. } | Event::SpaceRemoved { .. } => {
+                Some(Persisted(Record::Session(SessionDoc::capture_all(state))))
+            }
+            _ => None,
+        }
     }
 }
 
@@ -960,6 +983,229 @@ mod tests {
                 always,
                 "{e:?}"
             );
+        }
+    }
+
+    // ---- spaces (P5): the session of every space, and the second record of a switch -------------
+
+    fn sid(n: u64) -> SpaceId {
+        SpaceId::from_raw(n)
+    }
+
+    fn space_of(id: u64, name: &str) -> Space {
+        Space {
+            id: sid(id),
+            name: name.to_owned(),
+            icon: "💼".to_owned(),
+            shares_sign_ins: true,
+        }
+    }
+
+    /// Spaces 1 (current, tab 1), 2 (parked: tab 2, tab 3 selected), 3 and 4 (empty); every tab a
+    /// user tab at `https://t<n>.test/`.
+    fn spread() -> Browser {
+        let mut b = Browser::new();
+        for n in [2, 3, 4] {
+            b.emit(Event::SpaceAdded {
+                space: space_of(n, "Work"),
+            });
+        }
+        assert!(b.open(1, "https://t1.test/", "one", false).is_some());
+        b.emit(Event::SpaceEntered { space: sid(2) });
+        assert!(b.open(2, "https://t2.test/", "two", false).is_some());
+        assert!(b.open(3, "https://t3.test/", "three", false).is_some());
+        b.emit(Event::TabSelected {
+            id: TabId(3),
+            at: Millis(1),
+        });
+        b.emit(Event::SpaceEntered { space: sid(1) });
+        b
+    }
+
+    fn urls_of(tabs: &[emblem_domain::SessionTab]) -> Vec<String> {
+        tabs.iter()
+            .map(|t| {
+                t.url
+                    .as_ref()
+                    .map_or(String::new(), |u| u.as_str().to_owned())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_tab_event_writes_the_session_of_every_space_even_for_a_tab_in_a_parked_one() {
+        let mut b = spread();
+        // The title of tab 3 in the parked space 2: its session has it, with the current space's
+        // tab on top and the parked ones under their space.
+        let p = b
+            .emit(Event::TabTitle {
+                id: TabId(3),
+                title: "Three, renamed".to_owned(),
+            })
+            .expect("a parked tab's event is written like any other's");
+        let doc = session_of(&p);
+        assert_eq!(doc.current_space, sid(1));
+        assert_eq!(urls_of(&doc.tabs), ["https://t1.test/"]);
+        assert_eq!(doc.spaces.len(), 1);
+        assert_eq!(doc.spaces[0].id, sid(2));
+        assert_eq!(
+            urls_of(&doc.spaces[0].tabs),
+            ["https://t2.test/", "https://t3.test/"]
+        );
+        assert_eq!(doc.spaces[0].tabs[1].title, "Three, renamed");
+        assert_eq!(doc.spaces[0].selected, Some(1));
+        // A tab event of the current space writes the same whole.
+        let p = b
+            .emit(Event::TabTitle {
+                id: TabId(1),
+                title: "One, renamed".to_owned(),
+            })
+            .unwrap();
+        assert_eq!(session_of(&p).spaces, doc.spaces);
+    }
+
+    #[test]
+    fn a_tab_that_moves_to_a_space_writes_the_session_and_not_the_list_of_spaces() {
+        let mut b = spread();
+        let p = b
+            .emit(Event::TabMovedToSpace {
+                tab: TabId(1),
+                space: sid(4),
+            })
+            .expect("the moved tab is a user tab");
+        let doc = session_of(&p);
+        assert!(doc.tabs.is_empty(), "the current space has no tab left");
+        let by_space: Vec<(u64, Vec<String>)> = doc
+            .spaces
+            .iter()
+            .map(|s| (s.id.get(), urls_of(&s.tabs)))
+            .collect();
+        assert_eq!(
+            by_space,
+            [
+                (
+                    2,
+                    vec!["https://t2.test/".to_owned(), "https://t3.test/".to_owned()]
+                ),
+                (4, vec!["https://t1.test/".to_owned()]),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_private_tab_is_never_on_disk_in_any_space_and_never_moves() {
+        let mut b = spread();
+        assert_eq!(
+            b.open(7, "https://private-marker.test/", "secret", true),
+            None
+        );
+        b.emit(Event::SpaceEntered { space: sid(2) });
+        // It is in the parked space 1 now; every event about it leaves nothing.
+        assert!(b.state.strip_holding(TabId(7)).is_some());
+        for event in [
+            Event::TabTitle {
+                id: TabId(7),
+                title: "secret".to_owned(),
+            },
+            Event::TabNavigated {
+                id: TabId(7),
+                url: url("https://private-marker.test/next"),
+            },
+            Event::TabClosed(TabId(7)),
+        ] {
+            assert_eq!(b.emit(event), None);
+        }
+        // And what the other tabs leave behind has none of it, in either place.
+        let p = b
+            .emit(Event::TabTitle {
+                id: TabId(3),
+                title: "three".to_owned(),
+            })
+            .unwrap();
+        let json = serde_json::to_string(session_of(&p)).unwrap();
+        assert!(!json.contains("private-marker"), "{json}");
+        // A private tab that is asked to move stays where it is and leaves no record.
+        b.open(8, "https://private-marker.test/two", "secret", true);
+        assert_eq!(
+            b.emit(Event::TabMovedToSpace {
+                tab: TabId(8),
+                space: sid(4),
+            }),
+            None
+        );
+        assert!(b.state.strip.get(TabId(8)).is_some());
+    }
+
+    #[test]
+    fn entering_a_space_writes_the_list_of_spaces_and_a_second_record_with_the_session() {
+        let mut b = spread();
+        let event = Event::SpaceEntered { space: sid(2) };
+        b.state.apply(&event);
+        let first = Persisted::from_event(&event, &b.state).unwrap();
+        match first.get() {
+            Record::Spaces(doc) => {
+                assert_eq!(doc.current, sid(2));
+                assert_eq!(doc.list.len(), 4);
+            }
+            other => panic!("the list of spaces was expected, got {other:?}"),
+        }
+        let second = Persisted::companion(&event, &b.state).expect("the tabs swapped places");
+        let doc = session_of(&second);
+        assert_eq!(doc.current_space, sid(2));
+        assert_eq!(urls_of(&doc.tabs), ["https://t2.test/", "https://t3.test/"]);
+        assert_eq!(doc.selected, Some(1));
+        assert_eq!(doc.spaces.len(), 1);
+        assert_eq!(doc.spaces[0].id, sid(1));
+    }
+
+    #[test]
+    fn removing_a_space_writes_a_session_without_its_tabs() {
+        let mut b = spread();
+        let event = Event::SpaceRemoved { space: sid(2) };
+        b.state.apply(&event);
+        assert!(matches!(
+            Persisted::from_event(&event, &b.state).unwrap().get(),
+            Record::Spaces(doc) if doc.list.iter().all(|s| s.id != sid(2))
+        ));
+        let second = Persisted::companion(&event, &b.state).unwrap();
+        let json = serde_json::to_string(session_of(&second)).unwrap();
+        assert!(
+            !json.contains("t2.test") && !json.contains("t3.test"),
+            "{json}"
+        );
+        assert!(json.contains("t1.test"), "{json}");
+    }
+
+    #[test]
+    fn only_a_switch_and_a_removal_have_a_second_record() {
+        let b = spread();
+        for event in [
+            Event::SpaceAdded {
+                space: space_of(9, "New"),
+            },
+            Event::SpaceRenamed {
+                space: sid(2),
+                name: "x".to_owned(),
+            },
+            Event::SpaceIconSet {
+                space: sid(2),
+                icon: "🚀".to_owned(),
+            },
+            Event::SpaceMoved {
+                space: sid(2),
+                to: 0,
+            },
+            Event::TabMovedToSpace {
+                tab: TabId(1),
+                space: sid(2),
+            },
+            Event::TabTitle {
+                id: TabId(1),
+                title: "t".to_owned(),
+            },
+            Event::SettingsChanged(emblem_blueprint::Settings::default()),
+        ] {
+            assert_eq!(Persisted::companion(&event, &b.state), None, "{event:?}");
         }
     }
 }

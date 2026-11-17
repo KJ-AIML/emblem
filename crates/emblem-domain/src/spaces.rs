@@ -319,6 +319,104 @@ impl Spaces {
         let used: Vec<String> = self.list.iter().map(|s| icon_key(&s.icon)).collect();
         first_free_icon(&used).unwrap_or(SPACE_ICONS[0])
     }
+
+    /// The space after the current one in the list, wrapping from the last to the first (the
+    /// current one itself when there is only one).
+    pub fn next_id(&self) -> SpaceId {
+        self.step(1)
+    }
+
+    /// The space before the current one in the list, wrapping from the first to the last.
+    pub fn prev_id(&self) -> SpaceId {
+        self.step(self.list.len().saturating_sub(1))
+    }
+
+    /// The id `by` places after the current space, wrapping round the list.
+    fn step(&self, by: usize) -> SpaceId {
+        let at = self.index_of(self.current).unwrap_or(0);
+        let len = self.list.len().max(1);
+        self.list
+            .get((at + by) % len)
+            .map_or(SpaceId::FIRST, |s| s.id)
+    }
+
+    /// Adds `space` at the end of the list, mended as `from_parts` mends a stored one (name, icon).
+    /// False, and nothing changes, when a space with its id is there already.
+    pub(crate) fn add(&mut self, space: Space) -> bool {
+        if self.get(space.id).is_some() {
+            return false;
+        }
+        let mut list = std::mem::take(&mut self.list);
+        list.push(space);
+        *self = Spaces::from_parts(list, self.current);
+        true
+    }
+
+    /// Calls the space `name` (`clean_name` must accept it). False when there is no such space or
+    /// the name is no name.
+    pub(crate) fn rename(&mut self, id: SpaceId, name: &str) -> bool {
+        let Some(name) = clean_name(name) else {
+            return false;
+        };
+        match self.list.iter_mut().find(|s| s.id == id) {
+            Some(space) => {
+                space.name = name;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Gives the space the icon `icon` (`valid_icon` must accept it). False when there is no such
+    /// space or the icon is none.
+    pub(crate) fn set_icon(&mut self, id: SpaceId, icon: &str) -> bool {
+        if !valid_icon(icon) {
+            return false;
+        }
+        match self.list.iter_mut().find(|s| s.id == id) {
+            Some(space) => {
+                icon.clone_into(&mut space.icon);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Moves the space so it ends at index `to` of the list (past the end is the end). The first
+    /// space may move: it is the home space by its id, not by its place. False when there is no
+    /// such space.
+    pub(crate) fn move_to(&mut self, id: SpaceId, to: usize) -> bool {
+        let Some(from) = self.index_of(id) else {
+            return false;
+        };
+        let space = self.list.remove(from);
+        self.list.insert(to.min(self.list.len()), space);
+        true
+    }
+
+    /// Takes the space out of the list. Never the first space, and never the current one (the
+    /// caller enters another space first); false in both cases, and when there is no such space.
+    pub(crate) fn remove(&mut self, id: SpaceId) -> bool {
+        if id == SpaceId::FIRST || id == self.current {
+            return false;
+        }
+        match self.index_of(id) {
+            Some(at) => {
+                self.list.remove(at);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Makes the space the current one. False when there is no such space.
+    pub(crate) fn set_current(&mut self, id: SpaceId) -> bool {
+        if self.get(id).is_none() {
+            return false;
+        }
+        self.current = id;
+        true
+    }
 }
 
 #[cfg(test)]
@@ -596,6 +694,89 @@ mod tests {
             !serde_json::from_str::<Space>(apart)
                 .unwrap()
                 .shares_sign_ins
+        );
+    }
+
+    fn three() -> Spaces {
+        Spaces::from_parts(
+            vec![home(), space(2, "Work", "💼"), space(3, "Play", "🎮")],
+            SpaceId::FIRST,
+        )
+    }
+
+    #[test]
+    fn a_space_is_added_at_the_end_and_never_twice() {
+        let mut spaces = Spaces::default();
+        assert!(spaces.add(space(2, "  Work  ", "💼")));
+        assert_eq!(ids(&spaces), [1, 2]);
+        assert_eq!(names(&spaces), ["Personal", "Work"], "its name is cleaned");
+        assert_eq!(spaces.current(), SpaceId::FIRST, "adding does not enter");
+        assert!(!spaces.add(space(2, "Other", "🎮")));
+        assert_eq!(names(&spaces), ["Personal", "Work"]);
+        // A bad icon is mended to the first free one, as a stored list is.
+        assert!(spaces.add(space(3, "Odd", "abc")));
+        assert_eq!(spaces.get(SpaceId::from_raw(3)).unwrap().icon, "🏢");
+    }
+
+    #[test]
+    fn rename_and_set_icon_refuse_what_the_commands_refuse() {
+        let mut spaces = three();
+        let two = SpaceId::from_raw(2);
+        assert!(spaces.rename(two, " Study "));
+        assert_eq!(spaces.get(two).unwrap().name, "Study");
+        assert!(!spaces.rename(two, "   "));
+        assert!(!spaces.rename(two, "bad\nname"));
+        assert!(!spaces.rename(SpaceId::from_raw(9), "Nope"));
+        assert_eq!(spaces.get(two).unwrap().name, "Study");
+        assert!(spaces.set_icon(two, "🚀"));
+        assert_eq!(spaces.get(two).unwrap().icon, "🚀");
+        assert!(!spaces.set_icon(two, "word"));
+        assert!(!spaces.set_icon(SpaceId::from_raw(9), "🚀"));
+        assert_eq!(spaces.get(two).unwrap().icon, "🚀");
+    }
+
+    #[test]
+    fn a_space_moves_to_an_index_and_the_current_one_stays_current() {
+        let mut spaces = three();
+        let three_id = SpaceId::from_raw(3);
+        assert!(spaces.set_current(three_id));
+        assert!(spaces.move_to(three_id, 0));
+        assert_eq!(ids(&spaces), [3, 1, 2]);
+        assert_eq!(spaces.current(), three_id);
+        // Past the end is the end; the first space may move too.
+        assert!(spaces.move_to(three_id, 99));
+        assert_eq!(ids(&spaces), [1, 2, 3]);
+        assert!(spaces.move_to(SpaceId::FIRST, 1));
+        assert_eq!(ids(&spaces), [2, 1, 3]);
+        assert!(!spaces.move_to(SpaceId::from_raw(9), 0));
+    }
+
+    #[test]
+    fn the_first_space_and_the_current_one_are_never_removed() {
+        let mut spaces = three();
+        let two = SpaceId::from_raw(2);
+        assert!(!spaces.remove(SpaceId::FIRST));
+        assert!(spaces.set_current(two));
+        assert!(!spaces.remove(two), "the current one: enter another first");
+        assert!(spaces.remove(SpaceId::from_raw(3)));
+        assert_eq!(ids(&spaces), [1, 2]);
+        assert!(!spaces.remove(SpaceId::from_raw(3)));
+        assert!(!spaces.set_current(SpaceId::from_raw(3)));
+        assert_eq!(spaces.current(), two);
+    }
+
+    #[test]
+    fn next_and_prev_wrap_round_the_list() {
+        let mut spaces = three();
+        assert_eq!(spaces.next_id(), SpaceId::from_raw(2));
+        assert_eq!(spaces.prev_id(), SpaceId::from_raw(3));
+        assert!(spaces.set_current(SpaceId::from_raw(3)));
+        assert_eq!(spaces.next_id(), SpaceId::FIRST);
+        assert_eq!(spaces.prev_id(), SpaceId::from_raw(2));
+        let one = Spaces::default();
+        assert_eq!(
+            (one.next_id(), one.prev_id()),
+            (SpaceId::FIRST, SpaceId::FIRST)
         );
     }
 }

@@ -69,10 +69,42 @@ impl Transition {
 /// critical pressure. If `now` is before `last_used` (the clock went backwards) the tab is left
 /// alone.
 pub fn tick(strip: &Strip, now: Millis, s: &Settings, pressure: Pressure) -> Vec<Transition> {
-    due(strip, now, s, pressure, true)
+    due(strip, now, s, pressure, true, true)
         .into_iter()
         .map(Transition::Sleep)
         .collect()
+}
+
+/// `tick` for the strip of a space the person is not in (`BrowserState::parked`): the same rule and
+/// the same exemptions (a hold, a keep-awake site, a floating video, a page's own dialog), except
+/// that the tab the strip remembers as selected is not on screen, so it sleeps like any other
+/// `Background` tab. Its pins sleep at once when the space is left (`sleep_on_leave`), not here.
+pub fn tick_parked(
+    strip: &Strip,
+    now: Millis,
+    s: &Settings,
+    pressure: Pressure,
+) -> Vec<Transition> {
+    due(strip, now, s, pressure, true, false)
+        .into_iter()
+        .map(Transition::Sleep)
+        .collect()
+}
+
+/// The pinned tabs of the strip of a space the person is leaving that go to sleep at once (R1:
+/// the pins of the spaces that are not shown do not keep a page alive each): every pinned tab with a
+/// view, the selected one included, unless something keeps it awake (the exemptions of the sleeper:
+/// a hold, which is audio, a call or unsent text, a keep-awake site, a floating video, a page's own
+/// dialog). The other tabs go by the normal timer (`tick_parked`). Oldest `last_used` first.
+pub fn sleep_on_leave(strip: &Strip, s: &Settings) -> Vec<Transition> {
+    let mut pins: Vec<&Tab> = strip
+        .tabs
+        .iter()
+        .filter(|t| t.pinned && t.life.has_view())
+        .filter(|t| !is_held(t, s) && !t.pip && !t.dialogs.iter().any(|d| d.kind.from_page()))
+        .collect();
+    pins.sort_by_key(|t| t.last_used);
+    pins.into_iter().map(|t| Transition::Sleep(t.id)).collect()
 }
 
 /// The Background tabs `tick` would sleep **if no video floated**, oldest first: its candidates
@@ -86,16 +118,29 @@ pub fn due_if_nothing_floated(
     s: &Settings,
     pressure: Pressure,
 ) -> Vec<TabId> {
-    due(strip, now, s, pressure, false)
+    due(strip, now, s, pressure, false, true)
 }
 
-/// The sleep candidates; `floating_stays` is the exemption of a tab that floats a video.
+/// `due_if_nothing_floated` for a parked strip (`tick_parked`'s candidates).
+pub fn due_parked_if_nothing_floated(
+    strip: &Strip,
+    now: Millis,
+    s: &Settings,
+    pressure: Pressure,
+) -> Vec<TabId> {
+    due(strip, now, s, pressure, false, false)
+}
+
+/// The sleep candidates; `floating_stays` is the exemption of a tab that floats a video, and
+/// `selected_stays` that of the strip's selected tab (it is on screen: false for a parked strip,
+/// whose remembered selection is not).
 fn due(
     strip: &Strip,
     now: Millis,
     s: &Settings,
     pressure: Pressure,
     floating_stays: bool,
+    selected_stays: bool,
 ) -> Vec<TabId> {
     let threshold = threshold_ms(s, pressure);
     let mut candidates: Vec<&Tab> = strip
@@ -107,7 +152,11 @@ fn due(
     candidates.sort_by_key(|t| t.last_used);
     candidates
         .into_iter()
-        .filter(|t| strip.selected != Some(t.id) && !is_held(t, s) && !(floating_stays && t.pip))
+        .filter(|t| {
+            !(selected_stays && strip.selected == Some(t.id))
+                && !is_held(t, s)
+                && !(floating_stays && t.pip)
+        })
         .filter(|t| pressure == Pressure::Critical || !t.dialogs.iter().any(|d| d.kind.from_page()))
         .filter(|t| {
             // `None` is a clock that went backwards: no reading says the tab is idle.
@@ -657,5 +706,122 @@ mod tests {
             serde_json::to_string(&Pressure::Warning).unwrap(),
             r#""warning""#
         );
+    }
+
+    // ---- spaces (P5): the strips of the spaces that are not shown --------------------------------
+
+    fn pinned(mut t: Tab) -> Tab {
+        t.pinned = true;
+        t
+    }
+
+    /// A strip no one is looking at: tab 1 is the one it remembers as selected (`Background`).
+    fn parked_strip(tabs: Vec<Tab>) -> Strip {
+        strip(tabs, Some(1))
+    }
+
+    #[test]
+    fn a_parked_strips_remembered_tab_sleeps_like_any_other_background_tab() {
+        let s = parked_strip(vec![
+            tab(1, Life::Background, 0),
+            tab(2, Life::Background, 0),
+        ]);
+        let now = Millis(100 * HOUR);
+        // On screen, the selected tab never sleeps; parked, it is just a tab.
+        assert_eq!(tick(&s, now, &defaults(), Pressure::Normal), sleeps(&[2]));
+        assert_eq!(
+            tick_parked(&s, now, &defaults(), Pressure::Normal),
+            sleeps(&[1, 2])
+        );
+    }
+
+    #[test]
+    fn a_parked_strip_waits_the_normal_fifteen_minutes() {
+        let s = parked_strip(vec![
+            tab(1, Life::Background, 0),
+            tab(2, Life::Background, 0),
+        ]);
+        assert_eq!(
+            tick_parked(&s, Millis(899_999), &defaults(), Pressure::Normal),
+            []
+        );
+        assert_eq!(
+            tick_parked(&s, Millis(900_000), &defaults(), Pressure::Normal),
+            sleeps(&[1, 2])
+        );
+        assert_eq!(
+            tick_parked(&s, Millis(300_000), &defaults(), Pressure::Warning),
+            sleeps(&[1, 2])
+        );
+        assert_eq!(
+            tick_parked(&s, Millis(1), &defaults(), Pressure::Critical),
+            sleeps(&[1, 2])
+        );
+    }
+
+    #[test]
+    fn a_parked_strip_keeps_the_exemptions_of_the_sleeper() {
+        let mut audio = tab(1, Life::Background, 0);
+        audio.hold.audio = true;
+        let mut float = tab(2, Life::Background, 0);
+        float.pip = true;
+        let mut meet = tab(3, Life::Background, 0);
+        meet.url = Some(url("https://meet.example/room"));
+        let plain = tab(4, Life::Background, 0);
+        let s = parked_strip(vec![audio, float, meet, plain]);
+        let settings = Settings {
+            keep_awake_hosts: ["meet.example".to_owned()].into(),
+            ..defaults()
+        };
+        for pressure in [Pressure::Normal, Pressure::Warning, Pressure::Critical] {
+            assert_eq!(
+                tick_parked(&s, Millis(100 * HOUR), &settings, pressure),
+                sleeps(&[4]),
+                "{pressure:?}"
+            );
+        }
+        // What the engine asks the web engine about: the candidates before the floating exemption.
+        assert_eq!(
+            due_parked_if_nothing_floated(&s, Millis(100 * HOUR), &settings, Pressure::Normal),
+            [TabId(2), TabId(4)]
+        );
+    }
+
+    #[test]
+    fn leaving_a_space_sleeps_its_pins_at_once_and_nothing_else() {
+        let s = strip(
+            vec![
+                pinned(tab(1, Life::Active, 30)),
+                pinned(tab(2, Life::Background, 10)),
+                pinned(tab(3, Life::Sleeping, 0)),
+                pinned(tab(4, Life::Record, 0)),
+                tab(5, Life::Background, 0),
+            ],
+            Some(1),
+        );
+        // The selected pin and the other pin with a view, the older first; a pin with no view has
+        // nothing to give up, and a tab that is not a pin waits for the timer.
+        assert_eq!(sleep_on_leave(&s, &defaults()), sleeps(&[2, 1]));
+    }
+
+    #[test]
+    fn a_pin_with_a_reason_to_stay_awake_is_not_slept_on_leaving() {
+        let mut audio = pinned(tab(1, Life::Background, 0));
+        audio.hold.audio = true;
+        let mut call = pinned(tab(2, Life::Background, 0));
+        call.hold.form_dirty = true;
+        let mut kept = pinned(tab(3, Life::Background, 0));
+        kept.hold.keep_awake = true;
+        let mut site = pinned(tab(4, Life::Background, 0));
+        site.url = Some(url("https://meet.example/room"));
+        let mut float = pinned(tab(5, Life::Background, 0));
+        float.pip = true;
+        let plain = pinned(tab(6, Life::Background, 0));
+        let s = strip(vec![audio, call, kept, site, float, plain], Some(1));
+        let settings = Settings {
+            keep_awake_hosts: ["meet.example".to_owned()].into(),
+            ..defaults()
+        };
+        assert_eq!(sleep_on_leave(&s, &settings), sleeps(&[6]));
     }
 }

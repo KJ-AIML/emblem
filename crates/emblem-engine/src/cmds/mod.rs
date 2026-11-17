@@ -106,7 +106,7 @@ pub(crate) use zoom::level_for_new_view;
 use emblem_domain::tabs::lifecycle;
 use std::borrow::Cow;
 
-use emblem_domain::{BrowserState, Event, Life, Strip, Tab};
+use emblem_domain::{BrowserState, Event, Life, Space, Strip, Tab};
 use emblem_primitives::{DisabledReason, ErrorCode, StoreKey, TabId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -241,6 +241,12 @@ pub(crate) fn visible_strip<'a>(ctx: &Ctx<'a>) -> Cow<'a, Strip> {
 /// - `Active`, `Background`: nothing, it has one;
 /// - `Internal`: nothing, ever: the window draws an internal page, and it never has a view.
 pub(crate) fn wake_effect(state: &BrowserState, tab: &Tab) -> Option<Effect> {
+    wake_effect_in(state, tab, space_of(state, tab))
+}
+
+/// `wake_effect` for a tab that is, or is about to be, in `space` (a command that enters a space and
+/// wakes a tab of it in one go: the state it reads is still the one before the switch).
+pub(crate) fn wake_effect_in(state: &BrowserState, tab: &Tab, space: &Space) -> Option<Effect> {
     if tab.is_reader() && !tab.life.has_view() && tab.life != Life::Internal {
         return state
             .readers
@@ -257,10 +263,49 @@ pub(crate) fn wake_effect(state: &BrowserState, tab: &Tab) -> Option<Effect> {
             url: tab.url.clone(),
             private: tab.private,
             share_store_with: None,
-            store: StoreKey::World,
+            store: store_key_in(state, tab, space),
         }),
         Life::Sleeping => Some(Effect::RestoreView { tab: tab.id }),
         Life::Active | Life::Background | Life::Internal => None,
+    }
+}
+
+/// The space `tab` is in: the one whose strip holds it (the current space's, or a parked one's),
+/// else the current space (a tab that is being opened goes in the current space).
+pub(crate) fn space_of<'a>(state: &'a BrowserState, tab: &Tab) -> &'a Space {
+    state
+        .space_holding(tab.id)
+        .and_then(|id| state.spaces.get(id))
+        .unwrap_or_else(|| state.spaces.current_space())
+}
+
+/// Which WebKit data store a hidden page view of `tab` is made on (`Effect::CreateView::store`), the
+/// one place that says it (every `CreateView` asks here, a wake from a parked space included):
+///
+/// - a private tab: `World`, which the web engine ignores (a private tab has a store of its own that
+///   keeps nothing, R4);
+/// - a tab of a space that shares the profile's sign-ins: `World` for the Personal profile (today's
+///   store), `Profile(id)` for any other;
+/// - a tab of a signed-out space: `Space(profile, space)`, a store of its own.
+///
+/// The tab's space is the one whose strip holds it, found through the strips (a parked tab keeps its
+/// own space's store), and the current space for a tab no strip has yet.
+pub(crate) fn store_key_for(state: &BrowserState, tab: &Tab) -> StoreKey {
+    store_key_in(state, tab, space_of(state, tab))
+}
+
+/// `store_key_for` for a tab that is in `space`, whichever strip holds it now.
+pub(crate) fn store_key_in(state: &BrowserState, tab: &Tab, space: &Space) -> StoreKey {
+    if tab.private {
+        return StoreKey::World;
+    }
+    let profile = state.profiles.current();
+    if !space.shares_sign_ins {
+        StoreKey::Space(profile.clone(), space.id)
+    } else if profile.is_personal() {
+        StoreKey::World
+    } else {
+        StoreKey::Profile(profile.clone())
     }
 }
 
@@ -274,6 +319,23 @@ pub(crate) fn select_and_wake(ctx: &mut Ctx<'_>, next: &Tab) {
         at: ctx.now(),
     });
     wake(ctx, prev, next);
+}
+
+/// `select_and_wake` for a tab that is, or is about to be, in `space` (a command that fills a space
+/// it then shows: the state it reads is still the one before, so the tab's space is named).
+pub(crate) fn select_and_wake_in(ctx: &mut Ctx<'_>, next: &Tab, space: &Space) {
+    ctx.emit(Event::TabSelected {
+        id: next.id,
+        at: ctx.now(),
+    });
+    for t in lifecycle::on_select(None, next) {
+        if let lifecycle::Transition::Wake(id) = t
+            && id == next.id
+            && let Some(effect) = wake_effect_in(ctx.state(), next, space)
+        {
+            ctx.effect(effect);
+        }
+    }
 }
 
 /// The wakes `lifecycle::on_select` asks for when `next` becomes the selected tab.
@@ -375,5 +437,154 @@ mod tests {
             t.life = life;
             assert_eq!(wake_effect(&BrowserState::default(), &t), want, "{life:?}");
         }
+    }
+
+    // ---- the data store of a hidden view (P5) -----------------------------------------------------
+
+    use emblem_domain::{Profile, Profiles, Spaces};
+    use emblem_primitives::{ProfileId, SpaceId};
+
+    fn space_with(id: u64, shares: bool) -> Space {
+        Space {
+            id: SpaceId::from_raw(id),
+            name: format!("Space {id}"),
+            icon: "💼".to_owned(),
+            shares_sign_ins: shares,
+        }
+    }
+
+    fn p2() -> ProfileId {
+        ProfileId::parse("p2").unwrap()
+    }
+
+    /// Spaces 1 (current, shares), 2 (parked, signed out), 3 (parked, shares). Tab 1 is in space 1,
+    /// tab 2 (and the private tab 5) in space 2, tab 3 in space 3.
+    fn state_of(profile: ProfileId) -> BrowserState {
+        let mut private = Tab::new(TabId(5), emblem_primitives::Millis(0));
+        private.private = true;
+        let mut st = BrowserState {
+            strip: emblem_domain::Strip {
+                tabs: vec![Tab::new(TabId(1), emblem_primitives::Millis(0))],
+                ..emblem_domain::Strip::default()
+            },
+            spaces: Spaces::from_parts(
+                vec![
+                    space_with(1, true),
+                    space_with(2, false),
+                    space_with(3, true),
+                ],
+                SpaceId::FIRST,
+            ),
+            profiles: Profiles::from_parts(
+                vec![
+                    Profile {
+                        id: ProfileId::personal(),
+                        name: "Personal".to_owned(),
+                    },
+                    Profile {
+                        id: p2(),
+                        name: "School".to_owned(),
+                    },
+                ],
+                profile,
+            ),
+            ..BrowserState::default()
+        };
+        st.parked.insert(
+            SpaceId::from_raw(2),
+            emblem_domain::Strip {
+                tabs: vec![Tab::new(TabId(2), emblem_primitives::Millis(0)), private],
+                ..emblem_domain::Strip::default()
+            },
+        );
+        st.parked.insert(
+            SpaceId::from_raw(3),
+            emblem_domain::Strip {
+                tabs: vec![Tab::new(TabId(3), emblem_primitives::Millis(0))],
+                ..emblem_domain::Strip::default()
+            },
+        );
+        st
+    }
+
+    fn key(st: &BrowserState, tab: u64) -> StoreKey {
+        let tab = st
+            .tabs_everywhere()
+            .find(|t| t.id == TabId(tab))
+            .cloned()
+            .unwrap_or_else(|| Tab::new(TabId(tab), emblem_primitives::Millis(0)));
+        store_key_for(st, &tab)
+    }
+
+    #[test]
+    fn a_tab_of_a_space_that_shares_sign_ins_is_on_the_profiles_store() {
+        let personal = state_of(ProfileId::personal());
+        assert_eq!(key(&personal, 1), StoreKey::World, "today's store");
+        assert_eq!(key(&personal, 3), StoreKey::World);
+        let school = state_of(p2());
+        assert_eq!(key(&school, 1), StoreKey::Profile(p2()));
+        assert_eq!(key(&school, 3), StoreKey::Profile(p2()));
+    }
+
+    #[test]
+    fn a_tab_of_a_signed_out_space_is_on_a_store_of_its_own_even_while_parked() {
+        let personal = state_of(ProfileId::personal());
+        // Tab 2 is in the parked space 2: its own space's store, not the current space's.
+        assert_eq!(
+            key(&personal, 2),
+            StoreKey::Space(ProfileId::personal(), SpaceId::from_raw(2))
+        );
+        let school = state_of(p2());
+        assert_eq!(key(&school, 2), StoreKey::Space(p2(), SpaceId::from_raw(2)));
+    }
+
+    #[test]
+    fn a_private_tab_is_never_given_a_store_even_in_a_signed_out_space() {
+        for st in [state_of(ProfileId::personal()), state_of(p2())] {
+            assert_eq!(
+                key(&st, 5),
+                StoreKey::World,
+                "the web engine ignores it for a private tab"
+            );
+        }
+    }
+
+    #[test]
+    fn a_tab_no_strip_has_yet_is_in_the_current_space() {
+        let mut st = state_of(ProfileId::personal());
+        assert_eq!(key(&st, 99), StoreKey::World);
+        // The current space is signed out: a new tab opens on its store.
+        st.spaces = Spaces::from_parts(st.spaces.list().to_vec(), SpaceId::from_raw(2));
+        assert_eq!(
+            key(&st, 99),
+            StoreKey::Space(ProfileId::personal(), SpaceId::from_raw(2))
+        );
+    }
+
+    #[test]
+    fn waking_a_parked_tab_asks_for_its_own_spaces_store() {
+        let st = state_of(p2());
+        let tab = st.parked[&SpaceId::from_raw(2)].tabs[0].clone();
+        assert_eq!(
+            wake_effect(&st, &tab),
+            Some(Effect::CreateView {
+                tab: TabId(2),
+                url: None,
+                private: false,
+                share_store_with: None,
+                store: StoreKey::Space(p2(), SpaceId::from_raw(2)),
+            })
+        );
+        // And for a tab that is about to be in another space, the space it is told.
+        assert_eq!(
+            wake_effect_in(&st, &tab, &space_with(7, true)),
+            Some(Effect::CreateView {
+                tab: TabId(2),
+                url: None,
+                private: false,
+                share_store_with: None,
+                store: StoreKey::Profile(p2()),
+            })
+        );
     }
 }

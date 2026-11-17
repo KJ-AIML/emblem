@@ -317,7 +317,8 @@ pub enum Event {
         space: SpaceId,
     },
     /// The tab `tab` moved to the end of the strip of the space `space`, without going there.
-    /// Written with the whole list of spaces; the tabs themselves are the session's.
+    /// Written with the session of the whole state (the tabs of every space are in it), unless the
+    /// tab is a bench tab; a private tab never moves.
     TabMovedToSpace {
         tab: TabId,
         space: SpaceId,
@@ -345,25 +346,26 @@ pub enum Event {
 }
 
 impl Event {
-    /// Whether the store may write this event (R4). An event about a tab (`IconStored` too) takes
-    /// the answer from that tab; `SettingsChanged`, `ShieldPaused`, `PopupSiteAllowed`,
-    /// `HistoryRemoved` and `HistoryCleared` are `Always` (the last two belong to the person, not
-    /// to a tab), and so are the eleven events of spaces and profiles (`Space*`, `TabMovedToSpace`,
-    /// `Profile*`: they write the lists, which hold no tab; a private tab is never moved or
-    /// listed, and what a space holds of it is in memory only); `PressureChanged`, `TabCrashReloaded`, `TabLoading`, `TabLoadBegan`,
-    /// `PopupBlocked` and `PopupTaken`, `DialogQueued`, `DialogClosed`, `ReaderOpened`, `PickBegan`,
-    /// `PickEnded`, `PipChanged`, `UpdateChanged`, `SidebarFolded`, `TabZoomed`, `SiteZoomed` and `CertBypassed` are
-    /// `Never` (they belong to this run). An event about a tab the
-    /// state does not know is `Never`, so a mistake can only lose a write, not leak a private
-    /// tab.
+    /// Whether the store may write this event (R4). An event about a tab (`IconStored` and
+    /// `TabMovedToSpace` too) takes the answer from that tab, wherever it is: in the current space's
+    /// strip or in a parked one (`BrowserState::find_tab`); `SettingsChanged`, `ShieldPaused`,
+    /// `PopupSiteAllowed`, `HistoryRemoved` and `HistoryCleared` are `Always` (the last two belong to
+    /// the person, not to a tab), and so are the ten other events of spaces and profiles (`Space*`,
+    /// `Profile*`: they write the lists, which hold no tab; `SpaceEntered` and `SpaceRemoved` also
+    /// leave the session, see `Persisted::companion`; a private tab is never moved, and what a space
+    /// holds of one is in memory only); `PressureChanged`, `TabCrashReloaded`, `TabLoading`,
+    /// `TabLoadBegan`, `PopupBlocked` and `PopupTaken`, `DialogQueued`, `DialogClosed`,
+    /// `ReaderOpened`, `PickBegan`, `PickEnded`, `PipChanged`, `UpdateChanged`, `SidebarFolded`,
+    /// `TabZoomed`, `SiteZoomed` and `CertBypassed` are `Never` (they belong to this run). An event
+    /// about a tab the state does not know is `Never`, so a mistake can only lose a write, not leak
+    /// a private tab.
     ///
     /// The engine asks after it has applied the event, so a tab that was just closed is looked
-    /// up in the closed list too (`Strip::find`).
+    /// up in the closed list too (`Strip::find`), of whichever space it was in.
     pub fn persistence(&self, state: &BrowserState) -> Persistence {
         let of_tab = |id: &TabId| {
             state
-                .strip
-                .find(*id)
+                .find_tab(*id)
                 .map_or(Persistence::Never, Tab::persistence)
         };
         match self {
@@ -381,7 +383,6 @@ impl Event {
             | Event::SpaceMoved { .. }
             | Event::SpaceRemoved { .. }
             | Event::SpaceEntered { .. }
-            | Event::TabMovedToSpace { .. }
             | Event::ProfileAdded { .. }
             | Event::ProfileRenamed { .. }
             | Event::ProfileRemoved { .. }
@@ -416,6 +417,7 @@ impl Event {
             | Event::VisitTitled { tab: id, .. }
             | Event::IconStored { tab: id, .. }
             | Event::HiddenAdded { tab: id, .. }
+            | Event::TabMovedToSpace { tab: id, .. }
             | Event::DownloadStarted { tab: id, .. } => of_tab(id),
             Event::DownloadProgress { .. } => Persistence::Never,
             Event::DownloadChanged { id, .. } | Event::DownloadRemoved { id } => {
@@ -911,14 +913,91 @@ mod tests {
 
     #[test]
     fn space_and_profile_events_are_the_persons_own_and_always_written() {
-        // They belong to the profile, not to a tab: whichever tabs the state has, and for a tab
-        // it does not know (a private tab is never moved, S1 refuses it before the event).
+        // They belong to the profile, not to a tab: whichever tabs the state has. (A tab that
+        // moves is the one exception: it takes its persistence from the tab, see below.)
         for st in [state(), BrowserState::default()] {
             for e in space_and_profile_events() {
+                if matches!(e, Event::TabMovedToSpace { .. }) {
+                    continue;
+                }
                 assert_eq!(e.persistence(&st), Persistence::Always, "{e:?}");
             }
         }
         assert_eq!(space_and_profile_events().len(), 11);
+    }
+
+    #[test]
+    fn a_tab_that_moved_to_a_space_is_written_with_its_own_persistence() {
+        // The session of the whole state holds the tab (in its new space), so a private or bench tab
+        // leaves nothing (R4: the command refuses a private one, the event is Never as well), and a
+        // tab the state does not know is Never.
+        let mut st = state();
+        let space = emblem_primitives::SpaceId::from_raw(2);
+        st.spaces = crate::Spaces::from_parts(
+            vec![
+                crate::Space {
+                    id: emblem_primitives::SpaceId::FIRST,
+                    name: "Personal".to_owned(),
+                    icon: "🏠".to_owned(),
+                    shares_sign_ins: true,
+                },
+                crate::Space {
+                    id: space,
+                    name: "Work".to_owned(),
+                    icon: "💼".to_owned(),
+                    shares_sign_ins: true,
+                },
+            ],
+            emblem_primitives::SpaceId::FIRST,
+        );
+        let moved = |tab| Event::TabMovedToSpace {
+            tab: TabId(tab),
+            space,
+        };
+        for (tab, want) in [
+            (1, Persistence::Always),
+            (2, Persistence::Never),
+            (3, Persistence::Never),
+            (99, Persistence::Never),
+        ] {
+            let e = moved(tab);
+            st.apply(&e);
+            assert_eq!(e.persistence(&st), want, "{tab}");
+        }
+    }
+
+    #[test]
+    fn an_event_about_a_tab_in_a_parked_strip_takes_its_persistence_from_that_tab() {
+        // A lost write, never a leak: before, a parked tab was an unknown tab, so `Never`.
+        let mut st = state();
+        let space = emblem_primitives::SpaceId::from_raw(2);
+        let mut parked_private = tab(12, Life::Background, 0);
+        parked_private.private = true;
+        let mut parked_bench = tab(13, Life::Background, 0);
+        parked_bench.origin = TabOrigin::Bench;
+        st.parked.insert(
+            space,
+            strip(
+                vec![tab(11, Life::Background, 0), parked_private, parked_bench],
+                Some(11),
+            ),
+        );
+        for (tab, want) in [
+            (11, Persistence::Always),
+            (12, Persistence::Never),
+            (13, Persistence::Never),
+        ] {
+            for e in about(tab) {
+                assert_eq!(e.persistence(&st), want, "{tab}: {e:?}");
+            }
+        }
+        // And the same for a parked tab that was just closed (it is in that strip's closed list).
+        let closed = Event::TabClosed(TabId(11));
+        st.apply(&closed);
+        assert_eq!(closed.persistence(&st), Persistence::Always);
+        let closed = Event::TabClosed(TabId(12));
+        st.apply(&closed);
+        assert_eq!(closed.persistence(&st), Persistence::Never);
     }
 
     #[test]
@@ -933,12 +1012,21 @@ mod tests {
     }
 
     #[test]
-    fn space_and_profile_events_change_nothing_until_their_tasks_implement_them() {
-        // Task 0 lands the shapes only. S1 (spaces) and S3 (profiles) give each its `apply`.
+    fn profile_events_change_nothing_until_their_task_implements_them() {
+        // Task 0 landed the shapes; S1 gave the space events their `apply`, S3 gives the profile
+        // events theirs.
         let mut st = state();
         let before = st.clone();
         for e in space_and_profile_events() {
-            st.apply(&e);
+            if matches!(
+                e,
+                Event::ProfileAdded { .. }
+                    | Event::ProfileRenamed { .. }
+                    | Event::ProfileRemoved { .. }
+                    | Event::ProfileSwitched { .. }
+            ) {
+                st.apply(&e);
+            }
         }
         assert_eq!(st.spaces, before.spaces);
         assert_eq!(st.profiles, before.profiles);
