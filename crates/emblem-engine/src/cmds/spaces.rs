@@ -334,7 +334,7 @@ impl Command for SpaceNew {
             None => st.spaces.next_icon().to_owned(),
         };
         let space = Space {
-            id: SpaceId::next_after(st.spaces.list().iter().map(|s| s.id)),
+            id: st.spaces.next_space_id(),
             name,
             icon,
             shares_sign_ins: p.shares_sign_ins.unwrap_or(true),

@@ -1041,9 +1041,11 @@ pub fn profile_to_open(settings: &Settings, profiles: &Profiles) -> ProfileId {
     }
 }
 
-/// `profiles` with `current` as the current profile (the list is the same).
+/// `profiles` with `current` as the current profile (the list is the same, and so is the mark of
+/// the ids that were used: `from_parts` counts only the list).
 fn entered(profiles: &Profiles, current: &ProfileId) -> Profiles {
     Profiles::from_parts(profiles.list().to_vec(), current.clone())
+        .with_next(profiles.next_number())
 }
 
 /// Opens the world's profile under `home` and loads it (`open_profile_in`).

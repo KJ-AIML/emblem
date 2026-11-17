@@ -34,6 +34,27 @@ pub struct Profiles {
     list: Vec<Profile>,
     /// The id of a profile in `list`.
     current: ProfileId,
+    /// The number of the next profile made (`p<next>`): above every `p<n>` in `list` and above the
+    /// numbers of the profiles that were deleted (the stored mark), at least 2. Only grows.
+    next: u64,
+}
+
+/// The number `n` of a profile id `p<n>`, when it is one.
+fn p_number(id: &ProfileId) -> Option<u64> {
+    let digits = id.as_str().strip_prefix('p')?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u64>().ok()
+}
+
+/// The number the next profile gets when only `list` is known: one above the highest `p<n>`, at
+/// least 2 (`p1` is never made).
+fn next_after_list(list: &[Profile]) -> u64 {
+    list.iter()
+        .filter_map(|p| p_number(&p.id))
+        .fold(1_u64, u64::max)
+        .saturating_add(1)
 }
 
 /// The profile that always exists.
@@ -50,6 +71,7 @@ impl Default for Profiles {
         Profiles {
             list: vec![personal()],
             current: ProfileId::personal(),
+            next: 2,
         }
     }
 }
@@ -92,10 +114,33 @@ impl Profiles {
         } else {
             ProfileId::personal()
         };
+        let next = next_after_list(&kept);
         Profiles {
             list: kept,
             current,
+            next,
         }
+    }
+
+    /// `self` with the high-water mark of profile numbers raised to at least `next` (never lowered):
+    /// what a stored registry's `next` is put back with, so a deleted profile's id is not made again.
+    /// A mark below what the list needs changes nothing.
+    pub fn with_next(mut self, next: u64) -> Profiles {
+        self.next = self.next.max(next);
+        self
+    }
+
+    /// The number of the next profile (`p<n>`): the mark the registry is stored with.
+    pub fn next_number(&self) -> u64 {
+        self.next
+    }
+
+    /// The id the next profile gets, `p<next_number>`: above every profile this registry has ever
+    /// had, so a deleted profile's folder and WebKit store (named after its id) are never given to a
+    /// new one while a late erase or an old cookie could still reach them. Only grows.
+    pub fn next_profile_id(&self) -> ProfileId {
+        ProfileId::parse(&format!("p{}", self.next))
+            .unwrap_or_else(|_| ProfileId::next_after(self.list.iter().map(|p| &p.id)))
     }
 
     /// The profiles, Personal first, then in the order they were made or put.
@@ -132,6 +177,9 @@ impl Profiles {
             return;
         }
         profile.name = repair_name(&profile.name, profile.id.as_str());
+        if let Some(n) = p_number(&profile.id) {
+            self.next = self.next.max(n.saturating_add(1));
+        }
         self.list.push(profile);
     }
 
@@ -414,6 +462,45 @@ mod tests {
         assert_eq!(name(3), "Badname");
         let nameless = Profiles::from_parts(vec![profile("personal", "")], ProfileId::personal());
         assert_eq!(nameless.list()[0].name, "Personal");
+    }
+
+    #[test]
+    fn the_next_profile_id_is_one_above_the_highest_ever_used_and_never_goes_back() {
+        // From a list alone (a file written before the mark existed): `p<max + 1>`, at least p2.
+        let mut profiles = Profiles::from_parts(
+            vec![personal(), profile("p2", "A"), profile("p3", "B")],
+            ProfileId::personal(),
+        );
+        assert_eq!(profiles.next_profile_id(), pid("p4"));
+        assert_eq!(Profiles::default().next_profile_id(), pid("p2"));
+        // Deleting the highest does not give its id back.
+        profiles.remove(&pid("p3"));
+        assert_eq!(ids(&profiles), ["personal", "p2"]);
+        assert_eq!(profiles.next_profile_id(), pid("p4"));
+        // Adding raises it, and deleting again does not lower it.
+        profiles.add(profile("p4", "C"));
+        profiles.remove(&pid("p4"));
+        assert_eq!(profiles.next_profile_id(), pid("p5"));
+        // An id that is not p and a number does not count.
+        profiles.add(profile("work", "W"));
+        assert_eq!(profiles.next_profile_id(), pid("p5"));
+        // A profile added with a number far above the mark raises it.
+        profiles.add(profile("p20", "Far"));
+        assert_eq!(profiles.next_profile_id(), pid("p21"));
+    }
+
+    #[test]
+    fn a_stored_mark_only_raises_the_next_profile_id() {
+        let two = || Profiles::from_parts(vec![personal(), profile("p2", "A")], pid("p2"));
+        assert_eq!(two().with_next(9).next_profile_id(), pid("p9"));
+        assert_eq!(two().with_next(2).next_profile_id(), pid("p3"), "the list has p2");
+        assert_eq!(two().with_next(9).with_next(4).next_profile_id(), pid("p9"));
+        assert_eq!(two().with_next(0).next_profile_id(), pid("p3"));
+        let mut profiles = two().with_next(9);
+        profiles.add(profile("p5", "E"));
+        assert_eq!(profiles.next_profile_id(), pid("p9"));
+        // The mark is the number of the next one, read back as written.
+        assert_eq!(profiles.next_number(), 9);
     }
 
     // ---- the events (S3) --------------------------------------------------------------------

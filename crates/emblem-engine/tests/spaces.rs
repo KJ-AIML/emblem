@@ -1527,3 +1527,46 @@ fn turning_the_flag_off_in_the_first_space_changes_no_space() -> Res<()> {
     );
     Ok(())
 }
+
+// ---- ids are never reused (P5 W3) ------------------------------------------------------------------
+
+#[test]
+fn the_id_of_a_deleted_space_is_not_given_to_the_next_new_one() -> Res<()> {
+    let mut w = W::standard()?;
+    // Space 4 is signed out of everything (its own WebKit store), then deleted.
+    let made = w.ui("space.new", json!({ "sharesSignIns": false }))?;
+    assert_eq!(made["space"], 4);
+    let first_store = StoreKey::Space(ProfileId::personal(), sid(4));
+    assert_eq!(w.created_with().last().map(|c| &c.1), Some(&first_store));
+    w.ui("space.delete", json!({}))?;
+    assert_eq!(w.state().spaces.list().len(), 3);
+
+    let made = w.ui("space.new", json!({ "sharesSignIns": false }))?;
+    assert_eq!(made["space"], 5, "4 is not made again");
+    let second_store = StoreKey::Space(ProfileId::personal(), sid(5));
+    assert_ne!(first_store, second_store);
+    assert_eq!(w.created_with().last().map(|c| &c.1), Some(&second_store));
+    // The mark is what was written, so a restart keeps it.
+    assert_eq!(w.last_spaces()?.next, 6);
+    Ok(())
+}
+
+#[test]
+fn a_new_space_takes_the_stored_mark_when_it_is_higher_than_the_list_needs() -> Res<()> {
+    let mut w = W::new(true)?;
+    let list = w.state().spaces.list().to_vec();
+    w.engine = Engine::new(
+        Registry::build(cmds::all())?,
+        BrowserState {
+            settings: w.state().settings.clone(),
+            // The file says spaces up to 8 existed once and were deleted.
+            spaces: Spaces::from_parts(list, SpaceId::FIRST).with_next(9),
+            ..BrowserState::default()
+        },
+        w.clock.clone(),
+    );
+    w.restore(session(1, &[("a.test", false)], Some(0), vec![]))?;
+    let made = w.ui("space.new", json!({}))?;
+    assert_eq!(made["space"], 9);
+    Ok(())
+}

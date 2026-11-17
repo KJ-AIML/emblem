@@ -133,6 +133,7 @@ fn each_kind_of_record_has_its_file() {
         Record::Profiles(ProfilesDoc {
             list: Vec::new(),
             current: ProfileId::personal(),
+            next: 2,
         }),
     ];
     let profile = [
@@ -163,6 +164,7 @@ fn each_kind_of_record_has_its_file() {
         Record::Spaces(SpacesDoc {
             list: Vec::new(),
             current: SpaceId::FIRST,
+            next: 2,
         }),
     ];
     for record in &world {
@@ -414,12 +416,12 @@ impl Run {
 
     /// The state tells the truth about the views (R1) and nothing was refused for an internal page.
     fn check(&self) -> Result<(), EngineError> {
+        // Every space's tabs: a page of a parked space may be alive (a tab that was shown when the
+        // person left its space is a Background one until the sleeper takes it).
         let mut in_state: Vec<TabId> = self
             .engine
             .snapshot()
-            .strip
-            .tabs
-            .iter()
+            .tabs_everywhere()
             .filter(|t| t.life.has_view())
             .map(|t| t.id)
             .collect();
@@ -1178,4 +1180,52 @@ fn the_app_keeps_a_switch_and_a_delete_in_the_order_the_engine_sent_them() {
             ProfileOp::Delete(pid("p2"))
         ]
     );
+}
+
+// ---- ids that were used are not made again (P5 W3) ---------------------------------------------
+
+#[test]
+fn the_ids_of_a_deleted_space_and_a_deleted_profile_are_not_made_again_after_a_restart() -> Res<()> {
+    let dir = tempfile::tempdir()?;
+    {
+        let mut run = Run::launch(dir.path())?;
+        turn_spaces_on(&mut run)?;
+        let a = run.open("https://a.example/")?;
+        run.visit(a, "https://a.example/page", "A")?;
+        // Personal: space 2 is made and deleted.
+        assert_eq!(run.ui("space.new", json!({}))?["space"], 2);
+        run.ui("space.delete", json!({}))?;
+        // Work (p2): its space 2 is made and deleted, and then Work itself.
+        assert_eq!(
+            run.ui("profile.new", json!({ "name": "Work" }))?["id"],
+            json!("p2")
+        );
+        assert_eq!(run.ui("space.new", json!({}))?["space"], 2);
+        run.ui("space.delete", json!({}))?;
+        run.ui("profile.switch", json!({ "profile": "personal" }))?;
+        run.ui("profile.delete", json!({ "profile": "p2" }))?;
+        assert!(!dir.path().join("Profiles/p2").exists());
+        run.finish();
+    }
+    // A new run, nothing but the files: the list of profiles and Personal's spaces remember.
+    {
+        let mut run = Run::launch(dir.path())?;
+        assert_eq!(run.current(), ProfileId::personal());
+        assert_eq!(run.state().profiles.list().len(), 1);
+        assert_eq!(run.state().spaces.list().len(), 1);
+        assert_eq!(
+            run.ui("space.new", json!({}))?["space"],
+            3,
+            "space 2 was Personal's, deleted: not made again"
+        );
+        assert_eq!(
+            run.ui("profile.new", json!({ "name": "School" }))?["id"],
+            json!("p3"),
+            "p2 was deleted: not made again, so no old cookie or late erase can reach the new one"
+        );
+        // The new profile's own file is new: its spaces count from the start.
+        assert_eq!(run.ui("space.new", json!({}))?["space"], 2);
+        run.finish();
+    }
+    Ok(())
 }

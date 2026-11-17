@@ -183,7 +183,7 @@ impl Command for ProfileNew {
             return Err(unavailable("there are at most 16 profiles"));
         }
         refuse_private(state)?;
-        let id = ProfileId::next_after(state.profiles.list().iter().map(|p| &p.id));
+        let id = state.profiles.next_profile_id();
         let profile = Profile {
             id: id.clone(),
             name,

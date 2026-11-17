@@ -491,6 +491,41 @@ fn profile_ids_count_on_and_a_deleted_one_is_not_made_again_while_a_higher_one_l
 }
 
 #[test]
+fn the_id_of_the_highest_profile_is_not_made_again_after_it_is_deleted() -> Res<()> {
+    let mut w = Phone::new()?;
+    let first = w.ui("profile.new", json!({ "name": "One" }))?;
+    assert_eq!(first["id"], json!("p2"));
+    // Deleted while current: the app removes its folder and erases its WebKit store (which may be
+    // retried later: an id that came back could have its new data erased by that retry).
+    w.ui("profile.delete", json!({}))?;
+    assert_eq!(w.state().profiles.list().len(), 1);
+    let again = w.ui("profile.new", json!({ "name": "Two" }))?;
+    assert_eq!(again["id"], json!("p3"), "p2 is not given again");
+    w.ui("profile.switch", json!({ "profile": "personal" }))?;
+    w.ui("profile.delete", json!({ "profile": "p3" }))?;
+    assert_eq!(
+        w.ui("profile.new", json!({ "name": "Three" }))?["id"],
+        json!("p4")
+    );
+    Ok(())
+}
+
+#[test]
+fn a_new_profile_takes_the_stored_mark_when_it_is_higher_than_the_list_needs() -> Res<()> {
+    // A registry read from a file that remembers p2 to p6 were made and the last ones deleted.
+    let mut w = Phone::with_state(BrowserState {
+        settings: spaces_on(),
+        profiles: emblem_domain::Profiles::default().with_next(7),
+        ..BrowserState::default()
+    })?;
+    assert_eq!(
+        w.ui("profile.new", json!({ "name": "Seven" }))?["id"],
+        json!("p7")
+    );
+    Ok(())
+}
+
+#[test]
 fn there_are_at_most_sixteen_profiles() -> Res<()> {
     let mut w = Phone::new()?;
     for n in 2..=16 {

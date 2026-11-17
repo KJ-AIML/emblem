@@ -306,7 +306,7 @@ impl Store {
             clock,
             |bytes| serde_json::from_slice::<SpacesDoc>(bytes).ok(),
         )?;
-        Ok(stored.map(|doc| Spaces::from_parts(doc.list, doc.current)))
+        Ok(stored.map(|doc| Spaces::from_parts(doc.list, doc.current).with_next(doc.next)))
     }
 
     /// The profiles that were stored (the `profiles` table of the world's file), repaired by
@@ -322,7 +322,7 @@ impl Store {
             |bytes| serde_json::from_slice::<ProfilesDoc>(bytes).ok(),
         )?;
         Ok(stored.map_or_else(Profiles::default, |doc| {
-            Profiles::from_parts(doc.list, doc.current)
+            Profiles::from_parts(doc.list, doc.current).with_next(doc.next)
         }))
     }
 
