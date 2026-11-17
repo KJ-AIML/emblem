@@ -114,6 +114,8 @@ pub struct FakeWeb {
     /// The keys of the `EraseStore` effects made while a live view still used the store, in order.
     /// Empty in a browser that destroys every view of a store before it erases it.
     pub erased_in_use: Vec<StoreKey>,
+    /// The values `WebEngine::seed_download_ids` was called with, in order.
+    pub download_seeds: Vec<u64>,
 }
 
 impl FakeWeb {
@@ -152,6 +154,7 @@ impl FakeWeb {
             naps: BTreeMap::new(),
             erased: Vec::new(),
             erased_in_use: Vec::new(),
+            download_seeds: Vec::new(),
         }
     }
 
@@ -244,6 +247,10 @@ impl WebEngine for FakeWeb {
             std::panic::resume_unwind(Box::new("FakeWeb::pip_panics"));
         }
         self.pip_native.get(&tab).copied()
+    }
+
+    fn seed_download_ids(&mut self, next: u64) {
+        self.download_seeds.push(next);
     }
 
     fn apply(&mut self, e: &Effect) -> Result<Option<SurfaceId>, WebError> {
@@ -546,6 +553,15 @@ mod tests {
         });
         assert!(refused.is_err());
         assert_eq!(w.erased, [space(2), space(3)]);
+    }
+
+    #[test]
+    fn the_download_id_seeds_are_recorded_in_order() {
+        let mut w = FakeWeb::new();
+        assert!(w.download_seeds.is_empty());
+        w.seed_download_ids(500);
+        w.seed_download_ids(3);
+        assert_eq!(w.download_seeds, [500, 3]);
     }
 
     #[test]
