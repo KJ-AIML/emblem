@@ -345,6 +345,13 @@ pub fn for_result(command: &str, result: &Result<Value, EngineError>) -> Option<
             .get("name")
             .and_then(Value::as_str)
             .map(|name| Notice::info(moved_to(name))),
+        // Leaving a profile cancels the downloads it had running; the engine counts them in its
+        // answer (and leaves the field out at none), the line is the engine's own.
+        ("profile.switch" | "profile.new" | "profile.delete", Ok(answer)) => answer
+            .get("downloadsStopped")
+            .and_then(Value::as_u64)
+            .filter(|stopped| *stopped > 0)
+            .map(|_| Notice::info(emblem_engine::cmds::DOWNLOADS_STOPPED)),
         ("tab.copyAddress", Ok(_)) => Some(Notice::info("Address copied")),
         ("tab.copyCleanLink", Ok(_)) => Some(Notice::info("Clean link copied")),
         ("update.checkNow" | "update.install", Ok(report)) => update_notice(report),
@@ -1758,5 +1765,66 @@ mod tests {
             for_result("space.enter", &Ok(json!({ "name": "Work" }))),
             None
         );
+    }
+
+    /// `profile.switch`, `profile.new` and `profile.delete` answer `downloadsStopped: n` when a
+    /// running download was cancelled by leaving the profile (the engine omits it at 0): the notice
+    /// is the engine's own line, said only for a count above zero and only by those three commands.
+    #[test]
+    fn leaving_a_profile_with_downloads_running_says_they_stopped() {
+        for command in ["profile.switch", "profile.new", "profile.delete"] {
+            let said = for_result(command, &Ok(json!({ "downloadsStopped": 2 }))).unwrap();
+            assert_eq!(
+                said.text,
+                emblem_engine::cmds::DOWNLOADS_STOPPED,
+                "{command}"
+            );
+            assert_eq!(said.text, "Downloads stopped");
+            assert_eq!(said.kind, NoticeKind::Info);
+            assert_eq!(said.hold, HOLD);
+            // Said whatever else the answer carries.
+            let with_more = for_result(
+                command,
+                &Ok(json!({ "profile": "p2", "name": "Alt", "downloadsStopped": 1 })),
+            );
+            assert_eq!(
+                with_more.map(|n| n.text).as_deref(),
+                Some("Downloads stopped")
+            );
+            // Nothing stopped: silence (absent, zero, or not a count).
+            for quiet in [
+                json!({ "profile": "p2" }),
+                json!({ "downloadsStopped": 0 }),
+                json!({ "downloadsStopped": "2" }),
+                json!({ "downloadsStopped": -1 }),
+                json!({ "downloadsStopped": null }),
+                json!(null),
+            ] {
+                assert_eq!(
+                    for_result(command, &Ok(quiet.clone())),
+                    None,
+                    "{command} {quiet}"
+                );
+            }
+        }
+        // Only those commands say it.
+        for other in ["profile.rename", "space.enter", "tab.close"] {
+            assert_eq!(
+                for_result(other, &Ok(json!({ "downloadsStopped": 3 }))),
+                None,
+                "{other}"
+            );
+        }
+        // A refusal says what refusals say, never "Downloads stopped".
+        let refused = for_result(
+            "profile.switch",
+            &Err(EngineError::new(
+                ErrorCode::Unavailable,
+                emblem_engine::cmds::CLOSE_PRIVATE_FIRST,
+            )),
+        )
+        .unwrap();
+        assert_eq!(refused.kind, NoticeKind::Problem);
+        assert!(!refused.text.contains("Downloads"), "{}", refused.text);
     }
 }
