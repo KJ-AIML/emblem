@@ -31,6 +31,7 @@
 //!   from `shutdown`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -84,12 +85,17 @@ impl WriterStats {
     }
 }
 
+/// A read the handle asked the thread to make with the store (`WriterHandle::with_store`).
+type Job = Box<dyn FnOnce(&Store) + Send>;
+
 /// What the handle sends to the thread.
 enum WriterMsg {
     /// A record to write in the next window.
     Record(Persisted<Record>),
     /// Clear the history from `since` on, and compact (see the module docs).
     ClearHistory { since: Millis },
+    /// Write what is pending, then run the job on the store (see `WriterHandle::with_store`).
+    With(Job),
     /// Write what is pending and end.
     Shutdown,
 }
@@ -346,6 +352,14 @@ impl Core {
                     // What a failed clear or write left waits for a window of its own.
                     window_end = self.next_window();
                 }
+                Some(WriterMsg::With(job)) => {
+                    // What was handed over before the read is in the file first. A read that
+                    // panics ends its own call (its answer never comes) and not this thread: the
+                    // lock and the records still waiting are not lost to a bug in the caller's code.
+                    self.flush();
+                    let _ = catch_unwind(AssertUnwindSafe(|| job(&self.store())));
+                    window_end = self.next_window();
+                }
                 // Told to stop, or every sender is gone: write what waits and end.
                 Some(WriterMsg::Shutdown) | None => {
                     self.flush();
@@ -468,6 +482,29 @@ impl WriterHandle {
         };
         // `Err` only when the thread is gone, and then there is nobody to give it to.
         let _ = self.tx.send(msg);
+    }
+
+    /// Runs `f` on the store this writer owns, on the writer's thread, and waits for its answer.
+    /// What was handed to the writer before the call is written first (the window is not waited
+    /// out), so `f` reads what the app has done up to now. It is how a profile whose file is open
+    /// for the whole run (Personal's: the world's) is read again after the person came back to it,
+    /// while the lock stays with the writer.
+    ///
+    /// `Err(StoreError::Io)` when the thread is gone (it ended, or could not start) or `f` panicked:
+    /// `f` is the caller's code, and a panic in it is caught on the thread, which goes on writing.
+    pub fn with_store<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Store) -> T + Send + 'static,
+    ) -> Result<T, StoreError> {
+        let (answer_tx, answer_rx) = mpsc::channel();
+        let job: Job = Box::new(move |store: &Store| {
+            // `Err` only when the caller stopped waiting, and then nobody wants it.
+            let _ = answer_tx.send(f(store));
+        });
+        let gone = || StoreError::Io("the writer cannot read: its thread is gone".to_owned());
+        self.tx.send(WriterMsg::With(job)).map_err(|_| gone())?;
+        // The job holds the only sender: if it was dropped unrun or panicked, this ends.
+        answer_rx.recv().map_err(|_| gone())
     }
 
     /// The counters of this writer (see `WriterStats`).
@@ -698,6 +735,65 @@ mod tests {
             (2, Millis(30), "One again")
         );
         assert_eq!(h.get(&url("https://example.com/two")).unwrap().count, 1);
+    }
+
+    /// P5: the app reads a profile back through the writer that owns its file (Personal's is the
+    /// world's, open for the whole run), and what was handed to the writer before the read is in the
+    /// file first: the read runs on the writer's thread, after a flush.
+    #[test]
+    fn a_read_through_the_writer_sees_everything_handed_to_it_before() {
+        let (_dir, store) = temp_store();
+        // A debounce of a minute: only the read can have made the writer write.
+        let writer = Writer::spawn(store, Duration::from_secs(60));
+        let stats = writer.stats();
+        let mut b = Browser::new();
+        writer.submit(b.open(1, "https://a.test/", "A", false).unwrap());
+        writer.submit(b.open(2, "https://b.test/", "B", false).unwrap());
+        assert_eq!(stats.writes(), 0);
+        let tabs = writer
+            .with_store(|store| {
+                store
+                    .load_session(&FakeClock::new(0))
+                    .map(|doc| doc.map_or(0, |d| d.tabs.len()))
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(tabs, 2);
+        assert_eq!(stats.writes(), 1);
+        // The writer goes on: a later record is written, and the read left the window shut.
+        writer.submit(b.open(3, "https://c.test/", "C", false).unwrap());
+        writer.shutdown().unwrap();
+    }
+
+    #[test]
+    fn a_read_through_a_writer_that_is_gone_says_so_and_one_that_panics_does_not_stop_the_writer() {
+        let (dir, store) = temp_store();
+        let writer = Writer::spawn(store, Duration::from_millis(1));
+        // A read that panics is an error to its caller; the thread and the lock live on.
+        let failed = writer.with_store(|_| -> u32 { std::panic::resume_unwind(Box::new("read")) });
+        assert!(matches!(failed, Err(StoreError::Io(_))), "{failed:?}");
+        assert_eq!(writer.with_store(|_| 7).unwrap(), 7);
+        let mut b = Browser::new();
+        writer.submit(b.open(1, "https://a.test/", "A", false).unwrap());
+        writer.shutdown().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        assert_eq!(
+            store
+                .load_session(&FakeClock::new(0))
+                .unwrap()
+                .unwrap()
+                .tabs
+                .len(),
+            1
+        );
+
+        // A writer whose thread could not start has nobody to read for it.
+        FAIL_NEXT_SPAWN.with(|f| f.set(true));
+        let dead = Writer::spawn(
+            Store::open(tempfile::tempdir().unwrap().path()).unwrap(),
+            Duration::from_millis(1),
+        );
+        assert!(matches!(dead.with_store(|_| 1), Err(StoreError::Io(_))));
     }
 
     #[test]
