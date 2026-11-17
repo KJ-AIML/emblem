@@ -818,10 +818,8 @@ fn personal_cannot_be_deleted() -> Res<()> {
     w.ui("profile.new", json!({ "name": "Work" }))?;
     let effects = w.web.applied.len();
     let records = w.host.world.len();
-    for params in [json!({ "profile": "personal" })] {
-        let got = w.ui("profile.delete", params);
-        assert_eq!(code(got)?, ErrorCode::Unavailable);
-    }
+    let got = w.ui("profile.delete", json!({ "profile": "personal" }));
+    assert_eq!(code(got)?, ErrorCode::Unavailable);
     // From Personal itself, with no param.
     w.ui("profile.switch", json!({ "profile": "personal" }))?;
     let effects_after_switch = w.web.applied.len();

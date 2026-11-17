@@ -294,12 +294,15 @@ fn tabs_json(list: &[(&str, bool)]) -> Value {
     )
 }
 
+/// The other spaces of a session document: each one's id, its tabs (host, pinned) and its selection.
+type OtherSpaces<'a> = Vec<(u64, Vec<(&'a str, bool)>, Option<usize>)>;
+
 /// A session document: `here` are the tabs of space `current`, `others` those of the other spaces.
 fn session(
     current: u64,
     here: &[(&str, bool)],
     selected: Option<usize>,
-    others: Vec<(u64, Vec<(&str, bool)>, Option<usize>)>,
+    others: OtherSpaces<'_>,
 ) -> Value {
     let spaces: Vec<Value> = others
         .iter()

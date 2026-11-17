@@ -192,7 +192,7 @@ pub(crate) fn empty_store(
     let types = unsafe { WKWebsiteDataStore::allWebsiteDataTypes(mtm) };
     let since = NSDate::distantPast();
     let handler = block2::RcBlock::new(move || {
-        wk::guard(|| done());
+        wk::guard(&done);
     });
     // SAFETY: `store`, the set, the date and the handler are live; WebKit copies the handler and
     // calls it once, on the main thread.

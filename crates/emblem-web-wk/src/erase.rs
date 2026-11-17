@@ -85,14 +85,12 @@ pub(crate) fn wait_before(attempt: usize) -> Option<Duration> {
 pub(crate) fn parse_key(line: &str) -> Option<StoreKey> {
     let key = if let Some(profile) = line.strip_prefix("profile:") {
         StoreKey::Profile(ProfileId::parse(profile).ok()?)
-    } else if let Some(rest) = line.strip_prefix("space:") {
-        let (profile, space) = rest.rsplit_once(':')?;
+    } else {
+        let (profile, space) = line.strip_prefix("space:")?.rsplit_once(':')?;
         StoreKey::Space(
             ProfileId::parse(profile).ok()?,
             SpaceId::from_raw(space.parse().ok()?),
         )
-    } else {
-        return None;
     };
     (key.text() == line).then_some(key)
 }
@@ -460,7 +458,7 @@ impl Erasures {
     /// Runs `run` once, on the main thread, after `delay`.
     fn after(&self, delay: Duration, run: impl Fn() + 'static) {
         let tick = RcBlock::new(move |_timer: NonNull<NSTimer>| {
-            wk::guard(|| run());
+            wk::guard(&run);
         });
         // SAFETY: the timer is made and added on the main thread's run loop (`self.mtm` proves we
         // are on it), so its block, which holds a weak reference only, is called there; the run

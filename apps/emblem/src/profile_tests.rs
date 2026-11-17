@@ -81,8 +81,10 @@ fn session(state: &mut BrowserState) -> Persisted<Record> {
 }
 
 fn settings_record(state: &mut BrowserState) -> Persisted<Record> {
-    let mut settings = Settings::default();
-    settings.sleep_after_ms = 4_242;
+    let settings = Settings {
+        sleep_after_ms: 4_242,
+        ..Settings::default()
+    };
     let event = Event::SettingsChanged(settings);
     state.apply(&event);
     Persisted::from_event(&event, state).expect("settings are written")
