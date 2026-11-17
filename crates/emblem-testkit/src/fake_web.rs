@@ -470,7 +470,11 @@ mod tests {
         assert_eq!(w.store_of(TabId(1)), None);
         assert_eq!(w.naps.get(&TabId(1)), Some(&space(2)));
         w.apply(&Effect::RestoreView { tab: TabId(1) }).unwrap();
-        assert_eq!(w.store_of(TabId(1)), Some(&space(2)), "woke on the same store");
+        assert_eq!(
+            w.store_of(TabId(1)),
+            Some(&space(2)),
+            "woke on the same store"
+        );
         assert!(w.naps.is_empty());
         // Forgotten: nothing is kept.
         w.apply(&destroy(2, true)).unwrap();
@@ -516,7 +520,11 @@ mod tests {
             html: String::new(),
         })
         .unwrap();
-        assert_eq!(w.store_of(TabId(2)), None, "a reading view has its own store");
+        assert_eq!(
+            w.store_of(TabId(2)),
+            None,
+            "a reading view has its own store"
+        );
     }
 
     #[test]
@@ -533,7 +541,9 @@ mod tests {
         w.apply(&Effect::EraseStore { key: space(3) }).unwrap();
         assert_eq!(w.erased_in_use, [space(3)]);
         // The world's own store is never erased.
-        let refused = w.apply(&Effect::EraseStore { key: StoreKey::World });
+        let refused = w.apply(&Effect::EraseStore {
+            key: StoreKey::World,
+        });
         assert!(refused.is_err());
         assert_eq!(w.erased, [space(2), space(3)]);
     }
