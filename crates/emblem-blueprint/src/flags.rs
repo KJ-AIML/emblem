@@ -47,6 +47,11 @@ pub struct Flags {
     /// opens: it is where the session-only fold (`BrowserState::sidebar_folded`) starts, not a
     /// switch that folds an open window. Off by default (R6): with it off the sidebar is showing.
     pub sidebar_hides: bool,
+    /// Spaces and profiles (P5): named sets of tabs switched from the foot of the sidebar, and
+    /// separate sign-ins, history and bookmarks. One flag gates both. Off by default (R6): with it
+    /// off the sidebar and the menus are as they were, the stored spaces and profiles stay on disk,
+    /// and the space and profile commands answer `Unavailable`.
+    pub spaces: bool,
 }
 
 impl<'de> Deserialize<'de> for Flags {
@@ -91,6 +96,8 @@ struct Stored {
     auto_update: bool,
     #[serde(deserialize_with = "flag")]
     sidebar_hides: bool,
+    #[serde(deserialize_with = "flag")]
+    spaces: bool,
 }
 
 impl From<Stored> for Flags {
@@ -103,6 +110,7 @@ impl From<Stored> for Flags {
             float_on_leave: stored.float_on_leave,
             auto_update: stored.auto_update,
             sidebar_hides: stored.sidebar_hides,
+            spaces: stored.spaces,
         }
     }
 }
@@ -133,6 +141,7 @@ impl Flags {
             ("float_on_leave", |f| f.float_on_leave),
             ("auto_update", |f| f.auto_update),
             ("sidebar_hides", |f| f.sidebar_hides),
+            ("spaces", |f| f.spaces),
         ];
         ALL
     }
@@ -195,6 +204,13 @@ impl Flags {
                 FieldKind::Bool,
             )
             .restart(),
+            FieldMeta::new(
+                "flags.spaces",
+                Section::Tabs,
+                "Spaces and profiles",
+                "Separate sets of tabs, and separate sign-ins, history and bookmarks.",
+                FieldKind::Bool,
+            ),
         ];
         FIELDS
     }
@@ -328,6 +344,49 @@ mod tests {
         // Read when a window opens, not live: turning it on folds nothing that is open, so the page
         // says it takes effect after a restart (as it does for the script socket).
         assert!(field.needs_restart);
+        assert_eq!(field.warning, None);
+    }
+
+    #[test]
+    fn spaces_defaults_false() {
+        // R6: spaces and profiles (P5) are off until the person turns them on, and with the flag off
+        // the sidebar and the menus are what they were. Off in a new profile, in the flags, in the
+        // settings, and when what is stored is missing, mistyped or an odd value.
+        assert!(!Flags::default().spaces);
+        assert!(!crate::Settings::default().flags.spaces);
+        assert!(
+            Flags::all()
+                .iter()
+                .any(|(name, get)| *name == "spaces" && !get(&Flags::default())),
+            "spaces is not in Flags::all()"
+        );
+        for stored in [
+            r#"{}"#,
+            r#"{"spaces":"yes"}"#,
+            r#"{"spaces":1}"#,
+            r#"{"spaces":null}"#,
+            r#"{"spaces":[true]}"#,
+        ] {
+            let flags: Flags = serde_json::from_str(stored).unwrap();
+            assert!(!flags.spaces, "{stored}");
+        }
+        let on: Flags = serde_json::from_str(r#"{"spaces":true}"#).unwrap();
+        assert!(on.spaces);
+        // The one flag that gates two things (spaces and profiles), with the words the plan gives.
+        let field = Flags::fields()
+            .iter()
+            .find(|f| f.key == "flags.spaces")
+            .expect("a Settings field for spaces");
+        assert_eq!(field.kind, FieldKind::Bool);
+        assert_eq!(field.status, crate::fields::Status::Available);
+        assert_eq!(field.section, crate::fields::Section::Tabs);
+        assert_eq!(field.label, "Spaces and profiles");
+        assert_eq!(
+            field.help,
+            "Separate sets of tabs, and separate sign-ins, history and bookmarks."
+        );
+        // It is read live (the sidebar and the menus follow it), so no restart.
+        assert!(!field.needs_restart);
         assert_eq!(field.warning, None);
     }
 

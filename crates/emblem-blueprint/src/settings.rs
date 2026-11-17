@@ -581,6 +581,7 @@ mod tests {
                 float_on_leave: true,
                 auto_update: true,
                 sidebar_hides: true,
+                spaces: true,
             },
         };
         let json = serde_json::to_string(&s).unwrap();
