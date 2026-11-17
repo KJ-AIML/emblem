@@ -137,6 +137,90 @@ mod tests {
         }
     }
 
+    /// The part of `source` before its tests.
+    fn production(source: &str) -> &str {
+        &source[..source.find("#[cfg(test)]").unwrap_or(source.len())]
+    }
+
+    /// P5 review L1: the scan above only looked at `cx.listener(`, so a closure handed to GPUI by
+    /// another hook (`defer_in`, `on_focus_out`, `observe`, `subscribe_in`, `on_release`, the window
+    /// activation observer) escaped it, and one of them (`foot.rs`'s deferred hand-back) did real
+    /// work unguarded. In the three files of the foot and its cards:
+    /// - every closure hook's body starts under `trampoline::guard(` (nothing runs before it);
+    /// - every element hook (`on_mouse_down`, `on_mouse_up`, `on_mouse_move`, `on_mouse_down_out`,
+    ///   `on_key_down`, `on_click`, `on_hover`, `on_scroll_wheel`, `on_action`) is handed a
+    ///   `cx.listener(guarded(...))`, which the scan above holds to `guarded(`.
+    #[test]
+    fn every_gpui_hook_of_the_foot_and_its_cards_is_guarded() {
+        const CLOSURE_HOOKS: [&str; 7] = [
+            "cx.defer_in(",
+            "cx.on_focus_out(",
+            "cx.observe_window_activation(",
+            "cx.observe(",
+            "cx.subscribe_in(",
+            "cx.subscribe(",
+            "cx.on_release(",
+        ];
+        const ELEMENT_HOOKS: [&str; 9] = [
+            ".on_mouse_down(",
+            ".on_mouse_up(",
+            ".on_mouse_move(",
+            ".on_mouse_down_out(",
+            ".on_key_down(",
+            ".on_click(",
+            ".on_hover(",
+            ".on_scroll_wheel(",
+            ".on_action(",
+        ];
+        let mut closures = 0;
+        let mut elements = 0;
+        for (name, source) in [
+            ("foot.rs", include_str!("foot.rs")),
+            ("popover.rs", include_str!("popover.rs")),
+            ("space_forms.rs", include_str!("space_forms.rs")),
+        ] {
+            let source = production(source);
+            let line = |at: usize| source[..at].matches('\n').count() + 1;
+            for hook in CLOSURE_HOOKS {
+                for (at, _) in source.match_indices(hook) {
+                    closures += 1;
+                    let rest = &source[at + hook.len()..];
+                    let guard_at = rest.find("trampoline::guard(").unwrap_or(usize::MAX);
+                    // Between the hook's name and its guard there are the call's arguments and the
+                    // closure's parameters, and no statement.
+                    let before = &rest[..guard_at.min(rest.len())];
+                    assert!(
+                        guard_at != usize::MAX && !before.contains(';'),
+                        "{name}:{}: `{hook}` runs something outside `trampoline::guard(`",
+                        line(at)
+                    );
+                }
+            }
+            for hook in ELEMENT_HOOKS {
+                for (at, _) in source.match_indices(hook) {
+                    elements += 1;
+                    let rest = source[at + hook.len()..].trim_start();
+                    // A mouse hook names its button first.
+                    let rest = rest
+                        .strip_prefix("MouseButton::Left,")
+                        .or_else(|| rest.strip_prefix("MouseButton::Right,"))
+                        .unwrap_or(rest)
+                        .trim_start();
+                    assert!(
+                        rest.starts_with("cx.listener("),
+                        "{name}:{}: `{hook}` is not handed `cx.listener(guarded(`",
+                        line(at)
+                    );
+                }
+            }
+        }
+        // The scan found the foot's hooks (a rename of `cx.defer_in` would pass it empty): the
+        // foot has the focus-out, the activation, the browser observer, the release, the card's
+        // subscription, the deferred settle; the card the input's subscription and observer.
+        assert!(closures >= 8, "only {closures} closure hooks found");
+        assert!(elements >= 8, "only {elements} element hooks found");
+    }
+
     /// R5: a panic in a listener body is a no-op and one log line, and the next call works.
     #[test]
     fn a_listener_that_panics_does_nothing_and_logs_one_line() {

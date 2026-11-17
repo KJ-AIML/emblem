@@ -44,6 +44,7 @@ use serde_json::Value;
 
 use crate::app::{Browser, with_browser};
 use crate::ui::pages::bookmarks::import_note;
+use crate::ui::space_forms::{profiles_full, spaces_full};
 use crate::ui::theme::Theme;
 use crate::wiring::RecordKind;
 
@@ -189,6 +190,11 @@ pub fn picking() -> Notice {
     Notice::info(PICKING).held_for(Duration::from_secs(60))
 }
 
+/// What `profile.new` says (`ErrorCode::Unavailable`) when the profiles are at their limit
+/// (`emblem_engine::cmds::MAX_PROFILES`): the test `the_limits_are_told_with_their_numbers` makes
+/// the real engine say it, so a rewording there fails here.
+const PROFILE_CAP_MESSAGE: &str = "there are at most 16 profiles";
+
 /// The commands that run on every keystroke and say nothing, whatever they return.
 const QUIET: [&str; 2] = ["field.suggest", "history.search"];
 
@@ -281,6 +287,17 @@ pub fn error_text(command: &str, code: ErrorCode, message: &str) -> Option<Strin
     {
         return Some(emblem_engine::cmds::CLOSE_PRIVATE_FIRST.to_owned());
     }
+    // The two fixed limits (P5 review M2). A 33rd space is refused as `Busy` (nothing else makes a
+    // space refuse that way), a 17th profile as `Unavailable` with the engine's own sentence; both
+    // are told as what they are, with the number, and never as "busy" or "not possible right
+    // now" (retrying never works). The card that asked stays open (the foot) and the `+` is gone.
+    if command == "space.new" && code == ErrorCode::Busy {
+        return Some(spaces_full());
+    }
+    if command == "profile.new" && code == ErrorCode::Unavailable && message == PROFILE_CAP_MESSAGE
+    {
+        return Some(profiles_full());
+    }
     // The Tabs menu's commands refuse with one fixed sentence each.
     if code == ErrorCode::Unavailable {
         match command {
@@ -305,6 +322,10 @@ pub fn error_text(command: &str, code: ErrorCode, message: &str) -> Option<Strin
         _ => generic(code).to_owned(),
     })
 }
+
+/// What is said when a deleted profile's folder could not be removed.
+pub const FILES_NOT_REMOVED: &str =
+    "Profile files could not be removed. Emblem will try again at the next launch.";
 
 /// What is said when a tab was moved to the space called `name`.
 pub fn moved_to(name: &str) -> String {
@@ -345,6 +366,14 @@ pub fn for_result(command: &str, result: &Result<Value, EngineError>) -> Option<
             .get("name")
             .and_then(Value::as_str)
             .map(|name| Notice::info(moved_to(name))),
+        // A deleted profile's folder that could not be removed (P5 review L3: privacy, the person
+        // must know the files are still there; the engine tries again at the next launch). Said
+        // before "Downloads stopped": one line fits the bar, and this is the one that matters.
+        ("profile.delete", Ok(answer))
+            if answer.get("filesNotRemoved").and_then(Value::as_bool) == Some(true) =>
+        {
+            Some(Notice::info(FILES_NOT_REMOVED))
+        }
         // Leaving a profile cancels the downloads it had running; the engine counts them in its
         // answer (and leaves the field out at none), the line is the engine's own.
         ("profile.switch" | "profile.new" | "profile.delete", Ok(answer)) => answer
@@ -1826,5 +1855,129 @@ mod tests {
         .unwrap();
         assert_eq!(refused.kind, NoticeKind::Problem);
         assert!(!refused.text.contains("Downloads"), "{}", refused.text);
+    }
+    /// P5 review M2: the 33rd space and the 17th profile are told with their numbers, in the
+    /// words the review asked for, and not as "busy" or "not possible right now". The refusals
+    /// are the REAL engine's (flag on, the limit reached through the commands).
+    #[test]
+    fn the_limits_are_told_with_their_numbers() {
+        use emblem_domain::BrowserState;
+        use emblem_engine::{Call, Engine, Registry, cmds};
+        use emblem_testkit::{FakeClock, FakeHost, FakeWeb};
+        use std::sync::Arc;
+
+        assert_eq!(
+            spaces_full(),
+            "You have 32 spaces. Delete one to make another."
+        );
+        assert_eq!(
+            profiles_full(),
+            "You have 16 profiles. Delete one to make another."
+        );
+        let mut state = BrowserState::default();
+        state.settings.flags.spaces = true;
+        let mut engine = Engine::new(
+            Registry::build(cmds::all()).unwrap(),
+            state,
+            Arc::new(FakeClock::new(0)),
+        );
+        let (mut web, mut host) = (FakeWeb::new(), FakeHost::new());
+        let mut ui = |id: &str, params: Value| {
+            engine
+                .execute(id, params, Call::ui(), &mut web, &mut host)
+                .map(|_| ())
+        };
+        // One space exists; the engine's limit is the card's and the notice's number.
+        for n in 1..crate::ui::space_forms::SPACE_CAP {
+            ui("space.new", json!({ "name": format!("S{n}") })).unwrap();
+        }
+        let full = ui("space.new", json!({ "name": "One too many" })).unwrap_err();
+        assert_eq!(full.code, ErrorCode::Busy);
+        let said = for_result("space.new", &Err(full)).unwrap();
+        assert_eq!(said.text, spaces_full());
+        assert_eq!(said.kind, NoticeKind::Problem);
+        for n in 1..cmds::MAX_PROFILES {
+            ui("profile.new", json!({ "name": format!("P{n}") })).unwrap();
+        }
+        let full = ui("profile.new", json!({ "name": "One too many" })).unwrap_err();
+        assert_eq!(full.code, ErrorCode::Unavailable);
+        assert_eq!(
+            full.message, PROFILE_CAP_MESSAGE,
+            "the engine's sentence moved"
+        );
+        let said = for_result("profile.new", &Err(full)).unwrap();
+        assert_eq!(said.text, profiles_full());
+        assert!(!said.text.contains("busy") && !said.text.contains("not possible"));
+        // Only the two commands, for those refusals: any other `Busy` or `Unavailable` keeps its
+        // own words, and a profile refused for another reason does not claim a limit.
+        assert_eq!(
+            for_result("tab.new", &Err(EngineError::new(ErrorCode::Busy, "x")))
+                .unwrap()
+                .text,
+            generic(ErrorCode::Busy)
+        );
+        assert_eq!(
+            for_result(
+                "profile.new",
+                &Err(EngineError::new(ErrorCode::Unavailable, "spaces are off"))
+            )
+            .unwrap()
+            .text,
+            generic(ErrorCode::Unavailable)
+        );
+    }
+
+    /// P5 review L3 (F1 adds the answer field): a deleted profile whose folder could not be removed
+    /// says so, before "Downloads stopped"; a clean delete says nothing of files.
+    #[test]
+    fn a_profile_folder_that_could_not_be_removed_is_told() {
+        let said = for_result("profile.delete", &Ok(json!({ "filesNotRemoved": true }))).unwrap();
+        assert_eq!(
+            said.text,
+            "Profile files could not be removed. Emblem will try again at the next launch."
+        );
+        assert_eq!(said.kind, NoticeKind::Info);
+        // With downloads stopped too, the files line wins (it is about what is left on the disk).
+        let both = for_result(
+            "profile.delete",
+            &Ok(json!({ "filesNotRemoved": true, "downloadsStopped": 2 })),
+        )
+        .unwrap();
+        assert_eq!(both.text, FILES_NOT_REMOVED);
+        // False, absent or not a boolean: no files line (the downloads line still shows).
+        for quiet in [
+            json!({ "filesNotRemoved": false }),
+            json!({ "filesNotRemoved": "yes" }),
+            json!({ "filesNotRemoved": 1 }),
+            json!({}),
+        ] {
+            assert_eq!(
+                for_result("profile.delete", &Ok(quiet.clone())),
+                None,
+                "{quiet}"
+            );
+        }
+        assert_eq!(
+            for_result(
+                "profile.delete",
+                &Ok(json!({ "filesNotRemoved": false, "downloadsStopped": 1 }))
+            )
+            .map(|n| n.text)
+            .as_deref(),
+            Some("Downloads stopped")
+        );
+        // Only `profile.delete` says it.
+        for other in [
+            "profile.switch",
+            "profile.new",
+            "profile.rename",
+            "space.delete",
+        ] {
+            assert_eq!(
+                for_result(other, &Ok(json!({ "filesNotRemoved": true }))),
+                None,
+                "{other}"
+            );
+        }
     }
 }

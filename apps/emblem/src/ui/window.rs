@@ -74,6 +74,7 @@ use crate::ui::pages::slot_page;
 use crate::ui::peek::{Outcome, PEEK_EDGE, PeekAction, Reporter};
 use crate::ui::peek_panel::{PeekOverlay, SidebarPanel};
 use crate::ui::sidebar::{self, ScrollKey};
+use crate::ui::space_forms;
 use crate::ui::suggestions::{self, Line, Suggestions};
 use crate::ui::tab_row::{IconImages, TOP_HEIGHT, tab_row};
 use crate::ui::theme::Theme;
@@ -190,6 +191,34 @@ impl PeekHold {
     fn held(self) -> bool {
         self.field || self.foot
     }
+
+    /// The address field has the keyboard (in the panel's window, while the sidebar peeks).
+    fn field_focused(&mut self, peek: &mut Reporter) {
+        self.field = true;
+        peek.field_focused(self.held());
+    }
+
+    /// The field let go. True when the machine owes a timer (the grace starts if the pointer is
+    /// away).
+    fn field_left(&mut self, peek: &mut Reporter) -> bool {
+        self.field = false;
+        peek.field_focused(self.held())
+    }
+
+    /// A popover of the foot opened in the panel.
+    fn foot_opened(&mut self, peek: &mut Reporter) {
+        self.foot = true;
+        peek.field_focused(self.held());
+    }
+
+    /// The popover is gone, by whatever way (its Esc, its card's answer, the foot dropped, the panel's
+    /// window closed, the panel losing the key window): the hold is let go of **in the machine
+    /// too**, or its own flag would stay set and the next peek would not close when the pointer
+    /// leaves (P5 review L2). True when the machine owes a timer.
+    fn foot_gone(&mut self, peek: &mut Reporter) -> bool {
+        self.foot = false;
+        peek.field_focused(self.held())
+    }
 }
 
 /// How a popover of the foot gets AppKit's first responder (GPUI focus is the foot's own).
@@ -220,23 +249,59 @@ fn foot_keyboard(panel: bool, peek_visible: bool, panel_open: bool) -> FootKeybo
 enum CardRoute {
     /// In the foot, where the sidebar is drawn.
     Foot,
-    /// Nowhere it could be drawn: the person is told where the cards are.
-    Say,
+    /// Nowhere it could be drawn: the person is told where the cards are, and how to bring them
+    /// back (`CardNeeds`).
+    Say(CardNeeds),
 }
 
-/// A card opens in the foot when the window has one and its sidebar is drawn (not folded away, not
-/// squeezed out by a narrow window); the foot has no home across the top.
-fn card_route(has_foot: bool, sidebar_drawn: bool) -> CardRoute {
-    if has_foot && sidebar_drawn {
+/// Why a card has nowhere to open, and so what the notice says (P5 review L5: each is the true
+/// thing for its case; ⌘S only helps when the sidebar is folded or peeking).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CardNeeds {
+    /// The tabs are across the top: there is no sidebar to show, the menu moves them.
+    TabsOnTop,
+    /// The sidebar is folded away.
+    Folded,
+    /// The sidebar is out only as a peek, over the page, and goes with the pointer.
+    Peeking,
+    /// The window is too narrow for the sidebar (a toolbar has the field instead).
+    Squeezed,
+}
+
+/// A card opens in the foot when the window has one and its sidebar is drawn; otherwise the way
+/// to the foot depends on what hides it: the tabs across the top (no foot at all), a narrow window,
+/// a peek, or the fold.
+fn card_route(has_foot: bool, sidebar_drawn: bool, squeezed: bool, peeking: bool) -> CardRoute {
+    if !has_foot {
+        CardRoute::Say(CardNeeds::TabsOnTop)
+    } else if sidebar_drawn {
         CardRoute::Foot
+    } else if squeezed {
+        CardRoute::Say(CardNeeds::Squeezed)
+    } else if peeking {
+        CardRoute::Say(CardNeeds::Peeking)
     } else {
-        CardRoute::Say
+        CardRoute::Say(CardNeeds::Folded)
     }
 }
 
-/// What the notice says when a card has nowhere to open.
-const CARD_NEEDS_SIDEBAR: &str =
-    "Spaces and profiles are in the sidebar. Show it (\u{2318}S), with the tabs on the left.";
+impl CardNeeds {
+    /// What the notice says.
+    fn text(self) -> &'static str {
+        match self {
+            CardNeeds::TabsOnTop => {
+                "Spaces and profiles are in the sidebar. Choose View > Move Tabs to the Side or Top."
+            }
+            CardNeeds::Folded => "Spaces and profiles are in the sidebar. Show it with \u{2318}S.",
+            CardNeeds::Peeking => {
+                "The sidebar is only peeking. Press \u{2318}S to keep it open, then try again."
+            }
+            CardNeeds::Squeezed => {
+                "The window is too narrow for the sidebar. Make it wider to use spaces and profiles."
+            }
+        }
+    }
+}
 
 /// The address field is being edited but is on no screen: the tabs are on the left and the sidebar
 /// that holds the field is away (folded with ⌘S or the menu, not peeking, not squeezed out: the
@@ -867,8 +932,7 @@ impl WindowView {
         window.focus(&focus, cx);
         self.with_host(|host| host.focus_gpui());
         // The sidebar is peeking: the field is in the panel's window, so the keyboard goes there.
-        self.hold.field = true;
-        self.peek.borrow_mut().field_focused(self.hold.held());
+        self.hold.field_focused(&mut self.peek.borrow_mut());
         self.peek_take_keyboard(&focus, cx);
     }
 
@@ -1033,8 +1097,7 @@ impl WindowView {
         // The keyboard goes back to the main window from the peek's panel, and the peek's grace
         // starts if the pointer has left it.
         self.peek_give_keyboard_back();
-        self.hold.field = false;
-        if self.peek.borrow_mut().field_focused(self.hold.held()) {
+        if self.hold.field_left(&mut self.peek.borrow_mut()) {
             self.peek_timer(cx);
         }
     }
@@ -1167,8 +1230,10 @@ impl WindowView {
     /// nobody sees holds no drawables or renderer buffers at idle). Closed after this update: the
     /// panel's own window may be in the middle of one (a click in it ended the peek).
     fn peek_hide(&mut self, cx: &mut Context<WindowView>) {
-        // The panel's window goes, and a popover of the foot in it with it.
-        self.hold.foot = false;
+        // The panel's window goes, and a popover of the foot in it with it: the hold goes in the
+        // machine too (L2), or the next peek of this sidebar would not close after the pointer
+        // leaves. The panel is going, so a timer the machine owes is not wanted.
+        let _timer = self.hold.foot_gone(&mut self.peek.borrow_mut());
         if let Some(overlay) = self.peek_overlay.take() {
             overlay.give_key_back();
             overlay.hide();
@@ -1237,8 +1302,7 @@ impl WindowView {
                 {
                     overlay.make_key();
                 }
-                self.hold.foot = true;
-                self.peek.borrow_mut().field_focused(self.hold.held());
+                self.hold.foot_opened(&mut self.peek.borrow_mut());
             }
             FootKeyboard::Nothing => {}
         }
@@ -1250,8 +1314,7 @@ impl WindowView {
         if !panel {
             return;
         }
-        self.hold.foot = false;
-        if self.peek.borrow_mut().field_focused(self.hold.held()) {
+        if self.hold.foot_gone(&mut self.peek.borrow_mut()) {
             self.peek_timer(cx);
         }
     }
@@ -1265,17 +1328,32 @@ impl WindowView {
         window: &mut Window,
         cx: &mut Context<WindowView>,
     ) {
-        let drawn = self.planned(window, cx).plan.sidebar.is_some();
-        match card_route(self.foot.is_some(), drawn) {
+        // At a limit a card that cannot succeed is not opened: the notice says so, as the refusal
+        // would (P5 review M2: the foot hides its `+` and its `New Profile…` row there too).
+        let full = space_forms::cap_notice(kind, self.browser.read(cx).state());
+        if let Some(text) = full {
+            with_browser(&self.browser, cx, |b, cx| {
+                b.show_notice(notice::Notice::info(text), cx);
+            });
+            return;
+        }
+        let planned = self.planned(window, cx);
+        let drawn = planned.plan.sidebar.is_some();
+        match card_route(
+            self.foot.is_some(),
+            drawn,
+            planned.plan.squeezed,
+            self.peek_visible,
+        ) {
             CardRoute::Foot => {
                 let foot = self.foot.as_ref().and_then(WeakEntity::upgrade);
                 if let Some(foot) = foot {
                     foot.update(cx, |foot, cx| foot.open_kind(kind, window, cx));
                 }
             }
-            CardRoute::Say => {
+            CardRoute::Say(needs) => {
                 with_browser(&self.browser, cx, |b, cx| {
-                    b.show_notice(notice::Notice::info(CARD_NEEDS_SIDEBAR), cx);
+                    b.show_notice(notice::Notice::info(needs.text()), cx);
                 });
             }
         }
@@ -2254,11 +2332,9 @@ mod tests {
             PeekAction::Show
         );
         // The person opens a card in the panel (`foot_opened`): the hold goes on.
-        let mut hold = PeekHold {
-            foot: true,
-            ..PeekHold::default()
-        };
-        r.field_focused(hold.held());
+        let mut hold = PeekHold::default();
+        hold.foot_opened(&mut r);
+        assert!(hold.held());
         // The pointer goes to the page and stays there far longer than the grace.
         let t = 5_000;
         assert_eq!(r.report(600., 100., true, t).action, PeekAction::None);
@@ -2272,10 +2348,9 @@ mod tests {
         }
         assert!(r.peek.is_shown());
         // The card closes (`foot_closed`): the grace starts, and the sidebar goes after it.
-        hold.foot = false;
         let later = t + 20 * PEEK_GRACE_MS;
+        let _timer = hold.foot_gone(&mut r);
         assert!(!hold.held());
-        r.field_focused(hold.held());
         assert_eq!(r.report(600., 100., true, later).action, PeekAction::None);
         assert_eq!(
             r.report(600., 100., true, later + PEEK_GRACE_MS).action,
@@ -2298,6 +2373,102 @@ mod tests {
             r.report(600., 100., true, 5_000 + PEEK_GRACE_MS).action,
             PeekAction::Hide
         );
+    }
+
+    /// P5 review L2: when the panel goes while a popover is open in it (⌘S folds the sidebar back
+    /// into the layout, the flag turns off, the panel's window closes), the hold is let go of in the
+    /// MACHINE too. Its own `field_focused` flag used to stay set, and the next peek of this sidebar
+    /// then did not close when the pointer left it.
+    #[test]
+    fn a_peek_after_a_panel_that_went_with_a_card_open_closes_when_the_pointer_leaves() {
+        use crate::ui::peek::{PEEK_DWELL_MS, PEEK_GRACE_MS};
+        let mut r = Reporter::new(240.);
+        r.set_wanted(true, false, 240.);
+        r.report(400., 100., true, 0);
+        r.report(2., 100., true, 100);
+        assert_eq!(
+            r.report(2., 100., true, 100 + PEEK_DWELL_MS).action,
+            PeekAction::Show
+        );
+        let mut hold = PeekHold::default();
+        hold.foot_opened(&mut r);
+        // ⌘S: the sidebar is in the layout again (the peek is not wanted), `peek_hide` runs.
+        r.set_wanted(false, false, 240.);
+        hold.foot_gone(&mut r);
+        assert!(!hold.held());
+        // ⌘S again folds it: the peek is wanted. The pointer rests at the edge: it shows...
+        r.set_wanted(true, false, 240.);
+        r.report(400., 100., true, 10_000);
+        r.report(2., 100., true, 10_100);
+        assert_eq!(
+            r.report(2., 100., true, 10_100 + PEEK_DWELL_MS).action,
+            PeekAction::Show
+        );
+        // ...and goes after the grace once the pointer has left it (it used to stay for good).
+        let t = 20_000;
+        assert_eq!(r.report(600., 100., true, t).action, PeekAction::None);
+        assert_eq!(
+            r.report(600., 100., true, t + PEEK_GRACE_MS).action,
+            PeekAction::Hide
+        );
+    }
+
+    /// The writers of the hold each keep the machine's flag in step with it: the field and the foot
+    /// are one flag each, and the machine's is their `held()`.
+    #[test]
+    fn each_holder_pushes_the_hold_into_the_machine() {
+        let mut r = Reporter::new(240.);
+        r.set_wanted(true, false, 240.);
+        // A sidebar that is out with the pointer off it: the grace is owed.
+        r.peek.set_shown(true);
+        r.report(600., 100., true, 0);
+        assert!(r.peek.pending());
+        let mut hold = PeekHold::default();
+        hold.foot_opened(&mut r);
+        assert!(!r.peek.pending(), "the card holds the peek out");
+        hold.field_focused(&mut r);
+        assert!(!hold.field_left(&mut r), "the card still holds it");
+        assert!(!r.peek.pending());
+        // The last holder goes: the machine's flag is clear and the grace is owed again.
+        let _timer = hold.foot_gone(&mut r);
+        assert!(!hold.held());
+        assert!(
+            r.peek.pending(),
+            "a stale flag in the machine keeps the grace from starting"
+        );
+    }
+
+    /// Source: each place the window lets a holder go or takes one goes through `PeekHold`'s
+    /// methods (which push into the machine), and `peek_hide` is one of them.
+    #[test]
+    fn the_window_changes_the_hold_only_through_its_methods() {
+        let window = include_str!("window.rs");
+        let production = &window[..window.find("#[cfg(test)]").unwrap()];
+        let body = |name: &str, next: &str| {
+            let from = production.find(name).unwrap_or_else(|| panic!("{name}"));
+            let rest = &production[from..];
+            &rest[..rest.find(next).unwrap_or(rest.len())]
+        };
+        assert!(
+            body("    fn focus_field(", "    fn focus_find(").contains("self.hold.field_focused(")
+        );
+        assert!(
+            body("    fn leave_field(", "    fn hide_suggestions_window(")
+                .contains("self.hold.field_left(")
+        );
+        assert!(
+            body("    fn peek_hide(", "    fn open_peek_overlay(").contains("self.hold.foot_gone(")
+        );
+        assert!(
+            body("    fn foot_opened(", "    fn foot_closed(").contains("self.hold.foot_opened(")
+        );
+        assert!(
+            body("    fn foot_closed(", "    /// A menu item asked for")
+                .contains("self.hold.foot_gone(")
+        );
+        // No other place writes the flags by hand.
+        assert_eq!(production.matches("self.hold.foot =").count(), 0);
+        assert_eq!(production.matches("self.hold.field =").count(), 0);
     }
 
     // ---- P5 review S4 H1: the foot's keyboard reaches AppKit --------------------------------------
@@ -2332,7 +2503,7 @@ mod tests {
         let handler = &handler[..handler.find("fn foot_closed(").unwrap()];
         assert!(handler.contains("host.focus_gpui()"), "{handler}");
         assert!(handler.contains("overlay.make_key()"), "{handler}");
-        assert!(handler.contains("self.hold.foot = true"), "{handler}");
+        assert!(handler.contains("self.hold.foot_opened("), "{handler}");
         let events = &window[window
             .find("BrowserEvent::FootOpened { panel } =>")
             .unwrap()..];
@@ -2347,7 +2518,8 @@ mod tests {
         );
         let announce = &foot[foot.find("fn announce_keyboard(").unwrap()..];
         let announce = &announce[..announce.find("/// Takes the keyboard").unwrap()];
-        assert!(announce.contains("BrowserEvent::FootOpened"), "{announce}");
+        assert!(announce.contains("self.session.took("), "{announce}");
+        assert!(announce.contains("self.say("), "{announce}");
         let open_menu = &foot[foot.find("fn open_menu(").unwrap()..];
         let open_menu = &open_menu[..open_menu.find("fn open_card(").unwrap()];
         assert!(
@@ -2360,31 +2532,72 @@ mod tests {
             open_card.contains("self.announce_keyboard(window, cx)"),
             "{open_card}"
         );
-        // ...and the ways a popover ends hand the page the keyboard back.
+        // ...and the ways a popover ends hand the page the keyboard back: through the one function
+        // that ends a popover (`Foot::end`, and `foot.rs`'s own tests hold every path to it).
         let finish = &foot[foot.find("fn finish(").unwrap()..];
-        let finish = &finish[..finish.find("fn give_page_the_keyboard(").unwrap()];
-        assert!(
-            finish.contains("self.give_page_the_keyboard(cx)"),
-            "{finish}"
-        );
+        let finish = &finish[..finish.find("fn end_later(").unwrap()];
+        assert!(finish.contains("self.end(Ended::Answered, cx)"), "{finish}");
         let outside = &foot[foot.find("fn pressed_outside(").unwrap()..];
         let outside = &outside[..outside.find("fn key_down(").unwrap()];
-        assert!(
-            outside.contains("this.give_page_the_keyboard(cx)"),
-            "{outside}"
-        );
+        assert!(outside.contains("self.end_later(window, cx)"), "{outside}");
     }
 
     // ---- the bar's card items ---------------------------------------------------------------------
 
     #[test]
     fn a_card_opens_in_the_foot_only_where_the_sidebar_is_drawn() {
-        assert_eq!(card_route(true, true), CardRoute::Foot);
-        // The tabs across the top: no foot.
-        assert_eq!(card_route(false, false), CardRoute::Say);
-        assert_eq!(card_route(false, true), CardRoute::Say);
-        // Folded away or squeezed out: the foot is kept but nobody sees it.
-        assert_eq!(card_route(true, false), CardRoute::Say);
-        assert!(CARD_NEEDS_SIDEBAR.contains("sidebar"));
+        assert_eq!(card_route(true, true, false, false), CardRoute::Foot);
+        // The tabs across the top: no foot, and the way back is the menu, not ⌘S.
+        assert_eq!(
+            card_route(false, false, false, false),
+            CardRoute::Say(CardNeeds::TabsOnTop)
+        );
+        assert_eq!(
+            card_route(false, true, false, false),
+            CardRoute::Say(CardNeeds::TabsOnTop)
+        );
+        // Folded away: ⌘S shows it.
+        assert_eq!(
+            card_route(true, false, false, false),
+            CardRoute::Say(CardNeeds::Folded)
+        );
+        // Squeezed out by a narrow window: ⌘S would do nothing useful, the window must widen.
+        assert_eq!(
+            card_route(true, false, true, false),
+            CardRoute::Say(CardNeeds::Squeezed)
+        );
+        // Only peeking: it is on screen, so "show it" would be a lie; it goes with the pointer.
+        assert_eq!(
+            card_route(true, false, false, true),
+            CardRoute::Say(CardNeeds::Peeking)
+        );
+    }
+
+    /// P5 review L5: each case's sentence is true of that case. The top-tabs one names the menu
+    /// item (⌘S does nothing there), the narrow-window one says to widen, the peeking one says the
+    /// sidebar is out only for the moment; only the folded one says ⌘S shows it.
+    #[test]
+    fn the_notice_for_a_card_with_no_sidebar_says_the_true_thing() {
+        let top = CardNeeds::TabsOnTop.text();
+        assert!(top.contains("View > Move Tabs to the Side or Top"), "{top}");
+        assert!(!top.contains('\u{2318}'), "{top}");
+        let folded = CardNeeds::Folded.text();
+        assert!(
+            folded.contains("\u{2318}S") && folded.contains("Show it"),
+            "{folded}"
+        );
+        let squeezed = CardNeeds::Squeezed.text();
+        assert!(
+            squeezed.contains("narrow") && squeezed.contains("wider"),
+            "{squeezed}"
+        );
+        assert!(!squeezed.contains('\u{2318}'), "{squeezed}");
+        let peeking = CardNeeds::Peeking.text();
+        assert!(
+            peeking.contains("peeking") && peeking.contains("keep it open"),
+            "{peeking}"
+        );
+        // The menu item exists under that name.
+        assert!(include_str!("../menu.rs").contains("Move Tabs to the Side or Top"));
     }
 }
