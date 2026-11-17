@@ -1095,9 +1095,7 @@ fn a_switch_cancels_the_running_downloads_of_the_profile_it_leaves_and_says_how_
         .flatten()
         .filter_map(|r| match r {
             Record::Download {
-                id,
-                entry: Some(e),
-                ..
+                id, entry: Some(e), ..
             } => Some((id.0, e.state)),
             _ => None,
         })

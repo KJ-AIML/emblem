@@ -283,7 +283,9 @@ impl Store {
         )
     }
 
-    /// The spaces that were stored (the `spaces` table), repaired by `Spaces::from_parts`, or
+    /// The spaces that were stored (the `spaces` table), repaired by `Spaces::from_parts` and given
+    /// back the mark of ids that were used (`SpacesDoc::next`, `Spaces::with_next`: a row without
+    /// one is as before, the list decides), or
     /// `Spaces::default()` (one Personal space) when there are none: a profile written before spaces
     /// existed has no row, and opens as one space. A record that cannot be read (not a spaces
     /// document, or over 16 MiB) is moved to the quarantine table under `spaces.unreadable-<millis>`

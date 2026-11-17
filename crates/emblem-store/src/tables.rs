@@ -10,8 +10,8 @@
 //! | `downloads`  | the id, 20 digits            | the `DownloadEntry`                    |
 //! | `bookmarks`  | `current`                    | the bookmarks document (`BookmarkTree`) |
 //! | `curtain`    | the host (`curtain::valid_host`) | `{"rules": [...]}`: what is hidden there |
-//! | `spaces`     | `current`                    | the profile's spaces and the current one (`SpacesDoc`) |
-//! | `profiles`   | `current`                    | the person's profiles and the current one (`ProfilesDoc`) |
+//! | `spaces`     | `current`                    | the profile's spaces, the current one and the next id (`SpacesDoc`) |
+//! | `profiles`   | `current`                    | the person's profiles, the current one and the next number (`ProfilesDoc`) |
 //! | `quarantine` | `<kind>.unreadable-<millis>` | the bytes of a record we could not use |
 //! | `meta`       | `profile_format`             | the profile format, ASCII digits (`1`) |
 //!

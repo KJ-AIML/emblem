@@ -469,7 +469,8 @@ fn a_tab_that_moves_is_written_from_the_tab_and_never_when_it_is_private() {
 // ---- the mark of ids that were used (P5 W3) ---------------------------------------------------------
 
 #[test]
-fn the_ids_of_deleted_spaces_and_profiles_are_remembered_in_the_row_and_survive_a_reopen() -> Res<()> {
+fn the_ids_of_deleted_spaces_and_profiles_are_remembered_in_the_row_and_survive_a_reopen() -> Res<()>
+{
     let dir = tempfile::tempdir()?;
     let store = Store::open(dir.path())?;
     let clock = FakeClock::new(1);
@@ -497,13 +498,25 @@ fn the_ids_of_deleted_spaces_and_profiles_are_remembered_in_the_row_and_survive_
         store.write(|tx| tx.put(&p))?;
     }
     assert_eq!(st.spaces.list().len(), 2);
-    assert_eq!(store.load_spaces(&clock)?.next_space_id(), SpaceId::from_raw(6));
-    assert_eq!(store.load_profiles(&clock)?.next_profile_id().as_str(), "p3");
+    assert_eq!(
+        store.load_spaces(&clock)?.next_space_id(),
+        SpaceId::from_raw(6)
+    );
+    assert_eq!(
+        store.load_profiles(&clock)?.next_profile_id().as_str(),
+        "p3"
+    );
     drop(store);
 
     let store = Store::open(dir.path())?;
-    assert_eq!(store.load_spaces(&clock)?.next_space_id(), SpaceId::from_raw(6));
-    assert_eq!(store.load_profiles(&clock)?.next_profile_id().as_str(), "p3");
+    assert_eq!(
+        store.load_spaces(&clock)?.next_space_id(),
+        SpaceId::from_raw(6)
+    );
+    assert_eq!(
+        store.load_profiles(&clock)?.next_profile_id().as_str(),
+        "p3"
+    );
     assert_eq!(store.load_spaces(&clock)?, st.spaces);
     assert_eq!(store.load_profiles(&clock)?, st.profiles);
     Ok(())
@@ -555,8 +568,14 @@ fn a_row_with_no_mark_loads_with_the_mark_the_list_needs_and_the_mark_is_plain_j
         txn.commit()?;
     }
     let store = Store::open(dir.path())?;
-    assert_eq!(store.load_spaces(&clock)?.next_space_id(), SpaceId::from_raw(5));
-    assert_eq!(store.load_profiles(&clock)?.next_profile_id().as_str(), "p40");
+    assert_eq!(
+        store.load_spaces(&clock)?.next_space_id(),
+        SpaceId::from_raw(5)
+    );
+    assert_eq!(
+        store.load_profiles(&clock)?.next_profile_id().as_str(),
+        "p40"
+    );
     // The row written now carries the mark, next to the fields it always had.
     let mut st = BrowserState::default();
     let p = record(

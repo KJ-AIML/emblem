@@ -81,11 +81,7 @@ pub(crate) struct ProfileInfo {
     /// How many running or paused downloads the switch stopped (they belong to the profile that
     /// was left, and the state that goes would not know them). Left out when none: the window says
     /// `DOWNLOADS_STOPPED` when it is there.
-    #[serde(
-        rename = "downloadsStopped",
-        default,
-        skip_serializing_if = "is_zero"
-    )]
+    #[serde(rename = "downloadsStopped", default, skip_serializing_if = "is_zero")]
     pub downloads_stopped: usize,
 }
 

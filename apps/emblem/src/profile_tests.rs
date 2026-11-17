@@ -1185,7 +1185,8 @@ fn the_app_keeps_a_switch_and_a_delete_in_the_order_the_engine_sent_them() {
 // ---- ids that were used are not made again (P5 W3) ---------------------------------------------
 
 #[test]
-fn the_ids_of_a_deleted_space_and_a_deleted_profile_are_not_made_again_after_a_restart() -> Res<()> {
+fn the_ids_of_a_deleted_space_and_a_deleted_profile_are_not_made_again_after_a_restart() -> Res<()>
+{
     let dir = tempfile::tempdir()?;
     {
         let mut run = Run::launch(dir.path())?;
@@ -1338,10 +1339,15 @@ fn assert_both_spaces_restored(run: &Run) {
     );
     // The remembered tab of each space.
     assert_eq!(
-        st.strip.selected_tab().and_then(|t| t.host().map(str::to_owned)),
+        st.strip
+            .selected_tab()
+            .and_then(|t| t.host().map(str::to_owned)),
         Some("c.example".to_owned())
     );
-    let remembered = st.parked.get(&SpaceId::FIRST).and_then(|s| s.selected_tab());
+    let remembered = st
+        .parked
+        .get(&SpaceId::FIRST)
+        .and_then(|s| s.selected_tab());
     assert_eq!(
         remembered.and_then(|t| t.host().map(str::to_owned)),
         Some("b.example".to_owned())
@@ -1366,10 +1372,16 @@ fn a_launch_restores_every_space_and_the_saved_current_one_with_one_page() -> Re
     // The parked space comes back as the person left it, with its remembered tab woken alone.
     run.ui("space.enter", json!({ "space": 1 }))?;
     assert_eq!(
-        run.state().strip.selected_tab().and_then(|t| t.host().map(str::to_owned)),
+        run.state()
+            .strip
+            .selected_tab()
+            .and_then(|t| t.host().map(str::to_owned)),
         Some("b.example".to_owned())
     );
-    assert_eq!(hosts_of(&run.state().strip.tabs), ["a.example", "b.example"]);
+    assert_eq!(
+        hosts_of(&run.state().strip.tabs),
+        ["a.example", "b.example"]
+    );
     run.finish();
     Ok(())
 }
@@ -1414,22 +1426,37 @@ fn a_profile_file_from_before_spaces_opens_as_its_one_home_space_with_its_tabs()
         id: TabId(2),
         at: Millis(1),
     });
-    let session = Persisted::from_event(&Event::TabSelected { id: TabId(2), at: Millis(1) }, &old)
-        .ok_or("a selection is written")?;
-    for store in [Store::open(dir.path())?, Store::open_profile(dir.path(), &pid("p2"))?] {
+    let session = Persisted::from_event(
+        &Event::TabSelected {
+            id: TabId(2),
+            at: Millis(1),
+        },
+        &old,
+    )
+    .ok_or("a selection is written")?;
+    for store in [
+        Store::open(dir.path())?,
+        Store::open_profile(dir.path(), &pid("p2"))?,
+    ] {
         store.write(|tx| tx.put(&session))?;
     }
     let mut run = Run::launch(dir.path())?;
     assert_eq!(run.state().spaces.list().len(), 1);
     assert_eq!(run.state().spaces.current_space().name, "Personal");
-    assert_eq!(hosts_of(&run.state().strip.tabs), ["old1.example", "old2.example"]);
+    assert_eq!(
+        hosts_of(&run.state().strip.tabs),
+        ["old1.example", "old2.example"]
+    );
     assert_eq!(run.web.page.live().len(), 1);
 
     run.ui("profile.switch", json!({ "profile": "p2" }))?;
     // The profile's home space is named after it, and its tabs are all there.
     assert_eq!(run.state().spaces.list().len(), 1);
     assert_eq!(run.state().spaces.current_space().name, "Work");
-    assert_eq!(hosts_of(&run.state().strip.tabs), ["old1.example", "old2.example"]);
+    assert_eq!(
+        hosts_of(&run.state().strip.tabs),
+        ["old1.example", "old2.example"]
+    );
     assert_eq!(run.web.page.live().len(), 1);
     run.finish();
     Ok(())

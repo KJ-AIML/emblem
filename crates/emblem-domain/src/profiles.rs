@@ -493,7 +493,11 @@ mod tests {
     fn a_stored_mark_only_raises_the_next_profile_id() {
         let two = || Profiles::from_parts(vec![personal(), profile("p2", "A")], pid("p2"));
         assert_eq!(two().with_next(9).next_profile_id(), pid("p9"));
-        assert_eq!(two().with_next(2).next_profile_id(), pid("p3"), "the list has p2");
+        assert_eq!(
+            two().with_next(2).next_profile_id(),
+            pid("p3"),
+            "the list has p2"
+        );
         assert_eq!(two().with_next(9).with_next(4).next_profile_id(), pid("p9"));
         assert_eq!(two().with_next(0).next_profile_id(), pid("p3"));
         let mut profiles = two().with_next(9);
