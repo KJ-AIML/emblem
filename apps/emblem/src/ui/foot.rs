@@ -1355,35 +1355,39 @@ mod tests {
         top.settings.tabs_position = TabsPosition::Top;
         let mut off = state(3, 1, &[]);
         off.settings.flags.spaces = false;
-        // (state, visible, spaces, badge, plus)
-        let rows: [(&str, BrowserState, bool, usize, Option<char>, bool); 7] = [
-            ("flag off", off, false, 0, None, false),
-            ("tabs on top", top, false, 0, None, false),
-            ("one space", state(1, 1, &[]), true, 1, None, true),
-            ("three spaces", state(3, 2, &[]), true, 3, None, true),
-            ("two profiles", state(3, 1, &two), true, 3, Some('P'), true),
-            (
+        /// What the model should say for a state: visible, how many spaces, the badge, the `+`.
+        struct Case {
+            name: &'static str,
+            state: BrowserState,
+            want: (bool, usize, Option<char>, bool),
+        }
+        let case = |name, state, want| Case { name, state, want };
+        let rows = [
+            case("flag off", off, (false, 0, None, false)),
+            case("tabs on top", top, (false, 0, None, false)),
+            case("one space", state(1, 1, &[]), (true, 1, None, true)),
+            case("three spaces", state(3, 2, &[]), (true, 3, None, true)),
+            case(
+                "two profiles",
+                state(3, 1, &two),
+                (true, 3, Some('P'), true),
+            ),
+            case(
                 "31 spaces: room for one more",
                 state(31, 1, &[]),
-                true,
-                31,
-                None,
-                true,
+                (true, 31, None, true),
             ),
-            (
+            case(
                 "32 spaces: no `+`",
                 state(32, 1, &[]),
-                true,
-                32,
-                None,
-                false,
+                (true, 32, None, false),
             ),
         ];
-        for (name, st, visible, spaces, badge, plus) in rows {
-            let model = FootModel::of(&st);
+        for Case { name, state, want } in rows {
+            let model = FootModel::of(&state);
             assert_eq!(
                 (model.visible, model.spaces.len(), model.badge, model.plus),
-                (visible, spaces, badge, plus),
+                want,
                 "{name}"
             );
         }
