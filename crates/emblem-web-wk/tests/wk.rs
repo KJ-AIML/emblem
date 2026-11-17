@@ -3872,13 +3872,17 @@ fn reader_page_script_stops_at_its_caps(mtm: MainThreadMarker, port: u16, r: &mu
 
 // ---- data stores by key (P5, S2) ----------------------------------------------------------------
 //
-// Each test runs in a test world of its own, `t5s2-<pid>`, so no store of these tests is the one
-// of any other test or of a real profile (R9); each ends by removing the WebKit data it made.
+// Each test runs in a test world of its own, `t5s2-<pid>-<n>`, so no store of these tests is the one
+// of any other test or of a real profile (R9); each ends by removing the WebKit data it made. (One
+// name for all of them left the world's cookie of one test in the next one's: WebKit keeps a store
+// for the rest of the process.)
 
 const T4: TabId = TabId(4);
 
 fn s2_world_name() -> String {
-    format!("t5s2-{}", std::process::id())
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("t5s2-{}-{n}", std::process::id())
 }
 
 /// The key of a signed-out space (`Some(space)`) or of another profile's shared store (`None`).
