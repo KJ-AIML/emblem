@@ -802,6 +802,12 @@ impl WebEngine for WkEngine {
         spi::picture_in_picture_active(&view.web)
     }
 
+    /// The next download number is at least `next`: new downloads number from
+    /// `max(the counter, next)` (`download`).
+    fn seed_download_ids(&mut self, next: u64) {
+        self.downloads.seed(next);
+    }
+
     fn apply(&mut self, e: &Effect) -> Result<Option<SurfaceId>, WebError> {
         // The backstop for a pending view nobody answered (`popup::PENDING_TTL`).
         self.popups.prune(std::time::Instant::now());
@@ -1005,6 +1011,11 @@ impl WebEngine for WkEngine {
             Effect::EraseStore { key } => {
                 // The engine must not be what keeps the store: its object is let go (and emptied).
                 let store = self.stores.release(key);
+                // A download holds its store and would finish into a deleted space: the downloads
+                // of the views that used it are cancelled first.
+                if let Some(store) = &store {
+                    self.downloads.cancel_for_store(store);
+                }
                 self.erasures.start(key, store).map(|()| None)
             }
             // The app swaps the profile; the web engine has nothing to do (S3 implements).

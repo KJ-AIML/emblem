@@ -547,6 +547,32 @@ mod tests {
         );
     }
 
+    /// R5: whatever a file lists, WebKit is asked to remove a valid store identifier that is not
+    /// the world's own store (never the all-zero one it refuses, never the store the engine
+    /// stands on).
+    #[test]
+    fn a_listed_key_is_never_the_worlds_own_store() {
+        let text = "profile:personal\nprofile:p2\nspace:personal:1\nspace:p2:0\n\
+                    space:a-b:18446744073709551615\nprofile:t1\nprofile:@real\nprofile:world\n";
+        let keys = parse_pending(text);
+        assert!(keys.len() >= 6, "{keys:?}");
+        for world in [
+            World::Real,
+            World::parse("t1").unwrap(),
+            World::parse("world").unwrap(),
+        ] {
+            let own = config::key_store_id(&world, &StoreKey::World);
+            for key in &keys {
+                let id = config::key_store_id(&world, key).expect("a listed key has an identifier");
+                assert_ne!(id, [0; 16], "{key:?}");
+                assert_ne!(Some(id), own, "{world:?} {key:?}");
+                assert_ne!(id, config::world_namespace(&world), "{world:?} {key:?}");
+            }
+        }
+        // `world` itself is not a line that parses, so it cannot name the world's store.
+        assert_eq!(parse_key("world"), None);
+    }
+
     #[test]
     fn the_list_is_capped() {
         let text: String = (0..MAX_KEYS + 50)
