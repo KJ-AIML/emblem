@@ -28,6 +28,8 @@ use objc2::{ClassType, MainThreadMarker, sel};
 use objc2_foundation::{NSString, NSUUID};
 use objc2_web_kit::{WKWebViewConfiguration, WKWebsiteDataStore};
 
+use crate::wk;
+
 /// The namespace of the test-world store UUIDs (RFC 9562 §5.5). Fixed for ever: changing it
 /// gives every test world a new, empty store.
 pub const WORLD_STORE_NAMESPACE: [u8; 16] = [
@@ -141,14 +143,6 @@ pub(crate) fn key_store(
     }
 }
 
-/// The persistent data store of `world` (`key_store` of `StoreKey::World`).
-pub(crate) fn world_store(
-    world: &World,
-    mtm: MainThreadMarker,
-) -> Result<Retained<WKWebsiteDataStore>, WebError> {
-    key_store(world, &StoreKey::World, mtm)
-}
-
 /// Asks WebKit to remove the data of the identified store `bytes` (cookies, sign-ins, site data),
 /// and calls `done` with `None` once it has, or with WebKit's reason when it refused (it does while
 /// a web view still uses the store). `Err` when this WebKit cannot (before macOS 14), and `done` is
@@ -165,16 +159,17 @@ pub(crate) fn remove_store(
     }
     let id = ns_uuid(bytes)?;
     let handler = block2::RcBlock::new(move |error: *mut objc2_foundation::NSError| {
-        crate::wk::guard(|| {
+        wk::guard(|| {
             // SAFETY: WebKit passes a valid NSError or nil, alive for the call.
-            let reason = unsafe { error.as_ref() }
-                .map(|e| e.localizedDescription().to_string());
+            let reason = unsafe { error.as_ref() }.map(|e| e.localizedDescription().to_string());
             done(reason);
         })
     });
     // SAFETY: the selector exists (checked above); `id` is a live NSUUID and the handler a live
     // block (WebKit copies it and calls it once), on the main thread (`mtm`).
-    unsafe { WKWebsiteDataStore::removeDataStoreForIdentifier_completionHandler(&id, &handler, mtm) };
+    unsafe {
+        WKWebsiteDataStore::removeDataStoreForIdentifier_completionHandler(&id, &handler, mtm)
+    };
     Ok(())
 }
 
@@ -295,7 +290,11 @@ mod tests {
         // loud. Computed independently: Python's `uuid.uuid5(ns, "profile:p2")`, `ns` being
         // `uuid5(WORLD_STORE_NAMESPACE, "t1")`.
         assert_eq!(
-            hex(key_store_id(&t1, &StoreKey::Profile(emblem_primitives::ProfileId::parse("p2").unwrap())).unwrap()),
+            hex(key_store_id(
+                &t1,
+                &StoreKey::Profile(emblem_primitives::ProfileId::parse("p2").unwrap())
+            )
+            .unwrap()),
             "3bf164b1-e1b7-56ee-bfc2-d6514fbf1b42"
         );
     }
@@ -311,7 +310,10 @@ mod tests {
                 let text = uuid_text(&id);
                 assert_eq!(text.len(), 36);
                 assert_eq!(text.matches('-').count(), 4);
-                assert!(text.bytes().all(|b| b == b'-' || b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+                assert!(
+                    text.bytes()
+                        .all(|b| b == b'-' || b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                );
             }
         }
     }

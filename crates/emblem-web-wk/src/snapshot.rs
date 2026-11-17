@@ -43,8 +43,11 @@ pub(crate) struct Sleep {
     pub url: Option<Retained<NSURL>>,
     /// The picture taken as it went to sleep (it arrives a moment after `DestroyView`).
     pub snapshot: Option<Retained<NSImage>>,
-    /// A private tab's own data store: kept, so its cookies survive the nap.
-    pub private_store: Option<Retained<WKWebsiteDataStore>>,
+    /// The data store the view used: kept, so a restored view is on the same one (a space's, a
+    /// profile's, the world's, or a private tab's own, whose cookies survive the nap).
+    pub store: Retained<WKWebsiteDataStore>,
+    /// Was it a private tab's (`store` is then its own, never one of the engine's)?
+    pub private: bool,
     /// Which nap this is: a snapshot that arrives after the tab was woken or forgotten (and maybe
     /// put to sleep again) is dropped.
     pub nap: u64,

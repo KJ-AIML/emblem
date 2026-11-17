@@ -46,6 +46,10 @@ pub(crate) struct View {
     pub(crate) delegate: Retained<Delegate>,
     /// A private tab's own store (the configuration holds it too; kept to hand to a nap).
     pub(crate) private_store: Option<Retained<WKWebsiteDataStore>>,
+    /// The data store the view's configuration holds, whoever made it: the engine's store of a
+    /// key, a private tab's own, or (for a pending view) the opener's, which WebKit's copy of the
+    /// opener's configuration carries. A nap keeps it, so the view comes back on the same one.
+    pub(crate) store: Retained<WKWebsiteDataStore>,
     attached: Cell<bool>,
 }
 
@@ -69,12 +73,15 @@ impl View {
         // R4: a private tab's page is never asked for its icons, and its bypasses are its own.
         let delegate = Delegate::new(mtm, tab, surface, private_store.is_some(), reader, links);
         delegate.attach(&web);
+        // SAFETY: a property read of a live configuration on the main thread.
+        let store = unsafe { config.websiteDataStore() };
         View {
             reader,
             surface,
             web,
             delegate,
             private_store,
+            store,
             attached: Cell::new(true),
         }
     }

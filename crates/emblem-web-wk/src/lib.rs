@@ -12,10 +12,10 @@
 //!
 //! | `Effect`               | WebKit                                                          |
 //! |------------------------|-----------------------------------------------------------------|
-//! | `CreateView`           | a new `WKWebView` (its own configuration, `config`); `loadRequest` with a URL. A view already there for the tab is destroyed first. Answers `Some(SurfaceId)`. Its `store` key is ignored until S2: every view uses today's store |
+//! | `CreateView`           | a new `WKWebView` (its own configuration, `config`); `loadRequest` with a URL. A view already there for the tab is destroyed first (a tab that moves space is made again with its new `store`). Answers `Some(SurfaceId)`. A tab that is not private uses the one data store the engine keeps for its `store` key (`stores`: never two objects for a key); a private tab ignores the key. `Err` when a store cannot be had (no `dataStoreForIdentifier:`), never the world's in its place |
 //! | `CreateReaderView`     | the reading view of a reader tab (`reader_view`): a `WKWebView` with JavaScript off, a data store of its own that keeps nothing, the content rules applied, `loadHTMLString(html, baseURL: source)`, then every other navigation, download and window refused. It reports no address, title or icon of its page. Answers `Some(SurfaceId)` |
-//! | `DestroyView`          | the view goes, and everything kept for the tab; with `snapshot`, `interactionState` and `takeSnapshot` are kept (memory only) first. Never fails |
-//! | `RestoreView`          | a new view, `setInteractionState` (or the URL) from what was kept, the snapshot shown until it has loaded. A restored history with no current page (a blank tab, a failed first load) or no kept URL loads nothing: `LoadFinished` at once, cover removed. `Err` when nothing was kept |
+//! | `DestroyView`          | the view goes, and everything kept for the tab; with `snapshot`, `interactionState`, `takeSnapshot` and the data store the view used are kept (memory only) first. Never fails |
+//! | `RestoreView`          | a new view on the data store the sleeping one used, `setInteractionState` (or the URL) from what was kept, the snapshot shown until it has loaded. A restored history with no current page (a blank tab, a failed first load) or no kept URL loads nothing: `LoadFinished` at once, cover removed. `Err` when nothing was kept |
 //! | `Navigate`, `Reload`, `Back`, `Forward` | the dialogs the page waits on are answered with a cancel, then `loadRequest`, `reload`, `goBack`, `goForward`; one that starts nothing (`nil`) is a `LoadFinished` at once |
 //! | `InstallRules`, `RemoveRules` | `WKContentRuleListStore` look-up, compile on a miss, add to every view (`rules`) |
 //! | `Eval`                 | `evaluateJavaScript:inFrame:inContentWorld:` in the `"Emblem"` world (`eval`) |
@@ -34,7 +34,7 @@
 //! | `PictureInPicture`     | the request script of `pip` run once in the isolated world (`callAsyncJavaScript`, `onlyStart` as an argument): float the largest playing video of the main frame, or put the floating one back; the answer is one of five words, `WebEvent::PipResult`; a one-shot listener reports the video leaving picture in picture as `WebEvent::PipChanged`. Every normal view's preferences allow picture in picture (SPI `_setAllowsPictureInPictureMediaPlayback:` on `WKPreferences`, `spi`) |
 //! | (`pip_active`, not an effect) | `WebEngine::pip_active(tab)`: does the view's page float a video now? `-[WKWebView _allMediaPresentationsClosed]`, `_isInFullscreen`, `_isPictureInPictureActive` (`spi`), asked only when the engine's sleeper is about to run |
 //! | `FocusField`, `Timer`, `FetchIcon`, `OpenExternal`, `RevealInFinder`, `CopyText`, `UpdateFetchFeed`, `UpdateStage` | nothing: the app's, not the page's (`Ok(None)`) |
-//! | `EraseStore`            | nothing yet (`Ok(None)`): S2 removes the WebKit data store of the key once no view uses it |
+//! | `EraseStore`            | the key is written to `pending-erase.txt`, and WebKit is asked to remove its data store (`removeDataStoreForIdentifier:`) at 0, 3 and 15 s (it refuses while a view uses it); the outcome is a log line; what is still listed at the next launch is tried once more (`erase`). `Err` for `StoreKey::World`, never erased this way |
 //! | `SwitchProfile`, `DeleteProfile` | nothing: the app's (it owns the profile files), not the page's (`Ok(None)`) |
 //!
 //! No page dialog, sign-in or certificate question is shown here, and none blocks: each becomes
@@ -56,6 +56,7 @@ pub mod curtain;
 mod delegates;
 mod dialog;
 pub mod download;
+pub mod erase;
 pub mod eval;
 pub mod find;
 pub mod gesture;
@@ -65,6 +66,7 @@ mod reader_view;
 mod rules;
 pub mod snapshot;
 pub mod spi;
+mod stores;
 mod text;
 mod view;
 pub mod wk;
@@ -76,7 +78,7 @@ use std::rc::{Rc, Weak};
 
 use block2::RcBlock;
 use emblem_engine::{Capabilities, Effect, WebEngine, WebError, WebEvent};
-use emblem_primitives::{ReplyId, SiteUrl, SurfaceId, TabId, World};
+use emblem_primitives::{ReplyId, SiteUrl, StoreKey, SurfaceId, TabId, World};
 use objc2::rc::Retained;
 use objc2::{MainThreadMarker, MainThreadOnly as _};
 use objc2_app_kit::{NSImage, NSView};
@@ -87,11 +89,13 @@ use crate::curtain::{Curtain, CurtainHandler};
 use crate::dialog::Desk;
 pub use crate::download::DownloadSetup;
 use crate::download::Downloads;
+use crate::erase::Erasures;
 use crate::gesture::GestureHandler;
 use crate::pip::PipHandler;
 use crate::popup::Popups;
 use crate::rules::{Rules, SharedRules};
 use crate::snapshot::Sleep;
+use crate::stores::Stores;
 use crate::view::View;
 
 /// Where the compiled rule lists of a profile live, under the profile folder.
@@ -113,7 +117,10 @@ pub struct WkEngine {
     events: Events,
     profile_dir: PathBuf,
     app_name: Retained<NSString>,
-    store: Retained<WKWebsiteDataStore>,
+    /// The persistent data stores, one per `StoreKey` (`stores`).
+    stores: Stores,
+    /// The stores being erased, and the list of those to try at the next launch (`erase`).
+    erasures: Rc<Erasures>,
     content_world: Retained<WKContentWorld>,
     rule_store: Retained<WKContentRuleListStore>,
     rules: SharedRules,
@@ -159,7 +166,7 @@ impl WkEngine {
     ) -> Result<WkEngine, WebError> {
         let mtm = MainThreadMarker::new()
             .ok_or_else(|| WebError::new("WkEngine must be made on the main thread"))?;
-        let store = config::world_store(world, mtm)?;
+        let stores = Stores::new(world, mtm)?;
         let rule_store = open_rule_store(&profile_dir, mtm)?;
         let caps = Capabilities {
             content_rules: true,
@@ -181,7 +188,8 @@ impl WkEngine {
             Rc::downgrade(&downloads),
             Rc::downgrade(&curtain),
         );
-        Ok(WkEngine {
+        let erasures = Erasures::new(mtm, world, &profile_dir);
+        let engine = WkEngine {
             downloads,
             mtm,
             world: world.clone(),
@@ -194,7 +202,8 @@ impl WkEngine {
             events,
             profile_dir,
             app_name: config::application_name(safari_version.as_deref()),
-            store,
+            stores,
+            erasures,
             content_world: eval::isolated_world(mtm),
             rule_store,
             rules: Rc::new(RefCell::new(Rules::default())),
@@ -203,7 +212,10 @@ impl WkEngine {
             caps,
             last_nap: 0,
             style_sheet_spi: spi::has_user_style_sheets(),
-        })
+        };
+        // What the last run could not erase: one more try, before any view is made.
+        engine.erasures.retry_at_launch();
+        Ok(engine)
     }
 
     /// Says whether views get find's colours (the user style sheet SPI). `new` found out whether
@@ -291,7 +303,7 @@ impl WkEngine {
             self.downloads.resume_in(id, &view.web, &data, None);
             return;
         }
-        let store = store.unwrap_or_else(|| self.store.clone());
+        let store = store.unwrap_or_else(|| self.stores.world());
         let config = config::configuration(self.mtm, &self.app_name, &store);
         // SAFETY: WKWebView's designated initializer on a fresh allocation, with a live
         // configuration, on the main thread. It is never shown; the download item keeps it.
@@ -430,6 +442,48 @@ impl WkEngine {
             .map_or((0, 0), |sheets| sheets.counts())
     }
 
+    /// The data store `tab`'s view uses now (a private tab's own, or the engine's store of its
+    /// key), if it has a view. For tests and diagnostics.
+    pub fn store_of(&self, tab: TabId) -> Option<Retained<WKWebsiteDataStore>> {
+        self.views.get(&tab).map(|v| v.store.clone())
+    }
+
+    /// The data store the engine keeps for `key`, if one was made. For tests and diagnostics.
+    pub fn store_for(&self, key: &StoreKey) -> Option<Retained<WKWebsiteDataStore>> {
+        self.stores.peek(key).cloned()
+    }
+
+    /// How many persistent data stores the engine holds (the world's included). For tests and
+    /// diagnostics.
+    pub fn stores_held(&self) -> usize {
+        self.stores.len()
+    }
+
+    /// How many views the engine holds for tabs. For tests and diagnostics.
+    pub fn views_held(&self) -> usize {
+        self.views.len()
+    }
+
+    /// The data store a sleeping `tab` will wake on. For tests and diagnostics.
+    pub fn nap_store_of(&self, tab: TabId) -> Option<Retained<WKWebsiteDataStore>> {
+        self.naps
+            .try_borrow()
+            .ok()?
+            .get(&tab)
+            .map(|n| n.store.clone())
+    }
+
+    /// The keys still to erase (`erase`), in order. For tests and diagnostics.
+    pub fn erase_pending(&self) -> Vec<StoreKey> {
+        self.erasures.pending()
+    }
+
+    /// How many times WebKit was asked to remove a data store, and how many it removed. For tests
+    /// and diagnostics.
+    pub fn erase_counts(&self) -> (u64, u64) {
+        self.erasures.counts()
+    }
+
     fn view(&self, tab: TabId) -> Result<&View, WebError> {
         self.views
             .get(&tab)
@@ -452,17 +506,18 @@ impl WkEngine {
         Ok(view)
     }
 
-    /// Makes and registers a view for `tab`. `private_store` is the private tab's own store
-    /// (`None`: the world's).
+    /// Makes and registers a view for `tab` on `store`: a private tab's own (`private`), or the
+    /// engine's store of the tab's key. A view already there for `tab` is destroyed first.
     fn make_view(
         &mut self,
         tab: TabId,
-        private_store: Option<Retained<WKWebsiteDataStore>>,
+        store: Retained<WKWebsiteDataStore>,
+        private: bool,
     ) -> &View {
         self.forget(tab);
         let surface = self.popups.new_surface();
-        let store = private_store.as_ref().unwrap_or(&self.store);
-        let config = config::configuration(self.mtm, &self.app_name, store);
+        let private_store = private.then(|| store.clone());
+        let config = config::configuration(self.mtm, &self.app_name, &store);
         // SAFETY: a property read of a live configuration on the main thread.
         let controller = unsafe { config.userContentController() };
         gesture::install(self.mtm, &controller, &self.gestures, &self.content_world);
@@ -535,12 +590,9 @@ impl WkEngine {
         if let Some(view) = self.views.get(&tab) {
             return view.private_store.clone();
         }
-        self.naps
-            .try_borrow()
-            .ok()?
-            .get(&tab)?
-            .private_store
-            .clone()
+        let naps = self.naps.try_borrow().ok()?;
+        let nap = naps.get(&tab)?;
+        nap.private.then(|| nap.store.clone())
     }
 
     fn create(
@@ -549,15 +601,31 @@ impl WkEngine {
         url: Option<&SiteUrl>,
         private: bool,
         share_store_with: Option<TabId>,
+        key: &StoreKey,
     ) -> Result<SurfaceId, WebError> {
-        // A private tab opened from a private tab uses its opener's store; any other private tab
-        // (or one whose opener is gone) a fresh one, never the world's (R4).
-        let private_store = private.then(|| {
+        let store = if private {
+            // A private tab opened from a private tab uses its opener's store; any other private
+            // tab (or one whose opener is gone) a fresh one, never the world's (R4). It ignores
+            // `key`.
             share_store_with
                 .and_then(|opener| self.private_store_of(opener))
                 .unwrap_or_else(|| config::private_store(self.mtm))
-        });
-        let view = self.make_view(tab, private_store);
+        } else {
+            match self.stores.get(key) {
+                Ok(store) => store,
+                Err(refused) => {
+                    // The engine records no view for a refused CreateView, so none is left here
+                    // either (also not the one the tab had).
+                    self.forget(tab);
+                    return Err(refused);
+                }
+            }
+        };
+        if !private {
+            // The key is wanted: it is no longer to be erased (`erase`).
+            self.erasures.cancel(key);
+        }
+        let view = self.make_view(tab, store, private);
         let surface = view.surface;
         // The page about to load is on this host: its sheet is on before the request goes out.
         view.delegate.curtain_arm(
@@ -593,7 +661,8 @@ impl WkEngine {
             state: view.interaction_state(),
             url: view.url(),
             snapshot: None,
-            private_store: view.private_store.clone(),
+            store: view.store.clone(),
+            private: view.private_store.is_some(),
             nap,
         };
         if let Ok(mut naps) = self.naps.try_borrow_mut() {
@@ -642,11 +711,12 @@ impl WkEngine {
             state,
             url,
             snapshot,
-            private_store,
+            store,
+            private,
             ..
         } = kept;
         let mtm = self.mtm;
-        let view = self.make_view(tab, private_store);
+        let view = self.make_view(tab, store, private);
         // The page it comes back to: its sheet is on before the history item loads.
         view.delegate.curtain_arm(
             &view.web,
@@ -741,9 +811,9 @@ impl WebEngine for WkEngine {
                 url,
                 private,
                 share_store_with,
-                store: _, // S2 routes the data store
+                store,
             } => self
-                .create(*tab, url.as_ref(), *private, *share_store_with)
+                .create(*tab, url.as_ref(), *private, *share_store_with, store)
                 .map(Some),
             Effect::CreateReaderView { tab, source, html } => {
                 reader_view::create(self, *tab, source, html).map(Some)
@@ -932,7 +1002,7 @@ impl WebEngine for WkEngine {
             | Effect::OpenExternal { .. }
             | Effect::RevealInFinder { .. }
             | Effect::CopyText { .. } => Ok(None),
-            Effect::EraseStore { .. } => Ok(None), // S2 implements
+            Effect::EraseStore { key } => self.erasures.start(key).map(|()| None),
             // The app swaps the profile; the web engine has nothing to do (S3 implements).
             Effect::SwitchProfile { .. } | Effect::DeleteProfile { .. } => Ok(None),
         }
