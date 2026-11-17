@@ -21,6 +21,7 @@ use gpui::{
 
 use crate::app::Browser;
 use crate::ui::field::Field;
+use crate::ui::foot;
 use crate::ui::layout::{self, Rect};
 use crate::ui::sidebar::{self, Frame, ScrollKey};
 use crate::ui::tab_row::IconImages;
@@ -58,8 +59,11 @@ pub struct SidebarPanel {
 impl Render for SidebarPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::for_appearance(window.appearance());
-        let state = self.browser.read(cx).state();
         let width = f32::from(window.viewport_size().width) - EDGE_W;
+        // The foot (P5): this window's own view of it (a popover open here is the panel's), made
+        // before the frame reads the state.
+        let foot = foot::entity(window, cx, &self.browser, self.root.clone(), width);
+        let state = self.browser.read(cx).state();
         // The list scrolls to the selected tab when the panel first draws it and when the
         // selection or the tab count changes, as the window's does.
         let pin_row = sidebar::pin_row_to_scroll(self.scroll_key, &state.strip);
@@ -92,7 +96,7 @@ impl Render for SidebarPanel {
             self.place.clone(),
             rows,
         );
-        let parts = sidebar::parts(
+        let mut parts = sidebar::parts(
             state,
             theme,
             &self.browser,
@@ -101,6 +105,7 @@ impl Render for SidebarPanel {
             &self.scroll,
             &self.pin_scroll,
         );
+        parts.foot = foot::part(&foot);
         let nav = nav_buttons(&self.browser, theme, theme.side_hover);
         let sidebar = sidebar::sidebar(
             state,

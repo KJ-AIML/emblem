@@ -7,7 +7,10 @@
 //! - the pinned tabs, as tiles in rows of four (at most three rows show; more scroll);
 //! - the other tabs, a list that scrolls: a `uniform_list` of rows of one height, so only the rows
 //!   in view are built, whatever the tab count (500 tabs cost what 15 do);
-//! - a "New tab" row at the bottom of the sidebar (not of the list, so it never scrolls away).
+//! - a "New tab" row at the bottom of the sidebar (not of the list, so it never scrolls away);
+//! - the foot (P5, `foot`): one row of space icons under the "New tab" row, only with the `spaces`
+//!   flag on and the tabs on the left; fixed in height (`foot::FOOT_H`), so the list takes what is
+//!   left and its row maths hold (`below_list_h`).
 //!
 //! `split`, `selected_index` and `scroll_step` are the pure part (which tab is a tile, which a row,
 //! which row is selected, when the list scrolls to it); `parts` builds the elements of the tabs and
@@ -47,6 +50,21 @@ pub const ROW_GAP: f32 = 2.;
 pub const ROW_PITCH: f32 = SIDE_ROW_H + ROW_GAP;
 /// The height of the top row where the lights have no room (full screen): it still holds ‹ › ↻.
 pub const NAV_ROW_H: f32 = 34.;
+/// The padding under the "New tab" row when it is the last row; with the foot under it the foot's
+/// own padding takes its place.
+const NEW_TAB_PAD_B: f32 = 8.;
+
+/// The "New tab" block's height: the row, and under it the padding when it is the last thing in
+/// the sidebar (with the foot under it, the foot's own padding takes the place). The foot is
+/// `foot::FOOT_H` more; the list is `flex_1` above them, so every other height here (`ROW_PITCH`,
+/// `PINS_MAX_H`) is unchanged by it.
+pub fn new_tab_block_h(foot: bool) -> f32 {
+    if foot {
+        SIDE_ROW_H
+    } else {
+        SIDE_ROW_H + NEW_TAB_PAD_B
+    }
+}
 
 /// The top row's size: the lights' room (`Plan::traffic_room`) when there is one, else the row of
 /// the three buttons alone (full screen: an open sidebar there has no empty band where the
@@ -154,6 +172,10 @@ pub struct Parts {
     /// The list of the other tabs: the rows in view only.
     pub list: AnyElement,
     pub new_tab: AnyElement,
+    /// The foot (P5): the spaces row under "New tab", `None` while there is no foot (the `spaces`
+    /// flag is off, the tabs are across the top). `parts()` leaves it empty; the window and the
+    /// peek's panel set it from `foot::part`.
+    pub foot: Option<AnyElement>,
     /// The pin block's scroll state (it shows three rows).
     pub pin_scroll: ScrollHandle,
 }
@@ -210,6 +232,7 @@ pub fn parts(
         pins,
         list: rows(list, theme, browser, root, icons, scroll),
         new_tab: new_tab_row(theme, browser, root),
+        foot: None,
         pin_scroll: pin_scroll.clone(),
     }
 }
@@ -323,6 +346,7 @@ pub fn sidebar(
         pins,
         list,
         new_tab,
+        foot,
         pin_scroll,
     } = parts;
     let Frame {
@@ -374,7 +398,7 @@ pub fn sidebar(
         .flex_none()
         .w_full()
         .px(px(8.))
-        .pb(px(8.))
+        .h(px(new_tab_block_h(foot.is_some())))
         .child(new_tab);
     div()
         .id("sidebar")
@@ -394,12 +418,14 @@ pub fn sidebar(
         .children(pins)
         .child(list)
         .child(new_tab)
+        .children(foot)
         .into_any_element()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::foot::FOOT_H;
     use emblem_domain::Tab;
     use emblem_primitives::Millis;
 
@@ -668,6 +694,25 @@ mod tests {
             traffic_row_size(plan(input(true)).traffic_room),
             (0., NAV_ROW_H)
         );
+    }
+
+    /// P5: the foot is a row of fixed height under "New tab", so what the list loses to it is a
+    /// constant and every other height here is unchanged by it.
+    #[test]
+    fn the_foot_is_a_fixed_row_and_leaves_the_list_maths_alone() {
+        assert_eq!(FOOT_H, 26. + 2. + 8.);
+        // Without the foot: the row and its padding, as before the foot existed.
+        assert_eq!(new_tab_block_h(false), SIDE_ROW_H + 8.);
+        // With it: the row alone, and the foot's own padding under it. The two take the sidebar's
+        // bottom 28 points more than the row and its padding did.
+        assert_eq!(new_tab_block_h(true), SIDE_ROW_H);
+        assert_eq!(
+            new_tab_block_h(true) + FOOT_H - new_tab_block_h(false),
+            FOOT_H - 8.
+        );
+        // The list's item and the pin block do not depend on it.
+        assert_eq!(ROW_PITCH, 32. + 2.);
+        assert_eq!(PINS_MAX_H, 3. * PIN_H + 2. * 6. + 8.);
     }
 
     #[test]

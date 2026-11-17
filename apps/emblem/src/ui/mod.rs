@@ -20,6 +20,12 @@
 //!   which the sidebar draws too;
 //! - `sidebar`: the sidebar, which the tabs, the field and the navigation go in; its pure part says
 //!   which tabs are tiles and which rows;
+//! - `foot`: the foot of the sidebar (P5), the space icons and the profile badge under "New tab",
+//!   behind the `spaces` flag; its model (`FootModel`) is pure;
+//! - `popover`: a small panel over the sidebar (a menu or a card) with its pure state machine; it
+//!   is drawn inside the sidebar's own tree, so it works in the peek's panel too;
+//! - `space_forms`: the foot's menus and cards (a space's menu, the profile menu, New Space, Rename,
+//!   Delete, New Profile, Delete Profile): their words, and the engine command each answer runs;
 //! - `peek`: the state machine of a folded sidebar that comes out at the window's left edge;
 //! - `peek_panel`: the sidebar drawn in a child window over the page, for that peek;
 //! - `field`: the address field, a single-line text input; `field_text` its text and caret maths;
@@ -70,13 +76,16 @@ pub mod dialog_banner;
 pub mod field;
 pub mod field_text;
 pub mod find_bar;
+pub mod foot;
 pub mod layout;
 pub mod notice;
 pub mod page_slot;
 pub mod pages;
 pub mod peek;
 pub mod peek_panel;
+pub mod popover;
 pub mod sidebar;
+pub mod space_forms;
 pub mod suggestions;
 pub mod tab_row;
 pub mod text_input;
@@ -100,12 +109,15 @@ mod tests {
     /// `guarded`, and the xtask unsafe gate does not look at GPUI closures. This does: every
     /// `cx.listener(` in `field.rs` and `text_input.rs` is directly followed by `guarded(`, so a new
     /// listener that forgets it fails here. (The input-handler callbacks AppKit makes are not
-    /// listeners and are not in scope; `app.rs` says so.)
+    /// listeners and are not in scope; `app.rs` says so.) P5 adds the foot's files: the popover's
+    /// keys, its rows, its buttons and the cards' fields are listeners too.
     #[test]
     fn every_listener_of_the_field_and_the_text_input_is_guarded() {
-        for (name, source) in [
-            ("field.rs", include_str!("field.rs")),
-            ("text_input.rs", include_str!("text_input.rs")),
+        for (name, source, at_least) in [
+            ("field.rs", include_str!("field.rs"), 14),
+            ("text_input.rs", include_str!("text_input.rs"), 14),
+            ("foot.rs", include_str!("foot.rs"), 6),
+            ("space_forms.rs", include_str!("space_forms.rs"), 6),
         ] {
             let mut listeners = 0;
             for (at, _) in source.match_indices("cx.listener(") {
@@ -118,7 +130,10 @@ mod tests {
                 );
             }
             // The scan found them (a rename of `cx.listener` would otherwise pass it empty).
-            assert!(listeners >= 14, "{name}: only {listeners} listeners found");
+            assert!(
+                listeners >= at_least,
+                "{name}: only {listeners} listeners found"
+            );
         }
     }
 

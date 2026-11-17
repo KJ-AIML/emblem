@@ -1,0 +1,697 @@
+//! A popover: a small panel that opens over the sidebar, above its foot, and goes away on an
+//! outside click, on Esc and when the keyboard leaves it.
+//!
+//! It is drawn by GPUI inside the sidebar's own element tree, not as a native overlay: the sidebar
+//! is outside the page's card, so nothing here is covered by a page. That is also why it works in
+//! the peek's panel (the sidebar drawn in a child window when it is folded): the popover is part
+//! of whichever sidebar shows it.
+//!
+//! Two modes:
+//! - **menu**: rows with an optional check mark and a disabled state, and status lines and rules
+//!   that cannot be chosen; Up, Down, Home, End and Enter work it, a click picks;
+//! - **card**: any child (a form, a question); the card is its own view and its own keys.
+//!
+//! `Popover` is the pure state machine (open, close, which row has the focus, what a key does);
+//! `left_for` and `width_for` are the pure geometry (the panel stays inside the sidebar's width);
+//! `panel` and `menu` are the GPUI elements. A tab's context menu will use the same pieces.
+
+use gpui::{Div, Stateful, div, prelude::*, px};
+
+use crate::ui::theme::Theme;
+
+/// The room kept between a popover and the sidebar's edges, in points.
+pub const MARGIN: f32 = 8.;
+/// The narrowest a panel gets, in points (a sidebar is never narrower than 180).
+pub const MIN_W: f32 = 120.;
+/// How wide a menu would like to be.
+pub const MENU_W: f32 = 212.;
+/// A menu row's height.
+pub const ROW_H: f32 = 26.;
+/// A status line's height.
+pub const STATUS_H: f32 = 22.;
+/// The padding between the panel's edge and its rows. A row's corners are `ROW_R`, the panel's are
+/// `RADIUS`: concentric (the inner radius plus the gap is the outer).
+pub const PAD: f32 = 4.;
+pub const ROW_R: f32 = 6.;
+pub const RADIUS: f32 = ROW_R + PAD;
+/// The gap between a panel and the foot it opens above.
+pub const GAP_ABOVE: f32 = 6.;
+/// The column a check mark takes when any row of a menu has one.
+const CHECK_W: f32 = 14.;
+
+/// What a row is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowKind {
+    /// Can be chosen (unless disabled).
+    Item,
+    /// A line of dim text that says how things are; never chosen.
+    Status,
+    /// A line between groups.
+    Rule,
+}
+
+/// One row of a menu; `A` is what choosing it asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Row<A> {
+    pub kind: RowKind,
+    pub label: String,
+    pub checked: bool,
+    pub enabled: bool,
+    /// The row opens something more (a chevron after the label).
+    pub more: bool,
+    pub action: Option<A>,
+}
+
+impl<A> Row<A> {
+    /// A row that asks for `action` when chosen.
+    pub fn item(label: impl Into<String>, action: A) -> Row<A> {
+        Row {
+            kind: RowKind::Item,
+            label: label.into(),
+            checked: false,
+            enabled: true,
+            more: false,
+            action: Some(action),
+        }
+    }
+
+    /// A line of status text.
+    pub fn status(label: impl Into<String>) -> Row<A> {
+        Row {
+            kind: RowKind::Status,
+            label: label.into(),
+            checked: false,
+            enabled: false,
+            more: false,
+            action: None,
+        }
+    }
+
+    /// A rule between groups.
+    pub fn rule() -> Row<A> {
+        Row {
+            kind: RowKind::Rule,
+            label: String::new(),
+            checked: false,
+            enabled: false,
+            more: false,
+            action: None,
+        }
+    }
+
+    pub fn checked(mut self, on: bool) -> Row<A> {
+        self.checked = on;
+        self
+    }
+
+    pub fn more(mut self) -> Row<A> {
+        self.more = true;
+        self
+    }
+
+    /// Can the focus rest on it and can it be chosen?
+    pub fn selectable(&self) -> bool {
+        self.kind == RowKind::Item && self.enabled && self.action.is_some()
+    }
+}
+
+/// A key a popover reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Key {
+    Up,
+    Down,
+    Home,
+    End,
+    Enter,
+    Escape,
+}
+
+impl Key {
+    /// The key GPUI names `name` (`Keystroke::key`), when a popover reads it.
+    pub fn named(name: &str) -> Option<Key> {
+        match name {
+            "up" => Some(Key::Up),
+            "down" => Some(Key::Down),
+            "home" => Some(Key::Home),
+            "end" => Some(Key::End),
+            "enter" => Some(Key::Enter),
+            "escape" => Some(Key::Escape),
+            _ => None,
+        }
+    }
+}
+
+/// What a key did to an open popover.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome<A> {
+    /// Nothing changed (the key is not for the popover, or the popover is closed).
+    Nothing,
+    /// The focus moved: draw again.
+    Moved,
+    /// Escape: the popover is closed.
+    Closed,
+    /// A row was chosen: the popover is closed, and this is what it asked for.
+    Picked(A),
+}
+
+/// What is in an open popover. `C` is the card (what the owner draws for it).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Content<A, C> {
+    Menu {
+        rows: Vec<Row<A>>,
+        /// The row the keyboard or the pointer rests on.
+        focus: Option<usize>,
+    },
+    Card(C),
+}
+
+/// An open popover: where it hangs from and what it holds.
+#[derive(Debug, Clone, PartialEq)]
+struct Open<A, C> {
+    /// The x of the thing it opened from, in the sidebar's own coordinates (`left_for` centres the
+    /// panel on it).
+    anchor: f32,
+    content: Content<A, C>,
+}
+
+/// The popover's state: closed, or open with a menu or a card. Pure: no window, no GPUI.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Popover<A, C> {
+    open: Option<Open<A, C>>,
+}
+
+impl<A, C> Default for Popover<A, C> {
+    fn default() -> Popover<A, C> {
+        Popover { open: None }
+    }
+}
+
+impl<A: Clone, C> Popover<A, C> {
+    pub fn is_open(&self) -> bool {
+        self.open.is_some()
+    }
+
+    /// Opens a menu of `rows` hanging from `anchor`; nothing has the focus until a key or the
+    /// pointer asks. Whatever was open is replaced.
+    pub fn open_menu(&mut self, anchor: f32, rows: Vec<Row<A>>) {
+        self.open = Some(Open {
+            anchor,
+            content: Content::Menu { rows, focus: None },
+        });
+    }
+
+    /// Opens a card hanging from `anchor`. Whatever was open is replaced.
+    pub fn open_card(&mut self, anchor: f32, card: C) {
+        self.open = Some(Open {
+            anchor,
+            content: Content::Card(card),
+        });
+    }
+
+    /// Closes it. True when it was open.
+    pub fn close(&mut self) -> bool {
+        self.open.take().is_some()
+    }
+
+    pub fn anchor(&self) -> Option<f32> {
+        self.open.as_ref().map(|o| o.anchor)
+    }
+
+    pub fn content(&self) -> Option<&Content<A, C>> {
+        self.open.as_ref().map(|o| &o.content)
+    }
+
+    /// The row that has the focus, when a menu is open and one does.
+    pub fn focus(&self) -> Option<usize> {
+        match self.content()? {
+            Content::Menu { focus, .. } => *focus,
+            Content::Card(_) => None,
+        }
+    }
+
+    /// The pointer is over row `index`: it takes the focus when it can be chosen (a status line or
+    /// a rule leaves the focus where it was). True when the focus changed.
+    pub fn hover(&mut self, index: usize) -> bool {
+        let Some(Open {
+            content: Content::Menu { rows, focus },
+            ..
+        }) = self.open.as_mut()
+        else {
+            return false;
+        };
+        if rows.get(index).is_some_and(Row::selectable) && *focus != Some(index) {
+            *focus = Some(index);
+            return true;
+        }
+        false
+    }
+
+    /// Row `index` was clicked: what it asks for, and the popover closes. `None` (and it stays open)
+    /// for a row that cannot be chosen.
+    pub fn pick(&mut self, index: usize) -> Option<A> {
+        let action = match self.open.as_ref()?.content {
+            Content::Menu { ref rows, .. } => rows
+                .get(index)
+                .filter(|r| r.selectable())
+                .and_then(|r| r.action.clone())?,
+            Content::Card(_) => return None,
+        };
+        self.open = None;
+        Some(action)
+    }
+
+    /// What `key` does. Escape closes either mode; the rest work a menu.
+    pub fn key(&mut self, key: Key) -> Outcome<A> {
+        let Some(open) = self.open.as_mut() else {
+            return Outcome::Nothing;
+        };
+        if key == Key::Escape {
+            self.open = None;
+            return Outcome::Closed;
+        }
+        let Content::Menu { rows, focus } = &mut open.content else {
+            return Outcome::Nothing;
+        };
+        let chosen: Vec<usize> = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.selectable())
+            .map(|(i, _)| i)
+            .collect();
+        let at = focus.and_then(|f| chosen.iter().position(|&i| i == f));
+        let to = match key {
+            Key::Down => match at {
+                Some(n) => chosen.get(n + 1).or_else(|| chosen.first()),
+                None => chosen.first(),
+            },
+            Key::Up => match at {
+                Some(0) | None => chosen.last(),
+                Some(n) => chosen.get(n - 1),
+            },
+            Key::Home => chosen.first(),
+            Key::End => chosen.last(),
+            Key::Enter => {
+                let action = focus
+                    .and_then(|f| rows.get(f))
+                    .filter(|r| r.selectable())
+                    .and_then(|r| r.action.clone());
+                return match action {
+                    Some(action) => {
+                        self.open = None;
+                        Outcome::Picked(action)
+                    }
+                    None => Outcome::Nothing,
+                };
+            }
+            Key::Escape => None,
+        };
+        match to {
+            Some(&i) if *focus != Some(i) => {
+                *focus = Some(i);
+                Outcome::Moved
+            }
+            _ => Outcome::Nothing,
+        }
+    }
+}
+
+/// A width the geometry can use: a sidebar that is no number counts as none.
+fn usable(w: f32) -> f32 {
+    if w.is_finite() { w.max(0.) } else { 0. }
+}
+
+/// The width a panel gets: `want`, but never wider than the sidebar less the margin on both sides
+/// (and never narrower than `MIN_W`).
+pub fn width_for(want: f32, sidebar: f32) -> f32 {
+    let room = (usable(sidebar) - 2. * MARGIN).max(MIN_W);
+    if want.is_finite() {
+        want.clamp(MIN_W, room.max(MIN_W))
+    } else {
+        room
+    }
+}
+
+/// The left edge of a panel `width` wide that hangs from `anchor`: centred on it, then pushed back
+/// inside the sidebar so that `MARGIN` is left on each side (the left margin wins when the panel is
+/// wider than the room).
+pub fn left_for(anchor: f32, width: f32, sidebar: f32) -> f32 {
+    let widest = (usable(sidebar) - MARGIN - usable(width)).max(MARGIN);
+    if !anchor.is_finite() {
+        return MARGIN;
+    }
+    (anchor - usable(width) / 2.).clamp(MARGIN, widest)
+}
+
+/// What is kept clear above a panel, at the sidebar's top: the traffic row (where the window's
+/// buttons are) and a margin.
+pub const TOP_CLEAR: f32 = 48.;
+/// The least tall a panel may be made, however small the window.
+const MIN_H: f32 = 120.;
+
+/// The tallest a panel may be in a window `window_h` high, when it hangs `bottom` points above the
+/// window's bottom edge: it stops short of the traffic row. A card taller than that scrolls.
+pub fn max_height(window_h: f32, bottom: f32) -> f32 {
+    (usable(window_h) - usable(bottom) - TOP_CLEAR).max(MIN_H)
+}
+
+/// The panel's frame: where it hangs (`bottom` points above the foot's bottom edge, `left` from
+/// the sidebar's left), how wide and at most how tall, and how it looks: the suggestions panel's
+/// surface (`theme.panel`, a one-point rule, concentric corners) with a shadow so that it reads as
+/// above the list. It takes the mouse (`occlude`): what it covers does not hover or click through
+/// it.
+pub fn panel(left: f32, width: f32, bottom: f32, max_h: f32, theme: Theme) -> Div {
+    div()
+        .absolute()
+        .bottom(px(bottom))
+        .left(px(left))
+        .w(px(width))
+        .max_h(px(max_h))
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .bg(theme.panel)
+        .border_1()
+        .border_color(theme.rule)
+        .rounded(px(RADIUS))
+        .shadow_md()
+        .text_size(px(12.))
+        .text_color(theme.ink)
+        .occlude()
+}
+
+/// The rows of a menu. `attach` puts the owner's handlers on row `index` (the pointer resting on
+/// it, a click on it): the owner has the view context, this has none.
+pub fn menu<A>(
+    rows: &[Row<A>],
+    focus: Option<usize>,
+    theme: Theme,
+    attach: impl Fn(usize, Stateful<Div>) -> Stateful<Div>,
+) -> Div {
+    let checks = rows.iter().any(|r| r.checked);
+    let built = rows.iter().enumerate().map(|(i, row)| match row.kind {
+        RowKind::Rule => div()
+            .id(("pop-rule", i))
+            .flex_none()
+            .h(px(1.))
+            .mx(px(4.))
+            .my(px(3.))
+            .bg(theme.rule)
+            .into_any_element(),
+        RowKind::Status => div()
+            .id(("pop-status", i))
+            .flex()
+            .flex_none()
+            .items_center()
+            .h(px(STATUS_H))
+            .px(px(8.))
+            .text_size(px(11.))
+            .text_color(theme.ink_dim)
+            .whitespace_nowrap()
+            .overflow_hidden()
+            .text_ellipsis()
+            .child(row.label.clone())
+            .into_any_element(),
+        RowKind::Item => {
+            let ink = if row.enabled {
+                theme.ink
+            } else {
+                theme.ink_dim
+            };
+            let base = div()
+                .id(("pop-row", i))
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(4.))
+                .h(px(ROW_H))
+                .px(px(8.))
+                .rounded(px(ROW_R))
+                .text_color(ink)
+                .when(focus == Some(i) && row.selectable(), |d| {
+                    d.bg(theme.panel_chosen)
+                })
+                .when(checks, |d| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .w(px(CHECK_W))
+                            .text_color(theme.ink)
+                            .child(if row.checked { "\u{2713}" } else { "" }),
+                    )
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .child(row.label.clone()),
+                )
+                .when(row.more, |d| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .text_color(theme.ink_dim)
+                            .child("\u{203a}"),
+                    )
+                });
+            attach(i, base).into_any_element()
+        }
+    });
+    div()
+        .flex()
+        .flex_col()
+        .p(px(PAD))
+        .children(built.collect::<Vec<_>>())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type Pop = Popover<&'static str, &'static str>;
+
+    fn rows() -> Vec<Row<&'static str>> {
+        vec![
+            Row::status("Signed in"),
+            Row::rule(),
+            Row::item("Rename", "rename"),
+            Row::item("Icon", "icon").more(),
+            Row {
+                enabled: false,
+                ..Row::item("Move Left", "left")
+            },
+            Row::item("Delete", "delete"),
+        ]
+    }
+
+    #[test]
+    fn a_new_popover_is_closed_and_a_key_does_nothing() {
+        let mut pop = Pop::default();
+        assert!(!pop.is_open());
+        assert_eq!(pop.key(Key::Down), Outcome::Nothing);
+        assert_eq!(pop.key(Key::Escape), Outcome::Nothing);
+        assert!(!pop.close());
+        assert_eq!(pop.focus(), None);
+        assert_eq!(pop.pick(0), None);
+        assert!(!pop.hover(0));
+    }
+
+    #[test]
+    fn down_and_up_skip_what_cannot_be_chosen_and_wrap() {
+        let mut pop = Pop::default();
+        pop.open_menu(40., rows());
+        assert_eq!(pop.focus(), None);
+        // Down from nothing goes to the first row that can be chosen (the status line and the
+        // rule are not, and neither is the disabled one).
+        assert_eq!(pop.key(Key::Down), Outcome::Moved);
+        assert_eq!(pop.focus(), Some(2));
+        assert_eq!(pop.key(Key::Down), Outcome::Moved);
+        assert_eq!(pop.focus(), Some(3));
+        // The disabled "Move Left" at 4 is stepped over.
+        assert_eq!(pop.key(Key::Down), Outcome::Moved);
+        assert_eq!(pop.focus(), Some(5));
+        // Past the last it wraps to the first.
+        assert_eq!(pop.key(Key::Down), Outcome::Moved);
+        assert_eq!(pop.focus(), Some(2));
+        // Up from the first wraps to the last, and steps back over the disabled row.
+        assert_eq!(pop.key(Key::Up), Outcome::Moved);
+        assert_eq!(pop.focus(), Some(5));
+        assert_eq!(pop.key(Key::Up), Outcome::Moved);
+        assert_eq!(pop.focus(), Some(3));
+        // Up from nothing goes to the last.
+        pop.open_menu(40., rows());
+        assert_eq!(pop.key(Key::Up), Outcome::Moved);
+        assert_eq!(pop.focus(), Some(5));
+        assert_eq!(pop.key(Key::Home), Outcome::Moved);
+        assert_eq!(pop.focus(), Some(2));
+        assert_eq!(pop.key(Key::End), Outcome::Moved);
+        assert_eq!(pop.focus(), Some(5));
+        // Already there: nothing to redraw.
+        assert_eq!(pop.key(Key::End), Outcome::Nothing);
+    }
+
+    #[test]
+    fn enter_picks_the_focused_row_and_closes() {
+        let mut pop = Pop::default();
+        pop.open_menu(40., rows());
+        // Nothing has the focus: Enter does nothing, and the menu stays.
+        assert_eq!(pop.key(Key::Enter), Outcome::Nothing);
+        assert!(pop.is_open());
+        pop.key(Key::Down);
+        pop.key(Key::Down);
+        assert_eq!(pop.key(Key::Enter), Outcome::Picked("icon"));
+        assert!(!pop.is_open());
+        // A closed popover has nothing to pick.
+        assert_eq!(pop.key(Key::Enter), Outcome::Nothing);
+    }
+
+    #[test]
+    fn escape_closes_a_menu_and_a_card() {
+        let mut pop = Pop::default();
+        pop.open_menu(40., rows());
+        assert_eq!(pop.key(Key::Escape), Outcome::Closed);
+        assert!(!pop.is_open());
+        pop.open_card(40., "new space");
+        assert!(pop.is_open());
+        // The card's keys are its own: the arrows do nothing to it, Escape closes it.
+        assert_eq!(pop.key(Key::Down), Outcome::Nothing);
+        assert_eq!(pop.key(Key::Enter), Outcome::Nothing);
+        assert!(pop.is_open());
+        assert_eq!(pop.key(Key::Escape), Outcome::Closed);
+        assert!(!pop.is_open());
+    }
+
+    #[test]
+    fn the_pointer_takes_the_focus_only_on_rows_that_can_be_chosen() {
+        let mut pop = Pop::default();
+        pop.open_menu(40., rows());
+        assert!(!pop.hover(0), "a status line");
+        assert!(!pop.hover(1), "a rule");
+        assert!(!pop.hover(4), "a disabled row");
+        assert!(!pop.hover(99), "no such row");
+        assert_eq!(pop.focus(), None);
+        assert!(pop.hover(3));
+        assert_eq!(pop.focus(), Some(3));
+        // The same row again changes nothing; a status line leaves the focus where it was.
+        assert!(!pop.hover(3));
+        assert!(!pop.hover(0));
+        assert_eq!(pop.focus(), Some(3));
+        // The keyboard goes on from where the pointer is.
+        assert_eq!(pop.key(Key::Down), Outcome::Moved);
+        assert_eq!(pop.focus(), Some(5));
+    }
+
+    #[test]
+    fn a_click_picks_a_row_that_can_be_chosen_and_closes() {
+        let mut pop = Pop::default();
+        pop.open_menu(40., rows());
+        assert_eq!(pop.pick(0), None, "a status line");
+        assert_eq!(pop.pick(4), None, "a disabled row");
+        assert_eq!(pop.pick(99), None);
+        assert!(pop.is_open());
+        assert_eq!(pop.pick(5), Some("delete"));
+        assert!(!pop.is_open());
+        // A card has no rows to click.
+        pop.open_card(40., "card");
+        assert_eq!(pop.pick(0), None);
+        assert!(pop.is_open());
+    }
+
+    #[test]
+    fn opening_again_replaces_what_was_open() {
+        let mut pop = Pop::default();
+        pop.open_menu(10., rows());
+        pop.key(Key::Down);
+        pop.open_card(70., "card");
+        assert_eq!(pop.anchor(), Some(70.));
+        assert_eq!(pop.content(), Some(&Content::Card("card")));
+        assert_eq!(pop.focus(), None);
+        assert!(pop.close());
+        assert_eq!(pop.anchor(), None);
+    }
+
+    #[test]
+    fn a_menu_with_nothing_to_choose_takes_no_focus() {
+        let mut pop = Pop::default();
+        pop.open_menu(10., vec![Row::status("Nothing here"), Row::rule()]);
+        for key in [Key::Down, Key::Up, Key::Home, Key::End, Key::Enter] {
+            assert_eq!(pop.key(key), Outcome::Nothing, "{key:?}");
+        }
+        assert!(pop.is_open());
+    }
+
+    #[test]
+    fn keys_are_named_as_gpui_names_them() {
+        assert_eq!(Key::named("up"), Some(Key::Up));
+        assert_eq!(Key::named("down"), Some(Key::Down));
+        assert_eq!(Key::named("home"), Some(Key::Home));
+        assert_eq!(Key::named("end"), Some(Key::End));
+        assert_eq!(Key::named("enter"), Some(Key::Enter));
+        assert_eq!(Key::named("escape"), Some(Key::Escape));
+        assert_eq!(Key::named("a"), None);
+        assert_eq!(Key::named("tab"), None);
+    }
+
+    /// The panel stays inside the sidebar's width, at its narrowest (180 points) and wider: centred
+    /// on its anchor when there is room, pushed back by the margin when there is not.
+    #[test]
+    fn the_panel_stays_inside_the_sidebar() {
+        for sidebar in [180., 240., 420.] {
+            let width = width_for(MENU_W, sidebar);
+            assert!(width <= sidebar - 2. * MARGIN, "{sidebar}: {width}");
+            for anchor in [
+                0.,
+                13.,
+                40.,
+                90.,
+                sidebar / 2.,
+                sidebar - 13.,
+                sidebar,
+                9_999.,
+            ] {
+                let left = left_for(anchor, width, sidebar);
+                assert!(left >= MARGIN, "{sidebar}/{anchor}: left {left}");
+                assert!(
+                    left + width <= sidebar - MARGIN + 0.001,
+                    "{sidebar}/{anchor}: right edge {}",
+                    left + width
+                );
+            }
+        }
+        // Centred when it fits: an anchor in the middle of 420.
+        assert_eq!(left_for(210., 200., 420.), 110.);
+        // Pushed in from the left and from the right.
+        assert_eq!(left_for(20., 200., 420.), MARGIN);
+        assert_eq!(left_for(400., 200., 420.), 420. - MARGIN - 200.);
+    }
+
+    #[test]
+    fn a_tall_panel_stops_short_of_the_traffic_row_and_never_below_its_minimum() {
+        // 800 high, hanging 42 above the bottom: up to 48 from the top.
+        assert_eq!(max_height(800., 42.), 800. - 42. - TOP_CLEAR);
+        // At the window's minimum height (360) a New Space card scrolls.
+        assert_eq!(max_height(360., 42.), 270.);
+        assert_eq!(max_height(100., 42.), MIN_H);
+        assert_eq!(max_height(f32::NAN, 42.), MIN_H);
+        assert_eq!(max_height(800., f32::NAN), 800. - TOP_CLEAR);
+    }
+
+    #[test]
+    fn a_panel_wider_than_the_room_is_narrowed_and_a_bad_width_cannot_break_it() {
+        // At 180 a 212 wide menu is narrowed to the room (164); the card's 232 too.
+        assert_eq!(width_for(MENU_W, 180.), 164.);
+        assert_eq!(width_for(232., 180.), 164.);
+        // At 240 the menu fits; at 420 the card fits.
+        assert_eq!(width_for(MENU_W, 240.), MENU_W);
+        assert_eq!(width_for(232., 420.), 232.);
+        // No number, and a sidebar too small to hold the minimum: the minimum, margin first.
+        assert_eq!(width_for(f32::NAN, 240.), 224.);
+        assert_eq!(width_for(MENU_W, f32::NAN), MIN_W);
+        assert_eq!(width_for(MENU_W, 20.), MIN_W);
+        assert_eq!(left_for(f32::NAN, 100., 240.), MARGIN);
+        assert_eq!(left_for(50., f32::NAN, f32::NAN), MARGIN);
+        assert_eq!(left_for(50., 300., 100.), MARGIN);
+    }
+}
