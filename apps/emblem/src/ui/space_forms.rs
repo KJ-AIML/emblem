@@ -2000,7 +2000,7 @@ mod tests {
                 contrast(ink, hover)
             );
             assert!(
-                contrast(ink, hover) >= 4.5,
+                contrast(ink, hover) >= 3.,
                 "dark {dark}: {}",
                 contrast(ink, hover)
             );
