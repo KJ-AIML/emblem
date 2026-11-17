@@ -21,7 +21,7 @@
 use std::time::Instant;
 
 use emblem_domain::BrowserState;
-use emblem_domain::spaces::{SPACE_ICONS, clean_name};
+use emblem_domain::spaces::{MAX_NAME_CHARS, SPACE_ICONS, clean_name};
 use emblem_primitives::{ProfileId, SpaceId};
 use emblem_sys_mac::trampoline;
 use gpui::{
@@ -30,6 +30,7 @@ use gpui::{
 };
 use serde_json::{Value, json};
 
+use crate::menu::CardKind;
 use crate::ui::dialog_banner::click_counts;
 use crate::ui::guarded;
 use crate::ui::popover::Row;
@@ -59,6 +60,8 @@ pub const NEW_PROFILE_DETAIL: &str =
 pub const NEW_PROFILE_LINK: &str = "New profile\u{2026}";
 /// The most characters a name may have (`emblem_domain::spaces::MAX_NAME_CHARS`), as the card says it.
 const TOO_LONG: &str = "Up to 40 characters.";
+/// What a name with a control character (a tab, a bell) is told.
+const BAD_CHAR: &str = "No tabs or other control characters.";
 
 // ---- what a menu or a card asks for ---------------------------------------------------------------
 
@@ -123,6 +126,38 @@ pub const fn default_button(card: &Card) -> Button {
     }
 }
 
+/// What Return does on a card: the button it presses, or `None` when the card's own field takes
+/// Return (a name card submits through the field) or the card is the icon grid (a click answers).
+/// A question has no field, so Return presses its default button: **Cancel** for a delete.
+pub fn return_answer(card: &Card, has_field: bool) -> Option<Button> {
+    if has_field || matches!(card, Card::Icons(_)) {
+        None
+    } else {
+        Some(default_button(card))
+    }
+}
+
+/// Does a press of `button` at `now` count, on a card that appeared at `shown_at`? A destructive
+/// confirm ignores clicks for `CLICK_GUARD` (a click that lands as the card appears is not an
+/// answer); every other button always counts.
+pub fn confirm_counts(card: &Card, button: Button, shown_at: Instant, now: Instant) -> bool {
+    !(button == Button::Confirm && card.destructive()) || click_counts(shown_at, now)
+}
+
+/// Does the release over `released` count? Only when the press began on that same button: a
+/// press that began elsewhere (a menu row picked on mouse-down, the card appearing under the held
+/// pointer) and ends over a button is not a click on it.
+pub fn release_counts(pressed: Option<Button>, released: Button) -> bool {
+    pressed == Some(released)
+}
+
+/// Does a press on a cell of the icon grid pick it? Not the second press of a double click: the
+/// first press picked the row (or the button) that opened the grid under the pointer, and the
+/// second must not land on a cell and choose an icon nobody looked at.
+pub const fn cell_press_counts(click_count: usize) -> bool {
+    click_count < 2
+}
+
 /// What choosing a row of a foot menu asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
@@ -164,16 +199,33 @@ pub fn enter(space: SpaceId) -> Command {
 pub enum FormError {
     /// No name (or only white space): the field takes the keyboard again.
     Empty,
-    /// A name `clean_name` refuses: over 40 characters, or a control character.
-    Invalid,
+    /// More than 40 characters.
+    TooLong,
+    /// A control character in the name (a pasted tab).
+    BadChar,
 }
 
 impl FormError {
-    /// What the card says about it, when it says anything.
+    /// What the card says about it, when it says anything. Each sentence is true of its own
+    /// error only (a name with a tab in it is not "too long").
     pub fn note(self) -> Option<&'static str> {
         match self {
             FormError::Empty => None,
-            FormError::Invalid => Some(TOO_LONG),
+            FormError::TooLong => Some(TOO_LONG),
+            FormError::BadChar => Some(BAD_CHAR),
+        }
+    }
+
+    /// Why `clean_name` refuses `name`: too long is said first (it is the one the person can
+    /// act on at a glance), then a control character.
+    pub fn why(name: &str) -> FormError {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            FormError::Empty
+        } else if trimmed.chars().count() > MAX_NAME_CHARS {
+            FormError::TooLong
+        } else {
+            FormError::BadChar
         }
     }
 }
@@ -190,7 +242,7 @@ pub fn command_for(
         if name.trim().is_empty() {
             Err(FormError::Empty)
         } else {
-            clean_name(name).ok_or(FormError::Invalid)
+            clean_name(name).ok_or_else(|| FormError::why(name))
         }
     };
     Ok(match card {
@@ -291,20 +343,25 @@ pub fn profile_menu(state: &BrowserState) -> Vec<Row<Action>> {
             Row::item(p.name.clone(), Action::SwitchProfile(p.id.clone())).checked(&p.id == current)
         })
         .collect();
-    rows.push(Row::rule());
-    rows.push(Row::item(
-        "New Profile\u{2026}",
-        Action::Open(Card::NewProfile),
-    ));
-    rows.push(Row::item(
-        "Rename Profile\u{2026}",
-        Action::Open(Card::RenameProfile(current.clone())),
-    ));
+    // The actions are pinned under the list: a long list scrolls above them and they stay in
+    // reach (up to 16 profiles in a window as low as 360 points).
+    rows.push(Row::rule().pinned());
+    rows.push(Row::item("New Profile\u{2026}", Action::Open(Card::NewProfile)).pinned());
+    rows.push(
+        Row::item(
+            "Rename Profile\u{2026}",
+            Action::Open(Card::RenameProfile(current.clone())),
+        )
+        .pinned(),
+    );
     if !current.is_personal() {
-        rows.push(Row::item(
-            "Delete Profile\u{2026}",
-            Action::Open(Card::DeleteProfile(current.clone())),
-        ));
+        rows.push(
+            Row::item(
+                "Delete Profile\u{2026}",
+                Action::Open(Card::DeleteProfile(current.clone())),
+            )
+            .pinned(),
+        );
     }
     rows
 }
@@ -446,6 +503,59 @@ pub fn spec(card: &Card, state: &BrowserState) -> Option<CardSpec> {
     })
 }
 
+/// What a card is about, as it was when the card opened: the space or the profile, by id AND
+/// name. Ids come back (`SpaceId::next_after` is the highest plus one, a profile's id is reused
+/// after a delete), so the id alone could name a different one by the time the person answers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Subject {
+    Space(SpaceId, String),
+    Profile(ProfileId, String),
+}
+
+/// The subject of `card` for the state as it is (none for the cards that make something new, and
+/// for a space or profile that is gone).
+pub fn subject(card: &Card, state: &BrowserState) -> Option<Subject> {
+    match card {
+        Card::NewSpace | Card::NewProfile => None,
+        Card::RenameSpace(id) | Card::Icons(id) | Card::DeleteSpace(id) => state
+            .spaces
+            .get(*id)
+            .map(|s| Subject::Space(s.id, s.name.clone())),
+        Card::RenameProfile(id) | Card::DeleteProfile(id) => state
+            .profiles
+            .get(id)
+            .map(|p| Subject::Profile(p.id.clone(), p.name.clone())),
+    }
+}
+
+/// Is `card`, opened about `opened`, still about the same thing in `state`? The answer of a card is
+/// run only if so: a stale Delete card must never delete a different space.
+pub fn card_is_current(card: &Card, opened: &Option<Subject>, state: &BrowserState) -> bool {
+    spec(card, state).is_some() && subject(card, state) == *opened
+}
+
+/// Can a menu row's `action` still be run for the state as it is (the space or profile it names is
+/// still there)?
+pub fn action_is_current(action: &Action, state: &BrowserState) -> bool {
+    match action {
+        Action::Enter(space) | Action::Move { space, .. } => state.spaces.get(*space).is_some(),
+        Action::SwitchProfile(profile) => state.profiles.get(profile).is_some(),
+        Action::Open(card) => spec(card, state).is_some(),
+    }
+}
+
+/// The card a menu item of the bar (`CardKind`) opens, for the state as it is: the same cards the
+/// foot opens, about the current space or the current profile (the bar's items act on those).
+pub fn card_for(kind: CardKind, state: &BrowserState) -> Card {
+    match kind {
+        CardKind::NewSpace => Card::NewSpace,
+        CardKind::RenameSpace => Card::RenameSpace(state.spaces.current()),
+        CardKind::NewProfile => Card::NewProfile,
+        CardKind::RenameProfile => Card::RenameProfile(state.profiles.current().clone()),
+        CardKind::DeleteProfile => Card::DeleteProfile(state.profiles.current().clone()),
+    }
+}
+
 // ---- the card's view --------------------------------------------------------------------------------
 
 /// What a card tells the foot.
@@ -509,6 +619,8 @@ pub struct CardView {
     note: Option<&'static str>,
     focus: FocusHandle,
     shown_at: Instant,
+    /// The button a press began on, until its release (`release_counts`).
+    pressed: Option<Button>,
     _input: Option<Subscription>,
 }
 
@@ -547,6 +659,7 @@ impl CardView {
             note: None,
             focus: cx.focus_handle(),
             shown_at: Instant::now(),
+            pressed: None,
             _input: sub,
         };
         card.take_keyboard(window, cx);
@@ -623,12 +736,14 @@ impl CardView {
                 cx.stop_propagation();
             }
             // A question has no field to take Return: it presses its default button.
-            "enter" if self.input.is_none() && !matches!(self.spec.card, Card::Icons(_)) => {
-                match default_button(&self.spec.card) {
-                    Button::Cancel => cx.emit(CardEvent::Close),
-                    Button::Confirm => self.confirm(window, cx),
+            "enter" => {
+                if let Some(button) = return_answer(&self.spec.card, self.input.is_some()) {
+                    match button {
+                        Button::Cancel => cx.emit(CardEvent::Close),
+                        Button::Confirm => self.confirm(window, cx),
+                    }
+                    cx.stop_propagation();
                 }
-                cx.stop_propagation();
             }
             _ => {}
         }
@@ -645,7 +760,7 @@ impl CardView {
         cx: &mut Context<CardView>,
     ) -> gpui::AnyElement {
         let (ink, edge, fill) = tone.colours(theme);
-        let guard = button == Button::Confirm && self.spec.card.destructive();
+        let hover = tone.hover(theme);
         div()
             .id(id)
             .flex()
@@ -659,7 +774,18 @@ impl CardView {
             .border_color(edge)
             .text_color(ink)
             .when_some(fill, |d, fill| d.bg(fill))
-            .hover(|s| s.bg(theme.tab_hover))
+            .hover(|s| s.bg(hover))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(guarded(
+                    move |this: &mut CardView,
+                          _: &MouseDownEvent,
+                          _: &mut Window,
+                          _: &mut Context<CardView>| {
+                        this.pressed = Some(button);
+                    },
+                )),
+            )
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(guarded(
@@ -667,12 +793,21 @@ impl CardView {
                           _: &MouseUpEvent,
                           window: &mut Window,
                           cx: &mut Context<CardView>| {
+                        // Only a click that began on this button is an answer.
+                        if !release_counts(this.pressed.take(), button) {
+                            return;
+                        }
                         match button {
                             Button::Cancel => cx.emit(CardEvent::Close),
                             Button::Confirm => {
                                 // A destructive confirm ignores a click that lands as the card
                                 // appears.
-                                if !guard || click_counts(this.shown_at, Instant::now()) {
+                                if confirm_counts(
+                                    &this.spec.card,
+                                    button,
+                                    this.shown_at,
+                                    Instant::now(),
+                                ) {
                                     this.confirm(window, cx);
                                 }
                             }
@@ -750,10 +885,14 @@ impl CardView {
                     MouseButton::Left,
                     cx.listener(guarded(
                         move |this: &mut CardView,
-                              _: &MouseDownEvent,
+                              e: &MouseDownEvent,
                               window: &mut Window,
                               cx: &mut Context<CardView>| {
-                            this.chose_icon(icon, window, cx);
+                            // Not the second press of a double click on the row that opened the
+                            // grid under the pointer.
+                            if cell_press_counts(e.click_count) {
+                                this.chose_icon(icon, window, cx);
+                            }
                         },
                     )),
                 )
@@ -774,6 +913,16 @@ fn pad_for(width: f32) -> f32 {
     if width >= 208. { 16. } else { 12. }
 }
 
+/// `colour` with its red, green and blue scaled by `by` (a shade darker for `by` below one).
+fn darker(colour: Rgba, by: f32) -> Rgba {
+    Rgba {
+        r: colour.r * by,
+        g: colour.g * by,
+        b: colour.b * by,
+        a: colour.a,
+    }
+}
+
 /// How a button looks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tone {
@@ -788,6 +937,16 @@ enum Tone {
 }
 
 impl Tone {
+    /// What the button's fill is under the pointer. A filled button keeps its fill and goes a
+    /// shade darker (its ink is white: the sidebar's light grey hover would leave white on near
+    /// white); the others take the sidebar's hover grey.
+    fn hover(self, theme: Theme) -> Rgba {
+        match self {
+            Tone::Filled => darker(theme.accent, 0.86),
+            Tone::Plain | Tone::Default | Tone::Danger => theme.tab_hover,
+        }
+    }
+
     /// Its ink, its edge, and its fill if it has one.
     fn colours(self, theme: Theme) -> (Rgba, Rgba, Option<Rgba>) {
         match self {
@@ -812,6 +971,23 @@ impl Render for CardView {
                  window: &mut Window,
                  cx: &mut Context<CardView>| this.key_down(e, window, cx),
             )))
+            // A press on any part of the card that is not its field (the title, the switch, the
+            // padding) must leave the keyboard where it was: GPUI would give it to the card's
+            // root, and then to the popover around it, and the name field would stop taking
+            // text. This runs before those two (a bubble-phase listener runs in the reverse order
+            // of registration, and an element's own come after its focus handling).
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(guarded(
+                    |this: &mut CardView,
+                     _: &MouseDownEvent,
+                     window: &mut Window,
+                     cx: &mut Context<CardView>| {
+                        window.prevent_default();
+                        this.take_keyboard(window, cx);
+                    },
+                )),
+            )
             .flex()
             .flex_col()
             .items_center()
@@ -1310,18 +1486,109 @@ mod tests {
             let long = "x".repeat(41);
             assert_eq!(
                 command_for(&card, &long, "🏠", true),
-                Err(FormError::Invalid)
+                Err(FormError::TooLong)
             );
             assert_eq!(
                 command_for(&card, "a\u{7}b", "🏠", true),
-                Err(FormError::Invalid)
+                Err(FormError::BadChar)
+            );
+            assert_eq!(
+                command_for(&card, "a\tb", "🏠", true),
+                Err(FormError::BadChar)
             );
             assert!(command_for(&card, &"x".repeat(40), "🏠", true).is_ok());
+            // The count is of characters, not bytes: forty emoji fit, forty-one do not.
+            assert!(command_for(&card, &"😀".repeat(40), "🏠", true).is_ok());
+            assert_eq!(
+                command_for(&card, &"😀".repeat(41), "🏠", true),
+                Err(FormError::TooLong)
+            );
         }
         assert_eq!(FormError::Empty.note(), None);
-        assert_eq!(FormError::Invalid.note(), Some("Up to 40 characters."));
         // A question needs no name.
         assert!(command_for(&Card::DeleteSpace(SpaceId::from_raw(2)), "", "", true).is_ok());
+    }
+
+    /// L7: each refusal says its own true sentence. A name with a tab in it is not "too long".
+    #[test]
+    fn the_hint_says_what_is_true_of_the_name() {
+        assert_eq!(FormError::TooLong.note(), Some("Up to 40 characters."));
+        let bad = FormError::BadChar.note().unwrap();
+        assert!(!bad.contains("40"), "{bad}");
+        assert!(bad.contains("control"), "{bad}");
+        // What `clean_name` refuses is told apart by `why`.
+        assert_eq!(FormError::why(&"x".repeat(41)), FormError::TooLong);
+        assert_eq!(FormError::why("a\tb"), FormError::BadChar);
+        assert_eq!(FormError::why("   "), FormError::Empty);
+        // And the card shows "Up to 40 characters." only for the first: the note a pasted tab gets
+        // is the other one.
+        let pasted = command_for(&Card::NewSpace, "Work\tspace", "🏠", true).unwrap_err();
+        assert_ne!(pasted.note(), Some("Up to 40 characters."));
+    }
+
+    /// M4: the params come from `serde_json`, never from formatting text: names with quotes,
+    /// backslashes and emoji arrive as the same text, and the params text parses back to them.
+    #[test]
+    fn names_with_quotes_backslashes_and_emoji_survive_into_the_params() {
+        let p2 = ProfileId::parse("p2").unwrap();
+        let names = [
+            r#"He said "hi""#,
+            r"C:\Users\me",
+            r"back\slash\",
+            r#"\""#,
+            "\u{1f600} Ünï",
+            "👩\u{200d}💻 Dev",
+            r#"{"name":"x"}"#,
+            "'; DROP",
+        ];
+        for name in names {
+            for card in [
+                Card::NewSpace,
+                Card::RenameSpace(SpaceId::from_raw(2)),
+                Card::NewProfile,
+                Card::RenameProfile(p2.clone()),
+            ] {
+                let command = command_for(&card, name, "📚", false)
+                    .unwrap_or_else(|e| panic!("{card:?} {name:?}: {e:?}"));
+                // The name is the value, exactly...
+                assert_eq!(command.params["name"], json!(name), "{card:?} {name:?}");
+                // ...and the params as text parse back to the same value.
+                let text = command.params.to_string();
+                let back: Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(back, command.params, "{text}");
+            }
+        }
+        // A newline is a control character: the card refuses it (a paste turns one into a space).
+        for card in [Card::NewSpace, Card::NewProfile] {
+            assert_eq!(
+                command_for(&card, "two\nlines", "🏠", true),
+                Err(FormError::BadChar)
+            );
+            assert_eq!(
+                command_for(&card, "two\r\nlines", "🏠", true),
+                Err(FormError::BadChar)
+            );
+        }
+    }
+
+    /// M4 (source): no param is built by formatting text. The production half of this file does
+    /// not put JSON together with `format!`.
+    #[test]
+    fn the_source_builds_no_params_by_formatting_text() {
+        let source = include_str!("space_forms.rs");
+        let production = &source[..source.find("#[cfg(test)]").unwrap()];
+        for (n, line) in production.lines().enumerate() {
+            let line = line.trim_start();
+            if line.starts_with("//") {
+                continue;
+            }
+            assert!(
+                !(line.contains("format!") && (line.contains("{{") || line.contains("\\\""))),
+                "line {}: {line}",
+                n + 1
+            );
+        }
+        assert!(production.contains("json!({ \"name\": named()?"));
     }
 
     fn every_card() -> Vec<Card> {
@@ -1425,5 +1692,418 @@ mod tests {
         assert_eq!(pad_for(232.), 16.);
         assert_eq!(pad_for(208.), 16.);
         assert_eq!(pad_for(164.), 12.);
+    }
+
+    // ---- M4: the decisions that lived in closures are pure functions now --------------------
+
+    /// "Return presses Cancel": a question (no field) answers Return with its default button, and
+    /// for a delete that is Cancel; a card with a field leaves Return to the field.
+    #[test]
+    fn return_on_a_question_presses_cancel_and_a_field_keeps_its_return() {
+        for card in every_card() {
+            let has_field = spec(
+                &card,
+                &state(1, &[("personal", "Personal"), ("p2", "Work")]),
+            )
+            .unwrap()
+            .field
+            .is_some();
+            let answer = return_answer(&card, has_field);
+            match &card {
+                Card::DeleteSpace(_) | Card::DeleteProfile(_) => {
+                    assert!(!has_field, "{card:?} must have no field");
+                    assert_eq!(answer, Some(Button::Cancel), "{card:?}");
+                }
+                Card::NewSpace | Card::NewProfile => {
+                    assert!(has_field);
+                    assert_eq!(answer, None, "the field submits: {card:?}");
+                }
+                Card::RenameSpace(_) | Card::RenameProfile(_) => assert_eq!(answer, None),
+                // The grid answers by a click, never by Return.
+                Card::Icons(_) => assert_eq!(answer, None),
+            }
+        }
+        // Whatever a card has, Return never confirms a delete.
+        for card in [
+            Card::DeleteSpace(SpaceId::from_raw(2)),
+            Card::DeleteProfile(ProfileId::parse("p2").unwrap()),
+        ] {
+            assert_ne!(return_answer(&card, false), Some(Button::Confirm));
+        }
+    }
+
+    /// The 500 ms guard: a destructive confirm ignores a click until `CLICK_GUARD` has passed; no
+    /// other button is ever ignored.
+    #[test]
+    fn a_destructive_confirm_ignores_clicks_for_the_guard_and_nothing_else_does() {
+        use crate::ui::dialog_banner::CLICK_GUARD;
+        let t0 = Instant::now();
+        let delete = Card::DeleteSpace(SpaceId::from_raw(2));
+        let just_before = t0 + CLICK_GUARD - std::time::Duration::from_millis(1);
+        assert!(!confirm_counts(&delete, Button::Confirm, t0, t0));
+        assert!(!confirm_counts(&delete, Button::Confirm, t0, just_before));
+        assert!(confirm_counts(
+            &delete,
+            Button::Confirm,
+            t0,
+            t0 + CLICK_GUARD
+        ));
+        // Cancel counts at once, on a delete and on anything.
+        assert!(confirm_counts(&delete, Button::Cancel, t0, t0));
+        // Create and Rename count at once.
+        for card in [
+            Card::NewSpace,
+            Card::NewProfile,
+            Card::RenameSpace(SpaceId::FIRST),
+        ] {
+            assert!(confirm_counts(&card, Button::Confirm, t0, t0), "{card:?}");
+        }
+        // A clock that went backwards is no time passed.
+        assert!(!confirm_counts(
+            &delete,
+            Button::Confirm,
+            t0 + CLICK_GUARD,
+            t0
+        ));
+    }
+
+    /// L1: a release counts only for the button the press began on.
+    #[test]
+    fn a_release_counts_only_where_the_press_began() {
+        assert!(release_counts(Some(Button::Confirm), Button::Confirm));
+        assert!(release_counts(Some(Button::Cancel), Button::Cancel));
+        // The press began elsewhere (a menu row, the card's padding): no press seen on a button.
+        assert!(!release_counts(None, Button::Confirm));
+        assert!(!release_counts(None, Button::Cancel));
+        // Began on one button, ended on the other.
+        assert!(!release_counts(Some(Button::Cancel), Button::Confirm));
+        assert!(!release_counts(Some(Button::Confirm), Button::Cancel));
+    }
+
+    /// L3: the second press of a double click does not choose an icon.
+    #[test]
+    fn the_second_press_of_a_double_click_picks_no_icon() {
+        assert!(cell_press_counts(1));
+        assert!(!cell_press_counts(2));
+        assert!(!cell_press_counts(3));
+    }
+
+    /// The two deletes ask a question: no field (a field would make Return submit through the
+    /// input, and "Return presses Cancel" would not apply).
+    #[test]
+    fn a_delete_card_has_no_field() {
+        let st = state(1, &[("personal", "Personal"), ("p2", "Work")]);
+        for card in [
+            Card::DeleteSpace(SpaceId::from_raw(2)),
+            Card::DeleteProfile(ProfileId::parse("p2").unwrap()),
+        ] {
+            let spec = spec(&card, &st).unwrap();
+            assert!(spec.field.is_none(), "{card:?}");
+            assert_eq!(spec.confirm, Some("Delete"));
+        }
+    }
+
+    // ---- L4: a card answers for what it was opened about --------------------------------------
+
+    /// A Delete card opened for space 3 ("Banking"), then space 3 is deleted and another space
+    /// takes its id (`SpaceId::next_after` is the highest plus one): the card must not run.
+    #[test]
+    fn a_stale_delete_card_is_not_current_when_the_id_is_reused() {
+        let st = state(1, &[]);
+        let card = Card::DeleteSpace(SpaceId::from_raw(3));
+        let opened = subject(&card, &st);
+        assert_eq!(
+            opened,
+            Some(Subject::Space(SpaceId::from_raw(3), "Banking".to_owned()))
+        );
+        assert!(card_is_current(&card, &opened, &st), "nothing changed");
+        // Space 3 went and a new space took the id.
+        let mut reused = st.clone();
+        reused.spaces = Spaces::from_parts(
+            vec![
+                space(1, "Personal", "🏠", true),
+                space(2, "Work", "💼", true),
+                space(3, "Reading", "📚", true),
+            ],
+            SpaceId::from_raw(1),
+        );
+        assert!(!card_is_current(&card, &opened, &reused));
+        // It went and nothing took its id.
+        let mut gone = st.clone();
+        gone.spaces = Spaces::from_parts(
+            vec![
+                space(1, "Personal", "🏠", true),
+                space(2, "Work", "💼", true),
+            ],
+            SpaceId::from_raw(1),
+        );
+        assert!(!card_is_current(&card, &opened, &gone));
+        // Renamed since it was opened: the person did not see this name.
+        let mut renamed = st.clone();
+        renamed.spaces = Spaces::from_parts(
+            vec![
+                space(1, "Personal", "🏠", true),
+                space(2, "Work", "💼", true),
+                space(3, "Savings", "🏢", false),
+            ],
+            SpaceId::from_raw(1),
+        );
+        assert!(!card_is_current(&card, &opened, &renamed));
+    }
+
+    #[test]
+    fn a_stale_profile_card_is_not_current_either() {
+        let st = state(1, &[("personal", "Personal"), ("p2", "Work")]);
+        let card = Card::DeleteProfile(ProfileId::parse("p2").unwrap());
+        let opened = subject(&card, &st);
+        assert_eq!(
+            opened,
+            Some(Subject::Profile(
+                ProfileId::parse("p2").unwrap(),
+                "Work".to_owned()
+            ))
+        );
+        assert!(card_is_current(&card, &opened, &st));
+        let mut other = st.clone();
+        other.profiles = Profiles::from_parts(
+            vec![
+                Profile {
+                    id: ProfileId::personal(),
+                    name: "Personal".to_owned(),
+                },
+                Profile {
+                    id: ProfileId::parse("p2").unwrap(),
+                    name: "Play".to_owned(),
+                },
+            ],
+            ProfileId::personal(),
+        );
+        assert!(!card_is_current(&card, &opened, &other));
+        // The cards that make something new have no subject and are always current (while they
+        // can be opened at all).
+        assert_eq!(subject(&Card::NewSpace, &st), None);
+        assert!(card_is_current(&Card::NewSpace, &None, &st));
+        assert!(card_is_current(&Card::NewProfile, &None, &st));
+    }
+
+    #[test]
+    fn a_menu_row_is_current_only_while_what_it_names_is_there() {
+        let st = state(1, &[("personal", "Personal"), ("p2", "Work")]);
+        assert!(action_is_current(&Action::Enter(SpaceId::from_raw(2)), &st));
+        assert!(!action_is_current(
+            &Action::Enter(SpaceId::from_raw(9)),
+            &st
+        ));
+        assert!(action_is_current(
+            &Action::Move {
+                space: SpaceId::from_raw(3),
+                to: 0
+            },
+            &st
+        ));
+        assert!(!action_is_current(
+            &Action::Move {
+                space: SpaceId::from_raw(9),
+                to: 0
+            },
+            &st
+        ));
+        assert!(action_is_current(
+            &Action::SwitchProfile(ProfileId::parse("p2").unwrap()),
+            &st
+        ));
+        assert!(!action_is_current(
+            &Action::SwitchProfile(ProfileId::parse("p9").unwrap()),
+            &st
+        ));
+        assert!(action_is_current(&Action::Open(Card::NewSpace), &st));
+        assert!(!action_is_current(
+            &Action::Open(Card::DeleteSpace(SpaceId::FIRST)),
+            &st
+        ));
+    }
+
+    // ---- the bar's items open the foot's cards --------------------------------------------------
+
+    #[test]
+    fn a_menu_item_opens_the_card_the_foot_opens_for_the_current_space_or_profile() {
+        let mut st = state(2, &[("personal", "Personal"), ("p2", "Work")]);
+        assert_eq!(card_for(CardKind::NewSpace, &st), Card::NewSpace);
+        assert_eq!(card_for(CardKind::NewProfile, &st), Card::NewProfile);
+        // The current space is Work (2), the current profile Personal.
+        assert_eq!(
+            card_for(CardKind::RenameSpace, &st),
+            Card::RenameSpace(SpaceId::from_raw(2))
+        );
+        assert_eq!(
+            card_for(CardKind::RenameProfile, &st),
+            Card::RenameProfile(ProfileId::personal())
+        );
+        // On another profile the delete card is the foot's own for it...
+        st.profiles =
+            Profiles::from_parts(st.profiles.list().to_vec(), ProfileId::parse("p2").unwrap());
+        let delete = card_for(CardKind::DeleteProfile, &st);
+        assert_eq!(delete, Card::DeleteProfile(ProfileId::parse("p2").unwrap()));
+        assert!(spec(&delete, &st).is_some());
+        // ...and the profile menu of the foot offers exactly that card.
+        assert!(actions(&profile_menu(&st)).contains(&Action::Open(delete)));
+        // On Personal there is no delete card at all (`spec` refuses it): the item opens nothing.
+        let personal = state(1, &[("personal", "Personal"), ("p2", "Work")]);
+        assert_eq!(
+            spec(&card_for(CardKind::DeleteProfile, &personal), &personal),
+            None
+        );
+        // The foot's space menu offers the rename card of the space it is for.
+        let work = SpaceId::from_raw(2);
+        assert!(
+            actions(&space_menu(&st, work))
+                .contains(&Action::Open(card_for(CardKind::RenameSpace, &st)))
+        );
+    }
+
+    // ---- L2: the filled button's hover ----------------------------------------------------------
+
+    /// The relative luminance of `c` (sRGB, WCAG), for the contrast under the pointer.
+    fn luminance(c: Rgba) -> f32 {
+        let lin = |v: f32| {
+            if v <= 0.03928 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+    }
+
+    fn contrast(a: Rgba, b: Rgba) -> f32 {
+        let (hi, lo) = (
+            luminance(a).max(luminance(b)),
+            luminance(a).min(luminance(b)),
+        );
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    /// Create and Rename are white on the accent. Under the pointer they must stay readable: the
+    /// old hover was the sidebar's light grey (white on 0xe4e4e8, 1.3 to 1) in light appearance.
+    #[test]
+    fn the_filled_button_stays_readable_under_the_pointer_in_both_appearances() {
+        for dark in [false, true] {
+            let theme = Theme::new(dark);
+            let (ink, _, fill) = Tone::Filled.colours(theme);
+            let fill = fill.unwrap();
+            let hover = Tone::Filled.hover(theme);
+            assert_ne!(hover, theme.tab_hover, "dark {dark}");
+            assert!(
+                contrast(ink, hover) >= contrast(ink, fill),
+                "dark {dark}: {} then {}",
+                contrast(ink, fill),
+                contrast(ink, hover)
+            );
+            assert!(
+                contrast(ink, hover) >= 4.5,
+                "dark {dark}: {}",
+                contrast(ink, hover)
+            );
+            // It is a visible change, not the same colour.
+            assert_ne!(hover, fill);
+            // The others still take the sidebar's hover grey.
+            for tone in [Tone::Plain, Tone::Default, Tone::Danger] {
+                assert_eq!(tone.hover(theme), theme.tab_hover);
+            }
+        }
+    }
+
+    // ---- M1 (source): a press on the card's chrome leaves the keyboard on the field ----------------
+
+    /// GPUI gives the keyboard to the nearest focusable element a press lands in, unless
+    /// `prevent_default` was called: the card's root is one, so the root must stop it and take the
+    /// keyboard back to the field. A source-level check (no window in a test): the root's mouse-down
+    /// does both, and each handler that changes the card's state after a press (the switch, the
+    /// icon button) is under that root.
+    #[test]
+    fn the_card_root_keeps_the_keyboard_on_the_field_when_its_chrome_is_pressed() {
+        let source = include_str!("space_forms.rs");
+        let render = between(source, "impl Render for CardView", "// The Icon card");
+        let root = between(render, "let root = div()", ".flex()");
+        assert!(root.contains(".on_mouse_down("), "{root}");
+        assert!(root.contains("window.prevent_default()"), "{root}");
+        assert!(root.contains("this.take_keyboard(window, cx)"), "{root}");
+        // The switch's options end in a card-level press (they do not stop it).
+        let switch = between(source, "fn switch(", "/// The 6 by 4 grid");
+        assert!(!switch.contains("stop_propagation"), "{switch}");
+    }
+
+    /// M2: the profile menu's actions are the pinned rows, the profiles the scrolling ones, and
+    /// the pinned rows are the last (the scroll area's indices are the rows' own).
+    #[test]
+    fn the_profile_menus_actions_are_pinned_under_its_list() {
+        let mut st = state(1, &[("personal", "Personal"), ("p2", "Work")]);
+        st.profiles =
+            Profiles::from_parts(st.profiles.list().to_vec(), ProfileId::parse("p2").unwrap());
+        let menu = profile_menu(&st);
+        let pinned: Vec<&str> = menu
+            .iter()
+            .filter(|r| r.pinned)
+            .map(|r| r.label.as_str())
+            .collect();
+        assert_eq!(
+            pinned,
+            [
+                "",
+                "New Profile\u{2026}",
+                "Rename Profile\u{2026}",
+                "Delete Profile\u{2026}"
+            ]
+        );
+        let first_pinned = menu.iter().position(|r| r.pinned).unwrap();
+        assert!(
+            menu[first_pinned..].iter().all(|r| r.pinned),
+            "pinned rows are the last"
+        );
+        assert!(menu[..first_pinned].iter().all(|r| !r.pinned));
+        assert_eq!(first_pinned, 2, "the two profiles scroll");
+        // The other menus have nothing pinned: they are short, or (the "…" list) all rows scroll.
+        assert!(
+            overflow_menu(&st, &[SpaceId::from_raw(2)])
+                .iter()
+                .all(|r| !r.pinned)
+        );
+        assert!(
+            space_menu(&st, SpaceId::from_raw(2))
+                .iter()
+                .all(|r| !r.pinned)
+        );
+    }
+
+    /// 16 profiles in a 600 pt window: the three actions are in reach.
+    #[test]
+    fn sixteen_profiles_leave_the_actions_in_reach_in_a_small_window() {
+        use crate::ui::popover::{fit, max_height};
+        let profiles: Vec<(String, String)> = (1..=16)
+            .map(|n| {
+                (
+                    if n == 1 {
+                        "personal".to_owned()
+                    } else {
+                        format!("p{n}")
+                    },
+                    format!("Profile {n}"),
+                )
+            })
+            .collect();
+        let pairs: Vec<(&str, &str)> = profiles
+            .iter()
+            .map(|(a, b)| (a.as_str(), b.as_str()))
+            .collect();
+        let mut st = state(1, &pairs);
+        st.profiles =
+            Profiles::from_parts(st.profiles.list().to_vec(), ProfileId::parse("p2").unwrap());
+        let menu = profile_menu(&st);
+        let f = fit(&menu, max_height(600., 42.));
+        assert!(f.scrolls);
+        let pinned_h: f32 = menu.iter().filter(|r| r.pinned).map(|r| r.height()).sum();
+        // What the panel draws never exceeds its room, with every action inside it.
+        assert!(2. + 8. + f.scroll_max + pinned_h <= max_height(600., 42.) + 0.001);
+        assert_eq!(f.scrolling_rows, 16);
     }
 }

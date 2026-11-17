@@ -11,14 +11,23 @@
 //!   needed. It closes on an outside click (`on_mouse_down_out`), on Esc, and when the keyboard
 //!   leaves it (a click on a page takes it: `on_focus_out`). When it closes by the person's own
 //!   answer (Esc, Cancel, a command) the page gets the keyboard back (`BrowserEvent::FocusPage`,
-//!   the same path the window takes for a find bar or a dialog); an outside click leaves the
-//!   keyboard where the click put it.
+//!   the same path the window takes for a find bar or a dialog); after an outside click it gets
+//!   it back too, unless that click gave the keyboard to something else (the address field).
+//! - **The keyboard** (P5 review H1): GPUI focus is the popover's own, but a GPUI entry in front
+//!   of a page also needs AppKit's first responder moved, and the foot cannot do that (the window
+//!   owns the native view). So a popover that opens says so (`BrowserEvent::FootOpened`) and the
+//!   window does what it does for its other text entries: `HostView::focus_gpui` in the main
+//!   window, `Overlay::make_key` in the peek's panel (which also holds the peek out while the
+//!   popover is open: `FootClosed` lets it go).
 //!
 //! `FootModel` and its layout maths are the pure part (no GPUI): what shows for a state (nothing
 //! with the `spaces` flag off or with the tabs across the top), and how many icons fit the
 //! sidebar's width (the rest go to "…"). The `Foot` view is made by `entity` once per window that
 //! draws the sidebar (the main window, and the peek's panel, each its own: GPUI keeps it as the
-//! window's element state) and handed to `sidebar::Parts`.
+//! window's element state) and handed to `sidebar::Parts`. A window asks for it on every frame
+//! the flag is on and the tabs are on the left, whether or not the sidebar is drawn (folded, it
+//! is kept with no width); it is dropped, and a popover open in it with it, only when the flag
+//! goes off or the tabs move to the top.
 
 use emblem_blueprint::TabsPosition;
 use emblem_domain::BrowserState;
@@ -26,17 +35,19 @@ use emblem_primitives::SpaceId;
 use emblem_sys_mac::trampoline;
 use gpui::{
     AnyElement, App, Context, ElementId, Entity, FocusHandle, FontWeight, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, Stateful, Subscription, WeakEntity, Window, div,
-    prelude::*, px,
+    MouseButton, MouseDownEvent, MouseMoveEvent, ScrollHandle, Stateful, Subscription, WeakEntity,
+    Window, div, prelude::*, px,
 };
 
 use crate::app::{Browser, BrowserEvent};
+use crate::menu::CardKind;
 use crate::ui::guarded;
 use crate::ui::popover::{
     self, Content, GAP_ABOVE, Key, MENU_W, Outcome, Popover, left_for, width_for,
 };
 use crate::ui::space_forms::{
-    self, Action, Card, CardEvent, CardView, Command, overflow_menu, profile_menu, space_menu,
+    self, Action, Card, CardEvent, CardView, Command, Subject, overflow_menu, profile_menu,
+    space_menu,
 };
 use crate::ui::tab_row::run;
 use crate::ui::theme::Theme;
@@ -231,6 +242,9 @@ pub struct Foot {
     browser: Entity<Browser>,
     /// The main window's view, which a tab press reports to (`tab_row::run`).
     root: WeakEntity<WindowView>,
+    /// Whether this foot is the peek's panel's (a window of its own, a child of the main one) and
+    /// not the main window's: it takes the keyboard by making the panel the key window.
+    panel: bool,
     /// The sidebar's width as the window drew it, for what fits and for the popover's clamp.
     width: f32,
     pop: Popover<Action, Card>,
@@ -240,31 +254,40 @@ pub struct Foot {
     /// The open card's view and its subscription.
     card: Option<Entity<CardView>>,
     _card: Option<Subscription>,
+    /// What the open card was about when it opened (`space_forms::subject`): its answer runs only
+    /// if it is still about that.
+    about: Option<Subject>,
+    /// The open menu's scroll state (a menu taller than the room scrolls).
+    menu_scroll: ScrollHandle,
     /// What the popover's keys go to (a menu's rows have no focus of their own).
     focus: FocusHandle,
     /// The press that has just closed the popover, so that the button it landed on does not open it
     /// again at once (a second press on `+` closes its card).
     closed_by_press: Option<Anchor>,
     _focus_out: Subscription,
+    /// The peek's panel only: losing the key window lets go of the peek (`FootClosed`).
+    _active: Option<Subscription>,
 }
 
 /// The foot's view for this window, or `None` when there is no foot (the flag is off, the tabs are
 /// across the top): the window's own state for it is dropped then, and a popover that was open goes
-/// with it. `width` is the sidebar's width in this window. Call it before reading the browser's
-/// state for the frame (it needs the app mutably).
+/// with it. `width` is the sidebar's width in this window; `panel` says whether the window is the
+/// peek's panel. Call it before reading the browser's state for the frame (it needs the app
+/// mutably).
 pub fn entity(
     window: &mut Window,
     cx: &mut App,
     browser: &Entity<Browser>,
     root: WeakEntity<WindowView>,
     width: f32,
+    panel: bool,
 ) -> Option<Entity<Foot>> {
     if !FootModel::of(browser.read(cx).state()).visible {
         return None;
     }
     let browser = browser.clone();
     let foot = window.use_keyed_state("sidebar-foot", cx, move |window, cx| {
-        Foot::new(browser, root, window, cx)
+        Foot::new(browser, root, panel, window, cx)
     });
     foot.update(cx, |foot, _| foot.width = usable(width));
     Some(foot)
@@ -279,6 +302,7 @@ impl Foot {
     fn new(
         browser: Entity<Browser>,
         root: WeakEntity<WindowView>,
+        panel: bool,
         window: &mut Window,
         cx: &mut Context<Foot>,
     ) -> Foot {
@@ -287,17 +311,28 @@ impl Foot {
         let out = cx.on_focus_out(&focus, window, |this, _, _, cx| {
             trampoline::guard(|| this.dismiss(cx));
         });
+        // In the peek's panel the popover is out only while the panel is the key window: a press
+        // on the page makes the main window key, and the sidebar is no longer held out.
+        let active = panel.then(|| {
+            cx.observe_window_activation(window, |this, window, cx| {
+                trampoline::guard(|| this.window_activation(window.is_window_active(), cx));
+            })
+        });
         Foot {
             browser,
             root,
+            panel,
             width: 0.,
             pop: Popover::default(),
             anchor: None,
             card: None,
             _card: None,
+            about: None,
+            menu_scroll: ScrollHandle::new(),
             focus,
             closed_by_press: None,
             _focus_out: out,
+            _active: active,
         }
     }
 
@@ -317,31 +352,65 @@ impl Foot {
 
     // ---- opening and closing ------------------------------------------------------------------
 
-    /// The popover is closed and its card forgotten; the keyboard is left where it is.
+    /// The popover is closed and its card forgotten; the keyboard is left where it is. The window
+    /// is told (the peek is no longer held out).
     fn dismiss(&mut self, cx: &mut Context<Foot>) {
         let was = self.pop.close();
         self.anchor = None;
         self.card = None;
         self._card = None;
+        self.about = None;
         if was {
             cx.notify();
+            self.tell(BrowserEvent::FootClosed { panel: self.panel }, cx);
         }
     }
 
     /// The popover is closed by the person's own answer: the page gets the keyboard back.
     fn finish(&mut self, cx: &mut Context<Foot>) {
         self.dismiss(cx);
-        self.browser
-            .update(cx, |_, cx| cx.emit(BrowserEvent::FocusPage));
+        self.give_page_the_keyboard(cx);
     }
 
-    /// Takes the keyboard for the popover, in whichever window it is open in (the peek's panel is
-    /// a window of its own that is not the key one until it is asked).
-    fn take_keyboard(&self, window: &mut Window, cx: &mut Context<Foot>) {
-        if !window.is_window_active() {
+    fn give_page_the_keyboard(&self, cx: &mut Context<Foot>) {
+        self.tell(BrowserEvent::FocusPage, cx);
+    }
+
+    /// Says `event` to the window (it is heard at the end of the current update).
+    fn tell(&self, event: BrowserEvent, cx: &mut Context<Foot>) {
+        self.browser.update(cx, |_, cx| cx.emit(event));
+    }
+
+    /// The peek's panel became the key window or stopped being it while a popover is open.
+    fn window_activation(&mut self, active: bool, cx: &mut Context<Foot>) {
+        if self.pop.is_open() {
+            let panel = self.panel;
+            self.tell(
+                if active {
+                    BrowserEvent::FootOpened { panel }
+                } else {
+                    BrowserEvent::FootClosed { panel }
+                },
+                cx,
+            );
+        }
+    }
+
+    /// AppKit's side of taking the keyboard: the window brings the main window forward if it is
+    /// not, and the window moves the first responder (`HostView::focus_gpui` in the main window,
+    /// `Overlay::make_key` for the peek's panel, which also holds the peek out), as it does for
+    /// its other text entries. GPUI focus is the caller's.
+    fn announce_keyboard(&self, window: &mut Window, cx: &mut Context<Foot>) {
+        if !self.panel && !window.is_window_active() {
             window.activate_window();
         }
+        self.tell(BrowserEvent::FootOpened { panel: self.panel }, cx);
+    }
+
+    /// Takes the keyboard for the popover's own keys (a menu's rows have no focus of their own).
+    fn take_keyboard(&self, window: &mut Window, cx: &mut Context<Foot>) {
         window.focus(&self.focus, cx);
+        self.announce_keyboard(window, cx);
     }
 
     fn open_menu(
@@ -357,6 +426,8 @@ impl Foot {
         }
         self.card = None;
         self._card = None;
+        self.about = None;
+        self.menu_scroll = ScrollHandle::new();
         self.pop.open_menu(x, rows);
         self.anchor = Some((anchor, x));
         self.take_keyboard(window, cx);
@@ -371,7 +442,18 @@ impl Foot {
         window: &mut Window,
         cx: &mut Context<Foot>,
     ) {
-        let Some(spec) = space_forms::spec(card, self.browser.read(cx).state()) else {
+        let (spec, about) = {
+            let state = self.browser.read(cx).state();
+            (
+                space_forms::spec(card, state),
+                space_forms::subject(card, state),
+            )
+        };
+        let Some(spec) = spec else {
+            // What the card is about has gone (a script deleted it since the menu opened): the
+            // menu that led here is closed already, so close what is left and hand the page the
+            // keyboard, as any other end of a popover does.
+            self.finish(cx);
             return;
         };
         let width = width_for(space_forms::CARD_W, self.sidebar_w());
@@ -381,12 +463,26 @@ impl Foot {
         });
         self.card = Some(view);
         self._card = Some(sub);
+        self.about = about;
         self.pop.open_card(x, card.clone());
         self.anchor = Some((anchor, x));
-        if !window.is_window_active() {
-            window.activate_window();
-        }
+        // The card has put the keyboard in its own field already (GPUI side).
+        self.announce_keyboard(window, cx);
         cx.notify();
+    }
+
+    /// A card for the bar's menu item `kind` (New Space…, Rename “X”…, New Profile…, Rename
+    /// Profile…, Delete Profile…): the card the foot's own menus open, hung from the `+`.
+    pub fn open_kind(&mut self, kind: CardKind, window: &mut Window, cx: &mut Context<Foot>) {
+        let card = space_forms::card_for(kind, self.browser.read(cx).state());
+        let model = self.model(cx);
+        let slot = model
+            .layout(self.sidebar_w())
+            .items
+            .iter()
+            .position(|i| *i == Item::Plus)
+            .unwrap_or(0);
+        self.open_card(Anchor::Plus, center_x(slot), &card, window, cx);
     }
 
     /// Opens `card` where the popover that is open (or was, a moment ago) hangs from.
@@ -399,13 +495,28 @@ impl Foot {
     fn on_card(&mut self, e: &CardEvent, window: &mut Window, cx: &mut Context<Foot>) {
         match e {
             CardEvent::Run(command) => {
+                // The card answers for what it was opened about: a Delete card for a space that
+                // went, or whose id another space has taken since, runs nothing.
+                let current = self.card_is_current(cx);
                 // Closed first, and the page told to take the keyboard: a command that wants the
                 // address field (a new space opens a blank tab) asks for it after.
                 self.finish(cx);
-                self.run(command, window, cx);
+                if current {
+                    self.run(command, window, cx);
+                }
             }
             CardEvent::Close => self.finish(cx),
             CardEvent::Open(card) => self.open_here(card, window, cx),
+        }
+    }
+
+    /// Is the open card still about what it was opened about?
+    fn card_is_current(&self, cx: &App) -> bool {
+        match self.pop.content() {
+            Some(Content::Card(card)) => {
+                space_forms::card_is_current(card, &self.about, self.browser.read(cx).state())
+            }
+            _ => false,
         }
     }
 
@@ -422,6 +533,11 @@ impl Foot {
 
     /// A row of the menu was chosen (clicked, or Return on it).
     fn act(&mut self, action: Action, window: &mut Window, cx: &mut Context<Foot>) {
+        // A row for a space or a profile that has gone since the menu opened runs nothing.
+        if !space_forms::action_is_current(&action, self.browser.read(cx).state()) {
+            self.finish(cx);
+            return;
+        }
         match &action {
             Action::Open(card) => self.open_here(card, window, cx),
             other => {
@@ -489,7 +605,19 @@ impl Foot {
     fn pressed_outside(&mut self, window: &mut Window, cx: &mut Context<Foot>) {
         self.closed_by_press = self.anchor.map(|(anchor, _)| anchor);
         self.dismiss(cx);
-        cx.defer_in(window, |this, _, _| this.closed_by_press = None);
+        cx.defer_in(window, |this, window, cx| {
+            this.closed_by_press = None;
+            // The popover had the keyboard (AppKit's first responder is the GPUI view). Unless
+            // the press gave it to something else (the address field takes it on a click), the
+            // page gets it back: a click on a tab or on the sidebar's blank must not leave the
+            // page without keys.
+            let taken = window
+                .focused(cx)
+                .is_some_and(|handle| handle != this.focus);
+            if !taken {
+                this.give_page_the_keyboard(cx);
+            }
+        });
     }
 
     fn key_down(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Foot>) {
@@ -501,11 +629,26 @@ impl Foot {
         };
         match self.pop.key(key) {
             Outcome::Nothing => return,
-            Outcome::Moved => cx.notify(),
+            Outcome::Moved => {
+                // The row that has the focus is brought into view (a menu that scrolls).
+                if let Some(row) = self.pop.focus().and_then(|f| self.scroll_row(f)) {
+                    self.menu_scroll.scroll_to_item(row);
+                }
+                cx.notify();
+            }
             Outcome::Closed => self.finish(cx),
             Outcome::Picked(action) => self.act(action, window, cx),
         }
         cx.stop_propagation();
+    }
+
+    /// The index of row `row` among the rows that scroll (`None` for a pinned row, which is
+    /// always in view).
+    fn scroll_row(&self, row: usize) -> Option<usize> {
+        match self.pop.content()? {
+            Content::Menu { rows, .. } => popover::scroll_index(rows, row),
+            Content::Card(_) => None,
+        }
     }
 
     fn pick(&mut self, index: usize, window: &mut Window, cx: &mut Context<Foot>) {
@@ -563,30 +706,37 @@ impl Foot {
         let frame = match self.pop.content()? {
             Content::Menu { rows, .. } => {
                 let width = width_for(MENU_W, sidebar);
-                let body = popover::menu(rows, self.pop.focus(), theme, |i, row| {
-                    row.on_mouse_move(cx.listener(guarded(
-                        move |this: &mut Foot,
-                              _: &MouseMoveEvent,
-                              _: &mut Window,
-                              cx: &mut Context<Foot>| {
-                            if this.pop.hover(i) {
-                                cx.notify();
-                            }
-                        },
-                    )))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(guarded(
+                let body = popover::menu(
+                    rows,
+                    self.pop.focus(),
+                    theme,
+                    &self.menu_scroll,
+                    max_h,
+                    |i, row| {
+                        row.on_mouse_move(cx.listener(guarded(
                             move |this: &mut Foot,
-                                  _: &MouseDownEvent,
-                                  window: &mut Window,
+                                  _: &MouseMoveEvent,
+                                  _: &mut Window,
                                   cx: &mut Context<Foot>| {
-                                this.pick(i, window, cx);
-                                cx.stop_propagation();
+                                if this.pop.hover(i) {
+                                    cx.notify();
+                                }
                             },
-                        )),
-                    )
-                });
+                        )))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(guarded(
+                                move |this: &mut Foot,
+                                      _: &MouseDownEvent,
+                                      window: &mut Window,
+                                      cx: &mut Context<Foot>| {
+                                    this.pick(i, window, cx);
+                                    cx.stop_propagation();
+                                },
+                            )),
+                        )
+                    },
+                );
                 popover::panel(
                     left_for(anchor, width, sidebar),
                     width,

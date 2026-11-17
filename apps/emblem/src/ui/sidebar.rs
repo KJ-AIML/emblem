@@ -29,6 +29,7 @@ use gpui::{
 use serde_json::json;
 
 use crate::app::Browser;
+use crate::ui::foot::FOOT_H;
 use crate::ui::layout::Rect;
 use crate::ui::tab_row::{IconImages, Look, PIN_H, Place, SIDE_ROW_H, run, tab};
 use crate::ui::theme::Theme;
@@ -63,6 +64,33 @@ pub fn new_tab_block_h(foot: bool) -> f32 {
         SIDE_ROW_H
     } else {
         SIDE_ROW_H + NEW_TAB_PAD_B
+    }
+}
+
+/// What the bottom of the sidebar takes: the "New tab" block and the foot under it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Bottom {
+    pub new_tab_h: f32,
+    /// The foot's height (`foot::FOOT_H`), or nothing without one.
+    pub foot_h: f32,
+}
+
+impl Bottom {
+    /// Everything the sidebar's bottom takes from the list above it.
+    pub fn total(self) -> f32 {
+        self.new_tab_h + self.foot_h
+    }
+}
+
+/// The bottom for a sidebar that has `foot` or not. **The one place that decides it**: with the
+/// `spaces` flag off the foot is `None` and the bottom is the "New tab" row and its padding, as it
+/// was before the foot existed (R6). `sidebar` takes its heights from here; a test holds both
+/// cases (and `T` is only what is there, so a test needs no element).
+pub fn bottom<T>(foot: &Option<T>) -> Bottom {
+    let has_foot = foot.is_some();
+    Bottom {
+        new_tab_h: new_tab_block_h(has_foot),
+        foot_h: if has_foot { FOOT_H } else { 0. },
     }
 }
 
@@ -398,7 +426,7 @@ pub fn sidebar(
         .flex_none()
         .w_full()
         .px(px(8.))
-        .h(px(new_tab_block_h(foot.is_some())))
+        .h(px(bottom(&foot).new_tab_h))
         .child(new_tab);
     div()
         .id("sidebar")
@@ -425,7 +453,6 @@ pub fn sidebar(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::foot::FOOT_H;
     use emblem_domain::Tab;
     use emblem_primitives::Millis;
 
@@ -713,6 +740,58 @@ mod tests {
         // The list's item and the pin block do not depend on it.
         assert_eq!(ROW_PITCH, 32. + 2.);
         assert_eq!(PINS_MAX_H, 3. * PIN_H + 2. * 6. + 8.);
+    }
+
+    /// M4: what the sidebar's bottom takes is a function of whether there is a foot, and `sidebar`
+    /// uses it. With no foot (the flag off, the tabs on top) the bottom is what it was before P5:
+    /// the "New tab" row and 8 points, nothing more. A sidebar whose foot test were always true would
+    /// lose its 8 points and gain a 36 point foot nobody draws.
+    #[test]
+    fn a_sidebar_with_no_foot_has_the_bottom_it_had_before_the_foot() {
+        let none = bottom(&None::<()>);
+        assert_eq!(
+            none,
+            Bottom {
+                new_tab_h: SIDE_ROW_H + 8.,
+                foot_h: 0.
+            }
+        );
+        assert_eq!(
+            none.total(),
+            40.,
+            "the old block: the 32 pt row and 8 pt of padding"
+        );
+        // With a foot: the row alone, and the foot's own padding under it.
+        let with = bottom(&Some(()));
+        assert_eq!(
+            with,
+            Bottom {
+                new_tab_h: SIDE_ROW_H,
+                foot_h: FOOT_H
+            }
+        );
+        assert_eq!(with.total(), SIDE_ROW_H + FOOT_H);
+        assert_ne!(none, with, "the flag-off layout is not the flag-on one");
+        // The foot takes 28 points more than the old block did, no more.
+        assert_eq!(with.total() - none.total(), FOOT_H - 8.);
+    }
+
+    /// Source: `sidebar()` takes the bottom's heights from `bottom` and has no foot test of its own
+    /// to get wrong.
+    #[test]
+    fn the_sidebar_asks_bottom_for_the_heights_and_decides_nothing_itself() {
+        let source = include_str!("sidebar.rs");
+        let body = &source[source.find("pub fn sidebar(").unwrap()..];
+        let body = &body[..body.find("#[cfg(test)]").unwrap()];
+        assert!(body.contains("bottom(&foot).new_tab_h"), "{body}");
+        assert!(
+            !body.contains("foot.is_some()"),
+            "sidebar() decides the foot itself"
+        );
+        assert!(
+            !body.contains("new_tab_block_h("),
+            "sidebar() bypasses bottom()"
+        );
     }
 
     #[test]

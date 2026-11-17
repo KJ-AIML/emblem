@@ -90,6 +90,7 @@ use crate::script::{self, Router};
 use crate::timers;
 use crate::ui::find_bar::{self, Anchor, FindEdit, FindModel, Search};
 use crate::ui::notice::{self, Board, Down, Notice};
+use crate::ui::window::WindowView;
 use crate::wiring::{self, AppHost, ProfileOp, RecordKind, SystemClock, Web, log};
 
 /// The command ⇧⌘R runs: pending while the page is asked for its HTML (`Browser::reap_reader`).
@@ -119,6 +120,14 @@ pub enum BrowserEvent {
     FocusPage,
     /// `Effect::ResizeWindowForTest` (test worlds): resize the window to this many points.
     ResizeWindow { width: u32, height: u32 },
+    /// A popover of the sidebar's foot (a menu or a card) opened and took the keyboard, in the
+    /// main window (`panel: false`) or in the peek's panel (`true`). GPUI focus is the foot's own;
+    /// AppKit's first responder is the window's to move, as for every GPUI text entry: the GPUI
+    /// view in the main window, the panel made key in the peek. In the peek it also holds the
+    /// sidebar out while the popover is open.
+    FootOpened { panel: bool },
+    /// That popover closed, or the peek's panel lost the keyboard: the peek is no longer held out.
+    FootClosed { panel: bool },
 }
 
 /// The engine, its ports, and what keeps the app's sources alive.
@@ -1251,28 +1260,30 @@ pub fn silent_without_spaces(id: &str, spaces_on: bool) -> bool {
         && (id.starts_with("space.") || id.starts_with("profile.") || id == "tab.moveToSpace")
 }
 
-thread_local! {
-    /// The card a menu item last asked for and nobody has taken (see `open_space_card`).
-    static CARD_REQUEST: Cell<Option<CardKind>> = const { Cell::new(None) };
-}
-
-/// The seam for the cards of the sidebar foot (S4): a menu item that needs a name (New Space…,
-/// New Profile…, Rename Profile…, Delete Profile…) calls this with its kind. It is a stub: it
-/// records the request (`take_card_request`) and the integration replaces its body with the call
-/// that opens the card in the window. UI only: no command runs from here.
-pub fn open_space_card(kind: CardKind, _cx: &mut App) {
-    request_card(kind);
-}
-
-/// What the stub does: remembers `kind` (the last request wins).
-pub fn request_card(kind: CardKind) {
-    CARD_REQUEST.with(|cell| cell.set(Some(kind)));
-}
-
-/// The card asked for since the last call, once.
-#[cfg(test)]
-pub fn take_card_request() -> Option<CardKind> {
-    CARD_REQUEST.with(Cell::take)
+/// The seam for the cards of the sidebar foot: a menu item that needs a name or a confirmation (New
+/// Space…, Rename “X”…, New Profile…, Rename Profile…, Delete Profile…) calls this with its kind,
+/// and the main window opens the card in its sidebar's foot: the same card the foot's own buttons
+/// and menus open, about the current space or profile (`space_forms::card_for`). UI only: no
+/// command runs from here, the card's own button runs it. With no foot to draw it (the tabs are
+/// across the top, the sidebar is folded away) the window says where the cards are.
+///
+/// An action runs while GPUI is updating the window the key or the menu reached, and a window
+/// cannot be updated again inside its own update, so the open is done at the end of the turn.
+pub fn open_space_card(kind: CardKind, cx: &mut App) {
+    let Some(main) = cx
+        .windows()
+        .into_iter()
+        .find_map(|w| w.downcast::<WindowView>())
+    else {
+        return;
+    };
+    cx.defer(move |cx| {
+        trampoline::guard(|| {
+            let _gone = main.update(cx, |root, window, cx| {
+                root.open_space_card(kind, window, cx);
+            });
+        });
+    });
 }
 
 // The edit commands. In the field they edit the field; with a page focused nothing in GPUI
@@ -1333,10 +1344,24 @@ pub fn keymap_commands(keymap: &Keymap) -> Vec<(&'static str, RunCommand)> {
 
 /// Every key the whole app answers (no key context): the keymap's commands, the window's own keys
 /// and the Mac's standard keys, as `(accelerator, action)`. The menu bar's shortcuts come from
-/// these bindings, and the tests read the same list.
+/// these bindings, and the tests read the same list. All of them: `global_bindings_for` is what is
+/// bound for a flag.
 pub fn global_bindings(keymap: &Keymap) -> Vec<(&'static str, Box<dyn gpui::Action>)> {
+    global_bindings_for(keymap, true)
+}
+
+/// The keys the app binds while the `spaces` flag is `spaces_on`: with it off the keymap's space
+/// and profile keys (⌃1 to ⌃9) are left out, so GPUI does not take them from a page that wants them
+/// (a web terminal, an in-browser editor): exactly the keys the app had before spaces (R6).
+pub fn global_bindings_for(
+    keymap: &Keymap,
+    spaces_on: bool,
+) -> Vec<(&'static str, Box<dyn gpui::Action>)> {
     let mut all: Vec<(&'static str, Box<dyn gpui::Action>)> = Vec::new();
     for (accelerator, command) in keymap_commands(keymap) {
+        if silent_without_spaces(command.id, spaces_on) {
+            continue;
+        }
         all.push((accelerator, Box::new(command)));
     }
     all.extend(window_actions(keymap));
@@ -1352,8 +1377,37 @@ pub const FIELD_CONTEXT: &str = "EmblemField";
 /// keys, registers what they do, and builds the menu bar from them (GPUI takes each item's
 /// shortcut from its binding).
 pub fn install_keys_and_menus(browser: &Entity<Browser>, cx: &mut App) {
+    let mut shown = MenuModel::of(browser.read(cx).state());
+    bind_keys(shown.spaces_on(), cx);
+    install_command_handlers(browser, cx);
+    set_menu_bar(&shown, cx);
+    // The bar follows the state, but is rebuilt only when what it shows changes (the flag, the
+    // spaces and the profiles: `MenuModel`), never for the state's other changes and never per
+    // frame. ⌃1 to ⌃9 are bound only while the flag is on, so the keys follow the flag with the bar.
+    // The observer's body runs under the guard (R5): it calls AppKit, from GPUI's effect flush.
+    cx.observe(browser, move |browser, cx| {
+        trampoline::guard(|| {
+            let now = MenuModel::of(browser.read(cx).state());
+            let flag_changed = now.spaces_on() != shown.spaces_on();
+            if crate::menu::refresh(&mut shown, now) {
+                if flag_changed {
+                    bind_keys(shown.spaces_on(), cx);
+                }
+                set_menu_bar(&shown, cx);
+            }
+        });
+    })
+    .detach();
+}
+
+/// The keys the app answers, for the flag `spaces_on`: the keymap's commands (the space and
+/// profile ones only with the flag on, so with it off a key such as ⌃1 is not taken from a page
+/// that wants it: R6), the window's own keys, the Mac's standard keys, and the field's and the
+/// dialogs' keys. GPUI cannot unbind one key, so every binding is made again.
+fn bind_keys(spaces_on: bool, cx: &mut App) {
+    cx.clear_key_bindings();
     let mut bindings = Vec::new();
-    for (accelerator, action) in global_bindings(&Keymap::default()) {
+    for (accelerator, action) in global_bindings_for(&Keymap::default(), spaces_on) {
         push_binding(&mut bindings, accelerator, action, None, cx);
     }
     // ⇧Enter in the find bar goes to the previous match (Enter, Escape and Tab are its field's).
@@ -1419,24 +1473,47 @@ pub fn install_keys_and_menus(browser: &Entity<Browser>, cx: &mut App) {
         Err(e) => log(&format!("the menu-only key context: {e}")),
     }
     cx.bind_keys(bindings);
+}
 
+/// What a menu item or a key that runs command `id` does: nothing, and says nothing, for a space
+/// or profile command while the flag is off (`silent_without_spaces`); `run` otherwise. `None` for
+/// a silent one, so the caller lets the key go on (a page that wants it gets it).
+pub fn run_unless_silent<R>(id: &str, spaces_on: bool, run: impl FnOnce() -> R) -> Option<R> {
+    if silent_without_spaces(id, spaces_on) {
+        None
+    } else {
+        Some(run())
+    }
+}
+
+/// Registers what the app's commands, keys and menu items do.
+fn install_command_handlers(browser: &Entity<Browser>, cx: &mut App) {
     let runner = browser.clone();
     cx.on_action(move |command: &RunCommand, cx: &mut App| {
-        with_browser(&runner, cx, |b, cx| {
-            if silent_without_spaces(command.id, b.state().settings.flags.spaces) {
-                return None;
-            }
-            b.ui(command.id, command.params(), cx)
+        let ran = with_browser(&runner, cx, |b, cx| {
+            run_unless_silent(command.id, b.state().settings.flags.spaces, || {
+                b.ui(command.id, command.params(), cx)
+            })
+            .is_some()
         });
+        if !ran {
+            // A key the flag-off app does not take: it goes on to the page (the global handler
+            // would stop it otherwise: GPUI answers `performKeyEquivalent:` YES for a handled
+            // action).
+            cx.propagate();
+        }
     });
     let runner = browser.clone();
     cx.on_action(move |command: &RunCommandWith, cx: &mut App| {
-        with_browser(&runner, cx, |b, cx| {
-            if silent_without_spaces(command.id, b.state().settings.flags.spaces) {
-                return None;
-            }
-            b.ui(command.id, command.value(), cx)
+        let ran = with_browser(&runner, cx, |b, cx| {
+            run_unless_silent(command.id, b.state().settings.flags.spaces, || {
+                b.ui(command.id, command.value(), cx)
+            })
+            .is_some()
         });
+        if !ran {
+            cx.propagate();
+        }
     });
     let finder = browser.clone();
     cx.on_action(move |_: &FindOpen, cx: &mut App| {
@@ -1472,18 +1549,6 @@ pub fn install_keys_and_menus(browser: &Entity<Browser>, cx: &mut App) {
         trampoline::guard(|| emblem_sys_mac::send_edit(Edit::Redo));
     });
     crate::menu::install_handlers(browser, cx);
-    let mut shown = MenuModel::of(browser.read(cx).state());
-    set_menu_bar(&shown, cx);
-    // The bar follows the state, but is rebuilt only when what it shows changes (the flag, the
-    // spaces and the profiles: `MenuModel`), never for the state's other changes and never per
-    // frame.
-    cx.observe(browser, move |browser, cx| {
-        let now = MenuModel::of(browser.read(cx).state());
-        if crate::menu::refresh(&mut shown, now) {
-            set_menu_bar(&shown, cx);
-        }
-    })
-    .detach();
 }
 
 /// Builds the menu bar for `model` and names its Help menu to AppKit.
@@ -1529,14 +1594,13 @@ mod tests {
         let registry = Registry::build(cmds::all()).unwrap();
         let commands = keymap_commands(&Keymap::default());
         assert_eq!(commands.len(), Keymap::default().bindings().len());
-        // The space commands are P5's stream S1: a branch that has not merged it has no `space.*`
-        // command, and its ctrl-1 to ctrl-9 are checked here once it has (the engine's own tests
-        // check their params then).
-        let spaces_merged = registry.get("space.enterIndex").is_some();
+        // The space commands are merged (S1): the nine ⌃N keys are checked like every other key. A
+        // registry without `space.enterIndex` fails here instead of skipping them (S5 review M3).
+        assert!(
+            registry.get("space.enterIndex").is_some(),
+            "no space.enterIndex: the ⌃1 to ⌃9 keys would go unchecked"
+        );
         for (accelerator, command) in &commands {
-            if !spaces_merged && command.id.starts_with("space.") {
-                continue;
-            }
             let spec = registry
                 .get(command.id)
                 .unwrap_or_else(|| panic!("{accelerator}: no command `{}`", command.id));
@@ -1619,6 +1683,103 @@ mod tests {
         ] {
             assert!(!silent_without_spaces(id, false), "{id}");
         }
+    }
+
+    /// S5 review H1 (R6): with the flag off the nine ⌃N keys are not bound at all, so GPUI does not
+    /// take them from a page (GPUI answers `performKeyEquivalent:` YES for a key whose action it
+    /// handled, and the page never sees it). With it on they are bound. Everything else is bound
+    /// either way: the app's keys with the flag off are exactly the keys before P5.
+    #[test]
+    fn with_the_flag_off_ctrl_1_to_9_are_not_bound_and_with_it_on_they_are() {
+        let keymap = Keymap::default();
+        let off: Vec<&str> = global_bindings_for(&keymap, false)
+            .iter()
+            .map(|(a, _)| *a)
+            .collect();
+        let on: Vec<&str> = global_bindings_for(&keymap, true)
+            .iter()
+            .map(|(a, _)| *a)
+            .collect();
+        for n in 1..=9 {
+            let chord = format!("ctrl-{n}");
+            assert!(
+                !off.contains(&chord.as_str()),
+                "{chord} is bound with the flag off"
+            );
+            assert!(
+                on.contains(&chord.as_str()),
+                "{chord} is not bound with the flag on"
+            );
+        }
+        // The rest is the same: nothing but the nine differs, and `global_bindings` is "on".
+        let rest: Vec<&str> = on
+            .iter()
+            .copied()
+            .filter(|a| {
+                !(a.starts_with("ctrl-") && a.len() == 6 && a.as_bytes()[5].is_ascii_digit())
+            })
+            .collect();
+        assert_eq!(rest, off);
+        assert_eq!(on.len(), off.len() + 9);
+        assert_eq!(global_bindings(&keymap).len(), on.len());
+        // No key of the flag-off app runs a space or profile command.
+        for (accelerator, action) in global_bindings_for(&keymap, false) {
+            if let Some(command) = action.as_any().downcast_ref::<RunCommand>() {
+                assert!(
+                    !silent_without_spaces(command.id, false),
+                    "{accelerator} runs {}",
+                    command.id
+                );
+            }
+        }
+        // ctrl-Tab is a tab key with a ctrl in it: it stays.
+        assert!(off.contains(&"ctrl-tab"));
+    }
+
+    /// The handlers let a key the flag-off app does not take go on, and the install follows the
+    /// flag with the bar (source-level: GPUI has no window in a unit test).
+    #[test]
+    fn a_silent_key_goes_on_to_the_page_and_the_keys_follow_the_flag() {
+        let source = include_str!("app.rs");
+        let handlers = &source[source.find("fn install_command_handlers(").unwrap()..];
+        let handlers = &handlers[..handlers.find("let finder = browser.clone();").unwrap()];
+        assert_eq!(handlers.matches("cx.propagate()").count(), 2, "{handlers}");
+        assert_eq!(handlers.matches("run_unless_silent(").count(), 2);
+        let install = &source[source.find("pub fn install_keys_and_menus(").unwrap()..];
+        let install = &install[..install.find("fn bind_keys(").unwrap()];
+        // The observer's body is under the guard, binds again when the flag changed, and sets the
+        // bar.
+        assert!(install.contains("trampoline::guard(|| {"), "{install}");
+        assert!(install.contains("flag_changed"), "{install}");
+        assert!(
+            install.contains("bind_keys(shown.spaces_on(), cx)"),
+            "{install}"
+        );
+        let guard_at = install.find("trampoline::guard(|| {").unwrap();
+        let bind_at = install.rfind("bind_keys(shown.spaces_on(), cx)").unwrap();
+        let bar_at = install.rfind("set_menu_bar(&shown, cx)").unwrap();
+        assert!(
+            guard_at < bind_at && bind_at < bar_at,
+            "keys, then the bar, in the guard"
+        );
+    }
+
+    /// The decision both handlers share: a space or profile command with the flag off is not run
+    /// and says nothing; anything else runs.
+    #[test]
+    fn a_silent_command_is_not_run() {
+        let mut ran = Vec::new();
+        assert_eq!(
+            run_unless_silent("space.enterIndex", false, || ran.push("space")),
+            None
+        );
+        assert_eq!(
+            run_unless_silent("profile.switch", false, || ran.push("profile")),
+            None
+        );
+        assert!(ran.is_empty(), "nothing ran");
+        assert_eq!(run_unless_silent("space.enterIndex", true, || 7), Some(7));
+        assert_eq!(run_unless_silent("tab.selectIndex", false, || 8), Some(8));
     }
 
     #[test]
@@ -2057,10 +2218,6 @@ mod tests {
         assert_eq!(RunCommand::new("tab.new").params(), json!({}));
     }
 
-    /// The menu items that have no keyboard shortcut on purpose: the app menu's "Check for
-    /// Updates…" (macOS apps leave it unbound) and Close Other Tabs (Search has no key for it).
-    const NO_SHORTCUT_BY_CONVENTION: &[&str] = &[UPDATE_CHECK_NOW, "tab.closeOthers"];
-
     #[test]
     fn the_app_menu_checks_for_updates_with_no_shortcut() {
         let mut found = Vec::new();
@@ -2090,18 +2247,94 @@ mod tests {
         );
     }
 
+    /// Every item of `menus`, submenus' too, as the actions they run.
+    fn menu_actions(menus: &[gpui::Menu]) -> Vec<Box<dyn gpui::Action>> {
+        fn walk(items: &[MenuItem], into: &mut Vec<Box<dyn gpui::Action>>) {
+            for item in items {
+                match item {
+                    MenuItem::Action { action, .. } => into.push(action.boxed_clone()),
+                    MenuItem::Submenu(sub) => walk(&sub.items, into),
+                    MenuItem::Separator | MenuItem::SystemMenu(_) => {}
+                }
+            }
+        }
+        let mut found = Vec::new();
+        for menu in menus {
+            walk(&menu.items, &mut found);
+        }
+        found
+    }
+
+    /// The bar with the flag on and every dynamic item there is: spaces and profiles named so that
+    /// the menu has a `space.enterIndex` item, a `space.enter` one (the tenth space has no key),
+    /// `profile.switch` items and `tab.moveToSpace` items.
+    fn flag_on_bar() -> Vec<gpui::Menu> {
+        use emblem_domain::{Profile, Profiles, Space, Spaces};
+        use emblem_primitives::{ProfileId, SpaceId};
+        let mut state = emblem_domain::BrowserState::default();
+        state.settings.flags.spaces = true;
+        let spaces: Vec<Space> = (1..=10)
+            .map(|n| Space {
+                id: SpaceId::from_raw(n),
+                name: format!("Space {n}"),
+                icon: "\u{1f3e0}".to_owned(),
+                shares_sign_ins: true,
+            })
+            .collect();
+        state.spaces = Spaces::from_parts(spaces, SpaceId::from_raw(2));
+        state.profiles = Profiles::from_parts(
+            vec![
+                Profile {
+                    id: ProfileId::personal(),
+                    name: "Personal".to_owned(),
+                },
+                Profile {
+                    id: ProfileId::parse("p2").unwrap(),
+                    name: "Work".to_owned(),
+                },
+            ],
+            ProfileId::parse("p2").unwrap(),
+        );
+        crate::menu::menus_for(&MenuModel::of(&state))
+    }
+
+    /// Every command the bar can run, flag off and flag on, submenus included, with the params of
+    /// `RunCommandWith` items parsed: each is a REGISTERED command on the window's surface and its
+    /// params pass that command's own check (S5 review M3).
     #[test]
-    fn every_menu_command_is_known() {
+    fn every_menu_command_is_registered_and_its_params_pass_its_schema() {
         let registry = Registry::build(cmds::all()).unwrap();
         let keymap = keymap_commands(&Keymap::default());
-        for menu in crate::menu::menus() {
-            for item in menu.items {
-                if let MenuItem::Action { action, .. } = item
-                    && let Some(command) = action.as_any().downcast_ref::<RunCommand>()
-                {
-                    assert!(registry.get(command.id).is_some(), "{}", command.id);
-                    // Every menu command has its shortcut, so the menu shows it, except the one
-                    // that macOS apps never bind: Check for Updates… in the app menu.
+        let mut seen = std::collections::BTreeSet::new();
+        for menus in [crate::menu::menus(), flag_on_bar()] {
+            for action in menu_actions(&menus) {
+                let (id, params, is_run) =
+                    if let Some(c) = action.as_any().downcast_ref::<RunCommand>() {
+                        (c.id, c.params(), true)
+                    } else if let Some(c) = action.as_any().downcast_ref::<RunCommandWith>() {
+                        // The params text is JSON that parses (an unparsable one is `null`).
+                        assert_ne!(c.value(), Value::Null, "{}: {}", c.id, c.params);
+                        (c.id, c.value(), false)
+                    } else {
+                        continue;
+                    };
+                let spec = registry
+                    .get(id)
+                    .unwrap_or_else(|| panic!("a menu item runs `{id}`, which is not registered"));
+                assert!(
+                    spec.surfaces().contains(emblem_engine::Surface::Ui),
+                    "`{id}` is not on the window's surface"
+                );
+                assert!(
+                    spec.check_params(&params).is_ok(),
+                    "{id} {params}: {:?}",
+                    spec.check_params(&params)
+                );
+                seen.insert(id);
+                if is_run {
+                    // Every menu command has its shortcut, so the menu shows it, except the ones
+                    // that have none by convention or by design (Next and Previous Space).
+                    let command = action.as_any().downcast_ref::<RunCommand>().unwrap();
                     assert!(
                         keymap.iter().any(|(_, c)| c == command)
                             || NO_SHORTCUT_BY_CONVENTION.contains(&command.id),
@@ -2110,7 +2343,27 @@ mod tests {
                 }
             }
         }
+        // The dynamic items are all in it: the ones with params only known at run time too.
+        for id in [
+            "space.enterIndex",
+            "space.enter",
+            "space.next",
+            "space.prev",
+            "profile.switch",
+            "tab.moveToSpace",
+        ] {
+            assert!(seen.contains(id), "the bar never ran `{id}`: {seen:?}");
+        }
     }
+
+    /// The menu commands the keymap has no key for are listed: the first is the macOS convention
+    /// (no key for Check for Updates…), the others have none in Search either.
+    const NO_SHORTCUT_BY_CONVENTION: &[&str] = &[
+        UPDATE_CHECK_NOW,
+        "tab.closeOthers",
+        "space.next",
+        "space.prev",
+    ];
 
     #[test]
     fn the_view_menu_hides_and_shows_what_was_hidden_with_their_shortcuts() {
