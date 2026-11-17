@@ -1401,79 +1401,118 @@ pub fn install_keys_and_menus(browser: &Entity<Browser>, cx: &mut App) {
     .detach();
 }
 
+/// One key to bind: its accelerator, its action, and the key context it lives in (`None`: in every
+/// context).
+struct KeySpec {
+    accelerator: &'static str,
+    action: Box<dyn gpui::Action>,
+    context: Option<&'static str>,
+}
+
+/// Where the keys are bound: GPUI's keymap in the app, a plain list in a test. GPUI adds bindings
+/// and has no way to unbind one, so the only way to take a key away is `clear` and bind again;
+/// `rebind` is the one place that does it.
+trait KeyTable {
+    /// Forgets every binding.
+    fn clear(&mut self);
+    /// Binds `keys`.
+    fn bind(&mut self, keys: Vec<KeySpec>);
+}
+
+impl KeyTable for App {
+    fn clear(&mut self) {
+        self.clear_key_bindings();
+    }
+
+    fn bind(&mut self, keys: Vec<KeySpec>) {
+        let mut bindings = Vec::new();
+        for KeySpec {
+            accelerator,
+            action,
+            context,
+        } in keys
+        {
+            let predicate = match context.map(KeyBindingContextPredicate::parse) {
+                Some(Ok(predicate)) => Some(Rc::new(predicate)),
+                Some(Err(e)) => {
+                    log(&format!("the key context of `{accelerator}`: {e}"));
+                    continue;
+                }
+                None => None,
+            };
+            push_binding(&mut bindings, accelerator, action, predicate, self);
+        }
+        self.bind_keys(bindings);
+    }
+}
+
 /// The keys the app answers, for the flag `spaces_on`: the keymap's commands (the space and
 /// profile ones only with the flag on, so with it off a key such as ⌃1 is not taken from a page
 /// that wants it: R6), the window's own keys, the Mac's standard keys, and the field's and the
-/// dialogs' keys. GPUI cannot unbind one key, so every binding is made again.
-fn bind_keys(spaces_on: bool, cx: &mut App) {
-    cx.clear_key_bindings();
-    let mut bindings = Vec::new();
-    for (accelerator, action) in global_bindings_for(&Keymap::default(), spaces_on) {
-        push_binding(&mut bindings, accelerator, action, None, cx);
-    }
+/// dialogs' keys.
+fn key_specs(spaces_on: bool) -> Vec<KeySpec> {
+    let mut keys: Vec<KeySpec> = global_bindings_for(&Keymap::default(), spaces_on)
+        .into_iter()
+        .map(|(accelerator, action)| KeySpec {
+            accelerator,
+            action,
+            context: None,
+        })
+        .collect();
     // ⇧Enter in the find bar goes to the previous match (Enter, Escape and Tab are its field's).
-    match KeyBindingContextPredicate::parse(crate::ui::find_bar::FIND_CONTEXT) {
-        Ok(find) => {
-            push_binding(
-                &mut bindings,
-                "shift-enter",
-                Box::new(FindPrev),
-                Some(Rc::new(find)),
-                cx,
-            );
-        }
-        Err(e) => log(&format!("the find bar's key context: {e}")),
-    }
-    match KeyBindingContextPredicate::parse(FIELD_CONTEXT) {
-        Ok(field) => {
-            let field = Rc::new(field);
-            for (accelerator, action) in crate::ui::field::bindings() {
-                push_binding(&mut bindings, accelerator, action, Some(field.clone()), cx);
-            }
-        }
-        Err(e) => log(&format!("the field's key context: {e}")),
+    keys.push(KeySpec {
+        accelerator: "shift-enter",
+        action: Box::new(FindPrev),
+        context: Some(crate::ui::find_bar::FIND_CONTEXT),
+    });
+    for (accelerator, action) in crate::ui::field::bindings() {
+        keys.push(KeySpec {
+            accelerator,
+            action,
+            context: Some(FIELD_CONTEXT),
+        });
     }
     // A dialog's fields (a prompt, a sign-in) take the field's keys, but Up, Down and the
     // suggestions are the address field's only.
-    match KeyBindingContextPredicate::parse(crate::ui::text_input::INPUT_CONTEXT) {
-        Ok(input) => {
-            let input = Rc::new(input);
-            for (accelerator, action) in crate::ui::field::bindings() {
-                if matches!(accelerator, "up" | "down") {
-                    continue;
-                }
-                push_binding(&mut bindings, accelerator, action, Some(input.clone()), cx);
-            }
+    for (accelerator, action) in crate::ui::field::bindings() {
+        if matches!(accelerator, "up" | "down") {
+            continue;
         }
-        Err(e) => log(&format!("the dialog fields' key context: {e}")),
+        keys.push(KeySpec {
+            accelerator,
+            action,
+            context: Some(crate::ui::text_input::INPUT_CONTEXT),
+        });
     }
     // ⇧⌘V in a text input of ours is a plain paste, not Paste and Go.
     for context in PLAIN_PASTE_CONTEXTS {
-        match KeyBindingContextPredicate::parse(context) {
-            Ok(predicate) => push_binding(
-                &mut bindings,
-                "cmd-shift-v",
-                Box::new(EditPaste),
-                Some(Rc::new(predicate)),
-                cx,
-            ),
-            Err(e) => log(&format!("the key context {context}: {e}")),
-        }
+        keys.push(KeySpec {
+            accelerator: "cmd-shift-v",
+            action: Box::new(EditPaste),
+            context: Some(context),
+        });
     }
     // The menu item "Paste and Go" has an action of its own (it does not ask the page), and shows
     // ⇧⌘V through a binding in a context no window ever has, so the chord itself stays the guarded
     // `PasteAndGo` (`MENU_ONLY_CONTEXT`).
-    match KeyBindingContextPredicate::parse(MENU_ONLY_CONTEXT) {
-        Ok(never) => push_binding(
-            &mut bindings,
-            "cmd-shift-v",
-            Box::new(PasteAndGoMenu),
-            Some(Rc::new(never)),
-            cx,
-        ),
-        Err(e) => log(&format!("the menu-only key context: {e}")),
-    }
-    cx.bind_keys(bindings);
+    keys.push(KeySpec {
+        accelerator: "cmd-shift-v",
+        action: Box::new(PasteAndGoMenu),
+        context: Some(MENU_ONLY_CONTEXT),
+    });
+    keys
+}
+
+/// Binds the keys for the flag `spaces_on` from nothing: every earlier binding is cleared first (the
+/// flag going on and then off must leave ⌃1 to ⌃9 unbound, or a page loses them: R6).
+fn rebind(table: &mut impl KeyTable, spaces_on: bool) {
+    table.clear();
+    table.bind(key_specs(spaces_on));
+}
+
+/// `rebind` on GPUI's keymap.
+fn bind_keys(spaces_on: bool, cx: &mut App) {
+    rebind(cx, spaces_on);
 }
 
 /// What a menu item or a key that runs command `id` does: nothing, and says nothing, for a space
@@ -1747,7 +1786,7 @@ mod tests {
         assert_eq!(handlers.matches("cx.propagate()").count(), 2, "{handlers}");
         assert_eq!(handlers.matches("run_unless_silent(").count(), 2);
         let install = &source[source.find("pub fn install_keys_and_menus(").unwrap()..];
-        let install = &install[..install.find("fn bind_keys(").unwrap()];
+        let install = &install[..install.find("/// One key to bind").unwrap()];
         // The observer's body is under the guard, binds again when the flag changed, and sets the
         // bar.
         assert!(install.contains("trampoline::guard(|| {"), "{install}");
@@ -1763,6 +1802,83 @@ mod tests {
             guard_at < bind_at && bind_at < bar_at,
             "keys, then the bar, in the guard"
         );
+    }
+
+    /// A key table that remembers what was bound: what a test sees of GPUI's keymap.
+    #[derive(Default)]
+    struct Bound(Vec<(String, Option<&'static str>)>);
+
+    impl KeyTable for Bound {
+        fn clear(&mut self) {
+            self.0.clear();
+        }
+
+        fn bind(&mut self, keys: Vec<KeySpec>) {
+            self.0.extend(
+                keys.into_iter()
+                    .map(|k| (k.accelerator.to_owned(), k.context)),
+            );
+        }
+    }
+
+    /// How many of ⌃1 to ⌃9 are bound everywhere in `table`.
+    fn ctrl_digits(table: &Bound) -> usize {
+        table
+            .0
+            .iter()
+            .filter(|(accelerator, context)| {
+                context.is_none()
+                    && accelerator.len() == 6
+                    && accelerator.starts_with("ctrl-")
+                    && accelerator.as_bytes()[5].is_ascii_digit()
+            })
+            .count()
+    }
+
+    /// P5 review L8 (R6): turning the flag on and then off leaves ⌃1 to ⌃9 unbound. GPUI only adds
+    /// bindings, so what takes them away is the clear in `rebind`; without it the nine chords
+    /// would stay bound and a page that wants them would lose them after a flag flip.
+    #[test]
+    fn the_flag_going_on_and_then_off_leaves_ctrl_1_to_9_unbound() {
+        let mut table = Bound::default();
+        rebind(&mut table, false);
+        assert_eq!(ctrl_digits(&table), 0, "flag off at launch");
+        rebind(&mut table, true);
+        assert_eq!(ctrl_digits(&table), 9, "flag on");
+        rebind(&mut table, false);
+        assert_eq!(ctrl_digits(&table), 0, "flag off again: nothing stale");
+        // The whole table is what a fresh flag-off one is, not only the nine.
+        let mut fresh = Bound::default();
+        rebind(&mut fresh, false);
+        assert_eq!(table.0, fresh.0);
+        // Binding for the same flag twice does not bind a key twice.
+        rebind(&mut table, true);
+        rebind(&mut table, true);
+        assert_eq!(ctrl_digits(&table), 9);
+        let mut once = Bound::default();
+        rebind(&mut once, true);
+        assert_eq!(table.0, once.0);
+    }
+
+    /// Source: the table GPUI really has is cleared by `clear_key_bindings` (the line the test above
+    /// cannot see, as it runs on a list), `bind_keys` goes through `rebind`, and `rebind` clears
+    /// first.
+    #[test]
+    fn the_apps_key_table_clears_gpuis_keymap_and_rebind_clears_first() {
+        let source = include_str!("app.rs");
+        let table = &source[source.find("impl KeyTable for App {").unwrap()..];
+        let clear = &table[..table.find("    fn bind(").unwrap()];
+        assert!(clear.contains("self.clear_key_bindings();"), "{clear}");
+        let rebind = &source[source.find("fn rebind(").unwrap()..];
+        let rebind = &rebind[..rebind.find("\n}\n").unwrap()];
+        let clear_at = rebind.find("table.clear()").unwrap();
+        let bind_at = rebind.find("table.bind(").unwrap();
+        assert!(clear_at < bind_at, "{rebind}");
+        let bind_keys = &source[source.find("fn bind_keys(").unwrap()..];
+        let bind_keys = &bind_keys[..bind_keys.find("\n}\n").unwrap()];
+        assert!(bind_keys.contains("rebind(cx, spaces_on)"), "{bind_keys}");
+        // The flag-dependent keys come only through `key_specs`.
+        assert!(rebind.contains("key_specs(spaces_on)"), "{rebind}");
     }
 
     /// The decision both handlers share: a space or profile command with the flag off is not run

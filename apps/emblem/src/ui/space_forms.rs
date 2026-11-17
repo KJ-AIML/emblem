@@ -56,10 +56,48 @@ pub const DELETE_PROFILE: &str = "Its spaces go with their tabs and pins, and it
 /// What a new profile is.
 pub const NEW_PROFILE_DETAIL: &str =
     "A separate set of spaces with its own sign-ins, history and bookmarks.";
+/// What else making a profile does (P5 review L5): the engine enters it, and leaving the profile
+/// stops the downloads it had running.
+pub const NEW_PROFILE_SWITCHES: &str =
+    "Emblem switches to the new profile and stops running downloads.";
 /// The footer link of the New Space card while there is one profile (the badge is hidden then).
 pub const NEW_PROFILE_LINK: &str = "New profile\u{2026}";
+/// What a profile's delete card says happens to the person's place: the engine enters Personal (or
+/// the first profile) and stops the downloads the deleted profile had running (P5 review L5).
+pub fn delete_profile_switches(to: &str) -> String {
+    format!("Emblem switches to {to} and stops running downloads.")
+}
+/// The most spaces a profile may have, as the engine counts them (`MAX_SPACES` in
+/// `emblem-engine`'s `cmds/spaces.rs`, private to that crate: `the_limits_are_told_with_their_numbers`
+/// in `notice.rs` makes the real engine refuse the 33rd, so the two cannot drift apart).
+pub const SPACE_CAP: usize = 32;
+/// The most profiles there may be (the engine's own constant).
+pub const PROFILE_CAP: usize = emblem_engine::cmds::MAX_PROFILES;
+
+/// What a refused 33rd space says (P5 review M2): the number, and what to do.
+pub fn spaces_full() -> String {
+    format!("You have {SPACE_CAP} spaces. Delete one to make another.")
+}
+
+/// What a refused 17th profile says.
+pub fn profiles_full() -> String {
+    format!("You have {PROFILE_CAP} profiles. Delete one to make another.")
+}
+
+/// Is there no room for another space? Then no card for one is offered.
+pub fn at_space_cap(state: &BrowserState) -> bool {
+    state.spaces.list().len() >= SPACE_CAP
+}
+
+/// Is there no room for another profile?
+pub fn at_profile_cap(state: &BrowserState) -> bool {
+    state.profiles.list().len() >= PROFILE_CAP
+}
+
 /// The most characters a name may have (`emblem_domain::spaces::MAX_NAME_CHARS`), as the card says it.
 const TOO_LONG: &str = "Up to 40 characters.";
+/// What a name with nothing in it, or nothing visible, is told (P5 review L4).
+const EMPTY: &str = "Give it a name.";
 /// What a name with a control character (a tab, a bell) is told.
 const BAD_CHAR: &str = "No tabs or other control characters.";
 
@@ -137,6 +175,132 @@ pub fn return_answer(card: &Card, has_field: bool) -> Option<Button> {
     }
 }
 
+// ---- the keyboard on a card (P5 review M3) -------------------------------------------------------
+
+/// What a card's keyboard can rest on. Tab and Shift-Tab walk them in the order of `controls`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Control {
+    /// The name field (the text input has the keyboard itself).
+    Name,
+    /// New Space's icon button: opens the grid.
+    Icon,
+    /// New Space's Signed in / Signed out switch.
+    Switch,
+    Cancel,
+    /// Create, Rename or Delete.
+    Confirm,
+}
+
+/// The controls of `card` in Tab order: the name field, the icon button, the sign-in switch,
+/// Cancel, and the confirm button (Create, Rename, Delete). A question (a delete) has the last two
+/// only; the icon grid has none (a click answers, Esc leaves). `confirm_enabled` is false while the
+/// name would be refused: a button that cannot be pressed is not stopped on.
+pub fn controls(card: &Card, confirm_enabled: bool) -> Vec<Control> {
+    let mut order = match card {
+        Card::NewSpace => vec![Control::Name, Control::Icon, Control::Switch],
+        Card::RenameSpace(_) | Card::NewProfile | Card::RenameProfile(_) => vec![Control::Name],
+        Card::DeleteSpace(_) | Card::DeleteProfile(_) => Vec::new(),
+        Card::Icons(_) => return Vec::new(),
+    };
+    order.push(Control::Cancel);
+    if confirm_enabled {
+        order.push(Control::Confirm);
+    }
+    order
+}
+
+/// Where the keyboard is when the card opens: in the name field when it has one; on no control
+/// for a question, so that Return is the default button (Cancel for a delete) until a Tab moves it.
+pub fn first_focus(card: &Card) -> Option<Control> {
+    controls(card, true)
+        .first()
+        .copied()
+        .filter(|c| *c == Control::Name)
+}
+
+/// The control after (or, `back`, before) `from` in `order`, wrapping round. With none focused,
+/// forwards goes to the first and backwards to the last. `None` when there is nothing to stop on.
+pub fn tab_to(order: &[Control], from: Option<Control>, back: bool) -> Option<Control> {
+    let n = order.len();
+    if n == 0 {
+        return None;
+    }
+    let at = from.and_then(|c| order.iter().position(|o| *o == c));
+    let to = match (at, back) {
+        (None, false) => 0,
+        (None, true) => n - 1,
+        (Some(i), false) => (i + 1) % n,
+        (Some(i), true) => (i + n - 1) % n,
+    };
+    order.get(to).copied()
+}
+
+/// What a key does on a card, for the control that has the keyboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Act {
+    /// Not the card's: the key goes on (a space typed in the name field, a letter).
+    Pass,
+    /// Esc: closes the card (or leaves the icon grid).
+    Escape,
+    /// Tab (`back`: Shift-Tab): the next control.
+    Tab { back: bool },
+    /// A button of the card is pressed.
+    Press(Button),
+    /// The icon button: show the grid.
+    OpenIcons,
+    /// The switch: the other choice.
+    Toggle,
+    /// The switch: this choice (Left is Signed in, Right is Signed out).
+    Choose { shared: bool },
+}
+
+/// What `key` (GPUI's name for it, `shift` held) does on `card` when the keyboard is on `at`.
+/// Return and Space press the focused control; **Return with no control focused presses the
+/// card's default button, which is Cancel for a delete** (`return_answer`), and Space then does
+/// nothing. In the name field both are the field's own (Return submits, Space types), so the card
+/// never takes them there. A disabled Create is not pressed.
+pub fn key_act(
+    card: &Card,
+    at: Option<Control>,
+    key: &str,
+    shift: bool,
+    confirm_enabled: bool,
+) -> Act {
+    let press = |c: Control| match c {
+        Control::Name => Act::Pass,
+        Control::Icon => Act::OpenIcons,
+        Control::Switch => Act::Toggle,
+        Control::Cancel => Act::Press(Button::Cancel),
+        Control::Confirm if confirm_enabled => Act::Press(Button::Confirm),
+        Control::Confirm => Act::Pass,
+    };
+    match key {
+        "escape" => Act::Escape,
+        "tab" => Act::Tab { back: shift },
+        "enter" => match at {
+            Some(c) => press(c),
+            None => match return_answer(card, has_field(card)) {
+                Some(Button::Confirm) if !confirm_enabled => Act::Pass,
+                Some(button) => Act::Press(button),
+                None => Act::Pass,
+            },
+        },
+        "space" => at.map_or(Act::Pass, press),
+        "left" | "right" if at == Some(Control::Switch) => Act::Choose {
+            shared: key == "left",
+        },
+        _ => Act::Pass,
+    }
+}
+
+/// Does `card` have a name field?
+pub const fn has_field(card: &Card) -> bool {
+    matches!(
+        card,
+        Card::NewSpace | Card::RenameSpace(_) | Card::NewProfile | Card::RenameProfile(_)
+    )
+}
+
 /// Does a press of `button` at `now` count, on a card that appeared at `shown_at`? A destructive
 /// confirm ignores clicks for `CLICK_GUARD` (a click that lands as the card appears is not an
 /// answer); every other button always counts.
@@ -206,27 +370,41 @@ pub enum FormError {
 }
 
 impl FormError {
-    /// What the card says about it, when it says anything. Each sentence is true of its own
-    /// error only (a name with a tab in it is not "too long").
-    pub fn note(self) -> Option<&'static str> {
+    /// What the card says about it. Each sentence is true of its own error only (a name with a tab
+    /// in it is not "too long").
+    pub fn note(self) -> &'static str {
         match self {
-            FormError::Empty => None,
-            FormError::TooLong => Some(TOO_LONG),
-            FormError::BadChar => Some(BAD_CHAR),
+            FormError::Empty => EMPTY,
+            FormError::TooLong => TOO_LONG,
+            FormError::BadChar => BAD_CHAR,
         }
     }
 
     /// Why `clean_name` refuses `name`: too long is said first (it is the one the person can
-    /// act on at a glance), then a control character.
+    /// act on at a glance), then a control character; what is left (nothing, white space, or
+    /// nothing visible) is "no name". The rule of what a name is stays `clean_name`'s: this only
+    /// tells the person which of its refusals it was.
     pub fn why(name: &str) -> FormError {
         let trimmed = name.trim();
-        if trimmed.is_empty() {
-            FormError::Empty
-        } else if trimmed.chars().count() > MAX_NAME_CHARS {
+        if trimmed.chars().count() > MAX_NAME_CHARS {
             FormError::TooLong
-        } else {
+        } else if trimmed.chars().any(char::is_control) {
             FormError::BadChar
+        } else {
+            FormError::Empty
         }
+    }
+}
+
+/// What a card says about the name typed so far, when it says anything: `error` is what
+/// `command_for` refused it for (none when it would run), `typed` whether the field has any text,
+/// `tried` whether the person already pressed Create on it. An empty field says nothing until
+/// then (the placeholder does); text that is only white space (or nothing visible) says "Give it a
+/// name." at once, and so does an attempt on nothing (P5 review L4).
+pub fn hint(error: Option<FormError>, typed: bool, tried: bool) -> Option<&'static str> {
+    match error? {
+        FormError::Empty => (typed || tried).then_some(EMPTY),
+        other => Some(other.note()),
     }
 }
 
@@ -238,13 +416,7 @@ pub fn command_for(
     icon: &str,
     shared: bool,
 ) -> Result<Command, FormError> {
-    let named = || {
-        if name.trim().is_empty() {
-            Err(FormError::Empty)
-        } else {
-            clean_name(name).ok_or_else(|| FormError::why(name))
-        }
-    };
+    let named = || clean_name(name).ok_or_else(|| FormError::why(name));
     Ok(match card {
         Card::NewSpace => Command::new(
             "space.new",
@@ -346,7 +518,10 @@ pub fn profile_menu(state: &BrowserState) -> Vec<Row<Action>> {
     // The actions are pinned under the list: a long list scrolls above them and they stay in
     // reach (up to 16 profiles in a window as low as 360 points).
     rows.push(Row::rule().pinned());
-    rows.push(Row::item("New Profile\u{2026}", Action::Open(Card::NewProfile)).pinned());
+    // At the limit a card for one more cannot succeed: not offered (P5 review M2).
+    if !at_profile_cap(state) {
+        rows.push(Row::item("New Profile\u{2026}", Action::Open(Card::NewProfile)).pinned());
+    }
     rows.push(
         Row::item(
             "Rename Profile\u{2026}",
@@ -394,6 +569,8 @@ pub struct CardSpec {
     pub title: String,
     /// The line under the title: a subtitle, or what a delete does.
     pub detail: Option<String>,
+    /// What else happens, said last and dimmer: a profile card's switch of profile (P5 review L5).
+    pub after: Option<String>,
     pub field: Option<FieldSpec>,
     /// The icon the card starts on: the new space's (the first not in use), or the space's own.
     pub icon: Option<String>,
@@ -413,6 +590,7 @@ pub fn spec(card: &Card, state: &BrowserState) -> Option<CardSpec> {
         card: card.clone(),
         title,
         detail: None,
+        after: None,
         field: None,
         icon: None,
         shared: None,
@@ -471,6 +649,7 @@ pub fn spec(card: &Card, state: &BrowserState) -> Option<CardSpec> {
         }
         Card::NewProfile => CardSpec {
             detail: Some(NEW_PROFILE_DETAIL.to_owned()),
+            after: Some(NEW_PROFILE_SWITCHES.to_owned()),
             field: Some(FieldSpec {
                 placeholder: "Work",
                 initial: String::new(),
@@ -494,8 +673,15 @@ pub fn spec(card: &Card, state: &BrowserState) -> Option<CardSpec> {
                 return None;
             }
             let profile = state.profiles.get(id)?;
+            // The engine enters Personal when the current profile is deleted (the card is only
+            // ever opened for the current one); Personal's own name, as it may have been renamed.
+            let home = state
+                .profiles
+                .get(&ProfileId::personal())
+                .map_or("Personal", |p| p.name.as_str());
             CardSpec {
                 detail: Some(DELETE_PROFILE.to_owned()),
+                after: Some(delete_profile_switches(home)),
                 confirm: Some("Delete"),
                 ..base(quoted(&profile.name))
             }
@@ -541,6 +727,20 @@ pub fn action_is_current(action: &Action, state: &BrowserState) -> bool {
         Action::Enter(space) | Action::Move { space, .. } => state.spaces.get(*space).is_some(),
         Action::SwitchProfile(profile) => state.profiles.get(profile).is_some(),
         Action::Open(card) => spec(card, state).is_some(),
+    }
+}
+
+/// What the bar's item `kind` says instead of opening a card, when the card could not succeed: the
+/// 33rd space, the 17th profile (the foot hides its own `+` and `New Profile…` row there).
+pub fn cap_notice(kind: CardKind, state: &BrowserState) -> Option<String> {
+    match kind {
+        CardKind::NewSpace if at_space_cap(state) => Some(spaces_full()),
+        CardKind::NewProfile if at_profile_cap(state) => Some(profiles_full()),
+        CardKind::NewSpace
+        | CardKind::NewProfile
+        | CardKind::RenameSpace
+        | CardKind::RenameProfile
+        | CardKind::DeleteProfile => None,
     }
 }
 
@@ -615,13 +815,19 @@ pub struct CardView {
     shared: bool,
     /// The icon grid is showing in place of the form (New Space's icon button).
     choosing: bool,
-    /// What the card says about a name it would not take.
-    note: Option<&'static str>,
+    /// Create was pressed on a name it would not take (an empty field says "Give it a name." only
+    /// from then on, `hint`).
+    tried: bool,
+    /// The control that has the keyboard (`controls` is the Tab order); `None` on a question until
+    /// a Tab moves it, so that Return is the default button.
+    at: Option<Control>,
     focus: FocusHandle,
     shown_at: Instant,
     /// The button a press began on, until its release (`release_counts`).
     pressed: Option<Button>,
     _input: Option<Subscription>,
+    /// The field changing redraws the card: Create is disabled while the name is refused.
+    _typing: Option<Subscription>,
 }
 
 impl EventEmitter<CardEvent> for CardView {}
@@ -629,7 +835,7 @@ impl EventEmitter<CardEvent> for CardView {}
 impl CardView {
     /// The card for `spec`, `width` points wide (the sidebar may be narrower than `CARD_W`), with
     /// the keyboard: in its name field, or on the card itself when it has no field (a question
-    /// answers to Return and Esc).
+    /// answers to Return and Esc, and to Tab).
     pub fn new(
         spec: CardSpec,
         width: f32,
@@ -637,7 +843,7 @@ impl CardView {
         cx: &mut Context<CardView>,
     ) -> CardView {
         let inner = (width - 2. * pad_for(width) - 2.).max(80.);
-        let (input, sub) = match &spec.field {
+        let (input, sub, typing) = match &spec.field {
             Some(field) => {
                 let (text, placeholder) = (field.initial.clone(), field.placeholder);
                 let input =
@@ -645,59 +851,131 @@ impl CardView {
                 let sub = cx.subscribe_in(&input, window, |this, _, e: &InputEvent, window, cx| {
                     trampoline::guard(|| this.on_input(*e, window, cx));
                 });
-                (Some(input), Some(sub))
+                let typing = cx.observe(&input, |_, _, cx| {
+                    trampoline::guard(|| cx.notify());
+                });
+                (Some(input), Some(sub), Some(typing))
             }
-            None => (None, None),
+            None => (None, None, None),
         };
-        let card = CardView {
+        let mut card = CardView {
             icon: spec.icon.clone().unwrap_or_default(),
             shared: spec.shared.unwrap_or(true),
             choosing: matches!(spec.card, Card::Icons(_)),
+            at: first_focus(&spec.card),
             spec,
             width,
             input,
-            note: None,
+            tried: false,
             focus: cx.focus_handle(),
             shown_at: Instant::now(),
             pressed: None,
             _input: sub,
+            _typing: typing,
         };
         card.take_keyboard(window, cx);
         card
     }
 
-    /// The keyboard goes to the name field, or to the card when it has none.
-    fn take_keyboard(&self, window: &mut Window, cx: &mut Context<CardView>) {
+    /// The keyboard goes to the name field, or to the card when it has none (or when the icon grid
+    /// is showing).
+    fn take_keyboard(&mut self, window: &mut Window, cx: &mut Context<CardView>) {
         match &self.input {
             Some(input) if !self.choosing => {
                 let focus = input.read(cx).focus_handle().clone();
                 window.focus(&focus, cx);
+                self.at = Some(Control::Name);
             }
             _ => window.focus(&self.focus, cx),
         }
+    }
+
+    /// Is `handle` this card's own: the card itself or its name field? (The foot asks, to tell a
+    /// keyboard that is still the card's from one that something else has taken.)
+    pub fn owns(&self, handle: &FocusHandle, cx: &gpui::App) -> bool {
+        *handle == self.focus
+            || self
+                .input
+                .as_ref()
+                .is_some_and(|input| input.read(cx).focus_handle() == handle)
+    }
+
+    /// The engine refused what the card asked (the notice bar says why): the card stays as it is,
+    /// with what was typed, and the keyboard is where the person had it.
+    pub fn refused(&mut self, window: &mut Window, cx: &mut Context<CardView>) {
+        self.take_keyboard(window, cx);
+        cx.notify();
+    }
+
+    /// What is typed in the name field now (nothing for a card that has none).
+    fn typed(&self, cx: &gpui::App) -> String {
+        self.input
+            .as_ref()
+            .map(|i| i.read(cx).text().to_owned())
+            .unwrap_or_default()
+    }
+
+    /// What the card would run now, or why it would not.
+    fn verdict(&self, cx: &gpui::App) -> Result<Command, FormError> {
+        command_for(&self.spec.card, &self.typed(cx), &self.icon, self.shared)
+    }
+
+    /// Can the confirm button be pressed? Not while the name would be refused.
+    fn confirm_enabled(&self, cx: &gpui::App) -> bool {
+        !has_field(&self.spec.card) || self.verdict(cx).is_ok()
     }
 
     fn on_input(&mut self, e: InputEvent, window: &mut Window, cx: &mut Context<CardView>) {
         match e {
             InputEvent::Submit => self.confirm(window, cx),
             InputEvent::Cancel => cx.emit(CardEvent::Close),
-            InputEvent::Next => {}
+            InputEvent::Next => self.move_focus(false, window, cx),
         }
+    }
+
+    /// Tab (`back`: Shift-Tab): the keyboard goes to the next control (`tab_to`). A control that is
+    /// not the name field takes GPUI focus on the card itself, which reads the keys; the field takes
+    /// it back with the text input's own.
+    fn move_focus(&mut self, back: bool, window: &mut Window, cx: &mut Context<CardView>) {
+        let order = controls(&self.spec.card, self.confirm_enabled(cx));
+        let Some(to) = tab_to(&order, self.at, back) else {
+            return;
+        };
+        self.at = Some(to);
+        match (&self.input, to) {
+            (Some(input), Control::Name) => {
+                let focus = input.read(cx).focus_handle().clone();
+                window.focus(&focus, cx);
+            }
+            _ => window.focus(&self.focus, cx),
+        }
+        cx.notify();
     }
 
     /// The answer: the command, or the field takes the keyboard again (an empty name is not one).
     fn confirm(&mut self, window: &mut Window, cx: &mut Context<CardView>) {
-        let name = self
-            .input
-            .as_ref()
-            .map(|i| i.read(cx).text().to_owned())
-            .unwrap_or_default();
-        match command_for(&self.spec.card, &name, &self.icon, self.shared) {
+        match self.verdict(cx) {
             Ok(command) => cx.emit(CardEvent::Run(command)),
-            Err(e) => {
-                self.note = e.note();
+            Err(_) => {
+                self.tried = true;
                 self.take_keyboard(window, cx);
                 cx.notify();
+            }
+        }
+    }
+
+    /// A press of `button`, by the pointer or the keyboard. A destructive confirm ignores one that
+    /// lands as the card appears (`confirm_counts`), and a confirm that cannot be pressed (a name
+    /// that would be refused) does nothing.
+    fn press(&mut self, button: Button, window: &mut Window, cx: &mut Context<CardView>) {
+        match button {
+            Button::Cancel => cx.emit(CardEvent::Close),
+            Button::Confirm => {
+                if self.confirm_enabled(cx)
+                    && confirm_counts(&self.spec.card, button, self.shown_at, Instant::now())
+                {
+                    self.confirm(window, cx);
+                }
             }
         }
     }
@@ -726,42 +1004,92 @@ impl CardView {
         }
     }
 
+    /// The keys the card reads when the keyboard is on it and not in its name field (and Shift-Tab
+    /// from the field): `key_act` says what each does, this does it.
     fn key_down(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<CardView>) {
-        if e.keystroke.modifiers.modified() {
+        let mods = e.keystroke.modifiers;
+        // Shift alone goes with Tab; any other modifier makes it a shortcut that is not ours.
+        if mods.control || mods.alt || mods.platform || mods.function {
             return;
         }
-        match e.keystroke.key.as_str() {
-            "escape" => {
-                self.escape(window, cx);
-                cx.stop_propagation();
+        let key = e.keystroke.key.as_str();
+        let act = if self.choosing {
+            // The grid reads Esc only (a pick is a click).
+            if key == "escape" {
+                Act::Escape
+            } else {
+                Act::Pass
             }
-            // A question has no field to take Return: it presses its default button.
-            "enter" => {
-                if let Some(button) = return_answer(&self.spec.card, self.input.is_some()) {
-                    match button {
-                        Button::Cancel => cx.emit(CardEvent::Close),
-                        Button::Confirm => self.confirm(window, cx),
-                    }
-                    cx.stop_propagation();
-                }
+        } else {
+            key_act(
+                &self.spec.card,
+                self.at,
+                key,
+                mods.shift,
+                self.confirm_enabled(cx),
+            )
+        };
+        match act {
+            Act::Pass => return,
+            Act::Escape => self.escape(window, cx),
+            Act::Tab { back } => self.move_focus(back, window, cx),
+            Act::Press(button) => self.press(button, window, cx),
+            Act::OpenIcons => {
+                self.choosing = true;
+                window.focus(&self.focus, cx);
+                cx.notify();
             }
-            _ => {}
+            Act::Toggle => {
+                self.shared = !self.shared;
+                cx.notify();
+            }
+            Act::Choose { shared } => {
+                self.shared = shared;
+                cx.notify();
+            }
         }
+        cx.stop_propagation();
     }
 
-    /// A button of the card, acting on the mouse going up.
-    fn pill(
-        &self,
-        id: &'static str,
-        label: &'static str,
-        button: Button,
-        tone: Tone,
-        theme: Theme,
-        cx: &mut Context<CardView>,
-    ) -> gpui::AnyElement {
+    /// `child` with the keyboard's ring around it when `on`: two points of the accent a point off
+    /// the control, so it shows on a filled button too. It takes no room (negative margin), so the
+    /// card does not move when the keyboard does.
+    fn ringed(on: bool, theme: Theme, radius: f32, child: gpui::AnyElement) -> gpui::AnyElement {
+        let ring: gpui::Hsla = if on {
+            theme.accent.into()
+        } else {
+            gpui::transparent_black()
+        };
+        div()
+            .flex()
+            .flex_none()
+            .p(px(RING_GAP))
+            .m(px(-(RING_GAP + RING_W)))
+            .rounded(px(radius + RING_GAP + RING_W))
+            .border_2()
+            .border_color(ring)
+            .child(child)
+            .into_any_element()
+    }
+
+    /// A button of the card, acting on the mouse going up (or on Return and Space when the keyboard
+    /// is on it). A button that cannot be pressed is dimmed.
+    fn pill(&self, pill: Pill, theme: Theme, cx: &mut Context<CardView>) -> gpui::AnyElement {
+        let Pill {
+            id,
+            label,
+            button,
+            tone,
+            enabled,
+        } = pill;
         let (ink, edge, fill) = tone.colours(theme);
         let hover = tone.hover(theme);
-        div()
+        let focused = self.at
+            == Some(match button {
+                Button::Cancel => Control::Cancel,
+                Button::Confirm => Control::Confirm,
+            });
+        let pill = div()
             .id(id)
             .flex()
             .flex_none()
@@ -774,7 +1102,8 @@ impl CardView {
             .border_color(edge)
             .text_color(ink)
             .when_some(fill, |d, fill| d.bg(fill))
-            .hover(|s| s.bg(hover))
+            .when(enabled, |d| d.hover(|s| s.bg(hover)))
+            .when(!enabled, |d| d.opacity(DISABLED))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(guarded(
@@ -794,29 +1123,15 @@ impl CardView {
                           window: &mut Window,
                           cx: &mut Context<CardView>| {
                         // Only a click that began on this button is an answer.
-                        if !release_counts(this.pressed.take(), button) {
-                            return;
-                        }
-                        match button {
-                            Button::Cancel => cx.emit(CardEvent::Close),
-                            Button::Confirm => {
-                                // A destructive confirm ignores a click that lands as the card
-                                // appears.
-                                if confirm_counts(
-                                    &this.spec.card,
-                                    button,
-                                    this.shown_at,
-                                    Instant::now(),
-                                ) {
-                                    this.confirm(window, cx);
-                                }
-                            }
+                        if release_counts(this.pressed.take(), button) {
+                            this.press(button, window, cx);
                         }
                     },
                 )),
             )
             .child(label)
-            .into_any_element()
+            .into_any_element();
+        CardView::ringed(focused, theme, 6., pill)
     }
 
     /// The two-choice switch of New Space: Signed in, Signed out.
@@ -847,16 +1162,25 @@ impl CardView {
                                   _: &mut Window,
                                   cx: &mut Context<CardView>| {
                                 this.shared = value;
+                                this.at = Some(Control::Switch);
                                 cx.notify();
                             },
                         )),
                     )
                     .child(label)
             };
+        // Its ring is its own two points of edge (it is as wide as the card, so there is no room
+        // outside it for a wrapper): the accent when the keyboard is on it, nothing otherwise.
+        let ring: gpui::Hsla = if self.at == Some(Control::Switch) {
+            theme.accent.into()
+        } else {
+            gpui::transparent_black()
+        };
         div()
             .flex()
             .w_full()
-            .p(px(2.))
+            .border_2()
+            .border_color(ring)
             .gap(px(2.))
             .rounded(px(8.))
             .bg(theme.chrome)
@@ -907,6 +1231,23 @@ impl CardView {
             .into_any_element()
     }
 }
+
+/// One button of the card: its element id, its words, what it is, how it looks, and whether it can
+/// be pressed.
+#[derive(Clone, Copy)]
+struct Pill {
+    id: &'static str,
+    label: &'static str,
+    button: Button,
+    tone: Tone,
+    enabled: bool,
+}
+
+/// The keyboard's ring: its width (`border_2`), and the gap between it and the control.
+const RING_W: f32 = 2.;
+const RING_GAP: f32 = 1.;
+/// How faint a button that cannot be pressed is drawn.
+const DISABLED: f32 = 0.4;
 
 /// The padding around a card's content: a narrow sidebar gets a card with less of it.
 fn pad_for(width: f32) -> f32 {
@@ -1002,31 +1343,36 @@ impl Render for CardView {
         let mut body = root.gap(px(12.)).p(px(pad));
         if self.spec.card == Card::NewSpace {
             // The space's icon, a button for the grid of the others (they are not all laid out).
-            body = body.child(
-                div()
-                    .id("pick-icon")
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .w(px(44.))
-                    .h(px(40.))
-                    .rounded(px(10.))
-                    .text_size(px(20.))
-                    .hover(|s| s.bg(theme.side_hover))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(guarded(
-                            |this: &mut CardView,
-                             _: &MouseDownEvent,
-                             _: &mut Window,
-                             cx: &mut Context<CardView>| {
-                                this.choosing = true;
-                                cx.notify();
-                            },
-                        )),
-                    )
-                    .child(self.icon.clone()),
-            );
+            let icon_button = div()
+                .id("pick-icon")
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(44.))
+                .h(px(40.))
+                .rounded(px(10.))
+                .text_size(px(20.))
+                .hover(|s| s.bg(theme.side_hover))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(guarded(
+                        |this: &mut CardView,
+                         _: &MouseDownEvent,
+                         _: &mut Window,
+                         cx: &mut Context<CardView>| {
+                            this.choosing = true;
+                            cx.notify();
+                        },
+                    )),
+                )
+                .child(self.icon.clone())
+                .into_any_element();
+            body = body.child(CardView::ringed(
+                self.at == Some(Control::Icon),
+                theme,
+                10.,
+                icon_button,
+            ));
         }
         let mut words = div()
             .flex()
@@ -1050,10 +1396,21 @@ impl Render for CardView {
                     .child(detail.clone()),
             );
         }
+        if let Some(after) = &self.spec.after {
+            words = words.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(theme.ink_dim)
+                    .child(after.clone()),
+            );
+        }
         body = body.child(words);
+        let enabled = self.confirm_enabled(cx);
         if let Some(input) = &self.input {
             body = body.child(input.clone());
-            if let Some(note) = self.note {
+            let typed = self.typed(cx);
+            let note = hint(self.verdict(cx).err(), !typed.is_empty(), self.tried);
+            if let Some(note) = note {
                 body = body.child(div().text_size(px(11.)).text_color(theme.warn).child(note));
             }
         }
@@ -1096,19 +1453,25 @@ impl Render for CardView {
             .justify_center()
             .gap(px(8.))
             .child(self.pill(
-                "card-cancel",
-                "Cancel",
-                Button::Cancel,
-                cancel_tone,
+                Pill {
+                    id: "card-cancel",
+                    label: "Cancel",
+                    button: Button::Cancel,
+                    tone: cancel_tone,
+                    enabled: true,
+                },
                 theme,
                 cx,
             ));
         if let Some(label) = self.spec.confirm {
             buttons = buttons.child(self.pill(
-                "card-confirm",
-                label,
-                Button::Confirm,
-                confirm_tone,
+                Pill {
+                    id: "card-confirm",
+                    label,
+                    button: Button::Confirm,
+                    tone: confirm_tone,
+                    enabled,
+                },
                 theme,
                 cx,
             ));
@@ -1504,7 +1867,7 @@ mod tests {
                 Err(FormError::TooLong)
             );
         }
-        assert_eq!(FormError::Empty.note(), None);
+        assert_eq!(FormError::Empty.note(), "Give it a name.");
         // A question needs no name.
         assert!(command_for(&Card::DeleteSpace(SpaceId::from_raw(2)), "", "", true).is_ok());
     }
@@ -1512,18 +1875,46 @@ mod tests {
     /// L7: each refusal says its own true sentence. A name with a tab in it is not "too long".
     #[test]
     fn the_hint_says_what_is_true_of_the_name() {
-        assert_eq!(FormError::TooLong.note(), Some("Up to 40 characters."));
-        let bad = FormError::BadChar.note().unwrap();
+        assert_eq!(FormError::TooLong.note(), "Up to 40 characters.");
+        let bad = FormError::BadChar.note();
         assert!(!bad.contains("40"), "{bad}");
         assert!(bad.contains("control"), "{bad}");
         // What `clean_name` refuses is told apart by `why`.
         assert_eq!(FormError::why(&"x".repeat(41)), FormError::TooLong);
         assert_eq!(FormError::why("a\tb"), FormError::BadChar);
         assert_eq!(FormError::why("   "), FormError::Empty);
+        assert_eq!(FormError::why(""), FormError::Empty);
         // And the card shows "Up to 40 characters." only for the first: the note a pasted tab gets
         // is the other one.
         let pasted = command_for(&Card::NewSpace, "Work\tspace", "🏠", true).unwrap_err();
-        assert_ne!(pasted.note(), Some("Up to 40 characters."));
+        assert_ne!(pasted.note(), "Up to 40 characters.");
+    }
+
+    /// P5 review L4: a name of white space only says "Give it a name." at once, an empty field only
+    /// after an attempt, and a name that would run says nothing. The other two refusals are told
+    /// as soon as they are true.
+    #[test]
+    fn a_name_that_is_no_name_is_told_and_create_is_disabled() {
+        let run = |text: &str| command_for(&Card::NewSpace, text, "🏠", true).err();
+        // Three spaces: refused as nothing, so Create is off and the hint is up at once.
+        assert_eq!(run("   "), Some(FormError::Empty));
+        assert_eq!(hint(run("   "), true, false), Some("Give it a name."));
+        // A tab or a no-break space: white space too.
+        assert_eq!(hint(run("\t \u{a0}"), true, false), Some("Give it a name."));
+        // Nothing typed yet: the placeholder is enough, until Create is tried on it.
+        assert_eq!(hint(run(""), false, false), None);
+        assert_eq!(hint(run(""), false, true), Some("Give it a name."));
+        // A name that runs: no hint, whatever was tried.
+        assert_eq!(hint(run("Work"), true, true), None);
+        // The other two are told when they are true, tried or not.
+        assert_eq!(
+            hint(run(&"x".repeat(41)), true, false),
+            Some("Up to 40 characters.")
+        );
+        assert_eq!(
+            hint(run("a\u{7}b"), true, false),
+            Some("No tabs or other control characters.")
+        );
     }
 
     /// M4: the params come from `serde_json`, never from formatting text: names with quotes,
@@ -2075,7 +2466,8 @@ mod tests {
         );
     }
 
-    /// 16 profiles in a 600 pt window: the three actions are in reach.
+    /// 16 profiles in a 500 pt window (at the limit the menu has no `New Profile…` row: three pinned
+    /// rows, the rule and Rename and Delete): the actions are in reach.
     #[test]
     fn sixteen_profiles_leave_the_actions_in_reach_in_a_small_window() {
         use crate::ui::popover::{fit, max_height};
@@ -2099,11 +2491,289 @@ mod tests {
         st.profiles =
             Profiles::from_parts(st.profiles.list().to_vec(), ProfileId::parse("p2").unwrap());
         let menu = profile_menu(&st);
-        let f = fit(&menu, max_height(600., 42.));
+        let f = fit(&menu, max_height(500., 42.));
         assert!(f.scrolls);
         let pinned_h: f32 = menu.iter().filter(|r| r.pinned).map(|r| r.height()).sum();
         // What the panel draws never exceeds its room, with every action inside it.
-        assert!(2. + 8. + f.scroll_max + pinned_h <= max_height(600., 42.) + 0.001);
+        assert!(2. + 8. + f.scroll_max + pinned_h <= max_height(500., 42.) + 0.001);
         assert_eq!(f.scrolling_rows, 16);
+    }
+    // ---- P5 review M2: the limits ------------------------------------------------------------
+
+    /// With 32 spaces nothing offers one more (the foot hides `+`, the bar says why: see `foot`
+    /// and `window`), and with 16 profiles the profile menu has no `New Profile…` row.
+    #[test]
+    fn at_the_limits_no_card_for_one_more_is_offered() {
+        let mut st = state(1, &[("personal", "Personal"), ("p2", "Work")]);
+        assert!(!at_space_cap(&st) && !at_profile_cap(&st));
+        // The rows of the profile menu: a `New Profile…` while there is room...
+        assert!(labels(&profile_menu(&st)).contains(&"New Profile\u{2026}".to_owned()));
+        // ...and none at 16 (Rename and Delete stay).
+        let many: Vec<Profile> = std::iter::once(("personal".to_owned(), "Personal".to_owned()))
+            .chain((2..=PROFILE_CAP).map(|n| (format!("p{n}"), format!("Profile {n}"))))
+            .map(|(id, name)| Profile {
+                id: ProfileId::parse(&id).unwrap(),
+                name,
+            })
+            .collect();
+        assert_eq!(many.len(), 16);
+        st.profiles = Profiles::from_parts(many, ProfileId::parse("p2").unwrap());
+        assert!(at_profile_cap(&st));
+        let labels = labels(&profile_menu(&st));
+        assert!(
+            !labels.contains(&"New Profile\u{2026}".to_owned()),
+            "{labels:?}"
+        );
+        assert!(labels.contains(&"Rename Profile\u{2026}".to_owned()));
+        assert!(labels.contains(&"Delete Profile\u{2026}".to_owned()));
+        // 32 spaces is full, 31 is not.
+        let list = |n: u64| -> Vec<Space> {
+            (1..=n)
+                .map(|k| space(k, &format!("S{k}"), "🏠", true))
+                .collect()
+        };
+        st.spaces = Spaces::from_parts(list(31), SpaceId::FIRST);
+        assert!(!at_space_cap(&st));
+        st.spaces = Spaces::from_parts(list(32), SpaceId::FIRST);
+        assert!(at_space_cap(&st));
+        assert_eq!((SPACE_CAP, PROFILE_CAP), (32, 16));
+        // The bar's items say so instead of opening a card that cannot succeed.
+        assert_eq!(cap_notice(CardKind::NewSpace, &st), Some(spaces_full()));
+        assert_eq!(cap_notice(CardKind::NewProfile, &st), Some(profiles_full()));
+        for kind in [
+            CardKind::RenameSpace,
+            CardKind::RenameProfile,
+            CardKind::DeleteProfile,
+        ] {
+            assert_eq!(cap_notice(kind, &st), None, "{kind:?}");
+        }
+        st.spaces = Spaces::from_parts(list(5), SpaceId::FIRST);
+        st.profiles = Profiles::from_parts(
+            vec![Profile {
+                id: ProfileId::personal(),
+                name: "Personal".to_owned(),
+            }],
+            ProfileId::personal(),
+        );
+        assert_eq!(cap_notice(CardKind::NewSpace, &st), None);
+        assert_eq!(cap_notice(CardKind::NewProfile, &st), None);
+    }
+
+    // ---- P5 review L5: what a profile card says happens ---------------------------------------
+
+    #[test]
+    fn the_profile_cards_say_emblem_switches_profile_and_stops_downloads() {
+        let st = state(1, &[("personal", "Home"), ("p2", "Work")]);
+        let new = spec(&Card::NewProfile, &st).unwrap();
+        assert_eq!(
+            new.after.as_deref(),
+            Some("Emblem switches to the new profile and stops running downloads.")
+        );
+        // The delete card names the profile the engine enters: Personal, under whatever name it
+        // has been given.
+        let delete = spec(&Card::DeleteProfile(ProfileId::parse("p2").unwrap()), &st).unwrap();
+        assert_eq!(
+            delete.after.as_deref(),
+            Some("Emblem switches to Home and stops running downloads.")
+        );
+        assert_eq!(
+            delete_profile_switches("Personal"),
+            "Emblem switches to Personal and stops running downloads."
+        );
+        // The cards that do not leave the profile say nothing of it.
+        for card in [
+            Card::NewSpace,
+            Card::RenameSpace(SpaceId::FIRST),
+            Card::DeleteSpace(SpaceId::from_raw(2)),
+            Card::RenameProfile(ProfileId::parse("p2").unwrap()),
+        ] {
+            assert_eq!(spec(&card, &st).unwrap().after, None, "{card:?}");
+        }
+    }
+
+    // ---- P5 review M3: the keyboard on a card -------------------------------------------------
+
+    /// The Tab order is the one the review asked for, per card: name field, icon button, sign-in
+    /// switch, Cancel, confirm. A card has a name field exactly when `spec` gives it one.
+    #[test]
+    fn the_tab_order_of_each_card() {
+        use Control::*;
+        let st = state(1, &[("personal", "Personal"), ("p2", "Work")]);
+        assert_eq!(
+            controls(&Card::NewSpace, true),
+            [Name, Icon, Switch, Cancel, Confirm]
+        );
+        assert_eq!(controls(&Card::NewProfile, true), [Name, Cancel, Confirm]);
+        assert_eq!(
+            controls(&Card::RenameSpace(SpaceId::FIRST), true),
+            [Name, Cancel, Confirm]
+        );
+        assert_eq!(
+            controls(&Card::RenameProfile(ProfileId::parse("p2").unwrap()), true),
+            [Name, Cancel, Confirm]
+        );
+        // A question: Cancel, then the delete itself, so the keyboard can reach it.
+        for card in [
+            Card::DeleteSpace(SpaceId::from_raw(2)),
+            Card::DeleteProfile(ProfileId::parse("p2").unwrap()),
+        ] {
+            assert_eq!(controls(&card, true), [Cancel, Confirm], "{card:?}");
+        }
+        // The grid has nothing to stop on.
+        assert_eq!(controls(&Card::Icons(SpaceId::FIRST), true), []);
+        // A Create that cannot be pressed is not stopped on.
+        assert_eq!(
+            controls(&Card::NewSpace, false),
+            [Name, Icon, Switch, Cancel]
+        );
+        // `has_field` is the spec's field, for every card.
+        for card in every_card() {
+            assert_eq!(
+                has_field(&card),
+                spec(&card, &st).unwrap().field.is_some(),
+                "{card:?}"
+            );
+            assert_eq!(
+                controls(&card, true).contains(&Name),
+                has_field(&card),
+                "{card:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tab_and_shift_tab_walk_the_controls_and_wrap() {
+        use Control::*;
+        let order = controls(&Card::NewSpace, true);
+        let mut at = Some(Name);
+        let mut seen = Vec::new();
+        for _ in 0..5 {
+            at = tab_to(&order, at, false);
+            seen.push(at.unwrap());
+        }
+        assert_eq!(
+            seen,
+            [Icon, Switch, Cancel, Confirm, Name],
+            "forwards, wrapping"
+        );
+        let mut back = Vec::new();
+        for _ in 0..5 {
+            at = tab_to(&order, at, true);
+            back.push(at.unwrap());
+        }
+        assert_eq!(
+            back,
+            [Confirm, Cancel, Switch, Icon, Name],
+            "backwards, wrapping"
+        );
+        // With nothing focused (a question just opened): forwards is the first, backwards the last.
+        let question = controls(&Card::DeleteSpace(SpaceId::from_raw(2)), true);
+        assert_eq!(tab_to(&question, None, false), Some(Cancel));
+        assert_eq!(tab_to(&question, None, true), Some(Confirm));
+        assert_eq!(tab_to(&question, Some(Cancel), false), Some(Confirm));
+        assert_eq!(tab_to(&question, Some(Confirm), false), Some(Cancel));
+        // A control the card does not have is the same as none; no controls, no stop.
+        assert_eq!(tab_to(&question, Some(Switch), false), Some(Cancel));
+        assert_eq!(tab_to(&[], None, false), None);
+    }
+
+    /// A delete card opens with no control focused, so Return is its default, Cancel; a name card
+    /// opens with the keyboard in the name.
+    #[test]
+    fn a_delete_card_opens_on_no_control_and_a_name_card_on_the_name() {
+        for card in every_card() {
+            let want = has_field(&card).then_some(Control::Name);
+            assert_eq!(first_focus(&card), want, "{card:?}");
+        }
+    }
+
+    /// Return and Space press the focused control; Esc closes; Tab moves. Return with nothing
+    /// focused on a delete is Cancel (never the delete); in the name field Return and Space are
+    /// the field's.
+    #[test]
+    fn return_and_space_press_the_focused_control_and_a_delete_defaults_to_cancel() {
+        use Control::*;
+        let delete = Card::DeleteProfile(ProfileId::parse("p2").unwrap());
+        let act = |card: &Card, at, key, shift, enabled| key_act(card, at, key, shift, enabled);
+        // Return on the card, no control focused: Cancel; Space then does nothing.
+        assert_eq!(
+            act(&delete, None, "enter", false, true),
+            Act::Press(Button::Cancel)
+        );
+        assert_eq!(act(&delete, None, "space", false, true), Act::Pass);
+        // A person who Tabs twice reaches Delete and presses it with either key.
+        let order = controls(&delete, true);
+        let first = tab_to(&order, None, false);
+        let second = tab_to(&order, first, false);
+        assert_eq!((first, second), (Some(Cancel), Some(Confirm)));
+        for key in ["enter", "space"] {
+            assert_eq!(
+                act(&delete, first, key, false, true),
+                Act::Press(Button::Cancel)
+            );
+            assert_eq!(
+                act(&delete, second, key, false, true),
+                Act::Press(Button::Confirm)
+            );
+        }
+        // On a name card: the field keeps both keys, the other controls act.
+        let new = Card::NewSpace;
+        for key in ["enter", "space"] {
+            assert_eq!(act(&new, Some(Name), key, false, true), Act::Pass, "{key}");
+            assert_eq!(act(&new, Some(Icon), key, false, true), Act::OpenIcons);
+            assert_eq!(act(&new, Some(Switch), key, false, true), Act::Toggle);
+            assert_eq!(
+                act(&new, Some(Cancel), key, false, true),
+                Act::Press(Button::Cancel)
+            );
+            assert_eq!(
+                act(&new, Some(Confirm), key, false, true),
+                Act::Press(Button::Confirm)
+            );
+        }
+        // A Create that cannot be pressed (the name is refused) is not pressed.
+        assert_eq!(act(&new, Some(Confirm), "enter", false, false), Act::Pass);
+        // Left and Right choose on the switch, and only there.
+        assert_eq!(
+            act(&new, Some(Switch), "left", false, true),
+            Act::Choose { shared: true }
+        );
+        assert_eq!(
+            act(&new, Some(Switch), "right", false, true),
+            Act::Choose { shared: false }
+        );
+        assert_eq!(act(&new, Some(Name), "left", false, true), Act::Pass);
+        // Esc and Tab, from anywhere (Shift-Tab goes back).
+        for at in [None, Some(Name), Some(Switch), Some(Confirm)] {
+            assert_eq!(act(&new, at, "escape", false, true), Act::Escape);
+            assert_eq!(act(&new, at, "tab", false, true), Act::Tab { back: false });
+            assert_eq!(act(&new, at, "tab", true, true), Act::Tab { back: true });
+            assert_eq!(act(&new, at, "x", false, true), Act::Pass);
+        }
+    }
+
+    /// Whatever the control and the key, a delete is only ever pressed by a key on its own button:
+    /// Return and Space anywhere else never confirm a destructive card.
+    #[test]
+    fn no_key_confirms_a_delete_except_on_its_own_button() {
+        use Control::*;
+        for card in every_card().into_iter().filter(Card::destructive) {
+            for at in [
+                None,
+                Some(Name),
+                Some(Icon),
+                Some(Switch),
+                Some(Cancel),
+                Some(Confirm),
+            ] {
+                for key in ["enter", "space", "tab", "left", "right", "escape", "x"] {
+                    let act = key_act(&card, at, key, false, true);
+                    if act == Act::Press(Button::Confirm) {
+                        assert_eq!(at, Some(Confirm), "{card:?} {key}");
+                        assert!(key == "enter" || key == "space");
+                    }
+                }
+            }
+        }
     }
 }

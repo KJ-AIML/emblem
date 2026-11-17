@@ -20,6 +20,13 @@
 //!   window, `Overlay::make_key` in the peek's panel (which also holds the peek out while the
 //!   popover is open: `FootClosed` lets it go).
 //!
+//! - **The hand-off** (P5 review M1, L2, L7): every way a popover can end goes through one function
+//!   (`Foot::end`) and one pure machine (`Session`): the window is told (`FootClosed`, which lets go
+//!   of the peek), and the page gets the keyboard back (`FocusPage`) unless something else took it.
+//!   An app switch does not end it (a typed name survives), a profile switch does (a card would
+//!   create in the other profile), and so does the foot going away (the flag off, the tabs moved
+//!   to the top: `on_release`).
+//!
 //! `FootModel` and its layout maths are the pure part (no GPUI): what shows for a state (nothing
 //! with the `spaces` flag off or with the tabs across the top), and how many icons fit the
 //! sidebar's width (the rest go to "…"). The `Foot` view is made by `entity` once per window that
@@ -31,7 +38,7 @@
 
 use emblem_blueprint::TabsPosition;
 use emblem_domain::BrowserState;
-use emblem_primitives::SpaceId;
+use emblem_primitives::{ProfileId, SpaceId};
 use emblem_sys_mac::trampoline;
 use gpui::{
     AnyElement, App, Context, ElementId, Entity, FocusHandle, FontWeight, KeyDownEvent,
@@ -39,7 +46,7 @@ use gpui::{
     Window, div, prelude::*, px,
 };
 
-use crate::app::{Browser, BrowserEvent};
+use crate::app::{Browser, BrowserEvent, with_browser};
 use crate::menu::CardKind;
 use crate::ui::guarded;
 use crate::ui::popover::{
@@ -49,7 +56,6 @@ use crate::ui::space_forms::{
     self, Action, Card, CardEvent, CardView, Command, Subject, overflow_menu, profile_menu,
     space_menu,
 };
-use crate::ui::tab_row::run;
 use crate::ui::theme::Theme;
 use crate::ui::window::WindowView;
 
@@ -178,7 +184,8 @@ impl FootModel {
                 .then(|| state.profiles.current_profile().name.chars().next())
                 .flatten()
                 .and_then(|c| c.to_uppercase().next()),
-            plus: true,
+            // At the limit a New Space card could not succeed: no `+` (P5 review M2).
+            plus: !space_forms::at_space_cap(state),
         }
     }
 
@@ -226,6 +233,115 @@ impl FootModel {
     }
 }
 
+// ---- the keyboard hand-off: a pure machine ---------------------------------------------------------
+
+/// What the foot tells the window (each is a `BrowserEvent`, `event_for`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Say {
+    /// A popover took the keyboard: the window moves AppKit's first responder to GPUI (and, in the
+    /// peek's panel, holds the peek out).
+    Opened,
+    /// The popover is gone: the peek is no longer held out by it.
+    Closed,
+    /// The page gets the keyboard back.
+    FocusPage,
+}
+
+/// Every way a popover can end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ended {
+    /// The person's own answer (Esc, Cancel, a row), or what it was for has gone (the profile
+    /// changed under it, the foot was dropped): the popover had the keyboard, and the page gets it
+    /// back at once.
+    Answered,
+    /// A press outside it, or a command it ran: the page gets the keyboard back at the end of the
+    /// turn (`Session::settled`), unless that press or command gave it to something else (the
+    /// address field takes it on a click; a new space asks for it).
+    Later,
+    /// The keyboard left it (a click on a page, the sidebar folding away): `elsewhere` says whether
+    /// something else has it now, and then the page is not handed it (that would take it from
+    /// there).
+    KeyboardLeft { elsewhere: bool },
+}
+
+/// What the foot has told the window about the popover, and so what it still owes it. Pure: the
+/// view asks it what to say at each end, and the tests walk every path.
+#[derive(Debug, Clone, Default)]
+pub struct Session {
+    /// A popover has taken the keyboard and has not given it back.
+    took: bool,
+    /// A popover ended with `Ended::Later` and the page's share is not settled yet.
+    settling: bool,
+    /// The profile that was current when it opened.
+    profile: Option<ProfileId>,
+}
+
+impl Session {
+    /// Is a popover holding the keyboard?
+    pub fn is_open(&self) -> bool {
+        self.took
+    }
+
+    /// A popover opened in `profile` (or one replaced the open one: a card in place of a menu).
+    pub fn took(&mut self, profile: &ProfileId) -> Say {
+        self.took = true;
+        self.settling = false;
+        self.profile = Some(profile.clone());
+        Say::Opened
+    }
+
+    /// The popover ended `how`: what to say, in order. Nothing when none was open (an end that
+    /// comes twice says its words once).
+    pub fn ended(&mut self, how: Ended) -> Vec<Say> {
+        if !self.took {
+            return Vec::new();
+        }
+        self.took = false;
+        self.profile = None;
+        let mut says = vec![Say::Closed];
+        match how {
+            Ended::Answered | Ended::KeyboardLeft { elsewhere: false } => {
+                says.push(Say::FocusPage);
+            }
+            Ended::Later => self.settling = true,
+            Ended::KeyboardLeft { elsewhere: true } => {}
+        }
+        says
+    }
+
+    /// The end of the turn after an `Ended::Later`: the page gets the keyboard unless something
+    /// took it meanwhile (`elsewhere`) or another popover has opened since (it has the keyboard).
+    pub fn settled(&mut self, elsewhere: bool) -> Option<Say> {
+        if !std::mem::take(&mut self.settling) || self.took || elsewhere {
+            return None;
+        }
+        Some(Say::FocusPage)
+    }
+
+    /// Is the open popover about a profile that is not the current one any more? A New Space card
+    /// would create in the other profile, a space's menu names the other one's spaces.
+    pub fn profile_changed(&self, now: &ProfileId) -> bool {
+        self.took && self.profile.as_ref().is_some_and(|opened| opened != now)
+    }
+}
+
+/// The event that says `say` for the foot of the main window (`panel` false) or of the peek's panel.
+pub fn event_for(say: Say, panel: bool) -> BrowserEvent {
+    match say {
+        Say::Opened => BrowserEvent::FootOpened { panel },
+        Say::Closed => BrowserEvent::FootClosed { panel },
+        Say::FocusPage => BrowserEvent::FocusPage,
+    }
+}
+
+/// Is the person gone from the app (⌘Tab, a notification, Mission Control) and not into another
+/// window of it? Then the keyboard leaving the popover is no answer of theirs: a card keeps what
+/// was typed. `window_active` is this window's own state; `other_window_active` whether another
+/// window of the app is the key one (the peek's panel and the main window are two).
+pub fn app_is_away(window_active: bool, other_window_active: bool) -> bool {
+    !window_active && !other_window_active
+}
+
 // ---- the view ---------------------------------------------------------------------------------------------
 
 /// What an open popover hangs from: pressing the same thing again closes it.
@@ -264,9 +380,17 @@ pub struct Foot {
     /// The press that has just closed the popover, so that the button it landed on does not open it
     /// again at once (a second press on `+` closes its card).
     closed_by_press: Option<Anchor>,
+    /// What the window has been told of the popover (`Session`): the one place that knows whether
+    /// it owes the page the keyboard.
+    session: Session,
     _focus_out: Subscription,
     /// The peek's panel only: losing the key window lets go of the peek (`FootClosed`).
     _active: Option<Subscription>,
+    /// The browser changing: a profile switch closes the popover (`state_changed`).
+    _watch: Subscription,
+    /// This foot being dropped (the flag off, the tabs moved to the top, the panel's window closed)
+    /// ends a popover that is open in it (`released`).
+    _release: Subscription,
 }
 
 /// The foot's view for this window, or `None` when there is no foot (the flag is off, the tabs are
@@ -307,9 +431,10 @@ impl Foot {
         cx: &mut Context<Foot>,
     ) -> Foot {
         let focus = cx.focus_handle();
-        // The keyboard leaving the popover (a click on a page takes it) closes it.
-        let out = cx.on_focus_out(&focus, window, |this, _, _, cx| {
-            trampoline::guard(|| this.dismiss(cx));
+        // The keyboard leaving the popover (a click on a page takes it, the sidebar folds away)
+        // ends it, unless the person only switched to another app.
+        let out = cx.on_focus_out(&focus, window, |this, _, window, cx| {
+            trampoline::guard(|| this.focus_left(window, cx));
         });
         // In the peek's panel the popover is out only while the panel is the key window: a press
         // on the page makes the main window key, and the sidebar is no longer held out.
@@ -317,6 +442,12 @@ impl Foot {
             cx.observe_window_activation(window, |this, window, cx| {
                 trampoline::guard(|| this.window_activation(window.is_window_active(), cx));
             })
+        });
+        let watch = cx.observe(&browser, |this, _, cx| {
+            trampoline::guard(|| this.state_changed(cx));
+        });
+        let release = cx.on_release(|this: &mut Foot, cx: &mut App| {
+            trampoline::guard(|| this.released(cx));
         });
         Foot {
             browser,
@@ -331,8 +462,11 @@ impl Foot {
             menu_scroll: ScrollHandle::new(),
             focus,
             closed_by_press: None,
+            session: Session::default(),
             _focus_out: out,
             _active: active,
+            _watch: watch,
+            _release: release,
         }
     }
 
@@ -352,63 +486,143 @@ impl Foot {
 
     // ---- opening and closing ------------------------------------------------------------------
 
-    /// The popover is closed and its card forgotten; the keyboard is left where it is. The window
-    /// is told (the peek is no longer held out).
-    fn dismiss(&mut self, cx: &mut Context<Foot>) {
-        let was = self.pop.close();
+    /// The one place a popover ends, whatever the way (`Ended`): its state, its card and what it
+    /// was about are forgotten, the window is told (`FootClosed`: the peek is not held out any
+    /// more), and the page gets the keyboard back when `Session` says it is owed (`FocusPage`).
+    /// Ending a popover that is not open says nothing, so a path that ends twice is harmless.
+    fn end(&mut self, how: Ended, cx: &mut Context<Foot>) {
+        self.pop.close();
         self.anchor = None;
         self.card = None;
         self._card = None;
         self.about = None;
-        if was {
-            cx.notify();
-            self.tell(BrowserEvent::FootClosed { panel: self.panel }, cx);
+        for say in self.session.ended(how) {
+            self.say(say, cx);
+        }
+        cx.notify();
+    }
+
+    /// The popover ended by the person's own answer, or by what it was for going: the page gets the
+    /// keyboard back now.
+    fn finish(&mut self, cx: &mut Context<Foot>) {
+        self.end(Ended::Answered, cx);
+    }
+
+    /// The popover ended by a press outside it or by a command it ran: it closes now, and the page
+    /// gets the keyboard at the end of the turn unless that press or command gave it to something
+    /// else (the address field: a click on it, or a new space asking for it).
+    fn end_later(&mut self, window: &mut Window, cx: &mut Context<Foot>) {
+        self.end(Ended::Later, cx);
+        cx.defer_in(window, |this, window, cx| {
+            trampoline::guard(|| this.settle(window, cx));
+        });
+    }
+
+    /// The end of the turn after `end_later`.
+    fn settle(&mut self, window: &mut Window, cx: &mut Context<Foot>) {
+        self.closed_by_press = None;
+        let elsewhere = self.keyboard_is_elsewhere(window, cx);
+        if let Some(say) = self.session.settled(elsewhere) {
+            self.say(say, cx);
         }
     }
 
-    /// The popover is closed by the person's own answer: the page gets the keyboard back.
-    fn finish(&mut self, cx: &mut Context<Foot>) {
-        self.dismiss(cx);
-        self.give_page_the_keyboard(cx);
-    }
-
-    fn give_page_the_keyboard(&self, cx: &mut Context<Foot>) {
-        self.tell(BrowserEvent::FocusPage, cx);
-    }
-
-    /// Says `event` to the window (it is heard at the end of the current update).
-    fn tell(&self, event: BrowserEvent, cx: &mut Context<Foot>) {
+    /// Says `say` to the window (it is heard at the end of the current update).
+    fn say(&self, say: Say, cx: &mut Context<Foot>) {
+        let event = event_for(say, self.panel);
         self.browser.update(cx, |_, cx| cx.emit(event));
     }
 
-    /// The peek's panel became the key window or stopped being it while a popover is open.
-    fn window_activation(&mut self, active: bool, cx: &mut Context<Foot>) {
-        if self.pop.is_open() {
-            let panel = self.panel;
-            self.tell(
-                if active {
-                    BrowserEvent::FootOpened { panel }
-                } else {
-                    BrowserEvent::FootClosed { panel }
-                },
-                cx,
-            );
+    /// Does something other than this popover have the keyboard (GPUI focus)? The popover's own
+    /// are its menu handle, its card and the card's name field; nothing focused is not "elsewhere".
+    fn keyboard_is_elsewhere(&self, window: &Window, cx: &App) -> bool {
+        let Some(focused) = window.focused(cx) else {
+            return false;
+        };
+        focused != self.focus
+            && !self
+                .card
+                .as_ref()
+                .is_some_and(|card| card.read(cx).owns(&focused, cx))
+    }
+
+    /// The keyboard left the popover (GPUI's `on_focus_out`). An app switch is not an answer: the
+    /// popover stays as it is, the typed name with it, and has the keyboard when the person comes
+    /// back. Anything else (a click on a page, the sidebar folding away with ⌘S) ends it.
+    fn focus_left(&mut self, window: &mut Window, cx: &mut Context<Foot>) {
+        if !self.session.is_open() {
+            return;
         }
+        let other = some_window_is_active(cx);
+        if app_is_away(window.is_window_active(), other) {
+            return;
+        }
+        let elsewhere = self.keyboard_is_elsewhere(window, cx);
+        self.end(Ended::KeyboardLeft { elsewhere }, cx);
+    }
+
+    /// The browser changed: a popover opened in another profile than the current one closes (a card
+    /// would make its space or profile in the one now showing).
+    fn state_changed(&mut self, cx: &mut Context<Foot>) {
+        if !self.session.is_open() {
+            return;
+        }
+        let now = self.browser.read(cx).state().profiles.current().clone();
+        if self.session.profile_changed(&now) {
+            self.end(Ended::Answered, cx);
+        }
+    }
+
+    /// The foot is being dropped (the flag went off, the tabs moved to the top, the panel's window
+    /// closed): a popover open in it ends with it, and the window is told. The popover had the
+    /// keyboard and its handles go with it, so the main window's page gets it back; the panel's
+    /// window gives the key back by itself.
+    fn released(&mut self, cx: &mut App) {
+        let how = if self.panel {
+            Ended::KeyboardLeft { elsewhere: true }
+        } else {
+            Ended::Answered
+        };
+        for say in self.session.ended(how) {
+            let event = event_for(say, self.panel);
+            self.browser.update(cx, |_, cx| cx.emit(event));
+        }
+    }
+
+    /// The peek's panel became the key window or stopped being it while a popover is open. Leaving
+    /// for another app does not let go of the peek: the person is coming back to the card.
+    fn window_activation(&mut self, active: bool, cx: &mut Context<Foot>) {
+        if !self.session.is_open() {
+            return;
+        }
+        if !active && app_is_away(false, some_window_is_active(cx)) {
+            return;
+        }
+        let panel = self.panel;
+        self.browser.update(cx, |_, cx| {
+            cx.emit(if active {
+                BrowserEvent::FootOpened { panel }
+            } else {
+                BrowserEvent::FootClosed { panel }
+            });
+        });
     }
 
     /// AppKit's side of taking the keyboard: the window brings the main window forward if it is
     /// not, and the window moves the first responder (`HostView::focus_gpui` in the main window,
     /// `Overlay::make_key` for the peek's panel, which also holds the peek out), as it does for
     /// its other text entries. GPUI focus is the caller's.
-    fn announce_keyboard(&self, window: &mut Window, cx: &mut Context<Foot>) {
+    fn announce_keyboard(&mut self, window: &mut Window, cx: &mut Context<Foot>) {
         if !self.panel && !window.is_window_active() {
             window.activate_window();
         }
-        self.tell(BrowserEvent::FootOpened { panel: self.panel }, cx);
+        let profile = self.browser.read(cx).state().profiles.current().clone();
+        let say = self.session.took(&profile);
+        self.say(say, cx);
     }
 
     /// Takes the keyboard for the popover's own keys (a menu's rows have no focus of their own).
-    fn take_keyboard(&self, window: &mut Window, cx: &mut Context<Foot>) {
+    fn take_keyboard(&mut self, window: &mut Window, cx: &mut Context<Foot>) {
         window.focus(&self.focus, cx);
         self.announce_keyboard(window, cx);
     }
@@ -497,12 +711,19 @@ impl Foot {
             CardEvent::Run(command) => {
                 // The card answers for what it was opened about: a Delete card for a space that
                 // went, or whose id another space has taken since, runs nothing.
-                let current = self.card_is_current(cx);
-                // Closed first, and the page told to take the keyboard: a command that wants the
-                // address field (a new space opens a blank tab) asks for it after.
-                self.finish(cx);
-                if current {
-                    self.run(command, window, cx);
+                if !self.card_is_current(cx) {
+                    self.finish(cx);
+                    return;
+                }
+                // The command runs with the card still open. Answered, the card closes (and the
+                // page gets the keyboard at the end of the turn, unless the command asked for the
+                // address field: a new space opens a blank tab). Refused (the 33rd space, a profile
+                // while a private tab is open: the notice bar says why), the card stays as it is,
+                // with what was typed (P5 review M2).
+                if self.run(command, window, cx) {
+                    self.end_later(window, cx);
+                } else if let Some(card) = self.card.clone() {
+                    card.update(cx, |card, cx| card.refused(window, cx));
                 }
             }
             CardEvent::Close => self.finish(cx),
@@ -520,15 +741,19 @@ impl Foot {
         }
     }
 
-    fn run(&self, command: &Command, window: &mut Window, cx: &mut Context<Foot>) {
-        run(
-            &self.browser,
-            &self.root,
-            command.id,
-            command.params.clone(),
-            window,
-            cx,
-        );
+    /// Runs `command` as a press of the sidebar does (`Browser::ui`, under the guard), then tells
+    /// the window (`tab_clicked`: an edit in the address field ends). True when the engine answered
+    /// it; false when it refused (the notice bar has said why).
+    fn run(&self, command: &Command, window: &mut Window, cx: &mut Context<Foot>) -> bool {
+        let app: &mut App = cx;
+        let answered = with_browser(&self.browser, app, |b, cx| {
+            b.ui(command.id, command.params.clone(), cx)
+        })
+        .is_some();
+        let _gone = self.root.update(app, |root, cx| {
+            trampoline::guard(|| root.tab_clicked(window, cx));
+        });
+        answered
     }
 
     /// A row of the menu was chosen (clicked, or Return on it).
@@ -558,7 +783,9 @@ impl Foot {
         match item {
             Item::Space(index) => {
                 if let Some(space) = model.spaces.get(index).filter(|s| !s.current) {
-                    self.dismiss(cx);
+                    if self.session.is_open() {
+                        self.end_later(window, cx);
+                    }
                     self.run(&space_forms::enter(space.id), window, cx);
                 }
             }
@@ -601,23 +828,13 @@ impl Foot {
     }
 
     /// A press outside the popover: it closes, and a button that the same press lands on does not
-    /// open it again.
+    /// open it again. The popover had the keyboard (AppKit's first responder is the GPUI view):
+    /// unless the press gives it to something else (the address field takes it on a click), the
+    /// page gets it back at the end of the turn, so that a click on a tab or on the sidebar's blank
+    /// does not leave the page without keys.
     fn pressed_outside(&mut self, window: &mut Window, cx: &mut Context<Foot>) {
         self.closed_by_press = self.anchor.map(|(anchor, _)| anchor);
-        self.dismiss(cx);
-        cx.defer_in(window, |this, window, cx| {
-            this.closed_by_press = None;
-            // The popover had the keyboard (AppKit's first responder is the GPUI view). Unless
-            // the press gave it to something else (the address field takes it on a click), the
-            // page gets it back: a click on a tab or on the sidebar's blank must not leave the
-            // page without keys.
-            let taken = window
-                .focused(cx)
-                .is_some_and(|handle| handle != this.focus);
-            if !taken {
-                this.give_page_the_keyboard(cx);
-            }
-        });
+        self.end_later(window, cx);
     }
 
     fn key_down(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Foot>) {
@@ -779,6 +996,16 @@ impl Foot {
                 .into_any_element(),
         )
     }
+}
+
+/// Is a window of the app the key one? The window being updated counts through its own state
+/// (`Window::is_window_active`); this asks the others (the update of a window that is being
+/// updated fails, which reads as "not active": the caller has already asked it).
+fn some_window_is_active(cx: &mut App) -> bool {
+    cx.windows().into_iter().any(|handle| {
+        cx.update_window(handle, |_, window, _| window.is_window_active())
+            .unwrap_or(false)
+    })
 }
 
 impl Render for Foot {
@@ -1117,5 +1344,268 @@ mod tests {
         assert_eq!(center_x(0), PAD_X + 13.);
         assert_eq!(center_x(1), PAD_X + 13. + 28.);
         assert_eq!(FOOT_H, 36.);
+    }
+    // ---- P5 review M2: the limit hides the `+` -------------------------------------------------
+
+    /// One row per state of the foot: what the model says for each situation the sidebar can be in.
+    #[test]
+    fn the_model_has_a_row_for_each_state() {
+        let two = [("personal", "Personal"), ("p2", "Work")];
+        let mut top = state(3, 1, &[]);
+        top.settings.tabs_position = TabsPosition::Top;
+        let mut off = state(3, 1, &[]);
+        off.settings.flags.spaces = false;
+        // (state, visible, spaces, badge, plus)
+        let rows: [(&str, BrowserState, bool, usize, Option<char>, bool); 7] = [
+            ("flag off", off, false, 0, None, false),
+            ("tabs on top", top, false, 0, None, false),
+            ("one space", state(1, 1, &[]), true, 1, None, true),
+            ("three spaces", state(3, 2, &[]), true, 3, None, true),
+            ("two profiles", state(3, 1, &two), true, 3, Some('P'), true),
+            (
+                "31 spaces: room for one more",
+                state(31, 1, &[]),
+                true,
+                31,
+                None,
+                true,
+            ),
+            (
+                "32 spaces: no `+`",
+                state(32, 1, &[]),
+                true,
+                32,
+                None,
+                false,
+            ),
+        ];
+        for (name, st, visible, spaces, badge, plus) in rows {
+            let model = FootModel::of(&st);
+            assert_eq!(
+                (model.visible, model.spaces.len(), model.badge, model.plus),
+                (visible, spaces, badge, plus),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn at_32_spaces_the_row_has_no_plus_and_the_icons_still_fit_or_go_to_the_menu() {
+        let full = FootModel::of(&state(32, 5, &[]));
+        for width in [180., 240., 420.] {
+            let layout = full.layout(width);
+            assert!(!layout.items.contains(&Item::Plus), "{width}");
+            assert!(layout.items.len() <= slots(width), "{width}");
+            // Every space is still in the row or in the menu, once.
+            let shown = layout
+                .items
+                .iter()
+                .filter(|i| matches!(i, Item::Space(_)))
+                .count();
+            assert_eq!(shown + layout.overflow.len(), 32, "{width}");
+        }
+        // 31 has it, at the same widths.
+        let room = FootModel::of(&state(31, 1, &[]));
+        assert_eq!(room.layout(420.).items.last(), Some(&Item::Plus));
+    }
+
+    // ---- P5 review M1, L2, L7: the hand-off of the keyboard -------------------------------------
+
+    fn pid(s: &str) -> ProfileId {
+        ProfileId::parse(s).unwrap()
+    }
+
+    /// Opens a session in Personal and ends it `how`, as the view does.
+    fn end(how: Ended) -> (Session, Vec<Say>) {
+        let mut session = Session::default();
+        assert_eq!(session.took(&ProfileId::personal()), Say::Opened);
+        assert!(session.is_open());
+        let says = session.ended(how);
+        (session, says)
+    }
+
+    /// EVERY way a popover ends tells the window it is gone, and the page gets the keyboard back
+    /// unless something else has it: the person's answer, a command, an outside press, the keyboard
+    /// leaving (the sidebar folding), a profile switch, the foot being dropped.
+    #[test]
+    fn every_end_of_a_popover_lets_go_of_the_peek_and_hands_the_page_the_keyboard() {
+        use Say::{Closed, FocusPage};
+        // Esc, Cancel, a row, a card's answer that was refused for being stale; a profile switch
+        // under it; the foot dropped in the main window: the page gets the keyboard now.
+        let (_, says) = end(Ended::Answered);
+        assert_eq!(says, [Closed, FocusPage]);
+        // The keyboard left and nothing has it (⌘S folded the sidebar, an app deactivation that was
+        // not ignored): the page gets it.
+        let (_, says) = end(Ended::KeyboardLeft { elsewhere: false });
+        assert_eq!(says, [Closed, FocusPage]);
+        // The keyboard left to the address field, or to a page that was clicked: not taken from it.
+        let (_, says) = end(Ended::KeyboardLeft { elsewhere: true });
+        assert_eq!(says, [Closed]);
+        // A press outside, or a command: closed now, the page's share decided at the end of the turn.
+        let (mut session, says) = end(Ended::Later);
+        assert_eq!(says, [Closed]);
+        assert_eq!(session.settled(false), Some(FocusPage));
+        // ...once.
+        assert_eq!(session.settled(false), None);
+        // ...and not when the press (or the command) gave the keyboard to something else.
+        let (mut session, _) = end(Ended::Later);
+        assert_eq!(session.settled(true), None);
+        // ...nor when a new popover opened meanwhile (it has the keyboard).
+        let (mut session, _) = end(Ended::Later);
+        session.took(&ProfileId::personal());
+        assert_eq!(session.settled(false), None);
+        assert!(session.is_open());
+    }
+
+    #[test]
+    fn an_end_that_comes_twice_or_with_nothing_open_says_nothing() {
+        let (mut session, says) = end(Ended::Answered);
+        assert_eq!(says.len(), 2);
+        for how in [
+            Ended::Answered,
+            Ended::Later,
+            Ended::KeyboardLeft { elsewhere: false },
+        ] {
+            assert_eq!(session.ended(how), [], "{how:?}");
+        }
+        // A settle with no end before it is nothing either.
+        assert_eq!(Session::default().settled(false), None);
+        assert!(!Session::default().is_open());
+        assert_eq!(Session::default().ended(Ended::Answered), []);
+    }
+
+    /// L7: a popover opened in a profile ends when another is current, and not otherwise, and not
+    /// when none is open.
+    #[test]
+    fn a_popover_is_about_the_profile_it_opened_in() {
+        let mut session = Session::default();
+        assert!(!session.profile_changed(&pid("p2")), "nothing open");
+        session.took(&ProfileId::personal());
+        assert!(!session.profile_changed(&ProfileId::personal()));
+        assert!(session.profile_changed(&pid("p2")));
+        // A card opened from a menu replaces it, in whatever profile is current by then.
+        session.took(&pid("p2"));
+        assert!(!session.profile_changed(&pid("p2")));
+        assert!(session.profile_changed(&ProfileId::personal()));
+        session.ended(Ended::Answered);
+        assert!(!session.profile_changed(&ProfileId::personal()), "closed");
+    }
+
+    /// M1: an app switch is not an answer (the typed name survives it); a click into another window
+    /// of the app, or any key window, is.
+    #[test]
+    fn leaving_for_another_app_is_not_an_answer() {
+        // (this window active, another window active) -> away
+        assert!(
+            app_is_away(false, false),
+            "⌘Tab: no window of the app is key"
+        );
+        assert!(
+            !app_is_away(true, false),
+            "the window is key: the keyboard really moved"
+        );
+        assert!(
+            !app_is_away(false, true),
+            "the main window took it from the panel"
+        );
+        assert!(!app_is_away(true, true));
+    }
+
+    #[test]
+    fn the_foot_says_what_the_window_hears() {
+        assert_eq!(
+            event_for(Say::Opened, false),
+            BrowserEvent::FootOpened { panel: false }
+        );
+        assert_eq!(
+            event_for(Say::Opened, true),
+            BrowserEvent::FootOpened { panel: true }
+        );
+        assert_eq!(
+            event_for(Say::Closed, true),
+            BrowserEvent::FootClosed { panel: true }
+        );
+        assert_eq!(event_for(Say::FocusPage, true), BrowserEvent::FocusPage);
+    }
+
+    /// Source: the view ends a popover in ONE place (`Foot::end`: the only `pop.close()`), every
+    /// path reaches it with its `Ended`, and none says `FocusPage` or `FootClosed` by itself.
+    #[test]
+    fn the_source_ends_every_popover_through_one_function() {
+        let source = include_str!("foot.rs");
+        let production = &source[..source.find("#[cfg(test)]").unwrap()];
+        assert_eq!(
+            production.matches("self.pop.close()").count(),
+            1,
+            "a second place closes the popover"
+        );
+        let end = &production[production.find("    fn end(&mut self").unwrap()..];
+        let end = &end[..end
+            .find("    /// The popover ended by the person's own answer")
+            .unwrap()];
+        assert!(end.contains("self.pop.close()"), "{end}");
+        assert!(end.contains("self.session.ended(how)"), "{end}");
+        // Each path, with the `Ended` it passes.
+        let body = |name: &str, next: &str| {
+            let from = production.find(name).unwrap_or_else(|| panic!("{name}"));
+            let rest = &production[from..];
+            &rest[..rest.find(next).unwrap_or(rest.len())]
+        };
+        assert!(body("    fn finish(", "    fn end_later").contains("Ended::Answered"));
+        assert!(body("    fn end_later(", "    fn settle").contains("Ended::Later"));
+        let left = body("    fn focus_left(", "    fn state_changed");
+        assert!(left.contains("app_is_away("), "{left}");
+        assert!(left.contains("Ended::KeyboardLeft { elsewhere }"), "{left}");
+        let changed = body("    fn state_changed(", "    fn released");
+        assert!(changed.contains("profile_changed("), "{changed}");
+        assert!(changed.contains("Ended::Answered"), "{changed}");
+        let released = body("    fn released(", "    fn window_activation");
+        assert!(released.contains("Ended::Answered"), "{released}");
+        assert!(released.contains("self.session.ended(how)"), "{released}");
+        // The hooks that call them.
+        assert!(production.contains("cx.on_release("));
+        assert!(production.contains("cx.observe(&browser"));
+        assert!(production.contains("cx.on_focus_out("));
+        // Only `say` sends an event for the foot's own words; nobody tells the page by hand.
+        assert!(
+            !production.contains("BrowserEvent::FocusPage)"),
+            "a hand-made FocusPage"
+        );
+        assert_eq!(production.matches("event_for(").count(), 3);
+    }
+    /// P5 review M2: a card's command runs with the card still open, and only an ANSWER closes it;
+    /// a refusal (the 33rd space, a profile while a private tab is open) leaves the card and its
+    /// text, and the notice bar says why. Source-level: GPUI has no window in a unit test.
+    #[test]
+    fn a_refused_card_command_keeps_the_card_open_with_its_text() {
+        let source = include_str!("foot.rs");
+        let production = &source[..source.find("#[cfg(test)]").unwrap()];
+        let on_card = &production[production.find("    fn on_card(").unwrap()..];
+        let on_card = &on_card[..on_card
+            .find("    /// Is the open card still about")
+            .unwrap()];
+        let run_at = on_card.find("if self.run(command, window, cx) {").unwrap();
+        let close_at = on_card.find("self.end_later(window, cx);").unwrap();
+        let refused_at = on_card.find("card.refused(window, cx)").unwrap();
+        assert!(
+            run_at < close_at,
+            "the card closes after the command ran: {on_card}"
+        );
+        assert!(
+            close_at < refused_at,
+            "the refusal is the else of the answer: {on_card}"
+        );
+        assert!(
+            on_card[close_at..refused_at].contains("} else if"),
+            "{on_card}"
+        );
+        // `run` says whether the engine answered: `Browser::ui` gives `None` for a refusal.
+        let run = &production[production.find("    fn run(&self").unwrap()..];
+        let run = &run[..run.find("    /// A row of the menu was chosen").unwrap()];
+        assert!(run.contains(".is_some()"), "{run}");
+        // The menu's own rows close first and run after (nothing typed to keep).
+        let act = &production[production.find("    fn act(&mut self").unwrap()..];
+        let act = &act[..act.find("    // ---- presses").unwrap()];
+        assert!(act.contains("self.finish(cx);"), "{act}");
     }
 }
