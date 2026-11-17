@@ -35,9 +35,9 @@ use emblem_testkit::{FakeClock, FakeWeb};
 use serde_json::{Value, json};
 
 use crate::wiring::{
-    AppHost, AppWeb, Dest, Profile, ProfileOp, ProfileReads, RecordKind, SwitchReport, dest_of,
-    load_parts, load_profile_part, load_world_part, open_profile_in, profile_to_open,
-    restore_params, spawn_writer,
+    AppHost, AppWeb, Dest, Launch, LaunchFacts, ProfileOp, ProfileReads, RecordKind, SwitchReport,
+    dest_of, launch as boot, load_parts, load_profile_part, load_world_part, open_profile_in,
+    profile_to_open, restore_params, spawn_writer, with_delete_answer,
 };
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
@@ -367,34 +367,25 @@ struct Run {
 }
 
 impl Run {
+    /// One launch: the world opened (`open_profile_in`) and the state and host built by the one
+    /// function `main` builds them with (`wiring::launch`), so a drift in how the app launches fails
+    /// a test here.
     fn launch(dir: &Path) -> Res<Run> {
         let clock = clock();
         let profile =
             open_profile_in(dir.to_path_buf(), clock.as_ref()).map_err(|e| format!("{e:?}"))?;
-        let Profile {
-            dir: world_dir,
-            pid_file: _,
-            store,
-            other,
-            settings,
-            profiles,
-            part,
-            fell_back,
-            read_only,
-        } = profile;
-        let current = profiles.current_profile().clone();
-        let (parts, session) = part.into_parts(&current);
-        let state = BrowserState {
-            world_is_test: true,
-            profiles,
-            ..BrowserState::with_settings(settings)
-        }
-        .enter_profile(parts);
-        let mut host =
-            AppHost::new(spawn_writer(store), None, read_only).with_world_dir(world_dir.clone());
-        if let Some((id, profile_store)) = other {
-            host = host.with_open_profile(id, spawn_writer(profile_store));
-        }
+        let fell_back = profile.fell_back.clone();
+        let Launch {
+            state,
+            session,
+            host,
+        } = boot(
+            profile,
+            LaunchFacts {
+                world_is_test: true,
+                ..LaunchFacts::default()
+            },
+        );
         let mut run = Run {
             engine: Engine::new(Registry::build(cmds::all())?, state, clock.clone()),
             web: AppWeb::new(FakeWeb::new()),
@@ -461,6 +452,8 @@ impl Run {
             .engine
             .execute(id, params, call, &mut self.web, &mut self.host);
         self.settle()?;
+        // What `Browser::run` does with the answer once the files are dealt with.
+        let out = with_delete_answer(id, out, self.host.take_files_left());
         match out? {
             Outcome::Ready(v) => Ok(v),
             Outcome::Pending(r) => Err(EngineError::new(
@@ -825,11 +818,18 @@ fn relaunching_opens_the_profile_that_was_current_and_only_with_the_flag_on() ->
             Some(StoreError::Locked)
         );
         let mut run = run;
-        // The flag is turned off while in Work (a Settings change, the world's).
+        // The flag is turned off while in Work (a Settings change, the world's): the window goes
+        // back to Personal at once, the way a switch does (the profile commands are dark with the
+        // flag off, so there would be no way back), and Work's file is let go of.
         run.ui(
             "settings.set",
             json!({ "key": "flags.spaces", "value": false }),
         )?;
+        assert_eq!(run.current(), ProfileId::personal());
+        assert_eq!(run.host.current_profile(), &ProfileId::personal());
+        assert!(run.urls().contains(&"https://a.example/page".to_owned()));
+        assert!(!run.history().iter().any(|u| u.contains("work.example")));
+        drop(Store::open_profile(dir.path(), &pid("p2"))?);
         run.finish();
     }
     // With the flag off the browser is as it was before profiles: Personal, whatever the list says.
@@ -844,10 +844,26 @@ fn relaunching_opens_the_profile_that_was_current_and_only_with_the_flag_on() ->
         drop(Store::open_profile(dir.path(), &pid("p2"))?);
         run.finish();
     }
-    // The list still says Work is the one, so turning the flag back on brings it back.
+    // The list says Personal is the one now (where the person was left), and Work is still in it:
+    // turning the flag back on moves nothing, and Work is one switch away.
     let reader = FakeClock::new(0);
-    let world = Store::open(dir.path())?;
-    assert_eq!(world.load_profiles(&reader)?.current(), &pid("p2"));
+    {
+        let world = Store::open(dir.path())?;
+        let registry = world.load_profiles(&reader)?;
+        assert_eq!(registry.current(), &ProfileId::personal());
+        assert!(registry.get(&pid("p2")).is_some());
+    }
+    let mut run = Run::launch(dir.path())?;
+    turn_spaces_on(&mut run)?;
+    assert_eq!(
+        run.current(),
+        ProfileId::personal(),
+        "on again: nothing moves"
+    );
+    run.finish();
+    let run = Run::launch(dir.path())?;
+    assert_eq!(run.current(), ProfileId::personal());
+    run.finish();
     Ok(())
 }
 
@@ -1458,6 +1474,325 @@ fn a_profile_file_from_before_spaces_opens_as_its_one_home_space_with_its_tabs()
         ["old1.example", "old2.example"]
     );
     assert_eq!(run.web.page.live().len(), 1);
+    run.finish();
+    Ok(())
+}
+
+// ---- a profile whose files could not be removed (P5 F1) ----------------------------------------
+
+fn pending_file(dir: &Path) -> PathBuf {
+    dir.join(emblem_store::PENDING_REMOVE_FILE)
+}
+
+#[test]
+fn a_delete_that_could_not_remove_the_files_says_so_lists_the_folder_and_the_next_launch_removes_it()
+-> Res<()> {
+    let dir = tempfile::tempdir()?;
+    let mut run = Run::launch(dir.path())?;
+    turn_spaces_on(&mut run)?;
+    // A delete that works says nothing about files and lists nothing.
+    run.ui("profile.new", json!({ "name": "Gone" }))?;
+    run.ui("profile.switch", json!({ "profile": "personal" }))?;
+    let answer = run.ui("profile.delete", json!({ "profile": "p2" }))?;
+    assert!(answer.get("filesNotRemoved").is_none(), "{answer}");
+    assert!(!dir.path().join("Profiles/p2").exists());
+    assert!(!pending_file(dir.path()).exists());
+
+    // A delete whose file is open in another Emblem: the answer says the files stayed.
+    run.ui("profile.new", json!({ "name": "Work" }))?;
+    run.ui("profile.switch", json!({ "profile": "personal" }))?;
+    let folder = dir.path().join("Profiles/p3");
+    assert!(folder.join("emblem.redb").is_file());
+    let elsewhere = Store::open_profile(dir.path(), &pid("p3"))?;
+    let answer = run.ui("profile.delete", json!({ "profile": "p3" }))?;
+    assert_eq!(answer["filesNotRemoved"], json!(true), "{answer}");
+    assert_eq!(answer["id"], json!("p3"), "the rest of the answer is kept");
+    assert!(folder.join("emblem.redb").is_file(), "it is still there");
+    assert_eq!(std::fs::read_to_string(pending_file(dir.path()))?, "p3\n");
+    assert!(
+        run.state().profiles.get(&pid("p3")).is_none(),
+        "gone from the list"
+    );
+    // The flag is for that one answer: the next command does not carry it.
+    let next = run.ui("profile.rename", json!({ "name": "Me" }))?;
+    assert!(next.get("filesNotRemoved").is_none());
+    run.finish();
+
+    // A launch while the file is still open elsewhere tries and fails: it stays listed.
+    let run = Run::launch(dir.path())?;
+    assert!(folder.join("emblem.redb").is_file());
+    assert_eq!(std::fs::read_to_string(pending_file(dir.path()))?, "p3\n");
+    run.finish();
+
+    // The next launch, with the file free, removes the folder and the list.
+    drop(elsewhere);
+    let run = Run::launch(dir.path())?;
+    assert!(!folder.exists(), "the folder is gone");
+    assert!(!pending_file(dir.path()).exists(), "and so is the list");
+    assert!(
+        dir.path().join("emblem.redb").is_file(),
+        "the world's file stays"
+    );
+    run.finish();
+    Ok(())
+}
+
+#[test]
+fn the_launch_skips_a_bad_line_and_leaves_alone_a_profile_the_list_has() -> Res<()> {
+    let dir = tempfile::tempdir()?;
+    let mut run = Run::launch(dir.path())?;
+    turn_spaces_on(&mut run)?;
+    run.ui("profile.new", json!({ "name": "Work" }))?;
+    run.ui("profile.switch", json!({ "profile": "personal" }))?;
+    run.finish();
+    // A leftover folder (`p9`) that is not in the list, one that is (`p2`), a file that must not go.
+    drop(Store::open_profile(dir.path(), &pid("p9"))?);
+    std::fs::write(dir.path().join("keep.txt"), b"mine")?;
+    std::fs::write(
+        pending_file(dir.path()),
+        "../keep.txt\npersonal\n\nnot an id\np2\n/etc\nP9\np9\n",
+    )?;
+
+    let run = Run::launch(dir.path())?;
+    assert!(
+        !dir.path().join("Profiles/p9").exists(),
+        "the one that was listed went"
+    );
+    assert!(
+        dir.path().join("Profiles/p2/emblem.redb").is_file(),
+        "p2 is in the list of profiles: the note is old, the folder is not removed"
+    );
+    assert_eq!(std::fs::read(dir.path().join("keep.txt"))?, b"mine");
+    assert!(dir.path().join("emblem.redb").is_file());
+    assert!(!pending_file(dir.path()).exists());
+    assert!(run.state().profiles.get(&pid("p2")).is_some());
+    run.finish();
+    Ok(())
+}
+
+// ---- one launch function (P5 F1) ----------------------------------------------------------------
+
+#[test]
+fn the_launch_state_is_the_one_a_switch_builds_and_carries_the_facts_it_is_given() -> Res<()> {
+    let dir = tempfile::tempdir()?;
+    write_settings_and_profiles(dir.path(), "p2")?;
+    {
+        let store = Store::open_profile(dir.path(), &pid("p2"))?;
+        write_spaces_and_session(&store, &two_spaces_state())?;
+    }
+    let profile = open_profile_in(dir.path().to_path_buf(), clock().as_ref())
+        .map_err(|e| format!("{e:?}"))?;
+    let Launch {
+        state,
+        session,
+        host,
+    } = boot(
+        profile,
+        LaunchFacts {
+            world_is_test: true,
+            kill_for_test: true,
+            sheets_missing: true,
+            pip_missing: true,
+            ..LaunchFacts::default()
+        },
+    );
+    // The facts of the machine.
+    assert!(
+        state.world_is_test && state.kill_for_test && state.sheets_missing && state.pip_missing
+    );
+    // The world's: the settings and the list of profiles, with p2 current.
+    assert!(state.settings.flags.spaces);
+    assert_eq!(state.profiles.current(), &pid("p2"));
+    assert_eq!(
+        host.current_profile(),
+        &pid("p2"),
+        "the host writes to p2's file"
+    );
+    // The profile's: the spaces its file holds, and the session to restore.
+    assert_eq!(state.spaces.list().len(), 2);
+    assert_eq!(state.spaces.current(), SpaceId::from_raw(2));
+    assert_eq!(session.map(|s| s.spaces.len()), Some(1));
+    drop(host);
+    Ok(())
+}
+
+// ---- private tabs in a parked space, in files (P5 F1) -------------------------------------------
+
+fn private_tab(run: &mut Run, page: &str) -> Res<TabId> {
+    let out = run.ui("tab.new", json!({ "url": page, "private": true }))?;
+    Ok(serde_json::from_value(out["id"].clone())?)
+}
+
+/// Is `needle` in the bytes of any file under `dir` (read, never changed)?
+fn files_mentioning(dir: &Path, needle: &str) -> Vec<PathBuf> {
+    files_under(dir)
+        .into_iter()
+        .filter(|file| {
+            std::fs::read(file)
+                .is_ok_and(|bytes| bytes.windows(needle.len()).any(|w| w == needle.as_bytes()))
+        })
+        .collect()
+}
+
+const SECRETS: [&str; 6] = [
+    "secret-one",
+    "secret-two",
+    "hunter2",
+    "Secret one title",
+    "Secret two title",
+    "Secret three",
+];
+
+fn assert_no_secret_in_any_file(dir: &Path, when: &str) {
+    for needle in SECRETS {
+        let found = files_mentioning(dir, needle);
+        assert!(found.is_empty(), "{when}: {needle} is in {found:?}");
+    }
+}
+
+/// A private tab in the space that is parked, one in the space that is shown, and a normal page in
+/// each: what the person did in a profile with two spaces.
+fn private_tabs_in_two_spaces(run: &mut Run, suffix: &str) -> Res<(TabId, TabId)> {
+    let normal = run.open(&format!("https://normal-{suffix}.example/"))?;
+    run.visit(
+        normal,
+        &format!("https://normal-{suffix}.example/page"),
+        &format!("Normal {suffix} page"),
+    )?;
+    let parked = private_tab(
+        run,
+        &format!("https://secret-one.example/{suffix}?q=hunter2"),
+    )?;
+    run.visit(
+        parked,
+        "https://secret-one.example/more",
+        "Secret one title",
+    )?;
+    // Space 1 is left (and parked) with the private tab in it.
+    run.ui("space.new", json!({ "name": "Second" }))?;
+    let shown = private_tab(run, &format!("https://secret-two.example/{suffix}"))?;
+    run.visit(shown, "https://secret-two.example/more", "Secret two title")?;
+    // A normal tab afterwards: the session is written again with the private ones still open.
+    let after = run.open(&format!("https://after-{suffix}.example/"))?;
+    run.visit(after, &format!("https://after-{suffix}.example/"), "After")?;
+    assert!(
+        run.state()
+            .parked
+            .values()
+            .flat_map(|s| s.tabs.iter())
+            .any(|t| t.private)
+    );
+    assert!(run.state().strip.tabs.iter().any(|t| t.private));
+    Ok((parked, shown))
+}
+
+#[test]
+fn private_tabs_in_a_parked_space_and_in_the_shown_one_of_two_profiles_leave_no_byte_in_any_file()
+-> Res<()> {
+    let dir = tempfile::tempdir()?;
+    let mut run = Run::launch(dir.path())?;
+    turn_spaces_on(&mut run)?;
+
+    // Personal: a private tab in each of two spaces, then everything written.
+    let (parked, shown) = private_tabs_in_two_spaces(&mut run, "a")?;
+    run.host.flush();
+    assert_no_secret_in_any_file(dir.path(), "Personal, private tabs open");
+    // The scan can see what it looks for: the normal pages are in the world's file.
+    assert!(
+        !files_mentioning(dir.path(), "normal-a.example").is_empty(),
+        "a normal page of Personal is in a file"
+    );
+
+    // The private tabs are closed (a switch needs none open), one of them in the parked space.
+    run.ui("tab.close", json!({ "id": shown.0 }))?;
+    run.ui("space.enter", json!({ "space": 1 }))?;
+    run.ui("tab.close", json!({ "id": parked.0 }))?;
+    run.ui("profile.new", json!({ "name": "Work" }))?;
+    assert_eq!(run.current(), pid("p2"));
+
+    // Work, its own file: the same, with the private tabs still open when it is flushed.
+    private_tabs_in_two_spaces(&mut run, "b")?;
+    run.host.flush();
+    assert!(dir.path().join("Profiles/p2/emblem.redb").is_file());
+    assert_no_secret_in_any_file(dir.path(), "Work, private tabs open");
+    assert!(
+        files_mentioning(dir.path(), "normal-b.example")
+            .iter()
+            .any(|f| f.starts_with(dir.path().join("Profiles/p2"))),
+        "a normal page of Work is in Work's file"
+    );
+    // And after everything is written and every file let go of.
+    run.finish();
+    assert_no_secret_in_any_file(dir.path(), "after the quit");
+    Ok(())
+}
+
+// ---- what a switch waits for (P5 F1) --------------------------------------------------------------
+
+#[test]
+fn a_switch_into_a_profile_with_two_thousand_history_rows_and_a_hundred_tabs_is_timed() -> Res<()> {
+    use std::time::Instant;
+
+    let dir = tempfile::tempdir()?;
+    // Personal (the world's file): 2,000 history rows and a session of 100 tabs.
+    {
+        let store = Store::open(dir.path())?;
+        let mut state = with_tab();
+        let mut records = Vec::new();
+        for n in 0..2_000_u64 {
+            records.push(visit(
+                &mut state,
+                &format!("https://site-{n}.example/page"),
+                n + 1,
+            ));
+        }
+        let mut tabs = BrowserState::default();
+        let mut last = None;
+        for n in 1..=100_u64 {
+            let tab = page_tab(n, &format!("https://tab-{n}.example/"));
+            let event = Event::TabOpened(tab);
+            tabs.apply(&event);
+            last = Persisted::from_event(&event, &tabs);
+        }
+        store.write(|tx| {
+            for record in &records {
+                tx.put(record)?;
+            }
+            if let Some(session) = &last {
+                tx.put(session)?;
+            }
+            Ok(())
+        })?;
+    }
+    write_settings_and_profiles(dir.path(), "p2")?;
+    // The person is in p2 (empty); the switch goes to Personal and reads all of that.
+    let mut run = Run::launch(dir.path())?;
+    assert_eq!(run.current(), pid("p2"));
+    run.host.flush();
+
+    // The read the window waits for, alone: the writer's flush and the loads of the file.
+    let clk = clock();
+    let started = Instant::now();
+    let part = run.host.enter_profile(&ProfileId::personal(), &clk)?;
+    let read = started.elapsed();
+    assert_eq!(part.history.entries.len(), 2_000);
+    assert_eq!(part.session.as_ref().map(|s| s.tabs.len()), Some(100));
+    // Back to p2 so the whole switch can be timed from the same place.
+    run.host.enter_profile(&pid("p2"), &clk)?;
+
+    // The whole `profile.switch`: the engine's half, the read, the state, the restore of 100 tabs.
+    let started = Instant::now();
+    run.ui("profile.switch", json!({ "profile": "personal" }))?;
+    let whole = started.elapsed();
+    assert_eq!(run.history().len(), 2_000);
+    assert_eq!(run.state().strip.tabs.len(), 100);
+    assert_eq!(run.web.page.live().len(), 1, "R1: one view");
+    crate::wiring::log(&format!(
+        "profile switch with 2,000 history rows and 100 tabs: read {read:?}, whole {whole:?}"
+    ));
+    // Not a performance gate (other builds share the machine): only a guard against a switch that
+    // waits for seconds.
+    assert!(whole < std::time::Duration::from_secs(5), "{whole:?}");
     run.finish();
     Ok(())
 }

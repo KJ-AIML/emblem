@@ -14,8 +14,8 @@ use emblem_blueprint::Settings;
 use emblem_domain::reader::Budget;
 use emblem_domain::shield::Rule;
 use emblem_domain::{
-    BookmarkTree, DownloadEntry, Event, ExternalUrl, History, IconKey, Png, ProfileParts, Profiles,
-    SessionDoc, Spaces, home_spaces,
+    BookmarkTree, BrowserState, DownloadEntry, Event, ExternalUrl, History, IconKey, Png,
+    ProfileParts, Profiles, SessionDoc, Spaces, home_spaces,
 };
 use emblem_engine::{
     Call, Capabilities, Effect, Engine, EngineError, Host, Outcome, Stopwatch, WebEngine, WebError,
@@ -195,6 +195,9 @@ struct OpenProfile {
 pub struct DeleteOutcome {
     pub stores: Vec<StoreKey>,
     pub result: Result<(), StoreError>,
+    /// The profile's database file is still on disk (removing it failed): the person is told, and
+    /// the folder is listed for the next launch to try again (`emblem_store::note_pending_remove`).
+    pub files_left: bool,
 }
 
 /// The app side of the engine: records go to the writers, replies wait for whoever asked
@@ -240,6 +243,9 @@ pub struct AppHost {
     /// The answers that landed and who waits for them (see `replies`).
     pub(crate) replies: Replies,
     pid_file: Option<PathBuf>,
+    /// A profile that was deleted left its database file behind (`DeleteOutcome::files_left`) since
+    /// `take_files_left`.
+    files_left: bool,
 }
 
 impl AppHost {
@@ -263,6 +269,7 @@ impl AppHost {
             announced: BTreeSet::new(),
             replies: Replies::default(),
             pid_file,
+            files_left: false,
         }
     }
 
@@ -320,6 +327,28 @@ impl AppHost {
     /// a command the window ran, so a "Bookmarked" is not said over a write that was lost.
     pub fn take_dropped(&mut self) -> Vec<RecordKind> {
         std::mem::take(&mut self.dropped).into_iter().collect()
+    }
+
+    /// Did a profile delete since the last call leave the profile's database file behind? Taken out.
+    /// The answer of `profile.delete` says so (`with_delete_answer`), and the notice bar tells the
+    /// person.
+    pub fn take_files_left(&mut self) -> bool {
+        std::mem::take(&mut self.files_left)
+    }
+
+    /// Writes what the writers hold now, in the world's file and in the open profile's, and waits for
+    /// it (a test reads the files, or times what a switch waits for).
+    #[cfg(test)]
+    pub(crate) fn flush(&self) {
+        for writer in self
+            .world
+            .iter()
+            .chain(self.other.iter().map(|open| &open.writer))
+        {
+            if let Err(e) = writer.with_store(|_| ()) {
+                log(&format!("flush: {e}"));
+            }
+        }
     }
 
     /// The window's reply for `id`, taken out (an id the router claimed never waits here).
@@ -430,6 +459,7 @@ impl AppHost {
         let refused = |why: &str| DeleteOutcome {
             stores: Vec::new(),
             result: Err(StoreError::Io(why.to_owned())),
+            files_left: false,
         };
         let Some(world_dir) = self.world_dir.clone() else {
             return refused("no world folder to find the profile in");
@@ -459,11 +489,22 @@ impl AppHost {
         }
         let result = emblem_store::remove_profile(&world_dir, id);
         // A file that is still there (open elsewhere) is a profile that was not deleted: its
-        // sign-ins stay, and so do the stores that hold them.
-        if file.exists() {
+        // sign-ins stay, and so do the stores that hold them. The profile is gone from the list
+        // already, so nothing would try again: the folder is noted for the next launch.
+        let files_left = file.exists();
+        if files_left {
             stores.clear();
+            if let Err(e) = emblem_store::note_pending_remove(&world_dir, id) {
+                log(&format!(
+                    "profile {id}: its folder could not be listed for the next launch: {e}"
+                ));
+            }
         }
-        DeleteOutcome { stores, result }
+        DeleteOutcome {
+            stores,
+            result,
+            files_left,
+        }
     }
 
     /// Removes the pid file, then writes what is pending and stops the writers (the open profile's
@@ -1080,6 +1121,16 @@ pub fn open_profile_in(dir: PathBuf, clock: &dyn Clock) -> Result<Profile, OpenE
         profiles,
         mut read_only,
     } = load_world_part(&store, clock);
+    // A profile folder an earlier run could not remove: one more try, now that the list says which
+    // profiles exist (an id the list has again is not touched).
+    for (id, result) in emblem_store::retry_pending_removes(&dir, |id| profiles.get(id).is_some()) {
+        match result {
+            Ok(()) => log(&format!("profile {id}: its folder was removed at launch")),
+            Err(e) => log(&format!(
+                "profile {id}: its folder is still not removed ({e})"
+            )),
+        }
+    }
     let wanted = profile_to_open(&settings, &profiles);
     let mut fell_back = None;
     let mut open = None;
@@ -1116,7 +1167,98 @@ pub fn open_profile_in(dir: PathBuf, clock: &dyn Clock) -> Result<Profile, OpenE
     })
 }
 
+// ---- the launch, built (one function for `main` and the tests) --------------------------------
+
+/// What the launch knows about the machine and the world, which no file holds: the facts of the web
+/// engine and the world's kind that go into the `BrowserState` (steps 6 and 7 of `main`).
+#[derive(Debug, Default)]
+pub struct LaunchFacts {
+    /// A test world (`--world NAME`), not the real one (R9).
+    pub world_is_test: bool,
+    pub kill_for_test: bool,
+    pub sheets_missing: bool,
+    pub pip_missing: bool,
+    /// The extra Shield rules of a test world.
+    pub shield_test_extra: Vec<Rule>,
+    /// The updater's facts (`updater::plan`).
+    pub update: emblem_domain::update::UpdateRuntime,
+}
+
+/// What the launch built from the profile it opened.
+pub struct Launch {
+    /// The browser's state: the world's settings and list of profiles, and the open profile's data
+    /// put in the way a switch puts it (`BrowserState::enter_profile`), so the launch and a switch
+    /// cannot drift apart.
+    pub state: BrowserState,
+    /// The open profile's saved session, for `session.restore` (`restore_params`).
+    pub session: Option<SessionDoc>,
+    /// The host over the world's writer, with the open profile's writer when it is not Personal.
+    pub host: AppHost,
+}
+
+/// Builds the launch from the profile `open_profile_in` opened: the state and the host. `main` and
+/// the tests (`profile_tests::Run::launch`) both call this, so what the app does at launch is what
+/// the tests check. The caller reads what it needs from `profile` first (the launch notice, the
+/// first download id, ...): it is taken apart here.
+pub fn launch(profile: Profile, facts: LaunchFacts) -> Launch {
+    let Profile {
+        dir,
+        pid_file,
+        store,
+        other,
+        settings,
+        profiles,
+        part,
+        fell_back: _,
+        read_only,
+    } = profile;
+    let current = profiles.current_profile().clone();
+    let (parts, session) = part.into_parts(&current);
+    let state = BrowserState {
+        world_is_test: facts.world_is_test,
+        kill_for_test: facts.kill_for_test,
+        sheets_missing: facts.sheets_missing,
+        pip_missing: facts.pip_missing,
+        shield_test_extra: facts.shield_test_extra,
+        update: facts.update,
+        profiles,
+        // The settings, and with them where the sidebar starts: folded exactly when the
+        // `sidebar_hides` flag is on (the fold itself is never saved).
+        ..BrowserState::with_settings(settings)
+    }
+    .enter_profile(parts);
+    let mut host = AppHost::new(spawn_writer(store), pid_file, read_only).with_world_dir(dir);
+    if let Some((id, profile_store)) = other {
+        host = host.with_open_profile(id, spawn_writer(profile_store));
+    }
+    Launch {
+        state,
+        session,
+        host,
+    }
+}
+
 // ---- switching and deleting profiles ----------------------------------------------------------
+
+/// What `profile.delete` answers once the app has removed the files (`Browser::run`): when the
+/// profile's database file was left behind (`AppHost::take_files_left`) the answer has
+/// `filesNotRemoved: true`, which the notice bar turns into "Profile files could not be removed".
+/// Any other command, and a delete that left nothing, keep their answer.
+pub fn with_delete_answer(
+    command: &str,
+    out: Result<Outcome<Value>, EngineError>,
+    files_left: bool,
+) -> Result<Outcome<Value>, EngineError> {
+    match out {
+        Ok(Outcome::Ready(Value::Object(mut answer)))
+            if command == "profile.delete" && files_left =>
+        {
+            answer.insert("filesNotRemoved".to_owned(), Value::Bool(true));
+            Ok(Outcome::Ready(Value::Object(answer)))
+        }
+        other => other,
+    }
+}
 
 /// A profile the host entered, with what it held.
 struct Entered {
@@ -1271,10 +1413,15 @@ pub fn delete_profile(
     id: &ProfileId,
     clock: &dyn Clock,
 ) {
-    let DeleteOutcome { stores, result } = host.delete_profile(id, clock);
+    let DeleteOutcome {
+        stores,
+        result,
+        files_left,
+    } = host.delete_profile(id, clock);
     if let Err(e) = result {
         log(&format!("profile {id} was not fully removed: {e}"));
     }
+    host.files_left |= files_left;
     for key in stores {
         if let Err(e) = web.apply(&Effect::EraseStore { key }) {
             log(&format!("profile {id}: erasing a WebKit store: {e}"));
