@@ -14,6 +14,12 @@
 //! - **Help**: nothing of its own. `emblem_sys_mac::set_help_menu` names it `NSApp.helpMenu`, so
 //!   AppKit gives it its search field, which finds any menu item of the app.
 //!
+//! With the `spaces` flag on (P5) the bar also has **File > Profile**, **Tabs > Space** and
+//! **Tabs > Move Tab to Space**, whose items are the person's spaces and profiles: `menus_for` builds
+//! them from a `MenuModel` (the little the bar shows of the state), and `app` rebuilds the bar with
+//! `set_menus` only when the model changes, never per frame. With the flag off the model is
+//! `MenuModel::off()` and the bar is what it always was.
+//!
 //! The standard items are GPUI actions with no command behind them (the engine never sees them):
 //! `About` is AppKit's about panel, `Hide`, `HideOthers` and `ShowAll` are GPUI's own calls
 //! (`App::hide`, `hide_other_apps`, `unhide_other_apps`), `Minimize`, `Zoom` and `BringAllToFront`
@@ -21,13 +27,16 @@
 //! `trampoline::guard` (R5).
 
 use emblem_blueprint::{Keymap, SystemAction};
+use emblem_domain::BrowserState;
+use emblem_primitives::{ProfileId, SpaceId};
 use emblem_sys_mac::{AboutInfo, trampoline};
-use gpui::{App, Menu, MenuItem, OsAction, SystemMenuType, WindowHandle, actions};
+use gpui::{App, Menu, MenuItem, OsAction, SharedString, SystemMenuType, WindowHandle, actions};
+use serde_json::{Value, json};
 
 use crate::app::{
     Browser, CURTAIN_PICK, EditCopy, EditCut, EditPaste, EditRedo, EditSelectAll, EditUndo,
     FindNext, FindOpen, FindPrev, PIP_TOGGLE, PasteAndGoMenu, Quit, READER_TOGGLE, RunCommand,
-    UPDATE_CHECK_NOW,
+    RunCommandWith, UPDATE_CHECK_NOW,
 };
 use crate::ui::window::WindowView;
 
@@ -47,6 +56,101 @@ actions!(
         TogglePin
     ]
 );
+
+/// The card a menu item asks the window to open. A menu cannot ask for a name, so the items that
+/// need one (New Space…, New Profile…, Rename Profile…, Delete Profile…) open a card of the sidebar
+/// foot's instead (`app::open_space_card`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CardKind {
+    NewSpace,
+    /// The foot's right-click menu asks for it; no menu item does.
+    #[allow(
+        dead_code,
+        reason = "asked for by the sidebar foot's menu (S4), not by a menu item"
+    )]
+    RenameSpace,
+    NewProfile,
+    /// Renames the current profile.
+    RenameProfile,
+    /// Deletes the current profile (never Personal).
+    DeleteProfile,
+}
+
+/// A menu item that opens a card (`app::open_space_card`). UI only: the engine never sees it; the
+/// card's own button runs the command (`space.new`, `profile.rename`, ...).
+#[derive(Debug, Clone, PartialEq, Eq, gpui::Action)]
+#[action(namespace = emblem, no_json, no_register)]
+pub struct OpenSpaceCard {
+    pub kind: CardKind,
+}
+
+/// What the bar shows of the state, and nothing else: whether spaces and profiles are on, the
+/// spaces (id and name) in order and which one is current, the profiles and which one is current.
+/// It is the key of the dynamic menus: `app` builds the bar from it and rebuilds the bar only when
+/// a new model is not equal to the one on show (`refresh`). Tabs opening and closing, pages
+/// loading and every other change of the state leave it as it was.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MenuModel {
+    on: bool,
+    spaces: Vec<(SpaceId, String)>,
+    space: SpaceId,
+    profiles: Vec<(ProfileId, String)>,
+    profile: ProfileId,
+}
+
+impl MenuModel {
+    /// The flag off: no space or profile item, whatever the state holds.
+    pub fn off() -> MenuModel {
+        MenuModel {
+            on: false,
+            spaces: Vec::new(),
+            space: SpaceId::FIRST,
+            profiles: Vec::new(),
+            profile: ProfileId::personal(),
+        }
+    }
+
+    /// The model of `state`. With the flag off it is `off()`, so a change of spaces or profiles
+    /// that nobody sees does not rebuild the bar.
+    pub fn of(state: &BrowserState) -> MenuModel {
+        if !state.settings.flags.spaces {
+            return MenuModel::off();
+        }
+        MenuModel {
+            on: true,
+            spaces: state
+                .spaces
+                .list()
+                .iter()
+                .map(|s| (s.id, s.name.clone()))
+                .collect(),
+            space: state.spaces.current(),
+            profiles: state
+                .profiles
+                .list()
+                .iter()
+                .map(|p| (p.id.clone(), p.name.clone()))
+                .collect(),
+            profile: state.profiles.current().clone(),
+        }
+    }
+}
+
+impl Default for MenuModel {
+    fn default() -> MenuModel {
+        MenuModel::off()
+    }
+}
+
+/// Puts `now` on show and says whether the bar must be rebuilt: only when `now` is not what is
+/// already shown.
+pub fn refresh(shown: &mut MenuModel, now: MenuModel) -> bool {
+    if *shown == now {
+        return false;
+    }
+    *shown = now;
+    true
+}
 
 /// The name of the menu GPUI hands to AppKit as `NSApp.windowsMenu` (it looks for this exact name).
 pub const WINDOW_MENU: &str = "Window";
@@ -127,6 +231,10 @@ pub fn install_handlers(browser: &gpui::Entity<Browser>, cx: &mut App) {
     cx.on_action(move |_: &CloseWindow, cx: &mut App| {
         trampoline::guard(|| Browser::quit(&closer, cx));
     });
+    // The items that need a name open a card of the sidebar foot's.
+    cx.on_action(|card: &OpenSpaceCard, cx: &mut App| {
+        trampoline::guard(|| crate::app::open_space_card(card.kind, cx));
+    });
     // `TogglePin` is the window's (`WindowView::render` listens for it while a tab is selected), so
     // GPUI greys the menu item when none is.
 }
@@ -159,7 +267,7 @@ fn command(name: &'static str, id: &'static str) -> MenuItem {
 /// A menu item for the keymap's binding at `accelerator`, so the item runs exactly what the
 /// shortcut does (and the menu shows the shortcut). An accelerator the keymap does not bind
 /// gives an item that runs `id` with no params, which `every_menu_command_is_known` catches.
-fn bound(name: &'static str, id: &'static str, accelerator: &str) -> MenuItem {
+fn bound(name: impl Into<SharedString>, id: &'static str, accelerator: &str) -> MenuItem {
     let params = Keymap::default()
         .bindings()
         .iter()
@@ -168,13 +276,152 @@ fn bound(name: &'static str, id: &'static str, accelerator: &str) -> MenuItem {
     MenuItem::action(name, RunCommand { id, params })
 }
 
+/// A menu item that runs `id` with params only known now (a space's or a profile's id).
+fn run_with(name: impl Into<SharedString>, id: &'static str, params: &Value) -> MenuItem {
+    MenuItem::action(
+        name,
+        RunCommandWith {
+            id,
+            params: params.to_string(),
+        },
+    )
+}
+
+/// A menu item that opens a card.
+fn card(name: &'static str, kind: CardKind) -> MenuItem {
+    MenuItem::action(name, OpenSpaceCard { kind })
+}
+
 fn tab_number(name: &'static str, n: u8) -> MenuItem {
     bound(name, "tab.selectIndex", &format!("cmd-{n}"))
 }
 
-/// The menu bar. Every keymap shortcut is also a menu item (ADR-001), and the edit items are
-/// `OsAction`s so a focused page gets them.
+/// The most spaces that have a key: ⌃1 to ⌃9.
+const KEYED_SPACES: usize = 9;
+
+/// **Tabs > Space**: New Space…, Next Space, Previous Space, then each space (a check on the
+/// current one; ⌃1 to ⌃9 on the first nine, which run what the keys run).
+fn space_submenu(model: &MenuModel) -> MenuItem {
+    let several = model.spaces.len() > 1;
+    let mut items = vec![
+        card("New Space\u{2026}", CardKind::NewSpace),
+        command("Next Space", "space.next").disabled(!several),
+        command("Previous Space", "space.prev").disabled(!several),
+        MenuItem::separator(),
+    ];
+    for (at, (id, name)) in model.spaces.iter().enumerate() {
+        let item = if at < KEYED_SPACES {
+            bound(
+                name.clone(),
+                "space.enterIndex",
+                &format!("ctrl-{}", at + 1),
+            )
+        } else {
+            run_with(name.clone(), "space.enter", &json!({ "space": id.get() }))
+        };
+        items.push(item.checked(*id == model.space));
+    }
+    MenuItem::submenu(Menu::new("Space").items(items))
+}
+
+/// **Tabs > Move Tab to Space**: every space but the current one; greyed with only one space.
+fn move_submenu(model: &MenuModel) -> MenuItem {
+    let items: Vec<MenuItem> = model
+        .spaces
+        .iter()
+        .filter(|(id, _)| *id != model.space)
+        .map(|(id, name)| {
+            run_with(
+                name.clone(),
+                "tab.moveToSpace",
+                &json!({ "space": id.get() }),
+            )
+        })
+        .collect();
+    let none = items.is_empty();
+    MenuItem::submenu(Menu::new("Move Tab to Space").items(items).disabled(none))
+}
+
+/// **File > Profile**: the profiles with a check on the current one (from two on), then New
+/// Profile…, Rename Profile… and, but never for Personal, Delete Profile… (the last two act on the
+/// current profile).
+fn profile_submenu(model: &MenuModel) -> MenuItem {
+    let mut items = Vec::new();
+    if model.profiles.len() > 1 {
+        for (id, name) in &model.profiles {
+            items.push(
+                run_with(
+                    name.clone(),
+                    "profile.switch",
+                    &json!({ "profile": id.as_str() }),
+                )
+                .checked(*id == model.profile),
+            );
+        }
+        items.push(MenuItem::separator());
+    }
+    items.push(card("New Profile\u{2026}", CardKind::NewProfile));
+    items.push(card("Rename Profile\u{2026}", CardKind::RenameProfile));
+    if !model.profile.is_personal() {
+        items.push(card("Delete Profile\u{2026}", CardKind::DeleteProfile));
+    }
+    MenuItem::submenu(Menu::new("Profile").items(items))
+}
+
+/// The menu bar with spaces and profiles off, as it always was (`menus_for(&MenuModel::off())`):
+/// what the tests of today's menus read.
+#[cfg(test)]
 pub fn menus() -> Vec<Menu> {
+    menus_for(&MenuModel::off())
+}
+
+/// The menu bar. Every keymap shortcut is also a menu item (ADR-001), and the edit items are
+/// `OsAction`s so a focused page gets them. With spaces on (`model`) File gains its Profile
+/// submenu and Tabs its Space and Move Tab to Space submenus.
+pub fn menus_for(model: &MenuModel) -> Vec<Menu> {
+    let mut file = Vec::new();
+    if model.on {
+        file.push(profile_submenu(model));
+        file.push(MenuItem::separator());
+    }
+    file.extend([
+        command("New Tab", "tab.new"),
+        command("New Private Tab", "tab.newPrivate"),
+        command("Reopen Closed Tab", "tab.reopen"),
+        MenuItem::separator(),
+        command("Close Tab", "tab.close"),
+        MenuItem::action("Close Window", CloseWindow),
+    ]);
+    let mut tabs = vec![
+        command("Open Location\u{2026}", "field.focus"),
+        MenuItem::separator(),
+        command("Next Tab", "tab.selectNext"),
+        command("Previous Tab", "tab.selectPrev"),
+        MenuItem::separator(),
+        tab_number("Tab 1", 1),
+        tab_number("Tab 2", 2),
+        tab_number("Tab 3", 3),
+        tab_number("Tab 4", 4),
+        tab_number("Tab 5", 5),
+        tab_number("Tab 6", 6),
+        tab_number("Tab 7", 7),
+        tab_number("Tab 8", 8),
+        tab_number("Last Tab", 9),
+        MenuItem::separator(),
+    ];
+    if model.on {
+        tabs.push(space_submenu(model));
+        tabs.push(move_submenu(model));
+        tabs.push(MenuItem::separator());
+    }
+    tabs.extend([
+        MenuItem::action("Pin or Unpin Tab", TogglePin),
+        command("Duplicate Tab", "tab.duplicate"),
+        command("Copy Address", "tab.copyAddress"),
+        MenuItem::action("Paste and Go", PasteAndGoMenu),
+        MenuItem::separator(),
+        command("Close Other Tabs", "tab.closeOthers"),
+    ]);
     vec![
         Menu::new("Emblem").items([
             MenuItem::action("About Emblem", About),
@@ -190,14 +437,7 @@ pub fn menus() -> Vec<Menu> {
             MenuItem::separator(),
             MenuItem::action("Quit Emblem", Quit),
         ]),
-        Menu::new("File").items([
-            command("New Tab", "tab.new"),
-            command("New Private Tab", "tab.newPrivate"),
-            command("Reopen Closed Tab", "tab.reopen"),
-            MenuItem::separator(),
-            command("Close Tab", "tab.close"),
-            MenuItem::action("Close Window", CloseWindow),
-        ]),
+        Menu::new("File").items(file),
         Menu::new("Edit").items([
             MenuItem::os_action("Undo", EditUndo, OsAction::Undo),
             MenuItem::os_action("Redo", EditRedo, OsAction::Redo),
@@ -241,29 +481,7 @@ pub fn menus() -> Vec<Menu> {
             MenuItem::separator(),
             bound("Show Bookmarks", "page.open", "cmd-alt-b"),
         ]),
-        Menu::new("Tabs").items([
-            command("Open Location\u{2026}", "field.focus"),
-            MenuItem::separator(),
-            command("Next Tab", "tab.selectNext"),
-            command("Previous Tab", "tab.selectPrev"),
-            MenuItem::separator(),
-            tab_number("Tab 1", 1),
-            tab_number("Tab 2", 2),
-            tab_number("Tab 3", 3),
-            tab_number("Tab 4", 4),
-            tab_number("Tab 5", 5),
-            tab_number("Tab 6", 6),
-            tab_number("Tab 7", 7),
-            tab_number("Tab 8", 8),
-            tab_number("Last Tab", 9),
-            MenuItem::separator(),
-            MenuItem::action("Pin or Unpin Tab", TogglePin),
-            command("Duplicate Tab", "tab.duplicate"),
-            command("Copy Address", "tab.copyAddress"),
-            MenuItem::action("Paste and Go", PasteAndGoMenu),
-            MenuItem::separator(),
-            command("Close Other Tabs", "tab.closeOthers"),
-        ]),
+        Menu::new("Tabs").items(tabs),
         Menu::new(WINDOW_MENU).items([
             MenuItem::action("Minimize", Minimize),
             MenuItem::action("Zoom", Zoom),
@@ -279,9 +497,9 @@ pub fn menus() -> Vec<Menu> {
 mod tests {
     use super::*;
     use crate::app::{PasteAndGo, global_bindings, pin_toggle_params};
-    use emblem_domain::Tab;
+    use emblem_domain::{Profile, Profiles, Space, Spaces, Tab};
     use emblem_engine::{Registry, cmds};
-    use emblem_primitives::{Millis, TabId};
+    use emblem_primitives::{Millis, ProfileId, SpaceId, TabId};
     use serde_json::json;
 
     /// How a menu reads: its items' names, `-` for a separator, `>Name` for a submenu the system
@@ -305,16 +523,47 @@ mod tests {
             .unwrap_or_else(|| panic!("no {name} menu"))
     }
 
-    /// The items that run an action, as (menu, name, action).
-    fn action_items() -> Vec<(String, String, Box<dyn gpui::Action>)> {
-        let mut found = Vec::new();
-        for menu in menus() {
-            for item in menu.items {
-                if let MenuItem::Action { name, action, .. } = item {
-                    found.push((menu.name.to_string(), name.to_string(), action));
+    /// The items that run an action, as (menu, name, action), submenus' items too.
+    fn action_items_of(menus: &[Menu]) -> Vec<(String, String, Box<dyn gpui::Action>)> {
+        fn walk(
+            menu: &str,
+            items: &[MenuItem],
+            found: &mut Vec<(String, String, Box<dyn gpui::Action>)>,
+        ) {
+            for item in items {
+                match item {
+                    MenuItem::Action { name, action, .. } => {
+                        found.push((menu.to_owned(), name.to_string(), action.boxed_clone()));
+                    }
+                    MenuItem::Submenu(sub) => walk(menu, &sub.items, found),
+                    MenuItem::Separator | MenuItem::SystemMenu(_) => {}
                 }
             }
         }
+        let mut found = Vec::new();
+        for menu in menus {
+            walk(&menu.name, &menu.items, &mut found);
+        }
+        found
+    }
+
+    /// The items of the bar as it is today (the flag off).
+    fn action_items() -> Vec<(String, String, Box<dyn gpui::Action>)> {
+        action_items_of(&menus())
+    }
+
+    /// The bar with the flag on and every dynamic item there is: ten spaces (the tenth has no
+    /// key) and three profiles with the second current (so Delete Profile… shows).
+    fn full_bar() -> Vec<Menu> {
+        let names: Vec<String> = (1..=10).map(|n| format!("Space {n}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        bar(&state(true, &names, 0, &["Personal", "Work", "Play"], 1))
+    }
+
+    /// The items of today's bar and of `full_bar`: everything a person can click.
+    fn all_action_items() -> Vec<(String, String, Box<dyn gpui::Action>)> {
+        let mut found = action_items();
+        found.extend(action_items_of(&full_bar()));
         found
     }
 
@@ -342,7 +591,491 @@ mod tests {
             // Search has no key for pinning, or for Close Other Tabs, either.
             Box::new(TogglePin),
             Box::new(RunCommand::new("tab.closeOthers")),
+            // Spaces and profiles (P5): the keys are ctrl-1 to ctrl-9 (Search's) and nothing else.
+            // Next and Previous Space have none (ctrl-Tab is the tabs'), and the four items that
+            // open a card (a name is typed there) have none in Search either.
+            Box::new(RunCommand::new("space.next")),
+            Box::new(RunCommand::new("space.prev")),
+            Box::new(OpenSpaceCard {
+                kind: CardKind::NewSpace,
+            }),
+            Box::new(OpenSpaceCard {
+                kind: CardKind::NewProfile,
+            }),
+            Box::new(OpenSpaceCard {
+                kind: CardKind::RenameProfile,
+            }),
+            Box::new(OpenSpaceCard {
+                kind: CardKind::DeleteProfile,
+            }),
         ]
+    }
+
+    /// The menu bar as it was before spaces and profiles (P5): `menus()` at `p5-base`, in `tree`
+    /// form. With the flag off nothing of the new items may show.
+    const TODAYS_MENUS: &[&str] = &[
+        "# Emblem",
+        "About Emblem = emblem::About",
+        "Check for Updates… = update.checkNow",
+        "-",
+        "Settings… = page.open {\"page\":\"settings\"}",
+        "-",
+        ">>Services",
+        "-",
+        "Hide Emblem = emblem::Hide",
+        "Hide Others = emblem::HideOthers",
+        "Show All = emblem::ShowAll",
+        "-",
+        "Quit Emblem = emblem::Quit",
+        "# File",
+        "New Tab = tab.new",
+        "New Private Tab = tab.newPrivate",
+        "Reopen Closed Tab = tab.reopen",
+        "-",
+        "Close Tab = tab.close",
+        "Close Window = emblem::CloseWindow",
+        "# Edit",
+        "Undo = emblem::EditUndo",
+        "Redo = emblem::EditRedo",
+        "-",
+        "Cut = emblem::EditCut",
+        "Copy = emblem::EditCopy",
+        "Paste = emblem::EditPaste",
+        "Select All = emblem::EditSelectAll",
+        "-",
+        "Copy Clean Link = tab.copyCleanLink",
+        "-",
+        "Find… = emblem::FindOpen",
+        "Find Next = emblem::FindNext",
+        "Find Previous = emblem::FindPrev",
+        "# View",
+        "Reload Page = tab.reload",
+        "Show Reader = reader.toggle",
+        "Picture in Picture = pip.toggle",
+        "-",
+        "Zoom In = page.zoom {\"step\":\"in\"}",
+        "Zoom Out = page.zoom {\"step\":\"out\"}",
+        "Actual Size = page.zoom {\"step\":\"reset\"}",
+        "-",
+        "Hide Part of the Page… = curtain.pick",
+        "Show What I Hid = curtain.list",
+        "-",
+        "Show or Hide Sidebar = window.toggleSidebar",
+        "Move Tabs to the Side or Top = window.toggleTabsPosition",
+        "-",
+        "Show Downloads = page.open {\"page\":\"downloads\"}",
+        "# History",
+        "Back = tab.back",
+        "Forward = tab.forward",
+        "-",
+        "Show All History = page.open {\"page\":\"history\"}",
+        "# Bookmarks",
+        "Add Bookmark = bookmark.add",
+        "-",
+        "Show Bookmarks = page.open {\"page\":\"bookmarks\"}",
+        "# Tabs",
+        "Open Location… = field.focus",
+        "-",
+        "Next Tab = tab.selectNext",
+        "Previous Tab = tab.selectPrev",
+        "-",
+        "Tab 1 = tab.selectIndex {\"index\":1}",
+        "Tab 2 = tab.selectIndex {\"index\":2}",
+        "Tab 3 = tab.selectIndex {\"index\":3}",
+        "Tab 4 = tab.selectIndex {\"index\":4}",
+        "Tab 5 = tab.selectIndex {\"index\":5}",
+        "Tab 6 = tab.selectIndex {\"index\":6}",
+        "Tab 7 = tab.selectIndex {\"index\":7}",
+        "Tab 8 = tab.selectIndex {\"index\":8}",
+        "Last Tab = tab.selectIndex {\"index\":9}",
+        "-",
+        "Pin or Unpin Tab = emblem::TogglePin",
+        "Duplicate Tab = tab.duplicate",
+        "Copy Address = tab.copyAddress",
+        "Paste and Go = emblem::PasteAndGoMenu",
+        "-",
+        "Close Other Tabs = tab.closeOthers",
+        "# Window",
+        "Minimize = emblem::Minimize",
+        "Zoom = emblem::Zoom",
+        "-",
+        "Bring All to Front = emblem::BringAllToFront",
+        "# Help",
+    ];
+
+    /// A menu tree as text, one line per item, submenus indented: what the bar shows, with each
+    /// item's action, check and greying.
+    fn tree(menus: &[Menu]) -> Vec<String> {
+        fn items(into: &mut Vec<String>, list: &[MenuItem], depth: usize) {
+            let pad = "  ".repeat(depth);
+            for item in list {
+                match item {
+                    MenuItem::Separator => into.push(format!("{pad}-")),
+                    MenuItem::SystemMenu(os) => into.push(format!("{pad}>>{}", os.name)),
+                    MenuItem::Submenu(sub) => {
+                        let grey = if sub.disabled { " (off)" } else { "" };
+                        into.push(format!("{pad}>{}{grey}", sub.name));
+                        items(into, &sub.items, depth + 1);
+                    }
+                    MenuItem::Action {
+                        name,
+                        action,
+                        checked,
+                        disabled,
+                        ..
+                    } => {
+                        let any = action.as_any();
+                        let what = if let Some(c) = any.downcast_ref::<RunCommand>() {
+                            format!("{} {}", c.id, c.params.unwrap_or(""))
+                        } else if let Some(c) = any.downcast_ref::<RunCommandWith>() {
+                            format!("{} {}", c.id, c.params)
+                        } else if let Some(c) = any.downcast_ref::<OpenSpaceCard>() {
+                            format!("card {:?}", c.kind)
+                        } else {
+                            action.name().to_owned()
+                        };
+                        let check = if *checked { " [x]" } else { "" };
+                        let grey = if *disabled { " (off)" } else { "" };
+                        into.push(format!("{pad}{name} = {}{check}{grey}", what.trim_end()));
+                    }
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for menu in menus {
+            out.push(format!("# {}", menu.name));
+            items(&mut out, &menu.items, 0);
+        }
+        out
+    }
+
+    /// The submenu `sub` of menu `menu` as `tree` lines, headed by a line when it is greyed.
+    fn submenu(menus: &[Menu], menu: &str, sub: &str) -> Vec<String> {
+        let lines = tree(menus);
+        let head = lines
+            .iter()
+            .position(|l| l == &format!("# {menu}"))
+            .unwrap_or_else(|| panic!("no {menu} menu"));
+        let at = lines[head..]
+            .iter()
+            .position(|l| l == &format!(">{sub}") || l == &format!(">{sub} (off)"))
+            .map(|n| head + n)
+            .unwrap_or_else(|| panic!("no {menu} > {sub}"));
+        let mut out = Vec::new();
+        if lines[at].ends_with("(off)") {
+            out.push("(the submenu is greyed)".to_owned());
+        }
+        out.extend(
+            lines[at + 1..]
+                .iter()
+                .take_while(|l| l.starts_with("  "))
+                .map(|l| l[2..].to_owned()),
+        );
+        out
+    }
+
+    /// A state with these spaces (ids 1, 2, ...; `current` is an index) and profiles (`personal`,
+    /// `p2`, ...; `at` is the current one) and the spaces flag `on`.
+    fn state(
+        on: bool,
+        spaces: &[&str],
+        current: usize,
+        profiles: &[&str],
+        at: usize,
+    ) -> BrowserState {
+        let mut state = BrowserState::default();
+        state.settings.flags.spaces = on;
+        let list: Vec<Space> = (1u64..)
+            .zip(spaces)
+            .map(|(id, name)| Space {
+                id: SpaceId::from_raw(id),
+                name: (*name).to_owned(),
+                icon: "\u{1f3e0}".to_owned(),
+                shares_sign_ins: true,
+            })
+            .collect();
+        let current = list[current].id;
+        state.spaces = Spaces::from_parts(list, current);
+        let list: Vec<Profile> = profiles
+            .iter()
+            .enumerate()
+            .map(|(i, name)| Profile {
+                id: if i == 0 {
+                    ProfileId::personal()
+                } else {
+                    ProfileId::parse(&format!("p{}", i + 1)).unwrap()
+                },
+                name: (*name).to_owned(),
+            })
+            .collect();
+        let current = list[at].id.clone();
+        state.profiles = Profiles::from_parts(list, current);
+        state
+    }
+
+    fn bar(state: &BrowserState) -> Vec<Menu> {
+        menus_for(&MenuModel::of(state))
+    }
+
+    #[test]
+    fn with_the_flag_off_the_menus_are_exactly_what_they_were() {
+        // Many spaces and profiles in the state change nothing while the flag is off (R6).
+        let many = state(false, &["A", "B", "C"], 1, &["Personal", "Work"], 1);
+        let was: Vec<String> = TODAYS_MENUS.iter().map(|l| (*l).to_owned()).collect();
+        for (what, menus) in [
+            ("menus()", menus()),
+            ("the off model", menus_for(&MenuModel::off())),
+            ("a state with the flag off", bar(&many)),
+        ] {
+            assert_eq!(tree(&menus), was, "{what}");
+        }
+    }
+
+    #[test]
+    fn the_space_submenus_with_one_space() {
+        let one = bar(&state(true, &["Personal"], 0, &["Personal"], 0));
+        assert_eq!(
+            submenu(&one, "Tabs", "Space"),
+            [
+                "New Space\u{2026} = card NewSpace",
+                "Next Space = space.next (off)",
+                "Previous Space = space.prev (off)",
+                "-",
+                r#"Personal = space.enterIndex {"index":1} [x]"#,
+            ]
+        );
+        // Nothing to move a tab to.
+        assert_eq!(
+            submenu(&one, "Tabs", "Move Tab to Space"),
+            ["(the submenu is greyed)"]
+        );
+    }
+
+    #[test]
+    fn the_space_submenus_with_three_spaces() {
+        let three = bar(&state(
+            true,
+            &["Personal", "Work", "Play"],
+            1,
+            &["Personal"],
+            0,
+        ));
+        assert_eq!(
+            submenu(&three, "Tabs", "Space"),
+            [
+                "New Space\u{2026} = card NewSpace",
+                "Next Space = space.next",
+                "Previous Space = space.prev",
+                "-",
+                r#"Personal = space.enterIndex {"index":1}"#,
+                r#"Work = space.enterIndex {"index":2} [x]"#,
+                r#"Play = space.enterIndex {"index":3}"#,
+            ]
+        );
+        // Every space but the current one.
+        assert_eq!(
+            submenu(&three, "Tabs", "Move Tab to Space"),
+            [
+                r#"Personal = tab.moveToSpace {"space":1}"#,
+                r#"Play = tab.moveToSpace {"space":3}"#,
+            ]
+        );
+        // The two submenus sit between the tab numbers and Pin or Unpin; the rest of Tabs is as it
+        // was.
+        let lines = tree(&three);
+        let last = lines
+            .iter()
+            .position(|l| l.starts_with("Last Tab"))
+            .unwrap();
+        assert_eq!(lines[last + 1], "-");
+        assert_eq!(lines[last + 2], ">Space");
+        let moves = lines
+            .iter()
+            .position(|l| l == ">Move Tab to Space")
+            .unwrap();
+        assert_eq!(moves, last + 2 + 8, "Space has 7 items after its own line");
+        assert_eq!(lines[moves + 3], "-");
+        assert!(lines[moves + 4].starts_with("Pin or Unpin Tab"));
+    }
+
+    #[test]
+    fn only_the_first_nine_spaces_have_control_n() {
+        let names: Vec<String> = (1..=10).map(|n| format!("Space {n}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let ten = bar(&state(true, &names, 9, &["Personal"], 0));
+        let lines = submenu(&ten, "Tabs", "Space");
+        // After New Space..., Next, Previous and the separator: ten spaces.
+        let spaces = &lines[4..];
+        assert_eq!(spaces.len(), 10);
+        for (n, line) in spaces.iter().take(9).enumerate() {
+            let want = format!("Space {} = space.enterIndex {{\"index\":{}}}", n + 1, n + 1);
+            assert_eq!(*line, want);
+        }
+        // The tenth has no key: it names its space, and it is the current one.
+        assert_eq!(spaces[9], r#"Space 10 = space.enter {"space":10} [x]"#);
+        // The ninth's chord is the keymap's ctrl-9: the item runs what the key runs.
+        let nine = global_bindings(&Keymap::default())
+            .into_iter()
+            .find(|(accelerator, _)| *accelerator == "ctrl-9")
+            .unwrap();
+        assert!(
+            action_items_of(&ten)
+                .iter()
+                .any(|(_, name, a)| name == "Space 9" && a.partial_eq(nine.1.as_ref()))
+        );
+        // Move Tab to Space lists the nine others, the tenth being current.
+        assert_eq!(submenu(&ten, "Tabs", "Move Tab to Space").len(), 9);
+    }
+
+    #[test]
+    fn the_profile_submenu_with_one_profile_offers_new_and_rename_only() {
+        let one = bar(&state(true, &["Personal"], 0, &["Personal"], 0));
+        assert_eq!(
+            submenu(&one, "File", "Profile"),
+            [
+                "New Profile\u{2026} = card NewProfile",
+                "Rename Profile\u{2026} = card RenameProfile",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_profile_submenu_lists_profiles_from_two_and_hides_delete_for_personal() {
+        let two = bar(&state(true, &["Personal"], 0, &["Personal", "Work"], 0));
+        assert_eq!(
+            submenu(&two, "File", "Profile"),
+            [
+                r#"Personal = profile.switch {"profile":"personal"} [x]"#,
+                r#"Work = profile.switch {"profile":"p2"}"#,
+                "-",
+                "New Profile\u{2026} = card NewProfile",
+                "Rename Profile\u{2026} = card RenameProfile",
+            ]
+        );
+        // On the other profile: it is the checked one, and it can be deleted.
+        let work = bar(&state(true, &["Personal"], 0, &["Personal", "Work"], 1));
+        assert_eq!(
+            submenu(&work, "File", "Profile"),
+            [
+                r#"Personal = profile.switch {"profile":"personal"}"#,
+                r#"Work = profile.switch {"profile":"p2"} [x]"#,
+                "-",
+                "New Profile\u{2026} = card NewProfile",
+                "Rename Profile\u{2026} = card RenameProfile",
+                "Delete Profile\u{2026} = card DeleteProfile",
+            ]
+        );
+        // The Profile submenu leads File, then a separator, then File as it was.
+        let file = tree(&two);
+        let at = file.iter().position(|l| l == "# File").unwrap();
+        assert_eq!(file[at + 1], ">Profile");
+        let after = file.iter().position(|l| l.starts_with("New Tab")).unwrap();
+        assert_eq!(file[after - 1], "-");
+    }
+
+    #[test]
+    fn the_four_prompt_items_open_the_card_of_their_kind() {
+        let two = bar(&state(
+            true,
+            &["Personal", "Work"],
+            0,
+            &["Personal", "Work"],
+            1,
+        ));
+        let mut found: Vec<(String, CardKind)> = Vec::new();
+        for (_, name, action) in action_items_of(&two) {
+            if let Some(card) = action.as_any().downcast_ref::<OpenSpaceCard>() {
+                assert!(
+                    name.ends_with('\u{2026}'),
+                    "{name} opens a card: it ends in an ellipsis"
+                );
+                found.push((name, card.kind));
+            }
+        }
+        // File's come first (the bar's order), then Tabs'.
+        assert_eq!(
+            found,
+            [
+                ("New Profile\u{2026}".to_owned(), CardKind::NewProfile),
+                ("Rename Profile\u{2026}".to_owned(), CardKind::RenameProfile),
+                ("Delete Profile\u{2026}".to_owned(), CardKind::DeleteProfile),
+                ("New Space\u{2026}".to_owned(), CardKind::NewSpace),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_card_seam_records_the_kind_it_was_asked_for() {
+        // The stub S4's card replaces: what it was asked for waits to be taken, once.
+        assert_eq!(crate::app::take_card_request(), None);
+        for kind in [
+            CardKind::NewSpace,
+            CardKind::RenameSpace,
+            CardKind::NewProfile,
+            CardKind::RenameProfile,
+            CardKind::DeleteProfile,
+        ] {
+            crate::app::request_card(kind);
+            assert_eq!(crate::app::take_card_request(), Some(kind));
+            assert_eq!(crate::app::take_card_request(), None);
+        }
+    }
+
+    #[test]
+    fn the_menus_are_rebuilt_only_when_what_they_show_changes() {
+        let base = state(true, &["Personal", "Work"], 0, &["Personal"], 0);
+        let shown = MenuModel::of(&base);
+        // A busy browser: pages load, tabs come and go, the history grows. None of it is the
+        // menus'.
+        let mut busy = base.clone();
+        busy.strip.tabs.push(Tab::new(TabId(7), Millis(0)));
+        busy.history_rev += 5;
+        busy.pressure = emblem_domain::Pressure::Warning;
+        assert_eq!(MenuModel::of(&busy), shown);
+        // What the bar shows: the spaces (their number and names), the current space, the
+        // profiles and the current one, and the flag.
+        let changed = [
+            state(true, &["Personal", "Work", "Play"], 0, &["Personal"], 0),
+            state(true, &["Personal"], 0, &["Personal"], 0),
+            state(true, &["Personal", "Work"], 1, &["Personal"], 0),
+            state(true, &["Personal", "W\u{f6}rk"], 0, &["Personal"], 0),
+            state(true, &["Personal", "Work"], 0, &["Personal", "Other"], 0),
+            state(true, &["Personal", "Work"], 0, &["Personal", "Other"], 1),
+            state(true, &["Personal", "Work"], 0, &["Home"], 0),
+            state(false, &["Personal", "Work"], 0, &["Personal"], 0),
+        ];
+        for (n, now) in changed.iter().enumerate() {
+            assert_ne!(MenuModel::of(now), shown, "change {n}");
+        }
+        // Reordered: the same ids and names in another order are another bar.
+        let mut swapped = base.clone();
+        let mut list = swapped.spaces.list().to_vec();
+        list.reverse();
+        swapped.spaces = Spaces::from_parts(list, swapped.spaces.current());
+        assert_ne!(MenuModel::of(&swapped), shown);
+    }
+
+    #[test]
+    fn the_flag_off_model_ignores_the_spaces_and_profiles_in_the_state() {
+        let off = MenuModel::off();
+        assert_eq!(
+            MenuModel::of(&state(false, &["A", "B"], 1, &["Personal", "Work"], 1)),
+            off
+        );
+        assert_eq!(MenuModel::of(&BrowserState::default()), off);
+        assert_eq!(MenuModel::default(), off);
+    }
+
+    #[test]
+    fn a_refresh_says_to_rebuild_once_per_change() {
+        let mut shown = MenuModel::of(&state(true, &["Personal"], 0, &["Personal"], 0));
+        let same = MenuModel::of(&state(true, &["Personal"], 0, &["Personal"], 0));
+        assert!(!refresh(&mut shown, same));
+        let two = MenuModel::of(&state(true, &["Personal", "Work"], 0, &["Personal"], 0));
+        assert!(refresh(&mut shown, two.clone()));
+        assert_eq!(shown, two);
+        // The same again: no second rebuild.
+        assert!(!refresh(&mut shown, two));
     }
 
     #[test]
@@ -568,7 +1301,7 @@ mod tests {
             include_str!("menu.rs"),
             include_str!("ui/window.rs"),
         ];
-        let mut names: Vec<String> = action_items()
+        let mut names: Vec<String> = all_action_items()
             .into_iter()
             .map(|(_, _, a)| a.name().to_owned())
             .collect();
@@ -602,7 +1335,8 @@ mod tests {
 
     #[test]
     fn every_shortcut_is_a_menu_item() {
-        let items = action_items();
+        // Today's bar and the one with spaces on: ctrl-1 to ctrl-9 are items of the second.
+        let items = all_action_items();
         for (accelerator, action) in global_bindings(&Keymap::default()) {
             let action = menu_form(action);
             assert!(
@@ -617,11 +1351,14 @@ mod tests {
     fn every_menu_item_has_a_shortcut_or_is_one_that_has_none_by_design() {
         let bindings = global_bindings(&Keymap::default());
         let unkeyed = unkeyed_by_design();
-        for (menu, name, action) in action_items() {
+        for (menu, name, action) in all_action_items() {
             let keyed = bindings
                 .iter()
                 .any(|(_, bound)| menu_form(bound.boxed_clone()).partial_eq(action.as_ref()));
-            let by_design = unkeyed.iter().any(|a| a.partial_eq(action.as_ref()));
+            // A space beyond the ninth, a profile and a space to move a tab to are named by their
+            // id at run time: none has a key.
+            let by_name = action.as_any().downcast_ref::<RunCommandWith>().is_some();
+            let by_design = by_name || unkeyed.iter().any(|a| a.partial_eq(action.as_ref()));
             assert!(
                 keyed != by_design,
                 "{menu} > {name}: keyed {keyed}, listed as having none {by_design}"
@@ -802,6 +1539,16 @@ mod tests {
         ("window.setSidebarWidth", "dragging the sidebar's edge"),
     ];
 
+    /// P5's: the space and profile commands that no menu item runs. They are S1's and S3's, so a
+    /// branch that has none of them has none of these ids, and a line is checked only when the
+    /// space commands exist.
+    const SPACES_NOT_IN_THE_MENUS: &[(&str, &str)] = &[
+        ("space.delete", "the sidebar foot's right-click menu"),
+        ("space.move", "dragging a space in the sidebar foot"),
+        ("space.rename", "the sidebar foot's right-click menu"),
+        ("space.setIcon", "the sidebar foot's right-click menu"),
+    ];
+
     #[test]
     fn every_window_command_is_in_a_menu_or_listed_with_where_it_is() {
         let registry = Registry::build(cmds::all()).unwrap();
@@ -811,11 +1558,28 @@ mod tests {
             .map(|s| s.id())
             .collect();
         // What the menu items run: commands, and the items that run one with the window's state
-        // (Pin or Unpin runs `tab.pin`, Find runs `page.find` and `page.findEnd`).
+        // (Pin or Unpin runs `tab.pin`, Find runs `page.find` and `page.findEnd`; the four items
+        // that open a card end in the card's command, and a space or profile named at run time is
+        // `RunCommandWith`). The flag-on bar is read too.
         let mut reached: Vec<String> = Vec::new();
-        for (_, _, action) in action_items() {
+        for (_, _, action) in all_action_items() {
             if let Some(command) = action.as_any().downcast_ref::<RunCommand>() {
                 reached.push(command.id.to_owned());
+            }
+            if let Some(command) = action.as_any().downcast_ref::<RunCommandWith>() {
+                reached.push(command.id.to_owned());
+            }
+            if let Some(card) = action.as_any().downcast_ref::<OpenSpaceCard>() {
+                reached.push(
+                    match card.kind {
+                        CardKind::NewSpace => "space.new",
+                        CardKind::RenameSpace => "space.rename",
+                        CardKind::NewProfile => "profile.new",
+                        CardKind::RenameProfile => "profile.rename",
+                        CardKind::DeleteProfile => "profile.delete",
+                    }
+                    .to_owned(),
+                );
             }
             if action.partial_eq(&TogglePin) {
                 reached.push("tab.pin".to_owned());
@@ -824,8 +1588,14 @@ mod tests {
                 reached.extend(["page.find".to_owned(), "page.findEnd".to_owned()]);
             }
         }
+        let listed_somewhere = |id: &str| {
+            NOT_IN_THE_MENUS
+                .iter()
+                .chain(SPACES_NOT_IN_THE_MENUS)
+                .any(|(listed, _)| *listed == id)
+        };
         for id in &on_window {
-            let listed = NOT_IN_THE_MENUS.iter().any(|(listed, _)| listed == id);
+            let listed = listed_somewhere(id);
             assert!(
                 reached.iter().any(|r| r == id) != listed,
                 "{id}: in a menu {}, listed {listed}",
@@ -835,6 +1605,11 @@ mod tests {
         // No stale line: each listed id is a command on the window's surface.
         for (id, _) in NOT_IN_THE_MENUS {
             assert!(on_window.contains(id), "{id} is not a window command");
+        }
+        if on_window.iter().any(|id| id.starts_with("space.")) {
+            for (id, _) in SPACES_NOT_IN_THE_MENUS {
+                assert!(on_window.contains(id), "{id} is not a window command");
+            }
         }
     }
 }

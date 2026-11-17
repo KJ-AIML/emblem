@@ -84,6 +84,7 @@ use gpui::{
 };
 use serde_json::{Value, json};
 
+use crate::menu::{CardKind, MenuModel};
 use crate::net::NetBridge;
 use crate::script::{self, Router};
 use crate::timers;
@@ -1224,6 +1225,56 @@ impl RunCommand {
     }
 }
 
+/// A menu item that runs command `id` with params only known when the bar is built: a space's or
+/// a profile's id (`space.enter {"space":10}`, `profile.switch {"profile":"p2"}`,
+/// `tab.moveToSpace {"space":3}`). `params` is JSON text as `RunCommand`'s are. These items have no
+/// key, so they are not `RunCommand`s (whose params are the keymap's `&'static str`).
+#[derive(Debug, Clone, PartialEq, Eq, gpui::Action)]
+#[action(namespace = emblem, no_json, no_register)]
+pub struct RunCommandWith {
+    pub id: &'static str,
+    pub params: String,
+}
+
+impl RunCommandWith {
+    /// The params `execute` gets; text that is not JSON is `null` (every command refuses it).
+    pub fn value(&self) -> Value {
+        serde_json::from_str(&self.params).unwrap_or(Value::Null)
+    }
+}
+
+/// Spaces and profiles are off until the person turns the flag on (R6), and then nothing in the
+/// bar offers them: a key or a menu item that reaches one of their commands anyway says nothing
+/// and does nothing (⌃1 with the flag off must not put up "That is not possible right now").
+pub fn silent_without_spaces(id: &str, spaces_on: bool) -> bool {
+    !spaces_on
+        && (id.starts_with("space.") || id.starts_with("profile.") || id == "tab.moveToSpace")
+}
+
+thread_local! {
+    /// The card a menu item last asked for and nobody has taken (see `open_space_card`).
+    static CARD_REQUEST: Cell<Option<CardKind>> = const { Cell::new(None) };
+}
+
+/// The seam for the cards of the sidebar foot (S4): a menu item that needs a name (New Space…,
+/// New Profile…, Rename Profile…, Delete Profile…) calls this with its kind. It is a stub: it
+/// records the request (`take_card_request`) and the integration replaces its body with the call
+/// that opens the card in the window. UI only: no command runs from here.
+pub fn open_space_card(kind: CardKind, _cx: &mut App) {
+    request_card(kind);
+}
+
+/// What the stub does: remembers `kind` (the last request wins).
+pub fn request_card(kind: CardKind) {
+    CARD_REQUEST.with(|cell| cell.set(Some(kind)));
+}
+
+/// The card asked for since the last call, once.
+#[cfg(test)]
+pub fn take_card_request() -> Option<CardKind> {
+    CARD_REQUEST.with(Cell::take)
+}
+
 // The edit commands. In the field they edit the field; with a page focused nothing in GPUI
 // handles cut, copy, paste or select-all, so the key falls through to the menu item, whose
 // `OsAction` sends `cut:` (...) to the page. Undo and redo reach GPUI either way and are passed
@@ -1371,7 +1422,21 @@ pub fn install_keys_and_menus(browser: &Entity<Browser>, cx: &mut App) {
 
     let runner = browser.clone();
     cx.on_action(move |command: &RunCommand, cx: &mut App| {
-        with_browser(&runner, cx, |b, cx| b.ui(command.id, command.params(), cx));
+        with_browser(&runner, cx, |b, cx| {
+            if silent_without_spaces(command.id, b.state().settings.flags.spaces) {
+                return None;
+            }
+            b.ui(command.id, command.params(), cx)
+        });
+    });
+    let runner = browser.clone();
+    cx.on_action(move |command: &RunCommandWith, cx: &mut App| {
+        with_browser(&runner, cx, |b, cx| {
+            if silent_without_spaces(command.id, b.state().settings.flags.spaces) {
+                return None;
+            }
+            b.ui(command.id, command.value(), cx)
+        });
     });
     let finder = browser.clone();
     cx.on_action(move |_: &FindOpen, cx: &mut App| {
@@ -1407,8 +1472,25 @@ pub fn install_keys_and_menus(browser: &Entity<Browser>, cx: &mut App) {
         trampoline::guard(|| emblem_sys_mac::send_edit(Edit::Redo));
     });
     crate::menu::install_handlers(browser, cx);
-    cx.set_menus(crate::menu::menus());
-    // After the bar is set: AppKit puts its search field in the Help menu.
+    let mut shown = MenuModel::of(browser.read(cx).state());
+    set_menu_bar(&shown, cx);
+    // The bar follows the state, but is rebuilt only when what it shows changes (the flag, the
+    // spaces and the profiles: `MenuModel`), never for the state's other changes and never per
+    // frame.
+    cx.observe(browser, move |browser, cx| {
+        let now = MenuModel::of(browser.read(cx).state());
+        if crate::menu::refresh(&mut shown, now) {
+            set_menu_bar(&shown, cx);
+        }
+    })
+    .detach();
+}
+
+/// Builds the menu bar for `model` and names its Help menu to AppKit.
+fn set_menu_bar(model: &MenuModel, cx: &mut App) {
+    cx.set_menus(crate::menu::menus_for(model));
+    // After the bar is set (a rebuilt bar is new menus): AppKit puts its search field in the Help
+    // menu.
     if !trampoline::guard(|| emblem_sys_mac::set_help_menu(crate::menu::HELP_MENU)) {
         log("the Help menu could not be named to AppKit");
     }
@@ -1447,7 +1529,14 @@ mod tests {
         let registry = Registry::build(cmds::all()).unwrap();
         let commands = keymap_commands(&Keymap::default());
         assert_eq!(commands.len(), Keymap::default().bindings().len());
+        // The space commands are P5's stream S1: a branch that has not merged it has no `space.*`
+        // command, and its ctrl-1 to ctrl-9 are checked here once it has (the engine's own tests
+        // check their params then).
+        let spaces_merged = registry.get("space.enterIndex").is_some();
         for (accelerator, command) in &commands {
+            if !spaces_merged && command.id.starts_with("space.") {
+                continue;
+            }
             let spec = registry
                 .get(command.id)
                 .unwrap_or_else(|| panic!("{accelerator}: no command `{}`", command.id));
@@ -1483,6 +1572,12 @@ mod tests {
                 ("tab.selectIndex", json!({ "index": n }))
             );
         }
+        for n in 1..=9_u8 {
+            assert_eq!(
+                params(&format!("ctrl-{n}")),
+                ("space.enterIndex", json!({ "index": n }))
+            );
+        }
         assert_eq!(params("cmd-y"), ("page.open", json!({ "page": "history" })));
         assert_eq!(
             params("cmd-shift-j"),
@@ -1498,6 +1593,47 @@ mod tests {
         );
         assert_eq!(params("cmd-shift-b"), ("bookmark.add", json!({})));
         assert_eq!(params("cmd-t"), ("tab.new", json!({})));
+    }
+
+    #[test]
+    fn a_space_or_profile_command_is_silent_while_the_flag_is_off() {
+        // ctrl-1 with the flag off does nothing and says nothing (R6); with it on the engine
+        // answers. Nothing else is silenced.
+        for id in [
+            "space.enterIndex",
+            "space.next",
+            "space.new",
+            "profile.switch",
+            "profile.new",
+            "tab.moveToSpace",
+        ] {
+            assert!(silent_without_spaces(id, false), "{id}");
+            assert!(!silent_without_spaces(id, true), "{id}");
+        }
+        for id in [
+            "tab.selectIndex",
+            "tab.new",
+            "tab.move",
+            "page.open",
+            "spaces",
+        ] {
+            assert!(!silent_without_spaces(id, false), "{id}");
+        }
+    }
+
+    #[test]
+    fn a_menu_command_with_run_time_params_passes_them_as_json() {
+        let item = RunCommandWith {
+            id: "space.enter",
+            params: json!({ "space": 10 }).to_string(),
+        };
+        assert_eq!(item.value(), json!({ "space": 10 }));
+        let broken = RunCommandWith {
+            id: "space.enter",
+            params: "not json".to_owned(),
+        };
+        // Like `RunCommand`: text that is not JSON is `null`, which every command refuses.
+        assert_eq!(broken.value(), Value::Null);
     }
 
     #[test]

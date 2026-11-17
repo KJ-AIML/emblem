@@ -163,6 +163,18 @@ impl Default for Keymap {
                 with("tab.selectIndex", "cmd-7", r#"{"index":7}"#),
                 with("tab.selectIndex", "cmd-8", r#"{"index":8}"#),
                 with("tab.selectIndex", "cmd-9", r#"{"index":9}"#),
+                // Spaces (P5): ⌃1 to ⌃9 enter the first nine, as in Search. The same shape as the
+                // tab keys, with ⌃ for ⌘. (If the person turned on Mission Control's own ⌃1 to ⌃9,
+                // macOS takes these keys first and the menu items stay the way in.)
+                with("space.enterIndex", "ctrl-1", r#"{"index":1}"#),
+                with("space.enterIndex", "ctrl-2", r#"{"index":2}"#),
+                with("space.enterIndex", "ctrl-3", r#"{"index":3}"#),
+                with("space.enterIndex", "ctrl-4", r#"{"index":4}"#),
+                with("space.enterIndex", "ctrl-5", r#"{"index":5}"#),
+                with("space.enterIndex", "ctrl-6", r#"{"index":6}"#),
+                with("space.enterIndex", "ctrl-7", r#"{"index":7}"#),
+                with("space.enterIndex", "ctrl-8", r#"{"index":8}"#),
+                with("space.enterIndex", "ctrl-9", r#"{"index":9}"#),
                 // Next and previous tab: ⇧⌘] and ⇧⌘[ (Search's, Safari's; the first of each is the
                 // one the menu shows) and ⌃Tab (the design's).
                 key("tab.selectNext", "cmd-shift-]"),
@@ -297,6 +309,25 @@ mod tests {
     }
 
     #[test]
+    fn enter_space_is_bound_to_ctrl_1_through_9_with_its_index() {
+        // Search's keys for the first nine spaces: ⌃1 to ⌃9 (⌘1 to ⌘9 stay the tabs').
+        let expected: Vec<String> = (1..=9).map(|n| format!("ctrl-{n}")).collect();
+        assert_eq!(accel("space.enterIndex"), expected);
+        for n in 1..=9 {
+            let b = bound(&format!("ctrl-{n}"));
+            let params = format!("{{\"index\":{n}}}");
+            assert_eq!(
+                (b.id, b.params),
+                ("space.enterIndex", Some(params.as_str()))
+            );
+        }
+        assert_eq!(
+            Keymap::default().command_for("ctrl-4"),
+            Some("space.enterIndex")
+        );
+    }
+
+    #[test]
     fn page_open_is_bound_to_each_page() {
         for (accelerator, page) in [
             ("cmd-y", "history"),
@@ -316,9 +347,12 @@ mod tests {
     }
 
     #[test]
-    fn only_select_index_and_page_open_take_params() {
+    fn only_the_index_page_and_zoom_commands_take_params() {
         for b in Keymap::default().bindings() {
-            let takes = matches!(b.id, "tab.selectIndex" | "page.open" | "page.zoom");
+            let takes = matches!(
+                b.id,
+                "tab.selectIndex" | "space.enterIndex" | "page.open" | "page.zoom"
+            );
             assert_eq!(b.params.is_some(), takes, "{}", b.accel);
         }
     }
@@ -431,9 +465,9 @@ mod tests {
 
     #[test]
     fn exactly_the_designed_bindings_exist() {
-        // Twenty-two single bindings, the nine `tab.selectIndex` ones, the four pages and the four
-        // zoom keys.
-        assert_eq!(Keymap::default().bindings().len(), 22 + 9 + 4 + 4);
+        // Twenty-two single bindings, the nine `tab.selectIndex` ones, the nine `space.enterIndex`
+        // ones, the four pages and the four zoom keys.
+        assert_eq!(Keymap::default().bindings().len(), 22 + 9 + 9 + 4 + 4);
     }
 
     #[test]

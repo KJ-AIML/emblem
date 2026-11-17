@@ -2,7 +2,7 @@
 
 This plans the tasks that follow P3d. Search's menus are the spec: `Sources/Search/App.swift` (the menus) and `Sources/Search/Shortcuts.swift` (the shortcut of each item, `Command.all`). Emblem's menus are `apps/emblem/src/menu.rs` and every key is in `crates/emblem-blueprint/src/keymap.rs` (the one table: commands, the window's keys and the Mac's standard keys).
 
-Status words: **has** (was there before P3d), **added in P3d** (the first round: the standard menus, Close Window, Pin or Unpin, next and previous tab), **added in round 2** (Duplicate Tab, Copy Address, Copy Clean Link, Paste and Go, Close Other Tabs, page zoom), **buildable now** (every part exists; a small task), **needs feature X** (a new view or system call), **P5** (spaces, profiles, several windows), **not planned**.
+Status words: **has** (was there before P3d), **added in P3d** (the first round: the standard menus, Close Window, Pin or Unpin, next and previous tab), **added in round 2** (Duplicate Tab, Copy Address, Copy Clean Link, Paste and Go, Close Other Tabs, page zoom), **added in P5a** (spaces and profiles, behind the `spaces` flag: the Profile, Space and Move Tab to Space menus and `⌃1` to `⌃9`), **buildable now** (every part exists; a small task), **needs feature X** (a new view or system call), **P5** (spaces, profiles, several windows), **not planned**.
 
 Keys that differ: Search has `⌘1` to `⌘9` for tabs too (`Shortcuts.swift` reserves them; it has no menu items for them, Emblem shows "Tab 1" to "Last Tab"), and uses `⌃1` to `⌃9` for spaces. Search's `⌃Tab` is the recent-tab switcher (most recently used first); Emblem's is plain next tab, and `⇧⌘]` and `⇧⌘[` are the linear steps in both. `⌥⌘B` for the bookmarks page is Emblem's (Safari's; Search has no key for it).
 
@@ -27,7 +27,7 @@ Keys that differ: Search has `⌘1` to `⌘9` for tabs too (`Shortcuts.swift` re
 | Search menu item | Search shortcut | Emblem status | Note |
 |---|---|---|---|
 | New Window | `⌘N` | P5 | One window by design (ADR-001 F1; several windows are F14). Search's Dock menu has New Window too (`Links.swift`); Emblem has no Dock menu. |
-| Profile > (profiles), New Profile… | none | P5 | Search shows it once there is more than one profile. |
+| Profile > (profiles), New Profile… | none | added in P5a | File > Profile, only with the `spaces` flag on. The profiles are listed (a check on the current one, `profile.switch`) once there are two; New Profile… is there from the first, and so is Rename Profile…; Delete Profile… is there for every profile but Personal. Rename and Delete act on the current profile. The three that need a name or a confirmation end in an ellipsis and open a card of the sidebar foot (`app::open_space_card`; the integration wires the card), so a menu never asks. Search's menu has no Rename or Delete (they are in its Settings card). |
 | New Tab | `⌘T` | has | `tab.new`. |
 | New Private Tab | `⇧⌘N` | has | `tab.newPrivate`. |
 | Reopen Closed Tab | `⇧⌘T` | has | `tab.reopen`. Search greys it when nothing was closed; Emblem leaves it always enabled (needs feature: dynamic enabling of menu items). |
@@ -89,7 +89,9 @@ Keys that differ: Search has `⌘1` to `⌘9` for tabs too (`Shortcuts.swift` re
 | Paste and Go | `⇧⌘V` | added in round 2 | The window reads the clipboard on the key press or the menu click (nothing fills itself, R7) and runs `field.submit {text}`: an address or a search, in the selected tab. One line only: text of more than one line (or over 2 MiB) is refused with a notice, because a copied paragraph would run into one `http(s)` address with blanks in it. **The chord yields to typing**, as Search's does: with the address field, a dialog's or page's text input, or the find bar focused, `⇧⌘V` is a plain paste into it (the field's own paste); with a web page selected, the page is asked first (`page.editing`: does the page have the keyboard, and is its focused element a text field, a text area, a content-editable element, a content-editable body or `designMode`, an open shadow root's field, a frame, a custom element or shadow roots nested more than eight deep? the last four cannot be looked into and fail closed), and a page that is being typed in, or does not answer in 2 s, is left alone **with a line in the notice bar** ("a text field on the page has the keyboard" or "the page could not be asked"); an answer that arrives after the person switched to another tab does nothing. **The loss, an owner decision: a web page no longer receives `⇧⌘V` (paste without formatting in Google Docs, Notion, Gmail) while a field of it has the keyboard; the alternative is another accelerator.** **The menu item (Tabs > Paste and Go) always runs, without the page question** (it is a separate action that shows the chord's key through a binding in a context no window has): a person who clicks a menu item is not typing into a page. |
 | Close Other Tabs | none | added in round 2 | `tab.closeOthers`: every tab but the selected one and the pinned ones, each closed as `tab.close` closes it (a normal tab goes on the reopen list, which holds the last 20, so `⇧⌘T` brings back no more than that, and the notice says how many cannot be brought back, whether past the 20 or because a private or reading tab is never on the list, R4). Nothing asks first, as in Search; a confirmation is the owner's call. |
 | Stop Sound in Tab | `⇧⌘M` | needs feature: tab audio | `⌘M` is Minimize, so this one is `⇧⌘M`. |
-| Space 1 to Space 9 | `⌃1` to `⌃9` | P5 | Spaces. |
+| Space 1 to Space 9 | `⌃1` to `⌃9` | added in P5a | `space.enterIndex {"index": N}`, bound always (the keymap is one table) and answered only with the `spaces` flag on: with it off the key does nothing and says nothing. Search has the keys and no menu items; Emblem shows them as Tabs > Space > (one item per space), with the key on the first nine. If the person turned on Mission Control's own `⌃1` to `⌃9`, macOS takes those keys before the app does and the menu items stay the way in. |
+| Space > New Space…, Next Space, Previous Space | none | added in P5a | Tabs > Space, only with the flag on. New Space… opens the foot's card; Next and Previous Space are `space.next` and `space.prev` (no key: `⌃Tab` is the tabs'). |
+| Move to Space (a tab's menu) | none | added in P5a | Tabs > Move Tab to Space: every space but the current one, `tab.moveToSpace {space}`; the item is greyed with one space. Search has it in a tab's context menu, with New Space… at its foot; Emblem's menu does not. Its tab context menu is a later task. |
 | Tab 1 to Tab 8, Last Tab (Search has the keys, no items) | `⌘1` to `⌘9` | has | ADR-001 F1; Emblem also shows them as menu items. |
 
 ## Bookmarks
@@ -137,6 +139,7 @@ The test `every_window_command_is_in_a_menu_or_listed_with_where_it_is` (`apps/e
 | `settings.set` | the Settings page |
 | `shield.pause` | **nothing: no control runs it** (needs feature: a Shield pause control; Search has no menu item for it either) |
 | `tab.move`, `tab.select`, `window.setSidebarWidth` | dragging and clicking |
+| `space.delete`, `space.move`, `space.rename`, `space.setIcon` (P5a) | the sidebar foot's right-click menu and cards (the test checks these lines only when the space commands exist) |
 | `update.install` | the Settings page, by design |
 
 ## Dynamic menu state (what GPUI gives for free)
@@ -145,10 +148,11 @@ GPUI enables a menu item exactly when some listener takes its action (`App::is_a
 
 - A menu item whose action has nobody listening is greyed. The test `every_menu_action_has_a_handler_or_gpui_would_grey_it` reads the sources for each action's listener.
 - An item can be enabled by state when the window listens for its action only then: "Pin or Unpin Tab" is answered by the window root only while a tab is selected, so it is greyed with none. The same would grey Copy Address and Duplicate Tab on a blank tab, Back and Forward at the ends of the history, and Reopen Closed Tab with nothing closed. Changing an item's *words* (Search's "Hide Sidebar" or "Show Sidebar", "Edit Bookmark…" or "Add This Page") still needs the menu rebuilt (`set_menus`), which is the real "dynamic menu state" task, together with lists built from state (Recently Visited, Recently Closed, bookmarks).
+- P5a built the first such list: the spaces and profiles. `menu::MenuModel` is what the bar shows of the state (the flag, each space's id and name and the current one, each profile's id and name and the current one); `app` rebuilds the bar with `set_menus` (and names the Help menu again) only when a new model is not equal to the one on show, never per frame. A busy browser (tabs, loads, pins) does not change it. GPUI's macOS menu code ignores an *action* item's `disabled` flag (AppKit asks the app, and the app answers by whether some listener takes the action), so only a greyed *submenu* shows: Move Tab to Space with one space; Next Space and Previous Space look live with one space and the engine answers.
 
 ## Not done on purpose
 
-- **Print `⌘P`** needs `NSPrintOperation` on the page's view (and the print settings); Save Page As, Export as PDF, Share, the web inspector, split view, the side panel, AI, dark pages, profiles and new windows are later tasks, listed above.
+- **Print `⌘P`** needs `NSPrintOperation` on the page's view (and the print settings); Save Page As, Export as PDF, Share, the web inspector, split view, the side panel, AI, dark pages and new windows (several windows, Split View, swiping between spaces) are later tasks, listed above. Spaces and profiles are P5a.
 - **Per-site zoom on disk** needs a store table (format stamp) and a Settings entry to clear it.
 - **Clear History `⇧⌘⌫`** has no key until the clear sheet can be opened from the menu (see History).
 
@@ -159,4 +163,4 @@ GPUI enables a menu item exactly when some listener takes its action (`App::is_a
 3. **A menu-reachable clear sheet** (History `⇧⌘⌫`), and **toggle-a-setting menu items** (Show Bookmarks Bar).
 4. **Dynamic menu state**: items greyed by state through listeners (above), items renamed by state, and lists built from state (Recently Visited, Recently Closed, bookmarks).
 5. **Search Tabs `⌘K`**, the recent-tab switcher for `⌃Tab`, pin rows and letters, tab groups.
-6. **P5**: New Window `⌘N`, Profile, Spaces `⌃1` to `⌃9`.
+6. **P5**: New Window `⌘N` (several windows). Profile and Spaces `⌃1` to `⌃9` are done (P5a).
