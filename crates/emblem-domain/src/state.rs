@@ -2986,6 +2986,14 @@ mod tests {
         st
     }
 
+    /// The life of tab `n` in whichever space it is.
+    fn life_anywhere(st: &BrowserState, n: u64) -> Life {
+        st.tabs_everywhere()
+            .find(|t| t.id == TabId(n))
+            .map(|t| t.life)
+            .unwrap()
+    }
+
     fn actives(st: &BrowserState) -> Vec<u64> {
         st.tabs_everywhere()
             .filter(|t| t.life == Life::Active)
@@ -3008,7 +3016,11 @@ mod tests {
             Some(TabId(4)),
             "the neighbour is the remembered one now"
         );
-        assert_eq!(life(&st, 4), Life::Background, "but it is not on screen");
+        assert_eq!(
+            life_anywhere(&st, 4),
+            Life::Background,
+            "but it is not on screen"
+        );
         assert_eq!(actives(&st), [2]);
 
         // Closing a tab that is not the remembered one changes no life.
@@ -3030,8 +3042,12 @@ mod tests {
         });
         assert_eq!(ids(&st.parked[&sid(2)]), [4, 5]);
         assert_eq!(st.parked[&sid(2)].selected, Some(TabId(4)));
-        assert_eq!(life(&st, 4), Life::Background);
-        assert_eq!(life(&st, 3), Life::Background, "and the tab that moved");
+        assert_eq!(life_anywhere(&st, 4), Life::Background);
+        assert_eq!(
+            life_anywhere(&st, 3),
+            Life::Background,
+            "and the tab that moved"
+        );
         assert_eq!(actives(&st), [2]);
     }
 
