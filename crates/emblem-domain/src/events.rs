@@ -1029,7 +1029,11 @@ mod tests {
             }
         }
         assert_eq!(st.spaces, before.spaces);
-        assert_eq!(st.profiles, before.profiles);
+        // The profile that was added and removed again leaves the list as it was, and its id
+        // behind in the mark (it is not made again).
+        assert_eq!(st.profiles.list(), before.profiles.list());
+        assert_eq!(st.profiles.current(), before.profiles.current());
+        assert!(st.profiles.next_number() >= before.profiles.next_number());
         assert_eq!(st.strip, before.strip);
         assert_eq!(st.parked, before.parked);
     }
