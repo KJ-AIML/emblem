@@ -75,13 +75,6 @@ pub struct Bottom {
     pub foot_h: f32,
 }
 
-impl Bottom {
-    /// Everything the sidebar's bottom takes from the list above it.
-    pub fn total(self) -> f32 {
-        self.new_tab_h + self.foot_h
-    }
-}
-
 /// The bottom for a sidebar that has `foot` or not. **The one place that decides it**: with the
 /// `spaces` flag off the foot is `None` and the bottom is the "New tab" row and its padding, as it
 /// was before the foot existed (R6). `sidebar` takes its heights from here; a test holds both
@@ -757,7 +750,7 @@ mod tests {
             }
         );
         assert_eq!(
-            none.total(),
+            none.new_tab_h + none.foot_h,
             40.,
             "the old block: the 32 pt row and 8 pt of padding"
         );
@@ -770,10 +763,13 @@ mod tests {
                 foot_h: FOOT_H
             }
         );
-        assert_eq!(with.total(), SIDE_ROW_H + FOOT_H);
+        assert_eq!(with.new_tab_h + with.foot_h, SIDE_ROW_H + FOOT_H);
         assert_ne!(none, with, "the flag-off layout is not the flag-on one");
         // The foot takes 28 points more than the old block did, no more.
-        assert_eq!(with.total() - none.total(), FOOT_H - 8.);
+        assert_eq!(
+            (with.new_tab_h + with.foot_h) - (none.new_tab_h + none.foot_h),
+            FOOT_H - 8.
+        );
     }
 
     /// Source: `sidebar()` takes the bottom's heights from `bottom` and has no foot test of its own

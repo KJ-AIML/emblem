@@ -1346,6 +1346,7 @@ pub fn keymap_commands(keymap: &Keymap) -> Vec<(&'static str, RunCommand)> {
 /// and the Mac's standard keys, as `(accelerator, action)`. The menu bar's shortcuts come from
 /// these bindings, and the tests read the same list. All of them: `global_bindings_for` is what is
 /// bound for a flag.
+#[cfg(test)]
 pub fn global_bindings(keymap: &Keymap) -> Vec<(&'static str, Box<dyn gpui::Action>)> {
     global_bindings_for(keymap, true)
 }

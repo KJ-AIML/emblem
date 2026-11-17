@@ -2254,8 +2254,10 @@ mod tests {
             PeekAction::Show
         );
         // The person opens a card in the panel (`foot_opened`): the hold goes on.
-        let mut hold = PeekHold::default();
-        hold.foot = true;
+        let mut hold = PeekHold {
+            foot: true,
+            ..PeekHold::default()
+        };
         r.field_focused(hold.held());
         // The pointer goes to the page and stays there far longer than the grace.
         let t = 5_000;
