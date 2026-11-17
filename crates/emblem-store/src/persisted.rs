@@ -26,6 +26,11 @@ pub struct SpacesDoc {
     pub list: Vec<Space>,
     #[serde(default = "first_space")]
     pub current: SpaceId,
+    /// The id the next space gets (`Spaces::next_space_id`): above every id that was ever used, so
+    /// the id of a deleted space is not made again. Only grows. A row written before this field
+    /// existed has none (0), and the list alone decides (`Spaces::with_next` never lowers a mark).
+    #[serde(default)]
+    pub next: u64,
 }
 
 fn first_space() -> SpaceId {
@@ -40,6 +45,11 @@ pub struct ProfilesDoc {
     pub list: Vec<Profile>,
     #[serde(default = "ProfileId::personal")]
     pub current: ProfileId,
+    /// The number of the next profile, `p<next>` (`Profiles::next_number`): above every profile that
+    /// was ever made, so a deleted profile's id (its folder, its WebKit store) is not made again.
+    /// Only grows. A row written before this field existed has none (0): the list alone decides.
+    #[serde(default)]
+    pub next: u64,
 }
 
 /// What the store keeps, one row's worth.
@@ -250,6 +260,7 @@ impl Persisted<Record> {
             | Event::SpaceEntered { .. } => Record::Spaces(SpacesDoc {
                 list: state.spaces.list().to_vec(),
                 current: state.spaces.current(),
+                next: state.spaces.next_space_id().get(),
             }),
             Event::ProfileAdded { .. }
             | Event::ProfileRenamed { .. }
@@ -257,6 +268,7 @@ impl Persisted<Record> {
             | Event::ProfileSwitched { .. } => Record::Profiles(ProfilesDoc {
                 list: state.profiles.list().to_vec(),
                 current: state.profiles.current().clone(),
+                next: state.profiles.next_number(),
             }),
             Event::HistoryRemoved { key } => Record::VisitRemoved { key: key.clone() },
             Event::HistoryCleared { since, .. } => Record::HistoryCleared { since: *since },

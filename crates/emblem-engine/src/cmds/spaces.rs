@@ -235,6 +235,20 @@ fn open_blank_in(ctx: &mut Ctx<'_>, space: &Space) -> TabId {
     id
 }
 
+/// What turning the `spaces` flag off does when the person is not in the first space (`settings.set`):
+/// the first space is entered, as the launch with the flag off shows it (`session.restore`), so the
+/// window is never left on a space that nothing can leave. The other spaces stay parked and are still
+/// written back whole; turning the flag on again enters nothing (the person stays where they are).
+pub(super) fn enter_first_space(ctx: &mut Ctx<'_>) {
+    let st = ctx.state();
+    if st.spaces.current() == SpaceId::FIRST {
+        return;
+    }
+    if let Some(first) = st.spaces.get(SpaceId::FIRST) {
+        arrive(ctx, first, true);
+    }
+}
+
 /// `space.enter` and the others that end in a space: nothing when it is the current one.
 fn enter(ctx: &mut Ctx<'_>, space: &Space) -> Entered {
     if space.id == ctx.state().spaces.current() {
@@ -320,7 +334,7 @@ impl Command for SpaceNew {
             None => st.spaces.next_icon().to_owned(),
         };
         let space = Space {
-            id: SpaceId::next_after(st.spaces.list().iter().map(|s| s.id)),
+            id: st.spaces.next_space_id(),
             name,
             icon,
             shares_sign_ins: p.shares_sign_ins.unwrap_or(true),

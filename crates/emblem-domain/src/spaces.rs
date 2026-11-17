@@ -5,7 +5,8 @@
 //! (`BrowserState::parked`). `Spaces` is the profile's list and which space is current. It is
 //! built only by `Spaces::default` and `Spaces::from_parts`, which repair what a file got wrong,
 //! so the list is never empty, always has `SpaceId::FIRST` (the home space) and always has its
-//! current space in it.
+//! current space in it. It also keeps a high-water mark of ids (`next_space_id`), so a deleted space's
+//! id is not given to a new one.
 
 use emblem_primitives::SpaceId;
 use serde::{Deserialize, Serialize};
@@ -206,6 +207,9 @@ pub struct Spaces {
     list: Vec<Space>,
     /// The id of a space in `list`.
     current: SpaceId,
+    /// The id the next space gets (`next_space_id`): above every id in `list`, and above the ids of
+    /// the spaces that were deleted (the stored mark). Only grows.
+    next: u64,
 }
 
 impl Default for Spaces {
@@ -214,6 +218,7 @@ impl Default for Spaces {
         Spaces {
             list: vec![home()],
             current: SpaceId::FIRST,
+            next: SpaceId::FIRST.get() + 1,
         }
     }
 }
@@ -276,10 +281,31 @@ impl Spaces {
         } else {
             SpaceId::FIRST
         };
+        let next = kept
+            .iter()
+            .map(|s| s.id.get())
+            .fold(SpaceId::FIRST.get(), u64::max)
+            .saturating_add(1);
         Spaces {
             list: kept,
             current,
+            next,
         }
+    }
+
+    /// `self` with the high-water mark of space ids raised to at least `next` (never lowered): what a
+    /// stored list's `next` is put back with, so an id that was used and deleted is not made again.
+    /// A mark below what the list needs changes nothing.
+    pub fn with_next(mut self, next: u64) -> Spaces {
+        self.next = self.next.max(next);
+        self
+    }
+
+    /// The id the next space gets: one above every id this profile has ever used that the list or its
+    /// stored mark remembers, so the id of a deleted space (and with it the WebKit store named after
+    /// it, `StoreKey::Space`) is never given to a new one. Only grows.
+    pub fn next_space_id(&self) -> SpaceId {
+        SpaceId::from_raw(self.next)
     }
 
     /// The spaces, in the order the person put them.
@@ -348,7 +374,8 @@ impl Spaces {
         }
         let mut list = std::mem::take(&mut self.list);
         list.push(space);
-        *self = Spaces::from_parts(list, self.current);
+        // The rebuild counts the ids it has; the mark of the ones that are gone is kept.
+        *self = Spaces::from_parts(list, self.current).with_next(self.next);
         true
     }
 
@@ -749,6 +776,43 @@ mod tests {
         assert!(spaces.move_to(SpaceId::FIRST, 1));
         assert_eq!(ids(&spaces), [2, 1, 3]);
         assert!(!spaces.move_to(SpaceId::from_raw(9), 0));
+    }
+
+    #[test]
+    fn the_next_space_id_is_one_above_the_highest_ever_used_and_never_goes_back() {
+        // From a list alone (a file written before the mark existed): one above the highest.
+        let mut spaces = three();
+        assert_eq!(spaces.next_space_id(), SpaceId::from_raw(4));
+        assert_eq!(Spaces::default().next_space_id(), SpaceId::from_raw(2));
+        // Deleting the highest does not give its id back.
+        assert!(spaces.remove(SpaceId::from_raw(3)));
+        assert_eq!(ids(&spaces), [1, 2]);
+        assert_eq!(spaces.next_space_id(), SpaceId::from_raw(4));
+        // Adding a space raises it past that space; deleting again does not lower it.
+        assert!(spaces.add(space(4, "New", "🎮")));
+        assert!(spaces.remove(SpaceId::from_raw(4)));
+        assert_eq!(spaces.next_space_id(), SpaceId::from_raw(5));
+        // A space added with an id far above the mark raises it.
+        assert!(spaces.add(space(20, "Far", "🚀")));
+        assert_eq!(spaces.next_space_id(), SpaceId::from_raw(21));
+    }
+
+    #[test]
+    fn a_stored_mark_only_raises_the_next_space_id() {
+        let spaces = three().with_next(10);
+        assert_eq!(spaces.next_space_id(), SpaceId::from_raw(10));
+        // Lower than the list needs, or than the mark already is: no change.
+        assert_eq!(
+            three().with_next(2).next_space_id(),
+            SpaceId::from_raw(4),
+            "the list has 3"
+        );
+        assert_eq!(spaces.with_next(5).next_space_id(), SpaceId::from_raw(10));
+        assert_eq!(three().with_next(0).next_space_id(), SpaceId::from_raw(4));
+        // A repair that rebuilds the list (an add) keeps the mark.
+        let mut spaces = three().with_next(10);
+        assert!(spaces.add(space(5, "Five", "🎮")));
+        assert_eq!(spaces.next_space_id(), SpaceId::from_raw(10));
     }
 
     #[test]

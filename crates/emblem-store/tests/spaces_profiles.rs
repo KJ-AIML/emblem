@@ -317,7 +317,7 @@ fn the_row_is_plain_json_a_dump_can_read() -> Res<()> {
     assert_eq!(
         spaces.as_deref().map(String::from_utf8_lossy).as_deref(),
         Some(
-            r#"{"list":[{"id":1,"name":"Personal","icon":"🏠","shares_sign_ins":true}],"current":1}"#
+            r#"{"list":[{"id":1,"name":"Personal","icon":"🏠","shares_sign_ins":true}],"current":1,"next":2}"#
         )
     );
     let profiles = txn
@@ -326,7 +326,7 @@ fn the_row_is_plain_json_a_dump_can_read() -> Res<()> {
         .map(|r| r.value().to_vec());
     assert_eq!(
         profiles.as_deref().map(String::from_utf8_lossy).as_deref(),
-        Some(r#"{"list":[{"id":"personal","name":"Personal"}],"current":"personal"}"#)
+        Some(r#"{"list":[{"id":"personal","name":"Personal"}],"current":"personal","next":2}"#)
     );
     Ok(())
 }
@@ -464,4 +464,129 @@ fn a_tab_that_moves_is_written_from_the_tab_and_never_when_it_is_private() {
         st.strip.get(emblem_primitives::TabId(7)).is_some(),
         "it stayed"
     );
+}
+
+// ---- the mark of ids that were used (P5 W3) ---------------------------------------------------------
+
+#[test]
+fn the_ids_of_deleted_spaces_and_profiles_are_remembered_in_the_row_and_survive_a_reopen() -> Res<()>
+{
+    let dir = tempfile::tempdir()?;
+    let store = Store::open(dir.path())?;
+    let clock = FakeClock::new(1);
+    let mut st = state();
+    // The highest space (5) and the highest profile (p2) are made current away from, then deleted.
+    st.apply(&Event::SpaceEntered {
+        space: SpaceId::FIRST,
+    });
+    st.apply(&Event::ProfileSwitched {
+        profile: ProfileId::personal(),
+    });
+    let p2 = ProfileId::parse("p2")?;
+    for event in [
+        Event::SpaceRemoved {
+            space: SpaceId::from_raw(5),
+        },
+        Event::ProfileRemoved { profile: p2 },
+    ] {
+        let p = record(&event, &mut st)?;
+        match p.get() {
+            Record::Spaces(doc) => assert_eq!(doc.next, 6, "the removed 5 is still counted"),
+            Record::Profiles(doc) => assert_eq!(doc.next, 3, "the removed p2 is still counted"),
+            other => return Err(format!("{other:?}").into()),
+        }
+        store.write(|tx| tx.put(&p))?;
+    }
+    assert_eq!(st.spaces.list().len(), 2);
+    assert_eq!(
+        store.load_spaces(&clock)?.next_space_id(),
+        SpaceId::from_raw(6)
+    );
+    assert_eq!(
+        store.load_profiles(&clock)?.next_profile_id().as_str(),
+        "p3"
+    );
+    drop(store);
+
+    let store = Store::open(dir.path())?;
+    assert_eq!(
+        store.load_spaces(&clock)?.next_space_id(),
+        SpaceId::from_raw(6)
+    );
+    assert_eq!(
+        store.load_profiles(&clock)?.next_profile_id().as_str(),
+        "p3"
+    );
+    assert_eq!(store.load_spaces(&clock)?, st.spaces);
+    assert_eq!(store.load_profiles(&clock)?, st.profiles);
+    Ok(())
+}
+
+#[test]
+fn a_row_with_no_mark_loads_with_the_mark_the_list_needs_and_the_mark_is_plain_json() -> Res<()> {
+    let dir = tempfile::tempdir()?;
+    drop(Store::open(dir.path())?);
+    {
+        let db = Database::open(file(dir.path()))?;
+        let txn = db.begin_write()?;
+        // Rows as P5 wrote them before the mark existed.
+        txn.open_table(SPACES)?.insert(
+            "current",
+            br#"{"list":[{"id":1,"name":"Personal","icon":"x"},{"id":4,"name":"Work","icon":"x"}],"current":4}"#
+                .as_slice(),
+        )?;
+        txn.open_table(PROFILES)?.insert(
+            "current",
+            br#"{"list":[{"id":"personal","name":"Personal"},{"id":"p7","name":"Work"}],"current":"p7"}"#
+                .as_slice(),
+        )?;
+        txn.commit()?;
+    }
+    let store = Store::open(dir.path())?;
+    let clock = FakeClock::new(5);
+    let spaces = store.load_spaces(&clock)?;
+    assert_eq!(spaces.current(), SpaceId::from_raw(4));
+    assert_eq!(spaces.next_space_id(), SpaceId::from_raw(5), "max + 1");
+    let profiles = store.load_profiles(&clock)?;
+    assert_eq!(profiles.next_profile_id().as_str(), "p8", "max + 1");
+    drop(store);
+
+    // A mark that is lower than the list needs, or no number at all, is no better than none; a
+    // higher one is kept.
+    {
+        let db = Database::open(file(dir.path()))?;
+        let txn = db.begin_write()?;
+        txn.open_table(SPACES)?.insert(
+            "current",
+            br#"{"list":[{"id":1,"name":"P","icon":"x"},{"id":4,"name":"W","icon":"x"}],"current":1,"next":2}"#
+                .as_slice(),
+        )?;
+        txn.open_table(PROFILES)?.insert(
+            "current",
+            br#"{"list":[{"id":"p7","name":"W"}],"current":"personal","next":40}"#.as_slice(),
+        )?;
+        txn.commit()?;
+    }
+    let store = Store::open(dir.path())?;
+    assert_eq!(
+        store.load_spaces(&clock)?.next_space_id(),
+        SpaceId::from_raw(5)
+    );
+    assert_eq!(
+        store.load_profiles(&clock)?.next_profile_id().as_str(),
+        "p40"
+    );
+    // The row written now carries the mark, next to the fields it always had.
+    let mut st = BrowserState::default();
+    let p = record(
+        &Event::SpaceEntered {
+            space: SpaceId::FIRST,
+        },
+        &mut st,
+    )?;
+    match p.get() {
+        Record::Spaces(doc) => assert_eq!(doc.next, 2),
+        other => return Err(format!("{other:?}").into()),
+    }
+    Ok(())
 }

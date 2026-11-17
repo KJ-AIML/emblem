@@ -98,7 +98,7 @@ pub(crate) use curtain::{MAX_LABEL_BYTES, PickResult};
 pub(crate) use page::text_answer;
 pub use page::{EDITING_TIMEOUT_MS, MAX_PAGE_TEXT_UNITS, page_editing_script, page_text_script};
 pub use pip::{NO_PIP_MESSAGE, NO_VIDEO_PAGE};
-pub use profiles::{CLOSE_PRIVATE_FIRST, MAX_PROFILES};
+pub use profiles::{CLOSE_PRIVATE_FIRST, DOWNLOADS_STOPPED, MAX_PROFILES};
 pub use reader::page_script as reader_page_script;
 pub use update::{
     CHECK_INTERVAL_MS, CHECK_TIMEOUT_MS, FIRST_CHECK_MS, INSTALL_TIMEOUT_MS, NO_UPDATE_MESSAGE,

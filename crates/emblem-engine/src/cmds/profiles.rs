@@ -5,11 +5,14 @@
 //! switch is the engine's half and the app's half:
 //!
 //! 1. the command applies `ProfileSwitched` (the registry now says which profile is current, and
-//!    that reaches the world's file), destroys **every web view of the leaving profile**
+//!    that reaches the world's file), cancels **every download still running or paused** (the row
+//!    says `Cancelled` in the leaving profile's file; the answer's `downloadsStopped` is how many,
+//!    and the window says `DOWNLOADS_STOPPED`), destroys **every web view of the leaving profile**
 //!    (`Effect::DestroyView`, no picture kept) and ends with `Effect::SwitchProfile`;
 //! 2. the app flushes the leaving profile's writer, opens the target's file, builds a state from it
 //!    (`BrowserState::enter_profile`), hands it to `Engine::install_state`, and runs
-//!    `session.restore` as the launch does (R1: one view, the selected tab's).
+//!    `session.restore` as the launch does (R1: one view, the selected tab's). `install_state` also
+//!    tells the web engine where the new profile's download ids end (`seed_download_ids`).
 //!
 //! `profile.new` creates the profile, then switches to it, the same way. `profile.delete` of the
 //! current profile enters Personal first (the same two steps), then `Effect::DeleteProfile`, with
@@ -23,8 +26,8 @@
 //! may not delete a profile (it could not be undone: the folder goes).
 
 use emblem_domain::spaces::clean_name;
-use emblem_domain::{BrowserState, Event, Profile};
-use emblem_primitives::{DisabledReason, ErrorCode, ProfileId, TabId};
+use emblem_domain::{BrowserState, DownloadState, Event, Profile};
+use emblem_primitives::{DisabledReason, DownloadId, ErrorCode, ProfileId, TabId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -66,17 +69,31 @@ fn gate(s: &BrowserState) -> Result<(), DisabledReason> {
     }
 }
 
+/// What the window says when a switch stopped downloads (`ProfileInfo::downloads_stopped` is more
+/// than 0): the notice bar shows exactly this.
+pub const DOWNLOADS_STOPPED: &str = "Downloads stopped";
+
 /// A profile, as the four commands answer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub(crate) struct ProfileInfo {
     pub id: ProfileId,
     pub name: String,
+    /// How many running or paused downloads the switch stopped (they belong to the profile that
+    /// was left, and the state that goes would not know them). Left out when none: the window says
+    /// `DOWNLOADS_STOPPED` when it is there.
+    #[serde(rename = "downloadsStopped", default, skip_serializing_if = "is_zero")]
+    pub downloads_stopped: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 fn info(profile: &Profile) -> ProfileInfo {
     ProfileInfo {
         id: profile.id.clone(),
         name: profile.name.clone(),
+        downloads_stopped: 0,
     }
 }
 
@@ -102,12 +119,28 @@ fn refuse_private(s: &BrowserState) -> Result<(), CmdError> {
     }
 }
 
-/// The effects of leaving the current profile for `to`: the view of every tab of the leaving
+/// The effects of leaving the current profile for `to`: every download still running or paused is
+/// cancelled (its row says so, in the file of the profile that is left: the web engine would go on
+/// reporting ids the next profile's state does not know), the view of every tab of the leaving
 /// profile, in the current space and in the parked ones, is destroyed with no picture of the page
 /// (the state that held those tabs goes with the switch, so nothing would ever draw the picture),
-/// and then `SwitchProfile` hands over to the app.
-fn leave(ctx: &mut Ctx<'_>, to: &ProfileId) {
+/// and then `SwitchProfile` hands over to the app. How many downloads were stopped.
+fn leave(ctx: &mut Ctx<'_>, to: &ProfileId) -> usize {
     let state = ctx.state();
+    let running: Vec<DownloadId> = state
+        .downloads
+        .entries
+        .iter()
+        .filter(|(_, d)| d.state.is_live())
+        .map(|(id, _)| *id)
+        .collect();
+    for id in &running {
+        ctx.effect(Effect::CancelDownload { id: *id });
+        ctx.emit(Event::DownloadChanged {
+            id: *id,
+            state: DownloadState::Cancelled,
+        });
+    }
     let viewed: Vec<TabId> = state
         .strip
         .tabs
@@ -125,6 +158,7 @@ fn leave(ctx: &mut Ctx<'_>, to: &ProfileId) {
     ctx.effect(Effect::SwitchProfile {
         profile: to.clone(),
     });
+    running.len()
 }
 
 fn bad_name() -> CmdError {
@@ -183,17 +217,17 @@ impl Command for ProfileNew {
             return Err(unavailable("there are at most 16 profiles"));
         }
         refuse_private(state)?;
-        let id = ProfileId::next_after(state.profiles.list().iter().map(|p| &p.id));
+        let id = state.profiles.next_profile_id();
         let profile = Profile {
             id: id.clone(),
             name,
         };
-        let answer = info(&profile);
+        let mut answer = info(&profile);
         ctx.emit(Event::ProfileAdded { profile });
         ctx.emit(Event::ProfileSwitched {
             profile: id.clone(),
         });
-        leave(ctx, &id);
+        answer.downloads_stopped = leave(ctx, &id);
         Ok(Outcome::Ready(answer))
     }
 }
@@ -246,6 +280,7 @@ impl Command for ProfileRename {
         let answer = ProfileInfo {
             id: id.clone(),
             name: name.clone(),
+            downloads_stopped: 0,
         };
         ctx.emit(Event::ProfileRenamed { profile: id, name });
         Ok(Outcome::Ready(answer))
@@ -293,7 +328,7 @@ impl Command for ProfileSwitch {
             .profiles
             .get(&p.profile)
             .ok_or_else(|| CmdError::not_found(format!("no profile {}", p.profile)))?;
-        let answer = info(target);
+        let mut answer = info(target);
         if state.profiles.current() == &p.profile {
             return Ok(Outcome::Ready(answer));
         }
@@ -301,7 +336,7 @@ impl Command for ProfileSwitch {
         ctx.emit(Event::ProfileSwitched {
             profile: p.profile.clone(),
         });
-        leave(ctx, &p.profile);
+        answer.downloads_stopped = leave(ctx, &p.profile);
         Ok(Outcome::Ready(answer))
     }
 }
@@ -368,7 +403,7 @@ impl Command for ProfileDelete {
             .profiles
             .get(&id)
             .ok_or_else(|| CmdError::not_found(format!("no profile {id}")))?;
-        let answer = info(doomed);
+        let mut answer = info(doomed);
         let leaving = state.profiles.current() == &id;
         if leaving {
             refuse_private(state)?;
@@ -380,7 +415,7 @@ impl Command for ProfileDelete {
             profile: id.clone(),
         });
         if leaving {
-            leave(ctx, &ProfileId::personal());
+            answer.downloads_stopped = leave(ctx, &ProfileId::personal());
         }
         ctx.effect(Effect::DeleteProfile { profile: id });
         Ok(Outcome::Ready(answer))

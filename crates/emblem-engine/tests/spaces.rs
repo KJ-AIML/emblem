@@ -1444,3 +1444,411 @@ fn rapid_switching_keeps_every_view_true() -> Res<()> {
     );
     Ok(())
 }
+
+// ---- the flag turned off while in a later space (P5 W3) --------------------------------------------
+
+#[test]
+fn turning_the_flag_off_in_a_later_space_enters_the_first_and_keeps_the_others_parked() -> Res<()> {
+    let mut w = W::standard()?;
+    w.ui("space.enter", json!({ "space": 2 }))?;
+    assert_eq!(w.current(), sid(2));
+
+    w.ui(
+        "settings.set",
+        json!({ "key": "flags.spaces", "value": false }),
+    )?;
+
+    // The person is in the first space, with its tabs and its remembered tab on screen; the other
+    // space is parked with its own, and no page of it is awake (R1 is checked after every call).
+    assert_eq!(w.current(), SpaceId::FIRST);
+    assert_eq!(w.here(), ["pin1.test", "a.test"]);
+    assert_eq!(w.selected().as_deref(), Some("a.test"));
+    assert_eq!(w.parked(2), ["pin2.test", "b1.test", "b2.test"]);
+    assert!(!w.state().settings.flags.spaces);
+    // What is written has the first space as the one shown and the other still there, whole.
+    assert_eq!(w.last_spaces()?.current, SpaceId::FIRST);
+    let doc = w.last_session()?;
+    assert_eq!(doc.current_space, SpaceId::FIRST);
+    assert_eq!(doc.spaces.len(), 1);
+    assert_eq!(doc.spaces[0].id, sid(2));
+    assert_eq!(doc.spaces[0].tabs.len(), 3);
+    Ok(())
+}
+
+#[test]
+fn turning_the_flag_on_again_does_not_move_the_person() -> Res<()> {
+    let mut w = W::standard()?;
+    w.ui("space.enter", json!({ "space": 2 }))?;
+    w.ui(
+        "settings.set",
+        json!({ "key": "flags.spaces", "value": false }),
+    )?;
+    w.ui("tab.new", json!({ "url": "https://while-off.test/" }))?;
+    let before_events = w.host.persisted.len();
+
+    w.ui(
+        "settings.set",
+        json!({ "key": "flags.spaces", "value": true }),
+    )?;
+
+    assert_eq!(w.current(), SpaceId::FIRST, "still where they were");
+    assert_eq!(w.here(), ["pin1.test", "a.test", "while-off.test"]);
+    assert_eq!(w.parked(2), ["pin2.test", "b1.test", "b2.test"]);
+    // Nothing but the settings was written for the flip: no space was entered.
+    assert!(
+        w.host.persisted[before_events..]
+            .iter()
+            .all(|r| matches!(r, Record::Settings(_))),
+        "{:?}",
+        &w.host.persisted[before_events..]
+    );
+    // And the other space is reachable again.
+    w.ui("space.enter", json!({ "space": 2 }))?;
+    assert_eq!(w.here(), ["pin2.test", "b1.test", "b2.test"]);
+    Ok(())
+}
+
+#[test]
+fn turning_the_flag_off_in_the_first_space_changes_no_space() -> Res<()> {
+    let mut w = W::standard()?;
+    let before = w.host.persisted.len();
+    w.ui(
+        "settings.set",
+        json!({ "key": "flags.spaces", "value": false }),
+    )?;
+    assert_eq!(w.current(), SpaceId::FIRST);
+    assert_eq!(w.here(), ["pin1.test", "a.test"]);
+    assert_eq!(w.parked(2), ["pin2.test", "b1.test", "b2.test"]);
+    assert!(
+        w.host.persisted[before..]
+            .iter()
+            .all(|r| matches!(r, Record::Settings(_))),
+        "only the settings were written"
+    );
+    Ok(())
+}
+
+// ---- ids are never reused (P5 W3) ------------------------------------------------------------------
+
+#[test]
+fn the_id_of_a_deleted_space_is_not_given_to_the_next_new_one() -> Res<()> {
+    let mut w = W::standard()?;
+    // Space 4 is signed out of everything (its own WebKit store), then deleted.
+    let made = w.ui("space.new", json!({ "sharesSignIns": false }))?;
+    assert_eq!(made["space"], 4);
+    let first_store = StoreKey::Space(ProfileId::personal(), sid(4));
+    assert_eq!(w.created_with().last().map(|c| &c.1), Some(&first_store));
+    w.ui("space.delete", json!({}))?;
+    assert_eq!(w.state().spaces.list().len(), 3);
+
+    let made = w.ui("space.new", json!({ "sharesSignIns": false }))?;
+    assert_eq!(made["space"], 5, "4 is not made again");
+    let second_store = StoreKey::Space(ProfileId::personal(), sid(5));
+    assert_ne!(first_store, second_store);
+    assert_eq!(w.created_with().last().map(|c| &c.1), Some(&second_store));
+    // The mark is what was written, so a restart keeps it.
+    assert_eq!(w.last_spaces()?.next, 6);
+    Ok(())
+}
+
+#[test]
+fn a_new_space_takes_the_stored_mark_when_it_is_higher_than_the_list_needs() -> Res<()> {
+    let mut w = W::new(true)?;
+    let list = w.state().spaces.list().to_vec();
+    w.engine = Engine::new(
+        Registry::build(cmds::all())?,
+        BrowserState {
+            settings: w.state().settings.clone(),
+            // The file says spaces up to 8 existed once and were deleted.
+            spaces: Spaces::from_parts(list, SpaceId::FIRST).with_next(9),
+            ..BrowserState::default()
+        },
+        w.clock.clone(),
+    );
+    w.restore(session(1, &[("a.test", false)], Some(0), vec![]))?;
+    let made = w.ui("space.new", json!({}))?;
+    assert_eq!(made["space"], 9);
+    Ok(())
+}
+
+// ---- the four tests staged by S1 (P5 W3) -----------------------------------------------------------
+
+#[test]
+fn deleting_the_current_space_and_restoring_the_saved_session_opens_the_first_space() -> Res<()> {
+    // Review Focus 1: delete the current space, then restore what was saved.
+    let mut w = W::standard()?;
+    w.ui("space.enter", json!({ "space": 2 }))?;
+    w.ui("space.delete", json!({}))?;
+    let saved = serde_json::to_value(w.last_session()?)?;
+    let list = w.last_spaces()?;
+    assert_eq!(list.list.len(), 2, "the list on disk has no space 2");
+    // A new run: the list from the file, the session from the file.
+    let mut next = W::new(true)?;
+    next.engine = Engine::new(
+        Registry::build(cmds::all())?,
+        BrowserState {
+            settings: next.state().settings.clone(),
+            spaces: Spaces::from_parts(list.list, list.current),
+            ..BrowserState::default()
+        },
+        next.clock.clone(),
+    );
+    next.restore(saved)?;
+    assert_eq!(next.current(), SpaceId::FIRST);
+    assert_eq!(next.here(), ["pin1.test", "a.test"]);
+    assert!(
+        next.state().parked.is_empty(),
+        "nothing of the deleted space came back"
+    );
+    assert_eq!(next.web.created.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn a_new_tab_in_a_signed_out_space_is_on_that_spaces_store() -> Res<()> {
+    let mut w = W::standard()?;
+    w.ui("space.enter", json!({ "space": 3 }))?;
+    w.ui("tab.new", json!({ "url": "https://play.test/" }))?;
+    assert_eq!(
+        w.created_with().last(),
+        Some(&(
+            "play.test".to_owned(),
+            StoreKey::Space(ProfileId::personal(), sid(3))
+        ))
+    );
+    // A private tab there is never given the space's store.
+    let private = w.ui("tab.newPrivate", json!({}))?;
+    let private = TabId(private["id"].as_u64().ok_or("no id")?);
+    let made = w.web.applied.iter().rev().find_map(|e| match e {
+        Effect::CreateView {
+            tab,
+            store,
+            private: true,
+            ..
+        } if *tab == private => Some(store.clone()),
+        _ => None,
+    });
+    assert_eq!(
+        made,
+        Some(StoreKey::World),
+        "ignored by the web engine for a private tab"
+    );
+    Ok(())
+}
+
+#[test]
+fn the_list_of_spaces_is_written_before_the_session_it_goes_with() -> Res<()> {
+    let mut w = W::standard()?;
+    w.host.persisted.clear();
+    w.ui("space.enter", json!({ "space": 2 }))?;
+    // The record before the list is the session of the arrangement that is left (the tab on screen
+    // was stamped), the one right after it is the session that goes with the new list: a reader of
+    // the file never sees a session newer than the list. (Later records, the tab shown, are sessions
+    // too, so the last of each says nothing about the order inside the one event.)
+    let at = w
+        .host
+        .persisted
+        .iter()
+        .position(|r| matches!(r, Record::Spaces(_)))
+        .ok_or("no list")?;
+    let space_of = |i: usize| -> Option<SpaceId> {
+        match w.host.persisted.get(i)? {
+            Record::Session(doc) => Some(doc.current_space),
+            _ => None,
+        }
+    };
+    assert_eq!(
+        space_of(at.checked_sub(1).ok_or("nothing before")?),
+        Some(sid(1))
+    );
+    assert_eq!(space_of(at + 1), Some(sid(2)));
+    assert_eq!(w.last_spaces()?.current, sid(2));
+    Ok(())
+}
+
+#[test]
+fn switching_space_with_float_on_leave_on_is_quiet() -> Res<()> {
+    let mut w = W::new(true)?;
+    w.engine = Engine::new(
+        Registry::build(cmds::all())?,
+        BrowserState {
+            settings: Settings {
+                flags: Flags {
+                    spaces: true,
+                    float_on_leave: true,
+                    ..Flags::default()
+                },
+                ..Settings::default()
+            },
+            spaces: w.state().spaces.clone(),
+            ..BrowserState::default()
+        },
+        w.clock.clone(),
+    );
+    w.restore(session(
+        1,
+        &[("a.test", false)],
+        Some(0),
+        vec![(2, vec![("b.test", false)], Some(0))],
+    ))?;
+    w.ui("space.enter", json!({ "space": 2 }))?;
+    // The page left is in a parked strip now: nothing is asked of it, and nothing fails.
+    assert!(
+        !w.web
+            .applied
+            .iter()
+            .any(|e| matches!(e, Effect::PictureInPicture { .. }))
+    );
+    Ok(())
+}
+
+// ---- 500 tabs over five spaces (Review Focus 5, P5 W3) --------------------------------------------
+
+/// How many views the web engine was asked to make so far (a new page, a restored one, a reader).
+fn views_made(w: &W) -> usize {
+    w.web
+        .applied
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                Effect::CreateView { .. }
+                    | Effect::RestoreView { .. }
+                    | Effect::CreateReaderView { .. }
+                    | Effect::AdoptView { .. }
+            )
+        })
+        .count()
+}
+
+/// The hosts of `strip` all start with `s<space>t`: a tab of the five-space session below.
+fn all_of_space(strip: &emblem_domain::Strip, space: u64) -> bool {
+    strip.tabs.iter().all(|t| {
+        t.host()
+            .is_some_and(|h| h.starts_with(&format!("s{space}t")))
+    })
+}
+
+#[test]
+fn five_hundred_tabs_over_five_spaces_make_one_view_and_every_command_stays_in_its_space() -> Res<()>
+{
+    let mut w = W::with(true, false, 5)?;
+    let tabs_of = |space: u64| -> Value {
+        Value::Array(
+            (0..100)
+                .map(|i| {
+                    let host = format!("s{space}t{i}.test");
+                    json!({ "url": format!("https://{host}/"), "title": host, "pinned": i < 3 })
+                })
+                .collect(),
+        )
+    };
+    // Spaces 2 and 5 remember a pin, so entering them wakes a pin that must go to sleep again.
+    let others: Vec<Value> = [(1u64, 10), (2, 1), (4, 10), (5, 2)]
+        .iter()
+        .map(|(s, selected)| json!({ "id": s, "tabs": tabs_of(*s), "selected": selected }))
+        .collect();
+    w.restore(json!({
+        "version": 1,
+        "tabs": tabs_of(3),
+        "selected": 10,
+        "current_space": 3,
+        "spaces": others,
+    }))?;
+    assert_eq!(w.state().tabs_everywhere().count(), 500);
+    assert_eq!(views_made(&w), 1, "R1: one view for 500 tabs");
+    assert_eq!(w.web.live().len(), 1);
+
+    // Switching makes at most one view each time, whether by number, next or previous.
+    let mut order = vec![1, 2, 3, 4, 5, 4, 3, 2, 1, 5];
+    order.extend([3, 3]);
+    for n in order {
+        let before = views_made(&w);
+        let answer = w.ui("space.enterIndex", json!({ "index": n }))?;
+        assert_eq!(answer["space"], n);
+        assert!(views_made(&w) - before <= 1, "entering space {n}");
+        assert_eq!(
+            w.state().tabs_everywhere().count(),
+            500,
+            "no tab was made or lost"
+        );
+    }
+    for _ in 0..5 {
+        for command in ["space.next", "space.prev", "space.next"] {
+            let before = views_made(&w);
+            w.ui(command, json!({}))?;
+            assert!(views_made(&w) - before <= 1, "{command}");
+        }
+    }
+    // After the tour, one page for each space's remembered tab at most, and no pin of a space that
+    // is not shown has a page (they went to sleep when the space was left).
+    assert!(w.web.live().len() <= 5, "{} pages", w.web.live().len());
+    for (space, strip) in &w.state().parked {
+        for pin in strip.tabs.iter().filter(|t| t.pinned) {
+            assert!(!pin.life.has_view(), "a pin of space {space} has a page");
+        }
+    }
+
+    // The number keys, next and previous tab, closing, closing the others and reopening act on the
+    // space that is shown: the other four keep their 100 tabs and their selection.
+    w.ui("space.enter", json!({ "space": 3 }))?;
+    let snapshot_of_parked = |w: &W| -> Vec<(SpaceId, usize, Option<TabId>)> {
+        w.state()
+            .parked
+            .iter()
+            .map(|(id, s)| (*id, s.tabs.len(), s.selected))
+            .collect()
+    };
+    let parked_before = snapshot_of_parked(&w);
+    assert_eq!(parked_before.len(), 4);
+    assert!(parked_before.iter().all(|(_, n, _)| *n == 100));
+    for n in 1..=9u8 {
+        let before = views_made(&w);
+        w.ui("tab.selectIndex", json!({ "index": n }))?;
+        assert!(views_made(&w) - before <= 1);
+        let shown = w.state().strip.selected.ok_or("nothing selected")?;
+        assert!(
+            w.state().strip.get(shown).is_some(),
+            "⌘{n} stays in the space"
+        );
+    }
+    w.ui("tab.selectNext", json!({}))?;
+    w.ui("tab.selectPrev", json!({}))?;
+    // A tab that is not a pin, then ⌘W on it.
+    let victim = w.id("s3t50.test")?;
+    w.ui("tab.select", json!({ "id": victim }))?;
+    w.ui("tab.close", json!({}))?;
+    assert_eq!(w.state().strip.tabs.len(), 99);
+    assert_eq!(snapshot_of_parked(&w), parked_before);
+
+    // Close Other Tabs: the three pins stay, the shown tab stays, 95 tabs go.
+    let keep = w.id("s3t60.test")?;
+    w.ui("tab.select", json!({ "id": keep }))?;
+    let closed = w.ui("tab.closeOthers", json!({}))?;
+    assert_eq!(closed["closed"], 95);
+    assert_eq!(w.state().strip.tabs.len(), 4);
+    assert!(all_of_space(&w.state().strip, 3));
+    assert_eq!(snapshot_of_parked(&w), parked_before);
+    assert_eq!(w.state().tabs_everywhere().count(), 404);
+
+    // Reopen Closed Tab in another space brings back nothing of this one's: that space has none.
+    w.ui("space.enter", json!({ "space": 4 }))?;
+    assert_eq!(code(w.ui("tab.reopen", json!({})))?, ErrorCode::Unavailable);
+    assert_eq!(w.state().tabs_everywhere().count(), 404);
+    // In the space the tabs were closed in, it brings back one of its own.
+    w.ui("space.enter", json!({ "space": 3 }))?;
+    w.ui("tab.reopen", json!({}))?;
+    assert_eq!(w.state().strip.tabs.len(), 5);
+    assert!(all_of_space(&w.state().strip, 3));
+    assert_eq!(w.state().tabs_everywhere().count(), 405);
+
+    // The timer walks every strip: fifteen minutes on, only the shown page is awake.
+    w.clock.advance(16 * MIN);
+    w.internal("tabs.tick", json!({}))?;
+    assert_eq!(w.web.live().len(), 1, "only the shown tab is awake");
+    assert_eq!(
+        w.state().strip.selected_tab().map(|t| t.life),
+        Some(Life::Active)
+    );
+    Ok(())
+}

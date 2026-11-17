@@ -283,7 +283,9 @@ impl Store {
         )
     }
 
-    /// The spaces that were stored (the `spaces` table), repaired by `Spaces::from_parts`, or
+    /// The spaces that were stored (the `spaces` table), repaired by `Spaces::from_parts` and given
+    /// back the mark of ids that were used (`SpacesDoc::next`, `Spaces::with_next`: a row without
+    /// one is as before, the list decides), or
     /// `Spaces::default()` (one Personal space) when there are none: a profile written before spaces
     /// existed has no row, and opens as one space. A record that cannot be read (not a spaces
     /// document, or over 16 MiB) is moved to the quarantine table under `spaces.unreadable-<millis>`
@@ -306,7 +308,7 @@ impl Store {
             clock,
             |bytes| serde_json::from_slice::<SpacesDoc>(bytes).ok(),
         )?;
-        Ok(stored.map(|doc| Spaces::from_parts(doc.list, doc.current)))
+        Ok(stored.map(|doc| Spaces::from_parts(doc.list, doc.current).with_next(doc.next)))
     }
 
     /// The profiles that were stored (the `profiles` table of the world's file), repaired by
@@ -322,7 +324,7 @@ impl Store {
             |bytes| serde_json::from_slice::<ProfilesDoc>(bytes).ok(),
         )?;
         Ok(stored.map_or_else(Profiles::default, |doc| {
-            Profiles::from_parts(doc.list, doc.current)
+            Profiles::from_parts(doc.list, doc.current).with_next(doc.next)
         }))
     }
 
