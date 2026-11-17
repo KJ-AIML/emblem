@@ -61,6 +61,7 @@ use crate::ui::bookmarks_bar::{self, BookmarksBar};
 use crate::ui::dialog_banner::{BannerEvent, DialogBanner};
 use crate::ui::field::{Field, FieldEvent};
 use crate::ui::find_bar::{FindBar, FindEvent};
+use crate::ui::foot;
 use crate::ui::guarded;
 use crate::ui::layout;
 use crate::ui::notice;
@@ -1419,6 +1420,17 @@ impl Render for WindowView {
             log(&format!("traffic lights: {e}"));
         }
 
+        // The foot of the sidebar (P5): this window's view of it, made before the frame reads the
+        // state (it needs the app mutably). None with the flag off, the tabs across the top, or
+        // the sidebar folded away.
+        let root = cx.weak_entity();
+        let foot = foot::entity(
+            window,
+            cx,
+            &self.browser,
+            root,
+            plan.sidebar.map_or(0., |r| r.w),
+        );
         let state = self.browser.read(cx).state();
         let loading = state.strip.selected_tab().is_some_and(|t| t.loading);
 
@@ -1516,7 +1528,7 @@ impl Render for WindowView {
             let mut field = Some(field);
             let sidebar = plan.sidebar.and_then(|rect| {
                 let field = field.take()?;
-                let parts = sidebar::parts(
+                let mut parts = sidebar::parts(
                     state,
                     theme,
                     &self.browser,
@@ -1525,6 +1537,7 @@ impl Render for WindowView {
                     &self.tab_scroll,
                     &self.pin_scroll,
                 );
+                parts.foot = foot::part(&foot);
                 let nav = nav_buttons(&self.browser, theme, theme.side_hover);
                 Some(sidebar::sidebar(
                     state,
