@@ -611,6 +611,10 @@ impl<P: WebEngine> WebEngine for AppWeb<P> {
         self.page.pip_active(tab)
     }
 
+    fn seed_download_ids(&mut self, next: u64) {
+        self.page.seed_download_ids(next);
+    }
+
     fn apply(&mut self, e: &Effect) -> Result<Option<SurfaceId>, WebError> {
         match e {
             Effect::Timer { after_ms, reply } => {
@@ -1423,6 +1427,30 @@ mod tests {
         };
         assert_eq!(web.apply(&erase), Ok(Some(SurfaceId(7))));
         assert_eq!(web.page.0, vec![erase]);
+    }
+
+    /// A page side that remembers the download ids it was told to number from.
+    struct SeedPage(Vec<u64>);
+    impl WebEngine for SeedPage {
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::default()
+        }
+        fn apply(&mut self, _e: &Effect) -> Result<Option<SurfaceId>, WebError> {
+            Ok(None)
+        }
+        fn seed_download_ids(&mut self, next: u64) {
+            self.0.push(next);
+        }
+    }
+
+    #[test]
+    fn app_web_hands_the_download_seed_to_the_page_side() {
+        // `WebEngine::seed_download_ids` is a default method that does nothing: a wrapper that does not
+        // forward it would swallow the engine's call (after a profile switch) without a sound.
+        let mut web = AppWeb::new(SeedPage(Vec::new()));
+        web.seed_download_ids(41);
+        web.seed_download_ids(7);
+        assert_eq!(web.page.0, [41, 7]);
     }
 
     #[test]

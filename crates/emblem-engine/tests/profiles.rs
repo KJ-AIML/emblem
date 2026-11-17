@@ -18,10 +18,10 @@ use emblem_blueprint::{Flags, Settings};
 use emblem_domain::history::Entry;
 use emblem_domain::{BrowserState, History, ProfileParts, SessionDoc};
 use emblem_engine::{
-    Call, Effect, Engine, EngineError, Host, INTERNAL_PAGE_REFUSED, Outcome, Registry, WebEvent,
-    cmds,
+    Call, Capabilities, Effect, Engine, EngineError, Host, INTERNAL_PAGE_REFUSED, Outcome,
+    Registry, WebEngine, WebError, WebEvent, cmds,
 };
-use emblem_primitives::{ErrorCode, ProfileId, ReplyId, SiteUrl, TabId};
+use emblem_primitives::{DownloadId, ErrorCode, ProfileId, ReplyId, SiteUrl, SurfaceId, TabId};
 use emblem_store::{Persisted, Record};
 use emblem_testkit::{FakeClock, FakeWeb};
 use serde_json::{Value, json};
@@ -959,5 +959,203 @@ fn the_effects_of_a_switch_name_no_tab_the_new_profile_has() -> Res<()> {
             assert!(![a, b].contains(tab), "{effect:?}");
         }
     }
+    Ok(())
+}
+
+// ---- downloads across a switch (P5 W3) -------------------------------------------------------------
+
+/// The testkit's fake page that also remembers the download ids it was told to number from (the
+/// fake itself ignores `seed_download_ids`, as every web engine does by default).
+struct Seeded {
+    page: FakeWeb,
+    seeds: Vec<u64>,
+}
+
+impl WebEngine for Seeded {
+    fn capabilities(&self) -> Capabilities {
+        self.page.capabilities()
+    }
+
+    fn apply(&mut self, e: &Effect) -> Result<Option<SurfaceId>, WebError> {
+        self.page.apply(e)
+    }
+
+    fn seed_download_ids(&mut self, next: u64) {
+        self.seeds.push(next);
+    }
+}
+
+fn entry(name: &str, state: emblem_domain::DownloadState) -> emblem_domain::DownloadEntry {
+    emblem_domain::DownloadEntry {
+        name: name.to_owned(),
+        from: None,
+        path: format!("/d/{name}"),
+        at: emblem_primitives::Millis(1),
+        state,
+        done: 0,
+        total: None,
+        private: false,
+    }
+}
+
+#[test]
+fn installing_a_state_tells_the_web_engine_to_number_new_downloads_after_the_largest_it_holds()
+-> Res<()> {
+    use emblem_domain::DownloadState::{Finished, Running};
+    let clock = Arc::new(FakeClock::new(1_000));
+    let mut engine = Engine::new(
+        Registry::build(cmds::all())?,
+        BrowserState::default(),
+        clock,
+    );
+    let mut web = Seeded {
+        page: FakeWeb::new(),
+        seeds: Vec::new(),
+    };
+    let mut host = Routed::default();
+    let rows = |ids: &[u64]| -> BTreeMap<DownloadId, emblem_domain::DownloadEntry> {
+        ids.iter()
+            .map(|n| (DownloadId(*n), entry(&format!("f{n}"), Finished)))
+            .collect()
+    };
+    let profile = emblem_domain::Profile {
+        id: pid("p2"),
+        name: "Work".to_owned(),
+    };
+    // The profile the person goes to has downloads 4, 9 and 7: the next one is 10, whatever the
+    // launch profile's counter was.
+    let parts = ProfileParts {
+        downloads: rows(&[4, 9, 7]),
+        ..ProfileParts::empty(&profile)
+    };
+    engine.install_state(|old| old.enter_profile(parts), &mut web, &mut host);
+    assert_eq!(web.seeds, [10]);
+    // A profile with none starts at 1.
+    let parts = ProfileParts::empty(&profile);
+    engine.install_state(|old| old.enter_profile(parts), &mut web, &mut host);
+    assert_eq!(web.seeds, [10, 1]);
+    // A row that is still running counts like any other.
+    let parts = ProfileParts {
+        downloads: BTreeMap::from([(DownloadId(41), entry("big", Running))]),
+        ..ProfileParts::empty(&profile)
+    };
+    engine.install_state(|old| old.enter_profile(parts), &mut web, &mut host);
+    assert_eq!(web.seeds, [10, 1, 42]);
+    Ok(())
+}
+
+/// A download of `tab` the web engine started, as the page side reports it.
+fn start_download(w: &mut Phone, tab: TabId, id: u64) -> Res<()> {
+    w.web_event(WebEvent::DownloadStarted {
+        tab,
+        id: DownloadId(id),
+        url: Some(url("https://files.example/big.bin")?),
+        name: format!("big{id}.bin"),
+        path: format!("/d/big{id}.bin"),
+    })?;
+    Ok(())
+}
+
+fn cancelled(w: &Phone, from: usize) -> Vec<DownloadId> {
+    w.web.applied[from..]
+        .iter()
+        .filter_map(|e| match e {
+            Effect::CancelDownload { id } => Some(*id),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_switch_cancels_the_running_downloads_of_the_profile_it_leaves_and_says_how_many() -> Res<()> {
+    let mut w = Phone::new()?;
+    let a = w.open("https://a.example/")?;
+    start_download(&mut w, a, 1)?;
+    start_download(&mut w, a, 2)?;
+    start_download(&mut w, a, 3)?;
+    // 1 runs, 2 is paused, 3 is over.
+    w.ui("download.pause", json!({ "id": 2 }))?;
+    w.web_event(WebEvent::DownloadFinished { id: DownloadId(3) })?;
+    let from = w.web.applied.len();
+
+    let answer = w.ui("profile.switch", json!({ "profile": "p2" }));
+    // (p2 is not there yet: nothing was cancelled by a refused switch.)
+    assert_eq!(code(answer)?, ErrorCode::NotFound);
+    assert!(cancelled(&w, from).is_empty());
+
+    let made = w.ui("profile.new", json!({ "name": "Work" }))?;
+    assert_eq!(made["downloadsStopped"], 2, "the running and the paused");
+    assert_eq!(cancelled(&w, from), [DownloadId(1), DownloadId(2)]);
+    // The leaving profile's file says they were cancelled (the row was written before the switch).
+    let rows: Vec<_> = w
+        .host
+        .files
+        .get(&ProfileId::personal())
+        .into_iter()
+        .flatten()
+        .filter_map(|r| match r {
+            Record::Download {
+                id,
+                entry: Some(e),
+                ..
+            } => Some((id.0, e.state)),
+            _ => None,
+        })
+        .collect();
+    let last = |n: u64| rows.iter().rev().find(|(id, _)| *id == n).map(|(_, s)| *s);
+    assert_eq!(last(1), Some(emblem_domain::DownloadState::Cancelled));
+    assert_eq!(last(2), Some(emblem_domain::DownloadState::Cancelled));
+    assert_eq!(last(3), Some(emblem_domain::DownloadState::Finished));
+    // The new profile has none of them.
+    assert!(w.state().downloads.entries.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_switch_with_no_download_running_says_nothing_about_downloads() -> Res<()> {
+    let mut w = Phone::new()?;
+    let a = w.open("https://a.example/")?;
+    start_download(&mut w, a, 1)?;
+    w.web_event(WebEvent::DownloadFinished { id: DownloadId(1) })?;
+    w.ui("profile.new", json!({ "name": "Work" }))?;
+    let from = w.web.applied.len();
+    let back = w.ui("profile.switch", json!({ "profile": "personal" }))?;
+    assert!(back.get("downloadsStopped").is_none(), "{back}");
+    assert!(cancelled(&w, from).is_empty());
+    // The current profile is a no-op success and stops nothing either.
+    let t = w.state().strip.tabs[0].id;
+    start_download(&mut w, t, 5)?;
+    let from = w.web.applied.len();
+    let same = w.ui("profile.switch", json!({ "profile": "personal" }))?;
+    assert!(same.get("downloadsStopped").is_none());
+    assert!(cancelled(&w, from).is_empty());
+    assert!(
+        w.state().downloads.entries[&DownloadId(5)].state.is_live(),
+        "still running"
+    );
+    Ok(())
+}
+
+#[test]
+fn deleting_the_current_profile_stops_its_downloads_but_deleting_another_does_not() -> Res<()> {
+    let mut w = Phone::new()?;
+    w.ui("profile.new", json!({ "name": "Work" }))?;
+    let t = w.state().strip.tabs[0].id;
+    start_download(&mut w, t, 1)?;
+    let from = w.web.applied.len();
+    let out = w.ui("profile.delete", json!({}))?;
+    assert_eq!(out["downloadsStopped"], 1);
+    assert_eq!(cancelled(&w, from), [DownloadId(1)]);
+
+    // In Personal, a running download is not touched by deleting a profile that is not current.
+    w.ui("profile.new", json!({ "name": "School" }))?;
+    w.ui("profile.switch", json!({ "profile": "personal" }))?;
+    let t = w.state().strip.tabs[0].id;
+    start_download(&mut w, t, 7)?;
+    let from = w.web.applied.len();
+    let out = w.ui("profile.delete", json!({ "profile": "p3" }))?;
+    assert!(out.get("downloadsStopped").is_none());
+    assert!(cancelled(&w, from).is_empty());
+    assert!(w.state().downloads.entries[&DownloadId(7)].state.is_live());
     Ok(())
 }

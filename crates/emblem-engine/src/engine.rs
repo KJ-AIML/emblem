@@ -507,6 +507,10 @@ impl Engine {
     /// downloads page). The web views of the old state were destroyed by the command that asked for
     /// the switch (`profile.switch`), so there is none to drop here.
     ///
+    /// The web engine is told where the new profile's download ids end (`WebEngine::seed_download_ids`,
+    /// one more than the largest in the installed state): it numbers new downloads from the profile
+    /// it started in, and a lower number could land on one of this profile's rows.
+    ///
     /// Run `session.restore` next, as the launch does (R1: it makes one view, the selected tab's).
     pub fn install_state(
         &mut self,
@@ -540,6 +544,14 @@ impl Engine {
         }
         let old = std::mem::take(&mut self.state);
         self.state = next(old);
+        // The web engine numbers new downloads from the profile it was started in: tell it where
+        // this profile's own ids end, so a new download cannot take the id of one of its rows.
+        let first_free = self.state.downloads.next_id().0;
+        if let Err(panicked) = guarded("WebEngine::seed_download_ids", || {
+            web.seed_download_ids(first_free);
+        }) {
+            self.effect_errors.push(panicked);
+        }
         if self.watching_downloads {
             self.watching_downloads = false;
             self.run_effect(&Effect::WatchDownloads { on: false }, web, host);
