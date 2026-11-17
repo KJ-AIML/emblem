@@ -53,8 +53,10 @@
 //!   the page floats its video; `pip.toggleForTest`, test worlds; the engine's own `pip.finish`, run
 //!   on the page's answer, and `pip.leave`, run after a tab switch when the `float_on_leave` flag is
 //!   on): the tabs that float a video are kept awake by the sleeper (`Tab::pip`, R1);
-//! - `spaces` and `profiles` (P5, behind the `spaces` flag; empty until S1 and S3): the space
-//!   commands (`space.*`, `tab.moveToSpace`) and the profile commands (`profile.*`);
+//! - `spaces` and `profiles` (P5, behind the `spaces` flag): the space commands (`space.*`,
+//!   `tab.moveToSpace`; empty until S1) and the profile commands (`profile.new`, `rename`, `switch`,
+//!   `delete`: UI and SCRIPT; a switch destroys the leaving profile's views and hands over to the app,
+//!   `Effect::SwitchProfile`, which installs the new state with `Engine::install_state`);
 //! - `update`: the signed updater (F15): `update.start` and `update.check` (the engine's own: the
 //!   first check 60 s after launch, then one a day, each a one-shot timer), `update.checkNow` and
 //!   `update.install` (UI only, `Pending` with a timeout), `update.finish` (the engine's own, run on
@@ -96,6 +98,7 @@ pub(crate) use curtain::{MAX_LABEL_BYTES, PickResult};
 pub(crate) use page::text_answer;
 pub use page::{EDITING_TIMEOUT_MS, MAX_PAGE_TEXT_UNITS, page_editing_script, page_text_script};
 pub use pip::{NO_PIP_MESSAGE, NO_VIDEO_PAGE};
+pub use profiles::{CLOSE_PRIVATE_FIRST, MAX_PROFILES};
 pub use reader::page_script as reader_page_script;
 pub use update::{
     CHECK_INTERVAL_MS, CHECK_TIMEOUT_MS, FIRST_CHECK_MS, INSTALL_TIMEOUT_MS, NO_UPDATE_MESSAGE,

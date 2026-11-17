@@ -1,0 +1,930 @@
+//! Profiles (P5, S3) through `Engine::execute`, with the real registry and the fakes of
+//! `emblem-testkit`: `profile.new`, `profile.rename`, `profile.switch` and `profile.delete`, and
+//! `Engine::install_state`, which the app calls when the person switches.
+//!
+//! The engine names no store type and opens no file, so the app's half of a switch is played here by
+//! `Phone`: it routes each record to the file of the profile that is current (the world's records
+//! apart), and on `Effect::SwitchProfile` it builds the new state from what that profile's file
+//! holds, installs it and runs `session.restore`, as the app does (`apps/emblem/src/wiring.rs`
+//! has the real one, tested over real files).
+//!
+//! Every step checks that the state tells the truth about the web views (R1).
+
+use std::collections::BTreeMap;
+use std::error::Error;
+use std::sync::Arc;
+
+use emblem_blueprint::{Flags, Settings};
+use emblem_domain::history::Entry;
+use emblem_domain::{BrowserState, History, ProfileParts, SessionDoc};
+use emblem_engine::{
+    Call, Effect, Engine, EngineError, Host, INTERNAL_PAGE_REFUSED, Outcome, Registry, WebEvent,
+    cmds,
+};
+use emblem_primitives::{ErrorCode, ProfileId, ReplyId, SiteUrl, TabId};
+use emblem_store::{Persisted, Record};
+use emblem_testkit::{FakeClock, FakeWeb};
+use serde_json::{Value, json};
+
+type Res<T> = Result<T, Box<dyn Error>>;
+
+fn pid(s: &str) -> ProfileId {
+    ProfileId::parse(s).unwrap_or_else(|_| ProfileId::personal())
+}
+
+fn url(s: &str) -> Res<SiteUrl> {
+    Ok(SiteUrl::parse(s)?)
+}
+
+/// The records of one profile's file, in the order they were written.
+type File = Vec<Record>;
+
+/// The app's side of the engine, with the files kept in memory.
+struct Routed {
+    /// The profile whose file takes everything but the world's records.
+    current: ProfileId,
+    /// `Record::Settings` and `Record::Profiles`: the world file's.
+    world: File,
+    /// The other records, by the profile that was current when they were written.
+    files: BTreeMap<ProfileId, File>,
+    replies: Vec<(ReplyId, Result<Value, EngineError>)>,
+}
+
+impl Default for Routed {
+    fn default() -> Routed {
+        Routed {
+            current: ProfileId::personal(),
+            world: Vec::new(),
+            files: BTreeMap::new(),
+            replies: Vec::new(),
+        }
+    }
+}
+
+impl Host for Routed {
+    fn persist(&mut self, p: Persisted<Record>) {
+        let record = p.into_inner();
+        match record {
+            Record::Settings(_) | Record::Profiles(_) => self.world.push(record),
+            other => self
+                .files
+                .entry(self.current.clone())
+                .or_default()
+                .push(other),
+        }
+    }
+
+    fn reply(&mut self, id: ReplyId, v: Result<Value, EngineError>) {
+        self.replies.push((id, v));
+    }
+}
+
+impl Routed {
+    /// What the file of `profile` holds, read back the way the store's loaders do: the last session,
+    /// the last record of each page.
+    fn loaded(&self, profile: &ProfileId) -> (Option<SessionDoc>, History) {
+        let mut session = None;
+        let mut history = History::default();
+        for record in self.files.get(profile).into_iter().flatten() {
+            match record {
+                Record::Session(doc) => session = Some(doc.clone()),
+                Record::Visit { key, entry } => {
+                    let entry: Entry = entry.clone();
+                    history.entries.insert(key.clone(), entry);
+                }
+                _ => {}
+            }
+        }
+        (session, history)
+    }
+
+    /// Every URL any record of `profile`'s file or the world's mentions, as text.
+    fn text_of(&self, profile: &ProfileId) -> String {
+        let all: Vec<String> = self
+            .files
+            .get(profile)
+            .into_iter()
+            .flatten()
+            .chain(self.world.iter())
+            .map(|r| format!("{r:?}"))
+            .collect();
+        all.join("\n")
+    }
+}
+
+struct Phone {
+    engine: Engine,
+    web: FakeWeb,
+    host: Routed,
+    /// How many of `web.applied` the phone has looked at.
+    seen: usize,
+    /// The profiles `Effect::DeleteProfile` named, in order.
+    deleted: Vec<ProfileId>,
+    /// The profiles `Effect::SwitchProfile` named, in order.
+    switched: Vec<ProfileId>,
+}
+
+fn spaces_on() -> Settings {
+    Settings {
+        flags: Flags {
+            spaces: true,
+            ..Flags::default()
+        },
+        ..Settings::default()
+    }
+}
+
+impl Phone {
+    fn new() -> Res<Phone> {
+        Phone::with_state(BrowserState {
+            settings: spaces_on(),
+            ..BrowserState::default()
+        })
+    }
+
+    fn with_state(state: BrowserState) -> Res<Phone> {
+        let clock = Arc::new(FakeClock::new(1_000));
+        Ok(Phone {
+            engine: Engine::new(Registry::build(cmds::all())?, state, clock),
+            web: FakeWeb::new(),
+            host: Routed::default(),
+            seen: 0,
+            deleted: Vec::new(),
+            switched: Vec::new(),
+        })
+    }
+
+    fn state(&self) -> &BrowserState {
+        self.engine.snapshot()
+    }
+
+    /// The state agrees with the web engine about who has a view, and nothing was refused for an
+    /// internal page.
+    fn check(&self) -> Result<(), EngineError> {
+        let mut in_state: Vec<TabId> = self
+            .state()
+            .strip
+            .tabs
+            .iter()
+            .chain(self.state().parked.values().flat_map(|s| s.tabs.iter()))
+            .filter(|t| t.life.has_view())
+            .map(|t| t.id)
+            .collect();
+        in_state.sort();
+        let refused = self
+            .engine
+            .last_effect_errors()
+            .iter()
+            .any(|e| e.message.starts_with(INTERNAL_PAGE_REFUSED));
+        if in_state != self.web.live() || refused {
+            return Err(EngineError::new(
+                ErrorCode::Internal,
+                format!(
+                    "state {in_state:?} vs web {:?}, refused {refused}",
+                    self.web.live()
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// What the app does after a call: the switches and the deletes the engine asked for.
+    fn settle(&mut self) -> Result<(), EngineError> {
+        let new: Vec<Effect> = self.web.applied[self.seen..].to_vec();
+        self.seen = self.web.applied.len();
+        for effect in new {
+            match effect {
+                Effect::SwitchProfile { profile } => self.swap(profile)?,
+                Effect::DeleteProfile { profile } => self.deleted.push(profile),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// The app's half of `Effect::SwitchProfile`.
+    fn swap(&mut self, target: ProfileId) -> Result<(), EngineError> {
+        self.switched.push(target.clone());
+        self.host.current = target.clone();
+        let (session, history) = self.host.loaded(&target);
+        let profile =
+            self.state().profiles.get(&target).cloned().ok_or_else(|| {
+                EngineError::new(ErrorCode::Internal, "the switch names no profile")
+            })?;
+        let parts = ProfileParts {
+            history,
+            ..ProfileParts::empty(&profile)
+        };
+        self.engine.install_state(
+            |old| old.enter_profile(parts),
+            &mut self.web,
+            &mut self.host,
+        );
+        let doc = session
+            .and_then(|d| serde_json::to_value(d).ok())
+            .unwrap_or_else(|| json!({ "version": 1, "tabs": [] }));
+        self.engine.execute(
+            "session.restore",
+            json!({ "doc": doc }),
+            Call::internal(),
+            &mut self.web,
+            &mut self.host,
+        )?;
+        self.seen = self.web.applied.len();
+        Ok(())
+    }
+
+    fn exec(&mut self, id: &str, params: Value, call: Call) -> Result<Outcome<Value>, EngineError> {
+        let out = self
+            .engine
+            .execute(id, params, call, &mut self.web, &mut self.host);
+        self.settle()?;
+        self.check()?;
+        out
+    }
+
+    fn ui(&mut self, id: &str, params: Value) -> Result<Value, EngineError> {
+        match self.exec(id, params, Call::ui())? {
+            Outcome::Ready(v) => Ok(v),
+            Outcome::Pending(r) => Err(EngineError::new(
+                ErrorCode::Internal,
+                format!("unexpected Pending({})", r.0),
+            )),
+        }
+    }
+
+    fn script(&mut self, id: &str, params: Value) -> Result<Value, EngineError> {
+        match self.exec(id, params, Call::script())? {
+            Outcome::Ready(v) => Ok(v),
+            Outcome::Pending(r) => Err(EngineError::new(
+                ErrorCode::Internal,
+                format!("unexpected Pending({})", r.0),
+            )),
+        }
+    }
+
+    fn web_event(&mut self, e: WebEvent) -> Result<(), EngineError> {
+        let out = self.engine.on_web_event(e, &mut self.web, &mut self.host);
+        self.settle()?;
+        self.check()?;
+        out
+    }
+
+    fn open(&mut self, page: &str) -> Res<TabId> {
+        let out = self.ui("tab.new", json!({ "url": page }))?;
+        Ok(serde_json::from_value(out["id"].clone())?)
+    }
+
+    /// Tab `tab` commits `page` and gets its title, as a page that loaded does.
+    fn visit(&mut self, tab: TabId, page: &str, title: &str) -> Res<()> {
+        self.web_event(WebEvent::Committed {
+            tab,
+            url: url(page)?,
+        })?;
+        self.web_event(WebEvent::LoadFinished { tab })?;
+        self.web_event(WebEvent::Title {
+            tab,
+            title: title.to_owned(),
+        })?;
+        Ok(())
+    }
+
+    fn current(&self) -> &ProfileId {
+        self.state().profiles.current()
+    }
+
+    fn urls(&self) -> Vec<String> {
+        self.state()
+            .strip
+            .tabs
+            .iter()
+            .filter_map(|t| t.url.as_ref().map(|u| u.as_str().to_owned()))
+            .collect()
+    }
+
+    fn history_urls(&self) -> Vec<String> {
+        let mut urls: Vec<String> = self
+            .state()
+            .history
+            .entries
+            .values()
+            .map(|e| e.url.as_str().to_owned())
+            .collect();
+        urls.sort();
+        urls
+    }
+
+    fn destroyed_since(&self, from: usize) -> Vec<TabId> {
+        self.web.applied[from..]
+            .iter()
+            .filter_map(|e| match e {
+                Effect::DestroyView { tab, snapshot } => {
+                    assert!(!snapshot, "a switch keeps no picture of the page it leaves");
+                    Some(*tab)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+fn code<T>(r: Result<T, EngineError>) -> Res<ErrorCode> {
+    match r {
+        Ok(_) => Err("expected an error".into()),
+        Err(e) => Ok(e.code),
+    }
+}
+
+fn message<T>(r: Result<T, EngineError>) -> Res<String> {
+    match r {
+        Ok(_) => Err("expected an error".into()),
+        Err(e) => Ok(e.message),
+    }
+}
+
+// ---- the flag ----------------------------------------------------------------------------------
+
+#[test]
+fn with_the_flag_off_the_profile_commands_say_unavailable_and_change_nothing() -> Res<()> {
+    let mut w = Phone::with_state(BrowserState::default())?;
+    let a = w.open("https://a.example/")?;
+    let before_effects = w.web.applied.len();
+    let before_records = w.host.world.len();
+    for (id, params) in [
+        ("profile.new", json!({ "name": "Work" })),
+        ("profile.rename", json!({ "name": "Me" })),
+        ("profile.switch", json!({ "profile": "personal" })),
+        ("profile.delete", json!({ "profile": "p2" })),
+    ] {
+        for call in [Call::ui(), Call::script()] {
+            let got = w.exec(id, params.clone(), call);
+            assert_eq!(code(got)?, ErrorCode::Unavailable, "{id}");
+        }
+    }
+    assert_eq!(w.web.applied.len(), before_effects);
+    assert_eq!(w.host.world.len(), before_records);
+    assert_eq!(w.state().profiles.list().len(), 1);
+    assert!(w.state().strip.get(a).is_some());
+    Ok(())
+}
+
+#[test]
+fn the_profile_commands_are_for_the_window_and_scripts_only() -> Res<()> {
+    let mut w = Phone::new()?;
+    for id in [
+        "profile.new",
+        "profile.rename",
+        "profile.switch",
+        "profile.delete",
+    ] {
+        let got = w.exec(
+            id,
+            json!({ "name": "x", "profile": "personal" }),
+            Call::internal(),
+        );
+        assert_eq!(code(got)?, ErrorCode::SurfaceDenied, "{id}");
+    }
+    Ok(())
+}
+
+// ---- new ---------------------------------------------------------------------------------------
+
+#[test]
+fn a_new_profile_is_added_entered_and_opens_with_one_blank_tab_and_one_view() -> Res<()> {
+    let mut w = Phone::new()?;
+    let a = w.open("https://a.example/")?;
+    let b = w.open("https://b.example/")?;
+    w.open("https://c.example/")?;
+    let from = w.web.applied.len();
+
+    let made = w.ui("profile.new", json!({ "name": "  Work  " }))?;
+
+    assert_eq!(made, json!({ "id": "p2", "name": "Work" }));
+    assert_eq!(w.current(), &pid("p2"));
+    assert_eq!(w.state().profiles.list().len(), 2);
+    assert_eq!(w.state().profiles.current_profile().name, "Work");
+    // Every view the leaving profile had was destroyed, with no picture, before the switch.
+    let mut gone = w.destroyed_since(from);
+    gone.sort();
+    assert!(
+        gone.len() == 3 && gone.contains(&a) && gone.contains(&b),
+        "{gone:?}"
+    );
+    assert_eq!(w.switched, [pid("p2")]);
+    // The new profile has one blank tab with a view and nothing else (R1), and its tab is not one
+    // of the old ones: a late event of a destroyed view finds no tab.
+    assert_eq!(w.state().strip.tabs.len(), 1);
+    assert!(w.state().strip.tabs[0].life.has_view());
+    assert_eq!(w.web.live().len(), 1);
+    assert!(![a, b, TabId(3)].contains(&w.state().strip.tabs[0].id));
+    assert!(w.state().history.entries.is_empty());
+    // Its first space is named after it.
+    assert_eq!(w.state().spaces.current_space().name, "Work");
+    // The registry reached the world's file, once the switch made it current.
+    let registry = w
+        .host
+        .world
+        .iter()
+        .rev()
+        .find_map(|r| match r {
+            Record::Profiles(doc) => Some(doc.clone()),
+            _ => None,
+        })
+        .ok_or("no registry record")?;
+    assert_eq!(registry.current, pid("p2"));
+    assert_eq!(registry.list.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn a_late_event_of_a_destroyed_view_touches_nothing_in_the_new_profile() -> Res<()> {
+    let mut w = Phone::new()?;
+    let a = w.open("https://a.example/")?;
+    w.ui("profile.new", json!({ "name": "Work" }))?;
+    let before = w.state().strip.clone();
+    w.web_event(WebEvent::Title {
+        tab: a,
+        title: "late".to_owned(),
+    })?;
+    w.web_event(WebEvent::Committed {
+        tab: a,
+        url: url("https://late.example/")?,
+    })?;
+    assert_eq!(w.state().strip, before);
+    assert!(w.state().history.entries.is_empty());
+    Ok(())
+}
+
+#[test]
+fn the_name_of_a_new_profile_is_cleaned_or_refused() -> Res<()> {
+    let mut w = Phone::new()?;
+    for bad in ["", "   ", "\u{7}", "a\nb", &"x".repeat(41)] {
+        let got = w.ui("profile.new", json!({ "name": bad }));
+        assert_eq!(code(got)?, ErrorCode::BadParams, "{bad:?}");
+    }
+    assert_eq!(w.state().profiles.list().len(), 1, "nothing was made");
+    assert!(w.switched.is_empty());
+    // Forty characters are fine, and a name is trimmed.
+    let made = w.ui(
+        "profile.new",
+        json!({ "name": format!("  {}  ", "y".repeat(40)) }),
+    )?;
+    assert_eq!(made["name"], json!("y".repeat(40)));
+    Ok(())
+}
+
+#[test]
+fn profile_ids_count_on_and_a_deleted_one_is_not_made_again_while_a_higher_one_lives() -> Res<()> {
+    let mut w = Phone::new()?;
+    w.ui("profile.new", json!({ "name": "One" }))?;
+    w.ui("profile.switch", json!({ "profile": "personal" }))?;
+    let second = w.ui("profile.new", json!({ "name": "Two" }))?;
+    assert_eq!(second["id"], json!("p3"));
+    w.ui("profile.switch", json!({ "profile": "personal" }))?;
+    w.ui("profile.delete", json!({ "profile": "p2" }))?;
+    w.ui("profile.switch", json!({ "profile": "personal" }))?;
+    assert_eq!(
+        w.ui("profile.new", json!({ "name": "Three" }))?["id"],
+        json!("p4")
+    );
+    Ok(())
+}
+
+#[test]
+fn there_are_at_most_sixteen_profiles() -> Res<()> {
+    let mut w = Phone::new()?;
+    for n in 2..=16 {
+        let made = w.ui("profile.new", json!({ "name": format!("P{n}") }))?;
+        assert_eq!(made["id"], json!(format!("p{n}")));
+    }
+    assert_eq!(w.state().profiles.list().len(), 16);
+    let got = w.ui("profile.new", json!({ "name": "One too many" }));
+    assert_eq!(code(got)?, ErrorCode::Unavailable);
+    assert_eq!(w.state().profiles.list().len(), 16);
+    Ok(())
+}
+
+// ---- switch ------------------------------------------------------------------------------------
+
+#[test]
+fn switching_back_restores_the_first_profiles_tabs_and_history_with_one_view() -> Res<()> {
+    let mut w = Phone::new()?;
+    let a = w.open("https://a.example/")?;
+    w.visit(a, "https://a.example/page", "A page")?;
+    let b = w.open("https://b.example/")?;
+    w.visit(b, "https://b.example/", "B")?;
+    w.ui("tab.select", json!({ "id": a.0 }))?;
+    let personal_tabs = w.urls();
+    let personal_history = w.history_urls();
+    assert_eq!(personal_history.len(), 2);
+
+    // Into Work: its own tab, its own history.
+    w.ui("profile.new", json!({ "name": "Work" }))?;
+    let work_tab = w.state().strip.tabs[0].id;
+    w.visit(work_tab, "https://work.example/", "Work")?;
+    assert_eq!(w.history_urls(), ["https://work.example/"]);
+    assert!(w.urls().iter().all(|u| u.contains("work.example")));
+
+    // Back to Personal: the tabs and the history it had, the selected tab with the one view (R1).
+    let from = w.web.applied.len();
+    let out = w.ui("profile.switch", json!({ "profile": "personal" }))?;
+    assert_eq!(out["id"], json!("personal"));
+    assert_eq!(w.current(), &ProfileId::personal());
+    assert_eq!(w.destroyed_since(from), [work_tab]);
+    assert_eq!(w.urls(), personal_tabs);
+    assert_eq!(w.history_urls(), personal_history);
+    assert_eq!(w.state().strip.tabs.len(), 2);
+    assert_eq!(
+        w.web.live().len(),
+        1,
+        "R1: only the selected tab has a view"
+    );
+    let selected = w.state().strip.selected_tab().ok_or("nothing selected")?;
+    assert_eq!(
+        selected.url.as_ref().map(SiteUrl::as_str),
+        Some("https://a.example/page")
+    );
+    assert!(selected.life.has_view());
+    // Work's history never reached Personal's file, nor Personal's reached Work's.
+    assert!(
+        !w.host
+            .text_of(&ProfileId::personal())
+            .contains("work.example")
+    );
+    assert!(!w.host.text_of(&pid("p2")).contains("a.example"));
+
+    // And forward again: Work's tab and history are what Work had.
+    w.ui("profile.switch", json!({ "profile": "p2" }))?;
+    assert_eq!(w.urls(), ["https://work.example/"]);
+    assert_eq!(w.history_urls(), ["https://work.example/"]);
+    assert_eq!(w.web.live().len(), 1);
+    Ok(())
+}
+
+#[test]
+fn the_settings_and_the_registry_are_the_browsers_and_survive_a_switch() -> Res<()> {
+    let mut w = Phone::new()?;
+    w.ui("profile.new", json!({ "name": "Work" }))?;
+    assert!(w.state().settings.flags.spaces, "settings are global");
+    assert_eq!(
+        w.state().profiles.list().len(),
+        2,
+        "the registry is carried over"
+    );
+    w.ui("profile.switch", json!({ "profile": "personal" }))?;
+    assert!(w.state().settings.flags.spaces);
+    assert_eq!(w.state().profiles.list().len(), 2);
+    assert_eq!(w.state().profiles.current(), &ProfileId::personal());
+    Ok(())
+}
+
+#[test]
+fn switching_to_the_current_profile_is_a_no_op_success() -> Res<()> {
+    let mut w = Phone::new()?;
+    let a = w.open("https://a.example/")?;
+    let effects = w.web.applied.len();
+    let records = w.host.world.len() + w.host.files.values().map(Vec::len).sum::<usize>();
+    let out = w.ui("profile.switch", json!({ "profile": "personal" }))?;
+    assert_eq!(out["id"], json!("personal"));
+    assert_eq!(
+        w.web.applied.len(),
+        effects,
+        "no effect: nothing is destroyed"
+    );
+    assert_eq!(
+        w.host.world.len() + w.host.files.values().map(Vec::len).sum::<usize>(),
+        records,
+        "no record"
+    );
+    assert!(w.switched.is_empty());
+    assert!(w.state().strip.get(a).is_some_and(|t| t.life.has_view()));
+    // Even with a private tab open.
+    w.open("https://p.example/")?;
+    w.ui("tab.newPrivate", json!({}))?;
+    w.ui("profile.switch", json!({ "profile": "personal" }))?;
+    assert!(w.switched.is_empty());
+    Ok(())
+}
+
+#[test]
+fn switching_to_a_profile_that_is_not_there_is_not_found() -> Res<()> {
+    let mut w = Phone::new()?;
+    w.open("https://a.example/")?;
+    let effects = w.web.applied.len();
+    let got = w.ui("profile.switch", json!({ "profile": "p9" }));
+    assert_eq!(code(got)?, ErrorCode::NotFound);
+    assert_eq!(w.web.applied.len(), effects);
+    // An id that is no id is a bad param.
+    let got = w.ui("profile.switch", json!({ "profile": "../x" }));
+    assert_eq!(code(got)?, ErrorCode::BadParams);
+    Ok(())
+}
+
+#[test]
+fn a_private_tab_blocks_a_switch_and_a_new_profile_and_nothing_is_destroyed() -> Res<()> {
+    let mut w = Phone::new()?;
+    w.ui("profile.new", json!({ "name": "Work" }))?;
+    w.ui("profile.switch", json!({ "profile": "personal" }))?;
+    let a = w.open("https://a.example/")?;
+    let private = {
+        let out = w.ui("tab.newPrivate", json!({}))?;
+        serde_json::from_value::<TabId>(out["id"].clone())?
+    };
+    let effects = w.web.applied.len();
+    let records = w.host.world.len();
+    for (id, params) in [
+        ("profile.switch", json!({ "profile": "p2" })),
+        ("profile.new", json!({ "name": "Another" })),
+    ] {
+        let got = w.ui(id, params);
+        assert_eq!(
+            message(got)?,
+            emblem_engine::cmds::CLOSE_PRIVATE_FIRST,
+            "{id}"
+        );
+    }
+    assert_eq!(
+        w.web.applied.len(),
+        effects,
+        "nothing was destroyed or switched"
+    );
+    assert_eq!(
+        w.host.world.len(),
+        records,
+        "no record: the registry did not change"
+    );
+    assert_eq!(w.current(), &ProfileId::personal());
+    assert_eq!(w.state().profiles.list().len(), 2);
+    assert!(w.state().strip.get(a).is_some_and(|t| t.life.has_view()));
+    // The refusal is an `Unavailable`, which the window shows as the notice.
+    let got = w.ui("profile.switch", json!({ "profile": "p2" }));
+    assert_eq!(code(got)?, ErrorCode::Unavailable);
+
+    // Closed, the switch works.
+    w.ui("tab.close", json!({ "id": private.0 }))?;
+    w.ui("profile.switch", json!({ "profile": "p2" }))?;
+    assert_eq!(w.current(), &pid("p2"));
+    Ok(())
+}
+
+#[test]
+fn what_a_tab_waited_for_is_answered_when_its_profile_goes() -> Res<()> {
+    let mut w = Phone::new()?;
+    let a = w.open("https://a.example/")?;
+    // `tab.wait` on a tab that is loading: pending until it has loaded.
+    let reply = match w.exec(
+        "tab.wait",
+        json!({ "id": a.0, "timeout_ms": 60_000 }),
+        Call::script(),
+    )? {
+        Outcome::Pending(r) => r,
+        Outcome::Ready(_) => return Err("the tab should still be loading".into()),
+    };
+    w.ui("profile.new", json!({ "name": "Work" }))?;
+    let answers: Vec<_> = w.host.replies.iter().filter(|(r, _)| *r == reply).collect();
+    assert_eq!(answers.len(), 1);
+    assert_eq!(
+        answers[0].1.as_ref().err().map(|e| e.code),
+        Some(ErrorCode::Unavailable)
+    );
+    Ok(())
+}
+
+// ---- rename ------------------------------------------------------------------------------------
+
+#[test]
+fn rename_changes_the_name_of_the_current_profile_or_the_one_named() -> Res<()> {
+    let mut w = Phone::new()?;
+    w.ui("profile.new", json!({ "name": "Work" }))?;
+    // No `profile`: the current one.
+    let out = w.ui("profile.rename", json!({ "name": "  Office " }))?;
+    assert_eq!(out, json!({ "id": "p2", "name": "Office" }));
+    assert_eq!(
+        w.state().profiles.get(&pid("p2")).map(|p| &*p.name),
+        Some("Office")
+    );
+    // Another profile, by id; Personal can be renamed too.
+    let out = w.ui(
+        "profile.rename",
+        json!({ "profile": "personal", "name": "Me" }),
+    )?;
+    assert_eq!(out["name"], json!("Me"));
+    assert_eq!(w.state().profiles.list()[0].name, "Me");
+    // It is the registry that changed, and it is in the world's file.
+    let last = w
+        .host
+        .world
+        .iter()
+        .rev()
+        .find_map(|r| match r {
+            Record::Profiles(doc) => Some(doc.clone()),
+            _ => None,
+        })
+        .ok_or("no registry record")?;
+    assert_eq!(last.list[0].name, "Me");
+    assert_eq!(last.list[1].name, "Office");
+    // No tab was touched and no view destroyed.
+    assert_eq!(w.web.live().len(), 1);
+    assert_eq!(w.switched, [pid("p2")], "only the first switch");
+    // Bad names and missing profiles.
+    assert_eq!(
+        code(w.ui("profile.rename", json!({ "name": " " })))?,
+        ErrorCode::BadParams
+    );
+    assert_eq!(
+        code(w.ui("profile.rename", json!({ "profile": "p9", "name": "X" })))?,
+        ErrorCode::NotFound
+    );
+    Ok(())
+}
+
+// ---- delete ------------------------------------------------------------------------------------
+
+#[test]
+fn deleting_the_current_profile_switches_to_personal_first_and_then_deletes() -> Res<()> {
+    let mut w = Phone::new()?;
+    let a = w.open("https://a.example/")?;
+    w.ui("profile.new", json!({ "name": "Work" }))?;
+    let work_tab = w.state().strip.tabs[0].id;
+    let from = w.web.applied.len();
+
+    let out = w.ui("profile.delete", json!({}))?;
+
+    assert_eq!(out["id"], json!("p2"));
+    assert_eq!(w.current(), &ProfileId::personal());
+    assert_eq!(w.state().profiles.list().len(), 1);
+    assert!(w.state().profiles.get(&pid("p2")).is_none());
+    // The order the app sees: destroy, then switch to Personal, then delete.
+    let kinds: Vec<&str> = w.web.applied[from..]
+        .iter()
+        .filter_map(|e| match e {
+            Effect::DestroyView { .. } => Some("destroy"),
+            Effect::SwitchProfile { .. } => Some("switch"),
+            Effect::DeleteProfile { .. } => Some("delete"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(kinds, ["destroy", "switch", "delete"]);
+    assert_eq!(w.destroyed_since(from), [work_tab]);
+    assert_eq!(w.switched.last(), Some(&ProfileId::personal()));
+    assert_eq!(w.deleted, [pid("p2")]);
+    // Personal's tab is back, with the one view.
+    assert!(
+        w.state().strip.get(a).is_none(),
+        "ids are new after a restore"
+    );
+    assert_eq!(w.urls(), ["https://a.example/"]);
+    assert_eq!(w.web.live().len(), 1);
+    Ok(())
+}
+
+#[test]
+fn deleting_another_profile_touches_no_view_and_does_not_switch() -> Res<()> {
+    let mut w = Phone::new()?;
+    w.ui("profile.new", json!({ "name": "Work" }))?;
+    w.ui("profile.switch", json!({ "profile": "personal" }))?;
+    let a = w.open("https://a.example/")?;
+    // A private tab here is nothing to the other profile: the delete is allowed.
+    w.ui("tab.newPrivate", json!({}))?;
+    let from = w.web.applied.len();
+    let switches = w.switched.len();
+
+    w.ui("profile.delete", json!({ "profile": "p2" }))?;
+
+    assert_eq!(w.switched.len(), switches);
+    assert_eq!(w.deleted, [pid("p2")]);
+    assert!(w.destroyed_since(from).is_empty());
+    assert_eq!(w.current(), &ProfileId::personal());
+    assert!(w.state().strip.get(a).is_some_and(|t| t.life.has_view()));
+    Ok(())
+}
+
+#[test]
+fn deleting_the_current_profile_needs_the_private_tabs_closed_first() -> Res<()> {
+    let mut w = Phone::new()?;
+    w.ui("profile.new", json!({ "name": "Work" }))?;
+    w.ui("tab.newPrivate", json!({}))?;
+    let effects = w.web.applied.len();
+    let got = w.ui("profile.delete", json!({}));
+    assert_eq!(message(got)?, emblem_engine::cmds::CLOSE_PRIVATE_FIRST);
+    assert_eq!(w.web.applied.len(), effects);
+    assert_eq!(w.state().profiles.list().len(), 2);
+    Ok(())
+}
+
+#[test]
+fn personal_cannot_be_deleted() -> Res<()> {
+    let mut w = Phone::new()?;
+    w.ui("profile.new", json!({ "name": "Work" }))?;
+    let effects = w.web.applied.len();
+    let records = w.host.world.len();
+    for params in [json!({ "profile": "personal" })] {
+        let got = w.ui("profile.delete", params);
+        assert_eq!(code(got)?, ErrorCode::Unavailable);
+    }
+    // From Personal itself, with no param.
+    w.ui("profile.switch", json!({ "profile": "personal" }))?;
+    let effects_after_switch = w.web.applied.len();
+    assert!(effects_after_switch > effects);
+    let got = w.ui("profile.delete", json!({}));
+    assert_eq!(code(got)?, ErrorCode::Unavailable);
+    assert_eq!(w.web.applied.len(), effects_after_switch);
+    assert!(w.host.world.len() >= records);
+    assert!(w.deleted.is_empty());
+    assert_eq!(w.state().profiles.list().len(), 2);
+    Ok(())
+}
+
+#[test]
+fn a_profile_that_is_not_there_cannot_be_deleted() -> Res<()> {
+    let mut w = Phone::new()?;
+    let got = w.ui("profile.delete", json!({ "profile": "p9" }));
+    assert_eq!(code(got)?, ErrorCode::NotFound);
+    assert!(w.deleted.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_script_on_a_real_world_may_not_delete_a_profile_but_a_test_world_may() -> Res<()> {
+    let mut w = Phone::new()?;
+    w.ui("profile.new", json!({ "name": "Work" }))?;
+    w.ui("profile.switch", json!({ "profile": "personal" }))?;
+    // On a real world, the window deletes and a script cannot.
+    let got = w.script("profile.delete", json!({ "profile": "p2" }));
+    assert_eq!(code(got)?, ErrorCode::Unavailable);
+    assert!(w.deleted.is_empty());
+    assert!(w.state().profiles.get(&pid("p2")).is_some());
+    // A script may make, rename and switch.
+    let made = w.script("profile.new", json!({ "name": "Scripted" }))?;
+    assert_eq!(made["id"], json!("p3"));
+    w.script("profile.rename", json!({ "name": "Scripted too" }))?;
+    w.script("profile.switch", json!({ "profile": "p2" }))?;
+    assert_eq!(w.current(), &pid("p2"));
+
+    // A test world lets a script delete (R9: nothing real is there to lose).
+    let mut t = Phone::with_state(BrowserState {
+        settings: spaces_on(),
+        world_is_test: true,
+        ..BrowserState::default()
+    })?;
+    t.ui("profile.new", json!({ "name": "Work" }))?;
+    t.script("profile.switch", json!({ "profile": "personal" }))?;
+    t.script("profile.delete", json!({ "profile": "p2" }))?;
+    assert_eq!(t.deleted, [pid("p2")]);
+    Ok(())
+}
+
+// ---- privacy -----------------------------------------------------------------------------------
+
+#[test]
+fn a_private_tab_in_each_of_two_profiles_leaves_no_trace_in_any_record() -> Res<()> {
+    let mut w = Phone::new()?;
+    // A private tab in Personal that is closed before the switch (a switch needs none open).
+    w.open("https://normal-a.example/")?;
+    let private = {
+        let out = w.ui(
+            "tab.new",
+            json!({ "url": "https://secret-one.example/path", "private": true }),
+        )?;
+        serde_json::from_value::<TabId>(out["id"].clone())?
+    };
+    w.visit(private, "https://secret-one.example/more", "Secret one")?;
+    w.ui("tab.close", json!({ "id": private.0 }))?;
+    w.ui("profile.new", json!({ "name": "Work" }))?;
+    let private = {
+        let out = w.ui(
+            "tab.new",
+            json!({ "url": "https://secret-two.example/path", "private": true }),
+        )?;
+        serde_json::from_value::<TabId>(out["id"].clone())?
+    };
+    w.visit(private, "https://secret-two.example/more", "Secret two")?;
+    w.ui("tab.close", json!({ "id": private.0 }))?;
+    w.ui("profile.switch", json!({ "profile": "personal" }))?;
+
+    for profile in [ProfileId::personal(), pid("p2")] {
+        let text = w.host.text_of(&profile);
+        assert!(!text.contains("secret-one"), "{profile}: {text}");
+        assert!(!text.contains("secret-two"), "{profile}: {text}");
+        assert!(!text.contains("Secret"), "{profile}");
+    }
+    assert!(w.history_urls().iter().all(|u| !u.contains("secret")));
+    Ok(())
+}
+
+#[test]
+fn the_effects_of_a_switch_name_no_tab_the_new_profile_has() -> Res<()> {
+    // The views destroyed are the leaving profile's tabs, and the restore makes the new one's:
+    // no `CreateView` or `RestoreView` for a tab id that was just destroyed.
+    let mut w = Phone::new()?;
+    let a = w.open("https://a.example/")?;
+    let b = w.open("https://b.example/")?;
+    let from = w.web.applied.len();
+    w.ui("profile.new", json!({ "name": "Work" }))?;
+    for effect in &w.web.applied[from..] {
+        if let Effect::CreateView { tab, .. } | Effect::RestoreView { tab } = effect {
+            assert!(![a, b].contains(tab), "{effect:?}");
+        }
+    }
+    Ok(())
+}
