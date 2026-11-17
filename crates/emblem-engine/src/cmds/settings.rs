@@ -52,6 +52,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::shield::shield_effect;
+use super::spaces::enter_first_space;
 use super::test_world_only;
 use crate::{Access, CmdError, Command, CommandSpec, Ctx, Example, Kind, Outcome, Surfaces, spec};
 
@@ -159,6 +160,11 @@ impl Command for SettingsSet {
             } else {
                 None
             };
+        // Spaces turned off while a later space is shown: the first space is entered (the person
+        // would otherwise be left on tabs with no way to switch). Turned on again, nothing moves.
+        if old.flags.spaces && !new.flags.spaces {
+            enter_first_space(ctx);
+        }
         ctx.emit(Event::SettingsChanged(new));
         if let Some(effect) = effect {
             ctx.effect(effect);

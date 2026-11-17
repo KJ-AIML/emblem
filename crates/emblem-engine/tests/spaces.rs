@@ -1444,3 +1444,86 @@ fn rapid_switching_keeps_every_view_true() -> Res<()> {
     );
     Ok(())
 }
+
+// ---- the flag turned off while in a later space (P5 W3) --------------------------------------------
+
+#[test]
+fn turning_the_flag_off_in_a_later_space_enters_the_first_and_keeps_the_others_parked() -> Res<()> {
+    let mut w = W::standard()?;
+    w.ui("space.enter", json!({ "space": 2 }))?;
+    assert_eq!(w.current(), sid(2));
+
+    w.ui(
+        "settings.set",
+        json!({ "key": "flags.spaces", "value": false }),
+    )?;
+
+    // The person is in the first space, with its tabs and its remembered tab on screen; the other
+    // space is parked with its own, and no page of it is awake (R1 is checked after every call).
+    assert_eq!(w.current(), SpaceId::FIRST);
+    assert_eq!(w.here(), ["pin1.test", "a.test"]);
+    assert_eq!(w.selected().as_deref(), Some("a.test"));
+    assert_eq!(w.parked(2), ["pin2.test", "b1.test", "b2.test"]);
+    assert!(!w.state().settings.flags.spaces);
+    // What is written has the first space as the one shown and the other still there, whole.
+    assert_eq!(w.last_spaces()?.current, SpaceId::FIRST);
+    let doc = w.last_session()?;
+    assert_eq!(doc.current_space, SpaceId::FIRST);
+    assert_eq!(doc.spaces.len(), 1);
+    assert_eq!(doc.spaces[0].id, sid(2));
+    assert_eq!(doc.spaces[0].tabs.len(), 3);
+    Ok(())
+}
+
+#[test]
+fn turning_the_flag_on_again_does_not_move_the_person() -> Res<()> {
+    let mut w = W::standard()?;
+    w.ui("space.enter", json!({ "space": 2 }))?;
+    w.ui(
+        "settings.set",
+        json!({ "key": "flags.spaces", "value": false }),
+    )?;
+    w.ui("tab.new", json!({ "url": "https://while-off.test/" }))?;
+    let before_events = w.host.persisted.len();
+
+    w.ui(
+        "settings.set",
+        json!({ "key": "flags.spaces", "value": true }),
+    )?;
+
+    assert_eq!(w.current(), SpaceId::FIRST, "still where they were");
+    assert_eq!(w.here(), ["pin1.test", "a.test", "while-off.test"]);
+    assert_eq!(w.parked(2), ["pin2.test", "b1.test", "b2.test"]);
+    // Nothing but the settings was written for the flip: no space was entered.
+    assert!(
+        w.host.persisted[before_events..]
+            .iter()
+            .all(|r| matches!(r, Record::Settings(_))),
+        "{:?}",
+        &w.host.persisted[before_events..]
+    );
+    // And the other space is reachable again.
+    w.ui("space.enter", json!({ "space": 2 }))?;
+    assert_eq!(w.here(), ["pin2.test", "b1.test", "b2.test"]);
+    Ok(())
+}
+
+#[test]
+fn turning_the_flag_off_in_the_first_space_changes_no_space() -> Res<()> {
+    let mut w = W::standard()?;
+    let before = w.host.persisted.len();
+    w.ui(
+        "settings.set",
+        json!({ "key": "flags.spaces", "value": false }),
+    )?;
+    assert_eq!(w.current(), SpaceId::FIRST);
+    assert_eq!(w.here(), ["pin1.test", "a.test"]);
+    assert_eq!(w.parked(2), ["pin2.test", "b1.test", "b2.test"]);
+    assert!(
+        w.host.persisted[before..]
+            .iter()
+            .all(|r| matches!(r, Record::Settings(_))),
+        "only the settings were written"
+    );
+    Ok(())
+}
