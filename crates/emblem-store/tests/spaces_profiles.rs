@@ -209,8 +209,16 @@ fn each_of_the_eleven_events_leaves_the_whole_list_of_its_kind_as_the_state_hold
     let events = the_eleven_events();
     assert_eq!(events.len(), 11);
     for event in events {
-        // `apply` does nothing yet (S1 and S3 implement it), so the lists are the state's own.
+        // The event is applied first (S1 gave the space events their `apply`), so the lists are
+        // the ones it left. The tab that moves is a user tab of the first space.
         let mut st = state();
+        let mut tab =
+            emblem_domain::Tab::new(emblem_primitives::TabId(1), emblem_primitives::Millis(0));
+        tab.url = Some(emblem_primitives::SiteUrl::parse("https://t1.test/")?);
+        st.apply(&Event::SpaceEntered {
+            space: SpaceId::FIRST,
+        });
+        st.apply(&Event::TabOpened(tab));
         let p = record(&event, &mut st)?;
         let is_space_event = matches!(
             event,
@@ -220,12 +228,16 @@ fn each_of_the_eleven_events_leaves_the_whole_list_of_its_kind_as_the_state_hold
                 | Event::SpaceMoved { .. }
                 | Event::SpaceRemoved { .. }
                 | Event::SpaceEntered { .. }
-                | Event::TabMovedToSpace { .. }
         );
         match p.get() {
             Record::Spaces(doc) if is_space_event => {
                 assert_eq!(doc.list, st.spaces.list(), "{event:?}");
                 assert_eq!(doc.current, st.spaces.current(), "{event:?}");
+            }
+            // The tab that moved is in the session of the whole state, not in the list.
+            Record::Session(doc) if matches!(event, Event::TabMovedToSpace { .. }) => {
+                assert_eq!(doc.spaces.len(), 1, "{event:?}");
+                assert_eq!(doc.spaces[0].tabs.len(), 1, "{event:?}");
             }
             Record::Profiles(doc) if !is_space_event => {
                 assert_eq!(doc.list, st.profiles.list(), "{event:?}");
@@ -260,7 +272,8 @@ fn the_records_are_written_to_their_tables_and_load_back_after_a_reopen() -> Res
     let spaces = store.load_spaces(&clock)?;
     let names: Vec<_> = spaces.list().iter().map(|s| s.name.as_str()).collect();
     assert_eq!(names, ["Personal", "Work", "Fun"]);
-    assert_eq!(spaces.current(), SpaceId::from_raw(2));
+    // The event was applied, so the space entered is the one that was written as current.
+    assert_eq!(spaces.current(), SpaceId::from_raw(5));
     assert!(!spaces.list()[1].shares_sign_ins);
     drop(store);
 
@@ -423,18 +436,32 @@ fn the_writer_keeps_only_the_latest_list_of_each_and_writes_it_on_shutdown() -> 
 }
 
 #[test]
-fn the_events_are_written_whatever_tab_they_name() {
-    // R4: nothing in a list holds a tab, so a record of the lists cannot hold a private one; the
-    // event is `Always` and the record is the lists as the state has them.
+fn a_tab_that_moves_is_written_from_the_tab_and_never_when_it_is_private() {
+    // R4: the tab's own persistence decides, in whichever space it is. A tab the state does not
+    // know is not written (a lost write, never a leak), and a private tab never moves.
     let mut st = state();
-    let moved = Event::TabMovedToSpace {
+    let unknown = Event::TabMovedToSpace {
         tab: emblem_primitives::TabId(404),
         space: SpaceId::FIRST,
     };
-    assert_eq!(moved.persistence(&st), Persistence::Always);
-    let p = record(&moved, &mut st);
-    assert!(matches!(
-        p.as_ref().map(Persisted::get),
-        Ok(Record::Spaces(_))
-    ));
+    assert_eq!(unknown.persistence(&st), Persistence::Never);
+    assert!(record(&unknown, &mut st).is_err());
+
+    let mut private =
+        emblem_domain::Tab::new(emblem_primitives::TabId(7), emblem_primitives::Millis(0));
+    private.private = true;
+    st.apply(&Event::SpaceEntered {
+        space: SpaceId::FIRST,
+    });
+    st.apply(&Event::TabOpened(private));
+    let moved = Event::TabMovedToSpace {
+        tab: emblem_primitives::TabId(7),
+        space: SpaceId::from_raw(2),
+    };
+    assert_eq!(moved.persistence(&st), Persistence::Never);
+    assert!(record(&moved, &mut st).is_err());
+    assert!(
+        st.strip.get(emblem_primitives::TabId(7)).is_some(),
+        "it stayed"
+    );
 }

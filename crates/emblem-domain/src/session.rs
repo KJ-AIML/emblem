@@ -3,8 +3,16 @@
 //! `SessionDoc::capture` turns a `Strip` into a small document (URL, title, pinned, in order, and
 //! which tab was selected); `from_json` reads one back and `restore` turns it into a `Strip`.
 //!
+//! **Spaces (P5).** The document keeps `tabs` and `selected` as the CURRENT space's, so an older
+//! build, and a document written before spaces, still read and write as they did. It adds
+//! `current_space` (which space those tabs are in) and `spaces` (the tabs of each parked space, by
+//! space id, `SessionSpace`), written only when there is something to say (a person with one space
+//! has a document byte for byte as before; `SESSION_VERSION` stays 1, and a reader ignores fields
+//! it does not know). `capture_all` writes the whole state; `restore_spaces` makes a strip for each
+//! space the person has, and no web view for any of them (R1: a restored tab is a `Record`).
+//!
 //! What a session keeps, and what it does not:
-//! - **Private and bench tabs are left out** (R4, `Tab::persistence() == Never`).
+//! - **Private and bench tabs are left out** (R4, `Tab::persistence() == Never`), in every space.
 //! - **No credentials.** Every URL goes in with `user:pass@` removed, in memory (`capture`) and
 //!   on the wire (`SessionTab` serialises through `display_without_credentials`), so a session
 //!   never has a password in it, however the document was built.
@@ -21,12 +29,16 @@
 //! `Serialize` only: there is no `Deserialize`, so `from_json` is the one way in and its version
 //! check cannot be skipped.
 
-use emblem_primitives::{IdGen, Millis, SiteUrl};
+use std::collections::BTreeMap;
+
+use emblem_primitives::{IdGen, Millis, SiteUrl, SpaceId};
 use serde::{Serialize, Serializer};
 use serde_json::Value;
 
 use crate::Persistence;
 use crate::internal::InternalPage;
+use crate::spaces::Spaces;
+use crate::state::BrowserState;
 use crate::tabs::{Life, Strip, Tab};
 
 /// The version `capture` writes and the only one `from_json` reads.
@@ -57,15 +69,62 @@ pub struct SessionTab {
     pub pinned: bool,
 }
 
+/// The persisted tabs of one parked space: the same two fields as the document's own, for the
+/// space `id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SessionSpace {
+    pub id: SpaceId,
+    pub tabs: Vec<SessionTab>,
+    /// An index into `tabs`, as for the document's own.
+    pub selected: Option<usize>,
+}
+
 /// The session: the persisted tabs in strip order (pinned first) and which one was selected.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SessionDoc {
     /// `SESSION_VERSION`.
     pub version: u32,
+    /// The tabs of the CURRENT space (`current_space`), so a build that knows no spaces reads what
+    /// it always did.
     pub tabs: Vec<SessionTab>,
     /// An index into `tabs`; `None` when no tab was selected or the selected tab is not kept
     /// (a private or bench tab).
     pub selected: Option<usize>,
+    /// The space `tabs` belong to. Not written for the first space (a document from before spaces
+    /// has none and means the first).
+    #[serde(skip_serializing_if = "is_first_space")]
+    pub current_space: SpaceId,
+    /// The tabs of the spaces that are not current, by space id, only those that have a tab to keep.
+    /// Not written when there are none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub spaces: Vec<SessionSpace>,
+}
+
+fn is_first_space(id: &SpaceId) -> bool {
+    *id == SpaceId::FIRST
+}
+
+impl Default for SessionDoc {
+    /// A document with no tab, of the first space.
+    fn default() -> SessionDoc {
+        SessionDoc {
+            version: SESSION_VERSION,
+            tabs: Vec::new(),
+            selected: None,
+            current_space: SpaceId::FIRST,
+            spaces: Vec::new(),
+        }
+    }
+}
+
+/// What `SessionDoc::restore_spaces` makes: a strip for each space that has a tab to restore, and
+/// the space to open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoredSpaces {
+    /// The space the saved current space stands for (the first one when it is gone).
+    pub current: SpaceId,
+    /// A strip of `Record` tabs for each space that has any, by space.
+    pub strips: BTreeMap<SpaceId, Strip>,
 }
 
 impl SessionDoc {
@@ -73,6 +132,9 @@ impl SessionDoc {
     /// URL (credentials removed), title and pin. `selected` is the selected tab's place among
     /// them, or `None` when the selected tab is not kept; a selected reader tab (not kept) stands
     /// for the tab it reads, when that is kept.
+    ///
+    /// This is the session of one strip, as of the first space alone (`current_space` is the first
+    /// space, no others): `capture_all` is the one for a state that has spaces.
     pub fn capture(strip: &Strip) -> SessionDoc {
         let mut tabs = Vec::new();
         let mut selected = None;
@@ -97,7 +159,34 @@ impl SessionDoc {
             version: SESSION_VERSION,
             tabs,
             selected,
+            current_space: SpaceId::FIRST,
+            spaces: Vec::new(),
         }
+    }
+
+    /// The session of the whole state: the current space's tabs as `tabs` and `selected`
+    /// (`current_space` says which space that is), and the tabs of each parked space under its id,
+    /// every one as `capture` makes it (private and bench tabs left out, credentials removed). A space
+    /// with nothing to keep leaves no entry, and neither does a strip parked under a space the list
+    /// does not have.
+    pub fn capture_all(state: &BrowserState) -> SessionDoc {
+        let mut doc = SessionDoc::capture(&state.strip);
+        doc.current_space = state.spaces.current();
+        doc.spaces = state
+            .parked
+            .iter()
+            .filter(|(id, _)| **id != doc.current_space && state.spaces.get(**id).is_some())
+            .map(|(id, strip)| {
+                let one = SessionDoc::capture(strip);
+                SessionSpace {
+                    id: *id,
+                    tabs: one.tabs,
+                    selected: one.selected,
+                }
+            })
+            .filter(|space| !space.tabs.is_empty())
+            .collect();
+        doc
     }
 
     /// The strip this session stands for, with fresh tab ids from `ids`.
@@ -111,33 +200,55 @@ impl SessionDoc {
     /// - **The selected tab is still a `Record`**, not `Active`: it has no web view yet.
     ///   `lifecycle::on_select` says `Wake` for it, and the engine (Task 13) applies that.
     pub fn restore(self, ids: &mut IdGen, now: Millis) -> Strip {
-        // Built here, not through `Strip::insert_after_selected`, which looks for the tab among
-        // the others and so costs a pass over the strip per tab. The strip's rules hold anyway:
-        // ids are new (so unique), pins go first, `selected` is a tab that is there.
-        let mut pins = Vec::new();
-        let mut others = Vec::new();
-        let mut selected = None;
-        for (index, stored) in self.tabs.into_iter().enumerate() {
-            let mut tab = Tab::new(ids.next_tab(), now);
-            tab.life = Life::dormant(stored.url.as_ref());
-            tab.url = stored.url;
-            tab.title = stored.title;
-            tab.pinned = stored.pinned;
-            if self.selected == Some(index) {
-                selected = Some(tab.id);
-            }
-            if tab.pinned {
-                pins.push(tab);
+        restore_strip(self.tabs, self.selected, ids, now)
+    }
+
+    /// A strip for each of the person's spaces (`known`) that has tabs to restore, each as `restore`
+    /// makes one, with fresh tab ids from `ids` (in the order of the list of spaces). No tab has a
+    /// view, in any space: only the one the engine selects and wakes gets one (R1).
+    ///
+    /// - The space to open is `current_space` when `known` has it, else the first space.
+    /// - A document from before spaces has no `current_space` and no `spaces`: all of it is the first
+    ///   space's.
+    /// - Nothing is lost when the file and the list of spaces disagree: the tabs of a space that
+    ///   `known` does not have (one that was deleted, or a list that could not be read) go to the
+    ///   first space, after its own, in the order the document has them (the saved current space's
+    ///   first). The selection is the first space's own, or that of the first such group when the
+    ///   first space has none.
+    pub fn restore_spaces(self, ids: &mut IdGen, now: Millis, known: &Spaces) -> RestoredSpaces {
+        let current = known
+            .get(self.current_space)
+            .map_or(SpaceId::FIRST, |space| space.id);
+        let mut groups = vec![(self.current_space, self.tabs, self.selected)];
+        groups.extend(self.spaces.into_iter().map(|s| (s.id, s.tabs, s.selected)));
+        let mut per_space: BTreeMap<SpaceId, (Vec<SessionTab>, Option<usize>)> = BTreeMap::new();
+        let mut orphans = Vec::new();
+        for (id, tabs, selected) in groups {
+            if known.get(id).is_none() {
+                orphans.push((tabs, selected));
             } else {
-                others.push(tab);
+                // The first group of a space is the one that counts (a repeat adds nothing).
+                per_space.entry(id).or_insert((tabs, selected));
             }
         }
-        pins.append(&mut others);
-        Strip {
-            tabs: pins,
-            selected,
-            ..Strip::default()
+        for (tabs, selected) in orphans {
+            let home = per_space
+                .entry(SpaceId::FIRST)
+                .or_insert((Vec::new(), None));
+            if home.0.is_empty() {
+                home.1 = selected;
+            }
+            home.0.extend(tabs);
         }
+        let mut strips = BTreeMap::new();
+        for space in known.list() {
+            if let Some((tabs, selected)) = per_space.remove(&space.id)
+                && !tabs.is_empty()
+            {
+                strips.insert(space.id, restore_strip(tabs, selected, ids, now));
+            }
+        }
+        RestoredSpaces { current, strips }
     }
 
     /// Reads a session from the bytes the store holds. Total: no input panics.
@@ -157,6 +268,10 @@ impl SessionDoc {
     /// - URLs lose any credentials in the file.
     /// - `selected` follows its tab when entries before it are dropped. It is `None` when it is
     ///   missing, not a non-negative whole number, out of range, or points at a dropped entry.
+    /// - `current_space` is the first space when it is missing or not a whole number. `spaces` is read
+    ///   an entry at a time, tabs as above: an entry with no whole-number `id` or no `tabs` list,
+    ///   one that is not an object, a repeat of an id and an entry for `current_space` itself (its
+    ///   tabs are the document's own) are dropped; `spaces` that is not a list is none.
     pub fn from_json(bytes: &[u8]) -> Result<SessionDoc, SessionError> {
         // `serde_json` stops at a nesting depth of 128, so hostile input is an error, not a
         // stack overflow.
@@ -176,27 +291,70 @@ impl SessionDoc {
         let Some(Value::Array(entries)) = object.remove("tabs") else {
             return Err(SessionError::Unreadable);
         };
-        let selected = object
-            .get("selected")
+        let selected = object.get("selected").and_then(read_index);
+        let (tabs, selected) = read_tabs(entries, selected);
+        // The spaces (P5): a document from before them has neither field. A `current_space` that
+        // is not a whole number is the first space; `spaces` that is not a list is none.
+        let current_space = object
+            .get("current_space")
             .and_then(Value::as_u64)
-            .and_then(|n| usize::try_from(n).ok());
-
-        let mut tabs = Vec::with_capacity(entries.len());
-        let mut kept_selected = None;
-        for (index, entry) in entries.into_iter().enumerate() {
-            let Some(tab) = read_tab(entry) else {
-                continue;
-            };
-            if selected == Some(index) {
-                kept_selected = Some(tabs.len());
+            .map_or(SpaceId::FIRST, SpaceId::from_raw);
+        let mut spaces: Vec<SessionSpace> = Vec::new();
+        if let Some(Value::Array(entries)) = object.remove("spaces") {
+            for entry in entries {
+                let Some(space) = read_space(entry) else {
+                    continue;
+                };
+                // The current space's tabs are the document's own, and a space is listed once.
+                if space.id != current_space && !spaces.iter().any(|s| s.id == space.id) {
+                    spaces.push(space);
+                }
             }
-            tabs.push(tab);
         }
         Ok(SessionDoc {
             version: SESSION_VERSION,
             tabs,
-            selected: kept_selected,
+            selected,
+            current_space,
+            spaces,
         })
+    }
+}
+
+/// The strip of `tabs` as `restore` makes it: every tab a `Record` (`Internal` for an internal
+/// page) with a new id from `ids`, pinned tabs first, `selected` the tab that index pointed at.
+fn restore_strip(
+    tabs: Vec<SessionTab>,
+    selected_index: Option<usize>,
+    ids: &mut IdGen,
+    now: Millis,
+) -> Strip {
+    // Built here, not through `Strip::insert_after_selected`, which looks for the tab among
+    // the others and so costs a pass over the strip per tab. The strip's rules hold anyway:
+    // ids are new (so unique), pins go first, `selected` is a tab that is there.
+    let mut pins = Vec::new();
+    let mut others = Vec::new();
+    let mut selected = None;
+    for (index, stored) in tabs.into_iter().enumerate() {
+        let mut tab = Tab::new(ids.next_tab(), now);
+        tab.life = Life::dormant(stored.url.as_ref());
+        tab.url = stored.url;
+        tab.title = stored.title;
+        tab.pinned = stored.pinned;
+        if selected_index == Some(index) {
+            selected = Some(tab.id);
+        }
+        if tab.pinned {
+            pins.push(tab);
+        } else {
+            others.push(tab);
+        }
+    }
+    pins.append(&mut others);
+    Strip {
+        tabs: pins,
+        selected,
+        ..Strip::default()
     }
 }
 
@@ -244,6 +402,43 @@ fn serialize_without_credentials<S: Serializer>(
         Some(url) => serializer.serialize_str(&url.display_without_credentials()),
         None => serializer.serialize_none(),
     }
+}
+
+/// `selected` as an index: a non-negative whole number that fits a `usize`.
+fn read_index(value: &Value) -> Option<usize> {
+    value.as_u64().and_then(|n| usize::try_from(n).ok())
+}
+
+/// Each entry of a `tabs` list read on its own (`read_tab`), and where `selected` ended up among
+/// the entries that were kept.
+fn read_tabs(entries: Vec<Value>, selected: Option<usize>) -> (Vec<SessionTab>, Option<usize>) {
+    let mut tabs = Vec::with_capacity(entries.len());
+    let mut kept_selected = None;
+    for (index, entry) in entries.into_iter().enumerate() {
+        let Some(tab) = read_tab(entry) else {
+            continue;
+        };
+        if selected == Some(index) {
+            kept_selected = Some(tabs.len());
+        }
+        tabs.push(tab);
+    }
+    (tabs, kept_selected)
+}
+
+/// One entry of `spaces`, or `None` if it is to be dropped: not an object, no whole-number `id`, or
+/// no `tabs` list. Its tabs are read as the document's own are.
+fn read_space(entry: Value) -> Option<SessionSpace> {
+    let Value::Object(mut fields) = entry else {
+        return None;
+    };
+    let id = SpaceId::from_raw(fields.get("id").and_then(Value::as_u64)?);
+    let Some(Value::Array(entries)) = fields.remove("tabs") else {
+        return None;
+    };
+    let selected = fields.get("selected").and_then(read_index);
+    let (tabs, selected) = read_tabs(entries, selected);
+    Some(SessionSpace { id, tabs, selected })
 }
 
 /// One entry of `tabs`, or `None` if it is to be dropped.
@@ -595,6 +790,7 @@ mod tests {
                 pinned: false,
             }],
             selected: None,
+            ..SessionDoc::default()
         };
         let json = serde_json::to_string(&doc).unwrap();
         assert!(
@@ -764,6 +960,7 @@ mod tests {
                 tab_of("https://d.example/", true),
             ],
             selected: Some(2),
+            ..SessionDoc::default()
         };
         let restored = doc.restore(&mut IdGen::new(), Millis(0));
         let order: Vec<_> = restored
@@ -790,6 +987,7 @@ mod tests {
                 2
             ],
             selected,
+            ..SessionDoc::default()
         };
         assert!(
             two(Some(1))
@@ -816,6 +1014,7 @@ mod tests {
             version: 1,
             tabs: Vec::new(),
             selected: Some(0),
+            ..SessionDoc::default()
         };
         let restored = empty.restore(&mut IdGen::new(), Millis(0));
         assert!(restored.tabs.is_empty());
@@ -1076,5 +1275,341 @@ mod tests {
                 .to_string()
                 .contains("newer version (3)")
         );
+    }
+
+    // ---- spaces (P5): the whole state's session, and reading it back ------------------------------
+
+    use crate::{BrowserState, Space, Spaces};
+    use emblem_primitives::SpaceId;
+
+    fn sid(n: u64) -> SpaceId {
+        SpaceId::from_raw(n)
+    }
+
+    fn space_of(id: u64, name: &str) -> Space {
+        Space {
+            id: sid(id),
+            name: name.to_owned(),
+            icon: "💼".to_owned(),
+            shares_sign_ins: true,
+        }
+    }
+
+    fn at(t: Tab, u: &str) -> Tab {
+        with_url(t, u)
+    }
+
+    /// Three spaces; the second is current. Space 1 (parked): pin a, b (selected). Space 2: c, d
+    /// (selected, `Active`). Space 3 (parked): e.
+    fn spread() -> BrowserState {
+        let mut st = BrowserState {
+            strip: strip(
+                vec![
+                    at(tab(3, Life::Background, 0), "https://c.example/"),
+                    at(tab(4, Life::Active, 0), "https://d.example/"),
+                ],
+                Some(4),
+            ),
+            spaces: Spaces::from_parts(
+                vec![
+                    space_of(1, "Personal"),
+                    space_of(2, "Work"),
+                    space_of(3, "Play"),
+                ],
+                sid(2),
+            ),
+            ..BrowserState::default()
+        };
+        st.parked.insert(
+            sid(1),
+            strip(
+                vec![
+                    pinned(at(tab(1, Life::Sleeping, 0), "https://a.example/")),
+                    at(tab(2, Life::Background, 0), "https://b.example/"),
+                ],
+                Some(2),
+            ),
+        );
+        st.parked.insert(
+            sid(3),
+            strip(
+                vec![at(tab(5, Life::Record, 0), "https://e.example/")],
+                None,
+            ),
+        );
+        st
+    }
+
+    fn hosts(tabs: &[SessionTab]) -> Vec<String> {
+        tabs.iter()
+            .map(|t| t.url.as_ref().unwrap().host_str().unwrap().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn capture_all_keeps_the_current_spaces_tabs_on_top_and_the_others_by_space() {
+        let doc = SessionDoc::capture_all(&spread());
+        assert_eq!(doc.version, SESSION_VERSION);
+        assert_eq!(doc.current_space, sid(2));
+        // An older build reads `tabs` and `selected`: the current space's.
+        assert_eq!(hosts(&doc.tabs), ["c.example", "d.example"]);
+        assert_eq!(doc.selected, Some(1));
+        let ids_of: Vec<u64> = doc.spaces.iter().map(|s| s.id.get()).collect();
+        assert_eq!(ids_of, [1, 3]);
+        assert_eq!(hosts(&doc.spaces[0].tabs), ["a.example", "b.example"]);
+        assert!(doc.spaces[0].tabs[0].pinned);
+        assert_eq!(doc.spaces[0].selected, Some(1));
+        assert_eq!(hosts(&doc.spaces[1].tabs), ["e.example"]);
+        assert_eq!(doc.spaces[1].selected, None);
+    }
+
+    #[test]
+    fn capture_all_leaves_private_and_bench_tabs_out_of_every_space() {
+        let mut st = spread();
+        let mut private = at(tab(6, Life::Background, 0), "https://private.example/");
+        private.private = true;
+        let mut bench = at(tab(7, Life::Background, 0), "https://bench.example/");
+        bench.origin = TabOrigin::Bench;
+        st.strip.tabs.push(private.clone());
+        st.parked.get_mut(&sid(1)).unwrap().tabs.push(private);
+        st.parked.get_mut(&sid(3)).unwrap().tabs.push(bench);
+        // A space of only such tabs leaves no entry at all.
+        let mut only_private = at(tab(8, Life::Background, 0), "https://only.example/");
+        only_private.private = true;
+        st.spaces.add(space_of(4, "Quiet"));
+        st.parked.insert(sid(4), strip(vec![only_private], Some(8)));
+        let doc = SessionDoc::capture_all(&st);
+        let json = serde_json::to_string(&doc).unwrap();
+        for hidden in ["private.example", "bench.example", "only.example"] {
+            assert!(!json.contains(hidden), "{hidden} in {json}");
+        }
+        assert_eq!(doc.tabs.len(), 2);
+        let ids_of: Vec<u64> = doc.spaces.iter().map(|s| s.id.get()).collect();
+        assert_eq!(ids_of, [1, 3]);
+        assert_eq!(doc.spaces[0].tabs.len(), 2);
+        assert_eq!(doc.spaces[1].tabs.len(), 1);
+    }
+
+    #[test]
+    fn a_strip_parked_under_a_space_that_is_gone_is_not_written() {
+        let mut st = spread();
+        st.parked.insert(
+            sid(9),
+            strip(
+                vec![at(tab(9, Life::Record, 0), "https://x.example/")],
+                None,
+            ),
+        );
+        let doc = SessionDoc::capture_all(&st);
+        assert!(!serde_json::to_string(&doc).unwrap().contains("x.example"));
+    }
+
+    #[test]
+    fn the_session_of_one_strip_is_the_first_space_alone_and_reads_as_before() {
+        let s = strip(
+            vec![at(tab(1, Life::Active, 0), "https://a.example/")],
+            Some(1),
+        );
+        let doc = SessionDoc::capture(&s);
+        assert_eq!(doc.current_space, SpaceId::FIRST);
+        assert!(doc.spaces.is_empty());
+        // Byte for byte what a build without spaces writes: nothing new in the file for a
+        // person with one space.
+        assert_eq!(
+            serde_json::to_string(&doc).unwrap(),
+            concat!(
+                r#"{"version":1,"tabs":[{"url":"https://a.example/","title":"","pinned":false}],"#,
+                r#""selected":0}"#
+            )
+        );
+    }
+
+    #[test]
+    fn the_current_space_and_the_others_round_trip_through_the_bytes_the_store_keeps() {
+        let doc = SessionDoc::capture_all(&spread());
+        let json = serde_json::to_string(&doc).unwrap();
+        assert!(json.contains(r#""current_space":2"#), "{json}");
+        assert!(json.contains(r#""spaces":[{"id":1,"#), "{json}");
+        assert_eq!(SessionDoc::from_json(json.as_bytes()).unwrap(), doc);
+        // Still version 1: an older build reads it and ignores what it does not know.
+        assert_eq!(doc.version, 1);
+    }
+
+    #[test]
+    fn a_document_without_the_new_fields_is_the_first_space_alone() {
+        let doc = read(r#"{"version":1,"tabs":[{"url":"https://a.example/","title":"A","pinned":false}],"selected":0}"#)
+            .unwrap();
+        assert_eq!(doc.current_space, SpaceId::FIRST);
+        assert!(doc.spaces.is_empty());
+        assert_eq!(doc.tabs.len(), 1);
+        assert_eq!(doc.selected, Some(0));
+    }
+
+    #[test]
+    fn the_spaces_of_a_document_are_read_one_entry_at_a_time() {
+        let doc = read(
+            r#"{"version":1,"tabs":[],"current_space":2,"spaces":[
+                {"id":1,"tabs":[{"url":"https://a.example/"},{"url":"javascript:alert(1)"},{"url":"https://b.example/"}],"selected":2},
+                {"tabs":[{"url":"https://no-id.example/"}]},
+                {"id":"x","tabs":[]},
+                {"id":3},
+                7,
+                {"id":1,"tabs":[{"url":"https://again.example/"}]},
+                {"id":2,"tabs":[{"url":"https://top-level-wins.example/"}]},
+                {"id":4,"tabs":[{"url":"https://c.example/"}],"selected":"0"}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(doc.current_space, sid(2));
+        let kept: Vec<u64> = doc.spaces.iter().map(|s| s.id.get()).collect();
+        assert_eq!(
+            kept,
+            [1, 4],
+            "no id, no tabs list, a repeat, the current space's own id: dropped"
+        );
+        // The bad address costs that tab only, and the selection follows its tab.
+        assert_eq!(hosts(&doc.spaces[0].tabs), ["a.example", "b.example"]);
+        assert_eq!(doc.spaces[0].selected, Some(1));
+        assert_eq!(doc.spaces[1].selected, None);
+        // A `spaces` that is not a list, and a `current_space` that is not a number, are the old
+        // document.
+        let odd =
+            read(r#"{"version":1,"tabs":[],"current_space":"two","spaces":{"id":1}}"#).unwrap();
+        assert_eq!(odd.current_space, SpaceId::FIRST);
+        assert!(odd.spaces.is_empty());
+    }
+
+    #[test]
+    fn restoring_all_the_spaces_makes_a_record_strip_for_each_with_new_ids() {
+        let doc = SessionDoc::capture_all(&spread());
+        let known = spread().spaces;
+        let mut generator = IdGen::new();
+        let restored = doc.restore_spaces(&mut generator, Millis(7), &known);
+        assert_eq!(restored.current, sid(2));
+        let by_space: Vec<(u64, Vec<u64>)> = restored
+            .strips
+            .iter()
+            .map(|(id, s)| (id.get(), ids(s)))
+            .collect();
+        // Fresh ids, in the order of the list of spaces: 1, 2, 3.
+        assert_eq!(by_space, [(1, vec![1, 2]), (2, vec![3, 4]), (3, vec![5])],);
+        for strip in restored.strips.values() {
+            assert_strip_rules(strip);
+            for t in &strip.tabs {
+                assert_eq!(t.life, Life::Record);
+                assert_eq!(t.surface, None, "no view for a restored tab, in any space");
+                assert_eq!(t.last_used, Millis(7));
+            }
+        }
+        assert_eq!(
+            restored.strips[&sid(1)].selected_tab().unwrap().host(),
+            Some("b.example")
+        );
+        assert_eq!(
+            restored.strips[&sid(2)].selected_tab().unwrap().host(),
+            Some("d.example")
+        );
+        assert_eq!(restored.strips[&sid(3)].selected, None);
+        assert!(restored.strips[&sid(1)].tabs[0].pinned);
+        assert_eq!(
+            generator.next_tab(),
+            TabId(6),
+            "the generator moved on past all five"
+        );
+    }
+
+    #[test]
+    fn an_old_single_strip_document_restores_into_the_first_space() {
+        let doc = read(
+            r#"{"version":1,"tabs":[{"url":"https://a.example/","title":"A","pinned":false},{"url":"https://b.example/","title":"B","pinned":false}],"selected":1}"#,
+        )
+        .unwrap();
+        // The person has two spaces now (a profile from before, with spaces added since).
+        let known = Spaces::from_parts(vec![space_of(1, "Personal"), space_of(2, "Work")], sid(2));
+        let restored = doc.restore_spaces(&mut IdGen::new(), Millis(0), &known);
+        assert_eq!(
+            restored.current,
+            SpaceId::FIRST,
+            "an old document is the first space's"
+        );
+        assert_eq!(ids(&restored.strips[&sid(1)]), [1, 2]);
+        assert_eq!(
+            restored.strips[&sid(1)].selected_tab().unwrap().host(),
+            Some("b.example")
+        );
+        assert!(
+            restored
+                .strips
+                .get(&sid(2))
+                .is_none_or(|s| s.tabs.is_empty())
+        );
+    }
+
+    #[test]
+    fn a_current_space_that_no_longer_exists_falls_back_to_the_first_and_loses_no_tab() {
+        let doc = SessionDoc::capture_all(&spread());
+        // Space 2 (current when this was written) and space 3 are gone from the list now.
+        let known = Spaces::from_parts(vec![space_of(1, "Personal")], sid(1));
+        let restored = doc.restore_spaces(&mut IdGen::new(), Millis(0), &known);
+        assert_eq!(restored.current, SpaceId::FIRST);
+        assert_eq!(restored.strips.len(), 1);
+        let first = &restored.strips[&sid(1)];
+        // Its own tabs, then the tabs of the spaces that are gone (the old current space's, then
+        // the others in the order they were written).
+        let tabs: Vec<&str> = first.tabs.iter().map(|t| t.host().unwrap()).collect();
+        assert_eq!(
+            tabs,
+            [
+                "a.example",
+                "b.example",
+                "c.example",
+                "d.example",
+                "e.example"
+            ]
+        );
+        assert_eq!(
+            first.selected_tab().unwrap().host(),
+            Some("b.example"),
+            "the first space's own"
+        );
+        assert_strip_rules(first);
+    }
+
+    #[test]
+    fn the_tabs_of_a_gone_current_space_are_the_first_spaces_when_it_has_none_of_its_own() {
+        let doc = read(
+            r#"{"version":1,"tabs":[{"url":"https://a.example/"},{"url":"https://b.example/"}],"selected":1,"current_space":5}"#,
+        )
+        .unwrap();
+        let restored = doc.restore_spaces(&mut IdGen::new(), Millis(0), &Spaces::default());
+        assert_eq!(restored.current, SpaceId::FIRST);
+        let first = &restored.strips[&sid(1)];
+        assert_eq!(first.tabs.len(), 2);
+        assert_eq!(first.selected_tab().unwrap().host(), Some("b.example"));
+    }
+
+    #[test]
+    fn a_state_survives_a_round_trip_with_every_space_intact() {
+        let before = spread();
+        let json = serde_json::to_string(&SessionDoc::capture_all(&before)).unwrap();
+        let restored = SessionDoc::from_json(json.as_bytes())
+            .unwrap()
+            .restore_spaces(&mut IdGen::new(), Millis(0), &before.spaces);
+        let hosts_of = |s: &Strip| -> Vec<String> {
+            s.tabs
+                .iter()
+                .map(|t| t.host().unwrap().to_owned())
+                .collect()
+        };
+        assert_eq!(
+            hosts_of(&restored.strips[&sid(1)]),
+            ["a.example", "b.example"]
+        );
+        assert_eq!(
+            hosts_of(&restored.strips[&sid(2)]),
+            ["c.example", "d.example"]
+        );
+        assert_eq!(hosts_of(&restored.strips[&sid(3)]), ["e.example"]);
+        assert_eq!(restored.current, before.spaces.current());
     }
 }

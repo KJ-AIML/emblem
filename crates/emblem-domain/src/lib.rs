@@ -59,7 +59,7 @@ pub use persistence::Persistence;
 pub use popups::{BlockedPopup, ExternalUrl};
 pub use profiles::{Profile, Profiles};
 pub use reader::{Article, Block, ReaderPage, ReaderTheme, Readers};
-pub use session::{SessionDoc, SessionError, SessionTab};
+pub use session::{RestoredSpaces, SessionDoc, SessionError, SessionSpace, SessionTab};
 pub use shield::{Rule, RuleSet};
 pub use site_identity::Identity;
 pub use spaces::{Space, Spaces};
