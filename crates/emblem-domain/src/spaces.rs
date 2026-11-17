@@ -81,7 +81,8 @@ fn yes() -> bool {
 /// space, joiners and direction marks (U+200B to U+200F), the embedding and override controls
 /// (U+202A to U+202E), the word joiner and the invisible operators (U+2060 to U+2064), the
 /// isolates (U+2066 to U+2069), the byte-order mark (U+FEFF) and the soft hyphen (U+00AD). In a
-/// name they would make it look blank or read the wrong way round, so a name never keeps them.
+/// name they would make it look blank or read the wrong way round, so a name keeps none of them
+/// (but for a joiner between two visible characters, `without_format_marks`).
 fn is_format_mark(c: char) -> bool {
     matches!(
         c,
@@ -94,12 +95,40 @@ fn is_format_mark(c: char) -> bool {
     )
 }
 
+/// The two joiners: the zero width non-joiner (U+200C, between letters of some scripts) and the zero
+/// width joiner (U+200D, which makes one emoji of several).
+fn is_joiner(c: char) -> bool {
+    matches!(c, '\u{200C}' | '\u{200D}')
+}
+
+/// `raw` without its format marks (`is_format_mark`), except a joiner that holds two visible
+/// characters together (`👩‍💻`, a Persian word): it draws nothing alone, and a name of only such
+/// marks has nothing visible, but between two characters it is part of the text. A joiner at an
+/// end, next to white space or next to another mark joins nothing and goes with the rest.
+fn without_format_marks(raw: &str) -> String {
+    let chars: Vec<char> = raw.chars().collect();
+    let visible = |c: Option<&char>| {
+        c.is_some_and(|c| !c.is_whitespace() && !c.is_control() && !is_format_mark(*c))
+    };
+    chars
+        .iter()
+        .enumerate()
+        .filter(|(at, c)| {
+            !is_format_mark(**c)
+                || (is_joiner(**c)
+                    && visible(at.checked_sub(1).and_then(|before| chars.get(before)))
+                    && visible(chars.get(*at + 1)))
+        })
+        .map(|(_, c)| *c)
+        .collect()
+}
+
 /// `raw` as a space or profile name: the zero-width and direction characters taken out
-/// (`is_format_mark`), then trimmed, 1 to 40 characters, no control character. `None` for anything
-/// else (a name that is nothing but white space or such characters has nothing to show), so a
-/// command can refuse it and say why; `repair_name` is what a stored name gets.
+/// (`without_format_marks`), then trimmed, 1 to 40 characters, no control character. `None` for
+/// anything else (a name that is nothing but white space or such characters has nothing to show),
+/// so a command can refuse it and say why; `repair_name` is what a stored name gets.
 pub fn clean_name(raw: &str) -> Option<String> {
-    let shown: String = raw.chars().filter(|c| !is_format_mark(*c)).collect();
+    let shown = without_format_marks(raw);
     let name = shown.trim();
     let fits = !name.is_empty()
         && name.chars().count() <= MAX_NAME_CHARS
@@ -107,12 +136,13 @@ pub fn clean_name(raw: &str) -> Option<String> {
     fits.then(|| name.to_owned())
 }
 
-/// A stored name made fit for use: control characters and the invisible ones (`is_format_mark`)
-/// dropped, trimmed, cut to 40 characters, and `fallback` when nothing is left.
+/// A stored name made fit for use: control characters and the invisible ones
+/// (`without_format_marks`) dropped, trimmed, cut to 40 characters, and `fallback` when nothing is
+/// left.
 pub(crate) fn repair_name(raw: &str, fallback: &str) -> String {
-    let kept: String = raw
+    let kept: String = without_format_marks(raw)
         .chars()
-        .filter(|c| !c.is_control() && !is_format_mark(*c))
+        .filter(|c| !c.is_control())
         .collect();
     let name: String = kept.trim().chars().take(MAX_NAME_CHARS).collect();
     // A cut can leave a space at the end.
@@ -554,12 +584,34 @@ mod tests {
             // Alone, or with white space around it, nothing is left to see: refused.
             assert_eq!(clean_name(&c.to_string()), None, "{c:?}");
             assert_eq!(clean_name(&format!(" {c} \t")), None, "{c:?}");
-            // Inside a name it is taken out.
-            assert_eq!(
-                clean_name(&format!("Wo{c}rk")).as_deref(),
-                Some("Work"),
-                "{c:?}"
-            );
+            // Inside a name it is taken out (a joiner between two letters is kept: below).
+            if !is_joiner(*c) {
+                assert_eq!(
+                    clean_name(&format!("Wo{c}rk")).as_deref(),
+                    Some("Work"),
+                    "{c:?}"
+                );
+            }
+        }
+        // A joiner that holds two visible characters together is part of the text (one emoji made of
+        // two, a word in a script that uses it) ...
+        for kept in [
+            "\u{1F469}\u{200D}\u{1F4BB} Dev",
+            "\u{645}\u{6CC}\u{200C}\u{62E}\u{648}\u{627}\u{647}\u{645}",
+        ] {
+            assert_eq!(clean_name(kept).as_deref(), Some(kept), "{kept:?}");
+        }
+        // ... and one that joins nothing is taken out, with its neighbours' marks.
+        for (raw, want) in [
+            ("\u{200D}Dev", "Dev"),
+            ("Dev\u{200D}", "Dev"),
+            ("a \u{200D} b", "a  b"),
+            ("a\u{200D} b", "a b"),
+            ("a \u{200C}b", "a b"),
+            ("a\u{200D}\u{200D}b", "ab"),
+            ("a\u{200D}\u{200B}b", "ab"),
+        ] {
+            assert_eq!(clean_name(raw).as_deref(), Some(want), "{raw:?}");
         }
         // A name of nothing but them, in any number.
         let all: String = invisible.iter().collect();
