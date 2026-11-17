@@ -668,11 +668,15 @@ impl<P: WebEngine> WebEngine for AppWeb<P> {
             // The app owns the stores and the profile folders; the page side has nothing to do.
             // The browser acts on them once `execute` returns (`apply_profile_ops`), in order.
             Effect::SwitchProfile { profile } => {
-                self.owed.profile_ops.push(ProfileOp::Switch(profile.clone()));
+                self.owed
+                    .profile_ops
+                    .push(ProfileOp::Switch(profile.clone()));
                 Ok(None)
             }
             Effect::DeleteProfile { profile } => {
-                self.owed.profile_ops.push(ProfileOp::Delete(profile.clone()));
+                self.owed
+                    .profile_ops
+                    .push(ProfileOp::Delete(profile.clone()));
                 Ok(None)
             }
             other => self.page.apply(other),
@@ -821,7 +825,10 @@ impl ProfilePart {
 
     /// The domain's view of it, for `BrowserState::enter_profile`, and the session to restore. The
     /// spaces are the stored ones, or one home space named after `profile`.
-    pub fn into_parts(self, profile: &emblem_domain::Profile) -> (ProfileParts, Option<SessionDoc>) {
+    pub fn into_parts(
+        self,
+        profile: &emblem_domain::Profile,
+    ) -> (ProfileParts, Option<SessionDoc>) {
         let ProfilePart {
             session,
             history,

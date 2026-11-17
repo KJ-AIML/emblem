@@ -208,7 +208,10 @@ fn a_history_record_of_profile_b_never_lands_in_a_or_the_world_file() -> Res<()>
     drop(world);
 
     let p2 = Store::open_profile(dir.path(), &pid("p2"))?;
-    assert_eq!(visited_urls(&p2.load_history(&reader)?), ["https://b.test/"]);
+    assert_eq!(
+        visited_urls(&p2.load_history(&reader)?),
+        ["https://b.test/"]
+    );
     assert_eq!(p2.load_session(&reader)?.map(|s| s.tabs.len()), Some(2));
     // Neither the settings nor the list of profiles went to a profile's file.
     assert_eq!(p2.load_settings(&reader)?, Settings::default());
@@ -216,7 +219,10 @@ fn a_history_record_of_profile_b_never_lands_in_a_or_the_world_file() -> Res<()>
     drop(p2);
 
     let p3 = Store::open_profile(dir.path(), &pid("p3"))?;
-    assert_eq!(visited_urls(&p3.load_history(&reader)?), ["https://c.test/"]);
+    assert_eq!(
+        visited_urls(&p3.load_history(&reader)?),
+        ["https://c.test/"]
+    );
     Ok(())
 }
 
@@ -234,7 +240,11 @@ fn a_record_for_a_profile_with_no_file_open_is_dropped_never_sent_to_the_world_f
     let reader = FakeClock::new(0);
     let world = Store::open(dir.path())?;
     assert!(world.load_history(&reader)?.entries.is_empty());
-    assert_eq!(world.load_settings(&reader)?.sleep_after_ms, 4_242, "the world's still is");
+    assert_eq!(
+        world.load_settings(&reader)?.sleep_after_ms,
+        4_242,
+        "the world's still is"
+    );
     drop(world);
     let p2 = Store::open_profile(dir.path(), &pid("p2"))?;
     assert!(p2.load_history(&reader)?.entries.is_empty());
@@ -248,10 +258,19 @@ fn another_profiles_file_is_opened_when_it_is_entered_and_only_one_is_open_at_a_
     let dir = tempfile::tempdir()?;
     let clk = clock();
     let mut host = host_over(dir.path());
-    assert!(!dir.path().join("Profiles").exists(), "nothing is opened ahead");
+    assert!(
+        !dir.path().join("Profiles").exists(),
+        "nothing is opened ahead"
+    );
 
     host.enter_profile(&pid("p2"), &clk)?;
-    assert!(dir.path().join("Profiles").join("p2").join("emblem.redb").is_file());
+    assert!(
+        dir.path()
+            .join("Profiles")
+            .join("p2")
+            .join("emblem.redb")
+            .is_file()
+    );
     assert_eq!(
         Store::open_profile(dir.path(), &pid("p2")).err(),
         Some(StoreError::Locked),
@@ -302,7 +321,11 @@ fn a_profile_that_cannot_be_entered_changes_nothing() -> Res<()> {
     let elsewhere = Store::open_profile(dir.path(), &pid("p2"))?;
     let refused = host.enter_profile(&pid("p2"), &clk);
     assert_eq!(refused.err(), Some(StoreError::Locked));
-    assert_eq!(host.current_profile(), &ProfileId::personal(), "still in Personal");
+    assert_eq!(
+        host.current_profile(),
+        &ProfileId::personal(),
+        "still in Personal"
+    );
     host.persist(visit(&mut state, "https://still-personal.test/", 1));
     drop(elsewhere);
 
@@ -313,7 +336,10 @@ fn a_profile_that_cannot_be_entered_changes_nothing() -> Res<()> {
     let world = Store::open(dir.path())?;
     assert_eq!(
         visited_urls(&world.load_history(&FakeClock::new(0))?),
-        ["https://also-personal.test/", "https://still-personal.test/"]
+        [
+            "https://also-personal.test/",
+            "https://still-personal.test/"
+        ]
     );
     Ok(())
 }
@@ -338,7 +364,8 @@ struct Run {
 impl Run {
     fn launch(dir: &Path) -> Res<Run> {
         let clock = clock();
-        let profile = open_profile_in(dir.to_path_buf(), clock.as_ref()).map_err(|e| format!("{e:?}"))?;
+        let profile =
+            open_profile_in(dir.to_path_buf(), clock.as_ref()).map_err(|e| format!("{e:?}"))?;
         let Profile {
             dir: world_dir,
             pid_file: _,
@@ -358,8 +385,8 @@ impl Run {
             ..BrowserState::with_settings(settings)
         }
         .enter_profile(parts);
-        let mut host = AppHost::new(spawn_writer(store), None, read_only)
-            .with_world_dir(world_dir.clone());
+        let mut host =
+            AppHost::new(spawn_writer(store), None, read_only).with_world_dir(world_dir.clone());
         if let Some((id, profile_store)) = other {
             host = host.with_open_profile(id, spawn_writer(profile_store));
         }
@@ -498,7 +525,10 @@ impl Run {
 }
 
 fn turn_spaces_on(run: &mut Run) -> Res<()> {
-    run.ui("settings.set", json!({ "key": "flags.spaces", "value": true }))?;
+    run.ui(
+        "settings.set",
+        json!({ "key": "flags.spaces", "value": true }),
+    )?;
     Ok(())
 }
 
@@ -524,7 +554,8 @@ fn files_under(dir: &Path) -> Vec<PathBuf> {
 }
 
 #[test]
-fn create_a_profile_switch_add_history_switch_back_and_read_the_right_rows_from_each_file() -> Res<()> {
+fn create_a_profile_switch_add_history_switch_back_and_read_the_right_rows_from_each_file()
+-> Res<()> {
     let dir = tempfile::tempdir()?;
     let mut run = Run::launch(dir.path())?;
     turn_spaces_on(&mut run)?;
@@ -550,7 +581,10 @@ fn create_a_profile_switch_add_history_switch_back_and_read_the_right_rows_from_
     run.visit(blank, "https://work.example/", "Work")?;
     let second = run.open("https://work.example/two")?;
     run.visit(second, "https://work.example/two", "Two")?;
-    assert_eq!(run.history(), ["https://work.example/", "https://work.example/two"]);
+    assert_eq!(
+        run.history(),
+        ["https://work.example/", "https://work.example/two"]
+    );
 
     // Back to Personal: its tabs and history, the selected tab with the one view.
     run.ui("profile.switch", json!({ "profile": "personal" }))?;
@@ -561,7 +595,11 @@ fn create_a_profile_switch_add_history_switch_back_and_read_the_right_rows_from_
         run.history(),
         ["https://a.example/page", "https://b.example/"]
     );
-    assert_eq!(run.web.page.live().len(), 1, "R1: one view after the switch back");
+    assert_eq!(
+        run.web.page.live().len(),
+        1,
+        "R1: one view after the switch back"
+    );
     assert_eq!(run.state().spaces.current_space().name, "Personal");
     // And into Work again: what it had.
     run.ui("profile.switch", json!({ "profile": "p2" }))?;
@@ -569,7 +607,10 @@ fn create_a_profile_switch_add_history_switch_back_and_read_the_right_rows_from_
         run.urls(),
         ["https://work.example/", "https://work.example/two"]
     );
-    assert_eq!(run.history(), ["https://work.example/", "https://work.example/two"]);
+    assert_eq!(
+        run.history(),
+        ["https://work.example/", "https://work.example/two"]
+    );
     assert_eq!(run.web.page.live().len(), 1);
     assert_eq!(run.reports.len(), 3);
     assert!(run.reports.iter().all(|r| r.failed.is_none()));
@@ -591,7 +632,11 @@ fn create_a_profile_switch_add_history_switch_back_and_read_the_right_rows_from_
     assert_eq!(tabs, ["https://a.example/page", "https://b.example/"]);
     let registry = world.load_profiles(&reader)?;
     assert_eq!(registry.list().len(), 2);
-    assert_eq!(registry.current(), &pid("p2"), "the last profile entered is current");
+    assert_eq!(
+        registry.current(),
+        &pid("p2"),
+        "the last profile entered is current"
+    );
     assert!(world.load_settings(&reader)?.flags.spaces);
     drop(world);
     let work = Store::open_profile(dir.path(), &pid("p2"))?;
@@ -602,7 +647,11 @@ fn create_a_profile_switch_add_history_switch_back_and_read_the_right_rows_from_
     let session = work.load_session(&reader)?.ok_or("Work's session")?;
     assert_eq!(session.tabs.len(), 2);
     assert!(work.load_session(&reader)?.is_some());
-    assert_eq!(work.load_settings(&reader)?, Settings::default(), "no settings in a profile's file");
+    assert_eq!(
+        work.load_settings(&reader)?,
+        Settings::default(),
+        "no settings in a profile's file"
+    );
     Ok(())
 }
 
@@ -667,10 +716,22 @@ fn a_private_tab_in_each_of_two_profiles_leaves_no_byte_of_it_in_any_file() -> R
     run.finish();
 
     let files = files_under(dir.path());
-    assert!(files.iter().filter(|f| f.extension().is_some_and(|e| e == "redb")).count() >= 2);
+    assert!(
+        files
+            .iter()
+            .filter(|f| f.extension().is_some_and(|e| e == "redb"))
+            .count()
+            >= 2
+    );
     for file in &files {
         let bytes = std::fs::read(file)?;
-        for needle in ["secret-one", "secret-two", "hunter2", "Secret one", "Secret two"] {
+        for needle in [
+            "secret-one",
+            "secret-two",
+            "hunter2",
+            "Secret one",
+            "Secret two",
+        ] {
             assert!(
                 !bytes.windows(needle.len()).any(|w| w == needle.as_bytes()),
                 "{needle} is in {}",
@@ -702,19 +763,31 @@ fn a_switch_to_a_profile_that_cannot_be_opened_goes_back_to_where_the_person_was
     assert!(run.urls().contains(&"https://a.example/page".to_owned()));
     assert_eq!(run.web.page.live().len(), 1);
     let report = run.reports.last().ok_or("no report")?;
-    assert_eq!(report.failed.as_ref().map(|(id, _)| id.clone()), Some(pid("p2")));
+    assert_eq!(
+        report.failed.as_ref().map(|(id, _)| id.clone()),
+        Some(pid("p2"))
+    );
     // The profile was made (the list has it); only entering it failed.
     assert_eq!(run.state().profiles.list().len(), 2);
     // What Personal does next is written to Personal's file.
-    run.visit(run.state().strip.selected.ok_or("nothing selected")?, "https://after.example/", "After")?;
+    run.visit(
+        run.state().strip.selected.ok_or("nothing selected")?,
+        "https://after.example/",
+        "After",
+    )?;
     run.finish();
     drop(elsewhere);
 
     let reader = FakeClock::new(0);
     let world = Store::open(dir.path())?;
-    assert_eq!(world.load_profiles(&reader)?.current(), &ProfileId::personal());
+    assert_eq!(
+        world.load_profiles(&reader)?.current(),
+        &ProfileId::personal()
+    );
     assert_eq!(world.load_profiles(&reader)?.list().len(), 2);
-    assert!(visited_urls(&world.load_history(&reader)?).contains(&"https://after.example/".to_owned()));
+    assert!(
+        visited_urls(&world.load_history(&reader)?).contains(&"https://after.example/".to_owned())
+    );
     Ok(())
 }
 
@@ -748,7 +821,10 @@ fn relaunching_opens_the_profile_that_was_current_and_only_with_the_flag_on() ->
         );
         let mut run = run;
         // The flag is turned off while in Work (a Settings change, the world's).
-        run.ui("settings.set", json!({ "key": "flags.spaces", "value": false }))?;
+        run.ui(
+            "settings.set",
+            json!({ "key": "flags.spaces", "value": false }),
+        )?;
         run.finish();
     }
     // With the flag off the browser is as it was before profiles: Personal, whatever the list says.
@@ -784,19 +860,26 @@ fn a_launch_into_a_profile_that_cannot_be_opened_stays_in_personal_and_says_whic
     // Work's file is open in another Emblem (or damaged, or newer: the same path).
     let elsewhere = Store::open_profile(dir.path(), &pid("p2"))?;
     let run = Run::launch(dir.path())?;
-    assert_eq!(run.fell_back.as_ref().map(|(id, _)| id.clone()), Some(pid("p2")));
+    assert_eq!(
+        run.fell_back.as_ref().map(|(id, _)| id.clone()),
+        Some(pid("p2"))
+    );
     assert_eq!(run.current(), ProfileId::personal());
     assert!(run.urls().contains(&"https://a.example/page".to_owned()));
     run.finish();
     drop(elsewhere);
     // The list was not changed by it: the next launch tries Work again.
     let world = Store::open(dir.path())?;
-    assert_eq!(world.load_profiles(&FakeClock::new(0))?.current(), &pid("p2"));
+    assert_eq!(
+        world.load_profiles(&FakeClock::new(0))?.current(),
+        &pid("p2")
+    );
     Ok(())
 }
 
 #[test]
-fn deleting_the_current_profile_enters_personal_removes_its_folder_and_names_its_stores() -> Res<()> {
+fn deleting_the_current_profile_enters_personal_removes_its_folder_and_names_its_stores() -> Res<()>
+{
     let dir = tempfile::tempdir()?;
     // Work's file already holds two spaces, the second signed out of everything.
     {
@@ -834,7 +917,11 @@ fn deleting_the_current_profile_enters_personal_removes_its_folder_and_names_its
     run.visit(a, "https://a.example/page", "A")?;
     run.ui("profile.new", json!({ "name": "Work" }))?;
     assert_eq!(run.current(), pid("p2"));
-    assert_eq!(run.state().spaces.list().len(), 2, "Work's stored spaces came with it");
+    assert_eq!(
+        run.state().spaces.list().len(),
+        2,
+        "Work's stored spaces came with it"
+    );
     let from = run.web.page.applied.len();
 
     let out = run.ui("profile.delete", json!({}))?;
@@ -842,7 +929,10 @@ fn deleting_the_current_profile_enters_personal_removes_its_folder_and_names_its
     assert_eq!(out["id"], json!("p2"));
     assert_eq!(run.current(), ProfileId::personal());
     assert_eq!(run.state().profiles.list().len(), 1);
-    assert!(!dir.path().join("Profiles/p2").exists(), "the folder is gone");
+    assert!(
+        !dir.path().join("Profiles/p2").exists(),
+        "the folder is gone"
+    );
     assert!(dir.path().join("emblem.redb").is_file());
     // Personal's tabs are back with one view.
     assert!(run.urls().contains(&"https://a.example/page".to_owned()));
@@ -1070,8 +1160,14 @@ fn the_app_keeps_a_switch_and_a_delete_in_the_order_the_engine_sent_them() {
         }),
         Ok(None)
     );
-    assert_eq!(web.apply(&Effect::DeleteProfile { profile: pid("p2") }), Ok(None));
-    assert!(web.page.applied.is_empty(), "the page side never hears of either");
+    assert_eq!(
+        web.apply(&Effect::DeleteProfile { profile: pid("p2") }),
+        Ok(None)
+    );
+    assert!(
+        web.page.applied.is_empty(),
+        "the page side never hears of either"
+    );
     assert_eq!(
         web.take_owed().profile_ops,
         [

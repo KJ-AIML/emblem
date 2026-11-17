@@ -663,7 +663,11 @@ mod tests {
     #[test]
     fn the_new_kinds_have_words() {
         let said = withheld(&[RecordKind::Profiles, RecordKind::Spaces]).unwrap();
-        assert!(said.text.contains("spaces") && said.text.contains("profiles"), "{}", said.text);
+        assert!(
+            said.text.contains("spaces") && said.text.contains("profiles"),
+            "{}",
+            said.text
+        );
     }
 
     #[test]

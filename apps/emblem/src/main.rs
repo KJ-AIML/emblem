@@ -41,13 +41,13 @@
 mod app;
 mod menu;
 mod net;
+#[cfg(test)]
+mod profile_tests;
 mod replies;
 mod script;
 mod timers;
 mod titles;
 mod ui;
-#[cfg(test)]
-mod profile_tests;
 #[cfg(test)]
 mod update_flow_tests;
 mod updater;
