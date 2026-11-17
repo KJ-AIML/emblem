@@ -57,7 +57,10 @@ use redb::{Database, ReadableDatabase, ReadableTable};
 
 pub use curtain::CurtainLoad;
 pub use persisted::{Persisted, ProfilesDoc, Record, SpacesDoc};
-pub use profile_files::{profile_folder, remove_profile};
+pub use profile_files::{
+    MAX_PENDING_REMOVES, PENDING_REMOVE_FILE, note_pending_remove, pending_removes, profile_folder,
+    remove_profile, retry_pending_removes,
+};
 pub use socket::{
     MAX_SOCKET_PATH, SCRIPT_SOCKET_FILE, SOCKET_DIR_MODE, SocketDirProblem, SocketPlace,
     check_socket_dir, client_socket_path, script_socket_path, script_socket_place,

@@ -26,7 +26,7 @@
 //! may not delete a profile (it could not be undone: the folder goes).
 
 use emblem_domain::spaces::clean_name;
-use emblem_domain::{BrowserState, DownloadState, Event, Profile};
+use emblem_domain::{BrowserState, DownloadState, Event, Life, Profile};
 use emblem_primitives::{DisabledReason, DownloadId, ErrorCode, ProfileId, TabId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -111,7 +111,7 @@ fn private_tab_open(s: &BrowserState) -> bool {
         .any(|t| t.private)
 }
 
-fn refuse_private(s: &BrowserState) -> Result<(), CmdError> {
+pub(super) fn refuse_private(s: &BrowserState) -> Result<(), CmdError> {
     if private_tab_open(s) {
         Err(unavailable(CLOSE_PRIVATE_FIRST))
     } else {
@@ -123,9 +123,10 @@ fn refuse_private(s: &BrowserState) -> Result<(), CmdError> {
 /// cancelled (its row says so, in the file of the profile that is left: the web engine would go on
 /// reporting ids the next profile's state does not know), the view of every tab of the leaving
 /// profile, in the current space and in the parked ones, is destroyed with no picture of the page
-/// (the state that held those tabs goes with the switch, so nothing would ever draw the picture),
+/// (the state that held those tabs goes with the switch, so nothing would ever draw the picture;
+/// the nap of a sleeping tab goes the same way),
 /// and then `SwitchProfile` hands over to the app. How many downloads were stopped.
-fn leave(ctx: &mut Ctx<'_>, to: &ProfileId) -> usize {
+pub(super) fn leave(ctx: &mut Ctx<'_>, to: &ProfileId) -> usize {
     let state = ctx.state();
     let running: Vec<DownloadId> = state
         .downloads
@@ -141,12 +142,12 @@ fn leave(ctx: &mut Ctx<'_>, to: &ProfileId) -> usize {
             state: DownloadState::Cancelled,
         });
     }
+    // A tab that sleeps has no view but keeps a nap in the web engine (its picture, its back-forward
+    // list, its data store): it goes too, as when the tab is closed (`close_tab_events`), or it would
+    // stay there for the run with nothing left that could name it.
     let viewed: Vec<TabId> = state
-        .strip
-        .tabs
-        .iter()
-        .chain(state.parked.values().flat_map(|strip| strip.tabs.iter()))
-        .filter(|t| t.life.has_view())
+        .tabs_everywhere()
+        .filter(|t| t.life.has_view() || t.life == Life::Sleeping)
         .map(|t| t.id)
         .collect();
     for tab in viewed {

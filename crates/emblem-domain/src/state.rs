@@ -378,7 +378,8 @@ impl BrowserState {
         if from == space || self.spaces.get(space).is_none() {
             return;
         }
-        let source = if from == self.spaces.current() {
+        let on_screen = from == self.spaces.current();
+        let source = if on_screen {
             Some(&mut self.strip)
         } else {
             self.parked.get_mut(&from)
@@ -392,6 +393,11 @@ impl BrowserState {
         let Some(mut moved) = source.take(tab) else {
             return;
         };
+        // A parked strip that lost its remembered tab picked a neighbour, which stepped up to
+        // `Active`: only the strip on screen has one.
+        if !on_screen {
+            source.leave();
+        }
         if moved.life == Life::Active {
             moved.life = Life::Background;
         }
@@ -417,8 +423,15 @@ impl BrowserState {
             }
             Event::TabClosed(id) => {
                 // In whichever space the tab is: a parked tab closes into its own strip's list.
+                let current = self.strip.get(*id).is_some();
                 if let Some(strip) = self.strip_holding_mut(*id) {
                     strip.close(*id);
+                    // The strip picked a neighbour as it closed, and that one steps up to `Active`.
+                    // Only the strip on screen has an `Active` tab (the sleeper only puts a
+                    // `Background` one to sleep), so a parked strip steps it back down.
+                    if !current {
+                        strip.leave();
+                    }
                 }
                 self.readers.drop_tab(*id);
                 self.curtain_tabs.remove(id);
@@ -2954,6 +2967,88 @@ mod tests {
             Life::Background,
             "a tab in another space is not the one on screen"
         );
+    }
+
+    /// Space 2 parked with tab 3 remembered and tabs 4 (a view) and 5 (asleep) beside it.
+    fn parked_with_a_neighbour() -> BrowserState {
+        let mut st = three_spaces();
+        st.parked.insert(
+            sid(2),
+            strip(
+                vec![
+                    tab(3, Life::Background, 0),
+                    tab(4, Life::Background, 0),
+                    tab(5, Life::Sleeping, 0),
+                ],
+                Some(3),
+            ),
+        );
+        st
+    }
+
+    /// The life of tab `n` in whichever space it is.
+    fn life_anywhere(st: &BrowserState, n: u64) -> Life {
+        st.tabs_everywhere()
+            .find(|t| t.id == TabId(n))
+            .map(|t| t.life)
+            .unwrap()
+    }
+
+    fn actives(st: &BrowserState) -> Vec<u64> {
+        st.tabs_everywhere()
+            .filter(|t| t.life == Life::Active)
+            .map(|t| t.id.0)
+            .collect()
+    }
+
+    #[test]
+    fn closing_the_remembered_tab_of_a_parked_strip_does_not_put_its_neighbour_on_screen() {
+        let mut st = parked_with_a_neighbour();
+        assert_eq!(
+            actives(&st),
+            [2],
+            "the tab on screen is the only Active one"
+        );
+        st.apply(&Event::TabClosed(TabId(3)));
+        assert_eq!(ids(&st.parked[&sid(2)]), [4, 5]);
+        assert_eq!(
+            st.parked[&sid(2)].selected,
+            Some(TabId(4)),
+            "the neighbour is the remembered one now"
+        );
+        assert_eq!(
+            life_anywhere(&st, 4),
+            Life::Background,
+            "but it is not on screen"
+        );
+        assert_eq!(actives(&st), [2]);
+
+        // Closing a tab that is not the remembered one changes no life.
+        st.apply(&Event::TabClosed(TabId(5)));
+        assert_eq!(actives(&st), [2]);
+        // On the strip that is on screen the neighbour does come up.
+        st.apply(&Event::TabClosed(TabId(2)));
+        assert_eq!(st.strip.selected, Some(TabId(1)));
+        assert_eq!(life(&st, 1), Life::Active);
+        assert_eq!(actives(&st), [1]);
+    }
+
+    #[test]
+    fn moving_the_remembered_tab_out_of_a_parked_strip_does_not_put_its_neighbour_on_screen() {
+        let mut st = parked_with_a_neighbour();
+        st.apply(&Event::TabMovedToSpace {
+            tab: TabId(3),
+            space: sid(3),
+        });
+        assert_eq!(ids(&st.parked[&sid(2)]), [4, 5]);
+        assert_eq!(st.parked[&sid(2)].selected, Some(TabId(4)));
+        assert_eq!(life_anywhere(&st, 4), Life::Background);
+        assert_eq!(
+            life_anywhere(&st, 3),
+            Life::Background,
+            "and the tab that moved"
+        );
+        assert_eq!(actives(&st), [2]);
     }
 
     #[test]

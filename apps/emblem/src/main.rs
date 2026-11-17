@@ -57,7 +57,6 @@ mod world_args;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use emblem_domain::BrowserState;
 use emblem_engine::{Engine, Registry, WebEngine as _, WebEvent, cmds};
 use emblem_primitives::World;
 use emblem_sys_mac::{safari, trampoline};
@@ -66,7 +65,7 @@ use gpui::{App, AppContext as _};
 use serde_json::json;
 
 use crate::app::Browser;
-use crate::wiring::{AppHost, AppWeb, OpenError, Profile, SystemClock, log};
+use crate::wiring::{AppWeb, OpenError, Profile, SystemClock, log};
 
 fn main() -> ExitCode {
     // 1. Both sinks: the first call wins, and nothing else sets them.
@@ -190,29 +189,26 @@ fn start(
     injected: Option<world_args::UpdateInjection>,
     cx: &mut App,
 ) -> Result<(), String> {
-    let Profile {
-        dir,
-        pid_file,
-        store,
-        other,
-        settings,
-        profiles,
-        part,
-        fell_back,
-        read_only,
-    } = profile;
-
-    // Read before the settings and the part move into the state.
+    // Read before the profile is taken apart into the state and the host (`wiring::launch`).
     let startup_notice = ui::notice::with_profile_fallback(
-        ui::notice::startup_with_curtain(&read_only, part.bookmarks_outcome, &part.curtain),
-        fell_back
-            .as_ref()
-            .map(|(id, _)| profiles.get(id).map_or(id.as_str(), |p| p.name.as_str())),
+        ui::notice::startup_with_curtain(
+            &profile.read_only,
+            profile.part.bookmarks_outcome,
+            &profile.part.curtain,
+        ),
+        profile.fell_back.as_ref().map(|(id, _)| {
+            profile
+                .profiles
+                .get(id)
+                .map_or(id.as_str(), |p| p.name.as_str())
+        }),
     );
-    let announced = ui::notice::announced(&read_only);
-    let script_on = script::allowed(world, settings.script_socket);
-    let profile_dir = dir.clone();
-    let current_profile = profiles.current_profile().clone();
+    let announced = ui::notice::announced(&profile.read_only);
+    let script_on = script::allowed(world, profile.settings.script_socket);
+    let profile_dir = profile.dir.clone();
+    // The first download id the web engine hands out: after the ones the open profile has.
+    let first_download_id =
+        emblem_domain::Downloads::restored(profile.part.downloads.clone()).next_id();
 
     // Updates (F15): on only with a feed and a key (the blueprint's, in the real world and an
     // installed bundle; a debug build's test world has its own). Otherwise nothing runs (R6).
@@ -276,46 +272,46 @@ fn start(
         // Err only once the browser (the receiver) is gone, at shutdown.
         let _gone = events_in.unbounded_send(e);
     }));
-    // The first download id the web engine hands out: after the ones the open profile has.
-    let first_download_id = emblem_domain::Downloads::restored(part.downloads.clone()).next_id();
     let home = wiring::home().map_err(|_| "HOME is not set".to_owned())?;
     let download_setup = emblem_web_wk::DownloadSetup {
-        dir: wiring::downloads_dir(&home, world, &dir),
+        dir: wiring::downloads_dir(&home, world, &profile_dir),
         first_id: first_download_id,
     };
-    let wk = WkEngine::new(world, dir, safari_version, sink, download_setup)
-        .map_err(|e| e.to_string())?;
+    let wk = WkEngine::new(
+        world,
+        profile_dir.clone(),
+        safari_version,
+        sink,
+        download_setup,
+    )
+    .map_err(|e| e.to_string())?;
     let caps = wk.capabilities();
 
     // 6, 7. The browser's own facts, then the open profile's data put in the way a switch puts it
-    // (`BrowserState::enter_profile`), so launch and switch cannot drift apart.
-    let (parts, session) = part.into_parts(&current_profile);
-    let state = BrowserState {
-        world_is_test: world.is_test(),
-        kill_for_test: caps.kill_for_test,
-        sheets_missing: !caps.host_style_sheets,
-        pip_missing: !caps.pip,
-        shield_test_extra: test_shield_extra(world),
-        update: emblem_domain::update::UpdateRuntime {
-            running: setup.running,
-            config: setup.config,
-            apply_here: setup.apply_here,
-            ..emblem_domain::update::UpdateRuntime::default()
+    // (`wiring::launch`, which the tests call too), so launch and switch cannot drift apart.
+    let wiring::Launch {
+        state,
+        session,
+        mut host,
+    } = wiring::launch(
+        profile,
+        wiring::LaunchFacts {
+            world_is_test: world.is_test(),
+            kill_for_test: caps.kill_for_test,
+            sheets_missing: !caps.host_style_sheets,
+            pip_missing: !caps.pip,
+            shield_test_extra: test_shield_extra(world),
+            update: emblem_domain::update::UpdateRuntime {
+                running: setup.running,
+                config: setup.config,
+                apply_here: setup.apply_here,
+                ..emblem_domain::update::UpdateRuntime::default()
+            },
         },
-        profiles,
-        // The settings, and with them where the sidebar starts: folded exactly when the
-        // `sidebar_hides` flag is on (the fold itself is never saved).
-        ..BrowserState::with_settings(settings)
-    }
-    .enter_profile(parts);
+    );
     let registry = Registry::build(cmds::all()).map_err(|e| e.to_string())?;
     let engine = Engine::new(registry, state, Arc::new(SystemClock))
         .with_stopwatch(Arc::new(wiring::InstantStopwatch));
-    let mut host = AppHost::new(wiring::spawn_writer(store), pid_file, read_only)
-        .with_world_dir(profile_dir.clone());
-    if let Some((id, profile_store)) = other {
-        host = host.with_open_profile(id, wiring::spawn_writer(profile_store));
-    }
     // The launch notice says these kinds are not saved: a dropped record of one is no news.
     host.announce(&announced);
     let browser = cx.new(|cx| Browser::new(engine, AppWeb::new(wk), host, net, events_out, cx));

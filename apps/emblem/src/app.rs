@@ -574,7 +574,8 @@ impl Browser {
             .engine
             .execute(id, params, call, &mut self.web, &mut self.host);
         self.settle(id, cx);
-        out
+        // A profile that was deleted but whose files could not be removed says so in its answer.
+        wiring::with_delete_answer(id, out, self.host.take_files_left())
     }
 
     /// `run` from the window (`Call::ui()`): the answer when it is ready, `None` after logging
