@@ -158,6 +158,9 @@ pub trait WebEngine {
     fn pip_active(&self, _tab: TabId) -> Option<bool> {
         None
     }
+
+    /// The next download id to hand out; called after a profile's state is installed. Default: ignored.
+    fn seed_download_ids(&mut self, _next: u64) {}
 }
 
 /// The time a command may spend on work that the page, not the person, decides the size of: reading

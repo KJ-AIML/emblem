@@ -57,6 +57,8 @@ const TESTS: &[&str] = &[
     "an_erase_is_cancelled_when_its_key_is_wanted_again",
     "an_erase_left_in_the_file_is_retried_at_the_next_launch",
     "a_launch_with_a_file_of_unknown_keys_comes_through",
+    "erase_cancels_the_downloads_of_the_store",
+    "download_ids_are_seeded_and_never_lowered",
     "rules_compile_once_then_cache_hit",
     "default_shield_rules_compile",
     "crash_then_reload_same_view",
@@ -4716,8 +4718,136 @@ fn a_launch_with_a_file_of_unknown_keys_comes_through(
     }
 }
 
+/// P5 W2: a deleted space's running downloads are cancelled (a download holds its store).
+fn erase_cancels_the_downloads_of_the_store(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let name = s2_world_name();
+    let Some(mut h) = H::in_world(mtm, port, &name, r) else {
+        return;
+    };
+    let Ok(world) = World::parse(&name) else {
+        return;
+    };
+    let a = s2_key("personal", Some(2));
+    h.open_on(T1, "/page", false, a.clone());
+    h.open_on(T2, "/page", false, StoreKey::World);
+    // A slow download from the view on space A, another from the world's view.
+    let mut started = Vec::new();
+    for tab in [T1, T2] {
+        let url = h.url("/slow-file");
+        let asked = h.apply(Effect::StartDownload { tab, url });
+        let event = h.wait(
+            5000,
+            |e| matches!(e, WebEvent::DownloadStarted { tab: t, .. } if *t == tab),
+        );
+        started.push((asked.is_ok(), event));
+    }
+    let ids: Vec<Option<DownloadId>> = started
+        .iter()
+        .map(|(_, e)| e.as_ref().and_then(started_id))
+        .collect();
+    let paths: Vec<Option<String>> = started
+        .iter()
+        .map(|(_, e)| match e {
+            Some(WebEvent::DownloadStarted { path, .. }) => Some(path.clone()),
+            _ => None,
+        })
+        .collect();
+    let (Some(id_a), Some(id_b)) = (
+        ids.first().copied().flatten(),
+        ids.get(1).copied().flatten(),
+    ) else {
+        r.check("both downloads start", false, format!("{started:?}"));
+        return;
+    };
+    h.spin(600);
+    let path_a = paths.first().cloned().flatten().unwrap_or_default();
+    let partial_a = std::path::Path::new(&path_a).exists();
+    r.check(
+        "two downloads run, one on each store, A's has a partial file",
+        h.engine.downloads_held() == 2 && partial_a,
+        format!(
+            "held {}, {path_a:?} exists {partial_a}",
+            h.engine.downloads_held()
+        ),
+    );
+    // The tab of the space goes, then the space is deleted: its download must not outlive it.
+    let _ = h.apply(Effect::DestroyView {
+        tab: T1,
+        snapshot: false,
+    });
+    let erased = h.apply(Effect::EraseStore { key: a.clone() });
+    // Well inside the 4 s the world's download takes, so it is still held (one left).
+    h.until(1500, |h| h.engine.downloads_held() <= 1);
+    let failed_a = h.wait(
+        500,
+        |e| matches!(e, WebEvent::DownloadFailed { id, resumable: false } if *id == id_a),
+    );
+    r.check(
+        "EraseStore cancels the space's download: a failure that cannot resume, no partial file",
+        erased == Ok(None)
+            && failed_a.is_some()
+            && !std::path::Path::new(&path_a).exists()
+            && h.engine.downloads_held() == 1,
+        format!(
+            "{erased:?} {failed_a:?} held {} exists {}",
+            h.engine.downloads_held(),
+            std::path::Path::new(&path_a).exists()
+        ),
+    );
+    // The world's download is not a space's: it goes on and finishes, and A's never does.
+    let done_b = h.wait(15_000, |e| *e == WebEvent::DownloadFinished { id: id_b });
+    let done_a = h.count(|e| *e == WebEvent::DownloadFinished { id: id_a });
+    r.check(
+        "the other store's download finishes; the erased one's never does",
+        done_b.is_some() && done_a == 0 && h.engine.downloads_held() == 0,
+        format!("{done_b:?} {done_a} held {}", h.engine.downloads_held()),
+    );
+    drop(h);
+    scrub_world(&world, &[a]);
+}
+
+/// P5 W2: `seed_download_ids` raises the next download id and never lowers it.
+fn download_ids_are_seeded_and_never_lowered(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    h.open(T1, "/page", false);
+    let mut ids: Vec<Option<DownloadId>> = Vec::new();
+    // `H::new` numbers from 1.
+    for seed in [None, Some(500), Some(3), Some(0), Some(600), None] {
+        if let Some(next) = seed {
+            h.engine.seed_download_ids(next);
+        }
+        let url = h.url("/attach");
+        let asked = h.apply(Effect::StartDownload { tab: T1, url });
+        let started = h.wait(5000, |e| started_id(e).is_some());
+        let id = started.as_ref().and_then(started_id);
+        let done = h.wait(5000, |e| {
+            id.is_some_and(|id| *e == WebEvent::DownloadFinished { id })
+        });
+        r.check(
+            &format!("seed {seed:?}: a download starts and finishes"),
+            asked.is_ok() && done.is_some(),
+            format!("{asked:?} {started:?}"),
+        );
+        ids.push(id);
+    }
+    let want = [1, 500, 501, 502, 600, 601].map(|n| Some(DownloadId(n)));
+    r.check(
+        "ids number from the seed, a lower seed changes nothing",
+        ids == want,
+        format!("{ids:?}"),
+    );
+}
+
 fn run(name: &str, mtm: MainThreadMarker, port: u16, r: &mut Report) {
     match name {
+        "erase_cancels_the_downloads_of_the_store" => {
+            erase_cancels_the_downloads_of_the_store(mtm, port, r)
+        }
+        "download_ids_are_seeded_and_never_lowered" => {
+            download_ids_are_seeded_and_never_lowered(mtm, port, r)
+        }
         "a_launch_with_a_file_of_unknown_keys_comes_through" => {
             a_launch_with_a_file_of_unknown_keys_comes_through(mtm, port, r)
         }

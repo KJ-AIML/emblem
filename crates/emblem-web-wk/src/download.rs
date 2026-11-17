@@ -178,6 +178,26 @@ enum Phase {
     Failed,
 }
 
+/// The ids among `owners` (each download's id and the data store of the view it came from, if it
+/// had one) whose store `is_it`: the downloads that belong to one store (P5: a deleted space's
+/// store is erased, and a download holds its store, so those go with it). Pure, so the decision is
+/// unit tested with plain values; `Downloads::cancel_for_store` says "is it" by object identity.
+fn belonging<S>(
+    owners: impl IntoIterator<Item = (DownloadId, Option<S>)>,
+    is_it: impl Fn(&S) -> bool,
+) -> Vec<DownloadId> {
+    owners
+        .into_iter()
+        .filter(|(_, store)| store.as_ref().is_some_and(&is_it))
+        .map(|(id, _)| id)
+        .collect()
+}
+
+/// The next id after a seed: the seed raises it and never lowers it (`Downloads::seed`).
+fn seeded(current: u64, seed: u64) -> u64 {
+    current.max(seed)
+}
+
 /// One download.
 struct Item {
     source: Source,
@@ -355,6 +375,47 @@ impl Downloads {
             );
         }
         self.update_timer();
+    }
+
+    /// The next id to hand out is at least `next` (`WebEngine::seed_download_ids`): a profile's
+    /// state was installed and it has downloads with ids this run did not make. Never lowered.
+    pub(crate) fn seed(&self, next: u64) {
+        self.next.set(seeded(self.next.get(), next));
+    }
+
+    /// Cancels every download that came from a view of `store` (an `EraseStore`: the space is
+    /// gone, and a download holds its store and would finish into a deleted space). Each is told to
+    /// the engine as a failure that cannot resume (its row is in the list), its partial file goes
+    /// like a cancel's, and its item (with the store it held) is dropped. Answers how many.
+    pub(crate) fn cancel_for_store(&self, store: &WKWebsiteDataStore) -> usize {
+        let ids = self
+            .items
+            .try_borrow()
+            .map(|items| {
+                belonging(
+                    items.iter().map(|(id, item)| (*id, item.store.as_deref())),
+                    |held| std::ptr::eq(*held, store),
+                )
+            })
+            .unwrap_or_default();
+        for id in &ids {
+            // Before the cancel drops the item: a pending view's item holds its events.
+            self.emit(
+                *id,
+                WebEvent::DownloadFailed {
+                    id: *id,
+                    resumable: false,
+                },
+            );
+            self.cancel(*id);
+        }
+        if !ids.is_empty() {
+            wk::report(&format!(
+                "{} download(s) cancelled: their data store was erased",
+                ids.len()
+            ));
+        }
+        ids.len()
     }
 
     /// The pending view `surface` became `tab`'s: its downloads' held events go out under it.
@@ -1086,6 +1147,41 @@ pub(crate) fn is_attachment(disposition: Option<&str>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// P5: which downloads belong to a store. Stores are plain numbers here; the real test is
+    /// object identity, checked live (`erase_cancels_the_downloads_of_the_store`).
+    #[test]
+    fn the_downloads_of_one_store_are_the_ones_whose_view_used_it() {
+        let ids = |owners: Vec<(u64, Option<u8>)>, store: u8| {
+            belonging(
+                owners.into_iter().map(|(id, s)| (DownloadId(id), s)),
+                |held| *held == store,
+            )
+        };
+        let owners = vec![
+            (1, Some(7)),
+            (2, Some(8)),
+            (3, None),
+            (4, Some(7)),
+            (5, Some(9)),
+        ];
+        assert_eq!(ids(owners.clone(), 7), [DownloadId(1), DownloadId(4)]);
+        assert_eq!(ids(owners.clone(), 8), [DownloadId(2)]);
+        assert_eq!(ids(owners.clone(), 6), [], "a store nobody used");
+        assert_eq!(ids(vec![], 7), []);
+        assert_eq!(ids(vec![(3, None)], 7), [], "no store known: never matched");
+    }
+
+    /// P5: a seed raises the next id and never lowers it.
+    #[test]
+    fn a_seed_raises_the_next_id_and_never_lowers_it() {
+        assert_eq!(seeded(1, 500), 500);
+        assert_eq!(seeded(500, 3), 500);
+        assert_eq!(seeded(500, 500), 500);
+        assert_eq!(seeded(7, 0), 7);
+        assert_eq!(seeded(u64::MAX, 1), u64::MAX);
+        assert_eq!(seeded(1, u64::MAX), u64::MAX);
+    }
 
     /// F-2, and WA-11: a view has at most 16 downloads that are live (running, or waiting on a
     /// question: both are `Phase::Running`); the 17th is the one cancelled. A paused or failed one
