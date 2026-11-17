@@ -53,6 +53,8 @@
 //!   the page floats its video; `pip.toggleForTest`, test worlds; the engine's own `pip.finish`, run
 //!   on the page's answer, and `pip.leave`, run after a tab switch when the `float_on_leave` flag is
 //!   on): the tabs that float a video are kept awake by the sleeper (`Tab::pip`, R1);
+//! - `spaces` and `profiles` (P5, behind the `spaces` flag; empty until S1 and S3): the space
+//!   commands (`space.*`, `tab.moveToSpace`) and the profile commands (`profile.*`);
 //! - `update`: the signed updater (F15): `update.start` and `update.check` (the engine's own: the
 //!   first check 60 s after launch, then one a day, each a one-shot timer), `update.checkNow` and
 //!   `update.install` (UI only, `Pending` with a timeout), `update.finish` (the engine's own, run on
@@ -77,10 +79,12 @@ mod internal;
 mod page;
 mod pip;
 mod popup;
+mod profiles;
 mod reader;
 mod session;
 mod settings;
 mod shield;
+mod spaces;
 mod tab;
 mod tab_menu;
 mod tabs;
@@ -103,7 +107,7 @@ use emblem_domain::tabs::lifecycle;
 use std::borrow::Cow;
 
 use emblem_domain::{BrowserState, Event, Life, Strip, Tab};
-use emblem_primitives::{DisabledReason, ErrorCode, TabId};
+use emblem_primitives::{DisabledReason, ErrorCode, StoreKey, TabId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -134,6 +138,8 @@ pub fn all() -> Vec<Vec<CommandSpec>> {
         bookmark::all(),
         settings::all(),
         zoom::all(),
+        spaces::all(),
+        profiles::all(),
     ]
 }
 
@@ -251,6 +257,7 @@ pub(crate) fn wake_effect(state: &BrowserState, tab: &Tab) -> Option<Effect> {
             url: tab.url.clone(),
             private: tab.private,
             share_store_with: None,
+            store: StoreKey::World,
         }),
         Life::Sleeping => Some(Effect::RestoreView { tab: tab.id }),
         Life::Active | Life::Background | Life::Internal => None,
@@ -305,6 +312,13 @@ mod tests {
     use crate::Registry;
 
     #[test]
+    fn every_module_of_commands_has_its_group() {
+        // One group per module declared above (P5 added `spaces` and `profiles`, both empty until
+        // S1 and S3 fill them): a module whose `all()` is left out of `all()` has no command.
+        assert_eq!(all().len(), 23);
+    }
+
+    #[test]
     fn the_groups_build_a_registry() {
         // Whatever the groups hold, they must be a valid registry: no duplicate id, no bad id.
         assert!(Registry::build(all()).is_ok());
@@ -338,6 +352,7 @@ mod tests {
             url: Some(url),
             private: true,
             share_store_with: None,
+            store: StoreKey::World,
         });
         for (life, want) in [
             (Life::Record, create.clone()),

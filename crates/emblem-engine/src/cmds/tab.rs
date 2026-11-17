@@ -30,7 +30,7 @@ use emblem_domain::{
     Event, IconKey, IconLink, InternalPage, Life, Persistence, Png, Tab, TabOrigin, icons,
     strip_click_ids,
 };
-use emblem_primitives::{DisabledReason, ErrorCode, SiteUrl, TabId};
+use emblem_primitives::{DisabledReason, ErrorCode, SiteUrl, StoreKey, TabId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -178,6 +178,7 @@ pub(super) fn open_tab_sharing(
         url,
         private,
         share_store_with,
+        store: StoreKey::World,
     });
     Ok(Opened { id })
 }
@@ -801,6 +802,7 @@ pub(super) fn navigate_tab(ctx: &mut Ctx<'_>, tab: &Tab, url: SiteUrl) -> Result
                 url: Some(url),
                 private: tab.private,
                 share_store_with: None,
+                store: StoreKey::World,
             });
         }
     } else if tab.life.has_view() {
@@ -815,6 +817,7 @@ pub(super) fn navigate_tab(ctx: &mut Ctx<'_>, tab: &Tab, url: SiteUrl) -> Result
             url: Some(url),
             private: tab.private,
             share_store_with: None,
+            store: StoreKey::World,
         });
     } else if tab.life == Life::Sleeping {
         ctx.emit(Event::TabLife {
@@ -863,6 +866,7 @@ fn leave_reader(ctx: &mut Ctx<'_>, tab: &Tab, url: SiteUrl) -> TabId {
             url: Some(url),
             private: tab.private,
             share_store_with: None,
+            store: StoreKey::World,
         });
     }
     tab.id

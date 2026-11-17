@@ -34,7 +34,7 @@
 
 use emblem_domain::popups::{self, BlockedPopup};
 use emblem_domain::{Event, ExternalUrl, Life, Persistence, Tab, TabOrigin};
-use emblem_primitives::{ErrorCode, PopupId, SiteUrl, SurfaceId, TabId};
+use emblem_primitives::{ErrorCode, PopupId, SiteUrl, StoreKey, SurfaceId, TabId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -132,6 +132,7 @@ fn open_from(
             url,
             private: opener.private,
             share_store_with: Some(opener.id),
+            store: StoreKey::World,
         },
     });
     id

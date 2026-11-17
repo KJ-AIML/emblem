@@ -329,6 +329,8 @@ impl WebEngine for FakeWeb {
             | Effect::UpdateFetchFeed { .. }
             | Effect::UpdateStage { .. }
             | Effect::FetchIcon { .. } => None,
+            Effect::EraseStore { .. } => None, // S2 implements
+            Effect::SwitchProfile { .. } | Effect::DeleteProfile { .. } => None, // S3 implements
         })
     }
 }
@@ -336,7 +338,7 @@ impl WebEngine for FakeWeb {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use emblem_primitives::ReplyId;
+    use emblem_primitives::{ReplyId, StoreKey};
 
     fn create(tab: u64) -> Effect {
         Effect::CreateView {
@@ -344,7 +346,31 @@ mod tests {
             url: None,
             private: false,
             share_store_with: None,
+            store: StoreKey::World,
         }
+    }
+
+    #[test]
+    fn the_store_and_profile_effects_are_accepted_and_change_no_view() {
+        // S2 (erasing a store) and S3 (the profile swap) give the fake something to record; until
+        // then it answers `None` and leaves the views as they are.
+        let mut w = FakeWeb::new();
+        w.apply(&create(1)).unwrap();
+        let profile = emblem_primitives::ProfileId::personal();
+        for effect in [
+            Effect::EraseStore {
+                key: StoreKey::Profile(profile.clone()),
+            },
+            Effect::SwitchProfile {
+                profile: profile.clone(),
+            },
+            Effect::DeleteProfile { profile },
+        ] {
+            assert_eq!(w.apply(&effect), Ok(None), "{effect:?}");
+        }
+        assert_eq!(w.live(), [TabId(1)]);
+        assert_eq!(w.created, [TabId(1)]);
+        assert!(w.destroyed.is_empty());
     }
 
     #[test]

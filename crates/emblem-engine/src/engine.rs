@@ -63,7 +63,7 @@ use emblem_domain::curtain::MAX_SELECTOR_CHARS;
 use emblem_domain::tabs::lifecycle;
 use emblem_domain::update::{UpdateFailure, UpdateStep};
 use emblem_domain::{BrowserState, Event, Life, Pressure};
-use emblem_primitives::{Clock, ErrorCode, Millis, ReplyId, SiteUrl, TabId};
+use emblem_primitives::{Clock, ErrorCode, Millis, ReplyId, SiteUrl, StoreKey, TabId};
 use emblem_store::Persisted;
 use serde_json::Value;
 
@@ -792,6 +792,7 @@ impl Engine {
             url: then_navigate.cloned().or_else(|| t.url.clone()),
             private: t.private,
             share_store_with: None,
+            store: StoreKey::World,
         };
         self.run_effect(&fresh, web, host);
         then_navigate.is_some()
@@ -833,6 +834,7 @@ impl Engine {
             url: t.url.clone(),
             private: t.private,
             share_store_with: t.opener,
+            store: StoreKey::World,
         };
         self.run_effect(&fresh, web, host);
     }

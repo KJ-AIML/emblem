@@ -12,7 +12,7 @@
 //!
 //! | `Effect`               | WebKit                                                          |
 //! |------------------------|-----------------------------------------------------------------|
-//! | `CreateView`           | a new `WKWebView` (its own configuration, `config`); `loadRequest` with a URL. A view already there for the tab is destroyed first. Answers `Some(SurfaceId)` |
+//! | `CreateView`           | a new `WKWebView` (its own configuration, `config`); `loadRequest` with a URL. A view already there for the tab is destroyed first. Answers `Some(SurfaceId)`. Its `store` key is ignored until S2: every view uses today's store |
 //! | `CreateReaderView`     | the reading view of a reader tab (`reader_view`): a `WKWebView` with JavaScript off, a data store of its own that keeps nothing, the content rules applied, `loadHTMLString(html, baseURL: source)`, then every other navigation, download and window refused. It reports no address, title or icon of its page. Answers `Some(SurfaceId)` |
 //! | `DestroyView`          | the view goes, and everything kept for the tab; with `snapshot`, `interactionState` and `takeSnapshot` are kept (memory only) first. Never fails |
 //! | `RestoreView`          | a new view, `setInteractionState` (or the URL) from what was kept, the snapshot shown until it has loaded. A restored history with no current page (a blank tab, a failed first load) or no kept URL loads nothing: `LoadFinished` at once, cover removed. `Err` when nothing was kept |
@@ -34,6 +34,8 @@
 //! | `PictureInPicture`     | the request script of `pip` run once in the isolated world (`callAsyncJavaScript`, `onlyStart` as an argument): float the largest playing video of the main frame, or put the floating one back; the answer is one of five words, `WebEvent::PipResult`; a one-shot listener reports the video leaving picture in picture as `WebEvent::PipChanged`. Every normal view's preferences allow picture in picture (SPI `_setAllowsPictureInPictureMediaPlayback:` on `WKPreferences`, `spi`) |
 //! | (`pip_active`, not an effect) | `WebEngine::pip_active(tab)`: does the view's page float a video now? `-[WKWebView _allMediaPresentationsClosed]`, `_isInFullscreen`, `_isPictureInPictureActive` (`spi`), asked only when the engine's sleeper is about to run |
 //! | `FocusField`, `Timer`, `FetchIcon`, `OpenExternal`, `RevealInFinder`, `CopyText`, `UpdateFetchFeed`, `UpdateStage` | nothing: the app's, not the page's (`Ok(None)`) |
+//! | `EraseStore`            | nothing yet (`Ok(None)`): S2 removes the WebKit data store of the key once no view uses it |
+//! | `SwitchProfile`, `DeleteProfile` | nothing: the app's (it owns the profile files), not the page's (`Ok(None)`) |
 //!
 //! No page dialog, sign-in or certificate question is shown here, and none blocks: each becomes
 //! `WebEvent::Dialog` and waits for `AnswerDialog` (`dialog`).
@@ -739,6 +741,7 @@ impl WebEngine for WkEngine {
                 url,
                 private,
                 share_store_with,
+                store: _, // S2 routes the data store
             } => self
                 .create(*tab, url.as_ref(), *private, *share_store_with)
                 .map(Some),
@@ -929,6 +932,9 @@ impl WebEngine for WkEngine {
             | Effect::OpenExternal { .. }
             | Effect::RevealInFinder { .. }
             | Effect::CopyText { .. } => Ok(None),
+            Effect::EraseStore { .. } => Ok(None), // S2 implements
+            // The app swaps the profile; the web engine has nothing to do (S3 implements).
+            Effect::SwitchProfile { .. } | Effect::DeleteProfile { .. } => Ok(None),
         }
     }
 }

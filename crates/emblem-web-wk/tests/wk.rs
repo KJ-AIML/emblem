@@ -25,7 +25,9 @@ use block2::RcBlock;
 use emblem_domain::shield::{self, RuleSet};
 use emblem_domain::{DialogAnswer, DialogKind, FindQuery, FindStatus, FindStep, Secret};
 use emblem_engine::{Effect, PipAnswer, WebEngine, WebEvent};
-use emblem_primitives::{DialogId, DownloadId, ReplyId, SiteUrl, SurfaceId, TabId, World};
+use emblem_primitives::{
+    DialogId, DownloadId, ReplyId, SiteUrl, StoreKey, SurfaceId, TabId, World,
+};
 use emblem_web_wk::{DownloadSetup, WkEngine, config, wk};
 use objc2::rc::Retained;
 use objc2::{MainThreadMarker, MainThreadOnly};
@@ -880,6 +882,7 @@ impl H {
                 url: Some(url),
                 private,
                 share_store_with: None,
+                store: StoreKey::World,
             })
             .ok()??;
         self.show(surface);
@@ -2015,6 +2018,7 @@ fn restore_blank_tab_ends_load_and_uncovers(mtm: MainThreadMarker, port: u16, r:
         url: None,
         private: false,
         share_store_with: None,
+        store: StoreKey::World,
     });
     if let Ok(Some(s)) = surface {
         h.show(s);
@@ -2033,6 +2037,7 @@ fn restore_after_failed_first_load_ends(mtm: MainThreadMarker, port: u16, r: &mu
         url,
         private: false,
         share_store_with: None,
+        store: StoreKey::World,
     });
     if let Ok(Some(s)) = surface {
         h.show(s);
@@ -2625,6 +2630,7 @@ fn opaque_frame_prompt_is_not_shown(mtm: MainThreadMarker, port: u16, r: &mut Re
         url: Some(url),
         private: false,
         share_store_with: None,
+        store: StoreKey::World,
     });
     if let Ok(Some(surface)) = made {
         h.show(surface);
@@ -2650,6 +2656,7 @@ fn opaque_frame_prompt_is_not_shown(mtm: MainThreadMarker, port: u16, r: &mut Re
         url: Some(url),
         private: false,
         share_store_with: None,
+        store: StoreKey::World,
     });
     if let Ok(Some(surface)) = made {
         h.show(surface);
@@ -2689,6 +2696,7 @@ fn basic_auth_round_trip(mtm: MainThreadMarker, port: u16, r: &mut Report) {
             url: Some(url),
             private,
             share_store_with: None,
+            store: StoreKey::World,
         });
         if let Ok(Some(surface)) = made {
             h.show(surface);
@@ -3047,6 +3055,7 @@ fn private_popup_shares_opener_store(mtm: MainThreadMarker, port: u16, r: &mut R
         url: Some(url.clone()),
         private: true,
         share_store_with: Some(T1),
+        store: StoreKey::World,
     });
     h.wait(5000, |e| *e == WebEvent::LoadFinished { tab: T2 });
     let other = h.apply(Effect::CreateView {
@@ -3054,6 +3063,7 @@ fn private_popup_shares_opener_store(mtm: MainThreadMarker, port: u16, r: &mut R
         url: Some(url),
         private: true,
         share_store_with: None,
+        store: StoreKey::World,
     });
     h.wait(5000, |e| *e == WebEvent::LoadFinished { tab: T3 });
     let in_child = h.eval(T2, "document.cookie");
@@ -6184,6 +6194,7 @@ fn open_probed(h: &mut H, mtm: MainThreadMarker, tab: TabId, host: &str, path: &
         url: None,
         private: false,
         share_store_with: None,
+        store: StoreKey::World,
     }) else {
         return false;
     };

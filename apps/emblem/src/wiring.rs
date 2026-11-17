@@ -401,6 +401,9 @@ impl<P: WebEngine> WebEngine for AppWeb<P> {
                 });
                 Ok(None)
             }
+            // The app owns the stores and the profile folders; the page side has nothing to do
+            // (S3 implements them here).
+            Effect::SwitchProfile { .. } | Effect::DeleteProfile { .. } => Ok(None),
             other => self.page.apply(other),
         }
     }
@@ -737,6 +740,26 @@ mod tests {
         assert_eq!(web.apply(&reveal), Ok(None));
         assert!(web.page.0.is_empty());
         assert_eq!(web.take_owed().reveals, [PathBuf::from("/d/x.bin")]);
+    }
+
+    #[test]
+    fn app_web_keeps_the_profile_effects_and_gives_the_page_the_store_one() {
+        // The app owns the stores and the profile folders: a switch or a delete never reaches the
+        // page side (S3 implements them here). Erasing a WebKit store is the page side's (S2).
+        let mut web = AppWeb::new(Page(Vec::new()));
+        let profile = emblem_primitives::ProfileId::personal();
+        let switch = Effect::SwitchProfile {
+            profile: profile.clone(),
+        };
+        let delete = Effect::DeleteProfile { profile };
+        assert_eq!(web.apply(&switch), Ok(None));
+        assert_eq!(web.apply(&delete), Ok(None));
+        assert!(web.page.0.is_empty(), "{:?}", web.page.0);
+        let erase = Effect::EraseStore {
+            key: emblem_primitives::StoreKey::World,
+        };
+        assert_eq!(web.apply(&erase), Ok(Some(SurfaceId(7))));
+        assert_eq!(web.page.0, vec![erase]);
     }
 
     #[test]

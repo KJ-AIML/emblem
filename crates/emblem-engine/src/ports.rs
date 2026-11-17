@@ -338,6 +338,7 @@ pub enum WebEvent {
 mod tests {
     use super::*;
     use emblem_domain::{BrowserState, Event};
+    use emblem_primitives::StoreKey;
     use serde_json::json;
 
     fn url() -> SiteUrl {
@@ -807,6 +808,7 @@ mod tests {
             url: None,
             private: false,
             share_store_with: None,
+            store: StoreKey::World,
         };
         assert_eq!(w.apply(&create), Ok(Some(SurfaceId(4))));
         assert_eq!(w.apply(&Effect::FocusField), Ok(None));

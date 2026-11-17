@@ -4,7 +4,9 @@
 
 use emblem_domain::update::Offer;
 use emblem_domain::{DialogAnswer, ExternalUrl, FindQuery, FindStep, IconKey};
-use emblem_primitives::{DialogId, DownloadId, ReplyId, SiteUrl, SurfaceId, TabId};
+use emblem_primitives::{
+    DialogId, DownloadId, ProfileId, ReplyId, SiteUrl, StoreKey, SurfaceId, TabId,
+};
 
 /// Text for the clipboard (`Effect::CopyText`). Its `Debug` shows only how long it is: it is an
 /// address the person copied, a private tab's included (R4), and an effect may be printed when a
@@ -54,11 +56,17 @@ pub enum Effect {
     /// link opened from it shares that store"), so a sign-in carries over; a tab that is not
     /// private uses the world's store whatever this says. When the opener has no store any more
     /// (it closed), a private tab gets a fresh one of its own, never the world's (R4).
+    ///
+    /// `store`: the data store a tab that is not private uses (P5, spaces and profiles): the
+    /// current profile's and space's cookies and sign-ins. `StoreKey::World` is today's store, and
+    /// every view is made with it until the spaces work (S1) hands out others. A private tab ignores
+    /// it (its own store, R4), and so does one that shares its opener's.
     CreateView {
         tab: TabId,
         url: Option<SiteUrl>,
         private: bool,
         share_store_with: Option<TabId>,
+        store: StoreKey,
     },
     /// Make the reading view of the reader tab `tab` (reading mode): a web view that shows `html`
     /// (the page `domain::reader::render` wrote) as the page at `source` (its base URL), locked
@@ -112,6 +120,24 @@ pub enum Effect {
     /// now, in the pop-up ledger, as if the person had clicked.
     GestureForTest {
         tab: TabId,
+    },
+    /// Erase the WebKit data store `key`: its cookies, sign-ins and site data (a deleted space that
+    /// was signed out of everything, a deleted profile's stores). The web engine does it once no
+    /// view uses the store (WebKit refuses while one does) and tries again later when it cannot
+    /// (S2 implements it). A key with no store does nothing; `StoreKey::World` is never erased.
+    EraseStore {
+        key: StoreKey,
+    },
+    /// Make `profile` the current profile (`profile.switch`, `profile.new`): the app, which owns the
+    /// stores, flushes the writer, opens that profile's file and hands the engine a state built from
+    /// it (S3 implements it). The web engine has nothing to do.
+    SwitchProfile {
+        profile: ProfileId,
+    },
+    /// Delete `profile`: the app removes its folder (`Profiles/<id>`) and the engine's `EraseStore`
+    /// takes its WebKit stores (S3 implements it). The web engine has nothing to do.
+    DeleteProfile {
+        profile: ProfileId,
     },
     /// Drop the web view of `tab`; with `snapshot`, keep a picture of the page for the tab row.
     DestroyView {

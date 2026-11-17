@@ -20,7 +20,7 @@ use emblem_engine::{
     Call, Effect, Engine, EngineError, Expect, INTERNAL_PAGE_REFUSED, Kind, Outcome,
     READER_VIEW_REFUSED, Registry, Surface, WebError, WebEvent, cmds,
 };
-use emblem_primitives::{DialogId, ErrorCode, Millis, ReplyId, SiteUrl, TabId};
+use emblem_primitives::{DialogId, ErrorCode, Millis, ReplyId, SiteUrl, StoreKey, TabId};
 use emblem_store::Record;
 use emblem_testkit::{FakeClock, FakeHost, FakeWeb, png_1x1};
 use serde_json::{Value, json};
@@ -663,7 +663,8 @@ fn reselect_crashed_creates_clean_view() -> Res<()> {
             tab: b,
             url: Some(url("https://b.example/")?),
             private: false,
-            share_store_with: None
+            share_store_with: None,
+            store: StoreKey::World
         })
     );
     assert_eq!(w.life(b)?, Life::Active);
@@ -746,7 +747,8 @@ fn new_tab_creates_view_immediately() -> Res<()> {
             tab: a,
             url: Some(url("https://a.example/")?),
             private: false,
-            share_store_with: None
+            share_store_with: None,
+            store: StoreKey::World
         }]
     );
     assert_eq!(w.selected(), Some(a));
@@ -769,7 +771,8 @@ fn new_tab_creates_view_immediately() -> Res<()> {
             tab: p,
             url: None,
             private: true,
-            share_store_with: None
+            share_store_with: None,
+            store: StoreKey::World
         })
     );
     assert!(w.tab(p)?.private);
@@ -878,7 +881,8 @@ fn close_selected_selects_neighbour() -> Res<()> {
             tab: three,
             url: Some(url("https://site-3.example/")?),
             private: false,
-            share_store_with: None
+            share_store_with: None,
+            store: StoreKey::World
         })
     );
     assert_eq!(w.life(three)?, Life::Active);
@@ -929,7 +933,8 @@ fn close_selected_recreates_a_crashed_neighbour() -> Res<()> {
             tab: b,
             url: Some(url("https://b.example/")?),
             private: false,
-            share_store_with: None
+            share_store_with: None,
+            store: StoreKey::World
         })
     );
     assert_eq!(w.life(b)?, Life::Active);
@@ -1080,7 +1085,8 @@ fn session_restore_with_no_tabs_opens_one_blank_tab() -> Res<()> {
             tab: TabId(1),
             url: None,
             private: false,
-            share_store_with: None
+            share_store_with: None,
+            store: StoreKey::World
         }]
     );
     assert_eq!(w.life(TabId(1))?, Life::Active);
@@ -1177,7 +1183,8 @@ fn crash_unselected_waits_for_selection_to_reload() -> Res<()> {
             tab: b,
             url: Some(url("https://b.example/")?),
             private: false,
-            share_store_with: None
+            share_store_with: None,
+            store: StoreKey::World
         })
     );
     assert_eq!(w.life(b)?, Life::Active);
@@ -1537,7 +1544,8 @@ fn navigate_a_selected_tab_without_a_view_creates_it() -> Res<()> {
             tab: a,
             url: Some(url("https://b.example/")?),
             private: false,
-            share_store_with: None
+            share_store_with: None,
+            store: StoreKey::World
         })
     );
     assert_eq!(w.life(a)?, Life::Active);
@@ -1602,6 +1610,7 @@ fn navigate_after_a_refused_restore_loads_only_the_new_page() -> Res<()> {
                     url: Some(c.clone()),
                     private: false,
                     share_store_with: None,
+                    store: StoreKey::World,
                 }
             ][..]
         )
@@ -1640,6 +1649,7 @@ fn a_refused_restore_of_the_selected_tab_loads_it_fresh() -> Res<()> {
                     url: Some(url("https://b.example/")?),
                     private: false,
                     share_store_with: None,
+                    store: StoreKey::World,
                 }
             ][..]
         )
@@ -2013,7 +2023,8 @@ fn reopen_brings_the_closed_tab_back_where_it_was() -> Res<()> {
             tab: TabId(2),
             url: Some(url("https://site-2.example/")?),
             private: false,
-            share_store_with: None
+            share_store_with: None,
+            store: StoreKey::World
         })
     );
     assert!(w.state().strip.closed.is_empty());
@@ -2282,7 +2293,8 @@ fn submit_private_opens_private_tab() -> Res<()> {
             tab: p,
             url: Some(url("https://example.com/")?),
             private: true,
-            share_store_with: None
+            share_store_with: None,
+            store: StoreKey::World
         })
     );
     // The tab it was typed in is as it was.
@@ -2343,7 +2355,8 @@ fn submit_navigates_a_selected_tab_that_has_no_view() -> Res<()> {
             tab: a,
             url: Some(url("https://b.example/")?),
             private: false,
-            share_store_with: None
+            share_store_with: None,
+            store: StoreKey::World
         })
     );
     assert_eq!(w.life(a)?, Life::Active);
@@ -3392,7 +3405,8 @@ fn navigate_unselected_sleeping_tab_loads_new_url_on_wake() -> Res<()> {
             tab: b,
             url: Some(c),
             private: false,
-            share_store_with: None
+            share_store_with: None,
+            store: StoreKey::World
         })
     );
     assert_eq!(
@@ -3596,7 +3610,8 @@ fn script_submit_with_private_selected_opens_bench_tab() -> Res<()> {
                 tab: b,
                 url: Some(url("https://example.com/")?),
                 private: false,
-                share_store_with: None
+                share_store_with: None,
+                store: StoreKey::World
             }][..]
         )
     );
@@ -4490,6 +4505,7 @@ fn navigating_into_and_out_of_an_internal_page() -> Res<()> {
             url: Some(url("https://c.example/")?),
             private: false,
             share_store_with: None,
+            store: StoreKey::World,
         }]
     );
 
@@ -5095,6 +5111,7 @@ fn allowed_site_opens_without_gesture() -> Res<()> {
         url: Some(url("https://a.example/pop2")?),
         private: false,
         share_store_with: Some(a),
+        store: StoreKey::World,
     }));
     // Another site is still blocked.
     let other = w.open(json!({ "url": "https://b.example/" }))?;
@@ -5134,6 +5151,7 @@ fn opened_from_private_tab_is_private() -> Res<()> {
         url: Some(url("https://secret.example/link")?),
         private: true,
         share_store_with: Some(p),
+        store: StoreKey::World,
     }));
     // A blocked list on a private tab, and Always allow refused there (R4): nothing written.
     w.web_event(opened(p, 2, "https://ads.example/", false)?)?;
@@ -5250,6 +5268,7 @@ fn adopting_a_view_that_went_loads_a_fresh_one() -> Res<()> {
         url: Some(url("https://c.example/")?),
         private: false,
         share_store_with: Some(a),
+        store: StoreKey::World,
     }));
     Ok(())
 }
@@ -5279,6 +5298,7 @@ fn cmd_click_opens_background_tab() -> Res<()> {
         url: Some(url("https://a.example/linked")?),
         private: false,
         share_store_with: Some(a),
+        store: StoreKey::World,
     }));
     // ⇧⌘-click: in front.
     w.web_event(click(false)?)?;
@@ -8621,7 +8641,8 @@ fn duplicate_opens_the_same_page_in_a_new_tab_beside_it() -> Res<()> {
             tab: copy,
             url: Some(url("https://a.example/page?x=1#top")?),
             private: false,
-            share_store_with: None
+            share_store_with: None,
+            store: StoreKey::World
         })
     );
     // A named tab that is not the selected one: the copy still goes beside the named one.
@@ -8646,7 +8667,8 @@ fn duplicating_a_private_tab_makes_a_private_tab_on_the_same_store() -> Res<()> 
             private: true,
             // A sign-in in the private tab is still there in its copy (inv #9); the world's own
             // store is never used for a private tab (R4).
-            share_store_with: Some(p)
+            share_store_with: Some(p),
+            store: StoreKey::World
         })
     );
     Ok(())
@@ -9159,7 +9181,8 @@ fn closing_the_last_tab_from_the_window_opens_a_blank_one_with_the_field_focused
             tab: blank,
             url: None,
             private: false,
-            share_store_with: None
+            share_store_with: None,
+            store: StoreKey::World
         })
     );
     assert_eq!(field_asks(&w), asked + 1);

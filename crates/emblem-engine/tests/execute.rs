@@ -16,7 +16,9 @@ use emblem_engine::{
     Access, Call, CmdError, Command, CommandSpec, Ctx, Effect, Engine, EngineError, Example, Host,
     Kind, Outcome, Registry, Surface, Surfaces, Wait, WebEngine, WebError, WebEvent, spec,
 };
-use emblem_primitives::{DisabledReason, ErrorCode, Millis, ReplyId, SiteUrl, SurfaceId, TabId};
+use emblem_primitives::{
+    DisabledReason, ErrorCode, Millis, ReplyId, SiteUrl, StoreKey, SurfaceId, TabId,
+};
 use emblem_store::{Persisted, Record};
 use emblem_testkit::{FakeClock, FakeHost, FakeWeb, PanicCmd};
 use schemars::JsonSchema;
@@ -109,7 +111,7 @@ command! { OpenTab, "test.open", Action, Open, UI_AND_SCRIPT, OpenParams, TabId,
     if let Some(url) = url {
         ctx.emit(Event::Visited { tab: id, url, title: "A page".to_owned(), at: now });
     }
-    ctx.effect(Effect::CreateView { tab: id, url: None, private: p.private, share_store_with: None });
+    ctx.effect(Effect::CreateView { tab: id, url: None, private: p.private, share_store_with: None, store: StoreKey::World });
     Ok(Outcome::Ready(id))
 } }
 
