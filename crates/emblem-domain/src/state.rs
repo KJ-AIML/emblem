@@ -633,10 +633,12 @@ impl BrowserState {
             Event::SpaceRemoved { .. } => {}    // S1 implements
             Event::SpaceEntered { .. } => {}    // S1 implements
             Event::TabMovedToSpace { .. } => {} // S1 implements
-            Event::ProfileAdded { .. } => {}    // S3 implements
-            Event::ProfileRenamed { .. } => {}  // S3 implements
-            Event::ProfileRemoved { .. } => {}  // S3 implements
-            Event::ProfileSwitched { .. } => {} // S3 implements
+            // The profiles are the world's list; the data of a profile is not in this state's
+            // tabs, so none of these touches a tab (the app swaps the rest, `enter_profile`).
+            Event::ProfileAdded { profile } => self.profiles.add(profile.clone()),
+            Event::ProfileRenamed { profile, name } => self.profiles.rename(profile, name),
+            Event::ProfileRemoved { profile } => self.profiles.remove(profile),
+            Event::ProfileSwitched { profile } => self.profiles.switch(profile),
             Event::IconStored { tab, key, png, at } => {
                 self.icons_dropped.clear();
                 // The fetch of a page that was loading when the history was cleared: not stored.
