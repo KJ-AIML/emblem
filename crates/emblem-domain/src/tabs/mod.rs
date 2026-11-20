@@ -32,7 +32,8 @@ pub enum TabOrigin {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Life {
-    /// Restored and never opened: a URL and a title, no web view.
+    /// Restored and never opened: a URL and a title, no web view. Also a blank tab (no URL: ⌘T),
+    /// which gets its view with its first navigation (`Tab::is_blank`).
     Record,
     /// On screen, with a web view. At most one tab, the selected one.
     Active,
@@ -189,6 +190,16 @@ impl Tab {
         }
     }
 
+    /// Is this a blank tab: no address, and no web view because it has never had a page to show
+    /// (`Life::Record`)? The window draws its new-tab page, and the engine makes it a view with
+    /// its first navigation (`tab.navigate`, `field.submit`), not before (P6: ⌘T costs no web
+    /// view). A pop-up a script wrote (`window.open('')` and `document.write`) has no address
+    /// either, but it has the view its page made (`Active` or `Background`, and `opener` set), so it
+    /// is not blank; nor is a crashed or sleeping tab, or an internal page.
+    pub fn is_blank(&self) -> bool {
+        self.life == Life::Record && self.url.is_none()
+    }
+
     /// The tab a reader tab reads: the `N` of `emblem://reader?tab=N`; `None` for any other tab.
     pub fn reader_source(&self) -> Option<TabId> {
         match self.url.as_ref().and_then(InternalPage::from_url) {
@@ -254,6 +265,39 @@ pub(crate) mod fixtures {
 mod tests {
     use super::fixtures::*;
     use super::*;
+
+    #[test]
+    fn a_blank_tab_is_a_record_with_no_address_and_nothing_else_is() {
+        // What `Tab::new` makes, and what a restored or reopened blank tab is.
+        assert!(tab(1, Life::Record, 0).is_blank());
+        let mut private = tab(2, Life::Record, 0);
+        private.private = true;
+        assert!(private.is_blank(), "a private blank tab is blank too");
+        // An address makes it a page's tab, with or without a view.
+        let mut page = tab(3, Life::Record, 0);
+        page.url = Some(url("https://a.example/"));
+        assert!(!page.is_blank());
+        // A pop-up written by script (`window.open('')`): no address but the page's own view.
+        let mut popup = tab(4, Life::Active, 0);
+        popup.opener = Some(TabId(1));
+        assert!(!popup.is_blank());
+        let mut off_screen = tab(5, Life::Background, 0);
+        off_screen.opener = Some(TabId(1));
+        assert!(!off_screen.is_blank());
+        // A crashed or sleeping tab, and an internal page, are not blank.
+        assert!(
+            !tab(
+                6,
+                Life::Crashed {
+                    auto_reloaded: false
+                },
+                0
+            )
+            .is_blank()
+        );
+        assert!(!tab(7, Life::Sleeping, 0).is_blank());
+        assert!(!tab(8, Life::Internal, 0).is_blank());
+    }
 
     #[test]
     fn private_and_bench_tabs_never_persist() {

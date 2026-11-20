@@ -16,7 +16,8 @@
 //!   wait for the normal timer, which now walks the parked strips too (`tabs.tick`).
 //! - *Arriving.* The remembered tab of the space is selected and woken (the only view a switch
 //!   makes); with none, its first tab that is not a pin; with none of those, a blank tab opens
-//!   (the last-tab rule), and the keyboard goes to the address field, as for any new blank tab.
+//!   (the last-tab rule: it has no view until its first address, as any blank tab), and the
+//!   keyboard goes to the address field, as for any new blank tab.
 //! - *The data store.* A view made here is on its space's store (`store_key_in`): the state the
 //!   command reads is still the one before the switch, so the space is named, not looked up.
 //!
@@ -212,7 +213,7 @@ fn arrive(ctx: &mut Ctx<'_>, space: &Space, sleep_pins: bool) -> Option<TabId> {
             wake_in(ctx, tab, space);
             shown(ctx, tab)
         }
-        None => Some(open_blank_in(ctx, space)),
+        None => Some(open_blank_in(ctx)),
     }
 }
 
@@ -229,25 +230,18 @@ fn wake_in(ctx: &mut Ctx<'_>, tab: &Tab, space: &Space) {
     }
 }
 
-/// A blank tab in `space`, shown, with its view on that space's store: what a space with no tab to
-/// show gets when it is entered. A script's is a bench tab (R4: nothing of it is kept). The keyboard
-/// goes to the address field for the window.
-fn open_blank_in(ctx: &mut Ctx<'_>, space: &Space) -> TabId {
+/// A blank tab in `space`, shown: what a space with no tab to show gets when it is entered. It has
+/// no web view (a blank tab is `Life::Record`; its first navigation makes the view, on the store of
+/// the space it is in then: `tab::open_tab`). A script's is a bench tab (R4: nothing of it is kept).
+/// The keyboard goes to the address field for the window.
+fn open_blank_in(ctx: &mut Ctx<'_>) -> TabId {
     let id = ctx.next_tab_id();
     let mut tab = Tab::new(id, ctx.now());
     if ctx.surface() == Surface::Script {
         tab.origin = TabOrigin::Bench;
     }
-    let store = store_key_in(ctx.state(), &tab, space);
     ctx.emit(Event::TabOpened(tab));
     ctx.emit(Event::TabSelected { id, at: ctx.now() });
-    ctx.effect(Effect::CreateView {
-        tab: id,
-        url: None,
-        private: false,
-        share_store_with: None,
-        store,
-    });
     give_field_the_keyboard(ctx);
     id
 }

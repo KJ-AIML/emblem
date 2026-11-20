@@ -374,6 +374,78 @@ fn a_row_that_cannot_be_read_is_set_aside_and_the_default_comes_back() -> Res<()
 }
 
 #[test]
+fn a_stored_accent_that_is_wrong_is_mended_and_never_drops_the_list() -> Res<()> {
+    // P6 review L5: `accent` was a strict `u8`, so one `300` or `-1` (a hand edit, a build that
+    // widened the range) failed the whole document, which was set aside and the person was left with
+    // the default space. Any integer is read and clamped to 0..=7; anything else is 0; the other
+    // spaces and the current one are kept.
+    let dir = tempfile::tempdir()?;
+    drop(Store::open(dir.path())?);
+    {
+        let db = Database::open(file(dir.path()))?;
+        let txn = db.begin_write()?;
+        let row = |id: u64, accent: &str| {
+            format!(r#"{{"id":{id},"name":"S{id}","icon":"🏠","shares_sign_ins":true{accent}}}"#)
+        };
+        let list = [
+            row(1, r#","accent":300"#),
+            row(2, r#","accent":-1"#),
+            row(3, r#","accent":3.0"#),
+            row(4, r#","accent":"x""#),
+            row(5, r#","accent":null"#),
+            row(6, ""),
+            row(7, r#","accent":5"#),
+            row(8, r#","accent":{"a":1}"#),
+            row(9, r#","accent":[4]"#),
+            row(10, r#","accent":true"#),
+            row(11, r#","accent":99999999999999999999999"#),
+            row(12, r#","accent":-99999999999999999999999"#),
+        ]
+        .join(",");
+        txn.open_table(SPACES)?.insert(
+            "current",
+            format!(r#"{{"list":[{list}],"current":7,"next":13}}"#).as_bytes(),
+        )?;
+        txn.commit()?;
+    }
+    let store = Store::open(dir.path())?;
+    let clock = FakeClock::new(5);
+    let spaces = store
+        .load_spaces_stored(&clock)?
+        .ok_or("the list was set aside")?;
+    let accents: Vec<(u64, u8)> = spaces
+        .list()
+        .iter()
+        .map(|s| (s.id.get(), s.accent))
+        .collect();
+    assert_eq!(
+        accents,
+        [
+            (1, 7),  // 300 is above the last colour
+            (2, 0),  // -1 is below the first
+            (3, 0),  // a float is no integer
+            (4, 0),  // a string
+            (5, 0),  // null
+            (6, 0),  // missing
+            (7, 5),  // a good one is kept
+            (8, 0),  // an object
+            (9, 0),  // an array
+            (10, 0), // a boolean
+            (11, 0), // too big for any integer type: JSON reads it as a float
+            (12, 0), // and the same below
+        ]
+    );
+    assert_eq!(spaces.current(), SpaceId::from_raw(7), "the rest was read");
+    drop(store);
+    // Nothing was set aside.
+    let db = Database::open(file(dir.path()))?;
+    let txn = db.begin_read()?;
+    assert_eq!(txn.open_table(QUARANTINE)?.len()?, 0);
+    assert_eq!(txn.open_table(SPACES)?.len()?, 1);
+    Ok(())
+}
+
+#[test]
 fn a_stored_list_that_is_wrong_is_mended_on_load() -> Res<()> {
     let dir = tempfile::tempdir()?;
     drop(Store::open(dir.path())?);

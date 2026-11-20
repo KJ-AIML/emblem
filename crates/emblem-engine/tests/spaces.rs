@@ -546,12 +546,14 @@ fn entering_the_space_you_are_in_changes_nothing() -> Res<()> {
 #[test]
 fn entering_an_empty_space_opens_a_blank_tab() -> Res<()> {
     let mut w = W::standard()?;
+    let before = w.created_with().len();
     w.ui("space.enter", json!({ "space": 3 }))?;
     assert_eq!(w.current(), sid(3));
     assert_eq!(w.here(), ["blank"]);
+    // A blank tab has no web view until its first navigation (P6); R1 holds: no view, a Record.
     assert_eq!(
         w.state().strip.selected_tab().map(|t| t.life),
-        Some(Life::Active)
+        Some(Life::Record)
     );
     assert!(
         w.state()
@@ -559,8 +561,25 @@ fn entering_an_empty_space_opens_a_blank_tab() -> Res<()> {
             .selected_tab()
             .is_some_and(|t| t.url.is_none())
     );
+    assert_eq!(w.created_with().len(), before, "no view for the blank tab");
     // The window put the keyboard in the address field, as for any new blank tab.
     assert!(w.web.applied.contains(&Effect::FocusField));
+    // Space 3 is signed out: the first address makes the view, on that space's own store.
+    w.ui("tab.navigate", json!({ "url": "https://first3.test/" }))?;
+    assert_eq!(
+        w.created_with().get(before..),
+        Some(
+            [(
+                "first3.test".to_owned(),
+                StoreKey::Space(ProfileId::personal(), sid(3))
+            )]
+            .as_slice()
+        )
+    );
+    assert_eq!(
+        w.state().strip.selected_tab().map(|t| t.life),
+        Some(Life::Active)
+    );
     Ok(())
 }
 
@@ -751,8 +770,9 @@ fn the_pressure_sleeper_walks_the_parked_strips_too() -> Res<()> {
 #[test]
 fn a_view_is_made_on_the_store_of_the_space_its_tab_is_in() -> Res<()> {
     let mut w = W::standard()?;
-    // Space 3 is signed out: a blank tab there is on its own store.
+    // Space 3 is signed out: its blank tab has no view (P6), and its first page is on its own store.
     w.ui("space.enter", json!({ "space": 3 }))?;
+    w.ui("tab.navigate", json!({ "url": "https://first3.test/" }))?;
     // Back in space 2 (shares): the remembered tab wakes on the profile's store.
     w.ui("space.enter", json!({ "space": 2 }))?;
     let made = w.created_with();
@@ -760,7 +780,7 @@ fn a_view_is_made_on_the_store_of_the_space_its_tab_is_in() -> Res<()> {
     assert_eq!(
         made[1],
         (
-            "blank".to_owned(),
+            "first3.test".to_owned(),
             StoreKey::Space(ProfileId::personal(), sid(3))
         )
     );
@@ -773,6 +793,7 @@ fn a_view_is_made_on_the_store_of_the_space_its_tab_is_in() -> Res<()> {
 #[test]
 fn a_new_space_gets_the_next_icon_and_a_name_enters_and_shares_sign_ins() -> Res<()> {
     let mut w = W::standard()?;
+    let before = w.created_with().len();
     let answer = w.ui("space.new", json!({}))?;
     assert_eq!(answer["space"], 4);
     assert_eq!(answer["changed"], true);
@@ -786,11 +807,14 @@ fn a_new_space_gets_the_next_icon_and_a_name_enters_and_shares_sign_ins() -> Res
     );
     assert!(new.shares_sign_ins);
     assert_eq!(w.here(), ["blank"], "its blank tab");
-    // Its page is on the profile's store (it shares).
+    // Its blank tab has no view; its first page is on the profile's store (it shares).
+    assert_eq!(w.created_with().len(), before);
+    w.ui("tab.navigate", json!({ "url": "https://fresh4.test/" }))?;
     assert_eq!(
-        w.created_with().last().map(|(_, store)| store.clone()),
-        Some(StoreKey::World)
+        w.created_with().last(),
+        Some(&("fresh4.test".to_owned(), StoreKey::World))
     );
+    assert_eq!(w.created_with().len(), before + 1, "one view, for the page");
     Ok(())
 }
 
@@ -806,9 +830,18 @@ fn a_new_signed_out_space_opens_its_blank_tab_on_a_store_of_its_own() -> Res<()>
         (new.name.as_str(), new.icon.as_str(), new.shares_sign_ins),
         ("Banking", "🏦", false)
     );
+    // The blank tab has no view (P6); its first page is on a store of the space's own.
+    let before = w.created_with().len();
+    w.ui("tab.navigate", json!({ "url": "https://bank.test/" }))?;
     assert_eq!(
-        w.created_with().last().map(|(_, store)| store.clone()),
-        Some(StoreKey::Space(ProfileId::personal(), sid(4)))
+        w.created_with().get(before..),
+        Some(
+            [(
+                "bank.test".to_owned(),
+                StoreKey::Space(ProfileId::personal(), sid(4))
+            )]
+            .as_slice()
+        )
     );
     Ok(())
 }
@@ -1030,8 +1063,10 @@ fn deleting_a_signed_out_space_erases_its_store_and_a_shared_one_erases_nothing(
         "{:?}",
         w.web.applied
     );
-    // Space 3 is signed out: its store is erased, after its views are gone.
+    // Space 3 is signed out: its store is erased, after its views are gone (its blank tab has
+    // none until it has a page: P6).
     w.ui("space.enter", json!({ "space": 3 }))?;
+    w.ui("tab.navigate", json!({ "url": "https://third.test/" }))?;
     let answer = w.ui("space.delete", json!({}))?;
     assert_eq!(answer["erased"], true);
     let erase = Effect::EraseStore {
@@ -1184,6 +1219,39 @@ fn the_last_tab_of_a_space_can_move_and_the_window_is_not_left_empty() -> Res<()
     let bench = s.script("tab.new", json!({ "url": "https://bench.test/" }))?;
     s.script("tab.moveToSpace", json!({ "tab": bench["id"], "space": 2 }))?;
     assert_eq!(s.parked(2), ["bench.test"]);
+    Ok(())
+}
+
+#[test]
+fn a_blank_tab_moves_to_another_space_with_no_view_made_or_lost() -> Res<()> {
+    let mut w = W::standard()?;
+    // Space 3 is signed out: a blank tab here goes there, and is still blank when it arrives.
+    w.ui("tab.new", json!({}))?;
+    let blank = w.state().strip.selected.ok_or("nothing selected")?;
+    let before = w.web.applied.len();
+    w.ui("tab.moveToSpace", json!({ "tab": blank.0, "space": 3 }))?;
+    assert!(
+        w.web.applied[before..].iter().all(|e| !matches!(
+            e,
+            Effect::CreateView { .. } | Effect::DestroyView { .. } | Effect::RestoreView { .. }
+        )),
+        "{:?}",
+        &w.web.applied[before..]
+    );
+    assert_eq!(w.parked(3), ["blank"]);
+    assert_eq!(w.state().parked[&sid(3)].tabs[0].life, Life::Record);
+    // Entering that space shows it: still no view, and the first page is on that space's store.
+    let made = w.created_with().len();
+    w.ui("space.enter", json!({ "space": 3 }))?;
+    assert_eq!(w.created_with().len(), made);
+    w.ui("tab.navigate", json!({ "url": "https://arrived.test/" }))?;
+    assert_eq!(
+        w.created_with().last(),
+        Some(&(
+            "arrived.test".to_owned(),
+            StoreKey::Space(ProfileId::personal(), sid(3))
+        ))
+    );
     Ok(())
 }
 
@@ -1768,6 +1836,8 @@ fn the_id_of_a_deleted_space_is_not_given_to_the_next_new_one() -> Res<()> {
     let made = w.ui("space.new", json!({ "sharesSignIns": false }))?;
     assert_eq!(made["space"], 4);
     let first_store = StoreKey::Space(ProfileId::personal(), sid(4));
+    // Its blank tab has no view; its first page is on the space's store.
+    w.ui("tab.navigate", json!({ "url": "https://four.test/" }))?;
     assert_eq!(w.created_with().last().map(|c| &c.1), Some(&first_store));
     w.ui("space.delete", json!({}))?;
     assert_eq!(w.state().spaces.list().len(), 3);
@@ -1776,6 +1846,7 @@ fn the_id_of_a_deleted_space_is_not_given_to_the_next_new_one() -> Res<()> {
     assert_eq!(made["space"], 5, "4 is not made again");
     let second_store = StoreKey::Space(ProfileId::personal(), sid(5));
     assert_ne!(first_store, second_store);
+    w.ui("tab.navigate", json!({ "url": "https://five.test/" }))?;
     assert_eq!(w.created_with().last().map(|c| &c.1), Some(&second_store));
     // The mark is what was written, so a restart keeps it.
     assert_eq!(w.last_spaces()?.next, 6);
@@ -1847,9 +1918,10 @@ fn a_new_tab_in_a_signed_out_space_is_on_that_spaces_store() -> Res<()> {
             StoreKey::Space(ProfileId::personal(), sid(3))
         ))
     );
-    // A private tab there is never given the space's store.
+    // A private tab there is never given the space's store (its view is made at its first page).
     let private = w.ui("tab.newPrivate", json!({}))?;
     let private = TabId(private["id"].as_u64().ok_or("no id")?);
+    w.ui("tab.navigate", json!({ "url": "https://secret.test/" }))?;
     let made = w.web.applied.iter().rev().find_map(|e| match e {
         Effect::CreateView {
             tab,

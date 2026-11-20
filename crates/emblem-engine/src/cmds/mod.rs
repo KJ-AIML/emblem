@@ -65,8 +65,12 @@
 //!
 //! **Who holds a web view (R1).** Only the selected tab and `Background` tabs. A command that
 //! selects a tab asks `lifecycle::on_select` and carries out its `Wake` (`wake_effect`); a tab
-//! opened in the background gets its view at once and `last_used = now` (its `TabOpened`), so it
-//! does not sleep at the next tick; nothing else wakes a tab that is off screen. An internal
+//! opened in the background with an address gets its view at once and `last_used = now` (its
+//! `TabOpened`), so it does not sleep at the next tick; nothing else wakes a tab that is off
+//! screen. **A blank tab (no address: ⌘T, `tab.new {}`, the one a last close or an empty space
+//! leaves) holds no view**: it is a `Record` with no address (`Tab::is_blank`), the window draws its
+//! new-tab page, and its first navigation (`navigate_tab`) makes the view (P6, `tests/blank_tab.rs`).
+//! A pop-up has the view its page made, with or without an address. An internal
 //! page (`Life::Internal`) never holds one: no opener, wake, tick or restore makes it a view. A
 //! reader tab does, and wakes from the page the state keeps for it (`Effect::CreateReaderView`).
 
@@ -231,7 +235,10 @@ pub(crate) fn visible_strip<'a>(ctx: &Ctx<'a>) -> Cow<'a, Strip> {
 }
 
 /// What gives `tab` a web view again (`Transition::Wake`):
-/// - `Record`: a new view at its URL;
+/// - `Record` with an address: a new view at its URL;
+/// - `Record` with none, a blank tab (`Tab::is_blank`): nothing. The window draws its new-tab page,
+///   and its first navigation (`tab.navigate`, `field.submit`) makes the view (P6: a blank tab
+///   costs no web view, R1);
 /// - `Sleeping`: the view the web engine kept the state of (`RestoreView`; if the web engine
 ///   refuses it for the selected tab, the engine gives the tab a fresh view at its URL);
 /// - `Crashed`: a new view at its URL. A crashed tab has no view, in the state or in the web
@@ -261,6 +268,7 @@ pub(crate) fn wake_effect_in(state: &BrowserState, tab: &Tab, space: &Space) -> 
             });
     }
     match tab.life {
+        Life::Record if tab.is_blank() => None,
         Life::Record | Life::Crashed { .. } => Some(Effect::CreateView {
             tab: tab.id,
             url: tab.url.clone(),
@@ -442,6 +450,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_blank_tab_wakes_to_no_view() {
+        // P6: no address, no view since it was opened: the new-tab page is the window's, and the
+        // first navigation makes the view. Any life that would give a view to a tab with an address
+        // does nothing for it, except a crashed one (a pop-up whose view died has a page to show).
+        let st = BrowserState::default();
+        let mut t = Tab::new(TabId(4), emblem_primitives::Millis(0));
+        assert!(t.is_blank());
+        assert_eq!(wake_effect(&st, &t), None);
+        t.private = true;
+        assert_eq!(wake_effect(&st, &t), None);
+        t.life = Life::Crashed {
+            auto_reloaded: false,
+        };
+        assert!(matches!(
+            wake_effect(&st, &t),
+            Some(Effect::CreateView { url: None, .. })
+        ));
+    }
+
     // ---- the data store of a hidden view (P5) -----------------------------------------------------
 
     use emblem_domain::{Profile, Profiles, Spaces};
@@ -568,12 +596,15 @@ mod tests {
     #[test]
     fn waking_a_parked_tab_asks_for_its_own_spaces_store() {
         let st = state_of(p2());
-        let tab = st.parked[&SpaceId::from_raw(2)].tabs[0].clone();
+        let mut tab = st.parked[&SpaceId::from_raw(2)].tabs[0].clone();
+        // A tab with a page (a blank one is woken to nothing: `a_blank_tab_wakes_to_no_view`).
+        let page = emblem_primitives::SiteUrl::parse("https://parked.example/").unwrap();
+        tab.url = Some(page.clone());
         assert_eq!(
             wake_effect(&st, &tab),
             Some(Effect::CreateView {
                 tab: TabId(2),
-                url: None,
+                url: Some(page.clone()),
                 private: false,
                 share_store_with: None,
                 store: StoreKey::Space(p2(), SpaceId::from_raw(2)),
@@ -584,7 +615,7 @@ mod tests {
             wake_effect_in(&st, &tab, &space_with(7, true)),
             Some(Effect::CreateView {
                 tab: TabId(2),
-                url: None,
+                url: Some(page),
                 private: false,
                 share_store_with: None,
                 store: StoreKey::Profile(p2()),
