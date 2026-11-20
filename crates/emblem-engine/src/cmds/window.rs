@@ -3,9 +3,9 @@
 //! `window.resizeForTest` (test worlds: `cargo xtask bench`).
 //!
 //! The sidebar's fold (`BrowserState::sidebar_folded`) is the window's own and lasts one run: it is
-//! never written (`Event::SidebarFolded` is `Persistence::Never`). The address field lives in the
-//! sidebar, so whatever gives the field the keyboard brings a folded sidebar out first
-//! (`give_field_the_keyboard`). The sidebar's width is a setting (`Settings::sidebar_width`, saved
+//! never written (`Event::SidebarFolded` is `Persistence::Never`). The address pill is in the
+//! toolbar, which a fold does not hide, so whatever gives the field the keyboard
+//! (`give_field_the_keyboard`) leaves the fold as it is. The sidebar's width is a setting (`Settings::sidebar_width`, saved
 //! through `SettingsChanged`): dragging its edge ends in one `window.setSidebarWidth`.
 
 use emblem_blueprint::{TabsPosition, clamp_sidebar_width};
@@ -128,19 +128,15 @@ impl Command for WindowSetSidebarWidth {
     }
 }
 
-/// The address field is about to take the keyboard (⌘L, or a blank tab the person opened). It
-/// lives in the sidebar, so a folded sidebar comes out first (`Event::SidebarFolded(false)`: the
-/// keyboard must not go to a field nobody can see, nor be left with the page), and the window is
-/// asked to put the keyboard in the field (`Effect::FocusField`). With the sidebar showing, only
-/// the effect. Only for the window (`Surface::Ui`): the sidebar and the keyboard are the person's,
-/// so a call from a script or the engine's own does nothing, whoever calls this (a bench tab takes
-/// no selection and no keyboard, and a script cannot fold the person's window).
+/// The address field is about to take the keyboard (⌘L, or a blank tab the person opened): the
+/// window is asked to put it there (`Effect::FocusField`; a blank tab's new-tab page takes it for
+/// its own search box). The pill is in the toolbar, which stays when the sidebar is folded, so the
+/// fold is left as it is (P6: it used to come out first, when the field lived in the sidebar). Only
+/// for the window (`Surface::Ui`): the keyboard is the person's, so a call from a script or the
+/// engine's own does nothing, whoever calls this (a bench tab takes no selection and no keyboard).
 pub(super) fn give_field_the_keyboard(ctx: &mut Ctx<'_>) {
     if ctx.surface() != Surface::Ui {
         return;
-    }
-    if ctx.state().sidebar_folded {
-        ctx.emit(Event::SidebarFolded(false));
     }
     ctx.effect(Effect::FocusField);
 }
@@ -387,15 +383,14 @@ mod tests {
                 );
             }
         }
-        // From the window: a folded sidebar comes out first, then the field is asked for; with the
-        // sidebar showing, only the field.
-        assert_eq!(
-            collected(Surface::Ui, true),
-            (vec![Event::SidebarFolded(false)], vec![Effect::FocusField])
-        );
-        assert_eq!(
-            collected(Surface::Ui, false),
-            (Vec::new(), vec![Effect::FocusField])
-        );
+        // From the window: the field is asked for, and a folded sidebar stays folded (the pill is
+        // in the toolbar, which a fold does not hide); with the sidebar showing, the same.
+        for folded in [true, false] {
+            assert_eq!(
+                collected(Surface::Ui, folded),
+                (Vec::new(), vec![Effect::FocusField]),
+                "folded={folded}"
+            );
+        }
     }
 }

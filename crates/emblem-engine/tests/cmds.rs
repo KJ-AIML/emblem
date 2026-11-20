@@ -1751,19 +1751,25 @@ fn toggle_sidebar_is_ui_only() -> Res<()> {
 }
 
 #[test]
-fn focus_field_unfolds_the_sidebar() -> Res<()> {
-    // Review Focus 1: the field lives in the sidebar, so ⌘L with the sidebar folded brings the
-    // sidebar out and the field takes the keyboard (the window maps `FocusField` to it).
+fn focus_field_leaves_a_folded_sidebar_folded() -> Res<()> {
+    // P6: the address pill is in the toolbar, which a fold does not hide, so ⌘L with the sidebar
+    // folded asks the window for the field and does not bring the sidebar out (it used to: the
+    // field lived in the sidebar).
     let mut w = folded_world(false)?;
     let written = w.host.persisted.len();
     w.ui("field.focus", json!({}))?;
-    assert!(!w.state().sidebar_folded);
+    assert!(w.state().sidebar_folded, "⌘L must not unfold the sidebar");
     assert_eq!(w.web.applied, [Effect::FocusField]);
     assert_eq!(w.host.persisted.len(), written, "the fold is never saved");
+    // Again: still folded, the field asked for again.
+    w.ui("field.focus", json!({}))?;
+    assert!(w.state().sidebar_folded);
     // With the sidebar showing, ⌘L leaves it showing.
+    let mut w = World::new()?;
     w.ui("field.focus", json!({}))?;
     assert!(!w.state().sidebar_folded);
-    // A script cannot focus the field, so it cannot unfold anything.
+    assert_eq!(w.web.applied, [Effect::FocusField]);
+    // A script cannot focus the field, and cannot fold or unfold anything.
     let mut w = folded_world(true)?;
     assert_eq!(
         code(w.script("field.focus", json!({})))?,
@@ -1774,9 +1780,10 @@ fn focus_field_unfolds_the_sidebar() -> Res<()> {
 }
 
 #[test]
-fn a_blank_tab_from_the_window_unfolds_the_sidebar_and_asks_for_the_field() -> Res<()> {
-    // ⌘T, the `+` and ⇧⌘N with the sidebar folded: the new tab is blank, its address is typed in
-    // the field, so the sidebar comes out and the field takes the keyboard.
+fn a_blank_tab_from_the_window_asks_for_the_field_and_leaves_a_folded_sidebar_folded() -> Res<()> {
+    // ⌘T, the `+` and ⇧⌘N with the sidebar folded: the new tab is blank and the window is asked
+    // for the keyboard (the new-tab page's search box or the pill takes it); the sidebar stays
+    // folded, because both are in the card (P6).
     for (id, params) in [
         ("tab.new", json!({})),
         ("tab.new", json!({ "private": true })),
@@ -1784,13 +1791,13 @@ fn a_blank_tab_from_the_window_unfolds_the_sidebar_and_asks_for_the_field() -> R
     ] {
         let mut w = folded_world(false)?;
         w.ui(id, params.clone())?;
-        assert!(!w.state().sidebar_folded, "{id} {params}");
+        assert!(w.state().sidebar_folded, "{id} {params}: unfolded");
         assert!(
             w.web.applied.contains(&Effect::FocusField),
-            "{id} {params}: the field did not take the keyboard"
+            "{id} {params}: the keyboard was not asked for"
         );
     }
-    // With the sidebar showing it stays showing, and the field still takes the keyboard.
+    // With the sidebar showing it stays showing, and the keyboard is still asked for.
     let mut w = World::new()?;
     w.ui("tab.new", json!({}))?;
     assert!(!w.state().sidebar_folded);
@@ -9212,7 +9219,7 @@ fn closing_the_last_tab_from_the_window_opens_a_blank_one_with_the_field_focused
 }
 
 #[test]
-fn the_blank_tab_comes_with_the_sidebar_unfolded_like_a_new_tab() -> Res<()> {
+fn the_blank_tab_after_the_last_close_leaves_a_folded_sidebar_folded() -> Res<()> {
     let mut w = World::with_state(BrowserState {
         sidebar_folded: true,
         ..BrowserState::default()
@@ -9220,8 +9227,9 @@ fn the_blank_tab_comes_with_the_sidebar_unfolded_like_a_new_tab() -> Res<()> {
     w.restore(&[("https://a.example/", false)], Some(0))?;
     assert!(w.state().sidebar_folded);
     w.ui("tab.close", json!({}))?;
-    // The field lives in the sidebar: it comes out so the keyboard has somewhere to go.
-    assert!(!w.state().sidebar_folded);
+    // The pill and the new-tab page are in the card, which a fold leaves: the keyboard has
+    // somewhere to go without the sidebar coming out (P6).
+    assert!(w.state().sidebar_folded);
     assert_eq!(w.ids().len(), 1);
     assert_eq!(field_asks(&w), 1);
     Ok(())

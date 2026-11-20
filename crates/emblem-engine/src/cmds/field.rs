@@ -29,8 +29,8 @@ const UI_SCRIPT: Surfaces = Surfaces::UI.union(Surfaces::SCRIPT);
 
 // ---- field.focus ------------------------------------------------------------------------------
 
-/// `field.focus {}`, UI only (cmd-L): puts the keyboard focus in the address field. The field lives
-/// in the sidebar, so a folded sidebar comes out first (`give_field_the_keyboard`).
+/// `field.focus {}`, UI only (cmd-L): puts the keyboard focus in the address field (the toolbar's
+/// pill; a folded sidebar stays folded, `give_field_the_keyboard`).
 pub(crate) struct FieldFocus;
 
 impl Command for FieldFocus {
