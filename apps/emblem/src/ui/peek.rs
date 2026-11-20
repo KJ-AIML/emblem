@@ -17,8 +17,9 @@
 //! - **Hide.** The pointer has been off the sidebar (further right than its width, or outside the
 //!   window and its overshoot) for `PEEK_GRACE_MS`. Coming back within that time keeps it, and a
 //!   new departure starts a new count.
-//! - **Field focus** keeps it open: while the address field has the keyboard the machine never says
-//!   `Hide`. When the field lets go, the grace starts from the next report, not from a time the
+//! - **A hold** keeps it open: while something holds the peek out (a popover of the foot open in
+//!   the panel; the address field is the toolbar's now and holds nothing) the machine never says
+//!   `Hide`. When the hold lets go, the grace starts from the next report, not from a time the
 //!   pointer left long before.
 //! - **Someone else** opening or closing the sidebar (⌘S, ⌘L, an overlay that failed to open, full
 //!   screen) tells the machine with `set_shown`, or it would believe what it last said.
@@ -27,7 +28,7 @@
 //! reports again. `pending()` says when one is owed: while it is true, report the pointer's last
 //! position every 50 ms or so (a timer, started on the first `true` and stopped on the first
 //! `false`); while it is false, nothing is due and nothing should run (R1: an idle window costs no
-//! timer). Ask after every `on_pointer`, `set_shown` and `set_field_focused`.
+//! timer). Ask after every `on_pointer`, `set_shown` and `set_held`.
 //!
 //! **Full screen.** In full screen macOS brings the window's buttons down with the menu bar in the
 //! top corner of the left edge, and a sidebar that came out there would cover them on the way to the
@@ -59,7 +60,7 @@ pub struct Peek {
     /// The sidebar's width: the pointer is over it up to this x.
     width: f32,
     shown: bool,
-    field_focused: bool,
+    held: bool,
     /// The pointer has been inside the window beyond the edge since it came in: its next arrival
     /// at the edge is deliberate.
     armed: bool,
@@ -91,7 +92,7 @@ impl Peek {
         Peek {
             width: if width.is_finite() { width.max(0.) } else { 0. },
             shown: false,
-            field_focused: false,
+            held: false,
             armed: false,
             crossing: false,
             off_sidebar: false,
@@ -111,8 +112,8 @@ impl Peek {
         self.shown
     }
 
-    /// The sidebar was opened or closed by someone else (⌘S, ⌘L or ⌘T for the field, an overlay
-    /// that failed to open, full screen): what the machine last said is no longer what is on
+    /// The sidebar was opened or closed by someone else (⌘S, an overlay that failed to open, full
+    /// screen): what the machine last said is no longer what is on
     /// screen. Whatever dwell or grace was running starts again with the next report.
     pub fn set_shown(&mut self, shown: bool) {
         self.shown = shown;
@@ -121,20 +122,20 @@ impl Peek {
     }
 
     /// A report is owed: a dwell or a grace is running, or would start at the next report (the
-    /// sidebar is out, the pointer is off it and the field has let go). See the module doc for
+    /// sidebar is out, the pointer is off it and the hold has let go). See the module doc for
     /// how to use it.
     pub fn pending(&self) -> bool {
         if self.shown {
-            !self.field_focused && self.off_sidebar
+            !self.held && self.off_sidebar
         } else {
             self.at_edge_since.is_some()
         }
     }
 
-    /// The address field has the keyboard, or has let go of it.
-    pub fn set_field_focused(&mut self, focused: bool) {
-        self.field_focused = focused;
-        if focused {
+    /// Something holds the peek out (a popover of the foot is open in the panel), or has let go.
+    pub fn set_held(&mut self, held: bool) {
+        self.held = held;
+        if held {
             // Nothing was pending: whatever time the pointer had been away does not count.
             self.away_since = None;
         }
@@ -189,7 +190,7 @@ impl Peek {
             return PeekAction::None;
         }
 
-        if self.field_focused || over_sidebar {
+        if self.held || over_sidebar {
             self.away_since = None;
             return PeekAction::None;
         }
@@ -301,10 +302,10 @@ impl Reporter {
         (action, keep)
     }
 
-    /// The address field has the keyboard, or lets go. Returns whether a timer should start (the
-    /// grace begins when the field lets go of a peek the pointer has left).
-    pub fn field_focused(&mut self, focused: bool) -> bool {
-        self.peek.set_field_focused(focused);
+    /// Something holds the peek out (a popover open in the panel), or lets go. Returns whether a
+    /// timer should start (the grace begins when the hold lets go of a peek the pointer has left).
+    pub fn hold(&mut self, held: bool) -> bool {
+        self.peek.set_held(held);
         let start = self.enabled && self.peek.pending() && !self.timer_running;
         if start {
             self.timer_running = true;
@@ -509,10 +510,10 @@ mod tests {
     }
 
     #[test]
-    fn field_focus_keeps_it_open() {
+    fn a_hold_keeps_it_open() {
         let mut peek = shown();
-        peek.set_field_focused(true);
-        // Away for a long time, outside the window too: never `Hide` while the field has focus.
+        peek.set_held(true);
+        // Away for a long time, outside the window too: never `Hide` while something holds it.
         assert_eq!(peek.on_pointer(700., true, true, 1000), PeekAction::None);
         assert_eq!(peek.on_pointer(700., true, true, 60_000), PeekAction::None);
         assert_eq!(
@@ -520,8 +521,8 @@ mod tests {
             PeekAction::None
         );
         assert!(peek.is_shown());
-        // The field lets go: the grace starts at the next report, not at t = 1000.
-        peek.set_field_focused(false);
+        // The hold lets go: the grace starts at the next report, not at t = 1000.
+        peek.set_held(false);
         assert_eq!(peek.on_pointer(700., true, true, 130_000), PeekAction::None);
         assert_eq!(
             peek.on_pointer(700., true, true, 130_000 + PEEK_GRACE_MS - 1),
@@ -534,7 +535,7 @@ mod tests {
 
         // A focused field does not make a hidden sidebar come out.
         let mut peek = Peek::new(WIDTH);
-        peek.set_field_focused(true);
+        peek.set_held(true);
         assert_eq!(peek.on_pointer(400., true, true, 0), PeekAction::None);
         assert_eq!(peek.on_pointer(500., true, true, 5000), PeekAction::None);
         assert!(!peek.is_shown());
@@ -679,15 +680,15 @@ mod tests {
 
     #[test]
     fn set_shown_true_lets_the_pointer_close_it() {
-        // ⌘L opened the sidebar for the field: the machine never said `Show`. When the field lets
-        // go, a departure closes it.
+        // Someone else opened the sidebar (a popover holds it): the machine never said `Show`. When
+        // the hold lets go, a departure closes it.
         let mut peek = armed();
-        peek.set_field_focused(true);
+        peek.set_held(true);
         peek.set_shown(true);
         assert!(peek.is_shown());
         assert_eq!(peek.on_pointer(700., true, true, 1000), PeekAction::None);
         assert_eq!(peek.on_pointer(700., true, true, 9000), PeekAction::None);
-        peek.set_field_focused(false);
+        peek.set_held(false);
         assert_eq!(peek.on_pointer(700., true, true, 10_000), PeekAction::None);
         assert_eq!(
             peek.on_pointer(700., true, true, 10_000 + PEEK_GRACE_MS),
@@ -708,13 +709,13 @@ mod tests {
     }
 
     #[test]
-    fn the_grace_does_not_start_while_the_field_has_focus_and_letting_go_does_not_end_it() {
-        // Away at t = 1000 (the grace starts), then the field takes focus and lets go with no
+    fn the_grace_does_not_start_while_held_and_letting_go_does_not_end_it() {
+        // Away at t = 1000 (the grace starts), then a hold takes and lets go with no
         // report in between: the next report must not find a grace that ran out meanwhile.
         let mut peek = shown();
         assert_eq!(peek.on_pointer(700., true, true, 1000), PeekAction::None);
-        peek.set_field_focused(true);
-        peek.set_field_focused(false);
+        peek.set_held(true);
+        peek.set_held(false);
         assert_eq!(
             peek.on_pointer(700., true, true, 1000 + PEEK_GRACE_MS),
             PeekAction::None
@@ -754,10 +755,10 @@ mod tests {
         // The field keeps it open: no timer while it has focus, one again when it lets go (the
         // pointer is still away, and a resting pointer sends no report to start the grace).
         let mut peek = shown();
-        peek.set_field_focused(true);
+        peek.set_held(true);
         assert_eq!(peek.on_pointer(700., true, true, 1000), PeekAction::None);
         assert!(!peek.pending());
-        peek.set_field_focused(false);
+        peek.set_held(false);
         assert!(peek.pending());
     }
 
@@ -862,7 +863,7 @@ mod tests {
             let out = r.report(1., 200., true, t);
             assert_eq!((out.action, out.start_timer), (PeekAction::None, false));
         }
-        assert!(!r.field_focused(true));
+        assert!(!r.hold(true));
         r.set_wanted(true, false, WIDTH);
         assert_eq!(r.report(300., 200., true, 2000).action, PeekAction::None);
         r.report(1., 200., true, 2010);
@@ -920,9 +921,9 @@ mod tests {
         assert!(!r.peek.is_shown());
     }
 
-    /// The field letting go of a peek the pointer has left starts the grace, and a timer for it.
+    /// A hold letting go of a peek the pointer has left starts the grace, and a timer for it.
     #[test]
-    fn the_field_letting_go_owes_a_timer() {
+    fn a_hold_letting_go_owes_a_timer() {
         let mut r = reporter();
         r.report(300., 200., true, 0);
         r.report(1., 200., true, 10);
@@ -930,12 +931,12 @@ mod tests {
             r.tick(1., 200., true, 10 + PEEK_DWELL_MS).0,
             PeekAction::Show
         );
-        assert!(!r.field_focused(true));
-        // The pointer goes off the sidebar while the field has the keyboard: no timer needed.
+        assert!(!r.hold(true));
+        // The pointer goes off the sidebar while it is held: no timer needed.
         assert!(!r.report(700., 200., true, 1000).start_timer);
-        // The field lets go: the grace is due, so a timer starts.
-        assert!(r.field_focused(false));
-        assert!(!r.field_focused(false));
+        // The hold lets go: the grace is due, so a timer starts.
+        assert!(r.hold(false));
+        assert!(!r.hold(false));
         assert_eq!(
             r.tick(700., 200., true, 1000 + PEEK_GRACE_MS + 50),
             (PeekAction::None, true)

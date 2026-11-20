@@ -112,6 +112,8 @@ pub struct HostView {
     /// The corner radius every page container gets (`set_corner_radius`), also the ones placed
     /// later.
     corner_radius: f64,
+    /// Whether the top corners are rounded too (`set_round_top`); the bottom ones always are.
+    round_top: bool,
     /// The local event monitor of `on_page_click`, removed on drop.
     click_monitor: Option<Retained<AnyObject>>,
     /// The local event monitor of `on_pointer_move`, removed on drop.
@@ -163,6 +165,7 @@ impl HostView {
             window,
             pages: Rc::default(),
             corner_radius: 0.0,
+            round_top: true,
             click_monitor: None,
             move_monitor: None,
         })
@@ -189,7 +192,7 @@ impl HostView {
         let mut pages = self.pages.borrow_mut();
         let page = pages.entry(surface).or_insert_with(|| {
             let container = PageContainer::new(self.mtm);
-            round_corners(&container, self.corner_radius);
+            round_corners(&container, self.corner_radius, self.round_top);
             self.gpui_view.addSubview(&container);
             Page {
                 container,
@@ -236,7 +239,21 @@ impl HostView {
         }
         self.corner_radius = radius;
         for page in self.pages.borrow().values() {
-            round_corners(&page.container, radius);
+            round_corners(&page.container, radius, self.round_top);
+        }
+    }
+
+    /// Whether the pages' top corners are rounded as well as their bottom ones (they are, until
+    /// this says otherwise). A page under a toolbar that is the card's own top has square top
+    /// corners (P6). Applies to the pages placed and to those placed later; it changes nothing
+    /// when it is what is already set.
+    pub fn set_round_top(&mut self, top: bool) {
+        if top == self.round_top {
+            return;
+        }
+        self.round_top = top;
+        for page in self.pages.borrow().values() {
+            round_corners(&page.container, self.corner_radius, top);
         }
     }
 
@@ -449,7 +466,7 @@ fn sane_radius(radius: f64) -> f64 {
 ///
 /// The container is layer-backed from here on. The layer's colours are not touched, so nothing
 /// here needs redoing when the appearance changes.
-fn round_corners(container: &NSView, radius: f64) {
+fn round_corners(container: &NSView, radius: f64, top: bool) {
     container.setWantsLayer(true);
     // SAFETY: `layer` is NSView's property getter (`- (CALayer *)layer`), called on a live NSView;
     // it returns the backing layer (autoreleased, retained here) or nil.
@@ -462,13 +479,23 @@ fn round_corners(container: &NSView, radius: f64) {
     let mask = radius > 0.0;
     // SAFETY: the layer is a CALayer, whose setters have these prototypes:
     // `- (void)setCornerRadius:(CGFloat)`, `- (void)setCornerCurve:(CACornerCurve)` (an NSString),
-    // `- (void)setMasksToBounds:(BOOL)`. `radius` is finite and not negative (`sane_radius`), the
-    // curve is a live NSString, and the calls are on the main thread, where GPUI drives AppKit.
+    // `- (void)setMasksToBounds:(BOOL)`, `- (void)setMaskedCorners:(CACornerMask)` (an NSUInteger
+    // bit set). `radius` is finite and not negative (`sane_radius`), the curve is a live NSString,
+    // the mask is one of two valid bit sets (`corner_mask`), and the calls are on the main thread,
+    // where GPUI drives AppKit.
     unsafe {
         let () = msg_send![&*layer, setCornerRadius: radius];
         let () = msg_send![&*layer, setCornerCurve: &*continuous];
+        let () = msg_send![&*layer, setMaskedCorners: corner_mask(top)];
         let () = msg_send![&*layer, setMasksToBounds: mask];
     }
+}
+
+/// The corners a layer rounds, as AppKit's `CACornerMask`: the four (`kCALayerMinXMinYCorner` 1,
+/// `MaxXMinY` 2, `MinXMaxY` 4, `MaxXMaxY` 8), or only the two at the bottom. The container is not
+/// flipped, so its layer's minimum Y is the bottom edge.
+const fn corner_mask(top: bool) -> usize {
+    if top { 1 | 2 | 4 | 8 } else { 1 | 2 }
 }
 
 /// `page`'s view (if it is still alive) out of its container, and the container out of the window.
@@ -493,6 +520,14 @@ impl Drop for HostView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// P6: the page under the toolbar rounds only its bottom corners (the layer's min-Y corners, as
+    /// the container is not flipped); until said otherwise it rounds all four.
+    #[test]
+    fn the_corner_mask_is_the_bottom_pair_or_all_four() {
+        assert_eq!(corner_mask(true), 0b1111);
+        assert_eq!(corner_mask(false), 0b0011);
+    }
 
     /// R5: a radius AppKit would be handed is finite and not negative.
     #[test]

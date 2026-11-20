@@ -237,12 +237,7 @@ pub fn toolbar(
             colours.hairline
         })
         // The lights' room, and the padding before the first button.
-        .child(
-            grab(div())
-                .flex_none()
-                .w(px(inset + PAD))
-                .h_full(),
-        )
+        .child(grab(div()).flex_none().w(px(inset + PAD)).h_full())
         .child(
             div()
                 .flex()
@@ -299,7 +294,10 @@ mod tests {
         assert_eq!(x + w + x, 600.);
         // The lights' room (a folded sidebar) pushes the buttons and so the margins: 72 more.
         assert_eq!(pill(1200., 72.), Some((320., 560.)));
-        assert_eq!(geometry(1200., 72.).buttons_end, 72. + 8. + 4. * 28. + 3. * 2.);
+        assert_eq!(
+            geometry(1200., 72.).buttons_end,
+            72. + 8. + 4. * 28. + 3. * 2.
+        );
     }
 
     /// Where centring would leave the pill under 140, it moves right and takes what is left; the
@@ -329,7 +327,10 @@ mod tests {
                 let g = geometry(width, inset);
                 assert!(g.buttons_end.is_finite() && g.buttons_end >= 126.);
                 if let Some((x, w)) = g.pill {
-                    assert!((PILL_MIN_W..=PILL_MAX_W).contains(&w), "{width} {inset}: {w}");
+                    assert!(
+                        (PILL_MIN_W..=PILL_MAX_W).contains(&w),
+                        "{width} {inset}: {w}"
+                    );
                     assert!(x >= g.buttons_end + PILL_GAP - 1e-3, "{width} {inset}: {x}");
                     assert!(x + w <= width - PAD + 1e-3, "{width} {inset}");
                 }
@@ -372,7 +373,11 @@ mod tests {
         ] {
             let t = tab(life, Some("https://a.example/"));
             let s = button_states(Some(&t), false);
-            assert_eq!((s.back, s.forward, s.reload), (false, false, true), "{life:?}");
+            assert_eq!(
+                (s.back, s.forward, s.reload),
+                (false, false, true),
+                "{life:?}"
+            );
         }
         // An internal page is drawn, not loaded.
         let settings = tab(Life::Internal, Some("emblem://settings"));
@@ -408,8 +413,16 @@ mod tests {
         let production = &source[..source.find("#[cfg(test)]").unwrap()];
         assert_eq!(production.matches("on_mouse_down(").count(), 1);
         assert_eq!(production.matches("with_browser(").count(), 1);
-        assert!(!production.contains("cx.listener("), "a listener not under `guarded`");
-        for command in ["window.toggleSidebar", "tab.back", "tab.forward", "tab.reload"] {
+        assert!(
+            !production.contains("cx.listener("),
+            "a listener not under `guarded`"
+        );
+        for command in [
+            "window.toggleSidebar",
+            "tab.back",
+            "tab.forward",
+            "tab.reload",
+        ] {
             assert!(production.contains(command), "{command}");
         }
     }

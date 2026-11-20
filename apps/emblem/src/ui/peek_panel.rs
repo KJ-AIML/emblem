@@ -2,16 +2,21 @@
 //!
 //! The page is a native view above everything GPUI paints in the window, so a sidebar the window
 //! draws itself cannot cover it. The panel is the root view of an `Overlay` (a child window, as the
-//! suggestions panel is) that shows the same `sidebar` for the same state: the same address field
-//! (the one `Field` entity, which paints in whichever window shows it), the same tabs, the same
-//! "New tab" row. It is created on the first peek and hidden after; `WindowView` places it.
+//! suggestions panel is) that shows the same `sidebar` for the same state: the same tabs, the same
+//! "+ New Tab" row, the foot. It is created on the first peek and hidden after; `WindowView` places
+//! it.
+//!
+//! **Under the toolbar (P6).** The toolbar is the page card's top and stays in view while the
+//! sidebar is folded: its toggle (which unfolds the sidebar for good) and the traffic lights above
+//! it must never be covered. The panel therefore hangs from the toolbar's bottom edge, with no top
+//! row of its own (`Frame::top_row`); the address pill is in the main window, so the panel holds no
+//! text field and holds the peek out only through a popover of the foot.
 //!
 //! The panel is a window of its own, so its clicks are its own: a tab clicked here ends an edit of
 //! the field and gives the page the keyboard in the main window (`WindowView::tab_clicked` looks
-//! at which window the click came from), and the address field here takes the keyboard by making
-//! the panel the key window (`Overlay::make_key`, from `WindowView::focus_field`). A popover of the
-//! foot open here does the same (`BrowserEvent::FootOpened { panel: true }`) and holds the panel
-//! out while it is open, as the focused field does.
+//! at which window the click came from). A popover of the foot open here takes the keyboard by making
+//! the panel the key window (`BrowserEvent::FootOpened { panel: true }`) and holds the panel out
+//! while it is open.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -22,20 +27,18 @@ use gpui::{
 };
 
 use crate::app::Browser;
-use crate::ui::field::Field;
 use crate::ui::foot;
-use crate::ui::layout::{self, Rect};
 use crate::ui::sidebar::{self, Frame, ScrollKey};
 use crate::ui::tab_row::IconImages;
-use crate::ui::theme::Theme;
-use crate::ui::window::{SharedOverlay, SharedPlace, WindowView, field_box, nav_buttons};
+use crate::ui::theme::{self, Theme};
+use crate::ui::window::{WindowView, accent_of, frame_gradient};
 
 /// The overlay that holds the panel.
 pub type PeekOverlay = Overlay<SidebarPanel>;
 
-/// The radius of the panel's left corners, in points: the window's own corners are rounded and the
-/// panel is a rectangle over them, so its corners are cut to the window's (the window's radius on
-/// macOS is about this; the area outside the radius is transparent).
+/// The radius of the panel's bottom-left corner, in points: the window's own corners are rounded
+/// and the panel is a rectangle over the bottom-left one, so its corner is cut to the window's (the
+/// window's radius on macOS is about this; the area outside the radius is transparent).
 const PANEL_CORNER_R: f32 = 16.;
 
 /// The width of the line on the panel's right edge, in points: it lies on the page, so it needs
@@ -44,15 +47,10 @@ const EDGE_W: f32 = 1.;
 
 pub struct SidebarPanel {
     pub(super) browser: Entity<Browser>,
-    pub(super) field: Entity<Field>,
-    /// The main window's view: a tab's clicks report to it, and it knows the suggestions.
+    /// The main window's view: a tab's clicks report to it.
     pub(super) root: WeakEntity<WindowView>,
     /// The site icons' images, shared with the main window's sidebar.
     pub(super) icons: Rc<RefCell<IconImages>>,
-    /// The suggestions panel and where it goes: the field here places it, as it does in the
-    /// main window (the panel's origin is the main window's, so the coordinates agree).
-    pub(super) suggestions: SharedOverlay,
-    pub(super) place: SharedPlace,
     pub(super) scroll: UniformListScrollHandle,
     pub(super) pin_scroll: ScrollHandle,
     pub(super) scroll_key: Option<ScrollKey>,
@@ -84,20 +82,7 @@ impl Render for SidebarPanel {
             self.scroll
                 .scroll_to_item(row, gpui::ScrollStrategy::Nearest);
         }
-        let focused = self.field.read(cx).focus_handle().is_focused(window);
-        let rows = if focused {
-            self.root
-                .read_with(cx, |root, _| root.suggestion_count())
-                .unwrap_or(0)
-        } else {
-            0
-        };
-        let field = field_box(
-            &self.field,
-            self.suggestions.clone(),
-            self.place.clone(),
-            rows,
-        );
+        let colours = theme::frame_colours(accent_of(state), theme.dark);
         let mut parts = sidebar::parts(
             state,
             theme,
@@ -108,34 +93,26 @@ impl Render for SidebarPanel {
             &self.pin_scroll,
         );
         parts.foot = foot::part(&foot);
-        let nav = nav_buttons(&self.browser, theme, theme.side_hover);
         let sidebar = sidebar::sidebar(
             state,
             theme,
-            field.into_any_element(),
-            nav,
             parts,
             Frame {
                 width,
-                // The lights' place is under the panel (it covers them); in full screen there is
-                // none.
-                traffic_room: (!emblem_sys_mac::is_full_screen(window)).then_some(Rect {
-                    x: 0.,
-                    y: 0.,
-                    w: layout::TRAFFIC_ROOM_W,
-                    h: layout::TRAFFIC_ROW_H,
-                }),
+                // The toolbar above has the lights' place and the window's row; the panel hangs
+                // from under it.
+                traffic_room: None,
                 // The panel is a child window: it cannot move the window it lies on.
                 drags: false,
                 corner: PANEL_CORNER_R,
+                top_row: false,
             },
         );
         div()
             .size_full()
             .flex()
-            .rounded_tl(px(PANEL_CORNER_R))
             .rounded_bl(px(PANEL_CORNER_R))
-            .bg(theme.frame)
+            .bg(frame_gradient(&colours))
             .child(sidebar)
             .child(div().flex_none().w(px(EDGE_W)).h_full().bg(theme.rule))
     }

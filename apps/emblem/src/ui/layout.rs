@@ -602,7 +602,13 @@ mod tests {
     }
 
     fn finite_and_sane(p: &Plan, what: &str) {
-        let rects = [Some(p.card), p.sidebar, p.traffic_room, p.toolbar, Some(p.page)];
+        let rects = [
+            Some(p.card),
+            p.sidebar,
+            p.traffic_room,
+            p.toolbar,
+            Some(p.page),
+        ];
         for r in rects.into_iter().flatten() {
             for v in [r.x, r.y, r.w, r.h] {
                 assert!(v.is_finite(), "{what}: {p:?}");
@@ -624,9 +630,15 @@ mod tests {
         assert!(inside(p.page), "{what}: page outside the card {p:?}");
         if let Some(t) = p.toolbar {
             assert!(inside(t), "{what}: toolbar outside the card {p:?}");
-            assert!(p.page.y >= t.y + t.h - 1e-3, "{what}: page under toolbar {p:?}");
+            assert!(
+                p.page.y >= t.y + t.h - 1e-3,
+                "{what}: page under toolbar {p:?}"
+            );
         }
-        assert!(p.toolbar_inset().is_finite() && p.toolbar_inset() >= 0., "{what}");
+        assert!(
+            p.toolbar_inset().is_finite() && p.toolbar_inset() >= 0.,
+            "{what}"
+        );
     }
 
     #[test]

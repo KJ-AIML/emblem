@@ -29,11 +29,11 @@
 use std::ops::Range;
 
 use gpui::{
-    Action, AnyElement, App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler,
-    Entity, EntityInputHandler, EventEmitter, FocusHandle, GlobalElementId, LayoutId, MouseButton,
-    MouseDownEvent, PaintQuad, Pixels, ShapedLine, SharedString, Style, TextAlign, TextRun,
-    UTF16Selection, UnderlineStyle, Window, actions, div, fill, point, prelude::*, px, relative,
-    size,
+    Action, AnyElement, App, Bounds, ClipboardItem, Context, CursorStyle, ElementId,
+    ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, GlobalElementId,
+    LayoutId, MouseButton, MouseDownEvent, PaintQuad, Pixels, ShapedLine, SharedString, Style,
+    TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div, fill, point,
+    prelude::*, px, relative, size,
 };
 
 use crate::app::{Browser, EditCopy, EditCut, EditPaste, EditSelectAll, FIELD_CONTEXT};
@@ -480,13 +480,7 @@ impl Render for Field {
                 .gap(px(8.))
                 .min_w(px(0.))
                 .child(icon(Icon::Search, px(PILL_ICON), theme.ink_dim.into()))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .overflow_hidden()
-                        .child(text()),
-                )
+                .child(div().flex_1().min_w(px(0.)).overflow_hidden().child(text()))
                 .into_any_element()
         } else {
             text().into_any_element()
@@ -1034,7 +1028,10 @@ mod tests {
     fn a_blank_tab_shows_the_placeholder() {
         let label = idle_label(None);
         assert_eq!(label.text, "Search or enter an address");
-        assert_eq!((label.icon, label.dim, label.warn), (Icon::Search, true, false));
+        assert_eq!(
+            (label.icon, label.dim, label.warn),
+            (Icon::Search, true, false)
+        );
     }
 
     /// An https page shows its host and a lock: no scheme, no path, no `www.`, no credentials.
@@ -1052,7 +1049,11 @@ mod tests {
             };
             let label = idle_label(Some(&parsed));
             assert_eq!(label.text, host, "{url}");
-            assert_eq!((label.icon, label.dim, label.warn), (Icon::Lock, false, false), "{url}");
+            assert_eq!(
+                (label.icon, label.dim, label.warn),
+                (Icon::Lock, false, false),
+                "{url}"
+            );
         }
         // The port shows where the scheme does not give it.
         assert_eq!(idle("https://a.example:8443/").text, "a.example:8443");
@@ -1064,7 +1065,10 @@ mod tests {
     fn an_http_page_shows_the_host_and_a_marked_globe() {
         let label = idle("http://127.0.0.1:8080/index.html");
         assert_eq!(label.text, "127.0.0.1:8080");
-        assert_eq!((label.icon, label.dim, label.warn), (Icon::Globe, false, true));
+        assert_eq!(
+            (label.icon, label.dim, label.warn),
+            (Icon::Globe, false, true)
+        );
         assert_eq!(idle("http://a.example/").text, "a.example");
         assert_eq!(idle("http://a.example:80/").text, "a.example");
     }
