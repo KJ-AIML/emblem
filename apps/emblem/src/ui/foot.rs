@@ -2165,4 +2165,141 @@ mod tests {
         let act = &act[..act.find("    // ---- presses").unwrap()];
         assert!(act.contains("self.finish(cx);"), "{act}");
     }
+
+    /// The text of a function of `Foot` (from its `fn` line to the next item), with its whitespace
+    /// gone, so that `cargo fmt` cannot make an assertion fail: the source of the production half only.
+    fn squashed(name: &str, next: &str) -> String {
+        let source = include_str!("foot.rs");
+        let production = &source[..source.find("#[cfg(test)]").unwrap()];
+        let from = production
+            .find(name)
+            .unwrap_or_else(|| panic!("`{name}` is not in foot.rs"));
+        let rest = &production[from..];
+        let body = &rest[..rest.find(next).unwrap_or(rest.len())];
+        body.split_whitespace().collect()
+    }
+
+    /// P6 review M2, rule 1 (P5: "the subject is re-checked by id AND name"): `space_forms::card_is_current`
+    /// and `action_is_current` are tested as pure functions, but only the calls make them count. A card's
+    /// answer for a space that has gone, or whose id another space has taken, closes the card and runs
+    /// NOTHING (`on_card`: the check comes before `run`), a menu row for what has gone runs nothing
+    /// (`act`: before the match), and the check is about what the card was opened about (`self.about`)
+    /// and the state as it is now. Source-level: GPUI has no window in a unit test.
+    #[test]
+    fn a_card_and_a_row_are_checked_against_the_state_before_anything_runs() {
+        let on_card = squashed("    fn on_card(", "    /// Is the open card still about");
+        let check = on_card
+            .find("if!self.card_is_current(cx){self.finish(cx);return;}")
+            .expect("on_card must refuse a stale card and close it");
+        let run = on_card.find("self.run(command,window,cx)").unwrap();
+        assert!(
+            check < run,
+            "the check comes before the command runs: {on_card}"
+        );
+        // The check is the pure one, given what the card was opened about and the state now.
+        let is_current = squashed(
+            "    fn card_is_current(",
+            "    /// Runs `command` as a press",
+        );
+        assert!(
+            is_current.contains(
+                "space_forms::card_is_current(card,&self.about,self.browser.read(cx).state())"
+            ),
+            "{is_current}"
+        );
+        assert!(
+            is_current.contains("_=>false"),
+            "a menu is not a card: {is_current}"
+        );
+        // The menu's rows: the same, before the row's card opens or its command runs.
+        let act = squashed("    fn act(&mut self", "    // ---- presses");
+        let check = act
+            .find("if!action_is_current(&action,self.browser.read(cx).state()){self.finish(cx);return;}")
+            .expect("act must refuse a row for what has gone and close the menu");
+        let go = act
+            .find("matchaction")
+            .or_else(|| act.find("match&action"))
+            .unwrap();
+        assert!(check < go, "{act}");
+        assert!(act.contains("self.run(&command,window,cx)"), "{act}");
+    }
+
+    /// P6 review M2, rule 2 (P5: "ONE `Foot::end` on every path"): Esc on a menu is `Outcome::Closed`, and
+    /// only the arm that calls `finish` tells the window (`FootClosed`: the peek stays held out
+    /// otherwise) and hands the page the keyboard back (`FocusPage`); a picked row goes to `act`.
+    #[test]
+    fn escape_on_a_menu_ends_it_through_foot_end() {
+        let key_down = squashed(
+            "    fn key_down(",
+            "    /// The tallest the open popover may be",
+        );
+        let closed = key_down
+            .find("Outcome::Closed=>")
+            .expect("key_down must handle Outcome::Closed");
+        let after = &key_down[closed + "Outcome::Closed=>".len()..];
+        let arm = &after[..after.find("Outcome::Picked").unwrap()];
+        assert_eq!(
+            arm, "self.finish(cx),",
+            "Esc must end the popover: {key_down}"
+        );
+        assert!(key_down.contains("Outcome::Picked(action)=>self.act(action,window,cx)"));
+        // `finish` is `end(Ended::Answered)`: the window hears Closed and the page FocusPage.
+        let finish = squashed(
+            "    fn finish(",
+            "    /// The popover ended by a press outside",
+        );
+        assert!(finish.contains("self.end(Ended::Answered,cx)"), "{finish}");
+    }
+
+    /// P6 review M2, rule 3 (P5: an outside press closes the popover, hands the keyboard back at the end
+    /// of the turn, and does not reopen on the button it lands on): `pressed_outside` remembers what it
+    /// hung from and ends LATER (a click on the address field must be able to keep the keyboard), the
+    /// buttons that open a menu look at it first, `settle` forgets it at the end of the turn, and the
+    /// panel's own `on_mouse_down_out` is what calls `pressed_outside`.
+    #[test]
+    fn an_outside_press_closes_for_good_and_does_not_reopen_on_its_own_button() {
+        let outside = squashed("    fn pressed_outside(", "    fn key_down(");
+        assert!(
+            outside.contains("self.closed_by_press=self.anchor.map(|(anchor,_)|anchor);"),
+            "{outside}"
+        );
+        assert!(outside.contains("self.end_later(window,cx);"), "{outside}");
+        assert!(
+            !outside.contains("self.finish("),
+            "it must not hand the page the keyboard now"
+        );
+        let remembered = outside.find("closed_by_press=").unwrap();
+        assert!(
+            remembered < outside.find("self.end_later(").unwrap(),
+            "{outside}"
+        );
+        // A button that opens a menu: not when this very press has just closed it.
+        let menu = squashed("    fn pressed_menu(", "    /// A right press on a dot");
+        let guard = menu
+            .find("ifself.closed_by_press==Some(anchor){return;}")
+            .expect("a second press on the chevron or a … must only close");
+        assert!(guard < menu.find("self.open_menu(").unwrap(), "{menu}");
+        // The chip's does the same (it is a `Anchor::Chip` and has its own route).
+        let chip = squashed(
+            "    fn open_chip_menu(",
+            "    /// Opens `card` where the popover",
+        );
+        assert!(chip.contains("closed_by_press"), "{chip}");
+        // The end of the turn forgets it, so the next press opens again.
+        let settle = squashed("    fn settle(", "    /// Says `say` to the window");
+        assert!(settle.contains("self.closed_by_press=None;"), "{settle}");
+        // And the panel hears the outside press through its own hook.
+        let popover = squashed(
+            "    fn popover(&self",
+            "/// The gap between the chip and the menu",
+        );
+        assert!(
+            popover.contains(".on_mouse_down_out(cx.listener(guarded("),
+            "{popover}"
+        );
+        assert!(
+            popover.contains("this.pressed_outside(window,cx)"),
+            "{popover}"
+        );
+    }
 }
