@@ -63,8 +63,10 @@ use crate::ui::notice;
 use crate::ui::popover::{
     self, Content, GAP_ABOVE, Key, MENU_W, Outcome, Popover, left_for, width_for,
 };
-use crate::ui::space_forms::{self, Action, Card, CardEvent, CardView, Command, Subject};
-use crate::ui::space_menu::{self, Pick};
+use crate::ui::space_forms::{
+    self, Action, Card, CardEvent, CardView, Command, Subject, action_is_current,
+};
+use crate::ui::space_menu;
 use crate::ui::tab_row::{Look, tints};
 use crate::ui::theme::Theme;
 use crate::ui::window::WindowView;
@@ -490,7 +492,7 @@ pub struct Foot {
     /// The sidebar's width as the window drew it (0 while it is not drawn), for what fits and for
     /// the popover's clamp.
     width: f32,
-    pop: Popover<Pick, Card>,
+    pop: Popover<Action, Card>,
     /// What the open popover hangs from, and the x of it. Kept past a pick (which closes the state
     /// machine), so that the card a menu row opens hangs from the same place.
     anchor: Option<(Anchor, f32)>,
@@ -786,7 +788,7 @@ impl Foot {
         &mut self,
         anchor: Anchor,
         x: f32,
-        rows: Vec<popover::Row<Pick>>,
+        rows: Vec<popover::Row<Action>>,
         window: &mut Window,
         cx: &mut Context<Foot>,
     ) {
@@ -875,18 +877,6 @@ impl Foot {
         self.open_card(anchor, x, card, window, cx);
     }
 
-    /// Opens `rows` as a menu where the popover that is open (or was, a moment ago) hangs from: the
-    /// colour list in place of the space menu.
-    fn open_menu_here(
-        &mut self,
-        rows: Vec<popover::Row<Pick>>,
-        window: &mut Window,
-        cx: &mut Context<Foot>,
-    ) {
-        let (anchor, x) = self.hung_from();
-        self.open_menu(anchor, x, rows, window, cx);
-    }
-
     /// Where the popover that is open (or was, a moment ago) hangs from; the chevron when none.
     fn hung_from(&self) -> (Anchor, f32) {
         self.anchor
@@ -945,18 +935,14 @@ impl Foot {
     }
 
     /// A row of the menu was chosen (clicked, or Return on it).
-    fn act(&mut self, pick: Pick, window: &mut Window, cx: &mut Context<Foot>) {
+    fn act(&mut self, action: Action, window: &mut Window, cx: &mut Context<Foot>) {
         // A row for a space or a profile that has gone since the menu opened runs nothing.
-        if !space_menu::pick_is_current(&pick, self.browser.read(cx).state()) {
+        if !action_is_current(&action, self.browser.read(cx).state()) {
             self.finish(cx);
             return;
         }
-        match &pick {
-            Pick::Do(Action::Open(card)) => self.open_here(card, window, cx),
-            Pick::Colours(space) => {
-                let rows = space_menu::colour_rows(self.browser.read(cx).state(), *space);
-                self.open_menu_here(rows, window, cx);
-            }
+        match &action {
+            Action::Open(card) => self.open_here(card, window, cx),
             other => {
                 self.finish(cx);
                 if let Some(command) = other.command() {
@@ -1038,7 +1024,7 @@ impl Foot {
                 cx.notify();
             }
             Outcome::Closed => self.finish(cx),
-            Outcome::Picked(pick) => self.act(pick, window, cx),
+            Outcome::Picked(action) => self.act(action, window, cx),
         }
         cx.stop_propagation();
     }

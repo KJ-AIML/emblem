@@ -6,7 +6,7 @@
 //!   the first nine (the keys `app.rs` binds while the `spaces` flag is on); a click enters it;
 //! - a rule, then the actions for the space the menu is about (the current one from the chevron,
 //!   the dot's own from a right click): **New Space…** (not at the 32-space limit: a line says so
-//!   instead), **Rename “X”…**, **Icon…**, **Colour…** (a list of the eight accents), **Move Left**
+//!   instead), **Rename “X”…**, **Icon…**, **Colour…** (the Colour card: eight swatches), **Move Left**
 //!   and **Move Right** where there is room, **Delete “X”…** (never on the first space);
 //! - a rule, a **Profile** line, then the profiles with a check on the current one (only with two or
 //!   more), **New Profile…** (not at the 16-profile limit: a line says so instead), **Rename
@@ -14,55 +14,17 @@
 //!
 //! Everything under the spaces is `pinned` (`popover::Row::pinned`): with a long list of spaces they
 //! stay in reach, and in a window too low to hold them the whole menu scrolls as one list
-//! (`popover::pinning`). Every row asks for a `Pick`; the bar runs it the way a menu item runs a
+//! (`popover::pinning`). Every row asks for an `Action`; the bar runs it the way a menu item runs a
 //! command (`Foot::run`, which calls `Browser::ui`) or opens the card it names. This module is pure:
 //! it builds rows from a `BrowserState`, no window, no GPUI.
 //!
 //! The profile menu the new-tab page's chip opens (`foot::open_profile_menu`) is `profile_rows`.
 
 use emblem_domain::BrowserState;
-use emblem_domain::spaces::SPACE_ACCENT_NAMES;
 use emblem_primitives::SpaceId;
-use serde_json::json;
 
 use crate::ui::popover::{Lead, Row};
-use crate::ui::space_forms::{
-    Action, Card, Command, SPACE_CAP, action_is_current, at_profile_cap, at_space_cap, profile_menu,
-};
-
-/// What choosing a row asks for.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Pick {
-    /// What the P5 menus ask for: enter a space, open a card, move a space, switch profile.
-    Do(Action),
-    /// Show the colour list of this space in place of the menu.
-    Colours(SpaceId),
-    /// Give this space this accent (`space.setAccent`).
-    SetAccent { space: SpaceId, accent: u8 },
-}
-
-impl Pick {
-    /// The command it runs, when it runs one (the others only change what is shown).
-    pub fn command(&self) -> Option<Command> {
-        match self {
-            Pick::Do(action) => action.command(),
-            Pick::Colours(_) => None,
-            Pick::SetAccent { space, accent } => Some(Command {
-                id: "space.setAccent",
-                params: json!({ "space": space.get(), "accent": accent }),
-            }),
-        }
-    }
-}
-
-/// Can a row's `pick` still be run for the state as it is: the space or profile it names is still
-/// there (a script may have deleted it since the menu opened)?
-pub fn pick_is_current(pick: &Pick, state: &BrowserState) -> bool {
-    match pick {
-        Pick::Do(action) => action_is_current(action, state),
-        Pick::Colours(space) | Pick::SetAccent { space, .. } => state.spaces.get(*space).is_some(),
-    }
-}
+use crate::ui::space_forms::{Action, Card, SPACE_CAP, at_profile_cap, at_space_cap, profile_menu};
 
 /// The hint of the space at `index` of the list: the key that enters it, for the first nine.
 fn key_hint(index: usize) -> Option<String> {
@@ -71,20 +33,20 @@ fn key_hint(index: usize) -> Option<String> {
 
 /// The rows of the space menu for a menu about `about` (the current space when it is gone). The
 /// first space is index 0 of `state.spaces.list()`.
-pub fn rows(state: &BrowserState, about: SpaceId) -> Vec<Row<Pick>> {
+pub fn rows(state: &BrowserState, about: SpaceId) -> Vec<Row<Action>> {
     let current = state.spaces.current();
     let about = if state.spaces.get(about).is_some() {
         about
     } else {
         current
     };
-    let mut rows: Vec<Row<Pick>> = state
+    let mut rows: Vec<Row<Action>> = state
         .spaces
         .list()
         .iter()
         .enumerate()
         .map(|(index, space)| {
-            let row = Row::item(space.name.clone(), Pick::Do(Action::Enter(space.id)))
+            let row = Row::item(space.name.clone(), Action::Enter(space.id))
                 .lead(Lead::Emoji(space.icon.clone()))
                 .checked(space.id == current);
             match key_hint(index) {
@@ -98,27 +60,27 @@ pub fn rows(state: &BrowserState, about: SpaceId) -> Vec<Row<Pick>> {
     if at_space_cap(state) {
         rows.push(Row::status(format!("You have {SPACE_CAP} spaces.")).pinned());
     } else {
-        rows.push(Row::item("New Space\u{2026}", Pick::Do(Action::Open(Card::NewSpace))).pinned());
+        rows.push(Row::item("New Space\u{2026}", Action::Open(Card::NewSpace)).pinned());
     }
     if let (Some(at), Some(this)) = (state.spaces.index_of(about), state.spaces.get(about)) {
         let last = state.spaces.list().len().saturating_sub(1);
         rows.push(
             Row::item(
                 format!("Rename \u{201c}{}\u{201d}\u{2026}", this.name),
-                Pick::Do(Action::Open(Card::RenameSpace(about))),
+                Action::Open(Card::RenameSpace(about)),
             )
             .pinned(),
         );
-        rows.push(Row::item("Icon\u{2026}", Pick::Do(Action::Open(Card::Icons(about)))).pinned());
-        rows.push(Row::item("Colour\u{2026}", Pick::Colours(about)).pinned());
+        rows.push(Row::item("Icon\u{2026}", Action::Open(Card::Icons(about))).pinned());
+        rows.push(Row::item("Colour\u{2026}", Action::Open(Card::SpaceColour(about))).pinned());
         if at > 0 {
             rows.push(
                 Row::item(
                     "Move Left",
-                    Pick::Do(Action::Move {
+                    Action::Move {
                         space: about,
                         to: at.saturating_sub(1),
-                    }),
+                    },
                 )
                 .pinned(),
             );
@@ -127,10 +89,10 @@ pub fn rows(state: &BrowserState, about: SpaceId) -> Vec<Row<Pick>> {
             rows.push(
                 Row::item(
                     "Move Right",
-                    Pick::Do(Action::Move {
+                    Action::Move {
                         space: about,
                         to: at.saturating_add(1),
-                    }),
+                    },
                 )
                 .pinned(),
             );
@@ -139,7 +101,7 @@ pub fn rows(state: &BrowserState, about: SpaceId) -> Vec<Row<Pick>> {
             rows.push(
                 Row::item(
                     format!("Delete \u{201c}{}\u{201d}\u{2026}", this.name),
-                    Pick::Do(Action::Open(Card::DeleteSpace(about))),
+                    Action::Open(Card::DeleteSpace(about)),
                 )
                 .pinned(),
             );
@@ -150,31 +112,20 @@ pub fn rows(state: &BrowserState, about: SpaceId) -> Vec<Row<Pick>> {
     let profiles = &state.profiles;
     if profiles.several() {
         rows.extend(profiles.list().iter().map(|p| {
-            Row::item(
-                p.name.clone(),
-                Pick::Do(Action::SwitchProfile(p.id.clone())),
-            )
-            .checked(&p.id == profiles.current())
-            .pinned()
+            Row::item(p.name.clone(), Action::SwitchProfile(p.id.clone()))
+                .checked(&p.id == profiles.current())
+                .pinned()
         }));
     }
     if at_profile_cap(state) {
         rows.push(Row::status(profiles_full_line()).pinned());
     } else {
-        rows.push(
-            Row::item(
-                "New Profile\u{2026}",
-                Pick::Do(Action::Open(Card::NewProfile)),
-            )
-            .pinned(),
-        );
+        rows.push(Row::item("New Profile\u{2026}", Action::Open(Card::NewProfile)).pinned());
     }
     rows.push(
         Row::item(
             "Rename Profile\u{2026}",
-            Pick::Do(Action::Open(Card::RenameProfile(
-                profiles.current().clone(),
-            ))),
+            Action::Open(Card::RenameProfile(profiles.current().clone())),
         )
         .pinned(),
     );
@@ -182,9 +133,7 @@ pub fn rows(state: &BrowserState, about: SpaceId) -> Vec<Row<Pick>> {
         rows.push(
             Row::item(
                 "Delete Profile\u{2026}",
-                Pick::Do(Action::Open(Card::DeleteProfile(
-                    profiles.current().clone(),
-                ))),
+                Action::Open(Card::DeleteProfile(profiles.current().clone())),
             )
             .pinned(),
         );
@@ -197,31 +146,11 @@ fn profiles_full_line() -> String {
     format!("You have {} profiles.", crate::ui::space_forms::PROFILE_CAP)
 }
 
-/// The colour list of `space`: the eight accents by name, each with its swatch, a check on the
-/// space's own. Empty when the space is gone.
-pub fn colour_rows(state: &BrowserState, space: SpaceId) -> Vec<Row<Pick>> {
-    let Some(this) = state.spaces.get(space) else {
-        return Vec::new();
-    };
-    SPACE_ACCENT_NAMES
-        .iter()
-        .zip(0_u8..)
-        .map(|(name, accent)| {
-            Row::item(*name, Pick::SetAccent { space, accent })
-                .lead(Lead::Accent(accent))
-                .checked(this.accent == accent)
-        })
-        .collect()
-}
-
 /// The profile menu the new-tab page's chip opens: the profiles with a check on the current one,
 /// then New Profile…, Rename Profile… and Delete Profile… (`space_forms::profile_menu`, whose
 /// actions are pinned under a long list).
-pub fn profile_rows(state: &BrowserState) -> Vec<Row<Pick>> {
+pub fn profile_rows(state: &BrowserState) -> Vec<Row<Action>> {
     profile_menu(state)
-        .into_iter()
-        .map(|row| row.map(Pick::Do))
-        .collect()
 }
 
 #[cfg(test)]
@@ -231,6 +160,7 @@ mod tests {
     use emblem_primitives::ProfileId;
 
     use crate::ui::popover::{RowKind, fit, max_height, pinning, scroll_index};
+    use crate::ui::space_forms::action_is_current;
 
     fn space(id: u64, name: &str, icon: &str, accent: u8) -> Space {
         Space {
@@ -263,7 +193,7 @@ mod tests {
         st
     }
 
-    fn labels(rows: &[Row<Pick>]) -> Vec<String> {
+    fn labels(rows: &[Row<Action>]) -> Vec<String> {
         rows.iter()
             .map(|r| match r.kind {
                 RowKind::Rule => "-".to_owned(),
@@ -339,10 +269,7 @@ mod tests {
             ]
         );
         // Each asks to enter its own space.
-        assert_eq!(
-            spaces[4].action,
-            Some(Pick::Do(Action::Enter(SpaceId::from_raw(5))))
-        );
+        assert_eq!(spaces[4].action, Some(Action::Enter(SpaceId::from_raw(5))));
     }
 
     /// The actions are about the space the menu is about: the current one from the chevron, the
@@ -361,26 +288,27 @@ mod tests {
         };
         assert_eq!(
             by("Rename \u{201c}Space 3\u{201d}\u{2026}"),
-            Some(Pick::Do(Action::Open(Card::RenameSpace(sid(3)))))
+            Some(Action::Open(Card::RenameSpace(sid(3))))
         );
+        assert_eq!(by("Icon\u{2026}"), Some(Action::Open(Card::Icons(sid(3)))));
         assert_eq!(
-            by("Icon\u{2026}"),
-            Some(Pick::Do(Action::Open(Card::Icons(sid(3)))))
+            by("Colour\u{2026}"),
+            Some(Action::Open(Card::SpaceColour(sid(3)))),
+            "Colour… opens the Colour card (eight swatches), not a list in the menu"
         );
-        assert_eq!(by("Colour\u{2026}"), Some(Pick::Colours(sid(3))));
         assert_eq!(
             by("Move Left"),
-            Some(Pick::Do(Action::Move {
+            Some(Action::Move {
                 space: sid(3),
                 to: 1
-            }))
+            })
         );
         assert_eq!(
             by("Move Right"),
-            Some(Pick::Do(Action::Move {
+            Some(Action::Move {
                 space: sid(3),
                 to: 3
-            }))
+            })
         );
         assert_eq!(rows.iter().filter(|r| r.checked).count(), 1);
         assert!(rows[0].checked, "Personal is the current space");
@@ -438,9 +366,7 @@ mod tests {
         assert!(rows_two[at + 1].checked && !rows_two[at + 2].checked);
         assert_eq!(
             rows_two[at + 2].action,
-            Some(Pick::Do(Action::SwitchProfile(
-                ProfileId::parse("p2").unwrap()
-            )))
+            Some(Action::SwitchProfile(ProfileId::parse("p2").unwrap()))
         );
         // Work current: it is checked and can be renamed and deleted.
         let mut on_work = two.clone();
@@ -458,9 +384,9 @@ mod tests {
                 .iter()
                 .find(|r| r.label == "Delete Profile\u{2026}")
                 .and_then(|r| r.action.clone()),
-            Some(Pick::Do(Action::Open(Card::DeleteProfile(
+            Some(Action::Open(Card::DeleteProfile(
                 ProfileId::parse("p2").unwrap()
-            ))))
+            )))
         );
     }
 
@@ -543,39 +469,6 @@ mod tests {
     }
 
     #[test]
-    fn the_colour_list_has_the_eight_accents_with_a_check_on_the_spaces_own() {
-        let mut st = state(2, 1, &[]);
-        let mut list = st.spaces.list().to_vec();
-        list[1].accent = 5;
-        st.spaces = Spaces::from_parts(list, SpaceId::from_raw(1));
-        let rows = colour_rows(&st, sid(2));
-        assert_eq!(
-            labels(&rows),
-            [
-                "Slate", "Maroon", "Orange", "Olive", "Green", "Teal", "Blue", "Violet"
-            ]
-        );
-        let checked: Vec<usize> = rows
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| r.checked)
-            .map(|(i, _)| i)
-            .collect();
-        assert_eq!(checked, [5]);
-        for (i, row) in rows.iter().enumerate() {
-            assert_eq!(row.lead, Some(Lead::Accent(u8::try_from(i).unwrap())));
-            assert_eq!(
-                row.action,
-                Some(Pick::SetAccent {
-                    space: sid(2),
-                    accent: u8::try_from(i).unwrap()
-                })
-            );
-        }
-        assert!(colour_rows(&st, sid(99)).is_empty());
-    }
-
-    #[test]
     fn the_chips_profile_menu_is_the_profile_menu_with_the_same_picks() {
         let st = state(1, 1, &[("personal", "Personal"), ("p2", "Work")]);
         let rows = profile_rows(&st);
@@ -592,28 +485,21 @@ mod tests {
         assert!(rows[0].checked);
         assert_eq!(
             rows[1].action,
-            Some(Pick::Do(Action::SwitchProfile(
-                ProfileId::parse("p2").unwrap()
-            )))
+            Some(Action::SwitchProfile(ProfileId::parse("p2").unwrap()))
         );
     }
 
     /// Every command a row runs is registered on the window's surface and its params pass the
-    /// command's own check (`space.setAccent` is checked when the engine has it: Task C adds it),
-    /// with the ids and params the contract names.
+    /// command's own check, with the ids and params the contract names. (The colour is not set from
+    /// the menu: the Colour card runs `space.setAccent` itself.)
     #[test]
     fn every_command_a_row_runs_is_registered_and_its_params_pass_its_schema() {
         let registry = emblem_engine::Registry::build(emblem_engine::cmds::all()).unwrap();
         let st = state(4, 2, &[("personal", "Personal"), ("p2", "Work")]);
-        let mut picks: Vec<Pick> = Vec::new();
+        let mut picks: Vec<Action> = Vec::new();
         for about in [sid(1), sid(2), sid(4)] {
             picks.extend(rows(&st, about).into_iter().filter_map(|r| r.action));
         }
-        picks.extend(
-            colour_rows(&st, sid(2))
-                .into_iter()
-                .filter_map(|r| r.action),
-        );
         picks.extend(profile_rows(&st).into_iter().filter_map(|r| r.action));
         let mut ids = std::collections::BTreeSet::new();
         for pick in &picks {
@@ -622,11 +508,7 @@ mod tests {
             };
             ids.insert(command.id);
             let Some(spec) = registry.get(command.id) else {
-                assert_eq!(
-                    command.id, "space.setAccent",
-                    "{command:?} is not registered"
-                );
-                continue;
+                panic!("{command:?} is not registered");
             };
             assert!(
                 spec.surfaces().contains(emblem_engine::Surface::Ui),
@@ -643,60 +525,35 @@ mod tests {
         }
         assert_eq!(
             ids.into_iter().collect::<Vec<_>>(),
-            [
-                "profile.switch",
-                "space.enter",
-                "space.move",
-                "space.setAccent"
-            ]
+            ["profile.switch", "space.enter", "space.move"]
         );
-        // The contract's exact words for the new one.
-        assert_eq!(
-            Pick::SetAccent {
-                space: sid(3),
-                accent: 6
-            }
-            .command(),
-            Some(Command {
-                id: "space.setAccent",
-                params: json!({"space": 3, "accent": 6})
-            })
-        );
-        // The ones that only change what is shown run nothing.
-        assert_eq!(Pick::Colours(sid(1)).command(), None);
-        assert_eq!(Pick::Do(Action::Open(Card::NewSpace)).command(), None);
+        // The ones that only open a card run nothing.
+        assert_eq!(Action::Open(Card::NewSpace).command(), None);
+        assert_eq!(Action::Open(Card::SpaceColour(sid(1))).command(), None);
     }
 
     /// A row for a space or a profile that has gone since the menu opened runs nothing.
     #[test]
     fn a_row_is_current_only_while_what_it_names_is_there() {
         let st = state(3, 1, &[("personal", "Personal"), ("p2", "Work")]);
-        let enter = Pick::Do(Action::Enter(sid(3)));
-        assert!(pick_is_current(&enter, &st));
-        assert!(pick_is_current(&Pick::Colours(sid(2)), &st));
-        assert!(pick_is_current(
-            &Pick::SetAccent {
-                space: sid(2),
-                accent: 1
-            },
+        let enter = Action::Enter(sid(3));
+        assert!(action_is_current(&enter, &st));
+        assert!(action_is_current(
+            &Action::Open(Card::SpaceColour(sid(2))),
             &st
         ));
         let smaller = state(2, 1, &[("personal", "Personal")]);
-        assert!(!pick_is_current(&enter, &smaller));
-        assert!(!pick_is_current(&Pick::Colours(sid(3)), &smaller));
-        assert!(!pick_is_current(
-            &Pick::SetAccent {
-                space: sid(3),
-                accent: 1
-            },
+        assert!(!action_is_current(&enter, &smaller));
+        assert!(!action_is_current(
+            &Action::Open(Card::SpaceColour(sid(3))),
             &smaller
         ));
-        assert!(!pick_is_current(
-            &Pick::Do(Action::SwitchProfile(ProfileId::parse("p2").unwrap())),
+        assert!(!action_is_current(
+            &Action::SwitchProfile(ProfileId::parse("p2").unwrap()),
             &smaller
         ));
-        assert!(!pick_is_current(
-            &Pick::Do(Action::Open(Card::DeleteSpace(sid(3)))),
+        assert!(!action_is_current(
+            &Action::Open(Card::DeleteSpace(sid(3))),
             &smaller
         ));
     }
@@ -715,7 +572,7 @@ mod tests {
             for about in [sid(1), sid(2), sid(3)] {
                 for row in rows(state, about) {
                     if row.label.starts_with("Delete") {
-                        let Some(Pick::Do(Action::Open(card))) = row.action else {
+                        let Some(Action::Open(card)) = row.action else {
                             panic!("{} does not open a card", row.label);
                         };
                         assert!(card.destructive(), "{}", row.label);

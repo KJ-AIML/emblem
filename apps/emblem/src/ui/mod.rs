@@ -22,13 +22,16 @@
 //!   are tiles and which rows;
 //! - `toolbar`: the toolbar at the top of the page's card (P6): the sidebar toggle, back, forward,
 //!   reload and the address pill; its pure part places the pill and says which buttons act;
-//! - `foot`: the foot of the sidebar (P5), the space icons and the profile badge under "New tab",
-//!   behind the `spaces` flag; its model (`FootModel`) is pure;
+//! - `foot`: the bottom bar of the sidebar (P6) on every left-tabs window: the downloads button, and
+//!   with the `spaces` flag on the space dots and the chevron that opens the space menu; its model
+//!   (`FootModel`) is pure;
 //! - `icons`: the fourteen embedded outline icons (P6) and the asset source that serves them;
 //! - `popover`: a small panel over the sidebar (a menu or a card) with its pure state machine; it
 //!   is drawn inside the sidebar's own tree, so it works in the peek's panel too;
-//! - `space_forms`: the foot's menus and cards (a space's menu, the profile menu, New Space, Rename,
-//!   Delete, New Profile, Delete Profile): their words, and the engine command each answer runs;
+//! - `space_menu`: the rows of the space menu the chevron, a "…" and a right click on a dot open, and
+//!   of the profile menu the new-tab page's chip opens (pure);
+//! - `space_forms`: the foot's cards (New Space, Rename, Icon, Colour, Delete, New Profile, Rename
+//!   and Delete Profile) and the profile menu: their words, and the engine command each answer runs;
 //! - `peek`: the state machine of a folded sidebar that comes out at the window's left edge;
 //! - `peek_panel`: the sidebar drawn in a child window over the page, for that peek;
 //! - `field`: the address field, a single-line text input; `field_text` its text and caret maths;
@@ -89,10 +92,6 @@ pub mod peek;
 pub mod peek_panel;
 pub mod popover;
 pub mod sidebar;
-#[allow(
-    dead_code,
-    reason = "P6-B: space_forms::space_menu and overflow_menu are replaced by space_menu.rs; the integration deletes them with their tests"
-)]
 pub mod space_forms;
 pub mod space_menu;
 pub mod suggestions;

@@ -532,66 +532,6 @@ pub fn accent_asked(card: &Card, now: u8, opened: Option<u8>) -> Option<u8> {
 
 // ---- the menus ---------------------------------------------------------------------------------------
 
-/// The right-click menu of `space`: how it signs in (a status line), Rename, Icon, Colour, Move Left and
-/// Move Right where there is room, `New Profile…` while there is one profile (the badge that
-/// would offer it is hidden), and Delete (never on the first space). Empty when the space is gone.
-pub fn space_menu(state: &BrowserState, space: SpaceId) -> Vec<Row<Action>> {
-    let Some(at) = state.spaces.index_of(space) else {
-        return Vec::new();
-    };
-    let Some(this) = state.spaces.get(space) else {
-        return Vec::new();
-    };
-    let last = state.spaces.list().len().saturating_sub(1);
-    let mut rows = vec![
-        Row::status(if this.shares_sign_ins {
-            SIGNED_IN
-        } else {
-            SIGNED_OUT
-        }),
-        Row::rule(),
-        Row::item(
-            format!("Rename \u{201c}{}\u{201d}\u{2026}", this.name),
-            Action::Open(Card::RenameSpace(space)),
-        ),
-        Row::item("Icon", Action::Open(Card::Icons(space))).more(),
-        Row::item("Colour", Action::Open(Card::SpaceColour(space))).more(),
-    ];
-    if at > 0 {
-        rows.push(Row::item(
-            "Move Left",
-            Action::Move {
-                space,
-                to: at.saturating_sub(1),
-            },
-        ));
-    }
-    if at < last {
-        rows.push(Row::item(
-            "Move Right",
-            Action::Move {
-                space,
-                to: at.saturating_add(1),
-            },
-        ));
-    }
-    if !state.profiles.several() {
-        rows.push(Row::rule());
-        rows.push(Row::item(
-            "New Profile\u{2026}",
-            Action::Open(Card::NewProfile),
-        ));
-    }
-    if space != SpaceId::FIRST {
-        rows.push(Row::rule());
-        rows.push(Row::item(
-            format!("Delete \u{201c}{}\u{201d}\u{2026}", this.name),
-            Action::Open(Card::DeleteSpace(space)),
-        ));
-    }
-    rows
-}
-
 /// The profile badge's menu: every profile with a check on the current one, `New Profile…`, and
 /// for the current one `Rename Profile…` and `Delete Profile…` (never on Personal).
 pub fn profile_menu(state: &BrowserState) -> Vec<Row<Action>> {
@@ -628,18 +568,6 @@ pub fn profile_menu(state: &BrowserState) -> Vec<Row<Action>> {
         );
     }
     rows
-}
-
-/// The "…" entry's menu: the spaces that did not fit the row, the current one checked.
-pub fn overflow_menu(state: &BrowserState, spaces: &[SpaceId]) -> Vec<Row<Action>> {
-    spaces
-        .iter()
-        .filter_map(|id| state.spaces.get(*id))
-        .map(|s| {
-            Row::item(format!("{}  {}", s.icon, s.name), Action::Enter(s.id))
-                .checked(s.id == state.spaces.current())
-        })
-        .collect()
 }
 
 // ---- the cards ----------------------------------------------------------------------------------------
@@ -1778,79 +1706,6 @@ mod tests {
     }
 
     #[test]
-    fn a_spaces_menu_says_how_it_signs_in_and_names_it() {
-        let st = state(1, &[]);
-        let work = space_menu(&st, SpaceId::from_raw(2));
-        assert_eq!(work[0].label, "Signed in");
-        assert!(!work[0].selectable());
-        let banking = space_menu(&st, SpaceId::from_raw(3));
-        assert_eq!(banking[0].label, "Signed out");
-        assert!(labels(&work).contains(&"Rename \u{201c}Work\u{201d}\u{2026}".to_owned()));
-        assert!(labels(&banking).contains(&"Delete \u{201c}Banking\u{201d}\u{2026}".to_owned()));
-        // The Icon row opens the grid and says so with a chevron.
-        let icon = work.iter().find(|r| r.label == "Icon").unwrap();
-        assert!(icon.more);
-        assert_eq!(
-            icon.action,
-            Some(Action::Open(Card::Icons(SpaceId::from_raw(2))))
-        );
-    }
-
-    #[test]
-    fn move_left_and_right_only_where_there_is_room() {
-        let st = state(1, &[]);
-        let at = |id: u64| labels(&space_menu(&st, SpaceId::from_raw(id)));
-        // The first has nobody to its left, the last nobody to its right.
-        assert!(!at(1).contains(&"Move Left".to_owned()));
-        assert!(at(1).contains(&"Move Right".to_owned()));
-        assert!(at(2).contains(&"Move Left".to_owned()));
-        assert!(at(2).contains(&"Move Right".to_owned()));
-        assert!(at(3).contains(&"Move Left".to_owned()));
-        assert!(!at(3).contains(&"Move Right".to_owned()));
-        // They ask for the neighbouring position.
-        let work = actions(&space_menu(&st, SpaceId::from_raw(2)));
-        assert!(work.contains(&Action::Move {
-            space: SpaceId::from_raw(2),
-            to: 0
-        }));
-        assert!(work.contains(&Action::Move {
-            space: SpaceId::from_raw(2),
-            to: 2
-        }));
-        // A single space has no room either way.
-        let one = BrowserState::default();
-        let menu = labels(&space_menu(&one, SpaceId::FIRST));
-        assert!(!menu.contains(&"Move Left".to_owned()));
-        assert!(!menu.contains(&"Move Right".to_owned()));
-    }
-
-    #[test]
-    fn the_first_space_cannot_be_deleted_from_its_menu() {
-        let st = state(1, &[]);
-        let personal = labels(&space_menu(&st, SpaceId::FIRST));
-        assert!(
-            !personal.iter().any(|l| l.starts_with("Delete")),
-            "{personal:?}"
-        );
-        let work = labels(&space_menu(&st, SpaceId::from_raw(2)));
-        assert!(work.iter().any(|l| l.starts_with("Delete")));
-        // A space that is gone has no menu.
-        assert!(space_menu(&st, SpaceId::from_raw(9)).is_empty());
-    }
-
-    #[test]
-    fn new_profile_is_in_a_spaces_menu_only_while_there_is_one_profile() {
-        let one = state(1, &[]);
-        let two = state(1, &[("personal", "Personal"), ("p2", "Work")]);
-        let has = |st: &BrowserState| {
-            labels(&space_menu(st, SpaceId::from_raw(2)))
-                .contains(&"New Profile\u{2026}".to_owned())
-        };
-        assert!(has(&one), "the badge is hidden with one profile");
-        assert!(!has(&two), "the badge has it");
-    }
-
-    #[test]
     fn the_profile_menu_checks_the_current_one_and_offers_rename_and_delete_off_personal() {
         let st = state(1, &[("personal", "Personal"), ("p2", "Work")]);
         let menu = profile_menu(&st);
@@ -1879,24 +1734,6 @@ mod tests {
         assert!(actions(&menu).contains(&Action::Open(Card::DeleteProfile(
             ProfileId::parse("p2").unwrap()
         ))));
-    }
-
-    #[test]
-    fn the_overflow_menu_lists_the_rest_and_checks_the_current_space() {
-        let st = state(3, &[]);
-        let rest = [SpaceId::from_raw(2), SpaceId::from_raw(3)];
-        let menu = overflow_menu(&st, &rest);
-        assert_eq!(labels(&menu), ["💼  Work", "🏢  Banking"]);
-        assert!(!menu[0].checked && menu[1].checked);
-        assert_eq!(
-            actions(&menu),
-            [
-                Action::Enter(SpaceId::from_raw(2)),
-                Action::Enter(SpaceId::from_raw(3))
-            ]
-        );
-        // A space that went is left out.
-        assert_eq!(overflow_menu(&st, &[SpaceId::from_raw(9)]).len(), 0);
     }
 
     #[test]
@@ -2580,7 +2417,7 @@ mod tests {
         // The foot's space menu offers the rename card of the space it is for.
         let work = SpaceId::from_raw(2);
         assert!(
-            actions(&space_menu(&st, work))
+            actions(&crate::ui::space_menu::rows(&st, work))
                 .contains(&Action::Open(card_for(CardKind::RenameSpace, &st)))
         );
     }
@@ -2686,17 +2523,6 @@ mod tests {
         );
         assert!(menu[..first_pinned].iter().all(|r| !r.pinned));
         assert_eq!(first_pinned, 2, "the two profiles scroll");
-        // The other menus have nothing pinned: they are short, or (the "…" list) all rows scroll.
-        assert!(
-            overflow_menu(&st, &[SpaceId::from_raw(2)])
-                .iter()
-                .all(|r| !r.pinned)
-        );
-        assert!(
-            space_menu(&st, SpaceId::from_raw(2))
-                .iter()
-                .all(|r| !r.pinned)
-        );
     }
 
     /// 16 profiles in a 500 pt window (at the limit the menu has no `New Profile…` row: three pinned
@@ -3261,28 +3087,6 @@ mod tests {
         assert_eq!(stepped_accent(200, Forward), 7);
         assert_eq!(stepped_accent(200, Back), 6);
         assert_eq!(stepped_accent(200, Cycle), 0);
-    }
-
-    /// The Colour row is in a space's menu, after Icon, opening the Colour card with a chevron.
-    #[test]
-    fn a_spaces_menu_has_a_colour_row_after_icon() {
-        let st = state(1, &[]);
-        let work = space_menu(&st, SpaceId::from_raw(2));
-        let names = labels(&work);
-        let icon = names.iter().position(|l| l == "Icon").unwrap();
-        assert_eq!(names[icon + 1], "Colour");
-        let colour = &work[icon + 1];
-        assert!(colour.more);
-        assert_eq!(
-            colour.action,
-            Some(Action::Open(Card::SpaceColour(SpaceId::from_raw(2))))
-        );
-        // A row that opens a card is current while its space is.
-        assert!(action_is_current(colour.action.as_ref().unwrap(), &st));
-        assert!(!action_is_current(
-            &Action::Open(Card::SpaceColour(SpaceId::from_raw(9))),
-            &st
-        ));
     }
 
     /// Eight 22-point swatches make a row where the card is full width, and two rows of four where the

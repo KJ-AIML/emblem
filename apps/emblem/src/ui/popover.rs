@@ -17,7 +17,7 @@
 
 use gpui::{Div, ScrollHandle, Stateful, div, prelude::*, px};
 
-use crate::ui::theme::{Theme, accent_swatch};
+use crate::ui::theme::Theme;
 
 /// The room kept between a popover and the sidebar's edges, in points.
 pub const MARGIN: f32 = 8.;
@@ -42,9 +42,8 @@ pub const RADIUS: f32 = ROW_R + PAD;
 pub const GAP_ABOVE: f32 = 6.;
 /// The column a check mark takes when any row of a menu has one.
 const CHECK_W: f32 = 14.;
-/// The cell of a row's emoji or swatch, and the swatch's disc.
+/// The cell of a row's emoji.
 const LEAD_W: f32 = 20.;
-const SWATCH_D: f32 = 11.;
 
 /// What a row is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,12 +56,10 @@ pub enum RowKind {
     Rule,
 }
 
-/// What stands before a row's label: a space's emoji, or the swatch of an accent (P6: the colour
-/// list of a space's menu; `theme::accent_swatch` gives its colour).
+/// What stands before a row's label: a space's emoji.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Lead {
     Emoji(String),
-    Accent(u8),
 }
 
 /// One row of a menu; `A` is what choosing it asks for.
@@ -72,8 +69,6 @@ pub struct Row<A> {
     pub label: String,
     pub checked: bool,
     pub enabled: bool,
-    /// The row opens something more (a chevron after the label).
-    pub more: bool,
     /// The row stays in view when the menu scrolls (the actions under a long list: `New
     /// Profile…`). Pinned rows are the last ones of a menu, in order.
     pub pinned: bool,
@@ -92,7 +87,6 @@ impl<A> Row<A> {
             label: label.into(),
             checked: false,
             enabled: true,
-            more: false,
             pinned: false,
             lead: None,
             hint: None,
@@ -107,7 +101,6 @@ impl<A> Row<A> {
             label: label.into(),
             checked: false,
             enabled: false,
-            more: false,
             pinned: false,
             lead: None,
             hint: None,
@@ -122,7 +115,6 @@ impl<A> Row<A> {
             label: String::new(),
             checked: false,
             enabled: false,
-            more: false,
             pinned: false,
             lead: None,
             hint: None,
@@ -135,18 +127,13 @@ impl<A> Row<A> {
         self
     }
 
-    pub fn more(mut self) -> Row<A> {
-        self.more = true;
-        self
-    }
-
     /// Keeps the row in view when the menu scrolls.
     pub fn pinned(mut self) -> Row<A> {
         self.pinned = true;
         self
     }
 
-    /// Puts an emoji or a swatch before the label.
+    /// Puts an emoji before the label.
     pub fn lead(mut self, lead: Lead) -> Row<A> {
         self.lead = Some(lead);
         self
@@ -156,21 +143,6 @@ impl<A> Row<A> {
     pub fn hint(mut self, hint: impl Into<String>) -> Row<A> {
         self.hint = Some(hint.into());
         self
-    }
-
-    /// The same row asking for what `f` makes of its action.
-    pub fn map<B>(self, f: impl FnOnce(A) -> B) -> Row<B> {
-        Row {
-            kind: self.kind,
-            label: self.label,
-            checked: self.checked,
-            enabled: self.enabled,
-            more: self.more,
-            pinned: self.pinned,
-            lead: self.lead,
-            hint: self.hint,
-            action: self.action.map(f),
-        }
     }
 
     /// This row's height in a menu.
@@ -514,8 +486,8 @@ pub fn panel(left: f32, width: f32, bottom: f32, max_h: f32, theme: Theme) -> Di
         .left(px(left))
 }
 
-/// What leads a row: its emoji in a 20 pt cell, or the accent's swatch, a 10 pt disc in the same cell.
-fn lead_element(lead: &Lead, theme: Theme) -> gpui::AnyElement {
+/// What leads a row: its emoji in a 20 pt cell.
+fn lead_element(lead: &Lead) -> gpui::AnyElement {
     let cell = div()
         .flex()
         .flex_none()
@@ -524,14 +496,6 @@ fn lead_element(lead: &Lead, theme: Theme) -> gpui::AnyElement {
         .w(px(LEAD_W));
     match lead {
         Lead::Emoji(emoji) => cell.text_size(px(13.)).child(emoji.clone()),
-        Lead::Accent(accent) => cell.child(
-            div()
-                .size(px(SWATCH_D))
-                .rounded_full()
-                .border_1()
-                .border_color(theme.rule)
-                .bg(accent_swatch(*accent)),
-        ),
     }
     .into_any_element()
 }
@@ -603,7 +567,7 @@ pub fn menu<A>(
                                 .child(if row.checked { "\u{2713}" } else { "" }),
                         )
                     })
-                    .children(row.lead.as_ref().map(|lead| lead_element(lead, theme)))
+                    .children(row.lead.as_ref().map(|lead| lead_element(lead)))
                     .child(
                         div()
                             .flex_1()
@@ -619,15 +583,7 @@ pub fn menu<A>(
                             .text_size(px(11.))
                             .text_color(theme.ink_dim)
                             .child(hint.clone())
-                    }))
-                    .when(row.more, |d| {
-                        d.child(
-                            div()
-                                .flex_none()
-                                .text_color(theme.ink_dim)
-                                .child("\u{203a}"),
-                        )
-                    });
+                    }));
                 attach(i, base).into_any_element()
             }
         }
@@ -683,7 +639,7 @@ mod tests {
             Row::status("Signed in"),
             Row::rule(),
             Row::item("Rename", "rename"),
-            Row::item("Icon", "icon").more(),
+            Row::item("Icon", "icon"),
             Row {
                 enabled: false,
                 ..Row::item("Move Left", "left")
@@ -1093,45 +1049,39 @@ mod tests {
         assert!(menu.contains(".partition(|(_, r)| !(pin && r.pinned))"));
     }
 
-    /// P6: a row carries an emoji or a swatch before its label and a hint after it; `map` changes
-    /// what choosing it asks for and nothing else.
+    /// P6: a row carries an emoji before its label and a hint after it.
     #[test]
-    fn a_row_carries_a_lead_and_a_hint_and_map_keeps_them() {
+    fn a_row_carries_a_lead_and_a_hint() {
         let row = Row::item("Work", 7)
             .checked(true)
             .lead(Lead::Emoji("\u{1f4bc}".to_owned()))
             .hint("\u{2303}2")
-            .more()
             .pinned();
-        let mapped = row.clone().map(|n| n * 2);
-        assert_eq!(mapped.action, Some(14));
         assert_eq!(
             (
-                &mapped.label,
-                mapped.checked,
-                &mapped.lead,
-                &mapped.hint,
-                mapped.more,
-                mapped.pinned,
-                mapped.enabled,
-                mapped.kind
+                &row.label,
+                row.checked,
+                &row.lead,
+                &row.hint,
+                row.pinned,
+                row.enabled,
+                row.kind,
+                row.action
             ),
             (
-                &row.label,
+                &"Work".to_owned(),
                 true,
                 &Some(Lead::Emoji("\u{1f4bc}".to_owned())),
                 &Some("\u{2303}2".to_owned()),
                 true,
                 true,
-                true,
-                RowKind::Item
+                RowKind::Item,
+                Some(7)
             )
         );
-        // A plain row has neither, and a status line or a rule maps to the same kind of row.
+        // A plain row has neither.
         assert_eq!(Row::item("x", 1).lead, None);
         assert_eq!(Row::item("x", 1).hint, None);
-        assert_eq!(Row::<u8>::status("s").map(|n| n + 1).kind, RowKind::Status);
-        assert_eq!(Row::<u8>::rule().map(|n| n + 1).action, None);
         // A lead or a hint does not make a status line choosable.
         assert!(!Row::<u8>::status("s").hint("h").selectable());
     }
