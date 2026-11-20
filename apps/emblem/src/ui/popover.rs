@@ -567,7 +567,7 @@ pub fn menu<A>(
                                 .child(if row.checked { "\u{2713}" } else { "" }),
                         )
                     })
-                    .children(row.lead.as_ref().map(|lead| lead_element(lead)))
+                    .children(row.lead.as_ref().map(lead_element))
                     .child(
                         div()
                             .flex_1()
