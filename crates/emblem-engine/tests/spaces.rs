@@ -1241,6 +1241,8 @@ fn every_space_command_says_unavailable_with_the_flag_off() -> Res<()> {
         ("space.new", json!({})),
         ("space.rename", json!({ "name": "x" })),
         ("space.setIcon", json!({ "icon": "🚀" })),
+        ("space.setAccent", json!({ "accent": 3 })),
+        ("space.new", json!({ "accent": 3 })),
         ("space.move", json!({ "to": 1 })),
         ("space.delete", json!({ "space": 2 })),
         ("space.enter", json!({ "space": 2 })),
@@ -2078,6 +2080,156 @@ fn five_hundred_tabs_over_five_spaces_make_one_view_and_every_command_stays_in_i
     assert_eq!(
         w.state().strip.selected_tab().map(|t| t.life),
         Some(Life::Active)
+    );
+    Ok(())
+}
+
+// ---- accent colours (P6 C) -------------------------------------------------------------------------
+
+fn accents(w: &W) -> Vec<u8> {
+    w.state().spaces.list().iter().map(|s| s.accent).collect()
+}
+
+#[test]
+fn a_new_space_takes_the_first_colour_no_space_has_and_one_can_be_chosen() -> Res<()> {
+    // The three spaces of `standard` are all neutral (0), so the first free colour is 1.
+    let mut w = W::standard()?;
+    assert_eq!(accents(&w), [0, 0, 0]);
+    w.ui("space.new", json!({}))?; // space 4
+    w.ui("space.new", json!({ "accent": 6 }))?; // space 5
+    w.ui("space.new", json!({}))?; // space 6: 0, 1 and 6 are in use
+    w.ui("space.new", json!({ "accent": 0 }))?; // space 7: the neutral look on purpose
+    assert_eq!(accents(&w), [0, 0, 0, 1, 6, 2, 0]);
+    // It is written with the list, and the list is what the next launch reads.
+    let doc = w.last_spaces()?;
+    let written: Vec<u8> = doc.list.iter().map(|s| s.accent).collect();
+    assert_eq!(written, [0, 0, 0, 1, 6, 2, 0]);
+    // A deleted space's colour is free again.
+    w.ui("space.delete", json!({ "space": 4 }))?;
+    w.ui("space.new", json!({}))?;
+    assert_eq!(accents(&w), [0, 0, 0, 6, 2, 0, 1]);
+    Ok(())
+}
+
+#[test]
+fn a_colour_that_is_none_is_refused_with_the_rule_and_makes_nothing() -> Res<()> {
+    let mut w = W::standard()?;
+    for bad in [
+        json!({ "accent": 8 }),
+        json!({ "accent": 300 }),
+        json!({ "accent": -1 }),
+        json!({ "accent": "red" }),
+        json!({ "accent": 1.5 }),
+        json!({ "accent": null, "colour": 1 }),
+    ] {
+        let err = w
+            .ui("space.new", bad.clone())
+            .err()
+            .ok_or_else(|| format!("{bad} was accepted"))?;
+        assert_eq!(err.code, ErrorCode::BadParams, "{bad}");
+    }
+    // The rule is said in words that tell what to send.
+    let err = w
+        .ui("space.new", json!({ "accent": 8 }))
+        .err()
+        .ok_or("8 was accepted")?;
+    assert!(err.message.contains("0 to 7"), "{}", err.message);
+    assert_eq!(w.state().spaces.list().len(), 3, "nothing was made");
+    assert_eq!(w.current(), sid(1));
+    Ok(())
+}
+
+#[test]
+fn space_set_accent_colours_the_current_or_a_named_space_and_writes_the_list() -> Res<()> {
+    let mut w = W::standard()?;
+    let here = w.here();
+    w.ui("space.setAccent", json!({ "accent": 3 }))?; // no space: the current one
+    assert_eq!(accents(&w), [3, 0, 0]);
+    w.ui("space.setAccent", json!({ "space": 2, "accent": 7 }))?; // a parked space
+    assert_eq!(accents(&w), [3, 7, 0]);
+    let doc = w.last_spaces()?;
+    let written: Vec<u8> = doc.list.iter().map(|s| s.accent).collect();
+    assert_eq!(written, [3, 7, 0]);
+    assert_eq!(doc.current, sid(1), "a colour does not switch space");
+    assert_eq!(w.current(), sid(1));
+    assert_eq!(w.here(), here, "and touches no tab");
+    assert_eq!(w.parked(2), ["pin2.test", "b1.test", "b2.test"]);
+    // Back to neutral is a colour too.
+    w.ui("space.setAccent", json!({ "accent": 0 }))?;
+    assert_eq!(accents(&w), [0, 7, 0]);
+    // The same colour again says nothing and writes nothing.
+    let writes = w.host.persisted.len();
+    w.ui("space.setAccent", json!({ "space": 2, "accent": 7 }))?;
+    assert_eq!(w.host.persisted.len(), writes);
+    // The script surface may colour a space as well.
+    w.script("space.setAccent", json!({ "space": 3, "accent": 4 }))?;
+    assert_eq!(accents(&w), [0, 7, 4]);
+    Ok(())
+}
+
+#[test]
+fn space_set_accent_checks_its_params() -> Res<()> {
+    let mut w = W::standard()?;
+    for bad in [
+        json!({ "accent": 8 }),
+        json!({ "accent": 255 }),
+        json!({ "accent": 256 }),
+        json!({ "accent": -1 }),
+        json!({ "accent": "3" }),
+        json!({ "accent": 2.5 }),
+        json!({ "accent": null }),
+        json!({}),
+        json!({ "space": 2 }),
+        json!({ "space": 2, "accent": 1, "icon": "x" }),
+    ] {
+        assert_eq!(
+            code(w.ui("space.setAccent", bad.clone()))?,
+            ErrorCode::BadParams,
+            "{bad}"
+        );
+    }
+    let err = w
+        .ui("space.setAccent", json!({ "accent": 9 }))
+        .err()
+        .ok_or("9 was accepted")?;
+    assert!(err.message.contains("0 to 7"), "{}", err.message);
+    assert_eq!(
+        code(w.ui("space.setAccent", json!({ "space": 9, "accent": 1 })))?,
+        ErrorCode::NotFound
+    );
+    assert_eq!(accents(&w), [0, 0, 0], "nothing changed");
+    Ok(())
+}
+
+#[test]
+fn renaming_can_carry_a_colour_and_an_unchanged_name_still_takes_it() -> Res<()> {
+    let mut w = W::standard()?;
+    w.ui(
+        "space.rename",
+        json!({ "space": 2, "name": " Job ", "accent": 5 }),
+    )?;
+    let two = w.state().spaces.get(sid(2)).cloned().ok_or("no space 2")?;
+    assert_eq!((two.name.as_str(), two.accent), ("Job", 5));
+    // The same name and a new colour: the colour is the change.
+    w.ui(
+        "space.rename",
+        json!({ "space": 2, "name": "Job", "accent": 6 }),
+    )?;
+    assert_eq!(accents(&w), [0, 6, 0]);
+    // No colour in the params leaves the colour alone.
+    w.ui("space.rename", json!({ "space": 2, "name": "Work" }))?;
+    assert_eq!(accents(&w), [0, 6, 0]);
+    // A colour that is none refuses the whole rename: the name does not change either.
+    assert_eq!(
+        code(w.ui(
+            "space.rename",
+            json!({ "space": 2, "name": "Nope", "accent": 8 })
+        ))?,
+        ErrorCode::BadParams
+    );
+    assert_eq!(
+        w.state().spaces.get(sid(2)).map(|s| s.name.as_str()),
+        Some("Work")
     );
     Ok(())
 }

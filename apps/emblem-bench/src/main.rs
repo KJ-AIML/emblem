@@ -89,6 +89,7 @@ page.findEnd
 space.new
 space.rename
 space.setIcon
+space.setAccent
 space.move
 space.delete
 space.enter

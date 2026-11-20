@@ -1,5 +1,5 @@
-//! Space commands: `space.new`, `space.rename`, `space.setIcon`, `space.move`, `space.delete`,
-//! `space.enter`, `space.enterIndex`, `space.next`, `space.prev` and `tab.moveToSpace` (P5).
+//! Space commands: `space.new`, `space.rename`, `space.setIcon`, `space.setAccent` (P6), `space.move`,
+//! `space.delete`, `space.enter`, `space.enterIndex`, `space.next`, `space.prev` and `tab.moveToSpace` (P5).
 //!
 //! The ids and params are the contract of the plan (`docs/emblem/2026-11-17-emblem-p5-spaces-profiles-plan.md`,
 //! "Engine commands"). All are on `Surfaces::UI | SCRIPT` and answer `Unavailable` while the
@@ -20,13 +20,19 @@
 //! - *The data store.* A view made here is on its space's store (`store_key_in`): the state the
 //!   command reads is still the one before the switch, so the space is named, not looked up.
 //!
-//! - **`space.new {name?, icon?, sharesSignIns?}`** adds a space at the end, **enters it**, and answers
-//!   `{space, selected, changed}`. The name is `Space N` (N is the number of spaces it makes) unless
-//!   given (`clean_name`: trimmed, 1 to 40 characters, no control character), the icon is the first of
-//!   the palette that no space has unless given (`valid_icon`: one emoji), and it shares the profile's
-//!   sign-ins unless told it does not. At most `MAX_SPACES` (`busy`).
-//! - **`space.rename {space?, name}`**, **`space.setIcon {space?, icon}`**, **`space.move {space?, to}`**:
-//!   `space` is the current one when left out. `to` is an index in the list (past the end is the end).
+//! - **`space.new {name?, icon?, accent?, sharesSignIns?}`** adds a space at the end, **enters it**, and
+//!   answers `{space, selected, changed}`. The name is `Space N` (N is the number of spaces it makes)
+//!   unless given (`clean_name`: trimmed, 1 to 40 characters, no control character), the icon is the first
+//!   of the palette that no space has unless given (`valid_icon`: one emoji), the accent colour is the
+//!   first of the eight that no space has unless given (`Spaces::next_accent`; 0 to 7), and it shares the
+//!   profile's sign-ins unless told it does not. At most `MAX_SPACES` (`busy`).
+//! - **`space.rename {space?, name, accent?}`**, **`space.setIcon {space?, icon}`**,
+//!   **`space.setAccent {space?, accent}`**, **`space.move {space?, to}`**: `space` is the current one
+//!   when left out. `to` is an index in the list (past the end is the end). `accent` is a whole number
+//!   from 0 to 7 (`SPACE_ACCENT_NAMES`: Slate, Maroon, ...; 0 is the neutral look), and anything else is
+//!   `BadParams` (`checked_accent`). `space.rename` takes the colour too (P6 C) so that the Rename card,
+//!   whose button runs one command, sets the name and the colour together, and a colour that is none
+//!   refuses the whole rename.
 //! - **`space.delete {space?}`**: the first space cannot be (`unavailable`). When it is the current
 //!   one, the first space is entered first. Its tabs close, and are not offered to `tab.reopen`; their
 //!   views go. A space with sign-ins of its own has its data store erased (`Effect::EraseStore`, after
@@ -45,7 +51,7 @@
 //!   fresh page on the right store); a pin that lands in a space that is not shown sleeps. The answer
 //!   is `{tab, space, name}`, for the window's notice, "Moved to <name>".
 
-use emblem_domain::spaces::{clean_name, valid_icon};
+use emblem_domain::spaces::{SPACE_ACCENT_NAMES, clean_name, valid_icon};
 use emblem_domain::tabs::lifecycle::{self, Transition};
 use emblem_domain::{BrowserState, Event, Life, Space, Strip, Tab, TabOrigin};
 use emblem_primitives::{DisabledReason, ErrorCode, SpaceId, StoreKey, TabId};
@@ -74,12 +80,23 @@ const SPACES_OFF: DisabledReason = DisabledReason {
 
 const NAME_RULE: &str = "name: 1 to 40 characters, no control characters";
 const ICON_RULE: &str = "icon: one emoji";
+const ACCENT_RULE: &str = "accent: a whole number from 0 to 7 (0 Slate, 1 Maroon, 2 Orange, 3 Olive, 4 Green, 5 Teal, 6 Blue, 7 Violet)";
+
+/// The accent colour `raw` asks for, 0 to 7. A number is read as a wide integer so that one below 0 or
+/// above 255 gets the rule in words and not a decoder's "expected u8".
+fn checked_accent(raw: i64) -> Result<u8, CmdError> {
+    u8::try_from(raw)
+        .ok()
+        .filter(|accent| usize::from(*accent) < SPACE_ACCENT_NAMES.len())
+        .ok_or_else(|| CmdError::bad_params(ACCENT_RULE))
+}
 
 pub(super) fn all() -> Vec<CommandSpec> {
     vec![
         spec::<SpaceNew>(),
         spec::<SpaceRename>(),
         spec::<SpaceSetIcon>(),
+        spec::<SpaceSetAccent>(),
         spec::<SpaceMove>(),
         spec::<SpaceDelete>(),
         spec::<SpaceEnter>(),
@@ -277,12 +294,15 @@ pub(crate) struct NewParams {
     /// One emoji; the first of the palette that no space has when left out.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
+    /// The accent colour, 0 to 7 (0 is the neutral look); the first colour no space has when left out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accent: Option<i64>,
     /// Does it use the profile's cookies and sign-ins? Yes when left out.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shares_sign_ins: Option<bool>,
 }
 
-/// `space.new {name?, icon?, sharesSignIns?}`: see the module docs.
+/// `space.new {name?, icon?, accent?, sharesSignIns?}`: see the module docs.
 pub(crate) struct SpaceNew;
 
 impl Command for SpaceNew {
@@ -308,10 +328,20 @@ impl Command for SpaceNew {
                 NewParams {
                     name: Some("Banking".to_owned()),
                     icon: Some("🏦".to_owned()),
+                    accent: None,
                     shares_sign_ins: Some(false),
                 },
                 ErrorCode::Unavailable,
                 "with spaces on, a space with sign-ins of its own, signed out of everything",
+            ),
+            Example::err(
+                NewParams {
+                    name: Some("Reading".to_owned()),
+                    accent: Some(5),
+                    ..NewParams::default()
+                },
+                ErrorCode::Unavailable,
+                "with spaces on, a space tinted Teal (accent 5; 0 to 7, the first colour no space has when left out)",
             ),
         ]
     }
@@ -333,13 +363,16 @@ impl Command for SpaceNew {
             Some(_) => return Err(CmdError::bad_params(ICON_RULE)),
             None => st.spaces.next_icon().to_owned(),
         };
+        let accent = match p.accent {
+            Some(raw) => checked_accent(raw)?,
+            None => st.spaces.next_accent(),
+        };
         let space = Space {
             id: st.spaces.next_space_id(),
             name,
             icon,
             shares_sign_ins: p.shares_sign_ins.unwrap_or(true),
-            // The neutral look until P6 Task C lets `space.new` choose (`Spaces::next_accent`).
-            accent: 0,
+            accent,
         };
         ctx.emit(Event::SpaceAdded {
             space: space.clone(),
@@ -363,9 +396,12 @@ pub(crate) struct RenameParams {
     pub space: Option<SpaceId>,
     /// 1 to 40 characters, no control character; white space around it is dropped.
     pub name: String,
+    /// A new accent colour, 0 to 7, set with the name; the colour stays as it is when left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accent: Option<i64>,
 }
 
-/// `space.rename {space?, name}`.
+/// `space.rename {space?, name, accent?}`.
 pub(crate) struct SpaceRename;
 
 impl Command for SpaceRename {
@@ -385,6 +421,7 @@ impl Command for SpaceRename {
             RenameParams {
                 space: None,
                 name: "Work".to_owned(),
+                accent: None,
             },
             ErrorCode::Unavailable,
             "spaces are off (they are by default). With them on: the current space is called `Work`",
@@ -394,10 +431,17 @@ impl Command for SpaceRename {
     fn run(ctx: &mut Ctx<'_>, p: RenameParams) -> Result<Outcome<()>, CmdError> {
         let space = named(ctx, p.space)?;
         let name = clean_name(&p.name).ok_or_else(|| CmdError::bad_params(NAME_RULE))?;
+        let accent = p.accent.map(checked_accent).transpose()?;
         if name != space.name {
             ctx.emit(Event::SpaceRenamed {
                 space: space.id,
                 name,
+            });
+        }
+        if let Some(accent) = accent.filter(|accent| *accent != space.accent) {
+            ctx.emit(Event::SpaceAccentSet {
+                space: space.id,
+                accent,
             });
         }
         Ok(Outcome::Ready(()))
@@ -449,6 +493,57 @@ impl Command for SpaceSetIcon {
             ctx.emit(Event::SpaceIconSet {
                 space: space.id,
                 icon: p.icon,
+            });
+        }
+        Ok(Outcome::Ready(()))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SetAccentParams {
+    /// The space; the current one when left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space: Option<SpaceId>,
+    /// The accent colour: a whole number from 0 to 7 (0 Slate, 1 Maroon, 2 Orange, 3 Olive, 4 Green,
+    /// 5 Teal, 6 Blue, 7 Violet). 0 is the neutral look.
+    pub accent: i64,
+}
+
+/// `space.setAccent {space?, accent}`: the colour the space tints its window with. It changes no tab,
+/// does not switch space, and says nothing when the space has that colour already.
+pub(crate) struct SpaceSetAccent;
+
+impl Command for SpaceSetAccent {
+    const ID: &'static str = "space.setAccent";
+    const KIND: Kind = Kind::Action;
+    const ACCESS: Access = Access::Open;
+    const SURFACES: Surfaces = UI_SCRIPT;
+    type Params = SetAccentParams;
+    type Output = ();
+
+    fn available(s: &BrowserState) -> Result<(), DisabledReason> {
+        spaces_on(s)
+    }
+
+    fn examples() -> Vec<Example<SetAccentParams>> {
+        vec![Example::err(
+            SetAccentParams {
+                space: Some(SpaceId::from_raw(2)),
+                accent: 1,
+            },
+            ErrorCode::Unavailable,
+            "spaces are off (they are by default). With them on: space 2 is tinted Maroon (0 to 7)",
+        )]
+    }
+
+    fn run(ctx: &mut Ctx<'_>, p: SetAccentParams) -> Result<Outcome<()>, CmdError> {
+        let space = named(ctx, p.space)?;
+        let accent = checked_accent(p.accent)?;
+        if accent != space.accent {
+            ctx.emit(Event::SpaceAccentSet {
+                space: space.id,
+                accent,
             });
         }
         Ok(Outcome::Ready(()))
@@ -885,8 +980,8 @@ mod tests {
     use emblem_domain::spaces::MAX_NAME_CHARS;
 
     #[test]
-    fn there_are_ten_space_commands_and_the_limits_are_what_the_module_says() {
-        assert_eq!(all().len(), 10);
+    fn there_are_eleven_space_commands_and_the_limits_are_what_the_module_says() {
+        assert_eq!(all().len(), 11);
         assert_eq!(MAX_NAME_CHARS, 40, "the rule the BadParams message states");
         assert!(NAME_RULE.contains("40"));
         assert_eq!(MAX_SPACES, 32);
