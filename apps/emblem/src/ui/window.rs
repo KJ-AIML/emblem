@@ -986,7 +986,7 @@ impl WindowView {
             .state()
             .strip
             .selected_tab()
-            .is_some_and(|t| t.life == Life::Internal)
+            .is_some_and(|t| t.life == Life::Internal || crate::ui::pages::newtab::shows(t))
     }
 
     fn with_host(&self, f: impl FnOnce(&mut HostView) -> bool) -> bool {

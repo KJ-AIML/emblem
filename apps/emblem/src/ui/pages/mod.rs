@@ -2,7 +2,10 @@
 //! is `Life::Internal`. No web view is involved: the engine never makes one for these tabs.
 //!
 //! The downloads page (`downloads`), the history page (`history`), the bookmarks page
-//! (`bookmarks`), the settings page (`settings`) and the hidden-items page (`hidden`) are their own. The reader is not one of them:
+//! (`bookmarks`), the settings page (`settings`) and the hidden-items page (`hidden`) are their own.
+//! The new-tab page (`newtab`) is the page of a blank tab, a tab with no address: it is not an
+//! `emblem://` page (the tab is not `Life::Internal`), the page slot draws it in place of the tab's
+//! empty web view (`newtab::shows`). The reader is not one of them:
 //! it is a web view of static HTML (`emblem-web-wk`'s reading view), a tab with a view like any
 //! other, so the slot hosts it as it does a page (`InternalPage::is_drawn`).
 //! `view_for` picks the view of a page, `selected_page` the view the slot draws for the selected
@@ -12,6 +15,7 @@ pub mod bookmarks;
 pub mod downloads;
 pub mod hidden;
 pub mod history;
+pub mod newtab;
 pub mod settings;
 
 use emblem_domain::{BrowserState, InternalPage, Life, Strip};

@@ -1,0 +1,1374 @@
+//! The new-tab page: what a blank tab (a tab with no address) shows (P6 Task D).
+//!
+//! A blank tab is not an `emblem://` page: it is an ordinary tab that has no address yet, and the
+//! engine gives it a web view (empty) like any other. The page slot draws this page over that view
+//! instead (`shows`: the tab has no address and is not `Life::Internal`), and places no web view
+//! for it (`placed_surface`), so the empty view stays hidden. The moment the tab has an address
+//! (`TabNavigated`) the page is gone and the slot places the view as for any tab.
+//!
+//! **What it draws.** On the card colour of the space (`theme::frame_colours`), a centred column:
+//! Emblem's mark (the app icon, `assets/newtab-mark.png`, 9.7 KB; a rounded square with an "E" if
+//! it cannot be decoded), a search card at most 560 points wide with one large input (17 point
+//! text) and a hint row, and under it up to 8 site tiles in two rows of four (`Metrics` is the
+//! arithmetic; fewer columns and more rows on a narrow page). At the top-left a chip with the
+//! current profile's name opens the profile menu (`chip_visible`: the `spaces` flag on). No
+//! animation, no network, nothing that asks a page for anything.
+//!
+//! **Tiles.** The most visited sites of this profile, from `BrowserState::history` (`tiles`): one
+//! per site (the host, with its port, whatever the scheme and a leading `www.`), the visits of its
+//! pages added, ranked by visits and then by the latest visit, web pages only, 8 at most. The
+//! favicon is the state's (`BrowserState::icons`, 24 points in a 48 point tile), else the site's
+//! first letter. A click navigates THIS tab to the site (`tab.navigate {id, url}`). **R4:** a
+//! private tab has none, and the page does not read the history for it at all: not for tiles and
+//! not for suggestions (`NewTabPage::sync`, `NewTabPage::typed`); the decision is the tab's own
+//! `private` flag. An empty history has no tiles and the page says nothing about it.
+//!
+//! **Enter.** The text goes to `field.submit`, the command the address field runs (its
+//! `interpret`, the settings' search engine), which loads it in the selected tab: this tab, since
+//! the page is only drawn for the selected one (`submit_command`). Esc does nothing here (the
+//! input's `Cancel` is not listened to), and so does Tab. Under the input, the suggestions
+//! (`field.suggest`, as the address field's, in the page itself and not in a child window: the
+//! page is GPUI, so there is nothing to cover) with Up and Down and Enter; none in a private tab.
+//!
+//! **The keyboard** follows the window's hand-off rules (`window.rs` module docs): GPUI focus on
+//! the input and AppKit's first responder moved to the GPUI view (`HostView::focus_gpui`), when the
+//! page appears and when another blank tab is selected, and again when GPUI focus lands on the slot
+//! (the window's "to the page") while the page is there (`wants_keyboard`).
+//!
+//! Every listener is under `guarded` (R5); the observers run under `trampoline::guard`.
+
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use emblem_blueprint::{Settings, TabsPosition};
+use emblem_domain::{BrowserState, History, IconKey, Life, Strip, Tab};
+use emblem_primitives::{Millis, SiteUrl, SurfaceId, TabId};
+use emblem_sys_mac::trampoline;
+use gpui::{
+    AnyElement, App, Bounds, Context, CursorStyle, Empty, Entity, FocusHandle, FontWeight, Hsla,
+    Image, ImageFormat, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseUpEvent,
+    ObjectFit, Pixels, Render, RenderOnce, SharedString, Subscription, Window, canvas, div, hsla,
+    img, prelude::*, px, relative,
+};
+use serde_json::{Value, json};
+
+use crate::app::{Browser, BrowserEvent, with_browser};
+use crate::ui::guarded;
+use crate::ui::icons::{Icon, icon};
+use crate::ui::layout;
+use crate::ui::page_slot::SharedHost;
+use crate::ui::suggestions::{self, Line};
+use crate::ui::text_input::{InputEvent, TextInput};
+use crate::ui::theme::{Theme, frame_colours};
+
+/// The most site tiles the page shows.
+pub const MAX_TILES: usize = 8;
+
+/// What the input says while it is empty.
+pub const PLACEHOLDER: &str = "Search or enter an address";
+
+// ---- when the page is the tab's page ----------------------------------------------------------
+
+/// Does the page slot draw the new-tab page for `tab`? When the tab has no address and is not an
+/// internal page (an internal tab always has one; the check keeps a hand-written session that has
+/// not from being taken for a blank tab). A sleeping blank tab has no address either.
+pub fn shows(tab: &Tab) -> bool {
+    tab.url.is_none() && tab.life != Life::Internal
+}
+
+/// The surface the page slot places over the page area: the selected tab's, except for a tab that
+/// shows this page, whose empty web view stays hidden (a native view would cover the GPUI page).
+pub fn placed_surface(strip: &Strip) -> Option<SurfaceId> {
+    strip
+        .selected_tab()
+        .filter(|t| !shows(t))
+        .and_then(|t| t.surface)
+}
+
+/// The selected tab when it is one that shows the page.
+fn selected_blank(strip: &Strip) -> Option<&Tab> {
+    strip.selected_tab().filter(|t| shows(t))
+}
+
+// ---- the tiles --------------------------------------------------------------------------------
+
+/// One site tile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tile {
+    /// Where a click goes: the origin of the site's most visited address.
+    pub url: SiteUrl,
+    /// What is written under the tile: the host (and the port, if not the scheme's own), without a
+    /// leading `www.`. Never prettified: an internationalised name stays in punycode.
+    pub label: String,
+    /// The tile's letter when the site has no icon: the label's first letter or digit.
+    pub letter: String,
+    /// The visits of the site's pages, added.
+    pub visits: u32,
+    /// The latest visit to the site.
+    pub last: Millis,
+}
+
+/// The site `origin` is on, as a tile's label: `example.com`, `127.0.0.1:8080`.
+fn site_label(origin: &SiteUrl) -> Option<String> {
+    let text = origin.as_str();
+    let (_, rest) = text.split_once("://")?;
+    let host = rest.trim_end_matches('/');
+    let host = host.strip_prefix("www.").unwrap_or(host);
+    (!host.is_empty()).then(|| host.to_owned())
+}
+
+/// The tiles of the most visited sites in `history`, at most `MAX_TILES`; none for a private tab
+/// (`private`), whose history is not read.
+pub fn tiles(history: &History, private: bool) -> Vec<Tile> {
+    // R4: the decision is the tab's, made before anything is read.
+    if private {
+        return Vec::new();
+    }
+    struct Site {
+        visits: u32,
+        last: Millis,
+        /// The origins visited, with their visits: http and https, with or without `www.`.
+        origins: Vec<(SiteUrl, u32)>,
+    }
+    let mut sites: HashMap<String, Site> = HashMap::new();
+    for entry in history.entries.values() {
+        // Web pages only (an `emblem://` page, `file:` and `about:` have no site).
+        if IconKey::of(&entry.url).is_none() {
+            continue;
+        }
+        let origin = entry.url.origin();
+        let Some(label) = site_label(&origin) else {
+            continue;
+        };
+        let site = sites.entry(label).or_insert_with(|| Site {
+            visits: 0,
+            last: Millis(0),
+            origins: Vec::new(),
+        });
+        site.visits = site.visits.saturating_add(entry.count);
+        site.last = site.last.max(entry.last);
+        match site.origins.iter_mut().find(|(o, _)| *o == origin) {
+            Some((_, visits)) => *visits = visits.saturating_add(entry.count),
+            None => site.origins.push((origin, entry.count)),
+        }
+    }
+    let mut tiles: Vec<Tile> = sites
+        .into_iter()
+        .filter_map(|(label, site)| {
+            // The address visited most; https before http on a tie.
+            let (url, _) = site.origins.into_iter().max_by(|(a, av), (b, bv)| {
+                av.cmp(bv)
+                    .then_with(|| (a.scheme() == "https").cmp(&(b.scheme() == "https")))
+            })?;
+            let letter = label
+                .chars()
+                .find(|c| c.is_alphanumeric())
+                .map_or_else(|| "\u{2022}".to_owned(), |c| c.to_uppercase().collect());
+            Some(Tile {
+                url,
+                label,
+                letter,
+                visits: site.visits,
+                last: site.last,
+            })
+        })
+        .collect();
+    // Most visits first, then the most recent; the label settles a tie so the order is stable.
+    tiles.sort_by(|a, b| {
+        b.visits
+            .cmp(&a.visits)
+            .then_with(|| b.last.cmp(&a.last))
+            .then_with(|| a.label.cmp(&b.label))
+    });
+    tiles.truncate(MAX_TILES);
+    tiles
+}
+
+// ---- the layout maths -------------------------------------------------------------------------
+
+/// The search card is at most this wide.
+pub const CARD_MAX_W: f32 = 560.;
+/// The search card is never narrower than this (the page scrolls rather than squeeze it further).
+pub const CARD_MIN_W: f32 = 200.;
+/// The room between the page's edge and the card, each side.
+pub const SIDE_PAD: f32 = 24.;
+/// A site tile's square.
+pub const TILE_SIZE: f32 = 48.;
+/// A tile's column: the square, centred, with the label under it.
+pub const CELL_W: f32 = 80.;
+/// The room between two columns.
+pub const CELL_GAP: f32 = 8.;
+/// The most columns.
+pub const COLS_MAX: usize = 4;
+
+/// `n` as an `f32` (a count of columns: a few).
+fn count(n: usize) -> f32 {
+    f32::from(u16::try_from(n).unwrap_or(u16::MAX))
+}
+
+/// The width of `cols` columns of tiles.
+pub fn grid_width(cols: usize) -> f32 {
+    count(cols) * CELL_W + count(cols.saturating_sub(1)) * CELL_GAP
+}
+
+/// The sizes of the page's parts for a page area `page_w` points wide.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Metrics {
+    /// The search card's width.
+    pub card_w: f32,
+    /// The columns of the tiles' grid, at least one.
+    pub cols: usize,
+    /// The rows the tiles fill.
+    pub rows: usize,
+}
+
+/// The card is `CARD_MAX_W` at most and the page less its side margins when narrower (not under
+/// `CARD_MIN_W`); the grid has as many columns as fit under the card, up to `COLS_MAX`; `tiles`
+/// of them fill the rows. A page width that is not a number is a page of no width.
+pub fn metrics(page_w: f32, tiles: usize) -> Metrics {
+    let page = if page_w.is_finite() { page_w } else { 0. };
+    let card_w = (page - 2. * SIDE_PAD).clamp(CARD_MIN_W, CARD_MAX_W);
+    let mut cols = 1;
+    while cols < COLS_MAX && grid_width(cols + 1) <= card_w {
+        cols += 1;
+    }
+    Metrics {
+        card_w,
+        cols,
+        rows: tiles.div_ceil(cols),
+    }
+}
+
+/// The page area's width now: the card of the window's plan (the same inputs as the window's own
+/// frame, but for a sidebar being dragged).
+fn page_width(window: &Window, state: &BrowserState) -> f32 {
+    let viewport = window.viewport_size();
+    layout::plan(layout::Input {
+        window: (f32::from(viewport.width), f32::from(viewport.height)),
+        left: state.settings.tabs_position == TabsPosition::Left,
+        folded: state.sidebar_folded,
+        full_screen: emblem_sys_mac::is_full_screen(window),
+        sidebar_w: count(usize::try_from(state.settings.sidebar_width).unwrap_or(usize::MAX)),
+    })
+    .card
+    .w
+}
+
+// ---- what Enter and a click run ---------------------------------------------------------------
+
+/// The command Enter runs for `text`: `field.submit`, the address field's own (so what is a page
+/// and what is a search is `interpret`'s call, and the search engine the settings'), which loads
+/// it in the selected tab. `None` for nothing typed.
+pub fn submit_command(text: &str) -> Option<(&'static str, Value)> {
+    (!text.trim().is_empty()).then(|| ("field.submit", json!({ "text": text })))
+}
+
+/// The command a click on `tile` runs: this tab goes to the site. The tab is named, so a tab
+/// selected in between is never the one that moves.
+pub fn tile_command(tab: TabId, tile: &Tile) -> (&'static str, Value) {
+    (
+        "tab.navigate",
+        json!({ "id": tab.0, "url": tile.url.as_str() }),
+    )
+}
+
+// ---- the profile chip -------------------------------------------------------------------------
+
+/// Is the profile chip drawn? With the `spaces` flag on (R6: off, there is no chip) and the tabs on
+/// the left: the profile menu it opens is the sidebar foot's, which the tabs-on-top mode has not.
+pub fn chip_visible(settings: &Settings) -> bool {
+    settings.flags.spaces && settings.tabs_position == TabsPosition::Left
+}
+
+/// What the chip says: the current profile's name; `None` where there is no chip.
+pub fn chip_label(state: &BrowserState) -> Option<String> {
+    chip_visible(&state.settings).then(|| state.profiles.current_profile().name.clone())
+}
+
+// P6-D: replaced at integration. The profile menu is Task B's (`foot` / `space_menu`:
+// `pub fn open_profile_menu(window: &mut Window, cx: &mut App, anchor: Bounds<Pixels>)`); until it
+// is there, the chip is drawn and a click shows nothing.
+fn open_profile_menu(_window: &mut Window, _cx: &mut App, _anchor: Bounds<Pixels>) {}
+
+// ---- the keys and the keyboard ----------------------------------------------------------------
+
+/// The suggestion Up (`delta < 0`) or Down chooses from `chosen`, of `n` lines, wrapping; none
+/// chosen goes to the first (Down) or the last (Up).
+pub fn step(chosen: Option<usize>, n: usize, delta: isize) -> Option<usize> {
+    if n == 0 {
+        return None;
+    }
+    Some(match (chosen, delta < 0) {
+        (None, false) => 0,
+        (None, true) => n - 1,
+        (Some(i), false) => (i % n + 1) % n,
+        (Some(i), true) => (i % n + n - 1) % n,
+    })
+}
+
+/// Are suggestions asked for `text`? Not for nothing typed, and not in a private tab (R4: the page
+/// reads no history or bookmarks there; the suggestions are made of them).
+pub fn wants_suggestions(text: &str, private: bool) -> bool {
+    !private && !text.trim().is_empty()
+}
+
+/// Does the input take the keyboard now? `before` is the blank tab it was last given for, `now`
+/// the blank tab that is shown (none: the page is not there). Yes when the page appears or another
+/// blank tab is shown, and when GPUI focus is on the slot (the window sent the keyboard "to the
+/// page") and not in the input; no while it is in the input, and no when the person put it
+/// elsewhere (the find bar, a dialog): that is neither of the two.
+pub fn wants_keyboard(
+    before: Option<TabId>,
+    now: Option<TabId>,
+    slot_focused: bool,
+    input_focused: bool,
+) -> bool {
+    now.is_some() && (before != now || (slot_focused && !input_focused))
+}
+
+// ---- colours ----------------------------------------------------------------------------------
+
+/// The veil over the card for the search card and the tiles: white at 6 % in the dark appearance (a
+/// touch lighter than the page), black at 4 % in the light one (a touch darker).
+pub fn veil(dark: bool) -> Hsla {
+    if dark {
+        hsla(0., 0., 1., 0.06)
+    } else {
+        hsla(0., 0., 0., 0.04)
+    }
+}
+
+// ---- the view ---------------------------------------------------------------------------------
+
+/// What the page slot adds for the selected tab: the page when it is blank, else nothing. It is a
+/// component so the page's entity (`NewTabPage`) is made, in the window, only when a blank tab is
+/// selected, and lives as long as the page is drawn in consecutive frames (`use_keyed_state`).
+#[derive(IntoElement)]
+pub struct NewTabSlot {
+    browser: Entity<Browser>,
+    host: SharedHost,
+    slot: FocusHandle,
+}
+
+impl NewTabSlot {
+    pub fn new(browser: &Entity<Browser>, host: &SharedHost, slot: &FocusHandle) -> NewTabSlot {
+        NewTabSlot {
+            browser: browser.clone(),
+            host: host.clone(),
+            slot: slot.clone(),
+        }
+    }
+}
+
+impl RenderOnce for NewTabSlot {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        if selected_blank(&self.browser.read(cx).state().strip).is_none() {
+            return Empty.into_any_element();
+        }
+        let NewTabSlot {
+            browser,
+            host,
+            slot,
+        } = self;
+        window
+            .use_keyed_state("newtab-page", cx, move |window, cx| {
+                NewTabPage::new(browser, host, slot, window, cx)
+            })
+            .into_any_element()
+    }
+}
+
+/// The page's view: the input, the suggestions, the tiles it shows.
+pub struct NewTabPage {
+    browser: Entity<Browser>,
+    host: SharedHost,
+    /// The slot's own focus handle: GPUI focus on it while this page is drawn means "to the page".
+    slot: FocusHandle,
+    input: Entity<TextInput>,
+    mark: Arc<Image>,
+    /// The blank tab shown (its id), and whether it is private: from the state, by `sync`.
+    tab: Option<TabId>,
+    private: bool,
+    /// The blank tab the input was last given the keyboard for.
+    handed: Option<TabId>,
+    /// The tiles, and what they were made for (the tab's privacy and the history's revision).
+    tiles: Vec<Tile>,
+    tiles_for: Option<(bool, u64)>,
+    images: HashMap<IconKey, Arc<Image>>,
+    /// `field.suggest`'s lines for `asked`, and the one chosen.
+    lines: Vec<Line>,
+    chosen: Option<usize>,
+    asked: String,
+    /// Where the chip was drawn last frame, for the menu it opens.
+    chip: Rc<Cell<Bounds<Pixels>>>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl NewTabPage {
+    fn new(
+        browser: Entity<Browser>,
+        host: SharedHost,
+        slot: FocusHandle,
+        _window: &mut Window,
+        cx: &mut Context<NewTabPage>,
+    ) -> NewTabPage {
+        let input = cx.new(|cx| TextInput::new(String::new(), false, PLACEHOLDER, cx).large());
+        let subscriptions = vec![
+            // Every engine notify: the tab, the history, the icons may have changed.
+            cx.observe(&browser, |this, _, cx| {
+                trampoline::guard(|| this.sync(cx));
+            }),
+            // A key or a click in the input: the text may have changed.
+            cx.observe(&input, |this, _, cx| {
+                trampoline::guard(|| this.typed(cx));
+            }),
+            cx.subscribe(&input, |this, _, e: &InputEvent, cx| {
+                // Esc does nothing here, and neither does Tab; Enter goes.
+                if matches!(e, InputEvent::Submit) {
+                    trampoline::guard(|| this.submit(cx));
+                }
+            }),
+        ];
+        NewTabPage {
+            browser,
+            host,
+            slot,
+            input,
+            mark: Arc::new(Image::from_bytes(
+                ImageFormat::Png,
+                include_bytes!("../../../assets/newtab-mark.png").to_vec(),
+            )),
+            tab: None,
+            private: false,
+            handed: None,
+            tiles: Vec::new(),
+            tiles_for: None,
+            images: HashMap::new(),
+            lines: Vec::new(),
+            chosen: None,
+            asked: String::new(),
+            chip: Rc::default(),
+            _subscriptions: subscriptions,
+        }
+    }
+
+    /// Reads the state: which blank tab is shown, and the tiles for it. Reads the history only for
+    /// a tab that is not private, and only when the tab, its privacy or the history changed.
+    fn sync(&mut self, cx: &mut Context<NewTabPage>) {
+        let (tab, private, rev) = {
+            let state = self.browser.read(cx).state();
+            match selected_blank(&state.strip) {
+                Some(t) => (Some(t.id), t.private, state.history_rev),
+                None => (None, false, 0),
+            }
+        };
+        if tab != self.tab {
+            // Another tab, or none: nothing typed here belongs to it any more.
+            self.tab = tab;
+            self.handed = None;
+            self.lines.clear();
+            self.chosen = None;
+            self.asked.clear();
+            self.input.update(cx, |input, cx| input.clear(cx));
+            cx.notify();
+        }
+        self.private = private;
+        if tab.is_none() {
+            return;
+        }
+        let wanted = (private, rev);
+        if self.tiles_for != Some(wanted) {
+            self.tiles_for = Some(wanted);
+            self.tiles = if private {
+                Vec::new()
+            } else {
+                tiles(&self.browser.read(cx).state().history, false)
+            };
+            cx.notify();
+        }
+    }
+
+    /// The text changed: ask for suggestions, unless it is empty or the tab is private (R4: the
+    /// page reads no history there).
+    fn typed(&mut self, cx: &mut Context<NewTabPage>) {
+        let text = self.input.read(cx).text().to_owned();
+        if text == self.asked {
+            return;
+        }
+        self.asked.clone_from(&text);
+        self.chosen = None;
+        if !wants_suggestions(&text, self.private) {
+            self.lines.clear();
+        } else {
+            let answer = with_browser(&self.browser, cx, |b, cx| {
+                b.ui("field.suggest", json!({ "text": text }), cx)
+            });
+            self.lines = suggestions::lines_of(answer);
+        }
+        cx.notify();
+    }
+
+    /// Enter: the chosen suggestion, else the text.
+    fn submit(&mut self, cx: &mut Context<NewTabPage>) {
+        let text = self.input.read(cx).text().to_owned();
+        let command = match self.chosen.and_then(|i| self.lines.get(i)) {
+            Some(line) => Some(line.command()),
+            None => submit_command(&text),
+        };
+        if let Some((id, params)) = command {
+            self.run(id, params, cx);
+        }
+    }
+
+    /// Runs a command of the page's, then asks the window to give the keyboard to "the page" (the
+    /// tab's web view when it has an address now, else the input again), as the address field does.
+    fn run(&mut self, id: &'static str, params: Value, cx: &mut Context<NewTabPage>) {
+        with_browser(&self.browser, cx, |b, cx| b.ui(id, params, cx));
+        self.browser
+            .update(cx, |_, cx| cx.emit(BrowserEvent::FocusPage));
+    }
+
+    fn open_tile(&mut self, index: usize, cx: &mut Context<NewTabPage>) {
+        let command = self
+            .tab
+            .zip(self.tiles.get(index))
+            .map(|(tab, tile)| tile_command(tab, tile));
+        if let Some((id, params)) = command {
+            self.run(id, params, cx);
+        }
+    }
+
+    /// Gives the keyboard to the input: GPUI focus, and AppKit's first responder to the GPUI view
+    /// (GPUI focus alone leaves a web view or another field with the keys).
+    fn take_keyboard(&mut self, window: &mut Window, cx: &mut Context<NewTabPage>) {
+        let focus = self.input.read(cx).focus_handle().clone();
+        window.focus(&focus, cx);
+        if let Ok(mut host) = self.host.try_borrow_mut()
+            && let Some(host) = host.as_mut()
+        {
+            let _moved = host.focus_gpui();
+        }
+    }
+
+    fn key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<NewTabPage>) {
+        let key = &event.keystroke;
+        if key.modifiers.modified() || self.lines.is_empty() {
+            return;
+        }
+        let delta = match key.key.as_str() {
+            "down" => 1,
+            "up" => -1,
+            _ => return,
+        };
+        self.chosen = step(self.chosen, self.lines.len(), delta);
+        cx.notify();
+    }
+}
+
+/// The favicon of the site of `tile`, as a GPUI image made once from the state's PNG (`images` keeps
+/// them between frames, so a redraw decodes nothing).
+fn favicon(
+    images: &mut HashMap<IconKey, Arc<Image>>,
+    state: &BrowserState,
+    tile: &Tile,
+) -> Option<Arc<Image>> {
+    let key = IconKey::of(&tile.url)?;
+    let png = state.icons.get(&key)?;
+    let image = images
+        .entry(key)
+        .and_modify(|cached| {
+            if cached.bytes != png.bytes() {
+                *cached = Arc::new(Image::from_bytes(ImageFormat::Png, png.bytes().to_vec()));
+            }
+        })
+        .or_insert_with(|| Arc::new(Image::from_bytes(ImageFormat::Png, png.bytes().to_vec())));
+    Some(Arc::clone(image))
+}
+
+/// A letter on a rounded square, in the tile's place.
+fn letter_square(letter: String, size: f32, text: f32, ink: Hsla) -> AnyElement {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(size))
+        .text_size(px(text))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(ink)
+        .child(letter)
+        .into_any_element()
+}
+
+/// The words of a suggestion line: the strong part and the weak one.
+fn line_texts(line: &Line) -> (SharedString, SharedString) {
+    match line {
+        Line::Url { url, title, .. } | Line::Bookmark { url, title } if title.is_empty() => {
+            (url.clone().into(), "".into())
+        }
+        Line::Url { url, title, .. } => (title.clone().into(), url.clone().into()),
+        Line::Bookmark { url, title } => (format!("\u{2605} {title}").into(), url.clone().into()),
+        Line::OpenTab { title, .. } => ("Switch to tab".into(), title.clone().into()),
+        Line::Search { query } => (
+            format!("Search for \u{201c}{query}\u{201d}").into(),
+            "".into(),
+        ),
+    }
+}
+
+impl Render for NewTabPage {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<NewTabPage>) -> impl IntoElement {
+        let theme = Theme::for_appearance(window.appearance());
+        // A page that was drawn before the observer ran (its first frame) reads the state now.
+        self.sync(cx);
+
+        let slot_focused = self.slot.is_focused(window);
+        let input_focused = self.input.read(cx).focus_handle().is_focused(window);
+        if wants_keyboard(self.handed, self.tab, slot_focused, input_focused) {
+            self.handed = self.tab;
+            cx.defer_in(window, |this, window, cx| {
+                trampoline::guard(|| this.take_keyboard(window, cx));
+            });
+        }
+
+        let state = self.browser.read(cx).state();
+        let accent = if state.settings.flags.spaces {
+            state.spaces.current_space().accent
+        } else {
+            0
+        };
+        let frame = frame_colours(accent, theme.dark);
+        let metrics = metrics(page_width(window, state), self.tiles.len());
+        let chip = chip_label(state);
+        let hint = if self.private {
+            "Private tab. Nothing you do here is saved."
+        } else {
+            "Press Return to search or open an address"
+        };
+        let (ink, dim): (Hsla, Hsla) = (theme.ink.into(), theme.ink_dim.into());
+        let (fill, hover) = (veil(theme.dark), veil(theme.dark).opacity(1.6));
+
+        // The mark: the app icon, or a rounded square with an E.
+        let mark = img(Arc::clone(&self.mark))
+            .size(px(64.))
+            .flex_none()
+            .object_fit(ObjectFit::Contain)
+            .with_fallback(move || {
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(64.))
+                    .rounded(px(16.))
+                    .bg(fill)
+                    .text_size(px(30.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(ink)
+                    .child("E")
+                    .into_any_element()
+            });
+
+        // The search card: the input row and the hint row.
+        let card = div()
+            .w(px(metrics.card_w))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .rounded(px(22.))
+            .bg(fill)
+            .border_1()
+            .border_color(frame.hairline)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .h(px(60.))
+                    .px(px(20.))
+                    .child(icon(Icon::Search, px(20.), dim))
+                    .child(self.input.clone()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .h(px(32.))
+                    .px(px(20.))
+                    .pb(px(4.))
+                    .text_size(px(12.))
+                    .text_color(dim)
+                    .child(hint),
+            );
+
+        // Under the card: the suggestions while there are some, else the tiles.
+        let below: AnyElement = if self.lines.is_empty() {
+            let mut grid = div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(CELL_GAP))
+                .mt(px(32.));
+            for (row, chunk) in self.tiles.chunks(metrics.cols).enumerate() {
+                let mut line = div().flex().justify_center().gap(px(CELL_GAP));
+                for (col, tile) in chunk.iter().enumerate() {
+                    let index = row * metrics.cols + col;
+                    let face = match favicon(&mut self.images, state, tile) {
+                        Some(image) => {
+                            let letter = tile.letter.clone();
+                            img(image)
+                                .size(px(24.))
+                                .object_fit(ObjectFit::Contain)
+                                .with_fallback(move || letter_square(letter.clone(), 24., 16., dim))
+                                .into_any_element()
+                        }
+                        None => letter_square(tile.letter.clone(), 24., 18., dim),
+                    };
+                    line = line.child(
+                        div()
+                            .id(("newtab-tile", index))
+                            .w(px(CELL_W))
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(px(6.))
+                            .py(px(6.))
+                            .rounded(px(12.))
+                            .cursor(CursorStyle::PointingHand)
+                            .hover(move |s| s.bg(veil(theme.dark)))
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(guarded(
+                                    move |this: &mut NewTabPage,
+                                          _: &MouseUpEvent,
+                                          _: &mut Window,
+                                          cx: &mut Context<NewTabPage>| {
+                                        this.open_tile(index, cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(TILE_SIZE))
+                                    .rounded(px(14.))
+                                    .bg(fill)
+                                    .child(face),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .px(px(2.))
+                                    .text_size(px(12.))
+                                    .text_color(dim)
+                                    .text_center()
+                                    .truncate()
+                                    .child(tile.label.clone()),
+                            ),
+                    );
+                }
+                grid = grid.child(line);
+            }
+            grid.into_any_element()
+        } else {
+            let rows = self.lines.iter().enumerate().map(|(i, line)| {
+                let (strong, weak) = line_texts(line);
+                let chosen = self.chosen == Some(i);
+                div()
+                    .id(("newtab-suggestion", i))
+                    .h(px(suggestions::ROW))
+                    .px(px(10.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .rounded(px(8.))
+                    .when(chosen, |row| row.bg(theme.panel_chosen))
+                    .hover(|row| row.bg(theme.panel_chosen))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(guarded(
+                            move |this: &mut NewTabPage,
+                                  _: &MouseDownEvent,
+                                  _: &mut Window,
+                                  cx: &mut Context<NewTabPage>| {
+                                let command = this.lines.get(i).map(Line::command);
+                                if let Some((id, params)) = command {
+                                    this.run(id, params, cx);
+                                }
+                            },
+                        )),
+                    )
+                    .child(
+                        div()
+                            .text_color(theme.ink)
+                            .font_weight(FontWeight::MEDIUM)
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .child(strong),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_color(theme.ink_dim)
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .child(weak),
+                    )
+            });
+            div()
+                .w(px(metrics.card_w))
+                .mt(px(8.))
+                .p(px(suggestions::PAD))
+                .bg(theme.panel)
+                .border_1()
+                .border_color(frame.hairline)
+                .rounded(px(14.))
+                .text_size(px(13.))
+                .children(rows)
+                .into_any_element()
+        };
+
+        // The chip, top-left of the page area, with the profile's name.
+        let chip = chip.map(|name| {
+            let bounds = Rc::clone(&self.chip);
+            div()
+                .id("newtab-chip")
+                .absolute()
+                .top(px(12.))
+                .left(px(14.))
+                .h(px(28.))
+                .px(px(10.))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .rounded(px(14.))
+                .bg(fill)
+                .cursor(CursorStyle::PointingHand)
+                .hover(move |s| s.bg(hover))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(guarded(
+                        |this: &mut NewTabPage,
+                         _: &MouseDownEvent,
+                         window: &mut Window,
+                         cx: &mut Context<NewTabPage>| {
+                            open_profile_menu(window, cx, this.chip.get());
+                        },
+                    )),
+                )
+                .child(icon(Icon::Folder, px(14.), dim))
+                .child(
+                    div()
+                        .max_w(px(160.))
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ink)
+                        .truncate()
+                        .child(name),
+                )
+                .child(icon(Icon::ChevronDown, px(12.), dim))
+                .child(
+                    // It only measures the chip, for the menu's anchor; it draws nothing.
+                    canvas(move |b, _, _| bounds.set(b), |_, (), _, _| {})
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full(),
+                )
+        });
+
+        div()
+            .id("newtab-page")
+            .relative()
+            .size_full()
+            .bg(frame.card)
+            .on_key_down(cx.listener(guarded(
+                |this: &mut NewTabPage,
+                 event: &KeyDownEvent,
+                 _: &mut Window,
+                 cx: &mut Context<NewTabPage>| this.key_down(event, cx),
+            )))
+            .child(
+                div()
+                    .id("newtab-scroll")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .px(px(SIDE_PAD))
+                    .pb(px(32.))
+                    // Where the reference has it: the mark a third of the way down.
+                    .child(div().flex_none().h(relative(0.24)).min_h(px(40.)))
+                    .child(mark)
+                    .child(div().flex_none().h(px(28.)))
+                    .child(card)
+                    .child(below),
+            )
+            .children(chip)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::sync::Arc;
+
+    use emblem_blueprint::TabsPosition;
+    use emblem_domain::{Life, Strip, Tab};
+    use emblem_engine::{
+        Call, Capabilities, Effect, Engine, Host, Outcome, Registry, WebEngine, cmds,
+    };
+
+    fn url(s: &str) -> SiteUrl {
+        SiteUrl::parse(s).unwrap()
+    }
+
+    /// A history with `(page, visits, last visit)` rows.
+    fn history(rows: &[(&str, u32, u64)]) -> History {
+        let mut h = History::default();
+        for (page, visits, last) in rows {
+            for n in 0..*visits {
+                // The last visit is the row's `last`; the others come before it.
+                let at = last.saturating_sub(u64::from(visits - 1 - n));
+                h.record(&url(page), "t", Millis(at));
+            }
+        }
+        h
+    }
+
+    fn labels(tiles: &[Tile]) -> Vec<&str> {
+        tiles.iter().map(|t| t.label.as_str()).collect()
+    }
+
+    // ---- the tiles -----------------------------------------------------------------------
+
+    #[test]
+    fn tiles_are_ranked_by_visits_then_by_the_latest_visit() {
+        let h = history(&[
+            ("https://a.example/", 3, 1_000),
+            ("https://b.example/", 5, 500),
+            ("https://c.example/", 3, 2_000),
+            ("https://d.example/", 1, 9_000),
+        ]);
+        let tiles = tiles(&h, false);
+        // b has the most visits; c and a tie on 3, and c is the more recent; d has one.
+        assert_eq!(
+            labels(&tiles),
+            ["b.example", "c.example", "a.example", "d.example"]
+        );
+        assert_eq!(tiles[0].visits, 5);
+        assert_eq!(tiles[1].last, Millis(2_000));
+    }
+
+    #[test]
+    fn a_site_is_one_tile_with_its_visits_added_and_its_address_is_the_origin() {
+        let h = history(&[
+            ("https://a.example/one", 2, 10),
+            ("https://a.example/two?q=1", 3, 20),
+            ("https://a.example/deep/page#top", 1, 30),
+            ("https://b.example/", 4, 5),
+        ]);
+        let tiles = tiles(&h, false);
+        assert_eq!(labels(&tiles), ["a.example", "b.example"]);
+        // The visits of the pages of a site add up (the fragment is not a page).
+        assert_eq!(tiles[0].visits, 6);
+        assert_eq!(tiles[0].last, Millis(30));
+        // The tile goes to the site, not to one of its pages.
+        assert_eq!(tiles[0].url, url("https://a.example/"));
+    }
+
+    #[test]
+    fn a_site_is_its_host_whatever_the_scheme_and_a_leading_www() {
+        let h = history(&[
+            ("http://example.com/", 1, 10),
+            ("https://example.com/a", 4, 20),
+            ("https://www.example.com/b", 2, 30),
+            ("http://127.0.0.1:8080/x", 2, 5),
+            ("http://127.0.0.1:9090/y", 1, 5),
+        ]);
+        let tiles = tiles(&h, false);
+        assert_eq!(
+            labels(&tiles),
+            ["example.com", "127.0.0.1:8080", "127.0.0.1:9090"]
+        );
+        // 1 + 4 + 2 visits; it opens the origin that was visited most (https, 4).
+        assert_eq!(tiles[0].visits, 7);
+        assert_eq!(tiles[0].url, url("https://example.com/"));
+        // A port is part of the site.
+        assert_ne!(tiles[1].url, tiles[2].url);
+    }
+
+    #[test]
+    fn only_web_pages_have_a_tile() {
+        let h = history(&[
+            ("https://a.example/", 1, 10),
+            ("http://b.example/", 1, 9),
+            ("emblem://history", 9, 99),
+            ("emblem://settings", 9, 99),
+            ("file:///tmp/notes.html", 9, 99),
+            ("about:blank", 9, 99),
+        ]);
+        assert_eq!(labels(&tiles(&h, false)), ["a.example", "b.example"]);
+    }
+
+    #[test]
+    fn at_most_eight_tiles() {
+        let rows: Vec<(String, u32, u64)> = (0..20)
+            .map(|n| (format!("https://s{n:02}.example/"), 20 - n, 100))
+            .collect();
+        let rows: Vec<(&str, u32, u64)> =
+            rows.iter().map(|(u, v, l)| (u.as_str(), *v, *l)).collect();
+        let tiles = tiles(&history(&rows), false);
+        assert_eq!(tiles.len(), MAX_TILES);
+        // The eight with the most visits.
+        assert_eq!(tiles[0].label, "s00.example");
+        assert_eq!(tiles[7].label, "s07.example");
+    }
+
+    #[test]
+    fn a_private_tab_has_no_tiles_and_an_empty_history_has_none() {
+        let h = history(&[("https://a.example/", 5, 10)]);
+        assert!(tiles(&h, true).is_empty());
+        assert_eq!(tiles(&h, false).len(), 1);
+        assert!(tiles(&History::default(), false).is_empty());
+    }
+
+    #[test]
+    fn a_tile_has_the_first_letter_of_its_site() {
+        let h = history(&[
+            ("https://rust-lang.org/", 3, 10),
+            ("http://127.0.0.1:8080/", 2, 10),
+            ("https://émile.example/", 1, 10),
+        ]);
+        let tiles = tiles(&h, false);
+        let letters: Vec<&str> = tiles.iter().map(|t| t.letter.as_str()).collect();
+        assert_eq!(letters, ["R", "1", "X"]);
+    }
+
+    // ---- the layout maths ----------------------------------------------------------------
+
+    #[test]
+    fn the_card_is_560_wide_at_most_and_shrinks_with_the_page() {
+        for page in [800., 1_000., 1_400.] {
+            assert_eq!(metrics(page, 8).card_w, CARD_MAX_W, "page {page}");
+        }
+        // 520 points: the side margins are left, the card is not 560.
+        assert_eq!(metrics(520., 8).card_w, 520. - 2. * SIDE_PAD);
+        // The narrowest page the window can have (520 wide, the narrowest sidebar and the gap).
+        let narrowest = 520. - 180. - 6.;
+        assert_eq!(metrics(narrowest, 8).card_w, narrowest - 2. * SIDE_PAD);
+    }
+
+    #[test]
+    fn eight_tiles_are_two_rows_of_four_where_there_is_room() {
+        for page in [520., 800., 1_400.] {
+            let m = metrics(page, 8);
+            assert_eq!((m.cols, m.rows), (4, 2), "page {page}");
+        }
+    }
+
+    #[test]
+    fn a_narrow_page_has_fewer_columns_and_more_rows() {
+        let m = metrics(334., 8);
+        assert_eq!((m.cols, m.rows), (3, 3));
+        let m = metrics(320., 8);
+        assert_eq!((m.cols, m.rows), (3, 3));
+        // Fewer tiles, fewer rows; none, none.
+        assert_eq!(metrics(1_400., 5).rows, 2);
+        assert_eq!(metrics(1_400., 4).rows, 1);
+        assert_eq!(metrics(1_400., 0).rows, 0);
+    }
+
+    #[test]
+    fn the_grid_never_wider_than_the_card_and_nothing_is_zero_or_nan() {
+        let mut page = 0.;
+        while page < 1_600. {
+            let m = metrics(page, 8);
+            assert!(
+                m.card_w >= CARD_MIN_W && m.card_w <= CARD_MAX_W,
+                "page {page}"
+            );
+            assert!(m.cols >= 1 && m.cols <= 4, "page {page}");
+            assert_eq!(m.rows, 8_usize.div_ceil(m.cols), "page {page}");
+            let grid = grid_width(m.cols);
+            // Where one cell fits the card at all, the whole row does.
+            if m.card_w >= CELL_W {
+                assert!(
+                    grid <= m.card_w + 0.001,
+                    "page {page}: {grid} > {}",
+                    m.card_w
+                );
+            }
+            page += 7.;
+        }
+        for page in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -50.] {
+            let m = metrics(page, 8);
+            assert!(m.card_w.is_finite() && m.card_w >= CARD_MIN_W, "{page}");
+            assert!(m.cols >= 1, "{page}");
+        }
+    }
+
+    // ---- what Enter and a click run ------------------------------------------------------
+
+    struct NoWeb;
+    impl WebEngine for NoWeb {
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::default()
+        }
+        fn apply(&mut self, _: &Effect) -> Result<Option<SurfaceId>, emblem_engine::WebError> {
+            Ok(None)
+        }
+    }
+    struct NoHost;
+    impl Host for NoHost {
+        fn persist(&mut self, _: emblem_store::Persisted<emblem_store::Record>) {}
+        fn reply(
+            &mut self,
+            _: emblem_primitives::ReplyId,
+            _: Result<Value, emblem_engine::EngineError>,
+        ) {
+        }
+    }
+
+    fn blank(id: u64, private: bool) -> Tab {
+        let mut t = Tab::new(TabId(id), Millis(0));
+        t.private = private;
+        t.life = Life::Active;
+        t.surface = Some(SurfaceId(id));
+        t
+    }
+
+    /// An engine whose strip is `tabs`, the first selected.
+    fn engine_with(tabs: Vec<Tab>) -> Engine {
+        let mut state = BrowserState::default();
+        state.strip = Strip {
+            selected: tabs.first().map(|t| t.id),
+            tabs,
+            ..Strip::default()
+        };
+        Engine::new(
+            Registry::build(cmds::all()).unwrap(),
+            state,
+            Arc::new(crate::wiring::SystemClock),
+        )
+    }
+
+    fn run(engine: &mut Engine, (id, params): (&'static str, Value)) -> Outcome<Value> {
+        engine
+            .execute(id, params, Call::ui(), &mut NoWeb, &mut NoHost)
+            .unwrap()
+    }
+
+    #[test]
+    fn nothing_typed_runs_nothing() {
+        for text in ["", " ", "\t \n"] {
+            assert_eq!(submit_command(text), None, "{text:?}");
+        }
+    }
+
+    /// Enter goes to the resolver of the address field (`field.submit`: the same `interpret`, the
+    /// same search engine of the settings), and loads in THIS tab, blank or private, opening none.
+    #[test]
+    fn enter_runs_the_address_fields_resolver_and_navigates_this_tab() {
+        for private in [false, true] {
+            let mut engine = engine_with(vec![blank(1, private)]);
+            let command = submit_command("example.com/docs").unwrap();
+            assert_eq!(command.0, "field.submit");
+            run(&mut engine, command);
+            let strip = &engine.snapshot().strip;
+            assert_eq!(strip.tabs.len(), 1, "private {private}: no tab was opened");
+            let tab = strip.selected_tab().unwrap();
+            assert_eq!(tab.id, TabId(1));
+            assert_eq!(tab.url, Some(url("https://example.com/docs")), "{private}");
+            assert_eq!(tab.private, private);
+            // It has an address now: the page no longer shows for it.
+            assert!(!shows(tab));
+        }
+    }
+
+    #[test]
+    fn a_search_goes_to_the_settings_engine_in_this_tab() {
+        let mut engine = engine_with(vec![blank(1, false)]);
+        run(&mut engine, submit_command("rust lifetimes").unwrap());
+        let tab = engine.snapshot().strip.selected_tab().unwrap().clone();
+        let host = tab
+            .url
+            .as_ref()
+            .and_then(|u| u.host_str().map(str::to_owned));
+        assert_ne!(host.as_deref(), Some("rust"), "{:?}", tab.url);
+        assert!(
+            tab.url
+                .as_ref()
+                .unwrap()
+                .as_str()
+                .contains("rust+lifetimes"),
+            "{:?}",
+            tab.url
+        );
+    }
+
+    #[test]
+    fn a_tile_navigates_the_tab_it_is_on_even_when_another_is_selected_later() {
+        let mut engine = engine_with(vec![blank(1, false), blank(2, false)]);
+        let tile = tiles(&history(&[("https://a.example/deep", 2, 10)]), false).remove(0);
+        let command = tile_command(TabId(2), &tile);
+        assert_eq!(command.0, "tab.navigate");
+        run(&mut engine, command);
+        let strip = &engine.snapshot().strip;
+        assert_eq!(strip.tabs[1].url, Some(url("https://a.example/")));
+        assert_eq!(
+            strip.tabs[0].url, None,
+            "the selected tab was not the target"
+        );
+    }
+
+    // ---- when the page is the tab's page -------------------------------------------------
+
+    #[test]
+    fn the_page_is_for_a_tab_with_no_address_and_no_internal_page() {
+        let mut tab = blank(1, false);
+        assert!(shows(&tab));
+        // A sleeping blank tab has no address either.
+        tab.life = Life::Sleeping;
+        tab.surface = None;
+        assert!(shows(&tab));
+        tab.url = Some(url("https://a.example/"));
+        assert!(!shows(&tab));
+        // An internal page is drawn by the slot's other views, and has an address.
+        let mut page = blank(2, false);
+        page.life = Life::Internal;
+        page.url = Some(url("emblem://history"));
+        assert!(!shows(&page));
+        page.url = None;
+        assert!(!shows(&page), "an internal tab is never the new-tab page");
+    }
+
+    #[test]
+    fn the_slot_places_no_web_view_over_the_page() {
+        let mut strip = Strip {
+            tabs: vec![blank(1, false), blank(2, false)],
+            selected: Some(TabId(1)),
+            ..Strip::default()
+        };
+        strip.tabs[1].url = Some(url("https://a.example/"));
+        // A blank tab's empty web view stays hidden: the page is drawn there.
+        assert_eq!(placed_surface(&strip), None);
+        strip.selected = Some(TabId(2));
+        assert_eq!(placed_surface(&strip), Some(SurfaceId(2)));
+        strip.selected = None;
+        assert_eq!(placed_surface(&strip), None);
+    }
+
+    // ---- the profile chip ----------------------------------------------------------------
+
+    #[test]
+    fn the_chip_is_there_with_the_spaces_flag_on_and_the_sidebar_on_the_left() {
+        let mut settings = Settings::default();
+        assert!(!chip_visible(&settings), "the flag is off by default");
+        settings.flags.spaces = true;
+        settings.tabs_position = TabsPosition::Left;
+        assert!(chip_visible(&settings));
+        // With the tabs across the top there is no foot and no profile menu to open.
+        settings.tabs_position = TabsPosition::Top;
+        assert!(!chip_visible(&settings));
+        settings.tabs_position = TabsPosition::Left;
+        settings.flags.spaces = false;
+        assert!(!chip_visible(&settings));
+    }
+
+    #[test]
+    fn the_chip_names_the_current_profile() {
+        let mut state = BrowserState::default();
+        assert_eq!(chip_label(&state), None, "flag off: no chip");
+        state.settings.flags.spaces = true;
+        state.settings.tabs_position = TabsPosition::Left;
+        assert_eq!(
+            chip_label(&state).as_deref(),
+            Some(state.profiles.current_profile().name.as_str())
+        );
+        assert!(!chip_label(&state).unwrap().is_empty());
+    }
+
+    // ---- the keys and the keyboard -------------------------------------------------------
+
+    #[test]
+    fn up_and_down_step_through_the_suggestions_and_wrap() {
+        assert_eq!(step(None, 3, 1), Some(0));
+        assert_eq!(step(None, 3, -1), Some(2));
+        assert_eq!(step(Some(0), 3, 1), Some(1));
+        assert_eq!(step(Some(2), 3, 1), Some(0));
+        assert_eq!(step(Some(0), 3, -1), Some(2));
+        assert_eq!(step(Some(5), 3, 1), Some(0), "a stale index is wrapped");
+        assert_eq!(step(None, 0, 1), None);
+        assert_eq!(step(Some(1), 0, -1), None);
+    }
+
+    /// The page takes the keyboard when it appears, when another blank tab is selected, and when
+    /// the keyboard lands on the slot (focus moved "to the page"): never while it is already in
+    /// the input, never with no blank tab.
+    #[test]
+    fn the_input_takes_the_keyboard_when_the_page_appears_and_when_the_slot_has_it() {
+        let (a, b) = (Some(TabId(1)), Some(TabId(2)));
+        assert!(wants_keyboard(None, a, false, false), "the page appears");
+        assert!(wants_keyboard(a, b, false, false), "another blank tab");
+        assert!(wants_keyboard(a, a, true, false), "focus went to the slot");
+        assert!(!wants_keyboard(a, a, false, true), "already in the input");
+        assert!(!wants_keyboard(a, a, false, false), "elsewhere, on purpose");
+        assert!(!wants_keyboard(a, None, true, false), "no blank tab");
+        assert!(!wants_keyboard(None, None, false, false));
+    }
+
+    // ---- the colours and the listeners ---------------------------------------------------
+
+    #[test]
+    fn the_search_card_is_a_veil_lighter_than_the_card_in_the_dark_and_darker_in_the_light() {
+        assert_eq!(veil(true), hsla(0., 0., 1., 0.06), "white at 6 %");
+        for dark in [false, true] {
+            let card = frame_colours(0, dark).card;
+            let over = card.blend(veil(dark));
+            if dark {
+                assert!(over.l > card.l, "dark: {} vs {}", over.l, card.l);
+            } else {
+                assert!(over.l < card.l, "light: {} vs {}", over.l, card.l);
+            }
+            // A veil, not a new colour: the card still reads as the page's.
+            assert!((over.l - card.l).abs() < 0.08);
+        }
+    }
+
+    #[test]
+    fn suggestions_are_for_typed_text_and_never_in_a_private_tab() {
+        assert!(wants_suggestions("rust", false));
+        assert!(!wants_suggestions("rust", true));
+        assert!(!wants_suggestions("  ", false));
+        assert!(!wants_suggestions("", false));
+    }
+
+    /// R5: GPUI's macOS layer cannot catch a panic. Every listener this file makes with the
+    /// context is directly followed by `guarded(` (the scan's own pattern is spelled in two
+    /// pieces, so that it does not find itself).
+    #[test]
+    fn every_listener_of_the_page_is_guarded() {
+        let source = include_str!("newtab.rs");
+        let pattern = concat!("cx.", "listener(");
+        let mut listeners = 0;
+        for (at, _) in source.match_indices(pattern) {
+            listeners += 1;
+            let after = source[at + pattern.len()..].trim_start();
+            let line = source[..at].matches('\n').count() + 1;
+            assert!(
+                after.starts_with("guarded("),
+                "newtab.rs:{line}: a listener that is not wrapped in `guarded(`"
+            );
+        }
+        // The tile, the suggestion row, the chip and the key handler.
+        assert!(listeners >= 4, "only {listeners} listeners found");
+    }
+}

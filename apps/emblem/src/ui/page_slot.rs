@@ -35,6 +35,7 @@ use emblem_sys_mac::{HostView, trampoline};
 use gpui::{App, Bounds, Entity, FocusHandle, Pixels, Rgba, canvas, div, prelude::*, px};
 
 use crate::app::Browser;
+use crate::ui::pages::newtab;
 
 /// The window's `HostView`, shared by the window and the slot's canvas.
 pub type SharedHost = Rc<RefCell<Option<HostView>>>;
@@ -60,6 +61,7 @@ pub fn page_slot(
     radii: Radii,
     page: Option<gpui::AnyElement>,
 ) -> impl IntoElement {
+    let newtab = newtab::NewTabSlot::new(browser, host, focus);
     let browser = browser.clone();
     let host = host.clone();
     div()
@@ -84,6 +86,8 @@ pub fn page_slot(
             .size_full(),
         )
         .children(page)
+        // P6-D: the new-tab page, for a blank tab (nothing for any other).
+        .child(newtab)
 }
 
 /// What `prune_and_refocus` needs of the window's pages (`HostView`; a fake in the tests).
@@ -153,7 +157,7 @@ pub fn prune_pages(browser: &Entity<Browser>, host: &SharedHost, cx: &App) {
     let b = browser.read(cx);
     let strip = &b.state().strip;
     let live = live_surfaces(strip, |s| b.wk().ns_view(s).is_some());
-    let selected = strip.selected_tab().and_then(|t| t.surface);
+    let selected = newtab::placed_surface(strip);
     prune_and_refocus(host, &live, selected);
 }
 
@@ -176,7 +180,7 @@ fn place_pages(
     host.set_corner_radius(f64::from(native_radius));
     let b = browser.read(cx);
     let strip = &b.state().strip;
-    let selected = strip.selected_tab().and_then(|t| t.surface);
+    let selected = newtab::placed_surface(strip);
     let live = live_surfaces(strip, |s| b.wk().ns_view(s).is_some());
     let had_keyboard = host.page_has_focus();
 
