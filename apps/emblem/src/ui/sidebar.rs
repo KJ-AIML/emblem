@@ -1,21 +1,22 @@
-//! The sidebar: the tabs, the address field and the navigation, down the left of the window.
+//! The sidebar: the space's name and the tabs, down the left of the window.
 //!
 //! From the top:
-//! - the traffic row: room for the window's three buttons (empty, and a place to drag the window
-//!   by), then ‹ › ↻ pushed to the right;
-//! - the address field at the sidebar's full width, with the loading line under it;
+//! - the top row: room for the window's three buttons (empty, and a place to drag the window by),
+//!   then, with the `spaces` flag on, the current space's name (13 pt, semibold; with the flag off
+//!   the row has no name). The address field and the navigation are not here any more (P6): they
+//!   are the toolbar at the top of the page's card (`toolbar`);
+//! - the "+ New Tab" row;
 //! - the pinned tabs, as tiles in rows of four (at most three rows show; more scroll);
 //! - the other tabs, a list that scrolls: a `uniform_list` of rows of one height, so only the rows
 //!   in view are built, whatever the tab count (500 tabs cost what 15 do);
-//! - a "New tab" row at the bottom of the sidebar (not of the list, so it never scrolls away);
-//! - the foot (P5, `foot`): one row of space icons under the "New tab" row, only with the `spaces`
-//!   flag on and the tabs on the left; fixed in height (`foot::FOOT_H`), so the list takes what is
-//!   left and its row maths hold (`below_list_h`).
+//! - the foot (P5, `foot`): one row under the list, only with the `spaces` flag on and the tabs on
+//!   the left; fixed in height (`foot::FOOT_H`), so the list takes what is left and its row maths
+//!   hold.
 //!
 //! `split`, `selected_index` and `scroll_step` are the pure part (which tab is a tile, which a row,
 //! which row is selected, when the list scrolls to it); `parts` builds the elements of the tabs and
-//! `sidebar` puts them together. The window owns the field and the navigation buttons (they are
-//! views of its own) and hands them in.
+//! `sidebar` puts them together. The sidebar paints no ground of its own: the window's frame
+//! gradient (`theme::frame_colours`) shows through it, and the peek's panel paints the same one.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -23,14 +24,14 @@ use std::rc::Rc;
 use emblem_domain::{BrowserState, Strip};
 use emblem_primitives::TabId;
 use gpui::{
-    AnyElement, Entity, MouseButton, ScrollHandle, UniformListScrollHandle, WeakEntity, div,
-    prelude::*, px, uniform_list,
+    AnyElement, Entity, FontWeight, MouseButton, ScrollHandle, UniformListScrollHandle, WeakEntity,
+    div, prelude::*, px, uniform_list,
 };
 use serde_json::json;
 
 use crate::app::Browser;
-use crate::ui::foot::FOOT_H;
-use crate::ui::layout::Rect;
+use crate::ui::icons::{Icon, icon};
+use crate::ui::layout::{Rect, TOOLBAR_H};
 use crate::ui::tab_row::{IconImages, Look, PIN_H, Place, SIDE_ROW_H, run, tab};
 use crate::ui::theme::Theme;
 use crate::ui::window::{WindowView, drag_area};
@@ -49,49 +50,32 @@ pub const PINS_MAX_H: f32 = PIN_ROWS_SHOWN * PIN_H + (PIN_ROWS_SHOWN - 1.) * PIN
 pub const ROW_GAP: f32 = 2.;
 /// What one list item takes: the row and the gap under it.
 pub const ROW_PITCH: f32 = SIDE_ROW_H + ROW_GAP;
-/// The height of the top row where the lights have no room (full screen): it still holds ‹ › ↻.
-pub const NAV_ROW_H: f32 = 34.;
-/// The padding under the "New tab" row when it is the last row; with the foot under it the foot's
-/// own padding takes its place.
-const NEW_TAB_PAD_B: f32 = 8.;
-
-/// The "New tab" block's height: the row, and under it the padding when it is the last thing in
-/// the sidebar (with the foot under it, the foot's own padding takes the place). The foot is
-/// `foot::FOOT_H` more; the list is `flex_1` above them, so every other height here (`ROW_PITCH`,
-/// `PINS_MAX_H`) is unchanged by it.
-pub fn new_tab_block_h(foot: bool) -> f32 {
-    if foot {
-        SIDE_ROW_H
-    } else {
-        SIDE_ROW_H + NEW_TAB_PAD_B
-    }
-}
-
-/// What the bottom of the sidebar takes: the "New tab" block and the foot under it.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Bottom {
-    pub new_tab_h: f32,
-    /// The foot's height (`foot::FOOT_H`), or nothing without one.
-    pub foot_h: f32,
-}
-
-/// The bottom for a sidebar that has `foot` or not. **The one place that decides it**: with the
-/// `spaces` flag off the foot is `None` and the bottom is the "New tab" row and its padding, as it
-/// was before the foot existed (R6). `sidebar` takes its heights from here; a test holds both
-/// cases (and `T` is only what is there, so a test needs no element).
-pub fn bottom<T>(foot: &Option<T>) -> Bottom {
-    let has_foot = foot.is_some();
-    Bottom {
-        new_tab_h: new_tab_block_h(has_foot),
-        foot_h: if has_foot { FOOT_H } else { 0. },
-    }
-}
+/// The height of the top row where the lights have no room (full screen): the toolbar's own height,
+/// so the space's name stays level with the toolbar's buttons.
+pub const TOP_ROW_H: f32 = TOOLBAR_H;
+/// The padding above the "+ New Tab" row, under the top row.
+const NEW_TAB_PAD_T: f32 = 6.;
+/// The padding above the list, under the "+ New Tab" row (or the pins): the rows' own gap does the
+/// rest.
+const LIST_PAD_T: f32 = 2.;
+/// The space name's size, in points.
+const LABEL_SIZE: f32 = 13.;
 
 /// The top row's size: the lights' room (`Plan::traffic_room`) when there is one, else the row of
-/// the three buttons alone (full screen: an open sidebar there has no empty band where the
-/// lights are not).
+/// the name alone (full screen: an open sidebar there has no empty band where the lights are not).
 pub fn traffic_row_size(room: Option<Rect>) -> (f32, f32) {
-    room.map_or((0., NAV_ROW_H), |r| (r.w.max(0.), r.h.max(NAV_ROW_H)))
+    room.map_or((0., TOP_ROW_H), |r| (r.w.max(0.), r.h.max(TOP_ROW_H)))
+}
+
+/// The name the top row shows: the current space's, with the `spaces` flag on; nothing with it off
+/// (the one implicit space has no name to show).
+pub fn top_label(state: &BrowserState) -> Option<&str> {
+    state
+        .settings
+        .flags
+        .spaces
+        .then(|| state.spaces.current_space().name.as_str())
+        .filter(|name| !name.is_empty())
 }
 
 /// What a sidebar is given when it is asked for a width that is no number or less than a point.
@@ -186,16 +170,16 @@ fn usable_width(width: f32) -> f32 {
     }
 }
 
-/// The elements of the tabs and of the "New tab" row, for the state as it is now.
+/// The elements of the tabs and of the "+ New Tab" row, for the state as it is now.
 pub struct Parts {
     /// One element per row of pinned tiles.
     pub pins: Vec<AnyElement>,
     /// The list of the other tabs: the rows in view only.
     pub list: AnyElement,
     pub new_tab: AnyElement,
-    /// The foot (P5): the spaces row under "New tab", `None` while there is no foot (the `spaces`
-    /// flag is off, the tabs are across the top). `parts()` leaves it empty; the window and the
-    /// peek's panel set it from `foot::part`.
+    /// The foot (P5): the row under the list, `None` while there is no foot (the `spaces` flag is
+    /// off, the tabs are across the top). `parts()` leaves it empty; the window and the peek's
+    /// panel set it from `foot::part`.
     pub foot: Option<AnyElement>,
     /// The pin block's scroll state (it shows three rows).
     pub pin_scroll: ScrollHandle,
@@ -297,11 +281,13 @@ fn rows(
     .flex_1()
     .min_h(px(0.))
     .w_full()
-    .p(px(8.))
+    .px(px(8.))
+    .pt(px(LIST_PAD_T))
+    .pb(px(8.))
     .into_any_element()
 }
 
-/// The "New tab" row: the +, and its label, the sidebar's whole width.
+/// The "+ New Tab" row: the plus and its label, muted, the sidebar's whole width.
 fn new_tab_row(
     theme: Theme,
     browser: &Entity<Browser>,
@@ -317,6 +303,7 @@ fn new_tab_row(
         .h(px(SIDE_ROW_H))
         .px(px(8.))
         .rounded(px(8.))
+        .text_size(px(LABEL_SIZE))
         .text_color(theme.ink_dim)
         .hover(|s| s.bg(theme.side_hover))
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
@@ -329,40 +316,31 @@ fn new_tab_row(
                 .items_center()
                 .justify_center()
                 .size(px(18.))
-                .child("+"),
+                .child(icon(Icon::Plus, px(16.), theme.ink_dim.into())),
         )
-        .child("New tab")
+        .child("New Tab")
         .into_any_element()
 }
 
 /// How a sidebar sits where it is drawn: its width, where the window's buttons are
 /// (`Plan::traffic_room`: the first row has their room, or none in full screen), whether its top row
-/// moves the window (the main window's does; the peek's panel is a child window and cannot), and
-/// the radius of its left corners (the peek's panel lies over the window's own rounded corners).
+/// moves the window (the main window's does; the peek's panel is a child window and cannot), the
+/// radius of its bottom-left corner (the peek's panel lies over the window's own rounded corner) and
+/// whether it has a top row at all (the peek's panel hangs under the toolbar, which is the window's).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Frame {
     pub width: f32,
     pub traffic_room: Option<Rect>,
     pub drags: bool,
     pub corner: f32,
+    pub top_row: bool,
 }
 
 /// The sidebar, as high as its parent.
 ///
-/// `field` is the address field (the window's own, with its suggestions canvas) and `nav` the
-/// back, forward and reload buttons. `parts` are the tabs and the "New tab" row (`parts()`). The
-/// line under the field is the accent while the selected page loads and the rule otherwise.
-///
-/// The plan's list of arguments had `rows`, `pins` and `new_tab` apart: eight, one over what
-/// clippy allows, so they travel together as the `Parts` that `parts()` makes.
-pub fn sidebar(
-    state: &BrowserState,
-    theme: Theme,
-    field: AnyElement,
-    nav: [AnyElement; 3],
-    parts: Parts,
-    frame: Frame,
-) -> AnyElement {
+/// `parts` are the tabs and the "+ New Tab" row (`parts()`). The top row carries the space's name
+/// (`top_label`).
+pub fn sidebar(state: &BrowserState, theme: Theme, parts: Parts, frame: Frame) -> AnyElement {
     let Parts {
         pins,
         list,
@@ -375,30 +353,40 @@ pub fn sidebar(
         traffic_room,
         drags,
         corner,
+        top_row,
     } = frame;
-    let loading = state.strip.selected_tab().is_some_and(|t| t.loading);
     let (room_w, row_h) = traffic_row_size(traffic_room);
-    let traffic_row = div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap(px(2.))
-        .w_full()
-        .h(px(row_h))
-        .pr(px(8.))
-        // The window moves by what is left empty here: the room of its buttons, and the gap.
-        .child(grab(drags).flex_none().w(px(room_w)).h_full())
-        .child(grab(drags).flex_1().h_full())
-        .children(nav);
-    let field = div()
-        .flex()
-        .flex_none()
-        .w_full()
-        .px(px(8.))
-        .pb(px(8.))
-        .border_b_1()
-        .border_color(if loading { theme.accent } else { theme.rule })
-        .child(field);
+    let label = top_label(state).map(|name| {
+        div()
+            .min_w(px(0.))
+            .truncate()
+            .text_size(px(LABEL_SIZE))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(theme.ink)
+            .child(name.to_owned())
+    });
+    let top = top_row.then(|| {
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .w_full()
+            .h(px(row_h))
+            // The window moves by what is left empty here: the room of its buttons, and the rest of
+            // the row around the name.
+            .child(grab(drags).flex_none().w(px(room_w)).h_full())
+            .child(
+                grab(drags)
+                    .flex()
+                    .flex_1()
+                    .items_center()
+                    .min_w(px(0.))
+                    .h_full()
+                    .pl(px(4.))
+                    .pr(px(8.))
+                    .children(label),
+            )
+    });
     let pins = (!pins.is_empty()).then(|| {
         div()
             .id("pins")
@@ -419,8 +407,11 @@ pub fn sidebar(
         .flex_none()
         .w_full()
         .px(px(8.))
-        .h(px(bottom(&foot).new_tab_h))
+        .pt(px(NEW_TAB_PAD_T))
+        .h(px(NEW_TAB_PAD_T + SIDE_ROW_H))
         .child(new_tab);
+    // The foot has a height of its own; the list takes what is left, so the row maths above hold
+    // whether there is a foot or not.
     div()
         .id("sidebar")
         .flex()
@@ -429,16 +420,13 @@ pub fn sidebar(
         .overflow_hidden()
         .w(px(usable_width(width)))
         .h_full()
-        .rounded_tl(px(corner))
         .rounded_bl(px(corner))
-        .bg(theme.frame)
         .text_size(px(12.))
         .text_color(theme.ink)
-        .child(traffic_row)
-        .child(field)
+        .children(top)
+        .child(new_tab)
         .children(pins)
         .child(list)
-        .child(new_tab)
         .children(foot)
         .into_any_element()
 }
@@ -693,10 +681,10 @@ mod tests {
             h: 38.,
         };
         assert_eq!(traffic_row_size(Some(room)), (78., 38.));
-        assert_eq!(traffic_row_size(None), (0., NAV_ROW_H));
+        assert_eq!(traffic_row_size(None), (0., TOP_ROW_H));
         // A room smaller than the buttons' own row does not squash them.
         let small = Rect { h: 10., ..room };
-        assert_eq!(traffic_row_size(Some(small)).1, NAV_ROW_H);
+        assert_eq!(traffic_row_size(Some(small)).1, TOP_ROW_H);
         // The plan's own: full screen has no room, a window has.
         use crate::ui::layout::{Input, plan};
         let input = |full_screen| Input {
@@ -712,82 +700,70 @@ mod tests {
         );
         assert_eq!(
             traffic_row_size(plan(input(true)).traffic_room),
-            (0., NAV_ROW_H)
+            (0., TOP_ROW_H)
         );
     }
 
-    /// P5: the foot is a row of fixed height under "New tab", so what the list loses to it is a
-    /// constant and every other height here is unchanged by it.
+    /// The list's item and the pin block do not depend on the foot, and the sidebar leaves it its
+    /// own height: whatever the foot is, the list is `flex_1` above it and these stay.
     #[test]
-    fn the_foot_is_a_fixed_row_and_leaves_the_list_maths_alone() {
-        assert_eq!(FOOT_H, 26. + 2. + 8.);
-        // Without the foot: the row and its padding, as before the foot existed.
-        assert_eq!(new_tab_block_h(false), SIDE_ROW_H + 8.);
-        // With it: the row alone, and the foot's own padding under it. The two take the sidebar's
-        // bottom 28 points more than the row and its padding did.
-        assert_eq!(new_tab_block_h(true), SIDE_ROW_H);
-        assert_eq!(
-            new_tab_block_h(true) + FOOT_H - new_tab_block_h(false),
-            FOOT_H - 8.
-        );
-        // The list's item and the pin block do not depend on it.
-        assert_eq!(ROW_PITCH, 32. + 2.);
+    fn the_list_maths_do_not_depend_on_the_foot() {
+        assert_eq!(ROW_PITCH, SIDE_ROW_H + ROW_GAP);
         assert_eq!(PINS_MAX_H, 3. * PIN_H + 2. * 6. + 8.);
-    }
-
-    /// M4: what the sidebar's bottom takes is a function of whether there is a foot, and `sidebar`
-    /// uses it. With no foot (the flag off, the tabs on top) the bottom is what it was before P5:
-    /// the "New tab" row and 8 points, nothing more. A sidebar whose foot test were always true would
-    /// lose its 8 points and gain a 36 point foot nobody draws.
-    #[test]
-    fn a_sidebar_with_no_foot_has_the_bottom_it_had_before_the_foot() {
-        let none = bottom(&None::<()>);
-        assert_eq!(
-            none,
-            Bottom {
-                new_tab_h: SIDE_ROW_H + 8.,
-                foot_h: 0.
-            }
-        );
-        assert_eq!(
-            none.new_tab_h + none.foot_h,
-            40.,
-            "the old block: the 32 pt row and 8 pt of padding"
-        );
-        // With a foot: the row alone, and the foot's own padding under it.
-        let with = bottom(&Some(()));
-        assert_eq!(
-            with,
-            Bottom {
-                new_tab_h: SIDE_ROW_H,
-                foot_h: FOOT_H
-            }
-        );
-        assert_eq!(with.new_tab_h + with.foot_h, SIDE_ROW_H + FOOT_H);
-        assert_ne!(none, with, "the flag-off layout is not the flag-on one");
-        // The foot takes 28 points more than the old block did, no more.
-        assert_eq!(
-            (with.new_tab_h + with.foot_h) - (none.new_tab_h + none.foot_h),
-            FOOT_H - 8.
-        );
-    }
-
-    /// Source: `sidebar()` takes the bottom's heights from `bottom` and has no foot test of its own
-    /// to get wrong.
-    #[test]
-    fn the_sidebar_asks_bottom_for_the_heights_and_decides_nothing_itself() {
         let source = include_str!("sidebar.rs");
         let body = &source[source.find("pub fn sidebar(").unwrap()..];
         let body = &body[..body.find("#[cfg(test)]").unwrap()];
-        assert!(body.contains("bottom(&foot).new_tab_h"), "{body}");
+        assert!(!body.contains("FOOT_H"), "sidebar() sizes the foot itself");
+    }
+
+    /// Source: the sidebar's parts come in the order the owner's reference shows: the top row, the
+    /// "+ New Tab" row, the pinned tiles, the tab list, the foot. There is no address field and
+    /// no back, forward or reload in it.
+    #[test]
+    fn the_new_tab_row_is_first_under_the_top_row_and_the_field_is_gone() {
+        let source = include_str!("sidebar.rs");
+        let production = &source[..source.find("#[cfg(test)]").unwrap()];
+        let body = &production[production.find(".id(\"sidebar\")").unwrap()..];
+        let order: Vec<usize> = [
+            ".children(top)",
+            ".child(new_tab)",
+            ".children(pins)",
+            ".child(list)",
+            ".children(foot)",
+        ]
+        .iter()
+        .map(|part| body.find(part).unwrap_or_else(|| panic!("{part}")))
+        .collect();
+        assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
         assert!(
-            !body.contains("foot.is_some()"),
-            "sidebar() decides the foot itself"
+            !production.contains("nav_buttons"),
+            "back, forward, reload are the toolbar's"
         );
         assert!(
-            !body.contains("new_tab_block_h("),
-            "sidebar() bypasses bottom()"
+            !production.contains("field: AnyElement"),
+            "the field is the toolbar's"
         );
+    }
+
+    /// The top row shows the current space's name with the `spaces` flag on, and nothing with it
+    /// off (and nothing for a name that is empty).
+    #[test]
+    fn the_top_row_names_the_space_only_with_the_flag_on() {
+        let mut state = BrowserState::default();
+        // Off by default (R6): the one implicit space has no name to show.
+        assert!(!state.settings.flags.spaces);
+        assert_eq!(top_label(&state), None);
+        state.settings.flags.spaces = true;
+        assert_eq!(top_label(&state), Some("Personal"));
+        // The current space's name follows the current space.
+        let mut list = state.spaces.list().to_vec();
+        let mut second = list[0].clone();
+        second.id = emblem_primitives::SpaceId::from_raw(2);
+        second.name = "KJSC".to_owned();
+        list.push(second);
+        state.spaces =
+            emblem_domain::Spaces::from_parts(list, emblem_primitives::SpaceId::from_raw(2));
+        assert_eq!(top_label(&state), Some("KJSC"));
     }
 
     #[test]

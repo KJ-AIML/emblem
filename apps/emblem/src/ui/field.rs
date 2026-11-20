@@ -11,6 +11,12 @@
 //! grapheme cluster (`FieldText`). While the field is being edited and is empty, the placeholder
 //! stays, dimmed, behind the caret.
 //!
+//! **Two looks** (`FieldStyle`). `Bar` is the field of the Top mode's toolbar, as it was. `Pill` is
+//! the address pill of the Left mode's toolbar (P6): while it is not being edited it shows a lock
+//! (a globe for a page that is not https) and the host, centred (`idle_label`; a blank tab shows
+//! the placeholder); a click, ⌘L and ⌘T take it into editing, which shows the whole address with
+//! a search icon before it, left-aligned, as the bar does.
+//!
 //! The line shapes and draws what it shows, every frame, so it never shapes a long buffer whole:
 //! when the field is not being edited it shows at most `MAX_SHOWN_CHARS` of the address, and while
 //! it is being edited, a buffer over `EDIT_WINDOW_CHARS` (⌘L on an address of up to 2 MiB, a large
@@ -23,16 +29,17 @@
 use std::ops::Range;
 
 use gpui::{
-    Action, App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler,
-    Entity, EntityInputHandler, EventEmitter, FocusHandle, GlobalElementId, LayoutId, MouseButton,
-    MouseDownEvent, PaintQuad, Pixels, ShapedLine, SharedString, Style, TextAlign, TextRun,
-    UTF16Selection, UnderlineStyle, Window, actions, div, fill, point, prelude::*, px, relative,
-    size,
+    Action, AnyElement, App, Bounds, ClipboardItem, Context, CursorStyle, ElementId,
+    ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, GlobalElementId,
+    LayoutId, MouseButton, MouseDownEvent, PaintQuad, Pixels, ShapedLine, SharedString, Style,
+    TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div, fill, point,
+    prelude::*, px, relative, size,
 };
 
 use crate::app::{Browser, EditCopy, EditCut, EditPaste, EditSelectAll, FIELD_CONTEXT};
 use crate::ui::field_text::{EDIT_WINDOW_CHARS, FieldText, Windowed, clip_display, window_around};
 use crate::ui::guarded;
+use crate::ui::icons::{Icon, icon};
 use crate::ui::theme::Theme;
 use crate::wiring::log;
 
@@ -108,7 +115,18 @@ pub enum FieldEvent {
     Clicked,
 }
 
+/// How the field looks (see the module docs).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum FieldStyle {
+    /// The field of the Top mode's toolbar.
+    #[default]
+    Bar,
+    /// The address pill of the Left mode's toolbar.
+    Pill,
+}
+
 pub struct Field {
+    style: FieldStyle,
     focus: FocusHandle,
     browser: Entity<Browser>,
     /// What is typed and the caret, while `editing` (the maths: `FieldText`).
@@ -126,6 +144,7 @@ impl EventEmitter<FieldEvent> for Field {}
 impl Field {
     pub fn new(browser: Entity<Browser>, cx: &mut Context<Field>) -> Field {
         Field {
+            style: FieldStyle::Bar,
             focus: cx.focus_handle(),
             browser,
             buf: FieldText::default(),
@@ -138,6 +157,15 @@ impl Field {
 
     pub fn focus_handle(&self) -> &FocusHandle {
         &self.focus
+    }
+
+    /// How the field looks from the next frame (the window says it every frame, so the setting can
+    /// change between the two modes while the app runs); redraws only when it changed.
+    pub fn set_style(&mut self, style: FieldStyle, cx: &mut Context<Field>) {
+        if self.style != style {
+            self.style = style;
+            cx.notify();
+        }
     }
 
     pub fn is_editing(&self) -> bool {
@@ -434,6 +462,34 @@ impl Render for Field {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::for_appearance(window.appearance());
         let focused = self.focus.is_focused(window);
+        let pill = self.style == FieldStyle::Pill;
+        let text = || TextLine {
+            field: cx.entity(),
+            theme,
+        };
+        // What is inside the box: the pill at rest shows the host, a pill being edited has a search
+        // icon before the line, the bar is the line alone.
+        let content: AnyElement = if pill && !self.editing {
+            let url = self.browser.read(cx).state().strip.selected_tab();
+            idle_content(&idle_label(url.and_then(|t| t.url.as_ref())), theme)
+        } else if pill {
+            div()
+                .flex()
+                .flex_1()
+                .items_center()
+                .gap(px(8.))
+                .min_w(px(0.))
+                .child(icon(Icon::Search, px(PILL_ICON), theme.ink_dim.into()))
+                .child(div().flex_1().min_w(px(0.)).overflow_hidden().child(text()))
+                .into_any_element()
+        } else {
+            text().into_any_element()
+        };
+        let (height, radius) = if pill {
+            (PILL_HEIGHT, PILL_RADIUS)
+        } else {
+            (28., 7.)
+        };
         div()
             .id("field")
             .key_context(FIELD_CONTEXT)
@@ -477,18 +533,109 @@ impl Render for Field {
             .flex()
             .items_center()
             .flex_1()
-            .h(px(28.))
+            .h(px(height))
             .px(px(10.))
-            .rounded(px(7.))
+            .rounded(px(radius))
             .bg(theme.field)
             .border_1()
             .border_color(if focused { theme.accent } else { theme.rule })
             .text_size(px(13.))
-            .child(TextLine {
-                field: cx.entity(),
-                theme,
-            })
+            .child(content)
     }
+}
+
+/// The pill's height and corner radius, and its icons' size, in points.
+const PILL_HEIGHT: f32 = crate::ui::toolbar::PILL_H;
+const PILL_RADIUS: f32 = 9.;
+const PILL_ICON: f32 = 14.;
+
+/// The most characters of the host (or of an address that is not a web page's) the pill shows at
+/// rest.
+const IDLE_MAX_CHARS: usize = 256;
+
+/// What the pill shows while it is not being edited.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdleLabel {
+    pub text: String,
+    pub icon: Icon,
+    /// The placeholder (a blank tab): drawn dimmed.
+    pub dim: bool,
+    /// The page is not https: its icon is drawn in the warning colour.
+    pub warn: bool,
+}
+
+/// The pill at rest for the selected tab's address (`None`: a blank tab): the host without
+/// credentials and without a leading `www.`, with a lock for https and a globe for http (marked,
+/// as the connection is not private); the whole address for what is not a web page (`emblem://`,
+/// `about:`, `file:`); the placeholder for no address. The host is the URL's own (an internationalised
+/// name is shown in its `xn--` form, so a look-alike cannot pass for another). Only the start of an
+/// address is looked at, so one of 20 MiB costs what a short one does.
+pub fn idle_label(url: Option<&emblem_primitives::SiteUrl>) -> IdleLabel {
+    let Some(url) = url else {
+        return IdleLabel {
+            text: PLACEHOLDER.to_owned(),
+            icon: Icon::Search,
+            dim: true,
+            warn: false,
+        };
+    };
+    let secure = url.scheme() == "https";
+    let web = secure || url.scheme() == "http";
+    match url.host_str().filter(|_| web) {
+        Some(host) => {
+            // `www.` alone is a host too: it is left whole rather than made nothing.
+            let host = host
+                .strip_prefix("www.")
+                .filter(|rest| !rest.is_empty())
+                .unwrap_or(host);
+            // A port the scheme does not give by itself is part of where the page is.
+            let default = if secure { 443 } else { 80 };
+            let text = match url.port_or_known_default() {
+                Some(port) if port != default => format!("{host}:{port}"),
+                _ => host.to_owned(),
+            };
+            IdleLabel {
+                text: clip_display(&text, IDLE_MAX_CHARS).into_owned(),
+                icon: if secure { Icon::Lock } else { Icon::Globe },
+                dim: false,
+                warn: !secure,
+            }
+        }
+        None => IdleLabel {
+            text: shown_address_of(Some(url)),
+            icon: Icon::Globe,
+            dim: false,
+            warn: false,
+        },
+    }
+}
+
+/// `label` as the element at the pill's middle.
+fn idle_content(label: &IdleLabel, theme: Theme) -> AnyElement {
+    let (mark, ink) = if label.warn {
+        (theme.warn, theme.ink)
+    } else if label.dim {
+        (theme.ink_dim, theme.ink_dim)
+    } else {
+        (theme.ink_dim, theme.ink)
+    };
+    div()
+        .flex()
+        .flex_1()
+        .items_center()
+        .justify_center()
+        .gap(px(6.))
+        .min_w(px(0.))
+        .overflow_hidden()
+        .child(icon(label.icon, px(PILL_ICON), mark.into()))
+        .child(
+            div()
+                .min_w(px(0.))
+                .truncate()
+                .text_color(ink)
+                .child(label.text.clone()),
+        )
+        .into_any_element()
 }
 
 /// The line of text, with the caret and the selection; it registers the field's input handler.
@@ -867,6 +1014,93 @@ mod tests {
             "alt-shift-right",
         ] {
             assert_eq!(keys.iter().filter(|k| **k == key).count(), 1, "{key}");
+        }
+    }
+
+    // ---- the pill at rest (P6) -----------------------------------------------------------------
+
+    fn idle(url: &str) -> IdleLabel {
+        idle_label(Some(&emblem_primitives::SiteUrl::parse(url).unwrap()))
+    }
+
+    /// A blank tab shows the placeholder, dimmed, with the search icon.
+    #[test]
+    fn a_blank_tab_shows_the_placeholder() {
+        let label = idle_label(None);
+        assert_eq!(label.text, "Search or enter an address");
+        assert_eq!(
+            (label.icon, label.dim, label.warn),
+            (Icon::Search, true, false)
+        );
+    }
+
+    /// An https page shows its host and a lock: no scheme, no path, no `www.`, no credentials.
+    #[test]
+    fn an_https_page_shows_the_host_and_a_lock() {
+        for (url, host) in [
+            ("https://example.com/a/b?c=d#e", "example.com"),
+            ("https://www.example.com/", "example.com"),
+            ("https://u:pw@a.example/x", "a.example"),
+            ("https://news.example.com:443/", "news.example.com"),
+            ("https://www.", "www."),
+        ] {
+            let Ok(parsed) = emblem_primitives::SiteUrl::parse(url) else {
+                continue;
+            };
+            let label = idle_label(Some(&parsed));
+            assert_eq!(label.text, host, "{url}");
+            assert_eq!(
+                (label.icon, label.dim, label.warn),
+                (Icon::Lock, false, false),
+                "{url}"
+            );
+        }
+        // The port shows where the scheme does not give it.
+        assert_eq!(idle("https://a.example:8443/").text, "a.example:8443");
+    }
+
+    /// A page that is not https is marked: a globe in the warning colour, the host (and port) as
+    /// the loopback pages of a test show it.
+    #[test]
+    fn an_http_page_shows_the_host_and_a_marked_globe() {
+        let label = idle("http://127.0.0.1:8080/index.html");
+        assert_eq!(label.text, "127.0.0.1:8080");
+        assert_eq!(
+            (label.icon, label.dim, label.warn),
+            (Icon::Globe, false, true)
+        );
+        assert_eq!(idle("http://a.example/").text, "a.example");
+        assert_eq!(idle("http://a.example:80/").text, "a.example");
+    }
+
+    /// What is not a web page shows its whole address, and a look-alike name its `xn--` form.
+    #[test]
+    fn what_is_not_a_web_page_shows_its_address() {
+        let settings = idle("emblem://settings");
+        assert_eq!(settings.text, "emblem://settings");
+        assert_eq!((settings.icon, settings.warn), (Icon::Globe, false));
+        assert_eq!(idle("about:blank").text, "about:blank");
+        // The punycode form, so `аpple.com` (Cyrillic а) cannot pass for the Latin one.
+        assert!(idle("https://\u{430}pple.com/").text.starts_with("xn--"));
+    }
+
+    /// An address a page made 2 MiB long (or a host 20 MiB long) costs what a short one does: the
+    /// label is cut at `IDLE_MAX_CHARS` and the address is not changed.
+    #[test]
+    fn a_huge_address_shows_a_short_label() {
+        let host = format!("https://{}.example/", "h".repeat(60_000));
+        if let Ok(parsed) = emblem_primitives::SiteUrl::parse(&host) {
+            let label = idle_label(Some(&parsed));
+            assert_eq!(label.text.chars().count(), IDLE_MAX_CHARS + 1);
+            assert!(label.text.ends_with('…'));
+        }
+        let long = emblem_primitives::SiteUrl::parse(&format!(
+            "emblem://settings?{}",
+            "q".repeat(2 << 20)
+        ));
+        if let Ok(long) = long {
+            let label = idle_label(Some(&long));
+            assert_eq!(label.text.chars().count(), MAX_SHOWN_CHARS + 1);
         }
     }
 }

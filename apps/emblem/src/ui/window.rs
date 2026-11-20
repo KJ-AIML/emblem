@@ -1,6 +1,7 @@
-//! The window: the sidebar (tabs left: the tabs, the address field and the navigation) or the tab
-//! strip and toolbar (tabs on top), the fold and the peek of the sidebar, the width handle, and the
-//! page slot.
+//! The window: the sidebar (tabs left: the space's name and the tabs) with the page's card beside
+//! it (the toolbar of the sidebar toggle, back, forward, reload and the address pill, and the page
+//! under it), or the tab strip and toolbar (tabs on top), the fold and the peek of the sidebar, the
+//! width handle, and the page slot.
 //! It renders `engine.snapshot()` and redraws only when the browser notifies (a command ran, a
 //! web event came) or the system appearance changes.
 //!
@@ -13,29 +14,34 @@
 //! - an internal page (`emblem://…`) is a GPUI view in the slot: "to the page" is GPUI focus on
 //!   the slot and `HostView::focus_gpui`, never a web view.
 //!
-//! **The window's parts (P3c).** The titlebar is transparent: the traffic lights float over the
+//! **The window's parts (P3c, P6).** The titlebar is transparent: the traffic lights float over the
 //! window's top-left, and GPUI draws everything else. `layout::plan` (pure) decides where the
 //! sidebar, the page's card and the lights' room go from the window's size, the tab position, the
-//! fold and full screen. With the tabs on the left the sidebar (`sidebar::sidebar`) holds the
-//! traffic row that moves the window, the address field, the pins, the tab list and "New tab"; the
-//! right-hand column holds the notice and the bars above the card (and, in a window too narrow for
-//! the sidebar, a toolbar with the field); the card is the page slot on the frame colour, with a
-//! one-point edge ring and rounded corners (`CARD_RADIUS`). The toolbar of ‹ › ↻ and the field is
-//! Top mode's, under the tab strip, which keeps room for the lights and moves the window by its
+//! fold and full screen. With the tabs on the left the sidebar (`sidebar::sidebar`) holds the top
+//! row that moves the window (the space's name), "+ New Tab", the pins and the tab list; the card
+//! beside it is the **toolbar** (`toolbar::toolbar`: ‹ › ↻ and the address pill, with the lights'
+//! room at its left end where no sidebar holds them), the notice and the bars, and the page slot
+//! under them, on the card colour, with a one-point edge ring and rounded corners (`CARD_RADIUS`).
+//! The whole window sits on the frame's two-stop gradient (`theme::frame_colours`), which the
+//! sidebar and the frame around the card show. In Top mode the toolbar of ‹ › ↻ and the field is
+//! the old one, under the tab strip, which keeps room for the lights and moves the window by its
 //! empty parts (`drag_area`). GPUI cannot clip children to rounded corners at the pinned revision,
-//! so the slot's own ground is rounded and a web view is clipped by its container's layer
-//! (`HostView::set_corner_radius`, see `NATIVE_PAGE_RADIUS_ON`).
+//! so the slot's own ground is rounded at its bottom corners, the card's bottom corners are cut by
+//! a painted overlay, and a web view is clipped by its container's layer (`HostView::
+//! set_corner_radius`, see `NATIVE_PAGE_RADIUS_ON`): its top corners are square, the toolbar being
+//! the card's top.
 //!
-//! **Fold, peek, width.** ⌘S folds the sidebar (`BrowserState::sidebar_folded`): the lights hide
-//! with it, and a `drag_area` across the card's top gap keeps the window movable. A folded
-//! sidebar comes out over the page when the pointer rests at the left edge (the peek: a child
-//! window, `peek_panel`, made on the peek and closed after, its machine in `peek`), or, with
-//! `PEEK_OVERLAY_ON` off, by a click on a strip at the edge. The width is dragged by a handle on the
-//! sidebar's right edge (`EdgeResize`: one `window.setSidebarWidth` on release).
+//! **Fold, peek, width.** ⌘S folds the sidebar (`BrowserState::sidebar_folded`): the toolbar stays
+//! (its left end leaves the lights their room, a drag area), and a `drag_area` across the card's top
+//! gap keeps the window movable. A folded sidebar comes out over the page when the pointer rests at
+//! the left edge (the peek: a child window, `peek_panel`, made on the peek and closed after, its
+//! machine in `peek`; it hangs under the toolbar so that the toggle and the lights stay in view),
+//! or, with `PEEK_OVERLAY_ON` off, by a click on a strip at the edge. The width is dragged by a
+//! handle on the sidebar's right edge (`EdgeResize`: one `window.setSidebarWidth` on release).
 //!
 //! **Suggestions.** Each edit runs `field.suggest` (a query, from the window); the lines go to the
-//! `Suggestions` overlay, which a canvas under the field places right below it on every frame
-//! while it has lines (so it follows a resize). Up and Down choose a line, Enter or a click picks
+//! `Suggestions` overlay, which a canvas under the address pill places right below it on every
+//! frame while it has lines (so it follows a resize). Up and Down choose a line, Enter or a click picks
 //! it, Escape closes it. The overlay window is closed when this view is released.
 
 use std::cell::RefCell;
@@ -47,11 +53,12 @@ use emblem_domain::Life;
 use emblem_primitives::SurfaceId;
 use emblem_sys_mac::{HostView, Overlay, Pointer, trampoline};
 use gpui::{
-    AnyElement, App, AppContext as _, AsyncApp, AsyncWindowContext, BorderStyle, Bounds, Context,
-    CursorStyle, Div, Entity, FocusHandle, Global, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Rgba, ScrollHandle, ScrollStrategy, Subscription, TitlebarOptions,
-    UniformListScrollHandle, WeakEntity, Window, WindowBounds, WindowControlArea, WindowHandle,
-    WindowOptions, canvas, div, point, prelude::*, px, quad, size, transparent_black,
+    AnyElement, App, AppContext as _, AsyncApp, AsyncWindowContext, Background, BorderStyle,
+    Bounds, ContentMask, Context, CursorStyle, Div, Entity, FocusHandle, Global, Hsla, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Rgba, ScrollHandle, ScrollStrategy,
+    Subscription, TitlebarOptions, UniformListScrollHandle, WeakEntity, Window, WindowBounds,
+    WindowControlArea, WindowHandle, WindowOptions, canvas, div, linear_color_stop,
+    linear_gradient, point, prelude::*, px, quad, size, transparent_black,
 };
 use serde_json::json;
 
@@ -60,7 +67,7 @@ use crate::menu::CardKind;
 use crate::ui::blocked_popups;
 use crate::ui::bookmarks_bar::{self, BookmarksBar};
 use crate::ui::dialog_banner::{BannerEvent, DialogBanner};
-use crate::ui::field::{Field, FieldEvent};
+use crate::ui::field::{Field, FieldEvent, FieldStyle};
 use crate::ui::find_bar::{FindBar, FindEvent};
 use crate::ui::foot;
 use crate::ui::guarded;
@@ -77,7 +84,8 @@ use crate::ui::sidebar::{self, ScrollKey};
 use crate::ui::space_forms;
 use crate::ui::suggestions::{self, Line, Suggestions};
 use crate::ui::tab_row::{IconImages, TOP_HEIGHT, tab_row};
-use crate::ui::theme::Theme;
+use crate::ui::theme::{self, FrameColours, Theme};
+use crate::ui::toolbar;
 use crate::wiring::log;
 
 pub(super) type SharedOverlay = Rc<RefCell<Option<Overlay<Suggestions>>>>;
@@ -103,32 +111,49 @@ fn f32_of(n: u32) -> f32 {
     u16::try_from(n).map_or(f32::from(u16::MAX), f32::from)
 }
 
-/// Whether the traffic lights are hidden: only while the person has the sidebar folded away (Left
-/// mode: the plan keeps the lights no room), the window is not in full screen (macOS has none
-/// there). They stay hidden while the sidebar peeks: the peek's panel is a child window above them
-/// and covers them, and showing them for the length of a peek would put them over the page's corner
-/// for a frame when it closes. A sidebar squeezed out by a narrow window is not a fold (the plan
-/// keeps their room, in the toolbar), and with the tabs across the top the strip keeps it too: they
-/// stay.
-fn lights_hidden(plan: &layout::Plan, full_screen: bool) -> bool {
-    plan.traffic_room.is_none() && !full_screen
-}
-
-/// The call to make for the lights, if any: `Some(hidden)` when `wanted` is not what was applied
-/// last (`None` before the first time), and remembers it. A frame that wants what is already
-/// there makes no call.
-fn lights_to_set(applied: &mut Option<bool>, wanted: bool) -> Option<bool> {
-    if *applied == Some(wanted) {
-        return None;
+/// The space whose colours the frame wears: the current space's accent with the `spaces` flag on,
+/// else 0, the neutral look (the one implicit space).
+pub(super) fn accent_of(state: &emblem_domain::BrowserState) -> u8 {
+    if state.settings.flags.spaces {
+        state.spaces.current_space().accent
+    } else {
+        0
     }
-    *applied = Some(wanted);
-    Some(wanted)
 }
 
-/// A blank tab starts in the address field, but only where the field can be seen: with the
-/// sidebar folded the keyboard stays with the page, or typing would go into a field nobody sees.
+/// The frame's gradient, top to bottom (one quad: no blur, no vibrancy).
+pub(super) fn frame_gradient(colours: &FrameColours) -> Background {
+    linear_gradient(
+        180.,
+        linear_color_stop(colours.sidebar_top, 0.),
+        linear_color_stop(colours.sidebar_bottom, 1.),
+    )
+}
+
+/// A blank tab starts in the address field, but only where the field can be seen: where the pill is
+/// hidden (a toolbar too narrow for it) the keyboard stays with the page, or typing would go into a
+/// field nobody sees.
 fn starts_in_field(blank: bool, field_visible: bool) -> bool {
     blank && field_visible
+}
+
+/// Whether the address field is on screen this frame: always with the tabs on top (the toolbar has
+/// it), and with the tabs on the left where the toolbar has room for the pill.
+fn field_visible(plan: &layout::Plan, left: bool) -> bool {
+    !left
+        || plan
+            .toolbar
+            .is_some_and(|t| toolbar::geometry(t.w, plan.toolbar_inset()).pill.is_some())
+}
+
+/// Where the peek's panel starts, from the window's top: under the toolbar (`top`, the last frame's
+/// bottom of it), never so far down that no panel is left.
+fn peek_panel_top(top: f32, window_height: f32) -> f32 {
+    if top.is_finite() && window_height.is_finite() {
+        top.clamp(0., (window_height - 1.).max(0.))
+    } else {
+        0.
+    }
 }
 
 /// Milliseconds since `clock`, for the peek's machine.
@@ -176,39 +201,26 @@ fn peek_wanted(
     overlay_on && !overlay_failed && left && !sidebar_in_layout
 }
 
-/// What holds the peek out besides the pointer being over it: the address field has the keyboard,
-/// or a popover of the foot is open in the peek's panel. Either keeps the sidebar out; it goes (after
-/// its grace) when both have let go and the pointer is away. One flag per holder, so that one
-/// letting go cannot let go for the other (P5 review S4 M3).
+/// What holds the peek out besides the pointer being over it: a popover of the foot is open in the
+/// peek's panel. It keeps the sidebar out; it goes (after its grace) when the popover has gone and
+/// the pointer is away. (The address field held it too while it lived in the sidebar; it is the
+/// toolbar's now, in the main window, and holds nothing. One flag per holder, so that one letting go
+/// cannot let go for another: P5 review S4 M3.)
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct PeekHold {
-    field: bool,
     foot: bool,
 }
 
 impl PeekHold {
     /// Is the peek held out?
     fn held(self) -> bool {
-        self.field || self.foot
-    }
-
-    /// The address field has the keyboard (in the panel's window, while the sidebar peeks).
-    fn field_focused(&mut self, peek: &mut Reporter) {
-        self.field = true;
-        peek.field_focused(self.held());
-    }
-
-    /// The field let go. True when the machine owes a timer (the grace starts if the pointer is
-    /// away).
-    fn field_left(&mut self, peek: &mut Reporter) -> bool {
-        self.field = false;
-        peek.field_focused(self.held())
+        self.foot
     }
 
     /// A popover of the foot opened in the panel.
     fn foot_opened(&mut self, peek: &mut Reporter) {
         self.foot = true;
-        peek.field_focused(self.held());
+        peek.hold(self.held());
     }
 
     /// The popover is gone, by whatever way (its Esc, its card's answer, the foot dropped, the panel's
@@ -217,7 +229,7 @@ impl PeekHold {
     /// leaves (P5 review L2). True when the machine owes a timer.
     fn foot_gone(&mut self, peek: &mut Reporter) -> bool {
         self.foot = false;
-        peek.field_focused(self.held())
+        peek.hold(self.held())
     }
 }
 
@@ -303,35 +315,23 @@ impl CardNeeds {
     }
 }
 
-/// The address field is being edited but is on no screen: the tabs are on the left and the sidebar
-/// that holds the field is away (folded with ⌘S or the menu, not peeking, not squeezed out: the
-/// toolbar has the field then). Its edit, its suggestions window and the peek's `field_focused`
+/// The address field is being edited but is on no screen: the tabs are on the left and the toolbar
+/// is too narrow for the pill (it hides under `toolbar::PILL_MIN_W`; the window's minimum width
+/// keeps that from happening, the rule is the defensive path). Its edit and its suggestions window
 /// must end, or the keyboard goes to a field nobody sees and the suggestions window hangs over the
-/// page.
-fn field_off_screen(
-    editing: bool,
-    left: bool,
-    sidebar_in_layout: bool,
-    squeezed: bool,
-    peek_visible: bool,
-) -> bool {
-    editing && left && !sidebar_in_layout && !squeezed && !peek_visible
+/// page. (With the tabs on top the toolbar always has the field.)
+fn field_off_screen(editing: bool, left: bool, pill_shown: bool) -> bool {
+    editing && left && !pill_shown
 }
 
 /// The height of the strip across the top of the Left window's right column that moves the window
-/// (`drag_area`): the card's top gap. With the sidebar folded nothing else up there can be grabbed
-/// (the traffic row went with the sidebar, the lights are hidden, the toolbar is Top mode's), and
-/// the window has `app_owns_titlebar_drag`, so without it the window could neither be moved nor
-/// zoomed by a double click. Search keeps an 8 pt strip for the same reason (Fold.swift DragStrip).
-/// None in full screen (the card has no gap there, and macOS owns the window's position), in Top
-/// mode (the tab strip has its own drag areas) and when the sidebar is squeezed out (the toolbar
-/// has the lights' room, a drag area).
+/// (`drag_area`): the card's top gap. The toolbar's empty parts and the sidebar's top row move the
+/// window too; the strip is what is left of the grip above the card (Search keeps an 8 pt strip for
+/// the same reason, Fold.swift DragStrip). The window has `app_owns_titlebar_drag`, so without a
+/// drag area AppKit would neither move nor zoom it. None in full screen (the card has no gap there,
+/// and macOS owns the window's position) and in Top mode (the tab strip has its own drag areas).
 fn top_drag_height(plan: &layout::Plan, window: (f32, f32), left: bool) -> f32 {
-    if left && !plan.squeezed {
-        plan.gaps(window).top
-    } else {
-        0.
-    }
+    if left { plan.gaps(window).top } else { 0. }
 }
 
 /// The width of the handle on the sidebar's right edge, in points.
@@ -435,7 +435,8 @@ impl EdgeResize {
 /// A resize and a self-scrolling page draw correctly with 2 (`footprint --smoke`).
 pub const DRAWABLES: usize = 2;
 
-/// Whether a web page is clipped to the card's rounded corners (`HostView::set_corner_radius`).
+/// Whether a web page is clipped to the card's rounded bottom corners (`HostView::
+/// set_corner_radius`; the top ones are square, the toolbar is above the page).
 /// This is the one switch of the plan's fallback (P3c Task 1 step 9): if the controller's
 /// measurements show that the layer mask costs idle CPU or footprint beyond the budget, set it to
 /// `false` and rebuild. The web page is then square inside the frame (the gap and the card's edge
@@ -458,8 +459,9 @@ fn edge_width(card_radius: f32) -> f32 {
     if card_radius > 0. { CARD_EDGE_W } else { 0. }
 }
 
-/// The corner radii of what is inside the card's ring, so the ring and the page are concentric.
-/// `native_on` is [`NATIVE_PAGE_RADIUS_ON`]; off, the web page stays square.
+/// The bottom corner radii of what is inside the card's ring, so the ring and the page are
+/// concentric (the page's top corners are square: the toolbar is the card's top). `native_on` is
+/// [`NATIVE_PAGE_RADIUS_ON`]; off, the web page stays square.
 fn page_radii(card_radius: f32, native_on: bool) -> Radii {
     let inner = (card_radius - edge_width(card_radius)).max(0.);
     Radii {
@@ -468,15 +470,17 @@ fn page_radii(card_radius: f32, native_on: bool) -> Radii {
     }
 }
 
-/// Painted last inside the card, over the page: the card's corners and its edge. GPUI clips a
+/// Painted last inside the card, over the page: the card's bottom corners and its edge. GPUI clips a
 /// child to a rectangle, never to rounded corners, so an internal page's own square ground would
-/// show at the four corners. A quad with a border wider than the corner reaches draws exactly the
-/// part outside a rounded rectangle of the card's size (its inner edge has the card's `radius`):
-/// in the frame colour, over the corners. The edge ring goes on top of that. Both are inside the
-/// card's box, outside the one-point padding the page sits in, so a web view (a native view that
-/// covers GPUI) leaves them visible; they are painted from the theme on every frame, so an
-/// appearance change needs nothing else.
-fn card_overlay(radius: f32, frame: Rgba, edge: Rgba) -> impl IntoElement {
+/// show at the two bottom corners (the card's top is the toolbar, which has no ground of its own on
+/// the card's rounded one). A quad with a border wider than the corner reaches draws exactly the
+/// part outside a rounded rectangle of the card's size (its inner edge has the card's `radius`): in
+/// the frame's bottom colour (`corner`), over the corners, kept to a band along the card's bottom
+/// so that the top, which the frame's gradient shows through, is left alone. The edge ring goes on
+/// top of that. Both are inside the card's box, outside the one-point padding the page sits in, so a
+/// web view (a native view that covers GPUI) leaves them visible; they are painted from the theme
+/// on every frame, so an appearance change needs nothing else.
+fn card_overlay(radius: f32, corner: Hsla, edge: Hsla) -> impl IntoElement {
     canvas(
         |_, _, _| (),
         move |bounds, (), window, _| {
@@ -488,14 +492,20 @@ fn card_overlay(radius: f32, frame: Rgba, edge: Rgba) -> impl IntoElement {
                     bounds.size.height + reach + reach,
                 ),
             );
-            window.paint_quad(quad(
-                around,
-                px(radius) + reach,
-                transparent_black(),
-                reach,
-                frame,
-                BorderStyle::Solid,
-            ));
+            let band = Bounds::new(
+                point(bounds.origin.x, bounds.bottom() - reach),
+                size(bounds.size.width, reach),
+            );
+            window.with_content_mask(Some(ContentMask { bounds: band }), |window| {
+                window.paint_quad(quad(
+                    around,
+                    px(radius) + reach,
+                    transparent_black(),
+                    reach,
+                    corner,
+                    BorderStyle::Solid,
+                ));
+            });
             window.paint_quad(quad(
                 bounds,
                 px(radius),
@@ -606,12 +616,6 @@ pub struct WindowView {
     tab_scroll: UniformListScrollHandle,
     pin_scroll: ScrollHandle,
     scroll_key: Option<ScrollKey>,
-    /// Whether the traffic lights were last hidden or shown (`None`: not set yet), so the AppKit
-    /// call is made when the wanted state changes and not on every frame.
-    lights: Option<bool>,
-    /// Whether the last frame was in full screen: a change forgets `lights` (AppKit may show the
-    /// buttons again by itself on the way out, or after a resize).
-    was_full_screen: bool,
     /// The sidebar's width as the last frame drew it (the plan may have narrowed it).
     sidebar_drawn: f32,
     /// The edge being dragged, and the width the drag shows meanwhile (view state: one
@@ -624,9 +628,11 @@ pub struct WindowView {
     peek_overlay: Option<PeekOverlay>,
     peek_visible: bool,
     peek_failed: bool,
-    /// What holds the peek out besides the pointer: the address field, a popover of the foot in
-    /// the panel.
+    /// What holds the peek out besides the pointer: a popover of the foot in the panel.
     hold: PeekHold,
+    /// Where the peek's panel starts, from the window's top: under the toolbar, so that the toggle
+    /// and the lights stay in view (the last frame's).
+    peek_top: f32,
     /// This window's foot of the sidebar as the last frame made it (`None` while there is none):
     /// a menu item that opens one of its cards asks it.
     foot: Option<WeakEntity<foot::Foot>>,
@@ -786,8 +792,6 @@ impl WindowView {
             tab_scroll: UniformListScrollHandle::new(),
             pin_scroll: ScrollHandle::new(),
             scroll_key: None,
-            lights: None,
-            was_full_screen: false,
             sidebar_drawn: layout::SIDEBAR_W,
             resize: EdgeResize::default(),
             peek: Rc::new(RefCell::new(Reporter::new(layout::SIDEBAR_W))),
@@ -795,6 +799,7 @@ impl WindowView {
             peek_visible: false,
             peek_failed: false,
             hold: PeekHold::default(),
+            peek_top: 0.,
             foot: None,
             window_size: (1., 1.),
             main: None,
@@ -890,8 +895,8 @@ impl WindowView {
             trampoline::guard(|| Browser::quit(&browser, cx));
             true
         });
-        // A blank tab starts in the field, a page with the keyboard; a folded sidebar hides the
-        // field, so then the page keeps it (⌘L or the edge brings the field).
+        // A blank tab starts in the field, a page with the keyboard; a toolbar too narrow for the
+        // pill hides the field, so then the page keeps it (⌘L does not bring it either).
         let blank = self
             .browser
             .read(cx)
@@ -900,10 +905,7 @@ impl WindowView {
             .selected_tab()
             .is_none_or(|t| t.url.is_none());
         let planned = self.planned(window, cx);
-        if starts_in_field(
-            blank,
-            !planned.left || planned.plan.sidebar.is_some() || planned.plan.squeezed,
-        ) {
+        if starts_in_field(blank, field_visible(&planned.plan, planned.left)) {
             self.focus_field(window, cx);
         } else {
             self.focus_page(window, cx);
@@ -930,10 +932,10 @@ impl WindowView {
         });
         let focus = self.field.read(cx).focus_handle().clone();
         window.focus(&focus, cx);
+        // The pill is in this window: if the peek's panel was the key window (a click in it), the
+        // keyboard comes back here first.
+        self.peek_give_keyboard_back();
         self.with_host(|host| host.focus_gpui());
-        // The sidebar is peeking: the field is in the panel's window, so the keyboard goes there.
-        self.hold.field_focused(&mut self.peek.borrow_mut());
-        self.peek_take_keyboard(&focus, cx);
     }
 
     /// The find bar's field takes the keyboard from the page or the address field (⌘F), with its
@@ -1094,12 +1096,8 @@ impl WindowView {
         // The canvas that hides the suggestions window is part of the field, which may be off the
         // screen now (the sidebar folded): hide it here, and say it is hidden.
         self.hide_suggestions_window();
-        // The keyboard goes back to the main window from the peek's panel, and the peek's grace
-        // starts if the pointer has left it.
+        // The keyboard goes back to the main window if the peek's panel has it.
         self.peek_give_keyboard_back();
-        if self.hold.field_left(&mut self.peek.borrow_mut()) {
-            self.peek_timer(cx);
-        }
     }
 
     fn hide_suggestions_window(&self) {
@@ -1113,12 +1111,6 @@ impl WindowView {
             place.wanted = None;
             place.applied = Some(None);
         }
-    }
-
-    /// How many suggestion lines there are (the peek's panel places the suggestions panel under
-    /// its field with this count).
-    pub(super) fn suggestion_count(&self) -> usize {
-        self.lines.len()
     }
 
     // ---- the peek of a folded sidebar -----------------------------------------------------
@@ -1203,9 +1195,11 @@ impl WindowView {
             }
         }
         let width = f32_of(self.browser.read(cx).state().settings.sidebar_width);
+        // Under the toolbar: its toggle and the traffic lights above stay in view and clickable.
+        let top = peek_panel_top(self.peek_top, self.window_size.1);
         let rect = Bounds::new(
-            point(px(0.), px(0.)),
-            size(px(width), px(self.window_size.1)),
+            point(px(0.), px(top)),
+            size(px(width), px((self.window_size.1 - top).max(1.))),
         );
         let Some(overlay) = self.peek_overlay.as_ref() else {
             return;
@@ -1252,11 +1246,8 @@ impl WindowView {
         let host = host.as_ref().ok_or("no native view")?;
         let panel = SidebarPanel {
             browser: self.browser.clone(),
-            field: self.field.clone(),
             root: cx.weak_entity(),
             icons: self.icons.clone(),
-            suggestions: self.overlay.clone(),
-            place: self.overlay_place.clone(),
             scroll: UniformListScrollHandle::new(),
             pin_scroll: ScrollHandle::new(),
             scroll_key: None,
@@ -1266,22 +1257,6 @@ impl WindowView {
             cx.new(|_| panel)
         })
         .map_err(|e| e.to_string())
-    }
-
-    /// The field takes the keyboard: while the sidebar peeks it is in the panel's window, which
-    /// becomes the key window, with the field focused there.
-    fn peek_take_keyboard(&self, focus: &FocusHandle, cx: &mut Context<WindowView>) {
-        if !self.peek_visible {
-            return;
-        }
-        let Some(overlay) = self.peek_overlay.as_ref() else {
-            return;
-        };
-        overlay.make_key();
-        let focus = focus.clone();
-        let _gone = overlay
-            .handle()
-            .update(cx, |_, window, cx| window.focus(&focus, cx));
     }
 
     // ---- the foot's popover and the keyboard (P5 review S4 H1, M3) ----------------------------
@@ -1580,8 +1555,8 @@ fn apply_overlay(overlay: &SharedOverlay, place: &SharedPlace, cx: &mut AsyncApp
 impl Render for WindowView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::for_appearance(window.appearance());
-        // Where the parts go: the sidebar, the card, the lights' room (`layout`). A full screen
-        // change resizes the window, so the next frame is planned again.
+        // Where the parts go: the sidebar, the card with its toolbar, the lights' room (`layout`).
+        // A full screen change resizes the window, so the next frame is planned again.
         let Planned {
             plan,
             size: window_size,
@@ -1592,16 +1567,25 @@ impl Render for WindowView {
         if let Some(rect) = plan.sidebar {
             self.sidebar_drawn = rect.w;
         }
+        // The field is the pill in the Left window's toolbar and the bar in the Top window's.
+        let style = if left {
+            FieldStyle::Pill
+        } else {
+            FieldStyle::Bar
+        };
+        self.field
+            .update(cx, |field, cx| field.set_style(style, cx));
 
         // The peek of a folded sidebar: wanted while the sidebar is away from the layout. Whatever
         // changed since the overlay was placed (the sidebar came back, the window was resized) is
         // put right after this frame, not in it (it resizes and orders another window).
         let resized = self.window_size != window_size;
         self.window_size = window_size;
-        // The field is on screen when the sidebar is in the layout, or squeezed out (the toolbar
-        // has it then): the peek is for the person's fold only.
-        let field_shown = plan.sidebar.is_some() || plan.squeezed;
-        let wanted = peek_wanted(PEEK_OVERLAY_ON, self.peek_failed, left, field_shown);
+        self.peek_top = plan.toolbar.map_or(0., |t| t.y + t.h);
+        // The sidebar is in the layout, or squeezed out (the window is too narrow for it): the peek
+        // is for the person's fold only.
+        let sidebar_shown = plan.sidebar.is_some() || plan.squeezed;
+        let wanted = peek_wanted(PEEK_OVERLAY_ON, self.peek_failed, left, sidebar_shown);
         let setting = f32_of(self.browser.read(cx).state().settings.sidebar_width);
         self.peek
             .borrow_mut()
@@ -1609,33 +1593,17 @@ impl Render for WindowView {
         if self.peek_visible && (!wanted || resized) {
             cx.defer_in(window, |this, _, cx| this.peek_sync(cx));
         }
-        // ⌘S while the field is being edited: the sidebar goes and takes the field with it, so the
-        // edit ends and the page has the keyboard (after this frame).
+        // A toolbar too narrow for the pill while the field is being edited (the window's minimum
+        // keeps it from happening): the edit ends and the page has the keyboard (after this frame).
         if field_off_screen(
             self.field.read(cx).is_editing(),
             left,
-            plan.sidebar.is_some(),
-            plan.squeezed,
-            self.peek_visible,
+            field_visible(&plan, left),
         ) {
             cx.defer_in(window, |this, window, cx| {
                 this.leave_field(cx);
                 this.focus_page(window, cx);
             });
-        }
-
-        // The traffic lights go with the sidebar that holds them: hidden while it is folded away
-        // (they would sit on the page), back when it is out and in full screen (macOS keeps its own
-        // in the reveal bar). One AppKit call per change, not one per frame; a resize or a full
-        // screen round trip makes it again (AppKit may show the buttons by itself then).
-        if self.was_full_screen != full_screen || resized {
-            self.lights = None;
-        }
-        self.was_full_screen = full_screen;
-        if let Some(hidden) = lights_to_set(&mut self.lights, lights_hidden(&plan, full_screen))
-            && let Err(e) = emblem_sys_mac::set_traffic_lights_hidden(window, hidden)
-        {
-            log(&format!("traffic lights: {e}"));
         }
 
         // The foot of the sidebar (P5): this window's view of it, made before the frame reads the
@@ -1654,6 +1622,8 @@ impl Render for WindowView {
         self.foot = foot.as_ref().map(Entity::downgrade);
         let state = self.browser.read(cx).state();
         let loading = state.strip.selected_tab().is_some_and(|t| t.loading);
+        // The frame's colours for the current space (one call: nothing here mixes a colour).
+        let colours = theme::frame_colours(accent_of(state), theme.dark);
 
         // The list scrolls to the selected tab when the selection or the tab count changes, and
         // on no other frame (`sidebar::scroll_step`).
@@ -1691,11 +1661,18 @@ impl Render for WindowView {
         let bookmarks_bar = bookmarks_bar::visible(state).then(|| self.bar.clone());
         let blocked = blocked_popups::bar(state, theme, &self.browser);
         let banner = self.banner.clone();
+        // The page's ground is the card's in the Left window (the toolbar is its top), the page
+        // colour in the Top one.
+        let ground: Hsla = if left {
+            colours.card
+        } else {
+            theme.page.into()
+        };
         let page = page_slot(
             &self.browser,
             &self.host,
             &self.slot_focus,
-            theme.page,
+            ground,
             radii,
             slot_page(
                 state,
@@ -1713,7 +1690,8 @@ impl Render for WindowView {
         let root = div()
             .size_full()
             .flex()
-            .bg(if left { theme.frame } else { theme.chrome })
+            .when(left, |d| d.bg(frame_gradient(&colours)))
+            .when(!left, |d| d.bg(theme.chrome))
             .text_color(theme.ink)
             .when(can_pin, |d| {
                 d.on_action(cx.listener(|this, _: &crate::menu::TogglePin, _, cx| {
@@ -1723,14 +1701,25 @@ impl Render for WindowView {
                 }))
             });
         if left {
-            // The card: the page slot inside one point of padding for the edge ring, with the
-            // frame around it as the plan leaves it (none on the sidebar side, none at all in full
-            // screen). Where the page is not a card (full screen) there is no padding and no
-            // overlay.
+            // The card: the toolbar, the bars and the page slot inside one point of padding for the
+            // edge ring, with the frame around it as the plan leaves it (none on the sidebar side,
+            // none at all in full screen). Where the page is not a card (full screen) there is no
+            // padding and no overlay.
             let gaps = plan.gaps(window_size);
-            // The card's top gap is the drag strip (above the bars, which then sit under it).
+            // The card's top gap is the drag strip (above the toolbar).
             let top_strip = top_drag_height(&plan, window_size, left);
             let is_card = edge_width(plan.radius) > 0.;
+            let bar = plan.toolbar.map(|t| {
+                toolbar::toolbar(
+                    &self.browser,
+                    state,
+                    theme,
+                    &colours,
+                    (t.w, plan.toolbar_inset()),
+                    !full_screen,
+                    field.into_any_element(),
+                )
+            });
             let card = div()
                 .relative()
                 .flex()
@@ -1739,16 +1728,26 @@ impl Render for WindowView {
                 .min_h(px(0.))
                 .p(px(edge_width(plan.radius)))
                 .overflow_hidden()
+                .rounded(px(plan.radius))
+                .bg(colours.card)
+                .children(bar)
+                .children(notice)
+                .children(bookmarks_bar)
+                .children(blocked)
+                .child(banner)
+                .child(self.find.clone())
                 .child(page)
                 .when(is_card, |d| {
-                    d.child(card_overlay(plan.radius, theme.frame, theme.card_edge))
+                    d.child(card_overlay(
+                        plan.radius,
+                        colours.sidebar_bottom,
+                        colours.card_edge,
+                    ))
                 });
-            // The sidebar fills its rect: the traffic row (the lights float over it, and it moves
-            // the window), the field, the pins, the tabs, "New tab".
+            // The sidebar fills its rect: the top row (the lights float over it, and it moves the
+            // window), "+ New Tab", the pins, the tabs, the foot.
             let weak = cx.weak_entity();
-            let mut field = Some(field);
-            let sidebar = plan.sidebar.and_then(|rect| {
-                let field = field.take()?;
+            let sidebar = plan.sidebar.map(|rect| {
                 let mut parts = sidebar::parts(
                     state,
                     theme,
@@ -1759,41 +1758,19 @@ impl Render for WindowView {
                     &self.pin_scroll,
                 );
                 parts.foot = foot::part(&foot);
-                let nav = nav_buttons(&self.browser, theme, theme.side_hover);
-                Some(sidebar::sidebar(
+                sidebar::sidebar(
                     state,
                     theme,
-                    field.into_any_element(),
-                    nav,
                     parts,
                     sidebar::Frame {
                         width: rect.w,
                         traffic_room: plan.traffic_room,
                         drags: true,
                         corner: 0.,
+                        top_row: true,
                     },
-                ))
+                )
             });
-            // A window too narrow for the sidebar, which the person did not fold (the minimum size
-            // makes it a defensive path): the toolbar has the field, the lights keep their room in
-            // it, and it moves the window.
-            let squeezed_toolbar = (plan.sidebar.is_none() && plan.squeezed)
-                .then(|| field.take())
-                .flatten()
-                .map(|field| {
-                    let room = plan.traffic_room.map_or(0., |r| r.w);
-                    div()
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .gap(px(4.))
-                        .h(px(layout::TRAFFIC_ROW_H))
-                        .px(px(8.))
-                        .bg(theme.frame)
-                        .child(drag_area().flex_none().w(px(room)).h_full())
-                        .children(nav_buttons(&self.browser, theme, theme.side_hover))
-                        .child(field)
-                });
             // The handle on the sidebar's right edge: 5 points inside the sidebar, so it never lies
             // over the page. While it is held a transparent layer over the whole window takes the
             // moves and the release (the pointer passes over the page, a native view that would
@@ -1875,12 +1852,9 @@ impl Render for WindowView {
                         .flex_1()
                         .min_w(px(0.))
                         .h_full()
-                        .children(squeezed_toolbar)
-                        .children(notice)
-                        .children(bookmarks_bar)
-                        .children(blocked)
-                        .child(banner)
-                        .child(self.find.clone())
+                        .when(top_strip > 0., |d| {
+                            d.child(drag_area().flex_none().w_full().h(px(top_strip)))
+                        })
                         .child(
                             div()
                                 .flex()
@@ -1900,7 +1874,7 @@ impl Render for WindowView {
                         PEEK_OVERLAY_ON,
                         self.peek_failed,
                         left,
-                        field_shown,
+                        sidebar_shown,
                         full_screen,
                     )
                     .then(|| {
@@ -2067,39 +2041,30 @@ mod tests {
         })
     }
 
-    /// The lights are hidden exactly while the person has the sidebar folded (P3c Task 3 step 4),
-    /// in Left mode, and not in full screen; they stay hidden while the sidebar peeks (the panel
-    /// covers them).
+    /// P6: the traffic lights are never hidden by the fold any more. The toolbar is always there to
+    /// hold them, so the plan keeps their room in every state but full screen (where macOS has its
+    /// own): wherever it has none, the lights are not there to hide. The window makes no call to
+    /// hide them.
     #[test]
-    fn the_lights_hide_with_a_folded_sidebar_and_only_then() {
-        let hidden = |left, folded, full_screen, width| {
-            lights_hidden(&plan_of(left, folded, full_screen, width), full_screen)
-        };
-        // Open sidebar, folded by the person.
-        assert!(!hidden(true, false, false, 1200.));
-        assert!(hidden(true, true, false, 1200.));
-        // Squeezed out by a window too narrow for it: the person did not fold it, so the lights
-        // stay (the plan keeps their room, in the toolbar).
-        assert!(!hidden(true, false, false, 480.));
-        // Full screen has macOS's own.
-        assert!(!hidden(true, true, true, 1200.));
-        // The strip across the top keeps their room: a fold left over from Left mode hides nothing.
-        assert!(!hidden(false, true, false, 1200.));
-        assert!(!hidden(false, false, false, 1200.));
-    }
-
-    /// The call is made when the wanted state changes, not on every frame.
-    #[test]
-    fn the_lights_are_set_only_when_the_wanted_state_changes() {
-        let mut applied = None;
-        // The first frame sets what it wants, even "shown" (the buttons may be hidden already).
-        assert_eq!(lights_to_set(&mut applied, false), Some(false));
-        for _ in 0..3 {
-            assert_eq!(lights_to_set(&mut applied, false), None);
+    fn the_lights_stay_with_a_folded_sidebar() {
+        for (left, folded, width) in [
+            (true, false, 1200.),
+            (true, true, 1200.),
+            (true, false, 480.),
+            (true, true, 480.),
+            (false, true, 1200.),
+            (false, false, 1200.),
+        ] {
+            let plan = plan_of(left, folded, false, width);
+            assert!(plan.traffic_room.is_some(), "{left} {folded} {width}");
         }
-        assert_eq!(lights_to_set(&mut applied, true), Some(true));
-        assert_eq!(lights_to_set(&mut applied, true), None);
-        assert_eq!(lights_to_set(&mut applied, false), Some(false));
+        assert!(plan_of(true, true, true, 1200.).traffic_room.is_none());
+        let source = include_str!("window.rs");
+        let production = &source[..source.find("#[cfg(test)]").unwrap()];
+        assert!(
+            !production.contains("set_traffic_lights_hidden"),
+            "the window hides the lights again"
+        );
     }
 
     /// S3-1: a blank tab starts in the field only where the field is on screen.
@@ -2213,24 +2178,71 @@ mod tests {
         }
     }
 
-    /// M1: ⌘S while the field is edited ends the edit, but never while the field is on a screen:
-    /// in the sidebar, in the squeezed toolbar, in the peek's panel, or with the tabs on top.
+    /// P6: an edit ends only where the pill is not on any screen: the toolbar too narrow for it (or
+    /// a Left window with no toolbar). ⌘S no longer takes the field away: the toolbar stays.
     #[test]
-    fn a_fold_during_an_edit_ends_the_edit_only_where_the_field_left_the_screen() {
-        // Folded Left window, nobody peeking: the field is nowhere.
-        assert!(field_off_screen(true, true, false, false, false));
-        // Not editing: nothing to end.
-        assert!(!field_off_screen(false, true, false, false, false));
-        // The sidebar is there, the toolbar has it (squeezed), the panel has it (peeking), or the
-        // tabs are on top (the toolbar has it).
-        assert!(!field_off_screen(true, true, true, false, false));
-        assert!(!field_off_screen(true, true, false, true, false));
-        assert!(!field_off_screen(true, true, false, false, true));
-        assert!(!field_off_screen(true, false, false, false, false));
+    fn an_edit_ends_only_where_the_pill_left_the_screen() {
+        // Editing, tabs on the left, no pill: the field is nowhere.
+        assert!(field_off_screen(true, true, false));
+        // Not editing: nothing to end. The pill is there: nothing to end. The tabs on top: the
+        // toolbar has the field whatever the width.
+        assert!(!field_off_screen(false, true, false));
+        assert!(!field_off_screen(true, true, true));
+        assert!(!field_off_screen(true, false, false));
     }
 
-    /// H1: wherever the Left window has no other part that moves it (the sidebar's traffic row), a
-    /// strip across the top does, in every state but full screen (where macOS owns the window).
+    /// P6: the pill is on screen in every Left state at the window's minimum width and above it,
+    /// folded or not, and only a toolbar narrower than the pill's minimum hides it.
+    #[test]
+    fn the_pill_is_on_screen_wherever_the_window_can_be() {
+        for folded in [false, true] {
+            for width in (520..2000_u16).step_by(11).map(f32::from) {
+                let plan = plan_of(true, folded, false, width);
+                assert!(field_visible(&plan, true), "folded {folded} width {width}");
+            }
+        }
+        // Only a squeezed-out window narrower than that loses it; the tabs on top never do.
+        let tiny = plan_of(true, true, false, 330.);
+        assert!(!field_visible(&tiny, true));
+        assert!(field_visible(&tiny, false));
+    }
+
+    /// P6: the peek's panel hangs from under the toolbar and never starts off the window.
+    #[test]
+    fn the_peek_panel_hangs_under_the_toolbar() {
+        assert_eq!(peek_panel_top(38., 800.), 38.);
+        assert_eq!(peek_panel_top(0., 800.), 0.);
+        assert_eq!(peek_panel_top(5000., 800.), 799.);
+        assert_eq!(peek_panel_top(-3., 800.), 0.);
+        assert_eq!(peek_panel_top(f32::NAN, 800.), 0.);
+        assert_eq!(peek_panel_top(38., f32::NAN), 0.);
+        // The plan's own: the toolbar's bottom edge, with the card's top gap above it.
+        let plan = plan_of(true, true, false, 1200.);
+        let bottom = plan.toolbar.map_or(0., |t| t.y + t.h);
+        assert_eq!(bottom, layout::CARD_TOP_GAP + layout::TOOLBAR_H);
+        assert_eq!(peek_panel_top(bottom, 800.), bottom);
+    }
+
+    /// P6: the frame wears the current space's accent with the `spaces` flag on, the neutral 0
+    /// with it off.
+    #[test]
+    fn the_frame_wears_the_current_spaces_accent_only_with_the_flag_on() {
+        let mut state = emblem_domain::BrowserState::default();
+        let mut list = state.spaces.list().to_vec();
+        list[0].accent = 5;
+        state.spaces = emblem_domain::Spaces::from_parts(list, emblem_primitives::SpaceId::FIRST);
+        assert_eq!(
+            accent_of(&state),
+            0,
+            "the flag is off: one implicit neutral space"
+        );
+        state.settings.flags.spaces = true;
+        assert_eq!(accent_of(&state), 5);
+    }
+
+    /// H1 and P6: the Left window has a strip across the top of the card that moves it in every state
+    /// but full screen (where macOS owns the window), as high as the card's top gap; the toolbar's
+    /// empty parts and the sidebar's top row move it too. The Top window has its own strip.
     #[test]
     fn the_left_window_always_has_a_part_that_moves_it_except_in_full_screen() {
         for (folded, width) in [(false, 1200.), (true, 1200.), (false, 480.), (true, 480.)] {
@@ -2243,13 +2255,7 @@ mod tests {
                     sidebar_w,
                 });
                 let strip = top_drag_height(&plan, (width, 800.), true);
-                if plan.squeezed {
-                    // The toolbar's 78 pt room is a drag area instead.
-                    assert_eq!(strip, 0.);
-                    assert!(plan.traffic_room.is_some());
-                    continue;
-                }
-                assert!(strip >= 6., "folded {folded}, width {width}: {strip}");
+                assert!(strip >= 3., "folded {folded}, width {width}: {strip}");
                 // The strip is the card's gap, so the card does not move down for it.
                 assert_eq!(strip, plan.card.y, "folded {folded}, width {width}");
             }
@@ -2297,23 +2303,30 @@ mod tests {
 
     // ---- P5 review S4 M3: a popover of the foot holds the peek out ---------------------------------
 
-    /// The address field and a popover each hold the peek out; one letting go does not let go for
-    /// the other.
+    /// P6: only a popover of the foot holds the peek out. The address field is the toolbar's, in
+    /// the main window, and holds nothing: focusing it (⌘L, a click) neither keeps the sidebar out
+    /// nor lets go of anything, and there is no way to ask the hold to take it.
     #[test]
-    fn the_field_and_a_foot_popover_each_hold_the_peek_out() {
+    fn only_a_foot_popover_holds_the_peek_out_and_the_field_holds_nothing() {
         let mut hold = PeekHold::default();
         assert!(!hold.held());
-        hold.foot = true;
+        let mut r = Reporter::new(240.);
+        r.set_wanted(true, false, 240.);
+        hold.foot_opened(&mut r);
         assert!(hold.held());
-        hold.field = true;
-        hold.foot = false;
-        assert!(hold.held(), "the field still has the keyboard");
-        hold.field = false;
+        let _timer = hold.foot_gone(&mut r);
         assert!(!hold.held());
-        hold.field = true;
-        hold.foot = true;
-        hold.field = false;
-        assert!(hold.held(), "the popover is still open");
+        // The window's source has no field hold left.
+        let source = include_str!("window.rs");
+        let production = &source[..source.find("#[cfg(test)]").unwrap()];
+        for gone in [
+            "hold.field_focused",
+            "field_left",
+            "hold.field",
+            "peek_take_keyboard",
+        ] {
+            assert!(!production.contains(gone), "{gone}");
+        }
     }
 
     /// The machine, driven as the window drives it: with a popover open the pointer can leave the
@@ -2413,10 +2426,10 @@ mod tests {
         );
     }
 
-    /// The writers of the hold each keep the machine's flag in step with it: the field and the foot
-    /// are one flag each, and the machine's is their `held()`.
+    /// The writer of the hold keeps the machine's flag in step with it: a popover is one flag, and
+    /// the machine's is its `held()`.
     #[test]
-    fn each_holder_pushes_the_hold_into_the_machine() {
+    fn the_hold_pushes_itself_into_the_machine() {
         let mut r = Reporter::new(240.);
         r.set_wanted(true, false, 240.);
         // A sidebar that is out with the pointer off it: the grace is owed.
@@ -2426,10 +2439,7 @@ mod tests {
         let mut hold = PeekHold::default();
         hold.foot_opened(&mut r);
         assert!(!r.peek.pending(), "the card holds the peek out");
-        hold.field_focused(&mut r);
-        assert!(!hold.field_left(&mut r), "the card still holds it");
-        assert!(!r.peek.pending());
-        // The last holder goes: the machine's flag is clear and the grace is owed again.
+        // The hold goes: the machine's flag is clear and the grace is owed again.
         let _timer = hold.foot_gone(&mut r);
         assert!(!hold.held());
         assert!(
@@ -2438,8 +2448,8 @@ mod tests {
         );
     }
 
-    /// Source: each place the window lets a holder go or takes one goes through `PeekHold`'s
-    /// methods (which push into the machine), and `peek_hide` is one of them.
+    /// Source: each place the window lets the hold go or takes it goes through `PeekHold`'s methods
+    /// (which push into the machine), and `peek_hide` is one of them.
     #[test]
     fn the_window_changes_the_hold_only_through_its_methods() {
         let window = include_str!("window.rs");
@@ -2450,13 +2460,6 @@ mod tests {
             &rest[..rest.find(next).unwrap_or(rest.len())]
         };
         assert!(
-            body("    fn focus_field(", "    fn focus_find(").contains("self.hold.field_focused(")
-        );
-        assert!(
-            body("    fn leave_field(", "    fn hide_suggestions_window(")
-                .contains("self.hold.field_left(")
-        );
-        assert!(
             body("    fn peek_hide(", "    fn open_peek_overlay(").contains("self.hold.foot_gone(")
         );
         assert!(
@@ -2466,9 +2469,8 @@ mod tests {
             body("    fn foot_closed(", "    /// A menu item asked for")
                 .contains("self.hold.foot_gone(")
         );
-        // No other place writes the flags by hand.
+        // No other place writes the flag by hand.
         assert_eq!(production.matches("self.hold.foot =").count(), 0);
-        assert_eq!(production.matches("self.hold.field =").count(), 0);
     }
 
     // ---- P5 review S4 H1: the foot's keyboard reaches AppKit --------------------------------------

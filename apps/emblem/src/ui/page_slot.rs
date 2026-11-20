@@ -15,10 +15,12 @@
 //! - if a page that had the keyboard was hidden or removed, the keyboard goes to the selected
 //!   page (or to GPUI when there is none).
 //!
-//! **Corners.** The page can be a rounded card (P3c). `Radii::gpui` rounds the slot's own
-//! background (so an internal page's ground has round corners) and `Radii::native` is the radius
-//! `HostView` clips every web view to; `place_pages` sets it before placing anything, from the same
-//! prepaint, so a web view never shows square for a frame.
+//! **Corners.** The page can be the bottom of a rounded card (P3c, P6). The toolbar is the card's
+//! top and the page starts under it, so only the page's bottom corners are rounded: `Radii::gpui`
+//! rounds the slot's own background there (so an internal page's ground has round corners) and
+//! `Radii::native` is the radius `HostView` clips every web view's bottom corners to
+//! (`set_round_top(false)`); `place_pages` sets it before placing anything, from the same prepaint,
+//! so a web view never shows square for a frame.
 //!
 //! **Internal pages.** When the selected tab is an internal page (`Life::Internal`,
 //! `emblem://…`), the slot draws its GPUI view (`pages::selected_page`) and hosts no web view:
@@ -32,21 +34,22 @@ use std::rc::Rc;
 use emblem_domain::Strip;
 use emblem_primitives::SurfaceId;
 use emblem_sys_mac::{HostView, trampoline};
-use gpui::{App, Bounds, Entity, FocusHandle, Pixels, Rgba, canvas, div, prelude::*, px};
+use gpui::{App, Bounds, Entity, FocusHandle, Hsla, Pixels, canvas, div, prelude::*, px};
 
 use crate::app::Browser;
 
 /// The window's `HostView`, shared by the window and the slot's canvas.
 pub type SharedHost = Rc<RefCell<Option<HostView>>>;
 
-/// The corner radii of the page, in points. They are two numbers because the two halves of the
-/// page are rounded by different hands: GPUI draws the slot's ground and the internal pages, and
-/// AppKit clips a web view (`HostView::set_corner_radius`).
+/// The radii of the page's bottom corners, in points (its top corners are square: the toolbar or
+/// the tab strip is above it). They are two numbers because the two halves of the page are rounded
+/// by different hands: GPUI draws the slot's ground and the internal pages, and AppKit clips a web
+/// view (`HostView::set_corner_radius`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Radii {
-    /// The slot's own background.
+    /// The slot's own background, at its bottom corners.
     pub gpui: f32,
-    /// What a web view is clipped to.
+    /// What a web view is clipped to, at its bottom corners.
     pub native: f32,
 }
 
@@ -56,7 +59,7 @@ pub fn page_slot(
     browser: &Entity<Browser>,
     host: &SharedHost,
     focus: &FocusHandle,
-    background: Rgba,
+    background: Hsla,
     radii: Radii,
     page: Option<gpui::AnyElement>,
 ) -> impl IntoElement {
@@ -68,7 +71,8 @@ pub fn page_slot(
         .relative()
         .flex_1()
         .size_full()
-        .rounded(px(radii.gpui))
+        .rounded_bl(px(radii.gpui))
+        .rounded_br(px(radii.gpui))
         .bg(background)
         .child(
             // It only measures the slot and reconciles the web views; it draws nothing.
@@ -174,6 +178,8 @@ fn place_pages(
     // Before any `place`: a container made now has the radius from its first frame, and a changed
     // radius (full screen, a fold) reaches the pages already placed. No change, no work.
     host.set_corner_radius(f64::from(native_radius));
+    // The toolbar (or the strip) is above the page: only its bottom corners are rounded.
+    host.set_round_top(false);
     let b = browser.read(cx);
     let strip = &b.state().strip;
     let selected = strip.selected_tab().and_then(|t| t.surface);
