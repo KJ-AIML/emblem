@@ -228,10 +228,6 @@ const SWATCHES: [(f32, f32, f32); 8] = [
 
 /// The colour a space's swatch is drawn in, for `accent` 0 to 7 (one above 7 is 7's). Opaque, and
 /// the same in a light and a dark appearance.
-#[allow(
-    dead_code,
-    reason = "P6 skeleton: the chrome tasks are the first callers"
-)]
 pub fn accent_swatch(accent: u8) -> Hsla {
     let (hue, saturation, lightness) = SWATCHES[usize::from(accent).min(SWATCHES.len() - 1)];
     hsla(hue / 360., saturation, lightness, 1.)
