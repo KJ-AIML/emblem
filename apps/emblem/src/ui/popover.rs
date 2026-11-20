@@ -72,7 +72,7 @@ pub struct Row<A> {
     /// The row stays in view when the menu scrolls (the actions under a long list: `New
     /// Profile…`). Pinned rows are the last ones of a menu, in order.
     pub pinned: bool,
-    /// An emoji or a swatch before the label.
+    /// An emoji before the label (a space's icon).
     pub lead: Option<Lead>,
     /// A dim hint at the row's right edge (the key that does the same: `⌃2`).
     pub hint: Option<String>,

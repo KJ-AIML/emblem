@@ -2427,4 +2427,56 @@ mod tests {
             "{open}"
         );
     }
+
+    /// P6 review L13: the dots' maths is checked against the row the view really draws, not against
+    /// its own constants. The row is `PAD_X` of padding, a `BTN` button, a `flex_1` middle that
+    /// centres the dots, a `BTN` button, `PAD_X` of padding (source: `Foot::render` and `button`),
+    /// so the middle is `width - 2 (PAD_X + BTN)` wide; the dots the model plans fit it, with the
+    /// margin, at every width, number of spaces and current space, and the row clips what overflows
+    /// (changing `PAD_X` to 20 would clip the ninth dot at 208: this fails first).
+    #[test]
+    fn the_row_the_view_draws_holds_the_dots_it_plans() {
+        let render = squashed(
+            "impl Render for Foot",
+            "/// The size of the downloads and chevron icons",
+        );
+        assert!(render.contains(".px(px(PAD_X))"), "{render}");
+        assert!(render.contains(".overflow_hidden()"), "{render}");
+        let button = squashed("    fn button(", "    /// One slot of the dots row");
+        assert!(button.contains(".size(px(BTN))"), "{button}");
+        // downloads button, then the middle (flex_1, centred, clipped), then the chevron.
+        let at = |m: &str| render.find(m).unwrap_or_else(|| panic!("`{m}`"));
+        assert!(at(".children(downloads)") < at(".flex_1()"), "{render}");
+        assert!(at(".flex_1()") < at(".justify_center()"), "{render}");
+        assert!(at(".children(dots)") < at(".children(chevron)"), "{render}");
+        assert!(render.contains(".w_full()"), "{render}");
+        // Each dot's cell is its slot's width and a button's height.
+        let cell = squashed("    fn dot_cell(", "    /// The popover over the row");
+        assert!(
+            cell.contains(".w(px(slot.width()))") && cell.contains(".h(px(BTN))"),
+            "{cell}"
+        );
+        // The row the view draws: padding, button, the middle, button, padding.
+        let middle = |width: f32| width - 2. * PAD_X - 2. * BTN;
+        assert_eq!(dots_room(180.), middle(180.) - 2. * DOTS_MARGIN);
+        for width in (180..=420).step_by(3) {
+            let width = f32::from(u16::try_from(width).unwrap());
+            for n in [1_u64, 2, 5, 9, 10, 17, 32] {
+                for current in [1, n.div_ceil(2), n] {
+                    let slots = FootModel::of(&state(n, current, &[])).layout(width).dots;
+                    let total = dots_width(&slots);
+                    assert!(
+                        total <= middle(width) - 2. * DOTS_MARGIN + 0.001,
+                        "{n}@{width}: {total}"
+                    );
+                    // Centred in the middle, so the first slot's left edge is where flex puts it.
+                    let left = PAD_X + BTN + (middle(width) - total) / 2.;
+                    assert!(
+                        (dots_left(width, &slots) - left).abs() < 0.001,
+                        "{n}@{width}"
+                    );
+                }
+            }
+        }
+    }
 }

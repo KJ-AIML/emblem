@@ -2,8 +2,8 @@
 //! which command each answer runs, and the card's view.
 //!
 //! The pure part comes first and is tested without a window:
-//! - `space_menu`, `profile_menu` and `overflow_menu` build the rows of the popover menus from the
-//!   state (a space's right-click menu, the profile badge's, the "…" entry's);
+//! - `profile_menu` builds the rows of the new-tab page's chip menu (the profiles, New Profile…,
+//!   Rename Profile…, Delete Profile…) from the state; the space menu's rows are `space_menu.rs`;
 //! - `spec` says what a `Card` shows (its title, its words, its field, its buttons) for the state
 //!   as it is, or nothing when what it is about has gone;
 //! - `command_for` and `Action::command` turn an answer into the engine command it runs
@@ -60,7 +60,8 @@ pub const NEW_PROFILE_DETAIL: &str =
 /// stops the downloads it had running.
 pub const NEW_PROFILE_SWITCHES: &str =
     "Emblem switches to the new profile and stops running downloads.";
-/// The footer link of the New Space card while there is one profile (the badge is hidden then).
+/// The footer link of the New Space card while there is one profile: the way to a second one from the
+/// card (the space menu's Profile section has the same entry).
 pub const NEW_PROFILE_LINK: &str = "New profile\u{2026}";
 /// What a profile's delete card says happens to the person's place: the engine enters Personal (or
 /// the first profile) and stops the downloads the deleted profile had running (P5 review L5).
@@ -835,7 +836,8 @@ pub fn action_is_current(action: &Action, state: &BrowserState) -> bool {
 }
 
 /// What the bar's item `kind` says instead of opening a card, when the card could not succeed: the
-/// 33rd space, the 17th profile (the foot hides its own `+` and `New Profile…` row there).
+/// 33rd space, the 17th profile (the space menu shows a line instead of `New Space…` and `New
+/// Profile…` there, and the chip's profile menu one instead of `New Profile…`).
 pub fn cap_notice(kind: CardKind, state: &BrowserState) -> Option<String> {
     match kind {
         CardKind::NewSpace if at_space_cap(state) => Some(spaces_full()),
@@ -2871,8 +2873,9 @@ mod tests {
     }
     // ---- P5 review M2: the limits ------------------------------------------------------------
 
-    /// With 32 spaces nothing offers one more (the foot hides `+`, the bar says why: see `foot`
-    /// and `window`), and with 16 profiles the profile menu has no `New Profile…` row.
+    /// With 32 spaces nothing offers one more (the space menu says so in a line, the notice bar says
+    /// why: see `foot` and `window`), and with 16 profiles the profile menu has no `New Profile…`
+    /// row, and says so in one.
     #[test]
     fn at_the_limits_no_card_for_one_more_is_offered() {
         let mut st = state(1, &[("personal", "Personal"), ("p2", "Work")]);
