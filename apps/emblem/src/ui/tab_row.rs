@@ -4,8 +4,9 @@
 //! - A pinned tab is its tile.
 //! - Another tab is its tile and its title.
 //! - The tile is the site's icon when the state has one for the tab's site (`BrowserState::icons`,
-//!   drawn by GPUI from the PNG's bytes, one image per site: `IconImages`), else the site's
-//!   letter.
+//!   drawn by GPUI from the PNG's bytes, one image per site: `IconImages`), else what stands for the
+//!   site (`stand_in`): the globe for an address that is a number, `localhost` or a blank tab, the
+//!   site's letter for a named host. In the sidebar the tile is round (P6 tuning).
 //! - The selected tab shows its site (`site_identity::of`): the registrable domain in strong ink,
 //!   the subdomain dimmed, and "Not secure" for a page that is not `https`.
 //!
@@ -89,13 +90,8 @@ pub fn label(tab: &Tab, selected: bool) -> Label {
     }
 }
 
-/// The letter of `tab`'s tile: the first letter or digit of its site, else of its title. A reader
-/// tab (reading mode) has a pilcrow, so it is not taken for the page it reads (whose tile is that
-/// page's letter, and whose title may be the same).
-pub fn letter(tab: &Tab) -> String {
-    if tab.is_reader() {
-        return READER_TILE.to_owned();
-    }
+/// The first letter or digit of `tab`'s site, else of its title; `None` when it has neither.
+fn letter_of(tab: &Tab) -> Option<String> {
     let site = tab
         .url
         .as_ref()
@@ -104,7 +100,51 @@ pub fn letter(tab: &Tab) -> String {
     site.chars()
         .chain(tab.title.chars())
         .find(|c| c.is_alphanumeric())
-        .map_or_else(|| "\u{2022}".to_owned(), |c| c.to_uppercase().collect())
+        .map(|c| c.to_uppercase().collect())
+}
+
+/// Is `host` a machine and not a name: an IP address (IPv4, or IPv6 with or without its brackets)
+/// or `localhost` and what is under it (`app.localhost`)? The page's own title says nothing about
+/// such a site, and its address's first character is a digit or a bracket: a letter for it
+/// (the "1" of `127.0.0.1`) would stand for nothing.
+fn is_machine_host(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    host == "localhost"
+        || host.ends_with(".localhost")
+        || host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<std::net::IpAddr>()
+            .is_ok()
+}
+
+/// What stands for a tab's site when there is no icon for it (or GPUI cannot decode it).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Stand {
+    /// The globe glyph (`Icon::Globe`): a page that has no named site (an IP address, `localhost`, a
+    /// blank tab) and has no letter to show either.
+    Globe,
+    /// A letter on a tile: the first letter or digit of a named site (else of the title), a
+    /// pilcrow for a reader.
+    Letter(String),
+}
+
+/// What stands for `tab`'s site without an icon. A reader tab (reading mode) has a pilcrow, so it is
+/// not taken for the page it reads (whose tile is that page's letter, and whose title may be the
+/// same). A blank tab and a machine (`is_machine_host`) have the globe; a named host has its letter
+/// (its registrable domain's, else its title's), the globe again if it has no letter at all.
+pub fn stand_in(tab: &Tab) -> Stand {
+    if tab.is_reader() {
+        return Stand::Letter(READER_TILE.to_owned());
+    }
+    let machine = match &tab.url {
+        None => true,
+        Some(url) => url.host_str().is_some_and(is_machine_host),
+    };
+    if machine {
+        return Stand::Globe;
+    }
+    letter_of(tab).map_or(Stand::Globe, Stand::Letter)
 }
 
 /// The site icons as GPUI images, one per site, made once from the state's PNG bytes (GPUI
@@ -274,8 +314,9 @@ impl Look {
     }
 }
 
-/// The height of a list row of the sidebar, and of a pinned tile.
-pub(super) const SIDE_ROW_H: f32 = 32.;
+/// The height of a list row of the sidebar (36 since the P6 tuning, the reference's), and of a pinned
+/// tile (a tile, not a row: 40).
+pub(super) const SIDE_ROW_H: f32 = 36.;
 pub(super) const PIN_H: f32 = 40.;
 
 /// How a private tab is marked: the word "Private" after a row's title, a dot in the corner of a
@@ -294,6 +335,12 @@ pub(super) fn mark(t: &Tab, look: Look) -> Option<Mark> {
     }
 }
 
+/// The gap between a row's icon and its title.
+pub(super) const CONTENT_GAP: f32 = 8.;
+/// The padding at each side of a sidebar row's content, inside its ring (the ring's point and this
+/// make 8 from the pill's edge to the icon, as the reference's row has).
+pub(super) const SIDE_PAD_X: f32 = 7.;
+
 /// The radius of a sidebar row's pill, and of a pinned tile (P6, decision 3).
 pub(super) const PILL_R: f32 = 10.;
 
@@ -307,16 +354,23 @@ pub(super) struct Tints {
     pub selected: Hsla,
     pub hover: Hsla,
     pub tile: Hsla,
+    /// The hairline around the selected pill (the top strip's selected tab has none: clear).
+    pub ring: Hsla,
 }
 
 /// How much of the ink a sidebar row's veil is: the selected pill, the pill under the pointer
-/// (fainter), and a pinned tile at rest (fainter still).
+/// (fainter), a pinned tile at rest (fainter still), and the selected pill's hairline ring.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct Veils {
     pub selected: f32,
     pub hover: f32,
     pub rest: f32,
+    pub ring: f32,
 }
+
+/// The selected pill's ring: one point (a hairline) of the ink at 12 %, in both appearances (the
+/// reference's pill has a fine ring a little lighter than itself).
+pub(super) const RING_VEIL: f32 = 0.12;
 
 /// The veils for a dark or a light sidebar. Dark: ink is near white, so the pill is lighter (the
 /// reference's selected row is about 16 % lighter than its sidebar); light: ink is near black and
@@ -327,12 +381,14 @@ pub(super) const fn veils(dark: bool) -> Veils {
             selected: 0.16,
             hover: 0.08,
             rest: 0.05,
+            ring: RING_VEIL,
         }
     } else {
         Veils {
             selected: 0.08,
             hover: 0.045,
             rest: 0.03,
+            ring: RING_VEIL,
         }
     }
 }
@@ -343,6 +399,7 @@ pub(super) fn tints(look: Look, theme: Theme) -> Tints {
             selected: theme.tab_selected.into(),
             hover: theme.tab_hover.into(),
             tile: theme.tile.into(),
+            ring: Hsla::default(),
         },
         Look::Side | Look::Pin => {
             let (ink, v) = (Hsla::from(theme.ink), veils(theme.dark));
@@ -350,16 +407,18 @@ pub(super) fn tints(look: Look, theme: Theme) -> Tints {
                 selected: ink.opacity(v.selected),
                 hover: ink.opacity(v.hover),
                 tile: ink.opacity(v.rest),
+                ring: ink.opacity(v.ring),
             }
         }
     }
 }
 
-/// The opacity of a sidebar row's close button, at rest and with the pointer on the row (P6,
-/// decision 3: "a close button only on hover and on the selected row"). The button is always laid
-/// out, so a row's text never moves when it appears; a hover style raises it.
-pub(super) const fn close_opacity(selected: bool) -> (f32, f32) {
-    if selected { (1., 1.) } else { (0., 1.) }
+/// The opacity of a sidebar row's close button, at rest and with the pointer on the row: only on
+/// hover, the selected row's too (P6 tuning: the reference's selected row shows none at rest; plan
+/// decision 3 had it on the selected row). The button is always laid out, so a row's text never
+/// moves when it appears; a hover style raises it.
+pub(super) const fn close_opacity() -> (f32, f32) {
+    (0., 1.)
 }
 
 /// Does a row show its site (the registrable domain in strong ink, "Not secure") instead of its
@@ -370,11 +429,11 @@ pub(super) const fn shows_site(look: Look, selected: bool) -> bool {
 }
 
 /// The side of the square a tab's icon or letter sits in: the sidebar's row 16 (the site icon at
-/// 16 pt), a pinned tile 26, the top strip 18 (26 pinned).
+/// 16 pt), a pinned tile 18 (its icon), the top strip 18 (26 pinned).
 pub(super) const fn tile_size(look: Look, pinned: bool) -> f32 {
     match look {
         Look::Side => 16.,
-        Look::Pin => 26.,
+        Look::Pin => 18.,
         Look::Top => {
             if pinned {
                 26.
@@ -390,8 +449,18 @@ pub(super) const fn icon_size(pinned: bool) -> f32 {
     if pinned { 18. } else { 16. }
 }
 
-/// The corner radius of a site icon and of the letter tile that stands for it.
+/// The corner radius of a site icon and of the letter tile that stands for it in the top strip.
 pub(super) const ICON_R: f32 = 4.;
+
+/// The corner radius of a tab's icon of `size` points: half of it in the sidebar (a circle, the
+/// reference's round favicon; the letter tile that stands for it is round too, so the two read as
+/// one kind of thing), `ICON_R` in the top strip.
+pub(super) fn icon_radius(look: Look, size: f32) -> f32 {
+    match look {
+        Look::Side | Look::Pin => size / 2.,
+        Look::Top => ICON_R,
+    }
+}
 
 /// The top strip's flex numbers. A tab grows by `TAB_GROW`, the drag filler after the "+" by
 /// `FILLER_GROW`; so the tabs share the row first (the filler gets `1 / (1000 n + 1)` of it while a
@@ -427,44 +496,51 @@ pub(super) struct Place {
     pub look: Look,
 }
 
-/// The tile of a tab: its site's `letter` on a rounded square of `size` points (the corners are
-/// `ICON_R`, the same as the site icon's, so the two read as one kind of thing).
-pub(super) fn letter_tile(
-    letter: String,
+/// The tile of a tab that has no icon of its own (`stand_in`), `size` points on a side with corners
+/// of `radius` (a circle in the sidebar, `ICON_R` in the top strip, the same as the site icon's, so
+/// the two read as one kind of thing): the globe glyph, or a letter on the tile's `ground`.
+pub(super) fn stand_tile(
+    stand: Stand,
     size: f32,
+    radius: f32,
     pinned: bool,
     ground: Hsla,
-    ink: gpui::Rgba,
+    (ink, dim): (gpui::Rgba, gpui::Rgba),
 ) -> AnyElement {
-    div()
+    let tile = div()
         .flex()
         .flex_none()
         .items_center()
         .justify_center()
         .size(px(size))
-        .rounded(px(ICON_R))
-        .bg(ground)
-        .text_size(px(if pinned { 12. } else { 10. }))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(ink)
-        .child(letter)
-        .into_any_element()
+        .rounded(px(radius));
+    match stand {
+        Stand::Globe => tile
+            .child(icon(Icon::Globe, px(size), Hsla::from(dim)))
+            .into_any_element(),
+        Stand::Letter(letter) => tile
+            .bg(ground)
+            .text_size(px(if pinned { 11. } else { 10. }))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(ink)
+            .child(letter)
+            .into_any_element(),
+    }
 }
 
 /// The close button of a sidebar row: the close icon in a small rounded square that takes the hover
-/// veil under the pointer. It is shown on the selected row and while the pointer is on the row
-/// (`close_opacity`, raised by the row's own hover group), and it stops the press from selecting.
+/// veil under the pointer. It is shown only while the pointer is on the row (`close_opacity`, raised
+/// by the row's own hover group; the selected row's too), and it stops the press from selecting.
 fn close_button(
     id: TabId,
     group: SharedString,
-    selected: bool,
     theme: Theme,
     hover: Hsla,
     browser: &Entity<Browser>,
     root: &WeakEntity<WindowView>,
 ) -> AnyElement {
     let (browser, root) = (browser.clone(), root.clone());
-    let (rest, raised) = close_opacity(selected);
+    let (rest, raised) = close_opacity();
     div()
         .id(("close", id.0))
         .flex()
@@ -522,11 +598,15 @@ pub(super) fn tab(
     };
     let tint = tints(look, theme);
     let tile_size = tile_size(look, t.pinned);
+    let inks = (ink, theme.ink_dim);
+    let stand = stand_in(t);
     let tile = match favicon {
-        // The icon, 16 points (18 pinned) inside the tile's square, its corners rounded; the
-        // letter if GPUI cannot decode it.
+        // The icon, 16 points (18 pinned) inside the tile's square, round in the sidebar; what
+        // stands for the site if GPUI cannot decode it.
         Some(image) => {
-            let (pinned, initial) = (t.pinned, letter(t));
+            let pinned = t.pinned;
+            let side = icon_size(pinned);
+            let (round, ground) = (icon_radius(look, tile_size), tint.tile);
             div()
                 .flex()
                 .flex_none()
@@ -535,16 +615,23 @@ pub(super) fn tab(
                 .size(px(tile_size))
                 .child(
                     img(image)
-                        .size(px(icon_size(pinned)))
-                        .rounded(px(ICON_R))
+                        .size(px(side))
+                        .rounded(px(icon_radius(look, side)))
                         .object_fit(ObjectFit::Contain)
                         .with_fallback(move || {
-                            letter_tile(initial.clone(), tile_size, pinned, tint.tile, ink)
+                            stand_tile(stand.clone(), tile_size, round, pinned, ground, inks)
                         }),
                 )
                 .into_any_element()
         }
-        None => letter_tile(letter(t), tile_size, t.pinned, tint.tile, ink),
+        None => stand_tile(
+            stand,
+            tile_size,
+            icon_radius(look, tile_size),
+            t.pinned,
+            tint.tile,
+            inks,
+        ),
     };
     let title: SharedString = match label(t, false) {
         Label::Title(s) | Label::Site { registrable: s, .. } => s.into(),
@@ -562,16 +649,26 @@ pub(super) fn tab(
     // A pinned tile of the sidebar rests on a ground of its own, so it reads as a tile.
     let pin = look == Look::Pin;
     let hover = tint.hover;
+    let side = matches!(look, Look::Side | Look::Pin);
     let group = SharedString::from(format!("tab-{}", id.0));
     let base = div()
         .id(("tab", id.0))
         .group(group.clone())
         .flex()
         .items_center()
-        .gap(px(8.))
+        .gap(px(CONTENT_GAP))
         .h(px(look.height()))
         .rounded(px(look.radius()))
         .text_color(ink)
+        // The sidebar's pill has a hairline ring when selected; the border is there (clear) on every
+        // sidebar row, so the content never moves by a point when a row is selected.
+        .when(side, |d| {
+            d.border_1().border_color(if selected {
+                tint.ring
+            } else {
+                Hsla::transparent_black()
+            })
+        })
         .when(selected, |d| d.bg(tint.selected))
         .when(!selected, |d| {
             d.when(pin, |d| d.bg(tint.tile)).hover(|s| s.bg(hover))
@@ -625,11 +722,9 @@ pub(super) fn tab(
             .child(tile)
             .into_any_element();
     }
-    let side = matches!(look, Look::Side | Look::Pin);
-    // The top strip keeps its "×"; the sidebar's rows have the close icon, shown on the selected
-    // row and on hover.
+    // The top strip keeps its "×"; the sidebar's rows have the close icon, shown on hover.
     let close = if side {
-        close_button(id, group, selected, theme, hover, browser, root)
+        close_button(id, group, theme, hover, browser, root)
     } else {
         let (browser, root) = (browser.clone(), root.clone());
         div()
@@ -695,7 +790,7 @@ pub(super) fn tab(
                 .child(title),
         ),
     };
-    base.px(px(if look == Look::Side { 10. } else { 6. }))
+    base.px(px(if look == Look::Side { SIDE_PAD_X } else { 6. }))
         .when(side, |d| d.w_full())
         .when(!side, |d| {
             grow_top_tab(d.flex_1().min_w(px(TAB_MIN_W)).max_w(px(TAB_MAX_W)))
@@ -783,13 +878,13 @@ mod tests {
             Label::Title("The Quiet Lighthouse".to_owned())
         );
         // The page it reads has its own letter, the reader has the pilcrow.
-        assert_eq!(letter(&reader), "\u{b6}");
+        assert_eq!(stand_in(&reader), Stand::Letter("\u{b6}".to_owned()));
         let page = tab_at(Some("https://harbor.example/a"), "The Quiet Lighthouse");
-        assert_eq!(letter(&page), "H");
+        assert_eq!(stand_in(&page), Stand::Letter("H".to_owned()));
         // A settings page is not a reader.
         assert_ne!(
-            letter(&tab_at(Some("emblem://settings"), "Settings")),
-            "\u{b6}"
+            stand_in(&tab_at(Some("emblem://settings"), "Settings")),
+            Stand::Letter("\u{b6}".to_owned())
         );
     }
 
@@ -888,6 +983,7 @@ mod tests {
                 assert_eq!(t.selected, ink.opacity(v.selected), "dark {dark}");
                 assert_eq!(t.hover, ink.opacity(v.hover), "dark {dark}");
                 assert_eq!(t.tile, ink.opacity(v.rest), "dark {dark}");
+                assert_eq!(t.ring, ink.opacity(v.ring), "dark {dark}");
             }
             let top = tints(Look::Top, theme);
             assert_eq!(
@@ -898,6 +994,8 @@ mod tests {
                     theme.tile.into()
                 )
             );
+            // The strip's tab has no ring.
+            assert_eq!(top.ring.a, 0.);
         }
     }
 
@@ -918,10 +1016,39 @@ mod tests {
         assert_eq!(Look::Pin.radius(), 10.);
         // The strip's tab is not a pill.
         assert_eq!(Look::Top.radius(), 6.);
-        // A row keeps its height: the list maths hold (`sidebar::ROW_PITCH`).
-        assert_eq!((SIDE_ROW_H, PIN_H), (32., 40.));
+        // A row is 36 points high (the reference's, P6 tuning; it was 32), a pinned tile 40: the
+        // list maths hold (`sidebar::ROW_PITCH`).
+        assert_eq!((SIDE_ROW_H, PIN_H), (36., 40.));
         assert_eq!(Look::Side.height(), SIDE_ROW_H);
         assert_eq!(Look::Pin.height(), PIN_H);
+    }
+
+    /// The selected pill has a hairline ring of the ink at about 12 %: fainter than the pill's own
+    /// veil would be as a fill (it is a line, not a ground), but there in both appearances; the row
+    /// has the border laid out (clear) when it is not selected, so nothing moves.
+    #[test]
+    fn the_selected_pill_has_a_hairline_ring_of_about_twelve_percent_ink() {
+        for dark in [false, true] {
+            let v = veils(dark);
+            assert!((v.ring - 0.12).abs() < 1e-6, "dark {dark}");
+            let theme = Theme::new(dark);
+            for look in [Look::Side, Look::Pin] {
+                let ring = tints(look, theme).ring;
+                assert!((ring.a - 0.12).abs() < 1e-6, "dark {dark}");
+            }
+        }
+        // The row draws it: a one-point border on every sidebar row (clear when not selected, so the
+        // content keeps its place), the ring's colour when it is.
+        let source = include_str!("tab_row.rs");
+        let row = &source[source.find("pub(super) fn tab(").unwrap()..];
+        let row = &row[..row.find("if t.pinned {").unwrap()];
+        assert!(row.contains(".when(side, |d| {"), "{row}");
+        assert!(
+            row.contains("d.border_1().border_color(if selected {"),
+            "{row}"
+        );
+        assert!(row.contains("tint.ring"), "{row}");
+        assert!(row.contains("Hsla::transparent_black()"), "{row}");
     }
 
     /// The text of a row stays readable on its pill in every space's tint: the ink on the selected
@@ -973,19 +1100,20 @@ mod tests {
         }
     }
 
-    /// P6 decision 3: the close button shows on the selected row and under the pointer, and
-    /// nowhere else; it is always laid out, so the title never moves when it appears.
+    /// P6 tuning: the close button shows under the pointer and nowhere else (the selected row's
+    /// too: the reference shows none at rest); it is always laid out, so the title never moves
+    /// when it appears.
     #[test]
-    fn the_close_button_shows_on_the_selected_row_and_on_hover_only() {
-        // (at rest, with the pointer on the row)
-        assert_eq!(close_opacity(true), (1., 1.));
-        assert_eq!(close_opacity(false), (0., 1.));
+    fn the_close_button_shows_on_hover_only_the_selected_row_included() {
+        // (at rest, with the pointer on the row): the same for every row, selected or not.
+        assert_eq!(close_opacity(), (0., 1.));
         // The row builds the button from these numbers, through its hover group (source: a row
         // cannot be drawn in a test).
         let source = include_str!("tab_row.rs");
         let button = &source[source.find("fn close_button(").unwrap()..];
         let button = &button[..button.find("/// The close button's square").unwrap()];
-        assert!(button.contains("close_opacity(selected)"), "{button}");
+        assert!(button.contains("close_opacity()"), "{button}");
+        assert!(!button.contains("selected"), "{button}");
         assert!(button.contains(".opacity(rest)"), "{button}");
         assert!(button.contains(".group_hover(group,"), "{button}");
         assert!(button.contains("Icon::Close"), "{button}");
@@ -993,7 +1121,7 @@ mod tests {
         assert!(button.contains("\"tab.close\""), "{button}");
         // The sidebar's rows use it, the strip keeps its ×.
         let row = &source[source.find("pub(super) fn tab(").unwrap()..];
-        assert!(row.contains("close_button(id, group, selected, theme, hover, browser, root)"));
+        assert!(row.contains("close_button(id, group, theme, hover, browser, root)"));
     }
 
     /// The sidebar's rows show titles; only the top strip's selected tab shows its site.
@@ -1006,8 +1134,7 @@ mod tests {
         assert!(!shows_site(Look::Pin, true));
     }
 
-    /// The site's icon is 16 pt (18 on a pinned tile), its corners are rounded 4, and so are those
-    /// of the letter that stands for it.
+    /// The site's icon is 16 pt (18 on a pinned tile), and the tile around it fits.
     #[test]
     fn the_icon_is_16_points_and_the_tile_around_it_fits() {
         assert_eq!(icon_size(false), 16.);
@@ -1025,16 +1152,135 @@ mod tests {
             );
         }
         assert_eq!(tile_size(Look::Side, false), 16.);
+        assert_eq!(tile_size(Look::Pin, true), 18.);
         assert_eq!(ICON_R, 4.);
     }
 
+    /// P6 tuning: the sidebar's icon, and the tile that stands for it, are circles (the radius is
+    /// half the side, so the corners meet); the strip across the top keeps its rounded squares.
     #[test]
-    fn a_tile_has_the_sites_letter() {
-        assert_eq!(
-            letter(&tab_at(Some("https://www.rust-lang.org/"), "Rust")),
-            "R"
+    fn the_sidebars_icons_are_round_and_the_strips_are_rounded_squares() {
+        for (look, pinned) in [(Look::Side, false), (Look::Pin, true)] {
+            let side = icon_size(pinned);
+            assert_eq!(icon_radius(look, side), side / 2., "{look:?}");
+            let tile = tile_size(look, pinned);
+            assert_eq!(icon_radius(look, tile), tile / 2., "{look:?}");
+        }
+        assert_eq!(icon_radius(Look::Side, 16.), 8.);
+        assert_eq!(icon_radius(Look::Top, 18.), ICON_R);
+        assert_eq!(icon_radius(Look::Top, 26.), ICON_R);
+        // The row builds both through it, and the favicon is clipped by it.
+        let source = include_str!("tab_row.rs");
+        let row = &source[source.find("pub(super) fn tab(").unwrap()..];
+        let row = &row[..row.find("let title: SharedString").unwrap()];
+        assert!(
+            row.contains(".rounded(px(icon_radius(look, side)))"),
+            "{row}"
         );
-        assert_eq!(letter(&tab_at(None, "émile")), "É");
-        assert_eq!(letter(&tab_at(None, "  ")), "\u{2022}");
+        assert!(row.contains("icon_radius(look, tile_size)"), "{row}");
+        assert!(row.contains("stand_tile("), "{row}");
+    }
+
+    #[test]
+    fn a_named_host_has_its_letter() {
+        assert_eq!(
+            stand_in(&tab_at(Some("https://www.rust-lang.org/"), "Rust")),
+            Stand::Letter("R".to_owned())
+        );
+        assert_eq!(
+            stand_in(&tab_at(Some("https://docs.example.co.uk/a"), "Docs")),
+            Stand::Letter("E".to_owned())
+        );
+        // A name whose first character is a digit is still a name: its letter is that digit.
+        assert_eq!(
+            stand_in(&tab_at(Some("https://1password.com/"), "")),
+            Stand::Letter("1".to_owned())
+        );
+        // A single-label name (an intranet host) is a name too.
+        assert_eq!(
+            stand_in(&tab_at(Some("http://myserver/"), "My server")),
+            Stand::Letter("M".to_owned())
+        );
+        // A page of no host (a settings page) takes its title's letter, as it always did.
+        assert_eq!(
+            stand_in(&tab_at(Some("emblem://settings"), "émile")),
+            Stand::Letter("É".to_owned())
+        );
+        assert_eq!(
+            stand_in(&tab_at(Some("emblem://settings"), "Settings")),
+            Stand::Letter("S".to_owned())
+        );
+    }
+
+    /// P6 tuning: the loopback page showed a "1" for `127.0.0.1`. An address that is a number,
+    /// `localhost` and what is under it, and a blank tab show the globe, whatever the page's title.
+    #[test]
+    fn an_address_that_is_a_number_localhost_and_a_blank_tab_have_the_globe() {
+        for url in [
+            "http://127.0.0.1:18781/",
+            "http://127.0.0.1/",
+            "http://10.0.0.7/admin",
+            "https://192.168.1.1/",
+            "http://[::1]:8080/",
+            "http://[2001:db8::1]/",
+            "http://localhost:3000/",
+            "http://LOCALHOST./",
+            "http://app.localhost/",
+            // The URL parser turns other spellings of an IPv4 address into the dotted quad.
+            "http://2130706433/",
+            "http://0x7f.1/",
+        ] {
+            for title in ["", "Emblem loopback page", "1 apple", "Login"] {
+                assert_eq!(
+                    stand_in(&tab_at(Some(url), title)),
+                    Stand::Globe,
+                    "{url} {title:?}"
+                );
+            }
+        }
+        // No address at all: the blank tab.
+        assert_eq!(stand_in(&tab_at(None, "")), Stand::Globe);
+        assert_eq!(stand_in(&tab_at(None, "New Tab")), Stand::Globe);
+        // A page that has no host and no letter either.
+        assert_eq!(stand_in(&tab_at(Some("about:blank"), "")), Stand::Globe);
+        assert_eq!(stand_in(&tab_at(Some("about:blank"), "  ")), Stand::Globe);
+        // A name that merely looks like localhost is a name.
+        assert_eq!(
+            stand_in(&tab_at(Some("https://localhost.example/"), "")),
+            Stand::Letter("L".to_owned())
+        );
+        assert_eq!(
+            stand_in(&tab_at(Some("https://notlocalhost.com/"), "")),
+            Stand::Letter("N".to_owned())
+        );
+        // A reader keeps its pilcrow, whatever the page it reads is.
+        assert_eq!(
+            stand_in(&tab_at(Some("emblem://reader?tab=4"), "Read")),
+            Stand::Letter("\u{b6}".to_owned())
+        );
+    }
+
+    /// The row's tile is what `stand_in` says (source: a row cannot be drawn in a test), and a
+    /// letter is never the first character of an address that is a number.
+    #[test]
+    fn the_tile_is_drawn_from_the_stand_in_and_a_digit_of_an_address_is_never_a_letter() {
+        let source = include_str!("tab_row.rs");
+        let production = &source[..source.find("#[cfg(test)]").unwrap()];
+        let row = &production[production.find("pub(super) fn tab(").unwrap()..];
+        assert!(row.contains("let stand = stand_in(t);"), "{row}");
+        assert!(
+            !production.contains("letter_tile"),
+            "the old square tile is gone"
+        );
+        assert!(production.contains("Icon::Globe"));
+        // For every machine host, no letter (nor a digit) can come out whatever the title.
+        for url in ["http://127.0.0.1/", "http://[::1]/", "http://localhost/"] {
+            let tab = tab_at(Some(url), "9 lives");
+            assert!(
+                !matches!(stand_in(&tab), Stand::Letter(_)),
+                "{url}: {:?}",
+                stand_in(&tab)
+            );
+        }
     }
 }

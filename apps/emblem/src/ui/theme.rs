@@ -71,6 +71,17 @@ pub const SIDE_HOVER: Pair = Pair::new(0xe9e9e9ff, 0x212121ff);
 /// needs no layer colour.
 pub const CARD_EDGE: Pair = Pair::new(0x00000014, 0xffffff14);
 
+/// The new-tab page's search card (P6 tuning): one neutral grey on every space's tint, as the
+/// reference's card is (#2d2d2d on its maroon and on its teal), not a veil of the ink that would
+/// follow the tint. #2f2f2f in the dark appearance, a light neutral grey in the light one. The one
+/// hard-coded grey of the page: `neutral_card` reads it, `the_neutral_card_is_readable_...` tests it.
+pub const NEUTRAL_CARD: Pair = Pair::new(0xf2f2f2ff, 0x2f2f2fff);
+
+/// The search card's ground for an appearance (`NEUTRAL_CARD`).
+pub fn neutral_card(dark: bool) -> Hsla {
+    NEUTRAL_CARD.pick(dark).into()
+}
+
 /// The colours of the window's frame for one space's accent (P6): the sidebar's two gradient stops,
 /// the page's card, the card's edge and the hairlines under the toolbar and between the parts. One
 /// place decides them (`frame_colours`); the views read them from here and mix nothing themselves.
@@ -607,6 +618,39 @@ mod tests {
         // An accent past the last is the last's.
         assert_eq!(accent_swatch(8), accent_swatch(7));
         assert_eq!(accent_swatch(u8::MAX), accent_swatch(7));
+    }
+
+    /// The new-tab page's search card is a neutral grey (no tint in it), the dark one the brief's
+    /// #2f2f2f, and what is written on it is readable on every space's tint in both appearances: the
+    /// ink 4.5:1, the placeholder and the hint (the muted ink) 3:1; and the card stands off the page's
+    /// own card (a step of at least 1.05:1) on all eight accents, so it reads as a card.
+    #[test]
+    fn the_neutral_card_is_readable_and_stands_off_every_accents_page() {
+        assert_eq!(NEUTRAL_CARD.dark, 0x2f2f_2fff);
+        for dark in [false, true] {
+            let card = neutral_card(dark);
+            let rgb = Rgba::from(card);
+            assert!(
+                (rgb.r - rgb.g).abs() < 1e-6 && (rgb.g - rgb.b).abs() < 1e-6,
+                "dark {dark}: a neutral grey"
+            );
+            assert!((card.a - 1.).abs() < f32::EPSILON, "opaque");
+            let theme = Theme::new(dark);
+            let (ink, dim) = (
+                contrast(theme.ink.into(), card),
+                contrast(theme.ink_dim.into(), card),
+            );
+            assert!(ink >= 4.5, "dark {dark}: ink {ink:.2}");
+            assert!(dim >= 3.0, "dark {dark}: muted {dim:.2}");
+            for accent in 0..8 {
+                let page = frame_colours(accent, dark).card;
+                let step = contrast(card, page);
+                assert!(step >= 1.05, "accent {accent}, dark {dark}: {step:.3}");
+            }
+        }
+        // The two appearances differ, the dark one is the darker.
+        assert_ne!(NEUTRAL_CARD.light, NEUTRAL_CARD.dark);
+        assert!(luminance(neutral_card(false)) > luminance(neutral_card(true)));
     }
 
     fn state_with(spaces_on: bool, accents: [u8; 3], current: u64) -> BrowserState {
