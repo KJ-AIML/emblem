@@ -197,9 +197,9 @@ pub const SIDE_PAD: f32 = 24.;
 /// A site tile's square.
 pub const TILE_SIZE: f32 = 48.;
 /// A tile's column: the square, centred, with the label under it.
-pub const CELL_W: f32 = 80.;
+pub const CELL_W: f32 = 92.;
 /// The room between two columns.
-pub const CELL_GAP: f32 = 8.;
+pub const CELL_GAP: f32 = 4.;
 /// The most columns.
 pub const COLS_MAX: usize = 4;
 
@@ -762,7 +762,7 @@ impl Render for NewTabPage {
                                 div()
                                     .w_full()
                                     .px(px(2.))
-                                    .text_size(px(12.))
+                                    .text_size(px(11.))
                                     .text_color(dim)
                                     .text_center()
                                     .truncate()
@@ -1078,8 +1078,9 @@ mod tests {
     fn a_narrow_page_has_fewer_columns_and_more_rows() {
         let m = metrics(334., 8);
         assert_eq!((m.cols, m.rows), (3, 3));
+        // The narrowest card the plan gives (320 points) leaves 272 for the card: two columns.
         let m = metrics(320., 8);
-        assert_eq!((m.cols, m.rows), (3, 3));
+        assert_eq!((m.cols, m.rows), (2, 4));
         // Fewer tiles, fewer rows; none, none.
         assert_eq!(metrics(1_400., 5).rows, 2);
         assert_eq!(metrics(1_400., 4).rows, 1);
@@ -1147,11 +1148,13 @@ mod tests {
 
     /// An engine whose strip is `tabs`, the first selected.
     fn engine_with(tabs: Vec<Tab>) -> Engine {
-        let mut state = BrowserState::default();
-        state.strip = Strip {
-            selected: tabs.first().map(|t| t.id),
-            tabs,
-            ..Strip::default()
+        let state = BrowserState {
+            strip: Strip {
+                selected: tabs.first().map(|t| t.id),
+                tabs,
+                ..Strip::default()
+            },
+            ..BrowserState::default()
         };
         Engine::new(
             Registry::build(cmds::all()).unwrap(),
