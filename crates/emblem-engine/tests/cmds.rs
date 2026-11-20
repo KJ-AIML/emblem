@@ -1895,7 +1895,7 @@ fn written_sidebar_width(w: &World) -> Option<u32> {
 #[test]
 fn set_sidebar_width_clamps_and_saves() -> Res<()> {
     let mut w = World::new()?;
-    assert_eq!(w.state().settings.sidebar_width, 240);
+    assert_eq!(w.state().settings.sidebar_width, 208);
     // A width in range is kept and saved, whole settings (`SettingsChanged`), the answer is it.
     assert_eq!(
         w.ui("window.setSidebarWidth", json!({ "width": 300 }))?,
@@ -1919,15 +1919,19 @@ fn set_sidebar_width_clamps_and_saves() -> Res<()> {
         assert_eq!(w.state().settings.sidebar_width, width);
     }
     // One write per change: the width already there writes nothing (a double-click that resets
-    // to 240 on a sidebar that is 240 wide).
-    w.ui("window.setSidebarWidth", json!({ "width": 240 }))?;
+    // to 208 on a sidebar that is 208 wide).
+    w.ui("window.setSidebarWidth", json!({ "width": 208 }))?;
     let written = w.host.persisted.len();
-    w.ui("window.setSidebarWidth", json!({ "width": 240 }))?;
+    w.ui("window.setSidebarWidth", json!({ "width": 208 }))?;
     assert_eq!(w.host.persisted.len(), written);
+    assert_eq!(written_sidebar_width(&w), Some(208));
+    // The old default is only a width now: it is kept and saved like any other in range.
+    w.ui("window.setSidebarWidth", json!({ "width": 240 }))?;
     assert_eq!(written_sidebar_width(&w), Some(240));
+    w.ui("window.setSidebarWidth", json!({ "width": 208 }))?;
     // Only the width moved: the rest of the settings are what they were.
     let expected = Settings {
-        sidebar_width: 240,
+        sidebar_width: 208,
         ..Settings::default()
     };
     assert_eq!(w.state().settings, expected);
@@ -1969,7 +1973,7 @@ fn set_sidebar_width_is_ui_only_and_refuses_what_is_no_width() -> Res<()> {
         ))?,
         ErrorCode::BadParams
     );
-    assert_eq!(w.state().settings.sidebar_width, 240);
+    assert_eq!(w.state().settings.sidebar_width, 208);
     Ok(())
 }
 

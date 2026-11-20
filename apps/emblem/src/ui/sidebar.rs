@@ -31,8 +31,10 @@ use serde_json::json;
 
 use crate::app::Browser;
 use crate::ui::icons::{Icon, icon};
-use crate::ui::layout::{Rect, TOOLBAR_H};
-use crate::ui::tab_row::{IconImages, Look, PIN_H, Place, SIDE_ROW_H, run, tab, tints};
+use crate::ui::layout::{Rect, SIDEBAR_W, TOOLBAR_H};
+use crate::ui::tab_row::{
+    CONTENT_GAP, IconImages, Look, PILL_R, PIN_H, Place, SIDE_PAD_X, SIDE_ROW_H, run, tab, tints,
+};
 use crate::ui::theme::Theme;
 use crate::ui::window::{WindowView, drag_area};
 
@@ -53,11 +55,16 @@ pub const ROW_PITCH: f32 = SIDE_ROW_H + ROW_GAP;
 /// The height of the top row where the lights have no room (full screen): the toolbar's own height,
 /// so the space's name stays level with the toolbar's buttons.
 pub const TOP_ROW_H: f32 = TOOLBAR_H;
-/// The padding above the "+ New Tab" row, under the top row.
-const NEW_TAB_PAD_T: f32 = 6.;
+/// The padding above the "+ New Tab" row, under the top row. The reference's row sits about 51
+/// points under the lights' centre (`TRAFFIC_ROW_H / 2`): the top row, this, and half a row.
+const NEW_TAB_PAD_T: f32 = 14.;
 /// The padding above the list, under the "+ New Tab" row (or the pins): the rows' own gap does the
-/// rest.
-const LIST_PAD_T: f32 = 2.;
+/// rest. With a 36-point row it makes the reference's 40-point step from the "+ New Tab" row's
+/// centre to the first tab's.
+const LIST_PAD_T: f32 = 4.;
+/// The room at each side of the rows, the pins and the "+ New Tab" row: the reference's pill is
+/// about 6 points from the sidebar's edges.
+const LIST_INSET_X: f32 = 6.;
 /// The space name's size, in points.
 const LABEL_SIZE: f32 = 13.;
 
@@ -78,8 +85,8 @@ pub fn top_label(state: &BrowserState) -> Option<&str> {
         .filter(|name| !name.is_empty())
 }
 
-/// What a sidebar is given when it is asked for a width that is no number or less than a point.
-const FALLBACK_WIDTH: f32 = 240.;
+/// What a sidebar is given when it is asked for a width that is no number: the default width.
+const FALLBACK_WIDTH: f32 = SIDEBAR_W;
 
 /// The strip as the sidebar shows it: positions in the whole strip (`tab.move` takes positions of
 /// the whole strip), and the row or tile is drawn from the tab at that position.
@@ -281,7 +288,7 @@ fn rows(
     .flex_1()
     .min_h(px(0.))
     .w_full()
-    .px(px(8.))
+    .px(px(LIST_INSET_X))
     .pt(px(LIST_PAD_T))
     .pb(px(8.))
     .into_any_element()
@@ -298,11 +305,13 @@ fn new_tab_row(
         .id("new-tab")
         .flex()
         .items_center()
-        .gap(px(8.))
+        .gap(px(CONTENT_GAP))
         .w_full()
         .h(px(SIDE_ROW_H))
-        .px(px(8.))
-        .rounded(px(8.))
+        // The same inside as a tab row (its ring's point and its padding), so the plus lies where
+        // a tab's icon does and "New Tab" where a tab's title does.
+        .px(px(SIDE_PAD_X + 1.))
+        .rounded(px(PILL_R))
         .text_size(px(LABEL_SIZE))
         .text_color(theme.ink_dim)
         .hover(|s| s.bg(tints(Look::Side, theme).hover))
@@ -315,7 +324,7 @@ fn new_tab_row(
                 .flex_none()
                 .items_center()
                 .justify_center()
-                .size(px(18.))
+                .size(px(16.))
                 .child(icon(Icon::Plus, px(16.), theme.ink_dim.into())),
         )
         .child("New Tab")
@@ -398,7 +407,7 @@ pub fn sidebar(state: &BrowserState, theme: Theme, parts: Parts, frame: Frame) -
             .max_h(px(PINS_MAX_H))
             .overflow_y_scroll()
             .track_scroll(&pin_scroll)
-            .px(px(8.))
+            .px(px(LIST_INSET_X))
             .pt(px(PIN_TOP))
             .children(pins)
     });
@@ -406,7 +415,7 @@ pub fn sidebar(state: &BrowserState, theme: Theme, parts: Parts, frame: Frame) -
         .flex()
         .flex_none()
         .w_full()
-        .px(px(8.))
+        .px(px(LIST_INSET_X))
         .pt(px(NEW_TAB_PAD_T))
         .h(px(NEW_TAB_PAD_T + SIDE_ROW_H))
         .child(new_tab);
@@ -766,8 +775,75 @@ mod tests {
         assert_eq!(top_label(&state), Some("KJSC"));
     }
 
+    /// P6 tuning, item 1: the sidebar's vertical rhythm is the reference's. Measured on the owner's
+    /// screenshot (about 1.4 px per point, the lights' 32 px pitch against the 22.8 pt of ours):
+    /// the lights' centre 36 px under the window's top, the "+ New Tab" row's 107 px, the first tab's
+    /// 163 px, and the selected pill 52 px (37 pt) tall. The sidebar keeps the lights where they
+    /// are (`TRAFFIC_ROW_H / 2` under the top), so the rows are compared by their distance from them.
+    #[test]
+    fn the_rhythm_under_the_lights_is_the_references() {
+        use crate::ui::layout::TRAFFIC_ROW_H;
+        const PX_PER_PT: f32 = 1.4;
+        let (lights, new_tab, first, pill) = (
+            36. / PX_PER_PT,
+            107. / PX_PER_PT,
+            163. / PX_PER_PT,
+            52. / PX_PER_PT,
+        );
+        let ours_lights = TRAFFIC_ROW_H / 2.;
+        let ours_new_tab = TRAFFIC_ROW_H + NEW_TAB_PAD_T + SIDE_ROW_H / 2.;
+        let ours_first = TRAFFIC_ROW_H + NEW_TAB_PAD_T + SIDE_ROW_H + LIST_PAD_T + SIDE_ROW_H / 2.;
+        // 36 points a row (the pill is 37 in the picture, its antialiased edge included).
+        assert_eq!(SIDE_ROW_H, 36.);
+        assert!((SIDE_ROW_H - pill).abs() < 1.5, "{pill}");
+        // The "+ New Tab" row's centre under the lights': 51 against 50.7.
+        assert!(
+            ((ours_new_tab - ours_lights) - (new_tab - lights)).abs() < 1.,
+            "{} against {}",
+            ours_new_tab - ours_lights,
+            new_tab - lights
+        );
+        // The first tab's centre under the "+ New Tab" row's: 40 against 40.
+        assert!(
+            ((ours_first - ours_new_tab) - (first - new_tab)).abs() < 1.,
+            "{} against {}",
+            ours_first - ours_new_tab,
+            first - new_tab
+        );
+        // The list's own step: a row and the gap under it.
+        assert_eq!(ROW_PITCH, 38.);
+        // The two rows are one block: the "+ New Tab" row's own box is the padding and the row.
+        assert_eq!(NEW_TAB_PAD_T + SIDE_ROW_H, 50.);
+    }
+
+    /// The same, sideways: the pill is about 6 points from the sidebar's edges and the icon's centre
+    /// 22 points, the title 37, from the sidebar's left edge (the picture's 31 px and 52 px at 1.4).
+    #[test]
+    fn the_rows_sit_in_the_sidebar_as_the_references_do() {
+        const PX_PER_PT: f32 = 1.4;
+        let tile = crate::ui::tab_row::tile_size(Look::Side, false);
+        // The ring's point and the padding make 8 from the pill's edge to the icon.
+        let icon_left = LIST_INSET_X + 1. + SIDE_PAD_X;
+        assert!((LIST_INSET_X - 8. / PX_PER_PT).abs() < 1., "{LIST_INSET_X}");
+        assert!((icon_left + tile / 2. - 31. / PX_PER_PT).abs() < 1.);
+        assert!((icon_left + tile + CONTENT_GAP - 52. / PX_PER_PT).abs() < 1.5);
+        // The "+ New Tab" row lays its plus and its label out the same way.
+        let source = include_str!("sidebar.rs");
+        let row = &source[source.find("fn new_tab_row(").unwrap()..];
+        let row = &row[..row.find("/// How a sidebar sits").unwrap()];
+        assert!(row.contains(".px(px(SIDE_PAD_X + 1.))"), "{row}");
+        assert!(row.contains(".gap(px(CONTENT_GAP))"), "{row}");
+        assert!(row.contains(".size(px(16.))"), "{row}");
+        // The rows, the pins and the new-tab row share the one inset.
+        let production = &source[..source.find("#[cfg(test)]").unwrap()];
+        assert_eq!(production.matches(".px(px(LIST_INSET_X))").count(), 3);
+    }
+
     #[test]
     fn the_width_is_always_one_the_layout_can_use() {
+        // What no number gets is the default width, not a width of its own.
+        assert_eq!(FALLBACK_WIDTH, SIDEBAR_W);
+        assert_eq!(FALLBACK_WIDTH, 208.);
         assert_eq!(usable_width(240.), 240.);
         assert_eq!(usable_width(f32::NAN), FALLBACK_WIDTH);
         assert_eq!(usable_width(f32::INFINITY), FALLBACK_WIDTH);

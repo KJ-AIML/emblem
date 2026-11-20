@@ -8,8 +8,9 @@
 //!
 //! **What it draws.** On the card colour of the space (`theme::frame_colours`), a centred column:
 //! Emblem's mark (the app icon, `assets/newtab-mark.png`, 9.7 KB; a rounded square with an "E" if
-//! it cannot be decoded), a search card at most 560 points wide with one large input (17 point
-//! text) and a hint row, and under it up to 8 site tiles in two rows of four (`Metrics` is the
+//! it cannot be decoded), a search card at most 600 points wide with one large input (17 point
+//! text) and a hint row on a neutral grey (`theme::neutral_card`: the same on every tint, radius
+//! `CARD_RADIUS`), and under it up to 8 site tiles in two rows of four (`Metrics` is the
 //! arithmetic; fewer columns and more rows on a narrow page). At the top-left a chip with the
 //! current profile's name opens the profile menu (`chip_visible`: the `spaces` flag on). No
 //! animation, no network, nothing that asks a page for anything.
@@ -62,7 +63,7 @@ use crate::ui::layout;
 use crate::ui::page_slot::SharedHost;
 use crate::ui::suggestions::{self, Line};
 use crate::ui::text_input::{InputEvent, TextInput};
-use crate::ui::theme::{Theme, current_accent, frame_colours};
+use crate::ui::theme::{Theme, current_accent, frame_colours, neutral_card};
 
 /// The most site tiles the page shows.
 pub const MAX_TILES: usize = 8;
@@ -189,8 +190,10 @@ pub fn tiles(history: &History, private: bool) -> Vec<Tile> {
 
 // ---- the layout maths -------------------------------------------------------------------------
 
-/// The search card is at most this wide.
-pub const CARD_MAX_W: f32 = 560.;
+/// The search card is at most this wide (600 since the P6 tuning, the reference's is about 630).
+pub const CARD_MAX_W: f32 = 600.;
+/// The search card's corner radius (the reference's is about 14; it was 22).
+pub const CARD_RADIUS: f32 = 14.;
 /// The search card is never narrower than this (the page scrolls rather than squeeze it further).
 pub const CARD_MIN_W: f32 = 200.;
 /// The room between the page's edge and the card, each side.
@@ -653,8 +656,8 @@ impl Render for NewTabPage {
             .flex_none()
             .flex()
             .flex_col()
-            .rounded(px(22.))
-            .bg(fill)
+            .rounded(px(CARD_RADIUS))
+            .bg(neutral_card(theme.dark))
             .border_1()
             .border_color(frame.hairline)
             .child(
@@ -1032,11 +1035,14 @@ mod tests {
     // ---- the layout maths ----------------------------------------------------------------
 
     #[test]
-    fn the_card_is_560_wide_at_most_and_shrinks_with_the_page() {
-        for page in [800., 1_000., 1_400.] {
+    fn the_card_is_600_wide_at_most_and_shrinks_with_the_page() {
+        assert_eq!(CARD_MAX_W, 600.);
+        // The widest the card gets is at a page of 648 points (600 and the side margins).
+        for page in [648., 800., 1_000., 1_400.] {
             assert_eq!(metrics(page, 8).card_w, CARD_MAX_W, "page {page}");
         }
-        // 520 points: the side margins are left, the card is not 560.
+        assert_eq!(metrics(600., 8).card_w, 600. - 2. * SIDE_PAD);
+        // 520 points: the side margins are left, the card is not 600.
         assert_eq!(metrics(520., 8).card_w, 520. - 2. * SIDE_PAD);
         // The narrowest page the window can have (520 wide, the narrowest sidebar and the gap).
         let narrowest = 520. - 180. - 6.;
@@ -1322,8 +1328,28 @@ mod tests {
 
     // ---- the colours and the listeners ---------------------------------------------------
 
+    /// P6 tuning: the search card is the neutral grey of the theme on every tint (not the ink veil,
+    /// which takes the warmth of a maroon or the cold of a teal), 14 points at the corners; the
+    /// tiles and the chip keep their veil. Source: the page is a view that is not drawn in a test.
     #[test]
-    fn the_search_card_is_a_veil_lighter_than_the_card_in_the_dark_and_darker_in_the_light() {
+    fn the_search_card_is_a_neutral_grey_with_14_point_corners_and_the_tiles_keep_the_veil() {
+        assert_eq!(CARD_RADIUS, 14.);
+        let source = include_str!("newtab.rs");
+        let production = &source[..source.find("#[cfg(test)]").unwrap()];
+        let card = &production[production.find("let card = div()").unwrap()..];
+        let card = &card[..card.find("// Under the card").unwrap()];
+        assert!(card.contains(".rounded(px(CARD_RADIUS))"), "{card}");
+        assert!(card.contains(".bg(neutral_card(theme.dark))"), "{card}");
+        assert!(!card.contains(".bg(fill)"), "{card}");
+        // The tiles and the chip are veils still.
+        let below = &production[production.find("// Under the card").unwrap()..];
+        assert!(below.matches(".bg(fill)").count() >= 2, "tile and chip");
+        // The same grey on every accent: it is not read from the frame.
+        assert!(!card.contains("frame.card"), "{card}");
+    }
+
+    #[test]
+    fn the_veil_is_lighter_than_the_card_in_the_dark_and_darker_in_the_light() {
         assert_eq!(veil(true), hsla(0., 0., 1., 0.06), "white at 6 %");
         for dark in [false, true] {
             let card = frame_colours(0, dark).card;

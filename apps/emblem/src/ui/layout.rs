@@ -285,8 +285,8 @@ mod tests {
     #[test]
     fn open_left_window() {
         let p = plan(input(1200., 800.));
-        assert_eq!(p.sidebar, Some(rect(0., 0., 240., 800.)));
-        assert_eq!(p.card.x, 240.);
+        assert_eq!(p.sidebar, Some(rect(0., 0., 208., 800.)));
+        assert_eq!(p.card.x, 208.);
         assert_eq!(p.card.y, CARD_TOP_GAP);
         // The frame is visible on the right and at the bottom.
         assert_eq!(1200. - (p.card.x + p.card.w), 6.);
@@ -295,8 +295,8 @@ mod tests {
         // The lights sit in the sidebar's first row.
         assert_eq!(p.traffic_room, Some(rect(0., 0., 78., 38.)));
         // The toolbar is the card's top, the page what is under it.
-        assert_eq!(p.toolbar, Some(rect(240., 3., 954., TOOLBAR_H)));
-        assert_eq!(p.page, rect(240., 3. + TOOLBAR_H, 954., 791. - TOOLBAR_H));
+        assert_eq!(p.toolbar, Some(rect(208., 3., 986., TOOLBAR_H)));
+        assert_eq!(p.page, rect(208., 3. + TOOLBAR_H, 986., 791. - TOOLBAR_H));
         // The lights are over the sidebar, so the toolbar leaves them nothing.
         assert_eq!(p.toolbar_inset(), 0.);
     }
@@ -352,8 +352,8 @@ mod tests {
         // And the card always starts where the sidebar ends.
         assert_eq!(p.card.x, sidebar.unwrap_or(0.));
         // Wide enough for the whole sidebar: it keeps its width.
-        let wide = plan(input(240. + CARD_GAP + MIN_CARD_W, 800.));
-        assert_eq!(wide.sidebar.map(|s| s.w), Some(240.));
+        let wide = plan(input(208. + CARD_GAP + MIN_CARD_W, 800.));
+        assert_eq!(wide.sidebar.map(|s| s.w), Some(208.));
         assert_eq!(wide.card.w, MIN_CARD_W);
     }
 
@@ -532,9 +532,9 @@ mod tests {
             full_screen: true,
             ..input(1200., 800.)
         });
-        assert_eq!(p.sidebar, Some(rect(0., 0., 240., 800.)));
-        assert_eq!(p.card, rect(240., 0., 960., 800.));
-        assert_eq!(p.toolbar, Some(rect(240., 0., 960., TOOLBAR_H)));
+        assert_eq!(p.sidebar, Some(rect(0., 0., 208., 800.)));
+        assert_eq!(p.card, rect(208., 0., 992., 800.));
+        assert_eq!(p.toolbar, Some(rect(208., 0., 992., TOOLBAR_H)));
         assert_eq!(p.radius, 0.);
         assert_eq!(p.traffic_room, None);
         // Out of full screen the room and the frame come back, folded or not.
@@ -547,13 +547,13 @@ mod tests {
     /// command clamps with.
     #[test]
     fn the_sidebars_limits_are_the_blueprints() {
-        assert_eq!(SIDEBAR_W, 240.);
+        assert_eq!(SIDEBAR_W, 208.);
         assert_eq!(SIDEBAR_MIN, 180.);
         assert_eq!(SIDEBAR_MAX, 420.);
         assert_eq!(points(0), 0.);
         assert_eq!(points(SIDEBAR_WIDTH_MIN), f32::from(180_u16));
         assert_eq!(points(SIDEBAR_WIDTH_MAX), f32::from(420_u16));
-        assert_eq!(points(SIDEBAR_WIDTH_DEFAULT), f32::from(240_u16));
+        assert_eq!(points(SIDEBAR_WIDTH_DEFAULT), f32::from(208_u16));
     }
 
     /// The layout folds the sidebar for a frame by itself; the person's fold is another thing,

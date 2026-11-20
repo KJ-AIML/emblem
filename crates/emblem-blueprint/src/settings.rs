@@ -18,8 +18,9 @@ pub enum TabsPosition {
     Left,
 }
 
-/// The width of the sidebar in points when the person has not dragged it: 240.
-pub const SIDEBAR_WIDTH_DEFAULT: u32 = 240;
+/// The width of the sidebar in points when the person has not dragged it: 208 (P6 tuning; it was
+/// 240 until then, and a width already stored, 240 included, is read as it is).
+pub const SIDEBAR_WIDTH_DEFAULT: u32 = 208;
 /// The narrowest the sidebar can be kept: 180 points.
 pub const SIDEBAR_WIDTH_MIN: u32 = 180;
 /// The widest the sidebar can be kept: 420 points.
@@ -102,7 +103,7 @@ pub struct Settings {
     /// Sites (registrable domains, `example.com`) whose pages may open a tab without a click or
     /// a key first (inv #9: the pop-up ledger). Added by "Always allow" (`popup.allowSite`).
     pub popup_sites: BTreeSet<String>,
-    /// How wide the sidebar is, in points: 240 until the person drags its edge
+    /// How wide the sidebar is, in points: 208 until the person drags its edge
     /// (`window.setSidebarWidth`). Read within 180 to 420 (`clamp_sidebar_width`); a value that is
     /// not a whole number takes the default. Not on the Settings page: it has no control there, the
     /// drag handle is its control.
@@ -478,15 +479,27 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_width_defaults_to_240() {
-        assert_eq!(Settings::default().sidebar_width, 240);
+    fn sidebar_width_defaults_to_208() {
+        assert_eq!(Settings::default().sidebar_width, 208);
         assert_eq!(Settings::default().sidebar_width, SIDEBAR_WIDTH_DEFAULT);
         assert!((SIDEBAR_WIDTH_MIN..=SIDEBAR_WIDTH_MAX).contains(&SIDEBAR_WIDTH_DEFAULT));
         // A file without the key gets it, and so does an empty one.
         for text in ["{}", r#"{"shield":false}"#] {
             let s: Settings = serde_json::from_str(text).unwrap();
-            assert_eq!(s.sidebar_width, 240, "{text}");
+            assert_eq!(s.sidebar_width, 208, "{text}");
         }
+    }
+
+    /// A width stored before the default moved from 240 to 208 stays what it was: the default is
+    /// for a file that has no width, not a migration of the people who have one.
+    #[test]
+    fn a_stored_240_stays_240() {
+        let s: Settings = serde_json::from_str(r#"{"sidebar_width":240}"#).unwrap();
+        assert_eq!(s.sidebar_width, 240);
+        // And it survives a round trip through the file's own text.
+        let again: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(again.sidebar_width, 240);
+        assert_ne!(SIDEBAR_WIDTH_DEFAULT, 240);
     }
 
     #[test]
@@ -528,7 +541,7 @@ mod tests {
             // it is the default and not the widest end (a choice, pinned here).
             "18446744073709551616",
         ] {
-            assert_eq!(read(stored), 240, "{stored}");
+            assert_eq!(read(stored), 208, "{stored}");
         }
         // And the clamp is the one function the command uses too.
         assert_eq!(clamp_sidebar_width(0), SIDEBAR_WIDTH_MIN);

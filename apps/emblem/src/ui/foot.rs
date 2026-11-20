@@ -83,10 +83,12 @@ const PAD_BOTTOM: f32 = 8.;
 /// The bar's height: the button and its padding. Fixed, so the list above it (`flex_1`) takes what
 /// is left and `sidebar::split` and the list's height maths hold.
 pub const FOOT_H: f32 = BTN + PAD_TOP + PAD_BOTTOM;
-/// A dot's diameter, the current one's, and the gap between dots, in points.
-pub const DOT: f32 = 6.;
-pub const DOT_CURRENT: f32 = 8.;
-pub const DOT_GAP: f32 = 8.;
+/// A dot's diameter, the current one's, and the distance between two dots' centres, in points (P6
+/// tuning: the reference's dots are small, 5 points and 7 for the current one, 12 apart; they were
+/// 6 and 8 at 14). The pitch is the same at every pair, the current dot's neighbours included.
+pub const DOT: f32 = 5.;
+pub const DOT_CURRENT: f32 = 7.;
+pub const DOT_PITCH: f32 = 12.;
 /// The most dots the row ever shows, whatever the width and the number of spaces.
 pub const MAX_DOTS: usize = 9;
 /// The room kept between the dots and the buttons beside them.
@@ -116,12 +118,11 @@ pub enum Slot {
 }
 
 impl Slot {
-    /// The width the slot takes in the row: the dot and the gap around it (half of `DOT_GAP` on each
-    /// side), which is also the width of its click target.
+    /// The width the slot takes in the row: `DOT_PITCH`, the dot in the middle of it (so two dots'
+    /// centres are a pitch apart whichever is current), which is also the width of its click target.
     pub const fn width(self) -> f32 {
         match self {
-            Slot::Dot { current: true, .. } => DOT_CURRENT + DOT_GAP,
-            Slot::Dot { current: false, .. } | Slot::More => DOT + DOT_GAP,
+            Slot::Dot { .. } | Slot::More => DOT_PITCH,
         }
     }
 }
@@ -150,7 +151,7 @@ pub fn dot_capacity(width: f32) -> usize {
 
 /// The width of `n` slots, one of them the current space's dot.
 fn dots_width_of(n: usize) -> f32 {
-    (DOT_CURRENT + DOT_GAP) + f(n.saturating_sub(1)) * (DOT + DOT_GAP)
+    f(n) * DOT_PITCH
 }
 
 /// One space as the bar shows it.
@@ -347,11 +348,17 @@ pub fn chip_route(spaces_on: bool, sidebar_drawn: bool, just_closed: bool) -> Ch
     }
 }
 
+/// The strengths of the ink the dots are drawn in: the others' (dim: the reference's are about a
+/// quarter, measured from its pixels; a little more here, as they are small) and the one under the
+/// pointer. The current space's is the ink itself.
+pub const DOT_DIM: f32 = 0.3;
+pub const DOT_HOVER: f32 = 0.75;
+
 /// The colours of the dots: the current space's (bright), the others' (dim) and the one under the
 /// pointer. Ink at three strengths, so they follow the sidebar's tint like the pills do.
 pub fn dot_colours(theme: Theme) -> (Hsla, Hsla, Hsla) {
     let ink = Hsla::from(theme.ink);
-    (ink, ink.opacity(0.4), ink.opacity(0.75))
+    (ink, ink.opacity(DOT_DIM), ink.opacity(DOT_HOVER))
 }
 
 // ---- the keyboard hand-off: a pure machine ---------------------------------------------------------
@@ -1508,11 +1515,12 @@ mod tests {
 
     // ---- the dots: sizes, room, windows ---------------------------------------------------------
 
-    /// A dot is 6 points, the current one 8, and 8 points lie between them; a slot is the dot and
-    /// the gap (its click target); the bar is 36 points high (the sidebar's seam, `sidebar::bottom`).
+    /// A dot is 5 points, the current one 7, and their centres are 12 apart whichever is current (P6
+    /// tuning: they were 6 and 8 at 14); a slot is one pitch wide (its click target); the bar is 36
+    /// points high (the sidebar's seam, `sidebar::bottom`).
     #[test]
-    fn a_dot_is_6_points_the_current_one_8_and_8_lie_between_them() {
-        assert_eq!((DOT, DOT_CURRENT, DOT_GAP, BTN), (6., 8., 8., 26.));
+    fn a_dot_is_5_points_the_current_one_7_and_their_centres_are_12_apart() {
+        assert_eq!((DOT, DOT_CURRENT, DOT_PITCH, BTN), (5., 7., 12., 26.));
         let other = Slot::Dot {
             index: 0,
             current: false,
@@ -1521,21 +1529,41 @@ mod tests {
             index: 1,
             current: true,
         };
-        assert_eq!(other.width(), 14.);
-        assert_eq!(current.width(), 16.);
-        assert_eq!(Slot::More.width(), 14.);
-        // The gap between two dots' edges is `DOT_GAP`: half a gap of each slot.
-        assert_eq!(dots_width(&[other, other]), 2. * DOT + 2. * DOT_GAP);
+        // Every slot is a pitch: the current dot's neighbours are not further off than the rest.
+        assert_eq!(other.width(), 12.);
+        assert_eq!(current.width(), 12.);
+        assert_eq!(Slot::More.width(), 12.);
+        assert_eq!(dots_width(&[other, other]), 24.);
+        assert_eq!(dots_width(&[other, current, other]), 3. * DOT_PITCH);
         assert_eq!(dots_width(&[]), 0.);
+        // The dots fit their slots, and the current one is the bigger.
+        const { assert!(DOT < DOT_CURRENT && DOT_CURRENT < DOT_PITCH) };
+        // The centres: a pitch apart, in a row of five whichever is current.
+        for at in 0..5 {
+            let slots: Vec<Slot> = (0..5)
+                .map(|index| Slot::Dot {
+                    index,
+                    current: index == at,
+                })
+                .collect();
+            for i in 1..slots.len() {
+                let gap =
+                    slot_center_x(SIDEBAR_W, &slots, i) - slot_center_x(SIDEBAR_W, &slots, i - 1);
+                assert!((gap - 12.).abs() < 0.001, "current {at}: {gap}");
+            }
+        }
         assert_eq!(FOOT_H, 36.);
     }
 
-    /// The room: between the two buttons, a margin each side. 7 slots fit the narrowest sidebar
-    /// (180), 9 (the most) from 240 up.
+    /// The room: between the two buttons, a margin each side. 8 slots fit the narrowest sidebar
+    /// (180), and 9 (the most) from 184 up, so the default (208) and every width above it hold the
+    /// most.
     #[test]
-    fn the_dots_width_maths_at_180_240_and_420() {
+    fn the_dots_width_maths_at_180_208_and_420() {
         assert_eq!(SIDEBAR_MIN, 180.);
-        assert_eq!(dot_capacity(SIDEBAR_MIN), 7);
+        assert_eq!(dot_capacity(SIDEBAR_MIN), 8);
+        assert_eq!(dot_capacity(183.), 8);
+        assert_eq!(dot_capacity(184.), MAX_DOTS);
         assert_eq!(dot_capacity(SIDEBAR_W), MAX_DOTS);
         assert_eq!(dot_capacity(240.), MAX_DOTS);
         assert_eq!(dot_capacity(SIDEBAR_MAX), MAX_DOTS);
@@ -1558,21 +1586,22 @@ mod tests {
         }
     }
 
-    /// One, nine and thirty-two spaces at 180, 240 and 420 points, the current one in the middle of
+    /// One, nine and thirty-two spaces at 180, 208 and 420 points, the current one in the middle of
     /// the list (and at both ends for 32): what shows, exactly.
     #[test]
-    fn one_nine_and_thirty_two_spaces_at_180_240_and_420() {
+    fn one_nine_and_thirty_two_spaces_at_180_208_and_420() {
         let dot = |index: usize, current: bool| Slot::Dot { index, current };
-        for width in [SIDEBAR_MIN, 240., SIDEBAR_MAX] {
+        for width in [SIDEBAR_MIN, SIDEBAR_W, SIDEBAR_MAX] {
             // One space: its dot, bright.
             let one = FootModel::of(&state(1, 1, &[])).layout(width);
             assert_eq!(one.dots, [dot(0, true)], "{width}");
             assert!(one.downloads && one.chevron);
         }
-        // Nine spaces: every dot at 240 and 420; at 180 seven slots hold them, with the first, the
-        // last and the window around the current space (the fifth).
+        // Nine spaces: every dot at 208 and 420; at 180 eight slots hold them: the window around the
+        // current space (the fifth) takes the first space and the five after it, and the
+        // last one stays behind a "…".
         let nine = FootModel::of(&state(9, 5, &[]));
-        for width in [240., SIDEBAR_MAX] {
+        for width in [SIDEBAR_W, SIDEBAR_MAX] {
             let want: Vec<Slot> = (0..9).map(|i| dot(i, i == 4)).collect();
             assert_eq!(nine.layout(width).dots, want, "{width}");
         }
@@ -1580,7 +1609,8 @@ mod tests {
             nine.layout(SIDEBAR_MIN).dots,
             [
                 dot(0, false),
-                Slot::More,
+                dot(1, false),
+                dot(2, false),
                 dot(3, false),
                 dot(4, true),
                 dot(5, false),
@@ -1588,10 +1618,10 @@ mod tests {
                 dot(8, false)
             ]
         );
-        // Thirty-two: nine slots at 240 and 420, seven at 180.
+        // Thirty-two: nine slots at 208 and 420, eight at 180.
         let at = |current: u64, width: f32| FootModel::of(&state(32, current, &[])).layout(width);
         assert_eq!(
-            at(16, 240.).dots,
+            at(16, SIDEBAR_W).dots,
             [
                 dot(0, false),
                 Slot::More,
@@ -1604,12 +1634,13 @@ mod tests {
                 dot(31, false)
             ]
         );
-        assert_eq!(at(16, SIDEBAR_MAX).dots, at(16, 240.).dots);
+        assert_eq!(at(16, SIDEBAR_MAX).dots, at(16, SIDEBAR_W).dots);
         assert_eq!(
             at(16, SIDEBAR_MIN).dots,
             [
                 dot(0, false),
                 Slot::More,
+                dot(13, false),
                 dot(14, false),
                 dot(15, true),
                 dot(16, false),
@@ -1619,7 +1650,7 @@ mod tests {
         );
         // At the first space: no gap before it; at the last: none after.
         assert_eq!(
-            at(1, 240.).dots,
+            at(1, SIDEBAR_W).dots,
             [
                 dot(0, true),
                 dot(1, false),
@@ -1633,7 +1664,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            at(32, 240.).dots,
+            at(32, SIDEBAR_W).dots,
             [
                 dot(0, false),
                 Slot::More,
@@ -1757,11 +1788,11 @@ mod tests {
                 }
             }
         }
-        // One dot in 240: the middle of the sidebar.
-        let one = FootModel::of(&state(1, 1, &[])).layout(240.).dots;
-        assert!((slot_center_x(240., &one, 0) - 120.).abs() < 0.001);
+        // One dot in the default width: the middle of the sidebar.
+        let one = FootModel::of(&state(1, 1, &[])).layout(SIDEBAR_W).dots;
+        assert!((slot_center_x(SIDEBAR_W, &one, 0) - SIDEBAR_W / 2.).abs() < 0.001);
         // The chevron is the right button's middle.
-        assert_eq!(chevron_center_x(240.), 240. - PAD_X - 13.);
+        assert_eq!(chevron_center_x(SIDEBAR_W), SIDEBAR_W - PAD_X - 13.);
         assert_eq!(chevron_center_x(f32::NAN), -(PAD_X + BTN / 2.));
     }
 
@@ -1774,6 +1805,10 @@ mod tests {
                 bright.a > hover.a && hover.a > dim.a && dim.a > 0.,
                 "dark {dark}"
             );
+            // The dim dot is a quarter to a third of the ink (the reference's is 24 %), so the
+            // current one is clearly the one.
+            assert!((0.2..=0.35).contains(&dim.a), "dark {dark}: {}", dim.a);
+            assert_eq!((dim.a, hover.a), (DOT_DIM, DOT_HOVER));
         }
     }
 
