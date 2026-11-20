@@ -31,8 +31,8 @@ use std::ops::Range;
 use gpui::{
     Action, AnyElement, App, Bounds, ClipboardItem, Context, CursorStyle, ElementId,
     ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, GlobalElementId,
-    LayoutId, MouseButton, MouseDownEvent, PaintQuad, Pixels, ShapedLine, SharedString, Style,
-    TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div, fill, point,
+    Hsla, LayoutId, MouseButton, MouseDownEvent, PaintQuad, Pixels, ShapedLine, SharedString,
+    Style, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div, fill, point,
     prelude::*, px, relative, size,
 };
 
@@ -490,6 +490,11 @@ impl Render for Field {
         } else {
             (28., 7.)
         };
+        let (ground, ring): (Hsla, Hsla) = if pill {
+            pill_veils(theme)
+        } else {
+            (theme.field.into(), theme.rule.into())
+        };
         div()
             .id("field")
             .key_context(FIELD_CONTEXT)
@@ -536,12 +541,21 @@ impl Render for Field {
             .h(px(height))
             .px(px(10.))
             .rounded(px(radius))
-            .bg(theme.field)
+            .bg(ground)
             .border_1()
-            .border_color(if focused { theme.accent } else { theme.rule })
+            .border_color(if focused { theme.accent.into() } else { ring })
             .text_size(px(13.))
             .child(content)
     }
+}
+
+/// The pill's ground and its ring at rest: the ink at a low alpha over the card (dark: 7 % and 14 %,
+/// light: 4.5 % and 14 %), so they take the tint of the space's card (`theme.field` and `theme.rule`
+/// are neutral greys with a blue cast and look foreign on a maroon card). The Top bar keeps those.
+fn pill_veils(theme: Theme) -> (Hsla, Hsla) {
+    let ink = Hsla::from(theme.ink);
+    let ground = if theme.dark { 0.07 } else { 0.045 };
+    (ink.opacity(ground), ink.opacity(0.14))
 }
 
 /// The pill's height and corner radius, and its icons' size, in points.
@@ -898,6 +912,61 @@ impl Element for TextLine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// P6 (integration): the pill's ground and ring are veils of the ink laid over the card, so a
+    /// maroon card has a warm pill and a teal one a cool pill (`theme.field` is a bluish grey that
+    /// shows on a tinted card as a stranger), and the text stays readable on it over every accent
+    /// in both appearances: the ink at 4.5 : 1, the placeholder (`ink_dim`) at 3 : 1.
+    #[test]
+    fn the_pill_is_a_veil_that_follows_the_cards_tint_and_stays_readable() {
+        fn over(veil: gpui::Hsla, base: gpui::Hsla) -> gpui::Rgba {
+            let (v, b) = (gpui::Rgba::from(veil), gpui::Rgba::from(base));
+            let mix = |top: f32, under: f32| top * v.a + under * (1. - v.a);
+            gpui::Rgba {
+                r: mix(v.r, b.r),
+                g: mix(v.g, b.g),
+                b: mix(v.b, b.b),
+                a: 1.,
+            }
+        }
+        fn luminance(c: gpui::Rgba) -> f32 {
+            let linear = |c: f32| {
+                if c <= 0.040_45 {
+                    c / 12.92
+                } else {
+                    ((c + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b)
+        }
+        let contrast = |a: gpui::Rgba, b: gpui::Rgba| {
+            let (a, b) = (luminance(a), luminance(b));
+            (a.max(b) + 0.05) / (a.min(b) + 0.05)
+        };
+        for dark in [false, true] {
+            let theme = Theme::new(dark);
+            let (ground, ring) = pill_veils(theme);
+            assert!(
+                ground.a > 0. && ground.a < 0.2 && ring.a > 0. && ring.a < 0.3,
+                "dark {dark}: veils, not solid greys ({ground:?}, {ring:?})"
+            );
+            for accent in 0..8 {
+                let card = crate::ui::theme::frame_colours(accent, dark).card;
+                let seen = over(ground, card);
+                assert_ne!(seen, gpui::Rgba::from(card), "the pill shows on the card");
+                let ink = contrast(theme.ink, seen);
+                let dim = contrast(theme.ink_dim, seen);
+                assert!(ink >= 4.5, "accent {accent} dark {dark}: ink {ink:.2}:1");
+                assert!(dim >= 3., "accent {accent} dark {dark}: dim {dim:.2}:1");
+            }
+        }
+        // The pill is drawn from the veils (the Top bar from the neutral pair).
+        let source = include_str!("field.rs");
+        let render = &source[source.find("impl Render for Field").unwrap()..];
+        let render = &render[..render.find("/// The pill's ground and its ring").unwrap()];
+        assert!(render.contains("pill_veils(theme)"), "{render}");
+        assert!(render.contains(".bg(ground)"), "{render}");
+    }
 
     /// F-3: the field shows at most 2,048 characters of an address, whatever the tab is on, and
     /// the address itself is not changed.
