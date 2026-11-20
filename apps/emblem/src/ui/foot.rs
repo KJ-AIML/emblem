@@ -154,12 +154,12 @@ fn dots_width_of(n: usize) -> f32 {
     f(n) * DOT_PITCH
 }
 
-/// One space as the bar shows it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One space as the bar shows it: which, and whether it is the current one. Two small numbers and
+/// no text (`Copy`): the bar draws a dot for each and never its name or icon (P6 review L3: both
+/// were cloned for every space, about eleven times a frame, and read by nothing).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FootSpace {
     pub id: SpaceId,
-    pub icon: String,
-    pub name: String,
     pub current: bool,
 }
 
@@ -197,8 +197,14 @@ impl FootModel {
         }
     }
 
+    /// Is there a bar for this state: the tabs are on the left. `entity` asks this and nothing else
+    /// (it does not build the model to read one field).
+    pub fn is_visible(state: &BrowserState) -> bool {
+        state.settings.tabs_position == TabsPosition::Left
+    }
+
     pub fn of(state: &BrowserState) -> FootModel {
-        if state.settings.tabs_position != TabsPosition::Left {
+        if !FootModel::is_visible(state) {
             return FootModel::hidden();
         }
         let spaces_on = state.settings.flags.spaces;
@@ -213,8 +219,6 @@ impl FootModel {
                     .iter()
                     .map(|s| FootSpace {
                         id: s.id,
-                        icon: s.icon.clone(),
-                        name: s.name.clone(),
                         current: s.id == current,
                     })
                     .collect()
@@ -579,7 +583,7 @@ pub fn entity(
     width: f32,
     panel: bool,
 ) -> Option<Entity<Foot>> {
-    if !FootModel::of(browser.read(cx).state()).visible {
+    if !FootModel::is_visible(browser.read(cx).state()) {
         return None;
     }
     let browser = browser.clone();
@@ -1123,6 +1127,7 @@ impl Foot {
         &self,
         at: usize,
         slot: Slot,
+        spaces: &[FootSpace],
         x: f32,
         theme: Theme,
         cx: &mut Context<Foot>,
@@ -1146,7 +1151,7 @@ impl Foot {
                     .bg(if current { bright } else { dim })
                     .when(!current, |d| d.group_hover(group, move |s| s.bg(hover)));
                 let cell = cell.child(dot);
-                match self.model_space_id(index, cx) {
+                match spaces.get(index).map(|s| s.id) {
                     Some(id) => cell
                         .on_mouse_down(
                             MouseButton::Left,
@@ -1191,11 +1196,6 @@ impl Foot {
                 )
                 .into_any_element(),
         }
-    }
-
-    /// The id of the space at `index` of the model's list.
-    fn model_space_id(&self, index: usize, cx: &App) -> Option<SpaceId> {
-        self.model(cx).spaces.get(index).map(|s| s.id)
     }
 
     /// The popover over the row, when one is open.
@@ -1339,7 +1339,7 @@ impl Render for Foot {
             .enumerate()
             .map(|(i, slot)| {
                 let x = slot_center_x(width, &layout.dots, i);
-                self.dot_cell(i, *slot, x, theme, cx)
+                self.dot_cell(i, *slot, &model.spaces, x, theme, cx)
             })
             .collect();
         let chevron = layout.chevron.then(|| {
@@ -1545,15 +1545,53 @@ mod tests {
     }
 
     #[test]
-    fn the_current_space_is_marked_and_names_and_icons_are_as_given() {
+    fn the_current_space_is_marked_and_ids_are_as_given() {
         let st = state(3, 2, &[]);
         let model = FootModel::of(&st);
         let marked: Vec<bool> = model.spaces.iter().map(|s| s.current).collect();
         assert_eq!(marked, [false, true, false]);
-        let names: Vec<&str> = model.spaces.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, ["Personal", "Space 2", "Space 3"]);
-        assert_eq!(model.spaces[2].icon, "💼");
-        assert_eq!(model.spaces[1].id, SpaceId::from_raw(2));
+        let ids: Vec<SpaceId> = model.spaces.iter().map(|s| s.id).collect();
+        assert_eq!(ids, [1, 2, 3].map(SpaceId::from_raw));
+    }
+
+    /// P6 review L3: the model holds no text and nothing is built twice. A space is two small numbers
+    /// (`Copy`: re-adding a name or an icon, which nothing reads, stops this compiling), the bar's
+    /// element builder takes the model the frame built once instead of building one per dot, and
+    /// `entity` asks the tabs' position instead of building a model to read its `visible`.
+    #[test]
+    fn the_bar_builds_its_model_once_and_the_model_holds_no_text() {
+        const fn is_copy<T: Copy>() {}
+        const { is_copy::<FootSpace>() };
+        let source = include_str!("foot.rs");
+        let production = &source[..source.find("#[cfg(test)]").unwrap()];
+        assert!(
+            !production.contains("fn model_space_id"),
+            "one model per dot"
+        );
+        assert_eq!(
+            production.matches("FootModel::of(").count(),
+            1,
+            "only `model()` builds one: not `entity`, not `dot_cell`"
+        );
+        let entity = squashed(
+            "pub fn entity(",
+            "/// The bar as the element `Parts` carries",
+        );
+        assert!(!entity.contains("FootModel::of("), "{entity}");
+        assert!(entity.contains("FootModel::is_visible("), "{entity}");
+        let cell = squashed("    fn dot_cell(", "    /// The popover over the row");
+        assert!(!cell.contains("self.model("), "{cell}");
+        assert!(!cell.contains("FootModel::of("), "{cell}");
+        // The frame builds it once, and hands the dots its spaces.
+        let render = squashed(
+            "impl Render for Foot",
+            "/// The size of the downloads and chevron icons",
+        );
+        assert_eq!(render.matches("self.model(cx)").count(), 1, "{render}");
+        assert!(
+            render.contains("self.dot_cell(i,*slot,&model.spaces,x,theme,cx)"),
+            "{render}"
+        );
     }
 
     // ---- the dots: sizes, room, windows ---------------------------------------------------------
