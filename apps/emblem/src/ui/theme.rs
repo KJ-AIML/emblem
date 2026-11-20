@@ -1,6 +1,7 @@
 //! The colours of the window: one light/dark pair per colour, chosen by the system appearance
 //! (`Window::appearance`, which follows System Settings and redraws when it changes).
 
+use emblem_domain::BrowserState;
 use gpui::{Hsla, Rgba, WindowAppearance, hsla, rgba};
 
 /// One colour in a light and a dark appearance (`0xRRGGBBAA`).
@@ -19,6 +20,9 @@ impl Pair {
         rgba(if dark { self.dark } else { self.light })
     }
 }
+
+/// The last accent index (`emblem_domain::spaces::SPACE_ACCENT_NAMES` has 8).
+const MAX_ACCENT: u8 = 7;
 
 /// The window's background behind the tab row and the field.
 pub const CHROME: Pair = Pair::new(0xf2f2f4ff, 0x232326ff);
@@ -86,20 +90,124 @@ pub struct FrameColours {
     pub hairline: Hsla,
 }
 
-/// The frame's colours for the space with this `accent` (0 to 7, `Space::accent`) in a light or a
-/// dark appearance. Today every accent gets the neutral frame of P3c (`FRAME` on both gradient
-/// stops, `PAGE`, `CARD_EDGE`, `RULE`): the tint arrives with the accent colours (P6 Task C).
+/// The three tones a tint changes, in one appearance, as `0xRRGGBB`: the top and the bottom of the
+/// sidebar's gradient and the page's card.
+#[derive(Debug, Clone, Copy)]
+struct Tint {
+    top: u32,
+    bottom: u32,
+    card: u32,
+}
+
+impl Tint {
+    const fn new(top: u32, bottom: u32, card: u32) -> Tint {
+        Tint { top, bottom, card }
+    }
+}
+
+/// The tints of accents 1 to 7 (Maroon, Orange, Olive, Green, Teal, Blue, Violet) in a dark
+/// appearance: the neutral frame (`FRAME` 0x131313 on the sidebar, `PAGE` on the card) with the
+/// accent's hue worked in until the frame reads as that colour and no more, the sidebar a step lighter
+/// at the bottom than at the top as in the owner's references. Maroon and Teal are the two screenshots
+/// of 2026-11-20 ("AI": sidebar about #2b1d1d to #3b2d2d, card about #232020; "KJSC": #151818 to
+/// #1b1f1f, card #161919; the pixels of the first read #332121 to #393232 and #221919 to #252121, and
+/// this is in the middle of both). The other five are the same family of restraint, between the two
+/// in how much they show: HSL saturation 0.18 at the top, 0.14 at the bottom, 0.10 on the card,
+/// lightness 0.12, 0.16, 0.10. The muted ink (`INK_DIM`, 4.0:1 on the lightest) and the primary ink
+/// are tested on every stop (`text_stays_readable_on_every_accent_in_both_appearances`).
+const DARK_TINTS: [Tint; 7] = [
+    Tint::new(0x2e1f1f, 0x3a2d2d, 0x231c1c), // Maroon
+    Tint::new(0x241e19, 0x302924, 0x1c1917), // Orange
+    Tint::new(0x232419, 0x2f3024, 0x1c1c17), // Olive
+    Tint::new(0x19241d, 0x243028, 0x171c19), // Green
+    Tint::new(0x151818, 0x1b1f1f, 0x161919), // Teal
+    Tint::new(0x191e24, 0x242930, 0x17191c), // Blue
+    Tint::new(0x1e1924, 0x2a2430, 0x19171c), // Violet
+];
+
+/// The same in a light appearance: a whisper, because the muted ink (`INK_DIM`, 3.1:1 on the neutral
+/// frame) has only a little room: a tint may not take the frame's luminance below 0.877 or the
+/// muted ink would fall under 3:1 on it. Lightness 0.953 at the top, 0.968 at the bottom and 0.992 on
+/// the card; the saturation is the most each hue allows within that (0.29 for Violet, 0.37 for
+/// Maroon, 0.42 for the rest).
+const LIGHT_TINTS: [Tint; 7] = [
+    Tint::new(0xf7efef, 0xfaf4f4, 0xfefcfc), // Maroon
+    Tint::new(0xf8f2ee, 0xfaf6f3, 0xfefdfc), // Orange
+    Tint::new(0xf7f8ee, 0xfafaf3, 0xfefefc), // Olive
+    Tint::new(0xeef8f1, 0xf3faf6, 0xfcfefd), // Green
+    Tint::new(0xeef8f8, 0xf3fafa, 0xfcfefe), // Teal
+    Tint::new(0xeef2f8, 0xf3f6fa, 0xfcfdfe), // Blue
+    Tint::new(0xf3f0f6, 0xf7f4f9, 0xfdfcfe), // Violet
+];
+
+/// How far from the card towards white (dark) or black (light) the hairline of a tinted frame lies:
+/// 13 % takes the neutral dark card (`PAGE`) to about the neutral rule (`RULE`), 15 % the light one.
+const HAIRLINE_DARK: f32 = 0.13;
+const HAIRLINE_LIGHT: f32 = 0.15;
+
+/// An opaque colour from `0xRRGGBB`.
+fn opaque(rgb: u32) -> Rgba {
+    rgba((rgb << 8) | 0xff)
+}
+
+/// `from` moved `by` (0 to 1) of the way to `to`, opaque.
+fn mixed(from: Rgba, to: Rgba, by: f32) -> Rgba {
+    Rgba {
+        r: from.r + (to.r - from.r) * by,
+        g: from.g + (to.g - from.g) * by,
+        b: from.b + (to.b - from.b) * by,
+        a: 1.,
+    }
+}
+
+/// The frame's colours for the space with this `accent` (0 to 7, `Space::accent`; one above 7 is 7's)
+/// in a light or a dark appearance. Accent 0 (Slate, the home space's) is exactly the neutral frame
+/// of P3c: `FRAME` on both gradient stops, `PAGE`, `CARD_EDGE`, `RULE`. The others are tinted
+/// (`DARK_TINTS`, `LIGHT_TINTS`): a sidebar whose gradient goes lighter downwards, a card, and a
+/// hairline a step off the card; the card's edge stays the neutral veil, which lies on any tint.
 #[allow(
     dead_code,
     reason = "P6 skeleton: the chrome tasks are the first callers"
 )]
-pub fn frame_colours(_accent: u8, dark: bool) -> FrameColours {
+pub fn frame_colours(accent: u8, dark: bool) -> FrameColours {
+    let accent = usize::from(accent.min(MAX_ACCENT));
+    let tints = if dark { &DARK_TINTS } else { &LIGHT_TINTS };
+    let Some(tint) = accent.checked_sub(1).and_then(|at| tints.get(at)) else {
+        return FrameColours {
+            sidebar_top: FRAME.pick(dark).into(),
+            sidebar_bottom: FRAME.pick(dark).into(),
+            card: PAGE.pick(dark).into(),
+            card_edge: CARD_EDGE.pick(dark).into(),
+            hairline: RULE.pick(dark).into(),
+        };
+    };
+    let card = opaque(tint.card);
+    let (pole, by) = if dark {
+        (rgba(0xffffffff), HAIRLINE_DARK)
+    } else {
+        (rgba(0x000000ff), HAIRLINE_LIGHT)
+    };
     FrameColours {
-        sidebar_top: FRAME.pick(dark).into(),
-        sidebar_bottom: FRAME.pick(dark).into(),
-        card: PAGE.pick(dark).into(),
+        sidebar_top: opaque(tint.top).into(),
+        sidebar_bottom: opaque(tint.bottom).into(),
+        card: card.into(),
         card_edge: CARD_EDGE.pick(dark).into(),
-        hairline: RULE.pick(dark).into(),
+        hairline: mixed(card, pole, by).into(),
+    }
+}
+
+/// The accent of the space the person is in, for `frame_colours`: the current space's, or 0 (the
+/// neutral look) while the `spaces` flag is off, when there is one implicit space and a stored tint
+/// must not show (R6).
+#[allow(
+    dead_code,
+    reason = "P6 C: the chrome (tasks A and B) is the first caller, through frame_colours"
+)]
+pub fn current_accent(state: &BrowserState) -> u8 {
+    if state.settings.flags.spaces {
+        state.spaces.current_space().accent
+    } else {
+        0
     }
 }
 
@@ -252,21 +360,202 @@ mod tests {
         }
     }
 
-    /// Until Task C, every accent has today's neutral frame, so nothing changes on screen: the
-    /// sidebar is `frame`, the card `page`, the edge `card_edge`, the lines `rule`.
+    /// Accent 0 (Slate, the home space's) is today's neutral frame in either appearance, to the last
+    /// bit: a profile that never tints a space looks as it did before P6.
     #[test]
-    fn every_accent_has_the_neutral_frame_of_today() {
+    fn accent_zero_is_exactly_the_neutral_frame_of_today() {
         for dark in [false, true] {
-            for accent in 0..=u8::MAX {
-                assert_eq!(
-                    frame_colours(accent, dark),
-                    neutral(dark),
-                    "accent {accent}, dark {dark}"
-                );
-            }
+            assert_eq!(frame_colours(0, dark), neutral(dark), "dark {dark}");
         }
         // The two appearances differ (the colours are picked, not fixed).
         assert_ne!(frame_colours(0, false), frame_colours(0, true));
+    }
+
+    /// An accent past the last is the last's, as for the swatches and as a stored space is clamped.
+    #[test]
+    fn an_accent_past_the_last_is_the_last() {
+        for dark in [false, true] {
+            assert_eq!(frame_colours(8, dark), frame_colours(7, dark));
+            assert_eq!(frame_colours(u8::MAX, dark), frame_colours(7, dark));
+        }
+    }
+
+    /// The channels of an opaque colour on the 0 to 255 scale, rounded to a whole step.
+    fn rgb8(colour: Hsla) -> [f32; 3] {
+        let rgb = Rgba::from(colour);
+        [rgb.r, rgb.g, rgb.b].map(|c| (c * 255.0).round())
+    }
+
+    /// The hue (degrees), HSL saturation and HSL lightness of an opaque colour.
+    fn hsl_of(colour: Hsla) -> (f32, f32, f32) {
+        let c = rgb8(colour).map(|v| v / 255.0);
+        let (max, min) = (c[0].max(c[1]).max(c[2]), c[0].min(c[1]).min(c[2]));
+        let (l, d) = ((max + min) / 2.0, max - min);
+        if d < 1e-6 {
+            return (0.0, 0.0, l);
+        }
+        let s = d / (1.0 - (2.0 * l - 1.0).abs());
+        let h = if max == c[0] {
+            ((c[1] - c[2]) / d).rem_euclid(6.0)
+        } else if max == c[1] {
+            (c[2] - c[0]) / d + 2.0
+        } else {
+            (c[0] - c[1]) / d + 4.0
+        };
+        (h * 60.0, s, l)
+    }
+
+    /// How far apart two hues are on the colour wheel, in degrees (0 to 180).
+    fn hue_gap(a: f32, b: f32) -> f32 {
+        let d = (a - b).abs() % 360.0;
+        d.min(360.0 - d)
+    }
+
+    fn stops(colours: FrameColours) -> [Hsla; 3] {
+        [colours.sidebar_top, colours.sidebar_bottom, colours.card]
+    }
+
+    /// Accents 1 to 7 have a frame of their own in each appearance: none of the three tones is the
+    /// neutral's, no two accents share one, and the sidebar gets lighter downwards (the references'
+    /// gradient, a quad with two stops) while accent 0's stays flat.
+    #[test]
+    fn each_tinted_accent_has_its_own_frame_and_a_gradient_that_lightens_downwards() {
+        for dark in [false, true] {
+            let flat = frame_colours(0, dark);
+            assert_eq!(flat.sidebar_top, flat.sidebar_bottom, "Slate is flat");
+            for accent in 1..=7 {
+                let colours = frame_colours(accent, dark);
+                for (tone, neutral) in stops(colours).into_iter().zip(stops(flat)) {
+                    assert_ne!(tone, neutral, "accent {accent}, dark {dark}");
+                }
+                assert!(
+                    luminance(colours.sidebar_bottom) > luminance(colours.sidebar_top),
+                    "accent {accent}, dark {dark}: the bottom is lighter than the top"
+                );
+                for other in accent + 1..=7 {
+                    let theirs = frame_colours(other, dark);
+                    for (mine, their) in stops(colours).into_iter().zip(stops(theirs)) {
+                        assert_ne!(mine, their, "accents {accent} and {other}, dark {dark}");
+                    }
+                }
+                // The tones are opaque; the edge is the neutral veil, the hairline a line.
+                for tone in stops(colours) {
+                    assert!((tone.a - 1.).abs() < f32::EPSILON);
+                }
+                assert_eq!(colours.card_edge, flat.card_edge, "the veil lies on any tint");
+                assert_ne!(colours.hairline, colours.card);
+            }
+        }
+    }
+
+    /// The hairline is a step off the card away from the page's own tone: lighter on a dark card,
+    /// darker on a light one, as the neutral rule is.
+    #[test]
+    fn the_hairline_is_a_step_off_the_card_in_the_direction_the_neutral_one_is() {
+        for dark in [false, true] {
+            for accent in 0..=7 {
+                let colours = frame_colours(accent, dark);
+                let lighter = luminance(colours.hairline) > luminance(colours.card);
+                assert_eq!(lighter, dark, "accent {accent}, dark {dark}");
+            }
+        }
+    }
+
+    /// Within `by` steps of `want` (red, green, blue) on every channel.
+    fn near(colour: Hsla, want: [u8; 3], by: f32) -> bool {
+        rgb8(colour)
+            .into_iter()
+            .zip(want)
+            .all(|(got, want)| (got - f32::from(want)).abs() <= by)
+    }
+
+    /// The two references of the owner (2026-11-20), dark: "AI" is a deep maroon, sidebar about
+    /// #2b1d1d at the top to #3b2d2d at the bottom and the card about #232020; "KJSC" a near-black
+    /// teal-grey, sidebar #151818 to #1b1f1f, card #161919. The pixels of the first screenshot read
+    /// #332121 to #393232 for the sidebar and #221919 to #252121 for the card, so these are a little
+    /// either side of both.
+    #[test]
+    fn maroon_and_teal_read_as_the_two_references_in_dark_mode() {
+        let maroon = frame_colours(1, true);
+        assert!(near(maroon.sidebar_top, [0x2b, 0x1d, 0x1d], 8.0), "{:?}", rgb8(maroon.sidebar_top));
+        assert!(near(maroon.sidebar_bottom, [0x3b, 0x2d, 0x2d], 8.0), "{:?}", rgb8(maroon.sidebar_bottom));
+        assert!(near(maroon.card, [0x23, 0x20, 0x20], 8.0), "{:?}", rgb8(maroon.card));
+        let teal = frame_colours(5, true);
+        assert!(near(teal.sidebar_top, [0x15, 0x18, 0x18], 3.0), "{:?}", rgb8(teal.sidebar_top));
+        assert!(near(teal.sidebar_bottom, [0x1b, 0x1f, 0x1f], 3.0), "{:?}", rgb8(teal.sidebar_bottom));
+        assert!(near(teal.card, [0x16, 0x19, 0x19], 3.0), "{:?}", rgb8(teal.card));
+        // And the names say what they are: 1 is Maroon and 5 is Teal.
+        assert_eq!(emblem_domain::spaces::SPACE_ACCENT_NAMES[1], "Maroon");
+        assert_eq!(emblem_domain::spaces::SPACE_ACCENT_NAMES[5], "Teal");
+    }
+
+    /// The hue each tint belongs to, by accent (degrees; Slate has none). A tint is restrained: a few
+    /// steps off grey in dark mode (HSL saturation at most 0.3, lightness at most 0.25 for the
+    /// sidebar and card) and a whisper in light mode (saturation at most 0.6, lightness at least
+    /// 0.94), and still a colour: at least three steps of 255 between its channels in dark mode and
+    /// five in light (two on the light card, which is the white of a page before it draws).
+    #[test]
+    fn every_tint_keeps_to_the_hue_of_its_name_and_stays_restrained() {
+        const HUES: [(u8, f32); 7] = [
+            (1, 0.0),
+            (2, 26.0),
+            (3, 66.0),
+            (4, 140.0),
+            (5, 180.0),
+            (6, 214.0),
+            (7, 268.0),
+        ];
+        for dark in [false, true] {
+            for (accent, hue) in HUES {
+                for (at, tone) in stops(frame_colours(accent, dark)).into_iter().enumerate() {
+                    let is_card = at == 2;
+                    let (h, s, l) = hsl_of(tone);
+                    let rgb = rgb8(tone);
+                    let spread = rgb[0].max(rgb[1]).max(rgb[2]) - rgb[0].min(rgb[1]).min(rgb[2]);
+                    let what = format!("accent {accent}, dark {dark}: {rgb:?}");
+                    assert!(hue_gap(h, hue) <= 25.0, "{what}: hue {h}");
+                    if dark {
+                        assert!(s <= 0.3 && l <= 0.25, "{what}: s {s} l {l}");
+                        assert!(spread >= 3.0, "{what}: a tint you can see");
+                    } else {
+                        assert!(s <= 0.6 && l >= 0.94, "{what}: s {s} l {l}");
+                        // The light card is the page before it draws: white with a breath of the hue.
+                        let least = if is_card { 2.0 } else { 5.0 };
+                        assert!(spread >= least, "{what}: a tint you can see");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The text of the window stays readable on every tint of the frame (Review Focus 4): the
+    /// primary ink is at least 4.5:1 and the muted ink at least 3:1 on both stops of the sidebar and
+    /// on the card, for all eight accents in both appearances. (Adjust the tint, not this test: a
+    /// light tint can only be a whisper because the muted grey is 3.1:1 on the neutral frame.)
+    #[test]
+    fn text_stays_readable_on_every_accent_in_both_appearances() {
+        for dark in [false, true] {
+            let theme = Theme::new(dark);
+            for accent in 0..=7 {
+                let colours = frame_colours(accent, dark);
+                for (name, tone) in [
+                    ("sidebar top", colours.sidebar_top),
+                    ("sidebar bottom", colours.sidebar_bottom),
+                    ("card", colours.card),
+                ] {
+                    let primary = contrast(theme.ink.into(), tone);
+                    let muted = contrast(theme.ink_dim.into(), tone);
+                    assert!(
+                        primary >= 4.5,
+                        "accent {accent}, dark {dark}, {name}: primary {primary:.2}"
+                    );
+                    assert!(
+                        muted >= 3.0,
+                        "accent {accent}, dark {dark}, {name}: muted {muted:.2}"
+                    );
+                }
+            }
+        }
     }
 
     /// WCAG relative luminance of an opaque colour.
@@ -312,5 +601,51 @@ mod tests {
         // An accent past the last is the last's.
         assert_eq!(accent_swatch(8), accent_swatch(7));
         assert_eq!(accent_swatch(u8::MAX), accent_swatch(7));
+    }
+
+    fn state_with(spaces_on: bool, accents: [u8; 3], current: u64) -> BrowserState {
+        let space = |id: u64, accent: u8| emblem_domain::Space {
+            id: emblem_primitives::SpaceId::from_raw(id),
+            name: format!("S{id}"),
+            icon: "💼".to_owned(),
+            shares_sign_ins: true,
+            accent,
+        };
+        BrowserState {
+            settings: emblem_blueprint::Settings {
+                flags: emblem_blueprint::Flags {
+                    spaces: spaces_on,
+                    ..emblem_blueprint::Flags::default()
+                },
+                ..emblem_blueprint::Settings::default()
+            },
+            spaces: emblem_domain::Spaces::from_parts(
+                vec![space(1, accents[0]), space(2, accents[1]), space(3, accents[2])],
+                emblem_primitives::SpaceId::from_raw(current),
+            ),
+            ..BrowserState::default()
+        }
+    }
+
+    /// The chrome is tinted by the space the person is in, and only while spaces are on: with the flag
+    /// off there is one implicit space and a colour left in the registry must not show (R6).
+    #[test]
+    fn the_current_accent_is_the_current_spaces_and_zero_with_the_flag_off() {
+        for (current, want) in [(1, 4), (2, 0), (3, 6)] {
+            assert_eq!(
+                current_accent(&state_with(true, [4, 0, 6], current)),
+                want,
+                "space {current}"
+            );
+        }
+        for current in [1, 2, 3] {
+            assert_eq!(
+                current_accent(&state_with(false, [4, 5, 6], current)),
+                0,
+                "flag off, space {current}"
+            );
+        }
+        // A fresh profile: one space, neutral.
+        assert_eq!(current_accent(&BrowserState::default()), 0);
     }
 }
