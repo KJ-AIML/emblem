@@ -169,8 +169,8 @@ fn an_old_profile_with_no_spaces_or_profiles_table_opens_with_the_defaults_and_i
     Ok(())
 }
 
-/// The eleven events of spaces and profiles.
-fn the_eleven_events() -> Vec<Event> {
+/// The twelve events of spaces and profiles.
+fn the_twelve_events() -> Vec<Event> {
     let two = SpaceId::from_raw(2);
     let p2 = ProfileId::parse("p2").unwrap_or_else(|_| ProfileId::personal());
     vec![
@@ -184,6 +184,10 @@ fn the_eleven_events() -> Vec<Event> {
         Event::SpaceIconSet {
             space: two,
             icon: "🎮".to_owned(),
+        },
+        Event::SpaceAccentSet {
+            space: two,
+            accent: 6,
         },
         Event::SpaceMoved { space: two, to: 0 },
         Event::SpaceRemoved { space: two },
@@ -207,9 +211,9 @@ fn the_eleven_events() -> Vec<Event> {
 }
 
 #[test]
-fn each_of_the_eleven_events_leaves_the_whole_list_of_its_kind_as_the_state_holds_it() -> Res<()> {
-    let events = the_eleven_events();
-    assert_eq!(events.len(), 11);
+fn each_of_the_twelve_events_leaves_the_whole_list_of_its_kind_as_the_state_holds_it() -> Res<()> {
+    let events = the_twelve_events();
+    assert_eq!(events.len(), 12);
     for event in events {
         // The event is applied first (S1 gave the space events their `apply`), so the lists are
         // the ones it left. The tab that moves is a user tab of the first space.
@@ -227,6 +231,7 @@ fn each_of_the_eleven_events_leaves_the_whole_list_of_its_kind_as_the_state_hold
             Event::SpaceAdded { .. }
                 | Event::SpaceRenamed { .. }
                 | Event::SpaceIconSet { .. }
+                | Event::SpaceAccentSet { .. }
                 | Event::SpaceMoved { .. }
                 | Event::SpaceRemoved { .. }
                 | Event::SpaceEntered { .. }
@@ -625,5 +630,48 @@ fn a_spaces_accent_is_written_and_loaded_back_and_a_row_without_one_loads_with_z
     }
     let store = Store::open(dir.path())?;
     assert_eq!(accents(&store.load_spaces(&clock)?), [0, 7]);
+    Ok(())
+}
+
+#[test]
+fn setting_an_accent_writes_the_whole_list_and_the_colour_survives_a_reopen() -> Res<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Store::open(dir.path())?;
+    let clock = FakeClock::new(1);
+    let mut st = state();
+    let accents = |spaces: &Spaces| -> Vec<u8> { spaces.list().iter().map(|s| s.accent).collect() };
+    assert_eq!(accents(&st.spaces), [1, 2, 5]);
+    // Space 2 (Work) goes to 6; the second event is one past the last colour and is written as the
+    // last (the state clamps before the store sees it).
+    for (space, accent) in [(2, 6), (5, 200)] {
+        let p = record(
+            &Event::SpaceAccentSet {
+                space: SpaceId::from_raw(space),
+                accent,
+            },
+            &mut st,
+        )?;
+        assert!(
+            matches!(p.get(), Record::Spaces(doc) if doc.list == st.spaces.list()),
+            "the whole list of spaces, as the state holds it"
+        );
+        store.write(|tx| tx.put(&p))?;
+    }
+    assert_eq!(accents(&st.spaces), [1, 6, 7]);
+    assert_eq!(accents(&store.load_spaces(&clock)?), [1, 6, 7]);
+    drop(store);
+    let store = Store::open(dir.path())?;
+    assert_eq!(store.load_spaces(&clock)?, st.spaces, "after a reopen");
+    // A colour for a space that is not there changes nothing, and the record is still the list.
+    let before = st.spaces.clone();
+    let p = record(
+        &Event::SpaceAccentSet {
+            space: SpaceId::from_raw(99),
+            accent: 3,
+        },
+        &mut st,
+    )?;
+    assert_eq!(st.spaces, before);
+    assert!(matches!(p.get(), Record::Spaces(doc) if doc.list == before.list()));
     Ok(())
 }

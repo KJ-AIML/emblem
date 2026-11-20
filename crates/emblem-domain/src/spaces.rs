@@ -487,6 +487,18 @@ impl Spaces {
         }
     }
 
+    /// Gives the space the accent colour `accent`, 0 to 7 (one above 7 becomes 7, as `from_parts`
+    /// clamps a stored one). False when there is no such space.
+    pub(crate) fn set_accent(&mut self, id: SpaceId, accent: u8) -> bool {
+        match self.list.iter_mut().find(|s| s.id == id) {
+            Some(space) => {
+                space.accent = accent.min(MAX_ACCENT);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Moves the space so it ends at index `to` of the list (past the end is the end). The first
     /// space may move: it is the home space by its id, not by its place. False when there is no
     /// such space.

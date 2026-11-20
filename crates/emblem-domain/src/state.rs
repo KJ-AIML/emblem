@@ -775,6 +775,9 @@ impl BrowserState {
             Event::SpaceIconSet { space, icon } => {
                 self.spaces.set_icon(*space, icon);
             }
+            Event::SpaceAccentSet { space, accent } => {
+                self.spaces.set_accent(*space, *accent);
+            }
             Event::SpaceMoved { space, to } => {
                 self.spaces.move_to(*space, *to);
             }
@@ -2885,6 +2888,81 @@ mod tests {
             to: 0,
         });
         assert_eq!(st.spaces, before);
+    }
+
+    fn accent_of(st: &BrowserState, id: u64) -> Option<u8> {
+        st.spaces.get(sid(id)).map(|s| s.accent)
+    }
+
+    #[test]
+    fn an_accent_is_set_clamped_to_seven_and_an_unknown_space_is_ignored() {
+        let mut st = three_spaces();
+        let set = |st: &mut BrowserState, id: u64, accent: u8| {
+            st.apply(&Event::SpaceAccentSet {
+                space: sid(id),
+                accent,
+            });
+        };
+        set(&mut st, 2, 5);
+        assert_eq!(accent_of(&st, 2), Some(5));
+        assert_eq!(accent_of(&st, 3), Some(0), "only that space");
+        set(&mut st, 2, 0);
+        assert_eq!(accent_of(&st, 2), Some(0));
+        // An event past the last accent is the last accent (a script or an old build may send one).
+        set(&mut st, 3, 8);
+        assert_eq!(accent_of(&st, 3), Some(7));
+        set(&mut st, 3, u8::MAX);
+        assert_eq!(accent_of(&st, 3), Some(7));
+        // A space that is not there changes nothing, and no space appears.
+        let before = st.clone();
+        set(&mut st, 9, 4);
+        assert_eq!(st.spaces, before.spaces);
+        // The tabs, the current space and the strips are not touched by a colour.
+        assert_eq!(st.strip, before.strip);
+        assert_eq!(st.parked, before.parked);
+        assert_eq!(st.spaces.current(), sid(1));
+    }
+
+    #[test]
+    fn the_next_accent_follows_the_adds_the_deletes_and_the_colours_the_person_set() {
+        let mut st = BrowserState::default();
+        let add = |st: &mut BrowserState, id: u64| {
+            let accent = st.spaces.next_accent();
+            let mut space = space_of(id, "S");
+            space.accent = accent;
+            st.apply(&Event::SpaceAdded { space });
+        };
+        assert_eq!(st.spaces.next_accent(), 1, "home has 0");
+        add(&mut st, 2);
+        add(&mut st, 3);
+        add(&mut st, 4);
+        assert_eq!(
+            [accent_of(&st, 2), accent_of(&st, 3), accent_of(&st, 4)],
+            [Some(1), Some(2), Some(3)]
+        );
+        // The middle one is deleted: its colour is free again and the next space takes it.
+        st.apply(&Event::SpaceRemoved { space: sid(3) });
+        assert_eq!(st.spaces.next_accent(), 2);
+        add(&mut st, 5);
+        assert_eq!(accent_of(&st, 5), Some(2));
+        // A colour the person picked counts as used.
+        st.apply(&Event::SpaceAccentSet {
+            space: sid(5),
+            accent: 4,
+        });
+        assert_eq!(st.spaces.next_accent(), 2, "2 is free again");
+        add(&mut st, 6);
+        assert_eq!(accent_of(&st, 6), Some(2));
+        assert_eq!(st.spaces.next_accent(), 5);
+        // Eight spaces use the eight colours: the first again when every colour is used.
+        for id in 7..=8 {
+            add(&mut st, id);
+        }
+        assert_eq!(st.spaces.list().len(), 7);
+        assert_eq!(st.spaces.next_accent(), 7);
+        add(&mut st, 9);
+        assert_eq!(st.spaces.list().len(), 8);
+        assert_eq!(st.spaces.next_accent(), 0, "all eight are taken");
     }
 
     #[test]
