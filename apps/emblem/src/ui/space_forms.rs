@@ -282,6 +282,22 @@ pub fn body_child(
     }
 }
 
+/// The child Tab scrolls into view for `control`: its own (`body_child`), and for the buttons the
+/// footer link under them when the card has one, so that the keyboard ring around a button (it takes
+/// no room: 2 pt outside it) is not cut by the card's edge and the link is not left out of sight.
+pub fn scroll_child(
+    card: &Card,
+    has_field: bool,
+    has_colour: bool,
+    has_switch: bool,
+    has_link: bool,
+    control: Control,
+) -> Option<usize> {
+    let child = body_child(card, has_field, has_colour, has_switch, control)?;
+    let buttons = matches!(control, Control::Cancel | Control::Confirm);
+    Some(child + usize::from(buttons && has_link))
+}
+
 /// What a key does on a card, for the control that has the keyboard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Act {
@@ -1093,11 +1109,12 @@ impl CardView {
         }
         // A card taller than its room scrolls: the control that has the keyboard comes into view.
         let spec = &self.spec;
-        if let Some(child) = body_child(
+        if let Some(child) = scroll_child(
             &spec.card,
             spec.field.is_some(),
             spec.accent.is_some(),
             spec.shared.is_some(),
+            spec.link.is_some(),
             to,
         ) {
             self.scroll.scroll_to_item(child);
@@ -2417,6 +2434,30 @@ mod tests {
         }
     }
 
+    /// P6 review L8, found in the real app: scrolling to the buttons' own child leaves their keyboard
+    /// ring (2 pt outside the button) clipped by the card's bottom edge, and the footer link under them
+    /// out of sight. On the buttons the card scrolls to the link too, when it has one.
+    #[test]
+    fn the_buttons_scroll_the_link_under_them_into_view_too() {
+        use Control::{Cancel, Confirm, Name};
+        let new = Card::NewSpace;
+        // New Space with a link: buttons 5, link 6.
+        assert_eq!(scroll_child(&new, true, true, true, true, Confirm), Some(6));
+        assert_eq!(scroll_child(&new, true, true, true, true, Cancel), Some(6));
+        // Without one the buttons' own child; any other control is its own child.
+        assert_eq!(
+            scroll_child(&new, true, true, true, false, Confirm),
+            Some(5)
+        );
+        assert_eq!(scroll_child(&new, true, true, true, true, Name), Some(2));
+        // A control the card does not have: nothing to scroll to.
+        let delete = Card::DeleteSpace(SpaceId::from_raw(2));
+        assert_eq!(
+            scroll_child(&delete, false, false, false, false, Name),
+            None
+        );
+    }
+
     /// P6 review L8, the wiring: the card's root keeps a scroll handle and `move_focus` scrolls to the
     /// body child of the control the keyboard went to; the body's children come in the order
     /// `body_child` counts them (the name field and its note are ONE child, so the note being there or
@@ -2434,7 +2475,7 @@ mod tests {
         };
         let focus = squash("    fn move_focus(", "    /// The answer: the command");
         let body = focus
-            .find("body_child(")
+            .find("scroll_child(")
             .expect("move_focus must look for the control's child");
         assert!(
             focus[body..].contains("self.scroll.scroll_to_item("),
