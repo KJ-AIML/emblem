@@ -1537,7 +1537,7 @@ mod tests {
         assert_eq!(dots_width(&[other, current, other]), 3. * DOT_PITCH);
         assert_eq!(dots_width(&[]), 0.);
         // The dots fit their slots, and the current one is the bigger.
-        assert!(DOT < DOT_CURRENT && DOT_CURRENT < DOT_PITCH);
+        const { assert!(DOT < DOT_CURRENT && DOT_CURRENT < DOT_PITCH) };
         // The centres: a pitch apart, in a row of five whichever is current.
         for at in 0..5 {
             let slots: Vec<Slot> = (0..5)
