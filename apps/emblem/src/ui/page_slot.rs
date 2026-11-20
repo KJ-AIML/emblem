@@ -24,6 +24,10 @@
 //! `emblem://…`), the slot draws its GPUI view (`pages::selected_page`) and hosts no web view:
 //! the tab has no surface, so the reconcile above hides every page view, and a web view that had
 //! the keyboard gives it to GPUI.
+//!
+//! **The new-tab page (P6).** A blank tab (no address) has an empty web view, which would cover the
+//! page: the reconcile places the surface `newtab::placed_surface` names (none for a blank tab, so
+//! its view stays hidden), and the slot's last child, `newtab::NewTabSlot`, draws the page for it.
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
