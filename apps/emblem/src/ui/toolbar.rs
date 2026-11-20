@@ -116,8 +116,8 @@ pub struct ButtonStates {
     /// Back and forward act: the tab has a page and is not a reader.
     pub back: bool,
     pub forward: bool,
-    /// Reload acts: there is a tab that is not an internal page or a reader (a sleeping or
-    /// crashed one is woken by it).
+    /// Reload acts: there is a tab that is not an internal page, a reader or a blank tab (which
+    /// has no page; a sleeping or crashed one is woken by it).
     pub reload: bool,
     /// What the fourth button is.
     pub slot: ReloadSlot,
@@ -138,7 +138,7 @@ pub fn button_states(tab: Option<&Tab>, can_stop: bool) -> ButtonStates {
     ButtonStates {
         back: history,
         forward: history,
-        reload: tab.life != emblem_domain::Life::Internal && !tab.is_reader(),
+        reload: tab.life != emblem_domain::Life::Internal && !tab.is_reader() && !tab.is_blank(),
         slot: if can_stop && tab.loading {
             ReloadSlot::Stop
         } else {
@@ -458,6 +458,13 @@ mod tests {
                 "{life:?}"
             );
         }
+        // A blank tab (P6 F3: no address, no view) has no page to move in and none to reload:
+        // `tab.reload` does nothing there, so the button is off like the other three.
+        let blank = tab(Life::Record, None);
+        assert!(blank.is_blank());
+        let s = button_states(Some(&blank), true);
+        assert_eq!((s.back, s.forward, s.reload), (false, false, false));
+        assert_eq!(s.slot, ReloadSlot::Reload);
         // An internal page is drawn, not loaded.
         let settings = tab(Life::Internal, Some("emblem://settings"));
         let s = button_states(Some(&settings), true);

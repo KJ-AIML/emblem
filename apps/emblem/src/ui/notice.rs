@@ -620,7 +620,7 @@ pub fn bar(notice: &Notice, theme: Theme, browser: &Entity<Browser>) -> AnyEleme
         .gap(px(8.))
         .h(px(30.))
         .px(px(10.))
-        .bg(theme.chrome)
+        .bg(theme.bar)
         .border_b_1()
         .border_color(theme.rule)
         .text_size(px(12.))

@@ -540,7 +540,6 @@ impl Render for HistoryPage {
             .id("history-page")
             .size_full()
             .overflow_y_scroll()
-            .bg(theme.page)
             .flex()
             .flex_col()
             .items_center()

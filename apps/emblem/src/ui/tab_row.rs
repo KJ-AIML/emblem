@@ -615,6 +615,14 @@ const fn row_pad_right(hovered: bool) -> f32 {
     }
 }
 
+/// Is the tab drawn dimmed, as asleep: it has no web view and is not a tab that never has one for
+/// a reason other than sleep? An internal page has no web view either, but the window draws it; a
+/// blank tab has none until its first navigation (P6 F3: `Life::Record` with no address), and a
+/// tab nobody put to sleep must not look asleep.
+fn is_asleep(t: &Tab) -> bool {
+    !t.life.has_view() && !matches!(t.life, Life::Active | Life::Internal) && !t.is_blank()
+}
+
 pub(super) fn tab(
     t: &Tab,
     at: Place,
@@ -629,9 +637,7 @@ pub(super) fn tab(
         look,
     } = at;
     let id = t.id;
-    // An internal page has no web view either, but it is never asleep: the window draws it.
-    let asleep = !t.life.has_view() && !matches!(t.life, Life::Active | Life::Internal);
-    let ink = if asleep && !selected {
+    let ink = if is_asleep(t) && !selected {
         theme.ink_dim
     } else {
         theme.ink
@@ -1302,6 +1308,33 @@ mod tests {
         );
     }
 
+    /// P6 integration seam 1: a blank tab is `Life::Record` with no address and no view (F3), and
+    /// it is not asleep: nothing put it to sleep, there is nothing to wake. A tab with an address
+    /// and no view (restored, asleep or crashed) is the dimmed one; a page with a view and an
+    /// internal page are not.
+    #[test]
+    fn a_blank_tab_is_not_drawn_as_asleep() {
+        let blank = tab_at(None, "");
+        assert!(blank.is_blank(), "the tab is a blank one");
+        assert!(!is_asleep(&blank), "a blank tab has nothing to wake");
+        for life in [
+            Life::Record,
+            Life::Sleeping,
+            Life::Crashed {
+                auto_reloaded: false,
+            },
+        ] {
+            let mut t = tab_at(Some("https://a.example/"), "A");
+            t.life = life;
+            assert!(is_asleep(&t), "{life:?} with an address and no view");
+        }
+        for life in [Life::Active, Life::Background, Life::Internal] {
+            let mut t = tab_at(Some("https://a.example/"), "A");
+            t.life = life;
+            assert!(!is_asleep(&t), "{life:?}");
+        }
+    }
+
     /// P6 review L13: `tab()` hands the label `shows_site(look, selected)` (not `selected`: the site's
     /// identity would come back into the sidebar's rows), and a private tab's mark is what it draws,
     /// the word "Private" in a row and the dot on a pinned tile, each only where `mark` says so.
@@ -1309,6 +1342,8 @@ mod tests {
     fn the_row_is_drawn_from_shows_site_and_the_private_mark() {
         let row = squashed_fn("pub(super) fn tab(", "/// The mark of a private tab's tile");
         assert!(row.contains("label(t,shows_site(look,selected))"), "{row}");
+        // The dimming is `is_asleep`'s (a blank tab is not asleep), not a formula of its own.
+        assert!(row.contains("is_asleep(t)&&!selected"), "{row}");
         assert!(!row.contains("label(t,selected)"), "{row}");
         let word = row
             .find(".when(mark(t,look)==Some(Mark::Word),")

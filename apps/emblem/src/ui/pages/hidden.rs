@@ -203,7 +203,6 @@ pub fn page(state: &BrowserState, theme: Theme, browser: &Entity<Browser>) -> An
         .id("hidden-page")
         .size_full()
         .overflow_y_scroll()
-        .bg(theme.page)
         .flex()
         .flex_col()
         .items_center()

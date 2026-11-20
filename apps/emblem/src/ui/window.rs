@@ -1735,6 +1735,9 @@ impl Render for WindowView {
         let loading = state.strip.selected_tab().is_some_and(|t| t.loading);
         // The frame's colours for the current space (one call: nothing here mixes a colour).
         let colours = theme::frame_colours(theme::current_accent(state), theme.dark);
+        // What is drawn on the card, the bars in it: the space's card and hairline, not the neutral
+        // greys (the internal pages paint no ground: the slot's, the card, shows).
+        let card_theme = theme::card_theme(window.appearance(), state);
 
         // The list scrolls to the selected tab when the selection or the tab count changes, and
         // on no other frame (`sidebar::scroll_step`).
@@ -1768,9 +1771,9 @@ impl Render for WindowView {
             .browser
             .read(cx)
             .notice()
-            .map(|n| notice::bar(n, theme, &self.browser));
+            .map(|n| notice::bar(n, card_theme, &self.browser));
         let bookmarks_bar = bookmarks_bar::visible(state).then(|| self.bar.clone());
-        let blocked = blocked_popups::bar(state, theme, &self.browser);
+        let blocked = blocked_popups::bar(state, card_theme, &self.browser);
         let banner = self.banner.clone();
         // The page's ground is the card's in the Left window (the toolbar is its top), the page
         // colour in the Top one.
@@ -2465,11 +2468,11 @@ mod tests {
         assert!(!show.contains("let top = 0."), "{show}");
     }
 
-    /// A tab with no address and a view: what the blank-tab tests below select.
+    /// A blank tab, as the engine makes it (P6 F3): no address, no view, `Life::Record`. What the
+    /// blank-tab tests below select.
     fn blank_state() -> BrowserState {
-        let mut tab = emblem_domain::Tab::new(TabId(1), emblem_primitives::Millis(0));
-        tab.life = Life::Active;
-        tab.surface = Some(SurfaceId(1));
+        let tab = emblem_domain::Tab::new(TabId(1), emblem_primitives::Millis(0));
+        assert!(tab.is_blank());
         BrowserState {
             strip: emblem_domain::Strip {
                 tabs: vec![tab],
@@ -2480,9 +2483,13 @@ mod tests {
         }
     }
 
+    /// A tab showing a page: an address and a live view.
     fn loaded_state() -> BrowserState {
         let mut state = blank_state();
-        state.strip.tabs[0].url = emblem_primitives::SiteUrl::parse("https://a.example/").ok();
+        let tab = &mut state.strip.tabs[0];
+        tab.url = emblem_primitives::SiteUrl::parse("https://a.example/").ok();
+        tab.life = Life::Active;
+        tab.surface = Some(SurfaceId(1));
         state
     }
 

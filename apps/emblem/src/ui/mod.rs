@@ -198,6 +198,96 @@ mod tests {
         );
     }
 
+    /// P6 integration (review theme L2): the tint of a space does not stop at the toolbar. An internal
+    /// page paints no ground of its own (the page slot's ground is the card in the Left window and
+    /// the neutral page colour in the Top one: a page that paints `theme.page` covers it with the
+    /// neutral grey), and a bar inside the card (bookmarks, notice, blocked pop-ups) paints
+    /// `theme.bar`, which `theme::card_theme` makes the space's card, from a theme it was handed by
+    /// the window or made by `card_theme`: never `theme.chrome` and never a `Theme` of its own.
+    #[test]
+    fn no_page_and_no_bar_in_the_card_hard_codes_the_neutral_ground() {
+        // The six pages (the settings page's one `theme.page` is the knob of its switch, a knob and
+        // not a ground).
+        let mut found = Vec::new();
+        for (name, source, knobs) in [
+            ("pages/mod.rs", include_str!("pages/mod.rs"), 0),
+            ("pages/history.rs", include_str!("pages/history.rs"), 0),
+            ("pages/bookmarks.rs", include_str!("pages/bookmarks.rs"), 0),
+            ("pages/downloads.rs", include_str!("pages/downloads.rs"), 0),
+            ("pages/hidden.rs", include_str!("pages/hidden.rs"), 0),
+            ("pages/settings.rs", include_str!("pages/settings.rs"), 1),
+        ] {
+            let source = production(source);
+            for token in ["theme.page", "theme.chrome", "theme.bar"] {
+                let count = source.matches(token).count();
+                let allowed = if token == "theme.page" { knobs } else { 0 };
+                if count != allowed {
+                    found.push(format!("{name}: {count} x `{token}` (allowed {allowed})"));
+                }
+            }
+        }
+        // The knob is the switch's, and nothing else of the settings page.
+        let settings = production(include_str!("pages/settings.rs"));
+        let switch = &settings[settings.find("fn switch(").expect("the switch")..];
+        let switch = &switch[..switch.find("\n    }\n").expect("the switch's end")];
+        assert!(
+            switch.contains(".bg(theme.page)"),
+            "the one `theme.page` of the settings page is no longer the switch's knob"
+        );
+        // The slot under every page is painted from the card: `page_slot` paints its `background`,
+        // and the window hands it `colours.card` in the Left window.
+        let slot = production(include_str!("page_slot.rs"));
+        assert!(slot.contains(".bg(background)"), "the slot's own ground");
+        let window: String = production(include_str!("window.rs"))
+            .split_whitespace()
+            .collect();
+        assert!(
+            window.contains("letground:Hsla=ifleft{colours.card}else{theme.page.into()};"),
+            "the page slot's ground is the card's in the Left window"
+        );
+        // The bars: the card's ground, from the card theme.
+        for (name, source) in [
+            ("notice.rs", include_str!("notice.rs")),
+            ("blocked_popups.rs", include_str!("blocked_popups.rs")),
+            ("bookmarks_bar.rs", include_str!("bookmarks_bar.rs")),
+        ] {
+            // (`notice.rs` has a `#[cfg(test)]` helper before its bar: scan the whole file, tests
+            // after the last production item are not in it.)
+            let source = source
+                .split("\n#[cfg(test)]\nmod tests")
+                .next()
+                .unwrap_or(source);
+            if source.contains("theme.chrome") {
+                found.push(format!("{name}: paints `theme.chrome`"));
+            }
+            if !source.contains(".bg(theme.bar)") {
+                found.push(format!("{name}: does not paint `theme.bar`"));
+            }
+        }
+        // The bookmarks bar makes its own theme: the card's. The other two are handed one.
+        let bar = production(include_str!("bookmarks_bar.rs"));
+        if bar.contains("Theme::for_appearance(") || !bar.contains("card_theme(") {
+            found.push("bookmarks_bar.rs: its theme is not `theme::card_theme(..)`".to_owned());
+        }
+        for call in [
+            "notice::bar(n,card_theme,",
+            "blocked_popups::bar(state,card_theme,",
+        ] {
+            if !window.contains(call) {
+                found.push(format!("window.rs: no `{call}`"));
+            }
+        }
+        assert!(
+            window.contains("letcard_theme=theme::card_theme(window.appearance(),state);"),
+            "the window builds the card's theme once"
+        );
+        assert!(
+            found.is_empty(),
+            "the space's tint stops here (an internal page or a bar painting the neutral ground, \
+             P6 review theme L2): {found:#?}"
+        );
+    }
+
     /// P6: the current space's accent is read in ONE place, `theme::current_accent` (flag off: 0,
     /// else the current space's), and every painter calls it: a copy of the rule in a view would
     /// drift (a tint showing with the flag off breaks R6).

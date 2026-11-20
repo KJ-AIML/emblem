@@ -1,6 +1,7 @@
 //! The colours of the window: one light/dark pair per colour, chosen by the system appearance
 //! (`Window::appearance`, which follows System Settings and redraws when it changes).
 
+use emblem_blueprint::TabsPosition;
 use emblem_domain::BrowserState;
 use gpui::{Hsla, Rgba, WindowAppearance, hsla, rgba};
 
@@ -211,6 +212,24 @@ pub fn current_accent(state: &BrowserState) -> u8 {
     }
 }
 
+/// The theme for what is drawn ON the page's card in the Left window (P6 review theme L2): the bars
+/// inside it (bookmarks, notice, blocked pop-ups) take the space's card as their ground and its
+/// hairline as their line, so the tint does not stop at the toolbar. (The internal pages paint no
+/// ground of their own: the page slot's, the card, shows.) The Top window has no card and keeps the
+/// neutral greys.
+pub fn card_theme(appearance: WindowAppearance, state: &BrowserState) -> Theme {
+    let theme = Theme::for_appearance(appearance);
+    if state.settings.tabs_position != TabsPosition::Left {
+        return theme;
+    }
+    let frame = frame_colours(current_accent(state), theme.dark);
+    Theme {
+        bar: frame.card.into(),
+        rule: frame.hairline.into(),
+        ..theme
+    }
+}
+
 /// The hue, saturation and lightness (hue in degrees) of each accent's swatch, for the row of
 /// eight in the space cards. Light enough to stand out from a dark card and dark enough to stand
 /// out from a white one (3:1 against `PANEL` in both). Slate is the neutral look; the names are
@@ -238,6 +257,9 @@ pub fn accent_swatch(accent: u8) -> Hsla {
 pub struct Theme {
     pub dark: bool,
     pub chrome: Rgba,
+    /// The ground of a bar inside the page's card: the bookmarks bar, the notice and the pop-up
+    /// bar. The neutral chrome here; `card_theme` makes it the space's card in the Left window.
+    pub bar: Rgba,
     pub page: Rgba,
     pub rule: Rgba,
     pub ink: Rgba,
@@ -265,6 +287,7 @@ impl Theme {
         Theme {
             dark,
             chrome: CHROME.pick(dark),
+            bar: CHROME.pick(dark),
             page: PAGE.pick(dark),
             rule: RULE.pick(dark),
             ink: INK.pick(dark),
@@ -755,6 +778,43 @@ mod tests {
                 emblem_primitives::SpaceId::from_raw(current),
             ),
             ..BrowserState::default()
+        }
+    }
+
+    /// P6 integration seam 5 (review theme L2): what is drawn on the card in the Left window takes the
+    /// space's card as its ground and the space's hairline as its line, for every accent in both
+    /// appearances; the Top window has no card and keeps the neutral greys; with the flag off a
+    /// stored accent does not show (R6). The rest of the theme is untouched.
+    #[test]
+    fn what_is_drawn_on_the_card_takes_the_spaces_card_and_hairline() {
+        for dark in [false, true] {
+            let appearance = if dark {
+                WindowAppearance::Dark
+            } else {
+                WindowAppearance::Light
+            };
+            let neutral = Theme::new(dark);
+            for accent in 0..=7u8 {
+                let mut state = state_with(true, [accent, 0, 0], 1);
+                state.settings.tabs_position = emblem_blueprint::TabsPosition::Left;
+                let frame = frame_colours(accent, dark);
+                let theme = card_theme(appearance, &state);
+                let ctx = format!("accent {accent}, dark {dark}");
+                assert_eq!(theme.bar, Rgba::from(frame.card), "{ctx}");
+                assert_eq!(theme.rule, Rgba::from(frame.hairline), "{ctx}");
+                assert_eq!((theme.ink, theme.dark), (neutral.ink, dark), "{ctx}");
+                assert_eq!(theme.chrome, neutral.chrome, "{ctx}: the Top strip's grey");
+                // The Top window: no card, the neutral bar and line.
+                state.settings.tabs_position = emblem_blueprint::TabsPosition::Top;
+                assert_eq!(card_theme(appearance, &state), neutral, "top, {ctx}");
+                // The flag off: one implicit space, the neutral card.
+                let mut off = state_with(false, [accent, accent, accent], 1);
+                off.settings.tabs_position = emblem_blueprint::TabsPosition::Left;
+                let theme = card_theme(appearance, &off);
+                let plain = frame_colours(0, dark);
+                assert_eq!(theme.bar, Rgba::from(plain.card), "flag off, {ctx}");
+                assert_eq!(theme.rule, Rgba::from(plain.hairline), "flag off, {ctx}");
+            }
         }
     }
 

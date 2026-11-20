@@ -836,7 +836,6 @@ impl Render for SettingsPage {
             .id("settings-page")
             .size_full()
             .overflow_y_scroll()
-            .bg(theme.page)
             .flex()
             .flex_col()
             .items_center()

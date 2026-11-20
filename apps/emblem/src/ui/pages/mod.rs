@@ -110,7 +110,6 @@ impl RenderOnce for PageView {
             .items_center()
             .justify_center()
             .gap(px(8.))
-            .bg(theme.page)
             .child(
                 div()
                     .text_size(px(22.))

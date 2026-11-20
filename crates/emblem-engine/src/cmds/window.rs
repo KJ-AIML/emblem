@@ -95,8 +95,8 @@ pub(crate) struct SidebarWidthParams {
 /// `window.setSidebarWidth {width}`, UI only: the sidebar is `width` points wide from now on,
 /// kept within 180 to 420 (`clamp_sidebar_width`: a width outside is pulled to the nearest end, not
 /// refused), and saved (`SettingsChanged`). The window calls it once, when a drag of the sidebar's
-/// edge ends (or on a double-click, with the default, 208): the width while dragging is the window's own. A
-/// width that is already there writes nothing. Answers the width kept.
+/// edge ends (or on a double-click, with the default, 200): the width while dragging is the
+/// window's own. A width that is already there writes nothing. Answers the width kept.
 pub(crate) struct WindowSetSidebarWidth;
 
 impl Command for WindowSetSidebarWidth {

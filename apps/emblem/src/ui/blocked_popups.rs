@@ -111,7 +111,7 @@ pub fn bar(state: &BrowserState, theme: Theme, browser: &Entity<Browser>) -> Opt
         .gap(px(6.))
         .h(px(30.))
         .px(px(10.))
-        .bg(theme.chrome)
+        .bg(theme.bar)
         .border_b_1()
         .border_color(theme.rule)
         .text_size(px(12.))

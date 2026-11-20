@@ -22,7 +22,7 @@ use gpui::{
 use serde_json::{Value, json};
 
 use crate::app::{Browser, with_browser};
-use crate::ui::theme::Theme;
+use crate::ui::theme::{Theme, card_theme};
 
 /// A title longer than this is cut in the bar (the tree keeps it whole).
 pub const MAX_LABEL_CHARS: usize = 24;
@@ -265,13 +265,14 @@ impl BookmarksBar {
 
 impl Render for BookmarksBar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = Theme::for_appearance(window.appearance());
         let width: f32 = window.viewport_size().width.into();
-        let (plan, state_empty) = {
+        // On the card: the space's tint under the bar (`theme.bar`), not the neutral chrome.
+        let (plan, state_empty, theme) = {
             let state = self.browser.read(cx).state();
             (
                 plan(state, width),
                 state.bookmarks.children(BookmarkTree::BAR).is_empty(),
+                card_theme(window.appearance(), state),
             )
         };
         let Some(plan) = plan else {
@@ -284,7 +285,7 @@ impl Render for BookmarksBar {
             .gap(px(2.))
             .h(px(28.))
             .px(px(8.))
-            .bg(theme.chrome)
+            .bg(theme.bar)
             .border_b_1()
             .border_color(theme.rule);
         if state_empty {
@@ -336,7 +337,7 @@ impl Render for BookmarksBar {
                 .gap(px(2.))
                 .px(px(8.))
                 .py(px(3.))
-                .bg(theme.chrome)
+                .bg(theme.bar)
                 .border_b_1()
                 .border_color(theme.rule);
             if listed.is_empty() {

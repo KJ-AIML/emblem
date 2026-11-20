@@ -1,9 +1,9 @@
 //! The new-tab page: what a blank tab (a tab with no address) shows (P6 Task D).
 //!
 //! A blank tab is not an `emblem://` page: it is an ordinary tab that has no address yet. The page
-//! slot draws this page for it (`shows`: the tab has no address, is not `Life::Internal` and was not
-//! opened by a page: a pop-up that has no address yet, `window.open('')` filled by script, holds a
-//! live document of its own that the page must never cover), and places no web view for it
+//! slot draws this page for it (`shows`: the tab is blank, `Tab::is_blank`: no address and no web
+//! view, and was not opened by a page: a pop-up that has no address yet, `window.open('')` filled by
+//! script, holds a live document of its own that the page must never cover), and places no web view for it
 //! (`placed_surface`: the engine makes none for a blank tab until its first navigation, P6 F3, and
 //! this keeps one that exists from covering the page). The moment the tab has an address
 //! (`TabNavigated`) the page is gone and the slot places the view as for any tab.
@@ -56,7 +56,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use emblem_blueprint::{Settings, TabsPosition};
-use emblem_domain::{BrowserState, History, IconKey, Life, Strip, Tab};
+use emblem_domain::{BrowserState, History, IconKey, Strip, Tab};
 use emblem_primitives::{Millis, SiteUrl, SurfaceId, TabId};
 use emblem_sys_mac::trampoline;
 use gpui::{
@@ -85,19 +85,20 @@ pub const PLACEHOLDER: &str = "Search or enter an address";
 
 // ---- when the page is the tab's page ----------------------------------------------------------
 
-/// Does the page slot draw the new-tab page for `tab`? When the tab has no address, is not an
-/// internal page (an internal tab always has one; the check keeps a hand-written session that has
-/// not from being taken for a blank tab) and was not opened by a page. A sleeping blank tab has no
-/// address either.
+/// Does the page slot draw the new-tab page for `tab`? When the tab is blank: no address and no web
+/// view (`Tab::is_blank`: `Life::Record` with no address, which is what the engine makes of a new
+/// tab and keeps until its first navigation, P6 F3) and it was not opened by a page.
 ///
-/// The last condition is the pop-up's: `window.open('')` (or `about:blank`) opens a tab with no
-/// address (`popup::open_from` keeps `None` for `about:blank`) that adopts a live view already
-/// holding the document the page writes into it, and WebKit commits nothing for that initial empty
-/// document, so its address stays `None` for good. The new-tab page over it would hide the content
-/// (P6 review theme H1, layout L6). Such a tab always has `opener`; a tab the person or a script
-/// opened never does.
+/// An internal page has an address and a crashed or sleeping tab has a life of its own, so none of
+/// them is blank. The `opener` test is the pop-up's: `window.open('')` (or `about:blank`) opens a
+/// tab with no address (`popup::open_from` keeps `None` for `about:blank`) that adopts a live view
+/// already holding the document the page writes into it, and WebKit commits nothing for that
+/// initial empty document, so its address stays `None` for good. The new-tab page over it would
+/// hide the content (P6 review theme H1, layout L6). Its view makes it not blank already, and every
+/// pop-up has an `opener`, so a pop-up whose view is gone is still not the page: a tab the person
+/// or a script opened never has one.
 pub fn shows(tab: &Tab) -> bool {
-    tab.url.is_none() && tab.life != Life::Internal && tab.opener.is_none()
+    tab.is_blank() && tab.opener.is_none()
 }
 
 /// The surface the page slot places over the page area: the selected tab's, except for a tab that
@@ -1522,9 +1523,17 @@ mod tests {
         }
     }
 
+    /// The tab the engine makes for a new tab (P6 F3): no address, no view, `Life::Record`.
     fn blank(id: u64, private: bool) -> Tab {
         let mut t = Tab::new(TabId(id), Millis(0));
         t.private = private;
+        t
+    }
+
+    /// A tab showing a page: an address and a live view.
+    fn page(id: u64, address: &str) -> Tab {
+        let mut t = blank(id, false);
+        t.url = Some(url(address));
         t.life = Life::Active;
         t.surface = Some(SurfaceId(id));
         t
@@ -1610,34 +1619,88 @@ mod tests {
 
     // ---- when the page is the tab's page -------------------------------------------------
 
+    /// P6 integration seam 3: the page is for the blank tab: no address, no view
+    /// (`Tab::is_blank`, F3) and no opener (F1), and for nothing else, whatever the life, the
+    /// address or the opener. (Mutation: the old rule, "no address, not internal, no opener".)
     #[test]
-    fn the_page_is_for_a_tab_with_no_address_and_no_internal_page() {
-        let mut tab = blank(1, false);
-        assert!(shows(&tab));
-        // A sleeping blank tab has no address either.
-        tab.life = Life::Sleeping;
-        tab.surface = None;
-        assert!(shows(&tab));
-        tab.url = Some(url("https://a.example/"));
-        assert!(!shows(&tab));
-        // An internal page is drawn by the slot's other views, and has an address.
-        let mut page = blank(2, false);
-        page.life = Life::Internal;
-        page.url = Some(url("emblem://history"));
-        assert!(!shows(&page));
-        page.url = None;
-        assert!(!shows(&page), "an internal tab is never the new-tab page");
+    fn the_page_is_for_a_blank_tab_with_no_opener_and_for_nothing_else() {
+        let lives = [
+            Life::Record,
+            Life::Active,
+            Life::Background,
+            Life::Sleeping,
+            Life::Crashed {
+                auto_reloaded: false,
+            },
+            Life::Internal,
+        ];
+        for life in lives {
+            for address in [None, Some("https://a.example/"), Some("emblem://history")] {
+                for opener in [None, Some(TabId(9))] {
+                    let mut tab = blank(1, false);
+                    tab.life = life;
+                    tab.url = address.map(url);
+                    tab.opener = opener;
+                    let expected = life == Life::Record && address.is_none() && opener.is_none();
+                    assert_eq!(
+                        shows(&tab),
+                        expected,
+                        "{life:?} {address:?} opener {opener:?}"
+                    );
+                }
+            }
+        }
+        // The tab the engine makes of a new tab is the one.
+        assert!(shows(&blank(1, false)) && shows(&blank(1, true)));
+        // A tab with an address, an internal page and a tab with a view are not.
+        assert!(!shows(&page(2, "https://a.example/")));
+        let mut settings = blank(3, false);
+        settings.life = Life::Internal;
+        settings.url = Some(url("emblem://history"));
+        assert!(!shows(&settings));
+        settings.url = None;
+        assert!(
+            !shows(&settings),
+            "an internal tab is never the new-tab page"
+        );
+        // A tab that has a view and no address (nothing makes one: the pop-up is the nearest) is
+        // not blank: a view holds a document the page would hide.
+        let mut viewed = blank(4, false);
+        viewed.life = Life::Active;
+        viewed.surface = Some(SurfaceId(4));
+        assert!(!shows(&viewed));
+    }
+
+    /// The real engine's new tab (`tab.new`, no address) is a tab `shows` is true for, and its first
+    /// navigation ends it: the three places that decide "blank" (the engine, `Tab::is_blank`,
+    /// `shows`) agree.
+    #[test]
+    fn the_engines_new_tab_is_the_one_the_page_shows_for() {
+        // (An id the engine's own counter will not give.)
+        let mut engine = engine_with(vec![page(900, "https://a.example/")]);
+        for private in [false, true] {
+            run(&mut engine, ("tab.new", json!({"private": private})));
+            let strip = &engine.snapshot().strip;
+            let tab = strip.selected_tab().unwrap();
+            assert_eq!(tab.private, private);
+            assert!(tab.is_blank() && shows(tab), "private {private}: {tab:?}");
+            assert_eq!(tab.surface, None, "no view yet");
+            assert_eq!(placed_surface(strip), None);
+            assert!(selected_blank(strip).is_some());
+        }
     }
 
     /// P6 review theme H1 and layout L6: a pop-up that `window.open('')` opened, filled by script
     /// (`w.document.write(..)`), has no address (WebKit commits nothing for the initial empty
     /// document) and a live view that holds the document. The new-tab page must not be drawn over
     /// it, and its view must be the one the slot places. A tab the person opened has no opener and
-    /// is blank.
-    /// (Mutation: `&& tab.opener.is_none()` removed from `shows`.)
+    /// is blank. (Mutation: `&& tab.opener.is_none()` removed from `shows`: the second part, a
+    /// pop-up with no view, then reads as blank.)
     #[test]
     fn a_popup_with_no_address_and_a_live_view_is_not_covered_by_the_page() {
         let mut popup = blank(5, false);
+        popup.life = Life::Active;
+        popup.surface = Some(SurfaceId(5));
         popup.opener = Some(TabId(1));
         assert!(popup.url.is_none() && popup.surface.is_some());
         assert!(!shows(&popup), "the page would hide the script's document");
@@ -1649,8 +1712,19 @@ mod tests {
         };
         assert_eq!(placed_surface(&strip), Some(SurfaceId(5)));
         assert!(selected_blank(&strip).is_none());
-        // The same tab without an opener is a blank tab: the page.
-        let mut plain = strip.clone();
+        // Were its view gone (a restore: `Record`, no address), it still has its opener and is no
+        // blank tab of the person's.
+        let mut gone = strip.clone();
+        gone.tabs[1].life = Life::Record;
+        gone.tabs[1].surface = None;
+        assert!(
+            gone.tabs[1].is_blank(),
+            "the domain's rule alone says blank"
+        );
+        assert!(!shows(&gone.tabs[1]), "the opener keeps the page off it");
+        assert!(selected_blank(&gone).is_none());
+        // The same tab as the person's own (no opener, no view) is a blank tab: the page.
+        let mut plain = gone.clone();
         plain.tabs[1].opener = None;
         assert_eq!(placed_surface(&plain), None);
         assert!(selected_blank(&plain).is_some());
@@ -1679,11 +1753,10 @@ mod tests {
     #[test]
     fn the_slot_places_no_web_view_over_the_page() {
         let mut strip = Strip {
-            tabs: vec![blank(1, false), blank(2, false)],
+            tabs: vec![blank(1, false), page(2, "https://a.example/")],
             selected: Some(TabId(1)),
             ..Strip::default()
         };
-        strip.tabs[1].url = Some(url("https://a.example/"));
         // A blank tab's empty web view stays hidden: the page is drawn there.
         assert_eq!(placed_surface(&strip), None);
         strip.selected = Some(TabId(2));
