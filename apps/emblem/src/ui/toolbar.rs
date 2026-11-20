@@ -4,10 +4,11 @@
 //! under it (the accent while the selected page loads), and the page starts under the hairline.
 //!
 //! **The pure part** is `geometry` (where the buttons end, where the pill goes and how wide: the
-//! pill is centred and at most `PILL_MAX_W` wide, shrinks when the window narrows, moves right
-//! when centring would leave it too narrow, and hides under `PILL_MIN_W`; the buttons stay) and
-//! `button_states` (which buttons act and whether reload shows as stop). `toolbar` builds the
-//! element from them.
+//! pill is centred and at most `PILL_MAX_W` wide and shrinks as the window narrows; where centring
+//! would leave it under `PILL_MIN_W` it stays `PILL_MIN_W` wide, left-anchored next to the buttons
+//! (so its width never grows as the toolbar loses a point), and it hides when even that does not
+//! fit; the buttons stay) and `button_states` (which buttons act and whether reload shows as stop).
+//! `toolbar` builds the element from them.
 //!
 //! **What the toolbar does not know.** History depth: the engine does not keep whether a tab can
 //! go back or forward (WebKit's `canGoBack` is not reported), so a button is enabled where its
@@ -16,18 +17,20 @@
 //! reload shows as stop only where `STOP_COMMAND` names one. Both are in the devlog's Still open.
 //!
 //! The toolbar's empty parts move the window (`drag_area`), like the sidebar's top row; the
-//! lights' room (`Plan::toolbar_inset`) is one of them.
+//! lights' room (`Plan::toolbar_inset`) is one of them. A click on a button ends an edit of the
+//! pill, closes its suggestions and gives the keyboard back to the page (`tab_row::run`, the way a
+//! click on a tab row does), whatever the button does.
 
 use emblem_domain::{BrowserState, Tab};
-use gpui::{AnyElement, Entity, Hsla, MouseButton, Rgba, div, prelude::*, px};
+use gpui::{AnyElement, Entity, Hsla, MouseButton, Rgba, WeakEntity, div, prelude::*, px};
 use serde_json::json;
 
-use crate::app::{Browser, with_browser};
+use crate::app::Browser;
 use crate::ui::icons::{Icon, icon};
 use crate::ui::layout::TOOLBAR_H;
-use crate::ui::tab_row::{Look, tints};
+use crate::ui::tab_row::{Look, run, tints};
 use crate::ui::theme::{FrameColours, Theme};
-use crate::ui::window::drag_area;
+use crate::ui::window::{WindowView, drag_area};
 
 /// A button's hit square, in points.
 pub const BUTTON: f32 = 28.;
@@ -50,6 +53,12 @@ pub const PILL_MIN_W: f32 = 140.;
 /// The pill's height: the toolbar's content (without its hairline, 32 pt) less a margin of 3 pt.
 pub const PILL_H: f32 = 26.;
 
+/// The least width of a toolbar that shows its pill: the padding, the four buttons and their gaps,
+/// the gap before the pill, the pill at its least and the padding after it (the lights' room, where
+/// there is one, comes before all of it). The window's minimum size is held to this in `layout`.
+pub const TOOLBAR_MIN_W: f32 =
+    PAD_LEFT + BUTTONS * BUTTON + (BUTTONS - 1.) * BUTTON_GAP + PILL_GAP + PILL_MIN_W + PAD_RIGHT;
+
 /// The command a stop button runs, where the engine has one. It has none yet (the engine has no
 /// `tab.stop`: P6 is UI-only), so reload never shows as stop; set it to `Some("tab.stop")` when
 /// the command exists and the button swaps with the page's loading.
@@ -71,10 +80,12 @@ fn length(v: f32) -> f32 {
 
 /// The toolbar of `width` points, whose first `inset` points are left empty for the window's
 /// traffic lights (`Plan::toolbar_inset`). The pill is centred in the toolbar and as wide as
-/// `PILL_MAX_W` allows with `PILL_GAP` kept on both sides of it from the buttons; where centring
-/// would make it narrower than `PILL_MIN_W` it moves right, taking what is left of the toolbar up
-/// to the padding on the right (the pill shrinks first); under `PILL_MIN_W` even then it is
-/// hidden. Never negative, never NaN.
+/// `PILL_MAX_W` allows with `PILL_GAP` kept on both sides of it from the buttons. Where centring
+/// would make it narrower than `PILL_MIN_W` it stays `PILL_MIN_W` wide, left-anchored at the gap
+/// after the buttons (which is where the centred one is the moment it reaches that width, so
+/// nothing jumps: P6 review layout L1), and where even that does not fit before the padding on the
+/// right it is hidden. So its width never grows as the toolbar narrows, and the one jump is its
+/// going. Never negative, never NaN.
 pub fn geometry(width: f32, inset: f32) -> Geometry {
     let (width, inset) = (length(width), length(inset));
     let buttons_end = inset + PAD_LEFT + BUTTONS * BUTTON + (BUTTONS - 1.) * BUTTON_GAP;
@@ -86,10 +97,9 @@ pub fn geometry(width: f32, inset: f32) -> Geometry {
             pill: Some(((width - centred) / 2., centred)),
         };
     }
-    let squeezed = PILL_MAX_W.min(width - PAD_RIGHT - from_left);
     Geometry {
         buttons_end,
-        pill: (squeezed >= PILL_MIN_W).then_some((from_left, squeezed)),
+        pill: (width - PAD_RIGHT - from_left >= PILL_MIN_W).then_some((from_left, PILL_MIN_W)),
     }
 }
 
@@ -143,9 +153,11 @@ fn dimmed(ink: Rgba) -> Hsla {
 }
 
 /// One button: the icon, a wash under the pointer, and (when it acts) the command it runs. The
-/// click goes through `with_browser`, which catches a panic (R5).
+/// click goes through `tab_row::run`: the command under `with_browser` (which catches a panic, R5),
+/// then the window ends an edit of the pill, closes its suggestions and gives the page the keyboard
+/// (P6 review layout L2: GPUI never blurs the pill for a click on something that cannot take focus).
 fn button(
-    browser: &Entity<Browser>,
+    (browser, root): (&Entity<Browser>, &WeakEntity<WindowView>),
     id: &'static str,
     glyph: Icon,
     command: Option<&'static str>,
@@ -156,7 +168,7 @@ fn button(
     } else {
         dimmed(theme.ink_dim)
     };
-    let browser = browser.clone();
+    let (browser, root) = (browser.clone(), root.clone());
     div()
         .id(id)
         .flex()
@@ -167,28 +179,44 @@ fn button(
         .rounded(px(6.))
         .when_some(command, |d, command| {
             d.hover(|s| s.bg(tints(Look::Side, theme).hover))
-                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                    with_browser(&browser, cx, |b, cx| b.ui(command, json!({}), cx));
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    run(&browser, &root, command, json!({}), window, cx);
                 })
         })
         .child(icon(glyph, px(ICON_SIZE), colour))
         .into_any_element()
 }
 
+/// Where the toolbar is and what it may do: its `width`, the lights' room `inset`
+/// (`Plan::toolbar_inset`), and whether its empty parts move the window (`drags`: not in full
+/// screen).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Bar {
+    pub width: f32,
+    pub inset: f32,
+    pub drags: bool,
+}
+
 /// The toolbar element: `field` is the address pill's field box (the window's, with its
 /// suggestions canvas), placed at `geometry`'s pill; `None` where the pill is not shown (the new-tab
-/// page has a search box of its own). `inset` is the lights' room
-/// (`Plan::toolbar_inset`); `drags` says whether the toolbar's empty parts move the window (not in
-/// full screen). The hairline under it is the accent while the selected page loads.
+/// page has a search box of its own). `bar` says where it is (`Bar`). The hairline under it is the
+/// accent while the selected page loads. `root` is the window's view, which a click on a button
+/// reports to (`button`).
 pub fn toolbar(
     browser: &Entity<Browser>,
+    root: &WeakEntity<WindowView>,
     state: &BrowserState,
     theme: Theme,
     colours: &FrameColours,
-    (width, inset): (f32, f32),
-    drags: bool,
+    bar: Bar,
     field: Option<AnyElement>,
 ) -> AnyElement {
+    let Bar {
+        width,
+        inset,
+        drags,
+    } = bar;
+    let who = (browser, root);
     let tab = state.strip.selected_tab();
     let loading = tab.is_some_and(|t| t.loading);
     let states = button_states(tab, STOP_COMMAND.is_some());
@@ -205,27 +233,27 @@ pub fn toolbar(
     };
     let buttons = [
         button(
-            browser,
+            who,
             "toolbar-sidebar",
             Icon::Sidebar,
             Some("window.toggleSidebar"),
             theme,
         ),
         button(
-            browser,
+            who,
             "toolbar-back",
             Icon::Back,
             act(states.back, "tab.back"),
             theme,
         ),
         button(
-            browser,
+            who,
             "toolbar-forward",
             Icon::Forward,
             act(states.forward, "tab.forward"),
             theme,
         ),
-        button(browser, reload.0, reload.1, reload.2, theme),
+        button(who, reload.0, reload.1, reload.2, theme),
     ];
     let row = div()
         .id("toolbar")
@@ -277,6 +305,7 @@ pub fn toolbar(
 mod tests {
     use super::*;
     use emblem_domain::Life;
+    use emblem_engine::{Registry, cmds};
     use emblem_primitives::{Millis, SiteUrl, TabId};
 
     fn pill(width: f32, inset: f32) -> Option<(f32, f32)> {
@@ -304,22 +333,68 @@ mod tests {
         );
     }
 
-    /// Where centring would leave the pill under 140, it moves right and takes what is left; the
-    /// pill shrinks first and hides under 140.
+    /// Where centring would leave the pill under 140, it stays 140 wide next to the buttons (it does
+    /// not take what is left: that made it jump wider as the window narrowed, P6 review layout L1);
+    /// it hides under 140 of room.
     #[test]
-    fn the_pill_shrinks_then_hides_under_140() {
-        // Centring gives 320 - 266 = 54: too narrow. Pushed right: 320 - 8 - 133 = 179.
-        assert_eq!(pill(320., 0.), Some((133., 179.)));
-        // The edge of the squeezed pill: 133 + 140 + 8 = 281 holds exactly 140.
+    fn the_pill_stays_140_next_to_the_buttons_then_hides() {
+        // Centring gives 320 - 266 = 54: too narrow. Kept at the minimum, left-anchored at 133.
+        assert_eq!(pill(320., 0.), Some((133., 140.)));
+        // Where centring just reaches 140 it is the same pill (the continuity of the test below).
+        assert_eq!(pill(406., 0.), Some((133., 140.)));
+        assert_eq!(pill(407., 0.), Some((133., 141.)));
+        // The edge where the minimum still fits before the right padding: 133 + 140 + 8 = 281.
         assert_eq!(pill(281., 0.), Some((133., 140.)));
         assert_eq!(pill(280.9, 0.), None);
         // A window at its minimum with the sidebar folded: the card is 508 wide and the lights
-        // take 72: 205 on the left, so centring is out; the pill takes 508 - 8 - 205 = 295.
-        assert_eq!(pill(508., 72.), Some((205., 295.)));
+        // take 72: 205 on the left, so centring is out (98 wide); the pill is the 140 minimum.
+        assert_eq!(pill(508., 72.), Some((205., 140.)));
         // Narrower still: hidden, the buttons stay where they are.
         assert_eq!(pill(250., 0.), None);
         assert_eq!(pill(0., 0.), None);
         assert_eq!(geometry(250., 0.).buttons_end, 121.);
+    }
+
+    /// P6 review layout L1: as the toolbar narrows by a point, the pill never grows and never moves
+    /// by more than half a point, until it goes (the one jump is the pill vanishing under 140 of
+    /// room). The old squeezed branch took what was left (264 at 405, 140 at 406).
+    #[test]
+    fn the_pill_never_jumps_wider_as_the_toolbar_narrows() {
+        for inset in [0., 72., 78., 300.] {
+            let mut last: Option<(f32, f32)> = None;
+            let mut hid_at = None;
+            for step in 0..4_000_u16 {
+                let width = f32::from(step) * 0.5;
+                let now = pill(width, inset);
+                if let (Some((x0, w0)), Some((x1, w1))) = (last, now) {
+                    assert!(
+                        w1 + 1e-3 >= w0 && w1 - w0 <= 0.5 + 1e-3,
+                        "inset {inset}, width {width}: the pill went {w0} -> {w1}"
+                    );
+                    assert!(
+                        (x1 - x0).abs() <= 0.25 + 1e-3,
+                        "inset {inset}, width {width}: the pill moved {x0} -> {x1}"
+                    );
+                }
+                if last.is_none() && now.is_some() {
+                    hid_at = Some(width);
+                }
+                // Once it shows it shows at every wider width.
+                assert!(last.is_none() || now.is_some(), "inset {inset}, {width}");
+                last = now;
+            }
+            // It appears exactly where its minimum fits (the buttons, the gap, 140 and the padding).
+            let from_left = geometry(0., inset).buttons_end + PILL_GAP;
+            assert_eq!(hid_at, Some(from_left + PILL_MIN_W + PAD_RIGHT), "{inset}");
+        }
+    }
+
+    /// The least toolbar that shows a pill is the constant the window's minimum is held to.
+    #[test]
+    fn the_least_toolbar_that_has_a_pill_is_the_constant() {
+        assert_eq!(TOOLBAR_MIN_W, 281.);
+        assert!(pill(TOOLBAR_MIN_W, 0.).is_some());
+        assert!(pill(TOOLBAR_MIN_W - 0.5, 0.).is_none());
     }
 
     /// The least the pill is, wherever it shows, is 140 pt, and it never reaches the buttons or
@@ -409,18 +484,27 @@ mod tests {
         assert_eq!(STOP_COMMAND, None);
     }
 
-    /// The toolbar's clicks are forwarded through `with_browser` (which catches a panic) and the
-    /// commands are ones the registry has.
+    /// The toolbar's clicks go through `tab_row::run` (the command under `with_browser`, which
+    /// catches a panic, then the window ends an edit of the pill, closes its suggestions and gives
+    /// the page the keyboard: P6 review layout L2), and the commands are ones the registry has.
     #[test]
-    fn every_button_runs_a_command_the_engine_has_through_with_browser() {
+    fn every_button_runs_a_command_the_engine_has_and_tells_the_window() {
         let source = include_str!("toolbar.rs");
         let production = &source[..source.find("#[cfg(test)]").unwrap()];
         assert_eq!(production.matches("on_mouse_down(").count(), 1);
-        assert_eq!(production.matches("with_browser(").count(), 1);
+        assert_eq!(
+            production.matches("run(&browser, &root, command,").count(),
+            1
+        );
+        assert!(
+            !production.contains("with_browser("),
+            "a click that runs a command without telling the window leaves the pill editing"
+        );
         assert!(
             !production.contains("cx.listener("),
             "a listener not under `guarded`"
         );
+        let registry = Registry::build(cmds::all()).unwrap();
         for command in [
             "window.toggleSidebar",
             "tab.back",
@@ -428,6 +512,33 @@ mod tests {
             "tab.reload",
         ] {
             assert!(production.contains(command), "{command}");
+            assert!(
+                registry.get(command).is_some(),
+                "{command} is not a command"
+            );
         }
+    }
+
+    /// P6 review layout L2: `toolbar` is handed the window's view (the click reports to it), and
+    /// every one of the four buttons is made with it.
+    #[test]
+    fn the_toolbar_is_handed_the_window_so_a_click_can_end_an_edit() {
+        let source = include_str!("toolbar.rs");
+        let production = &source[..source.find("#[cfg(test)]").unwrap()];
+        assert!(production.contains("root: &WeakEntity<WindowView>,"));
+        assert_eq!(production.matches("            who,\n").count(), 3);
+        assert!(production.contains("button(who, reload.0, reload.1, reload.2, theme)"));
+        let window = include_str!("window.rs");
+        let window = &window[..window.find("#[cfg(test)]").unwrap()];
+        let call = &window[window.find("toolbar::toolbar(").unwrap()..];
+        let call: String = call
+            .chars()
+            .take(120)
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        assert!(
+            call.starts_with("toolbar::toolbar(&self.browser,&weak,"),
+            "{call}"
+        );
     }
 }

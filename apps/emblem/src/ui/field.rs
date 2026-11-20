@@ -558,9 +558,11 @@ fn pill_veils(theme: Theme) -> (Hsla, Hsla) {
     (ink.opacity(ground), ink.opacity(0.14))
 }
 
-/// The pill's height and corner radius, and its icons' size, in points.
+/// The pill's height and corner radius, and its icons' size, in points. The radius is the
+/// reference's, about 12 (it was 9): on a 26 point pill that is nearly a capsule. (The sidebar
+/// rows' pill, `tab_row::PILL_R`, is another and is not this file's.)
 const PILL_HEIGHT: f32 = crate::ui::toolbar::PILL_H;
-const PILL_RADIUS: f32 = 9.;
+const PILL_RADIUS: f32 = 12.;
 const PILL_ICON: f32 = 14.;
 
 /// The most characters of the host (or of an address that is not a web page's) the pill shows at
@@ -966,6 +968,18 @@ mod tests {
         let render = &render[..render.find("/// The pill's ground and its ring").unwrap()];
         assert!(render.contains("pill_veils(theme)"), "{render}");
         assert!(render.contains(".bg(ground)"), "{render}");
+    }
+
+    /// P6 tuning: the pill's corners are 12 points, as the reference's (about 12 where ours were
+    /// 9), and the pill is drawn with that constant; a radius over half its height would be a
+    /// different shape. (Mutation: `PILL_RADIUS` back to 9.)
+    #[test]
+    fn the_pill_has_the_references_12_point_corners() {
+        assert_eq!(PILL_RADIUS, 12.);
+        assert!(PILL_RADIUS * 2. <= PILL_HEIGHT, "more than a capsule");
+        let source = include_str!("field.rs");
+        let render = &source[source.find("impl Render for Field").unwrap()..];
+        assert!(render.contains("(PILL_HEIGHT, PILL_RADIUS)"), "{render}");
     }
 
     /// F-3: the field shows at most 2,048 characters of an address, whatever the tab is on, and

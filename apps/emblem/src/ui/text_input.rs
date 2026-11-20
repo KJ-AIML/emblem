@@ -4,6 +4,13 @@
 //!
 //! A `masked` input (a password) draws a dot per character, and cannot be copied or cut from. Its
 //! text never leaves it except through `text()`, which the banner reads once, to answer.
+//!
+//! The line shapes what it draws on every frame, so it never shapes a long text whole: an input that
+//! is not masked draws a window of at most `EDIT_WINDOW_CHARS` characters around the caret (the
+//! address field's rule, `field_text::window_around`), with "…" on a cut side, and places the caret,
+//! the selection and the mouse through the window's offset (`shown_line`). The text itself is never
+//! cut: editing, copy and `text()` use all of it. (A 2 MiB paste into the new-tab page's search
+//! box used to be shaped whole every frame: P6 review theme M3.)
 
 use std::ops::Range;
 
@@ -16,7 +23,7 @@ use gpui::{
 
 use crate::app::{EditCopy, EditCut, EditPaste, EditSelectAll};
 use crate::ui::field::{Backspace, Cancel, Delete, End, FocusPage, Home, Left, Right, Submit};
-use crate::ui::field_text::FieldText;
+use crate::ui::field_text::{EDIT_WINDOW_CHARS, FieldText, Windowed, window_around};
 use crate::ui::guarded;
 use crate::ui::theme::Theme;
 use crate::wiring::log;
@@ -49,10 +56,37 @@ pub struct TextInput {
     large: bool,
     layout: Option<ShapedLine>,
     bounds: Option<Bounds<Pixels>>,
+    /// The window of the text that `layout` was shaped from (`shown_line`): the offsets the platform
+    /// asks about are the text's, the line's are the window's.
+    windowed: Option<Windowed>,
 }
 
 /// The width of an input, unless `TextInput::width` says another.
 pub const DEFAULT_WIDTH: f32 = 200.;
+
+/// What the line shapes for `buf`: a dot per character when `masked`, else the text, or a window of
+/// at most `EDIT_WINDOW_CHARS` characters around the caret when it is longer (or from its start
+/// when all of it is selected), with "…" on a cut side. The window is `Some` for a text that is not
+/// masked, even when it is the whole text (then the offsets map to themselves). Costs the window,
+/// not the length of the text.
+pub(crate) fn shown_line(buf: &FieldText, masked: bool) -> (String, Option<Windowed>) {
+    if masked {
+        return (buf.text().chars().map(|_| DOT).collect(), None);
+    }
+    let window = window_around(buf.text(), buf.caret(), buf.selected(), EDIT_WINDOW_CHARS);
+    (window.shown(buf.text()), Some(window))
+}
+
+/// A byte offset `at` of the text of `buf` as an offset into what `shown_line` made of it, `cut`
+/// being the window it returned.
+fn shown_index_of(buf: &FieldText, masked: bool, cut: Option<&Windowed>, at: usize) -> usize {
+    if masked {
+        let chars = buf.text().get(..at).map_or(0, |s| s.chars().count());
+        chars * DOT.len_utf8()
+    } else {
+        cut.map_or(at, |w| w.to_shown(at))
+    }
+}
 
 impl EventEmitter<InputEvent> for TextInput {}
 
@@ -73,6 +107,7 @@ impl TextInput {
             large: false,
             layout: None,
             bounds: None,
+            windowed: None,
         }
     }
 
@@ -110,23 +145,10 @@ impl TextInput {
         cx.notify();
     }
 
-    /// What is drawn: the text, or a dot per character when masked.
-    fn shown(&self) -> String {
-        if self.masked {
-            self.buf.text().chars().map(|_| DOT).collect()
-        } else {
-            self.buf.text().to_owned()
-        }
-    }
-
-    /// A byte offset of the text as a byte offset of what is drawn.
+    /// A byte offset of the text as a byte offset of what is drawn (`shown_line`'s window, or the
+    /// dots).
     fn shown_index(&self, at: usize) -> usize {
-        if self.masked {
-            let chars = self.buf.text().get(..at).map_or(0, |s| s.chars().count());
-            chars * DOT.len_utf8()
-        } else {
-            at
-        }
+        shown_index_of(&self.buf, self.masked, self.windowed.as_ref(), at)
     }
 
     fn changed(&mut self, cx: &mut Context<TextInput>) {
@@ -314,7 +336,10 @@ impl EntityInputHandler for TextInput {
         }
         let local = self.bounds?.localize(&at)?;
         let layout = self.layout.as_ref()?;
-        Some(self.buf.utf16_at_bytes(layout.closest_index_for_x(local.x)))
+        // An index into the window that the line shows is an offset of the text.
+        let shown = layout.closest_index_for_x(local.x);
+        let bytes = self.windowed.as_ref().map_or(shown, |w| w.to_buffer(shown));
+        Some(self.buf.utf16_at_bytes(bytes))
     }
 }
 
@@ -380,6 +405,8 @@ struct Prepainted {
     line: Option<ShapedLine>,
     caret: Option<PaintQuad>,
     selection: Option<PaintQuad>,
+    /// The window of the text the line shows, for the input to keep (`TextInput::windowed`).
+    window: Option<Windowed>,
 }
 
 impl IntoElement for InputLine {
@@ -427,7 +454,7 @@ impl Element for InputLine {
         let input = self.input.read(cx);
         let focused = input.focus.is_focused(window);
         let style = window.text_style();
-        let shown = input.shown();
+        let (shown, cut) = shown_line(&input.buf, input.masked);
         let (text, color) = if shown.is_empty() {
             (input.placeholder.to_owned(), self.theme.ink_dim)
         } else {
@@ -448,7 +475,9 @@ impl Element for InputLine {
                 .shape_line(SharedString::from(text), font_size, &[run], None);
         let typed = !input.buf.text().is_empty();
         let selected = input.buf.selected();
-        let x_of = |at: usize| line.x_for_index(input.shown_index(at));
+        let x_of = |at: usize| {
+            line.x_for_index(shown_index_of(&input.buf, input.masked, cut.as_ref(), at))
+        };
         let (caret, selection) = if !focused {
             (None, None)
         } else if selected.is_empty() || !typed {
@@ -479,6 +508,7 @@ impl Element for InputLine {
             line: Some(line),
             caret,
             selection,
+            window: cut,
         }
     }
 
@@ -517,9 +547,11 @@ impl Element for InputLine {
         if let Some(caret) = prepainted.caret.take() {
             window.paint_quad(caret);
         }
+        let window = prepainted.window.take();
         self.input.update(cx, |input, _| {
             input.layout = Some(line);
             input.bounds = Some(bounds);
+            input.windowed = window;
         });
     }
 }
@@ -533,5 +565,50 @@ mod tests {
         assert_eq!(DOT.len_utf8(), 3);
         let shown: String = "pä55".chars().map(|_| DOT).collect();
         assert_eq!(shown.chars().count(), 4);
+        // The masked line is those dots, with no window, and the offsets are in dots.
+        let mut buf = FieldText::default();
+        buf.insert("pä55");
+        let (line, cut) = shown_line(&buf, true);
+        assert_eq!((line, cut.is_none()), (shown, true));
+        assert_eq!(shown_index_of(&buf, true, None, 3), 2 * DOT.len_utf8());
+    }
+
+    /// P6 review theme M3: the line of an input that is not masked is a window of at most
+    /// `EDIT_WINDOW_CHARS` characters, whatever the text: a 2 MiB paste into the new-tab page's
+    /// search box is not shaped whole on every frame. The text is not cut, the caret and the
+    /// selection are placed through the window, and a short text is shown whole.
+    /// (Mutation: `shown_line` returning the whole text: the line is 2 MiB.)
+    #[test]
+    fn a_two_mebibyte_paste_is_drawn_through_a_window_and_a_short_text_whole() {
+        let mut buf = FieldText::default();
+        buf.insert(&"x".repeat(2 << 20));
+        let (line, cut) = shown_line(&buf, false);
+        let cut = cut.expect("an input that is not masked has a window");
+        assert!(
+            line.chars().count() <= EDIT_WINDOW_CHARS + 1,
+            "{} characters shaped",
+            line.chars().count()
+        );
+        // The caret is at the end of the paste: the window is the end, cut on its start side.
+        assert!(cut.start_cut && !cut.end_cut);
+        assert!(line.starts_with('\u{2026}'));
+        let caret = shown_index_of(&buf, false, Some(&cut), buf.caret());
+        assert_eq!(caret, line.len(), "the caret is at the end of the line");
+        // A point in the line is a place in the text, near the end of it.
+        assert!(cut.to_buffer(caret) <= buf.text().len());
+        assert!(cut.to_buffer(caret) >= buf.text().len() - EDIT_WINDOW_CHARS);
+        // The text is whole: only the line is windowed.
+        assert_eq!(buf.text().len(), 2 << 20);
+        // Everything selected (⌘A): the window is the head, as the address field's is.
+        buf.select_all();
+        let (head, cut) = shown_line(&buf, false);
+        assert!(head.chars().count() <= EDIT_WINDOW_CHARS + 1);
+        assert!(cut.is_some_and(|c| !c.start_cut && c.end_cut));
+        // A short text is shown whole, with no ellipsis, and the offsets are the text's.
+        let mut short = FieldText::default();
+        short.insert("rust lifetimes");
+        let (line, cut) = shown_line(&short, false);
+        assert_eq!(line, "rust lifetimes");
+        assert_eq!(shown_index_of(&short, false, cut.as_ref(), 4), 4);
     }
 }

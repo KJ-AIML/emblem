@@ -27,9 +27,12 @@
 //! the tab has no surface, so the reconcile above hides every page view, and a web view that had
 //! the keyboard gives it to GPUI.
 //!
-//! **The new-tab page (P6).** A blank tab (no address) has an empty web view, which would cover the
-//! page: the reconcile places the surface `newtab::placed_surface` names (none for a blank tab, so
-//! its view stays hidden), and the slot's last child, `newtab::NewTabSlot`, draws the page for it.
+//! **The new-tab page (P6).** A blank tab (no address, not opened by a page) shows the new-tab page,
+//! and a web view of its own, if it has one, would cover it (the engine makes none until the tab's
+//! first navigation, P6 F3): the reconcile places the surface `newtab::placed_surface` names (none
+//! for a blank tab), and the slot's last child, `newtab::NewTabSlot`, draws the page for it. A
+//! pop-up with no address yet holds a live document of its own and is not a blank tab: its view is
+//! placed and the page is not drawn (`newtab::shows`).
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
