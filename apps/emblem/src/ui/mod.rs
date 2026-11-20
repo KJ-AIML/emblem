@@ -18,8 +18,10 @@
 //!   slot, the focus moves;
 //! - `tab_row`: the strip of tabs across the top (`settings.tabs_position`), and the tab itself,
 //!   which the sidebar draws too;
-//! - `sidebar`: the sidebar, which the tabs, the field and the navigation go in; its pure part says
-//!   which tabs are tiles and which rows;
+//! - `sidebar`: the sidebar, which the space name and the tabs go in; its pure part says which tabs
+//!   are tiles and which rows;
+//! - `toolbar`: the toolbar at the top of the page's card (P6): the sidebar toggle, back, forward,
+//!   reload and the address pill; its pure part places the pill and says which buttons act;
 //! - `foot`: the foot of the sidebar (P5), the space icons and the profile badge under "New tab",
 //!   behind the `spaces` flag; its model (`FootModel`) is pure;
 //! - `icons`: the fourteen embedded outline icons (P6) and the asset source that serves them;
@@ -92,6 +94,7 @@ pub mod suggestions;
 pub mod tab_row;
 pub mod text_input;
 pub mod theme;
+pub mod toolbar;
 pub mod window;
 
 #[cfg(test)]
