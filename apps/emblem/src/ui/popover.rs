@@ -438,6 +438,15 @@ pub fn scroll_index<A>(rows: &[Row<A>], row: usize, max_h: f32) -> Option<usize>
     (!(pin && this.pinned)).then(|| rows[..row].iter().filter(|r| !(pin && r.pinned)).count())
 }
 
+/// Where a menu opens scrolled to: the scroll area's index of the first checked row (the current
+/// space in the space menu, the current profile in the chip's menu), so that it is on screen however
+/// far down a long list it is (P6 review L2). `None` when no row is checked or it is a pinned row,
+/// which is always in view. The scroll area knows rows by `scroll_index`.
+pub fn opening_scroll<A>(rows: &[Row<A>], max_h: f32) -> Option<usize> {
+    let checked = rows.iter().position(|r| r.checked)?;
+    scroll_index(rows, checked, max_h)
+}
+
 /// How `rows` fit a panel at most `max_h` points tall (`max_height`): the panel's border and the
 /// padding around the rows come off, the pinned rows are kept (`pinning`), and what is left is the
 /// scrolling part's room (never less than one row, so a tiny window still shows something to
@@ -1084,5 +1093,35 @@ mod tests {
         assert_eq!(Row::item("x", 1).hint, None);
         // A lead or a hint does not make a status line choosable.
         assert!(!Row::<u8>::status("s").hint("h").selectable());
+    }
+
+    /// P6 review L2: a menu opens scrolled to its checked row (the current space), whatever its place
+    /// in a long list, in a tall window that pins the actions and in a short one that scrolls the
+    /// whole menu; with nothing checked, or the check on a pinned row, it opens at the top.
+    #[test]
+    fn a_menu_opens_scrolled_to_its_checked_row() {
+        let mut rows: Vec<Row<&'static str>> = (0..32)
+            .map(|n| Row::item(format!("Space {n}"), "enter").checked(n == 19))
+            .collect();
+        rows.push(Row::rule().pinned());
+        // Enough pinned actions that the smallest window cannot hold them and scrolls it all.
+        rows.extend((0..11).map(|n| Row::item(format!("Action {n}"), "act").pinned()));
+        assert!(pinning(&rows, max_height(1000., 42.)));
+        assert!(!pinning(&rows, max_height(360., 42.)));
+        for window_h in [1000., 360.] {
+            let max_h = max_height(window_h, 42.);
+            assert_eq!(opening_scroll(&rows, max_h), Some(19), "window {window_h}");
+        }
+        // The first row is the scroll area's first; no check at all: the top.
+        rows[19].checked = false;
+        assert_eq!(opening_scroll(&rows, max_height(1000., 42.)), None);
+        rows[0].checked = true;
+        assert_eq!(opening_scroll(&rows, max_height(1000., 42.)), Some(0));
+        // A check on a pinned row (a profile) is always in view: nothing to scroll to.
+        rows[0].checked = false;
+        rows[33].checked = true;
+        assert_eq!(opening_scroll(&rows, max_height(1000., 42.)), None);
+        // ...but where the pinned rows give way and everything scrolls, it is a row like the others.
+        assert_eq!(opening_scroll(&rows, max_height(360., 42.)), Some(33));
     }
 }
