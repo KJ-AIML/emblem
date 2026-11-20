@@ -98,9 +98,7 @@ pub fn rows(state: &BrowserState, about: SpaceId) -> Vec<Row<Pick>> {
     if at_space_cap(state) {
         rows.push(Row::status(format!("You have {SPACE_CAP} spaces.")).pinned());
     } else {
-        rows.push(
-            Row::item("New Space\u{2026}", Pick::Do(Action::Open(Card::NewSpace))).pinned(),
-        );
+        rows.push(Row::item("New Space\u{2026}", Pick::Do(Action::Open(Card::NewSpace))).pinned());
     }
     if let (Some(at), Some(this)) = (state.spaces.index_of(about), state.spaces.get(about)) {
         let last = state.spaces.list().len().saturating_sub(1);
@@ -111,13 +109,7 @@ pub fn rows(state: &BrowserState, about: SpaceId) -> Vec<Row<Pick>> {
             )
             .pinned(),
         );
-        rows.push(
-            Row::item(
-                "Icon\u{2026}",
-                Pick::Do(Action::Open(Card::Icons(about))),
-            )
-            .pinned(),
-        );
+        rows.push(Row::item("Icon\u{2026}", Pick::Do(Action::Open(Card::Icons(about)))).pinned());
         rows.push(Row::item("Colour\u{2026}", Pick::Colours(about)).pinned());
         if at > 0 {
             rows.push(
@@ -180,7 +172,9 @@ pub fn rows(state: &BrowserState, about: SpaceId) -> Vec<Row<Pick>> {
     rows.push(
         Row::item(
             "Rename Profile\u{2026}",
-            Pick::Do(Action::Open(Card::RenameProfile(profiles.current().clone()))),
+            Pick::Do(Action::Open(Card::RenameProfile(
+                profiles.current().clone(),
+            ))),
         )
         .pinned(),
     );
@@ -188,7 +182,9 @@ pub fn rows(state: &BrowserState, about: SpaceId) -> Vec<Row<Pick>> {
         rows.push(
             Row::item(
                 "Delete Profile\u{2026}",
-                Pick::Do(Action::Open(Card::DeleteProfile(profiles.current().clone()))),
+                Pick::Do(Action::Open(Card::DeleteProfile(
+                    profiles.current().clone(),
+                ))),
             )
             .pinned(),
         );
@@ -198,10 +194,7 @@ pub fn rows(state: &BrowserState, about: SpaceId) -> Vec<Row<Pick>> {
 
 /// The line that stands where "New Profile…" would be at the limit.
 fn profiles_full_line() -> String {
-    format!(
-        "You have {} profiles.",
-        crate::ui::space_forms::PROFILE_CAP
-    )
+    format!("You have {} profiles.", crate::ui::space_forms::PROFILE_CAP)
 }
 
 /// The colour list of `space`: the eight accents by name, each with its swatch, a check on the
@@ -543,7 +536,10 @@ mod tests {
         let small = max_height(360., 42.);
         assert!(!pinning(&rows, small));
         assert_eq!(fit(&rows, small).scrolling_rows, rows.len());
-        assert_eq!(scroll_index(&rows, rows.len() - 1, small), Some(rows.len() - 1));
+        assert_eq!(
+            scroll_index(&rows, rows.len() - 1, small),
+            Some(rows.len() - 1)
+        );
     }
 
     #[test]
@@ -555,7 +551,9 @@ mod tests {
         let rows = colour_rows(&st, sid(2));
         assert_eq!(
             labels(&rows),
-            ["Slate", "Maroon", "Orange", "Olive", "Green", "Teal", "Blue", "Violet"]
+            [
+                "Slate", "Maroon", "Orange", "Olive", "Green", "Teal", "Blue", "Violet"
+            ]
         );
         let checked: Vec<usize> = rows
             .iter()
@@ -606,16 +604,16 @@ mod tests {
     #[test]
     fn every_command_a_row_runs_is_registered_and_its_params_pass_its_schema() {
         let registry = emblem_engine::Registry::build(emblem_engine::cmds::all()).unwrap();
-        let st = state(
-            4,
-            2,
-            &[("personal", "Personal"), ("p2", "Work")],
-        );
+        let st = state(4, 2, &[("personal", "Personal"), ("p2", "Work")]);
         let mut picks: Vec<Pick> = Vec::new();
         for about in [sid(1), sid(2), sid(4)] {
             picks.extend(rows(&st, about).into_iter().filter_map(|r| r.action));
         }
-        picks.extend(colour_rows(&st, sid(2)).into_iter().filter_map(|r| r.action));
+        picks.extend(
+            colour_rows(&st, sid(2))
+                .into_iter()
+                .filter_map(|r| r.action),
+        );
         picks.extend(profile_rows(&st).into_iter().filter_map(|r| r.action));
         let mut ids = std::collections::BTreeSet::new();
         for pick in &picks {
@@ -624,7 +622,10 @@ mod tests {
             };
             ids.insert(command.id);
             let Some(spec) = registry.get(command.id) else {
-                assert_eq!(command.id, "space.setAccent", "{command:?} is not registered");
+                assert_eq!(
+                    command.id, "space.setAccent",
+                    "{command:?} is not registered"
+                );
                 continue;
             };
             assert!(

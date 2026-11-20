@@ -989,7 +989,13 @@ impl Foot {
     }
 
     /// A left press on the chevron or on a "…": the space menu about the current space.
-    fn pressed_menu(&mut self, anchor: Anchor, x: f32, window: &mut Window, cx: &mut Context<Foot>) {
+    fn pressed_menu(
+        &mut self,
+        anchor: Anchor,
+        x: f32,
+        window: &mut Window,
+        cx: &mut Context<Foot>,
+    ) {
         if self.closed_by_press == Some(anchor) {
             return;
         }
@@ -1176,7 +1182,13 @@ impl Foot {
         };
         let max_h = self.menu_max_h(window);
         let place = |width: f32| match chip {
-            None => popover::panel(left_for(anchor, width, sidebar), width, bottom, max_h, theme),
+            None => popover::panel(
+                left_for(anchor, width, sidebar),
+                width,
+                bottom,
+                max_h,
+                theme,
+            ),
             Some(_) => popover::surface(width, max_h, theme),
         };
         let frame = match self.pop.content()? {
@@ -1226,10 +1238,9 @@ impl Foot {
         let frame = frame
             .track_focus(&self.focus)
             .on_key_down(cx.listener(guarded(
-                |this: &mut Foot,
-                 e: &KeyDownEvent,
-                 window: &mut Window,
-                 cx: &mut Context<Foot>| this.key_down(e, window, cx),
+                |this: &mut Foot, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Foot>| {
+                    this.key_down(e, window, cx)
+                },
             )))
             .on_mouse_down_out(cx.listener(guarded(
                 |this: &mut Foot,
@@ -1351,7 +1362,6 @@ impl Render for Foot {
 /// The size of the downloads and chevron icons, in points.
 const ICON: f32 = 16.;
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1465,9 +1475,21 @@ mod tests {
         let rows = [
             case("tabs on top", top, (false, false, 0, (false, 0, false))),
             case("flag off", off, (true, false, 0, (true, 0, false))),
-            case("one space", state(1, 1, &[]), (true, true, 1, (true, 1, true))),
-            case("three spaces", state(3, 2, &[]), (true, true, 3, (true, 3, true))),
-            case("nine spaces", state(9, 1, &[]), (true, true, 9, (true, 9, true))),
+            case(
+                "one space",
+                state(1, 1, &[]),
+                (true, true, 1, (true, 1, true)),
+            ),
+            case(
+                "three spaces",
+                state(3, 2, &[]),
+                (true, true, 3, (true, 3, true)),
+            ),
+            case(
+                "nine spaces",
+                state(9, 1, &[]),
+                (true, true, 9, (true, 9, true)),
+            ),
             case(
                 "32 spaces",
                 state(32, 1, &[]),
@@ -1646,7 +1668,7 @@ mod tests {
 
     /// Whatever the width, the number of spaces and the current one: the current space is a dot (the
     /// only bright one), the first and last stay when anything is left out, the dots are in order,
-    /// a "…" stands exactly where spaces were left out (and nowhere else, once per gap), the row
+    /// a "…" stands exactly where two or more spaces were left out (once per gap), the row
     /// never holds more than the room, and never more than nine.
     #[test]
     fn the_current_space_is_always_a_dot_and_the_windows_are_sound_at_every_width() {
@@ -1689,9 +1711,11 @@ mod tests {
                         assert_eq!(indices, (0..usize_n).collect::<Vec<_>>(), "{ctx}");
                         assert!(!slots.contains(&Slot::More), "{ctx}");
                     } else {
-                        // Something was left out: the first and the last are there.
+                        // Something was left out: the first and the last are there, and the window
+                        // takes all the room there is (no slot is wasted).
                         assert_eq!(indices.first(), Some(&0), "{ctx}");
                         assert_eq!(indices.last(), Some(&(usize_n - 1)), "{ctx}");
+                        assert_eq!(slots.len(), cap, "room left unused: {ctx}");
                     }
                     // A "…" sits between two dots that are not neighbours, and two dots that are
                     // not neighbours have a "…" between them.
@@ -1715,7 +1739,8 @@ mod tests {
                             else {
                                 panic!("a … that is not between two dots: {ctx}");
                             };
-                            assert!(*b >= a + 2, "a … where nothing was left out: {ctx}");
+                            // At least two spaces behind it: for one, its dot takes the room the "…" would.
+                            assert!(*b >= a + 3, "a … for fewer than two spaces: {ctx}");
                         }
                     }
                 }
@@ -1732,7 +1757,10 @@ mod tests {
                 let slots = FootModel::of(&state(n, 1, &[])).layout(width).dots;
                 let left = dots_left(width, &slots) - (PAD_X + BTN);
                 let right = (width - PAD_X - BTN) - (dots_left(width, &slots) + dots_width(&slots));
-                assert!((left - right).abs() < 0.001, "{n} at {width}: {left} {right}");
+                assert!(
+                    (left - right).abs() < 0.001,
+                    "{n} at {width}: {left} {right}"
+                );
                 assert!(left >= 0., "{n} at {width}");
                 // The middles are in order and a slot apart.
                 let mut last = f32::MIN;
@@ -1760,7 +1788,10 @@ mod tests {
     fn the_current_dot_is_bright_the_others_dim_and_the_hovered_one_between() {
         for dark in [false, true] {
             let (bright, dim, hover) = dot_colours(Theme::new(dark));
-            assert!(bright.a > hover.a && hover.a > dim.a && dim.a > 0., "dark {dark}");
+            assert!(
+                bright.a > hover.a && hover.a > dim.a && dim.a > 0.,
+                "dark {dark}"
+            );
         }
     }
 
@@ -1800,7 +1831,13 @@ mod tests {
     fn the_source_has_the_dots_the_chevron_and_the_downloads_button_and_no_badge_or_emoji() {
         let source = include_str!("foot.rs");
         let production = &source[..source.find("#[cfg(test)]").unwrap()];
-        for gone in ["fn badge(", "foot-badge", "foot-plus", "foot-space", "BADGE_D"] {
+        for gone in [
+            "fn badge(",
+            "foot-badge",
+            "foot-plus",
+            "foot-space",
+            "BADGE_D",
+        ] {
             assert!(!production.contains(gone), "`{gone}` is still in the bar");
         }
         assert!(production.contains("Icon::Download"));
@@ -1824,7 +1861,10 @@ mod tests {
         // The chip's menu hangs from the chip and is drawn on top of everything.
         let popover = &production[production.find("    fn popover(&self").unwrap()..];
         assert!(popover.contains("deferred("), "{popover}");
-        assert!(popover.contains(".attach(at, Corner::BottomLeft)"), "{popover}");
+        assert!(
+            popover.contains(".attach(at, Corner::BottomLeft)"),
+            "{popover}"
+        );
         // The public entry for the new-tab page runs under the guard.
         let open = &production[production.find("pub fn open_profile_menu(").unwrap()..];
         let open = &open[..open.find("impl Foot {").unwrap()];
