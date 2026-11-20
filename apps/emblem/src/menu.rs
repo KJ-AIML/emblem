@@ -1609,6 +1609,10 @@ mod tests {
         ("space.delete", "the sidebar foot's right-click menu"),
         ("space.move", "dragging a space in the sidebar foot"),
         ("space.setIcon", "the sidebar foot's right-click menu"),
+        (
+            "space.setAccent",
+            "the space menu's Colour card, and the New Space and Rename cards (P6)",
+        ),
     ];
 
     #[test]

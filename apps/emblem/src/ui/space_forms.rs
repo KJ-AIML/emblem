@@ -3287,4 +3287,94 @@ mod tests {
         assert!(chose.contains("self.accent = "), "{chose}");
         assert!(!chose.contains("cx.emit(CardEvent::Run") && !chose.contains("Command::new"));
     }
+
+    /// Source level: the card's answer is built from the colour it opened on (`spec.accent`) and the
+    /// one chosen (`accent`) through `accent_asked`, so a rename that leaves the colour alone sends none.
+    #[test]
+    fn the_cards_verdict_asks_through_accent_asked_with_the_colour_it_opened_on() {
+        let production = include_str!("space_forms.rs");
+        let production = &production[..production.find("#[cfg(test)]").unwrap()];
+        let verdict = between(production, "fn verdict", "\n    }");
+        assert!(
+            verdict.contains("accent_asked(&self.spec.card, self.accent, self.spec.accent)"),
+            "{verdict}"
+        );
+    }
+
+    /// The commands the three cards send are what the real engine accepts, and they do what the row
+    /// showed: Create makes the space with the chosen colour (and with the next free one when it was
+    /// left on what it showed), Rename changes the name and the colour together, a Rename that left the
+    /// colour alone leaves it (even if a script changed it meanwhile), and the Colour card sets it.
+    #[test]
+    fn the_commands_of_the_cards_are_accepted_by_the_engine_and_set_the_colour() {
+        use emblem_engine::{Call, Engine, Registry, cmds};
+        use emblem_testkit::{FakeClock, FakeHost, FakeWeb};
+        use std::sync::Arc;
+
+        struct World {
+            engine: Engine,
+            web: FakeWeb,
+            host: FakeHost,
+        }
+        impl World {
+            fn run(&mut self, command: Command) {
+                self.engine
+                    .execute(
+                        command.id,
+                        command.params,
+                        Call::ui(),
+                        &mut self.web,
+                        &mut self.host,
+                    )
+                    .unwrap();
+            }
+            fn accents(&self) -> Vec<u8> {
+                self.engine.snapshot().spaces.list().iter().map(|s| s.accent).collect()
+            }
+            fn space(&self, id: u64) -> (String, u8) {
+                let spaces = &self.engine.snapshot().spaces;
+                let space = spaces.get(SpaceId::from_raw(id)).unwrap();
+                (space.name.clone(), space.accent)
+            }
+        }
+        let mut state = BrowserState::default();
+        state.settings.flags.spaces = true;
+        let mut w = World {
+            engine: Engine::new(
+                Registry::build(cmds::all()).unwrap(),
+                state,
+                Arc::new(FakeClock::new(0)),
+            ),
+            web: FakeWeb::new(),
+            host: FakeHost::new(),
+        };
+        // New Space: the row starts on the next free colour (Maroon, 1) and Create sends it.
+        let new = spec(&Card::NewSpace, w.engine.snapshot()).unwrap();
+        assert_eq!(new.accent, Some(1));
+        let asked = accent_asked(&Card::NewSpace, new.accent.unwrap(), new.accent);
+        w.run(super::command_for(&Card::NewSpace, "Work", "💼", true, asked).unwrap());
+        // A second one, on Blue (6) chosen in the row.
+        let asked = accent_asked(&Card::NewSpace, 6, Some(2));
+        w.run(super::command_for(&Card::NewSpace, "Play", "🎮", true, asked).unwrap());
+        assert_eq!(w.accents(), [0, 1, 6]);
+        // Rename Work (2) to Job on Violet (7): the card opened on 1.
+        let rename = Card::RenameSpace(SpaceId::from_raw(2));
+        let asked = accent_asked(&rename, 7, Some(1));
+        w.run(super::command_for(&rename, "Job", "", true, asked).unwrap());
+        assert_eq!(w.space(2), ("Job".to_owned(), 7));
+        // A script gave it Teal while the Rename card was open; the card left the colour alone, so the
+        // rename does not put the old one back.
+        w.run(Command {
+            id: "space.setAccent",
+            params: json!({ "space": 2, "accent": 5 }),
+        });
+        let asked = accent_asked(&rename, 7, Some(7));
+        w.run(super::command_for(&rename, "Work", "", true, asked).unwrap());
+        assert_eq!(w.space(2), ("Work".to_owned(), 5));
+        // The Colour card sets it.
+        let colour = Card::SpaceColour(SpaceId::from_raw(2));
+        let asked = accent_asked(&colour, 3, Some(5));
+        w.run(super::command_for(&colour, "", "", true, asked).unwrap());
+        assert_eq!(w.accents(), [0, 3, 6]);
+    }
 }
