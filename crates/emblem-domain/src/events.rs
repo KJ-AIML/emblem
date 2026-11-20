@@ -300,6 +300,12 @@ pub enum Event {
         space: SpaceId,
         icon: String,
     },
+    /// The space `space` has the accent colour `accent` now (`SPACE_ACCENT_NAMES`, 0 to 7; one above
+    /// 7 is applied as 7). Written with the whole list of spaces.
+    SpaceAccentSet {
+        space: SpaceId,
+        accent: u8,
+    },
     /// The space `space` moved to index `to` of the list. Written with the whole list of spaces.
     SpaceMoved {
         space: SpaceId,
@@ -350,7 +356,7 @@ impl Event {
     /// `TabMovedToSpace` too) takes the answer from that tab, wherever it is: in the current space's
     /// strip or in a parked one (`BrowserState::find_tab`); `SettingsChanged`, `ShieldPaused`,
     /// `PopupSiteAllowed`, `HistoryRemoved` and `HistoryCleared` are `Always` (the last two belong to
-    /// the person, not to a tab), and so are the ten other events of spaces and profiles (`Space*`,
+    /// the person, not to a tab), and so are the eleven other events of spaces and profiles (`Space*`,
     /// `Profile*`: they write the lists, which hold no tab; `SpaceEntered` and `SpaceRemoved` also
     /// leave the session, see `Persisted::companion`; a private tab is never moved, and what a space
     /// holds of one is in memory only); `PressureChanged`, `TabCrashReloaded`, `TabLoading`,
@@ -380,6 +386,7 @@ impl Event {
             | Event::SpaceAdded { .. }
             | Event::SpaceRenamed { .. }
             | Event::SpaceIconSet { .. }
+            | Event::SpaceAccentSet { .. }
             | Event::SpaceMoved { .. }
             | Event::SpaceRemoved { .. }
             | Event::SpaceEntered { .. }
@@ -863,7 +870,7 @@ mod tests {
         assert_eq!(closed_bench.persistence(&st), Persistence::Never);
     }
 
-    /// The eleven events of spaces and profiles, with values that mean something.
+    /// The twelve events of spaces and profiles, with values that mean something.
     fn space_and_profile_events() -> Vec<Event> {
         use crate::{Profile, Space};
         use emblem_primitives::{ProfileId, SpaceId};
@@ -886,6 +893,7 @@ mod tests {
                 space,
                 icon: "🚀".to_owned(),
             },
+            Event::SpaceAccentSet { space, accent: 3 },
             Event::SpaceMoved { space, to: 0 },
             Event::SpaceRemoved { space },
             Event::SpaceEntered { space },
@@ -924,7 +932,7 @@ mod tests {
                 assert_eq!(e.persistence(&st), Persistence::Always, "{e:?}");
             }
         }
-        assert_eq!(space_and_profile_events().len(), 11);
+        assert_eq!(space_and_profile_events().len(), 12);
     }
 
     #[test]

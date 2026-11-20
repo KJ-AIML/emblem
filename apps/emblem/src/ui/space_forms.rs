@@ -21,7 +21,7 @@
 use std::time::Instant;
 
 use emblem_domain::BrowserState;
-use emblem_domain::spaces::{MAX_NAME_CHARS, SPACE_ICONS, clean_name};
+use emblem_domain::spaces::{MAX_NAME_CHARS, SPACE_ACCENT_NAMES, SPACE_ICONS, clean_name};
 use emblem_primitives::{ProfileId, SpaceId};
 use emblem_sys_mac::trampoline;
 use gpui::{
@@ -35,7 +35,7 @@ use crate::ui::dialog_banner::click_counts;
 use crate::ui::guarded;
 use crate::ui::popover::Row;
 use crate::ui::text_input::{InputEvent, TextInput};
-use crate::ui::theme::Theme;
+use crate::ui::theme::{Theme, accent_swatch};
 
 // ---- the words ----------------------------------------------------------------------------------
 
@@ -122,6 +122,9 @@ pub enum Card {
     NewSpace,
     RenameSpace(SpaceId),
     Icons(SpaceId),
+    /// The colour of a space: the row of eight swatches (P6). Opened from a space's menu
+    /// (`Action::Open(Card::SpaceColour(space))`); its answer is `space.setAccent`.
+    SpaceColour(SpaceId),
     DeleteSpace(SpaceId),
     NewProfile,
     RenameProfile(ProfileId),
@@ -137,6 +140,7 @@ impl Card {
             Card::NewSpace
             | Card::RenameSpace(_)
             | Card::Icons(_)
+            | Card::SpaceColour(_)
             | Card::NewProfile
             | Card::RenameProfile(_) => false,
         }
@@ -161,6 +165,7 @@ pub const fn default_button(card: &Card) -> Button {
         Card::NewProfile => Button::Confirm,
         Card::RenameProfile(_) => Button::Confirm,
         Card::Icons(_) => Button::Cancel,
+        Card::SpaceColour(_) => Button::Confirm,
     }
 }
 
@@ -184,6 +189,9 @@ pub enum Control {
     Name,
     /// New Space's icon button: opens the grid.
     Icon,
+    /// The row of eight colour swatches (New Space, Rename, the Colour card): one stop, whatever the
+    /// number of swatches; Left and Right step along it, Space and Return go to the next.
+    Colour,
     /// New Space's Signed in / Signed out switch.
     Switch,
     Cancel,
@@ -191,14 +199,21 @@ pub enum Control {
     Confirm,
 }
 
-/// The controls of `card` in Tab order: the name field, the icon button, the sign-in switch,
-/// Cancel, and the confirm button (Create, Rename, Delete). A question (a delete) has the last two
+/// The controls of `card` in Tab order: the name field, the icon button, the colour row, the sign-in
+/// switch, Cancel, and the confirm button (Create, Rename, Delete, Set). A question (a delete) has the last two
 /// only; the icon grid has none (a click answers, Esc leaves). `confirm_enabled` is false while the
 /// name would be refused: a button that cannot be pressed is not stopped on.
 pub fn controls(card: &Card, confirm_enabled: bool) -> Vec<Control> {
     let mut order = match card {
-        Card::NewSpace => vec![Control::Name, Control::Icon, Control::Switch],
-        Card::RenameSpace(_) | Card::NewProfile | Card::RenameProfile(_) => vec![Control::Name],
+        Card::NewSpace => vec![
+            Control::Name,
+            Control::Icon,
+            Control::Colour,
+            Control::Switch,
+        ],
+        Card::RenameSpace(_) => vec![Control::Name, Control::Colour],
+        Card::NewProfile | Card::RenameProfile(_) => vec![Control::Name],
+        Card::SpaceColour(_) => vec![Control::Colour],
         Card::DeleteSpace(_) | Card::DeleteProfile(_) => Vec::new(),
         Card::Icons(_) => return Vec::new(),
     };
@@ -209,13 +224,14 @@ pub fn controls(card: &Card, confirm_enabled: bool) -> Vec<Control> {
     order
 }
 
-/// Where the keyboard is when the card opens: in the name field when it has one; on no control
-/// for a question, so that Return is the default button (Cancel for a delete) until a Tab moves it.
+/// Where the keyboard is when the card opens: in the name field when it has one, on the colour row
+/// for the Colour card; on no control for a question, so that Return is the default button (Cancel
+/// for a delete) until a Tab moves it.
 pub fn first_focus(card: &Card) -> Option<Control> {
     controls(card, true)
         .first()
         .copied()
-        .filter(|c| *c == Control::Name)
+        .filter(|c| matches!(c, Control::Name | Control::Colour))
 }
 
 /// The control after (or, `back`, before) `from` in `order`, wrapping round. With none focused,
@@ -252,10 +268,44 @@ pub enum Act {
     Toggle,
     /// The switch: this choice (Left is Signed in, Right is Signed out).
     Choose { shared: bool },
+    /// The colour row: move the choice along the swatches.
+    Colour(Step),
+}
+
+/// How a key moves the colour row's choice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    /// Left: the swatch before, and none past the first.
+    Back,
+    /// Right: the swatch after, and none past the last.
+    Forward,
+    /// Space or Return: the next swatch, and the first after the last.
+    Cycle,
+}
+
+/// The last accent index (`SPACE_ACCENT_NAMES` has eight).
+const LAST_ACCENT: u8 = 7;
+const _: () = assert!(SPACE_ACCENT_NAMES.len() == 8);
+
+/// The accent after `step` from `accent` (0 to 7; one above 7 is taken as 7).
+pub const fn stepped_accent(accent: u8, step: Step) -> u8 {
+    let accent = if accent > LAST_ACCENT {
+        LAST_ACCENT
+    } else {
+        accent
+    };
+    match step {
+        Step::Back => accent.saturating_sub(1),
+        Step::Forward if accent < LAST_ACCENT => accent.saturating_add(1),
+        Step::Forward => LAST_ACCENT,
+        Step::Cycle if accent < LAST_ACCENT => accent.saturating_add(1),
+        Step::Cycle => 0,
+    }
 }
 
 /// What `key` (GPUI's name for it, `shift` held) does on `card` when the keyboard is on `at`.
-/// Return and Space press the focused control; **Return with no control focused presses the
+/// Return and Space press the focused control (on the colour row they go to the next swatch, but
+/// Return on the Colour card's own row sets the colour); **Return with no control focused presses the
 /// card's default button, which is Cancel for a delete** (`return_answer`), and Space then does
 /// nothing. In the name field both are the field's own (Return submits, Space types), so the card
 /// never takes them there. A disabled Create is not pressed.
@@ -270,6 +320,7 @@ pub fn key_act(
         Control::Name => Act::Pass,
         Control::Icon => Act::OpenIcons,
         Control::Switch => Act::Toggle,
+        Control::Colour => Act::Colour(Step::Cycle),
         Control::Cancel => Act::Press(Button::Cancel),
         Control::Confirm if confirm_enabled => Act::Press(Button::Confirm),
         Control::Confirm => Act::Pass,
@@ -277,6 +328,11 @@ pub fn key_act(
     match key {
         "escape" => Act::Escape,
         "tab" => Act::Tab { back: shift },
+        // The Colour card is only its row and two buttons, and opens on the row: Return there sets the
+        // colour shown (Space goes to the next swatch).
+        "enter" if at == Some(Control::Colour) && matches!(card, Card::SpaceColour(_)) => {
+            Act::Press(Button::Confirm)
+        }
         "enter" => match at {
             Some(c) => press(c),
             None => match return_answer(card, has_field(card)) {
@@ -289,6 +345,8 @@ pub fn key_act(
         "left" | "right" if at == Some(Control::Switch) => Act::Choose {
             shared: key == "left",
         },
+        "left" if at == Some(Control::Colour) => Act::Colour(Step::Back),
+        "right" if at == Some(Control::Colour) => Act::Colour(Step::Forward),
         _ => Act::Pass,
     }
 }
@@ -408,23 +466,37 @@ pub fn hint(error: Option<FormError>, typed: bool, tried: bool) -> Option<&'stat
     }
 }
 
-/// The command a card runs for `name`, `icon` and `shared` (the field, the chosen icon and the
-/// signed-in switch; what a card does not have is ignored).
+/// The command a card runs for `name`, `icon`, `shared` and `accent` (the field, the chosen icon, the
+/// signed-in switch and the chosen colour; what a card does not have is ignored). `accent` is what
+/// the colour row asks for (`accent_asked`): New Space always sends it (`space.new` would otherwise
+/// pick the next free colour, which is what the row shows to begin with), Rename only when the person
+/// changed it, and the Colour card is nothing else. `None` leaves it out.
 pub fn command_for(
     card: &Card,
     name: &str,
     icon: &str,
     shared: bool,
+    accent: Option<u8>,
 ) -> Result<Command, FormError> {
     let named = || clean_name(name).ok_or_else(|| FormError::why(name));
+    let with_accent = |mut params: Value| {
+        if let (Some(accent), Some(map)) = (accent, params.as_object_mut()) {
+            map.insert("accent".to_owned(), json!(accent));
+        }
+        params
+    };
     Ok(match card {
         Card::NewSpace => Command::new(
             "space.new",
-            json!({ "name": named()?, "icon": icon, "sharesSignIns": shared }),
+            with_accent(json!({ "name": named()?, "icon": icon, "sharesSignIns": shared })),
         ),
         Card::RenameSpace(space) => Command::new(
             "space.rename",
-            json!({ "space": space.get(), "name": named()? }),
+            with_accent(json!({ "space": space.get(), "name": named()? })),
+        ),
+        Card::SpaceColour(space) => Command::new(
+            "space.setAccent",
+            json!({ "space": space.get(), "accent": accent.unwrap_or(0) }),
         ),
         Card::Icons(space) => Command::new(
             "space.setIcon",
@@ -442,9 +514,25 @@ pub fn command_for(
     })
 }
 
+/// The colour a card asks for with its answer, when it asks: `now` is the swatch chosen, `opened` the
+/// colour the card started on (`CardSpec::accent`). New Space and the Colour card ask for what is
+/// chosen; Rename only when it is not what the space had (a rename that leaves the colour alone must
+/// not overwrite a colour a script gave the space meanwhile); the other cards have no colour.
+pub fn accent_asked(card: &Card, now: u8, opened: Option<u8>) -> Option<u8> {
+    match card {
+        Card::NewSpace | Card::SpaceColour(_) => Some(now),
+        Card::RenameSpace(_) => (opened != Some(now)).then_some(now),
+        Card::Icons(_)
+        | Card::DeleteSpace(_)
+        | Card::NewProfile
+        | Card::RenameProfile(_)
+        | Card::DeleteProfile(_) => None,
+    }
+}
+
 // ---- the menus ---------------------------------------------------------------------------------------
 
-/// The right-click menu of `space`: how it signs in (a status line), Rename, Icon, Move Left and
+/// The right-click menu of `space`: how it signs in (a status line), Rename, Icon, Colour, Move Left and
 /// Move Right where there is room, `New Profile…` while there is one profile (the badge that
 /// would offer it is hidden), and Delete (never on the first space). Empty when the space is gone.
 pub fn space_menu(state: &BrowserState, space: SpaceId) -> Vec<Row<Action>> {
@@ -467,6 +555,7 @@ pub fn space_menu(state: &BrowserState, space: SpaceId) -> Vec<Row<Action>> {
             Action::Open(Card::RenameSpace(space)),
         ),
         Row::item("Icon", Action::Open(Card::Icons(space))).more(),
+        Row::item("Colour", Action::Open(Card::SpaceColour(space))).more(),
     ];
     if at > 0 {
         rows.push(Row::item(
@@ -576,6 +665,9 @@ pub struct CardSpec {
     pub icon: Option<String>,
     /// The sign-in switch, and where it starts (New Space only).
     pub shared: Option<bool>,
+    /// The colour the card starts on, when it has the row of swatches (New Space, Rename, Colour): the
+    /// next free colour for a new space, the space's own otherwise.
+    pub accent: Option<u8>,
     /// The confirm button's label (the icon grid has none: picking an icon is the answer).
     pub confirm: Option<&'static str>,
     /// A link under the buttons that opens another card.
@@ -594,6 +686,7 @@ pub fn spec(card: &Card, state: &BrowserState) -> Option<CardSpec> {
         field: None,
         icon: None,
         shared: None,
+        accent: None,
         confirm: None,
         link: None,
     };
@@ -607,6 +700,7 @@ pub fn spec(card: &Card, state: &BrowserState) -> Option<CardSpec> {
             }),
             icon: Some(state.spaces.next_icon().to_owned()),
             shared: Some(true),
+            accent: Some(state.spaces.next_accent()),
             confirm: Some("Create"),
             link: (!state.profiles.several()).then_some((NEW_PROFILE_LINK, Card::NewProfile)),
             ..base("New space".to_owned())
@@ -618,8 +712,17 @@ pub fn spec(card: &Card, state: &BrowserState) -> Option<CardSpec> {
                     placeholder: "Name",
                     initial: space.name.clone(),
                 }),
+                accent: Some(space.accent),
                 confirm: Some("Rename"),
                 ..base("Rename Space".to_owned())
+            }
+        }
+        Card::SpaceColour(id) => {
+            let space = state.spaces.get(*id)?;
+            CardSpec {
+                accent: Some(space.accent),
+                confirm: Some("Set"),
+                ..base("Colour".to_owned())
             }
         }
         Card::Icons(id) => {
@@ -703,10 +806,12 @@ pub enum Subject {
 pub fn subject(card: &Card, state: &BrowserState) -> Option<Subject> {
     match card {
         Card::NewSpace | Card::NewProfile => None,
-        Card::RenameSpace(id) | Card::Icons(id) | Card::DeleteSpace(id) => state
-            .spaces
-            .get(*id)
-            .map(|s| Subject::Space(s.id, s.name.clone())),
+        Card::RenameSpace(id) | Card::Icons(id) | Card::SpaceColour(id) | Card::DeleteSpace(id) => {
+            state
+                .spaces
+                .get(*id)
+                .map(|s| Subject::Space(s.id, s.name.clone()))
+        }
         Card::RenameProfile(id) | Card::DeleteProfile(id) => state
             .profiles
             .get(id)
@@ -803,6 +908,27 @@ fn grid_w(columns: usize) -> f32 {
     f(columns) * CELL + f(columns.saturating_sub(1)) * CELL_GAP
 }
 
+/// The swatches of the colour row (P6): 22 points across, 3 between them, so that eight make one row
+/// of 197 points in a full card (198 inside its padding). A narrower card (a narrow sidebar) takes
+/// two rows of four.
+const SWATCH: f32 = 22.;
+const SWATCH_GAP: f32 = 3.;
+
+/// The width of `columns` swatches side by side.
+fn swatch_row_w(columns: usize) -> f32 {
+    f(columns) * SWATCH + f(columns.saturating_sub(1)) * SWATCH_GAP
+}
+
+/// How many swatches go in one row of a card `card_w` points wide: all eight where they fit, else
+/// four (two rows), else two.
+pub fn swatch_columns(card_w: f32) -> usize {
+    let room = card_w - 2. * pad_for(card_w) - 2.;
+    [8, 4, 2]
+        .into_iter()
+        .find(|columns| swatch_row_w(*columns) <= room)
+        .unwrap_or(2)
+}
+
 const _: () = assert!(SPACE_ICONS.len() == GRID_COLUMNS * 4);
 const _: () = assert!(6. * CELL + 5. * CELL_GAP + 2. * GRID_PAD <= CARD_W);
 
@@ -813,6 +939,9 @@ pub struct CardView {
     input: Option<Entity<TextInput>>,
     icon: String,
     shared: bool,
+    /// The swatch chosen in the colour row (0 to 7). It is the card's own until the answer: nothing
+    /// is tinted by a swatch that is only chosen, and Cancel leaves the space as it was.
+    accent: u8,
     /// The icon grid is showing in place of the form (New Space's icon button).
     choosing: bool,
     /// Create was pressed on a name it would not take (an empty field says "Give it a name." only
@@ -861,6 +990,7 @@ impl CardView {
         let mut card = CardView {
             icon: spec.icon.clone().unwrap_or_default(),
             shared: spec.shared.unwrap_or(true),
+            accent: spec.accent.unwrap_or(0).min(LAST_ACCENT),
             choosing: matches!(spec.card, Card::Icons(_)),
             at: first_focus(&spec.card),
             spec,
@@ -917,7 +1047,13 @@ impl CardView {
 
     /// What the card would run now, or why it would not.
     fn verdict(&self, cx: &gpui::App) -> Result<Command, FormError> {
-        command_for(&self.spec.card, &self.typed(cx), &self.icon, self.shared)
+        command_for(
+            &self.spec.card,
+            &self.typed(cx),
+            &self.icon,
+            self.shared,
+            accent_asked(&self.spec.card, self.accent, self.spec.accent),
+        )
     }
 
     /// Can the confirm button be pressed? Not while the name would be refused.
@@ -993,6 +1129,18 @@ impl CardView {
         }
     }
 
+    /// A swatch was chosen: the colour row takes it (nothing outside the card changes). The Colour card
+    /// is answered by a click on one, as the Icon card is; on a form it only chooses.
+    fn chose_colour(&mut self, accent: u8, window: &mut Window, cx: &mut Context<CardView>) {
+        self.accent = accent.min(LAST_ACCENT);
+        self.at = Some(Control::Colour);
+        if matches!(self.spec.card, Card::SpaceColour(_)) {
+            self.confirm(window, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
     /// Esc closes the card, except from the grid of a form, which goes back to the form.
     fn escape(&mut self, window: &mut Window, cx: &mut Context<CardView>) {
         if self.choosing && !matches!(self.spec.card, Card::Icons(_)) {
@@ -1045,6 +1193,10 @@ impl CardView {
             }
             Act::Choose { shared } => {
                 self.shared = shared;
+                cx.notify();
+            }
+            Act::Colour(step) => {
+                self.accent = stepped_accent(self.accent, step);
                 cx.notify();
             }
         }
@@ -1232,6 +1384,66 @@ impl CardView {
     }
 }
 
+impl CardView {
+    /// The row of eight swatches and the name of the chosen colour under it. The chosen swatch has the
+    /// keyboard's ring (the accent, two points); the row has one of its own while the keyboard is on
+    /// it. A click chooses (`chose_colour`); the second press of a double click does not, as on the
+    /// icon grid.
+    fn colour_row(&self, theme: Theme, cx: &mut Context<CardView>) -> gpui::AnyElement {
+        let cells = (0..=LAST_ACCENT).map(|n| {
+            let dot = div()
+                .id(("swatch", usize::from(n)))
+                .size(px(SWATCH))
+                .flex_none()
+                .rounded_full()
+                .bg(accent_swatch(n))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(guarded(
+                        move |this: &mut CardView,
+                              e: &MouseDownEvent,
+                              window: &mut Window,
+                              cx: &mut Context<CardView>| {
+                            if cell_press_counts(e.click_count) {
+                                this.chose_colour(n, window, cx);
+                            }
+                        },
+                    )),
+                )
+                .into_any_element();
+            CardView::ringed(n == self.accent, theme, SWATCH / 2., dot)
+        });
+        let columns = swatch_columns(self.width);
+        let row = div()
+            .flex()
+            .flex_wrap()
+            .w(px(swatch_row_w(columns)))
+            .gap_x(px(SWATCH_GAP))
+            .gap_y(px(SWATCH_GAP + RING_W * 2.))
+            .children(cells.collect::<Vec<_>>())
+            .into_any_element();
+        let row = CardView::ringed(self.at == Some(Control::Colour), theme, 14., row);
+        let name = SPACE_ACCENT_NAMES
+            .get(usize::from(self.accent))
+            .copied()
+            .unwrap_or_default();
+        div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(6.))
+            .w_full()
+            .child(row)
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(theme.ink_dim)
+                    .child(name),
+            )
+            .into_any_element()
+    }
+}
+
 /// One button of the card: its element id, its words, what it is, how it looks, and whether it can
 /// be pressed.
 #[derive(Clone, Copy)]
@@ -1414,6 +1626,9 @@ impl Render for CardView {
                 body = body.child(div().text_size(px(11.)).text_color(theme.warn).child(note));
             }
         }
+        if self.spec.accent.is_some() {
+            body = body.child(self.colour_row(theme, cx));
+        }
         if self.spec.shared.is_some() {
             body = body.child(
                 div()
@@ -1509,6 +1724,17 @@ impl Render for CardView {
 mod tests {
     use super::*;
     use emblem_domain::{Profile, Profiles, Space, Spaces};
+
+    /// `command_for` with no colour asked: what the tests of P5 mean (the colour row has tests of its
+    /// own, which call `super::command_for` with one).
+    fn command_for(
+        card: &Card,
+        name: &str,
+        icon: &str,
+        shared: bool,
+    ) -> Result<Command, FormError> {
+        super::command_for(card, name, icon, shared, None)
+    }
 
     fn space(id: u64, name: &str, icon: &str, shares: bool) -> Space {
         Space {
@@ -1989,6 +2215,7 @@ mod tests {
             Card::NewSpace,
             Card::RenameSpace(SpaceId::from_raw(2)),
             Card::Icons(SpaceId::from_raw(2)),
+            Card::SpaceColour(SpaceId::from_raw(2)),
             Card::DeleteSpace(SpaceId::from_raw(2)),
             Card::NewProfile,
             Card::RenameProfile(p2.clone()),
@@ -2043,7 +2270,7 @@ mod tests {
             );
         }
         // And no other card is called destructive.
-        assert_eq!(destructive.matches("Card::").count(), 7, "{destructive}");
+        assert_eq!(destructive.matches("Card::").count(), 8, "{destructive}");
     }
 
     /// The text of `source` from the first `start` to the next `end` after it.
@@ -2113,6 +2340,11 @@ mod tests {
                 Card::RenameSpace(_) | Card::RenameProfile(_) => assert_eq!(answer, None),
                 // The grid answers by a click, never by Return.
                 Card::Icons(_) => assert_eq!(answer, None),
+                // The colour card has no field and is no question: Return sets the colour it shows.
+                Card::SpaceColour(_) => {
+                    assert!(!has_field);
+                    assert_eq!(answer, Some(Button::Confirm), "{card:?}");
+                }
             }
         }
         // Whatever a card has, Return never confirms a delete.
@@ -2594,20 +2826,25 @@ mod tests {
 
     // ---- P5 review M3: the keyboard on a card -------------------------------------------------
 
-    /// The Tab order is the one the review asked for, per card: name field, icon button, sign-in
-    /// switch, Cancel, confirm. A card has a name field exactly when `spec` gives it one.
+    /// The Tab order is the one the review asked for, per card: name field, icon button, colour row
+    /// (P6), sign-in switch, Cancel, confirm. A card has a name field exactly when `spec` gives it
+    /// one, and a colour row exactly when `spec` gives it a colour.
     #[test]
     fn the_tab_order_of_each_card() {
         use Control::*;
         let st = state(1, &[("personal", "Personal"), ("p2", "Work")]);
         assert_eq!(
             controls(&Card::NewSpace, true),
-            [Name, Icon, Switch, Cancel, Confirm]
+            [Name, Icon, Colour, Switch, Cancel, Confirm]
         );
         assert_eq!(controls(&Card::NewProfile, true), [Name, Cancel, Confirm]);
         assert_eq!(
             controls(&Card::RenameSpace(SpaceId::FIRST), true),
-            [Name, Cancel, Confirm]
+            [Name, Colour, Cancel, Confirm]
+        );
+        assert_eq!(
+            controls(&Card::SpaceColour(SpaceId::FIRST), true),
+            [Colour, Cancel, Confirm]
         );
         assert_eq!(
             controls(&Card::RenameProfile(ProfileId::parse("p2").unwrap()), true),
@@ -2625,7 +2862,7 @@ mod tests {
         // A Create that cannot be pressed is not stopped on.
         assert_eq!(
             controls(&Card::NewSpace, false),
-            [Name, Icon, Switch, Cancel]
+            [Name, Icon, Colour, Switch, Cancel]
         );
         // `has_field` is the spec's field, for every card.
         for card in every_card() {
@@ -2639,6 +2876,11 @@ mod tests {
                 has_field(&card),
                 "{card:?}"
             );
+            assert_eq!(
+                controls(&card, true).contains(&Colour),
+                spec(&card, &st).unwrap().accent.is_some(),
+                "{card:?}: the colour row is there exactly when the spec has a colour"
+            );
         }
     }
 
@@ -2648,23 +2890,23 @@ mod tests {
         let order = controls(&Card::NewSpace, true);
         let mut at = Some(Name);
         let mut seen = Vec::new();
-        for _ in 0..5 {
+        for _ in 0..6 {
             at = tab_to(&order, at, false);
             seen.push(at.unwrap());
         }
         assert_eq!(
             seen,
-            [Icon, Switch, Cancel, Confirm, Name],
+            [Icon, Colour, Switch, Cancel, Confirm, Name],
             "forwards, wrapping"
         );
         let mut back = Vec::new();
-        for _ in 0..5 {
+        for _ in 0..6 {
             at = tab_to(&order, at, true);
             back.push(at.unwrap());
         }
         assert_eq!(
             back,
-            [Confirm, Cancel, Switch, Icon, Name],
+            [Confirm, Cancel, Switch, Colour, Icon, Name],
             "backwards, wrapping"
         );
         // With nothing focused (a question just opened): forwards is the first, backwards the last.
@@ -2679,11 +2921,17 @@ mod tests {
     }
 
     /// A delete card opens with no control focused, so Return is its default, Cancel; a name card
-    /// opens with the keyboard in the name.
+    /// opens with the keyboard in the name, and the Colour card on its row of swatches.
     #[test]
     fn a_delete_card_opens_on_no_control_and_a_name_card_on_the_name() {
         for card in every_card() {
-            let want = has_field(&card).then_some(Control::Name);
+            let want = if has_field(&card) {
+                Some(Control::Name)
+            } else if matches!(card, Card::SpaceColour(_)) {
+                Some(Control::Colour)
+            } else {
+                None
+            };
             assert_eq!(first_focus(&card), want, "{card:?}");
         }
     }
@@ -2763,6 +3011,7 @@ mod tests {
                 None,
                 Some(Name),
                 Some(Icon),
+                Some(Colour),
                 Some(Switch),
                 Some(Cancel),
                 Some(Confirm),
@@ -2776,5 +3025,398 @@ mod tests {
                 }
             }
         }
+    }
+
+    // ---- P6 C: the colour row (swatches) --------------------------------------------------------
+
+    fn tinted_state() -> BrowserState {
+        let mut st = state(1, &[]);
+        // Personal 0, Work 3 (Olive), Banking 1 (Maroon): the next free colour is 2.
+        let space = |id: u64, name: &str, accent: u8| Space {
+            accent,
+            ..space(id, name, "💼", true)
+        };
+        st.spaces = Spaces::from_parts(
+            vec![
+                space(1, "Personal", 0),
+                space(2, "Work", 3),
+                space(3, "Banking", 1),
+            ],
+            SpaceId::FIRST,
+        );
+        st
+    }
+
+    /// The three cards with the row start on a colour: New Space on the next free one, Rename and the
+    /// Colour card on the space's own; no other card has a colour, and a space that is gone has no card.
+    #[test]
+    fn the_cards_with_the_colour_row_start_on_the_right_colour() {
+        let st = tinted_state();
+        let accent = |card: &Card| spec(card, &st).and_then(|s| s.accent);
+        assert_eq!(accent(&Card::NewSpace), Some(2), "the next free colour");
+        assert_eq!(accent(&Card::RenameSpace(SpaceId::from_raw(2))), Some(3));
+        assert_eq!(accent(&Card::SpaceColour(SpaceId::from_raw(3))), Some(1));
+        for card in every_card() {
+            let has = matches!(
+                card,
+                Card::NewSpace | Card::RenameSpace(_) | Card::SpaceColour(_)
+            );
+            assert_eq!(accent(&card).is_some(), has, "{card:?}");
+        }
+        assert_eq!(spec(&Card::SpaceColour(SpaceId::from_raw(9)), &st), None);
+        let colour = spec(&Card::SpaceColour(SpaceId::from_raw(2)), &st).unwrap();
+        assert_eq!(
+            (
+                colour.title.as_str(),
+                colour.confirm,
+                colour.field.is_none()
+            ),
+            ("Colour", Some("Set"), true)
+        );
+        assert_eq!(colour.link, None);
+    }
+
+    /// The Colour card is about a space by id and name, like Rename and Icon: a stale one asks nothing.
+    #[test]
+    fn the_colour_card_is_about_a_space_by_id_and_name() {
+        let st = tinted_state();
+        let card = Card::SpaceColour(SpaceId::from_raw(2));
+        let opened = subject(&card, &st);
+        assert_eq!(
+            opened,
+            Some(Subject::Space(SpaceId::from_raw(2), "Work".to_owned()))
+        );
+        assert!(card_is_current(&card, &opened, &st));
+        let mut renamed = st.clone();
+        renamed.spaces = Spaces::from_parts(
+            renamed
+                .spaces
+                .list()
+                .iter()
+                .cloned()
+                .map(|mut s| {
+                    if s.id == SpaceId::from_raw(2) {
+                        s.name = "Job".to_owned();
+                    }
+                    s
+                })
+                .collect(),
+            SpaceId::FIRST,
+        );
+        assert!(!card_is_current(&card, &opened, &renamed));
+        // The space deleted: the card has nothing to ask.
+        let mut gone = st.clone();
+        gone.spaces = Spaces::from_parts(
+            st.spaces
+                .list()
+                .iter()
+                .filter(|s| s.id != SpaceId::from_raw(2))
+                .cloned()
+                .collect(),
+            SpaceId::FIRST,
+        );
+        assert!(!card_is_current(&card, &opened, &gone));
+    }
+
+    /// What each card sends with its answer: Create the colour chosen, Rename only a colour that
+    /// changed, the Colour card `space.setAccent`, and no other card a colour.
+    #[test]
+    fn a_card_sends_the_colour_it_asks_for() {
+        let new = super::command_for(&Card::NewSpace, "Work", "💼", true, Some(5)).unwrap();
+        assert_eq!(new.id, "space.new");
+        assert_eq!(
+            new.params,
+            json!({ "name": "Work", "icon": "💼", "sharesSignIns": true, "accent": 5 })
+        );
+        let two = SpaceId::from_raw(2);
+        let rename = super::command_for(&Card::RenameSpace(two), "Job", "", true, Some(6)).unwrap();
+        assert_eq!(rename.id, "space.rename");
+        assert_eq!(
+            rename.params,
+            json!({ "space": 2, "name": "Job", "accent": 6 })
+        );
+        // No colour asked: the rename is what it was in P5.
+        let plain = super::command_for(&Card::RenameSpace(two), "Job", "", true, None).unwrap();
+        assert_eq!(plain.params, json!({ "space": 2, "name": "Job" }));
+        let colour = super::command_for(&Card::SpaceColour(two), "", "", true, Some(4)).unwrap();
+        assert_eq!(colour.id, "space.setAccent");
+        assert_eq!(colour.params, json!({ "space": 2, "accent": 4 }));
+        // A colour card needs no name: it never fails on one.
+        assert!(super::command_for(&Card::SpaceColour(two), "  ", "", true, Some(0)).is_ok());
+        // The cards without a row ignore a colour handed to them.
+        for card in [
+            Card::Icons(two),
+            Card::DeleteSpace(two),
+            Card::NewProfile,
+            Card::DeleteProfile(ProfileId::parse("p2").unwrap()),
+        ] {
+            let with = super::command_for(&card, "Name", "💼", true, Some(3)).unwrap();
+            assert!(with.params.get("accent").is_none(), "{card:?}: {with:?}");
+        }
+    }
+
+    #[test]
+    fn rename_asks_for_a_colour_only_when_it_changed() {
+        let two = SpaceId::from_raw(2);
+        assert_eq!(accent_asked(&Card::RenameSpace(two), 3, Some(3)), None);
+        assert_eq!(accent_asked(&Card::RenameSpace(two), 5, Some(3)), Some(5));
+        assert_eq!(
+            accent_asked(&Card::NewSpace, 2, Some(2)),
+            Some(2),
+            "Create always sends it"
+        );
+        assert_eq!(accent_asked(&Card::SpaceColour(two), 3, Some(3)), Some(3));
+        for card in [
+            Card::Icons(two),
+            Card::DeleteSpace(two),
+            Card::NewProfile,
+            Card::RenameProfile(ProfileId::personal()),
+            Card::DeleteProfile(ProfileId::parse("p2").unwrap()),
+        ] {
+            assert_eq!(accent_asked(&card, 4, None), None, "{card:?}");
+        }
+    }
+
+    /// Left and Right step along the swatches on the row and nowhere else, Space and Return go to the
+    /// next on the row, and the row's stop is between the icon button and the switch.
+    #[test]
+    fn the_colour_row_reads_arrows_space_and_return_and_only_when_it_has_the_keyboard() {
+        use Control::*;
+        let new = Card::NewSpace;
+        let act = |card: &Card, at, key| key_act(card, at, key, false, true);
+        assert_eq!(act(&new, Some(Colour), "left"), Act::Colour(Step::Back));
+        assert_eq!(act(&new, Some(Colour), "right"), Act::Colour(Step::Forward));
+        for key in ["enter", "space"] {
+            assert_eq!(
+                act(&new, Some(Colour), key),
+                Act::Colour(Step::Cycle),
+                "{key}"
+            );
+            // The same keys elsewhere do what they did before.
+            assert_eq!(act(&new, Some(Icon), key), Act::OpenIcons);
+            assert_eq!(act(&new, Some(Switch), key), Act::Toggle);
+            assert_eq!(act(&new, Some(Name), key), Act::Pass);
+        }
+        for at in [None, Some(Name), Some(Icon), Some(Cancel), Some(Confirm)] {
+            assert_eq!(act(&new, at, "left"), Act::Pass, "{at:?}");
+            assert_eq!(act(&new, at, "right"), Act::Pass, "{at:?}");
+        }
+        // The Colour card and Rename read it the same way; Esc and Tab from the row as from anywhere.
+        let two = SpaceId::from_raw(2);
+        for card in [Card::SpaceColour(two), Card::RenameSpace(two)] {
+            assert_eq!(
+                act(&card, Some(Colour), "right"),
+                Act::Colour(Step::Forward)
+            );
+            assert_eq!(act(&card, Some(Colour), "escape"), Act::Escape);
+            assert_eq!(act(&card, Some(Colour), "tab"), Act::Tab { back: false });
+        }
+        // Return with no control focused on the Colour card sets the colour (its default is Set).
+        assert_eq!(
+            act(&Card::SpaceColour(two), None, "enter"),
+            Act::Press(Button::Confirm)
+        );
+        // And with the keyboard on its row, which is where it opens: Return sets the colour shown
+        // (the card has nothing else to press), Space goes to the next swatch. On a form, where the
+        // row is one control among others, Return goes to the next swatch as it toggles the switch.
+        let card = Card::SpaceColour(two);
+        assert_eq!(
+            act(&card, Some(Colour), "enter"),
+            Act::Press(Button::Confirm)
+        );
+        assert_eq!(act(&card, Some(Colour), "space"), Act::Colour(Step::Cycle));
+        assert_eq!(
+            act(&Card::RenameSpace(two), Some(Colour), "enter"),
+            Act::Colour(Step::Cycle)
+        );
+        // Tab from the icon button lands on the row, and from the row on the switch (New Space);
+        // Shift-Tab walks it back.
+        let order = controls(&new, true);
+        assert_eq!(tab_to(&order, Some(Icon), false), Some(Colour));
+        assert_eq!(tab_to(&order, Some(Colour), false), Some(Switch));
+        assert_eq!(tab_to(&order, Some(Colour), true), Some(Icon));
+        assert_eq!(tab_to(&order, Some(Switch), true), Some(Colour));
+        // Rename: the name, the row, then the buttons.
+        let rename = controls(&Card::RenameSpace(two), true);
+        assert_eq!(tab_to(&rename, Some(Name), false), Some(Colour));
+        assert_eq!(tab_to(&rename, Some(Colour), false), Some(Cancel));
+    }
+
+    #[test]
+    fn the_colour_steps_stop_at_the_ends_except_the_cycle() {
+        use Step::*;
+        assert_eq!(stepped_accent(0, Back), 0);
+        assert_eq!(stepped_accent(5, Back), 4);
+        assert_eq!(stepped_accent(7, Forward), 7);
+        assert_eq!(stepped_accent(2, Forward), 3);
+        assert_eq!(stepped_accent(7, Cycle), 0);
+        assert_eq!(stepped_accent(0, Cycle), 1);
+        // Eight steps of Cycle come back to where they began.
+        let mut at = 3;
+        for _ in 0..8 {
+            at = stepped_accent(at, Cycle);
+        }
+        assert_eq!(at, 3);
+        // One past the last (a bad spec) is taken as the last.
+        assert_eq!(stepped_accent(200, Forward), 7);
+        assert_eq!(stepped_accent(200, Back), 6);
+        assert_eq!(stepped_accent(200, Cycle), 0);
+    }
+
+    /// The Colour row is in a space's menu, after Icon, opening the Colour card with a chevron.
+    #[test]
+    fn a_spaces_menu_has_a_colour_row_after_icon() {
+        let st = state(1, &[]);
+        let work = space_menu(&st, SpaceId::from_raw(2));
+        let names = labels(&work);
+        let icon = names.iter().position(|l| l == "Icon").unwrap();
+        assert_eq!(names[icon + 1], "Colour");
+        let colour = &work[icon + 1];
+        assert!(colour.more);
+        assert_eq!(
+            colour.action,
+            Some(Action::Open(Card::SpaceColour(SpaceId::from_raw(2))))
+        );
+        // A row that opens a card is current while its space is.
+        assert!(action_is_current(colour.action.as_ref().unwrap(), &st));
+        assert!(!action_is_current(
+            &Action::Open(Card::SpaceColour(SpaceId::from_raw(9))),
+            &st
+        ));
+    }
+
+    /// Eight 22-point swatches make a row where the card is full width, and two rows of four where the
+    /// sidebar has made it narrower: the row is never wider than the card's inside.
+    #[test]
+    fn the_swatches_fit_the_card_at_every_sidebar_width() {
+        assert_eq!(SWATCH, 22.);
+        assert_eq!(swatch_columns(CARD_W), 8);
+        assert_eq!(swatch_row_w(8), 8. * 22. + 7. * 3.);
+        assert_eq!(swatch_columns(164.), 4, "the narrowest sidebar's card");
+        assert_eq!(swatch_columns(f32::NAN), 2);
+        for sidebar in 180..=420 {
+            let sidebar = f32::from(u16::try_from(sidebar).unwrap());
+            let width = crate::ui::popover::width_for(CARD_W, sidebar);
+            let columns = swatch_columns(width);
+            assert!([8, 4, 2].contains(&columns), "{sidebar}: {columns}");
+            let inside = width - 2. * pad_for(width) - 2.;
+            assert!(
+                swatch_row_w(columns) <= inside,
+                "sidebar {sidebar}: {columns} swatches of {} in {inside}",
+                swatch_row_w(columns)
+            );
+        }
+    }
+
+    /// Source level: a swatch changes nothing outside the card until the answer. The card has no way to
+    /// run a command (no `Browser`, no `ui(` call, no `run(`): it only emits `CardEvent`s, and the
+    /// colour reaches the engine in the one command a button sends.
+    #[test]
+    fn the_card_never_runs_a_command_itself_so_a_swatch_previews_nothing() {
+        let production = include_str!("space_forms.rs");
+        let production = &production[..production.find("#[cfg(test)]").unwrap()];
+        for needle in [".ui(", "with_browser", "Engine", "execute("] {
+            assert!(!production.contains(needle), "space_forms.rs has {needle}");
+        }
+        // The swatch handler only chooses (`chose_colour`), which only changes the card's own `accent`.
+        let chose = between(production, "fn chose_colour", "\n    }");
+        assert!(chose.contains("self.accent = "), "{chose}");
+        assert!(!chose.contains("cx.emit(CardEvent::Run") && !chose.contains("Command::new"));
+    }
+
+    /// Source level: the card's answer is built from the colour it opened on (`spec.accent`) and the
+    /// one chosen (`accent`) through `accent_asked`, so a rename that leaves the colour alone sends none.
+    #[test]
+    fn the_cards_verdict_asks_through_accent_asked_with_the_colour_it_opened_on() {
+        let production = include_str!("space_forms.rs");
+        let production = &production[..production.find("#[cfg(test)]").unwrap()];
+        let verdict = between(production, "fn verdict", "\n    }");
+        assert!(
+            verdict.contains("accent_asked(&self.spec.card, self.accent, self.spec.accent)"),
+            "{verdict}"
+        );
+    }
+
+    /// The commands the three cards send are what the real engine accepts, and they do what the row
+    /// showed: Create makes the space with the chosen colour (and with the next free one when it was
+    /// left on what it showed), Rename changes the name and the colour together, a Rename that left the
+    /// colour alone leaves it (even if a script changed it meanwhile), and the Colour card sets it.
+    #[test]
+    fn the_commands_of_the_cards_are_accepted_by_the_engine_and_set_the_colour() {
+        use emblem_engine::{Call, Engine, Registry, cmds};
+        use emblem_testkit::{FakeClock, FakeHost, FakeWeb};
+        use std::sync::Arc;
+
+        struct World {
+            engine: Engine,
+            web: FakeWeb,
+            host: FakeHost,
+        }
+        impl World {
+            fn run(&mut self, command: Command) {
+                self.engine
+                    .execute(
+                        command.id,
+                        command.params,
+                        Call::ui(),
+                        &mut self.web,
+                        &mut self.host,
+                    )
+                    .unwrap();
+            }
+            fn accents(&self) -> Vec<u8> {
+                self.engine
+                    .snapshot()
+                    .spaces
+                    .list()
+                    .iter()
+                    .map(|s| s.accent)
+                    .collect()
+            }
+            fn space(&self, id: u64) -> (String, u8) {
+                let spaces = &self.engine.snapshot().spaces;
+                let space = spaces.get(SpaceId::from_raw(id)).unwrap();
+                (space.name.clone(), space.accent)
+            }
+        }
+        let mut state = BrowserState::default();
+        state.settings.flags.spaces = true;
+        let mut w = World {
+            engine: Engine::new(
+                Registry::build(cmds::all()).unwrap(),
+                state,
+                Arc::new(FakeClock::new(0)),
+            ),
+            web: FakeWeb::new(),
+            host: FakeHost::new(),
+        };
+        // New Space: the row starts on the next free colour (Maroon, 1) and Create sends it.
+        let new = spec(&Card::NewSpace, w.engine.snapshot()).unwrap();
+        assert_eq!(new.accent, Some(1));
+        let asked = accent_asked(&Card::NewSpace, new.accent.unwrap(), new.accent);
+        w.run(super::command_for(&Card::NewSpace, "Work", "💼", true, asked).unwrap());
+        // A second one, on Blue (6) chosen in the row.
+        let asked = accent_asked(&Card::NewSpace, 6, Some(2));
+        w.run(super::command_for(&Card::NewSpace, "Play", "🎮", true, asked).unwrap());
+        assert_eq!(w.accents(), [0, 1, 6]);
+        // Rename Work (2) to Job on Violet (7): the card opened on 1.
+        let rename = Card::RenameSpace(SpaceId::from_raw(2));
+        let asked = accent_asked(&rename, 7, Some(1));
+        w.run(super::command_for(&rename, "Job", "", true, asked).unwrap());
+        assert_eq!(w.space(2), ("Job".to_owned(), 7));
+        // A script gave it Teal while the Rename card was open; the card left the colour alone, so the
+        // rename does not put the old one back.
+        w.run(Command {
+            id: "space.setAccent",
+            params: json!({ "space": 2, "accent": 5 }),
+        });
+        let asked = accent_asked(&rename, 7, Some(7));
+        w.run(super::command_for(&rename, "Work", "", true, asked).unwrap());
+        assert_eq!(w.space(2), ("Work".to_owned(), 5));
+        // The Colour card sets it.
+        let colour = Card::SpaceColour(SpaceId::from_raw(2));
+        let asked = accent_asked(&colour, 3, Some(5));
+        w.run(super::command_for(&colour, "", "", true, asked).unwrap());
+        assert_eq!(w.accents(), [0, 3, 6]);
     }
 }

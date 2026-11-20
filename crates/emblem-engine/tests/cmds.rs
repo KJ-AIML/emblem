@@ -4214,6 +4214,7 @@ const EXPECTED: &[(&str, &[Surface])] = &[
     ("space.new", &[Surface::Ui, Surface::Script]),
     ("space.rename", &[Surface::Ui, Surface::Script]),
     ("space.setIcon", &[Surface::Ui, Surface::Script]),
+    ("space.setAccent", &[Surface::Ui, Surface::Script]),
     ("space.move", &[Surface::Ui, Surface::Script]),
     ("space.delete", &[Surface::Ui, Surface::Script]),
     ("space.enter", &[Surface::Ui, Surface::Script]),

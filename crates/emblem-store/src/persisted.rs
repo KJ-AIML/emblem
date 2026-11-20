@@ -113,8 +113,8 @@ pub enum Record {
     /// thread, in order with the records around it, and then compacts the file (`Store::clear_history`): the deleted bytes do not stay in it.
     HistoryCleared { since: Millis },
     /// The profile's spaces, the whole list and which is current (the latest one wins). Made by
-    /// `SpaceAdded`, `SpaceRenamed`, `SpaceIconSet`, `SpaceMoved`, `SpaceRemoved` and `SpaceEntered`.
-    /// It holds no tab, so no private tab can be in it (R4); the tabs of every space are in the
+    /// `SpaceAdded`, `SpaceRenamed`, `SpaceIconSet`, `SpaceAccentSet`, `SpaceMoved`, `SpaceRemoved` and
+    /// `SpaceEntered`. It holds no tab, so no private tab can be in it (R4); the tabs of every space are in the
     /// session (`SessionDoc::capture_all`), see `Persisted::companion`.
     Spaces(SpacesDoc),
     /// The person's profiles, the whole list and which is current (the latest one wins). Made by
@@ -189,7 +189,8 @@ impl Persisted<Record> {
     ///   `PipChanged` (a tab floats a video) give `None`.
     /// - `HistoryRemoved` gives `Record::VisitRemoved`; `HistoryCleared` gives
     ///   `Record::HistoryCleared {since}` (neither names a tab: the history is the person's).
-    /// - `SpaceAdded`, `SpaceRenamed`, `SpaceIconSet`, `SpaceMoved`, `SpaceRemoved` and `SpaceEntered`
+    /// - `SpaceAdded`, `SpaceRenamed`, `SpaceIconSet`, `SpaceAccentSet`, `SpaceMoved`, `SpaceRemoved`
+    ///   and `SpaceEntered`
     ///   give `Record::Spaces`, the list as the state holds it now (the last two also have a
     ///   session, `companion`); `ProfileAdded`, `ProfileRenamed`, `ProfileRemoved` and
     ///   `ProfileSwitched` give `Record::Profiles`, likewise. None names a tab that the record holds.
@@ -255,6 +256,7 @@ impl Persisted<Record> {
             Event::SpaceAdded { .. }
             | Event::SpaceRenamed { .. }
             | Event::SpaceIconSet { .. }
+            | Event::SpaceAccentSet { .. }
             | Event::SpaceMoved { .. }
             | Event::SpaceRemoved { .. }
             | Event::SpaceEntered { .. } => Record::Spaces(SpacesDoc {
@@ -1190,6 +1192,25 @@ mod tests {
     }
 
     #[test]
+    fn a_colour_writes_the_list_of_spaces_with_it_and_no_session() {
+        let mut b = spread();
+        let event = Event::SpaceAccentSet {
+            space: sid(3),
+            accent: 5,
+        };
+        let p = b.emit(event.clone()).expect("a colour is the person's own");
+        match p.get() {
+            Record::Spaces(doc) => {
+                let accents: Vec<u8> = doc.list.iter().map(|s| s.accent).collect();
+                assert_eq!(accents, [0, 0, 5, 0], "{doc:?}");
+                assert_eq!(doc.current, sid(1));
+            }
+            other => panic!("the list of spaces was expected, got {other:?}"),
+        }
+        assert_eq!(Persisted::companion(&event, &b.state), None);
+    }
+
+    #[test]
     fn only_a_switch_and_a_removal_have_a_second_record() {
         let b = spread();
         for event in [
@@ -1203,6 +1224,10 @@ mod tests {
             Event::SpaceIconSet {
                 space: sid(2),
                 icon: "🚀".to_owned(),
+            },
+            Event::SpaceAccentSet {
+                space: sid(2),
+                accent: 4,
             },
             Event::SpaceMoved {
                 space: sid(2),
