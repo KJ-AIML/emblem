@@ -153,14 +153,16 @@ fn main() -> ExitCode {
             }
         };
 
-    gpui_platform::application().run(move |cx: &mut App| {
-        trampoline::guard(|| {
-            if let Err(why) = start(&world, profile, injected, cx) {
-                log(&format!("cannot start: {why}"));
-                std::process::exit(1);
-            }
+    gpui_platform::application()
+        .with_assets(ui::icons::Assets)
+        .run(move |cx: &mut App| {
+            trampoline::guard(|| {
+                if let Err(why) = start(&world, profile, injected, cx) {
+                    log(&format!("cannot start: {why}"));
+                    std::process::exit(1);
+                }
+            });
         });
-    });
     ExitCode::SUCCESS
 }
 

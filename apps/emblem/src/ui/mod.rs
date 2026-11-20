@@ -22,6 +22,7 @@
 //!   which tabs are tiles and which rows;
 //! - `foot`: the foot of the sidebar (P5), the space icons and the profile badge under "New tab",
 //!   behind the `spaces` flag; its model (`FootModel`) is pure;
+//! - `icons`: the fourteen embedded outline icons (P6) and the asset source that serves them;
 //! - `popover`: a small panel over the sidebar (a menu or a card) with its pure state machine; it
 //!   is drawn inside the sidebar's own tree, so it works in the peek's panel too;
 //! - `space_forms`: the foot's menus and cards (a space's menu, the profile menu, New Space, Rename,
@@ -77,6 +78,7 @@ pub mod field;
 pub mod field_text;
 pub mod find_bar;
 pub mod foot;
+pub mod icons;
 pub mod layout;
 pub mod notice;
 pub mod page_slot;
