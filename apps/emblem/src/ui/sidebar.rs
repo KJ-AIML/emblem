@@ -868,7 +868,7 @@ mod tests {
     fn the_width_is_always_one_the_layout_can_use() {
         // What no number gets is the default width, not a width of its own.
         assert_eq!(FALLBACK_WIDTH, SIDEBAR_W);
-        assert_eq!(FALLBACK_WIDTH, 208.);
+        assert_eq!(FALLBACK_WIDTH, 200.);
         assert_eq!(usable_width(240.), 240.);
         assert_eq!(usable_width(f32::NAN), FALLBACK_WIDTH);
         assert_eq!(usable_width(f32::INFINITY), FALLBACK_WIDTH);

@@ -1656,10 +1656,10 @@ mod tests {
     }
 
     /// The room: between the two buttons, a margin each side. 8 slots fit the narrowest sidebar
-    /// (180), and 9 (the most) from 184 up, so the default (208) and every width above it hold the
+    /// (180), and 9 (the most) from 184 up, so the default (200) and every width above it hold the
     /// most.
     #[test]
-    fn the_dots_width_maths_at_180_208_and_420() {
+    fn the_dots_width_maths_at_180_the_default_and_420() {
         assert_eq!(SIDEBAR_MIN, 180.);
         assert_eq!(dot_capacity(SIDEBAR_MIN), 8);
         assert_eq!(dot_capacity(183.), 8);
@@ -1686,10 +1686,10 @@ mod tests {
         }
     }
 
-    /// One, nine and thirty-two spaces at 180, 208 and 420 points, the current one in the middle of
+    /// One, nine and thirty-two spaces at 180, 200 (the default) and 420 points, the current one in the middle of
     /// the list (and at both ends for 32): what shows, exactly.
     #[test]
-    fn one_nine_and_thirty_two_spaces_at_180_208_and_420() {
+    fn one_nine_and_thirty_two_spaces_at_180_200_and_420() {
         let dot = |index: usize, current: bool| Slot::Dot { index, current };
         for width in [SIDEBAR_MIN, SIDEBAR_W, SIDEBAR_MAX] {
             // One space: its dot, bright.
@@ -1697,7 +1697,7 @@ mod tests {
             assert_eq!(one.dots, [dot(0, true)], "{width}");
             assert!(one.downloads && one.chevron);
         }
-        // Nine spaces: every dot at 208 and 420; at 180 eight slots hold them: the window around the
+        // Nine spaces: every dot at 200 and 420; at 180 eight slots hold them: the window around the
         // current space (the fifth) takes the first space and the five after it, and the
         // last one stays behind a "…".
         let nine = FootModel::of(&state(9, 5, &[]));
@@ -1718,7 +1718,7 @@ mod tests {
                 dot(8, false)
             ]
         );
-        // Thirty-two: nine slots at 208 and 420, eight at 180.
+        // Thirty-two: nine slots at 200 and 420, eight at 180.
         let at = |current: u64, width: f32| FootModel::of(&state(32, current, &[])).layout(width);
         assert_eq!(
             at(16, SIDEBAR_W).dots,
@@ -2433,7 +2433,7 @@ mod tests {
     /// centres the dots, a `BTN` button, `PAD_X` of padding (source: `Foot::render` and `button`),
     /// so the middle is `width - 2 (PAD_X + BTN)` wide; the dots the model plans fit it, with the
     /// margin, at every width, number of spaces and current space, and the row clips what overflows
-    /// (changing `PAD_X` to 20 would clip the ninth dot at 208: this fails first).
+    /// (changing `PAD_X` to 20 would clip the ninth dot at 200: this fails first).
     #[test]
     fn the_row_the_view_draws_holds_the_dots_it_plans() {
         let render = squashed(
