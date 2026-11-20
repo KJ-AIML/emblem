@@ -26,6 +26,10 @@
 //! `emblem://…`), the slot draws its GPUI view (`pages::selected_page`) and hosts no web view:
 //! the tab has no surface, so the reconcile above hides every page view, and a web view that had
 //! the keyboard gives it to GPUI.
+//!
+//! **The new-tab page (P6).** A blank tab (no address) has an empty web view, which would cover the
+//! page: the reconcile places the surface `newtab::placed_surface` names (none for a blank tab, so
+//! its view stays hidden), and the slot's last child, `newtab::NewTabSlot`, draws the page for it.
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -37,6 +41,7 @@ use emblem_sys_mac::{HostView, trampoline};
 use gpui::{App, Bounds, Entity, FocusHandle, Hsla, Pixels, canvas, div, prelude::*, px};
 
 use crate::app::Browser;
+use crate::ui::pages::newtab;
 
 /// The window's `HostView`, shared by the window and the slot's canvas.
 pub type SharedHost = Rc<RefCell<Option<HostView>>>;
@@ -63,6 +68,7 @@ pub fn page_slot(
     radii: Radii,
     page: Option<gpui::AnyElement>,
 ) -> impl IntoElement {
+    let newtab = newtab::NewTabSlot::new(browser, host, focus);
     let browser = browser.clone();
     let host = host.clone();
     div()
@@ -88,6 +94,8 @@ pub fn page_slot(
             .size_full(),
         )
         .children(page)
+        // P6-D: the new-tab page, for a blank tab (nothing for any other).
+        .child(newtab)
 }
 
 /// What `prune_and_refocus` needs of the window's pages (`HostView`; a fake in the tests).
@@ -157,7 +165,7 @@ pub fn prune_pages(browser: &Entity<Browser>, host: &SharedHost, cx: &App) {
     let b = browser.read(cx);
     let strip = &b.state().strip;
     let live = live_surfaces(strip, |s| b.wk().ns_view(s).is_some());
-    let selected = strip.selected_tab().and_then(|t| t.surface);
+    let selected = newtab::placed_surface(strip);
     prune_and_refocus(host, &live, selected);
 }
 
@@ -182,7 +190,7 @@ fn place_pages(
     host.set_round_top(false);
     let b = browser.read(cx);
     let strip = &b.state().strip;
-    let selected = strip.selected_tab().and_then(|t| t.surface);
+    let selected = newtab::placed_surface(strip);
     let live = live_surfaces(strip, |s| b.wk().ns_view(s).is_some());
     let had_keyboard = host.page_has_focus();
 

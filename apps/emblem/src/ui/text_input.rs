@@ -45,6 +45,8 @@ pub struct TextInput {
     placeholder: &'static str,
     /// How wide the box is drawn (a dialog's inputs: `DEFAULT_WIDTH`).
     width: Pixels,
+    /// The large look (`large`): 17 point text that fills its row, with no box of its own.
+    large: bool,
     layout: Option<ShapedLine>,
     bounds: Option<Bounds<Pixels>>,
 }
@@ -68,6 +70,7 @@ impl TextInput {
             masked,
             placeholder,
             width: px(DEFAULT_WIDTH),
+            large: false,
             layout: None,
             bounds: None,
         }
@@ -76,6 +79,13 @@ impl TextInput {
     /// The same input, drawn `width` wide (the history page's search).
     pub fn width(mut self, width: Pixels) -> TextInput {
         self.width = width;
+        self
+    }
+
+    /// The same input, drawn large (the new-tab page's search): 17 point text that fills the row
+    /// it is in, with no box, border or padding of its own (the page draws the card around it).
+    pub fn large(mut self) -> TextInput {
+        self.large = true;
         self
     }
 
@@ -340,14 +350,19 @@ impl Render for TextInput {
             )
             .flex()
             .items_center()
-            .w(self.width)
-            .h(px(24.))
-            .px(px(8.))
-            .rounded(px(5.))
-            .bg(theme.field)
-            .border_1()
-            .border_color(if focused { theme.accent } else { theme.rule })
-            .text_size(px(12.))
+            .when(self.large, |d| {
+                d.flex_1().min_w_0().h(px(28.)).text_size(px(17.))
+            })
+            .when(!self.large, |d| {
+                d.w(self.width)
+                    .h(px(24.))
+                    .px(px(8.))
+                    .rounded(px(5.))
+                    .bg(theme.field)
+                    .border_1()
+                    .border_color(if focused { theme.accent } else { theme.rule })
+                    .text_size(px(12.))
+            })
             .child(InputLine {
                 input: cx.entity(),
                 theme,
