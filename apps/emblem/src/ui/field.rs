@@ -976,7 +976,7 @@ mod tests {
     #[test]
     fn the_pill_has_the_references_12_point_corners() {
         assert_eq!(PILL_RADIUS, 12.);
-        assert!(PILL_RADIUS * 2. <= PILL_HEIGHT, "more than a capsule");
+        const { assert!(PILL_RADIUS * 2. <= PILL_HEIGHT) }
         let source = include_str!("field.rs");
         let render = &source[source.find("impl Render for Field").unwrap()..];
         assert!(render.contains("(PILL_HEIGHT, PILL_RADIUS)"), "{render}");

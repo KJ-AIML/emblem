@@ -250,8 +250,6 @@ pub struct TileCache {
     /// The visits the tiles were made from; `None` for a private tab (nothing was read).
     stamp: Option<VisitsStamp>,
     tiles: Vec<Tile>,
-    /// How many times `tiles` ran: what a test counts.
-    made: u32,
 }
 
 impl TileCache {
@@ -260,13 +258,8 @@ impl TileCache {
         &self.tiles
     }
 
-    /// How many times the tiles were made from the history.
-    pub fn made(&self) -> u32 {
-        self.made
-    }
-
     /// Brings the tiles up to date with `history` at revision `rev` for a tab that is `private` or
-    /// not; true when they changed. A revision already seen costs nothing; a new one costs a walk
+    /// not; true when they were made again (or dropped: a tab that became private). A revision already seen costs nothing; a new one costs a walk
     /// (`visits_stamp`), and the tiles are made only when the visits differ from the last time.
     /// **R4:** a private tab's history is not read at all: the tiles go before anything is looked at.
     pub fn refresh(&mut self, history: &History, private: bool, rev: u64) -> bool {
@@ -284,7 +277,6 @@ impl TileCache {
         }
         self.stamp = Some(stamp);
         self.tiles = tiles(history, false);
-        self.made = self.made.saturating_add(1);
         true
     }
 }
@@ -320,11 +312,6 @@ impl PageModel {
     /// The tiles to draw.
     pub fn tiles(&self) -> &[Tile] {
         self.tiles.tiles()
-    }
-
-    /// How many times the tiles were made from the history.
-    pub fn tiles_made(&self) -> u32 {
-        self.tiles.made()
     }
 
     /// Reads the state: which blank tab is shown (`selected_blank`: none when the selected tab is not
@@ -1277,7 +1264,6 @@ mod tests {
         state.apply(&visited(2, "https://a.example/x", 10));
         let synced = model.sync(&state);
         assert!(synced.tab_changed && synced.tiles_changed);
-        assert_eq!(model.tiles_made(), 1);
         assert_eq!(labels(model.tiles()), ["a.example"]);
 
         // A background tab's title changes, again and again: the revision moves, nothing else.
@@ -1288,22 +1274,23 @@ mod tests {
             let synced = model.sync(&state);
             assert!(!synced.tiles_changed && !synced.tab_changed, "title {n}");
         }
-        assert_eq!(model.tiles_made(), 1, "a title is not a visit");
+        assert_eq!(
+            labels(model.tiles()),
+            ["a.example"],
+            "a title is not a visit"
+        );
 
         // A new page: made again. Then the same page seen again (no new page, a count moves).
         state.apply(&visited(2, "https://b.example/", 20));
         assert!(model.sync(&state).tiles_changed);
-        assert_eq!(model.tiles_made(), 2);
         state.apply(&visited(2, "https://b.example/", 30));
         assert!(model.sync(&state).tiles_changed);
-        assert_eq!(model.tiles_made(), 3);
         assert_eq!(labels(model.tiles()), ["b.example", "a.example"]);
         // A removal and a clear.
         state.apply(&emblem_domain::Event::HistoryRemoved {
             key: History::key(&url("https://b.example/")),
         });
         assert!(model.sync(&state).tiles_changed);
-        assert_eq!(model.tiles_made(), 4);
         assert_eq!(labels(model.tiles()), ["a.example"]);
         state.apply(&emblem_domain::Event::HistoryCleared {
             since: Millis(0),
@@ -1314,11 +1301,8 @@ mod tests {
         // A page that appears makes them once, from what the history is then.
         state.apply(&visited(2, "https://c.example/", 50));
         let mut fresh = PageModel::default();
-        fresh.sync(&state);
-        assert_eq!(
-            (fresh.tiles_made(), labels(fresh.tiles())),
-            (1, vec!["c.example"])
-        );
+        assert!(fresh.sync(&state).tiles_changed);
+        assert_eq!(labels(fresh.tiles()), ["c.example"]);
     }
 
     /// The stamp moves with a visit and with a removal, and with nothing else.
@@ -1351,10 +1335,10 @@ mod tests {
         state.apply(&visited(2, "https://a.example/", 10));
         assert_eq!(state.history.len(), 1);
         let mut model = PageModel::default();
-        model.sync(&state);
+        let synced = model.sync(&state);
         assert_eq!((model.tab, model.private), (Some(TabId(1)), true));
         assert!(model.tiles().is_empty());
-        assert_eq!(model.tiles_made(), 0, "the history was not read");
+        assert!(!synced.tiles_changed, "the history was not read");
 
         let mut asked = Vec::new();
         let line = || Line::Search {
@@ -1418,11 +1402,11 @@ mod tests {
         let synced = model.sync(&state);
         assert_eq!(model.tab, None, "a loaded page is not the new-tab page");
         assert!(!synced.tab_changed && !synced.tiles_changed);
-        assert_eq!(model.tiles_made(), 0);
+        assert!(model.tiles().is_empty(), "no tiles for a loaded page");
         state.strip.selected = Some(TabId(2));
         model.sync(&state);
         assert_eq!(model.tab, Some(TabId(2)));
-        assert_eq!(model.tiles_made(), 1);
+        assert_eq!(labels(model.tiles()), ["a.example"]);
     }
 
     /// The hint says the tab is private, and the view uses it.
