@@ -31,7 +31,7 @@ Keys that differ: Search has `⌘1` to `⌘9` for tabs too (`Shortcuts.swift` re
 | New Tab | `⌘T` | has | `tab.new`. |
 | New Private Tab | `⇧⌘N` | has | `tab.newPrivate`. |
 | Reopen Closed Tab | `⇧⌘T` | has | `tab.reopen`. Search greys it when nothing was closed; Emblem leaves it always enabled (needs feature: dynamic enabling of menu items). |
-| Open Address… | `⌘L` | has | In Emblem's Tabs menu as "Open Location…" (`field.focus`). |
+| Open Address… | `⌘L` | has | In Emblem's Tabs menu as "Open Location…" (`field.focus`). The address is the pill in the page's toolbar (P6), which a folded sidebar does not hide: `⌘L` and `⌘T` leave the fold as it is. On a blank tab the new-tab page's search box takes the keyboard. |
 | Bring Things Over… | none | needs feature: import from other browsers | Emblem imports a bookmarks HTML file from the Bookmarks page (`bookmark.import`, the page runs the file panel); a menu item needs the panel lifted out of the page. |
 | Close Tab | `⌘W` | has | `tab.close`. |
 | Close Window | `⇧⌘W` | added in P3d | Does what the red button does: closes the one window, which quits the app (`Browser::quit`). Search keeps running after its last window closes; Emblem has always quit. See "Still open" in the devlog. |
@@ -139,7 +139,8 @@ The test `every_window_command_is_in_a_menu_or_listed_with_where_it_is` (`apps/e
 | `settings.set` | the Settings page |
 | `shield.pause` | **nothing: no control runs it** (needs feature: a Shield pause control; Search has no menu item for it either) |
 | `tab.move`, `tab.select`, `window.setSidebarWidth` | dragging and clicking |
-| `space.delete`, `space.move`, `space.rename`, `space.setIcon` (P5a) | the sidebar foot's right-click menu and cards (the test checks these lines only when the space commands exist) |
+| `space.delete`, `space.move`, `space.rename`, `space.setIcon` (P5a) | the bottom bar's space menu (the chevron, a right click on a dot) and its cards (the test checks these lines only when the space commands exist) |
+| `space.setAccent` (P6) | the space menu's Colour card, and the swatch rows of the New Space and Rename cards |
 | `update.install` | the Settings page, by design |
 
 ## Dynamic menu state (what GPUI gives for free)

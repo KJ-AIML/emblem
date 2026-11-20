@@ -64,8 +64,6 @@ pub const FRAME: Pair = Pair::new(0xf4f4f4ff, 0x131313ff);
 pub const SIDE_SELECTED: Pair = Pair::new(0xe4e4e4ff, 0x282828ff);
 /// A sidebar row under the pointer.
 pub const SIDE_HOVER: Pair = Pair::new(0xe9e9e9ff, 0x212121ff);
-/// The resting tile of a sidebar row (a letter, a pin's square).
-pub const SIDE_TILE: Pair = Pair::new(0xecececff, 0x1d1d1dff);
 /// The card's edge: the primary colour (black, white) at 8 % (Search `CardEdge.edge`), a veil that
 /// the frame shows through. A [decided-by-agent] choice: Search strokes it over the page; a web view
 /// covers anything GPUI paints inside the card, so the edge is a one-point ring around the page,
@@ -165,10 +163,6 @@ fn mixed(from: Rgba, to: Rgba, by: f32) -> Rgba {
 /// of P3c: `FRAME` on both gradient stops, `PAGE`, `CARD_EDGE`, `RULE`. The others are tinted
 /// (`DARK_TINTS`, `LIGHT_TINTS`): a sidebar whose gradient goes lighter downwards, a card, and a
 /// hairline a step off the card; the card's edge stays the neutral veil, which lies on any tint.
-#[allow(
-    dead_code,
-    reason = "P6 skeleton: the chrome tasks are the first callers"
-)]
 pub fn frame_colours(accent: u8, dark: bool) -> FrameColours {
     let accent = usize::from(accent.min(MAX_ACCENT));
     let tints = if dark { &DARK_TINTS } else { &LIGHT_TINTS };
@@ -199,10 +193,6 @@ pub fn frame_colours(accent: u8, dark: bool) -> FrameColours {
 /// The accent of the space the person is in, for `frame_colours`: the current space's, or 0 (the
 /// neutral look) while the `spaces` flag is off, when there is one implicit space and a stored tint
 /// must not show (R6).
-#[allow(
-    dead_code,
-    reason = "P6 C: the chrome (tasks A and B) is the first caller, through frame_colours"
-)]
 pub fn current_accent(state: &BrowserState) -> u8 {
     if state.settings.flags.spaces {
         state.spaces.current_space().accent
@@ -251,11 +241,8 @@ pub struct Theme {
     pub warn: Rgba,
     pub panel: Rgba,
     pub panel_chosen: Rgba,
-    pub frame: Rgba,
     pub side_selected: Rgba,
     pub side_hover: Rgba,
-    pub side_tile: Rgba,
-    pub card_edge: Rgba,
 }
 
 impl Theme {
@@ -283,11 +270,8 @@ impl Theme {
             warn: WARN.pick(dark),
             panel: PANEL.pick(dark),
             panel_chosen: PANEL_CHOSEN.pick(dark),
-            frame: FRAME.pick(dark),
             side_selected: SIDE_SELECTED.pick(dark),
             side_hover: SIDE_HOVER.pick(dark),
-            side_tile: SIDE_TILE.pick(dark),
-            card_edge: CARD_EDGE.pick(dark),
         }
     }
 }
@@ -321,7 +305,6 @@ mod tests {
             FRAME,
             SIDE_SELECTED,
             SIDE_HOVER,
-            SIDE_TILE,
             CARD_EDGE,
         ] {
             assert_ne!(pair.light, pair.dark, "{pair:?}");
@@ -336,23 +319,23 @@ mod tests {
         assert_ne!(FRAME.dark, PAGE.dark);
         for dark in [false, true] {
             let theme = Theme::new(dark);
-            assert_ne!(theme.frame, theme.page, "dark {dark}");
-            for grey in [theme.side_selected, theme.side_hover, theme.side_tile] {
-                assert_ne!(grey, theme.frame, "dark {dark}");
+            let frame = FRAME.pick(dark);
+            for grey in [theme.side_selected, theme.side_hover] {
+                assert_ne!(grey, frame, "dark {dark}");
             }
             // The edge is a veil over the frame, not a solid line.
-            assert!(theme.card_edge.a > 0. && theme.card_edge.a < 0.2);
+            let edge = CARD_EDGE.pick(dark);
+            assert!(edge.a > 0. && edge.a < 0.2);
         }
     }
 
     fn neutral(dark: bool) -> FrameColours {
-        let theme = Theme::new(dark);
         FrameColours {
-            sidebar_top: theme.frame.into(),
-            sidebar_bottom: theme.frame.into(),
-            card: theme.page.into(),
-            card_edge: theme.card_edge.into(),
-            hairline: theme.rule.into(),
+            sidebar_top: FRAME.pick(dark).into(),
+            sidebar_bottom: FRAME.pick(dark).into(),
+            card: PAGE.pick(dark).into(),
+            card_edge: CARD_EDGE.pick(dark).into(),
+            hairline: RULE.pick(dark).into(),
         }
     }
 

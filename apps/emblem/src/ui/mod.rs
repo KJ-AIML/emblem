@@ -151,6 +151,84 @@ mod tests {
         &source[..source.find("#[cfg(test)]").unwrap_or(source.len())]
     }
 
+    /// P6, the frame's colours: the window's ground, the sidebar, the card, the peek's panel, the
+    /// toolbar and the new-tab page are painted from `theme::frame_colours(current_accent(state),
+    /// dark)` (one call, `window.rs`) and from veils of the ink, never from the neutral greys of
+    /// P3c (`theme.frame`, `side_*`, `card_edge`, `page`), which do not follow a space's tint: a
+    /// maroon sidebar with a grey hover, or a teal card behind a grey page, is what this catches.
+    /// (The Top window's strip is not restyled in this wave and keeps `theme.chrome` and
+    /// `theme.page`: `window.rs` may name those.)
+    #[test]
+    fn the_chrome_is_painted_from_frame_colours_and_veils_never_the_neutral_greys() {
+        const NEUTRAL: [&str; 6] = [
+            "theme.frame",
+            ".side_selected",
+            ".side_hover",
+            ".side_tile",
+            "theme.card_edge",
+            "theme.page",
+        ];
+        let mut found = Vec::new();
+        for (name, source, allowed) in [
+            ("window.rs", include_str!("window.rs"), &["theme.page"][..]),
+            ("sidebar.rs", include_str!("sidebar.rs"), &[][..]),
+            ("toolbar.rs", include_str!("toolbar.rs"), &[][..]),
+            ("peek_panel.rs", include_str!("peek_panel.rs"), &[][..]),
+            ("page_slot.rs", include_str!("page_slot.rs"), &[][..]),
+            ("pages/newtab.rs", include_str!("pages/newtab.rs"), &[][..]),
+        ] {
+            let source = production(source);
+            let line = |at: usize| source[..at].matches('\n').count() + 1;
+            for token in NEUTRAL.into_iter().filter(|t| !allowed.contains(t)) {
+                for (at, _) in source.match_indices(token) {
+                    found.push(format!("{name}:{}: `{token}`", line(at)));
+                }
+            }
+        }
+        assert!(
+            found.is_empty(),
+            "these paint a grey that does not follow the space's tint (use `frame_colours` or a \
+             veil, `tab_row::tints`): {found:#?}"
+        );
+        // The peek's panel hangs from the toolbar with the card's hairline between it and the page.
+        let peek = production(include_str!("peek_panel.rs"));
+        assert!(
+            peek.contains("colours.hairline") && !peek.contains("theme.rule"),
+            "the panel's edge is the hairline of the space's frame"
+        );
+    }
+
+    /// P6: the current space's accent is read in ONE place, `theme::current_accent` (flag off: 0,
+    /// else the current space's), and every painter calls it: a copy of the rule in a view would
+    /// drift (a tint showing with the flag off breaks R6).
+    #[test]
+    fn the_current_spaces_accent_is_read_in_one_place() {
+        for (name, source) in [
+            ("window.rs", include_str!("window.rs")),
+            ("peek_panel.rs", include_str!("peek_panel.rs")),
+            ("sidebar.rs", include_str!("sidebar.rs")),
+            ("foot.rs", include_str!("foot.rs")),
+            ("tab_row.rs", include_str!("tab_row.rs")),
+            ("toolbar.rs", include_str!("toolbar.rs")),
+            ("pages/newtab.rs", include_str!("pages/newtab.rs")),
+        ] {
+            assert!(
+                !production(source).contains("current_space().accent"),
+                "{name} reads the space's accent itself: call `theme::current_accent`"
+            );
+        }
+        for (name, source) in [
+            ("window.rs", include_str!("window.rs")),
+            ("peek_panel.rs", include_str!("peek_panel.rs")),
+            ("pages/newtab.rs", include_str!("pages/newtab.rs")),
+        ] {
+            assert!(
+                production(source).contains("current_accent("),
+                "{name} paints the frame but does not call `theme::current_accent`"
+            );
+        }
+    }
+
     /// P5 review L1: the scan above only looked at `cx.listener(`, so a closure handed to GPUI by
     /// another hook (`defer_in`, `on_focus_out`, `observe`, `subscribe_in`, `on_release`, the window
     /// activation observer) escaped it, and one of them (`foot.rs`'s deferred hand-back) did real

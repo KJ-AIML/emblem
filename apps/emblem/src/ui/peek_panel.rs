@@ -31,7 +31,7 @@ use crate::ui::foot;
 use crate::ui::sidebar::{self, Frame, ScrollKey};
 use crate::ui::tab_row::IconImages;
 use crate::ui::theme::{self, Theme};
-use crate::ui::window::{WindowView, accent_of, frame_gradient};
+use crate::ui::window::{WindowView, frame_gradient};
 
 /// The overlay that holds the panel.
 pub type PeekOverlay = Overlay<SidebarPanel>;
@@ -82,7 +82,7 @@ impl Render for SidebarPanel {
             self.scroll
                 .scroll_to_item(row, gpui::ScrollStrategy::Nearest);
         }
-        let colours = theme::frame_colours(accent_of(state), theme.dark);
+        let colours = theme::frame_colours(theme::current_accent(state), theme.dark);
         let mut parts = sidebar::parts(
             state,
             theme,
@@ -114,6 +114,12 @@ impl Render for SidebarPanel {
             .rounded_bl(px(PANEL_CORNER_R))
             .bg(frame_gradient(&colours))
             .child(sidebar)
-            .child(div().flex_none().w(px(EDGE_W)).h_full().bg(theme.rule))
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(EDGE_W))
+                    .h_full()
+                    .bg(colours.hairline),
+            )
     }
 }

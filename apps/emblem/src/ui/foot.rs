@@ -563,10 +563,6 @@ pub fn part(foot: &Option<Entity<Foot>>) -> Option<AnyElement> {
 /// the profiles with a check on the current one, New Profile…, Rename Profile…, Delete Profile….
 /// It is the main window's bar that shows it, at the chip; with the sidebar folded away or squeezed
 /// out there is no bar to draw it and a notice says where the profiles are. Runs under the guard.
-#[allow(
-    dead_code,
-    reason = "P6-B: the new-tab page's chip (Task D) is the first caller; the integration removes this"
-)]
 pub fn open_profile_menu(window: &mut Window, cx: &mut App, anchor: Bounds<Pixels>) {
     trampoline::guard(|| {
         let Some(foot) = cx.try_global::<MainFoot>().and_then(|g| g.0.upgrade()) else {

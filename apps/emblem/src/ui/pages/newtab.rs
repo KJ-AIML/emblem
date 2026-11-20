@@ -49,19 +49,20 @@ use emblem_sys_mac::trampoline;
 use gpui::{
     AnyElement, App, Bounds, Context, CursorStyle, Empty, Entity, FocusHandle, FontWeight, Hsla,
     Image, ImageFormat, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseUpEvent,
-    ObjectFit, Pixels, Render, RenderOnce, SharedString, Subscription, Window, canvas, div, hsla,
-    img, prelude::*, px, relative,
+    ObjectFit, Pixels, Render, RenderOnce, Subscription, Window, canvas, div, hsla, img,
+    prelude::*, px, relative,
 };
 use serde_json::{Value, json};
 
 use crate::app::{Browser, BrowserEvent, with_browser};
+use crate::ui::foot;
 use crate::ui::guarded;
 use crate::ui::icons::{Icon, icon};
 use crate::ui::layout;
 use crate::ui::page_slot::SharedHost;
 use crate::ui::suggestions::{self, Line};
 use crate::ui::text_input::{InputEvent, TextInput};
-use crate::ui::theme::{Theme, frame_colours};
+use crate::ui::theme::{Theme, current_accent, frame_colours};
 
 /// The most site tiles the page shows.
 pub const MAX_TILES: usize = 8;
@@ -277,7 +278,9 @@ pub fn tile_command(tab: TabId, tile: &Tile) -> (&'static str, Value) {
 // ---- the profile chip -------------------------------------------------------------------------
 
 /// Is the profile chip drawn? With the `spaces` flag on (R6: off, there is no chip) and the tabs on
-/// the left: the profile menu it opens is the sidebar foot's, which the tabs-on-top mode has not.
+/// the left: the profile menu it opens (`foot::open_profile_menu`) is drawn by the sidebar's bottom
+/// bar, which exists on every left-tabs window (with the sidebar folded the press says where the
+/// profiles are) and not in the tabs-on-top mode, where the chip would do nothing.
 pub fn chip_visible(settings: &Settings) -> bool {
     settings.flags.spaces && settings.tabs_position == TabsPosition::Left
 }
@@ -286,11 +289,6 @@ pub fn chip_visible(settings: &Settings) -> bool {
 pub fn chip_label(state: &BrowserState) -> Option<String> {
     chip_visible(&state.settings).then(|| state.profiles.current_profile().name.clone())
 }
-
-// P6-D: replaced at integration. The profile menu is Task B's (`foot` / `space_menu`:
-// `pub fn open_profile_menu(window: &mut Window, cx: &mut App, anchor: Bounds<Pixels>)`); until it
-// is there, the chip is drawn and a click shows nothing.
-fn open_profile_menu(_window: &mut Window, _cx: &mut App, _anchor: Bounds<Pixels>) {}
 
 // ---- the keys and the keyboard ----------------------------------------------------------------
 
@@ -602,22 +600,6 @@ fn letter_square(letter: String, size: f32, text: f32, ink: Hsla) -> AnyElement 
         .into_any_element()
 }
 
-/// The words of a suggestion line: the strong part and the weak one.
-fn line_texts(line: &Line) -> (SharedString, SharedString) {
-    match line {
-        Line::Url { url, title, .. } | Line::Bookmark { url, title } if title.is_empty() => {
-            (url.clone().into(), "".into())
-        }
-        Line::Url { url, title, .. } => (title.clone().into(), url.clone().into()),
-        Line::Bookmark { url, title } => (format!("\u{2605} {title}").into(), url.clone().into()),
-        Line::OpenTab { title, .. } => ("Switch to tab".into(), title.clone().into()),
-        Line::Search { query } => (
-            format!("Search for \u{201c}{query}\u{201d}").into(),
-            "".into(),
-        ),
-    }
-}
-
 impl Render for NewTabPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<NewTabPage>) -> impl IntoElement {
         let theme = Theme::for_appearance(window.appearance());
@@ -634,12 +616,7 @@ impl Render for NewTabPage {
         }
 
         let state = self.browser.read(cx).state();
-        let accent = if state.settings.flags.spaces {
-            state.spaces.current_space().accent
-        } else {
-            0
-        };
-        let frame = frame_colours(accent, theme.dark);
+        let frame = frame_colours(current_accent(state), theme.dark);
         let metrics = metrics(page_width(window, state), self.tiles.len());
         let chip = chip_label(state);
         let hint = if self.private {
@@ -775,7 +752,7 @@ impl Render for NewTabPage {
             grid.into_any_element()
         } else {
             let rows = self.lines.iter().enumerate().map(|(i, line)| {
-                let (strong, weak) = line_texts(line);
+                let (strong, weak) = line.texts();
                 let chosen = self.chosen == Some(i);
                 div()
                     .id(("newtab-suggestion", i))
@@ -857,7 +834,7 @@ impl Render for NewTabPage {
                          _: &MouseDownEvent,
                          window: &mut Window,
                          cx: &mut Context<NewTabPage>| {
-                            open_profile_menu(window, cx, this.chip.get());
+                            foot::open_profile_menu(window, cx, this.chip.get());
                         },
                     )),
                 )
@@ -1284,6 +1261,21 @@ mod tests {
         settings.tabs_position = TabsPosition::Left;
         settings.flags.spaces = false;
         assert!(!chip_visible(&settings));
+    }
+
+    /// P6 (integration): the chip opens the bottom bar's profile menu at the chip, not a stub.
+    #[test]
+    fn the_chip_opens_the_bars_profile_menu() {
+        let source = include_str!("newtab.rs");
+        let production = &source[..source.find("#[cfg(test)]").unwrap()];
+        assert!(
+            production.contains("foot::open_profile_menu(window, cx, this.chip.get());"),
+            "the chip's press must call `foot::open_profile_menu` with the chip's bounds"
+        );
+        assert!(
+            !production.contains("fn open_profile_menu"),
+            "a local stub of the profile menu is back"
+        );
     }
 
     #[test]

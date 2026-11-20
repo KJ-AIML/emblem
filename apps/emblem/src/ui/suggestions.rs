@@ -44,6 +44,29 @@ impl Line {
     }
 }
 
+impl Line {
+    /// The words of the line: the strong part (a title, or the address when there is no title) and
+    /// the weak one (the address, or the tab's title). The pill's panel and the new-tab page's list
+    /// both draw these, so the wording is in one place.
+    pub fn texts(&self) -> (SharedString, SharedString) {
+        match self {
+            Line::Url { url, title, .. } | Line::Bookmark { url, title } if title.is_empty() => {
+                (url.clone().into(), "".into())
+            }
+            Line::Url { url, title, .. } => (title.clone().into(), url.clone().into()),
+            // A star before the title says the page is a bookmark.
+            Line::Bookmark { url, title } => {
+                (format!("\u{2605} {title}").into(), url.clone().into())
+            }
+            Line::OpenTab { title, .. } => ("Switch to tab".into(), title.clone().into()),
+            Line::Search { query } => (
+                format!("Search for \u{201c}{query}\u{201d}").into(),
+                "".into(),
+            ),
+        }
+    }
+}
+
 /// `field.suggest`'s answer as lines; anything else is no lines.
 pub fn lines_of(answer: Option<Value>) -> Vec<Line> {
     answer
@@ -85,23 +108,7 @@ impl Render for Suggestions {
         let main = self.main;
         let rows = self.lines.iter().enumerate().map(|(i, line)| {
             let chosen = self.chosen == Some(i);
-            let (strong, weak): (SharedString, SharedString) = match line {
-                Line::Url { url, title, .. } | Line::Bookmark { url, title }
-                    if title.is_empty() =>
-                {
-                    (url.clone().into(), "".into())
-                }
-                Line::Url { url, title, .. } => (title.clone().into(), url.clone().into()),
-                // A star before the title says the page is a bookmark.
-                Line::Bookmark { url, title } => {
-                    (format!("\u{2605} {title}").into(), url.clone().into())
-                }
-                Line::OpenTab { title, .. } => ("Switch to tab".into(), title.clone().into()),
-                Line::Search { query } => (
-                    format!("Search for \u{201c}{query}\u{201d}").into(),
-                    "".into(),
-                ),
-            };
+            let (strong, weak) = line.texts();
             div()
                 .id(("suggestion", i))
                 .h(px(ROW))
@@ -160,6 +167,56 @@ mod tests {
     };
     use emblem_primitives::{Millis, SiteUrl, SurfaceId};
     use std::sync::Arc;
+
+    /// The wording of a line, for the pill's panel and the new-tab page alike (the page used to
+    /// carry a copy: a source check keeps it from coming back).
+    #[test]
+    fn a_line_says_what_it_is_in_one_place() {
+        let text = |l: &Line| {
+            let (strong, weak) = l.texts();
+            (strong.to_string(), weak.to_string())
+        };
+        let url = |title: &str| Line::Url {
+            url: "https://a.example/".to_owned(),
+            title: title.to_owned(),
+            inline: false,
+        };
+        assert_eq!(
+            text(&url("A page")),
+            ("A page".to_owned(), "https://a.example/".to_owned())
+        );
+        assert_eq!(
+            text(&url("")),
+            ("https://a.example/".to_owned(), String::new()),
+            "no title: the address alone"
+        );
+        let bookmark = Line::Bookmark {
+            url: "https://b.example/".to_owned(),
+            title: "B".to_owned(),
+        };
+        assert_eq!(
+            text(&bookmark),
+            ("\u{2605} B".to_owned(), "https://b.example/".to_owned())
+        );
+        let tab = Line::OpenTab {
+            id: TabId(4),
+            title: "Mail".to_owned(),
+        };
+        assert_eq!(text(&tab), ("Switch to tab".to_owned(), "Mail".to_owned()));
+        let search = Line::Search {
+            query: "rust".to_owned(),
+        };
+        assert_eq!(
+            text(&search),
+            ("Search for \u{201c}rust\u{201d}".to_owned(), String::new())
+        );
+        let page = include_str!("pages/newtab.rs");
+        let page = &page[..page.find("#[cfg(test)]").unwrap()];
+        assert!(
+            !page.contains("Switch to tab") && !page.contains("Search for"),
+            "the new-tab page carries its own copy of the suggestion wording"
+        );
+    }
 
     struct NoWeb;
     impl WebEngine for NoWeb {

@@ -97,11 +97,6 @@ impl Icon {
 
 /// An icon as a GPUI element: a square `size` wide, drawn in `colour` (the SVG's alpha is the
 /// shape, so the tint is the element's text colour). It does not shrink in a flex row.
-// `dead_code`: the chrome tasks of P6 (A, B, D) are the first callers; the integration removes this.
-#[allow(
-    dead_code,
-    reason = "P6 skeleton: the chrome tasks are the first callers"
-)]
 pub fn icon(i: Icon, size: Pixels, colour: Hsla) -> impl IntoElement {
     svg()
         .path(i.path())

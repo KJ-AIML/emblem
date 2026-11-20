@@ -93,8 +93,9 @@ pub(super) type SharedOverlay = Rc<RefCell<Option<Overlay<Suggestions>>>>;
 /// The gap between the field and the suggestions panel.
 const PANEL_GAP: f32 = 4.;
 
-/// The suggestions panel is at least this wide: the field in the sidebar is narrower than a line
-/// of suggestions needs, so the panel is left-aligned to the field and reaches out over the page.
+/// The suggestions panel is at least this wide: the pill in the toolbar can be narrower than a line
+/// of suggestions needs (it shrinks to 140 pt in a narrow window), so the panel is left-aligned to
+/// the pill and reaches out over the page.
 const PANEL_MIN_W: f32 = 420.;
 
 /// `DRAWABLES` on a GPUI window.
@@ -111,16 +112,6 @@ fn f32_of(n: u32) -> f32 {
     u16::try_from(n).map_or(f32::from(u16::MAX), f32::from)
 }
 
-/// The space whose colours the frame wears: the current space's accent with the `spaces` flag on,
-/// else 0, the neutral look (the one implicit space).
-pub(super) fn accent_of(state: &emblem_domain::BrowserState) -> u8 {
-    if state.settings.flags.spaces {
-        state.spaces.current_space().accent
-    } else {
-        0
-    }
-}
-
 /// The frame's gradient, top to bottom (one quad: no blur, no vibrancy).
 pub(super) fn frame_gradient(colours: &FrameColours) -> Background {
     linear_gradient(
@@ -130,20 +121,25 @@ pub(super) fn frame_gradient(colours: &FrameColours) -> Background {
     )
 }
 
-/// A blank tab starts in the address field, but only where the field can be seen: where the pill is
-/// hidden (a toolbar too narrow for it) the keyboard stays with the page, or typing would go into a
-/// field nobody sees.
-fn starts_in_field(blank: bool, field_visible: bool) -> bool {
-    blank && field_visible
+/// Is the new-tab page what the selected tab shows (a blank tab)? Its own search box is the address
+/// field there, and takes the keyboard.
+fn new_tab_page_shown(state: &emblem_domain::BrowserState) -> bool {
+    state
+        .strip
+        .selected_tab()
+        .is_some_and(crate::ui::pages::newtab::shows)
 }
 
-/// Whether the address field is on screen this frame: always with the tabs on top (the toolbar has
-/// it), and with the tabs on the left where the toolbar has room for the pill.
-fn field_visible(plan: &layout::Plan, left: bool) -> bool {
+/// Whether the address field is on screen this frame: always with the tabs on top (the bar has
+/// it), and with the tabs on the left where the toolbar has room for the pill and the page is not
+/// the new-tab page (which has a search box of its own: the toolbar shows buttons only, as in the
+/// references).
+fn field_visible(plan: &layout::Plan, left: bool, new_tab_page: bool) -> bool {
     !left
-        || plan
-            .toolbar
-            .is_some_and(|t| toolbar::geometry(t.w, plan.toolbar_inset()).pill.is_some())
+        || (!new_tab_page
+            && plan
+                .toolbar
+                .is_some_and(|t| toolbar::geometry(t.w, plan.toolbar_inset()).pill.is_some()))
 }
 
 /// Where the peek's panel starts, from the window's top: under the toolbar (`top`, the last frame's
@@ -895,21 +891,10 @@ impl WindowView {
             trampoline::guard(|| Browser::quit(&browser, cx));
             true
         });
-        // A blank tab starts in the field, a page with the keyboard; a toolbar too narrow for the
-        // pill hides the field, so then the page keeps it (⌘L does not bring it either).
-        let blank = self
-            .browser
-            .read(cx)
-            .state()
-            .strip
-            .selected_tab()
-            .is_none_or(|t| t.url.is_none());
-        let planned = self.planned(window, cx);
-        if starts_in_field(blank, field_visible(&planned.plan, planned.left)) {
-            self.focus_field(window, cx);
-        } else {
-            self.focus_page(window, cx);
-        }
+        // The page has the keyboard. For a blank tab the page is the new-tab page, whose search box
+        // takes it on the next frame (`focus_page` puts GPUI focus on the slot, which the page
+        // redirects): the pill is not asked, so it never has a caret nobody expects.
+        self.focus_page(window, cx);
     }
 
     // ---- focus --------------------------------------------------------------------------------
@@ -1595,21 +1580,20 @@ impl Render for WindowView {
         }
         // A toolbar too narrow for the pill while the field is being edited (the window's minimum
         // keeps it from happening): the edit ends and the page has the keyboard (after this frame).
-        if field_off_screen(
-            self.field.read(cx).is_editing(),
-            left,
-            field_visible(&plan, left),
-        ) {
+        let blank_page = new_tab_page_shown(self.browser.read(cx).state());
+        let pill_shown = field_visible(&plan, left, blank_page);
+        if field_off_screen(self.field.read(cx).is_editing(), left, pill_shown) {
             cx.defer_in(window, |this, window, cx| {
                 this.leave_field(cx);
                 this.focus_page(window, cx);
             });
         }
 
-        // The foot of the sidebar (P5): this window's view of it, made before the frame reads the
-        // state (it needs the app mutably). None with the flag off or the tabs across the top;
-        // with the sidebar folded away it is kept (width 0), and a menu item that wants a card
-        // asks `card_route` whether the sidebar is drawn.
+        // The bottom bar of the sidebar (P6): this window's view of it, made before the frame reads
+        // the state (it needs the app mutably). It exists on every left-tabs window, with the flag
+        // on or off (off: the downloads button alone), and None with the tabs across the top; with
+        // the sidebar folded away it is kept (width 0), and a menu item that wants a card asks
+        // `card_route` whether the sidebar is drawn.
         let root = cx.weak_entity();
         let foot = foot::entity(
             window,
@@ -1623,7 +1607,7 @@ impl Render for WindowView {
         let state = self.browser.read(cx).state();
         let loading = state.strip.selected_tab().is_some_and(|t| t.loading);
         // The frame's colours for the current space (one call: nothing here mixes a colour).
-        let colours = theme::frame_colours(accent_of(state), theme.dark);
+        let colours = theme::frame_colours(theme::current_accent(state), theme.dark);
 
         // The list scrolls to the selected tab when the selection or the tab count changes, and
         // on no other frame (`sidebar::scroll_step`).
@@ -1717,7 +1701,7 @@ impl Render for WindowView {
                     &colours,
                     (t.w, plan.toolbar_inset()),
                     !full_screen,
-                    field.into_any_element(),
+                    pill_shown.then(|| field.into_any_element()),
                 )
             });
             let card = div()
@@ -2017,7 +2001,7 @@ mod tests {
     }
 
     /// The panel hangs under the field, left-aligned to it, and is at least `PANEL_MIN_W` wide: the
-    /// field in the sidebar is narrower than a line of suggestions needs.
+    /// pill can be narrower than a line of suggestions needs.
     #[test]
     fn the_suggestions_panel_is_left_aligned_to_the_field_and_at_least_420_wide() {
         let narrow = Bounds::new(point(px(8.), px(46.)), size(px(224.), px(28.)));
@@ -2067,13 +2051,26 @@ mod tests {
         );
     }
 
-    /// S3-1: a blank tab starts in the field only where the field is on screen.
+    /// P6 (integration): a blank tab shows the new-tab page, whose own search box takes the keyboard,
+    /// so the window never starts in the pill (S3-1 asked the same for a pill nobody sees): `opened`
+    /// hands the keyboard to the page, which is the new-tab page for a blank tab, and the field only
+    /// by ⌘L and a click.
     #[test]
-    fn a_blank_tab_does_not_start_in_a_field_nobody_sees() {
-        assert!(starts_in_field(true, true));
-        assert!(!starts_in_field(true, false));
-        assert!(!starts_in_field(false, true));
-        assert!(!starts_in_field(false, false));
+    fn the_window_opens_with_the_page_holding_the_keyboard_never_the_pill() {
+        let source = production_source();
+        let opened = &source[source.find("    fn opened(").unwrap()..];
+        let opened = &opened[..opened.find("    // ---- focus").unwrap()];
+        assert!(
+            !opened.contains("focus_field("),
+            "`opened` must not put the keyboard in the pill: a blank tab's page takes it"
+        );
+        assert!(opened.contains("self.focus_page(window, cx);"), "{opened}");
+    }
+
+    /// The part of this file before its tests.
+    fn production_source() -> &'static str {
+        let source = include_str!("window.rs");
+        &source[..source.find("#[cfg(test)]").unwrap_or(source.len())]
     }
 
     /// The live width follows the pointer from where the edge was and stays within the limits.
@@ -2198,13 +2195,39 @@ mod tests {
         for folded in [false, true] {
             for width in (520..2000_u16).step_by(11).map(f32::from) {
                 let plan = plan_of(true, folded, false, width);
-                assert!(field_visible(&plan, true), "folded {folded} width {width}");
+                assert!(
+                    field_visible(&plan, true, false),
+                    "folded {folded} width {width}"
+                );
             }
         }
         // Only a squeezed-out window narrower than that loses it; the tabs on top never do.
         let tiny = plan_of(true, true, false, 330.);
-        assert!(!field_visible(&tiny, true));
-        assert!(field_visible(&tiny, false));
+        assert!(!field_visible(&tiny, true, false));
+        assert!(field_visible(&tiny, false, false));
+    }
+
+    /// P6 (plan decision 1, the reference): on the new-tab page the toolbar draws no pill (the page's
+    /// own search box is the address field there), in the Left window at every width; the Top
+    /// window's bar is always there.
+    #[test]
+    fn the_new_tab_page_has_no_pill_in_the_toolbar() {
+        for folded in [false, true] {
+            for width in [520., 800., 1400.] {
+                let plan = plan_of(true, folded, false, width);
+                assert!(field_visible(&plan, true, false), "{folded} {width}");
+                assert!(!field_visible(&plan, true, true), "{folded} {width}");
+            }
+        }
+        let plan = plan_of(false, false, false, 1000.);
+        assert!(field_visible(&plan, false, true), "the Top bar stays");
+        // A pill that is not shown cannot be edited: ⌘L on a blank tab hands the keyboard on to the
+        // page's search box (`field_off_screen`).
+        assert!(field_off_screen(
+            true,
+            true,
+            field_visible(&plan_of(true, false, false, 800.), true, true)
+        ));
     }
 
     /// P6: the peek's panel hangs from under the toolbar and never starts off the window.
@@ -2221,23 +2244,6 @@ mod tests {
         let bottom = plan.toolbar.map_or(0., |t| t.y + t.h);
         assert_eq!(bottom, layout::CARD_TOP_GAP + layout::TOOLBAR_H);
         assert_eq!(peek_panel_top(bottom, 800.), bottom);
-    }
-
-    /// P6: the frame wears the current space's accent with the `spaces` flag on, the neutral 0
-    /// with it off.
-    #[test]
-    fn the_frame_wears_the_current_spaces_accent_only_with_the_flag_on() {
-        let mut state = emblem_domain::BrowserState::default();
-        let mut list = state.spaces.list().to_vec();
-        list[0].accent = 5;
-        state.spaces = emblem_domain::Spaces::from_parts(list, emblem_primitives::SpaceId::FIRST);
-        assert_eq!(
-            accent_of(&state),
-            0,
-            "the flag is off: one implicit neutral space"
-        );
-        state.settings.flags.spaces = true;
-        assert_eq!(accent_of(&state), 5);
     }
 
     /// H1 and P6: the Left window has a strip across the top of the card that moves it in every state

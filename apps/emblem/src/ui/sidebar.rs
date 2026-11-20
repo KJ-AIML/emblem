@@ -32,7 +32,7 @@ use serde_json::json;
 use crate::app::Browser;
 use crate::ui::icons::{Icon, icon};
 use crate::ui::layout::{Rect, TOOLBAR_H};
-use crate::ui::tab_row::{IconImages, Look, PIN_H, Place, SIDE_ROW_H, run, tab};
+use crate::ui::tab_row::{IconImages, Look, PIN_H, Place, SIDE_ROW_H, run, tab, tints};
 use crate::ui::theme::Theme;
 use crate::ui::window::{WindowView, drag_area};
 
@@ -305,7 +305,7 @@ fn new_tab_row(
         .rounded(px(8.))
         .text_size(px(LABEL_SIZE))
         .text_color(theme.ink_dim)
-        .hover(|s| s.bg(theme.side_hover))
+        .hover(|s| s.bg(tints(Look::Side, theme).hover))
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             run(&browser, &root, "tab.new", json!({}), window, cx);
         })

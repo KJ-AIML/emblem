@@ -25,6 +25,7 @@ use serde_json::json;
 use crate::app::{Browser, with_browser};
 use crate::ui::icons::{Icon, icon};
 use crate::ui::layout::TOOLBAR_H;
+use crate::ui::tab_row::{Look, tints};
 use crate::ui::theme::{FrameColours, Theme};
 use crate::ui::window::drag_area;
 
@@ -165,7 +166,7 @@ fn button(
         .size(px(BUTTON))
         .rounded(px(6.))
         .when_some(command, |d, command| {
-            d.hover(|s| s.bg(theme.side_hover))
+            d.hover(|s| s.bg(tints(Look::Side, theme).hover))
                 .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                     with_browser(&browser, cx, |b, cx| b.ui(command, json!({}), cx));
                 })
@@ -175,7 +176,8 @@ fn button(
 }
 
 /// The toolbar element: `field` is the address pill's field box (the window's, with its
-/// suggestions canvas), placed at `geometry`'s pill. `inset` is the lights' room
+/// suggestions canvas), placed at `geometry`'s pill; `None` where the pill is not shown (the new-tab
+/// page has a search box of its own). `inset` is the lights' room
 /// (`Plan::toolbar_inset`); `drags` says whether the toolbar's empty parts move the window (not in
 /// full screen). The hairline under it is the accent while the selected page loads.
 pub fn toolbar(
@@ -185,7 +187,7 @@ pub fn toolbar(
     colours: &FrameColours,
     (width, inset): (f32, f32),
     drags: bool,
-    field: AnyElement,
+    field: Option<AnyElement>,
 ) -> AnyElement {
     let tab = state.strip.selected_tab();
     let loading = tab.is_some_and(|t| t.loading);
@@ -248,8 +250,8 @@ pub fn toolbar(
                 .gap(px(BUTTON_GAP))
                 .children(buttons),
         );
-    match place.pill {
-        Some((x, pill_w)) => row
+    match (place.pill, field) {
+        (Some((x, pill_w)), Some(field)) => row
             .child(
                 grab(div())
                     .flex_none()
@@ -266,7 +268,7 @@ pub fn toolbar(
                     .child(field),
             )
             .child(grab(div()).flex_1().h_full()),
-        None => row.child(grab(div()).flex_1().h_full()),
+        _ => row.child(grab(div()).flex_1().h_full()),
     }
     .into_any_element()
 }
