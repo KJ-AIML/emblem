@@ -6,7 +6,7 @@
 //!
 //! - **The downloads button** (`Icon::Download`) runs what the Show Downloads menu item runs:
 //!   `page.open {"page":"downloads"}`.
-//! - **The dots**: one per space, 6 pt, the current one 8 pt and bright, the others dim, 8 pt apart.
+//! - **The dots**: one per space, all 6 pt and 12 pt apart, the current one bright, the others dim.
 //!   A click enters the space (`space.enter`); a right click opens the space menu about that space
 //!   (`space_menu`). More dots than fit (at most 9, fewer in a narrow sidebar): the first and the
 //!   last stay, the window of dots around the current space shows, and a "…" stands for each gap
@@ -83,11 +83,11 @@ const PAD_BOTTOM: f32 = 8.;
 /// The bar's height: the button and its padding. Fixed, so the list above it (`flex_1`) takes what
 /// is left and `sidebar::split` and the list's height maths hold.
 pub const FOOT_H: f32 = BTN + PAD_TOP + PAD_BOTTOM;
-/// A dot's diameter, the current one's, and the distance between two dots' centres, in points (P6
-/// tuning: the reference's dots are small, 5 points and 7 for the current one, 12 apart; they were
-/// 6 and 8 at 14). The pitch is the same at every pair, the current dot's neighbours included.
-pub const DOT: f32 = 5.;
-pub const DOT_CURRENT: f32 = 7.;
+/// A dot's diameter and the distance between two dots' centres, in points. Measured on the
+/// reference's pixels, all its dots are the same size (about 5.8 pt) and the current one differs
+/// only in brightness (P6 tuning ruling): every dot is 6 pt, the current one is the bright one. The
+/// pitch is the same at every pair, the current dot's neighbours included.
+pub const DOT: f32 = 6.;
 pub const DOT_PITCH: f32 = 12.;
 /// The most dots the row ever shows, whatever the width and the number of spaces.
 pub const MAX_DOTS: usize = 9;
@@ -376,17 +376,27 @@ pub fn chip_route(
     }
 }
 
-/// The strengths of the ink the dots are drawn in: the others' (dim: the reference's are about a
-/// quarter, measured from its pixels; a little more here, as they are small) and the one under the
-/// pointer. The current space's is the ink itself.
-pub const DOT_DIM: f32 = 0.3;
+/// The strengths of the ink the dots are drawn in: the others' (dim) and the one under the pointer.
+/// The current space's is the ink itself. A dot is the only per-space control left on screen, so the
+/// dim ones are held to the 3:1 of a non-text control (WCAG 1.4.11) on every accent's sidebar in both
+/// appearances (P6 review L1; the reference's are dimmer, about a quarter): 42 % of the light ink on
+/// a dark sidebar, 52 % of the dark ink on a light one (`the_dim_dots_are_at_least_3_to_1...`).
 pub const DOT_HOVER: f32 = 0.75;
+
+/// How much of the ink a dim dot is, in the dark or the light appearance.
+pub const fn dot_dim(dark: bool) -> f32 {
+    if dark { 0.42 } else { 0.52 }
+}
 
 /// The colours of the dots: the current space's (bright), the others' (dim) and the one under the
 /// pointer. Ink at three strengths, so they follow the sidebar's tint like the pills do.
 pub fn dot_colours(theme: Theme) -> (Hsla, Hsla, Hsla) {
     let ink = Hsla::from(theme.ink);
-    (ink, ink.opacity(DOT_DIM), ink.opacity(DOT_HOVER))
+    (
+        ink,
+        ink.opacity(dot_dim(theme.dark)),
+        ink.opacity(DOT_HOVER),
+    )
 }
 
 // ---- the keyboard hand-off: a pure machine ---------------------------------------------------------
@@ -1130,9 +1140,8 @@ impl Foot {
             .h(px(BTN));
         match slot {
             Slot::Dot { index, current } => {
-                let size = if current { DOT_CURRENT } else { DOT };
                 let dot = div()
-                    .size(px(size))
+                    .size(px(DOT))
                     .rounded_full()
                     .bg(if current { bright } else { dim })
                     .when(!current, |d| d.group_hover(group, move |s| s.bg(hover)));
@@ -1549,12 +1558,12 @@ mod tests {
 
     // ---- the dots: sizes, room, windows ---------------------------------------------------------
 
-    /// A dot is 5 points, the current one 7, and their centres are 12 apart whichever is current (P6
-    /// tuning: they were 6 and 8 at 14); a slot is one pitch wide (its click target); the bar is 36
-    /// points high (the sidebar's seam, `sidebar::bottom`).
+    /// A dot is 6 points whichever is current (it is only brighter), and their centres are 12 apart; a
+    /// slot is one pitch wide (its click target); the bar is 36 points high (the sidebar's seam,
+    /// `sidebar::bottom`). P6 tuning ruling: the reference's five dots are all about 5.8 pt.
     #[test]
-    fn a_dot_is_5_points_the_current_one_7_and_their_centres_are_12_apart() {
-        assert_eq!((DOT, DOT_CURRENT, DOT_PITCH, BTN), (5., 7., 12., 26.));
+    fn a_dot_is_6_points_the_current_one_is_only_brighter_and_their_centres_are_12_apart() {
+        assert_eq!((DOT, DOT_PITCH, BTN), (6., 12., 26.));
         let other = Slot::Dot {
             index: 0,
             current: false,
@@ -1570,8 +1579,13 @@ mod tests {
         assert_eq!(dots_width(&[other, other]), 24.);
         assert_eq!(dots_width(&[other, current, other]), 3. * DOT_PITCH);
         assert_eq!(dots_width(&[]), 0.);
-        // The dots fit their slots, and the current one is the bigger.
-        const { assert!(DOT < DOT_CURRENT && DOT_CURRENT < DOT_PITCH) };
+        // The dot fits its slot.
+        const { assert!(DOT < DOT_PITCH) };
+        // The view draws every dot at that one size: there is no second size for the current one.
+        let cell = squashed("    fn dot_cell(", "    /// The popover over the row");
+        assert!(cell.contains(".size(px(DOT))"), "{cell}");
+        assert!(!cell.contains("DOT_CURRENT"), "{cell}");
+        assert!(!cell.contains("ifcurrent{DOT"), "{cell}");
         // The centres: a pitch apart, in a row of five whichever is current.
         for at in 0..5 {
             let slots: Vec<Slot> = (0..5)
@@ -1839,10 +1853,41 @@ mod tests {
                 bright.a > hover.a && hover.a > dim.a && dim.a > 0.,
                 "dark {dark}"
             );
-            // The dim dot is a quarter to a third of the ink (the reference's is 24 %), so the
-            // current one is clearly the one.
-            assert!((0.2..=0.35).contains(&dim.a), "dark {dark}: {}", dim.a);
-            assert_eq!((dim.a, hover.a), (DOT_DIM, DOT_HOVER));
+            assert_eq!((dim.a, hover.a), (dot_dim(dark), DOT_HOVER));
+            // Dim, yet at most 60 % of the ink: the current one is still plainly the one.
+            assert!(dim.a <= 0.6, "dark {dark}: {}", dim.a);
+        }
+        assert!(
+            dot_dim(false) > dot_dim(true),
+            "a light sidebar needs more ink"
+        );
+    }
+
+    /// P6 review L1: a dim dot is the only per-space control left on screen, so it is at least 3:1
+    /// against the sidebar it lies on (WCAG 1.4.11): over both stops of all eight accents in both
+    /// appearances (it was 2.4:1 light, and under 3:1 dark since the tuning dimmed it to 30 %). The
+    /// hovered dot and the current one are clearer still, in that order.
+    #[test]
+    fn the_dim_dots_are_at_least_3_to_1_on_every_accents_sidebar() {
+        use crate::ui::theme::{
+            frame_colours,
+            measure::{contrast, over},
+        };
+        for dark in [false, true] {
+            let (bright, dim, hover) = dot_colours(Theme::new(dark));
+            for accent in 0..=7 {
+                let frame = frame_colours(accent, dark);
+                for ground in [frame.sidebar_top, frame.sidebar_bottom] {
+                    let on = |dot: Hsla| contrast(over(dot, ground), ground);
+                    assert!(
+                        on(dim) >= 3.,
+                        "accent {accent}, dark {dark}: a dim dot is {:.2}:1",
+                        on(dim)
+                    );
+                    assert!(on(hover) > on(dim), "accent {accent}, dark {dark}");
+                    assert!(on(bright) > on(hover), "accent {accent}, dark {dark}");
+                }
+            }
         }
     }
 

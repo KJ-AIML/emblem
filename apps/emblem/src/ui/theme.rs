@@ -32,8 +32,10 @@ pub const PAGE: Pair = Pair::new(0xffffffff, 0x1b1b1dff);
 pub const RULE: Pair = Pair::new(0xd9d9deff, 0x3a3a3fff);
 /// Strong text: titles, the registrable domain.
 pub const INK: Pair = Pair::new(0x1d1d1fff, 0xf2f2f4ff);
-/// Weak text: the subdomain, placeholders, a sleeping tab.
-pub const INK_DIM: Pair = Pair::new(0x8a8a90ff, 0x8e8e94ff);
+/// Weak text: the subdomain, placeholders, a sleeping tab, hints, tile labels. Small text (11 to 13
+/// pt), so the light one is held to 4.5:1 on every light ground (it was #8a8a90, 3.0:1 on the frame
+/// and 2.8:1 on a hovered row: P6 review L1; `the_light_muted_ink_is_aa_on_every_light_ground`).
+pub const INK_DIM: Pair = Pair::new(0x65656bff, 0x8e8e94ff);
 /// A tab under the pointer.
 pub const TAB_HOVER: Pair = Pair::new(0xe4e4e8ff, 0x2e2e32ff);
 /// The selected tab.
@@ -134,11 +136,11 @@ const DARK_TINTS: [Tint; 7] = [
     Tint::new(0x1e1924, 0x2a2430, 0x19171c), // Violet
 ];
 
-/// The same in a light appearance: a whisper, because the muted ink (`INK_DIM`, 3.1:1 on the neutral
-/// frame) has only a little room: a tint may not take the frame's luminance below 0.877 or the
-/// muted ink would fall under 3:1 on it. Lightness 0.953 at the top, 0.968 at the bottom and 0.992 on
-/// the card; the saturation is the most each hue allows within that (0.29 for Violet, 0.37 for
-/// Maroon, 0.42 for the rest).
+/// The same in a light appearance: a whisper (the owner's ruling kept the tints as they were when the
+/// muted ink was darkened to 4.5:1, P6 review L1; they could now be stronger: a tint may not take the
+/// frame's luminance below about 0.80, where the muted ink would fall under 4.5:1 on it). Lightness
+/// 0.953 at the top, 0.968 at the bottom and 0.992 on the card; the saturation is the most each hue
+/// allowed within the old floor (0.29 for Violet, 0.37 for Maroon, 0.42 for the rest).
 const LIGHT_TINTS: [Tint; 7] = [
     Tint::new(0xf7efef, 0xfaf4f4, 0xfefcfc), // Maroon
     Tint::new(0xf8f2ee, 0xfaf6f3, 0xfefdfc), // Orange
@@ -284,6 +286,46 @@ impl Theme {
             side_selected: SIDE_SELECTED.pick(dark),
             side_hover: SIDE_HOVER.pick(dark),
         }
+    }
+}
+
+/// The contrast maths the tests of the views share (WCAG 2.x): the relative luminance of an
+/// opaque colour, the ratio of two, and one translucent colour laid over another (as GPUI blends
+/// it, channel by channel in sRGB).
+#[cfg(test)]
+pub(super) mod measure {
+    use gpui::{Hsla, Rgba};
+
+    /// WCAG relative luminance of an opaque colour.
+    pub fn luminance(colour: Hsla) -> f32 {
+        let rgb = Rgba::from(colour);
+        let linear = |c: f32| {
+            if c <= 0.040_45 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(rgb.r) + 0.7152 * linear(rgb.g) + 0.0722 * linear(rgb.b)
+    }
+
+    /// The contrast ratio of two opaque colours, 1 to 21.
+    pub fn contrast(a: Hsla, b: Hsla) -> f32 {
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    /// `veil` (its own alpha) laid over the opaque `base`: opaque.
+    pub fn over(veil: Hsla, base: Hsla) -> Hsla {
+        let (v, b) = (Rgba::from(veil), Rgba::from(base));
+        let mix = |top: f32, under: f32| top * v.a + under * (1. - v.a);
+        Rgba {
+            r: mix(v.r, b.r),
+            g: mix(v.g, b.g),
+            b: mix(v.b, b.b),
+            a: 1.,
+        }
+        .into()
     }
 }
 
@@ -575,22 +617,46 @@ mod tests {
         }
     }
 
-    /// WCAG relative luminance of an opaque colour.
-    fn luminance(colour: Hsla) -> f32 {
-        let rgb = Rgba::from(colour);
-        let linear = |c: f32| {
-            if c <= 0.040_45 {
-                c / 12.92
-            } else {
-                ((c + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        0.2126 * linear(rgb.r) + 0.7152 * linear(rgb.g) + 0.0722 * linear(rgb.b)
-    }
+    use super::measure::{contrast, luminance};
 
-    fn contrast(a: Hsla, b: Hsla) -> f32 {
-        let (a, b) = (luminance(a), luminance(b));
-        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    /// P6 review L1: the muted ink is small text (11 to 13 pt: tile labels, hints, the subdomain, the
+    /// "…" of the bar, a menu's status lines), so in the light appearance it is held to the 4.5:1 of
+    /// WCAG AA on every ground it is drawn on: the frame (both stops of all eight accents), the card,
+    /// the page, the fields, the panel, the strip's greys and the new-tab page's card. (Its darker
+    /// value was 3.0:1 on the frame, and under 3:1 on a hovered row.) The dark appearance was
+    /// already over 3:1 on the grounds it sits on, which `text_stays_readable_on_every_accent...` holds.
+    #[test]
+    fn the_light_muted_ink_is_aa_on_every_light_ground() {
+        let dim: Hsla = INK_DIM.pick(false).into();
+        let mut grounds: Vec<(String, Hsla)> = Vec::new();
+        for accent in 0..=7 {
+            let colours = frame_colours(accent, false);
+            grounds.push((format!("accent {accent} sidebar top"), colours.sidebar_top));
+            grounds.push((
+                format!("accent {accent} sidebar bottom"),
+                colours.sidebar_bottom,
+            ));
+            grounds.push((format!("accent {accent} card"), colours.card));
+        }
+        for (name, pair) in [
+            ("CHROME", CHROME),
+            ("PAGE", PAGE),
+            ("FIELD", FIELD),
+            ("PANEL", PANEL),
+            ("PANEL_CHOSEN", PANEL_CHOSEN),
+            ("TAB_HOVER", TAB_HOVER),
+            ("TAB_SELECTED", TAB_SELECTED),
+            ("FRAME", FRAME),
+            ("NEUTRAL_CARD", NEUTRAL_CARD),
+        ] {
+            grounds.push((name.to_owned(), pair.pick(false).into()));
+        }
+        for (name, ground) in grounds {
+            let ratio = contrast(dim, ground);
+            assert!(ratio >= 4.5, "{name}: the muted ink is {ratio:.2}:1");
+        }
+        // It is still a muted grey, clearly lighter than the strong ink.
+        assert!(luminance(dim) > 4. * luminance(INK.pick(false).into()));
     }
 
     #[test]

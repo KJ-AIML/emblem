@@ -1057,30 +1057,7 @@ mod tests {
     /// and not assumed from the sidebar's).
     #[test]
     fn the_ink_is_readable_on_the_pill_over_every_accents_sidebar() {
-        fn over(veil: Hsla, base: Hsla) -> gpui::Rgba {
-            let (v, b) = (gpui::Rgba::from(veil), gpui::Rgba::from(base));
-            let mix = |top: f32, under: f32| top * v.a + under * (1. - v.a);
-            gpui::Rgba {
-                r: mix(v.r, b.r),
-                g: mix(v.g, b.g),
-                b: mix(v.b, b.b),
-                a: 1.,
-            }
-        }
-        fn luminance(c: gpui::Rgba) -> f32 {
-            let linear = |c: f32| {
-                if c <= 0.040_45 {
-                    c / 12.92
-                } else {
-                    ((c + 0.055) / 1.055).powf(2.4)
-                }
-            };
-            0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b)
-        }
-        let contrast = |a: gpui::Rgba, b: gpui::Rgba| {
-            let (a, b) = (luminance(a), luminance(b));
-            (a.max(b) + 0.05) / (a.min(b) + 0.05)
-        };
+        use crate::ui::theme::measure::{contrast, over};
         for dark in [false, true] {
             let theme = Theme::new(dark);
             let pill = tints(Look::Side, theme);
@@ -1088,13 +1065,35 @@ mod tests {
                 let frame = crate::ui::theme::frame_colours(accent, dark);
                 for ground in [frame.sidebar_top, frame.sidebar_bottom] {
                     for veil in [pill.selected, pill.hover, pill.tile] {
-                        let seen = over(veil, ground);
-                        let ratio = contrast(theme.ink, seen);
+                        let ratio = contrast(theme.ink.into(), over(veil, ground));
                         assert!(
                             ratio >= 4.5,
                             "accent {accent}, dark {dark}: ink on its pill is {ratio:.2}:1"
                         );
                     }
+                }
+            }
+        }
+    }
+
+    /// P6 review L1: the muted ink (the `+ New Tab` row's label and plus, a sleeping tab's title, the
+    /// "…" of the bar) sits on the hover pill too: at least 3:1 over both stops of all eight accents
+    /// in both appearances, and in the light one 4.5:1 as everywhere else (it was 2.8:1).
+    #[test]
+    fn the_muted_ink_is_readable_on_the_hover_pill_over_every_accents_sidebar() {
+        use crate::ui::theme::measure::{contrast, over};
+        for dark in [false, true] {
+            let theme = Theme::new(dark);
+            let hover = tints(Look::Side, theme).hover;
+            for accent in 0..8 {
+                let frame = crate::ui::theme::frame_colours(accent, dark);
+                for ground in [frame.sidebar_top, frame.sidebar_bottom] {
+                    let ratio = contrast(theme.ink_dim.into(), over(hover, ground));
+                    let least = if dark { 3. } else { 4.5 };
+                    assert!(
+                        ratio >= least,
+                        "accent {accent}, dark {dark}: muted ink on the hover pill is {ratio:.2}:1"
+                    );
                 }
             }
         }
