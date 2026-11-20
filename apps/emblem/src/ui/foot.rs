@@ -348,11 +348,17 @@ pub fn chip_route(spaces_on: bool, sidebar_drawn: bool, just_closed: bool) -> Ch
     }
 }
 
+/// The strengths of the ink the dots are drawn in: the others' (dim: the reference's are about a
+/// quarter, measured from its pixels; a little more here, as they are small) and the one under the
+/// pointer. The current space's is the ink itself.
+pub const DOT_DIM: f32 = 0.3;
+pub const DOT_HOVER: f32 = 0.75;
+
 /// The colours of the dots: the current space's (bright), the others' (dim) and the one under the
 /// pointer. Ink at three strengths, so they follow the sidebar's tint like the pills do.
 pub fn dot_colours(theme: Theme) -> (Hsla, Hsla, Hsla) {
     let ink = Hsla::from(theme.ink);
-    (ink, ink.opacity(0.4), ink.opacity(0.75))
+    (ink, ink.opacity(DOT_DIM), ink.opacity(DOT_HOVER))
 }
 
 // ---- the keyboard hand-off: a pure machine ---------------------------------------------------------
@@ -1799,6 +1805,10 @@ mod tests {
                 bright.a > hover.a && hover.a > dim.a && dim.a > 0.,
                 "dark {dark}"
             );
+            // The dim dot is a quarter to a third of the ink (the reference's is 24 %), so the
+            // current one is clearly the one.
+            assert!((0.2..=0.35).contains(&dim.a), "dark {dark}: {}", dim.a);
+            assert_eq!((dim.a, hover.a), (DOT_DIM, DOT_HOVER));
         }
     }
 
