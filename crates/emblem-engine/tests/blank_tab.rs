@@ -521,3 +521,45 @@ fn selecting_between_blank_tabs_and_pages_wakes_only_what_has_a_page() -> Res<()
     assert_eq!(w.tab(blank)?.life, Life::Record);
     Ok(())
 }
+
+#[test]
+fn a_blank_tab_that_goes_to_an_internal_page_has_no_view_to_give_up_and_makes_none() -> Res<()> {
+    let mut w = W::new()?;
+    let a = w.open(json!({}))?;
+    w.ui("tab.navigate", json!({ "url": "emblem://history" }))?;
+    assert_eq!(w.tab(a)?.life, Life::Internal);
+    assert_eq!(w.view_effects(), 0, "the window draws an internal page");
+    assert!(!w.tab(a)?.is_blank());
+    // From there to a web page: the selected tab is given its view, at the address.
+    w.ui("tab.navigate", json!({ "url": "https://a.example/" }))?;
+    assert_eq!(w.web.created, [a]);
+    Ok(())
+}
+
+#[test]
+fn history_moves_and_the_page_commands_say_there_is_no_page_in_a_blank_tab() -> Res<()> {
+    let mut w = W::new()?;
+    w.open(json!({}))?;
+    for cmd in ["tab.back", "tab.forward"] {
+        assert_eq!(
+            code(w.ui(cmd, json!({})))?,
+            ErrorCode::Unavailable,
+            "{cmd}"
+        );
+    }
+    assert_eq!(w.view_effects(), 0);
+    Ok(())
+}
+
+#[test]
+fn a_blank_tab_is_not_loading_and_a_navigated_one_is() -> Res<()> {
+    let mut w = W::new()?;
+    let a = w.open(json!({}))?;
+    assert!(!w.tab(a)?.loading);
+    assert_eq!(w.tab(a)?.load_began, None);
+    w.ui("tab.navigate", json!({ "url": "https://a.example/" }))?;
+    assert!(w.tab(a)?.loading);
+    w.web_event(WebEvent::LoadFinished { tab: a })?;
+    assert!(!w.tab(a)?.loading);
+    Ok(())
+}

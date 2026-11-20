@@ -65,8 +65,12 @@
 //!
 //! **Who holds a web view (R1).** Only the selected tab and `Background` tabs. A command that
 //! selects a tab asks `lifecycle::on_select` and carries out its `Wake` (`wake_effect`); a tab
-//! opened in the background gets its view at once and `last_used = now` (its `TabOpened`), so it
-//! does not sleep at the next tick; nothing else wakes a tab that is off screen. An internal
+//! opened in the background with an address gets its view at once and `last_used = now` (its
+//! `TabOpened`), so it does not sleep at the next tick; nothing else wakes a tab that is off
+//! screen. **A blank tab (no address: ⌘T, `tab.new {}`, the one a last close or an empty space
+//! leaves) holds no view**: it is a `Record` with no address (`Tab::is_blank`), the window draws its
+//! new-tab page, and its first navigation (`navigate_tab`) makes the view (P6, `tests/blank_tab.rs`).
+//! A pop-up has the view its page made, with or without an address. An internal
 //! page (`Life::Internal`) never holds one: no opener, wake, tick or restore makes it a view. A
 //! reader tab does, and wakes from the page the state keeps for it (`Effect::CreateReaderView`).
 

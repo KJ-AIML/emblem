@@ -32,7 +32,8 @@ pub enum TabOrigin {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Life {
-    /// Restored and never opened: a URL and a title, no web view.
+    /// Restored and never opened: a URL and a title, no web view. Also a blank tab (no URL: ⌘T),
+    /// which gets its view with its first navigation (`Tab::is_blank`).
     Record,
     /// On screen, with a web view. At most one tab, the selected one.
     Active,

@@ -218,7 +218,8 @@ pub(crate) struct NewParams {
     pub background: bool,
 }
 
-/// `tab.new {url?, private?, background?}`: a new tab, with its web view. A script on a real world
+/// `tab.new {url?, private?, background?}`: a new tab, with its web view when it has an address (a
+/// blank one has none until its first navigation: see `open_tab`). A script on a real world
 /// cannot open a private one (`refuse_private_for_script`), and may keep at most `MAX_SCRIPT_TABS`
 /// tabs it opened (`busy` past that, see the module docs).
 pub(crate) struct TabNew;
@@ -306,7 +307,8 @@ impl Command for TabNewPrivate {
 ///
 /// **The last tab, from the window** (⌘W, the × on the last row): the window is never left with no
 /// tab, as in Search. The tab goes to the reopen list as any other does, and a blank tab opens in its
-/// place, as ⌘T opens one: its view at once, the sidebar out and the keyboard in the address field.
+/// place, as ⌘T opens one: with no view (a blank tab has none until its first address), and the
+/// keyboard in the address field.
 /// A last tab that is blank already stays (nothing closes, so a held ⌘W does not fill the reopen
 /// list with blanks) and the field gets the keyboard. A script's `tab.close` of the last tab is
 /// what it was: the strip is empty (the bench closes every tab that way).

@@ -16,7 +16,8 @@
 //!   wait for the normal timer, which now walks the parked strips too (`tabs.tick`).
 //! - *Arriving.* The remembered tab of the space is selected and woken (the only view a switch
 //!   makes); with none, its first tab that is not a pin; with none of those, a blank tab opens
-//!   (the last-tab rule), and the keyboard goes to the address field, as for any new blank tab.
+//!   (the last-tab rule: it has no view until its first address, as any blank tab), and the
+//!   keyboard goes to the address field, as for any new blank tab.
 //! - *The data store.* A view made here is on its space's store (`store_key_in`): the state the
 //!   command reads is still the one before the switch, so the space is named, not looked up.
 //!
