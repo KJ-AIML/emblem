@@ -34,6 +34,7 @@ use crate::menu::CardKind;
 use crate::ui::dialog_banner::click_counts;
 use crate::ui::guarded;
 use crate::ui::popover::Row;
+use crate::ui::tab_row::{Look, tints};
 use crate::ui::text_input::{InputEvent, TextInput};
 use crate::ui::theme::{Theme, accent_swatch};
 
@@ -1371,6 +1372,7 @@ impl CardView {
 
     /// The 6 by 4 grid of icons, the chosen one on a wash.
     fn grid(&self, theme: Theme, cx: &mut Context<CardView>) -> gpui::AnyElement {
+        let pills = tints(Look::Side, theme);
         let cells = SPACE_ICONS.iter().enumerate().map(|(n, icon)| {
             let chosen = *icon == self.icon;
             let icon: &'static str = icon;
@@ -1383,8 +1385,8 @@ impl CardView {
                 .size(px(CELL))
                 .rounded(px(7.))
                 .text_size(px(15.))
-                .when(chosen, |d| d.bg(theme.side_selected))
-                .when(!chosen, |d| d.hover(|s| s.bg(theme.side_hover)))
+                .when(chosen, |d| d.bg(pills.selected))
+                .when(!chosen, |d| d.hover(|s| s.bg(pills.hover)))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(guarded(
@@ -1604,7 +1606,7 @@ impl Render for CardView {
                 .h(px(40.))
                 .rounded(px(10.))
                 .text_size(px(20.))
-                .hover(|s| s.bg(theme.side_hover))
+                .hover(|s| s.bg(tints(Look::Side, theme).hover))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(guarded(
@@ -1750,7 +1752,7 @@ impl Render for CardView {
                     .rounded(px(5.))
                     .text_size(px(11.))
                     .text_color(theme.ink_dim)
-                    .hover(|s| s.bg(theme.side_hover).text_color(theme.ink))
+                    .hover(|s| s.bg(tints(Look::Side, theme).hover).text_color(theme.ink))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(guarded(

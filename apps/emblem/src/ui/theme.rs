@@ -55,17 +55,14 @@ pub const PANEL: Pair = Pair::new(0xffffffff, 0x2c2c30ff);
 /// The chosen suggestion.
 pub const PANEL_CHOSEN: Pair = Pair::new(0xe8f0fcff, 0x33415aff);
 
-// The page as a card on a frame, with the tabs down the side (P3c). The greys are Search's
-// `Palette.NS` (`frame` 0.955/0.075, `sideWash` 0.895/0.155, `sideHover` 0.915/0.13, `sideTile`
-// 0.925/0.115 as 0 to 1 greys, light/dark), rounded to 8 bits.
+// The page as a card on a frame, with the tabs down the side (P3c). The frame's grey is Search's
+// `Palette.NS` (`frame` 0.955/0.075 as a 0 to 1 grey, light/dark), rounded to 8 bits. The sidebar's
+// selected, hover and tile greys of P3c are gone: the sidebar's pills are veils of the ink
+// (`tab_row::tints`), which follow a space's tint.
 
 /// Around the page's card, behind the sidebar and the toolbar: a touch off the page's own colour,
 /// so the card reads as one.
 pub const FRAME: Pair = Pair::new(0xf4f4f4ff, 0x131313ff);
-/// The selected tab in the sidebar (Search `sideWash`).
-pub const SIDE_SELECTED: Pair = Pair::new(0xe4e4e4ff, 0x282828ff);
-/// A sidebar row under the pointer.
-pub const SIDE_HOVER: Pair = Pair::new(0xe9e9e9ff, 0x212121ff);
 /// The card's edge: the primary colour (black, white) at 8 % (Search `CardEdge.edge`), a veil that
 /// the frame shows through. A [decided-by-agent] choice: Search strokes it over the page; a web view
 /// covers anything GPUI paints inside the card, so the edge is a one-point ring around the page,
@@ -254,8 +251,6 @@ pub struct Theme {
     pub warn: Rgba,
     pub panel: Rgba,
     pub panel_chosen: Rgba,
-    pub side_selected: Rgba,
-    pub side_hover: Rgba,
 }
 
 impl Theme {
@@ -283,8 +278,6 @@ impl Theme {
             warn: WARN.pick(dark),
             panel: PANEL.pick(dark),
             panel_chosen: PANEL_CHOSEN.pick(dark),
-            side_selected: SIDE_SELECTED.pick(dark),
-            side_hover: SIDE_HOVER.pick(dark),
         }
     }
 }
@@ -356,8 +349,6 @@ mod tests {
             PANEL,
             PANEL_CHOSEN,
             FRAME,
-            SIDE_SELECTED,
-            SIDE_HOVER,
             CARD_EDGE,
         ] {
             assert_ne!(pair.light, pair.dark, "{pair:?}");
@@ -365,17 +356,12 @@ mod tests {
     }
 
     /// The card must read as a card: the frame around it is not the page's own colour, in either
-    /// appearance, and the sidebar's greys are steps away from the frame they lie on.
+    /// appearance, and its edge is a veil over the frame, not a solid line.
     #[test]
     fn the_frame_is_not_the_page() {
         assert_ne!(FRAME.light, PAGE.light);
         assert_ne!(FRAME.dark, PAGE.dark);
         for dark in [false, true] {
-            let theme = Theme::new(dark);
-            let frame = FRAME.pick(dark);
-            for grey in [theme.side_selected, theme.side_hover] {
-                assert_ne!(grey, frame, "dark {dark}");
-            }
             // The edge is a veil over the frame, not a solid line.
             let edge = CARD_EDGE.pick(dark);
             assert!(edge.a > 0. && edge.a < 0.2);
@@ -625,6 +611,31 @@ mod tests {
     /// the page, the fields, the panel, the strip's greys and the new-tab page's card. (Its darker
     /// value was 3.0:1 on the frame, and under 3:1 on a hovered row.) The dark appearance was
     /// already over 3:1 on the grounds it sits on, which `text_stays_readable_on_every_accent...` holds.
+    /// P6 review L8: the neutral sidebar greys (`side_selected`, `side_hover`) were half removed: the
+    /// rows and the bar took veils of the ink, but the cards still read the greys, which do not follow
+    /// a space's tint. They are gone, and nothing names them: a hover or a chosen cell in a card is a
+    /// veil too (`tab_row::tints`).
+    #[test]
+    fn the_neutral_side_greys_are_gone() {
+        for (name, source) in [
+            ("theme.rs", include_str!("theme.rs")),
+            ("space_forms.rs", include_str!("space_forms.rs")),
+            ("foot.rs", include_str!("foot.rs")),
+            ("tab_row.rs", include_str!("tab_row.rs")),
+            ("sidebar.rs", include_str!("sidebar.rs")),
+            ("popover.rs", include_str!("popover.rs")),
+            ("space_menu.rs", include_str!("space_menu.rs")),
+        ] {
+            let production = &source[..source.find("#[cfg(test)]").unwrap_or(source.len())];
+            for token in ["side_selected", "side_hover", "SIDE_SELECTED", "SIDE_HOVER"] {
+                assert!(
+                    !production.contains(token),
+                    "{name} still names `{token}`: use a veil of the ink (`tab_row::tints`)"
+                );
+            }
+        }
+    }
+
     #[test]
     fn the_light_muted_ink_is_aa_on_every_light_ground() {
         let dim: Hsla = INK_DIM.pick(false).into();

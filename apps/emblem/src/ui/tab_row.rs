@@ -20,8 +20,8 @@
 //! on another moves it there (`tab.move`), and + opens a tab (`tab.new`). Everything goes through
 //! `Browser::ui`.
 //!
-//! The sidebar draws its pins and rows with the same `tab`, in the `Look`s `Pin` and `Side`, on the
-//! sidebar's own greys (`theme.side_*`); this file's own row is the top strip.
+//! The sidebar draws its pins and rows with the same `tab`, in the `Look`s `Pin` and `Side`, on veils
+//! of the ink over the space's own sidebar (`tints`); this file's own row is the top strip.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -391,7 +391,7 @@ pub(super) const RING_VEIL: f32 = 0.12;
 
 /// The veils for a dark or a light sidebar. Dark: ink is near white, so the pill is lighter (the
 /// reference's selected row is about 16 % lighter than its sidebar); light: ink is near black and
-/// the pill is a touch darker, as the sidebar's greys were before P6 (`side_selected` on `frame`).
+/// the pill is a touch darker, as the sidebar's greys were before P6.
 pub(super) const fn veils(dark: bool) -> Veils {
     if dark {
         Veils {
