@@ -60,13 +60,13 @@ pub const CARD_RADIUS: f32 = 10.;
 /// The frame left visible around the card on its right and bottom (and on the left while the
 /// sidebar is folded).
 pub const CARD_GAP: f32 = 6.;
-/// The frame left visible above the card. Less than `CARD_GAP`, so that the toolbar's middle
-/// (`CARD_TOP_GAP + TOOLBAR_H / 2`) sits near the traffic lights' (their centre is 19 pt down).
-/// `[decided-by-agent]`, tuned against the owner's reference.
-pub const CARD_TOP_GAP: f32 = 4.;
+/// The frame left visible above the card. Less than `CARD_GAP`, so that the toolbar's content
+/// (`CARD_TOP_GAP + (TOOLBAR_H - 1) / 2`, the hairline being the last point) is centred on the
+/// traffic lights' centre, 19 pt down, as in the owner's reference. `[decided-by-agent]`.
+pub const CARD_TOP_GAP: f32 = 3.;
 /// The toolbar at the top of the card (P6): the sidebar toggle, back, forward, reload and the
 /// address pill. The last point is the hairline under it.
-pub const TOOLBAR_H: f32 = 34.;
+pub const TOOLBAR_H: f32 = 33.;
 /// The height of the row at the top of the sidebar, where the traffic lights are.
 pub const TRAFFIC_ROW_H: f32 = 38.;
 /// The width the traffic lights take, from the window's left edge.
@@ -295,8 +295,8 @@ mod tests {
         // The lights sit in the sidebar's first row.
         assert_eq!(p.traffic_room, Some(rect(0., 0., 78., 38.)));
         // The toolbar is the card's top, the page what is under it.
-        assert_eq!(p.toolbar, Some(rect(240., 4., 954., TOOLBAR_H)));
-        assert_eq!(p.page, rect(240., 4. + TOOLBAR_H, 954., 790. - TOOLBAR_H));
+        assert_eq!(p.toolbar, Some(rect(240., 3., 954., TOOLBAR_H)));
+        assert_eq!(p.page, rect(240., 3. + TOOLBAR_H, 954., 791. - TOOLBAR_H));
         // The lights are over the sidebar, so the toolbar leaves them nothing.
         assert_eq!(p.toolbar_inset(), 0.);
     }
@@ -308,11 +308,11 @@ mod tests {
             ..input(1200., 800.)
         });
         assert_eq!(p.sidebar, None);
-        assert_eq!(p.card, rect(6., 4., 1188., 790.));
+        assert_eq!(p.card, rect(6., 3., 1188., 791.));
         assert_eq!(p.radius, 10.);
         // The toolbar spans the card and the lights stay: their room is the toolbar's, so it
         // leaves the first 78 points of the window empty (72 of them are its own).
-        assert_eq!(p.toolbar, Some(rect(6., 4., 1188., TOOLBAR_H)));
+        assert_eq!(p.toolbar, Some(rect(6., 3., 1188., TOOLBAR_H)));
         assert_eq!(p.traffic_room, Some(rect(0., 0., 78., 38.)));
         assert_eq!(p.toolbar_inset(), 72.);
     }

@@ -382,6 +382,7 @@ pub fn sidebar(state: &BrowserState, theme: Theme, parts: Parts, frame: Frame) -
                     .items_center()
                     .min_w(px(0.))
                     .h_full()
+                    .pl(px(4.))
                     .pr(px(8.))
                     .children(label),
             )

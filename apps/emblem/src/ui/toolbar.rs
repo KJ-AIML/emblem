@@ -36,15 +36,17 @@ pub const ICON_SIZE: f32 = 16.;
 pub const BUTTON_GAP: f32 = 2.;
 /// How many buttons: the sidebar toggle, back, forward, reload or stop.
 const BUTTONS: f32 = 4.;
-/// The padding at the toolbar's ends.
-pub const PAD: f32 = 8.;
+/// The padding before the first button (after the lights' room, if any) and after the pill. The
+/// reference's first icon sits about 17 pt in from the card's edge: a 28 pt button 3 pt in.
+pub const PAD_LEFT: f32 = 3.;
+pub const PAD_RIGHT: f32 = 8.;
 /// The least gap between the buttons and the pill.
 pub const PILL_GAP: f32 = 12.;
 /// The pill is never wider than this.
 pub const PILL_MAX_W: f32 = 560.;
 /// Under this the pill is hidden (the buttons stay).
 pub const PILL_MIN_W: f32 = 140.;
-/// The pill's height: the toolbar's content (without its hairline) less a margin of 3.5 pt.
+/// The pill's height: the toolbar's content (without its hairline, 32 pt) less a margin of 3 pt.
 pub const PILL_H: f32 = 26.;
 
 /// The command a stop button runs, where the engine has one. It has none yet (the engine has no
@@ -74,7 +76,7 @@ fn length(v: f32) -> f32 {
 /// hidden. Never negative, never NaN.
 pub fn geometry(width: f32, inset: f32) -> Geometry {
     let (width, inset) = (length(width), length(inset));
-    let buttons_end = inset + PAD + BUTTONS * BUTTON + (BUTTONS - 1.) * BUTTON_GAP;
+    let buttons_end = inset + PAD_LEFT + BUTTONS * BUTTON + (BUTTONS - 1.) * BUTTON_GAP;
     let from_left = buttons_end + PILL_GAP;
     let centred = PILL_MAX_W.min(width - 2. * from_left);
     if centred >= PILL_MIN_W {
@@ -83,7 +85,7 @@ pub fn geometry(width: f32, inset: f32) -> Geometry {
             pill: Some(((width - centred) / 2., centred)),
         };
     }
-    let squeezed = PILL_MAX_W.min(width - PAD - from_left);
+    let squeezed = PILL_MAX_W.min(width - PAD_RIGHT - from_left);
     Geometry {
         buttons_end,
         pill: (squeezed >= PILL_MIN_W).then_some((from_left, squeezed)),
@@ -237,7 +239,7 @@ pub fn toolbar(
             colours.hairline
         })
         // The lights' room, and the padding before the first button.
-        .child(grab(div()).flex_none().w(px(inset + PAD)).h_full())
+        .child(grab(div()).flex_none().w(px(inset + PAD_LEFT)).h_full())
         .child(
             div()
                 .flex()
@@ -282,21 +284,21 @@ mod tests {
     /// The pill is centred in the toolbar when it fits, at most `PILL_MAX_W` wide.
     #[test]
     fn the_pill_is_centred_and_capped_at_560() {
-        // 1,000 wide, no inset: the buttons end at 126, so 138 is kept either side: 724 would fit,
+        // 1,000 wide, no inset: the buttons end at 121, so 133 is kept either side: 734 would fit,
         // the cap says 560, centred.
         assert_eq!(pill(1000., 0.), Some((220., 560.)));
-        // At the cap's edge: 560 + 2 * 138 = 836.
-        assert_eq!(pill(836., 0.), Some((138., 560.)));
+        // At the cap's edge: 560 + 2 * 133 = 826.
+        assert_eq!(pill(826., 0.), Some((133., 560.)));
         // Under it the pill shrinks and stays centred, with the same gap each side.
-        assert_eq!(pill(700., 0.), Some((138., 424.)));
+        assert_eq!(pill(700., 0.), Some((133., 434.)));
         let (x, w) = pill(600., 0.).unwrap();
-        assert_eq!((x, w), (138., 324.));
+        assert_eq!((x, w), (133., 334.));
         assert_eq!(x + w + x, 600.);
         // The lights' room (a folded sidebar) pushes the buttons and so the margins: 72 more.
         assert_eq!(pill(1200., 72.), Some((320., 560.)));
         assert_eq!(
             geometry(1200., 72.).buttons_end,
-            72. + 8. + 4. * 28. + 3. * 2.
+            72. + 3. + 4. * 28. + 3. * 2.
         );
     }
 
@@ -304,18 +306,18 @@ mod tests {
     /// pill shrinks first and hides under 140.
     #[test]
     fn the_pill_shrinks_then_hides_under_140() {
-        // Centring gives 320 - 276 = 44: too narrow. Pushed right: 320 - 8 - 138 = 174.
-        assert_eq!(pill(320., 0.), Some((138., 174.)));
-        // The edge of the squeezed pill: 138 + 140 + 8 = 286 holds exactly 140.
-        assert_eq!(pill(286., 0.), Some((138., 140.)));
-        assert_eq!(pill(285.9, 0.), None);
+        // Centring gives 320 - 266 = 54: too narrow. Pushed right: 320 - 8 - 133 = 179.
+        assert_eq!(pill(320., 0.), Some((133., 179.)));
+        // The edge of the squeezed pill: 133 + 140 + 8 = 281 holds exactly 140.
+        assert_eq!(pill(281., 0.), Some((133., 140.)));
+        assert_eq!(pill(280.9, 0.), None);
         // A window at its minimum with the sidebar folded: the card is 508 wide and the lights
-        // take 72: 210 on the left, so centring is out; the pill takes 508 - 8 - 210 = 290.
-        assert_eq!(pill(508., 72.), Some((210., 290.)));
+        // take 72: 205 on the left, so centring is out; the pill takes 508 - 8 - 205 = 295.
+        assert_eq!(pill(508., 72.), Some((205., 295.)));
         // Narrower still: hidden, the buttons stay where they are.
         assert_eq!(pill(250., 0.), None);
         assert_eq!(pill(0., 0.), None);
-        assert_eq!(geometry(250., 0.).buttons_end, 126.);
+        assert_eq!(geometry(250., 0.).buttons_end, 121.);
     }
 
     /// The least the pill is, wherever it shows, is 140 pt, and it never reaches the buttons or
@@ -325,14 +327,14 @@ mod tests {
         for inset in [0., 72., 78., 300.] {
             for width in (0..2000_u16).step_by(7).map(f32::from) {
                 let g = geometry(width, inset);
-                assert!(g.buttons_end.is_finite() && g.buttons_end >= 126.);
+                assert!(g.buttons_end.is_finite() && g.buttons_end >= 121.);
                 if let Some((x, w)) = g.pill {
                     assert!(
                         (PILL_MIN_W..=PILL_MAX_W).contains(&w),
                         "{width} {inset}: {w}"
                     );
                     assert!(x >= g.buttons_end + PILL_GAP - 1e-3, "{width} {inset}: {x}");
-                    assert!(x + w <= width - PAD + 1e-3, "{width} {inset}");
+                    assert!(x + w <= width - PAD_RIGHT + 1e-3, "{width} {inset}");
                 }
             }
         }
