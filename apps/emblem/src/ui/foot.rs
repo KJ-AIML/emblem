@@ -846,19 +846,10 @@ impl Foot {
         self.menu_scroll = ScrollHandle::new();
         self.anchor = Some((anchor, x));
         // The menu opens scrolled to its checked row (the current space), which with 32 spaces may be
-        // far down the list (P6 review L2). GPUI takes the request in the scroll area's prepaint,
-        // where its size is still the frame before's: on the first frame it is spent on nothing, so
-        // it is asked again on the next one (as the window does for the pinned tiles).
-        if let Some(row) = popover::opening_scroll(&rows, self.menu_max_h(window)) {
-            self.menu_scroll.scroll_to_item(row);
-            let again = self.menu_scroll.clone();
-            cx.on_next_frame(window, move |_, window, _| {
-                trampoline::guard(|| {
-                    again.scroll_to_item(row);
-                    window.refresh();
-                });
-            });
-        }
+        // far down the list (P6 review L2). The offset is set directly: asking GPUI to scroll to an
+        // item is spent on the frame the area first appears, when it has no size yet.
+        let offset = popover::opening_offset(&rows, self.menu_max_h(window));
+        self.menu_scroll.set_offset(point(px(0.), px(-offset)));
         self.pop.open_menu(x, rows);
         self.take_keyboard(window, cx);
         cx.notify();
@@ -2400,31 +2391,32 @@ mod tests {
         );
     }
 
-    /// P6 review L2: opening a menu scrolls it to its checked row, through the pure `opening_scroll`
-    /// (the place the scroll area knows the row by), once now and once on the next frame (the first is
-    /// spent before the area has a size), and the anchor is set first (the chip's menu hangs lower and
-    /// so has a different room).
+    /// P6 review L2: opening a menu sets its scroll offset from the pure `opening_offset` (the checked
+    /// row in view), with the anchor set first (the chip's menu hangs lower and so has a different
+    /// room), on a fresh handle (the last menu's offset is not the next's), and before the rows are
+    /// handed on. It sets the offset directly: GPUI's `scroll_to_item` does nothing on the frame the
+    /// area first appears (found in the real app: the 20-space menu opened at the top).
     #[test]
     fn a_menu_opens_scrolled_to_the_current_space() {
         let open = squashed("    fn open_menu(", "    fn open_card(");
         let anchor = open.find("self.anchor=Some((anchor,x));").expect("anchor");
-        let scroll = open
-            .find("popover::opening_scroll(&rows,self.menu_max_h(window))")
+        let offset = open
+            .find("popover::opening_offset(&rows,self.menu_max_h(window))")
             .expect("the menu asks where to open");
-        assert!(anchor < scroll, "the room depends on the anchor: {open}");
+        assert!(anchor < offset, "the room depends on the anchor: {open}");
         assert!(
-            open.contains("self.menu_scroll.scroll_to_item(row);"),
+            open.contains("self.menu_scroll.set_offset(point(px(0.),px(-offset)));"),
             "{open}"
         );
-        assert!(open.contains("again.scroll_to_item(row);"), "{open}");
-        assert!(open.contains("cx.on_next_frame(window,"), "{open}");
-        // The scroll handle is a fresh one each time (the last menu's offset is not the next's), and
-        // the rows are handed on after they were looked at.
         let fresh = open.find("self.menu_scroll=ScrollHandle::new();").unwrap();
-        assert!(fresh < scroll, "{open}");
+        assert!(fresh < offset, "{open}");
         assert!(
-            scroll < open.find("self.pop.open_menu(x,rows);").unwrap(),
+            offset < open.find("self.pop.open_menu(x,rows);").unwrap(),
             "{open}"
+        );
+        assert!(
+            !open.contains("scroll_to_item"),
+            "it is spent on the first frame: {open}"
         );
     }
 

@@ -438,13 +438,42 @@ pub fn scroll_index<A>(rows: &[Row<A>], row: usize, max_h: f32) -> Option<usize>
     (!(pin && this.pinned)).then(|| rows[..row].iter().filter(|r| !(pin && r.pinned)).count())
 }
 
-/// Where a menu opens scrolled to: the scroll area's index of the first checked row (the current
-/// space in the space menu, the current profile in the chip's menu), so that it is on screen however
-/// far down a long list it is (P6 review L2). `None` when no row is checked or it is a pinned row,
-/// which is always in view. The scroll area knows rows by `scroll_index`.
-pub fn opening_scroll<A>(rows: &[Row<A>], max_h: f32) -> Option<usize> {
-    let checked = rows.iter().position(|r| r.checked)?;
-    scroll_index(rows, checked, max_h)
+/// How far down a menu opens scrolled, in points (zero: the top): the offset that puts the first
+/// checked row (the current space in the space menu, the current profile in the chip's menu) in the
+/// middle of what the scroll area shows, as far as the content lets it be, so that it is on screen
+/// however far down a long list it is (P6 review L2). Zero for no checked row and for a pinned one
+/// (always in view). The numbers are those `menu` lays out: the padding above the rows (and below
+/// them when nothing is pinned under), the rows of the scroll area, and `fit`'s room for them.
+pub fn opening_offset<A>(rows: &[Row<A>], max_h: f32) -> f32 {
+    let Some(checked) = rows.iter().position(|r| r.checked) else {
+        return 0.;
+    };
+    let pin = pinning(rows, max_h);
+    let held = |r: &&Row<A>| pin && r.pinned;
+    if rows.get(checked).is_none_or(|r| held(&r)) {
+        return 0.;
+    }
+    let pad_below = if rows.iter().any(|r| held(&r)) {
+        0.
+    } else {
+        PAD
+    };
+    let content = PAD
+        + rows
+            .iter()
+            .filter(|r| !held(r))
+            .map(Row::height)
+            .sum::<f32>()
+        + pad_below;
+    let view = content.min(fit(rows, max_h).scroll_max + PAD + pad_below);
+    let before: f32 = rows
+        .iter()
+        .take(checked)
+        .filter(|r| !held(r))
+        .map(Row::height)
+        .sum();
+    let middle = PAD + before + rows.get(checked).map_or(0., Row::height) / 2.;
+    (middle - view / 2.).clamp(0., (content - view).max(0.))
 }
 
 /// How `rows` fit a panel at most `max_h` points tall (`max_height`): the panel's border and the
@@ -1097,7 +1126,10 @@ mod tests {
 
     /// P6 review L2: a menu opens scrolled to its checked row (the current space), whatever its place
     /// in a long list, in a tall window that pins the actions and in a short one that scrolls the
-    /// whole menu; with nothing checked, or the check on a pinned row, it opens at the top.
+    /// whole menu: the offset puts the row inside what the scroll area shows (and in its middle where
+    /// the list lets it); with nothing checked, or the check on a pinned row (always in view), it
+    /// opens at the top. (Found in the real app: asking GPUI to scroll to an item on the first
+    /// frame does nothing, the area has no size yet; the offset is set directly.)
     #[test]
     fn a_menu_opens_scrolled_to_its_checked_row() {
         let mut rows: Vec<Row<&'static str>> = (0..32)
@@ -1108,20 +1140,47 @@ mod tests {
         rows.extend((0..11).map(|n| Row::item(format!("Action {n}"), "act").pinned()));
         assert!(pinning(&rows, max_height(1000., 42.)));
         assert!(!pinning(&rows, max_height(360., 42.)));
+        // What the scroll area shows: `fit.scroll_max` plus the padding above it (a pinned run
+        // under it carries the padding below), and where row 19 lies in its content.
         for window_h in [1000., 360.] {
             let max_h = max_height(window_h, 42.);
-            assert_eq!(opening_scroll(&rows, max_h), Some(19), "window {window_h}");
+            let offset = opening_offset(&rows, max_h);
+            let pin = pinning(&rows, max_h);
+            let view = fit(&rows, max_h).scroll_max + PAD + if pin { 0. } else { PAD };
+            let top = PAD + 19. * ROW_H;
+            assert!(offset > 0., "window {window_h}: a row far down must scroll");
+            assert!(
+                offset <= top && top + ROW_H <= offset + view,
+                "window {window_h}: row 19 ({top}..{}) is outside {offset}..{}",
+                top + ROW_H,
+                offset + view
+            );
+            // Centred, as far as the content lets it be.
+            assert!(
+                (top + ROW_H / 2. - (offset + view / 2.)).abs() < 0.01,
+                "window {window_h}"
+            );
         }
-        // The first row is the scroll area's first; no check at all: the top.
+        // The first rows are already in view: the top. Nothing checked: the top.
         rows[19].checked = false;
-        assert_eq!(opening_scroll(&rows, max_height(1000., 42.)), None);
-        rows[0].checked = true;
-        assert_eq!(opening_scroll(&rows, max_height(1000., 42.)), Some(0));
-        // A check on a pinned row (a profile) is always in view: nothing to scroll to.
-        rows[0].checked = false;
+        assert_eq!(opening_offset(&rows, max_height(1000., 42.)), 0.);
+        rows[1].checked = true;
+        assert_eq!(opening_offset(&rows, max_height(1000., 42.)), 0.);
+        // The last of the list cannot be centred: it goes as far as the content goes, no further.
+        rows[1].checked = false;
+        rows[31].checked = true;
+        let max_h = max_height(1000., 42.);
+        let view = fit(&rows, max_h).scroll_max + PAD;
+        let content = PAD + 32. * ROW_H;
+        assert_eq!(opening_offset(&rows, max_h), content - view);
+        // A check on a pinned row (a profile) is always in view: the top...
+        rows[31].checked = false;
         rows[33].checked = true;
-        assert_eq!(opening_scroll(&rows, max_height(1000., 42.)), None);
+        assert_eq!(opening_offset(&rows, max_height(1000., 42.)), 0.);
         // ...but where the pinned rows give way and everything scrolls, it is a row like the others.
-        assert_eq!(opening_scroll(&rows, max_height(360., 42.)), Some(33));
+        assert!(opening_offset(&rows, max_height(360., 42.)) > 0.);
+        // A short menu that fits has nothing to scroll.
+        let short = vec![Row::item("A", "a").checked(true), Row::item("B", "b")];
+        assert_eq!(opening_offset(&short, max_height(1000., 42.)), 0.);
     }
 }
