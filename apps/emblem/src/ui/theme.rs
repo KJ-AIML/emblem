@@ -438,7 +438,10 @@ mod tests {
                 for tone in stops(colours) {
                     assert!((tone.a - 1.).abs() < f32::EPSILON);
                 }
-                assert_eq!(colours.card_edge, flat.card_edge, "the veil lies on any tint");
+                assert_eq!(
+                    colours.card_edge, flat.card_edge,
+                    "the veil lies on any tint"
+                );
                 assert_ne!(colours.hairline, colours.card);
             }
         }
@@ -473,13 +476,37 @@ mod tests {
     #[test]
     fn maroon_and_teal_read_as_the_two_references_in_dark_mode() {
         let maroon = frame_colours(1, true);
-        assert!(near(maroon.sidebar_top, [0x2b, 0x1d, 0x1d], 8.0), "{:?}", rgb8(maroon.sidebar_top));
-        assert!(near(maroon.sidebar_bottom, [0x3b, 0x2d, 0x2d], 8.0), "{:?}", rgb8(maroon.sidebar_bottom));
-        assert!(near(maroon.card, [0x23, 0x20, 0x20], 8.0), "{:?}", rgb8(maroon.card));
+        assert!(
+            near(maroon.sidebar_top, [0x2b, 0x1d, 0x1d], 8.0),
+            "{:?}",
+            rgb8(maroon.sidebar_top)
+        );
+        assert!(
+            near(maroon.sidebar_bottom, [0x3b, 0x2d, 0x2d], 8.0),
+            "{:?}",
+            rgb8(maroon.sidebar_bottom)
+        );
+        assert!(
+            near(maroon.card, [0x23, 0x20, 0x20], 8.0),
+            "{:?}",
+            rgb8(maroon.card)
+        );
         let teal = frame_colours(5, true);
-        assert!(near(teal.sidebar_top, [0x15, 0x18, 0x18], 3.0), "{:?}", rgb8(teal.sidebar_top));
-        assert!(near(teal.sidebar_bottom, [0x1b, 0x1f, 0x1f], 3.0), "{:?}", rgb8(teal.sidebar_bottom));
-        assert!(near(teal.card, [0x16, 0x19, 0x19], 3.0), "{:?}", rgb8(teal.card));
+        assert!(
+            near(teal.sidebar_top, [0x15, 0x18, 0x18], 3.0),
+            "{:?}",
+            rgb8(teal.sidebar_top)
+        );
+        assert!(
+            near(teal.sidebar_bottom, [0x1b, 0x1f, 0x1f], 3.0),
+            "{:?}",
+            rgb8(teal.sidebar_bottom)
+        );
+        assert!(
+            near(teal.card, [0x16, 0x19, 0x19], 3.0),
+            "{:?}",
+            rgb8(teal.card)
+        );
         // And the names say what they are: 1 is Maroon and 5 is Teal.
         assert_eq!(emblem_domain::spaces::SPACE_ACCENT_NAMES[1], "Maroon");
         assert_eq!(emblem_domain::spaces::SPACE_ACCENT_NAMES[5], "Teal");
@@ -616,7 +643,11 @@ mod tests {
                 ..emblem_blueprint::Settings::default()
             },
             spaces: emblem_domain::Spaces::from_parts(
-                vec![space(1, accents[0]), space(2, accents[1]), space(3, accents[2])],
+                vec![
+                    space(1, accents[0]),
+                    space(2, accents[1]),
+                    space(3, accents[2]),
+                ],
                 emblem_primitives::SpaceId::from_raw(current),
             ),
             ..BrowserState::default()

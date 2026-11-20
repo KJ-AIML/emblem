@@ -800,13 +800,12 @@ pub enum Subject {
 pub fn subject(card: &Card, state: &BrowserState) -> Option<Subject> {
     match card {
         Card::NewSpace | Card::NewProfile => None,
-        Card::RenameSpace(id)
-        | Card::Icons(id)
-        | Card::SpaceColour(id)
-        | Card::DeleteSpace(id) => state
-            .spaces
-            .get(*id)
-            .map(|s| Subject::Space(s.id, s.name.clone())),
+        Card::RenameSpace(id) | Card::Icons(id) | Card::SpaceColour(id) | Card::DeleteSpace(id) => {
+            state
+                .spaces
+                .get(*id)
+                .map(|s| Subject::Space(s.id, s.name.clone()))
+        }
         Card::RenameProfile(id) | Card::DeleteProfile(id) => state
             .profiles
             .get(id)
@@ -3061,7 +3060,11 @@ mod tests {
         assert_eq!(spec(&Card::SpaceColour(SpaceId::from_raw(9)), &st), None);
         let colour = spec(&Card::SpaceColour(SpaceId::from_raw(2)), &st).unwrap();
         assert_eq!(
-            (colour.title.as_str(), colour.confirm, colour.field.is_none()),
+            (
+                colour.title.as_str(),
+                colour.confirm,
+                colour.field.is_none()
+            ),
             ("Colour", Some("Set"), true)
         );
         assert_eq!(colour.link, None);
@@ -3122,7 +3125,10 @@ mod tests {
         let two = SpaceId::from_raw(2);
         let rename = super::command_for(&Card::RenameSpace(two), "Job", "", true, Some(6)).unwrap();
         assert_eq!(rename.id, "space.rename");
-        assert_eq!(rename.params, json!({ "space": 2, "name": "Job", "accent": 6 }));
+        assert_eq!(
+            rename.params,
+            json!({ "space": 2, "name": "Job", "accent": 6 })
+        );
         // No colour asked: the rename is what it was in P5.
         let plain = super::command_for(&Card::RenameSpace(two), "Job", "", true, None).unwrap();
         assert_eq!(plain.params, json!({ "space": 2, "name": "Job" }));
@@ -3148,7 +3154,11 @@ mod tests {
         let two = SpaceId::from_raw(2);
         assert_eq!(accent_asked(&Card::RenameSpace(two), 3, Some(3)), None);
         assert_eq!(accent_asked(&Card::RenameSpace(two), 5, Some(3)), Some(5));
-        assert_eq!(accent_asked(&Card::NewSpace, 2, Some(2)), Some(2), "Create always sends it");
+        assert_eq!(
+            accent_asked(&Card::NewSpace, 2, Some(2)),
+            Some(2),
+            "Create always sends it"
+        );
         assert_eq!(accent_asked(&Card::SpaceColour(two), 3, Some(3)), Some(3));
         for card in [
             Card::Icons(two),
@@ -3171,7 +3181,11 @@ mod tests {
         assert_eq!(act(&new, Some(Colour), "left"), Act::Colour(Step::Back));
         assert_eq!(act(&new, Some(Colour), "right"), Act::Colour(Step::Forward));
         for key in ["enter", "space"] {
-            assert_eq!(act(&new, Some(Colour), key), Act::Colour(Step::Cycle), "{key}");
+            assert_eq!(
+                act(&new, Some(Colour), key),
+                Act::Colour(Step::Cycle),
+                "{key}"
+            );
             // The same keys elsewhere do what they did before.
             assert_eq!(act(&new, Some(Icon), key), Act::OpenIcons);
             assert_eq!(act(&new, Some(Switch), key), Act::Toggle);
@@ -3184,7 +3198,10 @@ mod tests {
         // The Colour card and Rename read it the same way; Esc and Tab from the row as from anywhere.
         let two = SpaceId::from_raw(2);
         for card in [Card::SpaceColour(two), Card::RenameSpace(two)] {
-            assert_eq!(act(&card, Some(Colour), "right"), Act::Colour(Step::Forward));
+            assert_eq!(
+                act(&card, Some(Colour), "right"),
+                Act::Colour(Step::Forward)
+            );
             assert_eq!(act(&card, Some(Colour), "escape"), Act::Escape);
             assert_eq!(act(&card, Some(Colour), "tab"), Act::Tab { back: false });
         }
@@ -3329,7 +3346,13 @@ mod tests {
                     .unwrap();
             }
             fn accents(&self) -> Vec<u8> {
-                self.engine.snapshot().spaces.list().iter().map(|s| s.accent).collect()
+                self.engine
+                    .snapshot()
+                    .spaces
+                    .list()
+                    .iter()
+                    .map(|s| s.accent)
+                    .collect()
             }
             fn space(&self, id: u64) -> (String, u8) {
                 let spaces = &self.engine.snapshot().spaces;
