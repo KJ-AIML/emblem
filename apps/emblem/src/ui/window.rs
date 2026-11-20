@@ -41,16 +41,19 @@
 //!
 //! **Suggestions.** Each edit runs `field.suggest` (a query, from the window); the lines go to the
 //! `Suggestions` overlay, which a canvas under the address pill places right below it on every
-//! frame while it has lines (so it follows a resize). Up and Down choose a line, Enter or a click picks
-//! it, Escape closes it. The overlay window is closed when this view is released.
+//! frame while it has lines (so it follows a resize), kept inside the window (`panel_bounds`). Up
+//! and Down choose a line, Enter or a click picks it, Escape closes it. The overlay window is closed
+//! when this view is released. An edit of the pill ends, with its suggestions, whenever the selected
+//! tab or space changes by any path (`WindowView::browser_changed`, the browser observer), when a
+//! toolbar button is clicked (`tab_row::run`), and where the pill is not on screen (`pill_state`).
 
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use emblem_blueprint::{SIDEBAR_WIDTH_DEFAULT, SIDEBAR_WIDTH_MAX, SIDEBAR_WIDTH_MIN, TabsPosition};
-use emblem_domain::Life;
-use emblem_primitives::SurfaceId;
+use emblem_domain::{BrowserState, Life};
+use emblem_primitives::{SpaceId, SurfaceId, TabId};
 use emblem_sys_mac::{HostView, Overlay, Pointer, trampoline};
 use gpui::{
     AnyElement, App, AppContext as _, AsyncApp, AsyncWindowContext, Background, BorderStyle,
@@ -123,7 +126,7 @@ pub(super) fn frame_gradient(colours: &FrameColours) -> Background {
 
 /// Is the new-tab page what the selected tab shows (a blank tab)? Its own search box is the address
 /// field there, and takes the keyboard.
-fn new_tab_page_shown(state: &emblem_domain::BrowserState) -> bool {
+fn new_tab_page_shown(state: &BrowserState) -> bool {
     state
         .strip
         .selected_tab()
@@ -142,6 +145,61 @@ fn field_visible(plan: &layout::Plan, left: bool, new_tab_page: bool) -> bool {
                 .is_some_and(|t| toolbar::geometry(t.w, plan.toolbar_inset()).pill.is_some()))
 }
 
+/// What the window does with the address field this frame (`pill_state`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PillState {
+    /// The pill is drawn in the toolbar (the toolbar is handed the field).
+    shown: bool,
+    /// The field is being edited but is on no screen: the edit ends and the page gets the keyboard
+    /// (after this frame). This is how ⌘L and ⌘T on a blank tab reach the new-tab page's search box:
+    /// the engine asks for the field (`FocusField`), the field begins editing, and since the page has
+    /// a box of its own the pill is not drawn, so the edit is handed on (P6 review layout M2).
+    hand_off: bool,
+}
+
+/// The pill's state from what decides it: the selected tab (a blank one shows the new-tab page, whose
+/// own box is the address field), the plan (a toolbar too narrow for the pill hides it), the tab
+/// position, and whether the field is being edited. Pure, so the hand-off is a unit test; `render`
+/// is the one place that uses it (`render_hands_the_keyboard_on_and_draws_the_pill_by_pill_state`).
+fn pill_state(state: &BrowserState, plan: &layout::Plan, left: bool, editing: bool) -> PillState {
+    let shown = field_visible(plan, left, new_tab_page_shown(state));
+    PillState {
+        shown,
+        hand_off: field_off_screen(editing, left, shown),
+    }
+}
+
+/// What the address field's edit belongs to: the selected tab and the current space. An edit that
+/// began on one and finds the browser on another is stale.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Selection {
+    tab: Option<TabId>,
+    space: SpaceId,
+}
+
+/// The selection of `state`.
+fn selection_of(state: &BrowserState) -> Selection {
+    Selection {
+        tab: state.strip.selected,
+        space: state.spaces.current(),
+    }
+}
+
+/// Is an edit of the address field stale: it is being edited, and the selected tab or the current
+/// space is not the one it began on? Then what is in the pill (a private address typed after ⌘L, say)
+/// belongs to another page and must not be shown on, or submitted to, this one (P6 review layout M1).
+fn edit_is_stale(editing: bool, began_on: Selection, now: Selection) -> bool {
+    editing && began_on != now
+}
+
+/// Whether the window's first keyboard focus goes to the address field instead of the page: with the
+/// tabs across the top and a blank tab, where the strip's field is on screen and the new-tab page's
+/// box does not take the keyboard by itself (`newtab::wants_keyboard`). With the tabs on the left the
+/// page has it (the new-tab page's box, for a blank tab) and the pill is never asked.
+fn opens_in_field(left: bool, blank_page: bool) -> bool {
+    !left && blank_page
+}
+
 /// Where the peek's panel starts, from the window's top: under the toolbar (`top`, the last frame's
 /// bottom of it), never so far down that no panel is left.
 fn peek_panel_top(top: f32, window_height: f32) -> f32 {
@@ -150,6 +208,21 @@ fn peek_panel_top(top: f32, window_height: f32) -> f32 {
     } else {
         0.
     }
+}
+
+/// The toolbar's bottom edge in `plan`, from the window's top: where the peek's panel hangs from (0
+/// where there is no toolbar).
+fn toolbar_bottom(plan: &layout::Plan) -> f32 {
+    plan.toolbar.map_or(0., |t| t.y + t.h)
+}
+
+/// The peek panel's rectangle `(x, y, width, height)` in the window: `width` wide, from under the
+/// toolbar (`peek_panel_top`) to the window's bottom, at least one point high. Not from 0: the
+/// toolbar's toggle and the traffic lights above it must stay in view and clickable (P6 review
+/// layout M3).
+fn peek_rect(top: f32, width: f32, window_height: f32) -> (f32, f32, f32, f32) {
+    let top = peek_panel_top(top, window_height);
+    (0., top, width, (window_height - top).max(1.))
 }
 
 /// Milliseconds since `clock`, for the peek's machine.
@@ -629,6 +702,9 @@ pub struct WindowView {
     /// Where the peek's panel starts, from the window's top: under the toolbar, so that the toggle
     /// and the lights stay in view (the last frame's).
     peek_top: f32,
+    /// The selected tab and space as the last browser change (or ⌘L) saw them: an edit of the field
+    /// that began on another is stale (`edit_is_stale`).
+    selection: Selection,
     /// This window's foot of the sidebar as the last frame made it (`None` while there is none):
     /// a menu item that opens one of its cards asks it.
     foot: Option<WeakEntity<foot::Foot>>,
@@ -728,10 +804,10 @@ impl WindowView {
             }),
             // Every engine notify (a command, a web event, a timer, the pressure, the tick):
             // pages the engine dropped leave the window now, not at the next paint, which a
-            // hidden window never gets (I1).
-            cx.observe(&browser, |this, browser, cx| {
-                trampoline::guard(|| prune_pages(&browser, &this.host, cx));
-                cx.notify();
+            // hidden window never gets (I1), and an edit of the address field that began on
+            // another tab or space ends (`browser_changed`).
+            cx.observe_in(&browser, window, |this, browser, window, cx| {
+                trampoline::guard(|| this.browser_changed(&browser, window, cx));
             }),
             cx.subscribe_in(&browser, window, |this, _, e: &BrowserEvent, window, cx| {
                 trampoline::guard(|| match e {
@@ -769,6 +845,7 @@ impl WindowView {
                 }
             }),
         ];
+        let selection = selection_of(browser.read(cx).state());
         WindowView {
             browser,
             field,
@@ -796,6 +873,7 @@ impl WindowView {
             peek_failed: false,
             hold: PeekHold::default(),
             peek_top: 0.,
+            selection,
             foot: None,
             window_size: (1., 1.),
             main: None,
@@ -891,10 +969,9 @@ impl WindowView {
             trampoline::guard(|| Browser::quit(&browser, cx));
             true
         });
-        // The page has the keyboard. For a blank tab the page is the new-tab page, whose search box
-        // takes it on the next frame (`focus_page` puts GPUI focus on the slot, which the page
-        // redirects): the pill is not asked, so it never has a caret nobody expects.
-        self.focus_page(window, cx);
+        // The page has the keyboard (`first_focus`: with the tabs on the left the pill is never
+        // asked, so it never has a caret nobody expects).
+        self.first_focus(window, cx);
     }
 
     // ---- focus --------------------------------------------------------------------------------
@@ -909,6 +986,10 @@ impl WindowView {
     }
 
     fn focus_field(&mut self, window: &mut Window, cx: &mut Context<WindowView>) {
+        // The edit begins on the selection as it is now. (The engine asks for the field in the same
+        // settle that may have changed the selection, ⌘T for one, before `browser_changed` hears of
+        // it: that change is not a stale edit.)
+        self.selection = selection_of(self.browser.read(cx).state());
         self.field.update(cx, |field, cx| {
             if !field.is_editing() {
                 let address = field.address(cx);
@@ -921,6 +1002,41 @@ impl WindowView {
         // keyboard comes back here first.
         self.peek_give_keyboard_back();
         self.with_host(|host| host.focus_gpui());
+    }
+
+    /// Every browser change, from the one observer: the engine's pages that went leave the window, and
+    /// an edit of the address field that began on another tab or space ends, with its suggestions, and
+    /// the page has the keyboard. Whatever changed the selection (⌘W, ⌘1-9, Ctrl-Tab, a menu, a row, a
+    /// space) passes here, so this is the one place that ends it, as `FindBar::browser_changed` does
+    /// for the find bar (P6 review layout M1).
+    fn browser_changed(
+        &mut self,
+        browser: &Entity<Browser>,
+        window: &mut Window,
+        cx: &mut Context<WindowView>,
+    ) {
+        prune_pages(browser, &self.host, cx);
+        let now = selection_of(browser.read(cx).state());
+        if edit_is_stale(self.field.read(cx).is_editing(), self.selection, now) {
+            self.leave_field(cx);
+            self.focus_page(window, cx);
+        }
+        self.selection = now;
+        cx.notify();
+    }
+
+    /// The window's first keyboard focus (`opens_in_field`): the page, which for a blank tab is the
+    /// new-tab page, whose search box takes it on the next frame (`focus_page` puts GPUI focus on the
+    /// slot, which the page redirects), so the pill is never asked; with the tabs across the top and a
+    /// blank tab, the strip's field.
+    fn first_focus(&mut self, window: &mut Window, cx: &mut Context<WindowView>) {
+        let state = self.browser.read(cx).state();
+        let left = state.settings.tabs_position == TabsPosition::Left;
+        if opens_in_field(left, new_tab_page_shown(state)) {
+            self.focus_field(window, cx);
+        } else {
+            self.focus_page(window, cx);
+        }
     }
 
     /// The find bar's field takes the keyboard from the page or the address field (⌘F), with its
@@ -1181,11 +1297,8 @@ impl WindowView {
         }
         let width = f32_of(self.browser.read(cx).state().settings.sidebar_width);
         // Under the toolbar: its toggle and the traffic lights above stay in view and clickable.
-        let top = peek_panel_top(self.peek_top, self.window_size.1);
-        let rect = Bounds::new(
-            point(px(0.), px(top)),
-            size(px(width), px((self.window_size.1 - top).max(1.))),
-        );
+        let (x, y, w, h) = peek_rect(self.peek_top, width, self.window_size.1);
+        let rect = Bounds::new(point(px(x), px(y)), size(px(w), px(h)));
         let Some(overlay) = self.peek_overlay.as_ref() else {
             return;
         };
@@ -1249,8 +1362,9 @@ impl WindowView {
     /// A popover of the foot opened and has GPUI focus in its own window. AppKit's first responder
     /// is the window's to move, as for every GPUI text entry: the GPUI view in the main window, the
     /// panel made the key window in the peek. In the panel it also holds the peek out while the
-    /// popover is open, as a focused address field does (else the panel, and the card with the
-    /// name being typed in it, would go 400 ms after the pointer left).
+    /// popover is open (else the panel, and the card with the name being typed in it, would go
+    /// 400 ms after the pointer left). The address field holds nothing: it is the toolbar's, in the
+    /// main window.
     fn foot_opened(&mut self, panel: bool) {
         match foot_keyboard(panel, self.peek_visible, self.peek_overlay.is_some()) {
             FootKeyboard::GpuiView => {
@@ -1433,8 +1547,10 @@ pub(super) fn field_box(
 ) -> Div {
     div().relative().flex().flex_1().child(field.clone()).child(
         canvas(
-            move |bounds, _, cx| {
-                trampoline::guard(|| want_overlay(&overlay, &place, bounds, rows, cx));
+            move |bounds, window, cx| {
+                // The window's width keeps the panel inside it (`panel_bounds`).
+                let window_w = window.viewport_size().width;
+                trampoline::guard(|| want_overlay(&overlay, &place, bounds, rows, window_w, cx));
             },
             |_, (), _, _| {},
         )
@@ -1463,16 +1579,18 @@ pub(super) struct OverlayPlace {
 
 pub(super) type SharedPlace = Rc<RefCell<OverlayPlace>>;
 
-/// Where the suggestions panel goes for a field at `field` and `rows` lines: right under the field,
-/// left-aligned to it, as wide as the field or `PANEL_MIN_W`, whichever is more (the field in the
-/// sidebar is narrower than a line of suggestions needs).
-fn panel_bounds(field: Bounds<Pixels>, rows: usize) -> Bounds<Pixels> {
+/// Where the suggestions panel goes for a field at `field` and `rows` lines in a window `window_w`
+/// wide: right under the field, left-aligned to it, as wide as the field or `PANEL_MIN_W`, whichever
+/// is more (the pill is narrower than a line of suggestions needs), and kept inside the window: no
+/// wider than it, and moved left where its right edge would pass the window's (a narrow window with
+/// the sidebar open puts the pill's left edge far enough right for the 420 point panel to leave the
+/// window: P6 review layout L4).
+fn panel_bounds(field: Bounds<Pixels>, rows: usize, window_w: Pixels) -> Bounds<Pixels> {
+    let width = field.size.width.max(px(PANEL_MIN_W)).min(window_w);
+    let left = field.left().min(window_w - width).max(px(0.));
     Bounds::new(
-        point(field.left(), field.bottom() + px(PANEL_GAP)),
-        size(
-            field.size.width.max(px(PANEL_MIN_W)),
-            suggestions::panel_height(rows),
-        ),
+        point(left, field.bottom() + px(PANEL_GAP)),
+        size(width, suggestions::panel_height(rows)),
     )
 }
 
@@ -1484,9 +1602,10 @@ fn want_overlay(
     place: &SharedPlace,
     field: Bounds<Pixels>,
     rows: usize,
+    window_w: Pixels,
     cx: &mut App,
 ) {
-    let wanted = (rows > 0).then(|| panel_bounds(field, rows));
+    let wanted = (rows > 0).then(|| panel_bounds(field, rows, window_w));
     let Ok(mut p) = place.try_borrow_mut() else {
         return;
     };
@@ -1566,7 +1685,7 @@ impl Render for WindowView {
         // put right after this frame, not in it (it resizes and orders another window).
         let resized = self.window_size != window_size;
         self.window_size = window_size;
-        self.peek_top = plan.toolbar.map_or(0., |t| t.y + t.h);
+        self.peek_top = toolbar_bottom(&plan);
         // The sidebar is in the layout, or squeezed out (the window is too narrow for it): the peek
         // is for the person's fold only.
         let sidebar_shown = plan.sidebar.is_some() || plan.squeezed;
@@ -1578,14 +1697,22 @@ impl Render for WindowView {
         if self.peek_visible && (!wanted || resized) {
             cx.defer_in(window, |this, _, cx| this.peek_sync(cx));
         }
-        // A toolbar too narrow for the pill while the field is being edited (the window's minimum
-        // keeps it from happening): the edit ends and the page has the keyboard (after this frame).
-        let blank_page = new_tab_page_shown(self.browser.read(cx).state());
-        let pill_shown = field_visible(&plan, left, blank_page);
-        if field_off_screen(self.field.read(cx).is_editing(), left, pill_shown) {
+        // The pill is not on any screen while the field is being edited (a blank tab, whose page has
+        // a search box of its own: ⌘L and ⌘T land here; or a toolbar too narrow for it, which the
+        // window's minimum keeps from happening): the edit ends and the page has the keyboard
+        // (after this frame), which for a blank tab is the page's box.
+        let pill = pill_state(
+            self.browser.read(cx).state(),
+            &plan,
+            left,
+            self.field.read(cx).is_editing(),
+        );
+        if pill.hand_off {
             cx.defer_in(window, |this, window, cx| {
-                this.leave_field(cx);
-                this.focus_page(window, cx);
+                trampoline::guard(|| {
+                    this.leave_field(cx);
+                    this.focus_page(window, cx);
+                });
             });
         }
 
@@ -1693,15 +1820,20 @@ impl Render for WindowView {
             // The card's top gap is the drag strip (above the toolbar).
             let top_strip = top_drag_height(&plan, window_size, left);
             let is_card = edge_width(plan.radius) > 0.;
+            let weak = cx.weak_entity();
             let bar = plan.toolbar.map(|t| {
                 toolbar::toolbar(
                     &self.browser,
+                    &weak,
                     state,
                     theme,
                     &colours,
-                    (t.w, plan.toolbar_inset()),
-                    !full_screen,
-                    pill_shown.then(|| field.into_any_element()),
+                    toolbar::Bar {
+                        width: t.w,
+                        inset: plan.toolbar_inset(),
+                        drags: !full_screen,
+                    },
+                    pill.shown.then(|| field.into_any_element()),
                 )
             });
             let card = div()
@@ -1730,7 +1862,6 @@ impl Render for WindowView {
                 });
             // The sidebar fills its rect: the top row (the lights float over it, and it moves the
             // window), "+ New Tab", the pins, the tabs, the foot.
-            let weak = cx.weak_entity();
             let sidebar = plan.sidebar.map(|rect| {
                 let mut parts = sidebar::parts(
                     state,
@@ -2004,15 +2135,53 @@ mod tests {
     /// pill can be narrower than a line of suggestions needs.
     #[test]
     fn the_suggestions_panel_is_left_aligned_to_the_field_and_at_least_420_wide() {
+        let wide_window = px(1200.);
         let narrow = Bounds::new(point(px(8.), px(46.)), size(px(224.), px(28.)));
-        let got = panel_bounds(narrow, 3);
+        let got = panel_bounds(narrow, 3, wide_window);
         assert_eq!(got.origin, point(px(8.), px(46. + 28. + PANEL_GAP)));
         assert_eq!(got.size.width, px(420.));
         assert_eq!(got.size.height, suggestions::panel_height(3));
         // A field wider than that keeps its own width (the strip across the top).
         let wide = Bounds::new(point(px(120.), px(46.)), size(px(700.), px(28.)));
-        assert_eq!(panel_bounds(wide, 1).size.width, px(700.));
-        assert_eq!(panel_bounds(wide, 1).origin.x, px(120.));
+        assert_eq!(panel_bounds(wide, 1, wide_window).size.width, px(700.));
+        assert_eq!(panel_bounds(wide, 1, wide_window).origin.x, px(120.));
+    }
+
+    /// P6 review layout L4: the panel stays inside the window. At the window's minimum (520 pt) with
+    /// the sidebar open the pill starts at x 328 and the 420 pt panel would end at 748: it is moved
+    /// left to end at the window's edge; a window narrower than the panel gets a panel as wide as
+    /// itself; and where it fits nothing moves. (Mutation: the clamp removed from `panel_bounds`.)
+    #[test]
+    fn the_suggestions_panel_never_leaves_the_window() {
+        let pill = Bounds::new(point(px(328.), px(5.)), size(px(179.), px(26.)));
+        let got = panel_bounds(pill, 4, px(520.));
+        assert_eq!(got.size.width, px(420.));
+        assert_eq!(got.origin.x, px(100.));
+        assert_eq!(got.right(), px(520.));
+        // Where it fits it is left-aligned to the pill, as before.
+        let roomy = panel_bounds(pill, 4, px(748.));
+        assert_eq!((roomy.origin.x, roomy.right()), (px(328.), px(748.)));
+        let moved = panel_bounds(pill, 4, px(747.));
+        assert_eq!(moved.right(), px(747.));
+        // A window narrower than the panel: as wide as the window, at its left edge.
+        let tiny = panel_bounds(pill, 4, px(300.));
+        assert_eq!((tiny.origin.x, tiny.size.width), (px(0.), px(300.)));
+        // Whatever the pill and the window: inside it, and under the pill.
+        for window in [320., 520., 800., 1600.] {
+            for at in [-50., 0., 100., 328., 700., 5000.] {
+                let field = Bounds::new(point(px(at), px(5.)), size(px(179.), px(26.)));
+                let got = panel_bounds(field, 2, px(window));
+                assert!(
+                    got.left() >= px(0.) && got.right() <= px(window),
+                    "window {window}, pill at {at}: {got:?}"
+                );
+                assert_eq!(got.origin.y, field.bottom() + px(PANEL_GAP));
+            }
+        }
+        // The canvas hands the panel the window's width on every frame.
+        let source = production_source();
+        assert!(source.contains("let window_w = window.viewport_size().width;"));
+        assert!(source.contains("bounds, rows, window_w, cx"));
     }
 
     fn plan_of(left: bool, folded: bool, full_screen: bool, window: f32) -> layout::Plan {
@@ -2054,7 +2223,8 @@ mod tests {
     /// P6 (integration): a blank tab shows the new-tab page, whose own search box takes the keyboard,
     /// so the window never starts in the pill (S3-1 asked the same for a pill nobody sees): `opened`
     /// hands the keyboard to the page, which is the new-tab page for a blank tab, and the field only
-    /// by ⌘L and a click.
+    /// by ⌘L and a click. P6 F1: with the tabs across the top and a blank tab the strip's field has
+    /// it (`first_focus`, `opens_in_field`), because the page's box does not take it there.
     #[test]
     fn the_window_opens_with_the_page_holding_the_keyboard_never_the_pill() {
         let source = production_source();
@@ -2064,7 +2234,17 @@ mod tests {
             !opened.contains("focus_field("),
             "`opened` must not put the keyboard in the pill: a blank tab's page takes it"
         );
-        assert!(opened.contains("self.focus_page(window, cx);"), "{opened}");
+        assert!(opened.contains("self.first_focus(window, cx);"), "{opened}");
+        let first = &source[source.find("    fn first_focus(").unwrap()..];
+        let first = &first[..first.find("    /// The find bar's field").unwrap()];
+        assert!(first.contains("opens_in_field(left, new_tab_page_shown(state))"));
+        assert!(first.contains("self.focus_page(window, cx);"), "{first}");
+        // With the tabs on the left the page has it, blank or not; across the top only a blank tab
+        // starts in the field (a page, loaded or the new-tab page, is the page's).
+        assert!(!opens_in_field(true, true), "the new-tab page's own box");
+        assert!(!opens_in_field(true, false));
+        assert!(opens_in_field(false, true), "the strip's field wins");
+        assert!(!opens_in_field(false, false));
     }
 
     /// The part of this file before its tests.
@@ -2241,9 +2421,239 @@ mod tests {
         assert_eq!(peek_panel_top(38., f32::NAN), 0.);
         // The plan's own: the toolbar's bottom edge, with the card's top gap above it.
         let plan = plan_of(true, true, false, 1200.);
-        let bottom = plan.toolbar.map_or(0., |t| t.y + t.h);
+        let bottom = toolbar_bottom(&plan);
         assert_eq!(bottom, layout::CARD_TOP_GAP + layout::TOOLBAR_H);
         assert_eq!(peek_panel_top(bottom, 800.), bottom);
+    }
+
+    /// P6 review layout M3: the rectangle `peek_show` gives the panel starts under the toolbar, not at
+    /// the window's top, where it would cover the traffic lights and the toggle the person clicks to
+    /// unfold the sidebar; it keeps its width and reaches the window's bottom. `peek_show` uses
+    /// `peek_rect` with the toolbar's bottom that `render` leaves in `peek_top`.
+    /// (Mutations: `peek_rect` with a top of 0; `peek_show` with `let top = 0.`.)
+    #[test]
+    fn the_peek_panel_rect_starts_below_the_toolbar_and_the_window_uses_it() {
+        let plan = plan_of(true, true, false, 1200.);
+        let bottom = toolbar_bottom(&plan);
+        let (x, y, w, h) = peek_rect(bottom, 208., 800.);
+        assert_eq!((x, w), (0., 208.));
+        assert!(y > 0., "the panel starts at the window's top");
+        assert_eq!(y, layout::CARD_TOP_GAP + layout::TOOLBAR_H);
+        assert_eq!(y + h, 800., "it reaches the window's bottom");
+        // The lights and the toggle are above it.
+        assert!(y >= layout::TOOLBAR_H);
+        // A window too short for it still gets a panel of a point; no toolbar, the top.
+        let (_, y, _, h) = peek_rect(bottom, 208., 20.);
+        assert!(y <= 19. && h >= 1.);
+        let none = layout::plan(layout::Input {
+            window: (1200., 10.),
+            left: true,
+            folded: true,
+            full_screen: false,
+            sidebar_w: 208.,
+        });
+        assert_eq!(toolbar_bottom(&none), 0.);
+        // The window: `render` keeps the toolbar's bottom, `peek_show` places the panel by it.
+        let source = production_source();
+        assert!(source.contains("self.peek_top = toolbar_bottom(&plan);"));
+        let show = &source[source.find("    fn peek_show(").unwrap()..];
+        let show = &show[..show.find("    /// Closes the panel's window").unwrap()];
+        assert!(
+            show.contains("peek_rect(self.peek_top, width, self.window_size.1)"),
+            "{show}"
+        );
+        assert!(!show.contains("let top = 0."), "{show}");
+    }
+
+    /// A tab with no address and a view: what the blank-tab tests below select.
+    fn blank_state() -> BrowserState {
+        let mut tab = emblem_domain::Tab::new(TabId(1), emblem_primitives::Millis(0));
+        tab.life = Life::Active;
+        tab.surface = Some(SurfaceId(1));
+        BrowserState {
+            strip: emblem_domain::Strip {
+                tabs: vec![tab],
+                selected: Some(TabId(1)),
+                ..emblem_domain::Strip::default()
+            },
+            ..BrowserState::default()
+        }
+    }
+
+    fn loaded_state() -> BrowserState {
+        let mut state = blank_state();
+        state.strip.tabs[0].url = emblem_primitives::SiteUrl::parse("https://a.example/").ok();
+        state
+    }
+
+    /// P6 review layout M2: ⌘L and ⌘T on a blank tab. The engine asks for the field, the field
+    /// begins editing, and the pill is not drawn (the new-tab page has a search box of its own): the
+    /// edit is handed to the page. `pill_state` is the decision, from the state: editing a blank tab
+    /// in the Left window hands off; a loaded page keeps its pill and the edit; the tabs across the
+    /// top keep their field on a blank tab too; a toolbar too narrow for the pill hands off.
+    /// (Mutations: `new_tab_page_shown` returning false; `hand_off` always false.)
+    #[test]
+    fn editing_the_pill_of_a_blank_tab_hands_the_keyboard_to_the_page() {
+        let plan = plan_of(true, false, false, 1000.);
+        // A blank tab: the pill is not shown, and an edit of it is handed on.
+        let blank = blank_state();
+        assert!(new_tab_page_shown(&blank));
+        let editing = pill_state(&blank, &plan, true, true);
+        assert_eq!(
+            editing,
+            PillState {
+                shown: false,
+                hand_off: true
+            }
+        );
+        // Not editing: nothing to hand off, the pill is still not drawn.
+        assert_eq!(
+            pill_state(&blank, &plan, true, false),
+            PillState {
+                shown: false,
+                hand_off: false
+            }
+        );
+        // A loaded page: the pill is there and the edit stays.
+        let loaded = loaded_state();
+        assert!(!new_tab_page_shown(&loaded));
+        assert_eq!(
+            pill_state(&loaded, &plan, true, true),
+            PillState {
+                shown: true,
+                hand_off: false
+            }
+        );
+        // The tabs across the top: the strip's field is always on screen, blank tab or not.
+        let top = plan_of(false, false, false, 1000.);
+        assert_eq!(
+            pill_state(&blank, &top, false, true),
+            PillState {
+                shown: true,
+                hand_off: false
+            }
+        );
+        // A toolbar too narrow for the pill, on a loaded page: handed on all the same.
+        let tiny = plan_of(true, true, false, 330.);
+        assert_eq!(
+            pill_state(&loaded, &tiny, true, true),
+            PillState {
+                shown: false,
+                hand_off: true
+            }
+        );
+        // No tab at all: no page, so the pill (which shows the placeholder) is drawn.
+        let mut none = blank_state();
+        none.strip.selected = None;
+        assert!(!new_tab_page_shown(&none));
+    }
+
+    /// The same, at the call: `render` asks `pill_state` once, defers the hand-off when it says so
+    /// (the edit ends, the page has the keyboard, after the frame) and gives the toolbar the field
+    /// only when the pill is shown. (Mutations: the `if pill.hand_off` block deleted; the toolbar
+    /// handed `Some(field)` always.)
+    #[test]
+    fn render_hands_the_keyboard_on_and_draws_the_pill_by_pill_state() {
+        let source = production_source();
+        let render = &source[source.find("impl Render for WindowView").unwrap()..];
+        assert_eq!(render.matches("pill_state(").count(), 1);
+        let hand = &render[render.find("if pill.hand_off {").unwrap()..];
+        let hand = &hand[..hand.find("\n        }\n").unwrap()];
+        assert!(hand.contains("cx.defer_in(window,"), "{hand}");
+        assert!(hand.contains("this.leave_field(cx);"), "{hand}");
+        assert!(hand.contains("this.focus_page(window, cx);"), "{hand}");
+        assert!(
+            render.contains("pill.shown.then(|| field.into_any_element()),"),
+            "the toolbar must be handed the field only where the pill is shown"
+        );
+        assert!(!render.contains("Some(field.into_any_element())"));
+    }
+
+    fn selection(tab: Option<u64>, space: u64) -> Selection {
+        Selection {
+            tab: tab.map(TabId),
+            space: SpaceId::from_raw(space),
+        }
+    }
+
+    /// P6 review layout M1: an edit of the pill that began on one tab is stale on another, and on the
+    /// same tab in another space; only an edit can be stale. (Mutation: `edit_is_stale` ignoring the
+    /// selection: `editing && false`.)
+    #[test]
+    fn an_edit_is_stale_when_the_selected_tab_or_space_is_not_the_one_it_began_on() {
+        let began = selection(Some(4), 1);
+        assert!(!edit_is_stale(true, began, began), "the same selection");
+        assert!(
+            edit_is_stale(true, began, selection(Some(5), 1)),
+            "⌘W, ⌘1-9, Ctrl-Tab"
+        );
+        assert!(
+            edit_is_stale(true, began, selection(None, 1)),
+            "the last tab closed"
+        );
+        assert!(
+            edit_is_stale(true, began, selection(Some(4), 2)),
+            "another space"
+        );
+        assert!(edit_is_stale(
+            true,
+            selection(None, 1),
+            selection(Some(4), 1)
+        ));
+        // Not editing: nothing to end.
+        assert!(!edit_is_stale(false, began, selection(Some(5), 2)));
+        // The state's selection is the strip's selected tab and the current space.
+        let state = blank_state();
+        assert_eq!(selection_of(&state).tab, Some(TabId(1)));
+        assert_eq!(selection_of(&state).space, state.spaces.current());
+        let mut other = blank_state();
+        other.strip.selected = None;
+        assert_ne!(selection_of(&state), selection_of(&other));
+    }
+
+    /// The one function: the browser observer calls `browser_changed`, which ends a stale edit
+    /// (the field and its suggestions: `leave_field`) and gives the page the keyboard; `focus_field`
+    /// records where an edit begins, because ⌘T changes the selection in the same settle that asks
+    /// for the field, and that is not a stale edit. (Mutations: the observer not calling
+    /// `browser_changed`; `focus_field` not recording the selection.)
+    #[test]
+    fn the_browser_observer_ends_a_stale_edit_and_an_edit_begins_on_the_current_selection() {
+        let source = production_source();
+        let observer = &source[source.find("cx.observe_in(&browser, window,").unwrap()..];
+        let observer = &observer[..observer.find("cx.subscribe_in(&browser").unwrap()];
+        assert!(
+            observer.contains("this.browser_changed(&browser, window, cx)"),
+            "{observer}"
+        );
+        let changed = &source[source.find("    fn browser_changed(").unwrap()..];
+        let changed = &changed[..changed
+            .find("    /// The window's first keyboard focus")
+            .unwrap()];
+        assert!(
+            changed
+                .contains("edit_is_stale(self.field.read(cx).is_editing(), self.selection, now)"),
+            "{changed}"
+        );
+        assert!(changed.contains("self.leave_field(cx);"), "{changed}");
+        assert!(
+            changed.contains("self.focus_page(window, cx);"),
+            "{changed}"
+        );
+        assert!(changed.contains("self.selection = now;"), "{changed}");
+        assert!(
+            changed.contains("prune_pages("),
+            "the observer's old work stays"
+        );
+        let focus = &source[source.find("    fn focus_field(").unwrap()..];
+        let focus = &focus[..focus.find("    /// Every browser change").unwrap()];
+        assert!(
+            focus.contains("self.selection = selection_of(self.browser.read(cx).state());"),
+            "{focus}"
+        );
+        // `leave_field` is what closes the suggestions with the edit.
+        let leave = &source[source.find("    fn leave_field(").unwrap()..];
+        let leave = &leave[..leave.find("    fn hide_suggestions_window").unwrap()];
+        assert!(leave.contains("field.end(cx)") && leave.contains("self.lines.clear();"));
     }
 
     /// H1 and P6: the Left window has a strip across the top of the card that moves it in every state

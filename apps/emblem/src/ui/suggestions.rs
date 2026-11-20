@@ -10,8 +10,15 @@ use gpui::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::ui::field_text::clip_display;
 use crate::ui::theme::Theme;
 use crate::ui::window::WindowView;
+
+/// The most characters of what was typed that the inline "Search for" row shows: the row is one line
+/// of at most a window's width, and what is typed can be a 2 MiB paste (P6 review theme M3: shaping
+/// that whole text, in the pill's panel and in the new-tab page, every frame, stalls the window).
+/// What the row RUNS (`Line::command`) is the whole text.
+pub const SEARCH_ROW_CHARS: usize = 200;
 
 /// One line of `field.suggest`'s answer (its wire form).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -47,7 +54,9 @@ impl Line {
 impl Line {
     /// The words of the line: the strong part (a title, or the address when there is no title) and
     /// the weak one (the address, or the tab's title). The pill's panel and the new-tab page's list
-    /// both draw these, so the wording is in one place.
+    /// both draw these, so the wording is in one place. The "Search for" row shows at most
+    /// `SEARCH_ROW_CHARS` characters of the query, with "…" when it is cut (only the start of the
+    /// query is looked at, so a 2 MiB one costs what a short one does).
     pub fn texts(&self) -> (SharedString, SharedString) {
         match self {
             Line::Url { url, title, .. } | Line::Bookmark { url, title } if title.is_empty() => {
@@ -60,7 +69,11 @@ impl Line {
             }
             Line::OpenTab { title, .. } => ("Switch to tab".into(), title.clone().into()),
             Line::Search { query } => (
-                format!("Search for \u{201c}{query}\u{201d}").into(),
+                format!(
+                    "Search for \u{201c}{}\u{201d}",
+                    clip_display(query, SEARCH_ROW_CHARS)
+                )
+                .into(),
                 "".into(),
             ),
         }
@@ -216,6 +229,49 @@ mod tests {
             !page.contains("Switch to tab") && !page.contains("Search for"),
             "the new-tab page carries its own copy of the suggestion wording"
         );
+    }
+
+    /// P6 review theme M3: the "Search for" row of a 2 MiB paste shows its first 200 characters and
+    /// an ellipsis, in time that does not depend on the paste's length, and the row still RUNS the
+    /// whole text. (Mutation: `texts` without the clip: the row is 2 MiB long.)
+    #[test]
+    fn the_search_row_of_a_huge_paste_is_clipped_to_200_characters() {
+        use std::time::Instant;
+        let query = "q".repeat(2 << 20);
+        let line = Line::Search {
+            query: query.clone(),
+        };
+        let started = Instant::now();
+        let mut longest = 0;
+        for _ in 0..50 {
+            let (strong, weak) = line.texts();
+            longest = longest.max(strong.chars().count());
+            assert!(weak.is_empty());
+        }
+        // `Search for “` and `”` around at most 200 characters and the ellipsis.
+        let wrapper = "Search for \u{201c}\u{201d}".chars().count();
+        assert_eq!(longest, wrapper + SEARCH_ROW_CHARS + 1);
+        let (strong, _) = line.texts();
+        assert!(strong.ends_with("q\u{2026}\u{201d}"), "{strong}");
+        // Fifty rows of a 2 MiB query in well under a second (cut: microseconds each; whole: a copy
+        // of 2 MiB and a format each, and the shaping later).
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
+        // What picking the row runs is the whole text.
+        assert_eq!(line.command(), ("field.submit", json!({ "text": query })));
+        // A short query is shown whole, and one of exactly 200 characters too.
+        for n in [3, SEARCH_ROW_CHARS] {
+            let short = Line::Search {
+                query: "a".repeat(n),
+            };
+            assert_eq!(
+                short.texts().0.to_string(),
+                format!("Search for \u{201c}{}\u{201d}", "a".repeat(n))
+            );
+        }
     }
 
     struct NoWeb;

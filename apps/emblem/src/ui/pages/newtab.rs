@@ -1,9 +1,11 @@
 //! The new-tab page: what a blank tab (a tab with no address) shows (P6 Task D).
 //!
-//! A blank tab is not an `emblem://` page: it is an ordinary tab that has no address yet, and the
-//! engine gives it a web view (empty) like any other. The page slot draws this page over that view
-//! instead (`shows`: the tab has no address and is not `Life::Internal`), and places no web view
-//! for it (`placed_surface`), so the empty view stays hidden. The moment the tab has an address
+//! A blank tab is not an `emblem://` page: it is an ordinary tab that has no address yet. The page
+//! slot draws this page for it (`shows`: the tab has no address, is not `Life::Internal` and was not
+//! opened by a page: a pop-up that has no address yet, `window.open('')` filled by script, holds a
+//! live document of its own that the page must never cover), and places no web view for it
+//! (`placed_surface`: the engine makes none for a blank tab until its first navigation, P6 F3, and
+//! this keeps one that exists from covering the page). The moment the tab has an address
 //! (`TabNavigated`) the page is gone and the slot places the view as for any tab.
 //!
 //! **What it draws.** On the card colour of the space (`theme::frame_colours`), a centred column:
@@ -17,12 +19,20 @@
 //!
 //! **Tiles.** The most visited sites of this profile, from `BrowserState::history` (`tiles`): one
 //! per site (the host, with its port, whatever the scheme and a leading `www.`), the visits of its
-//! pages added, ranked by visits and then by the latest visit, web pages only, 8 at most. The
-//! favicon is the state's (`BrowserState::icons`, 24 points in a 48 point tile), else the site's
-//! first letter. A click navigates THIS tab to the site (`tab.navigate {id, url}`). **R4:** a
-//! private tab has none, and the page does not read the history for it at all: not for tiles and
-//! not for suggestions (`NewTabPage::sync`, `NewTabPage::typed`); the decision is the tab's own
-//! `private` flag. An empty history has no tiles and the page says nothing about it.
+//! pages added, ranked by visits and then by the latest visit, web pages only, 8 at most. A click
+//! opens the site's https address when it has one (else the http one visited most). The favicon is
+//! the state's (`BrowserState::icons`, 24 points in a 48 point tile), else the site's first letter.
+//! A click (`on_click`: a press that began on the tile) navigates THIS tab to the site
+//! (`tab.navigate {id, url}`). **R4:** a private tab has none, and the page does not read the
+//! history for it at all: not for tiles and not for suggestions (`PageModel::sync`,
+//! `PageModel::typed`); the decision is the tab's own `private` flag. An empty history has no tiles
+//! and the page says nothing about it. **Cost:** the tiles are made again only when the visits
+//! changed (`TileCache`: `history_rev` also moves on every title of every tab, which cannot change a
+//! tile) and when the page appears.
+//!
+//! **The model.** Every decision the page makes is `PageModel`'s, plain data over `BrowserState`
+//! with no GPUI in it, so each rule (which tab, private or not, the tiles, what is asked) is a unit
+//! test; `NewTabPage` is the view over it.
 //!
 //! **Enter.** The text goes to `field.submit`, the command the address field runs (its
 //! `interpret`, the settings' search engine), which loads it in the selected tab: this tab, since
@@ -34,7 +44,9 @@
 //! **The keyboard** follows the window's hand-off rules (`window.rs` module docs): GPUI focus on
 //! the input and AppKit's first responder moved to the GPUI view (`HostView::focus_gpui`), when the
 //! page appears and when another blank tab is selected, and again when GPUI focus lands on the slot
-//! (the window's "to the page") while the page is there (`wants_keyboard`).
+//! (the window's "to the page") while the page is there (`wants_keyboard`), with the tabs on the
+//! left. With the tabs across the top the strip's field is always on screen and wins: ⌘T and ⌘L
+//! focus it and the page leaves the keyboard there; its input still takes it by a click.
 //!
 //! Every listener is under `guarded` (R5); the observers run under `trampoline::guard`.
 
@@ -48,8 +60,8 @@ use emblem_domain::{BrowserState, History, IconKey, Life, Strip, Tab};
 use emblem_primitives::{Millis, SiteUrl, SurfaceId, TabId};
 use emblem_sys_mac::trampoline;
 use gpui::{
-    AnyElement, App, Bounds, Context, CursorStyle, Empty, Entity, FocusHandle, FontWeight, Hsla,
-    Image, ImageFormat, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseUpEvent,
+    AnyElement, App, Bounds, ClickEvent, Context, CursorStyle, Empty, Entity, FocusHandle,
+    FontWeight, Hsla, Image, ImageFormat, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
     ObjectFit, Pixels, Render, RenderOnce, Subscription, Window, canvas, div, hsla, img,
     prelude::*, px, relative,
 };
@@ -73,11 +85,19 @@ pub const PLACEHOLDER: &str = "Search or enter an address";
 
 // ---- when the page is the tab's page ----------------------------------------------------------
 
-/// Does the page slot draw the new-tab page for `tab`? When the tab has no address and is not an
+/// Does the page slot draw the new-tab page for `tab`? When the tab has no address, is not an
 /// internal page (an internal tab always has one; the check keeps a hand-written session that has
-/// not from being taken for a blank tab). A sleeping blank tab has no address either.
+/// not from being taken for a blank tab) and was not opened by a page. A sleeping blank tab has no
+/// address either.
+///
+/// The last condition is the pop-up's: `window.open('')` (or `about:blank`) opens a tab with no
+/// address (`popup::open_from` keeps `None` for `about:blank`) that adopts a live view already
+/// holding the document the page writes into it, and WebKit commits nothing for that initial empty
+/// document, so its address stays `None` for good. The new-tab page over it would hide the content
+/// (P6 review theme H1, layout L6). Such a tab always has `opener`; a tab the person or a script
+/// opened never does.
 pub fn shows(tab: &Tab) -> bool {
-    tab.url.is_none() && tab.life != Life::Internal
+    tab.url.is_none() && tab.life != Life::Internal && tab.opener.is_none()
 }
 
 /// The surface the page slot places over the page area: the selected tab's, except for a tab that
@@ -159,10 +179,12 @@ pub fn tiles(history: &History, private: bool) -> Vec<Tile> {
     let mut tiles: Vec<Tile> = sites
         .into_iter()
         .filter_map(|(label, site)| {
-            // The address visited most; https before http on a tie.
+            // An https address when the site has one (the most visited of them), else the http one
+            // visited most: a site seen over both opens secured (P6 review theme L6).
             let (url, _) = site.origins.into_iter().max_by(|(a, av), (b, bv)| {
-                av.cmp(bv)
-                    .then_with(|| (a.scheme() == "https").cmp(&(b.scheme() == "https")))
+                (a.scheme() == "https")
+                    .cmp(&(b.scheme() == "https"))
+                    .then_with(|| av.cmp(bv))
             })?;
             let letter = label
                 .chars()
@@ -186,6 +208,161 @@ pub fn tiles(history: &History, private: bool) -> Vec<Tile> {
     });
     tiles.truncate(MAX_TILES);
     tiles
+}
+
+// ---- the cost of the tiles --------------------------------------------------------------------
+
+/// What the tiles depend on, in one pass and no allocation: how many pages the history has, how many
+/// visits they add up to and the sum of their last-visit times. A visit moves the visits (a page
+/// seen again) or the pages (a new one), a removal and a clear move the pages, and a title
+/// (`History::retitle`) moves none of them: it cannot change a tile, which is made of an address,
+/// a count and a last visit. (`BrowserState::history_rev` moves on titles too, and a background
+/// tab's title can change every second: the stamp is what tells the two apart, at the cost of one
+/// walk over the pages with no allocation, about 10 microseconds for the 10,000 the history keeps,
+/// where `tiles` itself is about 10 milliseconds.)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VisitsStamp {
+    pages: usize,
+    visits: u64,
+    last: u64,
+}
+
+/// The stamp of `history`'s visits.
+pub fn visits_stamp(history: &History) -> VisitsStamp {
+    let (mut visits, mut last) = (0_u64, 0_u64);
+    for entry in history.entries.values() {
+        visits = visits.wrapping_add(u64::from(entry.count));
+        last = last.wrapping_add(entry.last.0);
+    }
+    VisitsStamp {
+        pages: history.len(),
+        visits,
+        last,
+    }
+}
+
+/// The tiles and what they were made from: the tiles are made again only when the visits changed
+/// (not for a title), when the tab's privacy changed, and when the page appears (a new cache).
+#[derive(Debug, Default)]
+pub struct TileCache {
+    /// The privacy and the history revision the last `refresh` saw.
+    seen: Option<(bool, u64)>,
+    /// The visits the tiles were made from; `None` for a private tab (nothing was read).
+    stamp: Option<VisitsStamp>,
+    tiles: Vec<Tile>,
+}
+
+impl TileCache {
+    /// The tiles now.
+    pub fn tiles(&self) -> &[Tile] {
+        &self.tiles
+    }
+
+    /// Brings the tiles up to date with `history` at revision `rev` for a tab that is `private` or
+    /// not; true when they were made again (or dropped: a tab that became private). A revision already seen costs nothing; a new one costs a walk
+    /// (`visits_stamp`), and the tiles are made only when the visits differ from the last time.
+    /// **R4:** a private tab's history is not read at all: the tiles go before anything is looked at.
+    pub fn refresh(&mut self, history: &History, private: bool, rev: u64) -> bool {
+        if self.seen == Some((private, rev)) {
+            return false;
+        }
+        self.seen = Some((private, rev));
+        if private {
+            self.stamp = None;
+            return !std::mem::take(&mut self.tiles).is_empty();
+        }
+        let stamp = visits_stamp(history);
+        if self.stamp == Some(stamp) {
+            return false;
+        }
+        self.stamp = Some(stamp);
+        self.tiles = tiles(history, false);
+        true
+    }
+}
+
+// ---- the page's decisions ---------------------------------------------------------------------
+
+/// What `PageModel::sync` changed, for the view.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Synced {
+    /// Another blank tab is shown (or none): what was typed for the old one is gone.
+    pub tab_changed: bool,
+    /// The tiles are not what they were.
+    pub tiles_changed: bool,
+}
+
+/// The page's state and every decision it makes, as plain data over `BrowserState` (no GPUI): which
+/// blank tab it is for, whether that tab is private, the tiles, and what is typed and asked.
+/// `NewTabPage` only draws it and forwards what the person does, so a mutation of any rule here is a
+/// unit test's failure (P6 review theme M4).
+#[derive(Debug, Default)]
+pub struct PageModel {
+    /// The blank tab shown (its id), and whether it is private: from the state, by `sync`.
+    pub tab: Option<TabId>,
+    pub private: bool,
+    tiles: TileCache,
+    /// `field.suggest`'s lines for `asked`, and the one chosen.
+    pub lines: Vec<Line>,
+    pub chosen: Option<usize>,
+    pub asked: String,
+}
+
+impl PageModel {
+    /// The tiles to draw.
+    pub fn tiles(&self) -> &[Tile] {
+        self.tiles.tiles()
+    }
+
+    /// Reads the state: which blank tab is shown (`selected_blank`: none when the selected tab is not
+    /// one), whether it is private, and the tiles for it. The history is read only for a tab that is
+    /// not private, and only when the visits changed.
+    pub fn sync(&mut self, state: &BrowserState) -> Synced {
+        let (tab, private, rev) = match selected_blank(&state.strip) {
+            Some(t) => (Some(t.id), t.private, state.history_rev),
+            None => (None, false, 0),
+        };
+        let mut synced = Synced::default();
+        if tab != self.tab {
+            // Another tab, or none: nothing typed here belongs to it any more.
+            self.tab = tab;
+            self.lines.clear();
+            self.chosen = None;
+            self.asked.clear();
+            synced.tab_changed = true;
+        }
+        self.private = private;
+        if tab.is_some() {
+            synced.tiles_changed = self.tiles.refresh(&state.history, private, rev);
+        }
+        synced
+    }
+
+    /// The text is now `text`: ask for suggestions (`ask`), unless it is the text already asked
+    /// for, empty or the tab is private (R4: the page reads no history there; the suggestions are
+    /// made of it). True when something changed.
+    pub fn typed(&mut self, text: &str, ask: impl FnOnce(&str) -> Vec<Line>) -> bool {
+        if text == self.asked {
+            return false;
+        }
+        self.asked = text.to_owned();
+        self.chosen = None;
+        self.lines = if wants_suggestions(text, self.private) {
+            ask(text)
+        } else {
+            Vec::new()
+        };
+        true
+    }
+}
+
+/// What the hint row under the input says.
+pub fn hint(private: bool) -> &'static str {
+    if private {
+        "Private tab. Nothing you do here is saved."
+    } else {
+        "Press Return to search or open an address"
+    }
 }
 
 // ---- the layout maths -------------------------------------------------------------------------
@@ -320,13 +497,19 @@ pub fn wants_suggestions(text: &str, private: bool) -> bool {
 /// blank tab is shown, and when GPUI focus is on the slot (the window sent the keyboard "to the
 /// page") and not in the input; no while it is in the input, and no when the person put it
 /// elsewhere (the find bar, a dialog): that is neither of the two.
+///
+/// Only with the tabs on the left (`tabs_left`). With them across the top the strip's field is on
+/// screen on every page and wins: ⌘T and ⌘L focus it, and an input that then took the keyboard
+/// would leave the field editing with no focus (P6 review theme L3). The page's input works by a
+/// click there (`NewTabPage::take_keyboard`).
 pub fn wants_keyboard(
     before: Option<TabId>,
     now: Option<TabId>,
     slot_focused: bool,
     input_focused: bool,
+    tabs_left: bool,
 ) -> bool {
-    now.is_some() && (before != now || (slot_focused && !input_focused))
+    tabs_left && now.is_some() && (before != now || (slot_focused && !input_focused))
 }
 
 // ---- colours ----------------------------------------------------------------------------------
@@ -389,19 +572,11 @@ pub struct NewTabPage {
     slot: FocusHandle,
     input: Entity<TextInput>,
     mark: Arc<Image>,
-    /// The blank tab shown (its id), and whether it is private: from the state, by `sync`.
-    tab: Option<TabId>,
-    private: bool,
+    /// The page's decisions and state: the tab, its privacy, the tiles, what is asked.
+    model: PageModel,
     /// The blank tab the input was last given the keyboard for.
     handed: Option<TabId>,
-    /// The tiles, and what they were made for (the tab's privacy and the history's revision).
-    tiles: Vec<Tile>,
-    tiles_for: Option<(bool, u64)>,
     images: HashMap<IconKey, Arc<Image>>,
-    /// `field.suggest`'s lines for `asked`, and the one chosen.
-    lines: Vec<Line>,
-    chosen: Option<usize>,
-    asked: String,
     /// Where the chip was drawn last frame, for the menu it opens.
     chip: Rc<Cell<Bounds<Pixels>>>,
     _subscriptions: Vec<Subscription>,
@@ -441,80 +616,46 @@ impl NewTabPage {
                 ImageFormat::Png,
                 include_bytes!("../../../assets/newtab-mark.png").to_vec(),
             )),
-            tab: None,
-            private: false,
+            model: PageModel::default(),
             handed: None,
-            tiles: Vec::new(),
-            tiles_for: None,
             images: HashMap::new(),
-            lines: Vec::new(),
-            chosen: None,
-            asked: String::new(),
             chip: Rc::default(),
             _subscriptions: subscriptions,
         }
     }
 
-    /// Reads the state: which blank tab is shown, and the tiles for it. Reads the history only for
-    /// a tab that is not private, and only when the tab, its privacy or the history changed.
+    /// Reads the state into the model (`PageModel::sync`) and redraws what changed.
     fn sync(&mut self, cx: &mut Context<NewTabPage>) {
-        let (tab, private, rev) = {
-            let state = self.browser.read(cx).state();
-            match selected_blank(&state.strip) {
-                Some(t) => (Some(t.id), t.private, state.history_rev),
-                None => (None, false, 0),
-            }
-        };
-        if tab != self.tab {
-            // Another tab, or none: nothing typed here belongs to it any more.
-            self.tab = tab;
+        let synced = self.model.sync(self.browser.read(cx).state());
+        if synced.tab_changed {
             self.handed = None;
-            self.lines.clear();
-            self.chosen = None;
-            self.asked.clear();
             self.input.update(cx, |input, cx| input.clear(cx));
-            cx.notify();
         }
-        self.private = private;
-        if tab.is_none() {
-            return;
-        }
-        let wanted = (private, rev);
-        if self.tiles_for != Some(wanted) {
-            self.tiles_for = Some(wanted);
-            self.tiles = if private {
-                Vec::new()
-            } else {
-                tiles(&self.browser.read(cx).state().history, false)
-            };
+        if synced.tab_changed || synced.tiles_changed {
             cx.notify();
         }
     }
 
-    /// The text changed: ask for suggestions, unless it is empty or the tab is private (R4: the
-    /// page reads no history there).
+    /// The text changed: ask for suggestions through the model, which asks none for an empty text or
+    /// in a private tab (R4: the page reads no history there).
     fn typed(&mut self, cx: &mut Context<NewTabPage>) {
         let text = self.input.read(cx).text().to_owned();
-        if text == self.asked {
-            return;
-        }
-        self.asked.clone_from(&text);
-        self.chosen = None;
-        if !wants_suggestions(&text, self.private) {
-            self.lines.clear();
-        } else {
-            let answer = with_browser(&self.browser, cx, |b, cx| {
+        let browser = self.browser.clone();
+        let changed = self.model.typed(&text, |text| {
+            let answer = with_browser(&browser, cx, |b, cx| {
                 b.ui("field.suggest", json!({ "text": text }), cx)
             });
-            self.lines = suggestions::lines_of(answer);
+            suggestions::lines_of(answer)
+        });
+        if changed {
+            cx.notify();
         }
-        cx.notify();
     }
 
     /// Enter: the chosen suggestion, else the text.
     fn submit(&mut self, cx: &mut Context<NewTabPage>) {
         let text = self.input.read(cx).text().to_owned();
-        let command = match self.chosen.and_then(|i| self.lines.get(i)) {
+        let command = match self.model.chosen.and_then(|i| self.model.lines.get(i)) {
             Some(line) => Some(line.command()),
             None => submit_command(&text),
         };
@@ -533,8 +674,9 @@ impl NewTabPage {
 
     fn open_tile(&mut self, index: usize, cx: &mut Context<NewTabPage>) {
         let command = self
+            .model
             .tab
-            .zip(self.tiles.get(index))
+            .zip(self.model.tiles().get(index))
             .map(|(tab, tile)| tile_command(tab, tile));
         if let Some((id, params)) = command {
             self.run(id, params, cx);
@@ -555,7 +697,7 @@ impl NewTabPage {
 
     fn key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<NewTabPage>) {
         let key = &event.keystroke;
-        if key.modifiers.modified() || self.lines.is_empty() {
+        if key.modifiers.modified() || self.model.lines.is_empty() {
             return;
         }
         let delta = match key.key.as_str() {
@@ -563,7 +705,7 @@ impl NewTabPage {
             "up" => -1,
             _ => return,
         };
-        self.chosen = step(self.chosen, self.lines.len(), delta);
+        self.model.chosen = step(self.model.chosen, self.model.lines.len(), delta);
         cx.notify();
     }
 }
@@ -611,8 +753,15 @@ impl Render for NewTabPage {
 
         let slot_focused = self.slot.is_focused(window);
         let input_focused = self.input.read(cx).focus_handle().is_focused(window);
-        if wants_keyboard(self.handed, self.tab, slot_focused, input_focused) {
-            self.handed = self.tab;
+        let tabs_left = self.browser.read(cx).state().settings.tabs_position == TabsPosition::Left;
+        if wants_keyboard(
+            self.handed,
+            self.model.tab,
+            slot_focused,
+            input_focused,
+            tabs_left,
+        ) {
+            self.handed = self.model.tab;
             cx.defer_in(window, |this, window, cx| {
                 trampoline::guard(|| this.take_keyboard(window, cx));
             });
@@ -620,13 +769,9 @@ impl Render for NewTabPage {
 
         let state = self.browser.read(cx).state();
         let frame = frame_colours(current_accent(state), theme.dark);
-        let metrics = metrics(page_width(window, state), self.tiles.len());
+        let metrics = metrics(page_width(window, state), self.model.tiles().len());
         let chip = chip_label(state);
-        let hint = if self.private {
-            "Private tab. Nothing you do here is saved."
-        } else {
-            "Press Return to search or open an address"
-        };
+        let hint = hint(self.model.private);
         let (ink, dim): (Hsla, Hsla) = (theme.ink.into(), theme.ink_dim.into());
         let (fill, hover) = (veil(theme.dark), veil(theme.dark).opacity(1.6));
 
@@ -650,7 +795,8 @@ impl Render for NewTabPage {
                     .into_any_element()
             });
 
-        // The search card: the input row and the hint row.
+        // The search card: the input row and the hint row. A press in it gives the input the keyboard
+        // (with the tabs across the top the input does not take it by itself).
         let card = div()
             .w(px(metrics.card_w))
             .flex_none()
@@ -660,6 +806,17 @@ impl Render for NewTabPage {
             .bg(neutral_card(theme.dark))
             .border_1()
             .border_color(frame.hairline)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(guarded(
+                    |this: &mut NewTabPage,
+                     _: &MouseDownEvent,
+                     window: &mut Window,
+                     cx: &mut Context<NewTabPage>| {
+                        this.take_keyboard(window, cx)
+                    },
+                )),
+            )
             .child(
                 div()
                     .flex()
@@ -683,14 +840,14 @@ impl Render for NewTabPage {
             );
 
         // Under the card: the suggestions while there are some, else the tiles.
-        let below: AnyElement = if self.lines.is_empty() {
+        let below: AnyElement = if self.model.lines.is_empty() {
             let mut grid = div()
                 .flex()
                 .flex_col()
                 .items_center()
                 .gap(px(CELL_GAP))
                 .mt(px(32.));
-            for (row, chunk) in self.tiles.chunks(metrics.cols).enumerate() {
+            for (row, chunk) in self.model.tiles().chunks(metrics.cols).enumerate() {
                 let mut line = div().flex().justify_center().gap(px(CELL_GAP));
                 for (col, tile) in chunk.iter().enumerate() {
                     let index = row * metrics.cols + col;
@@ -717,17 +874,16 @@ impl Render for NewTabPage {
                             .rounded(px(12.))
                             .cursor(CursorStyle::PointingHand)
                             .hover(move |s| s.bg(veil(theme.dark)))
-                            .on_mouse_up(
-                                MouseButton::Left,
-                                cx.listener(guarded(
-                                    move |this: &mut NewTabPage,
-                                          _: &MouseUpEvent,
-                                          _: &mut Window,
-                                          cx: &mut Context<NewTabPage>| {
-                                        this.open_tile(index, cx);
-                                    },
-                                )),
-                            )
+                            // A click, not a mouse-up: a press that began elsewhere and ends over the
+                            // tile (a drag out of another area) opens nothing (P6 review theme L4).
+                            .on_click(cx.listener(guarded(
+                                move |this: &mut NewTabPage,
+                                      _: &ClickEvent,
+                                      _: &mut Window,
+                                      cx: &mut Context<NewTabPage>| {
+                                    this.open_tile(index, cx);
+                                },
+                            )))
                             .child(
                                 div()
                                     .flex()
@@ -754,9 +910,9 @@ impl Render for NewTabPage {
             }
             grid.into_any_element()
         } else {
-            let rows = self.lines.iter().enumerate().map(|(i, line)| {
+            let rows = self.model.lines.iter().enumerate().map(|(i, line)| {
                 let (strong, weak) = line.texts();
-                let chosen = self.chosen == Some(i);
+                let chosen = self.model.chosen == Some(i);
                 div()
                     .id(("newtab-suggestion", i))
                     .h(px(suggestions::ROW))
@@ -774,7 +930,7 @@ impl Render for NewTabPage {
                                   _: &MouseDownEvent,
                                   _: &mut Window,
                                   cx: &mut Context<NewTabPage>| {
-                                let command = this.lines.get(i).map(Line::command);
+                                let command = this.model.lines.get(i).map(Line::command);
                                 if let Some((id, params)) = command {
                                     this.run(id, params, cx);
                                 }
@@ -985,6 +1141,34 @@ mod tests {
         assert_ne!(tiles[1].url, tiles[2].url);
     }
 
+    /// P6 review theme L6: a site seen over both http and https opens secured, whichever was
+    /// visited more; a site seen over http only keeps its http address.
+    /// (Mutation: visits compared before the scheme in the tile's choice of address.)
+    #[test]
+    fn a_site_with_both_http_and_https_visits_opens_https() {
+        let h = history(&[
+            ("http://example.com/old", 9, 10),
+            ("https://example.com/new", 1, 20),
+            ("http://plain.example/", 3, 5),
+        ]);
+        let tiles = tiles(&h, false);
+        assert_eq!(labels(&tiles), ["example.com", "plain.example"]);
+        assert_eq!(tiles[0].visits, 10);
+        assert_eq!(tiles[0].url, url("https://example.com/"));
+        assert_eq!(tiles[1].url, url("http://plain.example/"));
+        // Of several https addresses of one site the most visited wins.
+        let h = history(&[
+            ("https://www.example.com/a", 2, 10),
+            ("https://example.com/b", 5, 20),
+            ("http://example.com/c", 50, 30),
+        ]);
+        assert_eq!(tiles_of(&h)[0].url, url("https://example.com/"));
+    }
+
+    fn tiles_of(h: &History) -> Vec<Tile> {
+        tiles(h, false)
+    }
+
     #[test]
     fn only_web_pages_have_a_tile() {
         let h = history(&[
@@ -1030,6 +1214,223 @@ mod tests {
         let tiles = tiles(&h, false);
         let letters: Vec<&str> = tiles.iter().map(|t| t.letter.as_str()).collect();
         assert_eq!(letters, ["R", "1", "X"]);
+    }
+
+    // ---- the page's decisions and the cost of the tiles ---------------------------------
+
+    fn state_with(tabs: Vec<Tab>) -> BrowserState {
+        BrowserState {
+            strip: Strip {
+                selected: tabs.first().map(|t| t.id),
+                tabs,
+                ..Strip::default()
+            },
+            ..BrowserState::default()
+        }
+    }
+
+    fn loaded(id: u64, address: &str) -> Tab {
+        let mut t = blank(id, false);
+        t.url = Some(url(address));
+        t
+    }
+
+    fn visited(tab: u64, address: &str, at: u64) -> emblem_domain::Event {
+        emblem_domain::Event::Visited {
+            tab: TabId(tab),
+            url: url(address),
+            title: "t".to_owned(),
+            at: Millis(at),
+        }
+    }
+
+    fn titled(tab: u64, address: &str, title: &str) -> emblem_domain::Event {
+        emblem_domain::Event::VisitTitled {
+            tab: TabId(tab),
+            url: url(address),
+            title: title.to_owned(),
+        }
+    }
+
+    /// P6 review theme M2: `history_rev` moves on every title of every tab (a background tab's page
+    /// retitling itself once a second), and a title cannot change a tile; the tiles are made again
+    /// only when the visits changed: a visit to a new page, one to a page seen before, a removal,
+    /// a clear. And when the page appears (a new model). With 10,000 pages one `tiles` is about
+    /// 10 ms. (Mutation: `refresh` without the stamp: titles make the tiles again.)
+    #[test]
+    fn a_title_only_change_does_not_make_the_tiles_again() {
+        let mut state = state_with(vec![blank(1, false), loaded(2, "https://a.example/x")]);
+        let mut model = PageModel::default();
+        state.apply(&visited(2, "https://a.example/x", 10));
+        let synced = model.sync(&state);
+        assert!(synced.tab_changed && synced.tiles_changed);
+        assert_eq!(labels(model.tiles()), ["a.example"]);
+
+        // A background tab's title changes, again and again: the revision moves, nothing else.
+        let rev = state.history_rev;
+        for n in 0..5 {
+            state.apply(&titled(2, "https://a.example/x", &format!("title {n}")));
+            assert_ne!(state.history_rev, rev);
+            let synced = model.sync(&state);
+            assert!(!synced.tiles_changed && !synced.tab_changed, "title {n}");
+        }
+        assert_eq!(
+            labels(model.tiles()),
+            ["a.example"],
+            "a title is not a visit"
+        );
+
+        // A new page: made again. Then the same page seen again (no new page, a count moves).
+        state.apply(&visited(2, "https://b.example/", 20));
+        assert!(model.sync(&state).tiles_changed);
+        state.apply(&visited(2, "https://b.example/", 30));
+        assert!(model.sync(&state).tiles_changed);
+        assert_eq!(labels(model.tiles()), ["b.example", "a.example"]);
+        // A removal and a clear.
+        state.apply(&emblem_domain::Event::HistoryRemoved {
+            key: History::key(&url("https://b.example/")),
+        });
+        assert!(model.sync(&state).tiles_changed);
+        assert_eq!(labels(model.tiles()), ["a.example"]);
+        state.apply(&emblem_domain::Event::HistoryCleared {
+            since: Millis(0),
+            at: Millis(40),
+        });
+        assert!(model.sync(&state).tiles_changed);
+        assert!(model.tiles().is_empty());
+        // A page that appears makes them once, from what the history is then.
+        state.apply(&visited(2, "https://c.example/", 50));
+        let mut fresh = PageModel::default();
+        assert!(fresh.sync(&state).tiles_changed);
+        assert_eq!(labels(fresh.tiles()), ["c.example"]);
+    }
+
+    /// The stamp moves with a visit and with a removal, and with nothing else.
+    #[test]
+    fn the_visits_stamp_moves_with_visits_and_not_with_titles() {
+        let mut h = history(&[
+            ("https://a.example/", 2, 100),
+            ("https://b.example/", 1, 50),
+        ]);
+        let before = visits_stamp(&h);
+        h.retitle(&url("https://a.example/"), "A new title");
+        assert_eq!(visits_stamp(&h), before);
+        h.record(&url("https://a.example/"), "", Millis(200));
+        assert_ne!(visits_stamp(&h), before);
+        let again = visits_stamp(&h);
+        h.record(&url("https://c.example/"), "C", Millis(5));
+        assert_ne!(visits_stamp(&h), again);
+        let with_c = visits_stamp(&h);
+        h.remove(&History::key(&url("https://c.example/")));
+        assert_ne!(visits_stamp(&h), with_c);
+    }
+
+    /// P6 review theme M4 (R4): a private blank tab reads no history and asks for no suggestions;
+    /// the model keeps the tab's privacy from the state, and `typed` obeys it. A blank tab that is
+    /// not private does ask, once for a text. (Mutations: `self.private = private` deleted from
+    /// `sync`; the `wants_suggestions` guard dropped from `typed`.)
+    #[test]
+    fn a_private_blank_tab_reads_no_history_and_asks_no_suggestions() {
+        let mut state = state_with(vec![blank(1, true), loaded(2, "https://a.example/")]);
+        state.apply(&visited(2, "https://a.example/", 10));
+        assert_eq!(state.history.len(), 1);
+        let mut model = PageModel::default();
+        let synced = model.sync(&state);
+        assert_eq!((model.tab, model.private), (Some(TabId(1)), true));
+        assert!(model.tiles().is_empty());
+        assert!(!synced.tiles_changed, "the history was not read");
+
+        let mut asked = Vec::new();
+        let line = || Line::Search {
+            query: "rust".to_owned(),
+        };
+        assert!(model.typed("rust", |text| {
+            asked.push(text.to_owned());
+            vec![line()]
+        }));
+        assert!(
+            asked.is_empty(),
+            "a private tab asked for suggestions: {asked:?}"
+        );
+        assert!(model.lines.is_empty());
+
+        // The same state with a blank tab that is not private asks, and only once for a text.
+        let mut open = PageModel::default();
+        open.sync(&state_with(vec![blank(3, false)]));
+        assert!(!open.private);
+        assert!(open.typed("rust", |text| {
+            asked.push(text.to_owned());
+            vec![line()]
+        }));
+        assert_eq!(asked, ["rust"]);
+        assert_eq!(open.lines.len(), 1);
+        assert!(!open.typed("rust", |_| panic!("asked twice for one text")));
+        // Nothing typed, or only blanks: no question, and the lines go.
+        assert!(open.typed("  ", |_| panic!("asked for blanks")));
+        assert!(open.lines.is_empty());
+    }
+
+    /// What was typed belongs to the blank tab it was typed in: another blank tab, or none, starts
+    /// clean (and the next sync tells the view so it can clear the input).
+    #[test]
+    fn another_blank_tab_starts_with_nothing_typed() {
+        let mut state = state_with(vec![blank(1, false), blank(2, false)]);
+        let mut model = PageModel::default();
+        model.sync(&state);
+        model.typed("rust", |_| {
+            vec![Line::Search {
+                query: "rust".to_owned(),
+            }]
+        });
+        model.chosen = Some(0);
+        assert!(!model.lines.is_empty());
+        assert!(!model.sync(&state).tab_changed, "the same tab");
+        assert!(!model.lines.is_empty());
+        state.strip.selected = Some(TabId(2));
+        assert!(model.sync(&state).tab_changed);
+        assert_eq!(model.tab, Some(TabId(2)));
+        assert!(model.lines.is_empty() && model.chosen.is_none() && model.asked.is_empty());
+    }
+
+    /// P6 review theme M4: the model is for a BLANK selected tab only: on a loaded page it has no
+    /// tab and reads no history. (Mutation: `selected_blank` returning any selected tab.)
+    #[test]
+    fn the_model_is_for_a_blank_selected_tab_only() {
+        let mut state = state_with(vec![loaded(1, "https://a.example/"), blank(2, false)]);
+        state.apply(&visited(1, "https://a.example/", 10));
+        let mut model = PageModel::default();
+        let synced = model.sync(&state);
+        assert_eq!(model.tab, None, "a loaded page is not the new-tab page");
+        assert!(!synced.tab_changed && !synced.tiles_changed);
+        assert!(model.tiles().is_empty(), "no tiles for a loaded page");
+        state.strip.selected = Some(TabId(2));
+        model.sync(&state);
+        assert_eq!(model.tab, Some(TabId(2)));
+        assert_eq!(labels(model.tiles()), ["a.example"]);
+    }
+
+    /// The hint says the tab is private, and the view uses it.
+    #[test]
+    fn the_hint_says_when_the_tab_is_private() {
+        assert!(hint(true).starts_with("Private tab"));
+        assert!(hint(false).starts_with("Press Return"));
+        let source = include_str!("newtab.rs");
+        let production = &source[..source.find("#[cfg(test)]").unwrap()];
+        assert!(production.contains("let hint = hint(self.model.private);"));
+    }
+
+    /// P6 review theme L4: a tile opens on a click (a press that began on it), not on any mouse-up:
+    /// a drag out of another area that ends over a tile opens nothing. (Mutation: `on_click` back to
+    /// `on_mouse_up`.)
+    #[test]
+    fn a_tile_opens_on_a_click_not_on_a_mouse_up() {
+        let source = include_str!("newtab.rs");
+        let production = &source[..source.find("#[cfg(test)]").unwrap()];
+        let tile = &production[production.find(".id((\"newtab-tile\", index))").unwrap()..];
+        let tile = &tile[..tile.find(".child(").unwrap()];
+        assert!(tile.contains(".on_click("), "{tile}");
+        assert!(!tile.contains("on_mouse_up"), "{tile}");
+        assert!(!production.contains(".on_mouse_up("));
     }
 
     // ---- the layout maths ----------------------------------------------------------------
@@ -1131,17 +1532,9 @@ mod tests {
 
     /// An engine whose strip is `tabs`, the first selected.
     fn engine_with(tabs: Vec<Tab>) -> Engine {
-        let state = BrowserState {
-            strip: Strip {
-                selected: tabs.first().map(|t| t.id),
-                tabs,
-                ..Strip::default()
-            },
-            ..BrowserState::default()
-        };
         Engine::new(
             Registry::build(cmds::all()).unwrap(),
-            state,
+            state_with(tabs),
             Arc::new(crate::wiring::SystemClock),
         )
     }
@@ -1236,6 +1629,53 @@ mod tests {
         assert!(!shows(&page), "an internal tab is never the new-tab page");
     }
 
+    /// P6 review theme H1 and layout L6: a pop-up that `window.open('')` opened, filled by script
+    /// (`w.document.write(..)`), has no address (WebKit commits nothing for the initial empty
+    /// document) and a live view that holds the document. The new-tab page must not be drawn over
+    /// it, and its view must be the one the slot places. A tab the person opened has no opener and
+    /// is blank.
+    /// (Mutation: `&& tab.opener.is_none()` removed from `shows`.)
+    #[test]
+    fn a_popup_with_no_address_and_a_live_view_is_not_covered_by_the_page() {
+        let mut popup = blank(5, false);
+        popup.opener = Some(TabId(1));
+        assert!(popup.url.is_none() && popup.surface.is_some());
+        assert!(!shows(&popup), "the page would hide the script's document");
+        // The slot places its view, and it is not the page's tab.
+        let strip = Strip {
+            tabs: vec![blank(1, false), popup],
+            selected: Some(TabId(5)),
+            ..Strip::default()
+        };
+        assert_eq!(placed_surface(&strip), Some(SurfaceId(5)));
+        assert!(selected_blank(&strip).is_none());
+        // The same tab without an opener is a blank tab: the page.
+        let mut plain = strip.clone();
+        plain.tabs[1].opener = None;
+        assert_eq!(placed_surface(&plain), None);
+        assert!(selected_blank(&plain).is_some());
+    }
+
+    /// P6 review theme M4: the page draws for the selected tab only when it is a blank one:
+    /// `selected_blank` is the guard that keeps it off every loaded page, a pinned one and a
+    /// private one with an address.
+    /// (Mutation: `selected_blank` returning the selected tab whatever it is.)
+    #[test]
+    fn selected_blank_is_none_for_a_loaded_page_and_for_no_tab() {
+        let mut loaded = blank(1, false);
+        loaded.url = Some(url("https://a.example/"));
+        let mut strip = Strip {
+            tabs: vec![loaded, blank(2, false)],
+            selected: Some(TabId(1)),
+            ..Strip::default()
+        };
+        assert!(selected_blank(&strip).is_none(), "a loaded page");
+        strip.selected = Some(TabId(2));
+        assert_eq!(selected_blank(&strip).map(|t| t.id), Some(TabId(2)));
+        strip.selected = None;
+        assert!(selected_blank(&strip).is_none(), "no tab");
+    }
+
     #[test]
     fn the_slot_places_no_web_view_over_the_page() {
         let mut strip = Strip {
@@ -1317,13 +1757,76 @@ mod tests {
     #[test]
     fn the_input_takes_the_keyboard_when_the_page_appears_and_when_the_slot_has_it() {
         let (a, b) = (Some(TabId(1)), Some(TabId(2)));
-        assert!(wants_keyboard(None, a, false, false), "the page appears");
-        assert!(wants_keyboard(a, b, false, false), "another blank tab");
-        assert!(wants_keyboard(a, a, true, false), "focus went to the slot");
-        assert!(!wants_keyboard(a, a, false, true), "already in the input");
-        assert!(!wants_keyboard(a, a, false, false), "elsewhere, on purpose");
-        assert!(!wants_keyboard(a, None, true, false), "no blank tab");
-        assert!(!wants_keyboard(None, None, false, false));
+        assert!(
+            wants_keyboard(None, a, false, false, true),
+            "the page appears"
+        );
+        assert!(
+            wants_keyboard(a, b, false, false, true),
+            "another blank tab"
+        );
+        assert!(
+            wants_keyboard(a, a, true, false, true),
+            "focus went to the slot"
+        );
+        assert!(
+            !wants_keyboard(a, a, false, true, true),
+            "already in the input"
+        );
+        assert!(
+            !wants_keyboard(a, a, false, false, true),
+            "elsewhere, on purpose"
+        );
+        assert!(!wants_keyboard(a, None, true, false, true), "no blank tab");
+        assert!(!wants_keyboard(None, None, false, false, true));
+    }
+
+    /// P6 review theme L3: with the tabs across the top the strip's field is always on screen and
+    /// wins. Cmd-T focuses it and the page then appears: an input that took the keyboard would leave
+    /// the field editing with no focus. In that mode the page never takes it, in none of the three
+    /// cases (it appears, another blank tab, the slot has focus); a click does
+    /// (`the_card_takes_the_keyboard_by_a_press`).
+    /// (Mutation: `tabs_left &&` removed from `wants_keyboard`.)
+    #[test]
+    fn with_the_tabs_across_the_top_the_strip_field_keeps_the_keyboard() {
+        let (a, b) = (Some(TabId(1)), Some(TabId(2)));
+        assert!(
+            !wants_keyboard(None, a, false, false, false),
+            "the page appears"
+        );
+        assert!(
+            !wants_keyboard(a, b, false, false, false),
+            "another blank tab"
+        );
+        assert!(
+            !wants_keyboard(a, a, true, false, false),
+            "focus is on the slot"
+        );
+        // And the same inputs with the tabs on the left do take it.
+        assert!(wants_keyboard(None, a, false, false, true));
+        assert!(wants_keyboard(a, b, false, false, true));
+        assert!(wants_keyboard(a, a, true, false, true));
+        // The window reads the position from the settings, and the page draws no second hand-off.
+        let source = include_str!("newtab.rs");
+        let production = &source[..source.find("#[cfg(test)]").unwrap()];
+        let squeezed: String = production.split_whitespace().collect();
+        assert!(
+            squeezed.contains("state().settings.tabs_position==TabsPosition::Left;")
+                && squeezed.contains("input_focused,tabs_left,"),
+            "the render must hand `wants_keyboard` the tab position"
+        );
+    }
+
+    /// A press on the search card gives the input the keyboard, so the page's input works by a click
+    /// in the Top mode too (where it does not take it by itself).
+    #[test]
+    fn the_card_takes_the_keyboard_by_a_press() {
+        let source = include_str!("newtab.rs");
+        let production = &source[..source.find("#[cfg(test)]").unwrap()];
+        let card = &production[production.find("let card = div()").unwrap()..];
+        let card = &card[..card.find("// Under the card").unwrap()];
+        assert!(card.contains(".on_mouse_down("), "{card}");
+        assert!(card.contains("this.take_keyboard(window, cx)"), "{card}");
     }
 
     // ---- the colours and the listeners ---------------------------------------------------

@@ -21,8 +21,9 @@
 //!   the panel; the address field is the toolbar's now and holds nothing) the machine never says
 //!   `Hide`. When the hold lets go, the grace starts from the next report, not from a time the
 //!   pointer left long before.
-//! - **Someone else** opening or closing the sidebar (⌘S, ⌘L, an overlay that failed to open, full
-//!   screen) tells the machine with `set_shown`, or it would believe what it last said.
+//! - **Someone else** opening or closing the sidebar (⌘S, the toolbar's toggle, an overlay that
+//!   failed to open, full screen) tells the machine with `set_shown`, or it would believe what it
+//!   last said.
 //!
 //! **Timer.** A resting pointer sends no moves, so the dwell and the grace end only when the caller
 //! reports again. `pending()` says when one is owed: while it is true, report the pointer's last
@@ -871,7 +872,8 @@ mod tests {
             r.tick(1., 200., true, 2010 + PEEK_DWELL_MS).0,
             PeekAction::Show
         );
-        // The sidebar unfolds (⌘S, ⌘L): the peek that was out is forgotten, timer and all.
+        // The sidebar unfolds (⌘S, the toolbar's toggle): the peek that was out is forgotten, timer
+        // and all.
         r.set_wanted(false, false, WIDTH);
         assert!(!r.peek.is_shown());
         assert_eq!(r.report(700., 200., true, 9000).action, PeekAction::None);

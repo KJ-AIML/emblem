@@ -38,6 +38,8 @@
 
 use emblem_blueprint::{SIDEBAR_WIDTH_DEFAULT, SIDEBAR_WIDTH_MAX, SIDEBAR_WIDTH_MIN};
 
+use crate::ui::toolbar;
+
 /// `n` points as an `f32`, for a constant: `as` is not allowed in this code base and `f32::from`
 /// is not `const`, so it counts. The sidebar's limits are the blueprint's (one source) and are a
 /// few hundred, so the count is short and done at compile time.
@@ -78,11 +80,14 @@ pub const MIN_CARD_W: f32 = 320.;
 pub const WINDOW_MIN_W: f32 = 520.;
 pub const WINDOW_MIN_H: f32 = 360.;
 // The minimum holds the narrowest sidebar, the gap and the narrowest card, and not much more (a
-// minimum that kept a wider card than needed would only take room from the person); the toolbar's
-// lights' room, three buttons and a usable field fit in it too.
+// minimum that kept a wider card than needed would only take room from the person); the toolbar
+// fits in it too, with the pill at its least: in the narrowest card, and folded (the lights' room,
+// the frame's gap beside the card, and the toolbar after the room). The toolbar's own constants,
+// not numbers of their own (P6 review layout L6).
 const _: () = assert!(WINDOW_MIN_W >= SIDEBAR_MIN + CARD_GAP + MIN_CARD_W);
 const _: () = assert!(WINDOW_MIN_W < SIDEBAR_MIN + CARD_GAP + MIN_CARD_W + 20.);
-const _: () = assert!(WINDOW_MIN_W >= TRAFFIC_ROOM_W + 3. * 30. + 200.);
+const _: () = assert!(MIN_CARD_W >= toolbar::TOOLBAR_MIN_W);
+const _: () = assert!(WINDOW_MIN_W >= TRAFFIC_ROOM_W + CARD_GAP + toolbar::TOOLBAR_MIN_W);
 // The toolbar fits in the card with room for a page under it, even in the shortest window.
 const _: () = assert!(WINDOW_MIN_H >= CARD_TOP_GAP + TOOLBAR_H + CARD_GAP + 100.);
 
