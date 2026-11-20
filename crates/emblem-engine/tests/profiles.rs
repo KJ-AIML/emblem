@@ -390,7 +390,7 @@ fn the_profile_commands_are_for_the_window_and_scripts_only() -> Res<()> {
 // ---- new ---------------------------------------------------------------------------------------
 
 #[test]
-fn a_new_profile_is_added_entered_and_opens_with_one_blank_tab_and_one_view() -> Res<()> {
+fn a_new_profile_is_added_entered_and_opens_with_one_blank_tab_and_no_view() -> Res<()> {
     let mut w = Phone::new()?;
     let a = w.open("https://a.example/")?;
     let b = w.open("https://b.example/")?;
@@ -411,11 +411,12 @@ fn a_new_profile_is_added_entered_and_opens_with_one_blank_tab_and_one_view() ->
         "{gone:?}"
     );
     assert_eq!(w.switched, [pid("p2")]);
-    // The new profile has one blank tab with a view and nothing else (R1), and its tab is not one
-    // of the old ones: a late event of a destroyed view finds no tab.
+    // The new profile has one blank tab and nothing else (R1): a blank tab has no view until its
+    // first navigation (P6), and its tab is not one of the old ones: a late event of a destroyed
+    // view finds no tab.
     assert_eq!(w.state().strip.tabs.len(), 1);
-    assert!(w.state().strip.tabs[0].life.has_view());
-    assert_eq!(w.web.live().len(), 1);
+    assert!(w.state().strip.tabs[0].is_blank());
+    assert!(w.web.live().is_empty());
     assert!(![a, b, TabId(3)].contains(&w.state().strip.tabs[0].id));
     assert!(w.state().history.entries.is_empty());
     // Its first space is named after it.
@@ -556,6 +557,8 @@ fn switching_back_restores_the_first_profiles_tabs_and_history_with_one_view() -
     // Into Work: its own tab, its own history.
     w.ui("profile.new", json!({ "name": "Work" }))?;
     let work_tab = w.state().strip.tabs[0].id;
+    // Its blank tab has no view until it has a page (P6): the first navigation makes it.
+    w.ui("tab.navigate", json!({ "url": "https://work.example/" }))?;
     w.visit(work_tab, "https://work.example/", "Work")?;
     assert_eq!(w.history_urls(), ["https://work.example/"]);
     assert!(w.urls().iter().all(|u| u.contains("work.example")));
@@ -758,8 +761,8 @@ fn rename_changes_the_name_of_the_current_profile_or_the_one_named() -> Res<()> 
         .ok_or("no registry record")?;
     assert_eq!(last.list[0].name, "Me");
     assert_eq!(last.list[1].name, "Office");
-    // No tab was touched and no view destroyed.
-    assert_eq!(w.web.live().len(), 1);
+    // No tab was touched and no view destroyed (the new profile's blank tab has none to lose).
+    assert!(w.web.live().is_empty());
     assert_eq!(w.switched, [pid("p2")], "only the first switch");
     // Bad names and missing profiles.
     assert_eq!(
@@ -781,6 +784,9 @@ fn deleting_the_current_profile_switches_to_personal_first_and_then_deletes() ->
     let a = w.open("https://a.example/")?;
     w.ui("profile.new", json!({ "name": "Work" }))?;
     let work_tab = w.state().strip.tabs[0].id;
+    // Its blank tab has no view until it has a page (P6): the first navigation makes it, so the
+    // delete has a view to destroy first.
+    w.ui("tab.navigate", json!({ "url": "https://work.example/" }))?;
     let from = w.web.applied.len();
 
     let out = w.ui("profile.delete", json!({}))?;
@@ -1192,7 +1198,8 @@ fn turning_the_flag_off_inside_another_profile_goes_back_to_personal_the_way_a_s
     // The views of the profile that was left went, without a picture.
     let mut gone = w.destroyed_since(from);
     gone.sort();
-    assert!(gone.contains(&work_tab) && gone.contains(&t), "{gone:?}");
+    // (Work's first tab is blank, so it had no view to lose: P6.)
+    assert!(gone.contains(&t) && !gone.contains(&work_tab), "{gone:?}");
     // The download stopped and its row says so, in the file of the profile that was left.
     assert!(
         w.host

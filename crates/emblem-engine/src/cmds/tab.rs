@@ -123,10 +123,15 @@ pub(crate) struct Opened {
     pub id: TabId,
 }
 
-/// Opens a tab after the selected one and gives it its web view at once (it is the selected
-/// tab, or a `Background` one: R1 lets both hold a view). Its `last_used` is now, so a tab opened
-/// in the background does not sleep at the next tick. From the script surface it is a bench tab
-/// and is never selected, whatever `background` says.
+/// Opens a tab after the selected one. With an address it gets its web view at once (it is the
+/// selected tab, or a `Background` one: R1 lets both hold a view). **Without one it gets none**: a
+/// blank tab is `Life::Record` with no address (`Tab::is_blank`), the window draws its new-tab page,
+/// and a web view behind that page would be a dead `WKWebView` and content process kept until the
+/// idle sleep (P6, lightness). Its first navigation (`navigate_tab`: `tab.navigate`, `field.submit`)
+/// makes the view, with the address. A private blank tab is the same, and so is a script's
+/// (`tab.new` and then `tab.navigate` works). Its `last_used` is now, so a tab opened in the
+/// background does not sleep at the next tick. From the script surface it is a bench tab and is
+/// never selected, whatever `background` says.
 ///
 /// An internal page's URL (`emblem://history`, ...) opens no web view: it is `open_page`, which
 /// selects the page's tab if there is one (and ignores `private`: an internal page keeps nothing
@@ -174,13 +179,16 @@ pub(super) fn open_tab_sharing(
     if !(background || bench) {
         ctx.emit(Event::TabSelected { id, at: ctx.now() });
     }
-    ctx.effect(Effect::CreateView {
-        tab: id,
-        url,
-        private,
-        share_store_with,
-        store,
-    });
+    // A blank tab has nothing to load: no view until it has an address (see above).
+    if url.is_some() {
+        ctx.effect(Effect::CreateView {
+            tab: id,
+            url,
+            private,
+            share_store_with,
+            store,
+        });
+    }
     Ok(Opened { id })
 }
 
@@ -759,6 +767,9 @@ impl Command for TabNavigate {
 /// - the selected tab without one: it is woken at once. A sleeping one is restored
 ///   (`RestoreView`: its back list) and then loads the URL; a record or a crashed one gets a new
 ///   view at the URL;
+/// - a blank tab (`Tab::is_blank`: no address, no view since it was opened), selected or not: its
+///   view is made now, at the URL (its first navigation; a script's tab is never selected, so it
+///   could not wait to be woken);
 /// - any other tab without a view only takes the URL, which it loads when it is woken. For a
 ///   `Sleeping` one that needs more: its kept state is of the old page, and `RestoreView` would
 ///   bring the old page back. So the state is forgotten (`DestroyView {snapshot: false}`) and the
@@ -812,7 +823,9 @@ pub(super) fn navigate_tab(ctx: &mut Ctx<'_>, tab: &Tab, url: SiteUrl) -> Result
         // Its kept state first (the back list), then the new page.
         ctx.effect(Effect::RestoreView { tab: tab.id });
         ctx.effect(Effect::Navigate { tab: tab.id, url });
-    } else if selected {
+    } else if selected || tab.is_blank() {
+        // A blank tab is given its view by its first address, selected or not (a script's tab is
+        // never selected and has no other way to get one; a blank tab opened behind is the same).
         ctx.effect(Effect::CreateView {
             tab: tab.id,
             url: Some(url),

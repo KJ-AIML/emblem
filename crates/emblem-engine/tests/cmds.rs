@@ -738,7 +738,7 @@ fn probe_hides_private_on_real_world() -> Res<()> {
 }
 
 #[test]
-fn new_tab_creates_view_immediately() -> Res<()> {
+fn new_tab_with_an_address_creates_its_view_immediately_and_a_blank_one_does_not() -> Res<()> {
     let mut w = World::new()?;
     let a = w.open(json!({ "url": "https://a.example/" }))?;
     assert_eq!(
@@ -756,31 +756,42 @@ fn new_tab_creates_view_immediately() -> Res<()> {
     assert!(w.tab(a)?.surface.is_some());
     assert_eq!(w.tab(a)?.origin, TabOrigin::User);
 
-    // A background tab gets its view at once too, and stays off screen.
-    let b = w.open(json!({ "background": true }))?;
+    // A background tab with an address gets its view at once too, and stays off screen.
+    let b = w.open(json!({ "url": "https://b.example/", "background": true }))?;
     assert_eq!(w.web.created, [a, b]);
     assert_eq!(w.life(b)?, Life::Background);
     assert_eq!(w.selected(), Some(a));
 
-    // A private tab's view is private. (A blank tab the window opens also asks for the field, so
-    // the view is the last one created, not the last effect.)
+    // A blank tab, the window's or behind, has no view until its first navigation (P6: a dead
+    // WKWebView behind the new-tab page costs memory for nothing; `tests/blank_tab.rs`).
+    let blank = w.open(json!({}))?;
+    let behind = w.open(json!({ "background": true }))?;
+    assert_eq!(w.web.created, [a, b]);
+    assert_eq!(w.life(blank)?, Life::Record);
+    assert_eq!(w.life(behind)?, Life::Record);
+    assert_eq!(w.tab(blank)?.surface, None);
+
+    // A private tab's view is private, and made at its first page.
     let p = w.open(json!({ "private": true }))?;
+    assert!(w.tab(p)?.private);
+    assert_eq!(w.web.created, [a, b]);
+    w.ui("tab.navigate", json!({ "url": "https://p.example/" }))?;
     assert_eq!(
         w.web.applied.iter().rfind(|e| is_create(e)),
         Some(&Effect::CreateView {
             tab: p,
-            url: None,
+            url: Some(url("https://p.example/")?),
             private: true,
             share_store_with: None,
             store: StoreKey::World
         })
     );
-    assert!(w.tab(p)?.private);
     // `tab.newPrivate` is the same thing.
     let out = w.ui("tab.newPrivate", json!({}))?;
     let q: TabId = serde_json::from_value(out["id"].clone())?;
     assert!(w.tab(q)?.private);
     assert_eq!(w.selected(), Some(q));
+    assert_eq!(w.life(q)?, Life::Record);
     Ok(())
 }
 
@@ -1073,23 +1084,16 @@ fn session_restore_selects_first_unpinned_when_none_selected() -> Res<()> {
 }
 
 #[test]
-fn session_restore_with_no_tabs_opens_one_blank_tab() -> Res<()> {
+fn session_restore_with_no_tabs_opens_one_blank_tab_with_no_view() -> Res<()> {
     let mut w = World::new()?;
     w.restore(&[], None)?;
     assert_eq!(w.ids(), [1]);
     assert_eq!(w.selected(), Some(TabId(1)));
     assert_eq!(w.tab(TabId(1))?.url, None);
-    assert_eq!(
-        w.web.applied,
-        [Effect::CreateView {
-            tab: TabId(1),
-            url: None,
-            private: false,
-            share_store_with: None,
-            store: StoreKey::World
-        }]
-    );
-    assert_eq!(w.life(TabId(1))?, Life::Active);
+    // A blank tab has no view until its first navigation: a launch with nothing to restore costs
+    // none (P6).
+    assert!(w.web.applied.is_empty());
+    assert_eq!(w.life(TabId(1))?, Life::Record);
     // Once the strip has tabs, a second restore is refused.
     assert_eq!(code(w.restore(&[], None))?, ErrorCode::Unavailable);
     Ok(())
@@ -6489,6 +6493,8 @@ fn gestureless_download_asks_first_and_allow_is_per_site_and_privacy() -> Res<()
     let mut w = World::new()?;
     let a = w.open(json!({ "url": "https://files.example/" }))?;
     let p: TabId = serde_json::from_value(w.ui("tab.newPrivate", json!({}))?["id"].clone())?;
+    // A page's dialog needs a page: the private tab (blank, so no view) gets one first.
+    w.ui("tab.navigate", json!({ "url": "https://files.example/" }))?;
     w.ui("tab.select", json!({ "id": a.0 }))?;
     w.web_event(download_dialog(a, 1, "files.example")?)?;
     let probe = w.script("window.probe", json!({}))?;
@@ -9193,22 +9199,14 @@ fn closing_the_last_tab_from_the_window_opens_a_blank_one_with_the_field_focused
     let a = w.open(json!({ "url": "https://a.example/" }))?;
     let asked = field_asks(&w);
     w.ui("tab.close", json!({}))?;
-    // Exactly one tab: blank, selected, with its view made at once, and the field has the keyboard.
+    // Exactly one tab: blank, selected, with no view (the page is the new-tab page; the first
+    // address makes it), and the field has the keyboard.
     assert_eq!(w.ids().len(), 1);
     let blank = w.selected().ok_or("no tab selected")?;
     assert_ne!(blank, a);
     assert!(w.tab(blank)?.url.is_none());
-    assert!(w.life(blank)?.has_view());
-    assert_eq!(
-        w.web.applied.iter().rev().find(|e| is_create(e)),
-        Some(&Effect::CreateView {
-            tab: blank,
-            url: None,
-            private: false,
-            share_store_with: None,
-            store: StoreKey::World
-        })
-    );
+    assert_eq!(w.life(blank)?, Life::Record);
+    assert_eq!(w.web.created, [a], "no view for the blank tab");
     assert_eq!(field_asks(&w), asked + 1);
     // The tab that was closed can be brought back (⇧⌘T), and the blank one is not in the way.
     assert_eq!(w.state().strip.closed.len(), 1);
@@ -9357,9 +9355,14 @@ fn page_editing_asks_the_page_and_answers_what_it_says() -> Res<()> {
 #[test]
 fn page_editing_is_for_the_window_and_for_a_tab_with_a_web_page() -> Res<()> {
     let mut w = World::new()?;
-    // A blank tab has a web view (⌘T makes it at once), so it can be asked: an `about:blank` page
-    // that says "no". An Emblem page and a tab with no view cannot.
+    // A blank tab has no web view (P6), so there is no page to ask: `Unavailable`, like an Emblem
+    // page. A tab with a page can be asked: a page that has nothing editable says "no".
     let blank = w.open(json!({}))?;
+    assert_eq!(
+        code(w.ui("page.editing", json!({})))?,
+        ErrorCode::Unavailable
+    );
+    let page = w.open(json!({ "url": "https://a.example/" }))?;
     let reply = w.pending("page.editing", json!({}), Call::ui())?;
     assert!(w.answers(reply).is_empty());
     assert_eq!(
@@ -9375,14 +9378,22 @@ fn page_editing_is_for_the_window_and_for_a_tab_with_a_web_page() -> Res<()> {
         code(w.ui("page.editing", json!({})))?,
         ErrorCode::Unavailable
     );
-    // Only the blank tab's page was asked, and nothing for the Emblem page.
+    // Only the page tab was asked, and nothing for the blank tab or the Emblem page.
     let asked = w
         .web
         .applied
         .iter()
-        .filter(|e| matches!(e, Effect::Eval { .. }))
+        .filter(|e| matches!(e, Effect::Eval { tab, .. } if *tab == page))
         .count();
     assert_eq!(asked, 1);
+    assert_eq!(
+        w.web
+            .applied
+            .iter()
+            .filter(|e| matches!(e, Effect::Eval { .. }))
+            .count(),
+        1
+    );
     assert!(w.tab(blank).is_ok());
     Ok(())
 }
