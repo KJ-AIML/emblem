@@ -875,6 +875,7 @@ mod tests {
                     name: "Work".to_owned(),
                     icon: "💼".to_owned(),
                     shares_sign_ins: false,
+                    accent: 0,
                 },
             },
             Event::SpaceRenamed {
@@ -940,12 +941,14 @@ mod tests {
                     name: "Personal".to_owned(),
                     icon: "🏠".to_owned(),
                     shares_sign_ins: true,
+                    accent: 0,
                 },
                 crate::Space {
                     id: space,
                     name: "Work".to_owned(),
                     icon: "💼".to_owned(),
                     shares_sign_ins: true,
+                    accent: 0,
                 },
             ],
             emblem_primitives::SpaceId::FIRST,

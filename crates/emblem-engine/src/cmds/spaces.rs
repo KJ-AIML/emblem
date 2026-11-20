@@ -338,6 +338,8 @@ impl Command for SpaceNew {
             name,
             icon,
             shares_sign_ins: p.shares_sign_ins.unwrap_or(true),
+            // The neutral look until P6 Task C lets `space.new` choose (`Spaces::next_accent`).
+            accent: 0,
         };
         ctx.emit(Event::SpaceAdded {
             space: space.clone(),

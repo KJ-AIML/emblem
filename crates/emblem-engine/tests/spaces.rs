@@ -33,6 +33,7 @@ fn space(id: u64, name: &str, shares: bool) -> Space {
         name: name.to_owned(),
         icon: "💼".to_owned(),
         shares_sign_ins: shares,
+        accent: 0,
     }
 }
 

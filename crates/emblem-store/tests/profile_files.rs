@@ -138,6 +138,7 @@ fn profile_with_a_space(world: &Path, id: &str, name: &str) -> Res<()> {
                 name: name.to_owned(),
                 icon: "🏠".to_owned(),
                 shares_sign_ins: true,
+                accent: 0,
             }],
             SpaceId::FIRST,
         ),

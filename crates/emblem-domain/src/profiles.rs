@@ -256,6 +256,7 @@ pub fn home_spaces(profile: &Profile) -> Spaces {
             name: profile.name.clone(),
             icon: SPACE_ICONS[0].to_owned(),
             shares_sign_ins: true,
+            accent: 0,
         }],
         SpaceId::FIRST,
     )

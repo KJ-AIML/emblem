@@ -48,6 +48,8 @@ fn space(id: u64, name: &str, icon: &str) -> Space {
         name: name.to_owned(),
         icon: icon.to_owned(),
         shares_sign_ins: id % 2 == 1,
+        // A different accent for each, so a round trip that drops it shows.
+        accent: u8::try_from(id % 8).unwrap_or(0),
     }
 }
 
@@ -317,7 +319,7 @@ fn the_row_is_plain_json_a_dump_can_read() -> Res<()> {
     assert_eq!(
         spaces.as_deref().map(String::from_utf8_lossy).as_deref(),
         Some(
-            r#"{"list":[{"id":1,"name":"Personal","icon":"🏠","shares_sign_ins":true}],"current":1,"next":2}"#
+            r#"{"list":[{"id":1,"name":"Personal","icon":"🏠","shares_sign_ins":true,"accent":0}],"current":1,"next":2}"#
         )
     );
     let profiles = txn
@@ -588,5 +590,40 @@ fn a_row_with_no_mark_loads_with_the_mark_the_list_needs_and_the_mark_is_plain_j
         Record::Spaces(doc) => assert_eq!(doc.next, 2),
         other => return Err(format!("{other:?}").into()),
     }
+    Ok(())
+}
+
+#[test]
+fn a_spaces_accent_is_written_and_loaded_back_and_a_row_without_one_loads_with_zero() -> Res<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Store::open(dir.path())?;
+    let clock = FakeClock::new(1);
+    let mut st = state();
+    let p = record(
+        &Event::SpaceEntered {
+            space: SpaceId::from_raw(5),
+        },
+        &mut st,
+    )?;
+    store.write(|tx| tx.put(&p))?;
+    let accents = |spaces: &Spaces| -> Vec<u8> { spaces.list().iter().map(|s| s.accent).collect() };
+    assert_eq!(accents(&st.spaces), [1, 2, 5], "the state's own accents");
+    assert_eq!(accents(&store.load_spaces(&clock)?), [1, 2, 5]);
+    drop(store);
+
+    // A row as it was written before accents existed: every space is neutral. A row with an
+    // accent past the last is mended to the last.
+    {
+        let db = Database::open(file(dir.path()))?;
+        let txn = db.begin_write()?;
+        txn.open_table(SPACES)?.insert(
+            "current",
+            br#"{"list":[{"id":1,"name":"Personal","icon":"x","shares_sign_ins":true},{"id":2,"name":"Work","icon":"x","accent":200}],"current":1,"next":3}"#
+                .as_slice(),
+        )?;
+        txn.commit()?;
+    }
+    let store = Store::open(dir.path())?;
+    assert_eq!(accents(&store.load_spaces(&clock)?), [0, 7]);
     Ok(())
 }

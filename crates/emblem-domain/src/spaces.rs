@@ -42,6 +42,15 @@ pub const SPACE_ICONS: [&str; 24] = [
     "🚀",
 ];
 
+/// The names of the eight accent colours a space can be tinted with, by index (`Space::accent`).
+/// Index 0 is the neutral look every space had before accents existed; the home space has it.
+pub const SPACE_ACCENT_NAMES: [&str; 8] = [
+    "Slate", "Maroon", "Orange", "Olive", "Green", "Teal", "Blue", "Violet",
+];
+
+/// The highest accent index: the last of `SPACE_ACCENT_NAMES`. A stored accent above it is clamped.
+const MAX_ACCENT: u8 = 7;
+
 /// The longest space or profile name, in characters.
 pub const MAX_NAME_CHARS: usize = 40;
 
@@ -71,6 +80,10 @@ pub struct Space {
     /// own that starts signed out of everything? A stored space with no such field shares.
     #[serde(default = "yes")]
     pub shares_sign_ins: bool,
+    /// Which of the eight accent colours tints the space (`SPACE_ACCENT_NAMES`), 0 to 7. A stored
+    /// space with no such field has 0 (the neutral look); `Spaces::from_parts` clamps one above 7.
+    #[serde(default)]
+    pub accent: u8,
 }
 
 fn yes() -> bool {
@@ -283,6 +296,7 @@ fn home() -> Space {
         name: HOME_NAME.to_owned(),
         icon: SPACE_ICONS[0].to_owned(),
         shares_sign_ins: true,
+        accent: 0,
     }
 }
 
@@ -294,6 +308,7 @@ impl Spaces {
     /// - a name is repaired (`repair_name`: control characters dropped, trimmed, cut to 40
     ///   characters; "Personal" for the first space and "Space" for another when nothing is left);
     /// - an icon that is none (`valid_icon`) is replaced by the first palette icon no space has;
+    /// - an accent above 7 becomes 7;
     /// - the first space is added, at the front, when the list has none (and the list is never
     ///   empty);
     /// - a `current` that is in no space becomes the first space.
@@ -311,6 +326,7 @@ impl Spaces {
                 FALLBACK_NAME
             };
             space.name = repair_name(&space.name, fallback);
+            space.accent = space.accent.min(MAX_ACCENT);
             kept.push(space);
         }
         if !kept.iter().any(|s| s.id == SpaceId::FIRST) {
@@ -399,6 +415,14 @@ impl Spaces {
         first_free_icon(&used).unwrap_or(SPACE_ICONS[0])
     }
 
+    /// The accent a new space starts with: the first of the eight that no space has, and 0 when they
+    /// are all taken. The home space has 0, so the second space gets 1.
+    pub fn next_accent(&self) -> u8 {
+        (0..=MAX_ACCENT)
+            .find(|accent| !self.list.iter().any(|s| s.accent == *accent))
+            .unwrap_or(0)
+    }
+
     /// The space after the current one in the list, wrapping from the last to the first (the
     /// current one itself when there is only one).
     pub fn next_id(&self) -> SpaceId {
@@ -419,7 +443,8 @@ impl Spaces {
             .map_or(SpaceId::FIRST, |s| s.id)
     }
 
-    /// Adds `space` at the end of the list, mended as `from_parts` mends a stored one (name, icon).
+    /// Adds `space` at the end of the list, mended as `from_parts` mends a stored one (name, icon,
+    /// accent).
     /// False, and nothing changes, when a space with its id is there already.
     pub(crate) fn add(&mut self, space: Space) -> bool {
         if self.get(space.id).is_some() {
@@ -509,7 +534,13 @@ mod tests {
             name: name.to_owned(),
             icon: icon.to_owned(),
             shares_sign_ins: true,
+            accent: 0,
         }
+    }
+
+    fn with_accent(mut space: Space, accent: u8) -> Space {
+        space.accent = accent;
+        space
     }
 
     fn home() -> Space {
@@ -831,7 +862,7 @@ mod tests {
         let json = serde_json::to_string(&home()).unwrap();
         assert_eq!(
             json,
-            r#"{"id":1,"name":"Personal","icon":"🏠","shares_sign_ins":true}"#
+            r#"{"id":1,"name":"Personal","icon":"🏠","shares_sign_ins":true,"accent":0}"#
         );
         assert_eq!(serde_json::from_str::<Space>(&json).unwrap(), home());
         let old = r#"{"id":4,"name":"Work","icon":"💼"}"#;
@@ -845,6 +876,80 @@ mod tests {
                 .unwrap()
                 .shares_sign_ins
         );
+    }
+
+    #[test]
+    fn the_eight_accents_have_their_names_in_order() {
+        assert_eq!(
+            SPACE_ACCENT_NAMES,
+            [
+                "Slate", "Maroon", "Orange", "Olive", "Green", "Teal", "Blue", "Violet"
+            ]
+        );
+        // The clamp's top is the last name's index.
+        assert_eq!(usize::from(MAX_ACCENT) + 1, SPACE_ACCENT_NAMES.len());
+    }
+
+    #[test]
+    fn a_stored_accent_above_seven_is_clamped_to_seven_and_the_rest_are_kept() {
+        let list: Vec<Space> = [0_u8, 1, 4, 7, 8, 9, 200, 255]
+            .iter()
+            .zip(1_u64..)
+            .map(|(accent, id)| with_accent(space(id, "S", "🏠"), *accent))
+            .collect();
+        let spaces = Spaces::from_parts(list, SpaceId::FIRST);
+        let got: Vec<u8> = spaces.list().iter().map(|s| s.accent).collect();
+        assert_eq!(got, [0, 1, 4, 7, 7, 7, 7, 7]);
+        // `add` mends a new space the same way.
+        let mut spaces = Spaces::default();
+        assert!(spaces.add(with_accent(space(2, "Work", "💼"), 99)));
+        assert_eq!(spaces.get(SpaceId::from_raw(2)).map(|s| s.accent), Some(7));
+    }
+
+    #[test]
+    fn the_next_accent_is_the_first_that_no_space_has_and_zero_when_all_are_taken() {
+        // The home space has 0: a second space takes 1.
+        assert_eq!(Spaces::default().next_accent(), 1);
+        let two = Spaces::from_parts(
+            vec![home(), with_accent(space(2, "W", "💼"), 1)],
+            SpaceId::FIRST,
+        );
+        assert_eq!(two.next_accent(), 2);
+        // A gap is filled first.
+        let gap = Spaces::from_parts(
+            vec![home(), with_accent(space(2, "W", "💼"), 2)],
+            SpaceId::FIRST,
+        );
+        assert_eq!(gap.next_accent(), 1);
+        // 0 itself is free when nobody has it.
+        let tinted = Spaces::from_parts(vec![with_accent(home(), 3)], SpaceId::FIRST);
+        assert_eq!(tinted.next_accent(), 0);
+        // Only the last is free: it is the one.
+        let list: Vec<Space> = (0_u8..7)
+            .zip(1_u64..)
+            .map(|(accent, id)| with_accent(space(id, "S", "🏠"), accent))
+            .collect();
+        let nearly = Spaces::from_parts(list.clone(), SpaceId::FIRST);
+        assert_eq!(nearly.next_accent(), 7);
+        // All eight are in use: it starts over at 0.
+        let mut list = list;
+        list.push(with_accent(space(8, "S", "💼"), 7));
+        let full = Spaces::from_parts(list, SpaceId::FIRST);
+        assert_eq!(full.next_accent(), 0);
+    }
+
+    #[test]
+    fn an_accent_is_json_and_a_stored_space_with_none_has_zero() {
+        let teal = with_accent(space(4, "Work", "💼"), 5);
+        let json = serde_json::to_string(&teal).unwrap();
+        assert_eq!(
+            json,
+            r#"{"id":4,"name":"Work","icon":"💼","shares_sign_ins":true,"accent":5}"#
+        );
+        assert_eq!(serde_json::from_str::<Space>(&json).unwrap(), teal);
+        // A file written before accents existed.
+        let old = r#"{"id":4,"name":"Work","icon":"💼","shares_sign_ins":false}"#;
+        assert_eq!(serde_json::from_str::<Space>(old).unwrap().accent, 0);
     }
 
     fn three() -> Spaces {

@@ -2397,6 +2397,7 @@ mod tests {
                 name: format!("Space {n}"),
                 icon: "\u{1f3e0}".to_owned(),
                 shares_sign_ins: true,
+                accent: 0,
             })
             .collect();
         state.spaces = Spaces::from_parts(spaces, SpaceId::from_raw(2));

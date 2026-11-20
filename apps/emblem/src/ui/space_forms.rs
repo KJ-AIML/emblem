@@ -1516,6 +1516,7 @@ mod tests {
             name: name.to_owned(),
             icon: icon.to_owned(),
             shares_sign_ins: shares,
+            accent: 0,
         }
     }
 

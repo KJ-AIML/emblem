@@ -453,6 +453,7 @@ mod tests {
             name: format!("Space {id}"),
             icon: "💼".to_owned(),
             shares_sign_ins: shares,
+            accent: 0,
         }
     }
 

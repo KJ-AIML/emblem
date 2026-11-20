@@ -1292,6 +1292,7 @@ mod tests {
             name: name.to_owned(),
             icon: "💼".to_owned(),
             shares_sign_ins: true,
+            accent: 0,
         }
     }
 
@@ -1361,6 +1362,27 @@ mod tests {
         assert_eq!(doc.spaces[0].selected, Some(1));
         assert_eq!(hosts(&doc.spaces[1].tabs), ["e.example"]);
         assert_eq!(doc.spaces[1].selected, None);
+    }
+
+    /// P6: a space's accent colour is the registry's (`SpacesDoc`), not the session's: the session
+    /// keeps only which tabs are in which space.
+    #[test]
+    fn the_session_document_does_not_carry_a_spaces_accent() {
+        let mut st = spread();
+        st.spaces = Spaces::from_parts(
+            st.spaces
+                .list()
+                .iter()
+                .cloned()
+                .map(|mut s| {
+                    s.accent = 5;
+                    s
+                })
+                .collect(),
+            sid(2),
+        );
+        let json = serde_json::to_string(&SessionDoc::capture_all(&st)).unwrap();
+        assert!(!json.contains("accent"), "{json}");
     }
 
     #[test]
