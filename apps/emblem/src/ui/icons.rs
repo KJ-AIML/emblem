@@ -241,7 +241,12 @@ mod tests {
             assert!(!pixels.is_empty(), "{icon:?}");
             // BGRA, four bytes a pixel: the alpha is every fourth byte.
             let total = pixels.len() / 4;
-            let inked = pixels.chunks_exact(4).filter(|p| p[3] > 127).count();
+            let inked = pixels
+                .iter()
+                .skip(3)
+                .step_by(4)
+                .filter(|alpha| **alpha > 127)
+                .count();
             assert!(
                 inked * 100 >= total * 3,
                 "{icon:?} draws next to nothing: {inked} of {total}"
