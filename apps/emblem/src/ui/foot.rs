@@ -330,21 +330,49 @@ pub enum ChipRoute {
     /// off there are no profiles to show.
     Nothing,
     /// The notice that says where the profiles are: no sidebar is drawn to show the menu.
-    Notice,
+    Notice(ChipNeeds),
     /// The menu opens at the chip.
     Open,
 }
 
+/// Why no sidebar is drawn for the chip's menu, and so what the notice says (P6 review L5: each is
+/// the true thing for its case, as `window::CardNeeds` is for the menu items' cards).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChipNeeds {
+    /// The person folded it away: ⌘S brings it back.
+    Folded,
+    /// The window is too narrow for it: ⌘S does nothing there, the window has to grow.
+    Squeezed,
+}
+
+impl ChipNeeds {
+    /// What the notice says.
+    pub const fn text(self) -> &'static str {
+        match self {
+            ChipNeeds::Folded => CHIP_NEEDS_SIDEBAR,
+            ChipNeeds::Squeezed => CHIP_NEEDS_WIDER,
+        }
+    }
+}
+
 /// What a press on the chip does: `just_closed` is the press that closed the chip's menu a moment
 /// ago (the same press lands on the chip), `sidebar_drawn` whether this window draws a sidebar (the
-/// menu is drawn by the bar in it).
-pub fn chip_route(spaces_on: bool, sidebar_drawn: bool, just_closed: bool) -> ChipRoute {
+/// menu is drawn by the bar in it), `folded` whether the person folded it away (else a sidebar that
+/// is not drawn was squeezed out by a narrow window).
+pub fn chip_route(
+    spaces_on: bool,
+    sidebar_drawn: bool,
+    folded: bool,
+    just_closed: bool,
+) -> ChipRoute {
     if just_closed || !spaces_on {
         ChipRoute::Nothing
-    } else if !sidebar_drawn {
-        ChipRoute::Notice
-    } else {
+    } else if sidebar_drawn {
         ChipRoute::Open
+    } else if folded {
+        ChipRoute::Notice(ChipNeeds::Folded)
+    } else {
+        ChipRoute::Notice(ChipNeeds::Squeezed)
     }
 }
 
@@ -858,12 +886,15 @@ impl Foot {
     /// where the profiles are. Pressing the chip again while its menu is open only closes it.
     fn open_chip_menu(&mut self, at: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Foot>) {
         let just_closed = matches!(self.closed_by_press, Some(Anchor::Chip(_)));
-        let spaces_on = self.browser.read(cx).state().settings.flags.spaces;
-        match chip_route(spaces_on, self.width > 0., just_closed) {
+        let (spaces_on, folded) = {
+            let state = self.browser.read(cx).state();
+            (state.settings.flags.spaces, state.sidebar_folded)
+        };
+        match chip_route(spaces_on, self.width > 0., folded, just_closed) {
             ChipRoute::Nothing => {}
-            ChipRoute::Notice => {
+            ChipRoute::Notice(needs) => {
                 with_browser(&self.browser, cx, |b, cx| {
-                    b.show_notice(notice::Notice::info(CHIP_NEEDS_SIDEBAR), cx);
+                    b.show_notice(notice::Notice::info(needs.text()), cx);
                 });
             }
             ChipRoute::Open => {
@@ -1254,8 +1285,11 @@ impl Foot {
 /// The gap between the chip and the menu under it, in points.
 const CHIP_GAP: f32 = 4.;
 
-/// What the notice says when the chip is pressed and no sidebar is drawn to show its menu.
+/// What the notice says when the chip is pressed and the sidebar is folded away (⌘S shows it), and
+/// when the window is too narrow for it (⌘S does nothing: the window has to grow).
 pub const CHIP_NEEDS_SIDEBAR: &str = "Show the sidebar (\u{2318}S) to switch profiles.";
+pub const CHIP_NEEDS_WIDER: &str =
+    "The window is too narrow for the sidebar. Make it wider to switch profiles.";
 
 /// Is a window of the app the key one? The window being updated counts through its own state
 /// (`Window::is_window_active`); this asks the others (the update of a window that is being
@@ -1828,16 +1862,56 @@ mod tests {
     }
 
     /// The chip's press: nothing right after the press that closed its menu (a second press only
-    /// closes), nothing with the flag off, a notice with no sidebar drawn, else the menu.
+    /// closes), nothing with the flag off, a notice with no sidebar drawn (which one depends on why:
+    /// P6 review L5), else the menu.
     #[test]
     fn the_chip_opens_its_menu_only_where_there_is_a_sidebar_to_draw_it() {
-        assert_eq!(chip_route(true, true, false), ChipRoute::Open);
-        assert_eq!(chip_route(true, false, false), ChipRoute::Notice);
-        assert_eq!(chip_route(false, true, false), ChipRoute::Nothing);
-        assert_eq!(chip_route(false, false, false), ChipRoute::Nothing);
-        assert_eq!(chip_route(true, true, true), ChipRoute::Nothing);
-        assert_eq!(chip_route(true, false, true), ChipRoute::Nothing);
-        assert!(CHIP_NEEDS_SIDEBAR.contains("\u{2318}S"));
+        use ChipNeeds::{Folded, Squeezed};
+        // (spaces on, sidebar drawn, folded by the person, the press that just closed it)
+        assert_eq!(chip_route(true, true, false, false), ChipRoute::Open);
+        assert_eq!(chip_route(true, true, true, false), ChipRoute::Open);
+        assert_eq!(
+            chip_route(true, false, true, false),
+            ChipRoute::Notice(Folded)
+        );
+        assert_eq!(
+            chip_route(true, false, false, false),
+            ChipRoute::Notice(Squeezed)
+        );
+        for folded in [false, true] {
+            assert_eq!(chip_route(false, true, folded, false), ChipRoute::Nothing);
+            assert_eq!(chip_route(false, false, folded, false), ChipRoute::Nothing);
+            assert_eq!(chip_route(true, true, folded, true), ChipRoute::Nothing);
+            assert_eq!(chip_route(true, false, folded, true), ChipRoute::Nothing);
+        }
+    }
+
+    /// P6 review L5: the notice says the true thing for its case. A folded sidebar comes back with
+    /// ⌘S; a window too narrow for it does not (⌘S does nothing there), so that notice says to make
+    /// the window wider and never names the key. The chip reads the person's fold from the state.
+    #[test]
+    fn the_chips_notice_is_per_case_and_never_offers_a_key_that_does_nothing() {
+        let folded = ChipNeeds::Folded.text();
+        assert!(
+            folded.contains('\u{2318}') && folded.contains("sidebar"),
+            "{folded}"
+        );
+        assert_eq!(folded, CHIP_NEEDS_SIDEBAR);
+        let squeezed = ChipNeeds::Squeezed.text();
+        assert!(
+            squeezed.contains("narrow") && squeezed.contains("wider"),
+            "{squeezed}"
+        );
+        assert!(!squeezed.contains('\u{2318}'), "{squeezed}");
+        assert_ne!(folded, squeezed);
+        // The decision reads the person's fold, and the notice shown is the route's own.
+        let source = include_str!("foot.rs");
+        let production = &source[..source.find("#[cfg(test)]").unwrap()];
+        let open = &production[production.find("    fn open_chip_menu(").unwrap()..];
+        let open = &open[..open.find("    /// Opens `card` where the popover").unwrap()];
+        assert!(open.contains("sidebar_folded"), "{open}");
+        assert!(open.contains("ChipRoute::Notice(needs)"), "{open}");
+        assert!(open.contains("needs.text()"), "{open}");
     }
 
     /// Source: what the brief removed is gone (the profile badge, the emoji buttons, the `+`), and

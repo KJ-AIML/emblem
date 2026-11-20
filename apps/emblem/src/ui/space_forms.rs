@@ -532,8 +532,15 @@ pub fn accent_asked(card: &Card, now: u8, opened: Option<u8>) -> Option<u8> {
 
 // ---- the menus ---------------------------------------------------------------------------------------
 
-/// The profile badge's menu: every profile with a check on the current one, `New Profile…`, and
-/// for the current one `Rename Profile…` and `Delete Profile…` (never on Personal).
+/// The line that stands where "New Profile…" would be at the limit (in the chip's menu and in the
+/// space menu's Profile section: one sentence).
+pub fn profiles_full_line() -> String {
+    format!("You have {PROFILE_CAP} profiles.")
+}
+
+/// The chip's profile menu (the new-tab page's): every profile with a check on the current one,
+/// `New Profile…` (a line instead at the limit), and for the current one `Rename Profile…` and
+/// `Delete Profile…` (never on Personal).
 pub fn profile_menu(state: &BrowserState) -> Vec<Row<Action>> {
     let current = state.profiles.current();
     let mut rows: Vec<Row<Action>> = state
@@ -547,8 +554,11 @@ pub fn profile_menu(state: &BrowserState) -> Vec<Row<Action>> {
     // The actions are pinned under the list: a long list scrolls above them and they stay in
     // reach (up to 16 profiles in a window as low as 360 points).
     rows.push(Row::rule().pinned());
-    // At the limit a card for one more cannot succeed: not offered (P5 review M2).
-    if !at_profile_cap(state) {
+    // At the limit a card for one more cannot succeed: not offered (P5 review M2), and a line says
+    // why (the same one the space menu has: P6 review L4).
+    if at_profile_cap(state) {
+        rows.push(Row::status(profiles_full_line()).pinned());
+    } else {
         rows.push(Row::item("New Profile\u{2026}", Action::Open(Card::NewProfile)).pinned());
     }
     rows.push(
