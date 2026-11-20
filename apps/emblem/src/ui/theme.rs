@@ -32,8 +32,10 @@ pub const PAGE: Pair = Pair::new(0xffffffff, 0x1b1b1dff);
 pub const RULE: Pair = Pair::new(0xd9d9deff, 0x3a3a3fff);
 /// Strong text: titles, the registrable domain.
 pub const INK: Pair = Pair::new(0x1d1d1fff, 0xf2f2f4ff);
-/// Weak text: the subdomain, placeholders, a sleeping tab.
-pub const INK_DIM: Pair = Pair::new(0x8a8a90ff, 0x8e8e94ff);
+/// Weak text: the subdomain, placeholders, a sleeping tab, hints, tile labels. Small text (11 to 13
+/// pt), so the light one is held to 4.5:1 on every light ground (it was #8a8a90, 3.0:1 on the frame
+/// and 2.8:1 on a hovered row: P6 review L1; `the_light_muted_ink_is_aa_on_every_light_ground`).
+pub const INK_DIM: Pair = Pair::new(0x65656bff, 0x8e8e94ff);
 /// A tab under the pointer.
 pub const TAB_HOVER: Pair = Pair::new(0xe4e4e8ff, 0x2e2e32ff);
 /// The selected tab.
@@ -53,17 +55,14 @@ pub const PANEL: Pair = Pair::new(0xffffffff, 0x2c2c30ff);
 /// The chosen suggestion.
 pub const PANEL_CHOSEN: Pair = Pair::new(0xe8f0fcff, 0x33415aff);
 
-// The page as a card on a frame, with the tabs down the side (P3c). The greys are Search's
-// `Palette.NS` (`frame` 0.955/0.075, `sideWash` 0.895/0.155, `sideHover` 0.915/0.13, `sideTile`
-// 0.925/0.115 as 0 to 1 greys, light/dark), rounded to 8 bits.
+// The page as a card on a frame, with the tabs down the side (P3c). The frame's grey is Search's
+// `Palette.NS` (`frame` 0.955/0.075 as a 0 to 1 grey, light/dark), rounded to 8 bits. The sidebar's
+// selected, hover and tile greys of P3c are gone: the sidebar's pills are veils of the ink
+// (`tab_row::tints`), which follow a space's tint.
 
 /// Around the page's card, behind the sidebar and the toolbar: a touch off the page's own colour,
 /// so the card reads as one.
 pub const FRAME: Pair = Pair::new(0xf4f4f4ff, 0x131313ff);
-/// The selected tab in the sidebar (Search `sideWash`).
-pub const SIDE_SELECTED: Pair = Pair::new(0xe4e4e4ff, 0x282828ff);
-/// A sidebar row under the pointer.
-pub const SIDE_HOVER: Pair = Pair::new(0xe9e9e9ff, 0x212121ff);
 /// The card's edge: the primary colour (black, white) at 8 % (Search `CardEdge.edge`), a veil that
 /// the frame shows through. A [decided-by-agent] choice: Search strokes it over the page; a web view
 /// covers anything GPUI paints inside the card, so the edge is a one-point ring around the page,
@@ -134,11 +133,11 @@ const DARK_TINTS: [Tint; 7] = [
     Tint::new(0x1e1924, 0x2a2430, 0x19171c), // Violet
 ];
 
-/// The same in a light appearance: a whisper, because the muted ink (`INK_DIM`, 3.1:1 on the neutral
-/// frame) has only a little room: a tint may not take the frame's luminance below 0.877 or the
-/// muted ink would fall under 3:1 on it. Lightness 0.953 at the top, 0.968 at the bottom and 0.992 on
-/// the card; the saturation is the most each hue allows within that (0.29 for Violet, 0.37 for
-/// Maroon, 0.42 for the rest).
+/// The same in a light appearance: a whisper (the owner's ruling kept the tints as they were when the
+/// muted ink was darkened to 4.5:1, P6 review L1; they could now be stronger: a tint may not take the
+/// frame's luminance below about 0.80, where the muted ink would fall under 4.5:1 on it). Lightness
+/// 0.953 at the top, 0.968 at the bottom and 0.992 on the card; the saturation is the most each hue
+/// allowed within the old floor (0.29 for Violet, 0.37 for Maroon, 0.42 for the rest).
 const LIGHT_TINTS: [Tint; 7] = [
     Tint::new(0xf7efef, 0xfaf4f4, 0xfefcfc), // Maroon
     Tint::new(0xf8f2ee, 0xfaf6f3, 0xfefdfc), // Orange
@@ -252,8 +251,6 @@ pub struct Theme {
     pub warn: Rgba,
     pub panel: Rgba,
     pub panel_chosen: Rgba,
-    pub side_selected: Rgba,
-    pub side_hover: Rgba,
 }
 
 impl Theme {
@@ -281,9 +278,47 @@ impl Theme {
             warn: WARN.pick(dark),
             panel: PANEL.pick(dark),
             panel_chosen: PANEL_CHOSEN.pick(dark),
-            side_selected: SIDE_SELECTED.pick(dark),
-            side_hover: SIDE_HOVER.pick(dark),
         }
+    }
+}
+
+/// The contrast maths the tests of the views share (WCAG 2.x): the relative luminance of an
+/// opaque colour, the ratio of two, and one translucent colour laid over another (as GPUI blends
+/// it, channel by channel in sRGB).
+#[cfg(test)]
+pub(super) mod measure {
+    use gpui::{Hsla, Rgba};
+
+    /// WCAG relative luminance of an opaque colour.
+    pub fn luminance(colour: Hsla) -> f32 {
+        let rgb = Rgba::from(colour);
+        let linear = |c: f32| {
+            if c <= 0.040_45 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(rgb.r) + 0.7152 * linear(rgb.g) + 0.0722 * linear(rgb.b)
+    }
+
+    /// The contrast ratio of two opaque colours, 1 to 21.
+    pub fn contrast(a: Hsla, b: Hsla) -> f32 {
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    /// `veil` (its own alpha) laid over the opaque `base`: opaque.
+    pub fn over(veil: Hsla, base: Hsla) -> Hsla {
+        let (v, b) = (Rgba::from(veil), Rgba::from(base));
+        let mix = |top: f32, under: f32| top * v.a + under * (1. - v.a);
+        Rgba {
+            r: mix(v.r, b.r),
+            g: mix(v.g, b.g),
+            b: mix(v.b, b.b),
+            a: 1.,
+        }
+        .into()
     }
 }
 
@@ -314,8 +349,6 @@ mod tests {
             PANEL,
             PANEL_CHOSEN,
             FRAME,
-            SIDE_SELECTED,
-            SIDE_HOVER,
             CARD_EDGE,
         ] {
             assert_ne!(pair.light, pair.dark, "{pair:?}");
@@ -323,17 +356,12 @@ mod tests {
     }
 
     /// The card must read as a card: the frame around it is not the page's own colour, in either
-    /// appearance, and the sidebar's greys are steps away from the frame they lie on.
+    /// appearance, and its edge is a veil over the frame, not a solid line.
     #[test]
     fn the_frame_is_not_the_page() {
         assert_ne!(FRAME.light, PAGE.light);
         assert_ne!(FRAME.dark, PAGE.dark);
         for dark in [false, true] {
-            let theme = Theme::new(dark);
-            let frame = FRAME.pick(dark);
-            for grey in [theme.side_selected, theme.side_hover] {
-                assert_ne!(grey, frame, "dark {dark}");
-            }
             // The edge is a veil over the frame, not a solid line.
             let edge = CARD_EDGE.pick(dark);
             assert!(edge.a > 0. && edge.a < 0.2);
@@ -575,22 +603,71 @@ mod tests {
         }
     }
 
-    /// WCAG relative luminance of an opaque colour.
-    fn luminance(colour: Hsla) -> f32 {
-        let rgb = Rgba::from(colour);
-        let linear = |c: f32| {
-            if c <= 0.040_45 {
-                c / 12.92
-            } else {
-                ((c + 0.055) / 1.055).powf(2.4)
+    use super::measure::{contrast, luminance};
+
+    /// P6 review L1: the muted ink is small text (11 to 13 pt: tile labels, hints, the subdomain, the
+    /// "…" of the bar, a menu's status lines), so in the light appearance it is held to the 4.5:1 of
+    /// WCAG AA on every ground it is drawn on: the frame (both stops of all eight accents), the card,
+    /// the page, the fields, the panel, the strip's greys and the new-tab page's card. (Its darker
+    /// value was 3.0:1 on the frame, and under 3:1 on a hovered row.) The dark appearance was
+    /// already over 3:1 on the grounds it sits on, which `text_stays_readable_on_every_accent...` holds.
+    /// P6 review L8: the neutral sidebar greys (`side_selected`, `side_hover`) were half removed: the
+    /// rows and the bar took veils of the ink, but the cards still read the greys, which do not follow
+    /// a space's tint. They are gone, and nothing names them: a hover or a chosen cell in a card is a
+    /// veil too (`tab_row::tints`).
+    #[test]
+    fn the_neutral_side_greys_are_gone() {
+        for (name, source) in [
+            ("theme.rs", include_str!("theme.rs")),
+            ("space_forms.rs", include_str!("space_forms.rs")),
+            ("foot.rs", include_str!("foot.rs")),
+            ("tab_row.rs", include_str!("tab_row.rs")),
+            ("sidebar.rs", include_str!("sidebar.rs")),
+            ("popover.rs", include_str!("popover.rs")),
+            ("space_menu.rs", include_str!("space_menu.rs")),
+        ] {
+            let production = &source[..source.find("#[cfg(test)]").unwrap_or(source.len())];
+            for token in ["side_selected", "side_hover", "SIDE_SELECTED", "SIDE_HOVER"] {
+                assert!(
+                    !production.contains(token),
+                    "{name} still names `{token}`: use a veil of the ink (`tab_row::tints`)"
+                );
             }
-        };
-        0.2126 * linear(rgb.r) + 0.7152 * linear(rgb.g) + 0.0722 * linear(rgb.b)
+        }
     }
 
-    fn contrast(a: Hsla, b: Hsla) -> f32 {
-        let (a, b) = (luminance(a), luminance(b));
-        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    #[test]
+    fn the_light_muted_ink_is_aa_on_every_light_ground() {
+        let dim: Hsla = INK_DIM.pick(false).into();
+        let mut grounds: Vec<(String, Hsla)> = Vec::new();
+        for accent in 0..=7 {
+            let colours = frame_colours(accent, false);
+            grounds.push((format!("accent {accent} sidebar top"), colours.sidebar_top));
+            grounds.push((
+                format!("accent {accent} sidebar bottom"),
+                colours.sidebar_bottom,
+            ));
+            grounds.push((format!("accent {accent} card"), colours.card));
+        }
+        for (name, pair) in [
+            ("CHROME", CHROME),
+            ("PAGE", PAGE),
+            ("FIELD", FIELD),
+            ("PANEL", PANEL),
+            ("PANEL_CHOSEN", PANEL_CHOSEN),
+            ("TAB_HOVER", TAB_HOVER),
+            ("TAB_SELECTED", TAB_SELECTED),
+            ("FRAME", FRAME),
+            ("NEUTRAL_CARD", NEUTRAL_CARD),
+        ] {
+            grounds.push((name.to_owned(), pair.pick(false).into()));
+        }
+        for (name, ground) in grounds {
+            let ratio = contrast(dim, ground);
+            assert!(ratio >= 4.5, "{name}: the muted ink is {ratio:.2}:1");
+        }
+        // It is still a muted grey, clearly lighter than the strong ink.
+        assert!(luminance(dim) > 4. * luminance(INK.pick(false).into()));
     }
 
     #[test]

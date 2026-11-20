@@ -25,7 +25,7 @@
 //! - `foot`: the bottom bar of the sidebar (P6) on every left-tabs window: the downloads button, and
 //!   with the `spaces` flag on the space dots and the chevron that opens the space menu; its model
 //!   (`FootModel`) is pure;
-//! - `icons`: the fourteen embedded outline icons (P6) and the asset source that serves them;
+//! - `icons`: the thirteen embedded outline icons (P6) and the asset source that serves them;
 //! - `popover`: a small panel over the sidebar (a menu or a card) with its pure state machine; it
 //!   is drawn inside the sidebar's own tree, so it works in the peek's panel too;
 //! - `space_menu`: the rows of the space menu the chevron, a "…" and a right click on a dot open, and

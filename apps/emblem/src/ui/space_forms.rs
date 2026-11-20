@@ -2,8 +2,8 @@
 //! which command each answer runs, and the card's view.
 //!
 //! The pure part comes first and is tested without a window:
-//! - `space_menu`, `profile_menu` and `overflow_menu` build the rows of the popover menus from the
-//!   state (a space's right-click menu, the profile badge's, the "…" entry's);
+//! - `profile_menu` builds the rows of the new-tab page's chip menu (the profiles, New Profile…,
+//!   Rename Profile…, Delete Profile…) from the state; the space menu's rows are `space_menu.rs`;
 //! - `spec` says what a `Card` shows (its title, its words, its field, its buttons) for the state
 //!   as it is, or nothing when what it is about has gone;
 //! - `command_for` and `Action::command` turn an answer into the engine command it runs
@@ -26,7 +26,7 @@ use emblem_primitives::{ProfileId, SpaceId};
 use emblem_sys_mac::trampoline;
 use gpui::{
     Context, Entity, EventEmitter, FocusHandle, FontWeight, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseUpEvent, Rgba, Subscription, Window, div, prelude::*, px,
+    MouseDownEvent, MouseUpEvent, Rgba, ScrollHandle, Subscription, Window, div, prelude::*, px,
 };
 use serde_json::{Value, json};
 
@@ -34,6 +34,7 @@ use crate::menu::CardKind;
 use crate::ui::dialog_banner::click_counts;
 use crate::ui::guarded;
 use crate::ui::popover::Row;
+use crate::ui::tab_row::{Look, tints};
 use crate::ui::text_input::{InputEvent, TextInput};
 use crate::ui::theme::{Theme, accent_swatch};
 
@@ -60,7 +61,8 @@ pub const NEW_PROFILE_DETAIL: &str =
 /// stops the downloads it had running.
 pub const NEW_PROFILE_SWITCHES: &str =
     "Emblem switches to the new profile and stops running downloads.";
-/// The footer link of the New Space card while there is one profile (the badge is hidden then).
+/// The footer link of the New Space card while there is one profile: the way to a second one from the
+/// card (the space menu's Profile section has the same entry).
 pub const NEW_PROFILE_LINK: &str = "New profile\u{2026}";
 /// What a profile's delete card says happens to the person's place: the engine enters Personal (or
 /// the first profile) and stops the downloads the deleted profile had running (P5 review L5).
@@ -251,6 +253,51 @@ pub fn tab_to(order: &[Control], from: Option<Control>, back: bool) -> Option<Co
     order.get(to).copied()
 }
 
+/// Which child of a card's body (the element that scrolls) `control` is drawn in, for a card that
+/// has a name field, a colour row and a sign-in switch or not (`has_*`; `CardSpec`): the scroll area
+/// knows a child by its index, so Tab can scroll the control that has the keyboard into view (P6
+/// review L8: New Space is taller than a 360 pt window allows). The children, in order: New Space's
+/// icon button, the words, the name field (with its note: one child), the colour row, the switch,
+/// the buttons (Cancel and the confirm button share the child), the link. `None` for a control the
+/// card does not have.
+pub fn body_child(
+    card: &Card,
+    has_field: bool,
+    has_colour: bool,
+    has_switch: bool,
+    control: Control,
+) -> Option<usize> {
+    let icon = usize::from(*card == Card::NewSpace);
+    let words = icon;
+    let field = words + 1;
+    let colour = field + usize::from(has_field);
+    let switch = colour + usize::from(has_colour);
+    let buttons = switch + usize::from(has_switch);
+    match control {
+        Control::Icon => (icon == 1).then_some(0),
+        Control::Name => has_field.then_some(field),
+        Control::Colour => has_colour.then_some(colour),
+        Control::Switch => has_switch.then_some(switch),
+        Control::Cancel | Control::Confirm => Some(buttons),
+    }
+}
+
+/// The child Tab scrolls into view for `control`: its own (`body_child`), and for the buttons the
+/// footer link under them when the card has one, so that the keyboard ring around a button (it takes
+/// no room: 2 pt outside it) is not cut by the card's edge and the link is not left out of sight.
+pub fn scroll_child(
+    card: &Card,
+    has_field: bool,
+    has_colour: bool,
+    has_switch: bool,
+    has_link: bool,
+    control: Control,
+) -> Option<usize> {
+    let child = body_child(card, has_field, has_colour, has_switch, control)?;
+    let buttons = matches!(control, Control::Cancel | Control::Confirm);
+    Some(child + usize::from(buttons && has_link))
+}
+
 /// What a key does on a card, for the control that has the keyboard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Act {
@@ -371,6 +418,38 @@ pub fn confirm_counts(card: &Card, button: Button, shown_at: Instant, now: Insta
 /// pointer) and ends over a button is not a click on it.
 pub fn release_counts(pressed: Option<Button>, released: Button) -> bool {
     pressed == Some(released)
+}
+
+/// Where the press on one of the card's buttons began, until its release. Only a release over the
+/// button the press began on is a click (`release_counts`); and a press that was aborted must not
+/// outlive its gesture (P6 review L10, a P5 hole): any press that is not on a button forgets it
+/// (`down_elsewhere`, heard at the card's root before a button's own handler), and so does a release
+/// off the button (`up_outside`: the pointer left it). Otherwise a press on Delete dragged off and
+/// released elsewhere would leave `Confirm` behind for a LATER press on the title, dragged onto
+/// Delete, to count as a click on it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PressOrigin(Option<Button>);
+
+impl PressOrigin {
+    /// A press went down on `button`.
+    pub fn down_on(&mut self, button: Button) {
+        self.0 = Some(button);
+    }
+
+    /// A press went down on anything else of the card (or its padding).
+    pub fn down_elsewhere(&mut self) {
+        self.0 = None;
+    }
+
+    /// A release off the button the press began on (the pointer left it).
+    pub fn up_outside(&mut self) {
+        self.0 = None;
+    }
+
+    /// A release over `button`: does it count? It takes the origin either way.
+    pub fn up_on(&mut self, button: Button) -> bool {
+        release_counts(self.0.take(), button)
+    }
 }
 
 /// Does a press on a cell of the icon grid pick it? Not the second press of a double click: the
@@ -532,8 +611,15 @@ pub fn accent_asked(card: &Card, now: u8, opened: Option<u8>) -> Option<u8> {
 
 // ---- the menus ---------------------------------------------------------------------------------------
 
-/// The profile badge's menu: every profile with a check on the current one, `New Profile…`, and
-/// for the current one `Rename Profile…` and `Delete Profile…` (never on Personal).
+/// The line that stands where "New Profile…" would be at the limit (in the chip's menu and in the
+/// space menu's Profile section: one sentence).
+pub fn profiles_full_line() -> String {
+    format!("You have {PROFILE_CAP} profiles.")
+}
+
+/// The chip's profile menu (the new-tab page's): every profile with a check on the current one,
+/// `New Profile…` (a line instead at the limit), and for the current one `Rename Profile…` and
+/// `Delete Profile…` (never on Personal).
 pub fn profile_menu(state: &BrowserState) -> Vec<Row<Action>> {
     let current = state.profiles.current();
     let mut rows: Vec<Row<Action>> = state
@@ -547,8 +633,11 @@ pub fn profile_menu(state: &BrowserState) -> Vec<Row<Action>> {
     // The actions are pinned under the list: a long list scrolls above them and they stay in
     // reach (up to 16 profiles in a window as low as 360 points).
     rows.push(Row::rule().pinned());
-    // At the limit a card for one more cannot succeed: not offered (P5 review M2).
-    if !at_profile_cap(state) {
+    // At the limit a card for one more cannot succeed: not offered (P5 review M2), and a line says
+    // why (the same one the space menu has: P6 review L4).
+    if at_profile_cap(state) {
+        rows.push(Row::status(profiles_full_line()).pinned());
+    } else {
         rows.push(Row::item("New Profile\u{2026}", Action::Open(Card::NewProfile)).pinned());
     }
     rows.push(
@@ -764,7 +853,8 @@ pub fn action_is_current(action: &Action, state: &BrowserState) -> bool {
 }
 
 /// What the bar's item `kind` says instead of opening a card, when the card could not succeed: the
-/// 33rd space, the 17th profile (the foot hides its own `+` and `New Profile…` row there).
+/// 33rd space, the 17th profile (the space menu shows a line instead of `New Space…` and `New
+/// Profile…` there, and the chip's profile menu one instead of `New Profile…`).
 pub fn cap_notice(kind: CardKind, state: &BrowserState) -> Option<String> {
     match kind {
         CardKind::NewSpace if at_space_cap(state) => Some(spaces_full()),
@@ -880,8 +970,11 @@ pub struct CardView {
     at: Option<Control>,
     focus: FocusHandle,
     shown_at: Instant,
-    /// The button a press began on, until its release (`release_counts`).
-    pressed: Option<Button>,
+    /// The button a press began on, until its release (`PressOrigin`).
+    pressed: PressOrigin,
+    /// The card's scroll state: a card taller than its room scrolls, and Tab brings the control that
+    /// has the keyboard into view (`body_child`).
+    scroll: ScrollHandle,
     _input: Option<Subscription>,
     /// The field changing redraws the card: Create is disabled while the name is refused.
     _typing: Option<Subscription>,
@@ -927,7 +1020,8 @@ impl CardView {
             tried: false,
             focus: cx.focus_handle(),
             shown_at: Instant::now(),
-            pressed: None,
+            pressed: PressOrigin::default(),
+            scroll: ScrollHandle::new(),
             _input: sub,
             _typing: typing,
         };
@@ -1012,6 +1106,18 @@ impl CardView {
                 window.focus(&focus, cx);
             }
             _ => window.focus(&self.focus, cx),
+        }
+        // A card taller than its room scrolls: the control that has the keyboard comes into view.
+        let spec = &self.spec;
+        if let Some(child) = scroll_child(
+            &spec.card,
+            spec.field.is_some(),
+            spec.accent.is_some(),
+            spec.shared.is_some(),
+            spec.link.is_some(),
+            to,
+        ) {
+            self.scroll.scroll_to_item(child);
         }
         cx.notify();
     }
@@ -1191,7 +1297,7 @@ impl CardView {
                           _: &MouseDownEvent,
                           _: &mut Window,
                           _: &mut Context<CardView>| {
-                        this.pressed = Some(button);
+                        this.pressed.down_on(button);
                     },
                 )),
             )
@@ -1203,9 +1309,21 @@ impl CardView {
                           window: &mut Window,
                           cx: &mut Context<CardView>| {
                         // Only a click that began on this button is an answer.
-                        if release_counts(this.pressed.take(), button) {
+                        if this.pressed.up_on(button) {
                             this.press(button, window, cx);
                         }
+                    },
+                )),
+            )
+            // A release off the button forgets the press (the pointer left it: an aborted click).
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(guarded(
+                    |this: &mut CardView,
+                     _: &MouseUpEvent,
+                     _: &mut Window,
+                     _: &mut Context<CardView>| {
+                        this.pressed.up_outside();
                     },
                 )),
             )
@@ -1271,6 +1389,7 @@ impl CardView {
 
     /// The 6 by 4 grid of icons, the chosen one on a wash.
     fn grid(&self, theme: Theme, cx: &mut Context<CardView>) -> gpui::AnyElement {
+        let pills = tints(Look::Side, theme);
         let cells = SPACE_ICONS.iter().enumerate().map(|(n, icon)| {
             let chosen = *icon == self.icon;
             let icon: &'static str = icon;
@@ -1283,8 +1402,8 @@ impl CardView {
                 .size(px(CELL))
                 .rounded(px(7.))
                 .text_size(px(15.))
-                .when(chosen, |d| d.bg(theme.side_selected))
-                .when(!chosen, |d| d.hover(|s| s.bg(theme.side_hover)))
+                .when(chosen, |d| d.bg(pills.selected))
+                .when(!chosen, |d| d.hover(|s| s.bg(pills.hover)))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(guarded(
@@ -1452,6 +1571,17 @@ impl Render for CardView {
                  window: &mut Window,
                  cx: &mut Context<CardView>| this.key_down(e, window, cx),
             )))
+            // Every press on the card is heard here FIRST (the capture phase runs before a button's
+            // own handler): a press that is not on a button forgets an aborted one (P6 review L10),
+            // and a button's own handler then sets its origin.
+            .capture_any_mouse_down(cx.listener(guarded(
+                |this: &mut CardView,
+                 _: &MouseDownEvent,
+                 _: &mut Window,
+                 _: &mut Context<CardView>| {
+                    this.pressed.down_elsewhere();
+                },
+            )))
             // A press on any part of the card that is not its field (the title, the switch, the
             // padding) must leave the keyboard where it was: GPUI would give it to the card's
             // root, and then to the popover around it, and the name field would stop taking
@@ -1474,7 +1604,8 @@ impl Render for CardView {
             .items_center()
             .w_full()
             .min_h(px(0.))
-            .overflow_y_scroll();
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll);
         // The Icon card, and the grid of New Space's icon button: the icons alone.
         if self.choosing {
             return root.p(px(GRID_PAD)).child(self.grid(theme, cx));
@@ -1492,7 +1623,7 @@ impl Render for CardView {
                 .h(px(40.))
                 .rounded(px(10.))
                 .text_size(px(20.))
-                .hover(|s| s.bg(theme.side_hover))
+                .hover(|s| s.bg(tints(Look::Side, theme).hover))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(guarded(
@@ -1547,12 +1678,21 @@ impl Render for CardView {
         body = body.child(words);
         let enabled = self.confirm_enabled(cx);
         if let Some(input) = &self.input {
-            body = body.child(input.clone());
+            // The field and its note are ONE child of the body, so that the note being there or not
+            // does not move the children after it (`body_child` counts them).
+            let mut fields = div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(12.))
+                .w_full()
+                .child(input.clone());
             let typed = self.typed(cx);
             let note = hint(self.verdict(cx).err(), !typed.is_empty(), self.tried);
             if let Some(note) = note {
-                body = body.child(div().text_size(px(11.)).text_color(theme.warn).child(note));
+                fields = fields.child(div().text_size(px(11.)).text_color(theme.warn).child(note));
             }
+            body = body.child(fields);
         }
         if self.spec.accent.is_some() {
             body = body.child(self.colour_row(theme, cx));
@@ -1629,7 +1769,7 @@ impl Render for CardView {
                     .rounded(px(5.))
                     .text_size(px(11.))
                     .text_color(theme.ink_dim)
-                    .hover(|s| s.bg(theme.side_hover).text_color(theme.ink))
+                    .hover(|s| s.bg(tints(Look::Side, theme).hover).text_color(theme.ink))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(guarded(
@@ -2229,6 +2369,223 @@ mod tests {
     }
 
     /// L1: a release counts only for the button the press began on.
+    /// P6 review L8: a card taller than the window (New Space is about 390 pt, the 360 pt window
+    /// allows 270) scrolls, and Tab scrolls the control that has the keyboard into view, so Create is
+    /// never below the fold with the ring on it. Each control is drawn in one child of the card's
+    /// body, which is what the scroll area knows it by: the pure `body_child` says which, for the
+    /// children each card has (the icon button first, then the words, the name field with its note,
+    /// the colour row, the switch, the buttons, the link).
+    #[test]
+    fn each_control_has_the_body_child_it_is_drawn_in() {
+        use Control::{Cancel, Colour, Confirm, Icon, Name, Switch};
+        let at = |card: &Card, field: bool, colour: bool, switch: bool, c: Control| {
+            body_child(card, field, colour, switch, c)
+        };
+        let new = Card::NewSpace;
+        // icon button 0, words 1, name field 2, colour row 3, switch 4, buttons 5.
+        assert_eq!(
+            [Icon, Name, Colour, Switch, Cancel, Confirm].map(|c| at(&new, true, true, true, c)),
+            [Some(0), Some(2), Some(3), Some(4), Some(5), Some(5)]
+        );
+        // Rename: words 0, field 1, colour row 2, buttons 3 (no switch, no icon button).
+        let rename = Card::RenameSpace(SpaceId::from_raw(2));
+        assert_eq!(
+            [Name, Colour, Cancel, Confirm].map(|c| at(&rename, true, true, false, c)),
+            [Some(1), Some(2), Some(3), Some(3)]
+        );
+        // A profile: words 0, field 1, buttons 2.
+        assert_eq!(
+            [Name, Cancel, Confirm].map(|c| at(&Card::NewProfile, true, false, false, c)),
+            [Some(1), Some(2), Some(2)]
+        );
+        // The Colour card: words 0, the row 1, buttons 2.
+        let colour = Card::SpaceColour(SpaceId::from_raw(2));
+        assert_eq!(
+            [Colour, Cancel, Confirm].map(|c| at(&colour, false, true, false, c)),
+            [Some(1), Some(2), Some(2)]
+        );
+        // A question: words 0, buttons 1; it has no other control.
+        let delete = Card::DeleteSpace(SpaceId::from_raw(2));
+        assert_eq!(
+            [Cancel, Confirm, Name, Colour].map(|c| at(&delete, false, false, false, c)),
+            [Some(1), Some(1), None, None]
+        );
+        // The Tab order of every card walks the body top to bottom, apart from New Space's icon
+        // button, which is drawn first and is the second stop.
+        for (card, field, colour_row, switch) in [
+            (&rename, true, true, false),
+            (&Card::NewProfile, true, false, false),
+            (&colour, false, true, false),
+        ] {
+            let order = controls(card, true);
+            let places: Vec<usize> = order
+                .iter()
+                .filter_map(|c| at(card, field, colour_row, switch, *c))
+                .collect();
+            assert_eq!(
+                places.len(),
+                order.len(),
+                "{card:?}: every control is drawn"
+            );
+            assert!(
+                places.windows(2).all(|w| w[0] <= w[1]),
+                "{card:?}: {places:?}"
+            );
+        }
+    }
+
+    /// P6 review L8, found in the real app: scrolling to the buttons' own child leaves their keyboard
+    /// ring (2 pt outside the button) clipped by the card's bottom edge, and the footer link under them
+    /// out of sight. On the buttons the card scrolls to the link too, when it has one.
+    #[test]
+    fn the_buttons_scroll_the_link_under_them_into_view_too() {
+        use Control::{Cancel, Confirm, Name};
+        let new = Card::NewSpace;
+        // New Space with a link: buttons 5, link 6.
+        assert_eq!(scroll_child(&new, true, true, true, true, Confirm), Some(6));
+        assert_eq!(scroll_child(&new, true, true, true, true, Cancel), Some(6));
+        // Without one the buttons' own child; any other control is its own child.
+        assert_eq!(
+            scroll_child(&new, true, true, true, false, Confirm),
+            Some(5)
+        );
+        assert_eq!(scroll_child(&new, true, true, true, true, Name), Some(2));
+        // A control the card does not have: nothing to scroll to.
+        let delete = Card::DeleteSpace(SpaceId::from_raw(2));
+        assert_eq!(
+            scroll_child(&delete, false, false, false, false, Name),
+            None
+        );
+    }
+
+    /// P6 review L8, the wiring: the card's root keeps a scroll handle and `move_focus` scrolls to the
+    /// body child of the control the keyboard went to; the body's children come in the order
+    /// `body_child` counts them (the name field and its note are ONE child, so the note being there or
+    /// not cannot move the others).
+    #[test]
+    fn tab_scrolls_the_focused_control_into_view() {
+        let source = include_str!("space_forms.rs");
+        let production = &source[..source.find("#[cfg(test)]").unwrap()];
+        let squash = |from: &str, to: &str| -> String {
+            let at = production.find(from).unwrap_or_else(|| panic!("{from}"));
+            let rest = &production[at..];
+            rest[..rest.find(to).unwrap_or(rest.len())]
+                .split_whitespace()
+                .collect()
+        };
+        let focus = squash("    fn move_focus(", "    /// The answer: the command");
+        let body = focus
+            .find("scroll_child(")
+            .expect("move_focus must look for the control's child");
+        assert!(
+            focus[body..].contains("self.scroll.scroll_to_item("),
+            "{focus}"
+        );
+        let render = squash("impl Render for CardView", "#[cfg(test)]");
+        assert!(render.contains(".track_scroll(&self.scroll)"), "{render}");
+        assert!(render.contains(".overflow_y_scroll()"), "{render}");
+        // The order of the body's children is the order `body_child` counts.
+        let order: Vec<usize> = [
+            "leticon_button=",
+            "body=body.child(words);",
+            "body=body.child(fields);",
+            "self.colour_row(theme,cx)",
+            ".child(self.switch(theme,cx))",
+            "body=body.child(buttons);",
+            ".id(\"card-link\")",
+        ]
+        .iter()
+        .map(|m| {
+            render
+                .find(m)
+                .unwrap_or_else(|| panic!("`{m}` is not in render"))
+        })
+        .collect();
+        assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
+        // The field's child holds the note as well.
+        assert!(render.contains("letmutfields="), "{render}");
+    }
+
+    /// P6 review L10 (a hole since P5): a press that was aborted (dragged off the button and released
+    /// elsewhere, or off the card) must not linger and let a LATER press that began elsewhere (the
+    /// title, the padding) and ends over Delete count as a click on it. The press origin is reset by
+    /// any press that is not on a button (`down_elsewhere`, at the card's root) and by a release off
+    /// the button (`up_outside`); only a release over the button the press began on counts.
+    #[test]
+    fn an_aborted_press_does_not_linger_to_make_a_later_drag_a_click() {
+        use Button::{Cancel, Confirm};
+        // A plain click.
+        let mut origin = PressOrigin::default();
+        origin.down_on(Confirm);
+        assert!(origin.up_on(Confirm));
+        // ...counts once: the release took the origin.
+        assert!(!origin.up_on(Confirm));
+        // The press on Delete is dragged off and released elsewhere (the aborted press), then a press
+        // on the card's title is dragged onto Delete: not a click.
+        let mut origin = PressOrigin::default();
+        origin.down_on(Confirm);
+        origin.up_outside();
+        origin.down_elsewhere();
+        assert!(!origin.up_on(Confirm), "press-away");
+        // The same without a press in between: a release over Delete with no press behind it (the
+        // aborted one was already forgotten by the release off the button).
+        let mut origin = PressOrigin::default();
+        origin.down_on(Confirm);
+        origin.up_outside();
+        assert!(!origin.up_on(Confirm), "mouse-leave");
+        // The press elsewhere alone clears an aborted press that nothing released (the pointer left
+        // the window): the next press on the title and a drag onto Delete is not a click either.
+        let mut origin = PressOrigin::default();
+        origin.down_on(Confirm);
+        origin.down_elsewhere();
+        assert!(!origin.up_on(Confirm));
+        // A press on one button released over the other is no answer.
+        let mut origin = PressOrigin::default();
+        origin.down_on(Cancel);
+        assert!(!origin.up_on(Confirm));
+        // A press, a press on a button again, and a click: the new press is the origin.
+        let mut origin = PressOrigin::default();
+        origin.down_elsewhere();
+        origin.down_on(Cancel);
+        assert!(origin.up_on(Cancel));
+    }
+
+    /// P6 review L10, the wiring: the root hears every press first (capture phase, before a button's
+    /// own handler sets the origin) and clears it; a release off a button clears it; a button sets and
+    /// takes it through the machine and nothing else touches the field.
+    #[test]
+    fn the_card_resets_the_press_origin_on_a_press_elsewhere_and_a_release_off_the_button() {
+        let source = include_str!("space_forms.rs");
+        let production = &source[..source.find("#[cfg(test)]").unwrap()];
+        let squash = |from: &str, to: &str| -> String {
+            let at = production.find(from).unwrap_or_else(|| panic!("{from}"));
+            let rest = &production[at..];
+            rest[..rest.find(to).unwrap_or(rest.len())]
+                .split_whitespace()
+                .collect()
+        };
+        let render = squash("impl Render for CardView", "// The Icon card");
+        let capture = render
+            .find(".capture_any_mouse_down(")
+            .expect("the root must hear every press first");
+        let root = &render[capture..];
+        assert!(
+            root[..root.find(".on_mouse_down(").unwrap_or(root.len())]
+                .contains("this.pressed.down_elsewhere()"),
+            "{render}"
+        );
+        let pill = squash("    fn pill(&self", "    /// The two-choice switch");
+        assert!(pill.contains("this.pressed.down_on(button)"), "{pill}");
+        assert!(pill.contains("this.pressed.up_on(button)"), "{pill}");
+        let out = pill
+            .find(".on_mouse_up_out(MouseButton::Left,")
+            .expect("release off the button");
+        assert!(pill[out..].contains("this.pressed.up_outside()"), "{pill}");
+        // No other writer of the field.
+        assert_eq!(production.matches("this.pressed").count(), 4);
+        assert!(!production.contains("this.pressed = "));
+    }
+
     #[test]
     fn a_release_counts_only_where_the_press_began() {
         assert!(release_counts(Some(Button::Confirm), Button::Confirm));
@@ -2559,8 +2916,9 @@ mod tests {
     }
     // ---- P5 review M2: the limits ------------------------------------------------------------
 
-    /// With 32 spaces nothing offers one more (the foot hides `+`, the bar says why: see `foot`
-    /// and `window`), and with 16 profiles the profile menu has no `New Profile…` row.
+    /// With 32 spaces nothing offers one more (the space menu says so in a line, the notice bar says
+    /// why: see `foot` and `window`), and with 16 profiles the profile menu has no `New Profile…`
+    /// row, and says so in one.
     #[test]
     fn at_the_limits_no_card_for_one_more_is_offered() {
         let mut st = state(1, &[("personal", "Personal"), ("p2", "Work")]);

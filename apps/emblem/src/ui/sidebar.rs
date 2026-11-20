@@ -9,9 +9,9 @@
 //! - the pinned tabs, as tiles in rows of four (at most three rows show; more scroll);
 //! - the other tabs, a list that scrolls: a `uniform_list` of rows of one height, so only the rows
 //!   in view are built, whatever the tab count (500 tabs cost what 15 do);
-//! - the foot (P5, `foot`): one row under the list, only with the `spaces` flag on and the tabs on
-//!   the left; fixed in height (`foot::FOOT_H`), so the list takes what is left and its row maths
-//!   hold.
+//! - the bottom bar (P6, `foot`): one row under the list on every window with the tabs on the left
+//!   (the downloads button; with the `spaces` flag on also the space dots and the chevron); fixed in
+//!   height (`foot::FOOT_H`), so the list takes what is left and its row maths hold.
 //!
 //! `split`, `selected_index` and `scroll_step` are the pure part (which tab is a tile, which a row,
 //! which row is selected, when the list scrolls to it); `parts` builds the elements of the tabs and
@@ -24,8 +24,8 @@ use std::rc::Rc;
 use emblem_domain::{BrowserState, Strip};
 use emblem_primitives::TabId;
 use gpui::{
-    AnyElement, Entity, FontWeight, MouseButton, ScrollHandle, UniformListScrollHandle, WeakEntity,
-    div, prelude::*, px, uniform_list,
+    AnyElement, Entity, FontWeight, MouseButton, MouseDownEvent, ScrollHandle,
+    UniformListScrollHandle, WeakEntity, div, prelude::*, px, uniform_list,
 };
 use serde_json::json;
 
@@ -33,7 +33,8 @@ use crate::app::Browser;
 use crate::ui::icons::{Icon, icon};
 use crate::ui::layout::{Rect, SIDEBAR_W, TOOLBAR_H};
 use crate::ui::tab_row::{
-    CONTENT_GAP, IconImages, Look, PILL_R, PIN_H, Place, SIDE_PAD_X, SIDE_ROW_H, run, tab, tints,
+    CONTENT_GAP, IconImages, Look, PILL_R, PIN_H, Place, SIDE_PAD_X, SIDE_ROW_H, guard_hook, run,
+    tab, tints,
 };
 use crate::ui::theme::Theme;
 use crate::ui::window::{WindowView, drag_area};
@@ -184,9 +185,9 @@ pub struct Parts {
     /// The list of the other tabs: the rows in view only.
     pub list: AnyElement,
     pub new_tab: AnyElement,
-    /// The foot (P5): the row under the list, `None` while there is no foot (the `spaces` flag is
-    /// off, the tabs are across the top). `parts()` leaves it empty; the window and the peek's
-    /// panel set it from `foot::part`.
+    /// The bottom bar (`foot`): the row under the list, `None` while there is none (the tabs are
+    /// across the top; with the `spaces` flag off it is the downloads button alone, not nothing).
+    /// `parts()` leaves it empty; the window and the peek's panel set it from `foot::part`.
     pub foot: Option<AnyElement>,
     /// The pin block's scroll state (it shows three rows).
     pub pin_scroll: ScrollHandle,
@@ -315,9 +316,12 @@ fn new_tab_row(
         .text_size(px(LABEL_SIZE))
         .text_color(theme.ink_dim)
         .hover(|s| s.bg(tints(Look::Side, theme).hover))
-        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-            run(&browser, &root, "tab.new", json!({}), window, cx);
-        })
+        .on_mouse_down(
+            MouseButton::Left,
+            guard_hook(move |_: &MouseDownEvent, window, cx| {
+                run(&browser, &root, "tab.new", json!({}), window, cx);
+            }),
+        )
         .child(
             div()
                 .flex()
@@ -725,6 +729,27 @@ mod tests {
         assert!(!body.contains("FOOT_H"), "sidebar() sizes the foot itself");
     }
 
+    /// P6 review L13: the list's item is the row and its gap, in the code that builds it and not only
+    /// in the constants: `rows()` makes each item `ROW_PITCH` high with `ROW_GAP` under the row, and
+    /// the row is `SIDE_ROW_H` (the `uniform_list` scrolls and positions by the item's height, so a
+    /// different number in one place would draw the rows off their cells). `ROW_PITCH` is pinned.
+    #[test]
+    fn the_list_item_is_built_from_the_row_pitch_and_the_row_gap() {
+        assert_eq!(ROW_PITCH, 38.);
+        assert_eq!((SIDE_ROW_H, ROW_GAP), (36., 2.));
+        assert_eq!(ROW_PITCH, SIDE_ROW_H + ROW_GAP);
+        let source = include_str!("sidebar.rs");
+        let production = &source[..source.find("#[cfg(test)]").unwrap()];
+        let rows = &production[production.find("fn rows(").unwrap()..];
+        let rows: String = rows[..rows.find("/// The \"+ New Tab\" row").unwrap()]
+            .split_whitespace()
+            .collect();
+        assert!(rows.contains(".h(px(ROW_PITCH))"), "{rows}");
+        assert!(rows.contains(".pb(px(ROW_GAP))"), "{rows}");
+        assert!(rows.contains("look:Look::Side"), "{rows}");
+        // (The row itself is `Look::Side`'s height: `tab_row` pins it with `SIDE_ROW_H`.)
+    }
+
     /// Source: the sidebar's parts come in the order the owner's reference shows: the top row, the
     /// "+ New Tab" row, the pinned tiles, the tab list, the foot. There is no address field and
     /// no back, forward or reload in it.
@@ -843,7 +868,7 @@ mod tests {
     fn the_width_is_always_one_the_layout_can_use() {
         // What no number gets is the default width, not a width of its own.
         assert_eq!(FALLBACK_WIDTH, SIDEBAR_W);
-        assert_eq!(FALLBACK_WIDTH, 208.);
+        assert_eq!(FALLBACK_WIDTH, 200.);
         assert_eq!(usable_width(240.), 240.);
         assert_eq!(usable_width(f32::NAN), FALLBACK_WIDTH);
         assert_eq!(usable_width(f32::INFINITY), FALLBACK_WIDTH);

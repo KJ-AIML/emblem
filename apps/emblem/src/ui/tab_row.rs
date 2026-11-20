@@ -20,8 +20,8 @@
 //! on another moves it there (`tab.move`), and + opens a tab (`tab.new`). Everything goes through
 //! `Browser::ui`.
 //!
-//! The sidebar draws its pins and rows with the same `tab`, in the `Look`s `Pin` and `Side`, on the
-//! sidebar's own greys (`theme.side_*`); this file's own row is the top strip.
+//! The sidebar draws its pins and rows with the same `tab`, in the `Look`s `Pin` and `Side`, on veils
+//! of the ink over the space's own sidebar (`tints`); this file's own row is the top strip.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -31,7 +31,8 @@ use emblem_primitives::TabId;
 use emblem_sys_mac::trampoline;
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, FontWeight, Hsla, Image, ImageFormat,
-    MouseButton, ObjectFit, SharedString, WeakEntity, Window, div, img, prelude::*, px,
+    MouseButton, MouseDownEvent, ObjectFit, SharedString, WeakEntity, Window, div, img, prelude::*,
+    px,
 };
 use serde_json::{Value, json};
 
@@ -202,8 +203,9 @@ impl Render for DraggedTab {
     }
 }
 
-/// Runs a tab command from the row (R5: under `with_browser`), then tells the window, which ends
-/// an edit in the field (`WindowView::tab_clicked`).
+/// Runs a tab command from the row, then tells the window, which ends an edit in the field
+/// (`WindowView::tab_clicked`). All of it is under the guard (R5; P6 review L11: `root.update` was
+/// outside it), on top of `with_browser` that guards the command itself.
 pub(super) fn run(
     browser: &Entity<Browser>,
     root: &WeakEntity<WindowView>,
@@ -212,10 +214,22 @@ pub(super) fn run(
     window: &mut Window,
     cx: &mut App,
 ) {
-    with_browser(browser, cx, |b, cx| b.ui(id, params, cx));
-    let _gone = root.update(cx, |root, cx| {
-        trampoline::guard(|| root.tab_clicked(window, cx));
+    trampoline::guard(|| {
+        with_browser(browser, cx, |b, cx| b.ui(id, params, cx));
+        let _gone = root.update(cx, |root, cx| {
+            trampoline::guard(|| root.tab_clicked(window, cx));
+        });
     });
+}
+
+/// `f` as an element hook (`on_mouse_down`, `on_drop`: what a row or the sidebar's new-tab row hands
+/// GPUI) that cannot unwind into AppKit: a panic in it is caught and reported once (R5; P6 review
+/// L11). `ui::guarded` is the same for a view's `cx.listener`; a row has no view of its own, so its
+/// hooks take the window and the app, and this is their `guarded`.
+pub(super) fn guard_hook<E: ?Sized>(
+    f: impl Fn(&E, &mut Window, &mut App) + 'static,
+) -> impl Fn(&E, &mut Window, &mut App) + 'static {
+    move |event, window, cx| trampoline::guard(|| f(event, window, cx))
 }
 
 /// The row across the top, for the state as it is now; `icons` keeps the site icons' images between
@@ -255,9 +269,12 @@ pub fn tab_row(
             .rounded(px(6.))
             .text_color(theme.ink_dim)
             .hover(|s| s.bg(theme.tab_hover))
-            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                run(&browser, &root, "tab.new", json!({}), window, cx);
-            })
+            .on_mouse_down(
+                MouseButton::Left,
+                guard_hook(move |_: &MouseDownEvent, window, cx| {
+                    run(&browser, &root, "tab.new", json!({}), window, cx);
+                }),
+            )
             .child("+")
     };
     // A filler after the "+" that takes only what the tabs cannot: a tab grows by `TAB_GROW`
@@ -374,7 +391,7 @@ pub(super) const RING_VEIL: f32 = 0.12;
 
 /// The veils for a dark or a light sidebar. Dark: ink is near white, so the pill is lighter (the
 /// reference's selected row is about 16 % lighter than its sidebar); light: ink is near black and
-/// the pill is a touch darker, as the sidebar's greys were before P6 (`side_selected` on `frame`).
+/// the pill is a touch darker, as the sidebar's greys were before P6.
 pub(super) const fn veils(dark: bool) -> Veils {
     if dark {
         Veils {
@@ -529,8 +546,11 @@ pub(super) fn stand_tile(
 }
 
 /// The close button of a sidebar row: the close icon in a small rounded square that takes the hover
-/// veil under the pointer. It is shown only while the pointer is on the row (`close_opacity`, raised
-/// by the row's own hover group; the selected row's too), and it stops the press from selecting.
+/// veil under the pointer. It is laid over the row's right end (absolute: it takes no room in the
+/// row, so a title has the whole width at rest) and shown only while the pointer is on the row
+/// (`close_opacity`, raised by the row's own hover group; the selected row's too); the row makes
+/// room for it on hover (`row_pad_right`), so the title ends before it and nothing shows through. It
+/// stops the press from selecting.
 fn close_button(
     id: TabId,
     group: SharedString,
@@ -543,6 +563,9 @@ fn close_button(
     let (rest, raised) = close_opacity();
     div()
         .id(("close", id.0))
+        .absolute()
+        .right(px(SIDE_PAD_X))
+        .top(px(CLOSE_TOP))
         .flex()
         .flex_none()
         .items_center()
@@ -552,17 +575,20 @@ fn close_button(
         .opacity(rest)
         .group_hover(group, move |s| s.opacity(raised))
         .hover(move |s| s.bg(hover))
-        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-            cx.stop_propagation();
-            run(
-                &browser,
-                &root,
-                "tab.close",
-                json!({ "id": id.0 }),
-                window,
-                cx,
-            );
-        })
+        .on_mouse_down(
+            MouseButton::Left,
+            guard_hook(move |_: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                run(
+                    &browser,
+                    &root,
+                    "tab.close",
+                    json!({ "id": id.0 }),
+                    window,
+                    cx,
+                );
+            }),
+        )
         .child(icon(
             Icon::Close,
             px(CLOSE_GLYPH),
@@ -574,6 +600,20 @@ fn close_button(
 /// The close button's square and the glyph in it, in points.
 const CLOSE_BOX: f32 = 18.;
 const CLOSE_GLYPH: f32 = 10.;
+/// The close button's distance from the top of the row's padding box: centred in it (the row's
+/// height less its 1 pt ring on each side).
+const CLOSE_TOP: f32 = (SIDE_ROW_H - 2. - CLOSE_BOX) / 2.;
+
+/// The right padding of a sidebar row: the plain one at rest; with the pointer on it, room for the
+/// close button laid over the row's end (its square and the gap to the content), so the title ends
+/// before it.
+const fn row_pad_right(hovered: bool) -> f32 {
+    if hovered {
+        SIDE_PAD_X + CLOSE_BOX + CONTENT_GAP
+    } else {
+        SIDE_PAD_X
+    }
+}
 
 pub(super) fn tab(
     t: &Tab,
@@ -650,6 +690,8 @@ pub(super) fn tab(
     let pin = look == Look::Pin;
     let hover = tint.hover;
     let side = matches!(look, Look::Side | Look::Pin);
+    // A sidebar row (not a tile) has the close button laid over its end.
+    let closes_over = look == Look::Side && !t.pinned;
     let group = SharedString::from(format!("tab-{}", id.0));
     let base = div()
         .id(("tab", id.0))
@@ -670,37 +712,55 @@ pub(super) fn tab(
             })
         })
         .when(selected, |d| d.bg(tint.selected))
-        .when(!selected, |d| {
-            d.when(pin, |d| d.bg(tint.tile)).hover(|s| s.bg(hover))
+        .when(!selected && pin, |d| d.bg(tint.tile))
+        // The hover style, once (GPUI keeps one): the pill under the pointer on a row that is not
+        // selected, and, on a sidebar row (not a pinned tile: it has no close button), the room the
+        // close button laid over its end needs.
+        .when(!selected || closes_over, |d| {
+            d.hover(move |s| {
+                let s = if selected { s } else { s.bg(hover) };
+                if closes_over {
+                    s.pr(px(row_pad_right(true)))
+                } else {
+                    s
+                }
+            })
         })
         .drag_over::<DraggedTab>(move |s, _, _, _| s.bg(hover))
-        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-            run(
-                &select.0,
-                &select.1,
-                "tab.select",
-                json!({ "id": id.0 }),
-                window,
-                cx,
-            );
-        })
-        .on_mouse_down(MouseButton::Middle, move |_, window, cx| {
-            run(
-                &middle.0,
-                &middle.1,
-                "tab.close",
-                json!({ "id": id.0 }),
-                window,
-                cx,
-            );
-        })
+        .on_mouse_down(
+            MouseButton::Left,
+            guard_hook(move |_: &MouseDownEvent, window, cx| {
+                run(
+                    &select.0,
+                    &select.1,
+                    "tab.select",
+                    json!({ "id": id.0 }),
+                    window,
+                    cx,
+                );
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Middle,
+            guard_hook(move |_: &MouseDownEvent, window, cx| {
+                run(
+                    &middle.0,
+                    &middle.1,
+                    "tab.close",
+                    json!({ "id": id.0 }),
+                    window,
+                    cx,
+                );
+            }),
+        )
+        // The drag's closure only builds the drag's view from a clone: no body to guard.
         .on_drag(dragged, |d: &DraggedTab, _, _, cx| cx.new(|_| d.clone()))
-        .on_drop(move |d: &DraggedTab, window, cx| {
+        .on_drop(guard_hook(move |d: &DraggedTab, window, cx| {
             if d.id != id {
                 let params = json!({ "id": d.id.0, "to": index });
                 run(&drop.0, &drop.1, "tab.move", params, window, cx);
             }
-        });
+        }));
     if t.pinned {
         if pin {
             // A private tab keeps a mark in the corner of its tile.
@@ -737,17 +797,20 @@ pub(super) fn tab(
             .rounded(px(4.))
             .text_color(theme.ink_dim)
             .hover(|s| s.bg(hover))
-            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                cx.stop_propagation();
-                run(
-                    &browser,
-                    &root,
-                    "tab.close",
-                    json!({ "id": id.0 }),
-                    window,
-                    cx,
-                );
-            })
+            .on_mouse_down(
+                MouseButton::Left,
+                guard_hook(move |_: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    run(
+                        &browser,
+                        &root,
+                        "tab.close",
+                        json!({ "id": id.0 }),
+                        window,
+                        cx,
+                    );
+                }),
+            )
             .child("\u{00d7}")
             .into_any_element()
     };
@@ -1057,30 +1120,7 @@ mod tests {
     /// and not assumed from the sidebar's).
     #[test]
     fn the_ink_is_readable_on_the_pill_over_every_accents_sidebar() {
-        fn over(veil: Hsla, base: Hsla) -> gpui::Rgba {
-            let (v, b) = (gpui::Rgba::from(veil), gpui::Rgba::from(base));
-            let mix = |top: f32, under: f32| top * v.a + under * (1. - v.a);
-            gpui::Rgba {
-                r: mix(v.r, b.r),
-                g: mix(v.g, b.g),
-                b: mix(v.b, b.b),
-                a: 1.,
-            }
-        }
-        fn luminance(c: gpui::Rgba) -> f32 {
-            let linear = |c: f32| {
-                if c <= 0.040_45 {
-                    c / 12.92
-                } else {
-                    ((c + 0.055) / 1.055).powf(2.4)
-                }
-            };
-            0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b)
-        }
-        let contrast = |a: gpui::Rgba, b: gpui::Rgba| {
-            let (a, b) = (luminance(a), luminance(b));
-            (a.max(b) + 0.05) / (a.min(b) + 0.05)
-        };
+        use crate::ui::theme::measure::{contrast, over};
         for dark in [false, true] {
             let theme = Theme::new(dark);
             let pill = tints(Look::Side, theme);
@@ -1088,8 +1128,7 @@ mod tests {
                 let frame = crate::ui::theme::frame_colours(accent, dark);
                 for ground in [frame.sidebar_top, frame.sidebar_bottom] {
                     for veil in [pill.selected, pill.hover, pill.tile] {
-                        let seen = over(veil, ground);
-                        let ratio = contrast(theme.ink, seen);
+                        let ratio = contrast(theme.ink.into(), over(veil, ground));
                         assert!(
                             ratio >= 4.5,
                             "accent {accent}, dark {dark}: ink on its pill is {ratio:.2}:1"
@@ -1100,18 +1139,38 @@ mod tests {
         }
     }
 
+    /// P6 review L1: the muted ink (the `+ New Tab` row's label and plus, a sleeping tab's title, the
+    /// "…" of the bar) sits on the hover pill too: at least 3:1 over both stops of all eight accents
+    /// in both appearances, and in the light one 4.5:1 as everywhere else (it was 2.8:1).
+    #[test]
+    fn the_muted_ink_is_readable_on_the_hover_pill_over_every_accents_sidebar() {
+        use crate::ui::theme::measure::{contrast, over};
+        for dark in [false, true] {
+            let theme = Theme::new(dark);
+            let hover = tints(Look::Side, theme).hover;
+            for accent in 0..8 {
+                let frame = crate::ui::theme::frame_colours(accent, dark);
+                for ground in [frame.sidebar_top, frame.sidebar_bottom] {
+                    let ratio = contrast(theme.ink_dim.into(), over(hover, ground));
+                    let least = if dark { 3. } else { 4.5 };
+                    assert!(
+                        ratio >= least,
+                        "accent {accent}, dark {dark}: muted ink on the hover pill is {ratio:.2}:1"
+                    );
+                }
+            }
+        }
+    }
+
     /// P6 tuning: the close button shows under the pointer and nowhere else (the selected row's
-    /// too: the reference shows none at rest); it is always laid out, so the title never moves
-    /// when it appears.
+    /// too: the reference shows none at rest).
     #[test]
     fn the_close_button_shows_on_hover_only_the_selected_row_included() {
         // (at rest, with the pointer on the row): the same for every row, selected or not.
         assert_eq!(close_opacity(), (0., 1.));
         // The row builds the button from these numbers, through its hover group (source: a row
         // cannot be drawn in a test).
-        let source = include_str!("tab_row.rs");
-        let button = &source[source.find("fn close_button(").unwrap()..];
-        let button = &button[..button.find("/// The close button's square").unwrap()];
+        let button = squashed_fn("fn close_button(", "/// The close button's square");
         assert!(button.contains("close_opacity()"), "{button}");
         assert!(!button.contains("selected"), "{button}");
         assert!(button.contains(".opacity(rest)"), "{button}");
@@ -1120,8 +1179,148 @@ mod tests {
         assert!(button.contains("cx.stop_propagation()"), "{button}");
         assert!(button.contains("\"tab.close\""), "{button}");
         // The sidebar's rows use it, the strip keeps its ×.
-        let row = &source[source.find("pub(super) fn tab(").unwrap()..];
-        assert!(row.contains("close_button(id, group, theme, hover, browser, root)"));
+        let row = squashed_fn("pub(super) fn tab(", "/// The mark of a private tab's tile");
+        assert!(row.contains("close_button(id,group,theme,hover,browser,root)"));
+    }
+
+    /// P6 tuning ruling: a long title uses the whole row at rest (it was cut 26 pt early because the
+    /// hidden close button kept its room), and the close button is laid over the row's right end
+    /// only while the pointer is on it. The button is absolute (it takes no room in the flex row),
+    /// and the row makes room for it on hover only, by its right padding: the title is cut short
+    /// then, so nothing shows through or under the button.
+    #[test]
+    fn the_close_button_overlays_the_row_on_hover_and_the_title_has_the_whole_width_at_rest() {
+        // At rest: the plain padding. On hover: the button's square and its gap to the content more.
+        assert_eq!(row_pad_right(false), SIDE_PAD_X);
+        assert_eq!(row_pad_right(true), SIDE_PAD_X + CLOSE_BOX + CONTENT_GAP);
+        assert_eq!(
+            CLOSE_BOX + CONTENT_GAP,
+            26.,
+            "the 26 pt that were lost at rest"
+        );
+        // The button sits where the padding was, centred in the row's height (its border inside).
+        assert_eq!(CLOSE_TOP, (SIDE_ROW_H - 2. - CLOSE_BOX) / 2.);
+        let button = squashed_fn("fn close_button(", "/// The close button's square");
+        assert!(button.contains(".absolute()"), "{button}");
+        assert!(button.contains(".right(px(SIDE_PAD_X))"), "{button}");
+        assert!(button.contains(".top(px(CLOSE_TOP))"), "{button}");
+        // The row: ONE hover style (GPUI refuses two), which makes the room on hover for a sidebar row
+        // that has a close button, and the plain padding at rest.
+        let row = squashed_fn("pub(super) fn tab(", "/// The mark of a private tab's tile");
+        assert_eq!(row.matches(".hover(").count(), 2, "{row}");
+        assert!(row.contains("s.pr(px(row_pad_right(true)))"), "{row}");
+        assert!(
+            row.contains("base.px(px(iflook==Look::Side{SIDE_PAD_X}else{6.}))"),
+            "{row}"
+        );
+        // The close button is a child of the row like any other, but laid out by position: the
+        // title's container is `flex_1` and the button is not in its way at rest.
+        assert!(row.contains(".child(close)"), "{row}");
+    }
+
+    /// The text of a function of this file with its whitespace gone (so that `cargo fmt` cannot make an
+    /// assertion fail), from `from` to `to`: the production half only.
+    fn squashed_fn(from: &str, to: &str) -> String {
+        let source = include_str!("tab_row.rs");
+        let production = &source[..source.find("#[cfg(test)]").unwrap()];
+        let at = production
+            .find(from)
+            .unwrap_or_else(|| panic!("`{from}` is not in tab_row.rs"));
+        let rest = &production[at..];
+        rest[..rest.find(to).unwrap_or(rest.len())]
+            .split_whitespace()
+            .collect()
+    }
+
+    /// P6 review L11: the closures the rows and the sidebar hand to GPUI (a press that selects or
+    /// closes, a middle click, a drop, the new-tab row) are guarded like the foot's and the field's
+    /// listeners (R5: GPUI's macOS layer does not catch a panic, and one that unwinds out of a hook
+    /// aborts the process). They are not `cx.listener`s (a row has no view of its own), so the guard
+    /// is `guard_hook`, a `trampoline::guard` around the closure; and `run`, which they all forward to,
+    /// is under the guard in whole (`root.update` was outside it). This scan holds both files to it:
+    /// every element hook is handed `guard_hook(`; the drag's closure only builds the drag's view from
+    /// a clone (it has no body to guard: `trampoline::guard` returns a default and a view has none).
+    #[test]
+    fn every_hook_of_the_rows_and_the_sidebar_is_guarded() {
+        const HOOKS: [&str; 7] = [
+            ".on_mouse_down(",
+            ".on_mouse_up(",
+            ".on_mouse_move(",
+            ".on_click(",
+            ".on_drop(",
+            ".on_scroll_wheel(",
+            ".on_hover(",
+        ];
+        let mut found = 0;
+        for (name, source) in [
+            ("tab_row.rs", include_str!("tab_row.rs")),
+            ("sidebar.rs", include_str!("sidebar.rs")),
+        ] {
+            let production = &source[..source.find("#[cfg(test)]").unwrap()];
+            let line = |at: usize| production[..at].matches('\n').count() + 1;
+            for hook in HOOKS {
+                for (at, _) in production.match_indices(hook) {
+                    found += 1;
+                    let rest = production[at + hook.len()..].trim_start();
+                    let rest = [
+                        "MouseButton::Left,",
+                        "MouseButton::Middle,",
+                        "MouseButton::Right,",
+                    ]
+                    .iter()
+                    .find_map(|b| rest.strip_prefix(b))
+                    .unwrap_or(rest)
+                    .trim_start();
+                    assert!(
+                        rest.starts_with("guard_hook("),
+                        "{name}:{}: `{hook}` is not handed `guard_hook(`",
+                        line(at)
+                    );
+                }
+            }
+            // The one hook that is not: the drag builds its view from a clone, and says so.
+            let drags = production.matches(".on_drag(").count();
+            assert!(
+                drags <= usize::from(name == "tab_row.rs"),
+                "{name}: {drags} drags"
+            );
+        }
+        // The scan found them: the strip's new tab, a row's select, middle click, drop, its close
+        // button, the strip's ×, the sidebar's new-tab row.
+        assert!(found >= 7, "only {found} hooks found");
+        // `run` is under the guard in whole, and `guard_hook` is a `trampoline::guard`.
+        let run = squashed_fn("pub(super) fn run(", "/// The row across the top");
+        assert!(run.contains("trampoline::guard(||{"), "{run}");
+        assert!(
+            run.find("trampoline::guard(||{").unwrap() < run.find("with_browser(").unwrap(),
+            "{run}"
+        );
+        let hook = squashed_fn("pub(super) fn guard_hook", "/// The row across the top");
+        assert!(
+            hook.contains("trampoline::guard(||f(event,window,cx))"),
+            "{hook}"
+        );
+    }
+
+    /// P6 review L13: `tab()` hands the label `shows_site(look, selected)` (not `selected`: the site's
+    /// identity would come back into the sidebar's rows), and a private tab's mark is what it draws,
+    /// the word "Private" in a row and the dot on a pinned tile, each only where `mark` says so.
+    #[test]
+    fn the_row_is_drawn_from_shows_site_and_the_private_mark() {
+        let row = squashed_fn("pub(super) fn tab(", "/// The mark of a private tab's tile");
+        assert!(row.contains("label(t,shows_site(look,selected))"), "{row}");
+        assert!(!row.contains("label(t,selected)"), "{row}");
+        let word = row
+            .find(".when(mark(t,look)==Some(Mark::Word),")
+            .expect("the Private word");
+        assert!(row[word..].contains(".child(\"Private\")"), "{row}");
+        let dot = row
+            .find(".when(mark(t,look)==Some(Mark::Dot),")
+            .expect("the private dot");
+        assert!(row[dot..].contains("private_dot(theme)"), "{row}");
+        // The mark is only drawn once per place: the word in a row, the dot on a pinned tile.
+        assert_eq!(row.matches("Mark::Word").count(), 1);
+        assert_eq!(row.matches("Mark::Dot").count(), 1);
     }
 
     /// The sidebar's rows show titles; only the top strip's selected tab shows its site.

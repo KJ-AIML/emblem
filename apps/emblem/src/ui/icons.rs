@@ -1,4 +1,4 @@
-//! The window's icons (P6): fourteen outline SVGs embedded in the binary and drawn by GPUI's
+//! The window's icons (P6): thirteen outline SVGs embedded in the binary and drawn by GPUI's
 //! `svg()` element, tinted by the text colour.
 //!
 //! The files are under `apps/emblem/assets/icons/`: a 16 pt grid, a 1.5 pt stroke, round caps and
@@ -18,11 +18,12 @@ pub enum Icon {
     Back,
     Forward,
     Reload,
+    /// The toolbar's stop button, drawn once the engine has a `tab.stop` (`toolbar.rs` names it in
+    /// its reload slot; no button reaches it today). The compiler sees it used, so it needs no `allow`.
     Stop,
     Plus,
     Close,
     ChevronDown,
-    ChevronRight,
     Download,
     Search,
     Lock,
@@ -32,7 +33,7 @@ pub enum Icon {
 
 impl Icon {
     /// Every icon, in the order of the enum.
-    pub const ALL: [Icon; 14] = [
+    pub const ALL: [Icon; 13] = [
         Icon::Sidebar,
         Icon::Back,
         Icon::Forward,
@@ -41,7 +42,6 @@ impl Icon {
         Icon::Plus,
         Icon::Close,
         Icon::ChevronDown,
-        Icon::ChevronRight,
         Icon::Download,
         Icon::Search,
         Icon::Lock,
@@ -60,7 +60,6 @@ impl Icon {
             Icon::Plus => "icons/plus.svg",
             Icon::Close => "icons/close.svg",
             Icon::ChevronDown => "icons/chevron-down.svg",
-            Icon::ChevronRight => "icons/chevron-right.svg",
             Icon::Download => "icons/download.svg",
             Icon::Search => "icons/search.svg",
             Icon::Lock => "icons/lock.svg",
@@ -80,7 +79,6 @@ impl Icon {
             Icon::Plus => include_bytes!("../../assets/icons/plus.svg"),
             Icon::Close => include_bytes!("../../assets/icons/close.svg"),
             Icon::ChevronDown => include_bytes!("../../assets/icons/chevron-down.svg"),
-            Icon::ChevronRight => include_bytes!("../../assets/icons/chevron-right.svg"),
             Icon::Download => include_bytes!("../../assets/icons/download.svg"),
             Icon::Search => include_bytes!("../../assets/icons/search.svg"),
             Icon::Lock => include_bytes!("../../assets/icons/lock.svg"),
@@ -135,7 +133,7 @@ mod tests {
 
     #[test]
     fn every_icon_has_an_svg_with_a_view_box_and_no_script() {
-        assert_eq!(Icon::ALL.len(), 14);
+        assert_eq!(Icon::ALL.len(), 13);
         for icon in Icon::ALL {
             let svg = text(icon);
             assert!(!svg.is_empty(), "{icon:?}: not UTF-8 or empty");
@@ -157,9 +155,9 @@ mod tests {
     #[test]
     fn each_icon_has_its_own_path_and_its_own_file() {
         let paths: BTreeSet<&str> = Icon::ALL.iter().map(|i| i.path()).collect();
-        assert_eq!(paths.len(), 14, "no path twice");
+        assert_eq!(paths.len(), 13, "no path twice");
         let sources: BTreeSet<&[u8]> = Icon::ALL.iter().map(|i| i.svg()).collect();
-        assert_eq!(sources.len(), 14, "no two icons draw the same");
+        assert_eq!(sources.len(), 13, "no two icons draw the same");
         for icon in Icon::ALL {
             assert!(icon.path().starts_with("icons/"), "{icon:?}");
             assert!(icon.path().ends_with(".svg"), "{icon:?}");
@@ -198,14 +196,14 @@ mod tests {
             }
         }
         let listed = |dir: &str| Assets.list(dir).map(|l| l.len()).unwrap_or(usize::MAX);
-        assert_eq!(listed("icons"), 14);
-        assert_eq!(listed("icons/"), 14);
-        assert_eq!(listed(""), 14);
-        assert_eq!(listed("icons/c"), 3, "chevron-down, chevron-right, close");
+        assert_eq!(listed("icons"), 13);
+        assert_eq!(listed("icons/"), 13);
+        assert_eq!(listed(""), 13);
+        assert_eq!(listed("icons/c"), 2, "chevron-down, close");
         assert_eq!(listed("fonts"), 0);
     }
 
-    /// The folder holds the fourteen files the enum names and nothing else: a file nobody draws
+    /// The folder holds the thirteen files the enum names and nothing else: a file nobody draws
     /// would ship (or be forgotten) without a test noticing.
     #[test]
     fn the_icons_folder_holds_exactly_the_files_of_the_set() {
@@ -249,6 +247,33 @@ mod tests {
             assert!(
                 inked * 100 <= total * 40,
                 "{icon:?} is a block: {inked} of {total}"
+            );
+        }
+    }
+
+    /// P6 review L8: no icon ships that nothing draws (`ChevronRight` did: 420 bytes of SVG and a
+    /// variant for nothing). Every icon of the set is named in the production half of a view that
+    /// draws one. `Stop` is drawn by the toolbar's reload slot once the engine has a `tab.stop`
+    /// (`toolbar.rs` names it now: there is no button for it yet), so it is the one allowed to be
+    /// unreachable at run time, not unnamed.
+    #[test]
+    fn every_icon_of_the_set_is_drawn_by_a_view() {
+        let views = [
+            ("field.rs", include_str!("field.rs")),
+            ("foot.rs", include_str!("foot.rs")),
+            ("pages/newtab.rs", include_str!("pages/newtab.rs")),
+            ("sidebar.rs", include_str!("sidebar.rs")),
+            ("tab_row.rs", include_str!("tab_row.rs")),
+            ("toolbar.rs", include_str!("toolbar.rs")),
+        ];
+        for icon in Icon::ALL {
+            let name = format!("Icon::{icon:?}");
+            let drawn = views.iter().any(|(_, source)| {
+                source[..source.find("#[cfg(test)]").unwrap_or(source.len())].contains(&name)
+            });
+            assert!(
+                drawn,
+                "`{name}` is drawn by no view: remove it and its file"
             );
         }
     }

@@ -6,7 +6,8 @@
 //!   the first nine (the keys `app.rs` binds while the `spaces` flag is on); a click enters it;
 //! - a rule, then the actions for the space the menu is about (the current one from the chevron,
 //!   the dot's own from a right click): **New Space…** (not at the 32-space limit: a line says so
-//!   instead), **Rename “X”…**, **Icon…**, **Colour…** (the Colour card: eight swatches), **Move Left**
+//!   instead), a status line (**Signed in** or **Signed out**: whether the space shares the profile's
+//!   cookies, which decides what Delete erases), **Rename “X”…**, **Icon…**, **Colour…** (the Colour card: eight swatches), **Move Left**
 //!   and **Move Right** where there is room, **Delete “X”…** (never on the first space);
 //! - a rule, a **Profile** line, then the profiles with a check on the current one (only with two or
 //!   more), **New Profile…** (not at the 16-profile limit: a line says so instead), **Rename
@@ -24,7 +25,10 @@ use emblem_domain::BrowserState;
 use emblem_primitives::SpaceId;
 
 use crate::ui::popover::{Lead, Row};
-use crate::ui::space_forms::{Action, Card, SPACE_CAP, at_profile_cap, at_space_cap, profile_menu};
+use crate::ui::space_forms::{
+    Action, Card, SIGNED_IN, SIGNED_OUT, SPACE_CAP, at_profile_cap, at_space_cap, profile_menu,
+    profiles_full_line,
+};
 
 /// The hint of the space at `index` of the list: the key that enters it, for the first nine.
 fn key_hint(index: usize) -> Option<String> {
@@ -64,6 +68,16 @@ pub fn rows(state: &BrowserState, about: SpaceId) -> Vec<Row<Action>> {
     }
     if let (Some(at), Some(this)) = (state.spaces.index_of(about), state.spaces.get(about)) {
         let last = state.spaces.list().len().saturating_sub(1);
+        // P5's status line, back (P6 review M1): whether this space shares the profile's sign-ins
+        // decides what Delete erases and nothing else on screen says it. The words are P5's.
+        rows.push(
+            Row::status(if this.shares_sign_ins {
+                SIGNED_IN
+            } else {
+                SIGNED_OUT
+            })
+            .pinned(),
+        );
         rows.push(
             Row::item(
                 format!("Rename \u{201c}{}\u{201d}\u{2026}", this.name),
@@ -141,11 +155,6 @@ pub fn rows(state: &BrowserState, about: SpaceId) -> Vec<Row<Action>> {
     rows
 }
 
-/// The line that stands where "New Profile…" would be at the limit.
-fn profiles_full_line() -> String {
-    format!("You have {} profiles.", crate::ui::space_forms::PROFILE_CAP)
-}
-
 /// The profile menu the new-tab page's chip opens: the profiles with a check on the current one,
 /// then New Profile…, Rename Profile… and Delete Profile… (`space_forms::profile_menu`, whose
 /// actions are pinned under a long list).
@@ -218,6 +227,7 @@ mod tests {
                 "Space 3",
                 "-",
                 "New Space\u{2026}",
+                "Signed in",
                 "Rename \u{201c}Space 2\u{201d}\u{2026}",
                 "Icon\u{2026}",
                 "Colour\u{2026}",
@@ -315,6 +325,43 @@ mod tests {
         // A space that is gone falls back to the current one.
         let gone = super::rows(&st, sid(99));
         assert!(labels(&gone).contains(&"Rename \u{201c}Personal\u{201d}\u{2026}".to_owned()));
+    }
+
+    /// P6 review M1: the menu says whether the space it is about shares the profile's sign-ins (P5's
+    /// status line, its exact words): it decides what Delete erases and nothing else in the sidebar
+    /// shows it. It is about the right-clicked space, not the current one.
+    #[test]
+    fn the_menu_says_whether_its_space_is_signed_in_or_signed_out() {
+        use crate::ui::space_forms::{SIGNED_IN, SIGNED_OUT};
+        assert_eq!((SIGNED_IN, SIGNED_OUT), ("Signed in", "Signed out"));
+        let mut st = state(3, 1, &[]);
+        let mut list = st.spaces.list().to_vec();
+        list[2].shares_sign_ins = false; // Space 3 has its own cookies
+        st.spaces = Spaces::from_parts(list, sid(1));
+        let status = |about: u64| -> Vec<String> {
+            rows(&st, sid(about))
+                .iter()
+                .filter(|r| {
+                    r.kind == RowKind::Status && (r.label == SIGNED_IN || r.label == SIGNED_OUT)
+                })
+                .map(|r| r.label.clone())
+                .collect()
+        };
+        // Exactly one line, about the space the menu is about (the current space is Personal).
+        assert_eq!(status(1), [SIGNED_IN]);
+        assert_eq!(status(2), [SIGNED_IN]);
+        assert_eq!(status(3), [SIGNED_OUT]);
+        // It is a pinned status line that cannot be chosen, above that space's own actions.
+        let rows = rows(&st, sid(3));
+        let at = rows.iter().position(|r| r.label == SIGNED_OUT).unwrap();
+        assert!(rows[at].pinned && !rows[at].selectable());
+        let rename = rows
+            .iter()
+            .position(|r| r.label.starts_with("Rename \u{201c}"))
+            .unwrap();
+        assert!(at < rename, "the line leads the space's own actions");
+        // A space that is gone falls back to the current one's line.
+        assert_eq!(status(99), [SIGNED_IN]);
     }
 
     /// The first space has no Move Left and cannot be deleted; the last has no Move Right; one
@@ -487,6 +534,49 @@ mod tests {
             rows[1].action,
             Some(Action::SwitchProfile(ProfileId::parse("p2").unwrap()))
         );
+    }
+
+    /// P6 review L4: the chip's profile menu says why "New Profile…" is not there at 16 profiles, with
+    /// the same dim line as the chevron's menu (one sentence, one place), and offers it at 15.
+    #[test]
+    fn the_chips_profile_menu_says_why_new_profile_is_missing_at_the_cap() {
+        let profiles: Vec<(String, String)> = (1..=16)
+            .map(|n| {
+                (
+                    if n == 1 {
+                        "personal".to_owned()
+                    } else {
+                        format!("p{n}")
+                    },
+                    format!("Profile {n}"),
+                )
+            })
+            .collect();
+        let pairs: Vec<(&str, &str)> = profiles
+            .iter()
+            .map(|(a, b)| (a.as_str(), b.as_str()))
+            .collect();
+        let full = profile_rows(&state(1, 1, &pairs));
+        let l = labels(&full);
+        assert!(!l.contains(&"New Profile\u{2026}".to_owned()), "{l:?}");
+        let line = full
+            .iter()
+            .find(|r| r.label == "You have 16 profiles.")
+            .expect("the chip's menu says why");
+        assert_eq!(line.kind, RowKind::Status);
+        assert!(!line.selectable() && line.pinned);
+        // The chevron's menu has the very same line.
+        let chevron = rows(&state(1, 1, &pairs), sid(1));
+        assert!(
+            chevron
+                .iter()
+                .any(|r| r.label == line.label && r.kind == line.kind)
+        );
+        // One short of the cap: the entry, no line.
+        let room = profile_rows(&state(1, 1, &pairs[..15]));
+        let l = labels(&room);
+        assert!(l.contains(&"New Profile\u{2026}".to_owned()));
+        assert!(!l.contains(&"You have 16 profiles.".to_owned()));
     }
 
     /// Every command a row runs is registered on the window's surface and its params pass the

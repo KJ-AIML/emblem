@@ -6,7 +6,7 @@
 //!
 //! - **The downloads button** (`Icon::Download`) runs what the Show Downloads menu item runs:
 //!   `page.open {"page":"downloads"}`.
-//! - **The dots**: one per space, 6 pt, the current one 8 pt and bright, the others dim, 8 pt apart.
+//! - **The dots**: one per space, all 6 pt and 12 pt apart, the current one bright, the others dim.
 //!   A click enters the space (`space.enter`); a right click opens the space menu about that space
 //!   (`space_menu`). More dots than fit (at most 9, fewer in a narrow sidebar): the first and the
 //!   last stay, the window of dots around the current space shows, and a "…" stands for each gap
@@ -83,11 +83,11 @@ const PAD_BOTTOM: f32 = 8.;
 /// The bar's height: the button and its padding. Fixed, so the list above it (`flex_1`) takes what
 /// is left and `sidebar::split` and the list's height maths hold.
 pub const FOOT_H: f32 = BTN + PAD_TOP + PAD_BOTTOM;
-/// A dot's diameter, the current one's, and the distance between two dots' centres, in points (P6
-/// tuning: the reference's dots are small, 5 points and 7 for the current one, 12 apart; they were
-/// 6 and 8 at 14). The pitch is the same at every pair, the current dot's neighbours included.
-pub const DOT: f32 = 5.;
-pub const DOT_CURRENT: f32 = 7.;
+/// A dot's diameter and the distance between two dots' centres, in points. Measured on the
+/// reference's pixels, all its dots are the same size (about 5.8 pt) and the current one differs
+/// only in brightness (P6 tuning ruling): every dot is 6 pt, the current one is the bright one. The
+/// pitch is the same at every pair, the current dot's neighbours included.
+pub const DOT: f32 = 6.;
 pub const DOT_PITCH: f32 = 12.;
 /// The most dots the row ever shows, whatever the width and the number of spaces.
 pub const MAX_DOTS: usize = 9;
@@ -154,12 +154,12 @@ fn dots_width_of(n: usize) -> f32 {
     f(n) * DOT_PITCH
 }
 
-/// One space as the bar shows it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One space as the bar shows it: which, and whether it is the current one. Two small numbers and
+/// no text (`Copy`): the bar draws a dot for each and never its name or icon (P6 review L3: both
+/// were cloned for every space, about eleven times a frame, and read by nothing).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FootSpace {
     pub id: SpaceId,
-    pub icon: String,
-    pub name: String,
     pub current: bool,
 }
 
@@ -197,8 +197,14 @@ impl FootModel {
         }
     }
 
+    /// Is there a bar for this state: the tabs are on the left. `entity` asks this and nothing else
+    /// (it does not build the model to read one field).
+    pub fn is_visible(state: &BrowserState) -> bool {
+        state.settings.tabs_position == TabsPosition::Left
+    }
+
     pub fn of(state: &BrowserState) -> FootModel {
-        if state.settings.tabs_position != TabsPosition::Left {
+        if !FootModel::is_visible(state) {
             return FootModel::hidden();
         }
         let spaces_on = state.settings.flags.spaces;
@@ -213,8 +219,6 @@ impl FootModel {
                     .iter()
                     .map(|s| FootSpace {
                         id: s.id,
-                        icon: s.icon.clone(),
-                        name: s.name.clone(),
                         current: s.id == current,
                     })
                     .collect()
@@ -330,35 +334,73 @@ pub enum ChipRoute {
     /// off there are no profiles to show.
     Nothing,
     /// The notice that says where the profiles are: no sidebar is drawn to show the menu.
-    Notice,
+    Notice(ChipNeeds),
     /// The menu opens at the chip.
     Open,
 }
 
-/// What a press on the chip does: `just_closed` is the press that closed the chip's menu a moment
-/// ago (the same press lands on the chip), `sidebar_drawn` whether this window draws a sidebar (the
-/// menu is drawn by the bar in it).
-pub fn chip_route(spaces_on: bool, sidebar_drawn: bool, just_closed: bool) -> ChipRoute {
-    if just_closed || !spaces_on {
-        ChipRoute::Nothing
-    } else if !sidebar_drawn {
-        ChipRoute::Notice
-    } else {
-        ChipRoute::Open
+/// Why no sidebar is drawn for the chip's menu, and so what the notice says (P6 review L5: each is
+/// the true thing for its case, as `window::CardNeeds` is for the menu items' cards).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChipNeeds {
+    /// The person folded it away: ⌘S brings it back.
+    Folded,
+    /// The window is too narrow for it: ⌘S does nothing there, the window has to grow.
+    Squeezed,
+}
+
+impl ChipNeeds {
+    /// What the notice says.
+    pub const fn text(self) -> &'static str {
+        match self {
+            ChipNeeds::Folded => CHIP_NEEDS_SIDEBAR,
+            ChipNeeds::Squeezed => CHIP_NEEDS_WIDER,
+        }
     }
 }
 
-/// The strengths of the ink the dots are drawn in: the others' (dim: the reference's are about a
-/// quarter, measured from its pixels; a little more here, as they are small) and the one under the
-/// pointer. The current space's is the ink itself.
-pub const DOT_DIM: f32 = 0.3;
+/// What a press on the chip does: `just_closed` is the press that closed the chip's menu a moment
+/// ago (the same press lands on the chip), `sidebar_drawn` whether this window draws a sidebar (the
+/// menu is drawn by the bar in it), `folded` whether the person folded it away (else a sidebar that
+/// is not drawn was squeezed out by a narrow window).
+pub fn chip_route(
+    spaces_on: bool,
+    sidebar_drawn: bool,
+    folded: bool,
+    just_closed: bool,
+) -> ChipRoute {
+    if just_closed || !spaces_on {
+        ChipRoute::Nothing
+    } else if sidebar_drawn {
+        ChipRoute::Open
+    } else if folded {
+        ChipRoute::Notice(ChipNeeds::Folded)
+    } else {
+        ChipRoute::Notice(ChipNeeds::Squeezed)
+    }
+}
+
+/// The strengths of the ink the dots are drawn in: the others' (dim) and the one under the pointer.
+/// The current space's is the ink itself. A dot is the only per-space control left on screen, so the
+/// dim ones are held to the 3:1 of a non-text control (WCAG 1.4.11) on every accent's sidebar in both
+/// appearances (P6 review L1; the reference's are dimmer, about a quarter): 42 % of the light ink on
+/// a dark sidebar, 52 % of the dark ink on a light one (`the_dim_dots_are_at_least_3_to_1...`).
 pub const DOT_HOVER: f32 = 0.75;
+
+/// How much of the ink a dim dot is, in the dark or the light appearance.
+pub const fn dot_dim(dark: bool) -> f32 {
+    if dark { 0.42 } else { 0.52 }
+}
 
 /// The colours of the dots: the current space's (bright), the others' (dim) and the one under the
 /// pointer. Ink at three strengths, so they follow the sidebar's tint like the pills do.
 pub fn dot_colours(theme: Theme) -> (Hsla, Hsla, Hsla) {
     let ink = Hsla::from(theme.ink);
-    (ink, ink.opacity(DOT_DIM), ink.opacity(DOT_HOVER))
+    (
+        ink,
+        ink.opacity(dot_dim(theme.dark)),
+        ink.opacity(DOT_HOVER),
+    )
 }
 
 // ---- the keyboard hand-off: a pure machine ---------------------------------------------------------
@@ -541,7 +583,7 @@ pub fn entity(
     width: f32,
     panel: bool,
 ) -> Option<Entity<Foot>> {
-    if !FootModel::of(browser.read(cx).state()).visible {
+    if !FootModel::is_visible(browser.read(cx).state()) {
         return None;
     }
     let browser = browser.clone();
@@ -802,8 +844,13 @@ impl Foot {
         self._card = None;
         self.about = None;
         self.menu_scroll = ScrollHandle::new();
-        self.pop.open_menu(x, rows);
         self.anchor = Some((anchor, x));
+        // The menu opens scrolled to its checked row (the current space), which with 32 spaces may be
+        // far down the list (P6 review L2). The offset is set directly: asking GPUI to scroll to an
+        // item is spent on the frame the area first appears, when it has no size yet.
+        let offset = popover::opening_offset(&rows, self.menu_max_h(window));
+        self.menu_scroll.set_offset(point(px(0.), px(-offset)));
+        self.pop.open_menu(x, rows);
         self.take_keyboard(window, cx);
         cx.notify();
     }
@@ -858,12 +905,15 @@ impl Foot {
     /// where the profiles are. Pressing the chip again while its menu is open only closes it.
     fn open_chip_menu(&mut self, at: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Foot>) {
         let just_closed = matches!(self.closed_by_press, Some(Anchor::Chip(_)));
-        let spaces_on = self.browser.read(cx).state().settings.flags.spaces;
-        match chip_route(spaces_on, self.width > 0., just_closed) {
+        let (spaces_on, folded) = {
+            let state = self.browser.read(cx).state();
+            (state.settings.flags.spaces, state.sidebar_folded)
+        };
+        match chip_route(spaces_on, self.width > 0., folded, just_closed) {
             ChipRoute::Nothing => {}
-            ChipRoute::Notice => {
+            ChipRoute::Notice(needs) => {
                 with_browser(&self.browser, cx, |b, cx| {
-                    b.show_notice(notice::Notice::info(CHIP_NEEDS_SIDEBAR), cx);
+                    b.show_notice(notice::Notice::info(needs.text()), cx);
                 });
             }
             ChipRoute::Open => {
@@ -1082,6 +1132,7 @@ impl Foot {
         &self,
         at: usize,
         slot: Slot,
+        spaces: &[FootSpace],
         x: f32,
         theme: Theme,
         cx: &mut Context<Foot>,
@@ -1099,14 +1150,13 @@ impl Foot {
             .h(px(BTN));
         match slot {
             Slot::Dot { index, current } => {
-                let size = if current { DOT_CURRENT } else { DOT };
                 let dot = div()
-                    .size(px(size))
+                    .size(px(DOT))
                     .rounded_full()
                     .bg(if current { bright } else { dim })
                     .when(!current, |d| d.group_hover(group, move |s| s.bg(hover)));
                 let cell = cell.child(dot);
-                match self.model_space_id(index, cx) {
+                match spaces.get(index).map(|s| s.id) {
                     Some(id) => cell
                         .on_mouse_down(
                             MouseButton::Left,
@@ -1151,11 +1201,6 @@ impl Foot {
                 )
                 .into_any_element(),
         }
-    }
-
-    /// The id of the space at `index` of the model's list.
-    fn model_space_id(&self, index: usize, cx: &App) -> Option<SpaceId> {
-        self.model(cx).spaces.get(index).map(|s| s.id)
     }
 
     /// The popover over the row, when one is open.
@@ -1254,8 +1299,11 @@ impl Foot {
 /// The gap between the chip and the menu under it, in points.
 const CHIP_GAP: f32 = 4.;
 
-/// What the notice says when the chip is pressed and no sidebar is drawn to show its menu.
+/// What the notice says when the chip is pressed and the sidebar is folded away (⌘S shows it), and
+/// when the window is too narrow for it (⌘S does nothing: the window has to grow).
 pub const CHIP_NEEDS_SIDEBAR: &str = "Show the sidebar (\u{2318}S) to switch profiles.";
+pub const CHIP_NEEDS_WIDER: &str =
+    "The window is too narrow for the sidebar. Make it wider to switch profiles.";
 
 /// Is a window of the app the key one? The window being updated counts through its own state
 /// (`Window::is_window_active`); this asks the others (the update of a window that is being
@@ -1296,7 +1344,7 @@ impl Render for Foot {
             .enumerate()
             .map(|(i, slot)| {
                 let x = slot_center_x(width, &layout.dots, i);
-                self.dot_cell(i, *slot, x, theme, cx)
+                self.dot_cell(i, *slot, &model.spaces, x, theme, cx)
             })
             .collect();
         let chevron = layout.chevron.then(|| {
@@ -1502,25 +1550,63 @@ mod tests {
     }
 
     #[test]
-    fn the_current_space_is_marked_and_names_and_icons_are_as_given() {
+    fn the_current_space_is_marked_and_ids_are_as_given() {
         let st = state(3, 2, &[]);
         let model = FootModel::of(&st);
         let marked: Vec<bool> = model.spaces.iter().map(|s| s.current).collect();
         assert_eq!(marked, [false, true, false]);
-        let names: Vec<&str> = model.spaces.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, ["Personal", "Space 2", "Space 3"]);
-        assert_eq!(model.spaces[2].icon, "💼");
-        assert_eq!(model.spaces[1].id, SpaceId::from_raw(2));
+        let ids: Vec<SpaceId> = model.spaces.iter().map(|s| s.id).collect();
+        assert_eq!(ids, [1, 2, 3].map(SpaceId::from_raw));
+    }
+
+    /// P6 review L3: the model holds no text and nothing is built twice. A space is two small numbers
+    /// (`Copy`: re-adding a name or an icon, which nothing reads, stops this compiling), the bar's
+    /// element builder takes the model the frame built once instead of building one per dot, and
+    /// `entity` asks the tabs' position instead of building a model to read its `visible`.
+    #[test]
+    fn the_bar_builds_its_model_once_and_the_model_holds_no_text() {
+        const fn is_copy<T: Copy>() {}
+        const { is_copy::<FootSpace>() };
+        let source = include_str!("foot.rs");
+        let production = &source[..source.find("#[cfg(test)]").unwrap()];
+        assert!(
+            !production.contains("fn model_space_id"),
+            "one model per dot"
+        );
+        assert_eq!(
+            production.matches("FootModel::of(").count(),
+            1,
+            "only `model()` builds one: not `entity`, not `dot_cell`"
+        );
+        let entity = squashed(
+            "pub fn entity(",
+            "/// The bar as the element `Parts` carries",
+        );
+        assert!(!entity.contains("FootModel::of("), "{entity}");
+        assert!(entity.contains("FootModel::is_visible("), "{entity}");
+        let cell = squashed("    fn dot_cell(", "    /// The popover over the row");
+        assert!(!cell.contains("self.model("), "{cell}");
+        assert!(!cell.contains("FootModel::of("), "{cell}");
+        // The frame builds it once, and hands the dots its spaces.
+        let render = squashed(
+            "impl Render for Foot",
+            "/// The size of the downloads and chevron icons",
+        );
+        assert_eq!(render.matches("self.model(cx)").count(), 1, "{render}");
+        assert!(
+            render.contains("self.dot_cell(i,*slot,&model.spaces,x,theme,cx)"),
+            "{render}"
+        );
     }
 
     // ---- the dots: sizes, room, windows ---------------------------------------------------------
 
-    /// A dot is 5 points, the current one 7, and their centres are 12 apart whichever is current (P6
-    /// tuning: they were 6 and 8 at 14); a slot is one pitch wide (its click target); the bar is 36
-    /// points high (the sidebar's seam, `sidebar::bottom`).
+    /// A dot is 6 points whichever is current (it is only brighter), and their centres are 12 apart; a
+    /// slot is one pitch wide (its click target); the bar is 36 points high (the sidebar's seam,
+    /// `sidebar::bottom`). P6 tuning ruling: the reference's five dots are all about 5.8 pt.
     #[test]
-    fn a_dot_is_5_points_the_current_one_7_and_their_centres_are_12_apart() {
-        assert_eq!((DOT, DOT_CURRENT, DOT_PITCH, BTN), (5., 7., 12., 26.));
+    fn a_dot_is_6_points_the_current_one_is_only_brighter_and_their_centres_are_12_apart() {
+        assert_eq!((DOT, DOT_PITCH, BTN), (6., 12., 26.));
         let other = Slot::Dot {
             index: 0,
             current: false,
@@ -1536,8 +1622,13 @@ mod tests {
         assert_eq!(dots_width(&[other, other]), 24.);
         assert_eq!(dots_width(&[other, current, other]), 3. * DOT_PITCH);
         assert_eq!(dots_width(&[]), 0.);
-        // The dots fit their slots, and the current one is the bigger.
-        const { assert!(DOT < DOT_CURRENT && DOT_CURRENT < DOT_PITCH) };
+        // The dot fits its slot.
+        const { assert!(DOT < DOT_PITCH) };
+        // The view draws every dot at that one size: there is no second size for the current one.
+        let cell = squashed("    fn dot_cell(", "    /// The popover over the row");
+        assert!(cell.contains(".size(px(DOT))"), "{cell}");
+        assert!(!cell.contains("DOT_CURRENT"), "{cell}");
+        assert!(!cell.contains("ifcurrent{DOT"), "{cell}");
         // The centres: a pitch apart, in a row of five whichever is current.
         for at in 0..5 {
             let slots: Vec<Slot> = (0..5)
@@ -1556,10 +1647,10 @@ mod tests {
     }
 
     /// The room: between the two buttons, a margin each side. 8 slots fit the narrowest sidebar
-    /// (180), and 9 (the most) from 184 up, so the default (208) and every width above it hold the
+    /// (180), and 9 (the most) from 184 up, so the default (200) and every width above it hold the
     /// most.
     #[test]
-    fn the_dots_width_maths_at_180_208_and_420() {
+    fn the_dots_width_maths_at_180_the_default_and_420() {
         assert_eq!(SIDEBAR_MIN, 180.);
         assert_eq!(dot_capacity(SIDEBAR_MIN), 8);
         assert_eq!(dot_capacity(183.), 8);
@@ -1586,10 +1677,10 @@ mod tests {
         }
     }
 
-    /// One, nine and thirty-two spaces at 180, 208 and 420 points, the current one in the middle of
+    /// One, nine and thirty-two spaces at 180, 200 (the default) and 420 points, the current one in the middle of
     /// the list (and at both ends for 32): what shows, exactly.
     #[test]
-    fn one_nine_and_thirty_two_spaces_at_180_208_and_420() {
+    fn one_nine_and_thirty_two_spaces_at_180_200_and_420() {
         let dot = |index: usize, current: bool| Slot::Dot { index, current };
         for width in [SIDEBAR_MIN, SIDEBAR_W, SIDEBAR_MAX] {
             // One space: its dot, bright.
@@ -1597,7 +1688,7 @@ mod tests {
             assert_eq!(one.dots, [dot(0, true)], "{width}");
             assert!(one.downloads && one.chevron);
         }
-        // Nine spaces: every dot at 208 and 420; at 180 eight slots hold them: the window around the
+        // Nine spaces: every dot at 200 and 420; at 180 eight slots hold them: the window around the
         // current space (the fifth) takes the first space and the five after it, and the
         // last one stays behind a "…".
         let nine = FootModel::of(&state(9, 5, &[]));
@@ -1618,7 +1709,7 @@ mod tests {
                 dot(8, false)
             ]
         );
-        // Thirty-two: nine slots at 208 and 420, eight at 180.
+        // Thirty-two: nine slots at 200 and 420, eight at 180.
         let at = |current: u64, width: f32| FootModel::of(&state(32, current, &[])).layout(width);
         assert_eq!(
             at(16, SIDEBAR_W).dots,
@@ -1805,10 +1896,41 @@ mod tests {
                 bright.a > hover.a && hover.a > dim.a && dim.a > 0.,
                 "dark {dark}"
             );
-            // The dim dot is a quarter to a third of the ink (the reference's is 24 %), so the
-            // current one is clearly the one.
-            assert!((0.2..=0.35).contains(&dim.a), "dark {dark}: {}", dim.a);
-            assert_eq!((dim.a, hover.a), (DOT_DIM, DOT_HOVER));
+            assert_eq!((dim.a, hover.a), (dot_dim(dark), DOT_HOVER));
+            // Dim, yet at most 60 % of the ink: the current one is still plainly the one.
+            assert!(dim.a <= 0.6, "dark {dark}: {}", dim.a);
+        }
+        assert!(
+            dot_dim(false) > dot_dim(true),
+            "a light sidebar needs more ink"
+        );
+    }
+
+    /// P6 review L1: a dim dot is the only per-space control left on screen, so it is at least 3:1
+    /// against the sidebar it lies on (WCAG 1.4.11): over both stops of all eight accents in both
+    /// appearances (it was 2.4:1 light, and under 3:1 dark since the tuning dimmed it to 30 %). The
+    /// hovered dot and the current one are clearer still, in that order.
+    #[test]
+    fn the_dim_dots_are_at_least_3_to_1_on_every_accents_sidebar() {
+        use crate::ui::theme::{
+            frame_colours,
+            measure::{contrast, over},
+        };
+        for dark in [false, true] {
+            let (bright, dim, hover) = dot_colours(Theme::new(dark));
+            for accent in 0..=7 {
+                let frame = frame_colours(accent, dark);
+                for ground in [frame.sidebar_top, frame.sidebar_bottom] {
+                    let on = |dot: Hsla| contrast(over(dot, ground), ground);
+                    assert!(
+                        on(dim) >= 3.,
+                        "accent {accent}, dark {dark}: a dim dot is {:.2}:1",
+                        on(dim)
+                    );
+                    assert!(on(hover) > on(dim), "accent {accent}, dark {dark}");
+                    assert!(on(bright) > on(hover), "accent {accent}, dark {dark}");
+                }
+            }
         }
     }
 
@@ -1828,16 +1950,56 @@ mod tests {
     }
 
     /// The chip's press: nothing right after the press that closed its menu (a second press only
-    /// closes), nothing with the flag off, a notice with no sidebar drawn, else the menu.
+    /// closes), nothing with the flag off, a notice with no sidebar drawn (which one depends on why:
+    /// P6 review L5), else the menu.
     #[test]
     fn the_chip_opens_its_menu_only_where_there_is_a_sidebar_to_draw_it() {
-        assert_eq!(chip_route(true, true, false), ChipRoute::Open);
-        assert_eq!(chip_route(true, false, false), ChipRoute::Notice);
-        assert_eq!(chip_route(false, true, false), ChipRoute::Nothing);
-        assert_eq!(chip_route(false, false, false), ChipRoute::Nothing);
-        assert_eq!(chip_route(true, true, true), ChipRoute::Nothing);
-        assert_eq!(chip_route(true, false, true), ChipRoute::Nothing);
-        assert!(CHIP_NEEDS_SIDEBAR.contains("\u{2318}S"));
+        use ChipNeeds::{Folded, Squeezed};
+        // (spaces on, sidebar drawn, folded by the person, the press that just closed it)
+        assert_eq!(chip_route(true, true, false, false), ChipRoute::Open);
+        assert_eq!(chip_route(true, true, true, false), ChipRoute::Open);
+        assert_eq!(
+            chip_route(true, false, true, false),
+            ChipRoute::Notice(Folded)
+        );
+        assert_eq!(
+            chip_route(true, false, false, false),
+            ChipRoute::Notice(Squeezed)
+        );
+        for folded in [false, true] {
+            assert_eq!(chip_route(false, true, folded, false), ChipRoute::Nothing);
+            assert_eq!(chip_route(false, false, folded, false), ChipRoute::Nothing);
+            assert_eq!(chip_route(true, true, folded, true), ChipRoute::Nothing);
+            assert_eq!(chip_route(true, false, folded, true), ChipRoute::Nothing);
+        }
+    }
+
+    /// P6 review L5: the notice says the true thing for its case. A folded sidebar comes back with
+    /// ⌘S; a window too narrow for it does not (⌘S does nothing there), so that notice says to make
+    /// the window wider and never names the key. The chip reads the person's fold from the state.
+    #[test]
+    fn the_chips_notice_is_per_case_and_never_offers_a_key_that_does_nothing() {
+        let folded = ChipNeeds::Folded.text();
+        assert!(
+            folded.contains('\u{2318}') && folded.contains("sidebar"),
+            "{folded}"
+        );
+        assert_eq!(folded, CHIP_NEEDS_SIDEBAR);
+        let squeezed = ChipNeeds::Squeezed.text();
+        assert!(
+            squeezed.contains("narrow") && squeezed.contains("wider"),
+            "{squeezed}"
+        );
+        assert!(!squeezed.contains('\u{2318}'), "{squeezed}");
+        assert_ne!(folded, squeezed);
+        // The decision reads the person's fold, and the notice shown is the route's own.
+        let source = include_str!("foot.rs");
+        let production = &source[..source.find("#[cfg(test)]").unwrap()];
+        let open = &production[production.find("    fn open_chip_menu(").unwrap()..];
+        let open = &open[..open.find("    /// Opens `card` where the popover").unwrap()];
+        assert!(open.contains("sidebar_folded"), "{open}");
+        assert!(open.contains("ChipRoute::Notice(needs)"), "{open}");
+        assert!(open.contains("needs.text()"), "{open}");
     }
 
     /// Source: what the brief removed is gone (the profile badge, the emoji buttons, the `+`), and
@@ -2090,5 +2252,223 @@ mod tests {
         let act = &production[production.find("    fn act(&mut self").unwrap()..];
         let act = &act[..act.find("    // ---- presses").unwrap()];
         assert!(act.contains("self.finish(cx);"), "{act}");
+    }
+
+    /// The text of a function of `Foot` (from its `fn` line to the next item), with its whitespace
+    /// gone, so that `cargo fmt` cannot make an assertion fail: the source of the production half only.
+    fn squashed(name: &str, next: &str) -> String {
+        let source = include_str!("foot.rs");
+        let production = &source[..source.find("#[cfg(test)]").unwrap()];
+        let from = production
+            .find(name)
+            .unwrap_or_else(|| panic!("`{name}` is not in foot.rs"));
+        let rest = &production[from..];
+        let body = &rest[..rest.find(next).unwrap_or(rest.len())];
+        body.split_whitespace().collect()
+    }
+
+    /// P6 review M2, rule 1 (P5: "the subject is re-checked by id AND name"): `space_forms::card_is_current`
+    /// and `action_is_current` are tested as pure functions, but only the calls make them count. A card's
+    /// answer for a space that has gone, or whose id another space has taken, closes the card and runs
+    /// NOTHING (`on_card`: the check comes before `run`), a menu row for what has gone runs nothing
+    /// (`act`: before the match), and the check is about what the card was opened about (`self.about`)
+    /// and the state as it is now. Source-level: GPUI has no window in a unit test.
+    #[test]
+    fn a_card_and_a_row_are_checked_against_the_state_before_anything_runs() {
+        let on_card = squashed("    fn on_card(", "    /// Is the open card still about");
+        let check = on_card
+            .find("if!self.card_is_current(cx){self.finish(cx);return;}")
+            .expect("on_card must refuse a stale card and close it");
+        let run = on_card.find("self.run(command,window,cx)").unwrap();
+        assert!(
+            check < run,
+            "the check comes before the command runs: {on_card}"
+        );
+        // The check is the pure one, given what the card was opened about and the state now.
+        let is_current = squashed(
+            "    fn card_is_current(",
+            "    /// Runs `command` as a press",
+        );
+        assert!(
+            is_current.contains(
+                "space_forms::card_is_current(card,&self.about,self.browser.read(cx).state())"
+            ),
+            "{is_current}"
+        );
+        assert!(
+            is_current.contains("_=>false"),
+            "a menu is not a card: {is_current}"
+        );
+        // The menu's rows: the same, before the row's card opens or its command runs.
+        let act = squashed("    fn act(&mut self", "    // ---- presses");
+        let check = act
+            .find("if!action_is_current(&action,self.browser.read(cx).state()){self.finish(cx);return;}")
+            .expect("act must refuse a row for what has gone and close the menu");
+        let go = act
+            .find("matchaction")
+            .or_else(|| act.find("match&action"))
+            .unwrap();
+        assert!(check < go, "{act}");
+        assert!(act.contains("self.run(&command,window,cx)"), "{act}");
+    }
+
+    /// P6 review M2, rule 2 (P5: "ONE `Foot::end` on every path"): Esc on a menu is `Outcome::Closed`, and
+    /// only the arm that calls `finish` tells the window (`FootClosed`: the peek stays held out
+    /// otherwise) and hands the page the keyboard back (`FocusPage`); a picked row goes to `act`.
+    #[test]
+    fn escape_on_a_menu_ends_it_through_foot_end() {
+        let key_down = squashed(
+            "    fn key_down(",
+            "    /// The tallest the open popover may be",
+        );
+        let closed = key_down
+            .find("Outcome::Closed=>")
+            .expect("key_down must handle Outcome::Closed");
+        let after = &key_down[closed + "Outcome::Closed=>".len()..];
+        let arm = &after[..after.find("Outcome::Picked").unwrap()];
+        assert_eq!(
+            arm, "self.finish(cx),",
+            "Esc must end the popover: {key_down}"
+        );
+        assert!(key_down.contains("Outcome::Picked(action)=>self.act(action,window,cx)"));
+        // `finish` is `end(Ended::Answered)`: the window hears Closed and the page FocusPage.
+        let finish = squashed(
+            "    fn finish(",
+            "    /// The popover ended by a press outside",
+        );
+        assert!(finish.contains("self.end(Ended::Answered,cx)"), "{finish}");
+    }
+
+    /// P6 review M2, rule 3 (P5: an outside press closes the popover, hands the keyboard back at the end
+    /// of the turn, and does not reopen on the button it lands on): `pressed_outside` remembers what it
+    /// hung from and ends LATER (a click on the address field must be able to keep the keyboard), the
+    /// buttons that open a menu look at it first, `settle` forgets it at the end of the turn, and the
+    /// panel's own `on_mouse_down_out` is what calls `pressed_outside`.
+    #[test]
+    fn an_outside_press_closes_for_good_and_does_not_reopen_on_its_own_button() {
+        let outside = squashed("    fn pressed_outside(", "    fn key_down(");
+        assert!(
+            outside.contains("self.closed_by_press=self.anchor.map(|(anchor,_)|anchor);"),
+            "{outside}"
+        );
+        assert!(outside.contains("self.end_later(window,cx);"), "{outside}");
+        assert!(
+            !outside.contains("self.finish("),
+            "it must not hand the page the keyboard now"
+        );
+        let remembered = outside.find("closed_by_press=").unwrap();
+        assert!(
+            remembered < outside.find("self.end_later(").unwrap(),
+            "{outside}"
+        );
+        // A button that opens a menu: not when this very press has just closed it.
+        let menu = squashed("    fn pressed_menu(", "    /// A right press on a dot");
+        let guard = menu
+            .find("ifself.closed_by_press==Some(anchor){return;}")
+            .expect("a second press on the chevron or a … must only close");
+        assert!(guard < menu.find("self.open_menu(").unwrap(), "{menu}");
+        // The chip's does the same (it is a `Anchor::Chip` and has its own route).
+        let chip = squashed(
+            "    fn open_chip_menu(",
+            "    /// Opens `card` where the popover",
+        );
+        assert!(chip.contains("closed_by_press"), "{chip}");
+        // The end of the turn forgets it, so the next press opens again.
+        let settle = squashed("    fn settle(", "    /// Says `say` to the window");
+        assert!(settle.contains("self.closed_by_press=None;"), "{settle}");
+        // And the panel hears the outside press through its own hook.
+        let popover = squashed(
+            "    fn popover(&self",
+            "/// The gap between the chip and the menu",
+        );
+        assert!(
+            popover.contains(".on_mouse_down_out(cx.listener(guarded("),
+            "{popover}"
+        );
+        assert!(
+            popover.contains("this.pressed_outside(window,cx)"),
+            "{popover}"
+        );
+    }
+
+    /// P6 review L2: opening a menu sets its scroll offset from the pure `opening_offset` (the checked
+    /// row in view), with the anchor set first (the chip's menu hangs lower and so has a different
+    /// room), on a fresh handle (the last menu's offset is not the next's), and before the rows are
+    /// handed on. It sets the offset directly: GPUI's `scroll_to_item` does nothing on the frame the
+    /// area first appears (found in the real app: the 20-space menu opened at the top).
+    #[test]
+    fn a_menu_opens_scrolled_to_the_current_space() {
+        let open = squashed("    fn open_menu(", "    fn open_card(");
+        let anchor = open.find("self.anchor=Some((anchor,x));").expect("anchor");
+        let offset = open
+            .find("popover::opening_offset(&rows,self.menu_max_h(window))")
+            .expect("the menu asks where to open");
+        assert!(anchor < offset, "the room depends on the anchor: {open}");
+        assert!(
+            open.contains("self.menu_scroll.set_offset(point(px(0.),px(-offset)));"),
+            "{open}"
+        );
+        let fresh = open.find("self.menu_scroll=ScrollHandle::new();").unwrap();
+        assert!(fresh < offset, "{open}");
+        assert!(
+            offset < open.find("self.pop.open_menu(x,rows);").unwrap(),
+            "{open}"
+        );
+        assert!(
+            !open.contains("scroll_to_item"),
+            "it is spent on the first frame: {open}"
+        );
+    }
+
+    /// P6 review L13: the dots' maths is checked against the row the view really draws, not against
+    /// its own constants. The row is `PAD_X` of padding, a `BTN` button, a `flex_1` middle that
+    /// centres the dots, a `BTN` button, `PAD_X` of padding (source: `Foot::render` and `button`),
+    /// so the middle is `width - 2 (PAD_X + BTN)` wide; the dots the model plans fit it, with the
+    /// margin, at every width, number of spaces and current space, and the row clips what overflows
+    /// (changing `PAD_X` to 20 would clip the ninth dot at 200: this fails first).
+    #[test]
+    fn the_row_the_view_draws_holds_the_dots_it_plans() {
+        let render = squashed(
+            "impl Render for Foot",
+            "/// The size of the downloads and chevron icons",
+        );
+        assert!(render.contains(".px(px(PAD_X))"), "{render}");
+        assert!(render.contains(".overflow_hidden()"), "{render}");
+        let button = squashed("    fn button(", "    /// One slot of the dots row");
+        assert!(button.contains(".size(px(BTN))"), "{button}");
+        // downloads button, then the middle (flex_1, centred, clipped), then the chevron.
+        let at = |m: &str| render.find(m).unwrap_or_else(|| panic!("`{m}`"));
+        assert!(at(".children(downloads)") < at(".flex_1()"), "{render}");
+        assert!(at(".flex_1()") < at(".justify_center()"), "{render}");
+        assert!(at(".children(dots)") < at(".children(chevron)"), "{render}");
+        assert!(render.contains(".w_full()"), "{render}");
+        // Each dot's cell is its slot's width and a button's height.
+        let cell = squashed("    fn dot_cell(", "    /// The popover over the row");
+        assert!(
+            cell.contains(".w(px(slot.width()))") && cell.contains(".h(px(BTN))"),
+            "{cell}"
+        );
+        // The row the view draws: padding, button, the middle, button, padding.
+        let middle = |width: f32| width - 2. * PAD_X - 2. * BTN;
+        assert_eq!(dots_room(180.), middle(180.) - 2. * DOTS_MARGIN);
+        for width in (180..=420).step_by(3) {
+            let width = f32::from(u16::try_from(width).unwrap());
+            for n in [1_u64, 2, 5, 9, 10, 17, 32] {
+                for current in [1, n.div_ceil(2), n] {
+                    let slots = FootModel::of(&state(n, current, &[])).layout(width).dots;
+                    let total = dots_width(&slots);
+                    assert!(
+                        total <= middle(width) - 2. * DOTS_MARGIN + 0.001,
+                        "{n}@{width}: {total}"
+                    );
+                    // Centred in the middle, so the first slot's left edge is where flex puts it.
+                    let left = PAD_X + BTN + (middle(width) - total) / 2.;
+                    assert!(
+                        (dots_left(width, &slots) - left).abs() < 0.001,
+                        "{n}@{width}"
+                    );
+                }
+            }
+        }
     }
 }
