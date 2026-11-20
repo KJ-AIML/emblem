@@ -565,17 +565,21 @@ fn create_a_profile_switch_add_history_switch_back_and_read_the_right_rows_from_
     let personal_urls = run.urls();
     assert_eq!(run.history().len(), 2);
 
-    // A new profile: entered with one blank tab and one view; its file is made now.
+    // A new profile: entered with one blank tab and no view (a blank tab has none until its first
+    // page: P6); its file is made now.
     let made = run.ui("profile.new", json!({ "name": "Work" }))?;
     assert_eq!(made["id"], json!("p2"));
     assert_eq!(run.current(), pid("p2"));
     assert_eq!(run.host.current_profile(), &pid("p2"));
     assert!(dir.path().join("Profiles/p2/emblem.redb").is_file());
     assert_eq!(run.state().strip.tabs.len(), 1);
-    assert_eq!(run.web.page.live().len(), 1, "R1: one view");
+    assert_eq!(run.web.page.live().len(), 0, "R1: a blank tab has no view");
     assert!(run.history().is_empty());
     assert_eq!(run.state().spaces.current_space().name, "Work");
     let blank = run.state().strip.tabs[0].id;
+    // Its first page makes the view.
+    run.ui("tab.navigate", json!({ "url": "https://work.example/" }))?;
+    assert_eq!(run.web.page.live().len(), 1, "R1: one view, for the page");
     run.visit(blank, "https://work.example/", "Work")?;
     let second = run.open("https://work.example/two")?;
     run.visit(second, "https://work.example/two", "Two")?;
@@ -1417,7 +1421,8 @@ fn a_switch_to_a_profile_restores_its_spaces_and_the_saved_current_one_with_one_
     let mut run = Run::launch(dir.path())?;
     assert_eq!(run.current(), ProfileId::personal());
     assert_eq!(run.state().spaces.list().len(), 1, "Personal has one space");
-    assert_eq!(run.web.page.live().len(), 1);
+    // Its only tab is a blank one (no session was written): no view for it (P6).
+    assert_eq!(run.web.page.live().len(), 0);
 
     run.ui("profile.switch", json!({ "profile": "p2" }))?;
 
@@ -1427,7 +1432,7 @@ fn a_switch_to_a_profile_restores_its_spaces_and_the_saved_current_one_with_one_
     run.ui("profile.switch", json!({ "profile": "personal" }))?;
     assert_eq!(run.state().spaces.list().len(), 1);
     assert!(run.state().parked.is_empty());
-    assert_eq!(run.web.page.live().len(), 1);
+    assert_eq!(run.web.page.live().len(), 0);
     run.finish();
     Ok(())
 }

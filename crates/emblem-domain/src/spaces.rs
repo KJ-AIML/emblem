@@ -9,7 +9,7 @@
 //! id is not given to a new one.
 
 use emblem_primitives::SpaceId;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 /// The icons a new space can take, in the order a new space takes the first that is not in use.
 /// Emoji, because GPUI draws no symbols of its own. The first is the home space's. A symbol that
@@ -81,13 +81,39 @@ pub struct Space {
     #[serde(default = "yes")]
     pub shares_sign_ins: bool,
     /// Which of the eight accent colours tints the space (`SPACE_ACCENT_NAMES`), 0 to 7. A stored
-    /// space with no such field has 0 (the neutral look); `Spaces::from_parts` clamps one above 7.
-    #[serde(default)]
+    /// space with no such field has 0 (the neutral look). It is read leniently (`lenient_accent`):
+    /// no stored value fails the document it is in.
+    #[serde(default, deserialize_with = "lenient_accent")]
     pub accent: u8,
 }
 
 fn yes() -> bool {
     true
+}
+
+/// Reads a stored `accent` so that no value of it can fail the document (the list of spaces is one
+/// document: a space the reader refuses takes every other space with it, and the person is left with
+/// the default one). A JSON integer is clamped to 0..=7 (300 is 7, -1 is 0); anything else, a float
+/// (`3.0`, and an integer too big for 64 bits, which JSON reads as one), a string, `null`, a boolean,
+/// an array or an object, is 0, the neutral look. Written back as a plain 0 to 7.
+fn lenient_accent<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u8, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(accent_of(&value))
+}
+
+/// `lenient_accent` for a value already read.
+fn accent_of(value: &serde_json::Value) -> u8 {
+    let serde_json::Value::Number(n) = value else {
+        return 0;
+    };
+    let clamped = match (n.as_i64(), n.as_u64()) {
+        (Some(i), _) => i.clamp(0, i64::from(MAX_ACCENT)),
+        // Above i64::MAX: above the last colour.
+        (None, Some(_)) => i64::from(MAX_ACCENT),
+        // A float is no integer.
+        (None, None) => 0,
+    };
+    u8::try_from(clamped).unwrap_or(0)
 }
 
 /// Characters that draw nothing and are not control characters (category Cf): the zero-width
@@ -948,6 +974,61 @@ mod tests {
         list.push(with_accent(space(8, "S", "💼"), 7));
         let full = Spaces::from_parts(list, SpaceId::FIRST);
         assert_eq!(full.next_accent(), 0);
+    }
+
+    #[test]
+    fn a_stored_accent_is_read_leniently_whatever_it_is() {
+        let read = |accent: &str| -> u8 {
+            let json = format!(
+                r#"{{"id":4,"name":"Work","icon":"💼","shares_sign_ins":true,"accent":{accent}}}"#
+            );
+            serde_json::from_str::<Space>(&json)
+                .unwrap_or_else(|e| panic!("`{accent}` failed the space: {e}"))
+                .accent
+        };
+        // Integers: kept inside 0..=7, clamped outside it.
+        for (given, want) in [
+            ("0", 0),
+            ("5", 5),
+            ("7", 7),
+            ("8", 7),
+            ("300", 7),
+            ("255", 7),
+            ("256", 7),
+            ("-1", 0),
+            ("-300", 0),
+            ("9223372036854775807", 7),
+            ("18446744073709551615", 7),
+            ("-9223372036854775808", 0),
+        ] {
+            assert_eq!(read(given), want, "{given}");
+        }
+        // Anything else is the neutral look: no float, string, null, boolean, array or object.
+        for given in [
+            "3.0",
+            "5.5",
+            "-0.0",
+            "1e2",
+            "\"x\"",
+            "\"3\"",
+            "null",
+            "true",
+            "[4]",
+            "{\"a\":1}",
+            "99999999999999999999999",
+        ] {
+            assert_eq!(read(given), 0, "{given}");
+        }
+        // Missing: as before.
+        let missing = r#"{"id":4,"name":"Work","icon":"💼"}"#;
+        assert_eq!(serde_json::from_str::<Space>(missing).unwrap().accent, 0);
+        // And it never touches the space's other fields.
+        let odd = r#"{"id":4,"name":"Work","icon":"💼","shares_sign_ins":false,"accent":300}"#;
+        let space = serde_json::from_str::<Space>(odd).unwrap();
+        assert_eq!(
+            (space.name.as_str(), space.shares_sign_ins),
+            ("Work", false)
+        );
     }
 
     #[test]
