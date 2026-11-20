@@ -37,7 +37,7 @@ The tests (in `ui/mod.rs`, source tests like the listener scans): `the_chrome_is
 | `emblem` (bin) tests | 525 | 603 | **601** (+7 new tests in the seams, 9 removed: the five tests of the deleted P5 menus, the Colour-row and colour-list tests of the replaced list, the window's own copy of the accent test, and the old blank-tab launch rule) |
 | workspace, `cargo test --workspace --locked --no-fail-fast` | 2,454 | (not run) | **2,540 passed, 1 failed, 124 ignored** |
 
-The one failure is `crates/emblem-domain/tests/rank_perf.rs` (`ranking_10000_entries_and_20000_bookmarks_finishes_in_a_sane_time`), the debug timing test, never touched. It is load: the Mac's load average was 16 to 24 during the run (other builds), the test took 269 ms for the slowest query against its 200 ms bound; run alone at a load of about 9 it took 219 ms and still failed; run alone with `--release` it passes (0.17 s for the whole test); and `p6` changes nothing in the ranking (the domain diff against `p6-base` is `events.rs`, `spaces.rs`, `state.rs`, all C's accent, and no domain test). Engine counts: `tests/cmds.rs` 222, `tests/spaces.rs` 65, lib 72 (unchanged by the integration: three integration tests and the unit test were rewritten, not added); the commands list is 103.
+The one failure is `crates/emblem-domain/tests/rank_perf.rs` (`ranking_10000_entries_and_20000_bookmarks_finishes_in_a_sane_time`), the debug timing test, never touched. It is load: the Mac's load average was 16 to 24 during the run (other builds), the test took 269 ms for the slowest query against its 200 ms bound; run alone at a load of about 9 it took 219 ms and still failed; run alone with `--release` it passes (0.17 s for the whole test); and run alone again when the load had fallen to about 7 it passed in the debug profile (`test result: ok. 1 passed`, 3.19 s); and `p6` changes nothing in the ranking (the domain diff against `p6-base` is `events.rs`, `spaces.rs`, `state.rs`, all C's accent, and no domain test). Engine counts: `tests/cmds.rs` 222, `tests/spaces.rs` 65, lib 72 (unchanged by the integration: three integration tests and the unit test were rewritten, not added); the commands list is 103.
 
 - `cargo fmt --all --check`: clean.
 - `cargo clippy --workspace --all-targets -- -D warnings`: clean (one `redundant_closure` in `popover.rs` from deleting `Lead::Accent`, fixed).
@@ -73,7 +73,7 @@ Not driven: the light appearance and a live appearance switch (the system appear
 
 ## Still open
 
-- `rank_perf` fails in debug on a loaded Mac (above); it needs a quiet machine to show green in the debug profile.
+- `rank_perf` fails in debug while the Mac is loaded and passes when it is not (above): a 2,541-test count with it green is a rerun on a quiet machine.
 - The ranked differences above, for the owner (1 to 3 are one constant each plus the tests that pin it).
 - A light-mode look and a live appearance switch with all eight accents.
 - Review (three reviewers), `scripts/ci-local.sh`, `cargo xtask bench daily` on a quiet machine and the bundle: the controller's, after this.
