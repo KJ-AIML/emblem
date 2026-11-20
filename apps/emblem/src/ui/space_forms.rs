@@ -26,7 +26,7 @@ use emblem_primitives::{ProfileId, SpaceId};
 use emblem_sys_mac::trampoline;
 use gpui::{
     Context, Entity, EventEmitter, FocusHandle, FontWeight, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseUpEvent, Rgba, Subscription, Window, div, prelude::*, px,
+    MouseDownEvent, MouseUpEvent, Rgba, ScrollHandle, Subscription, Window, div, prelude::*, px,
 };
 use serde_json::{Value, json};
 
@@ -249,6 +249,35 @@ pub fn tab_to(order: &[Control], from: Option<Control>, back: bool) -> Option<Co
         (Some(i), true) => (i + n - 1) % n,
     };
     order.get(to).copied()
+}
+
+/// Which child of a card's body (the element that scrolls) `control` is drawn in, for a card that
+/// has a name field, a colour row and a sign-in switch or not (`has_*`; `CardSpec`): the scroll area
+/// knows a child by its index, so Tab can scroll the control that has the keyboard into view (P6
+/// review L8: New Space is taller than a 360 pt window allows). The children, in order: New Space's
+/// icon button, the words, the name field (with its note: one child), the colour row, the switch,
+/// the buttons (Cancel and the confirm button share the child), the link. `None` for a control the
+/// card does not have.
+pub fn body_child(
+    card: &Card,
+    has_field: bool,
+    has_colour: bool,
+    has_switch: bool,
+    control: Control,
+) -> Option<usize> {
+    let icon = usize::from(*card == Card::NewSpace);
+    let words = icon;
+    let field = words + 1;
+    let colour = field + usize::from(has_field);
+    let switch = colour + usize::from(has_colour);
+    let buttons = switch + usize::from(has_switch);
+    match control {
+        Control::Icon => (icon == 1).then_some(0),
+        Control::Name => has_field.then_some(field),
+        Control::Colour => has_colour.then_some(colour),
+        Control::Switch => has_switch.then_some(switch),
+        Control::Cancel | Control::Confirm => Some(buttons),
+    }
 }
 
 /// What a key does on a card, for the control that has the keyboard.
@@ -924,6 +953,9 @@ pub struct CardView {
     shown_at: Instant,
     /// The button a press began on, until its release (`PressOrigin`).
     pressed: PressOrigin,
+    /// The card's scroll state: a card taller than its room scrolls, and Tab brings the control that
+    /// has the keyboard into view (`body_child`).
+    scroll: ScrollHandle,
     _input: Option<Subscription>,
     /// The field changing redraws the card: Create is disabled while the name is refused.
     _typing: Option<Subscription>,
@@ -970,6 +1002,7 @@ impl CardView {
             focus: cx.focus_handle(),
             shown_at: Instant::now(),
             pressed: PressOrigin::default(),
+            scroll: ScrollHandle::new(),
             _input: sub,
             _typing: typing,
         };
@@ -1054,6 +1087,17 @@ impl CardView {
                 window.focus(&focus, cx);
             }
             _ => window.focus(&self.focus, cx),
+        }
+        // A card taller than its room scrolls: the control that has the keyboard comes into view.
+        let spec = &self.spec;
+        if let Some(child) = body_child(
+            &spec.card,
+            spec.field.is_some(),
+            spec.accent.is_some(),
+            spec.shared.is_some(),
+            to,
+        ) {
+            self.scroll.scroll_to_item(child);
         }
         cx.notify();
     }
@@ -1539,7 +1583,8 @@ impl Render for CardView {
             .items_center()
             .w_full()
             .min_h(px(0.))
-            .overflow_y_scroll();
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll);
         // The Icon card, and the grid of New Space's icon button: the icons alone.
         if self.choosing {
             return root.p(px(GRID_PAD)).child(self.grid(theme, cx));
@@ -1612,12 +1657,21 @@ impl Render for CardView {
         body = body.child(words);
         let enabled = self.confirm_enabled(cx);
         if let Some(input) = &self.input {
-            body = body.child(input.clone());
+            // The field and its note are ONE child of the body, so that the note being there or not
+            // does not move the children after it (`body_child` counts them).
+            let mut fields = div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(12.))
+                .w_full()
+                .child(input.clone());
             let typed = self.typed(cx);
             let note = hint(self.verdict(cx).err(), !typed.is_empty(), self.tried);
             if let Some(note) = note {
-                body = body.child(div().text_size(px(11.)).text_color(theme.warn).child(note));
+                fields = fields.child(div().text_size(px(11.)).text_color(theme.warn).child(note));
             }
+            body = body.child(fields);
         }
         if self.spec.accent.is_some() {
             body = body.child(self.colour_row(theme, cx));
@@ -2294,6 +2348,119 @@ mod tests {
     }
 
     /// L1: a release counts only for the button the press began on.
+    /// P6 review L8: a card taller than the window (New Space is about 390 pt, the 360 pt window
+    /// allows 270) scrolls, and Tab scrolls the control that has the keyboard into view, so Create is
+    /// never below the fold with the ring on it. Each control is drawn in one child of the card's
+    /// body, which is what the scroll area knows it by: the pure `body_child` says which, for the
+    /// children each card has (the icon button first, then the words, the name field with its note,
+    /// the colour row, the switch, the buttons, the link).
+    #[test]
+    fn each_control_has_the_body_child_it_is_drawn_in() {
+        use Control::{Cancel, Colour, Confirm, Icon, Name, Switch};
+        let at = |card: &Card, field: bool, colour: bool, switch: bool, c: Control| {
+            body_child(card, field, colour, switch, c)
+        };
+        let new = Card::NewSpace;
+        // icon button 0, words 1, name field 2, colour row 3, switch 4, buttons 5.
+        assert_eq!(
+            [Icon, Name, Colour, Switch, Cancel, Confirm].map(|c| at(&new, true, true, true, c)),
+            [Some(0), Some(2), Some(3), Some(4), Some(5), Some(5)]
+        );
+        // Rename: words 0, field 1, colour row 2, buttons 3 (no switch, no icon button).
+        let rename = Card::RenameSpace(SpaceId::from_raw(2));
+        assert_eq!(
+            [Name, Colour, Cancel, Confirm].map(|c| at(&rename, true, true, false, c)),
+            [Some(1), Some(2), Some(3), Some(3)]
+        );
+        // A profile: words 0, field 1, buttons 2.
+        assert_eq!(
+            [Name, Cancel, Confirm].map(|c| at(&Card::NewProfile, true, false, false, c)),
+            [Some(1), Some(2), Some(2)]
+        );
+        // The Colour card: words 0, the row 1, buttons 2.
+        let colour = Card::SpaceColour(SpaceId::from_raw(2));
+        assert_eq!(
+            [Colour, Cancel, Confirm].map(|c| at(&colour, false, true, false, c)),
+            [Some(1), Some(2), Some(2)]
+        );
+        // A question: words 0, buttons 1; it has no other control.
+        let delete = Card::DeleteSpace(SpaceId::from_raw(2));
+        assert_eq!(
+            [Cancel, Confirm, Name, Colour].map(|c| at(&delete, false, false, false, c)),
+            [Some(1), Some(1), None, None]
+        );
+        // The Tab order of every card walks the body top to bottom, apart from New Space's icon
+        // button, which is drawn first and is the second stop.
+        for (card, field, colour_row, switch) in [
+            (&rename, true, true, false),
+            (&Card::NewProfile, true, false, false),
+            (&colour, false, true, false),
+        ] {
+            let order = controls(card, true);
+            let places: Vec<usize> = order
+                .iter()
+                .filter_map(|c| at(card, field, colour_row, switch, *c))
+                .collect();
+            assert_eq!(
+                places.len(),
+                order.len(),
+                "{card:?}: every control is drawn"
+            );
+            assert!(
+                places.windows(2).all(|w| w[0] <= w[1]),
+                "{card:?}: {places:?}"
+            );
+        }
+    }
+
+    /// P6 review L8, the wiring: the card's root keeps a scroll handle and `move_focus` scrolls to the
+    /// body child of the control the keyboard went to; the body's children come in the order
+    /// `body_child` counts them (the name field and its note are ONE child, so the note being there or
+    /// not cannot move the others).
+    #[test]
+    fn tab_scrolls_the_focused_control_into_view() {
+        let source = include_str!("space_forms.rs");
+        let production = &source[..source.find("#[cfg(test)]").unwrap()];
+        let squash = |from: &str, to: &str| -> String {
+            let at = production.find(from).unwrap_or_else(|| panic!("{from}"));
+            let rest = &production[at..];
+            rest[..rest.find(to).unwrap_or(rest.len())]
+                .split_whitespace()
+                .collect()
+        };
+        let focus = squash("    fn move_focus(", "    /// The answer: the command");
+        let body = focus
+            .find("body_child(")
+            .expect("move_focus must look for the control's child");
+        assert!(
+            focus[body..].contains("self.scroll.scroll_to_item("),
+            "{focus}"
+        );
+        let render = squash("impl Render for CardView", "#[cfg(test)]");
+        assert!(render.contains(".track_scroll(&self.scroll)"), "{render}");
+        assert!(render.contains(".overflow_y_scroll()"), "{render}");
+        // The order of the body's children is the order `body_child` counts.
+        let order: Vec<usize> = [
+            "leticon_button=",
+            "body=body.child(words);",
+            "body=body.child(fields);",
+            "self.colour_row(theme,cx)",
+            ".child(self.switch(theme,cx))",
+            "body=body.child(buttons);",
+            ".id(\"card-link\")",
+        ]
+        .iter()
+        .map(|m| {
+            render
+                .find(m)
+                .unwrap_or_else(|| panic!("`{m}` is not in render"))
+        })
+        .collect();
+        assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
+        // The field's child holds the note as well.
+        assert!(render.contains("letmutfields="), "{render}");
+    }
+
     /// P6 review L10 (a hole since P5): a press that was aborted (dragged off the button and released
     /// elsewhere, or off the card) must not linger and let a LATER press that began elsewhere (the
     /// title, the padding) and ends over Delete count as a click on it. The press origin is reset by
