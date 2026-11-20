@@ -17,7 +17,7 @@
 
 use gpui::{Div, ScrollHandle, Stateful, div, prelude::*, px};
 
-use crate::ui::theme::Theme;
+use crate::ui::theme::{Theme, accent_swatch};
 
 /// The room kept between a popover and the sidebar's edges, in points.
 pub const MARGIN: f32 = 8.;
@@ -42,6 +42,9 @@ pub const RADIUS: f32 = ROW_R + PAD;
 pub const GAP_ABOVE: f32 = 6.;
 /// The column a check mark takes when any row of a menu has one.
 const CHECK_W: f32 = 14.;
+/// The cell of a row's emoji or swatch, and the swatch's disc.
+const LEAD_W: f32 = 20.;
+const SWATCH_D: f32 = 11.;
 
 /// What a row is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,6 +55,14 @@ pub enum RowKind {
     Status,
     /// A line between groups.
     Rule,
+}
+
+/// What stands before a row's label: a space's emoji, or the swatch of an accent (P6: the colour
+/// list of a space's menu; `theme::accent_swatch` gives its colour).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Lead {
+    Emoji(String),
+    Accent(u8),
 }
 
 /// One row of a menu; `A` is what choosing it asks for.
@@ -66,6 +77,10 @@ pub struct Row<A> {
     /// The row stays in view when the menu scrolls (the actions under a long list: `New
     /// Profile…`). Pinned rows are the last ones of a menu, in order.
     pub pinned: bool,
+    /// An emoji or a swatch before the label.
+    pub lead: Option<Lead>,
+    /// A dim hint at the row's right edge (the key that does the same: `⌃2`).
+    pub hint: Option<String>,
     pub action: Option<A>,
 }
 
@@ -79,6 +94,8 @@ impl<A> Row<A> {
             enabled: true,
             more: false,
             pinned: false,
+            lead: None,
+            hint: None,
             action: Some(action),
         }
     }
@@ -92,6 +109,8 @@ impl<A> Row<A> {
             enabled: false,
             more: false,
             pinned: false,
+            lead: None,
+            hint: None,
             action: None,
         }
     }
@@ -105,6 +124,8 @@ impl<A> Row<A> {
             enabled: false,
             more: false,
             pinned: false,
+            lead: None,
+            hint: None,
             action: None,
         }
     }
@@ -123,6 +144,33 @@ impl<A> Row<A> {
     pub fn pinned(mut self) -> Row<A> {
         self.pinned = true;
         self
+    }
+
+    /// Puts an emoji or a swatch before the label.
+    pub fn lead(mut self, lead: Lead) -> Row<A> {
+        self.lead = Some(lead);
+        self
+    }
+
+    /// Puts a dim hint at the right edge.
+    pub fn hint(mut self, hint: impl Into<String>) -> Row<A> {
+        self.hint = Some(hint.into());
+        self
+    }
+
+    /// The same row asking for what `f` makes of its action.
+    pub fn map<B>(self, f: impl FnOnce(A) -> B) -> Row<B> {
+        Row {
+            kind: self.kind,
+            label: self.label,
+            checked: self.checked,
+            enabled: self.enabled,
+            more: self.more,
+            pinned: self.pinned,
+            lead: self.lead,
+            hint: self.hint,
+            action: self.action.map(f),
+        }
     }
 
     /// This row's height in a menu.
@@ -379,6 +427,13 @@ pub fn max_height(window_h: f32, bottom: f32) -> f32 {
     (usable(window_h) - usable(bottom) - TOP_CLEAR).max(MIN_H)
 }
 
+/// The tallest a panel may be when it hangs under something whose bottom edge is `y` points below the
+/// window's top (the new-tab page's chip), in a window `window_h` high: down to a margin above the
+/// window's bottom edge, with the gap under the chip. A card taller than that scrolls.
+pub fn max_height_below(window_h: f32, y: f32) -> f32 {
+    (usable(window_h) - usable(y) - 2. * MARGIN).max(MIN_H)
+}
+
 /// How a menu of rows fits the room it has: how tall its scrolling part may be, and whether the
 /// rows need it. The pinned rows (the last ones) take their own height and never scroll; the rest
 /// scroll in what is left.
@@ -392,37 +447,49 @@ pub struct MenuFit {
     pub scrolling_rows: usize,
 }
 
-/// Where row `row` is among the rows that scroll: the index the scroll area knows it by (a pinned
-/// row is not in it, and is always in view), or `None` for a pinned row or one that is not there.
-pub fn scroll_index<A>(rows: &[Row<A>], row: usize) -> Option<usize> {
+/// Are the rows that ask to be pinned (`Row::pinned`) really pinned in a panel at most `max_h` tall?
+/// They are while they take no more than half of the room the rows have inside the panel; a menu
+/// whose actions would crowd the list out (a window a few rows high) scrolls as one list instead, so
+/// that no row is ever out of reach.
+pub fn pinning<A>(rows: &[Row<A>], max_h: f32) -> bool {
+    let pinned_h: f32 = rows.iter().filter(|r| r.pinned).map(Row::height).sum();
+    let room = (usable(max_h) - 2. * BORDER - 2. * PAD).max(0.);
+    pinned_h <= room / 2.
+}
+
+/// Where row `row` is among the rows that scroll in a panel at most `max_h` tall: the index the
+/// scroll area knows it by (a pinned row is not in it, and is always in view), or `None` for a
+/// pinned row or one that is not there.
+pub fn scroll_index<A>(rows: &[Row<A>], row: usize, max_h: f32) -> Option<usize> {
     let this = rows.get(row)?;
-    (!this.pinned).then(|| rows[..row].iter().filter(|r| !r.pinned).count())
+    let pin = pinning(rows, max_h);
+    (!(pin && this.pinned)).then(|| rows[..row].iter().filter(|r| !(pin && r.pinned)).count())
 }
 
 /// How `rows` fit a panel at most `max_h` points tall (`max_height`): the panel's border and the
-/// padding around the rows come off, the pinned rows are kept, and what is left is the scrolling
-/// part's room (never less than one row, so a tiny window still shows something to scroll).
+/// padding around the rows come off, the pinned rows are kept (`pinning`), and what is left is the
+/// scrolling part's room (never less than one row, so a tiny window still shows something to
+/// scroll).
 pub fn fit<A>(rows: &[Row<A>], max_h: f32) -> MenuFit {
-    let pinned_h: f32 = rows.iter().filter(|r| r.pinned).map(Row::height).sum();
-    let loose_h: f32 = rows.iter().filter(|r| !r.pinned).map(Row::height).sum();
+    let pin = pinning(rows, max_h);
+    let held = |r: &&Row<A>| pin && r.pinned;
+    let pinned_h: f32 = rows.iter().filter(held).map(Row::height).sum();
+    let loose_h: f32 = rows.iter().filter(|r| !held(r)).map(Row::height).sum();
     let room = (usable(max_h) - 2. * BORDER - 2. * PAD - pinned_h).max(ROW_H);
     MenuFit {
         scroll_max: room,
         scrolls: loose_h > room,
-        scrolling_rows: rows.iter().filter(|r| !r.pinned).count(),
+        scrolling_rows: rows.iter().filter(|r| !held(r)).count(),
     }
 }
 
-/// The panel's frame: where it hangs (`bottom` points above the foot's bottom edge, `left` from
-/// the sidebar's left), how wide and at most how tall, and how it looks: the suggestions panel's
-/// surface (`theme.panel`, a one-point rule, concentric corners) with a shadow so that it reads as
-/// above the list. It takes the mouse (`occlude`): what it covers does not hover or click through
-/// it.
-pub fn panel(left: f32, width: f32, bottom: f32, max_h: f32, theme: Theme) -> Div {
+/// The panel's surface: the suggestions panel's (`theme.panel`, a one-point rule, concentric
+/// corners) with a shadow so that it reads as above what is under it, `width` wide and at most
+/// `max_h` tall. It takes the mouse (`occlude`): what it covers does not hover or click through it.
+/// Not placed: `panel` hangs it above the foot, and an anchored element (`Foot::chip_menu`) places
+/// it where the thing that opened it is.
+pub fn surface(width: f32, max_h: f32, theme: Theme) -> Div {
     div()
-        .absolute()
-        .bottom(px(bottom))
-        .left(px(left))
         .w(px(width))
         .max_h(px(max_h))
         .flex()
@@ -436,6 +503,37 @@ pub fn panel(left: f32, width: f32, bottom: f32, max_h: f32, theme: Theme) -> Di
         .text_size(px(12.))
         .text_color(theme.ink)
         .occlude()
+}
+
+/// The panel's frame: the surface, hanging `bottom` points above the foot's bottom edge and `left`
+/// from the sidebar's left.
+pub fn panel(left: f32, width: f32, bottom: f32, max_h: f32, theme: Theme) -> Div {
+    surface(width, max_h, theme)
+        .absolute()
+        .bottom(px(bottom))
+        .left(px(left))
+}
+
+/// What leads a row: its emoji in a 20 pt cell, or the accent's swatch, a 10 pt disc in the same cell.
+fn lead_element(lead: &Lead, theme: Theme) -> gpui::AnyElement {
+    let cell = div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .w(px(LEAD_W));
+    match lead {
+        Lead::Emoji(emoji) => cell.text_size(px(13.)).child(emoji.clone()),
+        Lead::Accent(accent) => cell.child(
+            div()
+                .size(px(SWATCH_D))
+                .rounded_full()
+                .border_1()
+                .border_color(theme.rule)
+                .bg(accent_swatch(*accent)),
+        ),
+    }
+    .into_any_element()
 }
 
 /// The rows of a menu. `attach` puts the owner's handlers on row `index` (the pointer resting on
@@ -505,6 +603,7 @@ pub fn menu<A>(
                                 .child(if row.checked { "\u{2713}" } else { "" }),
                         )
                     })
+                    .children(row.lead.as_ref().map(|lead| lead_element(lead, theme)))
                     .child(
                         div()
                             .flex_1()
@@ -514,6 +613,13 @@ pub fn menu<A>(
                             .text_ellipsis()
                             .child(row.label.clone()),
                     )
+                    .children(row.hint.as_ref().map(|hint| {
+                        div()
+                            .flex_none()
+                            .text_size(px(11.))
+                            .text_color(theme.ink_dim)
+                            .child(hint.clone())
+                    }))
                     .when(row.more, |d| {
                         d.child(
                             div()
@@ -527,7 +633,11 @@ pub fn menu<A>(
         }
     };
     let fit = fit(rows, max_h);
-    let (loose, pinned): (Vec<_>, Vec<_>) = rows.iter().enumerate().partition(|(_, r)| !r.pinned);
+    let pin = pinning(rows, max_h);
+    let (loose, pinned): (Vec<_>, Vec<_>) = rows
+        .iter()
+        .enumerate()
+        .partition(|(_, r)| !(pin && r.pinned));
     let loose: Vec<gpui::AnyElement> = loose.iter().map(|(i, r)| build(*i, r)).collect();
     let pinned: Vec<gpui::AnyElement> = pinned.iter().map(|(i, r)| build(*i, r)).collect();
     let has_pinned = !pinned.is_empty();
@@ -774,6 +884,17 @@ mod tests {
         assert_eq!(max_height(800., f32::NAN), 800. - TOP_CLEAR);
     }
 
+    /// P6: a panel under the new-tab page's chip may be as tall as the room below the chip less a
+    /// margin and the gap, and never below its minimum.
+    #[test]
+    fn a_panel_under_the_chip_has_the_room_below_it() {
+        assert_eq!(max_height_below(800., 60.), 800. - 60. - 2. * MARGIN);
+        assert_eq!(max_height_below(360., 60.), 360. - 60. - 16.);
+        assert_eq!(max_height_below(100., 60.), MIN_H);
+        assert_eq!(max_height_below(f32::NAN, 60.), MIN_H);
+        assert_eq!(max_height_below(800., f32::NAN), 800. - 2. * MARGIN);
+    }
+
     #[test]
     fn a_panel_wider_than_the_room_is_narrowed_and_a_bad_width_cannot_break_it() {
         // At 180 a 212 wide menu is narrowed to the room (164); the card's 232 too.
@@ -921,16 +1042,97 @@ mod tests {
         let mut rows = spaces_menu(5);
         rows.push(Row::rule().pinned());
         rows.push(Row::item("New", "new").pinned());
+        let tall = max_height(800., 42.);
         for i in 0..5 {
-            assert_eq!(scroll_index(&rows, i), Some(i));
+            assert_eq!(scroll_index(&rows, i, tall), Some(i));
         }
         // A pinned row is always in view; a row that is not there has no place.
-        assert_eq!(scroll_index(&rows, 5), None);
-        assert_eq!(scroll_index(&rows, 6), None);
-        assert_eq!(scroll_index(&rows, 7), None);
+        assert_eq!(scroll_index(&rows, 5, tall), None);
+        assert_eq!(scroll_index(&rows, 6, tall), None);
+        assert_eq!(scroll_index(&rows, 7, tall), None);
         // With a status line and a rule on top of the list they count as rows of the area.
         let mut head = vec![Row::status("Signed in"), Row::rule()];
         head.extend(spaces_menu(2));
-        assert_eq!(scroll_index(&head, 3), Some(3));
+        assert_eq!(scroll_index(&head, 3, tall), Some(3));
+    }
+
+    /// P6: a long menu of actions (the space menu's: a dozen rows under the spaces) is pinned only
+    /// while it leaves the list room; in a window a few rows high the whole menu scrolls as one
+    /// list, so that no row is ever out of reach, and `fit`, `scroll_index` and the drawing agree.
+    #[test]
+    fn pinned_rows_are_pinned_only_while_they_leave_the_list_room() {
+        let mut rows = spaces_menu(6);
+        rows.push(Row::rule().pinned());
+        rows.extend((0..8).map(|_| Row::item("Action", "act").pinned()));
+        let held_h = RULE_H + 8. * ROW_H;
+        // A tall window: the actions are pinned.
+        let tall = max_height(1000., 42.);
+        assert!(pinning(&rows, tall));
+        let f = fit(&rows, tall);
+        assert_eq!(f.scrolling_rows, 6);
+        assert_eq!(f.scroll_max, tall - 2. - 2. * PAD - held_h);
+        assert_eq!(scroll_index(&rows, 7, tall), None);
+        // The smallest window (360): half the room is less than the actions' height, so nothing is
+        // pinned and every row scrolls, in order.
+        let small = max_height(360., 42.);
+        assert!(held_h > (small - 2. - 2. * PAD) / 2.);
+        assert!(!pinning(&rows, small));
+        let f = fit(&rows, small);
+        assert_eq!(f.scrolling_rows, rows.len());
+        assert_eq!(f.scroll_max, small - 2. - 2. * PAD);
+        assert!(f.scrolls);
+        assert_eq!(scroll_index(&rows, 7, small), Some(7));
+        assert_eq!(scroll_index(&rows, 14, small), Some(14));
+        // No pinned row, nothing to give up; a number that is none pins nothing (the room is nil).
+        assert!(pinning(&spaces_menu(4), small));
+        assert!(!pinning(&rows, f32::NAN));
+        // The drawing partitions by the same rule (source: a window cannot be built in a test).
+        let source = include_str!("popover.rs");
+        let menu = between(source, "pub fn menu<A>(", "#[cfg(test)]");
+        assert!(menu.contains("let pin = pinning(rows, max_h);"));
+        assert!(menu.contains(".partition(|(_, r)| !(pin && r.pinned))"));
+    }
+
+    /// P6: a row carries an emoji or a swatch before its label and a hint after it; `map` changes
+    /// what choosing it asks for and nothing else.
+    #[test]
+    fn a_row_carries_a_lead_and_a_hint_and_map_keeps_them() {
+        let row = Row::item("Work", 7)
+            .checked(true)
+            .lead(Lead::Emoji("\u{1f4bc}".to_owned()))
+            .hint("\u{2303}2")
+            .more()
+            .pinned();
+        let mapped = row.clone().map(|n| n * 2);
+        assert_eq!(mapped.action, Some(14));
+        assert_eq!(
+            (
+                &mapped.label,
+                mapped.checked,
+                &mapped.lead,
+                &mapped.hint,
+                mapped.more,
+                mapped.pinned,
+                mapped.enabled,
+                mapped.kind
+            ),
+            (
+                &row.label,
+                true,
+                &Some(Lead::Emoji("\u{1f4bc}".to_owned())),
+                &Some("\u{2303}2".to_owned()),
+                true,
+                true,
+                true,
+                RowKind::Item
+            )
+        );
+        // A plain row has neither, and a status line or a rule maps to the same kind of row.
+        assert_eq!(Row::item("x", 1).lead, None);
+        assert_eq!(Row::item("x", 1).hint, None);
+        assert_eq!(Row::<u8>::status("s").map(|n| n + 1).kind, RowKind::Status);
+        assert_eq!(Row::<u8>::rule().map(|n| n + 1).action, None);
+        // A lead or a hint does not make a status line choosable.
+        assert!(!Row::<u8>::status("s").hint("h").selectable());
     }
 }
