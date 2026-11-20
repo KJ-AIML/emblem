@@ -304,7 +304,8 @@ pub const fn stepped_accent(accent: u8, step: Step) -> u8 {
 }
 
 /// What `key` (GPUI's name for it, `shift` held) does on `card` when the keyboard is on `at`.
-/// Return and Space press the focused control; **Return with no control focused presses the
+/// Return and Space press the focused control (on the colour row they go to the next swatch, but
+/// Return on the Colour card's own row sets the colour); **Return with no control focused presses the
 /// card's default button, which is Cancel for a delete** (`return_answer`), and Space then does
 /// nothing. In the name field both are the field's own (Return submits, Space types), so the card
 /// never takes them there. A disabled Create is not pressed.
@@ -327,6 +328,11 @@ pub fn key_act(
     match key {
         "escape" => Act::Escape,
         "tab" => Act::Tab { back: shift },
+        // The Colour card is only its row and two buttons, and opens on the row: Return there sets the
+        // colour shown (Space goes to the next swatch).
+        "enter" if at == Some(Control::Colour) && matches!(card, Card::SpaceColour(_)) => {
+            Act::Press(Button::Confirm)
+        }
         "enter" => match at {
             Some(c) => press(c),
             None => match return_answer(card, has_field(card)) {
@@ -3209,6 +3215,19 @@ mod tests {
         assert_eq!(
             act(&Card::SpaceColour(two), None, "enter"),
             Act::Press(Button::Confirm)
+        );
+        // And with the keyboard on its row, which is where it opens: Return sets the colour shown
+        // (the card has nothing else to press), Space goes to the next swatch. On a form, where the
+        // row is one control among others, Return goes to the next swatch as it toggles the switch.
+        let card = Card::SpaceColour(two);
+        assert_eq!(
+            act(&card, Some(Colour), "enter"),
+            Act::Press(Button::Confirm)
+        );
+        assert_eq!(act(&card, Some(Colour), "space"), Act::Colour(Step::Cycle));
+        assert_eq!(
+            act(&Card::RenameSpace(two), Some(Colour), "enter"),
+            Act::Colour(Step::Cycle)
         );
         // Tab from the icon button lands on the row, and from the row on the switch (New Space);
         // Shift-Tab walks it back.
