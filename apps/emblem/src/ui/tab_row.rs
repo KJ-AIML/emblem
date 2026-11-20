@@ -29,13 +29,14 @@ use emblem_domain::{BrowserState, IconKey, Life, Tab, site_identity};
 use emblem_primitives::TabId;
 use emblem_sys_mac::trampoline;
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Entity, FontWeight, Image, ImageFormat, MouseButton,
-    ObjectFit, SharedString, WeakEntity, Window, div, img, prelude::*, px,
+    AnyElement, App, AppContext as _, Context, Entity, FontWeight, Hsla, Image, ImageFormat,
+    MouseButton, ObjectFit, SharedString, WeakEntity, Window, div, img, prelude::*, px,
 };
 use serde_json::{Value, json};
 
 use crate::app::{Browser, with_browser};
 use crate::ui::blocked_popups;
+use crate::ui::icons::{Icon, icon};
 use crate::ui::theme::Theme;
 use crate::ui::window::{WindowView, drag_area};
 
@@ -264,11 +265,11 @@ impl Look {
         }
     }
 
-    /// The radius of its corners, in points.
+    /// The radius of its corners, in points: the sidebar's rows and tiles are pills (`PILL_R`).
     fn radius(self) -> f32 {
         match self {
             Look::Top => 6.,
-            Look::Side | Look::Pin => 8.,
+            Look::Side | Look::Pin => PILL_R,
         }
     }
 }
@@ -293,30 +294,104 @@ pub(super) fn mark(t: &Tab, look: Look) -> Option<Mark> {
     }
 }
 
-/// The greys a tab is drawn on: the selected tab, one under the pointer, a tile resting. The
-/// sidebar lies on the frame and has its own (`theme.side_*`); the strip across the top keeps the
-/// chrome's.
+/// The radius of a sidebar row's pill, and of a pinned tile (P6, decision 3).
+pub(super) const PILL_R: f32 = 10.;
+
+/// The grounds a tab is drawn on: the selected tab, one under the pointer, a tile resting. The strip
+/// across the top keeps the chrome's greys. The sidebar's are **veils**: the theme's ink at a low
+/// alpha laid over whatever the sidebar is (a neutral grey, or the gradient of a space's accent:
+/// `theme::frame_colours`), so the selected row is a lighter pill on a dark sidebar and a slightly
+/// darker one on a light sidebar, in every space's tint, with no colour of its own to keep in step.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct Tints {
-    pub selected: gpui::Rgba,
-    pub hover: gpui::Rgba,
-    pub tile: gpui::Rgba,
+    pub selected: Hsla,
+    pub hover: Hsla,
+    pub tile: Hsla,
+}
+
+/// How much of the ink a sidebar row's veil is: the selected pill, the pill under the pointer
+/// (fainter), and a pinned tile at rest (fainter still).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Veils {
+    pub selected: f32,
+    pub hover: f32,
+    pub rest: f32,
+}
+
+/// The veils for a dark or a light sidebar. Dark: ink is near white, so the pill is lighter (the
+/// reference's selected row is about 16 % lighter than its sidebar); light: ink is near black and
+/// the pill is a touch darker, as the sidebar's greys were before P6 (`side_selected` on `frame`).
+pub(super) const fn veils(dark: bool) -> Veils {
+    if dark {
+        Veils {
+            selected: 0.16,
+            hover: 0.08,
+            rest: 0.05,
+        }
+    } else {
+        Veils {
+            selected: 0.08,
+            hover: 0.045,
+            rest: 0.03,
+        }
+    }
 }
 
 pub(super) fn tints(look: Look, theme: Theme) -> Tints {
     match look {
         Look::Top => Tints {
-            selected: theme.tab_selected,
-            hover: theme.tab_hover,
-            tile: theme.tile,
+            selected: theme.tab_selected.into(),
+            hover: theme.tab_hover.into(),
+            tile: theme.tile.into(),
         },
-        Look::Side | Look::Pin => Tints {
-            selected: theme.side_selected,
-            hover: theme.side_hover,
-            tile: theme.side_tile,
-        },
+        Look::Side | Look::Pin => {
+            let (ink, v) = (Hsla::from(theme.ink), veils(theme.dark));
+            Tints {
+                selected: ink.opacity(v.selected),
+                hover: ink.opacity(v.hover),
+                tile: ink.opacity(v.rest),
+            }
+        }
     }
 }
+
+/// The opacity of a sidebar row's close button, at rest and with the pointer on the row (P6,
+/// decision 3: "a close button only on hover and on the selected row"). The button is always laid
+/// out, so a row's text never moves when it appears; a hover style raises it.
+pub(super) const fn close_opacity(selected: bool) -> (f32, f32) {
+    if selected { (1., 1.) } else { (0., 1.) }
+}
+
+/// Does a row show its site (the registrable domain in strong ink, "Not secure") instead of its
+/// title? Only the top strip's selected tab does; the sidebar's rows show titles (the address pill
+/// of the toolbar says which site the page is).
+pub(super) const fn shows_site(look: Look, selected: bool) -> bool {
+    matches!(look, Look::Top) && selected
+}
+
+/// The side of the square a tab's icon or letter sits in: the sidebar's row 16 (the site icon at
+/// 16 pt), a pinned tile 26, the top strip 18 (26 pinned).
+pub(super) const fn tile_size(look: Look, pinned: bool) -> f32 {
+    match look {
+        Look::Side => 16.,
+        Look::Pin => 26.,
+        Look::Top => {
+            if pinned {
+                26.
+            } else {
+                18.
+            }
+        }
+    }
+}
+
+/// The side of the site's icon inside its square: 16 pt, 18 on a pinned tile.
+pub(super) const fn icon_size(pinned: bool) -> f32 {
+    if pinned { 18. } else { 16. }
+}
+
+/// The corner radius of a site icon and of the letter tile that stands for it.
+pub(super) const ICON_R: f32 = 4.;
 
 /// The top strip's flex numbers. A tab grows by `TAB_GROW`, the drag filler after the "+" by
 /// `FILLER_GROW`; so the tabs share the row first (the filler gets `1 / (1000 n + 1)` of it while a
@@ -352,12 +427,13 @@ pub(super) struct Place {
     pub look: Look,
 }
 
-/// The tile of a tab: its site's `letter` on a rounded square of `size` points.
+/// The tile of a tab: its site's `letter` on a rounded square of `size` points (the corners are
+/// `ICON_R`, the same as the site icon's, so the two read as one kind of thing).
 pub(super) fn letter_tile(
     letter: String,
     size: f32,
     pinned: bool,
-    ground: gpui::Rgba,
+    ground: Hsla,
     ink: gpui::Rgba,
 ) -> AnyElement {
     div()
@@ -366,7 +442,7 @@ pub(super) fn letter_tile(
         .items_center()
         .justify_center()
         .size(px(size))
-        .rounded(px(5.))
+        .rounded(px(ICON_R))
         .bg(ground)
         .text_size(px(if pinned { 12. } else { 10. }))
         .font_weight(FontWeight::SEMIBOLD)
@@ -375,11 +451,59 @@ pub(super) fn letter_tile(
         .into_any_element()
 }
 
+/// The close button of a sidebar row: the close icon in a small rounded square that takes the hover
+/// veil under the pointer. It is shown on the selected row and while the pointer is on the row
+/// (`close_opacity`, raised by the row's own hover group), and it stops the press from selecting.
+fn close_button(
+    id: TabId,
+    group: SharedString,
+    selected: bool,
+    theme: Theme,
+    hover: Hsla,
+    browser: &Entity<Browser>,
+    root: &WeakEntity<WindowView>,
+) -> AnyElement {
+    let (browser, root) = (browser.clone(), root.clone());
+    let (rest, raised) = close_opacity(selected);
+    div()
+        .id(("close", id.0))
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(CLOSE_BOX))
+        .rounded(px(ICON_R + 1.))
+        .opacity(rest)
+        .group_hover(group, move |s| s.opacity(raised))
+        .hover(move |s| s.bg(hover))
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            cx.stop_propagation();
+            run(
+                &browser,
+                &root,
+                "tab.close",
+                json!({ "id": id.0 }),
+                window,
+                cx,
+            );
+        })
+        .child(icon(
+            Icon::Close,
+            px(CLOSE_GLYPH),
+            gpui::Hsla::from(theme.ink_dim),
+        ))
+        .into_any_element()
+}
+
+/// The close button's square and the glyph in it, in points.
+const CLOSE_BOX: f32 = 18.;
+const CLOSE_GLYPH: f32 = 10.;
+
 pub(super) fn tab(
     t: &Tab,
     at: Place,
     theme: Theme,
-    icon: Option<Arc<Image>>,
+    favicon: Option<Arc<Image>>,
     browser: &Entity<Browser>,
     root: &WeakEntity<WindowView>,
 ) -> AnyElement {
@@ -397,10 +521,10 @@ pub(super) fn tab(
         theme.ink
     };
     let tint = tints(look, theme);
-    let tile_size = if t.pinned { 26. } else { 18. };
-    let tile = match icon {
-        // The icon, 16 points (18 pinned) inside the tile's square; the letter if GPUI cannot
-        // decode it.
+    let tile_size = tile_size(look, t.pinned);
+    let tile = match favicon {
+        // The icon, 16 points (18 pinned) inside the tile's square, its corners rounded; the
+        // letter if GPUI cannot decode it.
         Some(image) => {
             let (pinned, initial) = (t.pinned, letter(t));
             div()
@@ -411,7 +535,8 @@ pub(super) fn tab(
                 .size(px(tile_size))
                 .child(
                     img(image)
-                        .size(px(if pinned { 18. } else { 16. }))
+                        .size(px(icon_size(pinned)))
+                        .rounded(px(ICON_R))
                         .object_fit(ObjectFit::Contain)
                         .with_fallback(move || {
                             letter_tile(initial.clone(), tile_size, pinned, tint.tile, ink)
@@ -437,11 +562,13 @@ pub(super) fn tab(
     // A pinned tile of the sidebar rests on a ground of its own, so it reads as a tile.
     let pin = look == Look::Pin;
     let hover = tint.hover;
+    let group = SharedString::from(format!("tab-{}", id.0));
     let base = div()
         .id(("tab", id.0))
+        .group(group.clone())
         .flex()
         .items_center()
-        .gap(px(6.))
+        .gap(px(8.))
         .h(px(look.height()))
         .rounded(px(look.radius()))
         .text_color(ink)
@@ -498,7 +625,12 @@ pub(super) fn tab(
             .child(tile)
             .into_any_element();
     }
-    let close = {
+    let side = matches!(look, Look::Side | Look::Pin);
+    // The top strip keeps its "×"; the sidebar's rows have the close icon, shown on the selected
+    // row and on hover.
+    let close = if side {
+        close_button(id, group, selected, theme, hover, browser, root)
+    } else {
         let (browser, root) = (browser.clone(), root.clone());
         div()
             .id(("close", id.0))
@@ -522,6 +654,7 @@ pub(super) fn tab(
                 );
             })
             .child("\u{00d7}")
+            .into_any_element()
     };
     let text = div()
         .flex()
@@ -530,7 +663,7 @@ pub(super) fn tab(
         .gap(px(4.))
         .overflow_hidden()
         .whitespace_nowrap();
-    let text = match label(t, selected) {
+    let text = match label(t, shows_site(look, selected)) {
         Label::Site {
             subdomain,
             registrable,
@@ -554,10 +687,15 @@ pub(super) fn tab(
             .when(not_secure, |d| {
                 d.child(div().flex_none().text_color(theme.warn).child("Not secure"))
             }),
-        Label::Title(title) => text.child(div().overflow_hidden().text_ellipsis().child(title)),
+        Label::Title(title) => text.child(
+            div()
+                .overflow_hidden()
+                .text_ellipsis()
+                .text_size(px(if side { 13. } else { 12. }))
+                .child(title),
+        ),
     };
-    let side = matches!(look, Look::Side | Look::Pin);
-    base.px(px(if look == Look::Side { 8. } else { 6. }))
+    base.px(px(if look == Look::Side { 10. } else { 6. }))
         .when(side, |d| d.w_full())
         .when(!side, |d| {
             grow_top_tab(d.flex_1().min_w(px(TAB_MIN_W)).max_w(px(TAB_MAX_W)))
@@ -737,24 +875,157 @@ mod tests {
         assert_eq!(mark(&t, Look::Top), None);
     }
 
-    /// The sidebar lies on the frame and uses its own greys; the strip keeps the chrome's.
+    /// P6 decision 3: the sidebar's pill is a veil of the theme's ink (so it follows the sidebar's
+    /// tint); the strip across the top keeps the chrome's own greys.
     #[test]
-    fn the_sidebar_is_drawn_on_its_own_greys() {
+    fn the_sidebar_is_drawn_on_veils_of_the_ink_and_the_strip_on_its_greys() {
         for dark in [false, true] {
             let theme = Theme::new(dark);
+            let ink = Hsla::from(theme.ink);
+            let v = veils(dark);
             for look in [Look::Side, Look::Pin] {
                 let t = tints(look, theme);
-                assert_eq!(
-                    (t.selected, t.hover, t.tile),
-                    (theme.side_selected, theme.side_hover, theme.side_tile)
-                );
+                assert_eq!(t.selected, ink.opacity(v.selected), "dark {dark}");
+                assert_eq!(t.hover, ink.opacity(v.hover), "dark {dark}");
+                assert_eq!(t.tile, ink.opacity(v.rest), "dark {dark}");
             }
             let top = tints(Look::Top, theme);
             assert_eq!(
                 (top.selected, top.hover, top.tile),
-                (theme.tab_selected, theme.tab_hover, theme.tile)
+                (
+                    theme.tab_selected.into(),
+                    theme.tab_hover.into(),
+                    theme.tile.into()
+                )
             );
         }
+    }
+
+    /// The selected row is the strongest pill, the pointer's a fainter one, a pinned tile at rest
+    /// the faintest, and all of them are there (not clear), in both appearances.
+    #[test]
+    fn the_selected_pill_is_stronger_than_the_hover_pill_and_both_than_a_resting_tile() {
+        for dark in [false, true] {
+            let v = veils(dark);
+            assert!(v.selected > v.hover, "dark {dark}");
+            assert!(v.hover > v.rest, "dark {dark}");
+            assert!(v.rest > 0. && v.selected < 0.5, "dark {dark}");
+        }
+        // The dark sidebar's pill is the reference's: about 16 % lighter.
+        assert!((veils(true).selected - 0.16).abs() < 1e-6);
+        assert_eq!(PILL_R, 10.);
+        assert_eq!(Look::Side.radius(), 10.);
+        assert_eq!(Look::Pin.radius(), 10.);
+        // The strip's tab is not a pill.
+        assert_eq!(Look::Top.radius(), 6.);
+        // A row keeps its height: the list maths hold (`sidebar::ROW_PITCH`).
+        assert_eq!((SIDE_ROW_H, PIN_H), (32., 40.));
+        assert_eq!(Look::Side.height(), SIDE_ROW_H);
+        assert_eq!(Look::Pin.height(), PIN_H);
+    }
+
+    /// The text of a row stays readable on its pill in every space's tint: the ink on the selected
+    /// pill over the sidebar's top and bottom, for all eight accents in both appearances, is at
+    /// least 4.5 : 1 (the veil changes the ground the ink sits on, so the contrast is checked here
+    /// and not assumed from the sidebar's).
+    #[test]
+    fn the_ink_is_readable_on_the_pill_over_every_accents_sidebar() {
+        fn over(veil: Hsla, base: Hsla) -> gpui::Rgba {
+            let (v, b) = (gpui::Rgba::from(veil), gpui::Rgba::from(base));
+            let mix = |top: f32, under: f32| top * v.a + under * (1. - v.a);
+            gpui::Rgba {
+                r: mix(v.r, b.r),
+                g: mix(v.g, b.g),
+                b: mix(v.b, b.b),
+                a: 1.,
+            }
+        }
+        fn luminance(c: gpui::Rgba) -> f32 {
+            let linear = |c: f32| {
+                if c <= 0.040_45 {
+                    c / 12.92
+                } else {
+                    ((c + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b)
+        }
+        let contrast = |a: gpui::Rgba, b: gpui::Rgba| {
+            let (a, b) = (luminance(a), luminance(b));
+            (a.max(b) + 0.05) / (a.min(b) + 0.05)
+        };
+        for dark in [false, true] {
+            let theme = Theme::new(dark);
+            let pill = tints(Look::Side, theme);
+            for accent in 0..8 {
+                let frame = crate::ui::theme::frame_colours(accent, dark);
+                for ground in [frame.sidebar_top, frame.sidebar_bottom] {
+                    for veil in [pill.selected, pill.hover, pill.tile] {
+                        let seen = over(veil, ground);
+                        let ratio = contrast(theme.ink, seen);
+                        assert!(
+                            ratio >= 4.5,
+                            "accent {accent}, dark {dark}: ink on its pill is {ratio:.2}:1"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// P6 decision 3: the close button shows on the selected row and under the pointer, and
+    /// nowhere else; it is always laid out, so the title never moves when it appears.
+    #[test]
+    fn the_close_button_shows_on_the_selected_row_and_on_hover_only() {
+        // (at rest, with the pointer on the row)
+        assert_eq!(close_opacity(true), (1., 1.));
+        assert_eq!(close_opacity(false), (0., 1.));
+        // The row builds the button from these numbers, through its hover group (source: a row
+        // cannot be drawn in a test).
+        let source = include_str!("tab_row.rs");
+        let button = &source[source.find("fn close_button(").unwrap()..];
+        let button = &button[..button.find("/// The close button's square").unwrap()];
+        assert!(button.contains("close_opacity(selected)"), "{button}");
+        assert!(button.contains(".opacity(rest)"), "{button}");
+        assert!(button.contains(".group_hover(group,"), "{button}");
+        assert!(button.contains("Icon::Close"), "{button}");
+        assert!(button.contains("cx.stop_propagation()"), "{button}");
+        assert!(button.contains("\"tab.close\""), "{button}");
+        // The sidebar's rows use it, the strip keeps its ×.
+        let row = &source[source.find("pub(super) fn tab(").unwrap()..];
+        assert!(row.contains("close_button(id, group, selected, theme, hover, browser, root)"));
+    }
+
+    /// The sidebar's rows show titles; only the top strip's selected tab shows its site.
+    #[test]
+    fn a_sidebar_row_shows_its_title_and_only_the_strips_selected_tab_its_site() {
+        assert!(shows_site(Look::Top, true));
+        assert!(!shows_site(Look::Top, false));
+        assert!(!shows_site(Look::Side, true));
+        assert!(!shows_site(Look::Side, false));
+        assert!(!shows_site(Look::Pin, true));
+    }
+
+    /// The site's icon is 16 pt (18 on a pinned tile), its corners are rounded 4, and so are those
+    /// of the letter that stands for it.
+    #[test]
+    fn the_icon_is_16_points_and_the_tile_around_it_fits() {
+        assert_eq!(icon_size(false), 16.);
+        assert_eq!(icon_size(true), 18.);
+        // The combinations that exist: a list row is never pinned, a pinned tile always is.
+        for (look, pinned) in [
+            (Look::Side, false),
+            (Look::Pin, true),
+            (Look::Top, false),
+            (Look::Top, true),
+        ] {
+            assert!(
+                tile_size(look, pinned) >= icon_size(pinned),
+                "{look:?} pinned {pinned}"
+            );
+        }
+        assert_eq!(tile_size(Look::Side, false), 16.);
+        assert_eq!(ICON_R, 4.);
     }
 
     #[test]

@@ -89,7 +89,12 @@ pub mod peek;
 pub mod peek_panel;
 pub mod popover;
 pub mod sidebar;
+#[allow(
+    dead_code,
+    reason = "P6-B: space_forms::space_menu and overflow_menu are replaced by space_menu.rs; the integration deletes them with their tests"
+)]
 pub mod space_forms;
+pub mod space_menu;
 pub mod suggestions;
 pub mod tab_row;
 pub mod text_input;

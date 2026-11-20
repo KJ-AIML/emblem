@@ -1,20 +1,28 @@
-//! The foot of the sidebar (P5): under the "New tab" row, one row of icon buttons, as in Zen, Arc,
-//! Dia and Search: `[profile badge, only with two or more profiles] [one emoji button per space,
-//! the current one on a rounded wash] [… when they do not all fit] [+]`.
+//! The bottom bar of the sidebar (P6, decision 6; it replaces the P5 foot): one row under the tab
+//! list, `[downloads button] [one dot per space] [chevron]`, as in Dia and Zen. The module keeps its
+//! name and `FOOT_H` (the sidebar's seam); the P5 foot's row of emoji buttons, its profile badge and
+//! its `+` are gone (the emoji stays as the space's icon in menus, the profile is in the chevron's
+//! menu and on the new-tab page's chip).
 //!
-//! - A click on a space enters it (`space.enter`); a right click opens its menu (`space_forms`);
-//!   `+` opens the New Space card; the badge opens the profile menu; "…" lists the spaces that did
-//!   not fit. Every answer is an engine command run through `tab_row::run`, which calls
-//!   `Browser::ui`: the path a menu item takes. The foot never touches state.
-//! - The menus and cards are a `Popover` (`popover`) drawn inside the foot's own element tree, above
-//!   the row: part of the sidebar, so it works in the peek's panel too, and no native overlay is
-//!   needed. It closes on an outside click (`on_mouse_down_out`), on Esc, and when the keyboard
-//!   leaves it (a click on a page takes it: `on_focus_out`). When it closes by the person's own
-//!   answer (Esc, Cancel, a command) the page gets the keyboard back (`BrowserEvent::FocusPage`,
-//!   the same path the window takes for a find bar or a dialog); after an outside click it gets
-//!   it back too, unless that click gave the keyboard to something else (the address field).
+//! - **The downloads button** (`Icon::Download`) runs what the Show Downloads menu item runs:
+//!   `page.open {"page":"downloads"}`.
+//! - **The dots**: one per space, 6 pt, the current one 8 pt and bright, the others dim, 8 pt apart.
+//!   A click enters the space (`space.enter`); a right click opens the space menu about that space
+//!   (`space_menu`). More dots than fit (at most 9, fewer in a narrow sidebar): the first and the
+//!   last stay, the window of dots around the current space shows, and a "…" stands for each gap
+//!   and opens the menu. The current space is always a dot.
+//! - **The chevron** (`Icon::ChevronDown`) opens the space menu about the current space.
+//! - With the `spaces` flag off (R6) the bar is the downloads button alone.
+//!
+//! The menus and cards are a `Popover` (`popover`) drawn inside the bar's own element tree, above the
+//! row: part of the sidebar, so it works in the peek's panel too, and no native overlay is needed.
+//! It closes on an outside click (`on_mouse_down_out`), on Esc, and when the keyboard leaves it (a
+//! click on a page takes it: `on_focus_out`). The one exception to "inside the sidebar" is the menu
+//! the new-tab page's chip opens (`open_profile_menu`): it is drawn at the chip (a deferred,
+//! anchored element), because the chip is not in the sidebar.
+//!
 //! - **The keyboard** (P5 review H1): GPUI focus is the popover's own, but a GPUI entry in front
-//!   of a page also needs AppKit's first responder moved, and the foot cannot do that (the window
+//!   of a page also needs AppKit's first responder moved, and the bar cannot do that (the window
 //!   owns the native view). So a popover that opens says so (`BrowserEvent::FootOpened`) and the
 //!   window does what it does for its other text entries: `HostView::focus_gpui` in the main
 //!   window, `Overlay::make_key` in the peek's panel (which also holds the peek out while the
@@ -24,61 +32,67 @@
 //!   (`Foot::end`) and one pure machine (`Session`): the window is told (`FootClosed`, which lets go
 //!   of the peek), and the page gets the keyboard back (`FocusPage`) unless something else took it.
 //!   An app switch does not end it (a typed name survives), a profile switch does (a card would
-//!   create in the other profile), and so does the foot going away (the flag off, the tabs moved
-//!   to the top: `on_release`).
+//!   create in the other profile), and so does the flag going off and the bar going away
+//!   (`on_release`).
 //!
 //! `FootModel` and its layout maths are the pure part (no GPUI): what shows for a state (nothing
-//! with the `spaces` flag off or with the tabs across the top), and how many icons fit the
-//! sidebar's width (the rest go to "…"). The `Foot` view is made by `entity` once per window that
-//! draws the sidebar (the main window, and the peek's panel, each its own: GPUI keeps it as the
-//! window's element state) and handed to `sidebar::Parts`. A window asks for it on every frame
-//! the flag is on and the tabs are on the left, whether or not the sidebar is drawn (folded, it
-//! is kept with no width); it is dropped, and a popover open in it with it, only when the flag
-//! goes off or the tabs move to the top.
+//! with the tabs across the top), and which dots fit the sidebar's width. The `Foot` view is made by
+//! `entity` once per window that draws the sidebar (the main window, and the peek's panel, each its
+//! own: GPUI keeps it as the window's element state) and handed to `sidebar::Parts`. A window asks
+//! for it on every frame the tabs are on the left, whether or not the sidebar is drawn (folded, it
+//! is kept with no width); it is dropped, and a popover open in it with it, only when the tabs move
+//! to the top.
 
 use emblem_blueprint::TabsPosition;
 use emblem_domain::BrowserState;
 use emblem_primitives::{ProfileId, SpaceId};
 use emblem_sys_mac::trampoline;
 use gpui::{
-    AnyElement, App, Context, ElementId, Entity, FocusHandle, FontWeight, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, ScrollHandle, Stateful, Subscription, WeakEntity,
-    Window, div, prelude::*, px,
+    Anchor as Corner, AnyElement, App, Bounds, Context, ElementId, Entity, FocusHandle, Global,
+    Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, ScrollHandle,
+    SharedString, Stateful, Subscription, WeakEntity, Window, anchored, deferred, div, point,
+    prelude::*, px,
 };
+use serde_json::json;
 
 use crate::app::{Browser, BrowserEvent, with_browser};
 use crate::menu::CardKind;
 use crate::ui::guarded;
+use crate::ui::icons::{Icon, icon};
+use crate::ui::notice;
 use crate::ui::popover::{
     self, Content, GAP_ABOVE, Key, MENU_W, Outcome, Popover, left_for, width_for,
 };
-use crate::ui::space_forms::{
-    self, Action, Card, CardEvent, CardView, Command, Subject, overflow_menu, profile_menu,
-    space_menu,
-};
+use crate::ui::space_forms::{self, Action, Card, CardEvent, CardView, Command, Subject};
+use crate::ui::space_menu::{self, Pick};
+use crate::ui::tab_row::{Look, tints};
 use crate::ui::theme::Theme;
 use crate::ui::window::WindowView;
 
 // ---- the maths: sizes and what fits -------------------------------------------------------------------
 
-/// A button of the foot: a square this many points on a side.
+/// A button of the bar: a square this many points on a side.
 pub const BTN: f32 = 26.;
-/// The gap between buttons (Search's `HStack(spacing: 2)`).
-pub const GAP: f32 = 2.;
 /// The padding at the row's sides, as the other rows of the sidebar have.
 pub const PAD_X: f32 = 8.;
-/// The padding above the row (under the "New tab" row) and below it.
+/// The padding above the row (under the tab list) and below it.
 const PAD_TOP: f32 = 2.;
 const PAD_BOTTOM: f32 = 8.;
-/// The foot's height: the button and its padding. Fixed, so the list above it (`flex_1`) takes
-/// what is left and `sidebar::split` and the list's height maths hold.
+/// The bar's height: the button and its padding. Fixed, so the list above it (`flex_1`) takes what
+/// is left and `sidebar::split` and the list's height maths hold.
 pub const FOOT_H: f32 = BTN + PAD_TOP + PAD_BOTTOM;
-/// The profile badge's circle (Search's `ProfileBadge`: a 17 pt circle in a 26 pt button).
-pub const BADGE_D: f32 = 17.;
-/// A button's corner radius, the sidebar rows'.
+/// A dot's diameter, the current one's, and the gap between dots, in points.
+pub const DOT: f32 = 6.;
+pub const DOT_CURRENT: f32 = 8.;
+pub const DOT_GAP: f32 = 8.;
+/// The most dots the row ever shows, whatever the width and the number of spaces.
+pub const MAX_DOTS: usize = 9;
+/// The room kept between the dots and the buttons beside them.
+const DOTS_MARGIN: f32 = 4.;
+/// A button's corner radius, the sidebar rows' pill.
 const BTN_R: f32 = 8.;
-/// The most buttons the maths counts: a bound for its loop (the widest sidebar holds 14).
-const MAX_SLOTS: usize = 64;
+/// The least the dots' windowing works with: the first, a gap, the current, a gap, the last.
+const MIN_CAPACITY: usize = 5;
 
 /// `n` as an `f32` (a small count: exact).
 fn f(n: usize) -> f32 {
@@ -90,23 +104,54 @@ fn usable(width: f32) -> f32 {
     if width.is_finite() { width.max(0.) } else { 0. }
 }
 
-/// How many buttons fit a sidebar `width` points wide: the row's room (the width less the padding
-/// at its sides) holds `n` buttons when `n * BTN + (n - 1) * GAP` points do.
-pub fn slots(width: f32) -> usize {
-    let room = usable(width) - 2. * PAD_X;
-    let mut n = 0;
-    while n < MAX_SLOTS && f(n + 1) * BTN + f(n) * GAP <= room {
+/// What a slot of the dots row is: a space's dot, or a "…" standing for the spaces left out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Slot {
+    /// The dot of the space at this index of `FootModel::spaces`.
+    Dot { index: usize, current: bool },
+    /// "…": spaces were left out here. It opens the space menu.
+    More,
+}
+
+impl Slot {
+    /// The width the slot takes in the row: the dot and the gap around it (half of `DOT_GAP` on each
+    /// side), which is also the width of its click target.
+    pub const fn width(self) -> f32 {
+        match self {
+            Slot::Dot { current: true, .. } => DOT_CURRENT + DOT_GAP,
+            Slot::Dot { current: false, .. } | Slot::More => DOT + DOT_GAP,
+        }
+    }
+}
+
+/// The width of a row of slots.
+pub fn dots_width(slots: &[Slot]) -> f32 {
+    slots.iter().map(|s| s.width()).sum()
+}
+
+/// The room the dots have in a sidebar `width` points wide: what is between the downloads button and
+/// the chevron, less a margin on each side.
+fn dots_room(width: f32) -> f32 {
+    usable(width) - 2. * (PAD_X + BTN + DOTS_MARGIN)
+}
+
+/// How many slots (dots and "…"s) fit a sidebar `width` wide, at most `MAX_DOTS`: the row holds `n`
+/// when the current space's dot and `n - 1` others do.
+pub fn dot_capacity(width: f32) -> usize {
+    let room = dots_room(width);
+    let mut n = 1;
+    while n < MAX_DOTS && dots_width_of(n + 1) <= room {
         n += 1;
     }
     n
 }
 
-/// The x of the middle of button `slot`, from the sidebar's left edge: where a popover hangs.
-pub fn center_x(slot: usize) -> f32 {
-    PAD_X + f(slot) * (BTN + GAP) + BTN / 2.
+/// The width of `n` slots, one of them the current space's dot.
+fn dots_width_of(n: usize) -> f32 {
+    (DOT_CURRENT + DOT_GAP) + f(n.saturating_sub(1)) * (DOT + DOT_GAP)
 }
 
-/// One space as the foot shows it.
+/// One space as the bar shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FootSpace {
     pub id: SpaceId,
@@ -115,122 +160,196 @@ pub struct FootSpace {
     pub current: bool,
 }
 
-/// What the foot shows for a state. Pure: built from `BrowserState`, tested without a window.
+/// What the bar shows for a state. Pure: built from `BrowserState`, tested without a window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FootModel {
-    /// Is there a foot at all? Not with the `spaces` flag off, nor with the tabs across the top
-    /// (spaces are reached by menu and ⌃1 to ⌃9 there).
+    /// Is there a bar at all? Not with the tabs across the top (spaces are reached by menu and ⌃1
+    /// to ⌃9 there).
     pub visible: bool,
+    /// The `spaces` flag is on: the dots and the chevron show (flag off: the downloads button
+    /// alone, R6).
+    pub spaces_on: bool,
+    /// The spaces, in order; none with the flag off.
     pub spaces: Vec<FootSpace>,
-    /// The current profile's first letter, upper case; only with two or more profiles.
-    pub badge: Option<char>,
-    /// The `+` button.
-    pub plus: bool,
 }
 
-/// What a button of the row is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Item {
-    Badge,
-    /// The space at this index of `FootModel::spaces`.
-    Space(usize),
-    /// "…": the spaces that did not fit.
-    More,
-    Plus,
-}
-
-/// The buttons that fit, in order, and the spaces that did not.
+/// What the row shows, for a sidebar of some width.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Layout {
-    pub items: Vec<Item>,
-    /// Indices into `FootModel::spaces`, in order: what the "…" menu lists.
-    pub overflow: Vec<usize>,
+    /// The downloads button (the left one).
+    pub downloads: bool,
+    /// The dots and "…"s, in order, centred between the buttons.
+    pub dots: Vec<Slot>,
+    /// The chevron (the right one).
+    pub chevron: bool,
 }
 
 impl FootModel {
-    /// A foot that shows nothing.
+    /// A bar that shows nothing.
     fn hidden() -> FootModel {
         FootModel {
             visible: false,
+            spaces_on: false,
             spaces: Vec::new(),
-            badge: None,
-            plus: false,
         }
     }
 
     pub fn of(state: &BrowserState) -> FootModel {
-        let visible =
-            state.settings.flags.spaces && state.settings.tabs_position == TabsPosition::Left;
-        if !visible {
+        if state.settings.tabs_position != TabsPosition::Left {
             return FootModel::hidden();
         }
+        let spaces_on = state.settings.flags.spaces;
         let current = state.spaces.current();
         FootModel {
-            visible,
-            spaces: state
-                .spaces
-                .list()
-                .iter()
-                .map(|s| FootSpace {
-                    id: s.id,
-                    icon: s.icon.clone(),
-                    name: s.name.clone(),
-                    current: s.id == current,
-                })
-                .collect(),
-            badge: state
-                .profiles
-                .several()
-                .then(|| state.profiles.current_profile().name.chars().next())
-                .flatten()
-                .and_then(|c| c.to_uppercase().next()),
-            // At the limit a New Space card could not succeed: no `+` (P5 review M2).
-            plus: !space_forms::at_space_cap(state),
+            visible: true,
+            spaces_on,
+            spaces: if spaces_on {
+                state
+                    .spaces
+                    .list()
+                    .iter()
+                    .map(|s| FootSpace {
+                        id: s.id,
+                        icon: s.icon.clone(),
+                        name: s.name.clone(),
+                        current: s.id == current,
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            },
         }
     }
 
-    /// The buttons for a sidebar `width` wide. The badge comes first and `+` last. When the
-    /// spaces do not all fit, the last button before `+` is "…" and the spaces that did not fit go
-    /// to its menu; the current space always stays in the row (it takes the place of the last one
-    /// shown), and at least one space is shown.
+    /// The row for a sidebar `width` wide.
     pub fn layout(&self, width: f32) -> Layout {
-        if !self.visible {
-            return Layout {
-                items: Vec::new(),
-                overflow: Vec::new(),
-            };
+        Layout {
+            downloads: self.visible,
+            dots: if self.visible && self.spaces_on {
+                dots(&self.spaces, dot_capacity(width))
+            } else {
+                Vec::new()
+            },
+            chevron: self.visible && self.spaces_on,
         }
-        let fixed = usize::from(self.badge.is_some()) + usize::from(self.plus);
-        let room = slots(width).saturating_sub(fixed);
-        let count = self.spaces.len();
-        let (shown, overflow): (Vec<usize>, Vec<usize>) = if count <= room {
-            ((0..count).collect(), Vec::new())
-        } else {
-            // "…" takes a slot of its own; one space is always shown.
-            let fit = room.saturating_sub(1).max(1).min(count);
-            let current = self.spaces.iter().position(|s| s.current);
-            let mut shown: Vec<usize> = (0..fit).collect();
-            if let Some(current) = current.filter(|c| *c >= fit)
-                && let Some(last) = shown.last_mut()
-            {
-                *last = current;
-            }
-            let overflow = (0..count).filter(|i| !shown.contains(i)).collect();
-            (shown, overflow)
-        };
-        let mut items = Vec::with_capacity(shown.len() + 3);
-        if self.badge.is_some() {
-            items.push(Item::Badge);
-        }
-        items.extend(shown.into_iter().map(Item::Space));
-        if !overflow.is_empty() {
-            items.push(Item::More);
-        }
-        if self.plus {
-            items.push(Item::Plus);
-        }
-        Layout { items, overflow }
     }
+}
+
+/// The slots for `spaces` in a row that holds `capacity` of them. A row that holds them all shows a
+/// dot each. Otherwise the first and the last space stay, a window of dots around the current space
+/// shows (as wide as the room allows, centred on it where it can be), and a "…" stands for each gap
+/// between the window and the first or the last. The current space is always a dot, the dots are in
+/// order, and a "…" is only where a space was left out.
+pub fn dots(spaces: &[FootSpace], capacity: usize) -> Vec<Slot> {
+    let n = spaces.len();
+    let current = spaces.iter().position(|s| s.current).unwrap_or(0);
+    let dot = |index: usize| Slot::Dot {
+        index,
+        current: index == current,
+    };
+    if n <= capacity {
+        return (0..n).map(dot).collect();
+    }
+    let capacity = capacity.max(MIN_CAPACITY);
+    // What the first, the window `lo..=hi`, the last and the gaps between them take, in slots.
+    let cost = |lo: usize, hi: usize| {
+        let first = usize::from(lo > 0);
+        let last = usize::from(hi + 1 < n);
+        let gap_before = usize::from(lo >= 2);
+        let gap_after = usize::from(hi + 3 <= n);
+        (hi - lo + 1) + first + last + gap_before + gap_after
+    };
+    // The window starts at the current space and takes one more on each side while the room lasts
+    // (a side that is blocked leaves the room to the other).
+    let (mut lo, mut hi) = (current, current);
+    loop {
+        let mut grew = false;
+        if lo > 0 && cost(lo - 1, hi) <= capacity {
+            lo -= 1;
+            grew = true;
+        }
+        if hi + 1 < n && cost(lo, hi + 1) <= capacity {
+            hi += 1;
+            grew = true;
+        }
+        if !grew {
+            break;
+        }
+    }
+    let mut slots = Vec::with_capacity(capacity);
+    if lo > 0 {
+        slots.push(dot(0));
+    }
+    if lo >= 2 {
+        slots.push(Slot::More);
+    }
+    slots.extend((lo..=hi).map(dot));
+    if hi + 3 <= n {
+        slots.push(Slot::More);
+    }
+    if hi + 1 < n {
+        slots.push(dot(n - 1));
+    }
+    slots
+}
+
+/// The x of the left edge of the first slot of `slots` in a sidebar `width` wide: the row is
+/// centred between the buttons.
+pub fn dots_left(width: f32, slots: &[Slot]) -> f32 {
+    let region = usable(width) - 2. * (PAD_X + BTN);
+    PAD_X + BTN + ((region - dots_width(slots)) / 2.).max(0.)
+}
+
+/// The x of the middle of slot `index` of `slots`, from the sidebar's left edge: where a popover
+/// hangs from a dot.
+pub fn slot_center_x(width: f32, slots: &[Slot], index: usize) -> f32 {
+    let before: f32 = slots.iter().take(index).map(|s| s.width()).sum();
+    dots_left(width, slots) + before + slots.get(index).map_or(0., |s| s.width()) / 2.
+}
+
+/// The x of the middle of the chevron, from the sidebar's left edge.
+pub fn chevron_center_x(width: f32) -> f32 {
+    usable(width) - PAD_X - BTN / 2.
+}
+
+/// What the downloads button runs: the Show Downloads menu item's command.
+pub fn downloads_command() -> Command {
+    Command {
+        id: "page.open",
+        params: json!({ "page": "downloads" }),
+    }
+}
+
+/// What a press on the new-tab page's chip does (`open_profile_menu`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChipRoute {
+    /// Nothing: the press that has just closed its menu only closes it, and with the `spaces` flag
+    /// off there are no profiles to show.
+    Nothing,
+    /// The notice that says where the profiles are: no sidebar is drawn to show the menu.
+    Notice,
+    /// The menu opens at the chip.
+    Open,
+}
+
+/// What a press on the chip does: `just_closed` is the press that closed the chip's menu a moment
+/// ago (the same press lands on the chip), `sidebar_drawn` whether this window draws a sidebar (the
+/// menu is drawn by the bar in it).
+pub fn chip_route(spaces_on: bool, sidebar_drawn: bool, just_closed: bool) -> ChipRoute {
+    if just_closed || !spaces_on {
+        ChipRoute::Nothing
+    } else if !sidebar_drawn {
+        ChipRoute::Notice
+    } else {
+        ChipRoute::Open
+    }
+}
+
+/// The colours of the dots: the current space's (bright), the others' (dim) and the one under the
+/// pointer. Ink at three strengths, so they follow the sidebar's tint like the pills do.
+pub fn dot_colours(theme: Theme) -> (Hsla, Hsla, Hsla) {
+    let ink = Hsla::from(theme.ink);
+    (ink, ink.opacity(0.4), ink.opacity(0.75))
 }
 
 // ---- the keyboard hand-off: a pure machine ---------------------------------------------------------
@@ -345,25 +464,33 @@ pub fn app_is_away(window_active: bool, other_window_active: bool) -> bool {
 // ---- the view ---------------------------------------------------------------------------------------------
 
 /// What an open popover hangs from: pressing the same thing again closes it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum Anchor {
-    Badge,
-    Plus,
+    Chevron,
     More,
-    Space(SpaceId),
+    Dot(SpaceId),
+    /// The new-tab page's chip, at these bounds in the window (`open_profile_menu`).
+    Chip(Bounds<Pixels>),
 }
 
-/// The foot as a view: the row, and the popover over it.
+/// The main window's bar, for `open_profile_menu`: the new-tab page is not in the sidebar and finds
+/// the bar through this.
+struct MainFoot(WeakEntity<Foot>);
+
+impl Global for MainFoot {}
+
+/// The bar as a view: the row, and the popover over it.
 pub struct Foot {
     browser: Entity<Browser>,
     /// The main window's view, which a tab press reports to (`tab_row::run`).
     root: WeakEntity<WindowView>,
-    /// Whether this foot is the peek's panel's (a window of its own, a child of the main one) and
+    /// Whether this bar is the peek's panel's (a window of its own, a child of the main one) and
     /// not the main window's: it takes the keyboard by making the panel the key window.
     panel: bool,
-    /// The sidebar's width as the window drew it, for what fits and for the popover's clamp.
+    /// The sidebar's width as the window drew it (0 while it is not drawn), for what fits and for
+    /// the popover's clamp.
     width: f32,
-    pop: Popover<Action, Card>,
+    pop: Popover<Pick, Card>,
     /// What the open popover hangs from, and the x of it. Kept past a pick (which closes the state
     /// machine), so that the card a menu row opens hangs from the same place.
     anchor: Option<(Anchor, f32)>,
@@ -378,7 +505,7 @@ pub struct Foot {
     /// What the popover's keys go to (a menu's rows have no focus of their own).
     focus: FocusHandle,
     /// The press that has just closed the popover, so that the button it landed on does not open it
-    /// again at once (a second press on `+` closes its card).
+    /// again at once (a second press on the chevron closes its menu).
     closed_by_press: Option<Anchor>,
     /// What the window has been told of the popover (`Session`): the one place that knows whether
     /// it owes the page the keyboard.
@@ -388,16 +515,15 @@ pub struct Foot {
     _active: Option<Subscription>,
     /// The browser changing: a profile switch closes the popover (`state_changed`).
     _watch: Subscription,
-    /// This foot being dropped (the flag off, the tabs moved to the top, the panel's window closed)
-    /// ends a popover that is open in it (`released`).
+    /// This bar being dropped (the tabs moved to the top, the panel's window closed) ends a popover
+    /// that is open in it (`released`).
     _release: Subscription,
 }
 
-/// The foot's view for this window, or `None` when there is no foot (the flag is off, the tabs are
-/// across the top): the window's own state for it is dropped then, and a popover that was open goes
-/// with it. `width` is the sidebar's width in this window; `panel` says whether the window is the
-/// peek's panel. Call it before reading the browser's state for the frame (it needs the app
-/// mutably).
+/// The bar's view for this window, or `None` when there is no bar (the tabs are across the top): the
+/// window's own state for it is dropped then, and a popover that was open goes with it. `width` is
+/// the sidebar's width in this window; `panel` says whether the window is the peek's panel. Call it
+/// before reading the browser's state for the frame (it needs the app mutably).
 pub fn entity(
     window: &mut Window,
     cx: &mut App,
@@ -414,12 +540,38 @@ pub fn entity(
         Foot::new(browser, root, panel, window, cx)
     });
     foot.update(cx, |foot, _| foot.width = usable(width));
+    // The main window's bar is where the new-tab page's chip finds it (set when it changes: setting
+    // a global every frame would queue an effect every frame).
+    if !panel
+        && cx
+            .try_global::<MainFoot>()
+            .is_none_or(|g| g.0.entity_id() != foot.entity_id())
+    {
+        cx.set_global(MainFoot(foot.downgrade()));
+    }
     Some(foot)
 }
 
-/// The foot as the element `Parts` carries.
+/// The bar as the element `Parts` carries.
 pub fn part(foot: &Option<Entity<Foot>>) -> Option<AnyElement> {
     foot.as_ref().map(|f| f.clone().into_any_element())
+}
+
+/// Opens the profile menu under `anchor` (the bounds of the new-tab page's chip, in the window):
+/// the profiles with a check on the current one, New Profile…, Rename Profile…, Delete Profile….
+/// It is the main window's bar that shows it, at the chip; with the sidebar folded away or squeezed
+/// out there is no bar to draw it and a notice says where the profiles are. Runs under the guard.
+#[allow(
+    dead_code,
+    reason = "P6-B: the new-tab page's chip (Task D) is the first caller; the integration removes this"
+)]
+pub fn open_profile_menu(window: &mut Window, cx: &mut App, anchor: Bounds<Pixels>) {
+    trampoline::guard(|| {
+        let Some(foot) = cx.try_global::<MainFoot>().and_then(|g| g.0.upgrade()) else {
+            return;
+        };
+        foot.update(cx, |foot, cx| foot.open_chip_menu(anchor, window, cx));
+    });
 }
 
 impl Foot {
@@ -562,21 +714,24 @@ impl Foot {
     }
 
     /// The browser changed: a popover opened in another profile than the current one closes (a card
-    /// would make its space or profile in the one now showing).
+    /// would make its space or profile in the one now showing), and so does one that is open when
+    /// the `spaces` flag goes off (the bar stays, with the downloads button alone).
     fn state_changed(&mut self, cx: &mut Context<Foot>) {
         if !self.session.is_open() {
             return;
         }
-        let now = self.browser.read(cx).state().profiles.current().clone();
-        if self.session.profile_changed(&now) {
+        let state = self.browser.read(cx).state();
+        let now = state.profiles.current().clone();
+        let gone = !state.settings.flags.spaces;
+        if gone || self.session.profile_changed(&now) {
             self.end(Ended::Answered, cx);
         }
     }
 
-    /// The foot is being dropped (the flag went off, the tabs moved to the top, the panel's window
-    /// closed): a popover open in it ends with it, and the window is told. The popover had the
-    /// keyboard and its handles go with it, so the main window's page gets it back; the panel's
-    /// window gives the key back by itself.
+    /// The bar is being dropped (the tabs moved to the top, the panel's window closed): a popover
+    /// open in it ends with it, and the window is told. The popover had the keyboard and its
+    /// handles go with it, so the main window's page gets it back; the panel's window gives the key
+    /// back by itself.
     fn released(&mut self, cx: &mut App) {
         let how = if self.panel {
             Ended::KeyboardLeft { elsewhere: true }
@@ -631,7 +786,7 @@ impl Foot {
         &mut self,
         anchor: Anchor,
         x: f32,
-        rows: Vec<popover::Row<Action>>,
+        rows: Vec<popover::Row<Pick>>,
         window: &mut Window,
         cx: &mut Context<Foot>,
     ) {
@@ -686,23 +841,56 @@ impl Foot {
     }
 
     /// A card for the bar's menu item `kind` (New Space…, Rename “X”…, New Profile…, Rename
-    /// Profile…, Delete Profile…): the card the foot's own menus open, hung from the `+`.
+    /// Profile…, Delete Profile…): the card the bar's own menus open, hung from the chevron.
     pub fn open_kind(&mut self, kind: CardKind, window: &mut Window, cx: &mut Context<Foot>) {
         let card = space_forms::card_for(kind, self.browser.read(cx).state());
-        let model = self.model(cx);
-        let slot = model
-            .layout(self.sidebar_w())
-            .items
-            .iter()
-            .position(|i| *i == Item::Plus)
-            .unwrap_or(0);
-        self.open_card(Anchor::Plus, center_x(slot), &card, window, cx);
+        let x = chevron_center_x(self.sidebar_w());
+        self.open_card(Anchor::Chevron, x, &card, window, cx);
+    }
+
+    /// Opens the profile menu at the new-tab page's chip (`open_profile_menu`). With no sidebar
+    /// drawn in this window (folded away, squeezed out) there is nothing to draw it: the notice says
+    /// where the profiles are. Pressing the chip again while its menu is open only closes it.
+    fn open_chip_menu(&mut self, at: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Foot>) {
+        let just_closed = matches!(self.closed_by_press, Some(Anchor::Chip(_)));
+        let spaces_on = self.browser.read(cx).state().settings.flags.spaces;
+        match chip_route(spaces_on, self.width > 0., just_closed) {
+            ChipRoute::Nothing => {}
+            ChipRoute::Notice => {
+                with_browser(&self.browser, cx, |b, cx| {
+                    b.show_notice(notice::Notice::info(CHIP_NEEDS_SIDEBAR), cx);
+                });
+            }
+            ChipRoute::Open => {
+                let rows = space_menu::profile_rows(self.browser.read(cx).state());
+                let x = f32::from(at.center().x);
+                self.open_menu(Anchor::Chip(at), x, rows, window, cx);
+            }
+        }
     }
 
     /// Opens `card` where the popover that is open (or was, a moment ago) hangs from.
     fn open_here(&mut self, card: &Card, window: &mut Window, cx: &mut Context<Foot>) {
-        let (anchor, x) = self.anchor.unwrap_or((Anchor::Plus, center_x(0)));
+        let (anchor, x) = self.hung_from();
         self.open_card(anchor, x, card, window, cx);
+    }
+
+    /// Opens `rows` as a menu where the popover that is open (or was, a moment ago) hangs from: the
+    /// colour list in place of the space menu.
+    fn open_menu_here(
+        &mut self,
+        rows: Vec<popover::Row<Pick>>,
+        window: &mut Window,
+        cx: &mut Context<Foot>,
+    ) {
+        let (anchor, x) = self.hung_from();
+        self.open_menu(anchor, x, rows, window, cx);
+    }
+
+    /// Where the popover that is open (or was, a moment ago) hangs from; the chevron when none.
+    fn hung_from(&self) -> (Anchor, f32) {
+        self.anchor
+            .unwrap_or((Anchor::Chevron, chevron_center_x(self.sidebar_w())))
     }
 
     /// What a card said.
@@ -757,14 +945,18 @@ impl Foot {
     }
 
     /// A row of the menu was chosen (clicked, or Return on it).
-    fn act(&mut self, action: Action, window: &mut Window, cx: &mut Context<Foot>) {
+    fn act(&mut self, pick: Pick, window: &mut Window, cx: &mut Context<Foot>) {
         // A row for a space or a profile that has gone since the menu opened runs nothing.
-        if !space_forms::action_is_current(&action, self.browser.read(cx).state()) {
+        if !space_menu::pick_is_current(&pick, self.browser.read(cx).state()) {
             self.finish(cx);
             return;
         }
-        match &action {
-            Action::Open(card) => self.open_here(card, window, cx),
+        match &pick {
+            Pick::Do(Action::Open(card)) => self.open_here(card, window, cx),
+            Pick::Colours(space) => {
+                let rows = space_menu::colour_rows(self.browser.read(cx).state(), *space);
+                self.open_menu_here(rows, window, cx);
+            }
             other => {
                 self.finish(cx);
                 if let Some(command) = other.command() {
@@ -776,55 +968,46 @@ impl Foot {
 
     // ---- presses --------------------------------------------------------------------------------
 
-    /// A left press on a button of the row.
-    fn pressed(&mut self, item: Item, slot: usize, window: &mut Window, cx: &mut Context<Foot>) {
-        let model = self.model(cx);
-        let x = center_x(slot);
-        match item {
-            Item::Space(index) => {
-                if let Some(space) = model.spaces.get(index).filter(|s| !s.current) {
-                    if self.session.is_open() {
-                        self.end_later(window, cx);
-                    }
-                    self.run(&space_forms::enter(space.id), window, cx);
-                }
-            }
-            Item::Plus => {
-                if self.closed_by_press != Some(Anchor::Plus) {
-                    self.open_card(Anchor::Plus, x, &Card::NewSpace, window, cx);
-                }
-            }
-            Item::Badge => {
-                if self.closed_by_press != Some(Anchor::Badge) {
-                    let rows = profile_menu(self.browser.read(cx).state());
-                    self.open_menu(Anchor::Badge, x, rows, window, cx);
-                }
-            }
-            Item::More => {
-                if self.closed_by_press != Some(Anchor::More) {
-                    let ids: Vec<SpaceId> = model
-                        .layout(self.sidebar_w())
-                        .overflow
-                        .iter()
-                        .filter_map(|i| model.spaces.get(*i).map(|s| s.id))
-                        .collect();
-                    let rows = overflow_menu(self.browser.read(cx).state(), &ids);
-                    self.open_menu(Anchor::More, x, rows, window, cx);
-                }
-            }
+    /// A left press on the downloads button: the Downloads page, as the menu item opens it.
+    fn pressed_downloads(&mut self, window: &mut Window, cx: &mut Context<Foot>) {
+        if self.session.is_open() {
+            self.end_later(window, cx);
         }
+        self.run(&downloads_command(), window, cx);
     }
 
-    /// A right press on a space: its menu.
-    fn context(
+    /// A left press on a dot: the space is entered (nothing for the current one).
+    fn pressed_dot(&mut self, space: SpaceId, window: &mut Window, cx: &mut Context<Foot>) {
+        let current = self.browser.read(cx).state().spaces.current();
+        if space == current {
+            return;
+        }
+        if self.session.is_open() {
+            self.end_later(window, cx);
+        }
+        self.run(&space_forms::enter(space), window, cx);
+    }
+
+    /// A left press on the chevron or on a "…": the space menu about the current space.
+    fn pressed_menu(
         &mut self,
-        space: SpaceId,
-        slot: usize,
+        anchor: Anchor,
+        x: f32,
         window: &mut Window,
         cx: &mut Context<Foot>,
     ) {
-        let rows = space_menu(self.browser.read(cx).state(), space);
-        self.open_menu(Anchor::Space(space), center_x(slot), rows, window, cx);
+        if self.closed_by_press == Some(anchor) {
+            return;
+        }
+        let state = self.browser.read(cx).state();
+        let rows = space_menu::rows(state, state.spaces.current());
+        self.open_menu(anchor, x, rows, window, cx);
+    }
+
+    /// A right press on a dot: the space menu about that space.
+    fn context(&mut self, space: SpaceId, x: f32, window: &mut Window, cx: &mut Context<Foot>) {
+        let rows = space_menu::rows(self.browser.read(cx).state(), space);
+        self.open_menu(Anchor::Dot(space), x, rows, window, cx);
     }
 
     /// A press outside the popover: it closes, and a button that the same press lands on does not
@@ -848,37 +1031,50 @@ impl Foot {
             Outcome::Nothing => return,
             Outcome::Moved => {
                 // The row that has the focus is brought into view (a menu that scrolls).
-                if let Some(row) = self.pop.focus().and_then(|f| self.scroll_row(f)) {
+                let max_h = self.menu_max_h(window);
+                if let Some(row) = self.pop.focus().and_then(|f| self.scroll_row(f, max_h)) {
                     self.menu_scroll.scroll_to_item(row);
                 }
                 cx.notify();
             }
             Outcome::Closed => self.finish(cx),
-            Outcome::Picked(action) => self.act(action, window, cx),
+            Outcome::Picked(pick) => self.act(pick, window, cx),
         }
         cx.stop_propagation();
     }
 
+    /// The tallest the open popover may be in this window.
+    fn menu_max_h(&self, window: &Window) -> f32 {
+        let window_h = f32::from(window.viewport_size().height);
+        match self.anchor {
+            Some((Anchor::Chip(at), _)) => {
+                popover::max_height_below(window_h, f32::from(at.bottom()))
+            }
+            _ => popover::max_height(window_h, FOOT_H + GAP_ABOVE),
+        }
+    }
+
     /// The index of row `row` among the rows that scroll (`None` for a pinned row, which is
     /// always in view).
-    fn scroll_row(&self, row: usize) -> Option<usize> {
+    fn scroll_row(&self, row: usize, max_h: f32) -> Option<usize> {
         match self.pop.content()? {
-            Content::Menu { rows, .. } => popover::scroll_index(rows, row),
+            Content::Menu { rows, .. } => popover::scroll_index(rows, row, max_h),
             Content::Card(_) => None,
         }
     }
 
     fn pick(&mut self, index: usize, window: &mut Window, cx: &mut Context<Foot>) {
-        if let Some(action) = self.pop.pick(index) {
-            self.act(action, window, cx);
+        if let Some(pick) = self.pop.pick(index) {
+            self.act(pick, window, cx);
         }
     }
 
     // ---- drawing --------------------------------------------------------------------------------
 
-    /// A button of the row: a rounded square on the sidebar's hover grey, or on its selected grey
-    /// when `on` (the current space), as a row of tabs is.
-    fn tile(id: impl Into<ElementId>, on: bool, theme: Theme) -> Stateful<gpui::Div> {
+    /// A button of the row: a rounded square that takes the sidebar's hover pill (the same veil a
+    /// tab row takes), or its selected pill when `on` (its menu is open).
+    fn button(id: impl Into<ElementId>, on: bool, theme: Theme) -> Stateful<gpui::Div> {
+        let pills = tints(Look::Side, theme);
         div()
             .id(id)
             .flex()
@@ -887,31 +1083,90 @@ impl Foot {
             .justify_center()
             .size(px(BTN))
             .rounded(px(BTN_R))
-            .when(on, |d| d.bg(theme.side_selected))
-            .when(!on, |d| d.hover(|s| s.bg(theme.side_hover)))
+            .when(on, |d| d.bg(pills.selected))
+            .when(!on, |d| d.hover(|s| s.bg(pills.hover)))
     }
 
-    /// The profile badge: its letter in a circle, dim until the pointer is over it.
-    fn badge(letter: char, theme: Theme) -> Stateful<gpui::Div> {
-        Foot::tile("foot-badge", false, theme)
-            .group("foot-badge")
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .size(px(BADGE_D))
+    /// One slot of the dots row: a click target `Slot::width` wide and as high as a button, with the
+    /// dot in its middle. `x` is where a menu hangs from it.
+    fn dot_cell(
+        &self,
+        at: usize,
+        slot: Slot,
+        x: f32,
+        theme: Theme,
+        cx: &mut Context<Foot>,
+    ) -> AnyElement {
+        let (bright, dim, hover) = dot_colours(theme);
+        let group = SharedString::from(format!("foot-dot-{at}"));
+        let cell = div()
+            .id(("foot-dot", at))
+            .group(group.clone())
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .w(px(slot.width()))
+            .h(px(BTN));
+        match slot {
+            Slot::Dot { index, current } => {
+                let size = if current { DOT_CURRENT } else { DOT };
+                let dot = div()
+                    .size(px(size))
                     .rounded_full()
-                    .border_1()
-                    .border_color(theme.ink_dim)
-                    .text_size(px(10.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.ink_dim)
-                    .group_hover("foot-badge", |s| {
-                        s.text_color(theme.ink).border_color(theme.ink)
-                    })
-                    .child(letter.to_string()),
-            )
+                    .bg(if current { bright } else { dim })
+                    .when(!current, |d| d.group_hover(group, move |s| s.bg(hover)));
+                let cell = cell.child(dot);
+                match self.model_space_id(index, cx) {
+                    Some(id) => cell
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(guarded(
+                                move |this: &mut Foot,
+                                      _: &MouseDownEvent,
+                                      window: &mut Window,
+                                      cx: &mut Context<Foot>| {
+                                    this.pressed_dot(id, window, cx);
+                                },
+                            )),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(guarded(
+                                move |this: &mut Foot,
+                                      _: &MouseDownEvent,
+                                      window: &mut Window,
+                                      cx: &mut Context<Foot>| {
+                                    this.context(id, x, window, cx);
+                                },
+                            )),
+                        )
+                        .into_any_element(),
+                    None => cell.into_any_element(),
+                }
+            }
+            Slot::More => cell
+                .text_size(px(11.))
+                .text_color(theme.ink_dim)
+                .child("\u{2026}")
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(guarded(
+                        move |this: &mut Foot,
+                              _: &MouseDownEvent,
+                              window: &mut Window,
+                              cx: &mut Context<Foot>| {
+                            this.pressed_menu(Anchor::More, x, window, cx);
+                        },
+                    )),
+                )
+                .into_any_element(),
+        }
+    }
+
+    /// The id of the space at `index` of the model's list.
+    fn model_space_id(&self, index: usize, cx: &App) -> Option<SpaceId> {
+        self.model(cx).spaces.get(index).map(|s| s.id)
     }
 
     /// The popover over the row, when one is open.
@@ -919,7 +1174,23 @@ impl Foot {
         let anchor = self.pop.anchor()?;
         let sidebar = self.sidebar_w();
         let bottom = FOOT_H + GAP_ABOVE;
-        let max_h = popover::max_height(f32::from(window.viewport_size().height), bottom);
+        // The new-tab page's chip menu hangs under the chip, in window coordinates; the rest hang
+        // above the bar, inside the sidebar.
+        let chip = match self.anchor {
+            Some((Anchor::Chip(at), _)) => Some(at),
+            _ => None,
+        };
+        let max_h = self.menu_max_h(window);
+        let place = |width: f32| match chip {
+            None => popover::panel(
+                left_for(anchor, width, sidebar),
+                width,
+                bottom,
+                max_h,
+                theme,
+            ),
+            Some(_) => popover::surface(width, max_h, theme),
+        };
         let frame = match self.pop.content()? {
             Content::Menu { rows, .. } => {
                 let width = width_for(MENU_W, sidebar);
@@ -954,49 +1225,48 @@ impl Foot {
                         )
                     },
                 );
-                popover::panel(
-                    left_for(anchor, width, sidebar),
-                    width,
-                    bottom,
-                    max_h,
-                    theme,
-                )
-                .child(body)
+                place(width).child(body)
             }
             Content::Card(_) => {
-                let width = width_for(space_forms::CARD_W, sidebar);
-                let panel = popover::panel(
-                    left_for(anchor, width, sidebar),
-                    width,
-                    bottom,
-                    max_h,
-                    theme,
-                );
+                let panel = place(width_for(space_forms::CARD_W, sidebar));
                 match &self.card {
                     Some(card) => panel.child(card.clone()),
                     None => panel,
                 }
             }
         };
-        Some(
-            frame
-                .track_focus(&self.focus)
-                .on_key_down(cx.listener(guarded(
-                    |this: &mut Foot,
-                     e: &KeyDownEvent,
-                     window: &mut Window,
-                     cx: &mut Context<Foot>| this.key_down(e, window, cx),
-                )))
-                .on_mouse_down_out(cx.listener(guarded(
-                    |this: &mut Foot,
-                     _: &MouseDownEvent,
-                     window: &mut Window,
-                     cx: &mut Context<Foot>| this.pressed_outside(window, cx),
-                )))
-                .into_any_element(),
-        )
+        let frame = frame
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(guarded(
+                |this: &mut Foot, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Foot>| {
+                    this.key_down(e, window, cx)
+                },
+            )))
+            .on_mouse_down_out(cx.listener(guarded(
+                |this: &mut Foot,
+                 _: &MouseDownEvent,
+                 window: &mut Window,
+                 cx: &mut Context<Foot>| this.pressed_outside(window, cx),
+            )));
+        Some(match chip {
+            None => frame.into_any_element(),
+            Some(at) => deferred(
+                anchored()
+                    .anchor(Corner::TopLeft)
+                    .attach(at, Corner::BottomLeft)
+                    .offset(point(px(0.), px(CHIP_GAP)))
+                    .child(frame),
+            )
+            .into_any_element(),
+        })
     }
 }
+
+/// The gap between the chip and the menu under it, in points.
+const CHIP_GAP: f32 = 4.;
+
+/// What the notice says when the chip is pressed and no sidebar is drawn to show its menu.
+pub const CHIP_NEEDS_SIDEBAR: &str = "Show the sidebar (\u{2318}S) to switch profiles.";
 
 /// Is a window of the app the key one? The window being updated counts through its own state
 /// (`Window::is_window_active`); this asks the others (the update of a window that is being
@@ -1012,72 +1282,72 @@ impl Render for Foot {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::for_appearance(window.appearance());
         let model = self.model(cx);
-        let layout = model.layout(self.sidebar_w());
-        let buttons: Vec<AnyElement> = layout
-            .items
+        let width = self.sidebar_w();
+        let layout = model.layout(width);
+        let dim = Hsla::from(theme.ink_dim);
+        let open_from = self.pop.anchor().and(self.anchor).map(|(a, _)| a);
+        let downloads = layout.downloads.then(|| {
+            Foot::button("foot-downloads", false, theme)
+                .child(icon(Icon::Download, px(ICON), dim))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(guarded(
+                        |this: &mut Foot,
+                         _: &MouseDownEvent,
+                         window: &mut Window,
+                         cx: &mut Context<Foot>| {
+                            this.pressed_downloads(window, cx);
+                        },
+                    )),
+                )
+        });
+        let dots: Vec<AnyElement> = layout
+            .dots
             .iter()
             .enumerate()
-            .map(|(slot, item)| {
-                let item = *item;
-                let button = match item {
-                    Item::Badge => Foot::badge(model.badge.unwrap_or('?'), theme),
-                    Item::Space(index) => {
-                        let space = model.spaces.get(index);
-                        let current = space.is_some_and(|s| s.current);
-                        let id = space.map(|s| s.id);
-                        let button = Foot::tile(("foot-space", slot), current, theme)
-                            .text_size(px(15.))
-                            .child(space.map(|s| s.icon.clone()).unwrap_or_default());
-                        match id {
-                            Some(id) => button.on_mouse_down(
-                                MouseButton::Right,
-                                cx.listener(guarded(
-                                    move |this: &mut Foot,
-                                          _: &MouseDownEvent,
-                                          window: &mut Window,
-                                          cx: &mut Context<Foot>| {
-                                        this.context(id, slot, window, cx);
-                                    },
-                                )),
-                            ),
-                            None => button,
-                        }
-                    }
-                    Item::More => Foot::tile("foot-more", false, theme)
-                        .text_size(px(13.))
-                        .text_color(theme.ink_dim)
-                        .child("\u{2026}"),
-                    Item::Plus => Foot::tile("foot-plus", false, theme)
-                        .text_size(px(15.))
-                        .text_color(theme.ink_dim)
-                        .child("+"),
-                };
-                button
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(guarded(
-                            move |this: &mut Foot,
-                                  _: &MouseDownEvent,
-                                  window: &mut Window,
-                                  cx: &mut Context<Foot>| {
-                                this.pressed(item, slot, window, cx);
-                            },
-                        )),
-                    )
-                    .into_any_element()
+            .map(|(i, slot)| {
+                let x = slot_center_x(width, &layout.dots, i);
+                self.dot_cell(i, *slot, x, theme, cx)
             })
             .collect();
+        let chevron = layout.chevron.then(|| {
+            let x = chevron_center_x(width);
+            let on = matches!(open_from, Some(Anchor::Chevron));
+            Foot::button("foot-chevron", on, theme)
+                .child(icon(Icon::ChevronDown, px(ICON), dim))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(guarded(
+                        move |this: &mut Foot,
+                              _: &MouseDownEvent,
+                              window: &mut Window,
+                              cx: &mut Context<Foot>| {
+                            this.pressed_menu(Anchor::Chevron, x, window, cx);
+                        },
+                    )),
+                )
+        });
         let row = div()
             .flex()
             .items_center()
-            .gap(px(GAP))
             .w_full()
             .h_full()
             .overflow_hidden()
             .px(px(PAD_X))
             .pt(px(PAD_TOP))
             .pb(px(PAD_BOTTOM))
-            .children(buttons);
+            .children(downloads)
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .items_center()
+                    .justify_center()
+                    .overflow_hidden()
+                    .children(dots),
+            )
+            .children(chevron);
         div()
             .id("sidebar-foot")
             .relative()
@@ -1088,6 +1358,9 @@ impl Render for Foot {
             .children(self.popover(theme, window, cx))
     }
 }
+
+/// The size of the downloads and chevron icons, in points.
+const ICON: f32 = 16.;
 
 #[cfg(test)]
 mod tests {
@@ -1128,60 +1401,115 @@ mod tests {
         st
     }
 
+    fn dot_indices(slots: &[Slot]) -> Vec<usize> {
+        slots
+            .iter()
+            .filter_map(|s| match s {
+                Slot::Dot { index, .. } => Some(*index),
+                Slot::More => None,
+            })
+            .collect()
+    }
+
+    // ---- what the bar shows ----------------------------------------------------------------------
+
+    /// R6: with the `spaces` flag off the bar is the downloads button alone, at every width: no
+    /// dots, no chevron.
     #[test]
-    fn with_the_flag_off_the_foot_shows_nothing() {
+    fn with_the_flag_off_the_bar_is_the_downloads_button_alone() {
         let mut st = state(3, 1, &[("personal", "Personal"), ("p2", "Work")]);
         st.settings.flags.spaces = false;
         let model = FootModel::of(&st);
-        assert!(!model.visible);
+        assert!(model.visible && !model.spaces_on);
         assert!(model.spaces.is_empty());
-        assert_eq!(model.badge, None);
-        assert!(!model.plus);
-        assert_eq!(model.layout(240.).items, []);
-        // The default state has the flag off: the sidebar is as it was.
-        assert!(!FootModel::of(&BrowserState::default()).visible);
+        for width in [SIDEBAR_MIN, SIDEBAR_W, SIDEBAR_MAX] {
+            assert_eq!(
+                model.layout(width),
+                Layout {
+                    downloads: true,
+                    dots: Vec::new(),
+                    chevron: false
+                },
+                "{width}"
+            );
+        }
+        // The default state has the flag off: the bar is that button.
+        let default = FootModel::of(&BrowserState::default());
+        assert!(default.visible && !default.spaces_on);
+        assert!(!default.layout(SIDEBAR_W).chevron);
     }
 
     #[test]
-    fn with_the_tabs_across_the_top_there_is_no_foot() {
+    fn with_the_tabs_across_the_top_there_is_no_bar() {
         let mut st = state(3, 1, &[]);
         st.settings.tabs_position = TabsPosition::Top;
         assert_eq!(FootModel::of(&st), FootModel::hidden());
+        let hidden = FootModel::of(&st).layout(SIDEBAR_W);
+        assert_eq!(
+            hidden,
+            Layout {
+                downloads: false,
+                dots: Vec::new(),
+                chevron: false
+            }
+        );
         st.settings.tabs_position = TabsPosition::Left;
         assert!(FootModel::of(&st).visible);
     }
 
+    /// One row per state of the bar: what the model says for each situation the sidebar can be in.
     #[test]
-    fn one_space_shows_its_icon_and_plus() {
-        let st = state(1, 1, &[]);
-        let model = FootModel::of(&st);
-        assert!(model.visible && model.plus);
-        assert_eq!(model.badge, None);
-        assert_eq!(model.spaces.len(), 1);
-        assert_eq!(model.spaces[0].icon, "🏠");
-        assert_eq!(model.spaces[0].name, "Personal");
-        assert_eq!(model.layout(SIDEBAR_W).items, [Item::Space(0), Item::Plus]);
-    }
-
-    #[test]
-    fn the_badge_shows_only_with_two_profiles_and_is_the_current_ones_first_letter() {
-        let one = state(1, 1, &[]);
-        assert_eq!(FootModel::of(&one).badge, None);
-        let one_listed = state(1, 1, &[("personal", "Personal")]);
-        assert_eq!(FootModel::of(&one_listed).badge, None);
-        let two = state(1, 1, &[("personal", "Personal"), ("p2", "work")]);
-        assert_eq!(FootModel::of(&two).badge, Some('P'));
-        // The current profile's letter, upper case, whatever the case it was typed in.
-        let mut on_work = two.clone();
-        on_work.profiles = Profiles::from_parts(
-            on_work.profiles.list().to_vec(),
-            ProfileId::parse("p2").unwrap(),
-        );
-        assert_eq!(FootModel::of(&on_work).badge, Some('W'));
-        assert_eq!(
-            FootModel::of(&on_work).layout(SIDEBAR_W).items,
-            [Item::Badge, Item::Space(0), Item::Plus]
-        );
+    fn the_model_has_a_row_for_each_state() {
+        let mut top = state(3, 1, &[]);
+        top.settings.tabs_position = TabsPosition::Top;
+        let mut off = state(3, 1, &[]);
+        off.settings.flags.spaces = false;
+        /// What the model should say: visible, flag on, how many spaces, the buttons that show at the
+        /// default width (downloads, dots, chevron).
+        struct Case {
+            name: &'static str,
+            state: BrowserState,
+            want: (bool, bool, usize, (bool, usize, bool)),
+        }
+        let case = |name, state, want| Case { name, state, want };
+        let rows = [
+            case("tabs on top", top, (false, false, 0, (false, 0, false))),
+            case("flag off", off, (true, false, 0, (true, 0, false))),
+            case(
+                "one space",
+                state(1, 1, &[]),
+                (true, true, 1, (true, 1, true)),
+            ),
+            case(
+                "three spaces",
+                state(3, 2, &[]),
+                (true, true, 3, (true, 3, true)),
+            ),
+            case(
+                "nine spaces",
+                state(9, 1, &[]),
+                (true, true, 9, (true, 9, true)),
+            ),
+            case(
+                "32 spaces",
+                state(32, 1, &[]),
+                (true, true, 32, (true, MAX_DOTS, true)),
+            ),
+        ];
+        for Case { name, state, want } in rows {
+            let model = FootModel::of(&state);
+            let layout = model.layout(SIDEBAR_W);
+            assert_eq!(
+                (
+                    model.visible,
+                    model.spaces_on,
+                    model.spaces.len(),
+                    (layout.downloads, layout.dots.len(), layout.chevron)
+                ),
+                want,
+                "{name}"
+            );
+        }
     }
 
     #[test]
@@ -1196,222 +1524,355 @@ mod tests {
         assert_eq!(model.spaces[1].id, SpaceId::from_raw(2));
     }
 
-    /// The width maths at the sidebar's narrowest (180 points): the row's room is 164, and a
-    /// button takes 26 and 2 of gap, so five fit.
+    // ---- the dots: sizes, room, windows ---------------------------------------------------------
+
+    /// A dot is 6 points, the current one 8, and 8 points lie between them; a slot is the dot and
+    /// the gap (its click target); the bar is 36 points high (the sidebar's seam, `sidebar::bottom`).
     #[test]
-    fn five_buttons_fit_the_narrowest_sidebar() {
+    fn a_dot_is_6_points_the_current_one_8_and_8_lie_between_them() {
+        assert_eq!((DOT, DOT_CURRENT, DOT_GAP, BTN), (6., 8., 8., 26.));
+        let other = Slot::Dot {
+            index: 0,
+            current: false,
+        };
+        let current = Slot::Dot {
+            index: 1,
+            current: true,
+        };
+        assert_eq!(other.width(), 14.);
+        assert_eq!(current.width(), 16.);
+        assert_eq!(Slot::More.width(), 14.);
+        // The gap between two dots' edges is `DOT_GAP`: half a gap of each slot.
+        assert_eq!(dots_width(&[other, other]), 2. * DOT + 2. * DOT_GAP);
+        assert_eq!(dots_width(&[]), 0.);
+        assert_eq!(FOOT_H, 36.);
+    }
+
+    /// The room: between the two buttons, a margin each side. 7 slots fit the narrowest sidebar
+    /// (180), 9 (the most) from 240 up.
+    #[test]
+    fn the_dots_width_maths_at_180_240_and_420() {
         assert_eq!(SIDEBAR_MIN, 180.);
-        assert_eq!(slots(SIDEBAR_MIN), 5);
-        assert_eq!(slots(SIDEBAR_W), 8);
-        assert_eq!(slots(SIDEBAR_MAX), 14);
-        // The edges: exactly enough for n buttons, and a point short.
-        let room = |n: usize| 2. * PAD_X + f(n) * BTN + f(n - 1) * GAP;
-        assert_eq!(slots(room(6)), 6);
-        assert_eq!(slots(room(6) - 0.5), 5);
-        assert_eq!(slots(0.), 0);
-        assert_eq!(slots(f32::NAN), 0);
-        assert_eq!(slots(f32::NEG_INFINITY), 0);
-        assert_eq!(slots(1.0e9), MAX_SLOTS);
+        assert_eq!(dot_capacity(SIDEBAR_MIN), 7);
+        assert_eq!(dot_capacity(SIDEBAR_W), MAX_DOTS);
+        assert_eq!(dot_capacity(240.), MAX_DOTS);
+        assert_eq!(dot_capacity(SIDEBAR_MAX), MAX_DOTS);
+        // The edges: exactly enough for n slots, and a point short.
+        let room = |n: usize| 2. * (PAD_X + BTN + DOTS_MARGIN) + dots_width_of(n);
+        assert_eq!(dot_capacity(room(6)), 6);
+        assert_eq!(dot_capacity(room(6) - 0.5), 5);
+        assert_eq!(dot_capacity(room(9)), 9);
+        assert_eq!(dot_capacity(room(9) + 500.), MAX_DOTS);
+        // No number, nothing: one slot (the current space is always a dot).
+        assert_eq!(dot_capacity(0.), 1);
+        assert_eq!(dot_capacity(f32::NAN), 1);
+        assert_eq!(dot_capacity(f32::NEG_INFINITY), 1);
+        // A wider sidebar never holds fewer.
+        let mut last = 0;
+        for width in (0..=600).step_by(5) {
+            let n = dot_capacity(f32::from(u16::try_from(width).unwrap()));
+            assert!(n >= last, "{width}");
+            last = n;
+        }
     }
 
+    /// One, nine and thirty-two spaces at 180, 240 and 420 points, the current one in the middle of
+    /// the list (and at both ends for 32): what shows, exactly.
     #[test]
-    fn at_180_points_the_spaces_that_do_not_fit_go_to_the_more_menu() {
-        // Without a badge: 5 slots, `+` takes one, so four spaces fit...
-        let four = FootModel::of(&state(4, 1, &[])).layout(SIDEBAR_MIN);
+    fn one_nine_and_thirty_two_spaces_at_180_240_and_420() {
+        let dot = |index: usize, current: bool| Slot::Dot { index, current };
+        for width in [SIDEBAR_MIN, 240., SIDEBAR_MAX] {
+            // One space: its dot, bright.
+            let one = FootModel::of(&state(1, 1, &[])).layout(width);
+            assert_eq!(one.dots, [dot(0, true)], "{width}");
+            assert!(one.downloads && one.chevron);
+        }
+        // Nine spaces: every dot at 240 and 420; at 180 seven slots hold them, with the first, the
+        // last and the window around the current space (the fifth).
+        let nine = FootModel::of(&state(9, 5, &[]));
+        for width in [240., SIDEBAR_MAX] {
+            let want: Vec<Slot> = (0..9).map(|i| dot(i, i == 4)).collect();
+            assert_eq!(nine.layout(width).dots, want, "{width}");
+        }
         assert_eq!(
-            four.items,
+            nine.layout(SIDEBAR_MIN).dots,
             [
-                Item::Space(0),
-                Item::Space(1),
-                Item::Space(2),
-                Item::Space(3),
-                Item::Plus
+                dot(0, false),
+                Slot::More,
+                dot(3, false),
+                dot(4, true),
+                dot(5, false),
+                Slot::More,
+                dot(8, false)
             ]
         );
-        assert!(four.overflow.is_empty());
-        // ...a fifth does not: "…" takes a slot, so three show and two go to its menu.
-        let five = FootModel::of(&state(5, 1, &[])).layout(SIDEBAR_MIN);
+        // Thirty-two: nine slots at 240 and 420, seven at 180.
+        let at = |current: u64, width: f32| FootModel::of(&state(32, current, &[])).layout(width);
         assert_eq!(
-            five.items,
+            at(16, 240.).dots,
             [
-                Item::Space(0),
-                Item::Space(1),
-                Item::Space(2),
-                Item::More,
-                Item::Plus
+                dot(0, false),
+                Slot::More,
+                dot(13, false),
+                dot(14, false),
+                dot(15, true),
+                dot(16, false),
+                dot(17, false),
+                Slot::More,
+                dot(31, false)
             ]
         );
-        assert_eq!(five.overflow, [3, 4]);
-        // With the badge there is one slot less: two spaces show.
-        let badged = state(5, 1, &[("personal", "Personal"), ("p2", "Work")]);
-        let layout = FootModel::of(&badged).layout(SIDEBAR_MIN);
+        assert_eq!(at(16, SIDEBAR_MAX).dots, at(16, 240.).dots);
         assert_eq!(
-            layout.items,
+            at(16, SIDEBAR_MIN).dots,
             [
-                Item::Badge,
-                Item::Space(0),
-                Item::Space(1),
-                Item::More,
-                Item::Plus
+                dot(0, false),
+                Slot::More,
+                dot(14, false),
+                dot(15, true),
+                dot(16, false),
+                Slot::More,
+                dot(31, false)
             ]
         );
-        assert_eq!(layout.overflow, [2, 3, 4]);
+        // At the first space: no gap before it; at the last: none after.
+        assert_eq!(
+            at(1, 240.).dots,
+            [
+                dot(0, true),
+                dot(1, false),
+                dot(2, false),
+                dot(3, false),
+                dot(4, false),
+                dot(5, false),
+                dot(6, false),
+                Slot::More,
+                dot(31, false)
+            ]
+        );
+        assert_eq!(
+            at(32, 240.).dots,
+            [
+                dot(0, false),
+                Slot::More,
+                dot(25, false),
+                dot(26, false),
+                dot(27, false),
+                dot(28, false),
+                dot(29, false),
+                dot(30, false),
+                dot(31, true)
+            ]
+        );
     }
 
+    /// Whatever the width, the number of spaces and the current one: the current space is a dot (the
+    /// only bright one), the first and last stay when anything is left out, the dots are in order,
+    /// a "…" stands exactly where two or more spaces were left out (once per gap), the row
+    /// never holds more than the room, and never more than nine.
     #[test]
-    fn more_than_seven_spaces_collapse_at_the_default_width() {
-        let seven = FootModel::of(&state(7, 1, &[])).layout(SIDEBAR_W);
-        assert!(seven.overflow.is_empty());
-        assert_eq!(seven.items.len(), 8);
-        let eight = FootModel::of(&state(8, 1, &[])).layout(SIDEBAR_W);
-        assert_eq!(eight.overflow, [6, 7]);
-        assert_eq!(eight.items.len(), 8, "six spaces, the more button and plus");
-    }
-
-    #[test]
-    fn the_current_space_always_stays_in_the_row() {
-        // Space 5 of 5 at 180: it takes the place of the last one shown.
-        let layout = FootModel::of(&state(5, 5, &[])).layout(SIDEBAR_MIN);
-        assert_eq!(
-            layout.items,
-            [
-                Item::Space(0),
-                Item::Space(1),
-                Item::Space(4),
-                Item::More,
-                Item::Plus
-            ]
-        );
-        assert_eq!(layout.overflow, [2, 3]);
-        // Even with room for one only.
-        let tight = FootModel::of(&state(5, 4, &[("personal", "Personal"), ("p2", "Work")]))
-            .layout(2. * PAD_X + 4. * BTN + 3. * GAP);
-        assert_eq!(
-            tight.items,
-            [Item::Badge, Item::Space(3), Item::More, Item::Plus]
-        );
-        assert_eq!(tight.overflow, [0, 1, 2, 4]);
-    }
-
-    /// Whatever the width and the number of spaces: every space is in the row or in the "…" menu,
-    /// once, in order; the row never has more buttons than the width holds (except the one space
-    /// that always shows); the current space is in the row; and the last button's right edge is
-    /// inside the sidebar's padding.
-    #[test]
-    fn every_space_is_in_the_row_or_in_the_menu_at_every_width() {
-        for profiles in [vec![], vec![("personal", "Personal"), ("p2", "Work")]] {
-            for n in 1..=30_u64 {
-                for current in [1, n / 2 + 1, n] {
-                    let model = FootModel::of(&state(n, current, &profiles));
-                    for width in (180..=420).step_by(7) {
-                        let width = f32::from(u16::try_from(width).unwrap());
-                        let layout = model.layout(width);
-                        let shown: Vec<usize> = layout
-                            .items
-                            .iter()
-                            .filter_map(|i| match i {
-                                Item::Space(k) => Some(*k),
-                                _ => None,
-                            })
-                            .collect();
-                        let mut all: Vec<usize> =
-                            shown.iter().chain(&layout.overflow).copied().collect();
-                        all.sort_unstable();
-                        assert_eq!(
-                            all,
-                            (0..model.spaces.len()).collect::<Vec<_>>(),
-                            "n {n} width {width}"
-                        );
-                        assert!(shown.windows(2).all(|w| w[0] < w[1]), "in order");
-                        assert!(layout.overflow.windows(2).all(|w| w[0] < w[1]));
-                        let current_index = model.spaces.iter().position(|s| s.current).unwrap();
-                        assert!(shown.contains(&current_index), "n {n} width {width}");
-                        assert_eq!(
-                            layout.items.contains(&Item::More),
-                            !layout.overflow.is_empty()
-                        );
-                        assert_eq!(layout.items.last(), Some(&Item::Plus));
-                        assert!(layout.items.len() <= slots(width), "n {n} width {width}");
-                        let last_edge = center_x(layout.items.len() - 1) + BTN / 2.;
-                        assert!(last_edge <= width - PAD_X + 0.001, "n {n} width {width}");
+    fn the_current_space_is_always_a_dot_and_the_windows_are_sound_at_every_width() {
+        for n in 1..=40_u64 {
+            let currents: Vec<u64> = if n <= 12 {
+                (1..=n).collect()
+            } else {
+                vec![1, 2, 3, n / 2, n - 2, n - 1, n]
+            };
+            for current in currents {
+                let model = FootModel::of(&state(n, current, &[]));
+                let want_current = usize::try_from(current).unwrap() - 1;
+                for width in (180..=420).step_by(7) {
+                    let width = f32::from(u16::try_from(width).unwrap());
+                    let slots = model.layout(width).dots;
+                    let ctx = format!("n {n} current {current} width {width}: {slots:?}");
+                    let indices = dot_indices(&slots);
+                    assert!(indices.windows(2).all(|w| w[0] < w[1]), "order {ctx}");
+                    // The current space is a dot, and the only one drawn current.
+                    assert!(indices.contains(&want_current), "{ctx}");
+                    let bright: Vec<usize> = slots
+                        .iter()
+                        .filter_map(|s| match s {
+                            Slot::Dot {
+                                index,
+                                current: true,
+                            } => Some(*index),
+                            _ => None,
+                        })
+                        .collect();
+                    assert_eq!(bright, [want_current], "{ctx}");
+                    // At most nine, at most what the width holds (or all, when they all fit).
+                    let cap = dot_capacity(width);
+                    assert!(slots.len() <= cap.max(MIN_CAPACITY).max(1), "{ctx}");
+                    assert!(slots.len() <= MAX_DOTS, "{ctx}");
+                    assert!(dots_width(&slots) <= dots_room(width) + 0.001, "{ctx}");
+                    let usize_n = usize::try_from(n).unwrap();
+                    if usize_n <= cap {
+                        // Everything fits: a dot each and no "…".
+                        assert_eq!(indices, (0..usize_n).collect::<Vec<_>>(), "{ctx}");
+                        assert!(!slots.contains(&Slot::More), "{ctx}");
+                    } else {
+                        // Something was left out: the first and the last are there, and the window
+                        // takes all the room there is (no slot is wasted).
+                        assert_eq!(indices.first(), Some(&0), "{ctx}");
+                        assert_eq!(indices.last(), Some(&(usize_n - 1)), "{ctx}");
+                        assert_eq!(slots.len(), cap, "room left unused: {ctx}");
+                    }
+                    // A "…" sits between two dots that are not neighbours, and two dots that are
+                    // not neighbours have a "…" between them.
+                    for (at, pair) in slots.windows(2).enumerate() {
+                        match (pair[0], pair[1]) {
+                            (Slot::Dot { index: a, .. }, Slot::Dot { index: b, .. }) => {
+                                assert_eq!(b, a + 1, "a gap without a … at {at}: {ctx}");
+                            }
+                            (Slot::More, Slot::More) => panic!("two … in a row: {ctx}"),
+                            _ => {}
+                        }
+                    }
+                    for (at, slot) in slots.iter().enumerate() {
+                        if *slot == Slot::More {
+                            let before = at.checked_sub(1).and_then(|i| slots.get(i));
+                            let after = slots.get(at + 1);
+                            let (
+                                Some(Slot::Dot { index: a, .. }),
+                                Some(Slot::Dot { index: b, .. }),
+                            ) = (before, after)
+                            else {
+                                panic!("a … that is not between two dots: {ctx}");
+                            };
+                            // At least two spaces behind it: for one, its dot takes the room the "…" would.
+                            assert!(*b >= a + 3, "a … for fewer than two spaces: {ctx}");
+                        }
                     }
                 }
             }
         }
     }
 
+    /// The dots are centred between the buttons: what is left of the room is the same on both
+    /// sides, and a popover hangs from the middle of its slot.
     #[test]
-    fn a_button_is_centred_where_the_row_puts_it() {
-        assert_eq!(center_x(0), PAD_X + 13.);
-        assert_eq!(center_x(1), PAD_X + 13. + 28.);
-        assert_eq!(FOOT_H, 36.);
-    }
-    // ---- P5 review M2: the limit hides the `+` -------------------------------------------------
-
-    /// One row per state of the foot: what the model says for each situation the sidebar can be in.
-    #[test]
-    fn the_model_has_a_row_for_each_state() {
-        let two = [("personal", "Personal"), ("p2", "Work")];
-        let mut top = state(3, 1, &[]);
-        top.settings.tabs_position = TabsPosition::Top;
-        let mut off = state(3, 1, &[]);
-        off.settings.flags.spaces = false;
-        /// What the model should say for a state: visible, how many spaces, the badge, the `+`.
-        struct Case {
-            name: &'static str,
-            state: BrowserState,
-            want: (bool, usize, Option<char>, bool),
+    fn the_dots_are_centred_between_the_buttons_and_a_menu_hangs_from_its_dot() {
+        for width in [SIDEBAR_MIN, SIDEBAR_W, SIDEBAR_MAX] {
+            for n in [1_u64, 3, 9, 32] {
+                let slots = FootModel::of(&state(n, 1, &[])).layout(width).dots;
+                let left = dots_left(width, &slots) - (PAD_X + BTN);
+                let right = (width - PAD_X - BTN) - (dots_left(width, &slots) + dots_width(&slots));
+                assert!(
+                    (left - right).abs() < 0.001,
+                    "{n} at {width}: {left} {right}"
+                );
+                assert!(left >= 0., "{n} at {width}");
+                // The middles are in order and a slot apart.
+                let mut last = f32::MIN;
+                for i in 0..slots.len() {
+                    let x = slot_center_x(width, &slots, i);
+                    assert!(x > last, "{n} at {width}: slot {i}");
+                    assert!(
+                        x >= PAD_X + BTN && x <= width - PAD_X - BTN,
+                        "inside the room: {x}"
+                    );
+                    last = x;
+                }
+            }
         }
-        let case = |name, state, want| Case { name, state, want };
-        let rows = [
-            case("flag off", off, (false, 0, None, false)),
-            case("tabs on top", top, (false, 0, None, false)),
-            case("one space", state(1, 1, &[]), (true, 1, None, true)),
-            case("three spaces", state(3, 2, &[]), (true, 3, None, true)),
-            case(
-                "two profiles",
-                state(3, 1, &two),
-                (true, 3, Some('P'), true),
-            ),
-            case(
-                "31 spaces: room for one more",
-                state(31, 1, &[]),
-                (true, 31, None, true),
-            ),
-            case(
-                "32 spaces: no `+`",
-                state(32, 1, &[]),
-                (true, 32, None, false),
-            ),
-        ];
-        for Case { name, state, want } in rows {
-            let model = FootModel::of(&state);
-            assert_eq!(
-                (model.visible, model.spaces.len(), model.badge, model.plus),
-                want,
-                "{name}"
+        // One dot in 240: the middle of the sidebar.
+        let one = FootModel::of(&state(1, 1, &[])).layout(240.).dots;
+        assert!((slot_center_x(240., &one, 0) - 120.).abs() < 0.001);
+        // The chevron is the right button's middle.
+        assert_eq!(chevron_center_x(240.), 240. - PAD_X - 13.);
+        assert_eq!(chevron_center_x(f32::NAN), -(PAD_X + BTN / 2.));
+    }
+
+    /// The current dot is the brightest, the others dim, and the one under the pointer between.
+    #[test]
+    fn the_current_dot_is_bright_the_others_dim_and_the_hovered_one_between() {
+        for dark in [false, true] {
+            let (bright, dim, hover) = dot_colours(Theme::new(dark));
+            assert!(
+                bright.a > hover.a && hover.a > dim.a && dim.a > 0.,
+                "dark {dark}"
             );
         }
     }
 
+    // ---- the buttons ----------------------------------------------------------------------------
+
+    /// The downloads button runs what the Show Downloads menu item runs, and the engine takes it
+    /// from the window.
     #[test]
-    fn at_32_spaces_the_row_has_no_plus_and_the_icons_still_fit_or_go_to_the_menu() {
-        let full = FootModel::of(&state(32, 5, &[]));
-        for width in [180., 240., 420.] {
-            let layout = full.layout(width);
-            assert!(!layout.items.contains(&Item::Plus), "{width}");
-            assert!(layout.items.len() <= slots(width), "{width}");
-            // Every space is still in the row or in the menu, once.
-            let shown = layout
-                .items
-                .iter()
-                .filter(|i| matches!(i, Item::Space(_)))
-                .count();
-            assert_eq!(shown + layout.overflow.len(), 32, "{width}");
+    fn the_downloads_button_runs_the_show_downloads_command() {
+        let command = downloads_command();
+        assert_eq!(command.id, "page.open");
+        assert_eq!(command.params, json!({ "page": "downloads" }));
+        let registry = emblem_engine::Registry::build(emblem_engine::cmds::all()).unwrap();
+        let spec = registry.get(command.id).expect("page.open is registered");
+        assert!(spec.surfaces().contains(emblem_engine::Surface::Ui));
+        assert!(spec.check_params(&command.params).is_ok());
+    }
+
+    /// The chip's press: nothing right after the press that closed its menu (a second press only
+    /// closes), nothing with the flag off, a notice with no sidebar drawn, else the menu.
+    #[test]
+    fn the_chip_opens_its_menu_only_where_there_is_a_sidebar_to_draw_it() {
+        assert_eq!(chip_route(true, true, false), ChipRoute::Open);
+        assert_eq!(chip_route(true, false, false), ChipRoute::Notice);
+        assert_eq!(chip_route(false, true, false), ChipRoute::Nothing);
+        assert_eq!(chip_route(false, false, false), ChipRoute::Nothing);
+        assert_eq!(chip_route(true, true, true), ChipRoute::Nothing);
+        assert_eq!(chip_route(true, false, true), ChipRoute::Nothing);
+        assert!(CHIP_NEEDS_SIDEBAR.contains("\u{2318}S"));
+    }
+
+    /// Source: what the brief removed is gone (the profile badge, the emoji buttons, the `+`), and
+    /// what it asked for is wired: the dots enter on a left press and open the menu on a right one,
+    /// the chevron and the "…" open the space menu, the downloads button runs its command, the
+    /// flag going off ends an open popover, and the chip's menu is an anchored element at the chip.
+    #[test]
+    fn the_source_has_the_dots_the_chevron_and_the_downloads_button_and_no_badge_or_emoji() {
+        let source = include_str!("foot.rs");
+        let production = &source[..source.find("#[cfg(test)]").unwrap()];
+        for gone in [
+            "fn badge(",
+            "foot-badge",
+            "foot-plus",
+            "foot-space",
+            "BADGE_D",
+        ] {
+            assert!(!production.contains(gone), "`{gone}` is still in the bar");
         }
-        // 31 has it, at the same widths.
-        let room = FootModel::of(&state(31, 1, &[]));
-        assert_eq!(room.layout(420.).items.last(), Some(&Item::Plus));
+        assert!(production.contains("Icon::Download"));
+        assert!(production.contains("Icon::ChevronDown"));
+        assert!(production.contains("this.pressed_downloads(window, cx)"));
+        assert!(production.contains("this.pressed_dot(id, window, cx)"));
+        assert!(production.contains("this.context(id, x, window, cx)"));
+        assert!(production.contains("MouseButton::Right"));
+        assert!(production.contains("this.pressed_menu(Anchor::Chevron, x, window, cx)"));
+        assert!(production.contains("this.pressed_menu(Anchor::More, x, window, cx)"));
+        // The dot runs `space.enter` through `space_forms::enter`, through `run` (`Browser::ui`).
+        let dot = &production[production.find("    fn pressed_dot(").unwrap()..];
+        let dot = &dot[..dot.find("    /// A left press on the chevron").unwrap()];
+        assert!(dot.contains("space_forms::enter(space)"), "{dot}");
+        assert!(dot.contains("self.run("), "{dot}");
+        // The flag going off ends a popover that is open.
+        let changed = &production[production.find("    fn state_changed(").unwrap()..];
+        let changed = &changed[..changed.find("    /// The bar is being dropped").unwrap()];
+        assert!(changed.contains("flags.spaces"), "{changed}");
+        assert!(changed.contains("Ended::Answered"), "{changed}");
+        // The chip's menu hangs from the chip and is drawn on top of everything.
+        let popover = &production[production.find("    fn popover(&self").unwrap()..];
+        assert!(popover.contains("deferred("), "{popover}");
+        assert!(
+            popover.contains(".attach(at, Corner::BottomLeft)"),
+            "{popover}"
+        );
+        // The public entry for the new-tab page runs under the guard.
+        let open = &production[production.find("pub fn open_profile_menu(").unwrap()..];
+        let open = &open[..open.find("impl Foot {").unwrap()];
+        assert!(
+            open.contains("window: &mut Window, cx: &mut App, anchor: Bounds<Pixels>"),
+            "{open}"
+        );
+        assert!(open.contains("trampoline::guard("), "{open}");
     }
 
     // ---- P5 review M1, L2, L7: the hand-off of the keyboard -------------------------------------
