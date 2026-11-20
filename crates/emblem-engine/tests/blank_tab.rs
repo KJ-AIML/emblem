@@ -541,11 +541,7 @@ fn history_moves_and_the_page_commands_say_there_is_no_page_in_a_blank_tab() -> 
     let mut w = W::new()?;
     w.open(json!({}))?;
     for cmd in ["tab.back", "tab.forward"] {
-        assert_eq!(
-            code(w.ui(cmd, json!({})))?,
-            ErrorCode::Unavailable,
-            "{cmd}"
-        );
+        assert_eq!(code(w.ui(cmd, json!({})))?, ErrorCode::Unavailable, "{cmd}");
     }
     assert_eq!(w.view_effects(), 0);
     Ok(())
