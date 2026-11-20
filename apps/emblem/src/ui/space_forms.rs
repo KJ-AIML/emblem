@@ -373,6 +373,38 @@ pub fn release_counts(pressed: Option<Button>, released: Button) -> bool {
     pressed == Some(released)
 }
 
+/// Where the press on one of the card's buttons began, until its release. Only a release over the
+/// button the press began on is a click (`release_counts`); and a press that was aborted must not
+/// outlive its gesture (P6 review L10, a P5 hole): any press that is not on a button forgets it
+/// (`down_elsewhere`, heard at the card's root before a button's own handler), and so does a release
+/// off the button (`up_outside`: the pointer left it). Otherwise a press on Delete dragged off and
+/// released elsewhere would leave `Confirm` behind for a LATER press on the title, dragged onto
+/// Delete, to count as a click on it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PressOrigin(Option<Button>);
+
+impl PressOrigin {
+    /// A press went down on `button`.
+    pub fn down_on(&mut self, button: Button) {
+        self.0 = Some(button);
+    }
+
+    /// A press went down on anything else of the card (or its padding).
+    pub fn down_elsewhere(&mut self) {
+        self.0 = None;
+    }
+
+    /// A release off the button the press began on (the pointer left it).
+    pub fn up_outside(&mut self) {
+        self.0 = None;
+    }
+
+    /// A release over `button`: does it count? It takes the origin either way.
+    pub fn up_on(&mut self, button: Button) -> bool {
+        release_counts(self.0.take(), button)
+    }
+}
+
 /// Does a press on a cell of the icon grid pick it? Not the second press of a double click: the
 /// first press picked the row (or the button) that opened the grid under the pointer, and the
 /// second must not land on a cell and choose an icon nobody looked at.
@@ -890,8 +922,8 @@ pub struct CardView {
     at: Option<Control>,
     focus: FocusHandle,
     shown_at: Instant,
-    /// The button a press began on, until its release (`release_counts`).
-    pressed: Option<Button>,
+    /// The button a press began on, until its release (`PressOrigin`).
+    pressed: PressOrigin,
     _input: Option<Subscription>,
     /// The field changing redraws the card: Create is disabled while the name is refused.
     _typing: Option<Subscription>,
@@ -937,7 +969,7 @@ impl CardView {
             tried: false,
             focus: cx.focus_handle(),
             shown_at: Instant::now(),
-            pressed: None,
+            pressed: PressOrigin::default(),
             _input: sub,
             _typing: typing,
         };
@@ -1201,7 +1233,7 @@ impl CardView {
                           _: &MouseDownEvent,
                           _: &mut Window,
                           _: &mut Context<CardView>| {
-                        this.pressed = Some(button);
+                        this.pressed.down_on(button);
                     },
                 )),
             )
@@ -1213,9 +1245,21 @@ impl CardView {
                           window: &mut Window,
                           cx: &mut Context<CardView>| {
                         // Only a click that began on this button is an answer.
-                        if release_counts(this.pressed.take(), button) {
+                        if this.pressed.up_on(button) {
                             this.press(button, window, cx);
                         }
+                    },
+                )),
+            )
+            // A release off the button forgets the press (the pointer left it: an aborted click).
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(guarded(
+                    |this: &mut CardView,
+                     _: &MouseUpEvent,
+                     _: &mut Window,
+                     _: &mut Context<CardView>| {
+                        this.pressed.up_outside();
                     },
                 )),
             )
@@ -1461,6 +1505,17 @@ impl Render for CardView {
                  e: &KeyDownEvent,
                  window: &mut Window,
                  cx: &mut Context<CardView>| this.key_down(e, window, cx),
+            )))
+            // Every press on the card is heard here FIRST (the capture phase runs before a button's
+            // own handler): a press that is not on a button forgets an aborted one (P6 review L10),
+            // and a button's own handler then sets its origin.
+            .capture_any_mouse_down(cx.listener(guarded(
+                |this: &mut CardView,
+                 _: &MouseDownEvent,
+                 _: &mut Window,
+                 _: &mut Context<CardView>| {
+                    this.pressed.down_elsewhere();
+                },
             )))
             // A press on any part of the card that is not its field (the title, the switch, the
             // padding) must leave the keyboard where it was: GPUI would give it to the card's
@@ -2239,6 +2294,86 @@ mod tests {
     }
 
     /// L1: a release counts only for the button the press began on.
+    /// P6 review L10 (a hole since P5): a press that was aborted (dragged off the button and released
+    /// elsewhere, or off the card) must not linger and let a LATER press that began elsewhere (the
+    /// title, the padding) and ends over Delete count as a click on it. The press origin is reset by
+    /// any press that is not on a button (`down_elsewhere`, at the card's root) and by a release off
+    /// the button (`up_outside`); only a release over the button the press began on counts.
+    #[test]
+    fn an_aborted_press_does_not_linger_to_make_a_later_drag_a_click() {
+        use Button::{Cancel, Confirm};
+        // A plain click.
+        let mut origin = PressOrigin::default();
+        origin.down_on(Confirm);
+        assert!(origin.up_on(Confirm));
+        // ...counts once: the release took the origin.
+        assert!(!origin.up_on(Confirm));
+        // The press on Delete is dragged off and released elsewhere (the aborted press), then a press
+        // on the card's title is dragged onto Delete: not a click.
+        let mut origin = PressOrigin::default();
+        origin.down_on(Confirm);
+        origin.up_outside();
+        origin.down_elsewhere();
+        assert!(!origin.up_on(Confirm), "press-away");
+        // The same without a press in between: a release over Delete with no press behind it (the
+        // aborted one was already forgotten by the release off the button).
+        let mut origin = PressOrigin::default();
+        origin.down_on(Confirm);
+        origin.up_outside();
+        assert!(!origin.up_on(Confirm), "mouse-leave");
+        // The press elsewhere alone clears an aborted press that nothing released (the pointer left
+        // the window): the next press on the title and a drag onto Delete is not a click either.
+        let mut origin = PressOrigin::default();
+        origin.down_on(Confirm);
+        origin.down_elsewhere();
+        assert!(!origin.up_on(Confirm));
+        // A press on one button released over the other is no answer.
+        let mut origin = PressOrigin::default();
+        origin.down_on(Cancel);
+        assert!(!origin.up_on(Confirm));
+        // A press, a press on a button again, and a click: the new press is the origin.
+        let mut origin = PressOrigin::default();
+        origin.down_elsewhere();
+        origin.down_on(Cancel);
+        assert!(origin.up_on(Cancel));
+    }
+
+    /// P6 review L10, the wiring: the root hears every press first (capture phase, before a button's
+    /// own handler sets the origin) and clears it; a release off a button clears it; a button sets and
+    /// takes it through the machine and nothing else touches the field.
+    #[test]
+    fn the_card_resets_the_press_origin_on_a_press_elsewhere_and_a_release_off_the_button() {
+        let source = include_str!("space_forms.rs");
+        let production = &source[..source.find("#[cfg(test)]").unwrap()];
+        let squash = |from: &str, to: &str| -> String {
+            let at = production.find(from).unwrap_or_else(|| panic!("{from}"));
+            let rest = &production[at..];
+            rest[..rest.find(to).unwrap_or(rest.len())]
+                .split_whitespace()
+                .collect()
+        };
+        let render = squash("impl Render for CardView", "// The Icon card");
+        let capture = render
+            .find(".capture_any_mouse_down(")
+            .expect("the root must hear every press first");
+        let root = &render[capture..];
+        assert!(
+            root[..root.find(".on_mouse_down(").unwrap_or(root.len())]
+                .contains("this.pressed.down_elsewhere()"),
+            "{render}"
+        );
+        let pill = squash("    fn pill(&self", "    /// The two-choice switch");
+        assert!(pill.contains("this.pressed.down_on(button)"), "{pill}");
+        assert!(pill.contains("this.pressed.up_on(button)"), "{pill}");
+        let out = pill
+            .find(".on_mouse_up_out(MouseButton::Left,")
+            .expect("release off the button");
+        assert!(pill[out..].contains("this.pressed.up_outside()"), "{pill}");
+        // No other writer of the field.
+        assert_eq!(production.matches("this.pressed").count(), 4);
+        assert!(!production.contains("this.pressed = "));
+    }
+
     #[test]
     fn a_release_counts_only_where_the_press_began() {
         assert!(release_counts(Some(Button::Confirm), Button::Confirm));
