@@ -76,6 +76,7 @@ use crate::ui::foot;
 use crate::ui::guarded;
 use crate::ui::layout;
 use crate::ui::notice;
+use crate::ui::offer_list::OfferList;
 use crate::ui::page_slot::{Radii, SharedHost, page_slot, prune_pages};
 use crate::ui::pages::bookmarks::BookmarksPage;
 use crate::ui::pages::history::HistoryPage;
@@ -688,6 +689,8 @@ pub struct WindowView {
     banner: Entity<DialogBanner>,
     /// The find bar (⌘F), between the dialog banner and the page slot while it is open.
     find: Entity<FindBar>,
+    /// The offer list (P4), beside the find bar.
+    offer_list: Entity<OfferList>,
     /// The history page's view (`emblem://history`): it keeps its search between redraws.
     history: Entity<HistoryPage>,
     /// The bookmarks page's view (`emblem://bookmarks`), as the history's.
@@ -812,6 +815,7 @@ impl WindowView {
         let field = cx.new(|cx| Field::new(browser.clone(), cx));
         let banner = cx.new(|cx| DialogBanner::new(browser.clone(), cx));
         let find = cx.new(|cx| FindBar::new(browser.clone(), window, cx));
+        let offer_list = cx.new(|cx| OfferList::new(browser.clone(), cx));
         let history = cx.new(|cx| HistoryPage::new(browser.clone(), cx));
         let bookmarks = cx.new(|cx| BookmarksPage::new(browser.clone(), cx));
         let settings = cx.new(|cx| SettingsPage::new(browser.clone(), cx));
@@ -879,6 +883,7 @@ impl WindowView {
             field,
             banner,
             find,
+            offer_list,
             history,
             bookmarks,
             settings,
@@ -1962,6 +1967,7 @@ impl Render for WindowView {
                 .children(blocked)
                 .child(banner)
                 .child(self.find.clone())
+                .child(self.offer_list.clone())
                 .child(page)
                 .when(is_card, |d| {
                     d.child(card_overlay(
@@ -2163,6 +2169,7 @@ impl Render for WindowView {
                 .children(blocked)
                 .child(banner)
                 .child(self.find.clone())
+                .child(self.offer_list.clone())
                 .child(page)
         }
     }

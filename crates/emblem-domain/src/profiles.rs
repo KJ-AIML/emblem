@@ -18,6 +18,7 @@ use crate::history::History;
 use crate::icons::{IconKey, IconRecency, Png};
 use crate::spaces::{HOME_NAME, SPACE_ICONS, Space, Spaces, repair_name};
 use crate::state::BrowserState;
+use crate::vault::VaultState;
 
 /// One profile.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -271,8 +272,9 @@ impl BrowserState {
     /// - **Kept:** the settings (global, the world's file), the id counters (a tab id is never
     ///   given twice in a run, so a late event of a view the old profile had destroyed names no tab
     ///   of this one), the pressure, the world and engine facts the app set at start (`world_is_test`,
-    ///   `kill_for_test`, `sheets_missing`, `pip_missing`, `has_inspector`, `shield_test_extra`), the updater, the
-    ///   sidebar fold and the profiles registry (with its current profile).
+    ///   `kill_for_test`, `sheets_missing`, `pip_missing`, `has_inspector`, `has_sign_in_forms`, `shield_test_extra`), the updater, the
+    ///   sidebar fold, the profiles registry (with its current profile) and the world's vault (its
+    ///   index, Never sites and last import; P4).
     /// - **Replaced by `parts`:** the spaces, the history, the icons and their order, the
     ///   downloads, the bookmarks and the Curtain's rules.
     /// - **Emptied:** the tabs and the parked strips (the session restore fills them), what only
@@ -301,6 +303,7 @@ impl BrowserState {
             sheets_missing,
             pip_missing,
             has_inspector,
+            has_sign_in_forms,
             shield_test_extra,
             icons: _,
             icon_recency: _,
@@ -318,6 +321,7 @@ impl BrowserState {
             update,
             sidebar_folded,
             zoom: _,
+            vault,
         } = self;
         let ProfileParts {
             spaces,
@@ -343,6 +347,7 @@ impl BrowserState {
             sheets_missing,
             pip_missing,
             has_inspector,
+            has_sign_in_forms,
             shield_test_extra,
             // What the store gave back is on disk already.
             icons_persisted: icons.keys().cloned().collect(),
@@ -352,6 +357,15 @@ impl BrowserState {
             curtain,
             update,
             sidebar_folded,
+            // One vault per world, shared by every profile (P4 decision 16): the index, the Never
+            // sites and the last import stay; what belonged to a tab (the offer, the prompt, the
+            // sign-ins in flight, a focused field) goes with the tabs.
+            vault: VaultState {
+                index: vault.index,
+                never: vault.never,
+                last_import: vault.last_import,
+                ..VaultState::default()
+            },
             ..BrowserState::default()
         }
     }

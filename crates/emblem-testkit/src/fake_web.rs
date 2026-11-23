@@ -3,9 +3,10 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
+use emblem_domain::vault::{FieldKind, PageRect, Site};
 use emblem_domain::{DialogAnswer, ExternalUrl};
 use emblem_engine::{Capabilities, Effect, InspectPanel, SaveKind, WebEngine, WebError, WebEvent};
-use emblem_primitives::{DialogId, StoreKey, SurfaceId, TabId};
+use emblem_primitives::{DialogId, HoldId, Secret, SiteUrl, StoreKey, SurfaceId, TabId, Username};
 
 /// A web engine for tests. `apply` pushes every effect onto `applied` (in the order received,
 /// including one it then fails) and answers the way a real engine does: `CreateView`,
@@ -134,6 +135,25 @@ pub struct FakeWeb {
     /// What the fake would send the engine on its own, in order: a test drains it
     /// (`std::mem::take`) and gives each to `Engine::on_web_event`.
     pub answers: Vec<WebEvent>,
+    /// The passwords the page side holds for the vault (P4), as the forms script's `sent` leaves
+    /// them in the real engine: a test puts one in before it sends `SignInSent`.
+    pub holds: BTreeMap<HoldId, Secret>,
+    /// The holds `vault_drop_hold` dropped, in order.
+    pub dropped_holds: Vec<HoldId>,
+    /// Every `vault_fill` that started (P4), in order (see `VaultFillSeen`).
+    pub fills: RefCell<Vec<VaultFillSeen>>,
+    /// What a `vault_fill`'s `done` answers (`true`: the page wrote). `true` by default.
+    pub fill_writes: bool,
+}
+
+/// One `FakeWeb::vault_fill`: the tab, the site the page must be on, the username, and the
+/// password handed over (`None`: a first step, the name only; `Secret`'s `Debug` hides it).
+#[derive(Debug)]
+pub struct VaultFillSeen {
+    pub tab: TabId,
+    pub site: Site,
+    pub user: Username,
+    pub secret: Option<Secret>,
 }
 
 impl FakeWeb {
@@ -181,7 +201,59 @@ impl FakeWeb {
             paused: Vec::new(),
             save_bytes: None,
             answers: Vec::new(),
+            holds: BTreeMap::new(),
+            dropped_holds: Vec::new(),
+            fills: RefCell::new(Vec::new()),
+            fill_writes: true,
         }
+    }
+
+    /// The page side's fill, as `WkEngine::vault_fill` (P4): `Err` (and `done` is not called) when
+    /// `tab` has no live view or the forms switch is off (the last `SetFormsEnabled` in `applied`);
+    /// otherwise it is recorded in `fills` and `done(fill_writes)` runs at once.
+    pub fn vault_fill(
+        &self,
+        tab: TabId,
+        site: &Site,
+        user: &Username,
+        secret: Option<&Secret>,
+        done: Box<dyn FnOnce(bool)>,
+    ) -> Result<(), WebError> {
+        if !self.live.contains(&tab) || !self.forms_on() {
+            return Err(WebError::new("this tab does not fill"));
+        }
+        self.fills.borrow_mut().push(VaultFillSeen {
+            tab,
+            site: site.clone(),
+            user: user.clone(),
+            secret: secret.map(|s| Secret::new(s.expose().to_owned())),
+        });
+        done(self.fill_writes);
+        Ok(())
+    }
+
+    /// Runs `f` on the password held as `hold`, if it is held (`WkEngine::vault_with_hold`).
+    pub fn vault_with_hold<R>(&self, hold: HoldId, f: impl FnOnce(&Secret) -> R) -> Option<R> {
+        self.holds.get(&hold).map(f)
+    }
+
+    /// Forgets the password held as `hold` (`WkEngine::vault_drop_hold`).
+    pub fn vault_drop_hold(&mut self, hold: HoldId) {
+        self.holds.remove(&hold);
+        self.dropped_holds.push(hold);
+    }
+
+    /// Whether the last `SetFormsEnabled` this fake was given turned the forms script on (off when
+    /// it was never given one, as the real engine starts).
+    pub fn forms_on(&self) -> bool {
+        self.applied
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                Effect::SetFormsEnabled { on } => Some(*on),
+                _ => None,
+            })
+            .unwrap_or(false)
     }
 
     /// The same fake, answering every `SavePage` with `PageSaved { Ok(bytes) }` (in `answers`).
@@ -470,7 +542,75 @@ impl WebEngine for FakeWeb {
             Effect::InspectorOff => None,
             // The app's (a panel, the share picker): nothing for the web engine.
             Effect::ChooseSavePath { .. } | Effect::Share { .. } => None,
+            // Passwords (P4): the vault's are the app's, and the forms switch is kept in
+            // `applied` for the tests.
+            Effect::VaultLoadIndex
+            | Effect::VaultFill { .. }
+            | Effect::VaultCheckSignIn { .. }
+            | Effect::VaultCompare { .. }
+            | Effect::VaultSave { .. }
+            | Effect::VaultDropHold { .. }
+            | Effect::VaultDropPad { .. }
+            | Effect::VaultReveal { .. }
+            | Effect::VaultCopyPassword { .. }
+            | Effect::VaultEdit { .. }
+            | Effect::VaultDelete { .. }
+            | Effect::VaultImport { .. }
+            | Effect::VaultTrashFile
+            | Effect::SetFormsEnabled { .. } => None,
         })
+    }
+}
+
+// ---- the forms script's reports (P4), as a test sends them ----------------------------------
+
+/// `WebEvent::SignInField`: a sign-in field of `tab`'s page `page` has the caret, at a fixed box.
+pub fn sign_in_field(tab: TabId, page: SiteUrl, kind: FieldKind, wide: bool) -> WebEvent {
+    WebEvent::SignInField {
+        tab,
+        page,
+        kind,
+        wide,
+        rect: PageRect {
+            x: 20.0,
+            y: 100.0,
+            w: 240.0,
+            h: 28.0,
+        },
+    }
+}
+
+/// `WebEvent::SignInFieldLeft`.
+pub fn sign_in_field_left(tab: TabId) -> WebEvent {
+    WebEvent::SignInFieldLeft { tab }
+}
+
+/// `WebEvent::SignInSent`: a sign-in sent from `page` as `user`, its password held as `hold`.
+pub fn sign_in_sent(tab: TabId, page: SiteUrl, user: Username, hold: HoldId) -> WebEvent {
+    WebEvent::SignInSent {
+        tab,
+        page,
+        user,
+        hold,
+    }
+}
+
+/// `WebEvent::SignInName`: a first step's name sent from `page`.
+pub fn sign_in_name(tab: TabId, page: SiteUrl, user: Username) -> WebEvent {
+    WebEvent::SignInName { tab, page, user }
+}
+
+/// `WebEvent::SignInFormsGone`.
+pub fn sign_in_forms_gone(tab: TabId) -> WebEvent {
+    WebEvent::SignInFormsGone { tab }
+}
+
+/// `WebEvent::SignInChecked`: the page's answer to `Effect::VaultCheckSignIn`.
+pub fn sign_in_checked(tab: TabId, hold: HoldId, password_box: bool) -> WebEvent {
+    WebEvent::SignInChecked {
+        tab,
+        hold,
+        password_box,
     }
 }
 

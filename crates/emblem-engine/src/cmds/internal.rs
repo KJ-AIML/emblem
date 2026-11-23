@@ -1,8 +1,8 @@
-//! The internal pages (`emblem://history`, `bookmarks`, `downloads`, `settings`, `hidden`, `reader`): tabs
+//! The internal pages (`emblem://history`, `bookmarks`, `downloads`, `settings`, `hidden`, `passwords`, `reader`): tabs
 //! the window draws itself, with `Life::Internal` and never a web view (R1).
 //!
 //! - `page.open {page}`, UI only: the page's tab, selected, or a new one after the selected tab.
-//!   The keymap binds ⌘Y, ⇧⌘J, ⌘, and ⌥⌘B to it.
+//!   The keymap binds ⌘Y, ⇧⌘J, ⌘, ⌥⌘B and ⌥⌘L to it.
 //! - `open_page`: what `page.open` does, and what `tab.new`, `tab.navigate` and `field.submit`
 //!   do with a page's URL. There is at most one tab per page: an opener finds the page's tab
 //!   before it makes one.
@@ -38,6 +38,7 @@ pub(crate) enum PageName {
     Downloads,
     Settings,
     Hidden,
+    Passwords,
 }
 
 impl From<PageName> for InternalPage {
@@ -48,6 +49,7 @@ impl From<PageName> for InternalPage {
             PageName::Downloads => InternalPage::Downloads,
             PageName::Settings => InternalPage::Settings,
             PageName::Hidden => InternalPage::Hidden,
+            PageName::Passwords => InternalPage::Passwords,
         }
     }
 }

@@ -1396,7 +1396,13 @@ impl Engine {
             | WebEvent::DownloadFinished { .. }
             | WebEvent::DownloadFailed { .. }
             | WebEvent::PipChanged { .. }
-            | WebEvent::Dialog { .. } => {}
+            | WebEvent::Dialog { .. }
+            | WebEvent::SignInField { .. }
+            | WebEvent::SignInFieldLeft { .. }
+            | WebEvent::SignInSent { .. }
+            | WebEvent::SignInName { .. }
+            | WebEvent::SignInFormsGone { .. }
+            | WebEvent::SignInChecked { .. } => {}
         }
         None
     }

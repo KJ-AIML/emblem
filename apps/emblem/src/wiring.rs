@@ -116,6 +116,9 @@ pub enum RecordKind {
     /// would let the one-profile default replace the real list and leave the other profiles' files
     /// with no way in.
     Profiles,
+    /// The vault's Never sites (`Record::VaultNever`, a whole list in the world's file, P4): a failed
+    /// read would let the empty list replace the person's.
+    VaultNever,
 }
 
 impl RecordKind {
@@ -134,6 +137,7 @@ impl RecordKind {
             | Record::Download { .. } => None,
             Record::Spaces(_) => Some(RecordKind::Spaces),
             Record::Profiles(_) => Some(RecordKind::Profiles),
+            Record::VaultNever(_) => Some(RecordKind::VaultNever),
         }
     }
 
@@ -145,6 +149,7 @@ impl RecordKind {
             RecordKind::Curtain => "curtain",
             RecordKind::Spaces => "spaces",
             RecordKind::Profiles => "profiles",
+            RecordKind::VaultNever => "vault_never",
         }
     }
 
@@ -152,7 +157,10 @@ impl RecordKind {
     /// read-only), and not in a profile's own? The settings and the list of profiles are; every other
     /// kind is the current profile's.
     fn is_world(self) -> bool {
-        matches!(self, RecordKind::Settings | RecordKind::Profiles)
+        matches!(
+            self,
+            RecordKind::Settings | RecordKind::Profiles | RecordKind::VaultNever
+        )
     }
 }
 
@@ -169,7 +177,8 @@ pub enum Dest {
 /// is a compile error here until someone decides whose file it belongs in.
 pub fn dest_of(record: &Record) -> Dest {
     match record {
-        Record::Settings(_) | Record::Profiles(_) => Dest::World,
+        // One vault per world (P4 decision 16): its Never list is the world's.
+        Record::Settings(_) | Record::Profiles(_) | Record::VaultNever(_) => Dest::World,
         Record::Session(_)
         | Record::Visit { .. }
         | Record::Icon { .. }
@@ -614,6 +623,8 @@ pub struct Owed {
     pub save_paths: Vec<(TabId, emblem_engine::SaveKind, String)>,
     /// `Effect::Share` (P3e): the addresses to show the share picker for (`page_tools::share`).
     pub shares: Vec<SiteUrl>,
+    /// The vault's effects (P4), in order, for `vault::effects::run`. None holds a secret.
+    pub vault: Vec<Effect>,
 }
 
 /// What the engine asked of the app about profiles (P5): enter a profile (`Effect::SwitchProfile`),
@@ -628,7 +639,8 @@ pub enum ProfileOp {
 /// The `WebEngine` the engine runs: `Effect::Timer`, `Effect::FocusField`, `Effect::FetchIcon`,
 /// `Effect::OpenExternal`, `Effect::RevealInFinder`, `Effect::CopyText`, `Effect::UpdateFetchFeed`,
 /// `Effect::UpdateStage`, `Effect::SwitchProfile`, `Effect::DeleteProfile`, `Effect::ChooseSavePath`
-/// and `Effect::Share` are the app's (they are kept for `app` to act on once `execute` returns), every other effect
+/// and `Effect::Share` are the app's, and so are the vault's (`Effect::Vault*`, P4) (they are kept for `app` to act on
+/// once `execute` returns), every other effect
 /// goes to the page side, `P` (WebKit in the app).
 pub struct AppWeb<P> {
     pub page: P,
@@ -739,6 +751,24 @@ impl<P: WebEngine> WebEngine for AppWeb<P> {
                 self.owed.shares.push(url.clone());
                 Ok(None)
             }
+            // P4: the vault's effects are the app's (`vault::effects::run`, after the call).
+            Effect::VaultLoadIndex
+            | Effect::VaultFill { .. }
+            | Effect::VaultCompare { .. }
+            | Effect::VaultSave { .. }
+            | Effect::VaultDropHold { .. }
+            | Effect::VaultDropPad { .. }
+            | Effect::VaultReveal { .. }
+            | Effect::VaultCopyPassword { .. }
+            | Effect::VaultEdit { .. }
+            | Effect::VaultDelete { .. }
+            | Effect::VaultImport { .. }
+            | Effect::VaultTrashFile => {
+                self.owed.vault.push(e.clone());
+                Ok(None)
+            }
+            // The `passwords` flag changed: the web engine installs or removes the forms script.
+            Effect::SetFormsEnabled { .. } | Effect::VaultCheckSignIn { .. } => self.page.apply(e),
             other => self.page.apply(other),
         }
     }
@@ -764,6 +794,8 @@ pub struct Profile {
     pub settings: Settings,
     /// The list of profiles, with the profile that was opened as current.
     pub profiles: Profiles,
+    /// The vault's Never sites (the world's file, P4).
+    pub vault_never: BTreeSet<String>,
     /// What the open profile's file held (the world's file for Personal).
     pub part: ProfilePart,
     /// A profile that was to be opened and could not be (the reason is the text): the run is in
@@ -801,6 +833,11 @@ pub trait ProfileReads {
     fn load_profiles(&self, _clock: &dyn Clock) -> Result<Profiles, StoreError> {
         Ok(Profiles::default())
     }
+    /// The vault's Never sites (the world's file, P4). The default is none, for a reader that does
+    /// not know the vault.
+    fn load_vault_never(&self, _clock: &dyn Clock) -> Result<BTreeSet<String>, StoreError> {
+        Ok(BTreeSet::new())
+    }
 }
 
 impl ProfileReads for Store {
@@ -837,6 +874,9 @@ impl ProfileReads for Store {
     }
     fn load_profiles(&self, clock: &dyn Clock) -> Result<Profiles, StoreError> {
         Store::load_profiles(self, clock)
+    }
+    fn load_vault_never(&self, clock: &dyn Clock) -> Result<BTreeSet<String>, StoreError> {
+        Store::load_vault_never(self, clock)
     }
 }
 
@@ -920,6 +960,8 @@ impl ProfilePart {
 pub struct WorldPart {
     pub settings: Settings,
     pub profiles: Profiles,
+    /// The vault's Never sites (P4).
+    pub vault_never: BTreeSet<String>,
     pub read_only: BTreeSet<RecordKind>,
 }
 
@@ -961,9 +1003,15 @@ pub fn load_world_part(store: &impl ProfileReads, clock: &dyn Clock) -> WorldPar
         read_only.insert(RecordKind::Profiles);
         Profiles::default()
     });
+    let vault_never = store.load_vault_never(clock).unwrap_or_else(|e| {
+        log(&format!("vault_never: {e}; starting with none"));
+        read_only.insert(RecordKind::VaultNever);
+        BTreeSet::new()
+    });
     WorldPart {
         settings,
         profiles,
+        vault_never,
         read_only,
     }
 }
@@ -1041,6 +1089,7 @@ pub fn load_parts(store: &impl ProfileReads, clock: &dyn Clock) -> Loaded {
     let WorldPart {
         settings,
         profiles,
+        vault_never: _,
         mut read_only,
     } = load_world_part(store, clock);
     let ProfilePart {
@@ -1134,6 +1183,7 @@ pub fn open_profile_in(dir: PathBuf, clock: &dyn Clock) -> Result<Profile, OpenE
     let WorldPart {
         settings,
         profiles,
+        vault_never,
         mut read_only,
     } = load_world_part(&store, clock);
     // A profile folder an earlier run could not remove: one more try, now that the list says which
@@ -1176,6 +1226,7 @@ pub fn open_profile_in(dir: PathBuf, clock: &dyn Clock) -> Result<Profile, OpenE
         other: open,
         settings,
         profiles,
+        vault_never,
         part,
         fell_back,
         read_only,
@@ -1195,6 +1246,8 @@ pub struct LaunchFacts {
     pub pip_missing: bool,
     /// The web engine can open the Web Inspector (`Capabilities::inspector`, P3e).
     pub has_inspector: bool,
+    /// The web engine can run the forms script (`Capabilities::sign_in_forms`, P4).
+    pub has_sign_in_forms: bool,
     /// The extra Shield rules of a test world.
     pub shield_test_extra: Vec<Rule>,
     /// The updater's facts (`updater::plan`).
@@ -1225,6 +1278,7 @@ pub fn launch(profile: Profile, facts: LaunchFacts) -> Launch {
         other,
         settings,
         profiles,
+        vault_never,
         part,
         fell_back: _,
         read_only,
@@ -1237,9 +1291,15 @@ pub fn launch(profile: Profile, facts: LaunchFacts) -> Launch {
         sheets_missing: facts.sheets_missing,
         pip_missing: facts.pip_missing,
         has_inspector: facts.has_inspector,
+        has_sign_in_forms: facts.has_sign_in_forms,
         shield_test_extra: facts.shield_test_extra,
         update: facts.update,
         profiles,
+        // One vault per world: the Never sites are the world's (P4); `enter_profile` keeps them.
+        vault: emblem_domain::VaultState {
+            never: vault_never,
+            ..emblem_domain::VaultState::default()
+        },
         // The settings, and with them where the sidebar starts: folded exactly when the
         // `sidebar_hides` flag is on (the fold itself is never saved).
         ..BrowserState::with_settings(settings)
@@ -1343,6 +1403,10 @@ pub struct SwitchReport {
     pub read_only: BTreeSet<RecordKind>,
     pub bookmarks: BookmarksOutcome,
     pub curtain: CurtainLoad,
+    /// The `passwords` flag of the state entered (P4): the web engine was told
+    /// (`SetFormsEnabled`), and when it is off the app drops the vault's pads and the password
+    /// shown.
+    pub forms_on: bool,
 }
 
 /// The app's half of `Effect::SwitchProfile` (the engine's half destroyed the leaving profile's
@@ -1365,11 +1429,12 @@ pub fn switch_profile(
         .map(|(name, _)| name.to_owned())
         .collect();
     let Entered { id, part, failed } = enter_with_fallback(host, target, clock);
-    let report = SwitchReport {
+    let mut report = SwitchReport {
         failed,
         read_only: part.read_only.clone(),
         bookmarks: part.bookmarks_outcome,
         curtain: part.curtain.clone(),
+        forms_on: false,
     };
     let profile = engine
         .snapshot()
@@ -1392,11 +1457,26 @@ pub fn switch_profile(
             if corrected {
                 next.apply(&applied);
             }
+            // P4: a switch does not go through `settings.set`, so the vault's flag is followed
+            // here: off, the vault's runtime state goes (the index, the offer, the prompt, the
+            // sign-ins in flight), as `settings.set` does with `VaultOff`.
+            if !next.settings.flags.passwords {
+                next.apply(&Event::VaultOff);
+            }
             next
         },
         web,
         host,
     );
+    // ... and the web engine is told the entered state's flag before any view is made for it
+    // (`session.restore` below): on, new views get the forms script; off, it goes from every view
+    // and every held password is dropped. Idempotent when the flag did not change.
+    report.forms_on = engine.snapshot().settings.flags.passwords;
+    if let Err(e) = web.apply(&Effect::SetFormsEnabled {
+        on: report.forms_on,
+    }) {
+        log(&format!("profile switch: forms: {e}"));
+    }
     if corrected && let Some(record) = Persisted::from_event(&back, engine.snapshot()) {
         host.persist(record);
     }
@@ -1707,13 +1787,23 @@ mod tests {
         assert_eq!(web.apply(&choose), Ok(None));
         let share = Effect::Share { url: page.clone() };
         assert_eq!(web.apply(&share), Ok(None));
+        // P4: the vault's effects are the app's; the forms switch is the page side's.
+        let load = Effect::VaultLoadIndex;
+        assert_eq!(web.apply(&load), Ok(None));
+        let reveal = Effect::VaultReveal {
+            login: emblem_primitives::LoginId(2),
+        };
+        assert_eq!(web.apply(&reveal), Ok(None));
+        let forms = Effect::SetFormsEnabled { on: true };
+        assert_eq!(web.apply(&forms), Ok(Some(SurfaceId(7))));
         let reload = Effect::Reload { tab: TabId(1) };
         assert_eq!(web.apply(&reload), Ok(Some(SurfaceId(7))));
         // A page tool of the web engine's goes to the page side.
         let print = Effect::Print { tab: TabId(1) };
         assert_eq!(web.apply(&print), Ok(Some(SurfaceId(7))));
-        // The page side never sees a fetch (R2: only the bridge's NetWorker does), nor a copy.
-        assert_eq!(web.page.0, vec![reload, print]);
+        // The page side never sees a fetch (R2: only the bridge's NetWorker does), nor a copy, nor
+        // a vault effect.
+        assert_eq!(web.page.0, vec![forms, reload, print]);
         assert_eq!(
             web.take_owed(),
             Owed {
@@ -1736,6 +1826,7 @@ mod tests {
                     "Page.pdf".to_owned()
                 )],
                 shares: vec![page],
+                vault: vec![load, reveal],
             }
         );
         assert_eq!(web.take_owed(), Owed::default());

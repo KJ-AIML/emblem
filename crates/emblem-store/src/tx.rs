@@ -84,6 +84,7 @@ impl ProfileTx {
             Record::Session(doc) => (tables::SESSION, tables::CURRENT, encode(doc)?),
             Record::Spaces(doc) => (tables::SPACES, tables::CURRENT, encode(doc)?),
             Record::Profiles(doc) => (tables::PROFILES, tables::CURRENT, encode(doc)?),
+            Record::VaultNever(doc) => (tables::VAULT_NEVER, tables::CURRENT, encode(doc)?),
             Record::Settings(settings) => (tables::SETTINGS, tables::CURRENT, encode(settings)?),
             Record::Visit { key, entry } => (tables::VISITS, key.as_str(), encode(entry)?),
             // The rows of `evicted` are the writer's to delete (`remove_icons`): a later icon of

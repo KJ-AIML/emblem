@@ -21,6 +21,7 @@ use crate::spaces::Space;
 use crate::state::BrowserState;
 use crate::tabs::{Hold, Life, Pressure, Tab};
 use crate::update::UpdateState;
+use crate::vault::{Kept, OfferShown, SavePrompt, signin};
 
 /// Something that happened to the browser's state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -356,6 +357,42 @@ pub enum Event {
     ProfileSwitched {
         profile: ProfileId,
     },
+    /// The saved sign-ins' metadata (P4): `state.vault.index`. Runtime only.
+    VaultIndexLoaded {
+        entries: Vec<Kept>,
+    },
+    /// The offer list opened (or moved) under a sign-in field. Runtime only.
+    VaultOfferShown {
+        offer: OfferShown,
+    },
+    /// The offer list of `tab` closed. Runtime only.
+    VaultOfferClosed {
+        tab: TabId,
+    },
+    /// The sign-in tracker after a step, whole (it holds no secret). Runtime only.
+    VaultSignIn {
+        tracker: signin::Tracker,
+    },
+    /// The save prompt opened on its tab. Runtime only.
+    VaultPromptShown {
+        prompt: SavePrompt,
+    },
+    /// The save prompt of `tab` closed. Runtime only.
+    VaultPromptClosed {
+        tab: TabId,
+    },
+    /// The person said Never for `site` (`Site::text`): written with the whole list
+    /// (`Record::VaultNever`, the world file).
+    VaultNeverAdded {
+        site: String,
+    },
+    /// `site` left the Never list: written with the whole list.
+    VaultNeverRemoved {
+        site: String,
+    },
+    /// The `passwords` flag went off: the index, the offer, the prompt and the tracker are dropped.
+    /// Runtime only.
+    VaultOff,
 }
 
 impl Event {
@@ -400,7 +437,9 @@ impl Event {
             | Event::ProfileAdded { .. }
             | Event::ProfileRenamed { .. }
             | Event::ProfileRemoved { .. }
-            | Event::ProfileSwitched { .. } => Persistence::Always,
+            | Event::ProfileSwitched { .. }
+            | Event::VaultNeverAdded { .. }
+            | Event::VaultNeverRemoved { .. } => Persistence::Always,
             Event::PressureChanged(_)
             | Event::TabCrashReloaded(_)
             | Event::TabLoading { .. }
@@ -418,7 +457,14 @@ impl Event {
             | Event::SidebarFolded(_)
             | Event::TabZoomed { .. }
             | Event::SiteZoomed { .. }
-            | Event::TabLoadBegan { .. } => Persistence::Never,
+            | Event::TabLoadBegan { .. }
+            | Event::VaultIndexLoaded { .. }
+            | Event::VaultOfferShown { .. }
+            | Event::VaultOfferClosed { .. }
+            | Event::VaultSignIn { .. }
+            | Event::VaultPromptShown { .. }
+            | Event::VaultPromptClosed { .. }
+            | Event::VaultOff => Persistence::Never,
             Event::TabClosed(id)
             | Event::TabSelected { id, .. }
             | Event::TabMoved { id, .. }

@@ -42,10 +42,13 @@ pub use command::{
     Access, Call, CmdError, Command, Example, Expect, Kind, Surface, Surfaces, UserGesture,
 };
 pub use ctx::{Ctx, CtxOutput};
-pub use effects::{ClipText, Effect, InspectPanel, SaveKind};
+pub use effects::{ClipText, Effect, ImportSource, InspectPanel, SaveKind};
 pub use engine::{Engine, INTERNAL_PAGE_REFUSED, READER_VIEW_REFUSED};
 pub use error::EngineError;
-pub use ports::{Capabilities, Host, PickEnd, PipAnswer, Stopwatch, WebEngine, WebError, WebEvent};
+pub use ports::{
+    Authenticator, Capabilities, Host, KeptItem, PickEnd, PipAnswer, SaveMode, SecretBoard,
+    Stopwatch, VaultError, VaultStore, WebEngine, WebError, WebEvent,
+};
 pub use registry::{Registry, RegistryError};
 pub use reply::{Outcome, Wait};
 pub use spec::{CheckFn, CommandSpec, RunFn, spec};

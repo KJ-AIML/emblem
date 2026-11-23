@@ -53,6 +53,7 @@ mod ui;
 #[cfg(test)]
 mod update_flow_tests;
 mod updater;
+mod vault;
 mod wiring;
 mod world_args;
 
@@ -305,6 +306,7 @@ fn start(
             sheets_missing: !caps.host_style_sheets,
             pip_missing: !caps.pip,
             has_inspector: caps.inspector,
+            has_sign_in_forms: caps.sign_in_forms,
             shield_test_extra: test_shield_extra(world),
             update: emblem_domain::update::UpdateRuntime {
                 running: setup.running,
@@ -319,7 +321,17 @@ fn start(
         .with_stopwatch(Arc::new(wiring::InstantStopwatch));
     // The launch notice says these kinds are not saved: a dropped record of one is no news.
     host.announce(&announced);
-    let browser = cx.new(|cx| Browser::new(engine, AppWeb::new(wk), host, net, events_out, cx));
+    // P4: the forms script follows the `passwords` flag from the first view on (with it off, no
+    // view gets it); a change later comes as `Effect::SetFormsEnabled`.
+    let mut wk = wk;
+    wk.set_forms_enabled(engine.snapshot().settings.flags.passwords);
+    // The vault of this world (`vault::backend::for_world`): the login keychain for the real
+    // world, a file keychain for a test world, opened by the first vault call (none with the
+    // flag off).
+    let vault = vault::effects::VaultCtx::new(vault::backend::for_world(world, &profile_dir));
+    let browser = cx.new(|cx| {
+        Browser::new(engine, AppWeb::new(wk), host, net, events_out, cx).with_vault(vault)
+    });
 
     // What could not be read (or was mended) is said once, in the notice bar.
     if let Some(notice) = startup_notice {

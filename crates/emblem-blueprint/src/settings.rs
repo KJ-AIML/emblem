@@ -608,6 +608,7 @@ mod tests {
                 spaces: true,
                 web_inspector: true,
                 tab_switching: true,
+                passwords: true,
             },
         };
         let json = serde_json::to_string(&s).unwrap();

@@ -2,10 +2,13 @@
 //! at start from groups (the core commands, then the rest). Ported from `talvyn-mesh`'s
 //! `mesh-engine/src/registry.rs`. Two specs are refused at build:
 //! - a duplicate id;
-//! - an id that is not `<entity>.<verb>`.
+//! - an id that is not `<entity>.<verb>`;
+//! - a `vault.*` command on the script surface (R3, P4 decision 13: a password command is never
+//!   a script's; the `commands-complete` gate builds the registry, so the build fails too).
 
 use std::collections::HashMap;
 
+use crate::Surface;
 use crate::spec::CommandSpec;
 
 #[derive(Debug)]
@@ -25,6 +28,9 @@ pub enum RegistryError {
         "command id `{0}` is not `<entity>.<verb>` (one dot, lower-case entity, camelCase verb)"
     )]
     BadId(&'static str),
+    /// A `vault.*` command lists `Surface::Script` (R3: vault commands are UI or internal only).
+    #[error("command `{0}` is a vault command on the script surface (R3)")]
+    VaultOnScript(&'static str),
 }
 
 /// `tab.new`, `tabs.memoryPressure`: an entity of lower-case ASCII letters, one dot, and a verb
@@ -49,6 +55,9 @@ impl Registry {
             let id = spec.id();
             if !is_valid_id(id) {
                 return Err(RegistryError::BadId(id));
+            }
+            if id.starts_with("vault.") && spec.surfaces().contains(Surface::Script) {
+                return Err(RegistryError::VaultOnScript(id));
             }
             if by_id.insert(id, specs.len()).is_some() {
                 return Err(RegistryError::Duplicate(id));
@@ -200,6 +209,65 @@ mod tests {
         assert_eq!(r.iter().count(), 0);
         assert!(r.get("fake.a").is_none());
         assert!(Registry::build(vec![vec![], vec![]]).unwrap().is_empty());
+    }
+
+    /// A test-only vault command on `surfaces`.
+    macro_rules! vault_command {
+        ($name:ident, $id:literal, $surfaces:expr) => {
+            struct $name;
+            impl crate::Command for $name {
+                const ID: &'static str = $id;
+                const KIND: crate::Kind = crate::Kind::Action;
+                const ACCESS: crate::Access = crate::Access::Open;
+                const SURFACES: crate::Surfaces = $surfaces;
+                type Params = ();
+                type Output = ();
+                fn examples() -> Vec<crate::Example<()>> {
+                    vec![crate::Example::ok((), "")]
+                }
+                fn run(
+                    _: &mut crate::Ctx<'_>,
+                    _: (),
+                ) -> Result<crate::Outcome<()>, crate::CmdError> {
+                    Ok(crate::Outcome::Ready(()))
+                }
+            }
+        };
+    }
+
+    #[test]
+    fn registry_refuses_a_vault_command_on_the_script_surface() {
+        use crate::Surfaces;
+        vault_command!(OnScript, "vault.leak", Surfaces::SCRIPT);
+        vault_command!(
+            UiAndScript,
+            "vault.leakToo",
+            Surfaces::UI.union(Surfaces::SCRIPT)
+        );
+        vault_command!(OnUi, "vault.fine", Surfaces::UI);
+        vault_command!(OnInternal, "vault.fineToo", Surfaces::INTERNAL);
+        // Not a vault command: the script surface is the command's own business.
+        vault_command!(Vaulted, "vaults.leak", Surfaces::SCRIPT);
+        assert_eq!(
+            Registry::build(vec![vec![spec::<OnUi>()], vec![spec::<OnScript>()]]).unwrap_err(),
+            RegistryError::VaultOnScript("vault.leak")
+        );
+        assert_eq!(
+            Registry::build(vec![vec![spec::<UiAndScript>()]]).unwrap_err(),
+            RegistryError::VaultOnScript("vault.leakToo")
+        );
+        let r = Registry::build(vec![vec![
+            spec::<OnUi>(),
+            spec::<OnInternal>(),
+            spec::<Vaulted>(),
+        ]])
+        .unwrap();
+        assert_eq!(r.len(), 3);
+        let text = RegistryError::VaultOnScript("vault.leak").to_string();
+        assert!(
+            text.contains("`vault.leak`") && text.contains("R3"),
+            "{text}"
+        );
     }
 
     #[test]

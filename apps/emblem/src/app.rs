@@ -176,6 +176,9 @@ pub struct Browser {
     /// The saves of Export as PDF… and Save Page As… that are out (the reply, the kind, the file's
     /// name), until each answer is taken (`reap_saves`): two saves at once both answer.
     save_waits: Vec<(ReplyId, SaveKind, String)>,
+    /// The vault's app half (P4): the backend and the secrets held for a moment. `None` until the
+    /// launch gives it (`with_vault`).
+    vault: Option<crate::vault::effects::VaultCtx>,
 }
 
 impl EventEmitter<BrowserEvent> for Browser {}
@@ -228,7 +231,14 @@ impl Browser {
             paste_wait: None,
             update_wait: None,
             save_waits: Vec::new(),
+            vault: None,
         }
+    }
+
+    /// The browser with the world's vault (P4: `vault::backend::for_world`).
+    pub fn with_vault(mut self, vault: crate::vault::effects::VaultCtx) -> Browser {
+        self.vault = Some(vault);
+        self
     }
 
     /// What the notice bar says now.
@@ -829,6 +839,12 @@ impl Browser {
         for url in owed.shares {
             crate::page_tools::share(self, &url, cx);
         }
+        // P4: the vault's effects (no secret in any), for its app half.
+        if let Some(vault) = self.vault.as_mut() {
+            for effect in &owed.vault {
+                crate::vault::effects::run(effect, vault, &mut self.web.page, cx);
+            }
+        }
         // A profile switched or deleted (P5): the engine's half is done (the leaving profile's views
         // are gone); the app opens the files and gives the engine the new profile's state.
         if !owed.profile_ops.is_empty() {
@@ -871,6 +887,12 @@ impl Browser {
         let reports =
             wiring::apply_profile_ops(&mut self.engine, &mut self.web, &mut self.host, ops, &clock);
         for report in reports {
+            // P4: the flag is off in the profile entered: the pads and the password shown go.
+            if !report.forms_on
+                && let Some(vault) = self.vault.as_ref()
+            {
+                vault.with(|k| k.forget_page());
+            }
             let failed = report.failed.as_ref().map(|(id, _)| {
                 self.engine
                     .snapshot()
@@ -951,11 +973,15 @@ impl Browser {
         .detach();
     }
 
-    /// Removes the script socket's file, writes what is pending and stops the writer. Safe to
-    /// call twice.
+    /// Removes the script socket's file, clears a copied password still waiting for its 90 s
+    /// timer (P4 V-M1: the timer dies with the process; cleared only if nothing was copied since),
+    /// writes what is pending and stops the writer. Safe to call twice.
     pub fn shutdown(&mut self) {
         if let Some(server) = self.script.take() {
             server.remove();
+        }
+        if let Some(vault) = &self.vault {
+            vault.with(crate::vault::effects::Keeper::on_quit);
         }
         self.host.shutdown();
     }
@@ -1228,7 +1254,15 @@ impl script::Runs for ScriptRun<'_, '_> {
     }
 
     fn run(&mut self, cmd: &str, params: Value) -> Result<Outcome<Value>, EngineError> {
-        self.browser.run(cmd, params, Call::script(), self.cx)
+        let out = self.browser.run(cmd, params, Call::script(), self.cx);
+        // A test world's probe gets the window's facts (the page slot, the save prompt's
+        // buttons); a real world's has no `vault` and is returned as it is.
+        match out {
+            Ok(Outcome::Ready(probe)) if cmd == "window.probe" => {
+                Ok(Outcome::Ready(crate::ui::save_prompt::probe_ui(probe)))
+            }
+            other => other,
+        }
     }
 
     fn host(&mut self) -> &mut AppHost {
@@ -1753,6 +1787,22 @@ mod tests {
     /// P3e F1 (PT-10): the answers of the saves are taken after every call and event (`settle`),
     /// and a save that is out is watched, so "Saved <name>" is said. The taking itself is
     /// `page_tools::reap_saves`'s (tested there).
+    /// P4 V-M1: every quit (the menu, the last window, the system: `on_app_quit` and `quit` both
+    /// run `shutdown`) clears a copied password still waiting (`Keeper::on_quit`, tested in
+    /// `vault::tests`).
+    #[test]
+    fn the_quit_path_clears_a_copied_password_still_waiting() {
+        let app = include_str!("app.rs");
+        let shutdown = &app[app.find("    pub fn shutdown(&mut self) {").unwrap()..];
+        let shutdown = &shutdown[..shutdown.find("\n    }\n").unwrap()];
+        assert!(
+            shutdown.contains("vault.with(crate::vault::effects::Keeper::on_quit);"),
+            "{shutdown}"
+        );
+        let new = &app[app.find("        cx.on_app_quit(").unwrap()..];
+        assert!(new[..200].contains("browser.shutdown()"));
+    }
+
     #[test]
     fn the_saves_are_watched_and_reaped_after_every_call() {
         let app = include_str!("app.rs");
@@ -2747,6 +2797,7 @@ mod tests {
                 json!("bookmarks"),
                 json!("downloads"),
                 json!("history"),
+                json!("passwords"),
                 json!("settings")
             ]
         );

@@ -389,6 +389,7 @@ pub(super) fn close_tab_events(ctx: &mut Ctx<'_>, tab: &Tab) {
     dialog::drop_dialogs(ctx, tab);
     // What a private or bench tab hid for itself goes with it (the web engine forgets it too).
     super::curtain::forget_tab(ctx, tab);
+    super::vault::on_tab_closed(ctx, tab);
     ctx.emit(Event::TabClosed(tab.id));
     if tab.life.has_view() || tab.life == Life::Sleeping {
         ctx.effect(Effect::DestroyView {
@@ -1126,6 +1127,7 @@ pub(crate) struct WebEventParams {
 ///   visit; not for an `about:` page, or a blank title).
 /// - `LoadFinished {tab}`: the tab is not loading any more (`TabLoading`). `tab.wait` answers at
 ///   once for a tab that has a view and is not loading.
+///   A sign-in in flight that committed a new page is checked again (`vault::on_load_finished`).
 /// - `ContentCrashed {tab}` (R5: at most one automatic reload per view, never a loop):
 ///   - the selected tab with a view whose reload is not spent (`Tab::reload_spent`): the bit is
 ///     set (`TabCrashReloaded`) and the view reloads (`Reload`). Life and surface stay: the tab
@@ -1325,6 +1327,7 @@ impl Command for TabWebEvent {
                             at: ctx.now(),
                         });
                     }
+                    super::vault::on_committed(ctx, tab);
                 }
             }
             WebEvent::Title { tab, title } => {
@@ -1352,6 +1355,7 @@ impl Command for TabWebEvent {
                         loading: false,
                     });
                 }
+                super::vault::on_load_finished(ctx, tab);
             }
             WebEvent::ContentCrashed { tab } => {
                 // The page's process is gone, and a picker with it (the engine failed its reply).
@@ -1376,7 +1380,6 @@ impl Command for TabWebEvent {
             | WebEvent::ScreenshotDone { .. }
             | WebEvent::PageSaved { .. }
             | WebEvent::FindResult { .. }
-            | WebEvent::TimerFired { .. }
             | WebEvent::Opened { .. }
             | WebEvent::Dialog { .. }
             | WebEvent::DownloadStarted { .. }
@@ -1389,6 +1392,14 @@ impl Command for TabWebEvent {
             | WebEvent::UpdateFeed { .. }
             | WebEvent::UpdateStaged { .. }
             | WebEvent::UpdateFailed { .. } => {}
+            WebEvent::TimerFired { reply } => super::vault::on_timer(ctx, reply),
+            // Passwords (P4): the forms script's reports (`vault::on_web_event`).
+            ev @ (WebEvent::SignInField { .. }
+            | WebEvent::SignInFieldLeft { .. }
+            | WebEvent::SignInSent { .. }
+            | WebEvent::SignInName { .. }
+            | WebEvent::SignInFormsGone { .. }
+            | WebEvent::SignInChecked { .. }) => super::vault::on_web_event(ctx, &ev),
             WebEvent::PipChanged { tab, active } => {
                 if find(tab).is_some() {
                     ctx.emit(Event::PipChanged { tab, active });
@@ -1483,7 +1494,13 @@ fn event_tab(e: &WebEvent) -> Option<TabId> {
         | WebEvent::IconLinks { tab, .. }
         | WebEvent::ExternalScheme { tab, .. }
         | WebEvent::PipChanged { tab, .. }
-        | WebEvent::CloseRequested { tab } => Some(*tab),
+        | WebEvent::CloseRequested { tab }
+        | WebEvent::SignInField { tab, .. }
+        | WebEvent::SignInFieldLeft { tab }
+        | WebEvent::SignInSent { tab, .. }
+        | WebEvent::SignInName { tab, .. }
+        | WebEvent::SignInFormsGone { tab }
+        | WebEvent::SignInChecked { tab, .. } => Some(*tab),
         // Handled before the internal-tab check: a pending view and a page's dialog must be
         // answered whatever the tab is now.
         WebEvent::Opened { .. }

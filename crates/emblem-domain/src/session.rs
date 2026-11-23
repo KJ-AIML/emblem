@@ -378,6 +378,7 @@ fn keeps(url: Option<&SiteUrl>) -> bool {
                     | InternalPage::Downloads
                     | InternalPage::Settings
                     | InternalPage::Hidden
+                    | InternalPage::Passwords
             )
         ),
         _ => true,

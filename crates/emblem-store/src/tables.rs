@@ -12,10 +12,11 @@
 //! | `curtain`    | the host (`curtain::valid_host`) | `{"rules": [...]}`: what is hidden there |
 //! | `spaces`     | `current`                    | the profile's spaces, the current one and the next id (`SpacesDoc`) |
 //! | `profiles`   | `current`                    | the person's profiles, the current one and the next number (`ProfilesDoc`) |
+//! | `vault_never`| `current`                    | the vault's Never sites (`VaultNeverDoc`), world file only (P4) |
 //! | `quarantine` | `<kind>.unreadable-<millis>` | the bytes of a record we could not use |
 //! | `meta`       | `profile_format`             | the profile format, ASCII digits (`1`) |
 //!
-//! Every file has every table, but `profiles` is read from the world's file only and `spaces` from
+//! Every file has every table, but `profiles` and `vault_never` are read from the world's file only and `spaces` from
 //! the file of the profile that is current (P5; `Personal` is the world's own file).
 //!
 //! Text keys and JSON values keep a profile readable with a dump helper and let a newer Emblem
@@ -48,6 +49,8 @@ pub(crate) const SPACES: Table = TableDefinition::new("spaces");
 /// The person's profiles: one row, `CURRENT`, the whole list and which profile is current. Read from
 /// the world's file only; the other profiles' files have the table too, empty.
 pub(crate) const PROFILES: Table = TableDefinition::new("profiles");
+/// The vault's Never sites (P4): one row, `CURRENT`. Read from the world's file only, as `PROFILES`.
+pub(crate) const VAULT_NEVER: Table = TableDefinition::new("vault_never");
 /// Records that could not be read, set aside whole (see `quarantine`).
 pub(crate) const QUARANTINE: Table = TableDefinition::new("quarantine");
 /// What describes the file itself: today one row, `FORMAT_KEY`, the profile format. A table of its
@@ -60,12 +63,23 @@ pub(crate) const META: Table = TableDefinition::new("meta");
 /// The key of the profile format row in `META`: the number as ASCII digits.
 pub(crate) const FORMAT_KEY: &str = "profile_format";
 
-/// The key of the one row in `SESSION`, `SETTINGS`, `BOOKMARKS`, `SPACES` and `PROFILES`.
+/// The key of the one row in `SESSION`, `SETTINGS`, `BOOKMARKS`, `SPACES`, `PROFILES` and
+/// `VAULT_NEVER`.
 pub(crate) const CURRENT: &str = "current";
 
 /// Every table, so `Store::open` can create them all and a read never meets a missing one.
-pub(crate) const ALL: [Table; 11] = [
-    SESSION, VISITS, SETTINGS, ICONS, DOWNLOADS, BOOKMARKS, CURTAIN, SPACES, PROFILES, QUARANTINE,
+pub(crate) const ALL: [Table; 12] = [
+    SESSION,
+    VISITS,
+    SETTINGS,
+    ICONS,
+    DOWNLOADS,
+    BOOKMARKS,
+    CURTAIN,
+    SPACES,
+    PROFILES,
+    VAULT_NEVER,
+    QUARANTINE,
     META,
 ];
 

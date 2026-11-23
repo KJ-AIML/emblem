@@ -3,9 +3,11 @@
 //! are applied to the state and persisted.
 
 use emblem_domain::update::Offer;
+use emblem_domain::vault::Site;
 use emblem_domain::{DialogAnswer, ExternalUrl, FindQuery, FindStep, IconKey};
 use emblem_primitives::{
-    DialogId, DownloadId, ProfileId, ReplyId, SiteUrl, StoreKey, SurfaceId, TabId,
+    DialogId, DownloadId, HoldId, LoginId, PadId, ProfileId, ReplyId, SecretRef, SiteUrl, StoreKey,
+    SurfaceId, TabId, Username,
 };
 
 /// Text for the clipboard (`Effect::CopyText`). Its `Debug` shows only how long it is: it is an
@@ -73,6 +75,20 @@ pub enum InspectPanel {
     Console,
     /// Inspect Element (⌥⌘C): the inspector, then its element picker.
     Element,
+}
+
+/// Where `vault.import` reads from (`Effect::VaultImport`; also the command's `source` param).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
+pub enum ImportSource {
+    /// A CSV file the person picks (a file panel).
+    #[serde(rename = "csv")]
+    Csv,
+    /// The items Search left in the login keychain (label `Search`), each read with the system's
+    /// own prompt.
+    #[serde(rename = "search")]
+    SearchKeychain,
 }
 
 /// One request to the web engine (or the app). Run in the order the command returned them.
@@ -461,4 +477,73 @@ pub enum Effect {
     /// opened and turns developer extras off for every view, so no page's menu keeps "Inspect
     /// Element" (R6). Sent by the engine itself, after the call that turned the flag off.
     InspectorOff,
+    // ---- Passwords (P4). No field holds a secret: only ids, sites and usernames. Every `Vault*`
+    // effect is the app's (`apps/emblem` `vault::effects::run`), the web engine answers `Ok(None)`;
+    // `SetFormsEnabled` is the web engine's.
+    /// Load the saved sign-ins' metadata; answered by the internal `vault.indexLoaded`.
+    VaultLoadIndex,
+    /// Fill the sign-in `login` into `tab`'s page on `site` (`name_only`: the username alone, a
+    /// first step).
+    VaultFill {
+        tab: TabId,
+        site: Site,
+        login: LoginId,
+        name_only: bool,
+    },
+    /// Ask `tab`'s page whether a password box is still there (`WebEvent::SignInChecked`).
+    VaultCheckSignIn {
+        tab: TabId,
+        hold: HoldId,
+    },
+    /// Compare the held password with the saved one, off-screen; answered by `vault.compared`.
+    VaultCompare {
+        hold: HoldId,
+        login: LoginId,
+    },
+    /// Save the secret `secret` for `user` on `site` (`replace`: the saved sign-in it updates).
+    VaultSave {
+        secret: SecretRef,
+        site: Site,
+        user: Username,
+        replace: Option<LoginId>,
+    },
+    /// Forget a page-sent password.
+    VaultDropHold {
+        hold: HoldId,
+    },
+    /// Forget a password typed in the Passwords page.
+    VaultDropPad {
+        pad: PadId,
+    },
+    /// Show `login`'s password on the Passwords page, after Touch ID, for `REVEAL_MS`.
+    VaultReveal {
+        login: LoginId,
+    },
+    /// Copy `login`'s password, after Touch ID, and clear it after `clear_after_ms`.
+    VaultCopyPassword {
+        login: LoginId,
+        clear_after_ms: u64,
+    },
+    /// Change `login`'s site and username, and its password when `secret` is `Some`.
+    VaultEdit {
+        login: LoginId,
+        site: Site,
+        user: Username,
+        secret: Option<SecretRef>,
+    },
+    /// Delete these saved sign-ins.
+    VaultDelete {
+        logins: Vec<LoginId>,
+    },
+    /// Import from `source`; answered by `vault.imported`.
+    VaultImport {
+        source: ImportSource,
+    },
+    /// Offer to move the imported CSV file to the Trash.
+    VaultTrashFile,
+    /// The `passwords` flag changed: the web engine installs the forms script (and its handler) in
+    /// new views when `on`, and removes the handler from every live view when not.
+    SetFormsEnabled {
+        on: bool,
+    },
 }

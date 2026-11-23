@@ -40,6 +40,10 @@ dispatch2.workspace = true
 libc.workspace = true
 # `unpack`: inflate for the update archive's entries (our own zip reader).
 flate2.workspace = true
+# P4 `keychain`: the Security framework's items and keychains, with CoreFoundation's types.
+# `SecAccess`: the live suite's item whose access list trusts no app (`keychain_file`).
+objc2-security = { workspace = true, features = ["SecAccess"] }
+objc2-core-foundation.workspace = true
 
 [dev-dependencies]
 gpui_platform.workspace = true
@@ -55,3 +59,9 @@ serde_json.workspace = true
 name = "window"
 harness = false
 
+
+# The vault's live suite (P4): a throwaway file keychain in a temp folder and a named pasteboard;
+# its own `main`, run only with `-- --ignored`.
+[[test]]
+name = "vault"
+harness = false

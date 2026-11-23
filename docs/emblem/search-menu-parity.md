@@ -16,7 +16,7 @@ Keys that differ: Search has `⌘1` to `⌘9` for tabs too (`Shortcuts.swift` re
 | Check for Updates… | none | has (one state) | `update.checkNow`. No key, as in any Mac app. Search's item changes with the updater (Checking…, Install Update, Downloading Update…, Restart to Update, Download Update…, `App.swift` `UpdateMenuItem`); Emblem's is one static line and the states are on the Settings page (needs feature: dynamic menu state). |
 | Settings… | `⌘,` | has | `page.open {settings}`. |
 | Welcome… | none | needs feature: a Welcome page | No such page in Emblem yet. |
-| Passwords… | `⌥⌘L` | needs P4 | The vault only offers (R7); the manager's view is P4 (`docs/emblem/2026-11-23-emblem-p4-passwords-plan.md`). |
+| Passwords… | `⌥⌘L` | added in P4 (behind `passwords`, default off) | `page.open {passwords}`: the Passwords page (Show and Copy behind Touch ID or the Mac's password, the copy cleared after 90 s; Add, Edit, Remove with Cancel as the default; Never-saved sites; Import from a CSV file or Search's keychain, with Move to Trash for the file). With the flag off the page lists nothing and says to turn Passwords on in Settings. The keychain is the login keychain (ADR-005, Proposed). Driven in a test world at P4's close-out (`log/devlog/2026-11-23-p4-close-out.md`). |
 | Services | none | added in P3d | AppKit fills it. |
 | Hide Search, Hide Others, Show All | `⌘H`, `⌥⌘H`, none | added in P3d | GPUI's `App::hide`, `hide_other_apps`, `unhide_other_apps`. Emblem's own `⇧⌘H` (Hide Part of the Page) stays clear of `⌘H`. |
 | Quit Search | `⌘Q` | has | Search can ask first (Settings, General): Emblem never asks (needs feature: a confirm-quit setting). |
@@ -160,9 +160,11 @@ GPUI enables a menu item exactly when some listener takes its action (`App::is_a
 
 ## Next tasks this suggests
 
+Done in P4: Passwords… `⌥⌘L` (behind the `passwords` flag, default off).
+
 Done in P3e: Copy as Markdown Link, Reload From Origin, Rename Tab, Print, Save Page As, Export as PDF, Share, the web inspector, Stop, Stop Sound, Show Bookmarks Bar, Clear History `⇧⌘⌫` (history only), menu words by state, the three lazy lists, Search Tabs `⌘K`, the recent-tab switcher, Search's menu order.
 
-1. **P4**: Passwords… `⌥⌘L` (the manager's view).
+1. **P4b**: passkeys and security keys while Passwords is on (hidden today), same-origin iframe sign-ins, keyboard selection in the offer list.
 2. **Page zoom on disk** (a store table); **Clear Browsing Data** for cookies and cache (a website-data effect).
 3. **Dynamic menu state, the rest**: items greyed by state through listeners (Reopen, Back, Forward), Edit Bookmark… with an edit sheet, favicons in the lazy menus, grouped closes in Recently Closed.
 4. **Mute Tab** and a page's own `window.print()` (both SPI), land-on-release for `⌘K`, pin rows and letters, tab groups.

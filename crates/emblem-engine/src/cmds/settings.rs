@@ -174,6 +174,9 @@ impl Command for SettingsSet {
         } else if old.flags.spaces && !new.flags.spaces {
             enter_first_space(ctx);
         }
+        if old.flags.passwords != new.flags.passwords {
+            super::vault::on_flag_change(ctx, new.flags.passwords);
+        }
         ctx.emit(Event::SettingsChanged(new));
         if let Some(effect) = effect {
             ctx.effect(effect);

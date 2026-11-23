@@ -83,6 +83,9 @@ pub fn page_slot(
         .rounded_bl(px(radii.gpui))
         .rounded_br(px(radii.gpui))
         .bg(background)
+        .child(crate::ui::offer_list::anchor(&browser, &host))
+        // P4 (V-M5): the save prompt covers the slot's top; it never takes room from the page.
+        .child(crate::ui::save_prompt::anchor(&browser, &host))
         .child(
             // It only measures the slot and reconciles the web views; it draws nothing.
             canvas(

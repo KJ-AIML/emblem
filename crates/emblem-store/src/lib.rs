@@ -42,7 +42,7 @@ mod tables;
 mod tx;
 mod writer;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -56,7 +56,7 @@ use emblem_primitives::{Clock, DownloadId, Millis, World};
 use redb::{Database, ReadableDatabase, ReadableTable};
 
 pub use curtain::CurtainLoad;
-pub use persisted::{Persisted, ProfilesDoc, Record, SpacesDoc};
+pub use persisted::{Persisted, ProfilesDoc, Record, SpacesDoc, VaultNeverDoc};
 pub use profile_files::{
     MAX_PENDING_REMOVES, PENDING_REMOVE_FILE, note_pending_remove, pending_removes, profile_folder,
     remove_profile, retry_pending_removes,
@@ -329,6 +329,20 @@ impl Store {
         Ok(stored.map_or_else(Profiles::default, |doc| {
             Profiles::from_parts(doc.list, doc.current).with_next(doc.next)
         }))
+    }
+
+    /// The vault's Never sites that were stored (the `vault_never` table of the world's file, P4),
+    /// or none. A file written before P4 has the table empty (`open` makes it) and gives none. An
+    /// unreadable record is set aside as for `load_profiles`, under `vault_never.unreadable-<millis>`.
+    pub fn load_vault_never(&self, clock: &dyn Clock) -> Result<BTreeSet<String>, StoreError> {
+        let stored = self.load_current(
+            tables::VAULT_NEVER,
+            "vault_never",
+            quarantine::MAX_RECORD_BYTES,
+            clock,
+            |bytes| serde_json::from_slice::<VaultNeverDoc>(bytes).ok(),
+        )?;
+        Ok(stored.map_or_else(BTreeSet::new, |doc| doc.sites.into_iter().collect()))
     }
 
     /// The settings that were stored, or `Settings::default()` when there are none. A record

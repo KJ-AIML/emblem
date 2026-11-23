@@ -6,7 +6,8 @@
 //! The tests read the same data: every shortcut is a menu item and every menu item that has no
 //! shortcut says why, and no chord is bound twice.
 //!
-//! - **Emblem**: About, Check for Updates…, Settings…, Services (AppKit fills it), Hide Emblem
+//! - **Emblem**: About, Check for Updates…, Settings…, Passwords… ⌥⌘L (P4), Services (AppKit
+//!   fills it), Hide Emblem
 //!   ⌘H, Hide Others ⌥⌘H, Show All, Quit Emblem ⌘Q.
 //! - **File**, **Edit**, **View**, **Tabs**, **Bookmarks**, **History**: Emblem's commands, in
 //!   Search's order (P3e decision 12): Open Location… is File's, Back and Forward are Tabs', Show
@@ -563,6 +564,9 @@ pub fn menus_for(model: &MenuModel) -> Vec<Menu> {
             command("Check for Updates\u{2026}", UPDATE_CHECK_NOW),
             MenuItem::separator(),
             bound("Settings\u{2026}", "page.open", "cmd-,"),
+            // P4: Search's place and key (⌥⌘L). With the `passwords` flag off the page shows only
+            // its switch and one line.
+            bound("Passwords\u{2026}", "page.open", "cmd-alt-l"),
             MenuItem::separator(),
             MenuItem::os_submenu("Services", SystemMenuType::Services),
             MenuItem::separator(),
@@ -763,6 +767,7 @@ mod tests {
         "Check for Updates… = update.checkNow",
         "-",
         "Settings… = page.open {\"page\":\"settings\"}",
+        "Passwords… = page.open {\"page\":\"passwords\"}",
         "-",
         ">>Services",
         "-",
@@ -1420,6 +1425,7 @@ mod tests {
                 "Check for Updates\u{2026}",
                 "-",
                 "Settings\u{2026}",
+                "Passwords\u{2026}",
                 "-",
                 ">Services",
                 "-",
@@ -1894,6 +1900,20 @@ mod tests {
         ("tab.move", "dragging a tab"),
         ("tab.navigate", "the address field"),
         ("tab.select", "clicking a tab"),
+        // P4: the vault's, from the offer list, the save prompt and the Passwords page (R7: a
+        // click with its gesture, never a key).
+        ("vault.add", "the Passwords page's Add"),
+        ("vault.answerPrompt", "the save prompt's buttons"),
+        ("vault.closeOffer", "Esc or a click outside the offer list"),
+        ("vault.copyPassword", "the Passwords page"),
+        ("vault.copyUsername", "the Passwords page"),
+        ("vault.delete", "the Passwords page (it asks first)"),
+        ("vault.edit", "the Passwords page's Edit"),
+        ("vault.fill", "a click on an account in the offer list"),
+        ("vault.import", "the Passwords page's Import\u{2026}"),
+        ("vault.load", "opening the Passwords page"),
+        ("vault.removeNever", "the Passwords page's Never list"),
+        ("vault.reveal", "the Passwords page's Show"),
         (
             "update.install",
             "the Settings page, by design: never a key press mid-session",

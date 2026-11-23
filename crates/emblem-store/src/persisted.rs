@@ -52,6 +52,15 @@ pub struct ProfilesDoc {
     pub next: u64,
 }
 
+/// The sites a sign-in is never offered a save for (P4, `Site::text`), whole: what the
+/// `vault_never` table of the world's file keeps (one vault per world). A host list, never a
+/// username or a password.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultNeverDoc {
+    #[serde(default)]
+    pub sites: Vec<String>,
+}
+
 /// What the store keeps, one row's worth.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Record {
@@ -121,6 +130,9 @@ pub enum Record {
     /// `ProfileAdded`, `ProfileRenamed`, `ProfileRemoved` and `ProfileSwitched`. It goes to the
     /// world's file (the app routes it there); the spaces of each profile are in that profile's own.
     Profiles(ProfilesDoc),
+    /// The vault's Never sites, the whole list (the latest one wins). Made by `VaultNeverAdded` and
+    /// `VaultNeverRemoved`. It goes to the world's file (the app routes it there, as `Profiles`).
+    VaultNever(VaultNeverDoc),
 }
 
 /// A value that may be written to disk. Only `Persisted::from_event` makes one.
@@ -194,6 +206,8 @@ impl Persisted<Record> {
     ///   give `Record::Spaces`, the list as the state holds it now (the last two also have a
     ///   session, `companion`); `ProfileAdded`, `ProfileRenamed`, `ProfileRemoved` and
     ///   `ProfileSwitched` give `Record::Profiles`, likewise. None names a tab that the record holds.
+    ///   `VaultNeverAdded` and `VaultNeverRemoved` give `Record::VaultNever`, the whole list; the
+    ///   seven other vault events give `None` (runtime only, P4).
     ///   `TabLoadBegan` gives `None` (this run only). So does `SidebarFolded` (the window's fold, this
     ///   run only).
     /// - `TabLife` and `TabHold` give `None`: a session keeps neither (a restored tab is a
@@ -273,6 +287,11 @@ impl Persisted<Record> {
                 current: state.profiles.current().clone(),
                 next: state.profiles.next_number(),
             }),
+            Event::VaultNeverAdded { .. } | Event::VaultNeverRemoved { .. } => {
+                Record::VaultNever(VaultNeverDoc {
+                    sites: state.vault.never.iter().cloned().collect(),
+                })
+            }
             Event::HistoryRemoved { key } => Record::VisitRemoved { key: key.clone() },
             Event::HistoryCleared { since, .. } => Record::HistoryCleared { since: *since },
             Event::DownloadProgress { .. }
@@ -295,7 +314,14 @@ impl Persisted<Record> {
             | Event::SidebarFolded(_)
             | Event::TabZoomed { .. }
             | Event::SiteZoomed { .. }
-            | Event::TabLoadBegan { .. } => {
+            | Event::TabLoadBegan { .. }
+            | Event::VaultIndexLoaded { .. }
+            | Event::VaultOfferShown { .. }
+            | Event::VaultOfferClosed { .. }
+            | Event::VaultSignIn { .. }
+            | Event::VaultPromptShown { .. }
+            | Event::VaultPromptClosed { .. }
+            | Event::VaultOff => {
                 return None;
             }
         };

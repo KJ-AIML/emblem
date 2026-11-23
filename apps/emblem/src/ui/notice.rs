@@ -424,6 +424,7 @@ fn kind_word(kind: RecordKind) -> &'static str {
         RecordKind::Curtain => "hidden items",
         RecordKind::Spaces => "spaces",
         RecordKind::Profiles => "profiles",
+        RecordKind::VaultNever => "never-save sites",
     }
 }
 
