@@ -3,9 +3,10 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
+use emblem_domain::vault::{FieldKind, PageRect};
 use emblem_domain::{DialogAnswer, ExternalUrl};
 use emblem_engine::{Capabilities, Effect, InspectPanel, SaveKind, WebEngine, WebError, WebEvent};
-use emblem_primitives::{DialogId, StoreKey, SurfaceId, TabId};
+use emblem_primitives::{DialogId, HoldId, SiteUrl, StoreKey, SurfaceId, TabId, Username};
 
 /// A web engine for tests. `apply` pushes every effect onto `applied` (in the order received,
 /// including one it then fails) and answers the way a real engine does: `CreateView`,
@@ -470,7 +471,75 @@ impl WebEngine for FakeWeb {
             Effect::InspectorOff => None,
             // The app's (a panel, the share picker): nothing for the web engine.
             Effect::ChooseSavePath { .. } | Effect::Share { .. } => None,
+            // Passwords (P4): the vault's are the app's, and the forms switch is kept in
+            // `applied` for the tests.
+            Effect::VaultLoadIndex
+            | Effect::VaultFill { .. }
+            | Effect::VaultCheckSignIn { .. }
+            | Effect::VaultCompare { .. }
+            | Effect::VaultSave { .. }
+            | Effect::VaultDropHold { .. }
+            | Effect::VaultDropPad { .. }
+            | Effect::VaultReveal { .. }
+            | Effect::VaultCopyPassword { .. }
+            | Effect::VaultEdit { .. }
+            | Effect::VaultDelete { .. }
+            | Effect::VaultImport { .. }
+            | Effect::VaultTrashFile
+            | Effect::SetFormsEnabled { .. } => None,
         })
+    }
+}
+
+// ---- the forms script's reports (P4), as a test sends them ----------------------------------
+
+/// `WebEvent::SignInField`: a sign-in field of `tab`'s page `page` has the caret, at a fixed box.
+pub fn sign_in_field(tab: TabId, page: SiteUrl, kind: FieldKind, wide: bool) -> WebEvent {
+    WebEvent::SignInField {
+        tab,
+        page,
+        kind,
+        wide,
+        rect: PageRect {
+            x: 20.0,
+            y: 100.0,
+            w: 240.0,
+            h: 28.0,
+        },
+    }
+}
+
+/// `WebEvent::SignInFieldLeft`.
+pub fn sign_in_field_left(tab: TabId) -> WebEvent {
+    WebEvent::SignInFieldLeft { tab }
+}
+
+/// `WebEvent::SignInSent`: a sign-in sent from `page` as `user`, its password held as `hold`.
+pub fn sign_in_sent(tab: TabId, page: SiteUrl, user: Username, hold: HoldId) -> WebEvent {
+    WebEvent::SignInSent {
+        tab,
+        page,
+        user,
+        hold,
+    }
+}
+
+/// `WebEvent::SignInName`: a first step's name sent from `page`.
+pub fn sign_in_name(tab: TabId, page: SiteUrl, user: Username) -> WebEvent {
+    WebEvent::SignInName { tab, page, user }
+}
+
+/// `WebEvent::SignInFormsGone`.
+pub fn sign_in_forms_gone(tab: TabId) -> WebEvent {
+    WebEvent::SignInFormsGone { tab }
+}
+
+/// `WebEvent::SignInChecked`: the page's answer to `Effect::VaultCheckSignIn`.
+pub fn sign_in_checked(tab: TabId, hold: HoldId, password_box: bool) -> WebEvent {
+    WebEvent::SignInChecked {
+        tab,
+        hold,
+        password_box,
     }
 }
 

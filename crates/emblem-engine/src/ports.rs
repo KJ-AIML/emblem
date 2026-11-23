@@ -1,12 +1,17 @@
 //! The ports: traits the engine calls and an outer crate implements. `WebEngine` is the page
 //! side (`emblem-web-wk` on macOS, `FakeWeb` in the testkit); `Host` is the app side (the
-//! profile writer, the script socket). `WebEvent` is what the web engine sends back.
+//! profile writer, the script socket). `WebEvent` is what the web engine sends back. The vault's
+//! ports (`VaultStore`, `Authenticator`, `SecretBoard`, P4) are the app's: the engine never calls
+//! them.
 //!
 //! Traits only: nothing here does I/O.
 
 use emblem_domain::update::UpdateFailure;
+use emblem_domain::vault::{FieldKind, PageRect, Site};
 use emblem_domain::{DialogKind, ExternalUrl, FindStatus, IconKey, IconLink, Png};
-use emblem_primitives::{DialogId, DownloadId, ErrorCode, ReplyId, SiteUrl, SurfaceId, TabId};
+use emblem_primitives::{
+    DialogId, DownloadId, ErrorCode, HoldId, ReplyId, Secret, SiteUrl, SurfaceId, TabId, Username,
+};
 use emblem_store::{Persisted, Record};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -39,6 +44,66 @@ pub struct Capabilities {
     /// The Web Inspector can be opened (P3e: WebKit's private `_inspector`, found with
     /// `respondsToSelector`). Without it `page.inspect` is `Unavailable`. Off by default.
     pub inspector: bool,
+    /// The forms script can run in a content world of its own with its own message handler (P4:
+    /// passwords). Without it `vault.fill` is `Unavailable`.
+    pub sign_in_forms: bool,
+    /// Passkeys (P4b). Always `false` in P4.
+    pub passkeys: bool,
+}
+
+/// Why a vault port refused (P4). Its `Debug` shows no user data: an `OSStatus` at most.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VaultError {
+    NotFound,
+    /// The person said no (Touch ID, a keychain prompt).
+    Denied,
+    /// A quiet read would have shown a prompt.
+    WouldPrompt,
+    /// No keychain, no authenticator, or not built yet.
+    Unavailable,
+    /// Another `OSStatus`.
+    Os(i32),
+}
+
+/// One saved sign-in as the store lists it: never its password.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeptItem {
+    pub site: Site,
+    pub user: Username,
+    pub last_used_s: Option<u64>,
+}
+
+/// Where passwords are kept (P4): the login keychain, a test world's file keychain, or memory. The
+/// app and the testkit implement it; the engine never calls it.
+pub trait VaultStore: Send + Sync {
+    fn list(&self) -> Result<Vec<KeptItem>, VaultError>;
+    fn read(&self, site: &Site, user: &Username) -> Result<Secret, VaultError>;
+    /// Never shows a prompt: `WouldPrompt` instead.
+    fn read_quiet(&self, site: &Site, user: &Username) -> Result<Secret, VaultError>;
+    /// Updates the saved one or adds it.
+    fn save(
+        &self,
+        site: &Site,
+        user: &Username,
+        secret: &Secret,
+        last_used_s: Option<u64>,
+    ) -> Result<(), VaultError>;
+    fn touch(&self, site: &Site, user: &Username, at_s: u64) -> Result<(), VaultError>;
+    fn delete(&self, site: &Site, user: &Username) -> Result<(), VaultError>;
+}
+
+/// Touch ID or the Mac's password (P4). `done` gets whether the person proved it is them.
+pub trait Authenticator: Send + Sync {
+    fn prove(&self, reason: &str, done: Box<dyn FnOnce(bool) + Send>);
+}
+
+/// The clipboard a copied password goes to (P4).
+pub trait SecretBoard: Send {
+    /// Puts `s` (concealed, transient, this Mac only) and answers the new change count.
+    fn put(&mut self, s: &Secret) -> Result<i64, VaultError>;
+    fn change_count(&self) -> i64;
+    /// Clears the board if its change count is still `count`; answers whether it did.
+    fn clear_if_unchanged(&mut self, count: i64) -> bool;
 }
 
 /// What a page answered a picture-in-picture request: one of five fixed words, never anything
@@ -343,6 +408,41 @@ pub enum WebEvent {
     /// An `Effect::UpdateFetchFeed` or `UpdateStage` ended without its answer: why, as one of the
     /// fixed reasons (never a word from the network).
     UpdateFailed { reply: ReplyId, why: UpdateFailure },
+    // ---- Passwords (P4), from the forms script in the `EmblemVault` world, validated by the web
+    // engine. Never sent for a private view. No secret: a page-sent password stays in the web
+    // engine as a hold.
+    /// A sign-in field of `tab`'s page `page` has the caret: its kind, whether the field clearly
+    /// is a sign-in's (`wide`), and its box.
+    SignInField {
+        tab: TabId,
+        page: SiteUrl,
+        kind: FieldKind,
+        wide: bool,
+        rect: PageRect,
+    },
+    /// The caret left the sign-in field.
+    SignInFieldLeft { tab: TabId },
+    /// A sign-in was sent from `page` as `user`; the password is held as `hold`.
+    SignInSent {
+        tab: TabId,
+        page: SiteUrl,
+        user: Username,
+        hold: HoldId,
+    },
+    /// A first step's name was sent from `page`.
+    SignInName {
+        tab: TabId,
+        page: SiteUrl,
+        user: Username,
+    },
+    /// The sign-in form went away in place.
+    SignInFormsGone { tab: TabId },
+    /// The answer to an `Effect::VaultCheckSignIn`: is a password box still on the page?
+    SignInChecked {
+        tab: TabId,
+        hold: HoldId,
+        password_box: bool,
+    },
 }
 
 #[cfg(test)]
@@ -488,7 +588,55 @@ mod tests {
                 reply: ReplyId(13),
                 why: UpdateFailure::BadSignature,
             },
+            WebEvent::SignInField {
+                tab: TabId(1),
+                page: url(),
+                kind: FieldKind::Password,
+                wide: true,
+                rect: PageRect {
+                    x: 1.0,
+                    y: 2.5,
+                    w: 200.0,
+                    h: 24.0,
+                },
+            },
+            WebEvent::SignInFieldLeft { tab: TabId(1) },
+            WebEvent::SignInSent {
+                tab: TabId(1),
+                page: url(),
+                user: Username::new("t4-user").unwrap(),
+                hold: HoldId(3),
+            },
+            WebEvent::SignInName {
+                tab: TabId(1),
+                page: url(),
+                user: Username::new("t4-user").unwrap(),
+            },
+            WebEvent::SignInFormsGone { tab: TabId(1) },
+            WebEvent::SignInChecked {
+                tab: TabId(1),
+                hold: HoldId(3),
+                password_box: false,
+            },
         ]
+    }
+
+    #[test]
+    fn a_vault_error_and_a_kept_item_show_no_user_data() {
+        let item = KeptItem {
+            site: Site::parse("https://example.com").unwrap(),
+            user: Username::new("t4-user-zz").unwrap(),
+            last_used_s: Some(1),
+        };
+        assert!(!format!("{item:?}").contains("t4-user-zz"));
+        assert_eq!(format!("{:?}", VaultError::Os(-25300)), "Os(-25300)");
+        let sent = WebEvent::SignInSent {
+            tab: TabId(1),
+            page: url(),
+            user: Username::new("t4-user-zz").unwrap(),
+            hold: HoldId(3),
+        };
+        assert!(!format!("{sent:?}").contains("t4-user-zz"));
     }
 
     #[test]

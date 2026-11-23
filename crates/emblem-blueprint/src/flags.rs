@@ -59,6 +59,11 @@ pub struct Flags {
     /// Search Tabs (⌘K) and the recent-tab switcher (⌃Tab), P3e. Off by default (R6): with it off
     /// ⌘K reaches the page and ⌃Tab / ⌃⇧Tab are next and previous tab, as before.
     pub tab_switching: bool,
+    /// Passwords (P4): offer to save a sign-in after it worked, and offer saved accounts under
+    /// sign-in fields, kept in the Mac's keychain. Off by default (R6): with it off there is no
+    /// forms script, no keychain call, and the vault commands answer `Unavailable`; the Passwords
+    /// page shows only its switch.
+    pub passwords: bool,
 }
 
 impl<'de> Deserialize<'de> for Flags {
@@ -109,6 +114,8 @@ struct Stored {
     web_inspector: bool,
     #[serde(deserialize_with = "flag")]
     tab_switching: bool,
+    #[serde(deserialize_with = "flag")]
+    passwords: bool,
 }
 
 impl From<Stored> for Flags {
@@ -124,6 +131,7 @@ impl From<Stored> for Flags {
             spaces: stored.spaces,
             web_inspector: stored.web_inspector,
             tab_switching: stored.tab_switching,
+            passwords: stored.passwords,
         }
     }
 }
@@ -157,6 +165,7 @@ impl Flags {
             ("spaces", |f| f.spaces),
             ("web_inspector", |f| f.web_inspector),
             ("tab_switching", |f| f.tab_switching),
+            ("passwords", |f| f.passwords),
         ];
         ALL
     }
@@ -238,6 +247,13 @@ impl Flags {
                 Section::Tabs,
                 "Search tabs and switch to the last tab",
                 "⌘K searches your open tabs. ⌃Tab goes back to the tab you used last; hold ⌃ and press Tab again to go further back.",
+                FieldKind::Bool,
+            ),
+            FieldMeta::new(
+                "flags.passwords",
+                Section::Privacy,
+                "Passwords",
+                "Offer to save sign-ins and offer saved accounts under sign-in fields (kept in your Mac's keychain).",
                 FieldKind::Bool,
             ),
         ];
@@ -467,6 +483,39 @@ mod tests {
             assert!(!field.needs_restart, "{name} is read live");
             assert_eq!(field.warning, None);
         }
+    }
+
+    #[test]
+    fn passwords_defaults_false_with_its_settings_switch() {
+        // R6: P4's passwords are off until the person turns them on: no script, no keychain call.
+        assert!(!Flags::default().passwords);
+        assert!(!crate::Settings::default().flags.passwords);
+        assert!(Flags::all().iter().any(|(n, _)| *n == "passwords"));
+        for bad in [
+            r#"{}"#,
+            r#"{"passwords":"yes"}"#,
+            r#"{"passwords":1}"#,
+            r#"{"passwords":null}"#,
+        ] {
+            let flags: Flags = serde_json::from_str(bad).unwrap();
+            assert!(!flags.passwords, "{bad}");
+        }
+        let on: Flags = serde_json::from_str(r#"{"passwords":true}"#).unwrap();
+        assert!(on.passwords);
+        let field = Flags::fields()
+            .iter()
+            .find(|f| f.key == "flags.passwords")
+            .expect("a Settings field for passwords");
+        assert_eq!(field.kind, FieldKind::Bool);
+        assert_eq!(field.status, crate::fields::Status::Available);
+        assert_eq!(field.section, Section::Privacy);
+        assert_eq!(field.label, "Passwords");
+        assert_eq!(
+            field.help,
+            "Offer to save sign-ins and offer saved accounts under sign-in fields (kept in your Mac's keychain)."
+        );
+        assert!(!field.needs_restart);
+        assert_eq!(field.warning, None);
     }
 
     #[test]

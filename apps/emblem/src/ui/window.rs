@@ -76,6 +76,7 @@ use crate::ui::foot;
 use crate::ui::guarded;
 use crate::ui::layout;
 use crate::ui::notice;
+use crate::ui::offer_list::OfferList;
 use crate::ui::page_slot::{Radii, SharedHost, page_slot, prune_pages};
 use crate::ui::pages::bookmarks::BookmarksPage;
 use crate::ui::pages::history::HistoryPage;
@@ -83,6 +84,7 @@ use crate::ui::pages::settings::SettingsPage;
 use crate::ui::pages::slot_page;
 use crate::ui::peek::{Outcome, PEEK_EDGE, PeekAction, Reporter};
 use crate::ui::peek_panel::{PeekOverlay, SidebarPanel};
+use crate::ui::save_prompt::SavePromptBar;
 use crate::ui::sidebar::{self, ScrollKey};
 use crate::ui::space_forms;
 use crate::ui::suggestions::{self, Line, Suggestions};
@@ -688,6 +690,10 @@ pub struct WindowView {
     banner: Entity<DialogBanner>,
     /// The find bar (⌘F), between the dialog banner and the page slot while it is open.
     find: Entity<FindBar>,
+    /// The save prompt (P4), after the dialog banner.
+    save_prompt: Entity<SavePromptBar>,
+    /// The offer list (P4), beside the find bar.
+    offer_list: Entity<OfferList>,
     /// The history page's view (`emblem://history`): it keeps its search between redraws.
     history: Entity<HistoryPage>,
     /// The bookmarks page's view (`emblem://bookmarks`), as the history's.
@@ -812,6 +818,8 @@ impl WindowView {
         let field = cx.new(|cx| Field::new(browser.clone(), cx));
         let banner = cx.new(|cx| DialogBanner::new(browser.clone(), cx));
         let find = cx.new(|cx| FindBar::new(browser.clone(), window, cx));
+        let save_prompt = cx.new(|cx| SavePromptBar::new(browser.clone(), cx));
+        let offer_list = cx.new(|cx| OfferList::new(browser.clone(), cx));
         let history = cx.new(|cx| HistoryPage::new(browser.clone(), cx));
         let bookmarks = cx.new(|cx| BookmarksPage::new(browser.clone(), cx));
         let settings = cx.new(|cx| SettingsPage::new(browser.clone(), cx));
@@ -879,6 +887,8 @@ impl WindowView {
             field,
             banner,
             find,
+            save_prompt,
+            offer_list,
             history,
             bookmarks,
             settings,
@@ -1961,7 +1971,9 @@ impl Render for WindowView {
                 .children(bookmarks_bar)
                 .children(blocked)
                 .child(banner)
+                .child(self.save_prompt.clone())
                 .child(self.find.clone())
+                .child(self.offer_list.clone())
                 .child(page)
                 .when(is_card, |d| {
                     d.child(card_overlay(
@@ -2162,7 +2174,9 @@ impl Render for WindowView {
                 .children(bookmarks_bar)
                 .children(blocked)
                 .child(banner)
+                .child(self.save_prompt.clone())
                 .child(self.find.clone())
+                .child(self.offer_list.clone())
                 .child(page)
         }
     }

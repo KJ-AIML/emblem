@@ -2,7 +2,8 @@
 //! memory pressure, process memory and CPU time, the GPUI window's drawable count, traffic lights and full-screen state (`window`), the
 //! Safari version, the time zone (`time_zone`), the Dock tile while downloads run (`dock`), and
 //! the running app (`app`: activate another instance, edit commands for the first responder), and
-//! the open and save panels for the bookmarks file and a saved page (`panels`), the share picker
+//! the open and save panels for the bookmarks file and a saved page (`panels`), the vault's
+//! keychain, Touch ID, clipboard and Trash (`keychain`, `auth`, `pasteboard`, `trash`; P4), the share picker
 //! (`share`), the menus filled when they open (`lazy_menu`), the switcher's key watch (`key_watch`), and the updater's system half (F15):
 //! `unpack` (our own reader of the update archive: hostile input, every limit enforced), `staged`
 //! (the staging folder, verified from its own files), `relaunch` (the swap at launch: an atomic
@@ -15,14 +16,17 @@
 //! L5 crates never depend on each other.
 
 pub mod app;
+pub mod auth;
 pub mod dock;
 mod error;
 pub mod host_view;
 pub mod key_watch;
+pub mod keychain;
 pub mod lazy_menu;
 pub mod os;
 pub mod overlay;
 pub mod panels;
+pub mod pasteboard;
 pub mod pressure;
 pub mod proc;
 pub mod quarantine;
@@ -32,6 +36,7 @@ pub mod share;
 pub mod staged;
 pub mod time_zone;
 pub mod trampoline;
+pub mod trash;
 pub mod unpack;
 pub mod user_temp;
 pub mod window;

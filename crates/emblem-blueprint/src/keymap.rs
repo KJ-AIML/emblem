@@ -347,6 +347,9 @@ impl Default for Keymap {
                 with("page.open", "cmd-shift-j", r#"{"page":"downloads"}"#),
                 with("page.open", "cmd-,", r#"{"page":"settings"}"#),
                 with("page.open", "cmd-alt-b", r#"{"page":"bookmarks"}"#),
+                // Passwords… ⌥⌘L (P4: Search's key, the App menu after Settings). Always bound: with
+                // the `passwords` flag off the page shows only its switch.
+                with("page.open", "cmd-alt-l", r#"{"page":"passwords"}"#),
                 // Page zoom, Search's keys: ⌘+ (the menu shows it; ⌘= is the same key without the
                 // shift, as in every browser), ⌘- and ⌘0.
                 with("page.zoom", "cmd-+", r#"{"step":"in"}"#),
@@ -501,6 +504,7 @@ mod tests {
             ("cmd-shift-j", "downloads"),
             ("cmd-,", "settings"),
             ("cmd-alt-b", "bookmarks"),
+            ("cmd-alt-l", "passwords"),
         ] {
             let b = bound(accelerator);
             let params = format!("{{\"page\":\"{page}\"}}");
@@ -510,7 +514,7 @@ mod tests {
                 "{accelerator}"
             );
         }
-        assert_eq!(accel("page.open").len(), 4);
+        assert_eq!(accel("page.open").len(), 5);
     }
 
     #[test]
@@ -633,9 +637,9 @@ mod tests {
     #[test]
     fn exactly_the_designed_bindings_exist() {
         // Twenty-six single bindings (P3e: Reload From Origin, Stop, Stop Sound, Print), the nine
-        // `tab.selectIndex` ones, the nine `space.enterIndex` ones, the four pages, the four zoom
-        // keys and the three inspector keys (P3e, flag `web_inspector`).
-        assert_eq!(Keymap::default().bindings().len(), 26 + 9 + 9 + 4 + 4 + 3);
+        // `tab.selectIndex` ones, the nine `space.enterIndex` ones, the five pages (P4: Passwords),
+        // the four zoom keys and the three inspector keys (P3e, flag `web_inspector`).
+        assert_eq!(Keymap::default().bindings().len(), 26 + 9 + 9 + 5 + 4 + 3);
     }
 
     /// Every combination of the flags that gate a key (and `spaces`, whose keys the app gates on

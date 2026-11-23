@@ -2,7 +2,8 @@
 //! is `Life::Internal`. No web view is involved: the engine never makes one for these tabs.
 //!
 //! The downloads page (`downloads`), the history page (`history`), the bookmarks page
-//! (`bookmarks`), the settings page (`settings`) and the hidden-items page (`hidden`) are their own.
+//! (`bookmarks`), the settings page (`settings`), the hidden-items page (`hidden`) and the
+//! Passwords page (`passwords`, P4) are their own.
 //! The new-tab page (`newtab`) is the page of a blank tab, a tab with no address that no page
 //! opened: it is not an `emblem://` page (the tab is not `Life::Internal`), the page slot draws it
 //! where a web view would be placed (`newtab::shows`). The reader is not one of them:
@@ -16,6 +17,7 @@ pub mod downloads;
 pub mod hidden;
 pub mod history;
 pub mod newtab;
+pub mod passwords;
 pub mod settings;
 
 use emblem_domain::{BrowserState, InternalPage, Life, Strip};
@@ -42,6 +44,7 @@ pub fn view_for(page: InternalPage) -> Option<PageView> {
         InternalPage::Downloads => downloads::EMPTY,
         InternalPage::Settings => settings::EMPTY,
         InternalPage::Hidden => hidden::EMPTY,
+        InternalPage::Passwords => passwords::OFF,
         InternalPage::Reader { .. } => return None,
     };
     Some(PageView {
@@ -88,6 +91,9 @@ pub fn slot_page(
     if view.title == InternalPage::Hidden.title() {
         return Some(hidden::page(state, theme, browser));
     }
+    if view.title == InternalPage::Passwords.title() {
+        return Some(passwords::page(state));
+    }
     if view.title == InternalPage::History.title() {
         return Some(history.clone().into_any_element());
     }
@@ -132,12 +138,13 @@ mod tests {
     use emblem_domain::{InternalPage, Life, Strip, Tab};
     use emblem_primitives::{Millis, SiteUrl, SurfaceId, TabId};
 
-    const PAGES: [InternalPage; 5] = [
+    const PAGES: [InternalPage; 6] = [
         InternalPage::History,
         InternalPage::Bookmarks,
         InternalPage::Downloads,
         InternalPage::Settings,
         InternalPage::Hidden,
+        InternalPage::Passwords,
     ];
 
     #[test]

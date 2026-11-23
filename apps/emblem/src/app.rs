@@ -176,6 +176,9 @@ pub struct Browser {
     /// The saves of Export as PDF… and Save Page As… that are out (the reply, the kind, the file's
     /// name), until each answer is taken (`reap_saves`): two saves at once both answer.
     save_waits: Vec<(ReplyId, SaveKind, String)>,
+    /// The vault's app half (P4): the backend and the secrets held for a moment. `None` until the
+    /// launch gives it (`with_vault`).
+    vault: Option<crate::vault::effects::VaultCtx>,
 }
 
 impl EventEmitter<BrowserEvent> for Browser {}
@@ -228,7 +231,14 @@ impl Browser {
             paste_wait: None,
             update_wait: None,
             save_waits: Vec::new(),
+            vault: None,
         }
+    }
+
+    /// The browser with the world's vault (P4: `vault::backend::for_world`).
+    pub fn with_vault(mut self, vault: crate::vault::effects::VaultCtx) -> Browser {
+        self.vault = Some(vault);
+        self
     }
 
     /// What the notice bar says now.
@@ -828,6 +838,12 @@ impl Browser {
         }
         for url in owed.shares {
             crate::page_tools::share(self, &url, cx);
+        }
+        // P4: the vault's effects (no secret in any), for its app half.
+        if let Some(vault) = self.vault.as_mut() {
+            for effect in &owed.vault {
+                crate::vault::effects::run(effect, vault);
+            }
         }
         // A profile switched or deleted (P5): the engine's half is done (the leaving profile's views
         // are gone); the app opens the files and gives the engine the new profile's state.
@@ -2747,6 +2763,7 @@ mod tests {
                 json!("bookmarks"),
                 json!("downloads"),
                 json!("history"),
+                json!("passwords"),
                 json!("settings")
             ]
         );

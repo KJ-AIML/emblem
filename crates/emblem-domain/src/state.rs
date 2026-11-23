@@ -20,6 +20,7 @@ use crate::shield::Rule;
 use crate::spaces::Spaces;
 use crate::tabs::{Life, Pressure, Strip, Tab};
 use crate::update::UpdateRuntime;
+use crate::vault::{self, VaultState};
 use crate::zoom::Zoom;
 
 /// The state the engine owns. Commands read it; only `apply` changes it.
@@ -76,6 +77,9 @@ pub struct BrowserState {
     /// private `_inspector`). The app sets it before the engine starts; `page.inspect` reads it.
     /// False by default: unknown is "not there", never a call into a selector nobody checked.
     pub has_inspector: bool,
+    /// The web engine can run the forms script in a world of its own (`Capabilities::sign_in_forms`,
+    /// P4): without it `vault.fill` is `Unavailable`. False by default; the app sets it.
+    pub has_sign_in_forms: bool,
     /// Test worlds only (R9): rules the app adds to the shipped Shield list, from
     /// `EMBLEM_TEST_SHIELD_EXTRA`, so `cargo xtask bench demo-local` can block a fixture ad host.
     /// The app sets it only in a test world, and the Shield commands ignore it unless
@@ -146,6 +150,9 @@ pub struct BrowserState {
     pub sidebar_folded: bool,
     /// How big each page is shown (`page.zoom`): per tab and per site. Runtime only: never written.
     pub zoom: Zoom,
+    /// Passwords (P4): the saved sign-ins' index, the offer list, the save prompt, the sign-in
+    /// tracker and the Never sites. Only `never` is written (the world file, `Record::VaultNever`).
+    pub vault: VaultState,
 }
 
 impl Default for BrowserState {
@@ -168,6 +175,7 @@ impl Default for BrowserState {
             sheets_missing: false,
             pip_missing: false,
             has_inspector: false,
+            has_sign_in_forms: false,
             shield_test_extra: Vec::new(),
             icons: BTreeMap::new(),
             icon_recency: IconRecency::default(),
@@ -185,6 +193,7 @@ impl Default for BrowserState {
             update: UpdateRuntime::default(),
             sidebar_folded: false,
             zoom: Zoom::default(),
+            vault: VaultState::default(),
         }
     }
 }
@@ -800,6 +809,34 @@ impl BrowserState {
             Event::ProfileRenamed { profile, name } => self.profiles.rename(profile, name),
             Event::ProfileRemoved { profile } => self.profiles.remove(profile),
             Event::ProfileSwitched { profile } => self.profiles.switch(profile),
+            // Passwords (P4): each sets or clears its field (Stream B owns these arms).
+            Event::VaultIndexLoaded { entries } => self.vault.index = Some(entries.clone()),
+            Event::VaultOfferShown { offer } => self.vault.offer = Some(offer.clone()),
+            Event::VaultOfferClosed { tab } => {
+                if self.vault.offer.as_ref().is_some_and(|o| o.tab == *tab) {
+                    self.vault.offer = None;
+                }
+            }
+            Event::VaultSignIn { tracker } => self.vault.signin = tracker.clone(),
+            Event::VaultPromptShown { prompt } => self.vault.prompt = Some(prompt.clone()),
+            Event::VaultPromptClosed { tab } => {
+                if self.vault.prompt.as_ref().is_some_and(|p| p.tab == *tab) {
+                    self.vault.prompt = None;
+                }
+            }
+            Event::VaultNeverAdded { site } => {
+                self.vault.never.insert(site.clone());
+            }
+            Event::VaultNeverRemoved { site } => {
+                self.vault.never.remove(site);
+            }
+            Event::VaultOff => {
+                self.vault.index = None;
+                self.vault.offer = None;
+                self.vault.prompt = None;
+                self.vault.signin = vault::signin::Tracker::default();
+                self.vault.pending_field = None;
+            }
             // A private tab's icon is never kept, not even in memory (R4); a bench tab's is, for
             // this run. An icon for a tab that is not there changes nothing.
             Event::IconStored { tab, key, png, at } => {

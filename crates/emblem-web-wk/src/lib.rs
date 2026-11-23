@@ -66,6 +66,7 @@ pub mod download;
 pub mod erase;
 pub mod eval;
 pub mod find;
+pub mod forms;
 pub mod gesture;
 mod page_tools;
 pub mod pip;
@@ -185,6 +186,9 @@ impl WkEngine {
             host_style_sheets: spi::has_host_sheets(),
             pip: spi::has_picture_in_picture(),
             inspector: page_tools::has_inspector(),
+            // P4: Stream C turns this on with the forms script (`forms`).
+            sign_in_forms: false,
+            passkeys: false,
         };
         let events: Events = Rc::from(events);
         let desk = Rc::new(Desk::default());
@@ -1047,6 +1051,25 @@ impl WebEngine for WkEngine {
             }
             // The app's: a save panel, the share picker.
             Effect::ChooseSavePath { .. } | Effect::Share { .. } => Ok(None),
+            // P4: the vault's effects are the app's (it calls `vault_fill`, `vault_with_hold` and
+            // `vault_drop_hold` itself); the forms switch is the web engine's.
+            Effect::VaultLoadIndex
+            | Effect::VaultFill { .. }
+            | Effect::VaultCheckSignIn { .. }
+            | Effect::VaultCompare { .. }
+            | Effect::VaultSave { .. }
+            | Effect::VaultDropHold { .. }
+            | Effect::VaultDropPad { .. }
+            | Effect::VaultReveal { .. }
+            | Effect::VaultCopyPassword { .. }
+            | Effect::VaultEdit { .. }
+            | Effect::VaultDelete { .. }
+            | Effect::VaultImport { .. }
+            | Effect::VaultTrashFile => Ok(None),
+            Effect::SetFormsEnabled { on } => {
+                self.set_forms_enabled(*on);
+                Ok(None)
+            }
         }
     }
 }

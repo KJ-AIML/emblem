@@ -74,7 +74,12 @@ block2 = "0.6"
 objc2-web-kit = "0.3.2"
 # `SecTrust` (a certificate challenge's server trust, `SecTrustRef`): emblem-web-wk `dialog`.
 # Already in the tree through objc2-web-kit, with these features.
-objc2-security = { version = "0.3.2", default-features = false, features = ["std", "objc2", "SecTrust"] }
+# P4 (passwords): `SecItem`, `SecKeychain` and `SecBase` for emblem-sys-mac `keychain` (the login
+# keychain's internet-password items, and a test world's file keychain). Feature changes only.
+objc2-security = { version = "0.3.2", default-features = false, features = ["std", "objc2", "SecTrust", "SecItem", "SecKeychain", "SecBase"] }
+# CoreFoundation types for the keychain's queries (dictionaries, strings, data, numbers, arrays):
+# emblem-sys-mac `keychain` (P4). Already in the tree through objc2-security.
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "objc2", "CFBase", "CFString", "CFDictionary", "CFArray", "CFData", "CFNumber", "CFError"] }
 # SHA-1, pure Rust, no I/O, no dependencies (already in the tree through GPUI): the name-based
 # UUID (v5) of a test world's WebKit data store (emblem-web-wk `config`).
 sha1_smol = "1"

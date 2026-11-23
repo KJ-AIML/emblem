@@ -4325,6 +4325,24 @@ const EXPECTED: &[(&str, &[Surface])] = &[
     ("tab.stopSound", &[Surface::Ui]),
     ("tab.copyMarkdownLink", &[Surface::Ui]),
     ("tab.rename", &[Surface::Ui, Surface::Script]),
+    // P4: passwords, behind the `passwords` flag. Never on the script surface (R3): the window's,
+    // and four the engine's own (the app's answers to vault effects).
+    ("vault.fill", &[Surface::Ui]),
+    ("vault.closeOffer", &[Surface::Ui]),
+    ("vault.answerPrompt", &[Surface::Ui]),
+    ("vault.removeNever", &[Surface::Ui]),
+    ("vault.load", &[Surface::Ui]),
+    ("vault.reveal", &[Surface::Ui]),
+    ("vault.copyPassword", &[Surface::Ui]),
+    ("vault.copyUsername", &[Surface::Ui]),
+    ("vault.add", &[Surface::Ui]),
+    ("vault.edit", &[Surface::Ui]),
+    ("vault.delete", &[Surface::Ui]),
+    ("vault.import", &[Surface::Ui]),
+    ("vault.indexLoaded", &[Surface::Internal]),
+    ("vault.compared", &[Surface::Internal]),
+    ("vault.imported", &[Surface::Internal]),
+    ("vault.expire", &[Surface::Internal]),
 ];
 
 #[test]
@@ -4340,9 +4358,104 @@ fn the_registry_has_every_command_on_its_surfaces() -> Res<()> {
         assert_eq!(on, *surfaces, "{id}");
     }
     assert_eq!(registry.len(), EXPECTED.len());
-    assert_eq!(registry.len(), 112);
+    assert_eq!(registry.len(), 128);
     let probe = registry.get("window.probe").ok_or("no probe")?;
     assert_eq!(probe.kind(), emblem_engine::Kind::Query);
+    Ok(())
+}
+
+/// R3 (P4 decision 13): no `vault.*` command is on the script surface, and a script that names one
+/// of the window's is refused at the surface, before its flag or its params are looked at.
+#[test]
+fn vault_commands_are_never_on_the_script_surface() -> Res<()> {
+    let registry = Registry::build(cmds::all())?;
+    let vault: Vec<_> = registry
+        .iter()
+        .filter(|s| s.id().starts_with("vault."))
+        .collect();
+    assert_eq!(vault.len(), 16);
+    let mut w = World::test_world()?;
+    // The flag on, so a refusal can only be the surface's.
+    w.ui(
+        "settings.set",
+        json!({ "key": "flags.passwords", "value": true }),
+    )?;
+    for spec in vault {
+        let id = spec.id();
+        assert!(!spec.surfaces().contains(Surface::Script), "{id}");
+        if !spec.surfaces().contains(Surface::Ui) {
+            continue;
+        }
+        for example in spec.examples() {
+            let got = w.script(id, example.params.clone());
+            assert_eq!(
+                got.map_err(|e| e.code),
+                Err(ErrorCode::SurfaceDenied),
+                "{id}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// R6 (P4 decision 14): with the `passwords` flag off every vault command answers `Unavailable`
+/// and says where the switch is; `vault.fill` also needs a web engine that can fill.
+#[test]
+fn vault_commands_are_unavailable_until_the_flag_is_on() -> Res<()> {
+    let mut w = World::test_world()?;
+    let off = w.exec("vault.load", json!({}), Call::ui());
+    let off = off.err().ok_or("vault.load ran with the flag off")?;
+    assert_eq!(off.code, ErrorCode::Unavailable);
+    assert!(off.message.contains("turn on Passwords"), "{}", off.message);
+    let indexed = w.internal("vault.indexLoaded", json!({ "entries": [] }));
+    assert!(
+        indexed
+            .err()
+            .is_some_and(|e| e.message.contains("turn on Passwords"))
+    );
+    w.ui(
+        "settings.set",
+        json!({ "key": "flags.passwords", "value": true }),
+    )?;
+    // On: past the flag (Task 0's run answers "not built yet").
+    let on = w.exec("vault.load", json!({}), Call::ui());
+    let on = on.err().ok_or("vault.load is a stub")?;
+    assert!(!on.message.contains("turn on Passwords"), "{}", on.message);
+    // `vault.fill` without the capability: refused for that, even with the flag on.
+    let fill = w.exec("vault.fill", json!({ "login": 1 }), Call::ui_with_gesture());
+    let fill = fill.err().ok_or("vault.fill ran with no forms world")?;
+    assert_eq!(fill.code, ErrorCode::Unavailable);
+    assert!(fill.message.contains("cannot fill"), "{}", fill.message);
+    Ok(())
+}
+
+/// A script never reads an internal page (P4 threat model: `emblem://passwords` among them):
+/// `page.text` and `page.screenshot` answer `Unavailable` for its tab, as for every internal page.
+#[test]
+fn page_text_and_screenshot_refuse_internal_pages() -> Res<()> {
+    let mut w = World::test_world()?;
+    for page in ["passwords", "settings", "history"] {
+        let id = open_page(&mut w, page)?;
+        assert_eq!(w.life(id)?, Life::Internal, "{page}");
+        for (cmd, params) in [
+            ("page.text", json!({ "id": id.0 })),
+            ("page.screenshot", json!({ "id": id.0, "name": "p.png" })),
+        ] {
+            let got = w.script(cmd, params);
+            assert_eq!(
+                got.map_err(|e| e.code),
+                Err(ErrorCode::Unavailable),
+                "{cmd} on {page}"
+            );
+        }
+    }
+    // The passwords page is the one with that URL and title.
+    let id = open_page(&mut w, "passwords")?;
+    assert_eq!(
+        w.tab(id)?.url.as_ref().map(|u| u.as_str().to_owned()),
+        Some("emblem://passwords".to_owned())
+    );
+    assert_eq!(w.tab(id)?.title, "Passwords");
     Ok(())
 }
 
@@ -4430,6 +4543,11 @@ fn every_example_runs_as_documented() -> Res<()> {
             let mut w = example_world(id)?;
             let call = if spec.surfaces().contains(Surface::Script) {
                 Call::script()
+            } else if spec.surfaces().contains(Surface::Ui)
+                && spec.access() == emblem_engine::Access::Gesture
+            {
+                // A gesture command's example is the press it documents (P4: the vault's).
+                Call::ui_with_gesture()
             } else if spec.surfaces().contains(Surface::Ui) {
                 Call::ui()
             } else {

@@ -1389,6 +1389,13 @@ impl Command for TabWebEvent {
             | WebEvent::UpdateFeed { .. }
             | WebEvent::UpdateStaged { .. }
             | WebEvent::UpdateFailed { .. } => {}
+            // Passwords (P4): the forms script's reports (`vault::on_web_event`).
+            ev @ (WebEvent::SignInField { .. }
+            | WebEvent::SignInFieldLeft { .. }
+            | WebEvent::SignInSent { .. }
+            | WebEvent::SignInName { .. }
+            | WebEvent::SignInFormsGone { .. }
+            | WebEvent::SignInChecked { .. }) => super::vault::on_web_event(ctx, &ev),
             WebEvent::PipChanged { tab, active } => {
                 if find(tab).is_some() {
                     ctx.emit(Event::PipChanged { tab, active });
@@ -1483,7 +1490,13 @@ fn event_tab(e: &WebEvent) -> Option<TabId> {
         | WebEvent::IconLinks { tab, .. }
         | WebEvent::ExternalScheme { tab, .. }
         | WebEvent::PipChanged { tab, .. }
-        | WebEvent::CloseRequested { tab } => Some(*tab),
+        | WebEvent::CloseRequested { tab }
+        | WebEvent::SignInField { tab, .. }
+        | WebEvent::SignInFieldLeft { tab }
+        | WebEvent::SignInSent { tab, .. }
+        | WebEvent::SignInName { tab, .. }
+        | WebEvent::SignInFormsGone { tab }
+        | WebEvent::SignInChecked { tab, .. } => Some(*tab),
         // Handled before the internal-tab check: a pending view and a page's dialog must be
         // answered whatever the tab is now.
         WebEvent::Opened { .. }

@@ -65,6 +65,7 @@ fn on_disk_text(record: &Persisted<Record>) -> Res<String> {
         Record::HistoryCleared { since } => since.0.to_string(),
         Record::Spaces(doc) => serde_json::to_string(doc)?,
         Record::Profiles(doc) => serde_json::to_string(doc)?,
+        Record::VaultNever(doc) => serde_json::to_string(doc)?,
     })
 }
 

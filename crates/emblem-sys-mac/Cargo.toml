@@ -40,6 +40,9 @@ dispatch2.workspace = true
 libc.workspace = true
 # `unpack`: inflate for the update archive's entries (our own zip reader).
 flate2.workspace = true
+# P4 `keychain`: the Security framework's items and keychains, with CoreFoundation's types.
+objc2-security.workspace = true
+objc2-core-foundation.workspace = true
 
 [dev-dependencies]
 gpui_platform.workspace = true

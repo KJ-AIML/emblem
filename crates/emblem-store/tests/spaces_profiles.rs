@@ -127,7 +127,8 @@ fn the_two_tables_exist_in_a_new_file_and_the_format_is_still_1() -> Res<()> {
     let names = table_names(dir.path())?;
     assert!(names.iter().any(|n| n == "spaces"), "{names:?}");
     assert!(names.iter().any(|n| n == "profiles"), "{names:?}");
-    assert_eq!(names.len(), 11, "{names:?}");
+    // P4 added `vault_never`.
+    assert_eq!(names.len(), 12, "{names:?}");
     let db = Database::open(file(dir.path()))?;
     let txn = db.begin_read()?;
     let stamp = txn

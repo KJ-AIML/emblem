@@ -15,7 +15,8 @@
 //! and `find` (the words of a find-on-page search: the query, its step, the page's answer),
 //! `reader` (reading mode: the article of a page's HTML, and the page that shows it), and `curtain`
 //! (hide anything: the selector grammar, the rules per site, the sheet and the stored row), and
-//! `spaces` and `profiles` (named sets of tabs, and separate sign-ins, history and bookmarks).
+//! `spaces` and `profiles` (named sets of tabs, and separate sign-ins, history and bookmarks), and
+//! `vault` (P4: which saved sign-ins a page is offered, when to offer a save, the CSV import).
 //!
 //! Layer rules: ADR-001 "Crate tree"; checked by `cargo xtask verify` (layers, purity).
 //! Pure crate: no IO, no wall clock, no threads, no tokio, no redb, no gpui, no objc2.
@@ -43,6 +44,7 @@ pub mod state;
 pub mod tabs;
 pub mod update;
 pub mod user_agent;
+pub mod vault;
 pub mod zoom;
 
 pub use address::{Intent, Search, Suggestion, interpret, rank, search};
@@ -67,4 +69,5 @@ pub use state::BrowserState;
 pub use tabs::{
     ClosedTab, Hold, Life, Pressure, Strip, Tab, TabOrigin, Transition, clean_tab_name,
 };
+pub use vault::VaultState;
 pub use zoom::Zoom;

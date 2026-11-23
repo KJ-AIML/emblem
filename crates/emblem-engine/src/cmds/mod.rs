@@ -61,7 +61,10 @@
 //!   first check 60 s after launch, then one a day, each a one-shot timer), `update.checkNow` and
 //!   `update.install` (UI only, `Pending` with a timeout), `update.finish` (the engine's own, run on
 //!   what the app answered), and `update.checkForTest` and `update.installForTest` (test worlds).
-//!   With no feed or key in the build nothing runs at all (R6).
+//!   With no feed or key in the build nothing runs at all (R6);
+//! - `vault` (P4, behind the `passwords` flag): the sixteen `vault.*` commands, UI or internal only
+//!   (R3: `Registry::build` refuses one on the script surface), and what the forms script reports
+//!   (`vault::on_web_event`, from `tab.webEvent`).
 //!
 //! **Who holds a web view (R1).** Only the selected tab and `Background` tabs. A command that
 //! selects a tab asks `lifecycle::on_select` and carries out its `Wake` (`wake_effect`); a tab
@@ -96,6 +99,7 @@ mod tab;
 mod tab_menu;
 mod tabs;
 mod update;
+mod vault;
 mod window;
 mod zoom;
 
@@ -151,6 +155,7 @@ pub fn all() -> Vec<Vec<CommandSpec>> {
         zoom::all(),
         spaces::all(),
         profiles::all(),
+        vault::all(),
     ]
 }
 
@@ -390,9 +395,9 @@ mod tests {
 
     #[test]
     fn every_module_of_commands_has_its_group() {
-        // One group per module declared above (P5 added `spaces` and `profiles`): a module whose
-        // `all()` is left out of `all()` has no command.
-        assert_eq!(all().len(), 24);
+        // One group per module declared above (P5 added `spaces` and `profiles`, P4 `vault`): a
+        // module whose `all()` is left out of `all()` has no command.
+        assert_eq!(all().len(), 25);
     }
 
     #[test]

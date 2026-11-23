@@ -721,6 +721,7 @@ fn private_events_not_persisted() -> Res<()> {
             Record::CurtainHost { .. } => "curtain",
             Record::Spaces(_) => "spaces",
             Record::Profiles(_) => "profiles",
+            Record::VaultNever(_) => "vault-never",
         })
         .collect();
     assert_eq!(kinds, ["session", "session", "visit"]);

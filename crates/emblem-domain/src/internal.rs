@@ -2,8 +2,8 @@
 //!
 //! `SiteUrl::parse` takes an `emblem:` URL only with one of the pages' hosts. This module reads
 //! which page a URL is (`InternalPage::from_url`) and writes a page's URL (`InternalPage::url`).
-//! A tab whose URL is one of the five pages (`is_drawn`) has `Life::Internal`: it never gets a web
-//! view, and the lifecycle never wakes it or puts it to sleep (R1). The sixth, the reader, is the
+//! A tab whose URL is one of the six pages (`is_drawn`) has `Life::Internal`: it never gets a web
+//! view, and the lifecycle never wakes it or puts it to sleep (R1). The seventh, the reader, is the
 //! exception: it is a web view of static HTML (`reader`), a tab with a view like any other.
 
 use emblem_primitives::{SiteUrl, TabId};
@@ -23,6 +23,9 @@ pub enum InternalPage {
     Settings,
     /// `emblem://hidden`: what the person hid on sites (the Curtain), with a way to bring it back.
     Hidden,
+    /// `emblem://passwords`: the saved sign-ins (P4). With the `passwords` flag off it shows only
+    /// the switch and one line.
+    Passwords,
     /// `emblem://reader?tab=N`: the reading view of tab `N`. Unlike the five pages above it is
     /// not drawn by the window: it is a web view of static HTML (JavaScript off, a data store of
     /// its own), a tab with a view like any other. Tab ids belong to one run, so a session does
@@ -48,6 +51,7 @@ impl InternalPage {
             "downloads" => Some(InternalPage::Downloads),
             "settings" => Some(InternalPage::Settings),
             "hidden" => Some(InternalPage::Hidden),
+            "passwords" => Some(InternalPage::Passwords),
             "reader" => query
                 .split('&')
                 .find_map(|pair| pair.strip_prefix("tab="))
@@ -84,6 +88,7 @@ impl InternalPage {
             InternalPage::Downloads => "downloads",
             InternalPage::Settings => "settings",
             InternalPage::Hidden => "hidden",
+            InternalPage::Passwords => "passwords",
             InternalPage::Reader { .. } => "reader",
         }
     }
@@ -96,6 +101,7 @@ impl InternalPage {
             InternalPage::Downloads => "Downloads",
             InternalPage::Settings => "Settings",
             InternalPage::Hidden => "Hidden",
+            InternalPage::Passwords => "Passwords",
             InternalPage::Reader { .. } => "Reader",
         }
     }
@@ -110,12 +116,13 @@ mod tests {
         SiteUrl::parse(s).unwrap()
     }
 
-    const PAGES: [InternalPage; 6] = [
+    const PAGES: [InternalPage; 7] = [
         InternalPage::History,
         InternalPage::Bookmarks,
         InternalPage::Downloads,
         InternalPage::Settings,
         InternalPage::Hidden,
+        InternalPage::Passwords,
         InternalPage::Reader { tab: TabId(7) },
     ];
 
@@ -133,6 +140,7 @@ mod tests {
                 "emblem://downloads",
                 "emblem://settings",
                 "emblem://hidden",
+                "emblem://passwords",
                 "emblem://reader?tab=7",
             ]
         );
@@ -178,7 +186,7 @@ mod tests {
     fn only_the_reader_is_not_drawn_by_the_window() {
         // The reader is a web view showing static HTML; the five pages are the window's own.
         let drawn: Vec<bool> = PAGES.iter().map(|p| p.is_drawn()).collect();
-        assert_eq!(drawn, [true, true, true, true, true, false]);
+        assert_eq!(drawn, [true, true, true, true, true, true, false]);
     }
 
     #[test]
@@ -192,6 +200,7 @@ mod tests {
                 "Downloads",
                 "Settings",
                 "Hidden",
+                "Passwords",
                 "Reader"
             ]
         );
