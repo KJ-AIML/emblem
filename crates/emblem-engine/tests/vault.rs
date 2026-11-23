@@ -1271,6 +1271,113 @@ fn a_sign_in_that_loads_a_new_page_is_checked_again_when_it_has_loaded() -> Res<
     Ok(())
 }
 
+/// P4 defects fix, defect 1 (the close-out's reproduction): a wrong password on 127.0.0.1:18471
+/// (the server answers the form again), then the same tab goes to a page with no password box on
+/// another site within 45 s. The page the send loaded still had a box when it had loaded: refused,
+/// dropped at once, and the later page prompts nothing ("Update password?" for the wrong one).
+#[test]
+fn a_refused_sign_in_never_prompts_after_the_tab_moves_on() -> Res<()> {
+    let wrong = "http://127.0.0.1:18471/wrong";
+    let mut w = W::on(false)?;
+    let tab = w.open(wrong, false)?;
+    w.index(one_saved(4, "http://127.0.0.1:18471", "t4-user"))?;
+    send(&mut w, tab, wrong, "t4-user", 7)?;
+    commit(&mut w, tab, wrong)?;
+    w.ev(sign_in_checked(tab, HoldId(7), true))?;
+    assert!(
+        w.vault().signin.holds_hold(HoldId(7)),
+        "the commit decides nothing"
+    );
+    w.ev(WebEvent::LoadFinished { tab })?;
+    let from = w.mark();
+    w.ev(sign_in_checked(tab, HoldId(7), true))?;
+    assert_eq!(
+        drops(w.since(from)),
+        [HoldId(7)],
+        "refused: dropped at once"
+    );
+    assert!(w.vault().signin.holds().is_empty());
+    assert!(prompts(&w).is_none());
+    w.clock.advance(5_000);
+    let from = w.mark();
+    commit(&mut w, tab, "http://127.0.0.1:18472/frame")?;
+    w.ev(WebEvent::LoadFinished { tab })?;
+    w.ev(sign_in_checked(tab, HoldId(7), false))?;
+    assert_eq!(checks(w.since(from)), 0);
+    assert!(prompts(&w).is_none(), "no prompt for the wrong password");
+    assert!(
+        !w.since(from)
+            .iter()
+            .any(|e| matches!(e, Effect::VaultCompare { .. }))
+    );
+    Ok(())
+}
+
+/// Defect 1, rule (b): once the page the send loaded has been asked at its load, a later
+/// navigation never settles the sign-in: it drops it.
+#[test]
+fn a_navigation_after_the_settle_check_drops_the_sign_in() -> Res<()> {
+    let mut w = W::on(false)?;
+    let tab = w.open(PAGE, false)?;
+    w.index(json!([]))?;
+    send(&mut w, tab, PAGE, "t4-user", 7)?;
+    commit(&mut w, tab, PAGE)?;
+    w.ev(sign_in_checked(tab, HoldId(7), true))?;
+    w.ev(WebEvent::LoadFinished { tab })?;
+    // The settle check's answer has not come back; the tab moves on.
+    let from = w.mark();
+    commit(&mut w, tab, "https://other.example.org/")?;
+    assert_eq!(drops(w.since(from)), [HoldId(7)]);
+    assert_eq!(checks(w.since(from)), 0);
+    w.ev(WebEvent::LoadFinished { tab })?;
+    w.ev(sign_in_checked(tab, HoldId(7), false))?;
+    assert!(prompts(&w).is_none());
+    Ok(())
+}
+
+/// Defect 1 keeps SSO with M1: the first page is on another site, "a box" at its commit, none at
+/// its load: a prompt for the send-time site.
+#[test]
+fn an_sso_redirect_checked_at_its_load_saves_for_the_send_time_site() -> Res<()> {
+    let mut w = W::on(false)?;
+    let tab = w.open("https://accounts.example.com/signin", false)?;
+    w.index(json!([]))?;
+    send(
+        &mut w,
+        tab,
+        "https://accounts.example.com/signin",
+        "t4-user",
+        7,
+    )?;
+    commit(&mut w, tab, "https://sso.example.org/landing")?;
+    w.ev(sign_in_checked(tab, HoldId(7), true))?;
+    w.ev(WebEvent::LoadFinished { tab })?;
+    w.ev(sign_in_checked(tab, HoldId(7), false))?;
+    assert_eq!(
+        prompts(&w).map(|p| p.site.text()).as_deref(),
+        Some("https://accounts.example.com")
+    );
+    Ok(())
+}
+
+/// Defect 2: the command takes a gesture for every answer, Not now too (the bar sends each with
+/// one); without it, the prompt stays.
+#[test]
+fn not_now_needs_the_gesture_too() -> Res<()> {
+    let mut w = W::on(false)?;
+    let tab = w.open(PAGE, false)?;
+    w.index(json!([]))?;
+    send(&mut w, tab, PAGE, "t4-user", 7)?;
+    commit(&mut w, tab, "https://example.com/home")?;
+    w.ev(sign_in_checked(tab, HoldId(7), false))?;
+    let got = w.ui("vault.answerPrompt", json!({ "answer": "notNow" }));
+    assert_eq!(got.err().map(|e| e.code), Some(ErrorCode::GestureRequired));
+    assert!(prompts(&w).is_some());
+    w.press("vault.answerPrompt", json!({ "answer": "notNow" }))?;
+    assert!(prompts(&w).is_none());
+    Ok(())
+}
+
 /// M2: an offer's ids are a snapshot. `vault.fill` asks the index as it is now whether the login
 /// is still offered for the offer's site.
 #[test]

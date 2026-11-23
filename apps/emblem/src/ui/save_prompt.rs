@@ -13,9 +13,10 @@
 //! - It reads "Save password for **user** on **site**?" ("Update password for …?" when the
 //!   prompt replaces a saved sign-in, `update_of`; "Save password on **site**?" for a sign-in with
 //!   no username), and "Not secure" on plain http.
-//! - Its buttons: Save (or Update), Not now, Never for this site. Save and Never run
+//! - Its buttons: Save (or Update), Not now, Never for this site. All three run
 //!   `vault.answerPrompt` with `Call::ui_with_gesture()` (R7; made only here, in the buttons'
-//!   input handlers); Not now with `Call::ui()`.
+//!   input handlers): the command takes a gesture for every answer, Not now too (P4 defects fix,
+//!   defect 2: Not now sent without one was refused, "That is not allowed here.").
 //! - **No clickjacking**, as the banner: a button acts on mouse-up, and only once
 //!   `dialog_banner::CLICK_GUARD` has passed since the bar appeared; Enter or Space on a focused
 //!   button the same (`dialog_banner::key_counts`), so a page cannot raise the bar under a click
@@ -87,9 +88,12 @@ pub fn look(prompt: &SavePrompt) -> Look {
     }
 }
 
-/// Does `answer` need the person's gesture (R7)? Save and Never write; Not now does not.
+/// Does `answer` need the person's gesture (R7)? Every answer does: `vault.answerPrompt` is
+/// `Access::Gesture`, and Not now ends the hold as surely as Save uses it.
 pub fn needs_gesture(answer: PromptAnswer) -> bool {
-    matches!(answer, PromptAnswer::Save | PromptAnswer::Never)
+    match answer {
+        PromptAnswer::Save | PromptAnswer::NotNow | PromptAnswer::Never => true,
+    }
 }
 
 /// The params of `vault.answerPrompt` for `answer` on `prompt`'s tab.
@@ -372,13 +376,12 @@ impl SavePromptBar {
             return;
         }
         let params = answer_params(&prompt, answer);
+        if !needs_gesture(answer) {
+            return;
+        }
         with_browser(&self.browser, cx, |b, cx| {
-            if needs_gesture(answer) {
-                if let Err(e) = b.run("vault.answerPrompt", params, Call::ui_with_gesture(), cx) {
-                    crate::wiring::log(&format!("vault.answerPrompt: {:?}", e.code));
-                }
-            } else {
-                b.ui("vault.answerPrompt", params, cx);
+            if let Err(e) = b.run("vault.answerPrompt", params, Call::ui_with_gesture(), cx) {
+                crate::wiring::log(&format!("vault.answerPrompt: {:?}", e.code));
             }
         });
     }
@@ -580,11 +583,12 @@ mod tests {
     }
 
     #[test]
-    fn save_and_never_need_the_gesture_and_the_params_are_the_commands() {
-        assert!(needs_gesture(PromptAnswer::Save));
-        assert!(needs_gesture(PromptAnswer::Never));
-        assert!(!needs_gesture(PromptAnswer::NotNow));
+    fn every_answer_needs_the_gesture_and_the_params_are_the_commands() {
+        // Defect 2: each of the bar's three buttons goes with the gesture.
         let p = prompt("https://example.com", "t4-user", false);
+        for (_, answer) in look(&p).buttons {
+            assert!(needs_gesture(answer), "{answer:?} goes with the gesture");
+        }
         let registry = emblem_engine::Registry::build(emblem_engine::cmds::all()).unwrap();
         let spec = registry.get("vault.answerPrompt").unwrap();
         for answer in [
@@ -612,9 +616,11 @@ mod tests {
         let answer = &source[source.find("fn answer(").unwrap()..];
         let answer = &answer[..answer.find("\n    }\n").unwrap()];
         assert!(
-            answer.contains("if needs_gesture(answer)")
+            answer.contains("if !needs_gesture(answer)")
                 && answer.contains("Call::ui_with_gesture()")
         );
+        // No answer goes without it (defect 2: Not now went with `Call::ui()`).
+        assert!(!answer.contains("b.ui(") && !answer.contains("Call::ui()"));
         assert!(answer.contains("click_counts(self.shown_at, now)"));
         // Review L4: it answers the prompt the bar drew.
         assert!(

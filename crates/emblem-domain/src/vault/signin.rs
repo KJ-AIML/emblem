@@ -12,6 +12,15 @@
 //!   `SETTLE_MS` (`expire` gives the `Check` when the time has come; `next_due` says when).
 //! - **Settle.** No box (`on_checked(.., false, ..)`): a prompt, or a `Compare` when the same
 //!   (site, username) is saved already; a box: keep waiting until the window ends, then drop.
+//! - **The first navigation decides (P4 defects fix, defect 1).** The first committed navigation
+//!   after the send settles the sign-in: the check asked when its page has loaded (the settle
+//!   check) answering "a box is still there" means the sign-in was refused, and the hold is
+//!   dropped at once; once the settle check has been asked, a later commit never settles it and
+//!   drops it too. Otherwise a wrong password, then a visit to any page with no password box
+//!   within the window, read as "it worked" and offered to overwrite the saved password. Answers
+//!   to the checks asked before the settle check (at the commit, where the forms script is not
+//!   there yet and answers "a box is there", review M1) are counted (`early`) and never decide a
+//!   refusal: the page answers checks in the order they were asked.
 //! - **Second step.** A first-step name (`on_first_step`) is kept per tab for `FIRST_STEP_MS`, and
 //!   is the username of a password-only send on the same registrable domain (the same site when
 //!   there is none).
@@ -62,6 +71,13 @@ struct Sent {
     /// (`on_load_finished`), since at the commit its forms script is not there yet.
     #[serde(default)]
     committed: bool,
+    /// The settle check (at the load of the first committed page) has been asked: its "a box" is
+    /// a refusal, and a later commit drops the sign-in.
+    #[serde(default)]
+    settling: bool,
+    /// Checks asked before the settle check and not yet answered: their answers come first.
+    #[serde(default)]
+    early: u32,
 }
 
 /// A first step's name, for the password-only step after it.
@@ -162,6 +178,8 @@ impl Tracker {
             settle_due: None,
             comparing: None,
             committed: false,
+            settling: false,
+            early: 0,
         });
         steps
     }
@@ -194,12 +212,14 @@ impl Tracker {
             if s.tab != tab || s.comparing.is_some() {
                 return true;
             }
-            if since(now, s.at) >= SENT_WINDOW_MS {
+            if since(now, s.at) >= SENT_WINDOW_MS || s.settling {
+                // Past its window, or a navigation after the settle check: never settles it.
                 steps.push(Step::Drop { hold: s.hold });
                 return false;
             }
             s.settle_due = None;
             s.committed = true;
+            s.early = s.early.saturating_add(1);
             steps.push(Step::Check { tab, hold: s.hold });
             true
         });
@@ -221,6 +241,7 @@ impl Tracker {
                 return false;
             }
             s.committed = false;
+            s.settling = true;
             steps.push(Step::Check { tab, hold: s.hold });
             true
         });
@@ -261,9 +282,17 @@ impl Tracker {
             self.sent.remove(at);
             return vec![Step::Drop { hold }];
         }
+        let s = &mut self.sent[at];
+        // The answer to the settle check, or to one asked before it.
+        let settles = s.settling && s.early == 0;
+        s.early = s.early.saturating_sub(1);
         if password_box {
-            // Refused, or the second step of one: keep waiting (`expire` drops it at the end of
-            // the window).
+            if settles {
+                // The page the send loaded still asks for a password: refused.
+                self.sent.remove(at);
+                return vec![Step::Drop { hold }];
+            }
+            // Not decided yet: keep waiting (`expire` drops it at the end of the window).
             return vec![];
         }
         // It worked: the name was this sign-in's, and goes.
@@ -347,6 +376,9 @@ impl Tracker {
             }
             if s.settle_due.is_some_and(|due| due <= now) {
                 s.settle_due = None;
+                if !s.settling {
+                    s.early = s.early.saturating_add(1);
+                }
                 steps.push(Step::Check {
                     tab: s.tab,
                     hold: s.hold,
@@ -643,6 +675,125 @@ mod tests {
         assert_eq!(again, [Step::Drop { hold: H }]);
         assert_eq!(t.on_tab_closed(T), [Step::Drop { hold: HoldId(8) }]);
         assert!(t.holds().is_empty());
+    }
+
+    /// Defect 1, the reproduction: a wrong password on A (the same site answers the form again),
+    /// then the tab goes to B, with no password box, within the window: no prompt, ever.
+    #[test]
+    fn a_refused_sign_in_is_dropped_when_its_page_has_loaded() {
+        let mut t = Tracker::default();
+        sent(&mut t, "https://a.example", "a", 0);
+        assert_eq!(
+            t.on_committed(T, Millis(100)),
+            [Step::Check { tab: T, hold: H }]
+        );
+        // At the commit: no forms script yet, "a box" decides nothing (M1).
+        assert!(
+            t.on_checked(T, H, true, Millis(110), &none(), &[])
+                .is_empty()
+        );
+        assert!(t.holds_hold(H));
+        assert_eq!(
+            t.on_load_finished(T, Millis(200)),
+            [Step::Check { tab: T, hold: H }]
+        );
+        // The loaded page still asks for a password: refused, dropped at once.
+        assert_eq!(
+            t.on_checked(T, H, true, Millis(210), &none(), &[]),
+            [Step::Drop { hold: H }]
+        );
+        assert!(t.holds().is_empty());
+        // Then B, within the window: nothing to settle.
+        assert!(t.on_committed(T, Millis(1_000)).is_empty());
+        assert!(t.on_load_finished(T, Millis(1_100)).is_empty());
+        assert!(
+            t.on_checked(T, H, false, Millis(1_200), &none(), &[])
+                .is_empty()
+        );
+    }
+
+    /// Defect 1, rule (b): once the settle check is asked, a later navigation never settles the
+    /// sign-in (here its answer has not come back yet).
+    #[test]
+    fn a_second_navigation_never_settles_a_sign_in() {
+        let mut t = Tracker::default();
+        sent(&mut t, "https://a.example", "a", 0);
+        t.on_committed(T, Millis(100));
+        t.on_checked(T, H, true, Millis(110), &none(), &[]);
+        t.on_load_finished(T, Millis(200));
+        assert_eq!(t.on_committed(T, Millis(300)), [Step::Drop { hold: H }]);
+        assert!(t.holds().is_empty());
+        assert!(t.on_load_finished(T, Millis(400)).is_empty());
+        assert!(prompt_of(&t.on_checked(T, H, false, Millis(410), &none(), &[])).is_none());
+    }
+
+    /// Defect 1 keeps M1 and SSO: "a box" at the commit, then none at the load of a page on
+    /// another site, is a prompt for the send-time site.
+    #[test]
+    fn an_sso_page_with_no_box_at_its_load_prompts_for_the_send_time_site() {
+        let mut t = Tracker::default();
+        sent(&mut t, "https://accounts.a.example", "a", 0);
+        t.on_committed(T, Millis(100));
+        assert!(
+            t.on_checked(T, H, true, Millis(110), &none(), &[])
+                .is_empty()
+        );
+        t.on_load_finished(T, Millis(200));
+        let steps = t.on_checked(T, H, false, Millis(210), &none(), &[]);
+        assert_eq!(
+            prompt_of(&steps).map(|p| p.site.clone()),
+            Some(site("https://accounts.a.example"))
+        );
+        // The answer at the commit came after the load's check was asked: still not a refusal.
+        let mut t = Tracker::default();
+        sent(&mut t, "https://accounts.a.example", "a", 0);
+        t.on_committed(T, Millis(100));
+        t.on_load_finished(T, Millis(200));
+        assert!(
+            t.on_checked(T, H, true, Millis(210), &none(), &[])
+                .is_empty()
+        );
+        let steps = t.on_checked(T, H, false, Millis(220), &none(), &[]);
+        assert!(prompt_of(&steps).is_some());
+    }
+
+    /// Defect 1 keeps the first-step name: a refused password drops its hold, not the name, and
+    /// the retry on the same sign-in still takes it.
+    #[test]
+    fn a_refused_second_step_keeps_the_first_step_name() {
+        let mut t = Tracker::default();
+        t.on_first_step(
+            T,
+            site("https://login.example.com"),
+            user("t4-user"),
+            Millis(0),
+        );
+        t.on_sent(
+            T,
+            site("https://login.example.com"),
+            user(""),
+            H,
+            Millis(10),
+            &none(),
+        );
+        t.on_committed(T, Millis(100));
+        t.on_load_finished(T, Millis(200));
+        t.on_checked(T, H, true, Millis(210), &none(), &[]);
+        assert_eq!(
+            t.on_checked(T, H, true, Millis(220), &none(), &[]),
+            [Step::Drop { hold: H }]
+        );
+        let h2 = HoldId(8);
+        t.on_sent(
+            T,
+            site("https://login.example.com"),
+            user(""),
+            h2,
+            Millis(1_000),
+            &none(),
+        );
+        let steps = t.on_checked(T, h2, false, Millis(1_100), &none(), &[]);
+        assert_eq!(prompt_of(&steps).map(|p| p.user.as_str()), Some("t4-user"));
     }
 
     #[test]
