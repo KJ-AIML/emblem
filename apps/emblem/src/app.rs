@@ -842,7 +842,7 @@ impl Browser {
         // P4: the vault's effects (no secret in any), for its app half.
         if let Some(vault) = self.vault.as_mut() {
             for effect in &owed.vault {
-                crate::vault::effects::run(effect, vault);
+                crate::vault::effects::run(effect, vault, &mut self.web.page, cx);
             }
         }
         // A profile switched or deleted (P5): the engine's half is done (the leaving profile's views

@@ -7,7 +7,10 @@
 //! resolves those ids here, off the main thread, straight to the keychain, the pasteboard, the
 //! reveal view or a fill.
 //!
-//! P4 Task 0: the shape; nothing here does anything (Stream A).
+//! `effects::Keeper` decides what each effect does and holds the vault's app-side state;
+//! `effects::run` drives it on GPUI (store calls on the background executor, answers to the engine
+//! through the internal commands). The Passwords page finds the keeper through
+//! `effects::VaultCtx::find`.
 
 pub mod backend;
 pub mod clip;
@@ -15,3 +18,6 @@ pub mod effects;
 pub mod import;
 pub mod pad;
 pub mod reveal;
+
+#[cfg(test)]
+mod tests;
