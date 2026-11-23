@@ -102,7 +102,7 @@ const PANEL_GAP: f32 = 4.;
 const PANEL_MIN_W: f32 = 420.;
 
 /// `DRAWABLES` on a GPUI window.
-fn limit_drawables(window: &Window) {
+pub(crate) fn limit_drawables(window: &Window) {
     match emblem_sys_mac::window::limit_drawables(window, DRAWABLES) {
         Ok(true) => {}
         Ok(false) => log("drawable count: the window's layer is not a CAMetalLayer"),
@@ -1404,12 +1404,34 @@ impl WindowView {
         window: &mut Window,
         cx: &mut Context<WindowView>,
     ) {
-        crate::ui::switcher::step(&mut self.switcher, &self.browser, back, window, cx);
+        let parts = crate::ui::switcher::Parts {
+            browser: &self.browser,
+            native: &self.host,
+            icons: &self.icons,
+        };
+        crate::ui::switcher::step(&mut self.switcher, parts, back, window, cx);
+    }
+
+    /// A key, the timer or a loss of the keyboard during a switch (`switcher::input`).
+    pub(crate) fn switcher_input(
+        &mut self,
+        input: crate::ui::switcher::Input,
+        window: &mut Window,
+        cx: &mut Context<WindowView>,
+    ) {
+        let parts = crate::ui::switcher::Parts {
+            browser: &self.browser,
+            native: &self.host,
+            icons: &self.icons,
+        };
+        crate::ui::switcher::input(&mut self.switcher, parts, input, window, cx);
     }
 
     /// Clear History… (⇧⌘⌫, P3e): the History page's Clear menu, which asks (`history::ask_clear`).
     pub(crate) fn ask_clear_history(&mut self, window: &mut Window, cx: &mut Context<WindowView>) {
         crate::ui::pages::history::ask_clear(&self.browser, &self.history, window, cx);
+        // The menu's keys go to GPUI, whatever had the keyboard (a page's web view).
+        self.with_host(|host| host.focus_gpui());
     }
 
     /// A menu item asked for the foot's card `kind` (`app::open_space_card`). The foot opens it

@@ -177,12 +177,15 @@ impl History {
         self.entries.get(&Self::key(url))
     }
 
-    /// The `n` pages visited last, newest first (History > Recently Visited, P3e).
-    ///
-    /// Stream C fills this in; the skeleton answers no page.
+    /// The `n` pages visited last, newest first (History > Recently Visited, P3e): one row per
+    /// page (the history keeps one entry per page), equal last visits in key order so the list is
+    /// the same every time. Fewer when the history has fewer. The history never holds a private or
+    /// a bench tab's visit (module docs), so neither does this (R4).
     pub fn recent(&self, n: usize) -> Vec<&Entry> {
-        let _ = n;
-        Vec::new()
+        let mut newest: Vec<(&String, &Entry)> = self.entries.iter().collect();
+        // The key order of the map is kept among equal visits (a stable sort).
+        newest.sort_by_key(|(_, e)| std::cmp::Reverse(e.last));
+        newest.into_iter().take(n).map(|(_, e)| e).collect()
     }
 }
 
@@ -234,6 +237,28 @@ mod tests {
 
     fn at(ms: usize) -> Millis {
         Millis(u64::try_from(ms).unwrap())
+    }
+
+    #[test]
+    fn recent_lists_distinct_pages_newest_first() {
+        let mut h = History::default();
+        h.record(&url("https://a.com/"), "A", Millis(10));
+        h.record(&url("https://b.com/"), "B", Millis(30));
+        h.record(&url("https://c.com/"), "C", Millis(20));
+        // A second visit to a: one row, at its last visit; the fragment is the same page.
+        h.record(&url("https://a.com/#top"), "", Millis(40));
+        fn titles(h: &History, n: usize) -> Vec<String> {
+            h.recent(n).iter().map(|e| e.title.clone()).collect()
+        }
+        assert_eq!(titles(&h, 10), ["A", "B", "C"]);
+        assert_eq!(titles(&h, 2), ["A", "B"]);
+        assert!(titles(&h, 0).is_empty());
+        assert_eq!(h.recent(3)[0].count, 2);
+        // Equal visits: key order.
+        h.record(&url("https://e.com/"), "E", Millis(50));
+        h.record(&url("https://d.com/"), "D", Millis(50));
+        assert_eq!(titles(&h, 3), ["D", "E", "A"]);
+        assert!(History::default().recent(8).is_empty());
     }
 
     #[test]
