@@ -43,6 +43,9 @@
 //! | `ReloadFromOrigin`     | `reloadFromOrigin`, a load like `Reload` (`page_tools`) |
 //! | `PauseMedia`           | `pauseAllMediaPlaybackWithCompletionHandler:` (`page_tools`) |
 //! | `ChooseSavePath`, `Share` | nothing: the app's (a save panel, the share picker), not the page's (`Ok(None)`) |
+//! | `SetFormsEnabled`      | the vault's forms script, its page-world passkey shim and its `emblemVault` handler (world `EmblemVault`) on every live view that is not private, or off every view with every hold dropped (`forms`, P4) |
+//! | `VaultCheckSignIn`     | `hasPassword()` in the `EmblemVault` world (`callAsyncJavaScript`); `WebEvent::SignInChecked`, an error or no view counting as a password box still there (`forms`) |
+//! | the other `Vault*`     | nothing: the app's (`Ok(None)`); it calls `vault_fill`, `vault_with_hold` and `vault_drop_hold` |
 //!
 //! No page dialog, sign-in or certificate question is shown here, and none blocks: each becomes
 //! `WebEvent::Dialog` and waits for `AnswerDialog` (`dialog`).
@@ -146,6 +149,8 @@ pub struct WkEngine {
     pip_handler: Retained<PipHandler>,
     /// What to hide, and where (`curtain`), shared with the views' delegates.
     curtain: Rc<Curtain>,
+    /// The vault's forms script, its handler and the passwords pages sent (`forms`, P4).
+    forms: Rc<forms::Forms>,
     /// The dialog handlers of every view, until they are answered (`dialog`). Declared last, so
     /// it outlives the views when the engine goes (they answer theirs as they go).
     desk: Rc<Desk>,
@@ -186,8 +191,8 @@ impl WkEngine {
             host_style_sheets: spi::has_host_sheets(),
             pip: spi::has_picture_in_picture(),
             inspector: page_tools::has_inspector(),
-            // P4: Stream C turns this on with the forms script (`forms`).
-            sign_in_forms: false,
+            // P4: the forms script (`forms`): sign-in fields, holds and fills.
+            sign_in_forms: true,
             passkeys: false,
         };
         let events: Events = Rc::from(events);
@@ -212,6 +217,7 @@ impl WkEngine {
             curtain_handler: CurtainHandler::new(mtm),
             pip_handler: PipHandler::new(mtm),
             curtain,
+            forms: forms::Forms::new(mtm),
             events,
             profile_dir,
             app_name: config::application_name(safari_version.as_deref()),
@@ -554,6 +560,10 @@ impl WkEngine {
         // the owner's call, not made here.
 
         pip::install(&controller, &self.pip_handler, &self.content_world);
+        // The vault's forms script and handler (P4): never a private view, never with the flag off.
+        if forms::scripts_for(private, self.forms.on()) {
+            self.forms.install(&controller);
+        }
         // The colours of find's highlights (a user style sheet: nothing is added to the page).
         if self.style_sheet_spi {
             spi::add_user_style_sheet(&controller, find::HIGHLIGHT_CSS);
@@ -585,6 +595,8 @@ impl WkEngine {
         if let Ok(mut rules) = self.rules.try_borrow_mut() {
             rules.remove_view(tab);
         }
+        // The passwords its pages sent go with the view (P4).
+        self.forms.forget_tab(tab);
         self.views.remove(&tab)
     }
 
@@ -1052,10 +1064,14 @@ impl WebEngine for WkEngine {
             // The app's: a save panel, the share picker.
             Effect::ChooseSavePath { .. } | Effect::Share { .. } => Ok(None),
             // P4: the vault's effects are the app's (it calls `vault_fill`, `vault_with_hold` and
-            // `vault_drop_hold` itself); the forms switch is the web engine's.
+            // `vault_drop_hold` itself); the forms switch and the check after a sign-in are the web
+            // engine's (`forms`).
+            Effect::VaultCheckSignIn { tab, hold } => {
+                self.check_sign_in(*tab, *hold);
+                Ok(None)
+            }
             Effect::VaultLoadIndex
             | Effect::VaultFill { .. }
-            | Effect::VaultCheckSignIn { .. }
             | Effect::VaultCompare { .. }
             | Effect::VaultSave { .. }
             | Effect::VaultDropHold { .. }

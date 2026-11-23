@@ -754,7 +754,6 @@ impl<P: WebEngine> WebEngine for AppWeb<P> {
             // P4: the vault's effects are the app's (`vault::effects::run`, after the call).
             Effect::VaultLoadIndex
             | Effect::VaultFill { .. }
-            | Effect::VaultCheckSignIn { .. }
             | Effect::VaultCompare { .. }
             | Effect::VaultSave { .. }
             | Effect::VaultDropHold { .. }
@@ -769,7 +768,7 @@ impl<P: WebEngine> WebEngine for AppWeb<P> {
                 Ok(None)
             }
             // The `passwords` flag changed: the web engine installs or removes the forms script.
-            Effect::SetFormsEnabled { .. } => self.page.apply(e),
+            Effect::SetFormsEnabled { .. } | Effect::VaultCheckSignIn { .. } => self.page.apply(e),
             other => self.page.apply(other),
         }
     }

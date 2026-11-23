@@ -83,6 +83,7 @@ pub fn page_slot(
         .rounded_bl(px(radii.gpui))
         .rounded_br(px(radii.gpui))
         .bg(background)
+        .child(crate::ui::offer_list::anchor(&browser, &host))
         .child(
             // It only measures the slot and reconciles the web views; it draws nothing.
             canvas(
