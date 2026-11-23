@@ -836,6 +836,8 @@ impl WebEngine for WkEngine {
     fn apply(&mut self, e: &Effect) -> Result<Option<SurfaceId>, WebError> {
         // The backstop for a pending view nobody answered (`popup::PENDING_TTL`).
         self.popups.prune(std::time::Instant::now());
+        // Every effect is a tick: held passwords past their life go (P4 review L3).
+        self.forms.expire_holds();
         match e {
             Effect::CreateView {
                 tab,

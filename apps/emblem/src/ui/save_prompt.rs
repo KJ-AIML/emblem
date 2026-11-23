@@ -93,6 +93,13 @@ pub fn shown_prompt(state: &BrowserState) -> Option<&SavePrompt> {
     (selected.id == prompt.tab).then_some(prompt)
 }
 
+/// The prompt an answer goes to: `prompt` (the selected tab's), and only if it is the one the bar
+/// drew (`drawn`, its hold). A prompt that took its place since the last frame is not answered by
+/// a click or a key meant for the one before, whose click guard it would skip (review L4).
+pub fn answerable(prompt: Option<&SavePrompt>, drawn: Option<HoldId>) -> Option<&SavePrompt> {
+    prompt.filter(|p| drawn == Some(p.hold))
+}
+
 /// Is a key a press of the focused button? Enter and Space.
 pub fn presses(key: &str) -> bool {
     matches!(key, "enter" | "space")
@@ -124,6 +131,12 @@ impl SavePromptBar {
     /// The person answered with `answer` (a click or a key; `key` for a key, which counts only as
     /// `key_counts` says).
     fn answer(&mut self, answer: PromptAnswer, key: bool, cx: &mut Context<Self>) {
+        // The prompt the bar drew, whose time `shown_at` is: no other.
+        let Some(prompt) =
+            answerable(shown_prompt(self.browser.read(cx).state()), self.shown).cloned()
+        else {
+            return;
+        };
         let now = Instant::now();
         let counts = if key {
             // Not now refuses: like the banner's Escape, it always counts.
@@ -139,9 +152,6 @@ impl SavePromptBar {
         if !counts {
             return;
         }
-        let Some(prompt) = shown_prompt(self.browser.read(cx).state()).cloned() else {
-            return;
-        };
         let params = answer_params(&prompt, answer);
         with_browser(&self.browser, cx, |b, cx| {
             if needs_gesture(answer) {
@@ -361,6 +371,25 @@ mod tests {
                 && answer.contains("Call::ui_with_gesture()")
         );
         assert!(answer.contains("click_counts(self.shown_at, now)"));
+        // Review L4: it answers the prompt the bar drew.
+        assert!(
+            answer.contains("answerable(shown_prompt(self.browser.read(cx).state()), self.shown)")
+        );
+    }
+
+    /// Review L4: a click answers the prompt the bar drew (its hold), never one that replaced it
+    /// before the next frame.
+    #[test]
+    fn an_answer_goes_only_to_the_prompt_the_bar_drew() {
+        let p = prompt("https://example.com", "t4-user", false);
+        assert_eq!(answerable(Some(&p), Some(HoldId(5))), Some(&p));
+        assert_eq!(
+            answerable(Some(&p), Some(HoldId(4))),
+            None,
+            "another prompt now"
+        );
+        assert_eq!(answerable(Some(&p), None), None, "drawn nothing yet");
+        assert_eq!(answerable(None, Some(HoldId(5))), None);
     }
 
     #[test]

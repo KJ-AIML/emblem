@@ -1127,6 +1127,7 @@ pub(crate) struct WebEventParams {
 ///   visit; not for an `about:` page, or a blank title).
 /// - `LoadFinished {tab}`: the tab is not loading any more (`TabLoading`). `tab.wait` answers at
 ///   once for a tab that has a view and is not loading.
+///   A sign-in in flight that committed a new page is checked again (`vault::on_load_finished`).
 /// - `ContentCrashed {tab}` (R5: at most one automatic reload per view, never a loop):
 ///   - the selected tab with a view whose reload is not spent (`Tab::reload_spent`): the bit is
 ///     set (`TabCrashReloaded`) and the view reloads (`Reload`). Life and surface stay: the tab
@@ -1354,6 +1355,7 @@ impl Command for TabWebEvent {
                         loading: false,
                     });
                 }
+                super::vault::on_load_finished(ctx, tab);
             }
             WebEvent::ContentCrashed { tab } => {
                 // The page's process is gone, and a picker with it (the engine failed its reply).

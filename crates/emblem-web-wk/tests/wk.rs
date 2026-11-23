@@ -179,6 +179,9 @@ const TESTS: &[&str] = &[
     "forms_gone_in_place",
     "forms_frame_gives_no_events",
     "forms_first_step_gives_its_name",
+    "forms_a_leaving_page_is_named_by_its_own_address",
+    "forms_caps_what_it_posts",
+    "forms_holds_go_on_their_own_timer",
     "forms_streaming_page_costs_under_a_second",
     "forms_handler_drops_floods_and_malformed_messages",
 ];
@@ -270,6 +273,9 @@ fn answer(mut stream: TcpStream) {
         }
     }
     let path = first.split(' ').nth(1).unwrap_or("/").to_owned();
+    if path.starts_with("/vault/okslow") {
+        return reply_vault_slowly(&mut stream, &vault_page(&path));
+    }
     if path.starts_with("/vault/") {
         return reply(&mut stream, &vault_page(&path));
     }
@@ -574,6 +580,25 @@ fn reply(stream: &mut TcpStream, body: &str) {
          Cache-Control: no-store\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
+}
+
+/// A page that commits at once and ends 1.5 s later: its head and the start of its body, then a
+/// wait, then the rest (no `Content-Length`: the body ends when the connection closes). Its
+/// document-end scripts (the forms script) run only after the wait (review M1).
+fn reply_vault_slowly(stream: &mut TcpStream, page: &str) {
+    let cut = page.find("<body").unwrap_or(page.len() / 2);
+    let (start, rest) = page.split_at(cut);
+    let _ = write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\
+         Cache-Control: no-store\r\nConnection: close\r\n\r\n{start}"
+    );
+    // Enough for WebKit to commit the page (its parser wants a little text before it does).
+    let _ = write!(stream, "<!-- {} -->", " ".repeat(2048));
+    let _ = stream.flush();
+    std::thread::sleep(Duration::from_millis(1500));
+    let _ = write!(stream, "{rest}");
+    let _ = stream.flush();
 }
 
 /// A 1 x 1 PNG (a reading view's image).
@@ -5148,6 +5173,11 @@ fn run(name: &str, mtm: MainThreadMarker, port: u16, r: &mut Report) {
         "forms_gone_in_place" => forms_gone_in_place(mtm, port, r),
         "forms_frame_gives_no_events" => forms_frame_gives_no_events(mtm, port, r),
         "forms_first_step_gives_its_name" => forms_first_step_gives_its_name(mtm, port, r),
+        "forms_a_leaving_page_is_named_by_its_own_address" => {
+            forms_a_leaving_page_is_named_by_its_own_address(mtm, port, r)
+        }
+        "forms_caps_what_it_posts" => forms_caps_what_it_posts(mtm, port, r),
+        "forms_holds_go_on_their_own_timer" => forms_holds_go_on_their_own_timer(mtm, port, r),
         "forms_streaming_page_costs_under_a_second" => {
             forms_streaming_page_costs_under_a_second(mtm, port, r)
         }
@@ -10685,7 +10715,7 @@ fn vault_page(path: &str) -> String {
         .next()
         .unwrap_or("");
     let body = match name {
-        "ok" => "<p id=\"w\">Signed in</p>".to_owned(),
+        "ok" | "okslow" => "<p id=\"w\">Signed in</p>".to_owned(),
         "signin" | "refused" | "inplace" => format!(
             "{VAULT_FORM}<script>\
              var q = new URLSearchParams(location.search), f = document.getElementById('f');\
@@ -11087,6 +11117,19 @@ fn forms_nothing_in_a_private_view_or_with_the_flag_off(
         h.count(is_sign_in) == 0 && h.engine.vault_holds().is_empty(),
         format!("{} held", h.engine.vault_holds().len()),
     );
+    // Review L5: web-wk's own wall in `vault_fill`, whatever the engine said.
+    let secret = emblem_primitives::Secret::new("Throwaway-Pass-1".to_owned());
+    let filled =
+        vault_site(&h, "/vault/signin").map(|site| fill_and_wait(&mut h, T1, &site, Some(&secret)));
+    let boxes = h.eval(
+        T1,
+        "document.getElementById('u').value + '|' + document.getElementById('p').value.length",
+    );
+    r.check(
+        "vault_fill refuses a private view (and writes nothing)",
+        matches!(filled, Some(Err(_))),
+        format!("{filled:?} {boxes:?}"),
+    );
 
     h.engine.set_forms_enabled(false);
     h.open(T2, "/vault/signin?next=stay", false);
@@ -11163,8 +11206,8 @@ fn forms_sent_then_checked(mtm: MainThreadMarker, port: u16, r: &mut Report) {
     let Some(mut h) = vault_harness(mtm, port, true, r) else {
         return;
     };
-    let url = h.url("/vault/signin");
-    h.open(T1, "/vault/signin", false);
+    let url = h.url("/vault/signin?next=okslow");
+    h.open(T1, "/vault/signin?next=okslow", false);
     let _ = submit_sign_in(&mut h, T1);
     let sent = h.wait(
         3000,
@@ -11191,13 +11234,28 @@ fn forms_sent_then_checked(mtm: MainThreadMarker, port: u16, r: &mut Report) {
             && listed.first().map(|l| l.2.clone()) == vault_site(&h, "/vault/signin"),
         format!("{page:?} {same:?} {} held", listed.len()),
     );
-    // The page went on to one with no password box: the check says so.
-    h.wait(5000, |e| matches!(e, WebEvent::Committed { tab, url } if *tab == T1 && url.as_str().contains("/vault/ok")));
-    h.wait(5000, |e| *e == WebEvent::LoadFinished { tab: T1 });
+    // The page went on to one with no password box, which is slow to load. The engine's own
+    // order (review M1): a check at the commit, at once, and again at `LoadFinished`.
+    let committed = h.wait(5000, |e| matches!(e, WebEvent::Committed { tab, url } if *tab == T1 && url.as_str().contains("/vault/okslow")));
+    let _ = h.apply(Effect::VaultCheckSignIn { tab: T1, hold });
+    let at_commit = h.wait(3000, |e| matches!(e, WebEvent::SignInChecked { .. }));
+    let loaded = h.wait(5000, |e| *e == WebEvent::LoadFinished { tab: T1 });
+    r.check(
+        "at the commit the new page has no forms script yet: the check answers a box is there",
+        committed.is_some()
+            && at_commit
+                == Some(WebEvent::SignInChecked {
+                    tab: T1,
+                    hold,
+                    password_box: true,
+                })
+            && loaded.is_some(),
+        format!("{committed:?} {at_commit:?} {loaded:?}"),
+    );
     let _ = h.apply(Effect::VaultCheckSignIn { tab: T1, hold });
     let checked = h.wait(3000, |e| matches!(e, WebEvent::SignInChecked { .. }));
     r.check(
-        "after a sign-in that worked: SignInChecked {password_box: false}",
+        "after a sign-in that worked, asked again at LoadFinished: SignInChecked {password_box: false}",
         checked
             == Some(WebEvent::SignInChecked {
                 tab: T1,
@@ -11272,6 +11330,38 @@ fn forms_sent_then_checked(mtm: MainThreadMarker, port: u16, r: &mut Report) {
         "a hold goes on vault_drop_hold, and with its tab's view",
         dropped && h.engine.vault_holds().is_empty(),
         format!("{} held", h.engine.vault_holds().len()),
+    );
+    // Review L5: with the flag off the page is not asked: a box is "still there", whatever the
+    // document's script would say (it is still in the page that loaded with the flag on).
+    h.open(T3, "/vault/ok", false);
+    let _ = h.apply(Effect::VaultCheckSignIn { tab: T3, hold });
+    let on = h.wait(
+        3000,
+        |e| matches!(e, WebEvent::SignInChecked { tab, .. } if *tab == T3),
+    );
+    h.engine.set_forms_enabled(false);
+    let _ = h.apply(Effect::VaultCheckSignIn { tab: T3, hold });
+    let off = h.wait(
+        3000,
+        |e| matches!(e, WebEvent::SignInChecked { tab, .. } if *tab == T3),
+    );
+    let script = vault_eval(&mut h, T3, "String(typeof window.__emblemVault)");
+    r.check(
+        "with the flag off a check answers password_box true without asking the page",
+        matches!(
+            on,
+            Some(WebEvent::SignInChecked {
+                password_box: false,
+                ..
+            })
+        ) && matches!(
+            off,
+            Some(WebEvent::SignInChecked {
+                password_box: true,
+                ..
+            })
+        ) && script.as_deref() == Ok("object"),
+        format!("{on:?} {off:?} {script:?}"),
     );
 }
 
@@ -11393,8 +11483,16 @@ fn forms_frame_gives_no_events(mtm: MainThreadMarker, port: u16, r: &mut Report)
         snapshot: false,
     });
     h.seen.clear();
+    let heard = h.engine.vault_messages_heard();
     h.open(T1, "/vault/frame", false);
     h.spin(2000);
+    // Review L5: the frame has no forms script at all (not only no event): nothing was posted.
+    let posted = h.engine.vault_messages_heard() - heard;
+    r.check(
+        "the frame's sign-in posts nothing to the handler (no script in the frame)",
+        posted == 0,
+        format!("{posted} posted"),
+    );
     let inner = h.eval(
         T1,
         "String(document.getElementById('fr').contentWindow !== null)",
@@ -11406,6 +11504,133 @@ fn forms_frame_gives_no_events(mtm: MainThreadMarker, port: u16, r: &mut Report)
             "alone {}, {inner:?}, {:?}",
             alone.is_some(),
             h.seen.iter().filter(|e| is_sign_in(e)).collect::<Vec<_>>()
+        ),
+    );
+}
+
+/// Review H1: a page that is leaving (a navigation to another site has started and not committed)
+/// still posts. What it sends is named by the page that sent it (127.0.0.1), never by the address
+/// the view is going to (localhost, which answers after 2.5 s).
+fn forms_a_leaving_page_is_named_by_its_own_address(
+    mtm: MainThreadMarker,
+    port: u16,
+    r: &mut Report,
+) {
+    let Some(mut h) = vault_harness(mtm, port, true, r) else {
+        return;
+    };
+    h.open(T1, "/vault/signin?next=stay", false);
+    let own = vault_site(&h, "/vault/signin");
+    let _ = h.eval(
+        T1,
+        &format!(
+            "document.getElementById('u').value = 't4-user';\
+             document.getElementById('p').value = 'Throwaway-Pass-1';\
+             location.href = 'http://localhost:{port}/slow/bank';\
+             setTimeout(function () {{ document.getElementById('f').requestSubmit(); }}, 400); 'going'"
+        ),
+    );
+    let sent = h.wait(
+        2000,
+        |e| matches!(e, WebEvent::SignInSent { tab, .. } if *tab == T1),
+    );
+    let held: Vec<_> = h.engine.vault_holds();
+    let page_site = match &sent {
+        Some(WebEvent::SignInSent { page, .. }) => emblem_domain::vault::Site::of_url(page),
+        _ => None,
+    };
+    r.check(
+        "a post during the provisional load is named by the leaving page, never the destination",
+        sent.is_some()
+            && own.is_some()
+            && page_site == own
+            && held.len() == 1
+            && held.iter().all(|(_, _, site)| Some(site) == own.as_ref()),
+        format!(
+            "{:?} held {:?}",
+            page_site.map(|s| s.text()),
+            held.iter().map(|(_, _, s)| s.text()).collect::<Vec<_>>()
+        ),
+    );
+    // Control: the navigation did go on to localhost.
+    let committed = h.wait(
+        6000,
+        |e| matches!(e, WebEvent::Committed { tab, url } if *tab == T1 && url.as_str().contains("localhost")),
+    );
+    r.check(
+        "the page then commits on the destination",
+        committed.is_some(),
+        format!("{committed:?}"),
+    );
+}
+
+/// Review L2: the script posts nothing longer than the handler takes, so WebKit never copies a
+/// huge string a page put in its boxes across processes.
+fn forms_caps_what_it_posts(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = vault_harness(mtm, port, true, r) else {
+        return;
+    };
+    h.open(T1, "/vault/signin?next=stay", false);
+    h.spin(500);
+    let mut posted = Vec::new();
+    for (user, password) in [
+        ("'t4-user'", "'p'.repeat(4097)"),
+        ("'u'.repeat(513)", "'Throwaway-Pass-1'"),
+        ("'t4-user'", "'Throwaway-Pass-1'"),
+    ] {
+        let before = h.engine.vault_messages_heard();
+        let _ = h.eval(
+            T1,
+            &format!(
+                "document.getElementById('u').value = {user};\
+                 document.getElementById('p').value = {password};\
+                 document.getElementById('f').requestSubmit(); 1"
+            ),
+        );
+        h.spin(600);
+        posted.push(h.engine.vault_messages_heard() - before);
+    }
+    let sent = h.count(|e| matches!(e, WebEvent::SignInSent { .. }));
+    r.check(
+        "a password over 4,096 units or a name over 512 is never posted; a fitting one is",
+        posted == [0, 0, 1] && sent == 1,
+        format!("posted {posted:?}, {sent} sent"),
+    );
+}
+
+/// Review L3: a hold goes when its life is over on its own timer, though nothing touches the
+/// table (`vault_holds` expires only what is older than `HOLD_MAX`, so it cannot be what drops it).
+fn forms_holds_go_on_their_own_timer(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = vault_harness(mtm, port, true, r) else {
+        return;
+    };
+    h.engine.set_hold_life(Duration::from_millis(600));
+    h.open(T1, "/vault/signin?next=stay", false);
+    let _ = submit_sign_in(&mut h, T1);
+    let sent = h.wait(
+        3000,
+        |e| matches!(e, WebEvent::SignInSent { tab, .. } if *tab == T1),
+    );
+    let (held, timers) = (h.engine.vault_holds().len(), h.engine.vault_hold_timers());
+    h.spin(1500);
+    let hold = match &sent {
+        Some(WebEvent::SignInSent { hold, .. }) => Some(*hold),
+        _ => None,
+    };
+    let read = hold.and_then(|hold| h.engine.vault_with_hold(hold, |_| ()));
+    r.check(
+        "a hold has a timer, and is gone when it fires",
+        sent.is_some()
+            && held == 1
+            && timers == 1
+            && read.is_none()
+            && h.engine.vault_holds().is_empty()
+            && h.engine.vault_hold_timers() == 0,
+        format!(
+            "{} held {held} timers {timers} then {} held, {} timers",
+            sent.is_some(),
+            h.engine.vault_holds().len(),
+            h.engine.vault_hold_timers()
         ),
     );
 }
