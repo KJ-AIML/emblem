@@ -1,8 +1,29 @@
 //! The address field: a single-line text input (the pinned GPUI has no ready-made one).
 //!
-//! It holds only what is being typed. It never runs a command: it tells the window what happened
-//! (`FieldEvent`), and the window runs `field.suggest` on each edit and `field.submit` on Enter.
-//! While it is not being edited it shows the selected tab's address.
+//! It holds only what is being typed. It runs no command of its own in the address mode: it tells
+//! the window what happened (`FieldEvent`), and the window runs `field.suggest` on each edit (the
+//! params and the lines come from here, `suggest`, so they follow the mode) and `field.submit` on
+//! Enter. While it is not being edited it shows the selected tab's address.
+//!
+//! **Modes (P3e, `FieldMode`).** `begin_mode` puts the field in one, empty or with its text all
+//! selected, and gives it the keyboard (through the window's own path: it says `Clicked`):
+//!
+//! - `SearchTabs` (Search Tabs…, ⌘K with `tab_switching` on): the placeholder "Search open tabs";
+//!   each edit asks `field.suggest {text, tabs: true}` (only open tabs, `tabs::find_open`), the
+//!   first row is chosen; Up/Down move, ⌘K again moves down one row (`begin_mode` while the mode is
+//!   on); Enter picks the chosen row (`tab.select`, the window's `pick`); with no tab to offer the
+//!   panel shows one dim row, "No other open tabs" (`suggestions::NO_OTHER_TABS`), and Enter only
+//!   closes the field. Esc ends it and the page has the keyboard.
+//! - `Rename(tab)` (Tabs > Rename Tab…): the text is the tab's label, all selected, the placeholder
+//!   "Tab name", no suggestions. Enter runs `tab.rename {id, name}` (the one command the field runs
+//!   itself: the window's Enter would submit an address) and closes the field; an empty text gives
+//!   the title back (the command's rule). Esc, Tab, a click elsewhere or a change of the selected tab
+//!   or space (`WindowView::browser_changed`, the P6 rule) end it without a rename
+//!   (`[decided-by-agent]`: Search commits on a click elsewhere; a rename only on Enter is the
+//!   safer of the two).
+//!
+//! Neither mode writes a history row, runs a search or loads a page. Ending the edit (`end`) puts
+//! the field back in `Address`.
 //!
 //! Keys (bound in the `EmblemField` context only, so they never fire for a focused page): text
 //! through the platform input handler (so dead keys and IME work), Backspace, Delete, Left,
@@ -36,10 +57,16 @@ use gpui::{
     prelude::*, px, relative, size,
 };
 
-use crate::app::{Browser, EditCopy, EditCut, EditPaste, EditSelectAll, FIELD_CONTEXT};
+use emblem_primitives::TabId;
+use serde_json::{Value, json};
+
+use crate::app::{
+    Browser, EditCopy, EditCut, EditPaste, EditSelectAll, FIELD_CONTEXT, with_browser,
+};
 use crate::ui::field_text::{EDIT_WINDOW_CHARS, FieldText, Windowed, clip_display, window_around};
 use crate::ui::guarded;
 use crate::ui::icons::{Icon, icon};
+use crate::ui::suggestions::{self, Line, NO_OTHER_TABS};
 use crate::ui::theme::Theme;
 use crate::wiring::log;
 
@@ -99,21 +126,120 @@ pub fn bindings() -> Vec<(&'static str, Box<dyn Action>)> {
 
 /// What the address field is for (P3e): typing an address (`Address`, as always), searching the
 /// open tabs (`SearchTabs`, ⌘K: only `OpenTab` rows, the first preselected) or renaming a tab
-/// (`Rename`: the text is the tab's label, all selected, no suggestions).
-#[allow(dead_code, reason = "P3e skeleton: B removes this")]
+/// (`Rename`: the text is the tab's label, all selected, no suggestions). See the module docs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FieldMode {
     Address,
     SearchTabs,
-    Rename(emblem_primitives::TabId),
+    Rename(TabId),
 }
 
-/// Puts the field in `mode` and gives it the keyboard (Search Tabs…, Rename Tab…). A tab switch
-/// ends a rename (the P6 `browser_changed` rule).
-///
-/// Stream B of P3e builds this; the skeleton does nothing.
+/// Puts the field in `mode` and gives it the keyboard (Search Tabs…, Rename Tab…); ⌘K while Search
+/// Tabs is on moves down one row instead. A tab switch ends the mode (the P6 `browser_changed`
+/// rule: the window ends the edit, `end` puts the field back in `Address`).
 pub fn begin_mode(field: &Entity<Field>, mode: FieldMode, window: &mut Window, cx: &mut App) {
-    let _ = (field, mode, window, cx);
+    let _ = window;
+    field.update(cx, |field, cx| field.enter_mode(mode, cx));
+}
+
+/// What `begin_mode` does, from the mode the field is in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Begin {
+    /// The field goes into the mode, with its text.
+    Enter,
+    /// ⌘K again while Search Tabs is on: down one row.
+    Step,
+}
+
+fn begin_step(current: FieldMode, editing: bool, wanted: FieldMode) -> Begin {
+    if editing && current == FieldMode::SearchTabs && wanted == FieldMode::SearchTabs {
+        Begin::Step
+    } else {
+        Begin::Enter
+    }
+}
+
+/// What Enter does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EnterKey {
+    /// Tell the window (`FieldEvent::Submit`): the address mode's submit, or Search Tabs' pick of
+    /// the chosen row (one is always chosen while there are rows: `lines_for`).
+    Submit,
+    /// Rename the tab (`tab.rename`), then close the field.
+    Rename(TabId),
+    /// Close the field (Search Tabs with no row to pick: nothing is typed into a search).
+    Close,
+}
+
+/// What Enter does in `mode`, with `tab_rows` open tabs offered (Search Tabs).
+fn enter_key(mode: FieldMode, tab_rows: usize) -> EnterKey {
+    match mode {
+        FieldMode::Address => EnterKey::Submit,
+        FieldMode::SearchTabs if tab_rows > 0 => EnterKey::Submit,
+        FieldMode::SearchTabs => EnterKey::Close,
+        FieldMode::Rename(tab) => EnterKey::Rename(tab),
+    }
+}
+
+/// The dimmed words of an empty field being edited in `mode`.
+fn placeholder_of(mode: FieldMode) -> &'static str {
+    match mode {
+        FieldMode::Address => PLACEHOLDER,
+        FieldMode::SearchTabs => "Search open tabs",
+        FieldMode::Rename(_) => "Tab name",
+    }
+}
+
+/// `field.suggest`'s params for `text` in `mode`; none while renaming (no suggestions).
+fn suggest_params(mode: FieldMode, text: &str) -> Option<Value> {
+    match mode {
+        FieldMode::Address => Some(json!({ "text": text })),
+        FieldMode::SearchTabs => Some(json!({ "text": text, "tabs": true })),
+        FieldMode::Rename(_) => None,
+    }
+}
+
+/// The lines the window shows for `lines` (what `field.suggest` answered) in `mode`, the one chosen,
+/// and how many open tabs are offered: the address mode's as they are and none chosen; Search Tabs'
+/// with the first chosen, or the dim note alone when there is none; nothing while renaming.
+fn lines_for(mode: FieldMode, lines: Vec<Line>) -> (Vec<Line>, Option<usize>, usize) {
+    match mode {
+        FieldMode::Address => (lines, None, 0),
+        FieldMode::SearchTabs => {
+            let tabs: Vec<Line> = lines
+                .into_iter()
+                .filter(|l| matches!(l, Line::OpenTab { .. }))
+                .collect();
+            if tabs.is_empty() {
+                let note = Line::Note {
+                    text: NO_OTHER_TABS.to_owned(),
+                };
+                (vec![note], None, 0)
+            } else {
+                let rows = tabs.len();
+                (tabs, Some(0), rows)
+            }
+        }
+        FieldMode::Rename(_) => (Vec::new(), None, 0),
+    }
+}
+
+/// The suggestions for `text` as the field's mode wants them (`suggest_params`, `lines_for`): the
+/// window's lines and the chosen one. The window calls this on every edit (`WindowView::suggest`).
+pub fn suggest(
+    field: &Entity<Field>,
+    browser: &Entity<Browser>,
+    text: &str,
+    cx: &mut App,
+) -> (Vec<Line>, Option<usize>) {
+    let mode = field.read(cx).mode;
+    let answer = match suggest_params(mode, text) {
+        Some(params) => with_browser(browser, cx, |b, cx| b.ui("field.suggest", params, cx)),
+        None => None,
+    };
+    let (lines, chosen, rows) = lines_for(mode, suggestions::lines_of(answer));
+    field.update(cx, |field, _| field.tab_rows = rows);
+    (lines, chosen)
 }
 
 /// What happened in the field, for the window.
@@ -151,6 +277,10 @@ pub struct Field {
     /// What is typed and the caret, while `editing` (the maths: `FieldText`).
     buf: FieldText,
     editing: bool,
+    /// What the field is for (P3e; `Address` unless `begin_mode` said otherwise).
+    mode: FieldMode,
+    /// How many open tabs Search Tabs offers now (`suggest`): with none, Enter closes the field.
+    tab_rows: usize,
     layout: Option<ShapedLine>,
     bounds: Option<Bounds<Pixels>>,
     /// The window of the buffer that `layout` was shaped from, while the buffer is over
@@ -168,6 +298,8 @@ impl Field {
             browser,
             buf: FieldText::default(),
             editing: false,
+            mode: FieldMode::Address,
+            tab_rows: 0,
             layout: None,
             bounds: None,
             windowed: None,
@@ -191,17 +323,56 @@ impl Field {
         self.editing
     }
 
-    /// Starts editing with `text`, all of it selected (⌘L, a click).
+    /// What the field is for now.
+    pub fn mode(&self) -> FieldMode {
+        self.mode
+    }
+
+    /// Starts editing with `text`, all of it selected (⌘L, a click): the address mode.
     pub fn begin(&mut self, text: String, cx: &mut Context<Field>) {
         self.buf = FieldText::with_all_selected(text);
         self.editing = true;
+        self.mode = FieldMode::Address;
+        self.tab_rows = 0;
         cx.notify();
     }
 
-    /// Stops editing: the field shows the selected tab's address again.
+    /// Stops editing: the field shows the selected tab's address again, in the address mode.
     pub fn end(&mut self, cx: &mut Context<Field>) {
         self.editing = false;
         self.buf = FieldText::default();
+        self.mode = FieldMode::Address;
+        self.tab_rows = 0;
+        cx.notify();
+    }
+
+    /// `begin_mode`: into `mode` with its text all selected (empty for Search Tabs, the tab's label
+    /// for a rename, the address for the address mode), then the window gives the field the
+    /// keyboard (`Clicked`: its `focus_field`, which keeps an edit that has begun) and asks for the
+    /// mode's suggestions (`Edited`). ⌘K again in Search Tabs is a step down. A rename of a tab
+    /// that is not there does nothing.
+    fn enter_mode(&mut self, mode: FieldMode, cx: &mut Context<Field>) {
+        if begin_step(self.mode, self.editing, mode) == Begin::Step {
+            cx.emit(FieldEvent::Down);
+            return;
+        }
+        let text = match mode {
+            FieldMode::Address => self.address(cx),
+            FieldMode::SearchTabs => String::new(),
+            FieldMode::Rename(id) => {
+                let state = self.browser.read(cx).state();
+                match state.strip.get(id) {
+                    Some(tab) => tab.label().to_owned(),
+                    None => return,
+                }
+            }
+        };
+        self.mode = mode;
+        self.tab_rows = 0;
+        self.buf = FieldText::with_all_selected(text.clone());
+        self.editing = true;
+        cx.emit(FieldEvent::Clicked);
+        cx.emit(FieldEvent::Edited(text));
         cx.notify();
     }
 
@@ -341,7 +512,17 @@ impl Field {
     }
 
     fn submit(&mut self, _: &Submit, _: &mut Window, cx: &mut Context<Field>) {
-        cx.emit(FieldEvent::Submit(self.buf.text().to_owned()));
+        match enter_key(self.mode, self.tab_rows) {
+            EnterKey::Submit => cx.emit(FieldEvent::Submit(self.buf.text().to_owned())),
+            EnterKey::Close => cx.emit(FieldEvent::Cancel),
+            EnterKey::Rename(tab) => {
+                let name = self.buf.text().to_owned();
+                with_browser(&self.browser, cx, |b, cx| {
+                    b.ui("tab.rename", json!({ "id": tab.0, "name": name }), cx)
+                });
+                cx.emit(FieldEvent::Cancel);
+            }
+        }
     }
 
     fn cancel(&mut self, _: &Cancel, _: &mut Window, cx: &mut Context<Field>) {
@@ -615,27 +796,15 @@ pub fn idle_label(url: Option<&emblem_primitives::SiteUrl>) -> IdleLabel {
         };
     };
     let secure = url.scheme() == "https";
-    let web = secure || url.scheme() == "http";
-    match url.host_str().filter(|_| web) {
-        Some(host) => {
-            // `www.` alone is a host too: it is left whole rather than made nothing.
-            let host = host
-                .strip_prefix("www.")
-                .filter(|rest| !rest.is_empty())
-                .unwrap_or(host);
-            // A port the scheme does not give by itself is part of where the page is.
-            let default = if secure { 443 } else { 80 };
-            let text = match url.port_or_known_default() {
-                Some(port) if port != default => format!("{host}:{port}"),
-                _ => host.to_owned(),
-            };
-            IdleLabel {
-                text: clip_display(&text, IDLE_MAX_CHARS).into_owned(),
-                icon: if secure { Icon::Lock } else { Icon::Globe },
-                dim: false,
-                warn: !secure,
-            }
-        }
+    // The host as Search Tabs matches it too (`find_open::pretty_host`, P3e): without `www.` (but
+    // `www.` alone is left whole), with a port the scheme does not give by itself.
+    match emblem_domain::tabs::find_open::pretty_host(url) {
+        Some(text) => IdleLabel {
+            text: clip_display(&text, IDLE_MAX_CHARS).into_owned(),
+            icon: if secure { Icon::Lock } else { Icon::Globe },
+            dim: false,
+            warn: !secure,
+        },
         None => IdleLabel {
             text: shown_address_of(Some(url)),
             icon: Icon::Globe,
@@ -729,9 +898,20 @@ struct Shown {
 }
 
 /// What the field's line shows: the text being edited (through a window when it is long); while
-/// editing an empty field, the placeholder (it stays while the field is focused and empty, behind
-/// the caret); when not editing, the address, or the placeholder if there is none.
-fn shown_text(editing: bool, buf: &FieldText, address: impl FnOnce() -> String) -> Shown {
+/// editing an empty field, the mode's `placeholder` (it stays while the field is focused and empty,
+/// behind the caret); when not editing, the address, or the address mode's placeholder if there is
+/// none.
+fn shown_text(
+    editing: bool,
+    buf: &FieldText,
+    placeholder: &str,
+    address: impl FnOnce() -> String,
+) -> Shown {
+    let editing_placeholder = || Shown {
+        text: placeholder.to_owned(),
+        dim: true,
+        window: None,
+    };
     let placeholder = || Shown {
         text: PLACEHOLDER.to_owned(),
         dim: true,
@@ -739,7 +919,7 @@ fn shown_text(editing: bool, buf: &FieldText, address: impl FnOnce() -> String) 
     };
     if editing {
         if buf.text().is_empty() {
-            placeholder()
+            editing_placeholder()
         } else {
             let window = window_around(buf.text(), buf.caret(), buf.selected(), EDIT_WINDOW_CHARS);
             Shown {
@@ -803,7 +983,12 @@ impl Element for TextLine {
             text: shown,
             dim,
             window: cut,
-        } = shown_text(field.editing, &field.buf, || field.shown_address(cx));
+        } = shown_text(
+            field.editing,
+            &field.buf,
+            placeholder_of(field.mode),
+            || field.shown_address(cx),
+        );
         // A byte offset of the buffer as an index into what is shaped.
         let place = |at: usize| cut.as_ref().map_or(at, |w| w.to_shown(at));
         let color = if dim {
@@ -1029,24 +1214,28 @@ mod tests {
         let typed = FieldText::with_all_selected("ab".to_owned());
         let placeholder = |s: Shown| (s.text, s.dim);
         assert_eq!(
-            placeholder(shown_text(true, &empty, none)),
+            placeholder(shown_text(true, &empty, PLACEHOLDER, none)),
             (PLACEHOLDER.to_owned(), true)
         );
         assert_eq!(
-            placeholder(shown_text(true, &empty, || "https://a.example/".to_owned())),
+            placeholder(shown_text(true, &empty, PLACEHOLDER, || {
+                "https://a.example/".to_owned()
+            })),
             (PLACEHOLDER.to_owned(), true),
             "the address is not shown while editing"
         );
         assert_eq!(
-            placeholder(shown_text(true, &typed, none)),
+            placeholder(shown_text(true, &typed, PLACEHOLDER, none)),
             ("ab".to_owned(), false)
         );
         assert_eq!(
-            placeholder(shown_text(false, &empty, none)),
+            placeholder(shown_text(false, &empty, PLACEHOLDER, none)),
             (PLACEHOLDER.to_owned(), true)
         );
         assert_eq!(
-            placeholder(shown_text(false, &empty, || "https://a.example/".to_owned())),
+            placeholder(shown_text(false, &empty, PLACEHOLDER, || {
+                "https://a.example/".to_owned()
+            })),
             ("https://a.example/".to_owned(), false)
         );
     }
@@ -1062,7 +1251,7 @@ mod tests {
             if caret_at == "end" {
                 buf.end();
             }
-            let shown = shown_text(true, &buf, String::new);
+            let shown = shown_text(true, &buf, PLACEHOLDER, String::new);
             let chars = shown.text.chars().count();
             assert!(
                 chars <= EDIT_WINDOW_CHARS + 2,
@@ -1078,7 +1267,7 @@ mod tests {
         assert_eq!(buf.selected_text().map(str::len), Some(20 << 20));
         // A short buffer is shaped whole, with no ellipsis.
         let short = FieldText::with_all_selected("https://a.example/".to_owned());
-        let shown = shown_text(true, &short, String::new);
+        let shown = shown_text(true, &short, PLACEHOLDER, String::new);
         assert_eq!(shown.text, "https://a.example/");
         assert!(shown.window.is_some_and(|w| !w.start_cut && !w.end_cut));
     }
@@ -1089,7 +1278,7 @@ mod tests {
     fn a_long_address_that_starts_an_edit_shows_its_start() {
         let address = format!("https://a.example/?{}", "q".repeat(2 << 20));
         let buf = FieldText::with_all_selected(address);
-        let shown = shown_text(true, &buf, String::new);
+        let shown = shown_text(true, &buf, PLACEHOLDER, String::new);
         assert!(
             shown.text.starts_with("https://a.example/?qqq"),
             "{}",
@@ -1117,6 +1306,139 @@ mod tests {
         ] {
             assert_eq!(keys.iter().filter(|k| **k == key).count(), 1, "{key}");
         }
+    }
+
+    // ---- the modes (P3e) ----------------------------------------------------------------------
+
+    fn tab_line(id: u64) -> Line {
+        Line::OpenTab {
+            id: TabId(id),
+            title: format!("Tab {id}"),
+        }
+    }
+
+    /// ⌘K enters Search Tabs (from any mode, editing or not); ⌘K again while it is on steps down;
+    /// Rename Tab… always enters (a new rename). (Mutation: `Step` whatever the mode.)
+    #[test]
+    fn command_k_enters_search_tabs_then_steps_down() {
+        let tabs = FieldMode::SearchTabs;
+        let rename = FieldMode::Rename(TabId(3));
+        assert_eq!(begin_step(FieldMode::Address, false, tabs), Begin::Enter);
+        assert_eq!(begin_step(FieldMode::Address, true, tabs), Begin::Enter);
+        assert_eq!(begin_step(rename, true, tabs), Begin::Enter);
+        assert_eq!(begin_step(tabs, true, tabs), Begin::Step);
+        // A mode left behind by an edit that ended is no mode.
+        assert_eq!(begin_step(tabs, false, tabs), Begin::Enter);
+        assert_eq!(begin_step(tabs, true, rename), Begin::Enter);
+        assert_eq!(begin_step(rename, true, rename), Begin::Enter);
+    }
+
+    /// Search Tabs asks only for open tabs, the address mode as today, a rename asks nothing.
+    /// (Mutation: `tabs: true` dropped.)
+    #[test]
+    fn each_mode_asks_for_its_own_suggestions() {
+        assert_eq!(
+            suggest_params(FieldMode::Address, "ab"),
+            Some(json!({ "text": "ab" }))
+        );
+        assert_eq!(
+            suggest_params(FieldMode::SearchTabs, ""),
+            Some(json!({ "text": "", "tabs": true }))
+        );
+        assert_eq!(suggest_params(FieldMode::Rename(TabId(1)), "Work"), None);
+    }
+
+    /// Search Tabs: the first row chosen (so ⌘K then Enter is the whole gesture), only tab rows;
+    /// none to offer is one dim note, nothing chosen and Enter closes the field; the address mode's
+    /// lines are as they were, none chosen; a rename shows none. (Mutation: the first row not
+    /// chosen; the note chosen.)
+    #[test]
+    fn search_tabs_chooses_the_first_row_and_an_empty_one_shows_a_note() {
+        let (lines, chosen, rows) =
+            lines_for(FieldMode::SearchTabs, vec![tab_line(2), tab_line(5)]);
+        assert_eq!((lines.len(), chosen, rows), (2, Some(0), 2));
+        let (lines, chosen, rows) = lines_for(FieldMode::SearchTabs, Vec::new());
+        assert_eq!(
+            lines,
+            [Line::Note {
+                text: "No other open tabs".to_owned()
+            }]
+        );
+        assert_eq!((chosen, rows), (None, 0));
+        // A search row could never slip in.
+        let search = Line::Search {
+            query: "x".to_owned(),
+        };
+        let (lines, _, rows) = lines_for(FieldMode::SearchTabs, vec![search.clone(), tab_line(1)]);
+        assert_eq!((lines, rows), (vec![tab_line(1)], 1));
+        let (lines, chosen, _) = lines_for(FieldMode::Address, vec![search.clone()]);
+        assert_eq!((lines, chosen), (vec![search.clone()], None));
+        let (lines, chosen, _) = lines_for(FieldMode::Rename(TabId(1)), vec![search]);
+        assert_eq!((lines.len(), chosen), (0, None));
+    }
+
+    /// Enter: the address mode submits; Search Tabs picks the chosen row (the window's `pick`) or,
+    /// with no row, closes; a rename renames that tab. Never a submit while renaming (it would
+    /// load or search what was typed). (Mutation: `Close` for an empty Search Tabs made `Submit`.)
+    #[test]
+    fn enter_in_each_mode() {
+        assert_eq!(enter_key(FieldMode::Address, 0), EnterKey::Submit);
+        assert_eq!(enter_key(FieldMode::SearchTabs, 2), EnterKey::Submit);
+        assert_eq!(enter_key(FieldMode::SearchTabs, 0), EnterKey::Close);
+        assert_eq!(
+            enter_key(FieldMode::Rename(TabId(7)), 0),
+            EnterKey::Rename(TabId(7))
+        );
+        assert_eq!(
+            enter_key(FieldMode::Rename(TabId(7)), 3),
+            EnterKey::Rename(TabId(7))
+        );
+    }
+
+    /// The placeholders; an edit that ends (Esc, Tab, a click elsewhere, a tab or space switch:
+    /// the window's `leave_field` calls `end`) puts the field back in the address mode, so a rename
+    /// that was not entered runs nothing. (Mutation: `end` keeping the mode.)
+    #[test]
+    fn the_modes_placeholders_and_an_ended_edit_is_the_address_mode() {
+        let empty = FieldText::default();
+        let none = String::new;
+        let words = |mode| shown_text(true, &empty, placeholder_of(mode), none).text;
+        assert_eq!(words(FieldMode::SearchTabs), "Search open tabs");
+        assert_eq!(words(FieldMode::Rename(TabId(1))), "Tab name");
+        assert_eq!(words(FieldMode::Address), PLACEHOLDER);
+        // Not editing: the address mode's placeholder whatever is left.
+        assert_eq!(
+            shown_text(false, &empty, "Tab name", none).text,
+            PLACEHOLDER
+        );
+        let source = include_str!("field.rs");
+        let end = &source[source.find("    pub fn end(&mut self").unwrap()..];
+        let end = &end[..end.find("\n    }\n").unwrap()];
+        assert!(end.contains("self.mode = FieldMode::Address;"), "{end}");
+        let begin = &source[source.find("    pub fn begin(&mut self").unwrap()..];
+        let begin = &begin[..begin.find("\n    }\n").unwrap()];
+        assert!(begin.contains("self.mode = FieldMode::Address;"), "{begin}");
+        // The only command the field runs is the rename, on Enter.
+        let body = &source[..source.find("#[cfg(test)]").unwrap()];
+        assert_eq!(body.matches("b.ui(\"tab.rename\"").count(), 1);
+        assert!(!body.contains("b.ui(\"field.submit\""));
+    }
+
+    /// The window's two hooks (P3e Stream B's only lines in `window.rs`): its edits ask `suggest`
+    /// (so the lines follow the mode), and the pill counts as on screen while a mode is on, so ⌘K
+    /// or Rename Tab… on the new-tab page shows the pill instead of handing the edit to the page's
+    /// box. (Mutation: either hook taken out.)
+    #[test]
+    fn the_window_asks_the_field_for_its_suggestions_and_shows_the_pill_in_a_mode() {
+        let window = include_str!("window.rs");
+        let suggest = &window[window.find("    fn suggest(&mut self").unwrap()..];
+        let suggest = &suggest[..suggest.find("\n    }\n").unwrap()];
+        assert!(
+            suggest.contains("crate::ui::field::suggest(&self.field, &self.browser, text, cx)"),
+            "{suggest}"
+        );
+        assert!(!suggest.contains("field.suggest"), "{suggest}");
+        assert!(window.contains("left && self.field.read(cx).mode() == FieldMode::Address,"));
     }
 
     // ---- the pill at rest (P6) -----------------------------------------------------------------

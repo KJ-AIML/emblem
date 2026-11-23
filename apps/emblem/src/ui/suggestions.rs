@@ -36,7 +36,15 @@ pub enum Line {
     OpenTab { id: TabId, title: String },
     /// Search for this.
     Search { query: String },
+    /// Not a line of `field.suggest`'s answer: a dim row that says there is nothing to pick
+    /// (Search Tabs with no other open tab: `NO_OTHER_TABS`). It is never chosen and has no
+    /// click (`Line::picks`).
+    #[serde(skip)]
+    Note { text: String },
 }
+
+/// The note Search Tabs shows when no other tab matches (or there is none).
+pub const NO_OTHER_TABS: &str = "No other open tabs";
 
 impl Line {
     /// The command that picking this line runs, with its params.
@@ -47,7 +55,15 @@ impl Line {
             }
             Line::OpenTab { id, .. } => ("tab.select", json!({ "id": id.0 })),
             Line::Search { query } => ("field.submit", json!({ "text": query })),
+            // Never run: a note is never chosen and has no click (`picks`). Should it be, the
+            // keyboard goes back to the field, which is where it was.
+            Line::Note { .. } => ("field.focus", json!({})),
         }
+    }
+
+    /// Can this line be chosen and clicked? Every line but a note.
+    pub fn picks(&self) -> bool {
+        !matches!(self, Line::Note { .. })
     }
 }
 
@@ -68,6 +84,7 @@ impl Line {
                 (format!("\u{2605} {title}").into(), url.clone().into())
             }
             Line::OpenTab { title, .. } => ("Switch to tab".into(), title.clone().into()),
+            Line::Note { text } => (text.clone().into(), "".into()),
             Line::Search { query } => (
                 format!(
                     "Search for \u{201c}{}\u{201d}",
@@ -121,6 +138,7 @@ impl Render for Suggestions {
         let main = self.main;
         let rows = self.lines.iter().enumerate().map(|(i, line)| {
             let chosen = self.chosen == Some(i);
+            let picks = line.picks();
             let (strong, weak) = line.texts();
             div()
                 .id(("suggestion", i))
@@ -130,19 +148,23 @@ impl Render for Suggestions {
                 .items_center()
                 .gap(px(8.))
                 .rounded(px(6.))
-                .when(chosen, |row| row.bg(theme.panel_chosen))
-                .hover(|row| row.bg(theme.panel_chosen))
-                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                    emblem_sys_mac::trampoline::guard(|| {
-                        if let Some(main) = main {
-                            let _gone =
-                                main.update(cx, |root, window, cx| root.pick(i, window, cx));
-                        }
-                    });
+                .when(chosen && picks, |row| row.bg(theme.panel_chosen))
+                .when(picks, |row| {
+                    row.hover(|row| row.bg(theme.panel_chosen)).on_mouse_down(
+                        MouseButton::Left,
+                        move |_, _, cx| {
+                            emblem_sys_mac::trampoline::guard(|| {
+                                if let Some(main) = main {
+                                    let _gone = main
+                                        .update(cx, |root, window, cx| root.pick(i, window, cx));
+                                }
+                            });
+                        },
+                    )
                 })
                 .child(
                     div()
-                        .text_color(theme.ink)
+                        .text_color(if picks { theme.ink } else { theme.ink_dim })
                         .font_weight(FontWeight::MEDIUM)
                         .whitespace_nowrap()
                         .overflow_hidden()
@@ -330,6 +352,38 @@ mod tests {
         );
         assert_eq!(lines_of(Some(json!("nope"))), Vec::new());
         assert_eq!(lines_of(None), Vec::new());
+    }
+
+    /// P3e: the note Search Tabs shows is dim, cannot be chosen or clicked, and never comes from
+    /// the wire. (Mutation: `picks` true for a note.)
+    #[test]
+    fn a_note_is_not_a_line_to_pick() {
+        let note = Line::Note {
+            text: NO_OTHER_TABS.to_owned(),
+        };
+        assert!(!note.picks());
+        assert_eq!(note.texts().0.to_string(), "No other open tabs");
+        for line in [
+            Line::Search {
+                query: "q".to_owned(),
+            },
+            Line::OpenTab {
+                id: TabId(1),
+                title: "T".to_owned(),
+            },
+        ] {
+            assert!(line.picks());
+        }
+        assert_eq!(
+            lines_of(Some(json!([{ "type": "note", "text": "x" }]))),
+            Vec::new(),
+            "a note is not read from an answer"
+        );
+        // The row's click and its chosen look are behind `picks`.
+        let source = include_str!("suggestions.rs");
+        let render = &source[source.find("impl Render for Suggestions").unwrap()..];
+        assert!(render.contains(".when(picks, |row| {"));
+        assert!(render.contains(".when(chosen && picks,"));
     }
 
     #[test]
