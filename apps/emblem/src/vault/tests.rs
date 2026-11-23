@@ -70,6 +70,17 @@ impl Holds for FakeHolds {
         self.held.remove(&hold);
         self.dropped.push(hold);
     }
+    fn fill(
+        &self,
+        _: TabId,
+        _: &Site,
+        _: &Username,
+        _: Option<&Secret>,
+        done: Box<dyn FnOnce(bool)>,
+    ) -> Result<(), emblem_engine::WebError> {
+        done(true);
+        Ok(())
+    }
 }
 
 /// Everything the driver saw.
@@ -311,9 +322,8 @@ fn another_copy_before_the_timer_is_left_alone() {
     );
 }
 
-/// Needs Stream B's `clip::should_clear` (inert in p4-base: it never clears).
+/// B's real `clip::should_clear` (the seam with Stream B).
 #[test]
-#[ignore = "seam: needs Stream B's clip::should_clear (inert until B merges)"]
 fn copy_then_90_s_on_the_fake_clock_clears() {
     let (mut rig, id) = Rig::with_one(FakeAuth::allow());
     rig.run(&Effect::VaultCopyPassword {
@@ -687,9 +697,8 @@ fn the_csv_import_reads_the_picked_file_and_keeps_its_path_for_the_trash() {
     );
 }
 
-/// Needs Stream B's `parse_csv` and `plan` (inert in p4-base: every file is "not an export").
+/// B's real `parse_csv` and `plan` (the seam with Stream B).
 #[test]
-#[ignore = "seam: needs Stream B's import::parse_csv and plan (inert until B merges)"]
 fn importing_the_same_fixture_file_twice_adds_nothing_the_second_time() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("t4a-export.csv");

@@ -887,6 +887,12 @@ impl Browser {
         let reports =
             wiring::apply_profile_ops(&mut self.engine, &mut self.web, &mut self.host, ops, &clock);
         for report in reports {
+            // P4: the flag is off in the profile entered: the pads and the password shown go.
+            if !report.forms_on
+                && let Some(vault) = self.vault.as_ref()
+            {
+                vault.with(|k| k.forget_page());
+            }
             let failed = report.failed.as_ref().map(|(id, _)| {
                 self.engine
                     .snapshot()

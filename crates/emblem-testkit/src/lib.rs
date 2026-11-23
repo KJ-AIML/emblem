@@ -27,8 +27,8 @@ pub use fake_host::FakeHost;
 pub use fake_stopwatch::FakeStopwatch;
 pub use fake_vault::{ANOTHER_COPY, FakeAuth, FakeBoard, FakeVault, VaultCalls};
 pub use fake_web::{
-    FakeWeb, sign_in_checked, sign_in_field, sign_in_field_left, sign_in_forms_gone, sign_in_name,
-    sign_in_sent,
+    FakeWeb, VaultFillSeen, sign_in_checked, sign_in_field, sign_in_field_left, sign_in_forms_gone,
+    sign_in_name, sign_in_sent,
 };
 pub use panic_cmd::PanicCmd;
 pub use png::{PNG_1X1, png_1x1};

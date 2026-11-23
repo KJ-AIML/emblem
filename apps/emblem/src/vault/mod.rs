@@ -20,4 +20,6 @@ pub mod pad;
 pub mod reveal;
 
 #[cfg(test)]
+mod seam_tests;
+#[cfg(test)]
 mod tests;

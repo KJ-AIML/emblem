@@ -28,7 +28,7 @@ use std::time::Duration;
 
 use emblem_domain::vault::{Kept, import::ImportReport};
 use emblem_domain::vault::{REVEAL_MS, Site};
-use emblem_engine::{Effect, ImportSource, KeptItem, VaultError, VaultStore};
+use emblem_engine::{Effect, ImportSource, KeptItem, VaultError, VaultStore, WebError};
 use emblem_primitives::{Clock, HoldId, LoginId, Millis, Secret, SecretRef, TabId, Username};
 use emblem_web_wk::WkEngine;
 use gpui::{AsyncApp, Context, Global, WeakEntity};
@@ -260,7 +260,9 @@ pub enum Done {
     Trashed(bool),
 }
 
-/// What the web engine holds for the vault (`WkEngine`; a fake in the tests).
+/// The web engine's half of the vault: the passwords it holds and the page's fill (`WkEngine`;
+/// the testkit's `FakeWeb` in the tests, so the keeper is driven through the very calls the app
+/// makes).
 pub trait Holds {
     /// A copy of the password held as `hold` (for a save), if it is still held.
     fn copy_hold(&self, hold: HoldId) -> Option<Secret>;
@@ -268,6 +270,16 @@ pub trait Holds {
     fn same_as_hold(&self, hold: HoldId, other: &Secret) -> Option<bool>;
     /// Forgets the password held as `hold`.
     fn drop_hold(&mut self, hold: HoldId);
+    /// Fills `tab`'s page on `site` (Stream C's `vault_fill`): `done` gets whether the page wrote;
+    /// `Err`, and `done` is never called, when the fill cannot start.
+    fn fill(
+        &self,
+        tab: TabId,
+        site: &Site,
+        user: &Username,
+        secret: Option<&Secret>,
+        done: Box<dyn FnOnce(bool)>,
+    ) -> Result<(), WebError>;
 }
 
 impl Holds for WkEngine {
@@ -281,6 +293,17 @@ impl Holds for WkEngine {
 
     fn drop_hold(&mut self, hold: HoldId) {
         self.vault_drop_hold(hold);
+    }
+
+    fn fill(
+        &self,
+        tab: TabId,
+        site: &Site,
+        user: &Username,
+        secret: Option<&Secret>,
+        done: Box<dyn FnOnce(bool)>,
+    ) -> Result<(), WebError> {
+        self.vault_fill(tab, site, user, secret, done)
     }
 }
 
@@ -765,8 +788,10 @@ pub fn run(effect: &Effect, ctx: &mut VaultCtx, web: &mut WkEngine, cx: &mut Con
 }
 
 /// **Move to Trash** under a CSV import's report: the file the last import read goes to the Trash.
-/// No command carries it (the path is the app's alone and no engine command emits
-/// `Effect::VaultTrashFile` yet), so the page's click calls this, at the click.
+/// No command carries it: the path is the app's alone (the file the person picked in the panel;
+/// never a secret), so the engine has nothing to decide and no command emits
+/// `Effect::VaultTrashFile`. The page's click calls this, at the click (integration ruling, P4 Task
+/// I). The keeper's `VaultTrashFile` arm stays for an engine command that may come later.
 pub fn trash_imported_file(cx: &mut Context<Browser>) {
     let Some(ctx) = VaultCtx::find(cx) else {
         return;
@@ -854,7 +879,7 @@ fn drive(ctx: &VaultCtx, steps: Vec<Step>, cx: &mut Context<Browser>) {
                     })
                     .detach();
                 });
-                let started = b.wk().vault_fill(tab, &site, &user, secret.as_ref(), done);
+                let started = Holds::fill(b.wk(), tab, &site, &user, secret.as_ref(), done);
                 drop(secret);
                 if let Err(e) = started {
                     log(&format!("vault fill: {e}"));

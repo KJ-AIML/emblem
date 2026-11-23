@@ -1403,6 +1403,10 @@ pub struct SwitchReport {
     pub read_only: BTreeSet<RecordKind>,
     pub bookmarks: BookmarksOutcome,
     pub curtain: CurtainLoad,
+    /// The `passwords` flag of the state entered (P4): the web engine was told
+    /// (`SetFormsEnabled`), and when it is off the app drops the vault's pads and the password
+    /// shown.
+    pub forms_on: bool,
 }
 
 /// The app's half of `Effect::SwitchProfile` (the engine's half destroyed the leaving profile's
@@ -1425,11 +1429,12 @@ pub fn switch_profile(
         .map(|(name, _)| name.to_owned())
         .collect();
     let Entered { id, part, failed } = enter_with_fallback(host, target, clock);
-    let report = SwitchReport {
+    let mut report = SwitchReport {
         failed,
         read_only: part.read_only.clone(),
         bookmarks: part.bookmarks_outcome,
         curtain: part.curtain.clone(),
+        forms_on: false,
     };
     let profile = engine
         .snapshot()
@@ -1452,11 +1457,26 @@ pub fn switch_profile(
             if corrected {
                 next.apply(&applied);
             }
+            // P4: a switch does not go through `settings.set`, so the vault's flag is followed
+            // here: off, the vault's runtime state goes (the index, the offer, the prompt, the
+            // sign-ins in flight), as `settings.set` does with `VaultOff`.
+            if !next.settings.flags.passwords {
+                next.apply(&Event::VaultOff);
+            }
             next
         },
         web,
         host,
     );
+    // ... and the web engine is told the entered state's flag before any view is made for it
+    // (`session.restore` below): on, new views get the forms script; off, it goes from every view
+    // and every held password is dropped. Idempotent when the flag did not change.
+    report.forms_on = engine.snapshot().settings.flags.passwords;
+    if let Err(e) = web.apply(&Effect::SetFormsEnabled {
+        on: report.forms_on,
+    }) {
+        log(&format!("profile switch: forms: {e}"));
+    }
     if corrected && let Some(record) = Persisted::from_event(&back, engine.snapshot()) {
         host.persist(record);
     }

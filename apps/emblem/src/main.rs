@@ -325,7 +325,9 @@ fn start(
     // view gets it); a change later comes as `Effect::SetFormsEnabled`.
     let mut wk = wk;
     wk.set_forms_enabled(engine.snapshot().settings.flags.passwords);
-    // The vault of this world: Task 0 keeps it in memory for every world (`vault::backend`).
+    // The vault of this world (`vault::backend::for_world`): the login keychain for the real
+    // world, a file keychain for a test world, opened by the first vault call (none with the
+    // flag off).
     let vault = vault::effects::VaultCtx::new(vault::backend::for_world(world, &profile_dir));
     let browser = cx.new(|cx| {
         Browser::new(engine, AppWeb::new(wk), host, net, events_out, cx).with_vault(vault)

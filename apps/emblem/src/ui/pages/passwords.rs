@@ -1146,9 +1146,8 @@ mod tests {
         }
     }
 
-    /// Needs Stream B's `manage::by_site` and `manage::filter` (inert in p4-base: they list nothing).
+    /// B's real `manage::by_site` and `manage::filter` (the seam with Stream B).
     #[test]
-    #[ignore = "seam: needs Stream B's manage::by_site and manage::filter (inert until B merges)"]
     fn rows_group_by_site_and_search_by_site_or_username() {
         let all = vec![
             kept(1, "https://a.example", "t4-user"),
