@@ -64,8 +64,14 @@ const READER_PREFIX: &str = "Reader: ";
 /// The tile of a reader tab: a pilcrow.
 const READER_TILE: &str = "\u{b6}";
 
-/// The label of `tab`; `selected` shows the site.
+/// The label of `tab`; `selected` shows the site. A tab the person named (`Tab::name`, Rename Tab…,
+/// P3e) shows its name everywhere, the selected row of the top strip too (`[decided-by-agent]`:
+/// the person chose the words, and that window's address field shows the page's address beside
+/// it).
 pub fn label(tab: &Tab, selected: bool) -> Label {
+    if let Some(name) = tab.name.as_deref() {
+        return Label::Title(name.to_owned());
+    }
     if selected && let Some(url) = &tab.url {
         let id = site_identity::of(url);
         if !id.registrable.is_empty() {
@@ -107,8 +113,9 @@ fn letter_of(tab: &Tab) -> Option<String> {
 /// Is `host` a machine and not a name: an IP address (IPv4, or IPv6 with or without its brackets)
 /// or `localhost` and what is under it (`app.localhost`)? The page's own title says nothing about
 /// such a site, and its address's first character is a digit or a bracket: a letter for it
-/// (the "1" of `127.0.0.1`) would stand for nothing.
-fn is_machine_host(host: &str) -> bool {
+/// (the "1" of `127.0.0.1`) would stand for nothing. The new-tab page's tiles use the same rule
+/// (P3e).
+pub(crate) fn is_machine_host(host: &str) -> bool {
     let host = host.trim_end_matches('.').to_ascii_lowercase();
     host == "localhost"
         || host.ends_with(".localhost")
@@ -987,6 +994,23 @@ mod tests {
             label(&tab_at(None, ""), true),
             Label::Title("New Tab".to_owned())
         );
+    }
+
+    /// P3e: a tab the person named shows its name, in every row and selected or not (the drag
+    /// ghost and the sidebar rows go through `label` too); a blank tab named keeps its name.
+    /// (Mutation: the name looked at after the site.)
+    #[test]
+    fn a_named_tab_shows_its_name_everywhere() {
+        let mut t = tab_at(Some("https://example.com/"), "Example");
+        t.name = Some("Work".to_owned());
+        assert_eq!(label(&t, true), Label::Title("Work".to_owned()));
+        assert_eq!(label(&t, false), Label::Title("Work".to_owned()));
+        let mut blank = tab_at(None, "");
+        blank.name = Some("Later".to_owned());
+        assert_eq!(label(&blank, false), Label::Title("Later".to_owned()));
+        // The drag ghost uses the label too.
+        let source = include_str!("tab_row.rs");
+        assert!(source.contains("let title: SharedString = match label(t, false) {"));
     }
 
     #[test]

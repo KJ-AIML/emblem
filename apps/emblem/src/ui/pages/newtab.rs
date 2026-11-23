@@ -74,6 +74,7 @@ use crate::ui::icons::{Icon, icon};
 use crate::ui::layout;
 use crate::ui::page_slot::SharedHost;
 use crate::ui::suggestions::{self, Line};
+use crate::ui::tab_row::{Stand, is_machine_host};
 use crate::ui::text_input::{InputEvent, TextInput};
 use crate::ui::theme::{Theme, current_accent, frame_colours, neutral_card};
 
@@ -125,8 +126,10 @@ pub struct Tile {
     /// What is written under the tile: the host (and the port, if not the scheme's own), without a
     /// leading `www.`. Never prettified: an internationalised name stays in punycode.
     pub label: String,
-    /// The tile's letter when the site has no icon: the label's first letter or digit.
-    pub letter: String,
+    /// What the tile shows when the site has no icon: the label's first letter or digit, or the
+    /// globe for a machine (an IP address or `localhost`, `tab_row::is_machine_host`, the tab
+    /// rows' rule: the "1" of `127.0.0.1` stands for nothing, P3e).
+    pub face: Stand,
     /// The visits of the site's pages, added.
     pub visits: u32,
     /// The latest visit to the site.
@@ -187,14 +190,20 @@ pub fn tiles(history: &History, private: bool) -> Vec<Tile> {
                     .cmp(&(b.scheme() == "https"))
                     .then_with(|| av.cmp(bv))
             })?;
-            let letter = label
-                .chars()
-                .find(|c| c.is_alphanumeric())
-                .map_or_else(|| "\u{2022}".to_owned(), |c| c.to_uppercase().collect());
+            let face = if url.host_str().is_some_and(is_machine_host) {
+                Stand::Globe
+            } else {
+                Stand::Letter(
+                    label
+                        .chars()
+                        .find(|c| c.is_alphanumeric())
+                        .map_or_else(|| "\u{2022}".to_owned(), |c| c.to_uppercase().collect()),
+                )
+            };
             Some(Tile {
                 url,
                 label,
-                letter,
+                face,
                 visits: site.visits,
                 last: site.last,
             })
@@ -731,6 +740,22 @@ fn favicon(
     Some(Arc::clone(image))
 }
 
+/// What stands for a site without an icon, in the tile's place: its letter (`letter_square`) or
+/// the globe.
+fn face_square(face: &Stand, size: f32, text: f32, ink: Hsla) -> AnyElement {
+    match face {
+        Stand::Letter(letter) => letter_square(letter.clone(), size, text, ink),
+        Stand::Globe => div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(px(size))
+            .child(icon(Icon::Globe, px(text), ink))
+            .into_any_element(),
+    }
+}
+
 /// A letter on a rounded square, in the tile's place.
 fn letter_square(letter: String, size: f32, text: f32, ink: Hsla) -> AnyElement {
     div()
@@ -854,14 +879,14 @@ impl Render for NewTabPage {
                     let index = row * metrics.cols + col;
                     let face = match favicon(&mut self.images, state, tile) {
                         Some(image) => {
-                            let letter = tile.letter.clone();
+                            let face = tile.face.clone();
                             img(image)
                                 .size(px(24.))
                                 .object_fit(ObjectFit::Contain)
-                                .with_fallback(move || letter_square(letter.clone(), 24., 16., dim))
+                                .with_fallback(move || face_square(&face, 24., 16., dim))
                                 .into_any_element()
                         }
-                        None => letter_square(tile.letter.clone(), 24., 18., dim),
+                        None => face_square(&tile.face, 24., 18., dim),
                     };
                     line = line.child(
                         div()
@@ -1205,16 +1230,33 @@ mod tests {
         assert!(tiles(&History::default(), false).is_empty());
     }
 
+    /// A named site's tile has its first letter. P3e changed this test on purpose: a machine (an
+    /// IP address, `[::1]`, `localhost`) has the globe, as its tab row does (it expected "1" for
+    /// `127.0.0.1`). (Mutation: `is_machine_host` not asked.)
     #[test]
-    fn a_tile_has_the_first_letter_of_its_site() {
+    fn a_tile_has_the_first_letter_of_its_site_and_a_machine_the_globe() {
         let h = history(&[
-            ("https://rust-lang.org/", 3, 10),
-            ("http://127.0.0.1:8080/", 2, 10),
-            ("https://émile.example/", 1, 10),
+            ("https://rust-lang.org/", 6, 10),
+            ("http://127.0.0.1:8080/", 5, 10),
+            ("https://émile.example/", 4, 10),
+            ("http://[::1]:3000/", 3, 10),
+            ("http://localhost:5173/", 2, 10),
+            ("http://1password.example/", 1, 10),
         ]);
         let tiles = tiles(&h, false);
-        let letters: Vec<&str> = tiles.iter().map(|t| t.letter.as_str()).collect();
-        assert_eq!(letters, ["R", "1", "X"]);
+        let faces: Vec<&Stand> = tiles.iter().map(|t| &t.face).collect();
+        let letter = |l: &str| Stand::Letter(l.to_owned());
+        assert_eq!(
+            faces,
+            [
+                &letter("R"),
+                &Stand::Globe,
+                &letter("X"),
+                &Stand::Globe,
+                &Stand::Globe,
+                &letter("1"),
+            ]
+        );
     }
 
     // ---- the page's decisions and the cost of the tiles ---------------------------------

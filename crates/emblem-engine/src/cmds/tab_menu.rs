@@ -19,11 +19,9 @@
 //! - `tab.copyMarkdownLink {id?}` (P3e): `[label](url)` on the clipboard (`markdown_link`).
 //! - `tab.rename {id?, name}` (P3e, UI and SCRIPT): the tab's name (`clean_tab_name`), an empty one
 //!   gives the title back; `Event::TabRenamed`, never written for a private tab (R4).
-//!
-//! Stream B of P3e builds the last two bodies; the skeleton answers `Unavailable` "not built yet".
 
-use emblem_domain::tabs::CLOSED_CAP;
-use emblem_domain::{Event, Persistence, Strip, Tab, strip_click_ids};
+use emblem_domain::tabs::{CLOSED_CAP, clean_tab_name};
+use emblem_domain::{Event, Life, Persistence, Strip, Tab, strip_click_ids};
 use emblem_primitives::{ErrorCode, SiteUrl};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -277,16 +275,38 @@ impl Command for TabCloseOthers {
 
 // ---- tab.copyMarkdownLink, tab.rename (P3e) ---------------------------------------------------
 
-/// `[label](url)`: the label with `\` then `[` and `]` escaped, the URL without user name and
-/// password, with `(`, `)` and spaces percent-encoded.
-///
-/// Stream B fills this in; the skeleton answers an empty string.
+/// `[label](url)`, for notes and messages that read Markdown (Search's `markdownLink`): in the label
+/// a `\` is escaped first (so the ones added next are not doubled), then `[` and `]`, either of
+/// which would end the link's text, and a control character (a line break) becomes a space; the URL
+/// is shown without user name and password (as Copy Address), with `(`, `)` and spaces
+/// percent-encoded so a renderer does not end the link early (Search leaves them: ours is stricter).
 pub fn markdown_link(label: &str, url: &SiteUrl) -> String {
-    let _ = (label, url);
-    String::new()
+    let mut text = String::with_capacity(label.len() + 8);
+    for c in label.chars() {
+        match c {
+            '\\' | '[' | ']' => {
+                text.push('\\');
+                text.push(c);
+            }
+            c if c.is_control() => text.push(' '),
+            c => text.push(c),
+        }
+    }
+    let mut address = String::new();
+    for c in url.display_without_credentials().chars() {
+        match c {
+            '(' => address.push_str("%28"),
+            ')' => address.push_str("%29"),
+            ' ' => address.push_str("%20"),
+            c => address.push(c),
+        }
+    }
+    format!("[{text}]({address})")
 }
 
-/// `tab.copyMarkdownLink {id?}`: see the module docs.
+/// `tab.copyMarkdownLink {id?}`: see the module docs. The label is the tab's (`Tab::label`: its
+/// name, else its title, else its host). A blank tab, an internal page and a reading view are
+/// `Unavailable`, with Copy Address's words.
 pub(crate) struct TabCopyMarkdownLink;
 
 impl Command for TabCopyMarkdownLink {
@@ -298,18 +318,27 @@ impl Command for TabCopyMarkdownLink {
     type Output = ();
 
     fn examples() -> Vec<Example<MaybeTab>> {
-        vec![Example::err(
-            MaybeTab { id: None },
-            ErrorCode::Unavailable,
-            "not built yet (P3e stub)",
-        )]
+        vec![
+            Example::ok(
+                MaybeTab { id: None },
+                "the selected tab as [label](address), copied",
+            ),
+            Example::err(
+                MaybeTab {
+                    id: Some(TabId(99)),
+                },
+                ErrorCode::NotFound,
+                "no such tab",
+            ),
+        ]
     }
 
-    fn run(_ctx: &mut Ctx<'_>, _p: MaybeTab) -> Result<Outcome<()>, CmdError> {
-        Err(CmdError::new(
-            ErrorCode::Unavailable,
-            super::page_tools::NOT_BUILT_YET,
-        ))
+    fn run(ctx: &mut Ctx<'_>, p: MaybeTab) -> Result<Outcome<()>, CmdError> {
+        let tab = target(ctx, p.id)?;
+        let url = web_address(tab, "copy the Markdown link")?;
+        let text = markdown_link(tab.label(), url);
+        copy(ctx, text);
+        Ok(Outcome::Ready(()))
     }
 }
 
@@ -323,7 +352,15 @@ pub(crate) struct RenameParams {
     pub name: String,
 }
 
-/// `tab.rename {id?, name}`: see the module docs.
+/// What an internal page (Settings, History, a reading view) says to a rename.
+const KEEPS_ITS_NAME: &str = "rename: an Emblem page keeps its name";
+
+/// `tab.rename {id?, name}`: see the module docs. The name is cleaned (`clean_tab_name`: control
+/// characters out, trimmed, at most 100 characters); nothing left gives the title back
+/// (`name: None`). A name the tab already has emits nothing. An internal page (and a reading view,
+/// whose title says what it reads) is `Unavailable`. A script on a real world cannot name a
+/// private tab (`target`: `NotFound`), and a private tab's `TabRenamed` is `Persistence::Never`
+/// (R4): the name lives as long as the tab.
 pub(crate) struct TabRename;
 
 impl Command for TabRename {
@@ -335,20 +372,42 @@ impl Command for TabRename {
     type Output = ();
 
     fn examples() -> Vec<Example<RenameParams>> {
-        vec![Example::err(
-            RenameParams {
-                id: None,
-                name: "Work".to_owned(),
-            },
-            ErrorCode::Unavailable,
-            "not built yet (P3e stub)",
-        )]
+        vec![
+            Example::ok(
+                RenameParams {
+                    id: None,
+                    name: "Work".to_owned(),
+                },
+                "the selected tab is called Work",
+            ),
+            Example::ok(
+                RenameParams {
+                    id: None,
+                    name: String::new(),
+                },
+                "the selected tab's title back",
+            ),
+            Example::err(
+                RenameParams {
+                    id: Some(TabId(99)),
+                    name: "Work".to_owned(),
+                },
+                ErrorCode::NotFound,
+                "no such tab",
+            ),
+        ]
     }
 
-    fn run(_ctx: &mut Ctx<'_>, _p: RenameParams) -> Result<Outcome<()>, CmdError> {
-        Err(CmdError::new(
-            ErrorCode::Unavailable,
-            super::page_tools::NOT_BUILT_YET,
-        ))
+    fn run(ctx: &mut Ctx<'_>, p: RenameParams) -> Result<Outcome<()>, CmdError> {
+        let tab = target(ctx, p.id)?;
+        if tab.life == Life::Internal || tab.url.as_ref().is_some_and(SiteUrl::is_internal) {
+            return Err(CmdError::new(ErrorCode::Unavailable, KEEPS_ITS_NAME));
+        }
+        let name = clean_tab_name(&p.name);
+        if tab.name != name {
+            let id = tab.id;
+            ctx.emit(Event::TabRenamed { id, name });
+        }
+        Ok(Outcome::Ready(()))
     }
 }

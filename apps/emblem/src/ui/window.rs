@@ -1147,11 +1147,7 @@ impl WindowView {
     }
 
     fn suggest(&mut self, text: &str, cx: &mut Context<WindowView>) {
-        let answer = with_browser(&self.browser, cx, |b, cx| {
-            b.ui("field.suggest", json!({ "text": text }), cx)
-        });
-        self.lines = suggestions::lines_of(answer);
-        self.chosen = None;
+        (self.lines, self.chosen) = crate::ui::field::suggest(&self.field, &self.browser, text, cx);
         self.sync_overlay(cx);
     }
 
@@ -1727,7 +1723,7 @@ impl Render for WindowView {
         let pill = pill_state(
             self.browser.read(cx).state(),
             &plan,
-            left,
+            left && self.field.read(cx).mode() == FieldMode::Address,
             self.field.read(cx).is_editing(),
         );
         if pill.hand_off {
