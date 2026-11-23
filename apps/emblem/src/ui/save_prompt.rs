@@ -236,7 +236,10 @@ impl Render for SavePromptBar {
         if let Some(user) = look.user.clone() {
             words = words.child(bold(user));
         }
-        words = words.child("on").child(bold(look.site.clone())).child("?");
+        // The "?" sits against the site, outside the gap between words.
+        words = words
+            .child("on")
+            .child(div().flex().child(bold(look.site.clone())).child("?"));
         let mut text = div()
             .flex()
             .flex_col()
