@@ -113,6 +113,22 @@ thread_local! {
     static IN_HANDLER: Cell<bool> = const { Cell::new(false) };
 }
 
+/// `IN_HANDLER` set for as long as this lives.
+struct Inside;
+
+impl Inside {
+    fn enter() -> Inside {
+        IN_HANDLER.with(|h| h.set(true));
+        Inside
+    }
+}
+
+impl Drop for Inside {
+    fn drop(&mut self) {
+        IN_HANDLER.with(|h| h.set(false));
+    }
+}
+
 /// Starts watching: `on_event` gets each key and answers whether it took it (`true`: the key goes
 /// no further). A watch already running is stopped first (one at a time). `false` when no monitor
 /// was installed (off the main thread, or AppKit gave none).
@@ -123,23 +139,19 @@ pub fn start(on_event: Box<dyn FnMut(WatchedKey) -> bool>) -> bool {
     stop();
     let on_event = RefCell::new(on_event);
     let handler: Handler = RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
-        IN_HANDLER.with(|h| h.set(true));
-        let took = trampoline::guard(|| {
+        trampoline::guard(|| {
+            // Marks the call (`stop` from inside it keeps the handler), unmarked on the way out,
+            // a panic's too. A panic lets the event through: `guard` answers `false`.
+            let _inside = Inside::enter();
             // SAFETY: AppKit passes a valid NSEvent that lives for the whole call.
-            let event = unsafe { event.as_ref() };
-            let Some(key) = classify(seen(event)) else {
-                return false;
-            };
+            let seen = seen(unsafe { event.as_ref() });
             // A call while the callback runs (it cannot: AppKit does not nest a monitor's
             // calls, but nothing here relies on that) lets the key through.
-            on_event.try_borrow_mut().is_ok_and(|mut on| on(key))
-        });
-        IN_HANDLER.with(|h| h.set(false));
-        if took {
-            std::ptr::null_mut()
-        } else {
-            event.as_ptr()
-        }
+            classify(seen).is_some_and(|key| on_event.try_borrow_mut().is_ok_and(|mut on| on(key)))
+        })
+        // Taken: nil swallows the event. Else it goes on unchanged.
+        .then(std::ptr::null_mut)
+        .unwrap_or_else(|| event.as_ptr())
     });
     let mask = NSEventMask::KeyDown
         | NSEventMask::FlagsChanged
