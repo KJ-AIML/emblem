@@ -961,12 +961,13 @@ impl Engine {
     }
 
     /// The pending reply that a failed `effect` leaves without an answer, if there is one: an
-    /// `Eval`, a `Screenshot` or a `Find` is answered by its page only, and a `Timer` is the reply's whole
+    /// `Eval`, a `Screenshot`, a `SavePage` or a `Find` is answered by its page only, and a `Timer` is the reply's whole
     /// answer (`Wait::Timer`) or its timeout (`Wait::Loaded`), so a wait with no timer could
     /// hang.
     fn unanswerable_reply(&self, effect: &Effect) -> Option<ReplyId> {
         let (Effect::Eval { reply, .. }
         | Effect::Screenshot { reply, .. }
+        | Effect::SavePage { reply, .. }
         | Effect::Find { reply, .. }
         | Effect::StartPick { token: reply, .. }
         | Effect::PictureInPicture { reply, .. }

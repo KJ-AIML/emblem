@@ -10,16 +10,33 @@
 //! - `tab.stop {id?}` (⌘., UI and SCRIPT): `Effect::StopLoading`.
 //! - `tab.stopSound {id?}` (⇧⌘M): `Effect::PauseMedia`.
 //!
-//! Stream A of P3e builds the bodies; the skeleton answers `Unavailable` "not built yet" for each.
+//! **What a page tool acts on.** A web page in a tab that has its web view: a blank tab, an
+//! internal page and a reading view answer `Unavailable` (the words of `tab_menu`: "this tab has
+//! no page yet", "this is not a web page"), and so does a tab whose view sleeps. A private tab may
+//! be printed, saved and shared (the person chose to; Safari does the same) but never inspected
+//! (R4: the inspector would read and keep the page). Every page tool is for the window only
+//! (`Surfaces::UI`), but `tab.stop`: a script has no printer, no panel and no share picker, and
+//! must never choose a path to write.
+//!
+//! **Paths.** `page.exportPdf` and `page.savePage` with a `path` take only an absolute path of at
+//! most `MAX_PATH_BYTES` bytes, with no NUL, ending in the kind's extension (`check_save_path`).
+//! The web engine then writes it atomically and refuses a link, a folder or a missing folder there
+//! (`Effect::SavePage`). The reply waits as `Wait::Eval(tab)` (as a screenshot does: a closed or
+//! crashed tab fails it) with a `SAVE_TIMEOUT_MS` timer, and is answered by `WebEvent::PageSaved`:
+//! `{"bytes": n}`, or `WebEngine` with the reason.
 
-use emblem_domain::BrowserState;
-use emblem_primitives::{DisabledReason, ErrorCode, TabId};
+use emblem_domain::{BrowserState, Tab};
+use emblem_primitives::{DisabledReason, ErrorCode, SiteUrl, TabId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::MaybeTab;
+use super::tab::require_view;
+use super::{MaybeTab, target};
 use crate::effects::{InspectPanel, SaveKind};
-use crate::{Access, CmdError, Command, CommandSpec, Ctx, Example, Kind, Outcome, Surfaces, spec};
+use crate::{
+    Access, CmdError, Command, CommandSpec, Ctx, Effect, Example, Kind, Outcome, Surfaces, Wait,
+    spec,
+};
 
 pub(super) fn all() -> Vec<CommandSpec> {
     vec![
@@ -33,22 +50,96 @@ pub(super) fn all() -> Vec<CommandSpec> {
     ]
 }
 
-/// What a command of the skeleton answers until its stream builds it.
+/// What a command of the P3e skeleton answers until its stream builds it (`tab_menu` still uses
+/// it until Stream B lands).
 pub(crate) const NOT_BUILT_YET: &str = "not built yet";
 
-/// The skeleton's answer.
-fn not_built_yet<T>() -> Result<Outcome<T>, CmdError> {
-    Err(CmdError::new(ErrorCode::Unavailable, NOT_BUILT_YET))
+/// How long a save waits for the web engine's `PageSaved` before it answers `Timeout`.
+pub const SAVE_TIMEOUT_MS: u64 = 30_000;
+
+/// The longest path a save may be given, in bytes (`check_save_path`): macOS's `PATH_MAX`.
+pub const MAX_PATH_BYTES: usize = 1_024;
+
+/// The most characters of a suggested file name before its extension (`suggested_file_name`).
+pub const MAX_NAME_CHARS: usize = 120;
+
+/// The file name a save of the page offers (`Effect::ChooseSavePath`), Search's rule: the trimmed
+/// title, else the host, else "Page", with `/` and `:` made `-` (and control characters left out),
+/// at most `MAX_NAME_CHARS` characters (cut between two characters, never inside one), then the
+/// kind's extension unless the name already ends with it (in any case).
+pub fn suggested_file_name(title: &str, host: Option<&str>, kind: SaveKind) -> String {
+    let title = title.trim();
+    let host = host.map(str::trim).filter(|h| !h.is_empty());
+    let raw = if title.is_empty() {
+        host.unwrap_or("Page")
+    } else {
+        title
+    };
+    let stem: String = raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .map(|c| if c == '/' || c == ':' { '-' } else { c })
+        .take(MAX_NAME_CHARS)
+        .collect();
+    let stem = match stem.trim() {
+        "" => "Page",
+        trimmed => trimmed,
+    };
+    let ext = kind.extension();
+    if stem.to_lowercase().ends_with(&format!(".{ext}")) {
+        stem.to_owned()
+    } else {
+        format!("{stem}.{ext}")
+    }
 }
 
-/// The file name a save of the page offers (`Effect::ChooseSavePath`): the trimmed title, else
-/// the host, else "Page", with `/` and `:` made `-`, at most 120 characters, then the kind's
-/// extension once.
-///
-/// Stream A fills this in; the skeleton answers "Page" with the extension.
-pub fn suggested_file_name(title: &str, host: Option<&str>, kind: SaveKind) -> String {
-    let _ = (title, host);
-    format!("Page.{}", kind.extension())
+/// `path` if a save may be asked to write there: absolute, at most `MAX_PATH_BYTES` bytes, no
+/// NUL, and a file name that ends in the kind's extension (in any case) after at least one
+/// character. Anything else is `BadParams`; what is at the path (a link, a folder, nothing) is the
+/// web engine's to check when it writes.
+fn check_save_path(path: &str, kind: SaveKind) -> Result<&str, CmdError> {
+    let ext = format!(".{}", kind.extension());
+    if path.contains('\0') {
+        return Err(CmdError::bad_params("path must not contain a NUL"));
+    }
+    if path.len() > MAX_PATH_BYTES {
+        return Err(CmdError::bad_params(format!(
+            "path must be at most {MAX_PATH_BYTES} bytes"
+        )));
+    }
+    if !path.starts_with('/') {
+        return Err(CmdError::bad_params("path must be absolute"));
+    }
+    let file = path.rsplit('/').next().unwrap_or_default();
+    if file.len() <= ext.len() || !file.to_lowercase().ends_with(&ext) {
+        return Err(CmdError::bad_params(format!(
+            "path must name a file ending in {ext}"
+        )));
+    }
+    Ok(path)
+}
+
+/// The address of `tab` as a page of the web (`tab_menu`'s words): `Unavailable` for a tab that
+/// has none (blank) or is not a web page (an internal page, a reading view), with `what` the
+/// person tried to do.
+fn web_address<'a>(tab: &'a Tab, what: &str) -> Result<&'a SiteUrl, CmdError> {
+    match &tab.url {
+        Some(url) if !url.is_internal() => Ok(url),
+        Some(_) => Err(CmdError::new(
+            ErrorCode::Unavailable,
+            format!("{what}: this is not a web page"),
+        )),
+        None => Err(CmdError::new(
+            ErrorCode::Unavailable,
+            format!("{what}: this tab has no page yet"),
+        )),
+    }
+}
+
+/// `tab` if it shows a web page in a web view now (`web_address`, then `require_view`).
+fn web_page<'a>(tab: &'a Tab, what: &str) -> Result<&'a Tab, CmdError> {
+    web_address(tab, what)?;
+    require_view(tab)
 }
 
 /// `{ id?, path? }`: the tab (the selected one when left out) and, once the person chose it, where
@@ -62,6 +153,13 @@ pub(crate) struct SaveParams {
     pub path: Option<String>,
 }
 
+/// What a save answers once the file is written: its size.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
+pub(crate) struct Saved {
+    /// The bytes written.
+    pub bytes: u64,
+}
+
 /// `{ id?, panel }`: the tab and the part of the inspector to open.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -71,13 +169,19 @@ pub(crate) struct InspectParams {
     pub panel: InspectPanel,
 }
 
-/// The one example of a stub: what it answers today.
-fn stub_example<P>(params: P) -> Vec<Example<P>> {
-    vec![Example::err(
-        params,
-        ErrorCode::Unavailable,
-        "not built yet (P3e stub)",
-    )]
+/// The two examples every page tool on `MaybeTab` has: the selected tab, and one that is not
+/// there.
+fn tab_examples(ok: &'static str) -> Vec<Example<MaybeTab>> {
+    vec![
+        Example::ok(MaybeTab { id: None }, ok),
+        Example::err(
+            MaybeTab {
+                id: Some(TabId(99)),
+            },
+            ErrorCode::NotFound,
+            "no such tab",
+        ),
+    ]
 }
 
 // ---- page.print -------------------------------------------------------------------------------
@@ -94,15 +198,84 @@ impl Command for PagePrint {
     type Output = ();
 
     fn examples() -> Vec<Example<MaybeTab>> {
-        stub_example(MaybeTab { id: None })
+        tab_examples("print the selected tab's page (a sheet on the window)")
     }
 
-    fn run(_ctx: &mut Ctx<'_>, _p: MaybeTab) -> Result<Outcome<()>, CmdError> {
-        not_built_yet()
+    fn run(ctx: &mut Ctx<'_>, p: MaybeTab) -> Result<Outcome<()>, CmdError> {
+        let tab = web_page(target(ctx, p.id)?, "print")?;
+        ctx.effect(Effect::Print { tab: tab.id });
+        Ok(Outcome::Ready(()))
     }
 }
 
 // ---- page.exportPdf, page.savePage ------------------------------------------------------------
+
+/// `page.exportPdf` and `page.savePage`: without `path`, the app asks where
+/// (`Effect::ChooseSavePath`) and the answer is `null` at once; with one, the web engine writes
+/// (`Effect::SavePage`) and the answer is `{"bytes": n}` later (see the module docs).
+fn save(
+    ctx: &mut Ctx<'_>,
+    p: SaveParams,
+    kind: SaveKind,
+) -> Result<Outcome<Option<Saved>>, CmdError> {
+    let path = match p.path.as_deref() {
+        Some(path) => Some(check_save_path(path, kind)?.to_owned()),
+        None => None,
+    };
+    let what = match kind {
+        SaveKind::Pdf => "export as PDF",
+        SaveKind::WebArchive => "save the page",
+    };
+    let tab = web_page(target(ctx, p.id)?, what)?;
+    let Some(path) = path else {
+        let host = tab.url.as_ref().and_then(SiteUrl::host_str);
+        ctx.effect(Effect::ChooseSavePath {
+            tab: tab.id,
+            kind,
+            name: suggested_file_name(&tab.title, host, kind),
+        });
+        return Ok(Outcome::Ready(None));
+    };
+    let reply = ctx.pending(Wait::Eval(tab.id));
+    ctx.effect(Effect::SavePage {
+        tab: tab.id,
+        kind,
+        path,
+        reply,
+    });
+    ctx.effect(Effect::Timer {
+        after_ms: SAVE_TIMEOUT_MS,
+        reply,
+    });
+    Ok(Outcome::Pending(reply))
+}
+
+/// The examples of a save of `kind`: ask where, write to a path, and a path refused.
+fn save_examples(
+    ask: &'static str,
+    path: &str,
+    wrong: &str,
+    wrong_note: &'static str,
+) -> Vec<Example<SaveParams>> {
+    vec![
+        Example::ok(SaveParams::default(), ask),
+        Example::ok(
+            SaveParams {
+                id: None,
+                path: Some(path.to_owned()),
+            },
+            "write it there (answers {\"bytes\": n} when written)",
+        ),
+        Example::err(
+            SaveParams {
+                id: None,
+                path: Some(wrong.to_owned()),
+            },
+            ErrorCode::BadParams,
+            wrong_note,
+        ),
+    ]
+}
 
 /// `page.exportPdf {id?, path?}`: see the module docs.
 pub(crate) struct PageExportPdf;
@@ -113,14 +286,19 @@ impl Command for PageExportPdf {
     const ACCESS: Access = Access::Open;
     const SURFACES: Surfaces = Surfaces::UI;
     type Params = SaveParams;
-    type Output = ();
+    type Output = Option<Saved>;
 
     fn examples() -> Vec<Example<SaveParams>> {
-        stub_example(SaveParams::default())
+        save_examples(
+            "ask where to save the selected page as a PDF",
+            "/Users/me/Downloads/Page.pdf",
+            "Page.pdf",
+            "a path must be absolute",
+        )
     }
 
-    fn run(_ctx: &mut Ctx<'_>, _p: SaveParams) -> Result<Outcome<()>, CmdError> {
-        not_built_yet()
+    fn run(ctx: &mut Ctx<'_>, p: SaveParams) -> Result<Outcome<Option<Saved>>, CmdError> {
+        save(ctx, p, SaveKind::Pdf)
     }
 }
 
@@ -133,20 +311,26 @@ impl Command for PageSavePage {
     const ACCESS: Access = Access::Open;
     const SURFACES: Surfaces = Surfaces::UI;
     type Params = SaveParams;
-    type Output = ();
+    type Output = Option<Saved>;
 
     fn examples() -> Vec<Example<SaveParams>> {
-        stub_example(SaveParams::default())
+        save_examples(
+            "ask where to save the selected page as a web archive",
+            "/Users/me/Downloads/Page.webarchive",
+            "/Users/me/Downloads/Page.pdf",
+            "a web archive ends in .webarchive",
+        )
     }
 
-    fn run(_ctx: &mut Ctx<'_>, _p: SaveParams) -> Result<Outcome<()>, CmdError> {
-        not_built_yet()
+    fn run(ctx: &mut Ctx<'_>, p: SaveParams) -> Result<Outcome<Option<Saved>>, CmdError> {
+        save(ctx, p, SaveKind::WebArchive)
     }
 }
 
 // ---- page.share -------------------------------------------------------------------------------
 
-/// `page.share {id?}`: see the module docs.
+/// `page.share {id?}`: see the module docs. The address goes without a user name and password
+/// (as Copy Address); a sleeping tab's address is known, so it needs no view.
 pub(crate) struct PageShare;
 
 impl Command for PageShare {
@@ -158,11 +342,23 @@ impl Command for PageShare {
     type Output = ();
 
     fn examples() -> Vec<Example<MaybeTab>> {
-        stub_example(MaybeTab { id: None })
+        tab_examples("the share picker for the selected tab's address")
     }
 
-    fn run(_ctx: &mut Ctx<'_>, _p: MaybeTab) -> Result<Outcome<()>, CmdError> {
-        not_built_yet()
+    fn run(ctx: &mut Ctx<'_>, p: MaybeTab) -> Result<Outcome<()>, CmdError> {
+        let url = web_address(target(ctx, p.id)?, "share")?;
+        let url = if url.has_credentials() {
+            SiteUrl::parse(&url.display_without_credentials()).map_err(|_| {
+                CmdError::new(
+                    ErrorCode::Unavailable,
+                    "share: this address cannot be shared",
+                )
+            })?
+        } else {
+            url.clone()
+        };
+        ctx.effect(Effect::Share { url });
+        Ok(Outcome::Ready(()))
     }
 }
 
@@ -206,14 +402,27 @@ impl Command for PageInspect {
         )]
     }
 
-    fn run(_ctx: &mut Ctx<'_>, _p: InspectParams) -> Result<Outcome<()>, CmdError> {
-        not_built_yet()
+    fn run(ctx: &mut Ctx<'_>, p: InspectParams) -> Result<Outcome<()>, CmdError> {
+        let tab = web_page(target(ctx, p.id)?, "inspect")?;
+        if tab.private {
+            return Err(CmdError::new(
+                ErrorCode::Unavailable,
+                "inspect: the Web Inspector is not for a private tab",
+            ));
+        }
+        ctx.effect(Effect::Inspect {
+            tab: tab.id,
+            panel: p.panel,
+        });
+        Ok(Outcome::Ready(()))
     }
 }
 
 // ---- tab.stop, tab.stopSound ------------------------------------------------------------------
 
-/// `tab.stop {id?}`: see the module docs.
+/// `tab.stop {id?}`: see the module docs. A tab that is not loading (or has no view) answers `null`
+/// and nothing is sent; one that is gets `Effect::StopLoading`, and the web engine's
+/// `LoadFinished` ends its load (so `tab.wait` answers).
 pub(crate) struct TabStop;
 
 impl Command for TabStop {
@@ -225,15 +434,19 @@ impl Command for TabStop {
     type Output = ();
 
     fn examples() -> Vec<Example<MaybeTab>> {
-        stub_example(MaybeTab { id: None })
+        tab_examples("stop the selected tab's load (nothing when it is not loading)")
     }
 
-    fn run(_ctx: &mut Ctx<'_>, _p: MaybeTab) -> Result<Outcome<()>, CmdError> {
-        not_built_yet()
+    fn run(ctx: &mut Ctx<'_>, p: MaybeTab) -> Result<Outcome<()>, CmdError> {
+        let tab = target(ctx, p.id)?;
+        if tab.loading && tab.life.has_view() {
+            ctx.effect(Effect::StopLoading { tab: tab.id });
+        }
+        Ok(Outcome::Ready(()))
     }
 }
 
-/// `tab.stopSound {id?}`: see the module docs.
+/// `tab.stopSound {id?}`: see the module docs. A pause, not a mute: the page may play again.
 pub(crate) struct TabStopSound;
 
 impl Command for TabStopSound {
@@ -245,10 +458,105 @@ impl Command for TabStopSound {
     type Output = ();
 
     fn examples() -> Vec<Example<MaybeTab>> {
-        stub_example(MaybeTab { id: None })
+        tab_examples("pause every sound and video of the selected tab's page")
     }
 
-    fn run(_ctx: &mut Ctx<'_>, _p: MaybeTab) -> Result<Outcome<()>, CmdError> {
-        not_built_yet()
+    fn run(ctx: &mut Ctx<'_>, p: MaybeTab) -> Result<Outcome<()>, CmdError> {
+        let tab = web_page(target(ctx, p.id)?, "stop the sound")?;
+        ctx.effect(Effect::PauseMedia { tab: tab.id });
+        Ok(Outcome::Ready(()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PDF: SaveKind = SaveKind::Pdf;
+
+    #[test]
+    fn the_name_is_the_title_else_the_host_else_page() {
+        assert_eq!(
+            suggested_file_name("  A Day Out \n", None, PDF),
+            "A Day Out.pdf"
+        );
+        assert_eq!(
+            suggested_file_name("   ", Some("news.example"), PDF),
+            "news.example.pdf"
+        );
+        assert_eq!(suggested_file_name("", None, PDF), "Page.pdf");
+        assert_eq!(suggested_file_name("", Some("  "), PDF), "Page.pdf");
+        assert_eq!(
+            suggested_file_name("Notes", None, SaveKind::WebArchive),
+            "Notes.webarchive"
+        );
+    }
+
+    #[test]
+    fn slashes_and_colons_become_hyphens_and_controls_go() {
+        assert_eq!(
+            suggested_file_name("a/b: c\u{7}d", None, PDF),
+            "a-b- cd.pdf"
+        );
+        assert_eq!(
+            suggested_file_name("\u{1}\u{2}", Some("h.example"), PDF),
+            "Page.pdf"
+        );
+    }
+
+    #[test]
+    fn the_extension_is_added_once_in_any_case() {
+        assert_eq!(suggested_file_name("report.pdf", None, PDF), "report.pdf");
+        assert_eq!(suggested_file_name("report.PDF", None, PDF), "report.PDF");
+        assert_eq!(
+            suggested_file_name("report.pdf", None, SaveKind::WebArchive),
+            "report.pdf.webarchive"
+        );
+    }
+
+    #[test]
+    fn a_long_title_is_cut_at_120_characters_never_inside_one() {
+        // 200 three-byte characters: cut to 120 characters, so 360 bytes, all whole.
+        let title = "ก".repeat(200);
+        let name = suggested_file_name(&title, None, PDF);
+        let stem = name.strip_suffix(".pdf").unwrap_or_default();
+        assert_eq!(stem.chars().count(), MAX_NAME_CHARS);
+        assert!(stem.chars().all(|c| c == 'ก'));
+        // An emoji made of two scalars past the cut keeps no half of a byte sequence.
+        let title = format!("{}👍🏽", "a".repeat(119));
+        let name = suggested_file_name(&title, None, PDF);
+        assert_eq!(name, format!("{}👍.pdf", "a".repeat(119)));
+        // Exactly 120 is kept whole.
+        let title = "b".repeat(120);
+        assert_eq!(
+            suggested_file_name(&title, None, PDF),
+            format!("{title}.pdf")
+        );
+    }
+
+    #[test]
+    fn paths_are_absolute_short_without_nul_and_with_the_extension() {
+        assert!(check_save_path("/Users/me/Downloads/a.pdf", PDF).is_ok());
+        assert!(check_save_path("/Users/me/Downloads/a.PDF", PDF).is_ok());
+        for bad in [
+            "a.pdf",
+            "./a.pdf",
+            "~/a.pdf",
+            "/Users/me/a\0.pdf",
+            "/Users/me/a.txt",
+            "/Users/me/a.pdf/",
+            "/Users/me/.pdf",
+            "/Users/me/a.webarchive",
+            "",
+        ] {
+            assert!(check_save_path(bad, PDF).is_err(), "{bad:?}");
+        }
+        assert!(check_save_path("/a.webarchive", SaveKind::WebArchive).is_ok());
+        assert!(check_save_path("/a.pdf", SaveKind::WebArchive).is_err());
+        // 1,024 bytes is allowed, 1,025 is not.
+        let at = |n: usize| format!("/{}.pdf", "x".repeat(n - 5));
+        assert_eq!(at(1_024).len(), 1_024);
+        assert!(check_save_path(&at(1_024), PDF).is_ok());
+        assert!(check_save_path(&at(1_025), PDF).is_err());
     }
 }

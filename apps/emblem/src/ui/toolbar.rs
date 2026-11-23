@@ -13,8 +13,8 @@
 //! **What the toolbar does not know.** History depth: the engine does not keep whether a tab can
 //! go back or forward (WebKit's `canGoBack` is not reported), so a button is enabled where its
 //! command can act at all (the tab has a page and is not a reader) and the command ends in nothing
-//! at the end of the history. There is no `tab.stop` command either (the engine has no stop), so
-//! reload shows as stop only where `STOP_COMMAND` names one. Both are in the devlog's Still open.
+//! at the end of the history (in the devlog's Still open). While the selected page loads, reload
+//! shows as stop and runs `tab.stop` (`STOP_COMMAND`, P3e), which ends the load.
 //!
 //! The toolbar's empty parts move the window (`drag_area`), like the sidebar's top row; the
 //! lights' room (`Plan::toolbar_inset`) is one of them. A click on a button ends an edit of the
@@ -59,10 +59,9 @@ pub const PILL_H: f32 = 26.;
 pub const TOOLBAR_MIN_W: f32 =
     PAD_LEFT + BUTTONS * BUTTON + (BUTTONS - 1.) * BUTTON_GAP + PILL_GAP + PILL_MIN_W + PAD_RIGHT;
 
-/// The command a stop button runs, where the engine has one. It has none yet (the engine has no
-/// `tab.stop`: P6 is UI-only), so reload never shows as stop; set it to `Some("tab.stop")` when
-/// the command exists and the button swaps with the page's loading.
-pub const STOP_COMMAND: Option<&str> = None;
+/// The command the stop button runs (P3e): while the selected page loads, the reload button is a
+/// stop button that runs it (`tab.stop`, which ends the load: the button turns back into reload).
+pub const STOP_COMMAND: Option<&str> = Some("tab.stop");
 
 /// Where things go along the toolbar, in points from its left edge.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -147,6 +146,19 @@ pub fn button_states(tab: Option<&Tab>, can_stop: bool) -> ButtonStates {
     }
 }
 
+/// The reload button as `states` say: its element id, its icon and the command a click runs. While
+/// the page loads it is the stop button and runs `STOP_COMMAND`; otherwise reload, when it can act.
+pub fn reload_button(states: ButtonStates) -> (&'static str, Icon, Option<&'static str>) {
+    match (states.slot, STOP_COMMAND) {
+        (ReloadSlot::Stop, Some(stop)) => ("toolbar-stop", Icon::Stop, Some(stop)),
+        _ => (
+            "toolbar-reload",
+            Icon::Reload,
+            states.reload.then_some("tab.reload"),
+        ),
+    }
+}
+
 /// The weak ink of an icon that has nothing to do.
 fn dimmed(ink: Rgba) -> Hsla {
     Hsla::from(ink).opacity(0.4)
@@ -223,14 +235,7 @@ pub fn toolbar(
     let place = geometry(width, inset);
     let grab = |d: gpui::Div| if drags { drag_area() } else { d };
     let act = |on: bool, command: &'static str| on.then_some(command);
-    let reload = match (states.slot, STOP_COMMAND) {
-        (ReloadSlot::Stop, Some(stop)) => ("toolbar-stop", Icon::Stop, Some(stop)),
-        _ => (
-            "toolbar-reload",
-            Icon::Reload,
-            act(states.reload, "tab.reload"),
-        ),
-    };
+    let reload = reload_button(states);
     let buttons = [
         button(
             who,
@@ -487,8 +492,25 @@ mod tests {
         // Stop is only offered for a tab, and it is the same button (still enabled).
         assert!(button_states(Some(&t), true).reload);
         assert_eq!(button_states(None, true).slot, ReloadSlot::Reload);
-        // Today the engine has no stop.
-        assert_eq!(STOP_COMMAND, None);
+        // P3e: the engine has a stop, and the toolbar uses it.
+        assert_eq!(STOP_COMMAND, Some("tab.stop"));
+    }
+
+    /// P3e: while the selected page loads, the slot is Stop and a click runs `tab.stop`; once the
+    /// load ends it is reload again.
+    #[test]
+    fn the_stop_button_runs_tab_stop_while_the_page_loads() {
+        let mut t = tab(Life::Active, Some("https://a.example/"));
+        t.loading = true;
+        let (id, _, command) = reload_button(button_states(Some(&t), STOP_COMMAND.is_some()));
+        assert_eq!((id, command), ("toolbar-stop", Some("tab.stop")));
+        t.loading = false;
+        let (id, _, command) = reload_button(button_states(Some(&t), STOP_COMMAND.is_some()));
+        assert_eq!((id, command), ("toolbar-reload", Some("tab.reload")));
+        // An internal page loads nothing: reload, off.
+        let page = tab(Life::Internal, Some("emblem://settings"));
+        let (_, _, command) = reload_button(button_states(Some(&page), true));
+        assert_eq!(command, None);
     }
 
     /// The toolbar's clicks go through `tab_row::run` (the command under `with_browser`, which
@@ -517,6 +539,7 @@ mod tests {
             "tab.back",
             "tab.forward",
             "tab.reload",
+            "tab.stop",
         ] {
             assert!(production.contains(command), "{command}");
             assert!(

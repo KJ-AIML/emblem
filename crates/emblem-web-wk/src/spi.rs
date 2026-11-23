@@ -50,10 +50,32 @@
 //!   `Navigate` to `#frag` that the engine started still ends in `LoadFinished`. Without it such
 //!   a load ends only through `tab.wait`'s timeout.
 
+//! - **The Web Inspector** (P3e, `page.inspect`, flag `web_inspector`): `-[WKWebView _inspector]`
+//!   (an `_WKInspector`), then on it `isVisible`, `show`, `close`, `showConsole`,
+//!   `toggleElementSelection`, `detach` and `setDelegate:`, and `-[WKPreferences _setDeveloperExtrasEnabled:]` on
+//!   the one view being inspected, just before a show (never at view creation; `isInspectable` is
+//!   never set). Each is asked with `respondsToSelector:` first: a missing getter is no answer, a
+//!   missing action does nothing. `Capabilities::inspector` is `WKWebView` answering `_inspector`.
+//!   **Asked of the live object on macOS 27.2.1 (build 26B131)** (WindowServer test
+//!   `inspector_capability_matches_the_runtime`): `_inspector` answers an `_WKInspector`, which
+//!   answers `isVisible`, `show`, `close`, `hide`, `showConsole`, `toggleElementSelection`,
+//!   `connect`, `isConnected`, `isFront`, `attach` and `detach`, and **not** `isAttached`. A
+//!   `detach` sent before `show` makes the inspector open in a window of its own
+//!   (`_WKInspectorWindow`, "Web Inspector — <host> — <title>") and the page view keeps its
+//!   frame; one sent right after `show` is too early (the inspector docks: a
+//!   `WKInspectorWKWebView` beside the page in its superview, the page shrunk from 600 to 150
+//!   points), and one sent once it is visible undocks it. WebKit remembers a docked inspector: after
+//!   an `attach`, a close and a reopen, a `detach` before `show` no longer helps. So
+//!   `page_tools::inspect` sends `detach` first and also sets the inspector's delegate
+//!   (`setDelegate:`, `_WKInspectorDelegate`), whose `inspectorFrontendLoaded:` sends `detach` once
+//!   the inspector's page has loaded (measured,
+//!   `inspector_opens_for_one_view_and_never_for_a_private_one`). Closing the inspected view closes
+//!   its inspector window.
+//!
 #![allow(unsafe_code)]
 
 use objc2::rc::{Allocated, Retained};
-use objc2::runtime::{AnyClass, AnyObject, Bool, NSObjectProtocol};
+use objc2::runtime::{AnyClass, AnyObject, Bool, NSObjectProtocol, Sel};
 use objc2::{ClassType, msg_send, sel};
 use objc2_foundation::{NSArray, NSString};
 use objc2_web_kit::{WKContentWorld, WKPreferences, WKUserContentController, WKWebView};
@@ -306,6 +328,130 @@ pub(crate) fn remove_sheet(controller: &WKUserContentController, sheet: &AnyObje
     unsafe {
         let () = msg_send![controller, _removeUserStyleSheet: sheet];
     }
+}
+
+/// `-[WKWebView _inspector]`'s selector name, and the `_WKInspector` methods `page.inspect` uses.
+pub const INSPECTOR: &str = "_inspector";
+
+/// What `page.inspect` asks of or sends to the `_WKInspector` (see the module docs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InspectorCall {
+    IsVisible,
+    Show,
+    Close,
+    ShowConsole,
+    ToggleElementSelection,
+    Detach,
+}
+
+impl InspectorCall {
+    /// The selector.
+    pub(crate) fn sel(self) -> Sel {
+        match self {
+            InspectorCall::IsVisible => sel!(isVisible),
+            InspectorCall::Show => sel!(show),
+            InspectorCall::Close => sel!(close),
+            InspectorCall::ShowConsole => sel!(showConsole),
+            InspectorCall::ToggleElementSelection => sel!(toggleElementSelection),
+            InspectorCall::Detach => sel!(detach),
+        }
+    }
+}
+
+/// Does this WebKit's `WKWebView` have a Web Inspector (`_inspector`)? `Capabilities::inspector`.
+pub(crate) fn has_inspector() -> bool {
+    WKWebView::class().responds_to(sel!(_inspector))
+}
+
+/// `web`'s inspector object (`-[WKWebView _inspector]`), when this WebKit has one. WebKit makes it
+/// on the first ask; the inspector's own process starts only when it is shown.
+pub(crate) fn inspector(web: &WKWebView) -> Option<Retained<AnyObject>> {
+    if !web.respondsToSelector(sel!(_inspector)) {
+        return None;
+    }
+    // SAFETY: the object answers the selector (checked just above); it takes no argument and
+    // returns an object or nil (retained by the view: `Retained` adds our own retain); main thread.
+    unsafe { msg_send![web, _inspector] }
+}
+
+/// Asks `inspector` a `BOOL` getter with no argument (`isVisible`). `None` when it does not answer
+/// the selector.
+pub(crate) fn inspector_ask(inspector: &AnyObject, getter: InspectorCall) -> Option<bool> {
+    let getter = getter.sel();
+    // SAFETY: `respondsToSelector:` is NSObject's, which every inspector object is.
+    let answers: Bool = unsafe { msg_send![inspector, respondsToSelector: getter] };
+    if !answers.as_bool() {
+        return None;
+    }
+    // SAFETY: the object answers the selector (checked just above); the getters passed here take
+    // no argument and return a `BOOL`; main thread.
+    let on: Bool = unsafe { objc2::runtime::MessageReceiver::send_message(inspector, getter, ()) };
+    Some(on.as_bool())
+}
+
+/// Sends `inspector` an action with no argument and no answer (`show`, `close`, `showConsole`,
+/// `toggleElementSelection`, `detach`). `false` when it does not answer the selector (nothing is
+/// sent).
+pub(crate) fn inspector_send(inspector: &AnyObject, action: InspectorCall) -> bool {
+    let action = action.sel();
+    // SAFETY: `respondsToSelector:` is NSObject's, which every inspector object is.
+    let answers: Bool = unsafe { msg_send![inspector, respondsToSelector: action] };
+    if !answers.as_bool() {
+        return false;
+    }
+    // SAFETY: the object answers the selector (checked just above); the actions passed here take
+    // no argument and return nothing; main thread.
+    unsafe {
+        let () = objc2::runtime::MessageReceiver::send_message(inspector, action, ());
+    }
+    true
+}
+
+/// Makes `delegate` the `_WKInspector`'s delegate (`setDelegate:`; WebKit keeps it weakly), when
+/// the inspector answers it. `false` when it does not.
+pub(crate) fn set_inspector_delegate(inspector: &AnyObject, delegate: &AnyObject) -> bool {
+    // SAFETY: `respondsToSelector:` is NSObject's, which every inspector object is.
+    let answers: Bool = unsafe { msg_send![inspector, respondsToSelector: sel!(setDelegate:)] };
+    if !answers.as_bool() {
+        return false;
+    }
+    // SAFETY: the object answers the selector (checked just above); it takes one object (an
+    // `id<_WKInspectorDelegate>`, which answers the optional method it calls) and returns nothing;
+    // main thread.
+    unsafe {
+        let () = msg_send![inspector, setDelegate: delegate];
+    }
+    true
+}
+
+/// Turns developer extras (what the inspector needs to attach) on or off for `web`'s page:
+/// `-[WKPreferences _setDeveloperExtrasEnabled:]` on the view's own preferences. `false` when this
+/// WebKit lacks it (nothing is called).
+pub(crate) fn developer_extras(web: &WKWebView, on: bool) -> bool {
+    // SAFETY: property reads of a live view on the main thread.
+    let prefs = unsafe { web.configuration().preferences() };
+    if !prefs.respondsToSelector(sel!(_setDeveloperExtrasEnabled:)) {
+        return false;
+    }
+    // SAFETY: the object answers the selector (checked just above); it takes one `BOOL` and returns
+    // nothing; main thread.
+    unsafe {
+        let () = msg_send![&prefs, _setDeveloperExtrasEnabled: Bool::new(on)];
+    }
+    true
+}
+
+/// Are developer extras on for `web` (`_developerExtrasEnabled`)? `None` without the getter. For
+/// tests.
+pub fn developer_extras_on(web: &WKWebView) -> Option<bool> {
+    // SAFETY: property reads of a live view on the main thread.
+    let prefs = unsafe { web.configuration().preferences() };
+    if !prefs.respondsToSelector(sel!(_developerExtrasEnabled)) {
+        return None;
+    }
+    // SAFETY: the object answers the selector (checked just above); no argument, a `BOOL`.
+    let on: Bool = unsafe { msg_send![&prefs, _developerExtrasEnabled] };
+    Some(on.as_bool())
 }
 
 #[cfg(test)]

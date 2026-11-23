@@ -36,12 +36,12 @@
 //! | `FocusField`, `Timer`, `FetchIcon`, `OpenExternal`, `RevealInFinder`, `CopyText`, `UpdateFetchFeed`, `UpdateStage` | nothing: the app's, not the page's (`Ok(None)`) |
 //! | `EraseStore`            | the engine's store of the key is emptied at once (`removeDataOfTypes:`) and 2 s later; the key is written to `pending-erase.txt`, and WebKit is asked to remove the store itself (`removeDataStoreForIdentifier:`) at 0, 3 and 15 s (it refuses while a view uses it, and for the rest of the run once one has); the outcome is a log line; what is still listed at the next launch is tried once more, before any view (`erase`). `Err` for `StoreKey::World`, never erased this way |
 //! | `SwitchProfile`, `DeleteProfile` | nothing: the app's (it owns the profile files), not the page's (`Ok(None)`) |
-//! | `Print`                | the print operation of the tab's view as a sheet on the window (`page_tools`; until Stream A: `Err("not built yet")`) |
-//! | `SavePage`             | `createPDFWithConfiguration:` or `createWebArchiveData`, written atomically (`O_NOFOLLOW`, a temporary file then a rename); `WebEvent::PageSaved` (`page_tools`; skeleton: `Err`) |
-//! | `Inspect`              | the private `_inspector` (`spi`), developer extras on that one view just before; never a private tab (`page_tools`; skeleton: `Err`) |
-//! | `StopLoading`          | `stopLoading`, and the load always ends with `LoadFinished` (`page_tools`; skeleton: `Err`) |
-//! | `ReloadFromOrigin`     | `reloadFromOrigin`, a load like `Reload` (`page_tools`; skeleton: `Err`) |
-//! | `PauseMedia`           | `pauseAllMediaPlayback` (`page_tools`; skeleton: `Err`) |
+//! | `Print`                | the print operation of the tab's view as a sheet on the window (`page_tools`); `Err` for a view in no window |
+//! | `SavePage`             | `createPDFWithConfiguration:` or `createWebArchiveData`, written atomically (`O_NOFOLLOW`, a temporary file then a rename); `WebEvent::PageSaved` (`page_tools`); a link, a folder or a missing folder at the path is a `PageSaved` error |
+//! | `Inspect`              | the private `_inspector` (`spi`), developer extras on that one view just before; detached before it shows (its own window, never docked in the page's slot); never a private tab or a reading view (`page_tools`) |
+//! | `StopLoading`          | `stopLoading`, and WebKit's cancel of the load in flight is its one `LoadFinished` (`page_tools`) |
+//! | `ReloadFromOrigin`     | `reloadFromOrigin`, a load like `Reload` (`page_tools`) |
+//! | `PauseMedia`           | `pauseAllMediaPlaybackWithCompletionHandler:` (`page_tools`) |
 //! | `ChooseSavePath`, `Share` | nothing: the app's (a save panel, the share picker), not the page's (`Ok(None)`) |
 //!
 //! No page dialog, sign-in or certificate question is shown here, and none blocks: each becomes
