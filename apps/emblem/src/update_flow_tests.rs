@@ -125,6 +125,8 @@ fn make_zip(dir: &Path, version: &str, build: &str, blob_bytes: usize) -> Res<Pa
 enum Body {
     Bytes(Vec<u8>),
     File(PathBuf),
+    /// A `302 Found` to this `Location`.
+    Redirect(String),
 }
 
 struct Server {
@@ -179,6 +181,14 @@ fn serve(mut stream: TcpStream, routes: &[(String, Body)], log: &Mutex<Vec<Strin
         return;
     };
     match body {
+        Body::Redirect(location) => {
+            let _ = stream.write_all(
+                format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {location}\r\nSet-Cookie: gh=secret\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+        }
         Body::Bytes(bytes) => {
             let _ = stream.write_all(
                 format!(
@@ -601,6 +611,142 @@ fn a_feed_that_is_not_signed_by_our_key_is_never_an_offer_and_no_archive_is_aske
     assert_eq!(
         release.server.requests(),
         ["/appcast.json", "/appcast.json.minisig"]
+    );
+    Ok(())
+}
+
+/// The SHA-256 of a file, streamed.
+fn sha_of_file(path: &Path) -> Res<String> {
+    let mut hasher = Sha256::new();
+    let mut file = std::fs::File::open(path)?;
+    let mut chunk = vec![0_u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(chunk.get(..n).unwrap_or_default());
+    }
+    Ok(to_hex(&hasher.finalize()))
+}
+
+/// A release laid out the way GitHub Releases serves it (ADR-008), on loopback: the feed host is
+/// `127.0.0.1` and `localhost` stands in for the CDN (`updater::TEST_ASSET_HOSTS`). The feed is at
+/// `releases/latest/download/appcast.json`, which redirects to `releases/download/v<version>/…` on
+/// the same host; the feed names the zip there, and each asset there redirects to the "CDN" with a
+/// signed query. The feed is signed over `signed_zip`; the CDN serves `served_zip`.
+fn github_release(
+    signed_zip: &Path,
+    served_zip: &Path,
+    version: &str,
+    build: u64,
+) -> Res<(TestSigner, Server, String)> {
+    let signer = TestSigner::generate()?;
+    let zip_sig = signer.sign_reader(std::fs::File::open(signed_zip)?)?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let tag = format!("/releases/download/v{version}");
+    let zip_name = format!("Emblem-{version}.zip");
+    let feed = json!({
+        "version": version,
+        "build": build,
+        "url": format!("http://127.0.0.1:{port}{tag}/{zip_name}"),
+        "sha256": sha_of_file(signed_zip)?,
+        "min_os": "14.0",
+    })
+    .to_string();
+    let feed_sig = signer.sign(feed.as_bytes())?;
+    let cdn = |name: &str| format!("http://localhost:{port}/cdn/{name}?sig=abc&se=1");
+    let mut routes = Vec::new();
+    for name in ["appcast.json", "appcast.json.minisig"] {
+        routes.push((
+            format!("/releases/latest/download/{name}"),
+            Body::Redirect(format!("{tag}/{name}")),
+        ));
+    }
+    for name in [
+        "appcast.json".to_owned(),
+        "appcast.json.minisig".to_owned(),
+        zip_name.clone(),
+        format!("{zip_name}.minisig"),
+    ] {
+        routes.push((format!("{tag}/{name}"), Body::Redirect(cdn(&name))));
+    }
+    let cdn_path = |name: &str| format!("/cdn/{name}?sig=abc&se=1");
+    routes.push((cdn_path("appcast.json"), Body::Bytes(feed.into_bytes())));
+    routes.push((
+        cdn_path("appcast.json.minisig"),
+        Body::Bytes(feed_sig.into_bytes()),
+    ));
+    routes.push((cdn_path(&zip_name), Body::File(served_zip.to_path_buf())));
+    routes.push((
+        cdn_path(&format!("{zip_name}.minisig")),
+        Body::Bytes(zip_sig.into_bytes()),
+    ));
+    let server = Server::start_on(listener, routes)?;
+    let feed_url = format!("http://127.0.0.1:{port}/releases/latest/download/appcast.json");
+    Ok((signer, server, feed_url))
+}
+
+/// ADR-008 through the real engine and the app's bridge: a GitHub-shaped release (every file one
+/// or two redirects away, the last on the CDN's stand-in) is checked, offered, downloaded and
+/// staged, and every file was verified as before (the feed's signature, the zip's SHA-256 in the
+/// signed feed and its own signature).
+#[test]
+fn a_release_served_through_githubs_redirects_is_staged() -> Res<()> {
+    let work = tempfile::tempdir()?;
+    let zip = make_zip(work.path(), "0.1.1", "0.1.1", 0)?;
+    let (signer, server, feed_url) = github_release(&zip, &zip, "0.1.1", 1_001)?;
+    let mut rig = Rig::new(&feed_url, signer.public_key(), false)?;
+    let answer = rig.press("update.checkNow")?.map_err(|e| e.to_string())?;
+    assert_eq!(answer["state"], json!("offer"), "{answer}");
+    let answer = rig.press("update.install")?.map_err(|e| e.to_string())?;
+    assert_eq!(answer["state"], json!("staged"), "{answer}");
+    assert!(rig.updates_dir().join("1001/Emblem.zip").is_file());
+    let seen = server.requests();
+    assert_eq!(
+        seen,
+        [
+            "/releases/latest/download/appcast.json",
+            "/releases/download/v0.1.1/appcast.json",
+            "/cdn/appcast.json?sig=abc&se=1",
+            "/releases/latest/download/appcast.json.minisig",
+            "/releases/download/v0.1.1/appcast.json.minisig",
+            "/cdn/appcast.json.minisig?sig=abc&se=1",
+            "/releases/download/v0.1.1/Emblem-0.1.1.zip.minisig",
+            "/cdn/Emblem-0.1.1.zip.minisig?sig=abc&se=1",
+            "/releases/download/v0.1.1/Emblem-0.1.1.zip",
+            "/cdn/Emblem-0.1.1.zip?sig=abc&se=1",
+        ]
+    );
+    Ok(())
+}
+
+/// ADR-008: following the redirect changes nothing about what is trusted. The CDN serves another
+/// zip than the one the signed feed names (a real, well-formed one, of the same version): its
+/// SHA-256 is not the feed's, so it is refused and nothing is left staged.
+#[test]
+fn a_zip_from_the_cdn_that_is_not_the_feeds_is_refused_after_the_redirect() -> Res<()> {
+    let work = tempfile::tempdir()?;
+    let signed = make_zip(work.path(), "0.1.1", "0.1.1", 0)?;
+    let other_dir = tempfile::tempdir()?;
+    let served = make_zip(other_dir.path(), "0.1.1", "0.1.1", 4_096)?;
+    assert_ne!(sha_of_file(&signed)?, sha_of_file(&served)?);
+    let (signer, server, feed_url) = github_release(&signed, &served, "0.1.1", 1_001)?;
+    let mut rig = Rig::new(&feed_url, signer.public_key(), false)?;
+    rig.press("update.checkNow")?.map_err(|e| e.to_string())?;
+    let answer = rig.press("update.install")?;
+    match answer {
+        Err(e) => assert_eq!(e.message, UpdateFailure::BadHash.sentence()),
+        Ok(v) => return Err(format!("a zip that is not the feed's was accepted: {v}").into()),
+    }
+    assert!(!rig.updates_dir().join("1001").exists());
+    // The download did go through the redirect: the refusal is the hash's, not the network's.
+    assert!(
+        server
+            .requests()
+            .iter()
+            .any(|p| p == "/cdn/Emblem-0.1.1.zip?sig=abc&se=1")
     );
     Ok(())
 }

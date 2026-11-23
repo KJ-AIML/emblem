@@ -33,16 +33,28 @@ pub enum Purpose {
         page: SiteUrl,
         page_declared: Vec<SiteUrl>,
     },
-    /// The updater's feed and archive: only `https`, only on the feed host set in the blueprint.
-    Update { feed_host: String },
+    /// The updater's feed and archive: only `https`, only on the feed host set in the blueprint,
+    /// with no query or fragment. A redirect may stay on the feed host or go to one of
+    /// `asset_hosts` (the blueprint's `UPDATE_ASSET_HOSTS`, GitHub's download CDN: ADR-008), and
+    /// only by the rule of `follow_update_redirect`.
+    Update {
+        feed_host: String,
+        asset_hosts: &'static [&'static str],
+    },
     /// The test seam for the updater, and it does not exist in a release build: this variant is
     /// compiled only under `debug_assertions`, so no release binary can name it, whatever the
     /// config or the command line says. It lets a test world's loopback feed (`http://127.0.0.1`,
     /// `http://localhost` or `http://[::1]`, on this one `port`, nothing else) stand in for the
     /// feed host, so `good_update_staged` can run against a `TcpListener`. The real purpose,
     /// `Update`, is https only and is unchanged by it.
+    ///
+    /// `asset_hosts` stand in for the CDN the same way: loopback names (`localhost`) a redirect may
+    /// go to, over http and on the same `port`, by the same rule as the real purpose's.
     #[cfg(debug_assertions)]
-    UpdateTestLoopback { port: u16 },
+    UpdateTestLoopback {
+        port: u16,
+        asset_hosts: &'static [&'static str],
+    },
 }
 
 /// The alarm for the release side of the loopback seam (NET-4). In a release build `Purpose` has
@@ -71,15 +83,16 @@ pub fn allowed(purpose: &Purpose, url: &SiteUrl) -> Result<(), ErrorCode> {
                 page,
                 page_declared,
             } => page_declared.contains(url) && icon_suits_page(page, url),
-            Purpose::Update { feed_host } => {
+            Purpose::Update { feed_host, .. } => {
                 url.scheme() == "https"
                     && !feed_host.is_empty()
+                    && !url.as_str().contains(['?', '#'])
                     && url
                         .host_str()
                         .is_some_and(|h| h.eq_ignore_ascii_case(feed_host))
             }
             #[cfg(debug_assertions)]
-            Purpose::UpdateTestLoopback { port } => {
+            Purpose::UpdateTestLoopback { port, .. } => {
                 url.scheme() == "http"
                     && url.port_or_known_default() == Some(*port)
                     && url
@@ -168,27 +181,212 @@ fn icon_suits_page(page: &SiteUrl, icon: &SiteUrl) -> bool {
 /// May a request for `purpose` that went to `from` follow a redirect to `to`? Only to the same
 /// host, over `http` or `https`, never from `https` down to `http`, and never with credentials. A
 /// `Favicon` redirect must also suit the page like the first address did (`icon_suits_page`).
-/// An `Update` redirect (and the test seam's) must also keep the scheme and the port, and pass
-/// `allowed` again.
+/// An `Update` redirect (and the test seam's) is `follow_update_redirect`'s decision for a `302`
+/// from `from` (as a first hop): the feed host on the same port, or an asset host (ADR-008).
 pub fn redirect_allowed(purpose: &Purpose, from: &SiteUrl, to: &SiteUrl) -> bool {
+    if let Some(rule) = UpdateRedirects::of(purpose, from) {
+        let visited = [from.clone()];
+        return follow_update_redirect(&rule, from, &visited, 302, Some(to.as_str())).is_ok();
+    }
     let downgrade = from.scheme() == "https" && to.scheme() != "https";
     let same_host = from.host_str().is_some() && from.host_str() == to.host_str();
     let base =
         matches!(to.scheme(), "http" | "https") && !downgrade && !to.has_credentials() && same_host;
     match purpose {
         Purpose::Favicon { page, .. } => base && icon_suits_page(page, to),
-        Purpose::Update { .. } => {
-            base && from.scheme() == to.scheme()
-                && from.port_or_known_default() == to.port_or_known_default()
-                && allowed(purpose, to).is_ok()
-        }
+        // Answered above.
+        Purpose::Update { .. } => false,
         #[cfg(debug_assertions)]
-        Purpose::UpdateTestLoopback { .. } => {
-            base && from.scheme() == to.scheme()
-                && from.port_or_known_default() == to.port_or_known_default()
-                && allowed(purpose, to).is_ok()
+        Purpose::UpdateTestLoopback { .. } => false,
+    }
+}
+
+/// The redirect statuses an update request may follow. `303` (turn the request into another GET
+/// elsewhere), `300`, `304`, `305` and the rest are refused: GitHub answers a release asset with
+/// `302`.
+pub const UPDATE_REDIRECT_STATUSES: [u16; 4] = [301, 302, 307, 308];
+
+/// How an update request may be redirected (ADR-008): the one table, built from the purpose and
+/// the first address (`UpdateRedirects::of`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateRedirects<'a> {
+    /// The only scheme: `https` (`http` for the debug-only loopback seam).
+    pub scheme: &'static str,
+    /// The feed's host: a hop may come back to it, on `feed_port`, with no query.
+    pub feed_host: &'a str,
+    pub feed_port: Option<u16>,
+    /// The CDN's names, matched whole (ASCII case aside), never as a suffix.
+    pub asset_hosts: &'a [&'a str],
+    /// The only port on an asset host: 443 (the seam's own port in a test).
+    pub asset_port: Option<u16>,
+    /// The most redirects followed for one request.
+    pub max_hops: usize,
+}
+
+impl<'a> UpdateRedirects<'a> {
+    /// The table for a request under `purpose` that started at `start`; `None` for a purpose that
+    /// is not the updater's (its redirects keep the old same-host rule, `redirect_allowed`).
+    pub fn of(purpose: &'a Purpose, start: &'a SiteUrl) -> Option<UpdateRedirects<'a>> {
+        match purpose {
+            Purpose::Favicon { .. } => None,
+            Purpose::Update {
+                feed_host,
+                asset_hosts,
+            } => Some(UpdateRedirects {
+                scheme: "https",
+                feed_host,
+                feed_port: start.port_or_known_default(),
+                asset_hosts,
+                asset_port: Some(443),
+                max_hops: crate::fetch::MAX_REDIRECTS,
+            }),
+            #[cfg(debug_assertions)]
+            Purpose::UpdateTestLoopback { port, asset_hosts } => Some(UpdateRedirects {
+                scheme: "http",
+                feed_host: start.host_str().unwrap_or_default(),
+                feed_port: Some(*port),
+                asset_hosts,
+                asset_port: Some(*port),
+                max_hops: crate::fetch::MAX_REDIRECTS,
+            }),
         }
     }
+}
+
+/// Why an update redirect was not followed. Every one is `ErrorCode::EgressDenied` (`code`), and
+/// nothing is fetched from the target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RedirectDenied {
+    /// The status is not one of `UPDATE_REDIRECT_STATUSES`.
+    NotARedirect(u16),
+    /// No `Location`, or one that is not text.
+    NoLocation,
+    /// A `Location` that is not an address (or not one on the web).
+    BadLocation,
+    /// From `https` down to `http`.
+    Downgrade,
+    /// Another scheme than the purpose's.
+    WrongScheme,
+    /// A user name or a password in the target: it would be sent as credentials.
+    Credentials,
+    /// A fragment, or a query on the feed's own host.
+    QueryOrFragment,
+    /// A host that is neither the feed's nor one of the asset hosts.
+    HostNotAllowed,
+    /// The right host on another port.
+    WrongPort,
+    /// More than `max_hops` redirects.
+    TooManyHops,
+    /// The target was already asked for in this request.
+    Loop,
+}
+
+impl RedirectDenied {
+    /// Always `EgressDenied` (R2).
+    pub fn code(self) -> ErrorCode {
+        ErrorCode::EgressDenied
+    }
+
+    /// One fixed sentence for a log or a test, never text from the server.
+    pub fn message(self) -> &'static str {
+        match self {
+            RedirectDenied::NotARedirect(_) => {
+                "update redirect refused: only 301, 302, 307 and 308 are followed"
+            }
+            RedirectDenied::NoLocation => "update redirect refused: no Location",
+            RedirectDenied::BadLocation => {
+                "update redirect refused: the Location is not an address"
+            }
+            RedirectDenied::Downgrade => "update redirect refused: https down to http",
+            RedirectDenied::WrongScheme => "update redirect refused: not https",
+            RedirectDenied::Credentials => {
+                "update redirect refused: the target carries credentials"
+            }
+            RedirectDenied::QueryOrFragment => {
+                "update redirect refused: a fragment, or a query on the feed's host"
+            }
+            RedirectDenied::HostNotAllowed => {
+                "update redirect refused: the host is not the feed's or an allowed asset host"
+            }
+            RedirectDenied::WrongPort => "update redirect refused: another port",
+            RedirectDenied::TooManyHops => "update redirect refused: too many redirects",
+            RedirectDenied::Loop => "update redirect refused: a redirect loop",
+        }
+    }
+}
+
+/// The one decision for a redirect of an update request (ADR-008): the response at `from` said
+/// `status` with `location`; `visited` is every address already asked for in this request, the
+/// first one included (so `visited.len() - 1` redirects were followed). `Ok` is the next address
+/// to ask; it may be:
+///
+/// - on the feed's host: `rule.scheme`, the feed's port, no query or fragment (GitHub's
+///   `releases/latest/download/…` to `releases/download/<tag>/…`);
+/// - on one of `rule.asset_hosts`, compared whole: `rule.scheme`, `rule.asset_port`, no fragment
+///   (a query is the CDN's own signed token, and is allowed there only).
+///
+/// Never with credentials, never down from https, never past `rule.max_hops`, never to an address
+/// already asked. A relative `Location` is read against `from` and judged as the result.
+pub fn follow_update_redirect(
+    rule: &UpdateRedirects<'_>,
+    from: &SiteUrl,
+    visited: &[SiteUrl],
+    status: u16,
+    location: Option<&str>,
+) -> Result<SiteUrl, RedirectDenied> {
+    if !UPDATE_REDIRECT_STATUSES.contains(&status) {
+        return Err(RedirectDenied::NotARedirect(status));
+    }
+    if visited.len() > rule.max_hops {
+        return Err(RedirectDenied::TooManyHops);
+    }
+    let location = location
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .ok_or(RedirectDenied::NoLocation)?;
+    let to = from.join(location).ok_or(RedirectDenied::BadLocation)?;
+    if !matches!(to.scheme(), "http" | "https") {
+        return Err(RedirectDenied::BadLocation);
+    }
+    if from.scheme() == "https" && to.scheme() != "https" {
+        return Err(RedirectDenied::Downgrade);
+    }
+    if to.scheme() != rule.scheme {
+        return Err(RedirectDenied::WrongScheme);
+    }
+    if to.has_credentials() {
+        return Err(RedirectDenied::Credentials);
+    }
+    let host = to.host_str().unwrap_or_default();
+    let text = to.as_str();
+    if host.is_empty() {
+        return Err(RedirectDenied::BadLocation);
+    }
+    if !rule.feed_host.is_empty() && host.eq_ignore_ascii_case(rule.feed_host) {
+        if text.contains(['?', '#']) {
+            return Err(RedirectDenied::QueryOrFragment);
+        }
+        if to.port_or_known_default() != rule.feed_port {
+            return Err(RedirectDenied::WrongPort);
+        }
+    } else if rule
+        .asset_hosts
+        .iter()
+        .any(|allowed| !allowed.is_empty() && host.eq_ignore_ascii_case(allowed))
+    {
+        if text.contains('#') {
+            return Err(RedirectDenied::QueryOrFragment);
+        }
+        if to.port_or_known_default() != rule.asset_port {
+            return Err(RedirectDenied::WrongPort);
+        }
+    } else {
+        return Err(RedirectDenied::HostNotAllowed);
+    }
+    if visited.contains(&to) {
+        return Err(RedirectDenied::Loop);
+    }
+    Ok(to)
 }
 
 #[cfg(test)]
@@ -423,6 +621,7 @@ mod tests {
     fn other_purpose_host_denied() {
         let update = Purpose::Update {
             feed_host: "updates.emblem.test".to_owned(),
+            asset_hosts: &[],
         };
         assert_eq!(
             allowed(&update, &url("https://updates.emblem.test/feed.json")),
@@ -448,6 +647,7 @@ mod tests {
         // An empty feed host allows nothing.
         let none = Purpose::Update {
             feed_host: String::new(),
+            asset_hosts: &[],
         };
         assert_eq!(
             allowed(&none, &url("https://updates.emblem.test/")),
@@ -495,6 +695,7 @@ mod tests {
     fn an_update_redirect_keeps_scheme_host_and_port_and_its_purpose() {
         let update = Purpose::Update {
             feed_host: "updates.emblem.test".to_owned(),
+            asset_hosts: &[],
         };
         let from = url("https://updates.emblem.test/feed.json");
         assert!(redirect_allowed(
@@ -523,6 +724,7 @@ mod tests {
         for feed_host in ["127.0.0.1", "localhost", "updates.emblem.test"] {
             let update = Purpose::Update {
                 feed_host: feed_host.to_owned(),
+                asset_hosts: &[],
             };
             for denied in [
                 "http://127.0.0.1/appcast.json",
@@ -542,6 +744,7 @@ mod tests {
         // only when it is the feed host itself.
         let local = Purpose::Update {
             feed_host: "127.0.0.1".to_owned(),
+            asset_hosts: &[],
         };
         assert_eq!(
             allowed(&local, &url("https://127.0.0.1/appcast.json")),
@@ -563,7 +766,10 @@ mod tests {
     #[cfg(debug_assertions)]
     #[test]
     fn the_loopback_seam_exists_in_a_debug_build() {
-        let seam = Purpose::UpdateTestLoopback { port: 1 };
+        let seam = Purpose::UpdateTestLoopback {
+            port: 1,
+            asset_hosts: &[],
+        };
         assert_eq!(
             allowed(&seam, &url("http://127.0.0.1:1/appcast.json")),
             Ok(())
@@ -573,7 +779,10 @@ mod tests {
     #[cfg(debug_assertions)]
     #[test]
     fn the_test_seam_allows_http_to_this_one_loopback_port_and_nothing_else() {
-        let seam = Purpose::UpdateTestLoopback { port: 8123 };
+        let seam = Purpose::UpdateTestLoopback {
+            port: 8123,
+            asset_hosts: &[],
+        };
         for ok in [
             "http://127.0.0.1:8123/appcast.json",
             "http://localhost:8123/Emblem.zip",
@@ -618,11 +827,282 @@ mod tests {
         assert_eq!(
             allowed(
                 &Purpose::Update {
-                    feed_host: "127.0.0.1".to_owned()
+                    feed_host: "127.0.0.1".to_owned(),
+                    asset_hosts: &[],
                 },
                 &url("http://127.0.0.1:8123/appcast.json")
             ),
             Err(ErrorCode::EgressDenied)
         );
+    }
+
+    const CDN: &[&str] = &[
+        "release-assets.githubusercontent.com",
+        "objects.githubusercontent.com",
+        "github-releases.githubusercontent.com",
+    ];
+
+    fn github() -> Purpose {
+        Purpose::Update {
+            feed_host: "github.com".to_owned(),
+            asset_hosts: CDN,
+        }
+    }
+
+    /// ADR-008, the redirect decision as a table: what GitHub Releases does is followed, and every
+    /// other shape is refused with its own reason, each `EgressDenied`.
+    #[test]
+    fn the_update_redirect_decision_table() {
+        let purpose = github();
+        let start = url("https://github.com/KJ-AIML/emblem/releases/latest/download/appcast.json");
+        let rule = UpdateRedirects::of(&purpose, &start).unwrap();
+        let tag = url("https://github.com/KJ-AIML/emblem/releases/download/v0.1.0/appcast.json");
+        let cdn = "https://release-assets.githubusercontent.com/github-production-release-asset/1/2?sp=r&sv=2018&sig=abc";
+        let one = |from: &SiteUrl, status: u16, location: Option<&str>| {
+            follow_update_redirect(&rule, from, std::slice::from_ref(&start), status, location)
+        };
+        // Followed: the same-host hop to the tag, then each CDN name (with its signed query).
+        assert_eq!(one(&start, 302, Some(tag.as_str())), Ok(tag.clone()));
+        for host in CDN {
+            let to = format!("https://{host}/asset/1?token=x");
+            assert_eq!(one(&tag, 302, Some(&to)), Ok(url(&to)), "{host}");
+        }
+        for status in UPDATE_REDIRECT_STATUSES {
+            assert_eq!(one(&tag, status, Some(cdn)), Ok(url(cdn)), "{status}");
+        }
+        // Case and an explicit :443 are the same address.
+        assert!(
+            one(
+                &tag,
+                302,
+                Some("https://Release-Assets.GitHubUserContent.com:443/a")
+            )
+            .is_ok()
+        );
+        // A relative Location is read against the current address and judged as the result.
+        assert_eq!(
+            one(
+                &start,
+                302,
+                Some("/KJ-AIML/emblem/releases/download/v0.1.0/appcast.json")
+            ),
+            Ok(tag.clone())
+        );
+        let on_cdn = url("https://release-assets.githubusercontent.com/a/b");
+        assert_eq!(
+            one(&on_cdn, 302, Some("c?x=1")),
+            Ok(url("https://release-assets.githubusercontent.com/a/c?x=1"))
+        );
+        // Refused, each for its reason.
+        let refused: &[(u16, Option<&str>, RedirectDenied)] = &[
+            (
+                302,
+                Some("https://release-assets.githubusercontent.com.evil.example/a"),
+                RedirectDenied::HostNotAllowed,
+            ),
+            (
+                302,
+                Some("https://evilgithubusercontent.com/a"),
+                RedirectDenied::HostNotAllowed,
+            ),
+            (
+                302,
+                Some("https://x.release-assets.githubusercontent.com/a"),
+                RedirectDenied::HostNotAllowed,
+            ),
+            (
+                302,
+                Some("https://githubusercontent.com/a"),
+                RedirectDenied::HostNotAllowed,
+            ),
+            (
+                302,
+                Some("https://raw.githubusercontent.com/a"),
+                RedirectDenied::HostNotAllowed,
+            ),
+            (
+                302,
+                Some("https://release-assets.githubusercontent.com./a"),
+                RedirectDenied::HostNotAllowed,
+            ),
+            (
+                302,
+                Some("https://api.github.com/a"),
+                RedirectDenied::HostNotAllowed,
+            ),
+            (
+                302,
+                Some("https://185.199.108.133/a"),
+                RedirectDenied::HostNotAllowed,
+            ),
+            (
+                302,
+                Some("https://[2606:50c0:8000::154]/a"),
+                RedirectDenied::HostNotAllowed,
+            ),
+            (
+                302,
+                Some("https://127.0.0.1/a"),
+                RedirectDenied::HostNotAllowed,
+            ),
+            // IDN look-alikes: a Cyrillic "е" and a dotless "ı" become punycode, never the name.
+            (
+                302,
+                Some("https://r\u{0435}lease-assets.githubusercontent.com/a"),
+                RedirectDenied::HostNotAllowed,
+            ),
+            (
+                302,
+                Some("https://release-assets.g\u{0131}thubusercontent.com/a"),
+                RedirectDenied::HostNotAllowed,
+            ),
+            (
+                302,
+                Some("http://release-assets.githubusercontent.com/a"),
+                RedirectDenied::Downgrade,
+            ),
+            (
+                302,
+                Some("https://release-assets.githubusercontent.com:8443/a"),
+                RedirectDenied::WrongPort,
+            ),
+            (
+                302,
+                Some("https://github.com:8443/a"),
+                RedirectDenied::WrongPort,
+            ),
+            (
+                302,
+                Some("https://user:pw@release-assets.githubusercontent.com/a"),
+                RedirectDenied::Credentials,
+            ),
+            (
+                302,
+                Some("https://token@release-assets.githubusercontent.com/a"),
+                RedirectDenied::Credentials,
+            ),
+            (
+                302,
+                Some("https://release-assets.githubusercontent.com/a#x"),
+                RedirectDenied::QueryOrFragment,
+            ),
+            (
+                302,
+                Some("https://github.com/x?y=1"),
+                RedirectDenied::QueryOrFragment,
+            ),
+            (
+                302,
+                Some("https://github.com/x#y"),
+                RedirectDenied::QueryOrFragment,
+            ),
+            (302, Some("file:///etc/passwd"), RedirectDenied::BadLocation),
+            (
+                302,
+                Some("ftp://release-assets.githubusercontent.com/a"),
+                RedirectDenied::BadLocation,
+            ),
+            (302, None, RedirectDenied::NoLocation),
+            (302, Some(""), RedirectDenied::NoLocation),
+            (302, Some("   "), RedirectDenied::NoLocation),
+            (303, Some(cdn), RedirectDenied::NotARedirect(303)),
+            (300, Some(cdn), RedirectDenied::NotARedirect(300)),
+            (304, Some(cdn), RedirectDenied::NotARedirect(304)),
+            (305, Some(cdn), RedirectDenied::NotARedirect(305)),
+            (200, Some(cdn), RedirectDenied::NotARedirect(200)),
+        ];
+        for (status, location, why) in refused {
+            let got = one(&tag, *status, *location);
+            assert_eq!(got, Err(*why), "{status} {location:?}");
+            assert_eq!(why.code(), ErrorCode::EgressDenied);
+            assert!(why.message().starts_with("update redirect refused"));
+        }
+        // A plain-http start (the seam's shape) under the real purpose is still not https.
+        let plain = url("http://github.com/a");
+        assert_eq!(
+            one(&plain, 302, Some("http://github.com/b")),
+            Err(RedirectDenied::WrongScheme)
+        );
+        // Three hops are followed, the fourth is refused.
+        let hop = |n: usize| url(&format!("https://release-assets.githubusercontent.com/{n}"));
+        let mut visited = vec![start.clone()];
+        let mut from = start.clone();
+        for n in 1..=3 {
+            let next = follow_update_redirect(&rule, &from, &visited, 302, Some(hop(n).as_str()));
+            assert_eq!(next, Ok(hop(n)), "hop {n}");
+            visited.push(hop(n));
+            from = hop(n);
+        }
+        assert_eq!(
+            follow_update_redirect(&rule, &from, &visited, 302, Some(hop(4).as_str())),
+            Err(RedirectDenied::TooManyHops)
+        );
+        // A loop: back to an address already asked, the start included.
+        let visited = vec![start.clone(), tag.clone()];
+        assert_eq!(
+            follow_update_redirect(&rule, &tag, &visited, 302, Some(start.as_str())),
+            Err(RedirectDenied::Loop)
+        );
+        assert_eq!(
+            follow_update_redirect(&rule, &tag, &visited, 302, Some(tag.as_str())),
+            Err(RedirectDenied::Loop)
+        );
+    }
+
+    /// The asset hosts belong to the updater alone: a favicon redirect to the CDN is another host,
+    /// and an update purpose with no asset hosts keeps every hop on the feed host.
+    #[test]
+    fn only_the_update_purpose_may_leave_its_host_and_only_for_its_list() {
+        let fav = favicon(&["https://a.test/i.png"]);
+        assert!(!redirect_allowed(
+            &fav,
+            &url("https://a.test/i.png"),
+            &url("https://release-assets.githubusercontent.com/i.png")
+        ));
+        let bare = Purpose::Update {
+            feed_host: "github.com".to_owned(),
+            asset_hosts: &[],
+        };
+        let from = url("https://github.com/a");
+        assert!(!redirect_allowed(
+            &bare,
+            &from,
+            &url("https://release-assets.githubusercontent.com/a")
+        ));
+        assert!(redirect_allowed(
+            &github(),
+            &from,
+            &url("https://release-assets.githubusercontent.com/a")
+        ));
+        // An empty name in the list matches nothing.
+        let empty = Purpose::Update {
+            feed_host: "github.com".to_owned(),
+            asset_hosts: &[""],
+        };
+        assert!(!redirect_allowed(
+            &empty,
+            &from,
+            &url("https://evil.test/a")
+        ));
+        // The first address itself is never the CDN, and never has a query or fragment.
+        for denied in [
+            "https://release-assets.githubusercontent.com/a",
+            "https://github.com/KJ-AIML/emblem/releases/latest/download/appcast.json?x=1",
+            "https://github.com/KJ-AIML/emblem/releases/latest/download/appcast.json#x",
+        ] {
+            assert_eq!(
+                allowed(&github(), &url(denied)),
+                Err(ErrorCode::EgressDenied),
+                "{denied}"
+            );
+        }
+        for ok in [
+            "https://github.com/KJ-AIML/emblem/releases/latest/download/appcast.json",
+            "https://github.com/KJ-AIML/emblem/releases/latest/download/appcast.json.minisig",
+            "https://github.com/KJ-AIML/emblem/releases/download/v0.1.0/Emblem-0.1.0.zip",
+            "https://github.com/KJ-AIML/emblem/releases/download/v0.1.0/Emblem-0.1.0.zip.minisig",
+        ] {
+            assert_eq!(allowed(&github(), &url(ok)), Ok(()), "{ok}");
+        }
     }
 }

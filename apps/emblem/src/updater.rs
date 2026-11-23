@@ -347,7 +347,8 @@ impl Runtime {
         }
     }
 
-    /// The purpose every request is made under (R2): https and the feed's host. A test world in a
+    /// The purpose every request is made under (R2): https and the feed's host, redirects to the
+    /// blueprint's asset hosts (GitHub's CDN, ADR-008). A test world in a
     /// debug build (`UpdateConfig::loopback_http`) gets the loopback seam instead: http, that one
     /// port. In a release build that arm does not exist, so the real purpose is always the one used.
     pub fn purpose(&self) -> Purpose {
@@ -355,13 +356,21 @@ impl Runtime {
         if self.config.loopback_http() {
             return Purpose::UpdateTestLoopback {
                 port: self.config.feed().port_or_known_default().unwrap_or(0),
+                asset_hosts: TEST_ASSET_HOSTS,
             };
         }
         Purpose::Update {
             feed_host: self.config.feed().host_str().unwrap_or_default().to_owned(),
+            asset_hosts: emblem_blueprint::UPDATE_ASSET_HOSTS,
         }
     }
 }
+
+/// The loopback seam's stand-in for GitHub's download CDN: a test world's feed on `127.0.0.1` may
+/// be redirected to `localhost` on the same port, by the same rule as the real purpose's redirect
+/// to `emblem_blueprint::UPDATE_ASSET_HOSTS` (ADR-008). Debug builds only, like the seam.
+#[cfg(debug_assertions)]
+pub const TEST_ASSET_HOSTS: &[&str] = &["localhost"];
 
 /// How a network failure is told: one of the fixed reasons, never the error's own text.
 pub fn failure_of(e: &NetError) -> UpdateFailure {

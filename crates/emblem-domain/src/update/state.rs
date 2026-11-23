@@ -344,6 +344,34 @@ mod tests {
         assert!(!config.loopback_http());
     }
 
+    /// ADR-008: the feed address the owner fills for GitHub Releases is a usable config, and its
+    /// signature is the asset beside it (`appcast.json.minisig` on the same `latest/download/`).
+    #[test]
+    fn the_github_releases_feed_address_is_usable() {
+        let signer = TestSigner::generate().unwrap();
+        let feed = "https://github.com/KJ-AIML/emblem/releases/latest/download/appcast.json";
+        let config = UpdateConfig::new(feed, signer.public_key(), false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(config.feed().host_str(), Some("github.com"));
+        assert_eq!(
+            config.signature_url().unwrap().as_str(),
+            "https://github.com/KJ-AIML/emblem/releases/latest/download/appcast.json.minisig"
+        );
+        for bad in [
+            "https://github.com/KJ-AIML/emblem/releases/latest/download/appcast.json?raw=1",
+            "https://github.com/KJ-AIML/emblem/releases/latest/download/appcast.json#x",
+            "http://github.com/KJ-AIML/emblem/releases/latest/download/appcast.json",
+            "https://me@github.com/KJ-AIML/emblem/releases/latest/download/appcast.json",
+        ] {
+            assert_eq!(
+                UpdateConfig::new(bad, signer.public_key(), false),
+                Err(ConfigError::BadFeed),
+                "{bad}"
+            );
+        }
+    }
+
     #[test]
     fn a_feed_or_key_that_cannot_be_used_is_an_error_not_a_silent_off() {
         let signer = TestSigner::generate().unwrap();

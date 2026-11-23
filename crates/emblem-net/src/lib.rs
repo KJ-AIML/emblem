@@ -8,7 +8,8 @@
 //!   names are not resolved, so a name that points at a private address is not caught);
 //! - `fetch`: one blocking GET with an ephemeral agent: no cookies, the system's TLS and trust
 //!   store, the pages' own user agent, 8 s for the whole request (body included), no redirect to
-//!   another host (an `Update` redirect keeps scheme, host and port and passes `allowed` again),
+//!   another host (an `Update` redirect may stay on the feed host or go to one of its exact
+//!   `asset_hosts`, https on 443, at most 3 hops, no loop: `follow_update_redirect`, ADR-008),
 //!   `max_bytes` enforced while the body is read;
 //!   `fetch_to_file` streams a large body (the update archive) to a new file instead, hashing it as
 //!   it arrives, with a total size cap, mode 0600, the partial file removed on any failure, and
@@ -27,5 +28,8 @@ mod purpose;
 mod worker;
 
 pub use fetch::{FILE_TIMEOUT, FileRequest, MAX_REDIRECTS, Received, TIMEOUT};
-pub use purpose::{Purpose, allowed, redirect_allowed};
+pub use purpose::{
+    Purpose, RedirectDenied, UPDATE_REDIRECT_STATUSES, UpdateRedirects, allowed,
+    follow_update_redirect, redirect_allowed,
+};
 pub use worker::{Fetcher, MAX_CONCURRENT, NetDone, NetError, NetRequest, NetWorker};
