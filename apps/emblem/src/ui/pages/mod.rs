@@ -92,7 +92,7 @@ pub fn slot_page(
         return Some(hidden::page(state, theme, browser));
     }
     if view.title == InternalPage::Passwords.title() {
-        return Some(passwords::page(state));
+        return Some(passwords::page(state, browser));
     }
     if view.title == InternalPage::History.title() {
         return Some(history.clone().into_any_element());
