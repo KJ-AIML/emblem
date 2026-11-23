@@ -419,42 +419,51 @@ impl Command for TabReopen {
     type Params = ReopenParams;
     type Output = Opened;
 
-    fn available(s: &emblem_domain::BrowserState) -> Result<(), DisabledReason> {
-        if s.strip.closed.is_empty() {
-            Err(NO_CLOSED_TAB)
-        } else {
-            Ok(())
-        }
-    }
-
+    // No `available` check: with nothing closed, `{}` answers `Unavailable` (`NO_CLOSED_TAB`) from
+    // `run`, and `{tab}` answers `NotFound` as for any tab the list does not hold (a Recently
+    // Closed row whose tab was reopened by ⇧⌘T meanwhile).
     fn examples() -> Vec<Example<ReopenParams>> {
-        vec![Example::ok(
-            ReopenParams { tab: None },
-            "reopen the last closed tab",
-        )]
+        vec![
+            Example::ok(ReopenParams { tab: None }, "reopen the last closed tab"),
+            Example::err(
+                ReopenParams {
+                    tab: Some(TabId(99)),
+                },
+                ErrorCode::NotFound,
+                "a tab that is not in the reopen list (History > Recently Closed)",
+            ),
+        ]
     }
 
-    // Stream C reopens the closed tab `tab` names; the skeleton reopens the last one either way.
-    fn run(ctx: &mut Ctx<'_>, _: ReopenParams) -> Result<Outcome<Opened>, CmdError> {
-        let closed = ctx
-            .state()
-            .strip
-            .closed
-            .last()
-            .ok_or(CmdError::new(NO_CLOSED_TAB.code, NO_CLOSED_TAB.message))?;
+    /// `tab` (History > Recently Closed): that entry of the reopen list, wherever it is in it; the
+    /// others keep their order. Without it, the last one closed (⇧⌘T). Either way only the
+    /// reopened tab is woken (R1).
+    fn run(ctx: &mut Ctx<'_>, p: ReopenParams) -> Result<Outcome<Opened>, CmdError> {
+        let closed = &ctx.state().strip.closed;
+        let closed = match p.tab {
+            Some(id) => closed
+                .iter()
+                .rev()
+                .find(|c| c.tab.id == id)
+                .ok_or(CmdError::new(ErrorCode::NotFound, NOT_IN_THE_LIST))?,
+            None => closed
+                .last()
+                .ok_or(CmdError::new(NO_CLOSED_TAB.code, NO_CLOSED_TAB.message))?,
+        };
         let mut tab = closed.tab.clone();
+        let index = closed.index;
         tab.last_used = ctx.now();
         let id = tab.id;
         // `TabOpened` takes the tab off the closed list; `TabMoved` puts it back at its place.
         ctx.emit(Event::TabOpened(tab.clone()));
-        ctx.emit(Event::TabMoved {
-            id,
-            to: closed.index,
-        });
+        ctx.emit(Event::TabMoved { id, to: index });
         select_and_wake(ctx, &tab);
         Ok(Outcome::Ready(Opened { id }))
     }
 }
+
+/// `tab.reopen {tab}` for a tab the list does not hold (reopened meanwhile, or forgotten).
+const NOT_IN_THE_LIST: &str = "that tab is no longer in the list";
 
 const NO_CLOSED_TAB: DisabledReason = DisabledReason {
     code: ErrorCode::Unavailable,
