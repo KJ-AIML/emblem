@@ -11,19 +11,25 @@
 //! - `SearchTabs` (Search Tabs…, ⌘K with `tab_switching` on): the placeholder "Search open tabs";
 //!   each edit asks `field.suggest {text, tabs: true}` (only open tabs, `tabs::find_open`), the
 //!   first row is chosen; Up/Down move, ⌘K again moves down one row (`begin_mode` while the mode is
-//!   on); Enter picks the chosen row (`tab.select`, the window's `pick`); with no tab to offer the
+//!   on, while the field has the keyboard; without it ⌘K begins again and takes the keyboard back);
+//!   Enter picks the chosen row (`tab.select`, the window's `pick`); with no tab to offer the
 //!   panel shows one dim row, "No other open tabs" (`suggestions::NO_OTHER_TABS`), and Enter only
 //!   closes the field. Esc ends it and the page has the keyboard.
 //! - `Rename(tab)` (Tabs > Rename Tab…): the text is the tab's label, all selected, the placeholder
-//!   "Tab name", no suggestions. Enter runs `tab.rename {id, name}` (the one command the field runs
-//!   itself: the window's Enter would submit an address) and closes the field; an empty text gives
-//!   the title back (the command's rule). Esc, Tab, a click elsewhere or a change of the selected tab
-//!   or space (`WindowView::browser_changed`, the P6 rule) end it without a rename
-//!   (`[decided-by-agent]`: Search commits on a click elsewhere; a rename only on Enter is the
-//!   safer of the two).
+//!   "Tab name", no suggestions. A tab that keeps no name (a blank tab, an internal page, a reading
+//!   view) is refused as the mode begins, by the command's own rule and words (`run_rename` with
+//!   the tab's own name, which changes nothing). Enter runs `tab.rename {id, name}` (the one
+//!   command the field runs itself: the window's Enter would submit an address) and closes the
+//!   field; an empty text gives the title back (the command's rule), and on a tab with no name the
+//!   text left as it began (its title) names nothing (`rename_name`). Esc, Tab, a click elsewhere
+//!   or a change of the selected tab or space (`WindowView::browser_changed`, the P6 rule) end it
+//!   without a rename (`[decided-by-agent]`: Search commits on a click elsewhere; a rename only on
+//!   Enter is the safer of the two).
 //!
-//! Neither mode writes a history row, runs a search or loads a page. Ending the edit (`end`) puts
-//! the field back in `Address`.
+//! A mode lasts only while the field has the keyboard: when it goes elsewhere (the new-tab page's
+//! own box, another input) the window ends the edit and leaves the keyboard there
+//! (`mode_left_behind`). Neither mode writes a history row, runs a search or loads a page. Ending
+//! the edit (`end`) puts the field back in `Address`.
 //!
 //! Keys (bound in the `EmblemField` context only, so they never fire for a focused page): text
 //! through the platform input handler (so dead keys and IME work), Backspace, Delete, Left,
@@ -57,6 +63,7 @@ use gpui::{
     prelude::*, px, relative, size,
 };
 
+use emblem_domain::clean_tab_name;
 use emblem_primitives::TabId;
 use serde_json::{Value, json};
 
@@ -138,8 +145,8 @@ pub enum FieldMode {
 /// Tabs is on moves down one row instead. A tab switch ends the mode (the P6 `browser_changed`
 /// rule: the window ends the edit, `end` puts the field back in `Address`).
 pub fn begin_mode(field: &Entity<Field>, mode: FieldMode, window: &mut Window, cx: &mut App) {
-    let _ = window;
-    field.update(cx, |field, cx| field.enter_mode(mode, cx));
+    let focused = field.read(cx).focus.is_focused(window);
+    field.update(cx, |field, cx| field.enter_mode(mode, focused, cx));
 }
 
 /// What `begin_mode` does, from the mode the field is in.
@@ -147,16 +154,52 @@ pub fn begin_mode(field: &Entity<Field>, mode: FieldMode, window: &mut Window, c
 enum Begin {
     /// The field goes into the mode, with its text.
     Enter,
-    /// ⌘K again while Search Tabs is on: down one row.
+    /// ⌘K again while Search Tabs is on and the field has the keyboard: down one row.
     Step,
 }
 
-fn begin_step(current: FieldMode, editing: bool, wanted: FieldMode) -> Begin {
-    if editing && current == FieldMode::SearchTabs && wanted == FieldMode::SearchTabs {
+/// `Begin` from the field's mode, whether it is being edited and has the keyboard (`focused`), and
+/// the mode wanted. Without the keyboard (P3e review F2: it went to the new-tab page's box or
+/// another input) ⌘K begins Search Tabs again, which gives the field the keyboard back, instead of
+/// stepping rows no one sees.
+fn begin_step(current: FieldMode, editing: bool, focused: bool, wanted: FieldMode) -> Begin {
+    if editing && focused && current == FieldMode::SearchTabs && wanted == FieldMode::SearchTabs {
         Begin::Step
     } else {
         Begin::Enter
     }
+}
+
+/// Whether a mode (Search Tabs, Rename) is left behind: the field is being edited in it but no
+/// longer has the keyboard (P3e review F2: a click in the new-tab page's own box, another input).
+/// A mode lasts only while the field has the keyboard, so the window then ends the edit and leaves
+/// the keyboard where the person put it (`WindowView::render`). The address mode keeps the P6
+/// rules (its edit stays until Esc, a click elsewhere or a switch).
+fn mode_left_behind(editing: bool, mode: FieldMode, focused: bool) -> bool {
+    editing && mode != FieldMode::Address && !focused
+}
+
+/// What a rename's Enter sends as the name (P3e review F1): `None` closes the field and renames
+/// nothing. `unnamed_label` is the label the rename began with when the tab had no name (its title
+/// or host): that text unchanged (compared as the command would keep it, `clean_tab_name`) is no
+/// rename, or the title would become a fixed name the tab keeps through every later page. Any
+/// other text is sent: a changed one names the tab, an empty one gives the title back, and for a
+/// named tab (`None`) what is typed is sent as it is (the command emits nothing when it is the
+/// same name).
+fn rename_name<'a>(unnamed_label: Option<&str>, text: &'a str) -> Option<&'a str> {
+    match unnamed_label {
+        Some(label) if clean_tab_name(label) == clean_tab_name(text) => None,
+        _ => Some(text),
+    }
+}
+
+/// `tab.rename {id, name}` (the one command the field runs): whether the engine took it. A refusal
+/// is said by `Browser::ui` as a notice, in the command's words.
+fn run_rename(browser: &Entity<Browser>, tab: TabId, name: &str, cx: &mut App) -> bool {
+    with_browser(browser, cx, |b, cx| {
+        b.ui("tab.rename", json!({ "id": tab.0, "name": name }), cx)
+    })
+    .is_some()
 }
 
 /// What Enter does.
@@ -281,6 +324,8 @@ pub struct Field {
     mode: FieldMode,
     /// How many open tabs Search Tabs offers now (`suggest`): with none, Enter closes the field.
     tab_rows: usize,
+    /// The label a rename began with, when the tab had no name (`rename_name`); `None` otherwise.
+    rename_from: Option<String>,
     layout: Option<ShapedLine>,
     bounds: Option<Bounds<Pixels>>,
     /// The window of the buffer that `layout` was shaped from, while the buffer is over
@@ -300,6 +345,7 @@ impl Field {
             editing: false,
             mode: FieldMode::Address,
             tab_rows: 0,
+            rename_from: None,
             layout: None,
             bounds: None,
             windowed: None,
@@ -328,12 +374,19 @@ impl Field {
         self.mode
     }
 
+    /// Whether the field's mode is left behind in `window` (`mode_left_behind`): the window ends
+    /// the edit.
+    pub fn mode_lost_keyboard(&self, window: &Window) -> bool {
+        mode_left_behind(self.editing, self.mode, self.focus.is_focused(window))
+    }
+
     /// Starts editing with `text`, all of it selected (⌘L, a click): the address mode.
     pub fn begin(&mut self, text: String, cx: &mut Context<Field>) {
         self.buf = FieldText::with_all_selected(text);
         self.editing = true;
         self.mode = FieldMode::Address;
         self.tab_rows = 0;
+        self.rename_from = None;
         cx.notify();
     }
 
@@ -343,30 +396,44 @@ impl Field {
         self.buf = FieldText::default();
         self.mode = FieldMode::Address;
         self.tab_rows = 0;
+        self.rename_from = None;
         cx.notify();
     }
 
     /// `begin_mode`: into `mode` with its text all selected (empty for Search Tabs, the tab's label
     /// for a rename, the address for the address mode), then the window gives the field the
     /// keyboard (`Clicked`: its `focus_field`, which keeps an edit that has begun) and asks for the
-    /// mode's suggestions (`Edited`). ⌘K again in Search Tabs is a step down. A rename of a tab
-    /// that is not there does nothing.
-    fn enter_mode(&mut self, mode: FieldMode, cx: &mut Context<Field>) {
-        if begin_step(self.mode, self.editing, mode) == Begin::Step {
+    /// mode's suggestions (`Edited`). ⌘K again in Search Tabs, with the field `focused`, is a step
+    /// down. A rename of a tab that is not there does nothing; one the command refuses (a blank tab,
+    /// an internal page, a reading view: P3e review F9) is refused now, before the field changes,
+    /// by asking the command with the tab's own name (no change, so no event), whose refusal
+    /// `Browser::ui` says.
+    fn enter_mode(&mut self, mode: FieldMode, focused: bool, cx: &mut Context<Field>) {
+        if begin_step(self.mode, self.editing, focused, mode) == Begin::Step {
             cx.emit(FieldEvent::Down);
             return;
         }
+        let mut rename_from = None;
         let text = match mode {
             FieldMode::Address => self.address(cx),
             FieldMode::SearchTabs => String::new(),
             FieldMode::Rename(id) => {
                 let state = self.browser.read(cx).state();
-                match state.strip.get(id) {
-                    Some(tab) => tab.label().to_owned(),
-                    None => return,
+                let Some((label, name)) = state
+                    .strip
+                    .get(id)
+                    .map(|tab| (tab.label().to_owned(), tab.name.clone()))
+                else {
+                    return;
+                };
+                if !run_rename(&self.browser, id, name.as_deref().unwrap_or(""), cx) {
+                    return;
                 }
+                rename_from = name.is_none().then(|| label.clone());
+                label
             }
         };
+        self.rename_from = rename_from;
         self.mode = mode;
         self.tab_rows = 0;
         self.buf = FieldText::with_all_selected(text.clone());
@@ -516,10 +583,10 @@ impl Field {
             EnterKey::Submit => cx.emit(FieldEvent::Submit(self.buf.text().to_owned())),
             EnterKey::Close => cx.emit(FieldEvent::Cancel),
             EnterKey::Rename(tab) => {
-                let name = self.buf.text().to_owned();
-                with_browser(&self.browser, cx, |b, cx| {
-                    b.ui("tab.rename", json!({ "id": tab.0, "name": name }), cx)
-                });
+                if let Some(name) = rename_name(self.rename_from.as_deref(), self.buf.text()) {
+                    let name = name.to_owned();
+                    run_rename(&self.browser, tab, &name, cx);
+                }
                 cx.emit(FieldEvent::Cancel);
             }
         }
@@ -1323,14 +1390,99 @@ mod tests {
     fn command_k_enters_search_tabs_then_steps_down() {
         let tabs = FieldMode::SearchTabs;
         let rename = FieldMode::Rename(TabId(3));
-        assert_eq!(begin_step(FieldMode::Address, false, tabs), Begin::Enter);
-        assert_eq!(begin_step(FieldMode::Address, true, tabs), Begin::Enter);
-        assert_eq!(begin_step(rename, true, tabs), Begin::Enter);
-        assert_eq!(begin_step(tabs, true, tabs), Begin::Step);
+        assert_eq!(
+            begin_step(FieldMode::Address, false, true, tabs),
+            Begin::Enter
+        );
+        assert_eq!(
+            begin_step(FieldMode::Address, true, true, tabs),
+            Begin::Enter
+        );
+        assert_eq!(begin_step(rename, true, true, tabs), Begin::Enter);
+        assert_eq!(begin_step(tabs, true, true, tabs), Begin::Step);
         // A mode left behind by an edit that ended is no mode.
-        assert_eq!(begin_step(tabs, false, tabs), Begin::Enter);
-        assert_eq!(begin_step(tabs, true, rename), Begin::Enter);
-        assert_eq!(begin_step(rename, true, rename), Begin::Enter);
+        assert_eq!(begin_step(tabs, false, true, tabs), Begin::Enter);
+        assert_eq!(begin_step(tabs, true, true, rename), Begin::Enter);
+        assert_eq!(begin_step(rename, true, true, rename), Begin::Enter);
+    }
+
+    /// P3e review F2: a mode lasts only while the field has the keyboard. ⌘K steps only when the
+    /// field has it; with the keyboard elsewhere (the new-tab page's box, another input) ⌘K begins
+    /// Search Tabs again, which gives the field the keyboard back. And a mode whose field lost the
+    /// keyboard is left behind (`mode_left_behind`): the window ends it, and the keyboard stays where
+    /// the person put it. The address mode is not a mode here (the P6 rules keep its edit).
+    /// (Mutations: `focused &&` dropped from `begin_step`; `!focused` dropped from
+    /// `mode_left_behind`.)
+    #[test]
+    fn a_mode_lasts_only_while_the_field_has_the_keyboard() {
+        let tabs = FieldMode::SearchTabs;
+        let rename = FieldMode::Rename(TabId(3));
+        assert_eq!(begin_step(tabs, true, false, tabs), Begin::Enter);
+        assert_eq!(begin_step(tabs, true, true, tabs), Begin::Step);
+        assert!(mode_left_behind(true, tabs, false));
+        assert!(mode_left_behind(true, rename, false));
+        assert!(!mode_left_behind(true, tabs, true));
+        assert!(!mode_left_behind(true, rename, true));
+        assert!(!mode_left_behind(false, tabs, false), "no edit, no mode");
+        assert!(!mode_left_behind(true, FieldMode::Address, false));
+        // `begin_mode` asks the field's focus in the window it is in.
+        let source = include_str!("field.rs");
+        let begin = &source[source.find("pub fn begin_mode(").unwrap()..];
+        let begin = &begin[..begin.find("\n}\n").unwrap()];
+        assert!(begin.contains(".is_focused(window)"), "{begin}");
+    }
+
+    /// P3e review F1: Rename Tab… then Enter on a tab with no name and the text as it began (its
+    /// title or host) only closes the field: the title is not made a fixed name. A changed text
+    /// is the name; an empty one clears (the command's rule: the title back); spaces or a hidden
+    /// mark added to the title are no change (compared cleaned, as the command keeps it). A named
+    /// tab began with no title to keep (`None`): what Enter sends is the name, as typed.
+    /// (Mutation: `rename_name` always `Some`.)
+    #[test]
+    fn enter_on_an_unnamed_tab_with_its_title_unchanged_names_nothing() {
+        let title = Some("Inbox (3) - Mail");
+        assert_eq!(rename_name(title, "Inbox (3) - Mail"), None);
+        assert_eq!(rename_name(title, " Inbox (3) - Mail\u{200B} "), None);
+        assert_eq!(rename_name(title, "Mail"), Some("Mail"));
+        assert_eq!(rename_name(title, ""), Some(""));
+        // A title over the cap, unchanged, is not cut into a name either.
+        let long = "t".repeat(140);
+        assert_eq!(rename_name(Some(&long), &long), None);
+        // A named tab: the text began as its name.
+        assert_eq!(rename_name(None, "Work"), Some("Work"));
+        assert_eq!(rename_name(None, "Play"), Some("Play"));
+        assert_eq!(rename_name(None, ""), Some(""));
+        // The field keeps the title only for a tab that had no name, and Enter goes through it.
+        let source = include_str!("field.rs");
+        let enter = &source[source.find("    fn enter_mode(&mut self").unwrap()..];
+        let enter = &enter[..enter.find("\n    }\n").unwrap()];
+        assert!(
+            enter.contains("rename_from = name.is_none().then(|| label.clone());")
+                && enter.contains("self.rename_from = rename_from;"),
+            "{enter}"
+        );
+        let submit = &source[source.find("    fn submit(&mut self").unwrap()..];
+        let submit = &submit[..submit.find("\n    }\n").unwrap()];
+        assert!(
+            submit.contains("rename_name(self.rename_from.as_deref(), self.buf.text())"),
+            "{submit}"
+        );
+    }
+
+    /// P3e review F9: Rename Tab… on a blank tab, an internal page or a reading view is refused
+    /// when the mode begins, in Copy Address's words: `enter_mode` asks the command itself with the
+    /// tab's own name (which renames nothing), and an error (said as a notice by `Browser::ui`)
+    /// leaves the field as it was, before any of it changes. (Mutation: the ask taken out.)
+    #[test]
+    fn rename_tab_on_a_tab_that_keeps_no_name_is_refused_when_it_begins() {
+        let source = include_str!("field.rs");
+        let enter = &source[source.find("    fn enter_mode(&mut self").unwrap()..];
+        let enter = &enter[..enter.find("\n    }\n").unwrap()];
+        let ask = enter
+            .find("if !run_rename(&self.browser, id, name.as_deref().unwrap_or(\"\"), cx) {")
+            .unwrap_or_else(|| panic!("{enter}"));
+        let changed = enter.find("self.mode = mode;").unwrap();
+        assert!(ask < changed, "{enter}");
     }
 
     /// Search Tabs asks only for open tabs, the address mode as today, a rename asks nothing.
@@ -1418,7 +1570,8 @@ mod tests {
         let begin = &source[source.find("    pub fn begin(&mut self").unwrap()..];
         let begin = &begin[..begin.find("\n    }\n").unwrap()];
         assert!(begin.contains("self.mode = FieldMode::Address;"), "{begin}");
-        // The only command the field runs is the rename, on Enter.
+        // The only command the field runs is the rename (`run_rename`: on Enter, and asked when
+        // the rename begins).
         let body = &source[..source.find("#[cfg(test)]").unwrap()];
         assert_eq!(body.matches("b.ui(\"tab.rename\"").count(), 1);
         assert!(!body.contains("b.ui(\"field.submit\""));
@@ -1427,7 +1580,8 @@ mod tests {
     /// The window's two hooks (P3e Stream B's only lines in `window.rs`): its edits ask `suggest`
     /// (so the lines follow the mode), and the pill counts as on screen while a mode is on, so ⌘K
     /// or Rename Tab… on the new-tab page shows the pill instead of handing the edit to the page's
-    /// box. (Mutation: either hook taken out.)
+    /// box (only there: `pill_state` is told the mode, P3e review F7). (Mutation: either hook taken
+    /// out.)
     #[test]
     fn the_window_asks_the_field_for_its_suggestions_and_shows_the_pill_in_a_mode() {
         let window = include_str!("window.rs");
@@ -1438,7 +1592,17 @@ mod tests {
             "{suggest}"
         );
         assert!(!suggest.contains("field.suggest"), "{suggest}");
-        assert!(window.contains("left && self.field.read(cx).mode() == FieldMode::Address,"));
+        // P3e review F7: the mode is told to `pill_state` on its own, with the real tab position,
+        // so a toolbar too narrow for the pill still hands the edit off in a mode.
+        assert!(!window.contains("left && self.field.read(cx).mode() == FieldMode::Address,"));
+        assert!(window.contains("field.mode() != FieldMode::Address,"));
+        // P3e review F2: a mode that lost the keyboard ends in `render`, before any hand-off,
+        // and the keyboard is not moved (no `focus_page` in that branch).
+        let lost = &window[window.find("        if mode_lost {").unwrap()..];
+        let lost = &lost[..lost.find("} else if pill.hand_off {").unwrap()];
+        assert!(lost.contains("this.leave_field(cx)"), "{lost}");
+        assert!(!lost.contains("focus_page"), "{lost}");
+        assert!(window.contains("let mode_lost = field.mode_lost_keyboard(window);"));
     }
 
     // ---- the pill at rest (P6) -----------------------------------------------------------------

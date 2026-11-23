@@ -159,10 +159,19 @@ struct PillState {
 
 /// The pill's state from what decides it: the selected tab (a blank one shows the new-tab page, whose
 /// own box is the address field), the plan (a toolbar too narrow for the pill hides it), the tab
-/// position, and whether the field is being edited. Pure, so the hand-off is a unit test; `render`
-/// is the one place that uses it (`render_hands_the_keyboard_on_and_draws_the_pill_by_pill_state`).
-fn pill_state(state: &BrowserState, plan: &layout::Plan, left: bool, editing: bool) -> PillState {
-    let shown = field_visible(plan, left, new_tab_page_shown(state));
+/// position, whether the field is in a mode (Search Tabs, Rename: P3e, the pill is shown on the
+/// new-tab page too, since that page's box cannot do either; only there, so a toolbar too narrow
+/// for the pill still hands a mode's edit off, P3e review F7), and whether the field is being
+/// edited. Pure, so the hand-off is a unit test; `render` is the one place that uses it
+/// (`render_hands_the_keyboard_on_and_draws_the_pill_by_pill_state`).
+fn pill_state(
+    state: &BrowserState,
+    plan: &layout::Plan,
+    left: bool,
+    in_mode: bool,
+    editing: bool,
+) -> PillState {
+    let shown = field_visible(plan, left, new_tab_page_shown(state) && !in_mode);
     PillState {
         shown,
         hand_off: field_off_screen(editing, left, shown),
@@ -1771,13 +1780,22 @@ impl Render for WindowView {
         // a search box of its own: ⌘L and ⌘T land here; or a toolbar too narrow for it, which the
         // window's minimum keeps from happening): the edit ends and the page has the keyboard
         // (after this frame), which for a blank tab is the page's box.
+        // A mode (Search Tabs, Rename) whose field lost the keyboard (a click in the new-tab page's
+        // own box, another input) ends, and the keyboard stays where it went (P3e review F2).
+        let field = self.field.read(cx);
+        let mode_lost = field.mode_lost_keyboard(window);
         let pill = pill_state(
             self.browser.read(cx).state(),
             &plan,
-            left && self.field.read(cx).mode() == FieldMode::Address,
-            self.field.read(cx).is_editing(),
+            left,
+            field.mode() != FieldMode::Address,
+            field.is_editing(),
         );
-        if pill.hand_off {
+        if mode_lost {
+            cx.defer_in(window, |this, _, cx| {
+                trampoline::guard(|| this.leave_field(cx));
+            });
+        } else if pill.hand_off {
             cx.defer_in(window, |this, window, cx| {
                 trampoline::guard(|| {
                     this.leave_field(cx);
@@ -2624,7 +2642,7 @@ mod tests {
         // A blank tab: the pill is not shown, and an edit of it is handed on.
         let blank = blank_state();
         assert!(new_tab_page_shown(&blank));
-        let editing = pill_state(&blank, &plan, true, true);
+        let editing = pill_state(&blank, &plan, true, false, true);
         assert_eq!(
             editing,
             PillState {
@@ -2634,7 +2652,7 @@ mod tests {
         );
         // Not editing: nothing to hand off, the pill is still not drawn.
         assert_eq!(
-            pill_state(&blank, &plan, true, false),
+            pill_state(&blank, &plan, true, false, false),
             PillState {
                 shown: false,
                 hand_off: false
@@ -2644,7 +2662,7 @@ mod tests {
         let loaded = loaded_state();
         assert!(!new_tab_page_shown(&loaded));
         assert_eq!(
-            pill_state(&loaded, &plan, true, true),
+            pill_state(&loaded, &plan, true, false, true),
             PillState {
                 shown: true,
                 hand_off: false
@@ -2653,7 +2671,7 @@ mod tests {
         // The tabs across the top: the strip's field is always on screen, blank tab or not.
         let top = plan_of(false, false, false, 1000.);
         assert_eq!(
-            pill_state(&blank, &top, false, true),
+            pill_state(&blank, &top, false, false, true),
             PillState {
                 shown: true,
                 hand_off: false
@@ -2662,7 +2680,30 @@ mod tests {
         // A toolbar too narrow for the pill, on a loaded page: handed on all the same.
         let tiny = plan_of(true, true, false, 330.);
         assert_eq!(
-            pill_state(&loaded, &tiny, true, true),
+            pill_state(&loaded, &tiny, true, false, true),
+            PillState {
+                shown: false,
+                hand_off: true
+            }
+        );
+        // P3e review F7: in a mode (Search Tabs, Rename) the pill is shown on the new-tab page and
+        // the edit stays; a toolbar too narrow for the pill still hands it off, mode or not.
+        assert_eq!(
+            pill_state(&blank, &plan, true, true, true),
+            PillState {
+                shown: true,
+                hand_off: false
+            }
+        );
+        assert_eq!(
+            pill_state(&loaded, &tiny, true, true, true),
+            PillState {
+                shown: false,
+                hand_off: true
+            }
+        );
+        assert_eq!(
+            pill_state(&blank, &tiny, true, true, true),
             PillState {
                 shown: false,
                 hand_off: true

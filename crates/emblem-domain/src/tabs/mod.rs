@@ -255,10 +255,49 @@ impl Tab {
 /// The most characters a tab's name keeps (`clean_tab_name`).
 pub const TAB_NAME_MAX: usize = 100;
 
-/// A tab's name as typed, made fit to keep: control characters removed, trimmed, at most
-/// `TAB_NAME_MAX` characters. `None` when nothing is left: an empty name gives the title back.
+/// Whether `c` is a character that draws nothing of its own or changes how the text around it is
+/// laid out, so a name or a link's text must not carry it (P3e review F3): the format characters
+/// (Unicode category Cf: the bidi embeddings, overrides and isolates U+202A-202E and U+2066-2069,
+/// the direction marks U+200E/F and U+061C, the zero-width space, joiners and word joiner
+/// U+200B-200D and U+2060, the byte-order mark U+FEFF, the soft hyphen, the invisible operators,
+/// the tag characters and the rest of Cf) and the line and paragraph separators U+2028/2029 (Zl,
+/// Zp). The control characters (Cc) are not in it: each caller says what becomes of them. The
+/// table is Cf, Zl and Zp of Unicode 16.
+pub fn is_hidden_mark(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061C}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0001}'
+            | '\u{E0020}'..='\u{E007F}'
+    )
+}
+
+/// A tab's name as typed, made fit to keep: control characters and hidden marks (`is_hidden_mark`)
+/// removed, trimmed, at most `TAB_NAME_MAX` characters. `None` when nothing is left: an empty name
+/// gives the title back.
 pub fn clean_tab_name(raw: &str) -> Option<String> {
-    let kept: String = raw.chars().filter(|c| !c.is_control()).collect();
+    let kept: String = raw
+        .chars()
+        .filter(|c| !c.is_control() && !is_hidden_mark(*c))
+        .collect();
     let trimmed = kept.trim();
     if trimmed.is_empty() {
         return None;
@@ -320,6 +359,66 @@ mod tests {
         // Cut at 100, then the space the cut left at the end goes too.
         let spaced = format!("{} tail", "y".repeat(99));
         assert_eq!(clean_tab_name(&spaced), Some("y".repeat(99)));
+    }
+
+    /// P3e review F3: the characters that draw nothing or turn the text around them (bidi
+    /// overrides and isolates, direction marks, zero-width and joiner characters, the line and
+    /// paragraph separators, the other format characters) are dropped like the control ones; a
+    /// name made only of them is no name.
+    #[test]
+    fn clean_tab_name_drops_bidi_zero_width_and_format_characters() {
+        let hidden = [
+            '\u{202A}',
+            '\u{202B}',
+            '\u{202C}',
+            '\u{202D}',
+            '\u{202E}',
+            '\u{2066}',
+            '\u{2067}',
+            '\u{2068}',
+            '\u{2069}',
+            '\u{200E}',
+            '\u{200F}',
+            '\u{061C}',
+            '\u{200B}',
+            '\u{200C}',
+            '\u{200D}',
+            '\u{2060}',
+            '\u{FEFF}',
+            '\u{2028}',
+            '\u{2029}',
+            '\u{00AD}',
+            '\u{2061}',
+            '\u{206F}',
+            '\u{FFF9}',
+            '\u{E0001}',
+            '\u{E0041}',
+            '\u{1D173}',
+        ];
+        for c in hidden {
+            assert!(is_hidden_mark(c), "{:04X}", u32::from(c));
+            assert_eq!(clean_tab_name(&c.to_string()), None, "{:04X}", u32::from(c));
+            assert_eq!(
+                clean_tab_name(&format!("a{c}b")),
+                Some("ab".to_owned()),
+                "{:04X}",
+                u32::from(c)
+            );
+        }
+        let all: String = hidden.iter().collect();
+        assert_eq!(clean_tab_name(&format!(" {all} ")), None);
+        // Trimmed after the drop: a zero-width space at the edge leaves no space behind it.
+        assert_eq!(
+            clean_tab_name("\u{200B} Work \u{FEFF}"),
+            Some("Work".to_owned())
+        );
+        // What draws stays: letters, marks, emoji with their variation selector, Thai.
+        for kept in ["é", "e\u{301}", "\u{2764}\u{FE0F}", "งาน", "a b"] {
+            assert_eq!(clean_tab_name(kept).as_deref(), Some(kept));
+        }
+        for c in ['a', ' ', '\u{301}', '\u{FE0F}', 'ง', '\u{A0}'] {
+            assert!(!is_hidden_mark(c), "{:04X}", u32::from(c));
+        }
     }
 
     #[test]

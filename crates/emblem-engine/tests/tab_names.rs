@@ -158,10 +158,57 @@ fn markdown_link_escapes_the_backslash_first_then_the_brackets() -> Res<()> {
     Ok(())
 }
 
+/// P3e review F5: the label is usually the page's title, which the page writes. A `<` would open
+/// raw HTML or an autolink and a backtick a code span (which binds tighter than the link's
+/// brackets), so both, and `>`, are escaped too. `*` and `_` stay: emphasis cannot cross a link's
+/// brackets (CommonMark parses the link first), so they cannot end it.
+#[test]
+fn markdown_link_escapes_angle_brackets_and_the_backtick() -> Res<()> {
+    let x = url("https://real.example/")?;
+    assert_eq!(
+        cmds::markdown_link(r#"<a href="https://evil.example">Docs</a>"#, &x),
+        r#"[\<a href="https://evil.example"\>Docs\</a\>](https://real.example/)"#
+    );
+    assert_eq!(
+        cmds::markdown_link("a`b", &url("https://x.example/?q=`")?),
+        "[a\\`b](https://x.example/?q=`)"
+    );
+    assert_eq!(
+        cmds::markdown_link("*bold* _it_", &x),
+        "[*bold* _it_](https://real.example/)"
+    );
+    Ok(())
+}
+
+/// P3e review F3: a title with a right-to-left override would turn `](https://…)` around where the
+/// link is pasted as text, so the label keeps no bidi control, direction mark, zero-width
+/// character or line separator (`tabs::is_hidden_mark`, the rule of `clean_tab_name`).
+#[test]
+fn markdown_link_drops_bidi_controls_and_zero_width_characters_from_the_label() -> Res<()> {
+    let x = url("https://real.example/")?;
+    assert_eq!(
+        cmds::markdown_link("Docs\u{202E}gpj.exe\u{2066}", &x),
+        "[Docsgpj.exe](https://real.example/)"
+    );
+    assert_eq!(
+        cmds::markdown_link(
+            "a\u{200B}b\u{200D}c\u{FEFF}d\u{2028}e\u{200F}f\u{061C}g",
+            &x
+        ),
+        "[abcdefg](https://real.example/)"
+    );
+    Ok(())
+}
+
 #[test]
 fn markdown_link_encodes_parentheses_and_spaces_and_drops_credentials() -> Res<()> {
     let link = cmds::markdown_link("Wiki", &url("https://x.example/a_(b)/c d#e f")?);
     assert_eq!(link, "[Wiki](https://x.example/a_%28b%29/c%20d#e%20f)");
+    // An opaque path keeps a space as it is (the URL parser encodes it only in a hierarchical
+    // path, a query and a fragment), so this one is the link's own encoding (review test gap).
+    let opaque = url("about:a b")?;
+    assert!(opaque.display_without_credentials().contains("a b"));
+    assert_eq!(cmds::markdown_link("Note", &opaque), "[Note](about:a%20b)");
     let link = cmds::markdown_link("Mine", &url("https://u:p@x.example/")?);
     assert_eq!(link, "[Mine](https://x.example/)");
     assert!(!link.contains("u:p"));
@@ -256,8 +303,10 @@ fn rename_cleans_the_name_and_an_empty_one_gives_the_title_back() -> Res<()> {
     Ok(())
 }
 
+/// A rename is refused where Copy Address is, in its words (`web_address`, P3e review F9): the
+/// window says the same when Rename Tab… begins on such a tab. A blank tab has no page yet.
 #[test]
-fn rename_refuses_an_internal_page_and_a_missing_tab() -> Res<()> {
+fn rename_refuses_an_internal_page_a_blank_tab_and_a_missing_tab() -> Res<()> {
     let mut w = W::new()?;
     w.ui("page.open", json!({ "page": "settings" }))?;
     let err = w.ui("tab.rename", json!({ "name": "Prefs" }));
@@ -265,7 +314,14 @@ fn rename_refuses_an_internal_page_and_a_missing_tab() -> Res<()> {
         return Err("an internal page was renamed".into());
     };
     assert_eq!(e.code, ErrorCode::Unavailable);
-    assert!(e.message.contains("keeps its name"), "{}", e.message);
+    assert_eq!(e.message, "rename: this is not a web page");
+    let blank = w.open(json!({}))?;
+    let Err(e) = w.ui("tab.rename", json!({ "id": blank.0, "name": "Later" })) else {
+        return Err("a blank tab was renamed".into());
+    };
+    assert_eq!(e.code, ErrorCode::Unavailable);
+    assert_eq!(e.message, "rename: this tab has no page yet");
+    assert_eq!(w.tab(blank)?.name, None);
     assert_eq!(
         code(w.ui("tab.rename", json!({ "id": 99, "name": "x" })))?,
         ErrorCode::NotFound
