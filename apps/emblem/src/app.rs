@@ -751,17 +751,11 @@ impl Browser {
         if self.save_waits.is_empty() {
             return;
         }
-        for (reply, kind, name) in std::mem::take(&mut self.save_waits) {
-            match self.host.take_reply(reply) {
-                Some(answer) => {
-                    if let Err(e) = &answer {
-                        log(&format!("save: {e}"));
-                    }
-                    let said = crate::page_tools::saved_notice(kind, &name, &answer);
-                    self.show_notice(said, cx);
-                }
-                None => self.save_waits.push((reply, kind, name)),
-            }
+        let host = &mut self.host;
+        let said =
+            crate::page_tools::reap_saves(&mut self.save_waits, |reply| host.take_reply(reply));
+        for notice in said {
+            self.show_notice(notice, cx);
         }
     }
 
@@ -1754,6 +1748,32 @@ mod tests {
             spaces: on,
             ..Flags::default()
         }
+    }
+
+    /// P3e F1 (PT-10): the answers of the saves are taken after every call and event (`settle`),
+    /// and a save that is out is watched, so "Saved <name>" is said. The taking itself is
+    /// `page_tools::reap_saves`'s (tested there).
+    #[test]
+    fn the_saves_are_watched_and_reaped_after_every_call() {
+        let app = include_str!("app.rs");
+        let settle = &app[app.find("    fn settle(").unwrap()..];
+        let settle = &settle[..settle.find("\n    }\n").unwrap()];
+        assert!(settle.contains("self.reap_saves(cx);"), "{settle}");
+        let watch = &app[app.find("    pub(crate) fn watch_save(").unwrap()..];
+        let watch = &watch[..watch.find("\n    }\n").unwrap()];
+        assert!(
+            watch.contains("self.save_waits.push((reply, kind, name));"),
+            "{watch}"
+        );
+        let tools = include_str!("page_tools.rs");
+        let save = &tools[tools.find("\nfn save(").unwrap()..];
+        let save = &save[..save.find("\n}\n").unwrap()];
+        assert!(
+            save.contains(
+                "Ok(Outcome::Pending(reply)) => browser.watch_save(reply, kind, name, cx)"
+            ),
+            "{save}"
+        );
     }
 
     #[test]

@@ -466,6 +466,8 @@ impl WebEngine for FakeWeb {
                 self.paused.push(*tab);
                 None
             }
+            // Nothing to close here: `applied` keeps it for the tests.
+            Effect::InspectorOff => None,
             // The app's (a panel, the share picker): nothing for the web engine.
             Effect::ChooseSavePath { .. } | Effect::Share { .. } => None,
         })

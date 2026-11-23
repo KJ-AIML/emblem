@@ -195,6 +195,8 @@ pub struct Engine {
     effect_errors: Vec<EngineError>,
     /// The last `Effect::WatchDownloads` sent: is the downloads page on screen?
     watching_downloads: bool,
+    /// Was the flag `web_inspector` on after the last call? When it goes off, `InspectorOff`.
+    inspector_flag: bool,
     /// The clock that bounds the work a page decides the size of (reading mode), if the app gave
     /// one (`with_stopwatch`).
     stopwatch: Option<Arc<dyn Stopwatch>>,
@@ -204,6 +206,7 @@ impl Engine {
     /// An engine over `registry` that starts from `state`. `clock` is read once per call, for
     /// `Ctx::now`.
     pub fn new(registry: Registry, state: BrowserState, clock: Arc<dyn Clock>) -> Engine {
+        let inspector_flag = state.settings.flags.web_inspector;
         Engine {
             registry,
             state,
@@ -211,6 +214,7 @@ impl Engine {
             waits: BTreeMap::new(),
             effect_errors: Vec::new(),
             watching_downloads: false,
+            inspector_flag,
             stopwatch: None,
         }
     }
@@ -556,6 +560,7 @@ impl Engine {
             self.watching_downloads = false;
             self.run_effect(&Effect::WatchDownloads { on: false }, web, host);
         }
+        self.watch_inspector_flag(web, host);
     }
 
     /// Is `id` a command of the registry at all (on any surface, available or not)? `execute` says
@@ -632,6 +637,18 @@ impl Engine {
             }
         }
         self.watch_downloads(web, host);
+        self.watch_inspector_flag(web, host);
+    }
+
+    /// Sends `Effect::InspectorOff` when the flag `web_inspector` went off since the last call (a
+    /// switch in Settings, a profile whose settings have it off): no view may keep its inspector
+    /// or the developer extras that put "Inspect Element" in its menu (R6; P3e F1, PT-4).
+    fn watch_inspector_flag(&mut self, web: &mut dyn WebEngine, host: &mut dyn Host) {
+        let on = self.state.settings.flags.web_inspector;
+        if self.inspector_flag && !on {
+            self.run_effect(&Effect::InspectorOff, web, host);
+        }
+        self.inspector_flag = on;
     }
 
     /// Sends `Effect::WatchDownloads` when the downloads page came on screen (it is the selected
@@ -675,6 +692,12 @@ impl Engine {
         {
             self.fail_pick_waits_of(*id, ErrorCode::NotFound, "the page's view is gone", host);
             self.fail_pip_waits_of(*id, ErrorCode::NotFound, "the page's view is gone", host);
+            // So did whatever the page was asked (a save, its text, a screenshot): nothing will
+            // answer, and a save's completion that comes after writes nothing (P3e F1, PT-3). An
+            // internal page's are failed below, with its own words.
+            if *life != Life::Internal {
+                self.fail_eval_waits_of(*id, ErrorCode::NotFound, "the page's view is gone", host);
+            }
         }
         // A tab that becomes an internal page has no web page left to load or to read.
         if let Event::TabLife {
@@ -1034,6 +1057,20 @@ impl Engine {
             .waits
             .iter()
             .filter(|(_, w)| matches!(w, Wait::Pip { tab: t, .. } if *t == tab))
+            .map(|(reply, _)| *reply)
+            .collect();
+        for reply in doomed {
+            self.fail_wait(reply, EngineError::new(code, why), host);
+        }
+    }
+
+    /// Ends every `Eval` wait on `tab` with an error (its view went): a save, a read of the page or
+    /// a screenshot that the page will not answer now.
+    fn fail_eval_waits_of(&mut self, tab: TabId, code: ErrorCode, why: &str, host: &mut dyn Host) {
+        let doomed: Vec<ReplyId> = self
+            .waits
+            .iter()
+            .filter(|(_, w)| **w == Wait::Eval(tab))
             .map(|(reply, _)| *reply)
             .collect();
         for reply in doomed {

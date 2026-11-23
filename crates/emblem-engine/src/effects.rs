@@ -457,4 +457,8 @@ pub enum Effect {
     PauseMedia {
         tab: TabId,
     },
+    /// The flag `web_inspector` went off (P3e F1, PT-4): the web engine closes every inspector it
+    /// opened and turns developer extras off for every view, so no page's menu keeps "Inspect
+    /// Element" (R6). Sent by the engine itself, after the call that turned the flag off.
+    InspectorOff,
 }

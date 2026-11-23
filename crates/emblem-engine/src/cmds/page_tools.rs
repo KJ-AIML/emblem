@@ -22,8 +22,10 @@
 //! most `MAX_PATH_BYTES` bytes, with no NUL, ending in the kind's extension (`check_save_path`).
 //! The web engine then writes it atomically and refuses a link, a folder or a missing folder there
 //! (`Effect::SavePage`). The reply waits as `Wait::Eval(tab)` (as a screenshot does: a closed or
-//! crashed tab fails it) with a `SAVE_TIMEOUT_MS` timer, and is answered by `WebEvent::PageSaved`:
-//! `{"bytes": n}`, or `WebEngine` with the reason.
+//! crashed tab fails it, and so does a tab whose view goes: a sleep) with a `SAVE_BACKSTOP_MS`
+//! timer, and is answered by `WebEvent::PageSaved`: `{"bytes": n}`, or `WebEngine` with the reason.
+//! The web engine gives WebKit `SAVE_TIMEOUT_MS` to make the file and answers a reason after it;
+//! once it has answered (or the view is gone) it never writes the file (P3e F1, PT-3).
 
 use emblem_domain::{BrowserState, Tab};
 use emblem_primitives::{DisabledReason, ErrorCode, SiteUrl, TabId};
@@ -50,8 +52,14 @@ pub(super) fn all() -> Vec<CommandSpec> {
     ]
 }
 
-/// How long a save waits for the web engine's `PageSaved` before it answers `Timeout`.
+/// How long the web engine gives WebKit to make a saved page's file: after it, the web engine
+/// answers `PageSaved` with a reason and the file is never written, even if WebKit hands it over
+/// later (P3e F1, PT-3: never "Couldn't export page" and then the file anyway).
 pub const SAVE_TIMEOUT_MS: u64 = 30_000;
+
+/// How long a save waits for `PageSaved` before the engine answers `Timeout` itself: the web
+/// engine's own `SAVE_TIMEOUT_MS` and then some, a backstop for a web engine that never answers.
+pub const SAVE_BACKSTOP_MS: u64 = SAVE_TIMEOUT_MS + 5_000;
 
 /// The longest path a save may be given, in bytes (`check_save_path`): macOS's `PATH_MAX`.
 pub const MAX_PATH_BYTES: usize = 1_024;
@@ -62,7 +70,9 @@ pub const MAX_NAME_CHARS: usize = 120;
 /// The file name a save of the page offers (`Effect::ChooseSavePath`), Search's rule: the trimmed
 /// title, else the host, else "Page", with `/` and `:` made `-` (and control characters left out),
 /// at most `MAX_NAME_CHARS` characters (cut between two characters, never inside one), then the
-/// kind's extension unless the name already ends with it (in any case).
+/// kind's extension unless the name already ends with it (in any case). A name that would be only
+/// dots and spaces before the extension (a title of `.pdf`, `...`) is "Page", so the suggestion
+/// always passes `check_save_path`.
 pub fn suggested_file_name(title: &str, host: Option<&str>, kind: SaveKind) -> String {
     let title = title.trim();
     let host = host.map(str::trim).filter(|h| !h.is_empty());
@@ -82,7 +92,18 @@ pub fn suggested_file_name(title: &str, host: Option<&str>, kind: SaveKind) -> S
         trimmed => trimmed,
     };
     let ext = kind.extension();
-    if stem.to_lowercase().ends_with(&format!(".{ext}")) {
+    let dot_ext = format!(".{ext}");
+    let has_ext = stem.to_lowercase().ends_with(&dot_ext);
+    // What is left before the extension: only dots and spaces (or nothing, a title of `.pdf`) would
+    // be a hidden file or a bare extension, which `check_save_path` refuses: "Page" then.
+    let before = if has_ext {
+        stem.get(..stem.len() - dot_ext.len()).unwrap_or_default()
+    } else {
+        stem
+    };
+    if before.chars().all(|c| c == '.' || c.is_whitespace()) {
+        format!("Page.{ext}")
+    } else if has_ext {
         stem.to_owned()
     } else {
         format!("{stem}.{ext}")
@@ -240,7 +261,7 @@ fn save(
         reply,
     });
     ctx.effect(Effect::Timer {
-        after_ms: SAVE_TIMEOUT_MS,
+        after_ms: SAVE_BACKSTOP_MS,
         reply,
     });
     Ok(Outcome::Pending(reply))
@@ -508,6 +529,34 @@ mod tests {
             suggested_file_name("report.pdf", None, SaveKind::WebArchive),
             "report.pdf.webarchive"
         );
+    }
+
+    /// P3e F1 (PT-5): a title of `.pdf` (any case), or only dots and spaces, still gives a name
+    /// the path check takes.
+    #[test]
+    fn a_title_of_only_the_extension_or_dots_is_page() {
+        let web = SaveKind::WebArchive;
+        for (title, kind, want) in [
+            (".pdf", PDF, "Page.pdf"),
+            (" .PDF ", PDF, "Page.pdf"),
+            ("...", PDF, "Page.pdf"),
+            (". . .", PDF, "Page.pdf"),
+            ("..pdf", PDF, "Page.pdf"),
+            (". .pdf", PDF, "Page.pdf"),
+            (".webarchive", web, "Page.webarchive"),
+            (".", web, "Page.webarchive"),
+        ] {
+            let name = suggested_file_name(title, None, kind);
+            assert_eq!(name, want, "{title:?}");
+            let path = format!("/Users/me/Downloads/{name}");
+            assert!(
+                check_save_path(&path, kind).is_ok(),
+                "{title:?} gave {name:?}"
+            );
+        }
+        // A real name with dots in it is kept.
+        assert_eq!(suggested_file_name("a.pdf", None, PDF), "a.pdf");
+        assert_eq!(suggested_file_name(".a", None, PDF), ".a.pdf");
     }
 
     #[test]

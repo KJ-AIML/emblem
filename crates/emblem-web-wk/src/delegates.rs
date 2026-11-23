@@ -8,6 +8,7 @@
 //! | `webView:didFinishNavigation:`                     | `LoadFinished`, then `IconLinks` (`collect`; not for a private view) |
 //! | `webView:didFail(Provisional)Navigation:withError:`| `LoadFinished`, or nothing (below)   |
 //! | `_webView:navigation:didSameDocumentNavigation:`   | `LoadFinished` for a load we started |
+//! | `_webView:willCloseLocalInspector:` (UI, SPI)      | nothing: developer extras go off (P3e F1) |
 //! | `webViewWebContentProcessDidTerminate:`            | `ContentCrashed`                     |
 //! | `webView:decidePolicyForNavigationAction:decisionHandler:` | allow; an address over 2 MiB (`text::MAX_COMMITTED_URL_UNITS`): cancel, before any copy; `shouldPerformDownload` (`<a download>`): `.download`; a ⌘- or middle click on a link: cancel, `Opened {surface: None}`; a scheme for another app: cancel, `ExternalScheme` |
 //! | (every main-frame navigation and its end)           | the Curtain's sheet for the page's host (`curtain`): put on at the policy decision of an allowed `http(s)` navigation, checked again at commit, at the end of a load and after a failed one |
@@ -1026,6 +1027,19 @@ define_class!(
                 if done {
                     self.load_over();
                 }
+            });
+        }
+
+        // SPI (spi.rs): WebKit's `WKUIDelegatePrivate` calls it when the view's inspector is
+        // about to close, however it closes (our toggle, its window's close button, the page's
+        // view going). Developer extras go off with it, so "Inspect Element" leaves the page's
+        // menu until `page.inspect` turns them on again (R6; P3e F1, PT-4).
+        // SAFETY: matches `- _webView:willCloseLocalInspector:` as WebKit's private
+        // `WKUIDelegatePrivate` declares it (two objects, no answer); main thread.
+        #[unsafe(method(_webView:willCloseLocalInspector:))]
+        fn will_close_inspector(&self, web: &WKWebView, _inspector: &AnyObject) {
+            wk::guard(|| {
+                crate::spi::developer_extras(web, false);
             });
         }
 

@@ -5,11 +5,16 @@
 //!   page's width, not centred: Search's), the operation's view sized to the web view's bounds
 //!   (without it WebKit prints blank pages), run as a sheet on the view's window
 //!   (`runOperationModalForWindow:…`, never `runOperation`, which blocks). A view in no window is
-//!   `Err`. No answer: the sheet is the person's.
+//!   `Err`, and so is a print while a print operation runs or a sheet is on the window (a second
+//!   ⌘P: AppKit would raise an exception, which aborts through `msg_send`; P3e F1). No answer: the
+//!   sheet is the person's.
 //! - **SavePage**: `createPDFWithConfiguration:` (a default configuration: the whole page) or
 //!   `createWebArchiveDataWithCompletionHandler:`; the completion writes the bytes with
 //!   `write_atomically` and sends `WebEvent::PageSaved` (the bytes written, or a reason that never
-//!   holds the path). `[decided-by-agent]` the write runs on the main thread in the completion, as
+//!   holds the path). Only one of the completion and the web engine's own one-shot timeout
+//!   (`cmds::SAVE_TIMEOUT_MS`, on the main queue) answers (`SaveTicket`): after the timeout, or once
+//!   the view is gone (the engine failed the wait then), the completion writes nothing (P3e F1).
+//!   `[decided-by-agent]` the write runs on the main thread in the completion, as
 //!   the screenshot's does (`snapshot`): WebKit hands the whole file over in memory already, a
 //!   local write of it is one `write` call, and the event sink is the main thread's.
 //! - **StopLoading**: `stopLoading`. WebKit ends the load in flight with `NSURLErrorCancelled`,
@@ -30,6 +35,9 @@
 //!   inspects, just before the inspector is shown; `isInspectable` is never set (it would let
 //!   Safari's Develop menu reach every page). Inspector: close it when it is up, else show it;
 //!   console: `showConsole`; element: show it if it is not up, then `toggleElementSelection`.
+//!   Developer extras go off again when the inspector closes (the close here, and the UI
+//!   delegate's `_webView:willCloseLocalInspector:` for any other close), and for every view on
+//!   `Effect::InspectorOff` (the flag went off), so "Inspect Element" never outlives them (P3e F1).
 //!   The inspector must never dock into the page's slot: GPUI lays the page view out and knows
 //!   nothing of a sibling, and a docked inspector shrinks the page view (measured on macOS 27.2: to
 //!   150 of its 600 points, its `WKInspectorWKWebView` beside the page in the same superview). So
@@ -48,15 +56,16 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
+use std::time::Duration;
 
 use block2::RcBlock;
-use emblem_engine::{InspectPanel, SaveKind, WebError, WebEvent};
+use emblem_engine::{InspectPanel, SaveKind, WebError, WebEvent, cmds};
 use emblem_primitives::{ReplyId, TabId};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol};
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
-use objc2_app_kit::{NSPrintInfo, NSPrintingPaginationMode};
+use objc2_app_kit::{NSPrintInfo, NSPrintOperation, NSPrintingPaginationMode};
 use objc2_foundation::{NSData, NSError};
 use objc2_web_kit::WKPDFConfiguration;
 
@@ -138,9 +147,11 @@ fn reason(e: &io::Error) -> String {
 /// - what is at `path` now must be nothing or a regular file: a link (dangling or not), a folder
 ///   or anything else is refused and left as it is;
 /// - the bytes go to a new file `.emblem-save.<pid>.<n>.tmp` in the same folder, opened with
-///   `O_CREAT | O_EXCL | O_NOFOLLOW` (a file this call made), and then `rename`d onto `path`, which
-///   replaces the directory entry and never writes into what was there (a hard link to a file
-///   elsewhere leaves that file as it was). On any failure the temporary file is removed.
+///   `O_CREAT | O_EXCL | O_NOFOLLOW` (a file this call made), synced to the disk (`sync_all`), and
+///   then `rename`d onto `path`, which replaces the directory entry and never writes into what was
+///   there (a hard link to a file elsewhere leaves that file as it was). On a failure after the
+///   open the temporary file is removed; one that was there before (the open failed) is not this
+///   call's and is left alone.
 ///
 /// The error is a reason for the person (`reason`), never the path.
 pub(crate) fn write_atomically(path: &Path, bytes: &[u8]) -> Result<u64, String> {
@@ -163,13 +174,25 @@ pub(crate) fn write_atomically(path: &Path, bytes: &[u8]) -> Result<u64, String>
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(reason(&e)),
     }
-    let n = NEXT_TEMP.with(|next| {
-        let n = next.get();
-        next.set(n.wrapping_add(1));
-        n
-    });
-    let tmp = folder.join(format!(".emblem-save.{}.{n}.tmp", std::process::id()));
-    let written = write_new(&tmp, bytes).and_then(|()| fs::rename(&tmp, path));
+    let tmp = next_temp(folder);
+    // Made by this call (`O_EXCL`): only then is it this call's to remove. One that was there
+    // already (a crashed run's, with a reused pid) is left alone, and the save fails.
+    let mut file = match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&tmp)
+    {
+        Ok(file) => file,
+        Err(e) => return Err(reason(&e)),
+    };
+    // On the disk before the rename replaces the person's file: a power cut after it leaves the
+    // new file whole, never an empty one where the old one was.
+    let written = file
+        .write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| fs::rename(&tmp, path));
+    drop(file);
     if let Err(e) = written {
         let _cleanup = fs::remove_file(&tmp);
         return Err(reason(&e));
@@ -177,15 +200,55 @@ pub(crate) fn write_atomically(path: &Path, bytes: &[u8]) -> Result<u64, String>
     Ok(u64::try_from(bytes.len()).unwrap_or(u64::MAX))
 }
 
-/// Writes `bytes` to a file at `path` that this call creates (`O_EXCL`, `O_NOFOLLOW`).
-fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)?;
-    file.write_all(bytes)?;
-    file.flush()
+/// The next temporary file of a save in `folder`: `.emblem-save.<pid>.<n>.tmp`, `n` counting up
+/// (`NEXT_TEMP`), so two saves into one folder never share one.
+fn next_temp(folder: &Path) -> PathBuf {
+    let n = NEXT_TEMP.with(|next| {
+        let n = next.get();
+        next.set(n.wrapping_add(1));
+        n
+    });
+    folder.join(format!(".emblem-save.{}.{n}.tmp", std::process::id()))
+}
+
+/// One save's right to answer (P3e F1, PT-3): the first of WebKit's completion and the web
+/// engine's own timeout (`cmds::SAVE_TIMEOUT_MS`) to `claim` it answers, and the other does
+/// nothing. A view that is gone (closed, asleep) claims nothing: the engine has failed the wait
+/// already. Both run on the main thread, so the claim is never raced. The completion writes the
+/// file only once it holds the claim, so a save the timeout answered never writes.
+#[derive(Clone)]
+pub(crate) struct SaveTicket {
+    settled: Rc<Cell<bool>>,
+    view: Weak<()>,
+}
+
+impl SaveTicket {
+    /// A ticket for a save of the view whose liveness token is `view` (`View::life`).
+    pub(crate) fn new(view: &Rc<()>) -> SaveTicket {
+        SaveTicket {
+            settled: Rc::new(Cell::new(false)),
+            view: Rc::downgrade(view),
+        }
+    }
+
+    /// `true` once, for the first caller, while the view is there; `false` ever after.
+    pub(crate) fn claim(&self) -> bool {
+        let first = !self.settled.replace(true);
+        first && self.view.strong_count() > 0
+    }
+}
+
+/// Why a print is refused now: a print operation already runs, or a sheet is already on the
+/// window (a second ⌘P while the print sheet is up). AppKit raises an exception for a second
+/// operation, and an exception through `msg_send` aborts (R5), so it is never started.
+fn print_refused(operation_running: bool, sheet_up: bool) -> Option<&'static str> {
+    if operation_running {
+        Some("a print sheet is already open")
+    } else if sheet_up {
+        Some("a sheet is already open on the window")
+    } else {
+        None
+    }
 }
 
 impl WkEngine {
@@ -196,6 +259,10 @@ impl WkEngine {
             .web
             .window()
             .ok_or_else(|| WebError::new("the page is not in a window"))?;
+        let running = NSPrintOperation::currentOperation(self.mtm).is_some();
+        if let Some(why) = print_refused(running, window.attachedSheet().is_some()) {
+            return Err(WebError::new(why));
+        }
         let shared = NSPrintInfo::sharedPrintInfo();
         // SAFETY: `copy` on an `NSPrintInfo` (it conforms to `NSCopying`) returns a new, owned
         // `NSPrintInfo`; main thread.
@@ -235,8 +302,14 @@ impl WkEngine {
             return Err(WebError::new("a page is saved to an absolute path only"));
         }
         let events = Rc::clone(&self.events);
+        let ticket = SaveTicket::new(&view.life);
+        let late = ticket.clone();
         let done = RcBlock::new(move |data: *mut NSData, error: *mut NSError| {
             wk::guard(|| {
+                // Answered already (the timeout) or the view went: nothing is written.
+                if !ticket.claim() {
+                    return;
+                }
                 // SAFETY: WebKit passes valid data or nil, alive for the call.
                 let data = unsafe { data.as_ref() };
                 let value = match data {
@@ -246,6 +319,30 @@ impl WkEngine {
                 events(WebEvent::PageSaved { reply, value });
             });
         });
+        // The web engine's own timeout: one one-shot on the main queue per save (a person's
+        // action), never repeating. After it the completion writes nothing.
+        let timeout_events = Rc::clone(&self.events);
+        let timeout = dispatch2::MainThreadBound::new(
+            move || {
+                if late.claim() {
+                    timeout_events(WebEvent::PageSaved {
+                        reply,
+                        value: Err("WebKit took too long to make the file of the page".to_owned()),
+                    });
+                }
+            },
+            self.mtm,
+        );
+        let after = Duration::from_millis(cmds::SAVE_TIMEOUT_MS);
+        if let Ok(when) = dispatch2::DispatchTime::try_from(after) {
+            let _queued = dispatch2::DispatchQueue::main().after(when, move || {
+                wk::guard(|| {
+                    if let Some(mtm) = MainThreadMarker::new() {
+                        (timeout.into_inner(mtm))();
+                    }
+                });
+            });
+        }
         match kind {
             SaveKind::Pdf => {
                 // SAFETY: a fresh default configuration (the whole page) on the main thread.
@@ -280,6 +377,9 @@ impl WkEngine {
         let visible = spi::inspector_ask(&inspector, InspectorCall::IsVisible) == Some(true);
         if panel == InspectPanel::Inspector && visible {
             spi::inspector_send(&inspector, InspectorCall::Close);
+            // "Inspect Element" leaves the page's menu with the inspector (P3e F1, PT-4; the
+            // delegate's `_webView:willCloseLocalInspector:` does the same for any other close).
+            spi::developer_extras(&view.web, false);
             return Ok(());
         }
         spi::developer_extras(&view.web, true);
@@ -293,6 +393,11 @@ impl WkEngine {
                 spi::inspector_send(&inspector, InspectorCall::Show);
             }
             InspectPanel::Console => {
+                // Shown first when it is not up: after developer extras were off (a close turns
+                // them off), `showConsole` alone opens nothing (measured, macOS 27.2).
+                if !visible {
+                    spi::inspector_send(&inspector, InspectorCall::Show);
+                }
                 spi::inspector_send(&inspector, InspectorCall::ShowConsole);
             }
             InspectPanel::Element => {
@@ -303,6 +408,23 @@ impl WkEngine {
             }
         }
         Ok(())
+    }
+
+    /// `Effect::InspectorOff` (the flag `web_inspector` went off): every view's inspector that
+    /// is up is closed, and every view's developer extras go off, so no page's menu keeps
+    /// "Inspect Element" (R6; P3e F1, PT-4). A view that never had them is left as it is.
+    pub(crate) fn inspectors_off(&mut self) {
+        for view in self.views.values() {
+            if spi::developer_extras_on(&view.web) != Some(true) {
+                continue;
+            }
+            if let Some(inspector) = spi::inspector(&view.web)
+                && spi::inspector_ask(&inspector, InspectorCall::IsVisible) == Some(true)
+            {
+                spi::inspector_send(&inspector, InspectorCall::Close);
+            }
+            spi::developer_extras(&view.web, false);
+        }
     }
 
     /// `Effect::StopLoading`: `stopLoading`; WebKit's cancel of the load in flight is its one
@@ -429,5 +551,56 @@ mod tests {
         write_atomically(&dir.path().join("1.pdf"), b"1").unwrap();
         write_atomically(&dir.path().join("2.pdf"), b"2").unwrap();
         assert_eq!(NEXT_TEMP.with(Cell::get), a + 2);
+        // P3e F1 (PT-10): the names differ, not only the counter.
+        let one = next_temp(dir.path());
+        let two = next_temp(dir.path());
+        assert_ne!(one, two);
+        assert_eq!(one.parent(), Some(dir.path()), "in the same folder");
+    }
+
+    /// P3e F1 (PT-7): a temporary file this call did not make (a crashed run's, with a reused pid)
+    /// is left where it is, and the save fails without touching the file at the path.
+    #[test]
+    fn a_temp_file_that_is_there_already_is_not_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Report.pdf");
+        fs::write(&path, b"old").unwrap();
+        let n = NEXT_TEMP.with(Cell::get);
+        let stale = dir
+            .path()
+            .join(format!(".emblem-save.{}.{n}.tmp", std::process::id()));
+        fs::write(&stale, b"a crashed run's").unwrap();
+        assert!(write_atomically(&path, b"new").is_err());
+        assert_eq!(fs::read(&stale).unwrap(), b"a crashed run's");
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+    }
+
+    /// P3e F1 (PT-3): the completion and the timeout claim a save once between them, and a view
+    /// that went claims nothing.
+    #[test]
+    fn a_save_is_answered_once_and_never_after_its_view_went() {
+        let view = Rc::new(());
+        let ticket = SaveTicket::new(&view);
+        let timeout = ticket.clone();
+        assert!(timeout.claim(), "the timeout answers first");
+        assert!(!ticket.claim(), "so the completion writes nothing");
+        let ticket = SaveTicket::new(&view);
+        assert!(ticket.clone().claim(), "the completion first");
+        assert!(!ticket.claim(), "and the timeout says nothing");
+        let ticket = SaveTicket::new(&view);
+        drop(view);
+        assert!(!ticket.claim(), "the view went: nothing is written");
+    }
+
+    /// P3e F1 (PT-2): a second print while one runs, or while a sheet is up, is refused in words.
+    #[test]
+    fn a_second_print_is_refused_while_one_is_up() {
+        assert_eq!(print_refused(false, false), None);
+        assert_eq!(
+            print_refused(true, false),
+            Some("a print sheet is already open")
+        );
+        assert!(print_refused(false, true).is_some());
+        assert!(print_refused(true, true).is_some());
     }
 }

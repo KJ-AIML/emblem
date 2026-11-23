@@ -14,19 +14,21 @@
 //!   for `CopyText` (R9; never the address: it may be a private tab's, R4).
 //!
 //! Both run after the call that asked (a GPUI task), never inside it: a panel or a picker is
-//! AppKit's, and the second command must not run inside the first's `settle`.
+//! AppKit's, and the second command must not run inside the first's `settle`. Both hang from the
+//! browser window (`browser_window`), never from whatever window is key (P3e F1).
 
 use std::path::{Path, PathBuf};
 
 use emblem_engine::{Call, EngineError, Outcome, SaveKind};
-use emblem_primitives::{SiteUrl, TabId};
+use emblem_primitives::{ReplyId, SiteUrl, TabId};
 use emblem_sys_mac::panels::PanelError;
-use gpui::{AsyncApp, Context, WeakEntity};
+use gpui::{App, AsyncApp, Context, WeakEntity, WindowHandle};
 use serde_json::{Value, json};
 
 use crate::app::{Browser, with_weak_browser};
 use crate::ui::layout::{self, Plan};
 use crate::ui::notice::Notice;
+use crate::ui::window::WindowView;
 use crate::wiring::log;
 
 /// The folder under the world's that a test world's saves go to.
@@ -68,6 +70,39 @@ pub fn test_world_path(world: &Path, name: &str) -> Result<PathBuf, String> {
     Ok(folder.join(name))
 }
 
+/// The one line a test world logs for a save it makes without a panel: the command and the
+/// name's length only, never the name (it is the page's title, maybe a private tab's: R4; P3e F1,
+/// PT-6), as `share` logs only an address's length.
+fn test_world_save_line(kind: SaveKind, name: &str) -> String {
+    format!(
+        "{} (test world, no panel): into {SAVED}/, a name of {} bytes",
+        save_command(kind),
+        name.len()
+    )
+}
+
+/// The saves that are out (`Browser::save_waits`: the reply, the kind, the file's name), and their
+/// answers as `take` gives them: each answer that has come is taken (its reason logged) and
+/// becomes its notice (`saved_notice`), in order; the saves still waiting stay in `waits`.
+pub fn reap_saves(
+    waits: &mut Vec<(ReplyId, SaveKind, String)>,
+    mut take: impl FnMut(ReplyId) -> Option<Result<Value, EngineError>>,
+) -> Vec<Notice> {
+    let mut said = Vec::new();
+    for (reply, kind, name) in std::mem::take(waits) {
+        match take(reply) {
+            Some(answer) => {
+                if let Err(e) = &answer {
+                    log(&format!("save: {e}"));
+                }
+                said.push(saved_notice(kind, &name, &answer));
+            }
+            None => waits.push((reply, kind, name)),
+        }
+    }
+    said
+}
+
 /// `Effect::ChooseSavePath`: asks the person where to save tab `tab`'s page as `kind`, offering
 /// `name`, then runs the command again with the path (see the module docs).
 pub fn choose_save_path(
@@ -80,11 +115,7 @@ pub fn choose_save_path(
     if browser.state().world_is_test {
         match test_world_path(browser.wk().profile_dir(), name) {
             Ok(path) => {
-                log(&format!(
-                    "{} (test world, no panel): {}/{name}",
-                    save_command(kind),
-                    SAVED
-                ));
+                log(&test_world_save_line(kind, name));
                 save_later(tab, kind, path, cx);
             }
             Err(why) => {
@@ -95,16 +126,39 @@ pub fn choose_save_path(
         return;
     }
     let weak = cx.entity().downgrade();
-    let async_cx = cx.to_async();
-    emblem_sys_mac::panels::choose_save_path(name, kind.extension(), None, move |chosen| {
-        async_cx
-            .spawn(async move |cx: &mut AsyncApp| {
-                with_weak_browser(&weak, cx, |browser, cx| {
-                    chosen_path(browser, tab, kind, chosen, cx)
+    let name = name.to_owned();
+    // After the call that asked, on the browser window (never the key window: a detached
+    // inspector's would take the sheet; P3e F1, PT-8).
+    cx.spawn(async move |_: WeakEntity<Browser>, cx: &mut AsyncApp| {
+        let async_cx = cx.clone();
+        let done = move |chosen| {
+            async_cx
+                .spawn(async move |cx: &mut AsyncApp| {
+                    with_weak_browser(&weak, cx, |browser, cx| {
+                        chosen_path(browser, tab, kind, chosen, cx)
+                    });
+                })
+                .detach();
+        };
+        let ext = kind.extension();
+        cx.update(|cx| match browser_window(cx) {
+            Some(main) => {
+                let _gone = main.update(cx, |_, window, _| {
+                    emblem_sys_mac::panels::choose_save_path(&name, ext, None, Some(window), done);
                 });
-            })
-            .detach();
-    });
+            }
+            None => emblem_sys_mac::panels::choose_save_path(&name, ext, None, None, done),
+        });
+    })
+    .detach();
+}
+
+/// The browser window (`WindowView`'s), which the save panel and the share picker belong to: not
+/// whatever window is key (an inspector's, the suggestions panel).
+fn browser_window(cx: &App) -> Option<WindowHandle<WindowView>> {
+    cx.windows()
+        .into_iter()
+        .find_map(|w| w.downcast::<WindowView>())
 }
 
 /// The panel closed: on a path, the save runs; on a cancel nothing happens.
@@ -198,9 +252,7 @@ pub fn share(browser: &mut Browser, url: &SiteUrl, cx: &mut Context<Browser>) {
     let url = url.as_str().to_owned();
     cx.spawn(async move |_: WeakEntity<Browser>, cx: &mut AsyncApp| {
         let shown = cx.update(|cx| {
-            let window = cx
-                .active_window()
-                .or_else(|| cx.windows().into_iter().next())?;
+            let window = browser_window(cx)?;
             window
                 .update(cx, |_, window, _| {
                     let viewport = window.viewport_size();
@@ -214,7 +266,7 @@ pub fn share(browser: &mut Browser, url: &SiteUrl, cx: &mut Context<Browser>) {
                     let (x, y) = share_point(&plan, left);
                     let anchor =
                         emblem_sys_mac::share::screen_rect(window, x, y).unwrap_or_default();
-                    emblem_sys_mac::share::show(&url, anchor)
+                    emblem_sys_mac::share::show(window, &url, anchor)
                 })
                 .ok()
         });
@@ -289,6 +341,48 @@ mod tests {
         let plan = layout::plan(input(false));
         let (x, y) = share_point(&plan, false);
         assert_eq!((x, y), (1200. - 12., layout::TRAFFIC_ROW_H + 12.));
+    }
+
+    /// P3e F1 (PT-6): the test world's log line has no part of the name (the page's title).
+    #[test]
+    fn a_test_worlds_save_line_has_the_names_length_not_the_name() {
+        let line = test_world_save_line(SaveKind::Pdf, "Private Diagnosis.pdf");
+        assert!(!line.contains("Private"), "{line}");
+        assert!(!line.contains("Diagnosis"), "{line}");
+        assert!(line.contains("21 bytes"), "{line}");
+        assert!(line.starts_with("page.exportPdf"), "{line}");
+    }
+
+    /// P3e F1 (PT-10): an answer that came is said, once, and a save still out keeps waiting.
+    #[test]
+    fn the_saves_that_answered_are_said_and_the_others_wait() {
+        use emblem_primitives::ErrorCode;
+        let mut waits = vec![
+            (ReplyId(1), SaveKind::Pdf, "a.pdf".to_owned()),
+            (ReplyId(2), SaveKind::WebArchive, "b.webarchive".to_owned()),
+            (ReplyId(3), SaveKind::Pdf, "c.pdf".to_owned()),
+        ];
+        let mut answers = std::collections::BTreeMap::from([
+            (ReplyId(1), Ok(json!({ "bytes": 1 }))),
+            (
+                ReplyId(3),
+                Err(EngineError::new(ErrorCode::WebEngine, "the disk is full")),
+            ),
+        ]);
+        let said = reap_saves(&mut waits, |r| answers.remove(&r));
+        let texts: Vec<&str> = said.iter().map(|n| n.text.as_str()).collect();
+        assert_eq!(texts, ["Saved a.pdf", "Couldn't export page"]);
+        assert_eq!(
+            waits,
+            [(ReplyId(2), SaveKind::WebArchive, "b.webarchive".to_owned())]
+        );
+        // Nothing new: nothing said, still waiting.
+        assert!(reap_saves(&mut waits, |_| None).is_empty());
+        assert_eq!(waits.len(), 1);
+        let said = reap_saves(&mut waits, |_| Some(Ok(json!({ "bytes": 2 }))));
+        assert_eq!(said.len(), 1);
+        assert_eq!(said[0].text, "Saved b.webarchive");
+        assert!(waits.is_empty());
     }
 
     #[test]

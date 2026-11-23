@@ -29,7 +29,7 @@ use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject};
 use objc2::{MainThreadMarker, msg_send, sel};
-use objc2_app_kit::{NSApplication, NSModalResponse, NSModalResponseOK, NSOpenPanel, NSSavePanel};
+use objc2_app_kit::{NSModalResponse, NSModalResponseOK, NSOpenPanel, NSSavePanel, NSWindow};
 use objc2_foundation::{
     NSArray, NSFileManager, NSSearchPathDirectory, NSSearchPathDomainMask, NSString, NSURL,
 };
@@ -154,10 +154,20 @@ pub fn save_text_file(
     panel.beginWithCompletionHandler(&handler);
 }
 
+/// The AppKit window of the GPUI window `window`: what a sheet or a picker for that window hangs
+/// from. `None` off the main thread or without an AppKit window.
+pub fn ns_window(window: &gpui::Window) -> Option<Retained<NSWindow>> {
+    MainThreadMarker::new()?;
+    crate::host_view::native_of(window)
+        .ok()
+        .map(|(_, ns_window)| ns_window)
+}
+
 /// Shows a save panel for a page (Export as PDF…, Save Page As…, P3e): `name` suggested, only the
 /// extension `kind_ext` (without the dot) allowed, in `folder` (the Downloads folder when `None`),
-/// as a sheet on the key window (`beginSheetModalForWindow:completionHandler:`; with no window, a
-/// panel of its own). Folders can be made in it. `done` gets the chosen path, or `Ok(None)` when
+/// as a sheet on `on` (`beginSheetModalForWindow:completionHandler:`), the browser window the
+/// command came from; never on whatever window is key (a detached inspector's would take it, and
+/// cancel it when it closes: P3e F1, PT-8). With no window, a panel of its own. Folders can be made in it. `done` gets the chosen path, or `Ok(None)` when
 /// the panel is cancelled; it runs later, from AppKit's run loop, under `trampoline::guard`.
 /// Nothing is written here: the web engine writes the page. (The panel itself asks before
 /// replacing a file.)
@@ -170,6 +180,7 @@ pub fn choose_save_path(
     name: &str,
     kind_ext: &str,
     folder: Option<&Path>,
+    on: Option<&gpui::Window>,
     done: impl FnOnce(Result<Option<std::path::PathBuf>, PanelError>) + 'static,
 ) {
     let Some(mtm) = MainThreadMarker::new() else {
@@ -209,8 +220,7 @@ pub fn choose_save_path(
             done(Ok(shown.URL().as_deref().and_then(path_of)));
         });
     });
-    let app = NSApplication::sharedApplication(mtm);
-    match app.keyWindow().or_else(|| app.mainWindow()) {
+    match on.and_then(ns_window) {
         Some(window) => panel.beginSheetModalForWindow_completionHandler(&window, &handler),
         None => panel.beginWithCompletionHandler(&handler),
     }
@@ -296,6 +306,26 @@ mod tests {
         ));
     }
 
+    /// P3e F1 (PT-8): the page tools' save panel and share picker hang from the browser window
+    /// they are given, never from whatever window is key (a detached inspector's).
+    #[test]
+    fn the_page_tools_never_pick_the_key_window() {
+        for (file, source) in [
+            ("panels.rs", include_str!("panels.rs")),
+            ("share.rs", include_str!("share.rs")),
+        ] {
+            let code: String = source
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let code = &code[..code.find("#[cfg(test)]").unwrap_or(code.len())];
+            for asked in ["keyWindow(", "mainWindow("] {
+                assert!(!code.contains(asked), "{file} asks {asked}");
+            }
+        }
+    }
+
     #[test]
     fn off_the_main_thread_no_panel_is_shown_and_done_hears_why() {
         // libtest runs this on a worker thread: no panel, and `done` runs at once.
@@ -311,7 +341,7 @@ mod tests {
             h.set(h.get() + 1);
         });
         let h = heard.clone();
-        choose_save_path("Page.pdf", "pdf", None, move |r| {
+        choose_save_path("Page.pdf", "pdf", None, None, move |r| {
             assert_eq!(r, Err(PanelError::OffMainThread));
             h.set(h.get() + 1);
         });
