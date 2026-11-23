@@ -10,7 +10,7 @@
 
 **Spec:** `docs/emblem/2026-11-06-emblem-design.md` (Accepted 2026-11-06). Functional reference: `docs/emblem/search-port-inventory.md`.
 
-**Port, never depend on:** `~/Developer/experiments/talvyn-ws/repos/talvyn-mesh` (Cargo.toml, clippy.toml, rust-toolchain.toml, xtask/src/{main,verify,layers,purity,commands_complete}.rs, crates/mesh-engine/src/{command,spec,registry,ctx,engine}.rs, scripts/ci-local.sh, scripts/git-hooks/pre-push, AGENTS.md, log/devlog/) and `.claude/skills/talvyn-architecture-baseline/reference-map.md`. Search (`repos/Search`) is read as a spec only: never built, edited or pushed.
+**Port, never depend on:** `talvyn-mesh` (the owner's private repo) (Cargo.toml, clippy.toml, rust-toolchain.toml, xtask/src/{main,verify,layers,purity,commands_complete}.rs, crates/mesh-engine/src/{command,spec,registry,ctx,engine}.rs, scripts/ci-local.sh, scripts/git-hooks/pre-push, AGENTS.md, log/devlog/) and `.claude/skills/talvyn-architecture-baseline/reference-map.md`. Search (`repos/Search`) is read as a spec only: never built, edited or pushed.
 
 ## Global Constraints
 

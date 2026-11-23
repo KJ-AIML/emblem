@@ -1,79 +1,105 @@
 # Emblem
 
-A desktop web browser written in Rust. GPUI draws the window; pages are shown by the system's own web engine (WKWebView on macOS), hosted as native child views. The aim is a browser that is lighter on CPU and memory than the ones in daily use, with one field, quiet tabs, ads blocked before load and passwords in the keychain.
+A light, fast desktop web browser written in Rust. [GPUI](https://github.com/zed-industries/zed) (the UI library of the Zed editor) draws the window, the sidebar and the address field; pages are shown by the system's own web engine (WKWebView on macOS), hosted as native child views. The aim is a browser that uses less CPU and memory than the ones in daily use: one field, tabs down the side, tabs that sleep, ads blocked before they load, and passwords kept in the system keychain.
 
-macOS comes first. Windows (WebView2) and Linux (WPE WebKit) follow behind the same `WebEngine` port.
+macOS comes first. Windows (WebView2) and Linux (WPE WebKit) come next, behind the same `WebEngine` port.
 
-**Status:** P1 Foundation, scaffold. The workspace builds, but nothing runs yet. The P0 spike (`spikes/p0-host/`) showed that GPUI can host a `WKWebView` with an overlay window and menu shortcuts; its devlog is in `log/devlog/2026-11-06-p0-spike.md`.
+## Status: 0.1.0 (macOS)
 
-## Where to read
+Release 0.1.0 is the Mac browser with everything up to and including the passwords phase (P4). See [ROADMAP.md](ROADMAP.md) and the pinned issue "Where we are: phase status" for the live state.
 
-- `docs/decisions/ADR-001-emblem-design.md`: the design (intent, features, rules R1-R9, crate tree, build order).
-- `docs/decisions/ADR-002-unsafe-crates.md`: why two crates may hold `unsafe`.
-- `docs/decisions/ADR-003-store-redb.md`: why the store is `redb`.
-- `AGENTS.md`: the rules for working in this repo.
-- `log/devlog/`: one file per piece of work, newest last.
+**What works**
 
-## Build and test
+- Sidebar window (tabs down the left, as in Arc, Zen or Dia) with a toolbar in the page card; tabs on top is a setting.
+- One address field: addresses, searches, open tabs, history and bookmarks; `⌘K` searches open tabs.
+- Tabs that sleep: only the front tab and recent background tabs hold a web view; 50 restored tabs load one page.
+- Shield: ads and trackers blocked before load (WebKit content rules), and hide part of a page.
+- Private tabs that write nothing to disk.
+- Downloads, find, reading mode, picture in picture, print, export as PDF, save page, share, page zoom.
+- Bookmarks (with HTML import), history (with clear by range), the new-tab page, settings.
+- Spaces and profiles, colour per space (flag `spaces`, off by default).
+- Passwords: save prompt, offers under the sign-in field, the Passwords page with Touch ID, import from CSV (flag `passwords`, **off by default**; known defects are listed in the issues).
+- The automatic updater: checks this repo's GitHub Releases once a day, verifies a minisign signature, and swaps the new app in at the next launch, never mid-session.
+- A script socket and an MCP server for driving **test worlds** only.
 
-The toolchain is pinned in `rust-toolchain.toml` (Rust 1.99.0, edition 2024); `rustup` installs it on the first `cargo` call. macOS is the only supported platform for now.
+**What does not work yet**
+
+- Several windows (`⌘N`) and split view: planned for 0.2 (P5b).
+- Extensions: planned for 0.3 (P6x).
+- Passkeys and security keys: hidden while Passwords is on (P4b; needs an Apple developer account).
+- Windows and Linux: not built yet (P7, P8).
+- Some menu items Search has (Welcome, tab groups, Mute Tab, Edit Bookmark, Clear Browsing Data for cookies and cache): see [docs/emblem/search-menu-parity.md](docs/emblem/search-menu-parity.md).
+
+## Performance
+
+The owner's priorities are, in order: low memory, low CPU, then features. Idle CPU must be near zero (no polling timers). Measured with `cargo xtask bench daily` on an Apple Silicon Mac (release bundle, test world; numbers from `log/devlog/2026-11-23-p3e-close-out.md` and `log/devlog/2026-11-23-p4-close-out.md`):
+
+| | measured | budget |
+|---|---|---|
+| cold start (median of 3) | ~354 ms (quiet machine) | within 5 % of the P2 baseline |
+| idle CPU (median of 3) | ~0.05 to 0.07 % of one core | ≤ 0.5 % |
+| own memory footprint | ~75 MB (low mode) to ~90 MB (high mode; one extra 15 MB GPU drawable in some launches) | P2 + 5 % |
+| app bundle (`dist/Emblem.app`) | ~18 MB (17.9 MB at P4) | ≤ 20 MB |
+
+Pages themselves run in WebKit's own processes; their memory is counted separately by the bench.
+
+## Build from source (macOS)
+
+You need macOS 14 or later (the bundle's minimum), the Xcode Command Line Tools (`xcode-select --install`) and [rustup](https://rustup.rs). The toolchain is pinned in `rust-toolchain.toml` (Rust 1.99.0, edition 2024); `rustup` installs it on the first `cargo` call.
 
 ```sh
 cargo build --workspace
 cargo test --workspace
-cargo fmt --all
-cargo clippy --workspace --all-targets -- -D warnings
 cargo xtask verify        # the repo's gates: layers, never-abort, purity, unsafe, tests, commands-complete
+cargo xtask bundle        # release build, writes dist/Emblem.app (signed ad-hoc), checks the 20 MB budget
 ```
 
-`scripts/ci-local.sh` runs all of that plus the licence check (`cargo deny check licenses bans`, needs `cargo install --locked cargo-deny`) and the notices check. It is the gate until the repo has a remote. Turn on the pre-push hook, which runs it, once per clone:
+[CONTRIBUTING.md](CONTRIBUTING.md) has the full set-up, the rules and the bench.
+
+### Test worlds: never your real profile
+
+Every run from `target/`, and every run with `--world NAME`, uses a **test world**: its own profile folder, settings, WebKit data and (for passwords) its own file keychain. A debug build without `--world` is world `dev`.
 
 ```sh
-git config core.hooksPath scripts/git-hooks
+cargo run -p emblem -- --world t1
+dist/Emblem.app/Contents/MacOS/emblem --world t1     # try the bundle without touching your profile
 ```
 
-After a dependency change, run `scripts/notices.sh` to regenerate the table in `THIRD_PARTY_NOTICES.md`.
+Only an app started from `/Applications` (or `dist/Emblem.app` opened in place) uses your real profile.
 
-The P0 spike is a standalone project, outside the workspace:
+### Install
 
-```sh
-cd spikes/p0-host
-cargo run -- --selftest
-```
-
-GPUI's shaders compile at launch in the spike because the Metal Toolchain component is not installed on the build machine (`xcodebuild -downloadComponent MetalToolchain` installs it). A release build needs it.
-
-## Install
-
-```sh
-cargo xtask bundle          # builds the release app and writes dist/Emblem.app, signed
-```
-
-To install it, quit Emblem if it is running, move the old `/Applications/Emblem.app` to the Trash, then copy the new one with `ditto` (not `cp -R` over an app that may be running):
+Quit Emblem if it is running, move the old `/Applications/Emblem.app` to the Trash, then:
 
 ```sh
 ditto dist/Emblem.app /Applications/Emblem.app
 ```
 
-`cargo xtask bundle` checks the signature and that the bundle is within the 20 MB size budget (megabytes of 2^20 bytes, about 5% looser than the Finder's), and fails if it is not. Add `--smoke` to also start the bundle once in a throwaway test world and check that it answers; it never touches your real profile.
+Emblem is not notarised. A copy you built yourself opens directly. A downloaded copy is blocked on its first launch: open System Settings > Privacy & Security, find the message about Emblem, click Open Anyway and confirm.
 
-An app started from `/Applications` uses your real profile, and so does `dist/Emblem.app` opened in place: neither is under `target/`. An app started from `target/`, or with `--world NAME`, uses a test profile of its own. To try the bundle without touching your profile, run `dist/Emblem.app/Contents/MacOS/emblem --world NAME`.
+An ad-hoc signature changes with every build, so macOS asks again for keychain access after a rebuild. `cargo xtask sign-setup` prints the steps to make a local signing identity once; then `cargo xtask bundle --identity "Emblem Local Signing"`.
 
-Emblem is not notarised. A copy you built yourself has no quarantine flag and opens directly. A copy that came from somewhere else (downloaded, AirDropped) is blocked on its first launch, and on macOS 15 and later right-click > Open no longer gets past that: open System Settings > Privacy & Security, scroll to the message about Emblem, click Open Anyway and confirm.
-
-By default the app is signed ad-hoc, which changes with every build, so macOS asks again for keychain access after a rebuild. `cargo xtask sign-setup` prints the steps to make a local code-signing identity in Keychain Access, once; then `cargo xtask bundle --identity "Emblem Local Signing"` signs with it and the keychain items stay readable across builds. It only prints: it runs nothing and touches no keychain.
-
-Updates are off in this build: the update feed address and the signing key in the blueprint are empty until the owner fills them, and then Emblem checks once a day, stages a signed update, and swaps it in the next time it is opened, never mid-session. `docs/emblem/updates.md` is the owner's runbook (make the key, fill the constants, build and sign a release, roll back by hand).
+Updates: `docs/emblem/updates.md` is the release runbook (the key, the feed, signing, rolling back by hand).
 
 ## Layout
 
 ```text
-crates/   emblem-primitives, -blueprint, -domain (pure) < -store < -engine < -sys-mac, -web-wk;  emblem-testkit
-apps/     emblem (the GPUI app), emblem-bench (script-socket CLI), emblem-mcp (MCP server on the script socket, test worlds only)
-xtask/    the gates, the bench, the app bundle (`cargo xtask bundle`)
-spikes/   throwaway experiments, not workspace members
+crates/   emblem-primitives, -blueprint, -domain (pure) < -store < -engine < -sys-mac, -web-wk, -net;  emblem-testkit
+apps/     emblem (the GPUI app), emblem-bench (script-socket CLI), emblem-mcp (MCP server, test worlds only)
+xtask/    the gates, the bench, the app bundle
+docs/     decisions/ (ADRs), plans/ (phase plans), emblem/ (handoffs, runbooks, parity)
+log/devlog/  one file per piece of work, newest last
 ```
+
+## Read next
+
+- [CONTRIBUTING.md](CONTRIBUTING.md): set-up on macOS and Windows, the rules, the workflow.
+- [docs/CODEMAP.md](docs/CODEMAP.md): where to put code, and the port seams for other platforms.
+- [ROADMAP.md](ROADMAP.md): what is done, what is next.
+- [SECURITY.md](SECURITY.md): how to report a vulnerability.
+- [AGENTS.md](AGENTS.md): the short rule book (written for AI agents, binding for everyone).
+- `docs/decisions/ADR-001-emblem-design.md`: the design.
 
 ## Licence
 
-Emblem's own code is proprietary (`LicenseRef-Proprietary`). `THIRD_PARTY_NOTICES.md` carries the notices of the code it studies and depends on.
+Emblem is released under the MIT licence: see [LICENSE](LICENSE). [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) carries the notices of the code it studies and depends on. Emblem studies the behaviour of the Search browser (Office Commun, MIT) and ports ideas into Rust; the name "Search" and its icon are not used by Emblem.

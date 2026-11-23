@@ -2,7 +2,7 @@
 
 You are an AI coding agent on the owner's Windows PC. You have never seen this project. This file tells you what it is, the rules you must obey, how to set up the machine, what to do first, and how to report back. Read all of it before you run anything. Every command here is meant to be pasted as written (PowerShell unless it says otherwise).
 
-Written 2026-11-24 by the P7 planner on the Mac. The plan you execute is `docs/plans/2026-11-24-emblem-p7-windows-plan.md` (on the Mac it is `sogd-ws/docs/emblem/2026-11-24-emblem-p7-windows-plan.md`). This handoff summarises it; where they differ, the plan wins, and `docs/decisions/ADR-*.md` win over both.
+Written 2026-11-24 by the P7 planner on the Mac. The plan you execute is `docs/plans/2026-11-24-emblem-p7-windows-plan.md` (the Mac workspace keeps a twin of it outside the repo). This handoff summarises it; where they differ, the plan wins, and `docs/decisions/ADR-*.md` win over both.
 
 ---
 
@@ -130,12 +130,12 @@ A version number (`pv`) means it is there. If not: `winget install --id Microsof
 
 ### 3.3 Get the repo
 
-The repo has no shared remote yet. There are two ways; the owner picks one and tells you which file or URL to use.
+The repo is on GitHub: `https://github.com/KJ-AIML/emblem` (private until the 0.1.0 release; the owner gives you access). Use way **B** with that URL; way A (a bundle file) stays as a fallback. The pinned issue #1 and the issues of the `windows` milestone track the steps.
 
 **A. A git bundle file (default).** On the Mac, the controller runs (Mac shell, for reference):
 
 ```sh
-git -C ~/Developer/experiments/sogd-ws/repos/emblem bundle create ~/emblem-main.bundle main
+git -C <the Mac checkout of emblem> bundle create ~/emblem-main.bundle main
 git bundle verify ~/emblem-main.bundle
 ```
 

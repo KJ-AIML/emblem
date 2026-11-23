@@ -1,6 +1,6 @@
 # Third-party notices
 
-Emblem's own code is proprietary (`LicenseRef-Proprietary`). This file keeps the notices that its licences require: a hand-kept notice for the Search browser and for the Public Suffix List, a table generated from the dependency list, the standard licence texts (hand-kept), and the full text of every licence file the dependencies ship (generated).
+Emblem's own code is released under the MIT licence (see `LICENSE`). This file keeps the notices that its licences require: a hand-kept notice for the Search browser and for the Public Suffix List, a table generated from the dependency list, the standard licence texts (hand-kept), and the full text of every licence file the dependencies ship (generated).
 
 ## Search
 

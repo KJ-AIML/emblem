@@ -1,7 +1,7 @@
 # 2026-11-23: P3e page tools and menu parity (controller close-out)
 
 Branch `p3e` at the head of this entry (local only, no remote, nothing pushed; the merge into
-`main` is the owner's). Plan: `sogd-ws/docs/emblem/2026-11-23-emblem-p3e-page-tools-plan.md`.
+`main` is the owner's). Plan: `docs/plans/2026-11-23-emblem-p3e-page-tools-plan.md`.
 Builders' devlogs: `2026-11-23-p3e-skeleton.md`, `-p3e-a.md`, `-p3e-b.md`, `-p3e-c.md`,
 `-p3e-integration-1.md`, `-p3e-integration-2.md`, `-p3e-f1.md`, `-p3e-f2.md`, `-p3e-f3.md`.
 Rulings: the git-ignored ledger `.superpowers/sdd/2026-11-23-emblem-p3e-plan/progress.md`

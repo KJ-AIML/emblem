@@ -1,6 +1,6 @@
 # 2026-11-17: P5a spaces and profiles (controller close-out)
 
-Branch `p5` (merged into `main` at the head of this entry; local only, nothing pushed, no remote). Plan: `sogd-ws/docs/emblem/2026-11-17-emblem-p5-spaces-profiles-plan.md`. Builders' devlogs: `2026-11-17-p5-skeleton.md`, `-p5-s1-spaces.md`, `-p5-s2-stores.md`, `-p5-s3-profiles.md`, `-p5-s4-foot.md`, `-p5-s5-menus.md`, `-p5-integration.md`, `-p5-w1-ui-fixes.md`, `-p5-w2-stores.md`, `-p5-w3-core.md`, `-p5-integration-2.md`, `-p5-f1-core.md`, `-p5-f2-ui.md`. Every ruling is in the git-ignored ledger `.superpowers/sdd/2026-11-17-emblem-p5-spaces-plan/progress.md`; reviews are `review-s4.md`, `review-s5.md`, `review-whole-{core,store,ui}.md` in the same folder.
+Branch `p5` (merged into `main` at the head of this entry; local only, nothing pushed, no remote). Plan: `docs/plans/2026-11-17-emblem-p5-spaces-profiles-plan.md`. Builders' devlogs: `2026-11-17-p5-skeleton.md`, `-p5-s1-spaces.md`, `-p5-s2-stores.md`, `-p5-s3-profiles.md`, `-p5-s4-foot.md`, `-p5-s5-menus.md`, `-p5-integration.md`, `-p5-w1-ui-fixes.md`, `-p5-w2-stores.md`, `-p5-w3-core.md`, `-p5-integration-2.md`, `-p5-f1-core.md`, `-p5-f2-ui.md`. Every ruling is in the git-ignored ledger `.superpowers/sdd/2026-11-17-emblem-p5-spaces-plan/progress.md`; reviews are `review-s4.md`, `review-s5.md`, `review-whole-{core,store,ui}.md` in the same folder.
 
 ## What landed (owner's question: "Where is my Profile like zen, arc, dia, search have to?")
 
