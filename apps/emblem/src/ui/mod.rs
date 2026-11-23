@@ -95,6 +95,7 @@ pub mod sidebar;
 pub mod space_forms;
 pub mod space_menu;
 pub mod suggestions;
+pub mod switcher;
 pub mod tab_row;
 pub mod text_input;
 pub mod theme;

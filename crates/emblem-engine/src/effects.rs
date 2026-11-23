@@ -39,9 +39,45 @@ impl std::fmt::Debug for ClipText {
     }
 }
 
+/// What `page.exportPdf` and `page.savePage` write (`Effect::ChooseSavePath`, `Effect::SavePage`).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum SaveKind {
+    /// A PDF of the page (Export as PDF…).
+    Pdf,
+    /// A web archive of the page (Save Page As…).
+    WebArchive,
+}
+
+impl SaveKind {
+    /// The file name extension of the kind, without the dot: `pdf`, `webarchive`.
+    pub fn extension(self) -> &'static str {
+        match self {
+            SaveKind::Pdf => "pdf",
+            SaveKind::WebArchive => "webarchive",
+        }
+    }
+}
+
+/// Which part of the Web Inspector `page.inspect` opens (`Effect::Inspect`).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum InspectPanel {
+    /// The Web Inspector (⌥⌘I).
+    Inspector,
+    /// The JavaScript Console (⌥⌘J).
+    Console,
+    /// Inspect Element (⌥⌘C): the inspector, then its element picker.
+    Element,
+}
+
 /// One request to the web engine (or the app). Run in the order the command returned them.
 ///
-/// **Loads.** `Navigate`, `Reload`, `Back`, `Forward`, `CreateView` with a URL and `RestoreView`
+/// **Loads.** `Navigate`, `Reload`, `ReloadFromOrigin`, `Back`, `Forward`, `CreateView` with a URL and `RestoreView`
 /// start a page load (so does `CreateReaderView`). When the web engine accepts one, the engine marks the tab loading
 /// (`Event::TabLoading`, `Tab::loading`), and the web engine must end it: `WebEvent::LoadFinished`
 /// when the page has loaded (also for a load that fails, or a history move that goes nowhere), or
@@ -364,5 +400,61 @@ pub enum Effect {
         reply: ReplyId,
         offer: Box<Offer>,
         auto: bool,
+    },
+    /// Print the page of `tab` (`page.print`, ⌘P): the web engine runs WebKit's print operation as
+    /// a sheet on the window (never a blocking modal). No answer: the sheet is the person's.
+    /// `Err` when the tab has no view.
+    Print {
+        tab: TabId,
+    },
+    /// Ask the person where to save the page of `tab` as `kind` (`page.exportPdf`,
+    /// `page.savePage` without a path). The app does it: a save panel as a sheet, in the Downloads
+    /// folder, with `name` (`page_tools::suggested_file_name`) and only the kind's extension; on
+    /// OK it runs the same command with the chosen `path`. A test world shows no panel and saves to
+    /// `<world folder>/saved/<name>` (R9). The web engine has nothing to do.
+    ChooseSavePath {
+        tab: TabId,
+        kind: SaveKind,
+        name: String,
+    },
+    /// Write the page of `tab` as `kind` to `path` (absolute, the kind's extension, checked by the
+    /// command) and answer `WebEvent::PageSaved` with `reply`: the bytes written, or why not (never
+    /// the path in the reason). The web engine writes atomically (a temporary file in the same
+    /// folder, then a rename; `O_NOFOLLOW`).
+    SavePage {
+        tab: TabId,
+        kind: SaveKind,
+        path: String,
+        reply: ReplyId,
+    },
+    /// Show the share picker for `url` (`page.share`): the app does it (`emblem_sys_mac::share`),
+    /// anchored near the page's top-right corner; a test world shows nothing and logs (R9). The web
+    /// engine has nothing to do.
+    Share {
+        url: SiteUrl,
+    },
+    /// Open `panel` of the Web Inspector for `tab`'s page (`page.inspect`, flag `web_inspector`).
+    /// The web engine uses WebKit's private inspector (each selector asked first) and turns on
+    /// developer extras for that one view only, just before; never for a private tab. `Err` when
+    /// the tab has no view or the inspector is not there.
+    Inspect {
+        tab: TabId,
+        panel: InspectPanel,
+    },
+    /// Stop the load of `tab` (`tab.stop`). The web engine makes sure the load ends with
+    /// `WebEvent::LoadFinished` (the engine must never be left loading). A tab with no view does
+    /// nothing.
+    StopLoading {
+        tab: TabId,
+    },
+    /// Reload the page of `tab` from its origin, past the caches (`tab.reload {fromOrigin}`). A load
+    /// like `Reload`: the engine marks the tab loading and `WebEvent::LoadFinished` ends it.
+    ReloadFromOrigin {
+        tab: TabId,
+    },
+    /// Pause every audio and video of `tab`'s page (`tab.stopSound`, ⇧⌘M; a pause, not a mute). No
+    /// answer. A tab with no view does nothing.
+    PauseMedia {
+        tab: TabId,
     },
 }

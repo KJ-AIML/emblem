@@ -36,6 +36,9 @@ pub struct Capabilities {
     /// use it, found with `respondsToSelector`). Without it `pip.toggle` is `Unavailable` and
     /// `float_on_leave` starts nothing.
     pub pip: bool,
+    /// The Web Inspector can be opened (P3e: WebKit's private `_inspector`, found with
+    /// `respondsToSelector`). Without it `page.inspect` is `Unavailable`. Off by default.
+    pub inspector: bool,
 }
 
 /// What a page answered a picture-in-picture request: one of five fixed words, never anything
@@ -203,6 +206,11 @@ pub enum WebEvent {
     },
     /// The answer to an `Effect::Screenshot`.
     ScreenshotDone { reply: ReplyId, ok: bool },
+    /// The answer to an `Effect::SavePage`: the bytes written, or why not (never the path).
+    PageSaved {
+        reply: ReplyId,
+        value: Result<u64, String>,
+    },
     /// The answer to an `Effect::Find`: the page's `FindStatus`, or the page's error text (the
     /// text never has the query in it). R4: nothing of a search is in any other event.
     FindResult {
@@ -371,6 +379,14 @@ mod tests {
             WebEvent::ScreenshotDone {
                 reply: ReplyId(5),
                 ok: true,
+            },
+            WebEvent::PageSaved {
+                reply: ReplyId(5),
+                value: Ok(12_345),
+            },
+            WebEvent::PageSaved {
+                reply: ReplyId(5),
+                value: Err("disk full".to_owned()),
             },
             WebEvent::TimerFired { reply: ReplyId(6) },
             WebEvent::FindResult {

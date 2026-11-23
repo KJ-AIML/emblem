@@ -147,6 +147,22 @@ pub fn save_text_file(
     panel.beginWithCompletionHandler(&handler);
 }
 
+/// Shows a save panel for a page (Export as PDF…, Save Page As…, P3e): `name` suggested, only the
+/// extension `kind_ext` (without the dot) allowed, in `folder` (the Downloads folder when `None`),
+/// as a sheet. `done` gets the chosen path, or `Ok(None)` when the panel is cancelled. Nothing is
+/// written here: the web engine writes the page.
+///
+/// Stream A of P3e builds this; the skeleton shows nothing and answers `Ok(None)`.
+pub fn choose_save_path(
+    name: &str,
+    kind_ext: &str,
+    folder: Option<&Path>,
+    done: impl FnOnce(Result<Option<std::path::PathBuf>, PanelError>) + 'static,
+) {
+    let _ = (name, kind_ext, folder);
+    done(Ok(None));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

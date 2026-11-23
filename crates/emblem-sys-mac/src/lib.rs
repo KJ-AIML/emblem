@@ -2,7 +2,8 @@
 //! memory pressure, process memory and CPU time, the GPUI window's drawable count, traffic lights and full-screen state (`window`), the
 //! Safari version, the time zone (`time_zone`), the Dock tile while downloads run (`dock`), and
 //! the running app (`app`: activate another instance, edit commands for the first responder), and
-//! the open and save panels for the bookmarks file (`panels`), and the updater's system half (F15):
+//! the open and save panels for the bookmarks file and a saved page (`panels`), the share picker
+//! (`share`), the menus filled when they open (`lazy_menu`), the switcher's key watch (`key_watch`), and the updater's system half (F15):
 //! `unpack` (our own reader of the update archive: hostile input, every limit enforced), `staged`
 //! (the staging folder, verified from its own files), `relaunch` (the swap at launch: an atomic
 //! exchange of the new bundle for the old one, the old kept beside it, then the new app opened),
@@ -17,6 +18,8 @@ pub mod app;
 pub mod dock;
 mod error;
 pub mod host_view;
+pub mod key_watch;
+pub mod lazy_menu;
 pub mod os;
 pub mod overlay;
 pub mod panels;
@@ -25,6 +28,7 @@ pub mod proc;
 pub mod quarantine;
 pub mod relaunch;
 pub mod safari;
+pub mod share;
 pub mod staged;
 pub mod time_zone;
 pub mod trampoline;

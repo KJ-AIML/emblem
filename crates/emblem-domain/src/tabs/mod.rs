@@ -1,7 +1,9 @@
 //! Tabs: what one tab is (`Tab`, `Life`, `Hold`), how the row of them is ordered and selected
 //! (`strip`), and which of them keep a live web view (`lifecycle`, R1).
 
+pub mod find_open;
 pub mod lifecycle;
+pub mod recent;
 pub mod strip;
 
 use emblem_primitives::{Millis, SiteUrl, SurfaceId, TabId};
@@ -12,7 +14,9 @@ use crate::dialogs::Dialog;
 use crate::internal::InternalPage;
 use crate::popups::BlockedPopup;
 
+pub use find_open::find_open;
 pub use lifecycle::{Pressure, Transition, on_select, tick};
+pub use recent::recent_ring;
 pub use strip::{CLOSED_CAP, ClosedTab, Strip};
 
 /// Who opened a tab.
@@ -97,6 +101,11 @@ pub struct Tab {
     /// `None` for a new tab that has not loaded anything.
     pub url: Option<SiteUrl>,
     pub title: String,
+    /// The name the person gave the tab (Rename Tab, P3e), shown instead of its title
+    /// (`Tab::label`); `None` shows the title. Always cleaned (`clean_tab_name`). Kept in the
+    /// session like the title; a duplicated tab starts without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub pinned: bool,
     pub origin: TabOrigin,
     /// A private tab keeps nothing on disk (R4).
@@ -172,6 +181,7 @@ impl Tab {
             id,
             url: None,
             title: String::new(),
+            name: None,
             pinned: false,
             origin: TabOrigin::User,
             private: false,
@@ -228,6 +238,33 @@ impl Tab {
     pub fn host(&self) -> Option<&str> {
         self.url.as_ref().and_then(SiteUrl::host_str)
     }
+
+    /// What the window calls the tab: the name the person gave it, else the page's title, else
+    /// the host, else `""` (a blank tab: the window says "New Tab").
+    pub fn label(&self) -> &str {
+        if let Some(name) = self.name.as_deref() {
+            return name;
+        }
+        if !self.title.trim().is_empty() {
+            return &self.title;
+        }
+        self.host().unwrap_or("")
+    }
+}
+
+/// The most characters a tab's name keeps (`clean_tab_name`).
+pub const TAB_NAME_MAX: usize = 100;
+
+/// A tab's name as typed, made fit to keep: control characters removed, trimmed, at most
+/// `TAB_NAME_MAX` characters. `None` when nothing is left: an empty name gives the title back.
+pub fn clean_tab_name(raw: &str) -> Option<String> {
+    let kept: String = raw.chars().filter(|c| !c.is_control()).collect();
+    let trimmed = kept.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let capped: String = trimmed.chars().take(TAB_NAME_MAX).collect();
+    Some(capped.trim_end().to_owned())
 }
 
 #[cfg(test)]
@@ -265,6 +302,39 @@ pub(crate) mod fixtures {
 mod tests {
     use super::fixtures::*;
     use super::*;
+
+    #[test]
+    fn clean_tab_name_trims_drops_control_characters_and_caps_at_100() {
+        assert_eq!(clean_tab_name("  Work  "), Some("Work".to_owned()));
+        assert_eq!(clean_tab_name("a\u{7}b\tc\nd"), Some("abcd".to_owned()));
+        assert_eq!(clean_tab_name(""), None);
+        assert_eq!(clean_tab_name(" \t\n "), None);
+        assert_eq!(clean_tab_name("\u{1b}"), None);
+        let long = "é".repeat(150);
+        let kept = clean_tab_name(&long).unwrap();
+        assert_eq!(kept.chars().count(), TAB_NAME_MAX);
+        assert_eq!(
+            clean_tab_name(&"x".repeat(100)).unwrap().chars().count(),
+            100
+        );
+        // Cut at 100, then the space the cut left at the end goes too.
+        let spaced = format!("{} tail", "y".repeat(99));
+        assert_eq!(clean_tab_name(&spaced), Some("y".repeat(99)));
+    }
+
+    #[test]
+    fn label_is_the_name_then_the_title_then_the_host() {
+        let mut t = tab(1, Life::Record, 0);
+        assert_eq!(t.label(), "");
+        t.url = Some(url("https://www.example.com/a"));
+        assert_eq!(t.label(), "www.example.com");
+        t.title = "  ".to_owned();
+        assert_eq!(t.label(), "www.example.com", "a blank title is no title");
+        t.title = "Example".to_owned();
+        assert_eq!(t.label(), "Example");
+        t.name = Some("Mine".to_owned());
+        assert_eq!(t.label(), "Mine");
+    }
 
     #[test]
     fn a_blank_tab_is_a_record_with_no_address_and_nothing_else_is() {

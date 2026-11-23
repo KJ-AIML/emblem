@@ -36,6 +36,13 @@
 //! | `FocusField`, `Timer`, `FetchIcon`, `OpenExternal`, `RevealInFinder`, `CopyText`, `UpdateFetchFeed`, `UpdateStage` | nothing: the app's, not the page's (`Ok(None)`) |
 //! | `EraseStore`            | the engine's store of the key is emptied at once (`removeDataOfTypes:`) and 2 s later; the key is written to `pending-erase.txt`, and WebKit is asked to remove the store itself (`removeDataStoreForIdentifier:`) at 0, 3 and 15 s (it refuses while a view uses it, and for the rest of the run once one has); the outcome is a log line; what is still listed at the next launch is tried once more, before any view (`erase`). `Err` for `StoreKey::World`, never erased this way |
 //! | `SwitchProfile`, `DeleteProfile` | nothing: the app's (it owns the profile files), not the page's (`Ok(None)`) |
+//! | `Print`                | the print operation of the tab's view as a sheet on the window (`page_tools`; until Stream A: `Err("not built yet")`) |
+//! | `SavePage`             | `createPDFWithConfiguration:` or `createWebArchiveData`, written atomically (`O_NOFOLLOW`, a temporary file then a rename); `WebEvent::PageSaved` (`page_tools`; skeleton: `Err`) |
+//! | `Inspect`              | the private `_inspector` (`spi`), developer extras on that one view just before; never a private tab (`page_tools`; skeleton: `Err`) |
+//! | `StopLoading`          | `stopLoading`, and the load always ends with `LoadFinished` (`page_tools`; skeleton: `Err`) |
+//! | `ReloadFromOrigin`     | `reloadFromOrigin`, a load like `Reload` (`page_tools`; skeleton: `Err`) |
+//! | `PauseMedia`           | `pauseAllMediaPlayback` (`page_tools`; skeleton: `Err`) |
+//! | `ChooseSavePath`, `Share` | nothing: the app's (a save panel, the share picker), not the page's (`Ok(None)`) |
 //!
 //! No page dialog, sign-in or certificate question is shown here, and none blocks: each becomes
 //! `WebEvent::Dialog` and waits for `AnswerDialog` (`dialog`).
@@ -60,6 +67,7 @@ pub mod erase;
 pub mod eval;
 pub mod find;
 pub mod gesture;
+mod page_tools;
 pub mod pip;
 pub mod popup;
 mod reader_view;
@@ -176,6 +184,7 @@ impl WkEngine {
             kill_for_test: world.is_test() && spi::can_kill_content(),
             host_style_sheets: spi::has_host_sheets(),
             pip: spi::has_picture_in_picture(),
+            inspector: page_tools::has_inspector(),
         };
         let events: Events = Rc::from(events);
         let desk = Rc::new(Desk::default());
@@ -1020,6 +1029,20 @@ impl WebEngine for WkEngine {
             }
             // The app swaps the profile; the web engine has nothing to do (S3 implements).
             Effect::SwitchProfile { .. } | Effect::DeleteProfile { .. } => Ok(None),
+            // P3e's page tools (`page_tools`).
+            Effect::Print { tab } => self.print_page(*tab).map(|()| None),
+            Effect::SavePage {
+                tab,
+                kind,
+                path,
+                reply,
+            } => self.save_page(*tab, *kind, path, *reply).map(|()| None),
+            Effect::Inspect { tab, panel } => self.inspect(*tab, *panel).map(|()| None),
+            Effect::StopLoading { tab } => self.stop_loading(*tab).map(|()| None),
+            Effect::ReloadFromOrigin { tab } => self.reload_from_origin(*tab).map(|()| None),
+            Effect::PauseMedia { tab } => self.pause_media(*tab).map(|()| None),
+            // The app's: a save panel, the share picker.
+            Effect::ChooseSavePath { .. } | Effect::Share { .. } => Ok(None),
         }
     }
 }

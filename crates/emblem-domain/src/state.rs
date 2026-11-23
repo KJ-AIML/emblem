@@ -72,6 +72,10 @@ pub struct BrowserState {
     /// before the engine starts; `pip.toggle` reads it, so a press is refused up front instead of
     /// ending with nothing floating, and `float_on_leave` asks nothing. False by default.
     pub pip_missing: bool,
+    /// True when the web engine can open the Web Inspector (`Capabilities::inspector`, P3e: WebKit's
+    /// private `_inspector`). The app sets it before the engine starts; `page.inspect` reads it.
+    /// False by default: unknown is "not there", never a call into a selector nobody checked.
+    pub has_inspector: bool,
     /// Test worlds only (R9): rules the app adds to the shipped Shield list, from
     /// `EMBLEM_TEST_SHIELD_EXTRA`, so `cargo xtask bench demo-local` can block a fixture ad host.
     /// The app sets it only in a test world, and the Shield commands ignore it unless
@@ -163,6 +167,7 @@ impl Default for BrowserState {
             kill_for_test: false,
             sheets_missing: false,
             pip_missing: false,
+            has_inspector: false,
             shield_test_extra: Vec::new(),
             icons: BTreeMap::new(),
             icon_recency: IconRecency::default(),
@@ -477,6 +482,11 @@ impl BrowserState {
             Event::TabTitle { id, title } => {
                 if let Some(tab) = self.tab_mut(*id) {
                     tab.title.clone_from(title);
+                }
+            }
+            Event::TabRenamed { id, name } => {
+                if let Some(tab) = self.tab_mut(*id) {
+                    tab.name.clone_from(name);
                 }
             }
             Event::TabLife { id, life, surface } => {
@@ -2658,6 +2668,49 @@ mod tests {
             assert!(st.parked.is_empty());
             assert!(st.strip.tabs.is_empty());
         }
+    }
+
+    #[test]
+    fn a_rename_lands_on_the_tab_in_the_current_or_a_parked_strip() {
+        use emblem_primitives::SpaceId;
+        let mut st = BrowserState {
+            strip: strip(vec![tab(1, Life::Active, 0)], Some(1)),
+            ..BrowserState::default()
+        };
+        st.parked.insert(
+            SpaceId::from_raw(2),
+            strip(vec![tab(3, Life::Sleeping, 0)], Some(3)),
+        );
+        st.apply(&Event::TabRenamed {
+            id: TabId(1),
+            name: Some("One".to_owned()),
+        });
+        st.apply(&Event::TabRenamed {
+            id: TabId(3),
+            name: Some("Three".to_owned()),
+        });
+        assert_eq!(st.strip.get(TabId(1)).unwrap().label(), "One");
+        assert_eq!(
+            st.parked[&SpaceId::from_raw(2)]
+                .get(TabId(3))
+                .unwrap()
+                .name
+                .as_deref(),
+            Some("Three")
+        );
+        // `None` gives the title back; a tab that is not there changes nothing.
+        st.apply(&Event::TabRenamed {
+            id: TabId(1),
+            name: None,
+        });
+        assert_eq!(st.strip.get(TabId(1)).unwrap().name, None);
+        let before = st.clone();
+        st.apply(&Event::TabRenamed {
+            id: TabId(9),
+            name: Some("x".to_owned()),
+        });
+        assert_eq!(st.strip, before.strip);
+        assert_eq!(st.parked, before.parked);
     }
 
     #[test]

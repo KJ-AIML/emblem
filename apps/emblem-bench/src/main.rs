@@ -58,6 +58,8 @@ tab.move
 tab.pin
 tab.navigate
 tab.reload
+tab.stop
+tab.rename
 tab.back
 tab.forward
 tab.wait

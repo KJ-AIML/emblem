@@ -51,6 +51,13 @@ pub enum Event {
         id: TabId,
         title: String,
     },
+    /// The person named the tab (Rename Tab, P3e): `Some` a name already cleaned
+    /// (`clean_tab_name`), `None` gives the title back. In whichever space the tab is. It has the
+    /// tab's persistence: a private tab's name never reaches the disk (R4).
+    TabRenamed {
+        id: TabId,
+        name: Option<String>,
+    },
     /// The tab's life changed. `surface` is the web view the engine just created for it; with
     /// `None`, a tab that still has a view keeps its surface, and a tab that no longer has one
     /// loses it. A life with a view is normalised by the selection when applied: the selected
@@ -418,6 +425,7 @@ impl Event {
             | Event::TabPinned { id, .. }
             | Event::TabNavigated { id, .. }
             | Event::TabTitle { id, .. }
+            | Event::TabRenamed { id, .. }
             | Event::TabLife { id, .. }
             | Event::TabHold { id, .. }
             | Event::Visited { tab: id, .. }
@@ -471,6 +479,10 @@ mod tests {
             Event::TabTitle {
                 id,
                 title: "t".to_owned(),
+            },
+            Event::TabRenamed {
+                id,
+                name: Some("n".to_owned()),
             },
             Event::TabLife {
                 id,
@@ -556,6 +568,22 @@ mod tests {
             removed,
             "{json}"
         );
+    }
+
+    #[test]
+    fn a_private_tabs_rename_is_never_written() {
+        // R4: the name of a private (or bench) tab stays in memory; a user tab's is written.
+        let st = state();
+        let rename = |id| Event::TabRenamed {
+            id: TabId(id),
+            name: Some("n".to_owned()),
+        };
+        assert_eq!(rename(1).persistence(&st), Persistence::Always);
+        assert_eq!(rename(2).persistence(&st), Persistence::Never);
+        assert_eq!(rename(3).persistence(&st), Persistence::Never);
+        assert_eq!(rename(99).persistence(&st), Persistence::Never);
+        let json = serde_json::to_string(&rename(1)).unwrap();
+        assert_eq!(serde_json::from_str::<Event>(&json).unwrap(), rename(1));
     }
 
     #[test]

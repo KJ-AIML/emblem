@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use emblem_domain::{DialogAnswer, ExternalUrl};
-use emblem_engine::{Capabilities, Effect, WebEngine, WebError};
+use emblem_engine::{Capabilities, Effect, InspectPanel, SaveKind, WebEngine, WebError, WebEvent};
 use emblem_primitives::{DialogId, StoreKey, SurfaceId, TabId};
 
 /// A web engine for tests. `apply` pushes every effect onto `applied` (in the order received,
@@ -116,6 +116,24 @@ pub struct FakeWeb {
     pub erased_in_use: Vec<StoreKey>,
     /// The values `WebEngine::seed_download_ids` was called with, in order.
     pub download_seeds: Vec<u64>,
+    /// The tabs of the `Print` effects, in order (P3e).
+    pub printed: Vec<TabId>,
+    /// The `SavePage` effects, in order: the tab, the kind and the path (P3e).
+    pub saved: Vec<(TabId, SaveKind, String)>,
+    /// The `Inspect` effects, in order (P3e).
+    pub inspected: Vec<(TabId, InspectPanel)>,
+    /// The tabs of the `StopLoading` effects, in order (P3e).
+    pub stopped: Vec<TabId>,
+    /// The tabs of the `ReloadFromOrigin` effects, in order (P3e).
+    pub reloaded_from_origin: Vec<TabId>,
+    /// The tabs of the `PauseMedia` effects, in order (P3e).
+    pub paused: Vec<TabId>,
+    /// When `Some(bytes)`, each `SavePage` puts `WebEvent::PageSaved { Ok(bytes) }` for its reply in
+    /// `answers` (`answering_saves`); `None`, a save is never answered (the timeout's test).
+    pub save_bytes: Option<u64>,
+    /// What the fake would send the engine on its own, in order: a test drains it
+    /// (`std::mem::take`) and gives each to `Engine::on_web_event`.
+    pub answers: Vec<WebEvent>,
 }
 
 impl FakeWeb {
@@ -155,7 +173,21 @@ impl FakeWeb {
             erased: Vec::new(),
             erased_in_use: Vec::new(),
             download_seeds: Vec::new(),
+            printed: Vec::new(),
+            saved: Vec::new(),
+            inspected: Vec::new(),
+            stopped: Vec::new(),
+            reloaded_from_origin: Vec::new(),
+            paused: Vec::new(),
+            save_bytes: None,
+            answers: Vec::new(),
         }
+    }
+
+    /// The same fake, answering every `SavePage` with `PageSaved { Ok(bytes) }` (in `answers`).
+    pub fn answering_saves(mut self, bytes: u64) -> FakeWeb {
+        self.save_bytes = Some(bytes);
+        self
     }
 
     /// A page of `tab` asked something and the web engine kept the handler as `id` (a test does
@@ -399,6 +431,43 @@ impl WebEngine for FakeWeb {
                 None
             }
             Effect::SwitchProfile { .. } | Effect::DeleteProfile { .. } => None, // S3 implements
+            Effect::Print { tab } => {
+                self.printed.push(*tab);
+                None
+            }
+            Effect::SavePage {
+                tab,
+                kind,
+                path,
+                reply,
+            } => {
+                self.saved.push((*tab, *kind, path.clone()));
+                if let Some(bytes) = self.save_bytes {
+                    self.answers.push(WebEvent::PageSaved {
+                        reply: *reply,
+                        value: Ok(bytes),
+                    });
+                }
+                None
+            }
+            Effect::Inspect { tab, panel } => {
+                self.inspected.push((*tab, *panel));
+                None
+            }
+            Effect::StopLoading { tab } => {
+                self.stopped.push(*tab);
+                None
+            }
+            Effect::ReloadFromOrigin { tab } => {
+                self.reloaded_from_origin.push(*tab);
+                None
+            }
+            Effect::PauseMedia { tab } => {
+                self.paused.push(*tab);
+                None
+            }
+            // The app's (a panel, the share picker): nothing for the web engine.
+            Effect::ChooseSavePath { .. } | Effect::Share { .. } => None,
         })
     }
 }
@@ -416,6 +485,47 @@ mod tests {
             share_store_with: None,
             store: StoreKey::World,
         }
+    }
+
+    #[test]
+    fn the_page_tool_effects_are_recorded_and_a_save_is_answered_when_asked() {
+        let mut w = FakeWeb::new();
+        let t = TabId(1);
+        let save = |reply| Effect::SavePage {
+            tab: t,
+            kind: SaveKind::Pdf,
+            path: "/tmp/a.pdf".to_owned(),
+            reply: ReplyId(reply),
+        };
+        for effect in [
+            Effect::Print { tab: t },
+            save(1),
+            Effect::Inspect {
+                tab: t,
+                panel: InspectPanel::Console,
+            },
+            Effect::StopLoading { tab: t },
+            Effect::ReloadFromOrigin { tab: t },
+            Effect::PauseMedia { tab: t },
+        ] {
+            assert_eq!(w.apply(&effect), Ok(None), "{effect:?}");
+        }
+        assert_eq!(w.printed, [t]);
+        assert_eq!(w.saved, [(t, SaveKind::Pdf, "/tmp/a.pdf".to_owned())]);
+        assert_eq!(w.inspected, [(t, InspectPanel::Console)]);
+        assert_eq!(w.stopped, [t]);
+        assert_eq!(w.reloaded_from_origin, [t]);
+        assert_eq!(w.paused, [t]);
+        assert!(w.answers.is_empty(), "not told to answer");
+        let mut w = FakeWeb::new().answering_saves(77);
+        assert_eq!(w.apply(&save(9)), Ok(None));
+        assert_eq!(
+            w.answers,
+            [WebEvent::PageSaved {
+                reply: ReplyId(9),
+                value: Ok(77)
+            }]
+        );
     }
 
     #[test]

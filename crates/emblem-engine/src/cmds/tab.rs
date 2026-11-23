@@ -402,12 +402,21 @@ pub(super) fn close_tab_events(ctx: &mut Ctx<'_>, tab: &Tab) {
 /// Off (`Unavailable`) when nothing was closed. Private and bench tabs are never kept for it.
 pub(crate) struct TabReopen;
 
+/// `tab.reopen {tab?}`: `tab` names one closed tab of the reopen list (History > Recently Closed,
+/// P3e); without it, the last one closed.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReopenParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab: Option<TabId>,
+}
+
 impl Command for TabReopen {
     const ID: &'static str = "tab.reopen";
     const KIND: Kind = Kind::Action;
     const ACCESS: Access = Access::Open;
     const SURFACES: Surfaces = UI_SCRIPT;
-    type Params = NoParams;
+    type Params = ReopenParams;
     type Output = Opened;
 
     fn available(s: &emblem_domain::BrowserState) -> Result<(), DisabledReason> {
@@ -418,11 +427,15 @@ impl Command for TabReopen {
         }
     }
 
-    fn examples() -> Vec<Example<NoParams>> {
-        vec![Example::ok(NoParams {}, "reopen the last closed tab")]
+    fn examples() -> Vec<Example<ReopenParams>> {
+        vec![Example::ok(
+            ReopenParams { tab: None },
+            "reopen the last closed tab",
+        )]
     }
 
-    fn run(ctx: &mut Ctx<'_>, _: NoParams) -> Result<Outcome<Opened>, CmdError> {
+    // Stream C reopens the closed tab `tab` names; the skeleton reopens the last one either way.
+    fn run(ctx: &mut Ctx<'_>, _: ReopenParams) -> Result<Outcome<Opened>, CmdError> {
         let closed = ctx
             .state()
             .strip
@@ -927,26 +940,52 @@ fn show_page_in(ctx: &mut Ctx<'_>, tab: &Tab, page: InternalPage, url: SiteUrl) 
     tab.id
 }
 
-/// `tab.reload {id?}`: a tab with a view reloads. The selected tab without one is woken (a
-/// record or a crashed page gets a new view, so the person can always bring a crashed page back;
-/// a sleeping one is restored). Any other tab without a view loads when it is selected, so
-/// nothing happens now.
+/// `tab.reload {id?, fromOrigin?}`: a tab with a view reloads; with `fromOrigin` (Reload Page
+/// From Origin, ⌥⌘R) past the caches (`Effect::ReloadFromOrigin`, a load like `Reload`). The
+/// selected tab without one is woken (a record or a crashed page gets a new view, so the person
+/// can always bring a crashed page back; a sleeping one is restored). Any other tab without a view
+/// loads when it is selected, so nothing happens now.
 pub(crate) struct TabReload;
+
+/// `{ id?, fromOrigin? }`: the tab (the selected one when left out), and whether to reload past the
+/// caches (default `false`).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(crate) struct ReloadParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<TabId>,
+    #[serde(default)]
+    pub from_origin: bool,
+}
 
 impl Command for TabReload {
     const ID: &'static str = "tab.reload";
     const KIND: Kind = Kind::Action;
     const ACCESS: Access = Access::Open;
     const SURFACES: Surfaces = UI_SCRIPT;
-    type Params = MaybeTab;
+    type Params = ReloadParams;
     type Output = ();
 
-    fn examples() -> Vec<Example<MaybeTab>> {
+    fn examples() -> Vec<Example<ReloadParams>> {
         vec![
-            Example::ok(MaybeTab { id: None }, "reload the selected tab"),
+            Example::ok(
+                ReloadParams {
+                    id: None,
+                    from_origin: false,
+                },
+                "reload the selected tab",
+            ),
+            Example::ok(
+                ReloadParams {
+                    id: None,
+                    from_origin: true,
+                },
+                "reload the selected tab from its origin, past the caches",
+            ),
             Example::err(
-                MaybeTab {
+                ReloadParams {
                     id: Some(TabId(99)),
+                    from_origin: false,
                 },
                 ErrorCode::NotFound,
                 "no such tab",
@@ -954,14 +993,18 @@ impl Command for TabReload {
         ]
     }
 
-    fn run(ctx: &mut Ctx<'_>, p: MaybeTab) -> Result<Outcome<()>, CmdError> {
+    fn run(ctx: &mut Ctx<'_>, p: ReloadParams) -> Result<Outcome<()>, CmdError> {
         let tab = target(ctx, p.id)?;
         if tab.life.has_view() {
             // A reading view has nothing to reload: its page is static and it refuses every load
             // after the first.
             if !tab.is_reader() {
                 dialog::drop_dialogs(ctx, tab);
-                ctx.effect(Effect::Reload { tab: tab.id });
+                ctx.effect(if p.from_origin {
+                    Effect::ReloadFromOrigin { tab: tab.id }
+                } else {
+                    Effect::Reload { tab: tab.id }
+                });
             }
         } else if ctx.state().strip.selected == Some(tab.id)
             && let Some(effect) = wake_effect(ctx.state(), tab)
@@ -1322,6 +1365,7 @@ impl Command for TabWebEvent {
             WebEvent::IconFetched { png: None, .. }
             | WebEvent::EvalResult { .. }
             | WebEvent::ScreenshotDone { .. }
+            | WebEvent::PageSaved { .. }
             | WebEvent::FindResult { .. }
             | WebEvent::TimerFired { .. }
             | WebEvent::Opened { .. }
@@ -1447,6 +1491,7 @@ fn event_tab(e: &WebEvent) -> Option<TabId> {
         | WebEvent::UpdateFailed { .. }
         | WebEvent::EvalResult { .. }
         | WebEvent::ScreenshotDone { .. }
+        | WebEvent::PageSaved { .. }
         | WebEvent::FindResult { .. }
         | WebEvent::TimerFired { .. }
         | WebEvent::IconFetched { .. } => None,

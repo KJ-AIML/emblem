@@ -83,6 +83,7 @@ mod find;
 mod history;
 mod internal;
 mod page;
+mod page_tools;
 mod pip;
 mod popup;
 mod profiles;
@@ -101,9 +102,11 @@ mod zoom;
 pub(crate) use curtain::{MAX_LABEL_BYTES, PickResult};
 pub(crate) use page::text_answer;
 pub use page::{EDITING_TIMEOUT_MS, MAX_PAGE_TEXT_UNITS, page_editing_script, page_text_script};
+pub use page_tools::suggested_file_name;
 pub use pip::{NO_PIP_MESSAGE, NO_VIDEO_PAGE};
 pub use profiles::{CLOSE_PRIVATE_FIRST, DOWNLOADS_STOPPED, MAX_PROFILES};
 pub use reader::page_script as reader_page_script;
+pub use tab_menu::markdown_link;
 pub use update::{
     CHECK_INTERVAL_MS, CHECK_TIMEOUT_MS, FIRST_CHECK_MS, INSTALL_TIMEOUT_MS, NO_UPDATE_MESSAGE,
 };
@@ -132,6 +135,7 @@ pub fn all() -> Vec<Vec<CommandSpec>> {
         field::all(),
         shield::all(),
         page::all(),
+        page_tools::all(),
         find::all(),
         internal::all(),
         reader::all(),
@@ -388,7 +392,7 @@ mod tests {
     fn every_module_of_commands_has_its_group() {
         // One group per module declared above (P5 added `spaces` and `profiles`): a module whose
         // `all()` is left out of `all()` has no command.
-        assert_eq!(all().len(), 23);
+        assert_eq!(all().len(), 24);
     }
 
     #[test]

@@ -176,6 +176,14 @@ impl History {
     pub fn get(&self, url: &SiteUrl) -> Option<&Entry> {
         self.entries.get(&Self::key(url))
     }
+
+    /// The `n` pages visited last, newest first (History > Recently Visited, P3e).
+    ///
+    /// Stream C fills this in; the skeleton answers no page.
+    pub fn recent(&self, n: usize) -> Vec<&Entry> {
+        let _ = n;
+        Vec::new()
+    }
 }
 
 /// A day, in milliseconds.

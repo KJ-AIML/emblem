@@ -40,7 +40,9 @@
 
 mod app;
 mod menu;
+mod menu_lists;
 mod net;
+mod page_tools;
 #[cfg(test)]
 mod profile_tests;
 mod replies;
@@ -302,6 +304,7 @@ fn start(
             kill_for_test: caps.kill_for_test,
             sheets_missing: !caps.host_style_sheets,
             pip_missing: !caps.pip,
+            has_inspector: caps.inspector,
             shield_test_extra: test_shield_extra(world),
             update: emblem_domain::update::UpdateRuntime {
                 running: setup.running,

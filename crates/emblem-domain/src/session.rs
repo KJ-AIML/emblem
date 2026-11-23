@@ -67,6 +67,10 @@ pub struct SessionTab {
     pub url: Option<SiteUrl>,
     pub title: String,
     pub pinned: bool,
+    /// The name the person gave the tab (P3e); `None` (and not written) for a tab with none. An
+    /// older document has no such field and loads with `None`; the format stamp is unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 /// The persisted tabs of one parked space: the same two fields as the document's own, for the
@@ -153,6 +157,7 @@ impl SessionDoc {
                 url: tab.url.as_ref().and_then(without_credentials),
                 title: tab.title.clone(),
                 pinned: tab.pinned,
+                name: tab.name.clone(),
             });
         }
         SessionDoc {
@@ -341,6 +346,7 @@ fn restore_strip(
         tab.url = stored.url;
         tab.title = stored.title;
         tab.pinned = stored.pinned;
+        tab.name = stored.name;
         if selected_index == Some(index) {
             selected = Some(tab.id);
         }
@@ -460,10 +466,16 @@ fn read_tab(entry: Value) -> Option<SessionTab> {
         _ => String::new(),
     };
     let pinned = matches!(fields.remove("pinned"), Some(Value::Bool(true)));
+    // A name that is not a string, or nothing once cleaned, is no name.
+    let name = match fields.remove("name") {
+        Some(Value::String(name)) => crate::tabs::clean_tab_name(&name),
+        _ => None,
+    };
     Some(SessionTab {
         url: url.as_ref().and_then(without_credentials),
         title,
         pinned,
+        name,
     })
 }
 
@@ -788,6 +800,7 @@ mod tests {
                 url: Some(url("https://alice:hunter2@bank.example/")),
                 title: String::new(),
                 pinned: false,
+                name: None,
             }],
             selected: None,
             ..SessionDoc::default()
@@ -866,6 +879,37 @@ mod tests {
         let picked = restored.selected_tab().unwrap();
         assert_eq!(picked.title, "News");
         assert_strip_rules(&restored);
+    }
+
+    #[test]
+    fn a_tabs_name_round_trips_and_an_old_document_loads_without_one() {
+        let mut named = titled(with_url(tab(1, Life::Active, 0), "https://a.example/"), "A");
+        named.name = Some("Mine".to_owned());
+        let plain = with_url(tab(2, Life::Background, 0), "https://b.example/");
+        let s = strip(vec![named, plain], Some(1));
+        let doc = SessionDoc::capture(&s);
+        let json = serde_json::to_string(&doc).unwrap();
+        // Written only for the tab that has one.
+        assert_eq!(json.matches(r#""name""#).count(), 1, "{json}");
+        assert!(json.contains(r#""name":"Mine""#), "{json}");
+        let back = SessionDoc::from_json(json.as_bytes()).unwrap();
+        assert_eq!(back, doc);
+        let restored = back.restore(&mut IdGen::new(), Millis(0));
+        let names: Vec<Option<&str>> = restored.tabs.iter().map(|t| t.name.as_deref()).collect();
+        assert_eq!(names, [Some("Mine"), None]);
+        // An older document (no `name`) loads with none; a name that is not a string, or nothing
+        // once cleaned, is none; a name is cleaned as it is read.
+        let old = read(concat!(
+            r#"{"version":1,"tabs":["#,
+            r#"{"url":"https://a.example/","title":"A","pinned":false},"#,
+            r#"{"url":"https://b.example/","title":"B","pinned":false,"name":7},"#,
+            r#"{"url":"https://c.example/","title":"C","pinned":false,"name":"  \u0007 "},"#,
+            r#"{"url":"https://d.example/","title":"D","pinned":false,"name":"  Work "}"#,
+            r#"]}"#
+        ))
+        .unwrap();
+        let names: Vec<Option<&str>> = old.tabs.iter().map(|t| t.name.as_deref()).collect();
+        assert_eq!(names, [None, None, None, Some("Work")]);
     }
 
     #[test]
@@ -950,6 +994,7 @@ mod tests {
             url: Some(url(u)),
             title: String::new(),
             pinned,
+            name: None,
         };
         let doc = SessionDoc {
             version: 1,
@@ -983,6 +1028,7 @@ mod tests {
                     url: None,
                     title: String::new(),
                     pinned: false,
+                    name: None,
                 };
                 2
             ],

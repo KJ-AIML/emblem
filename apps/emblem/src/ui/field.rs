@@ -97,6 +97,25 @@ pub fn bindings() -> Vec<(&'static str, Box<dyn Action>)> {
     ]
 }
 
+/// What the address field is for (P3e): typing an address (`Address`, as always), searching the
+/// open tabs (`SearchTabs`, ⌘K: only `OpenTab` rows, the first preselected) or renaming a tab
+/// (`Rename`: the text is the tab's label, all selected, no suggestions).
+#[allow(dead_code, reason = "P3e skeleton: B removes this")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FieldMode {
+    Address,
+    SearchTabs,
+    Rename(emblem_primitives::TabId),
+}
+
+/// Puts the field in `mode` and gives it the keyboard (Search Tabs…, Rename Tab…). A tab switch
+/// ends a rename (the P6 `browser_changed` rule).
+///
+/// Stream B of P3e builds this; the skeleton does nothing.
+pub fn begin_mode(field: &Entity<Field>, mode: FieldMode, window: &mut Window, cx: &mut App) {
+    let _ = (field, mode, window, cx);
+}
+
 /// What happened in the field, for the window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FieldEvent {

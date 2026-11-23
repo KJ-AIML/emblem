@@ -70,7 +70,7 @@ use crate::menu::CardKind;
 use crate::ui::blocked_popups;
 use crate::ui::bookmarks_bar::{self, BookmarksBar};
 use crate::ui::dialog_banner::{BannerEvent, DialogBanner};
-use crate::ui::field::{Field, FieldEvent, FieldStyle};
+use crate::ui::field::{Field, FieldEvent, FieldMode, FieldStyle};
 use crate::ui::find_bar::{FindBar, FindEvent};
 use crate::ui::foot;
 use crate::ui::guarded;
@@ -371,7 +371,7 @@ impl CardNeeds {
     fn text(self) -> &'static str {
         match self {
             CardNeeds::TabsOnTop => {
-                "Spaces and profiles are in the sidebar. Choose View > Move Tabs to the Side or Top."
+                "Spaces and profiles are in the sidebar. Choose View > Move Tabs to the Sidebar."
             }
             CardNeeds::Folded => "Spaces and profiles are in the sidebar. Show it with \u{2318}S.",
             CardNeeds::Peeking => {
@@ -697,6 +697,8 @@ pub struct WindowView {
     peek_overlay: Option<PeekOverlay>,
     peek_visible: bool,
     peek_failed: bool,
+    /// The recent-tab switcher's host (P3e, ⌃Tab with `tab_switching` on): empty at rest.
+    switcher: crate::ui::switcher::SwitcherHost,
     /// What holds the peek out besides the pointer: a popover of the foot in the panel.
     hold: PeekHold,
     /// Where the peek's panel starts, from the window's top: under the toolbar, so that the toggle
@@ -871,6 +873,7 @@ impl WindowView {
             peek_overlay: None,
             peek_visible: false,
             peek_failed: false,
+            switcher: crate::ui::switcher::SwitcherHost::default(),
             hold: PeekHold::default(),
             peek_top: 0.,
             selection,
@@ -1393,6 +1396,26 @@ impl WindowView {
         }
     }
 
+    /// Search Tabs… (⌘K, P3e): the address field in its tabs mode (`field::begin_mode`).
+    pub(crate) fn search_tabs(&mut self, window: &mut Window, cx: &mut Context<WindowView>) {
+        crate::ui::field::begin_mode(&self.field, FieldMode::SearchTabs, window, cx);
+    }
+
+    /// ⌃Tab or ⌃⇧Tab (`back`, P3e): a step of the recent-tab switcher (`switcher::step`).
+    pub(crate) fn recent_tab(
+        &mut self,
+        back: bool,
+        window: &mut Window,
+        cx: &mut Context<WindowView>,
+    ) {
+        crate::ui::switcher::step(&mut self.switcher, &self.browser, back, window, cx);
+    }
+
+    /// Clear History… (⇧⌘⌫, P3e): the History page's Clear menu, which asks (`history::ask_clear`).
+    pub(crate) fn ask_clear_history(&mut self, window: &mut Window, cx: &mut Context<WindowView>) {
+        crate::ui::pages::history::ask_clear(&self.browser, &self.history, window, cx);
+    }
+
     /// A menu item asked for the foot's card `kind` (`app::open_space_card`). The foot opens it
     /// where it is drawn; with no foot to draw it (the tabs are across the top, the sidebar is
     /// folded away or squeezed out) the person is told where to find it.
@@ -1801,6 +1824,7 @@ impl Render for WindowView {
         // "Pin or Unpin Tab" is answered here and only while a tab is selected: GPUI enables a menu
         // item exactly when somebody listens for its action.
         let can_pin = crate::app::can_pin(self.browser.read(cx).state());
+        let renamable = self.browser.read(cx).state().strip.selected;
         let root = div()
             .size_full()
             .flex()
@@ -1813,6 +1837,22 @@ impl Render for WindowView {
                         with_browser(&this.browser, cx, |b, cx| b.toggle_pin(cx));
                     });
                 }))
+            })
+            // "Rename Tab…" (P3e) likewise: only while a tab is selected, the field in its rename
+            // mode for it.
+            .when_some(renamable, |d, tab| {
+                d.on_action(
+                    cx.listener(move |this, _: &crate::menu::RenameTab, window, cx| {
+                        trampoline::guard(|| {
+                            crate::ui::field::begin_mode(
+                                &this.field,
+                                FieldMode::Rename(tab),
+                                window,
+                                cx,
+                            );
+                        });
+                    }),
+                )
             });
         if left {
             // The card: the toolbar, the bars and the page slot inside one point of padding for the
@@ -3004,7 +3044,7 @@ mod tests {
     #[test]
     fn the_notice_for_a_card_with_no_sidebar_says_the_true_thing() {
         let top = CardNeeds::TabsOnTop.text();
-        assert!(top.contains("View > Move Tabs to the Side or Top"), "{top}");
+        assert!(top.contains("View > Move Tabs to the Sidebar"), "{top}");
         assert!(!top.contains('\u{2318}'), "{top}");
         let folded = CardNeeds::Folded.text();
         assert!(
@@ -3023,6 +3063,7 @@ mod tests {
             "{peeking}"
         );
         // The menu item exists under that name.
-        assert!(include_str!("../menu.rs").contains("Move Tabs to the Side or Top"));
+        // (P3e: in Top mode the item says where it moves the tabs: `tabs_position_words`.)
+        assert!(include_str!("../menu.rs").contains("\"Move Tabs to the Sidebar\""));
     }
 }

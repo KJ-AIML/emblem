@@ -163,7 +163,7 @@ impl Persisted<Record> {
     /// - `None` whenever `event.persistence(state)` is `Never` (R4). That covers `TabOpened` of a
     ///   private or bench tab and every later event about it.
     /// - A tab event that the session document shows (`TabOpened`, `TabClosed`, `TabSelected`,
-    ///   `TabMoved`, `TabPinned`, `TabNavigated`, `TabTitle`, `TabMovedToSpace`) gives
+    ///   `TabMoved`, `TabPinned`, `TabNavigated`, `TabTitle`, `TabRenamed`, `TabMovedToSpace`) gives
     ///   `Record::Session`: the session of the whole state, the tabs of every space
     ///   (`SessionDoc::capture_all`), whichever space the tab is in. A private tab is not in it
     ///   (`capture` leaves it out) even while it is selected, in any space.
@@ -214,6 +214,7 @@ impl Persisted<Record> {
             | Event::TabPinned { .. }
             | Event::TabNavigated { .. }
             | Event::TabTitle { .. }
+            | Event::TabRenamed { .. }
             | Event::TabMovedToSpace { .. } => Record::Session(SessionDoc::capture_all(state)),
             Event::Visited { url, .. } | Event::VisitTitled { url, .. } => Record::Visit {
                 key: History::key(url),
@@ -562,6 +563,10 @@ mod tests {
                 id,
                 title: "secret".to_owned(),
             },
+            Event::TabRenamed {
+                id,
+                name: Some("secret-name".to_owned()),
+            },
             Event::TabLife {
                 id,
                 life: Life::Sleeping,
@@ -582,6 +587,20 @@ mod tests {
         for e in events {
             assert_eq!(b.emit(e.clone()), None, "{e:?}");
         }
+    }
+
+    #[test]
+    fn a_user_tabs_rename_writes_the_session_with_its_name() {
+        let mut b = Browser::new();
+        assert!(b.open(1, "https://example.com/", "user", false).is_some());
+        let written = b.emit(Event::TabRenamed {
+            id: TabId(1),
+            name: Some("Mine".to_owned()),
+        });
+        let Some(Record::Session(doc)) = written.map(Persisted::into_inner) else {
+            panic!("a rename writes the session");
+        };
+        assert_eq!(doc.tabs[0].name.as_deref(), Some("Mine"));
     }
 
     #[test]

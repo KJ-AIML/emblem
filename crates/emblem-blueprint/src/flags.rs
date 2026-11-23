@@ -52,6 +52,13 @@ pub struct Flags {
     /// off the sidebar and the menus are as they were, the stored spaces and profiles stay on disk,
     /// and the space and profile commands answer `Unavailable`.
     pub spaces: bool,
+    /// The Web Inspector, the JavaScript Console and Inspect Element (P3e): View menu items and
+    /// ⌥⌘I, ⌥⌘J, ⌥⌘C, bound only while this is on. Uses a private part of WebKit, never for a
+    /// private tab. Off by default (R6): with it off the keys reach the page.
+    pub web_inspector: bool,
+    /// Search Tabs (⌘K) and the recent-tab switcher (⌃Tab), P3e. Off by default (R6): with it off
+    /// ⌘K reaches the page and ⌃Tab / ⌃⇧Tab are next and previous tab, as before.
+    pub tab_switching: bool,
 }
 
 impl<'de> Deserialize<'de> for Flags {
@@ -98,6 +105,10 @@ struct Stored {
     sidebar_hides: bool,
     #[serde(deserialize_with = "flag")]
     spaces: bool,
+    #[serde(deserialize_with = "flag")]
+    web_inspector: bool,
+    #[serde(deserialize_with = "flag")]
+    tab_switching: bool,
 }
 
 impl From<Stored> for Flags {
@@ -111,6 +122,8 @@ impl From<Stored> for Flags {
             auto_update: stored.auto_update,
             sidebar_hides: stored.sidebar_hides,
             spaces: stored.spaces,
+            web_inspector: stored.web_inspector,
+            tab_switching: stored.tab_switching,
         }
     }
 }
@@ -142,6 +155,8 @@ impl Flags {
             ("auto_update", |f| f.auto_update),
             ("sidebar_hides", |f| f.sidebar_hides),
             ("spaces", |f| f.spaces),
+            ("web_inspector", |f| f.web_inspector),
+            ("tab_switching", |f| f.tab_switching),
         ];
         ALL
     }
@@ -209,6 +224,20 @@ impl Flags {
                 Section::Tabs,
                 "Spaces and profiles",
                 "Separate sets of tabs, and separate sign-ins, history and bookmarks.",
+                FieldKind::Bool,
+            ),
+            FieldMeta::new(
+                "flags.web_inspector",
+                Section::Advanced,
+                "Web Inspector",
+                "Show the Web Inspector, the JavaScript Console and Inspect Element in the View menu (⌥⌘I, ⌥⌘J, ⌥⌘C). Uses a private part of WebKit; not in private tabs.",
+                FieldKind::Bool,
+            ),
+            FieldMeta::new(
+                "flags.tab_switching",
+                Section::Tabs,
+                "Search tabs and switch to the last tab",
+                "⌘K searches your open tabs. ⌃Tab goes back to the tab you used last; hold ⌃ and press Tab again to go further back.",
                 FieldKind::Bool,
             ),
         ];
@@ -388,6 +417,56 @@ mod tests {
         // It is read live (the sidebar and the menus follow it), so no restart.
         assert!(!field.needs_restart);
         assert_eq!(field.warning, None);
+    }
+
+    #[test]
+    fn p3e_flags_default_off_read_tolerantly_and_have_their_fields() {
+        // R6: the inspector and the tab switching keys are off until the person turns them on.
+        let cases: [(&str, FlagGetter, Section, &str, &str); 2] = [
+            (
+                "web_inspector",
+                |f| f.web_inspector,
+                Section::Advanced,
+                "Web Inspector",
+                "Show the Web Inspector, the JavaScript Console and Inspect Element in the View menu (⌥⌘I, ⌥⌘J, ⌥⌘C). Uses a private part of WebKit; not in private tabs.",
+            ),
+            (
+                "tab_switching",
+                |f| f.tab_switching,
+                Section::Tabs,
+                "Search tabs and switch to the last tab",
+                "⌘K searches your open tabs. ⌃Tab goes back to the tab you used last; hold ⌃ and press Tab again to go further back.",
+            ),
+        ];
+        for (name, get, section, label, help) in cases {
+            assert!(!get(&Flags::default()), "{name}");
+            assert!(!get(&crate::Settings::default().flags), "{name}");
+            assert!(Flags::all().iter().any(|(n, _)| *n == name), "{name}");
+            for bad in [
+                serde_json::json!({}),
+                serde_json::json!({ name: "yes" }),
+                serde_json::json!({ name: 1 }),
+                serde_json::json!({ name: null }),
+                serde_json::json!({ name: [true] }),
+            ] {
+                let flags: Flags = serde_json::from_value(bad.clone()).unwrap();
+                assert!(!get(&flags), "{name}: {bad}");
+            }
+            let on: Flags = serde_json::from_value(serde_json::json!({ name: true })).unwrap();
+            assert!(get(&on), "{name}");
+            let key = format!("{FLAG_PREFIX}{name}");
+            let field = Flags::fields()
+                .iter()
+                .find(|f| f.key == key)
+                .expect("a Settings field");
+            assert_eq!(field.kind, FieldKind::Bool);
+            assert_eq!(field.status, crate::fields::Status::Available, "{name}");
+            assert_eq!(field.section, section, "{name}");
+            assert_eq!(field.label, label);
+            assert_eq!(field.help, help);
+            assert!(!field.needs_restart, "{name} is read live");
+            assert_eq!(field.warning, None);
+        }
     }
 
     #[test]

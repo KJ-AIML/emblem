@@ -606,6 +606,8 @@ mod tests {
                 auto_update: true,
                 sidebar_hides: true,
                 spaces: true,
+                web_inspector: true,
+                tab_switching: true,
             },
         };
         let json = serde_json::to_string(&s).unwrap();

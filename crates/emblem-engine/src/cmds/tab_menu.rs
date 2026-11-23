@@ -16,12 +16,17 @@
 //!   gone for good, as with `tab.close` (R4). **Nothing asks first** (`[decided-by-agent]`): Search
 //!   asks nothing either, the pages stay in History, and a confirmation is the owner's call. The tab
 //!   that stays is selected first.
+//! - `tab.copyMarkdownLink {id?}` (P3e): `[label](url)` on the clipboard (`markdown_link`).
+//! - `tab.rename {id?, name}` (P3e, UI and SCRIPT): the tab's name (`clean_tab_name`), an empty one
+//!   gives the title back; `Event::TabRenamed`, never written for a private tab (R4).
+//!
+//! Stream B of P3e builds the last two bodies; the skeleton answers `Unavailable` "not built yet".
 
 use emblem_domain::tabs::CLOSED_CAP;
 use emblem_domain::{Event, Persistence, Strip, Tab, strip_click_ids};
 use emblem_primitives::{ErrorCode, SiteUrl};
 use schemars::JsonSchema;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::tab::{Opened, close_tab_events, open_tab_sharing};
 use super::{MaybeTab, select_and_wake, target};
@@ -36,6 +41,8 @@ pub(super) fn all() -> Vec<CommandSpec> {
         spec::<TabCopyAddress>(),
         spec::<TabCopyCleanLink>(),
         spec::<TabCloseOthers>(),
+        spec::<TabCopyMarkdownLink>(),
+        spec::<TabRename>(),
     ]
 }
 
@@ -265,5 +272,83 @@ impl Command for TabCloseOthers {
             closed: going.len(),
             lost,
         }))
+    }
+}
+
+// ---- tab.copyMarkdownLink, tab.rename (P3e) ---------------------------------------------------
+
+/// `[label](url)`: the label with `\` then `[` and `]` escaped, the URL without user name and
+/// password, with `(`, `)` and spaces percent-encoded.
+///
+/// Stream B fills this in; the skeleton answers an empty string.
+pub fn markdown_link(label: &str, url: &SiteUrl) -> String {
+    let _ = (label, url);
+    String::new()
+}
+
+/// `tab.copyMarkdownLink {id?}`: see the module docs.
+pub(crate) struct TabCopyMarkdownLink;
+
+impl Command for TabCopyMarkdownLink {
+    const ID: &'static str = "tab.copyMarkdownLink";
+    const KIND: Kind = Kind::Action;
+    const ACCESS: Access = Access::Open;
+    const SURFACES: Surfaces = Surfaces::UI;
+    type Params = MaybeTab;
+    type Output = ();
+
+    fn examples() -> Vec<Example<MaybeTab>> {
+        vec![Example::err(
+            MaybeTab { id: None },
+            ErrorCode::Unavailable,
+            "not built yet (P3e stub)",
+        )]
+    }
+
+    fn run(_ctx: &mut Ctx<'_>, _p: MaybeTab) -> Result<Outcome<()>, CmdError> {
+        Err(CmdError::new(
+            ErrorCode::Unavailable,
+            super::page_tools::NOT_BUILT_YET,
+        ))
+    }
+}
+
+/// `{ id?, name }`: the tab (the selected one when left out) and its new name (`""` gives the
+/// title back).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RenameParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<TabId>,
+    pub name: String,
+}
+
+/// `tab.rename {id?, name}`: see the module docs.
+pub(crate) struct TabRename;
+
+impl Command for TabRename {
+    const ID: &'static str = "tab.rename";
+    const KIND: Kind = Kind::Action;
+    const ACCESS: Access = Access::Open;
+    const SURFACES: Surfaces = Surfaces::UI.union(Surfaces::SCRIPT);
+    type Params = RenameParams;
+    type Output = ();
+
+    fn examples() -> Vec<Example<RenameParams>> {
+        vec![Example::err(
+            RenameParams {
+                id: None,
+                name: "Work".to_owned(),
+            },
+            ErrorCode::Unavailable,
+            "not built yet (P3e stub)",
+        )]
+    }
+
+    fn run(_ctx: &mut Ctx<'_>, _p: RenameParams) -> Result<Outcome<()>, CmdError> {
+        Err(CmdError::new(
+            ErrorCode::Unavailable,
+            super::page_tools::NOT_BUILT_YET,
+        ))
     }
 }

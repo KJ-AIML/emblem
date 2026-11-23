@@ -2110,6 +2110,74 @@ fn reload_back_forward_go_to_the_web_engine() -> Res<()> {
 }
 
 #[test]
+fn reload_from_origin_is_its_own_load_and_a_plain_reload_stays_reload() -> Res<()> {
+    // P3e: ⌥⌘R sends `ReloadFromOrigin`, a load that marks the tab loading; `{}` is `Reload`.
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    w.web_event(WebEvent::LoadFinished { tab: a })?;
+    assert!(!loading(&w, a)?);
+    w.ui("tab.reload", json!({ "fromOrigin": true }))?;
+    assert_eq!(
+        w.web.applied.last(),
+        Some(&Effect::ReloadFromOrigin { tab: a })
+    );
+    assert!(loading(&w, a)?, "a reload from origin is a load");
+    w.web_event(WebEvent::LoadFinished { tab: a })?;
+    assert!(!loading(&w, a)?);
+    w.ui("tab.reload", json!({}))?;
+    assert_eq!(w.web.applied.last(), Some(&Effect::Reload { tab: a }));
+    w.ui("tab.reload", json!({ "id": a.0, "fromOrigin": false }))?;
+    assert_eq!(w.web.applied.last(), Some(&Effect::Reload { tab: a }));
+    // The script socket has it too, and an unknown param is still refused.
+    w.script("tab.reload", json!({ "id": a.0, "fromOrigin": true }))?;
+    assert_eq!(
+        w.web.applied.last(),
+        Some(&Effect::ReloadFromOrigin { tab: a })
+    );
+    assert_eq!(
+        code(w.ui("tab.reload", json!({ "origin": true })))?,
+        ErrorCode::BadParams
+    );
+    Ok(())
+}
+
+#[test]
+fn page_saved_answers_its_reply_and_only_once() -> Res<()> {
+    // P3e: `PageSaved` is routed like `ScreenshotDone`, to the `Wait::Eval` reply it names. Until
+    // Stream A's `page.savePage` makes such a reply, a screenshot's stands in: the routing is the
+    // wait's, not the command's.
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    let shot = json!({ "id": a.0, "name": "emblem-test-shot.png" });
+    let reply = w.pending("page.screenshot", shot.clone(), Call::script())?;
+    w.web_event(WebEvent::PageSaved {
+        reply,
+        value: Ok(2_048),
+    })?;
+    assert_eq!(w.answers(reply), [&Ok(json!({ "bytes": 2_048 }))]);
+    w.web_event(WebEvent::PageSaved {
+        reply,
+        value: Err("disk full".to_owned()),
+    })?;
+    assert_eq!(w.answers(reply).len(), 1, "a second answer is ignored");
+    // A failure is the web engine's, with its reason.
+    let reply = w.pending("page.screenshot", shot, Call::script())?;
+    w.web_event(WebEvent::PageSaved {
+        reply,
+        value: Err("disk full".to_owned()),
+    })?;
+    let answers = w.answers(reply);
+    let [Err(e)] = answers.as_slice() else {
+        return Err(format!("want one error, got {answers:?}").into());
+    };
+    assert_eq!(
+        (e.code, e.message.as_str()),
+        (ErrorCode::WebEngine, "disk full")
+    );
+    Ok(())
+}
+
+#[test]
 fn closing_a_tab_drops_what_the_web_engine_keeps() -> Res<()> {
     let mut w = World::new()?;
     w.open(json!({ "url": "https://a.example/" }))?;
@@ -4246,6 +4314,17 @@ const EXPECTED: &[(&str, &[Surface])] = &[
     ("space.next", &[Surface::Ui, Surface::Script]),
     ("space.prev", &[Surface::Ui, Surface::Script]),
     ("tab.moveToSpace", &[Surface::Ui, Surface::Script]),
+    // P3e: page tools and menu parity. The page tools and the two clipboard or panel ones are the
+    // window's only; Stop and Rename are the bench's too.
+    ("page.print", &[Surface::Ui]),
+    ("page.exportPdf", &[Surface::Ui]),
+    ("page.savePage", &[Surface::Ui]),
+    ("page.share", &[Surface::Ui]),
+    ("page.inspect", &[Surface::Ui]),
+    ("tab.stop", &[Surface::Ui, Surface::Script]),
+    ("tab.stopSound", &[Surface::Ui]),
+    ("tab.copyMarkdownLink", &[Surface::Ui]),
+    ("tab.rename", &[Surface::Ui, Surface::Script]),
 ];
 
 #[test]
@@ -4261,6 +4340,7 @@ fn the_registry_has_every_command_on_its_surfaces() -> Res<()> {
         assert_eq!(on, *surfaces, "{id}");
     }
     assert_eq!(registry.len(), EXPECTED.len());
+    assert_eq!(registry.len(), 112);
     let probe = registry.get("window.probe").ok_or("no probe")?;
     assert_eq!(probe.kind(), emblem_engine::Kind::Query);
     Ok(())

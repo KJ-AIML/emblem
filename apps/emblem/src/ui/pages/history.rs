@@ -192,6 +192,20 @@ pub const RANGES: [(&str, &str); 3] = [
     ("all", "All history"),
 ];
 
+/// Clear History… (⇧⌘⌫, P3e decision 11): opens (or selects) the History page with its **Clear…**
+/// menu open and the keyboard on it. It never clears: a range and then **Clear** must be pressed,
+/// and the question's default is Cancel.
+///
+/// Stream C of P3e builds this; the skeleton does nothing.
+pub fn ask_clear(
+    browser: &Entity<Browser>,
+    page: &Entity<HistoryPage>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let _ = (browser, page, window, cx);
+}
+
 /// The question that comes before `history.clear {range}` runs.
 pub fn confirm_text(range: &str) -> &'static str {
     match range {

@@ -58,6 +58,10 @@ impl Command for FieldFocus {
 pub(crate) struct SuggestParams {
     /// What has been typed so far.
     pub text: String,
+    /// Search Tabs (⌘K, P3e): only the open tabs that match (`tabs::find_open`). Default `false`.
+    /// Stream B reads it; until then it is accepted and ignored.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tabs: bool,
 }
 
 /// One line under the address field, on the wire (`Suggestion` in `emblem-domain`).
@@ -126,12 +130,14 @@ impl Command for FieldSuggest {
             Example::ok(
                 SuggestParams {
                     text: "exam".to_owned(),
+                    tabs: false,
                 },
                 "pages, open tabs and a search line",
             ),
             Example::ok(
                 SuggestParams {
                     text: String::new(),
+                    tabs: false,
                 },
                 "nothing typed: no suggestions",
             ),

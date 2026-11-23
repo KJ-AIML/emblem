@@ -8,7 +8,14 @@
 //!
 //! - **Emblem**: About, Check for Updates…, Settings…, Services (AppKit fills it), Hide Emblem
 //!   ⌘H, Hide Others ⌥⌘H, Show All, Quit Emblem ⌘Q.
-//! - **File**, **Edit**, **View**, **History**, **Bookmarks**, **Tabs**: Emblem's commands.
+//! - **File**, **Edit**, **View**, **Tabs**, **Bookmarks**, **History**: Emblem's commands, in
+//!   Search's order (P3e decision 12): Open Location… is File's, Back and Forward are Tabs', Show
+//!   Downloads is History's, and Share…, Save Page As…, Export as PDF…, Print… end File. Some words
+//!   and checks follow the state (`MenuModel`, decision 9): Hide Sidebar / Show Sidebar, Move Tabs
+//!   to the Top / to the Sidebar, the Show Bookmarks Bar check. Recently Visited and Recently
+//!   Closed (History) and All Bookmarks (Bookmarks) are submenus built empty and filled when they
+//!   open (`menu_lists`, decision 10). The Web Inspector's three items show only with `web_inspector`
+//!   on, Search Tabs… only with `tab_switching` on.
 //! - **Window**: Minimize ⌘M, Zoom, Bring All to Front. GPUI names a menu called "Window" as
 //!   `NSApp.windowsMenu`, so AppKit appends the list of windows.
 //! - **Help**: nothing of its own. `emblem_sys_mac::set_help_menu` names it `NSApp.helpMenu`, so
@@ -26,7 +33,7 @@
 //! act on the browser window, `CloseWindow` does what the red button does. Each handler runs under
 //! `trampoline::guard` (R5).
 
-use emblem_blueprint::{Keymap, SystemAction};
+use emblem_blueprint::{Flags, Keymap, SystemAction, TabsPosition};
 use emblem_domain::BrowserState;
 use emblem_primitives::{ProfileId, SpaceId};
 use emblem_sys_mac::{AboutInfo, trampoline};
@@ -34,10 +41,11 @@ use gpui::{App, Menu, MenuItem, OsAction, SharedString, SystemMenuType, WindowHa
 use serde_json::{Value, json};
 
 use crate::app::{
-    Browser, CURTAIN_PICK, EditCopy, EditCut, EditPaste, EditRedo, EditSelectAll, EditUndo,
-    FindNext, FindOpen, FindPrev, PIP_TOGGLE, PasteAndGoMenu, Quit, READER_TOGGLE, RunCommand,
-    RunCommandWith, UPDATE_CHECK_NOW,
+    Browser, CURTAIN_PICK, ClearHistory, EditCopy, EditCut, EditPaste, EditRedo, EditSelectAll,
+    EditUndo, FindNext, FindOpen, FindPrev, PIP_TOGGLE, PasteAndGoMenu, Quit, READER_TOGGLE,
+    RunCommand, RunCommandWith, SearchTabs, UPDATE_CHECK_NOW,
 };
+use crate::menu_lists::{ALL_BOOKMARKS, RECENTLY_CLOSED, RECENTLY_VISITED};
 use crate::ui::window::WindowView;
 
 // The standard Mac items that are not commands. `Quit` and the edit actions are in `app`, where
@@ -53,7 +61,8 @@ actions!(
         Zoom,
         BringAllToFront,
         CloseWindow,
-        TogglePin
+        TogglePin,
+        RenameTab
     ]
 );
 
@@ -82,10 +91,13 @@ pub struct OpenSpaceCard {
 }
 
 /// What the bar shows of the state, and nothing else: whether spaces and profiles are on, the
-/// spaces (id and name) in order and which one is current, the profiles and which one is current.
-/// It is the key of the dynamic menus: `app` builds the bar from it and rebuilds the bar only when
-/// a new model is not equal to the one on show (`refresh`). Tabs opening and closing, pages
-/// loading and every other change of the state leave it as it was.
+/// spaces (id and name) in order and which one is current, the profiles and which one is current;
+/// and (P3e) whether the sidebar is folded, whether the tabs are on the left, whether the bookmarks
+/// bar is on, and the two flags that show items (`web_inspector`, `tab_switching`). It is the key
+/// of the dynamic menus: `app` builds the bar from it and rebuilds the bar only when a new model is
+/// not equal to the one on show (`refresh`). Tabs opening and closing, pages loading and every
+/// other change of the state leave it as it was; each of the P3e fields changes only by a person's
+/// click or key, so the rebuilds (and the actions GPUI keeps of each) are bounded by what they do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MenuModel {
     on: bool,
@@ -93,10 +105,21 @@ pub struct MenuModel {
     space: SpaceId,
     profiles: Vec<(ProfileId, String)>,
     profile: ProfileId,
+    /// The sidebar is folded away (View says Show Sidebar).
+    pub sidebar_folded: bool,
+    /// The tabs are in the sidebar (View says Move Tabs to the Top).
+    pub tabs_left: bool,
+    /// The bookmarks bar is on (Bookmarks > Show Bookmarks Bar is checked).
+    pub bookmarks_bar: bool,
+    /// `web_inspector` is on: View has the inspector's three items.
+    pub inspector_on: bool,
+    /// `tab_switching` is on: Tabs has Search Tabs….
+    pub switching_on: bool,
 }
 
 impl MenuModel {
-    /// The flag off: no space or profile item, whatever the state holds.
+    /// Every flag off and a fresh window (the sidebar showing, on the left, no bookmarks bar): no
+    /// space or profile item, whatever the state holds.
     pub fn off() -> MenuModel {
         MenuModel {
             on: false,
@@ -104,14 +127,28 @@ impl MenuModel {
             space: SpaceId::FIRST,
             profiles: Vec::new(),
             profile: ProfileId::personal(),
+            sidebar_folded: false,
+            tabs_left: true,
+            bookmarks_bar: false,
+            inspector_on: false,
+            switching_on: false,
         }
     }
 
-    /// The model of `state`. With the flag off it is `off()`, so a change of spaces or profiles
-    /// that nobody sees does not rebuild the bar.
+    /// The model of `state`. With the spaces flag off the spaces and profiles are `off()`'s, so a
+    /// change of spaces or profiles that nobody sees does not rebuild the bar.
     pub fn of(state: &BrowserState) -> MenuModel {
-        if !state.settings.flags.spaces {
-            return MenuModel::off();
+        let flags = &state.settings.flags;
+        let shown = MenuModel {
+            sidebar_folded: state.sidebar_folded,
+            tabs_left: state.settings.tabs_position == TabsPosition::Left,
+            bookmarks_bar: flags.bookmarks_bar,
+            inspector_on: flags.web_inspector,
+            switching_on: flags.tab_switching,
+            ..MenuModel::off()
+        };
+        if !flags.spaces {
+            return shown;
         }
         MenuModel {
             on: true,
@@ -129,14 +166,46 @@ impl MenuModel {
                 .map(|p| (p.id.clone(), p.name.clone()))
                 .collect(),
             profile: state.profiles.current().clone(),
+            ..shown
         }
     }
 }
 
 impl MenuModel {
-    /// Is the `spaces` flag on? (The keys for spaces are bound only while it is.)
-    pub fn spaces_on(&self) -> bool {
-        self.on
+    /// The flags that gate keys (`spaces`, `web_inspector`, `tab_switching`), as the model shows
+    /// them; every other flag off. `app` binds the keys for these, and again when they change.
+    pub fn key_flags(&self) -> Flags {
+        Flags {
+            spaces: self.on,
+            web_inspector: self.inspector_on,
+            tab_switching: self.switching_on,
+            ..Flags::default()
+        }
+    }
+
+    /// View's fold item: what ⌘S does now. In Top mode there is no sidebar to show or hide (⌘S
+    /// flips the fold the sidebar will have when the tabs go back to it), so the item keeps the
+    /// neutral words.
+    pub fn sidebar_words(&self) -> &'static str {
+        match (self.tabs_left, self.sidebar_folded) {
+            (true, false) => "Hide Sidebar",
+            (true, true) => "Show Sidebar",
+            (false, _) => "Show or Hide Sidebar",
+        }
+    }
+
+    /// View's tabs-position item: where ⇧⌘S puts the tabs.
+    pub fn tabs_position_words(&self) -> &'static str {
+        if self.tabs_left {
+            "Move Tabs to the Top"
+        } else {
+            "Move Tabs to the Sidebar"
+        }
+    }
+
+    /// `settings.set`'s params for Show Bookmarks Bar: the opposite of what is on.
+    pub fn bookmarks_bar_params(&self) -> Value {
+        json!({ "key": "flags.bookmarks_bar", "value": !self.bookmarks_bar })
     }
 }
 
@@ -386,16 +455,22 @@ fn profile_submenu(model: &MenuModel) -> MenuItem {
     MenuItem::submenu(Menu::new("Profile").items(items))
 }
 
-/// The menu bar with spaces and profiles off, as it always was (`menus_for(&MenuModel::off())`):
-/// what the tests of today's menus read.
+/// The menu bar with every flag off and a fresh window (`menus_for(&MenuModel::off())`): what the
+/// tests of today's menus read.
 #[cfg(test)]
 pub fn menus() -> Vec<Menu> {
     menus_for(&MenuModel::off())
 }
 
+/// A submenu built empty, filled when it opens (`menu_lists::attach_all`).
+fn lazy(name: &'static str) -> MenuItem {
+    MenuItem::submenu(Menu::new(name))
+}
+
 /// The menu bar. Every keymap shortcut is also a menu item (ADR-001), and the edit items are
 /// `OsAction`s so a focused page gets them. With spaces on (`model`) File gains its Profile
-/// submenu and Tabs its Space and Move Tab to Space submenus.
+/// submenu and Tabs its Space and Move Tab to Space submenus; with `web_inspector` on View gains
+/// the inspector's items, with `tab_switching` on Tabs gains Search Tabs….
 pub fn menus_for(model: &MenuModel) -> Vec<Menu> {
     let mut file = Vec::new();
     if model.on {
@@ -407,14 +482,53 @@ pub fn menus_for(model: &MenuModel) -> Vec<Menu> {
         command("New Private Tab", "tab.newPrivate"),
         command("Reopen Closed Tab", "tab.reopen"),
         MenuItem::separator(),
+        command("Open Location\u{2026}", "field.focus"),
+        MenuItem::separator(),
         command("Close Tab", "tab.close"),
         MenuItem::action("Close Window", CloseWindow),
+        MenuItem::separator(),
+        command("Share\u{2026}", "page.share"),
+        command("Save Page As\u{2026}", "page.savePage"),
+        command("Export as PDF\u{2026}", "page.exportPdf"),
+        bound("Print\u{2026}", "page.print", "cmd-p"),
     ]);
+    let mut view = vec![
+        bound(model.sidebar_words(), "window.toggleSidebar", "cmd-s"),
+        command(model.tabs_position_words(), "window.toggleTabsPosition"),
+        MenuItem::separator(),
+        command("Reload Page", "tab.reload"),
+        bound("Reload Page From Origin", "tab.reload", "cmd-alt-r"),
+        command("Stop Loading", "tab.stop"),
+        MenuItem::separator(),
+        bound("Show Reader", READER_TOGGLE, "cmd-shift-r"),
+        bound("Picture in Picture", PIP_TOGGLE, "cmd-shift-p"),
+        MenuItem::separator(),
+        bound("Hide Part of the Page\u{2026}", CURTAIN_PICK, "cmd-shift-h"),
+        bound("Show What I Hid", "curtain.list", "cmd-shift-u"),
+        MenuItem::separator(),
+        bound("Zoom In", "page.zoom", "cmd-+"),
+        bound("Zoom Out", "page.zoom", "cmd--"),
+        bound("Actual Size", "page.zoom", "cmd-0"),
+    ];
+    if model.inspector_on {
+        view.extend([
+            MenuItem::separator(),
+            bound("Web Inspector", "page.inspect", "cmd-alt-i"),
+            bound("JavaScript Console", "page.inspect", "cmd-alt-j"),
+            bound("Inspect Element", "page.inspect", "cmd-alt-c"),
+        ]);
+    }
     let mut tabs = vec![
-        command("Open Location\u{2026}", "field.focus"),
+        command("Back", "tab.back"),
+        command("Forward", "tab.forward"),
         MenuItem::separator(),
         command("Next Tab", "tab.selectNext"),
         command("Previous Tab", "tab.selectPrev"),
+    ];
+    if model.switching_on {
+        tabs.push(MenuItem::action("Search Tabs\u{2026}", SearchTabs));
+    }
+    tabs.extend([
         MenuItem::separator(),
         tab_number("Tab 1", 1),
         tab_number("Tab 2", 2),
@@ -426,7 +540,7 @@ pub fn menus_for(model: &MenuModel) -> Vec<Menu> {
         tab_number("Tab 8", 8),
         tab_number("Last Tab", 9),
         MenuItem::separator(),
-    ];
+    ]);
     if model.on {
         tabs.push(space_submenu(model));
         tabs.push(move_submenu(model));
@@ -434,11 +548,14 @@ pub fn menus_for(model: &MenuModel) -> Vec<Menu> {
     }
     tabs.extend([
         MenuItem::action("Pin or Unpin Tab", TogglePin),
+        MenuItem::action("Rename Tab\u{2026}", RenameTab),
         command("Duplicate Tab", "tab.duplicate"),
         command("Copy Address", "tab.copyAddress"),
+        command("Copy as Markdown Link", "tab.copyMarkdownLink"),
         MenuItem::action("Paste and Go", PasteAndGoMenu),
         MenuItem::separator(),
         command("Close Other Tabs", "tab.closeOthers"),
+        command("Stop Sound in Tab", "tab.stopSound"),
     ]);
     vec![
         Menu::new("Emblem").items([
@@ -471,35 +588,29 @@ pub fn menus_for(model: &MenuModel) -> Vec<Menu> {
             MenuItem::action("Find Next", FindNext),
             MenuItem::action("Find Previous", FindPrev),
         ]),
-        Menu::new("View").items([
-            command("Reload Page", "tab.reload"),
-            bound("Show Reader", READER_TOGGLE, "cmd-shift-r"),
-            bound("Picture in Picture", PIP_TOGGLE, "cmd-shift-p"),
-            MenuItem::separator(),
-            bound("Zoom In", "page.zoom", "cmd-+"),
-            bound("Zoom Out", "page.zoom", "cmd--"),
-            bound("Actual Size", "page.zoom", "cmd-0"),
-            MenuItem::separator(),
-            bound("Hide Part of the Page\u{2026}", CURTAIN_PICK, "cmd-shift-h"),
-            bound("Show What I Hid", "curtain.list", "cmd-shift-u"),
-            MenuItem::separator(),
-            bound("Show or Hide Sidebar", "window.toggleSidebar", "cmd-s"),
-            command("Move Tabs to the Side or Top", "window.toggleTabsPosition"),
-            MenuItem::separator(),
-            bound("Show Downloads", "page.open", "cmd-shift-j"),
-        ]),
-        Menu::new("History").items([
-            command("Back", "tab.back"),
-            command("Forward", "tab.forward"),
-            MenuItem::separator(),
-            bound("Show All History", "page.open", "cmd-y"),
-        ]),
+        Menu::new("View").items(view),
+        Menu::new("Tabs").items(tabs),
         Menu::new("Bookmarks").items([
             bound("Add Bookmark", "bookmark.add", "cmd-shift-b"),
-            MenuItem::separator(),
             bound("Show Bookmarks", "page.open", "cmd-alt-b"),
+            run_with(
+                "Show Bookmarks Bar",
+                "settings.set",
+                &model.bookmarks_bar_params(),
+            )
+            .checked(model.bookmarks_bar),
+            MenuItem::separator(),
+            lazy(ALL_BOOKMARKS),
         ]),
-        Menu::new("Tabs").items(tabs),
+        Menu::new("History").items([
+            lazy(RECENTLY_VISITED),
+            lazy(RECENTLY_CLOSED),
+            MenuItem::separator(),
+            bound("Show All History", "page.open", "cmd-y"),
+            bound("Show Downloads", "page.open", "cmd-shift-j"),
+            MenuItem::separator(),
+            MenuItem::action("Clear History\u{2026}", ClearHistory),
+        ]),
         Menu::new(WINDOW_MENU).items([
             MenuItem::action("Minimize", Minimize),
             MenuItem::action("Zoom", Zoom),
@@ -570,12 +681,16 @@ mod tests {
         action_items_of(&menus())
     }
 
-    /// The bar with the flag on and every dynamic item there is: ten spaces (the tenth has no
-    /// key) and three profiles with the second current (so Delete Profile… shows).
+    /// The bar with every flag on and every dynamic item there is: ten spaces (the tenth has no
+    /// key) and three profiles with the second current (so Delete Profile… shows), the inspector's
+    /// items and Search Tabs….
     fn full_bar() -> Vec<Menu> {
         let names: Vec<String> = (1..=10).map(|n| format!("Space {n}")).collect();
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
-        bar(&state(true, &names, 0, &["Personal", "Work", "Play"], 1))
+        let mut full = state(true, &names, 0, &["Personal", "Work", "Play"], 1);
+        full.settings.flags.web_inspector = true;
+        full.settings.flags.tab_switching = true;
+        bar(&full)
     }
 
     /// The items of today's bar and of `full_bar`: everything a person can click.
@@ -609,6 +724,13 @@ mod tests {
             // Search has no key for pinning, or for Close Other Tabs, either.
             Box::new(TogglePin),
             Box::new(RunCommand::new("tab.closeOthers")),
+            // P3e: Search has no key for Share…, Save Page As…, Export as PDF…, Copy as Markdown
+            // Link or Rename Tab either. (The lazy submenus' rows are not GPUI items.)
+            Box::new(RunCommand::new("page.share")),
+            Box::new(RunCommand::new("page.savePage")),
+            Box::new(RunCommand::new("page.exportPdf")),
+            Box::new(RunCommand::new("tab.copyMarkdownLink")),
+            Box::new(RenameTab),
             // Spaces and profiles (P5): the keys are ctrl-1 to ctrl-9 (Search's) and nothing else.
             // Next and Previous Space have none (ctrl-Tab is the tabs'), and the five items that
             // open a card (a name is typed there) have none in Search either.
@@ -632,8 +754,9 @@ mod tests {
         ]
     }
 
-    /// The menu bar as it was before spaces and profiles (P5): `menus()` at `p5-base`, in `tree`
-    /// form. With the flag off nothing of the new items may show.
+    /// The menu bar with every flag off and a fresh window (P3e: Search's order, the words that
+    /// follow the state, the new items), in `tree` form. With the flags off nothing of the flagged
+    /// items may show.
     const TODAYS_MENUS: &[&str] = &[
         "# Emblem",
         "About Emblem = emblem::About",
@@ -653,8 +776,15 @@ mod tests {
         "New Private Tab = tab.newPrivate",
         "Reopen Closed Tab = tab.reopen",
         "-",
+        "Open Location… = field.focus",
+        "-",
         "Close Tab = tab.close",
         "Close Window = emblem::CloseWindow",
+        "-",
+        "Share… = page.share",
+        "Save Page As… = page.savePage",
+        "Export as PDF… = page.exportPdf",
+        "Print… = page.print",
         "# Edit",
         "Undo = emblem::EditUndo",
         "Redo = emblem::EditRedo",
@@ -670,32 +800,25 @@ mod tests {
         "Find Next = emblem::FindNext",
         "Find Previous = emblem::FindPrev",
         "# View",
+        "Hide Sidebar = window.toggleSidebar",
+        "Move Tabs to the Top = window.toggleTabsPosition",
+        "-",
         "Reload Page = tab.reload",
+        "Reload Page From Origin = tab.reload {\"fromOrigin\":true}",
+        "Stop Loading = tab.stop",
+        "-",
         "Show Reader = reader.toggle",
         "Picture in Picture = pip.toggle",
-        "-",
-        "Zoom In = page.zoom {\"step\":\"in\"}",
-        "Zoom Out = page.zoom {\"step\":\"out\"}",
-        "Actual Size = page.zoom {\"step\":\"reset\"}",
         "-",
         "Hide Part of the Page… = curtain.pick",
         "Show What I Hid = curtain.list",
         "-",
-        "Show or Hide Sidebar = window.toggleSidebar",
-        "Move Tabs to the Side or Top = window.toggleTabsPosition",
-        "-",
-        "Show Downloads = page.open {\"page\":\"downloads\"}",
-        "# History",
+        "Zoom In = page.zoom {\"step\":\"in\"}",
+        "Zoom Out = page.zoom {\"step\":\"out\"}",
+        "Actual Size = page.zoom {\"step\":\"reset\"}",
+        "# Tabs",
         "Back = tab.back",
         "Forward = tab.forward",
-        "-",
-        "Show All History = page.open {\"page\":\"history\"}",
-        "# Bookmarks",
-        "Add Bookmark = bookmark.add",
-        "-",
-        "Show Bookmarks = page.open {\"page\":\"bookmarks\"}",
-        "# Tabs",
-        "Open Location… = field.focus",
         "-",
         "Next Tab = tab.selectNext",
         "Previous Tab = tab.selectPrev",
@@ -711,11 +834,28 @@ mod tests {
         "Last Tab = tab.selectIndex {\"index\":9}",
         "-",
         "Pin or Unpin Tab = emblem::TogglePin",
+        "Rename Tab… = emblem::RenameTab",
         "Duplicate Tab = tab.duplicate",
         "Copy Address = tab.copyAddress",
+        "Copy as Markdown Link = tab.copyMarkdownLink",
         "Paste and Go = emblem::PasteAndGoMenu",
         "-",
         "Close Other Tabs = tab.closeOthers",
+        "Stop Sound in Tab = tab.stopSound",
+        "# Bookmarks",
+        "Add Bookmark = bookmark.add",
+        "Show Bookmarks = page.open {\"page\":\"bookmarks\"}",
+        "Show Bookmarks Bar = settings.set {\"key\":\"flags.bookmarks_bar\",\"value\":true}",
+        "-",
+        ">All Bookmarks",
+        "# History",
+        ">Recently Visited",
+        ">Recently Closed",
+        "-",
+        "Show All History = page.open {\"page\":\"history\"}",
+        "Show Downloads = page.open {\"page\":\"downloads\"}",
+        "-",
+        "Clear History… = emblem::ClearHistory",
         "# Window",
         "Minimize = emblem::Minimize",
         "Zoom = emblem::Zoom",
@@ -1142,6 +1282,135 @@ mod tests {
         assert!(!refresh(&mut shown, two));
     }
 
+    /// The tree of the View menu (or another) of the bar for `state`.
+    fn menu_tree(state: &BrowserState, name: &str) -> Vec<String> {
+        let lines = tree(&bar(state));
+        let head = lines
+            .iter()
+            .position(|l| *l == format!("# {name}"))
+            .unwrap();
+        lines[head + 1..]
+            .iter()
+            .take_while(|l| !l.starts_with("# "))
+            .cloned()
+            .collect()
+    }
+
+    #[test]
+    fn the_view_menu_says_what_the_sidebar_and_tabs_keys_do_now() {
+        let mut st = BrowserState::default();
+        let first_two = |st: &BrowserState| menu_tree(st, "View")[..2].to_vec();
+        assert_eq!(
+            first_two(&st),
+            [
+                "Hide Sidebar = window.toggleSidebar",
+                "Move Tabs to the Top = window.toggleTabsPosition"
+            ]
+        );
+        st.sidebar_folded = true;
+        assert_eq!(first_two(&st)[0], "Show Sidebar = window.toggleSidebar");
+        // Top mode: no sidebar to show or hide, so the neutral words; the tabs go to the sidebar.
+        st.settings.tabs_position = TabsPosition::Top;
+        assert_eq!(
+            first_two(&st),
+            [
+                "Show or Hide Sidebar = window.toggleSidebar",
+                "Move Tabs to the Sidebar = window.toggleTabsPosition"
+            ]
+        );
+        st.sidebar_folded = false;
+        assert_eq!(
+            first_two(&st)[0],
+            "Show or Hide Sidebar = window.toggleSidebar"
+        );
+    }
+
+    #[test]
+    fn show_bookmarks_bar_is_checked_by_the_flag_and_turns_it_the_other_way() {
+        let registry = Registry::build(cmds::all()).unwrap();
+        let set = registry.get("settings.set").unwrap();
+        let mut st = BrowserState::default();
+        for on in [false, true] {
+            st.settings.flags.bookmarks_bar = on;
+            let lines = menu_tree(&st, "Bookmarks");
+            let check = if on { " [x]" } else { "" };
+            assert_eq!(
+                lines[2],
+                format!(
+                    "Show Bookmarks Bar = settings.set {{\"key\":\"flags.bookmarks_bar\",\"value\":{}}}{check}",
+                    !on
+                )
+            );
+            let params = MenuModel::of(&st).bookmarks_bar_params();
+            assert_eq!(
+                params,
+                json!({ "key": "flags.bookmarks_bar", "value": !on })
+            );
+            assert!(set.check_params(&params).is_ok(), "{params}");
+        }
+    }
+
+    #[test]
+    fn the_inspector_and_search_tabs_items_show_only_with_their_flags() {
+        let mut st = BrowserState::default();
+        let has = |st: &BrowserState, menu: &str, name: &str| {
+            menu_tree(st, menu).iter().any(|l| l.starts_with(name))
+        };
+        for name in ["Web Inspector", "JavaScript Console", "Inspect Element"] {
+            assert!(!has(&st, "View", name), "{name} with the flag off");
+        }
+        assert!(!has(&st, "Tabs", "Search Tabs"));
+        st.settings.flags.web_inspector = true;
+        let view = menu_tree(&st, "View");
+        assert_eq!(
+            view[view.len() - 4..],
+            [
+                "-".to_owned(),
+                r#"Web Inspector = page.inspect {"panel":"inspector"}"#.to_owned(),
+                r#"JavaScript Console = page.inspect {"panel":"console"}"#.to_owned(),
+                r#"Inspect Element = page.inspect {"panel":"element"}"#.to_owned(),
+            ]
+        );
+        assert!(!has(&st, "Tabs", "Search Tabs"), "one flag, not the other");
+        st.settings.flags.web_inspector = false;
+        st.settings.flags.tab_switching = true;
+        let tabs = menu_tree(&st, "Tabs");
+        let at = tabs
+            .iter()
+            .position(|l| l.starts_with("Previous Tab"))
+            .unwrap();
+        assert_eq!(tabs[at + 1], "Search Tabs… = emblem::SearchTabs");
+        assert!(!has(&st, "View", "Web Inspector"));
+    }
+
+    #[test]
+    fn the_p3e_words_and_flags_rebuild_the_bar_and_nothing_else_does() {
+        let base = BrowserState::default();
+        let shown = MenuModel::of(&base);
+        let mut busy = base.clone();
+        busy.strip.tabs.push(Tab::new(TabId(7), Millis(0)));
+        busy.history_rev += 5;
+        assert_eq!(MenuModel::of(&busy), shown);
+        let changes: [fn(&mut BrowserState); 5] = [
+            |st| st.sidebar_folded = true,
+            |st| st.settings.tabs_position = TabsPosition::Top,
+            |st| st.settings.flags.bookmarks_bar = true,
+            |st| st.settings.flags.web_inspector = true,
+            |st| st.settings.flags.tab_switching = true,
+        ];
+        for (n, change) in changes.iter().enumerate() {
+            let mut st = base.clone();
+            change(&mut st);
+            assert_ne!(MenuModel::of(&st), shown, "change {n}");
+        }
+        // The keys follow the two flags that gate them (and `spaces`), not the words.
+        let mut st = base.clone();
+        st.sidebar_folded = true;
+        assert_eq!(MenuModel::of(&st).key_flags(), shown.key_flags());
+        st.settings.flags.tab_switching = true;
+        assert!(MenuModel::of(&st).key_flags().tab_switching);
+    }
+
     #[test]
     fn the_app_menu_has_exactly_the_standard_entries_in_order() {
         assert_eq!(
@@ -1173,9 +1442,9 @@ mod tests {
                 "File",
                 "Edit",
                 "View",
-                "History",
-                "Bookmarks",
                 "Tabs",
+                "Bookmarks",
+                "History",
                 "Window",
                 "Help"
             ]
@@ -1224,8 +1493,15 @@ mod tests {
                 "New Private Tab",
                 "Reopen Closed Tab",
                 "-",
+                "Open Location\u{2026}",
+                "-",
                 "Close Tab",
-                "Close Window"
+                "Close Window",
+                "-",
+                "Share\u{2026}",
+                "Save Page As\u{2026}",
+                "Export as PDF\u{2026}",
+                "Print\u{2026}",
             ]
         );
     }
@@ -1248,7 +1524,7 @@ mod tests {
         let tail: Vec<&str> = tabs
             .iter()
             .rev()
-            .take(7)
+            .take(10)
             .rev()
             .map(String::as_str)
             .collect();
@@ -1257,11 +1533,14 @@ mod tests {
             [
                 "-",
                 "Pin or Unpin Tab",
+                "Rename Tab\u{2026}",
                 "Duplicate Tab",
                 "Copy Address",
+                "Copy as Markdown Link",
                 "Paste and Go",
                 "-",
-                "Close Other Tabs"
+                "Close Other Tabs",
+                "Stop Sound in Tab",
             ]
         );
         // Copy Clean Link is Search's Edit menu item, after the pasteboard group.
@@ -1397,11 +1676,21 @@ mod tests {
         }
     }
 
+    /// The keys that have no menu item, by design: the recent-tab switcher (⌃Tab, ⌃⇧Tab with
+    /// `tab_switching` on), which Search has no item for either (a menu click cannot hold ⌃).
+    fn no_item_by_design(action: &dyn gpui::Action) -> bool {
+        action.partial_eq(&crate::app::RecentTab) || action.partial_eq(&crate::app::RecentTabBack)
+    }
+
     #[test]
     fn every_shortcut_is_a_menu_item() {
-        // Today's bar and the one with spaces on: ctrl-1 to ctrl-9 are items of the second.
+        // Today's bar and the one with every flag on: ctrl-1 to ctrl-9, ⌘K and the inspector's keys
+        // are items of the second.
         let items = all_action_items();
         for (accelerator, action) in global_bindings(&Keymap::default()) {
+            if no_item_by_design(action.as_ref()) {
+                continue;
+            }
             let action = menu_form(action);
             assert!(
                 items.iter().any(|(_, _, a)| a.partial_eq(action.as_ref())),
@@ -1432,20 +1721,30 @@ mod tests {
 
     #[test]
     fn no_chord_is_bound_twice_across_the_menus() {
-        let bindings = global_bindings(&Keymap::default());
-        let mut chords: Vec<&str> = bindings
-            .iter()
-            .map(|(accelerator, _)| *accelerator)
-            .collect();
-        let all = chords.len();
-        chords.sort_unstable();
-        chords.dedup();
-        assert_eq!(chords.len(), all);
+        // For each combination of the flags that gate a key.
+        for bits in 0..8_u8 {
+            let flags = Flags {
+                spaces: bits & 1 != 0,
+                web_inspector: bits & 2 != 0,
+                tab_switching: bits & 4 != 0,
+                ..Flags::default()
+            };
+            let bindings = crate::app::global_bindings_for(&Keymap::default(), &flags);
+            let mut chords: Vec<&str> = bindings
+                .iter()
+                .map(|(accelerator, _)| *accelerator)
+                .collect();
+            let all = chords.len();
+            chords.sort_unstable();
+            chords.dedup();
+            assert_eq!(chords.len(), all, "{flags:?}");
+        }
     }
 
     #[test]
     fn next_and_previous_tab_show_the_mac_chords_and_keep_control_tab() {
-        let bindings = global_bindings(&Keymap::default());
+        // With `tab_switching` off (by default): ⌃Tab is the next tab, as before P3e.
+        let bindings = crate::app::global_bindings_for(&Keymap::default(), &Flags::default());
         let chords = |id: &'static str| -> Vec<&str> {
             bindings
                 .iter()
@@ -1591,7 +1890,6 @@ mod tests {
         ),
         ("popup.allowSite", "the blocked-popups banner"),
         ("popup.open", "the blocked-popups banner"),
-        ("settings.set", "the Settings page"),
         ("shield.pause", "nothing yet: no control runs it"),
         ("tab.move", "dragging a tab"),
         ("tab.navigate", "the address field"),
@@ -1649,6 +1947,9 @@ mod tests {
             }
             if action.partial_eq(&TogglePin) {
                 reached.push("tab.pin".to_owned());
+            }
+            if action.partial_eq(&RenameTab) {
+                reached.push("tab.rename".to_owned());
             }
             if action.partial_eq(&FindOpen) {
                 reached.extend(["page.find".to_owned(), "page.findEnd".to_owned()]);

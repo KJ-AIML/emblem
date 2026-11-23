@@ -1,5 +1,12 @@
 //! The default key bindings: a command id, an accelerator and, for a command that needs them,
 //! its params. Command ids are `<entity>.<verb>` with a camelCase verb.
+//!
+//! A binding or a window key may be gated by a flag (`flag`: bound only while it is on; `unless`:
+//! bound only while it is off), so a key that a feature behind a flag takes (⌘K, ⌥⌘I) reaches the
+//! page while the feature is off (R6). `active_bindings`, `active_window_keys` and
+//! `accelerators_for` are what is bound for a set of flags.
+
+use crate::flags::Flags;
 
 /// One shortcut: run command `id` with `params` when `accel` is pressed.
 ///
@@ -15,6 +22,10 @@ pub struct KeyBinding {
     pub id: &'static str,
     pub accel: &'static str,
     pub params: Option<&'static str>,
+    /// Bound only while this flag (a `Flags::all()` name) is on.
+    pub flag: Option<&'static str>,
+    /// Bound only while this flag is off.
+    pub unless: Option<&'static str>,
 }
 
 /// A binding without params.
@@ -23,6 +34,8 @@ const fn key(id: &'static str, accel: &'static str) -> KeyBinding {
         id,
         accel,
         params: None,
+        flag: None,
+        unless: None,
     }
 }
 
@@ -32,6 +45,64 @@ const fn with(id: &'static str, accel: &'static str, params: &'static str) -> Ke
         id,
         accel,
         params: Some(params),
+        flag: None,
+        unless: None,
+    }
+}
+
+/// A binding without params, bound only while `flag` is on.
+const fn key_if(id: &'static str, accel: &'static str, flag: &'static str) -> KeyBinding {
+    KeyBinding {
+        id,
+        accel,
+        params: None,
+        flag: Some(flag),
+        unless: None,
+    }
+}
+
+/// A binding with params, bound only while `flag` is on.
+const fn with_if(
+    id: &'static str,
+    accel: &'static str,
+    params: &'static str,
+    flag: &'static str,
+) -> KeyBinding {
+    KeyBinding {
+        params: Some(params),
+        ..key_if(id, accel, flag)
+    }
+}
+
+/// A binding without params, bound only while `flag` is off.
+const fn key_unless(id: &'static str, accel: &'static str, flag: &'static str) -> KeyBinding {
+    KeyBinding {
+        id,
+        accel,
+        params: None,
+        flag: None,
+        unless: Some(flag),
+    }
+}
+
+/// Is the flag named `name` on in `flags`? A name `Flags::all()` does not know is off (a test
+/// checks every name the keymap uses is a flag).
+fn flag_on(flags: &Flags, name: &str) -> bool {
+    Flags::all()
+        .iter()
+        .find(|(n, _)| *n == name)
+        .is_some_and(|(_, get)| get(flags))
+}
+
+/// Is a key gated by `flag` / `unless` bound for `flags`?
+fn gate_open(flag: Option<&str>, unless: Option<&str>, flags: &Flags) -> bool {
+    flag.is_none_or(|f| flag_on(flags, f)) && unless.is_none_or(|u| !flag_on(flags, u))
+}
+
+impl KeyBinding {
+    /// Is this binding bound while the flags are `flags`?
+    pub fn is_active(&self, flags: &Flags) -> bool {
+        gate_open(self.flag, self.unless, flags)
     }
 }
 
@@ -52,13 +123,53 @@ pub enum WindowAction {
     /// typing: in a text input of the app's own the key is a plain paste, and a web page that is
     /// being typed in keeps it (the app decides; see `app::paste_and_go_step`).
     PasteAndGo,
+    /// Search Tabs (P3e, flag `tab_switching`): the address field in its tabs mode.
+    SearchTabs,
+    /// The recent-tab switcher (P3e, flag `tab_switching`): ⌃Tab, one step back in use order.
+    RecentTab,
+    /// The recent-tab switcher, the other way: ⌃⇧Tab.
+    RecentTabBack,
+    /// Clear History… (P3e): opens the History page's Clear menu; it never clears by itself.
+    ClearHistory,
 }
 
-/// A shortcut for a `WindowAction`; `accel` is written as in `KeyBinding`.
+/// A shortcut for a `WindowAction`; `accel` is written as in `KeyBinding`, `flag` and `unless`
+/// gate it as they gate a `KeyBinding`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WindowKey {
     pub action: WindowAction,
     pub accel: &'static str,
+    /// Bound only while this flag is on.
+    pub flag: Option<&'static str>,
+    /// Bound only while this flag is off.
+    pub unless: Option<&'static str>,
+}
+
+impl WindowKey {
+    /// Is this key bound while the flags are `flags`?
+    pub fn is_active(&self, flags: &Flags) -> bool {
+        gate_open(self.flag, self.unless, flags)
+    }
+}
+
+/// A window key that is always bound.
+const fn window(action: WindowAction, accel: &'static str) -> WindowKey {
+    WindowKey {
+        action,
+        accel,
+        flag: None,
+        unless: None,
+    }
+}
+
+/// A window key bound only while `flag` is on.
+const fn window_if(action: WindowAction, accel: &'static str, flag: &'static str) -> WindowKey {
+    WindowKey {
+        action,
+        accel,
+        flag: Some(flag),
+        unless: None,
+    }
 }
 
 /// What a standard Mac key does. Not a command either: these are the keys every Mac app has
@@ -128,23 +239,22 @@ impl Default for Keymap {
             ],
             window_keys: vec![
                 // Find on page: ⌘F opens the bar, ⌘G and ⇧⌘G go on (Esc and Enter are the bar's own).
-                WindowKey {
-                    action: WindowAction::FindOpen,
-                    accel: "cmd-f",
-                },
-                WindowKey {
-                    action: WindowAction::FindNext,
-                    accel: "cmd-g",
-                },
-                WindowKey {
-                    action: WindowAction::FindPrev,
-                    accel: "cmd-shift-g",
-                },
+                window(WindowAction::FindOpen, "cmd-f"),
+                window(WindowAction::FindNext, "cmd-g"),
+                window(WindowAction::FindPrev, "cmd-shift-g"),
                 // Paste and Go: ⇧⌘V (Search's, and ADR-001 F3's).
-                WindowKey {
-                    action: WindowAction::PasteAndGo,
-                    accel: "cmd-shift-v",
-                },
+                window(WindowAction::PasteAndGo, "cmd-shift-v"),
+                // Search Tabs ⌘K and the recent-tab switcher ⌃Tab / ⌃⇧Tab (Search's keys), only
+                // with `tab_switching` on: off, ⌘K reaches the page and ⌃Tab is next tab.
+                window_if(WindowAction::SearchTabs, "cmd-k", "tab_switching"),
+                window_if(WindowAction::RecentTab, "ctrl-tab", "tab_switching"),
+                window_if(
+                    WindowAction::RecentTabBack,
+                    "ctrl-shift-tab",
+                    "tab_switching",
+                ),
+                // Clear History… ⇧⌘⌫ (Search's key for Clear Browsing Data): it only asks.
+                window(WindowAction::ClearHistory, "cmd-shift-backspace"),
             ],
             bindings: vec![
                 key("tab.new", "cmd-t"),
@@ -176,12 +286,39 @@ impl Default for Keymap {
                 with("space.enterIndex", "ctrl-8", r#"{"index":8}"#),
                 with("space.enterIndex", "ctrl-9", r#"{"index":9}"#),
                 // Next and previous tab: ⇧⌘] and ⇧⌘[ (Search's, Safari's; the first of each is the
-                // one the menu shows) and ⌃Tab (the design's).
+                // one the menu shows) and ⌃Tab (the design's) while `tab_switching` is off (on, ⌃Tab
+                // is the recent-tab switcher's, a window key).
                 key("tab.selectNext", "cmd-shift-]"),
-                key("tab.selectNext", "ctrl-tab"),
+                key_unless("tab.selectNext", "ctrl-tab", "tab_switching"),
                 key("tab.selectPrev", "cmd-shift-["),
-                key("tab.selectPrev", "ctrl-shift-tab"),
+                key_unless("tab.selectPrev", "ctrl-shift-tab", "tab_switching"),
                 key("tab.reload", "cmd-r"),
+                // Reload Page From Origin ⌥⌘R, Stop Loading ⌘. (Safari's), Stop Sound in Tab ⇧⌘M.
+                with("tab.reload", "cmd-alt-r", r#"{"fromOrigin":true}"#),
+                key("tab.stop", "cmd-."),
+                key("tab.stopSound", "cmd-shift-m"),
+                // Print ⌘P (ends the File menu).
+                key("page.print", "cmd-p"),
+                // The Web Inspector, the JavaScript Console and Inspect Element (Search's keys),
+                // only with `web_inspector` on: off, the keys reach the page.
+                with_if(
+                    "page.inspect",
+                    "cmd-alt-i",
+                    r#"{"panel":"inspector"}"#,
+                    "web_inspector",
+                ),
+                with_if(
+                    "page.inspect",
+                    "cmd-alt-j",
+                    r#"{"panel":"console"}"#,
+                    "web_inspector",
+                ),
+                with_if(
+                    "page.inspect",
+                    "cmd-alt-c",
+                    r#"{"panel":"element"}"#,
+                    "web_inspector",
+                ),
                 // The Tabs menu's: Duplicate Tab ⌘D, Copy Address ⇧⌘C, Copy Clean Link ⌥⇧⌘C (Search's
                 // keys; Close Other Tabs has none there either).
                 key("tab.duplicate", "cmd-d"),
@@ -238,12 +375,42 @@ impl Keymap {
     }
 
     /// Every accelerator of the app's keymap: the commands', the window's and the Mac's standard
-    /// ones, in that order. The one list the no-duplicates check reads.
+    /// ones, in that order, whatever the flags (a flag-gated chord may appear twice: once for each
+    /// side of its flag). `accelerators_for` is what is bound for a set of flags.
     pub fn accelerators(&self) -> Vec<&'static str> {
         self.bindings
             .iter()
             .map(|b| b.accel)
             .chain(self.window_keys.iter().map(|k| k.accel))
+            .chain(self.system_keys.iter().map(|k| k.accel))
+            .collect()
+    }
+
+    /// The bindings bound while the flags are `flags`, in the keymap's order.
+    pub fn active_bindings(&self, flags: &Flags) -> Vec<KeyBinding> {
+        self.bindings
+            .iter()
+            .filter(|b| b.is_active(flags))
+            .copied()
+            .collect()
+    }
+
+    /// The window keys bound while the flags are `flags`, in the keymap's order.
+    pub fn active_window_keys(&self, flags: &Flags) -> Vec<WindowKey> {
+        self.window_keys
+            .iter()
+            .filter(|k| k.is_active(flags))
+            .copied()
+            .collect()
+    }
+
+    /// Every accelerator bound while the flags are `flags`: the commands', the window's and the
+    /// Mac's, in that order. The list the no-duplicates check reads, for each combination of flags.
+    pub fn accelerators_for(&self, flags: &Flags) -> Vec<&'static str> {
+        self.active_bindings(flags)
+            .iter()
+            .map(|b| b.accel)
+            .chain(self.active_window_keys(flags).iter().map(|k| k.accel))
             .chain(self.system_keys.iter().map(|k| k.accel))
             .collect()
     }
@@ -290,7 +457,7 @@ mod tests {
         // Two keys each: the Mac's (and Search's) ⇧⌘] and ⇧⌘[, which the menu shows, and ⌃Tab.
         assert_eq!(accel("tab.selectNext"), ["cmd-shift-]", "ctrl-tab"]);
         assert_eq!(accel("tab.selectPrev"), ["cmd-shift-[", "ctrl-shift-tab"]);
-        assert_eq!(accel("tab.reload"), ["cmd-r"]);
+        assert_eq!(accel("tab.reload"), ["cmd-r", "cmd-alt-r"]);
         assert_eq!(accel("tab.back"), ["cmd-["]);
         assert_eq!(accel("tab.forward"), ["cmd-]"]);
         assert_eq!(accel("window.toggleTabsPosition"), ["cmd-shift-s"]);
@@ -351,8 +518,8 @@ mod tests {
         for b in Keymap::default().bindings() {
             let takes = matches!(
                 b.id,
-                "tab.selectIndex" | "space.enterIndex" | "page.open" | "page.zoom"
-            );
+                "tab.selectIndex" | "space.enterIndex" | "page.open" | "page.zoom" | "page.inspect"
+            ) || (b.id, b.accel) == ("tab.reload", "cmd-alt-r");
             assert_eq!(b.params.is_some(), takes, "{}", b.accel);
         }
     }
@@ -430,8 +597,8 @@ mod tests {
                 .iter()
                 .all(|k| k.accel != "cmd-shift-p")
         );
-        // Not ⌘P (Print) either.
-        assert_eq!(Keymap::default().command_for("cmd-p"), None);
+        // ⌘P is Print (P3e), a different chord.
+        assert_eq!(Keymap::default().command_for("cmd-p"), Some("page.print"));
     }
 
     #[test]
@@ -465,17 +632,171 @@ mod tests {
 
     #[test]
     fn exactly_the_designed_bindings_exist() {
-        // Twenty-two single bindings, the nine `tab.selectIndex` ones, the nine `space.enterIndex`
-        // ones, the four pages and the four zoom keys.
-        assert_eq!(Keymap::default().bindings().len(), 22 + 9 + 9 + 4 + 4);
+        // Twenty-six single bindings (P3e: Reload From Origin, Stop, Stop Sound, Print), the nine
+        // `tab.selectIndex` ones, the nine `space.enterIndex` ones, the four pages, the four zoom
+        // keys and the three inspector keys (P3e, flag `web_inspector`).
+        assert_eq!(Keymap::default().bindings().len(), 26 + 9 + 9 + 4 + 4 + 3);
+    }
+
+    /// Every combination of the flags that gate a key (and `spaces`, whose keys the app gates on
+    /// its own): eight sets of flags.
+    fn flag_combinations() -> Vec<Flags> {
+        let mut all = Vec::new();
+        for bits in 0..8_u8 {
+            all.push(Flags {
+                web_inspector: bits & 1 != 0,
+                tab_switching: bits & 2 != 0,
+                spaces: bits & 4 != 0,
+                ..Flags::default()
+            });
+        }
+        all
     }
 
     #[test]
     fn no_accelerator_is_bound_twice() {
         let keymap = Keymap::default();
         assert!(!keymap.bindings().is_empty());
-        let accels: BTreeSet<&str> = keymap.bindings().iter().map(|b| b.accel).collect();
-        assert_eq!(accels.len(), keymap.bindings().len());
+        for flags in flag_combinations() {
+            let active = keymap.active_bindings(&flags);
+            let accels: BTreeSet<&str> = active.iter().map(|b| b.accel).collect();
+            assert_eq!(accels.len(), active.len(), "{flags:?}");
+        }
+    }
+
+    #[test]
+    fn every_gate_names_a_flag() {
+        let keymap = Keymap::default();
+        let names: BTreeSet<&str> = Flags::all().iter().map(|(n, _)| *n).collect();
+        let gates = keymap
+            .bindings()
+            .iter()
+            .flat_map(|b| [b.flag, b.unless])
+            .chain(keymap.window_keys().iter().flat_map(|k| [k.flag, k.unless]))
+            .flatten();
+        let mut seen = 0;
+        for gate in gates {
+            assert!(names.contains(gate), "{gate} is not a flag");
+            seen += 1;
+        }
+        // Three inspector keys, two ⌃Tab commands, three window keys.
+        assert_eq!(seen, 8);
+    }
+
+    #[test]
+    fn the_p3e_rows_are_bound_with_their_params_and_flags() {
+        let keymap = Keymap::default();
+        let row = |accelerator: &str| {
+            keymap
+                .bindings()
+                .iter()
+                .find(|b| b.accel == accelerator)
+                .map(|b| (b.id, b.params, b.flag, b.unless))
+                .unwrap()
+        };
+        assert_eq!(row("cmd-p"), ("page.print", None, None, None));
+        assert_eq!(
+            row("cmd-alt-r"),
+            ("tab.reload", Some(r#"{"fromOrigin":true}"#), None, None)
+        );
+        assert_eq!(row("cmd-."), ("tab.stop", None, None, None));
+        assert_eq!(row("cmd-shift-m"), ("tab.stopSound", None, None, None));
+        for (accelerator, panel) in [
+            ("cmd-alt-i", "inspector"),
+            ("cmd-alt-j", "console"),
+            ("cmd-alt-c", "element"),
+        ] {
+            let params = format!("{{\"panel\":\"{panel}\"}}");
+            assert_eq!(
+                row(accelerator),
+                (
+                    "page.inspect",
+                    Some(params.as_str()),
+                    Some("web_inspector"),
+                    None
+                )
+            );
+            // Off: the chord is not bound, so it reaches the page.
+            assert!(
+                !keymap
+                    .accelerators_for(&Flags::default())
+                    .contains(&accelerator)
+            );
+            let on = Flags {
+                web_inspector: true,
+                ..Flags::default()
+            };
+            assert!(keymap.accelerators_for(&on).contains(&accelerator));
+        }
+        // ⌘K is bound only with `tab_switching`; ⇧⌘⌫ always.
+        let window = |action| {
+            keymap
+                .window_keys()
+                .iter()
+                .find(|k| k.action == action)
+                .map(|k| (k.accel, k.flag, k.unless))
+                .unwrap()
+        };
+        assert_eq!(
+            window(WindowAction::SearchTabs),
+            ("cmd-k", Some("tab_switching"), None)
+        );
+        assert_eq!(
+            window(WindowAction::RecentTab),
+            ("ctrl-tab", Some("tab_switching"), None)
+        );
+        assert_eq!(
+            window(WindowAction::RecentTabBack),
+            ("ctrl-shift-tab", Some("tab_switching"), None)
+        );
+        assert_eq!(
+            window(WindowAction::ClearHistory),
+            ("cmd-shift-backspace", None, None)
+        );
+        assert!(
+            !keymap
+                .accelerators_for(&Flags::default())
+                .contains(&"cmd-k")
+        );
+    }
+
+    #[test]
+    fn ctrl_tab_is_next_tab_with_tab_switching_off_and_the_switcher_with_it_on() {
+        let keymap = Keymap::default();
+        let off = Flags::default();
+        let on = Flags {
+            tab_switching: true,
+            ..Flags::default()
+        };
+        for (accelerator, command, action) in [
+            ("ctrl-tab", "tab.selectNext", WindowAction::RecentTab),
+            (
+                "ctrl-shift-tab",
+                "tab.selectPrev",
+                WindowAction::RecentTabBack,
+            ),
+        ] {
+            let commands = |flags: &Flags| {
+                keymap
+                    .active_bindings(flags)
+                    .iter()
+                    .filter(|b| b.accel == accelerator)
+                    .map(|b| b.id)
+                    .collect::<Vec<_>>()
+            };
+            let windows = |flags: &Flags| {
+                keymap
+                    .active_window_keys(flags)
+                    .iter()
+                    .filter(|k| k.accel == accelerator)
+                    .map(|k| k.action)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(commands(&off), [command]);
+            assert!(windows(&off).is_empty());
+            assert!(commands(&on).is_empty());
+            assert_eq!(windows(&on), [action]);
+        }
     }
 
     #[test]
@@ -493,7 +814,11 @@ mod tests {
         assert_eq!(key(WindowAction::FindNext), ["cmd-g"]);
         assert_eq!(key(WindowAction::FindPrev), ["cmd-shift-g"]);
         assert_eq!(key(WindowAction::PasteAndGo), ["cmd-shift-v"]);
-        assert_eq!(keymap.window_keys().len(), 4);
+        assert_eq!(key(WindowAction::SearchTabs), ["cmd-k"]);
+        assert_eq!(key(WindowAction::RecentTab), ["ctrl-tab"]);
+        assert_eq!(key(WindowAction::RecentTabBack), ["ctrl-shift-tab"]);
+        assert_eq!(key(WindowAction::ClearHistory), ["cmd-shift-backspace"]);
+        assert_eq!(keymap.window_keys().len(), 8);
     }
 
     #[test]
@@ -575,24 +900,41 @@ mod tests {
     fn no_accelerator_is_bound_twice_anywhere_in_the_keymap() {
         // The commands', the window's and the Mac's keys are one table to the menu bar, so one
         // chord must not be two things.
+        // For every combination of the flags that gate a key.
         let keymap = Keymap::default();
-        let all = keymap.accelerators();
         assert_eq!(
-            all.len(),
+            keymap.accelerators().len(),
             keymap.bindings().len() + keymap.window_keys().len() + keymap.system_keys().len()
         );
-        let unique: BTreeSet<&str> = all.iter().copied().collect();
-        assert_eq!(unique.len(), all.len(), "{all:?}");
+        for flags in flag_combinations() {
+            let all = keymap.accelerators_for(&flags);
+            assert_eq!(
+                all.len(),
+                keymap.active_bindings(&flags).len()
+                    + keymap.active_window_keys(&flags).len()
+                    + keymap.system_keys().len()
+            );
+            let unique: BTreeSet<&str> = all.iter().copied().collect();
+            assert_eq!(unique.len(), all.len(), "{flags:?}: {all:?}");
+        }
     }
 
     #[test]
     fn a_window_key_never_shares_an_accelerator_with_a_command() {
         let keymap = Keymap::default();
-        for key in keymap.window_keys() {
-            assert_eq!(keymap.command_for(key.accel), None, "{}", key.accel);
+        for flags in flag_combinations() {
+            let commands: BTreeSet<&str> = keymap
+                .active_bindings(&flags)
+                .iter()
+                .map(|b| b.accel)
+                .collect();
+            let window = keymap.active_window_keys(&flags);
+            for key in &window {
+                assert!(!commands.contains(key.accel), "{flags:?}: {}", key.accel);
+            }
+            let own: BTreeSet<&str> = window.iter().map(|k| k.accel).collect();
+            assert_eq!(own.len(), window.len());
         }
-        let own: BTreeSet<&str> = keymap.window_keys().iter().map(|k| k.accel).collect();
-        assert_eq!(own.len(), keymap.window_keys().len());
     }
 
     #[test]

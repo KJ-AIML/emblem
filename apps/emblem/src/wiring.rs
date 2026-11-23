@@ -609,6 +609,11 @@ pub struct Owed {
     /// `Effect::SwitchProfile` and `Effect::DeleteProfile`, in the order the engine sent them: the
     /// app owns the stores and the profile folders (`apply_profile_ops`).
     pub profile_ops: Vec<ProfileOp>,
+    /// `Effect::ChooseSavePath` (P3e): the tab, the kind and the suggested name of a save panel to
+    /// show (`page_tools::choose_save_path`).
+    pub save_paths: Vec<(TabId, emblem_engine::SaveKind, String)>,
+    /// `Effect::Share` (P3e): the addresses to show the share picker for (`page_tools::share`).
+    pub shares: Vec<SiteUrl>,
 }
 
 /// What the engine asked of the app about profiles (P5): enter a profile (`Effect::SwitchProfile`),
@@ -622,7 +627,8 @@ pub enum ProfileOp {
 
 /// The `WebEngine` the engine runs: `Effect::Timer`, `Effect::FocusField`, `Effect::FetchIcon`,
 /// `Effect::OpenExternal`, `Effect::RevealInFinder`, `Effect::CopyText`, `Effect::UpdateFetchFeed`,
-/// `Effect::UpdateStage`, `Effect::SwitchProfile` and `Effect::DeleteProfile` are the app's (they are kept for `app` to act on once `execute` returns), every other effect
+/// `Effect::UpdateStage`, `Effect::SwitchProfile`, `Effect::DeleteProfile`, `Effect::ChooseSavePath`
+/// and `Effect::Share` are the app's (they are kept for `app` to act on once `execute` returns), every other effect
 /// goes to the page side, `P` (WebKit in the app).
 pub struct AppWeb<P> {
     pub page: P,
@@ -722,6 +728,15 @@ impl<P: WebEngine> WebEngine for AppWeb<P> {
                 self.owed
                     .profile_ops
                     .push(ProfileOp::Delete(profile.clone()));
+                Ok(None)
+            }
+            // P3e: the save panel and the share picker are the app's.
+            Effect::ChooseSavePath { tab, kind, name } => {
+                self.owed.save_paths.push((*tab, *kind, name.clone()));
+                Ok(None)
+            }
+            Effect::Share { url } => {
+                self.owed.shares.push(url.clone());
                 Ok(None)
             }
             other => self.page.apply(other),
@@ -1178,6 +1193,8 @@ pub struct LaunchFacts {
     pub kill_for_test: bool,
     pub sheets_missing: bool,
     pub pip_missing: bool,
+    /// The web engine can open the Web Inspector (`Capabilities::inspector`, P3e).
+    pub has_inspector: bool,
     /// The extra Shield rules of a test world.
     pub shield_test_extra: Vec<Rule>,
     /// The updater's facts (`updater::plan`).
@@ -1219,6 +1236,7 @@ pub fn launch(profile: Profile, facts: LaunchFacts) -> Launch {
         kill_for_test: facts.kill_for_test,
         sheets_missing: facts.sheets_missing,
         pip_missing: facts.pip_missing,
+        has_inspector: facts.has_inspector,
         shield_test_extra: facts.shield_test_extra,
         update: facts.update,
         profiles,
@@ -1680,10 +1698,22 @@ mod tests {
             text: "https://a.test/".into(),
         };
         assert_eq!(web.apply(&copy), Ok(None));
+        // P3e: the save panel and the share picker are the app's too.
+        let choose = Effect::ChooseSavePath {
+            tab: TabId(1),
+            kind: emblem_engine::SaveKind::Pdf,
+            name: "Page.pdf".to_owned(),
+        };
+        assert_eq!(web.apply(&choose), Ok(None));
+        let share = Effect::Share { url: page.clone() };
+        assert_eq!(web.apply(&share), Ok(None));
         let reload = Effect::Reload { tab: TabId(1) };
         assert_eq!(web.apply(&reload), Ok(Some(SurfaceId(7))));
+        // A page tool of the web engine's goes to the page side.
+        let print = Effect::Print { tab: TabId(1) };
+        assert_eq!(web.apply(&print), Ok(Some(SurfaceId(7))));
         // The page side never sees a fetch (R2: only the bridge's NetWorker does), nor a copy.
-        assert_eq!(web.page.0, vec![reload]);
+        assert_eq!(web.page.0, vec![reload, print]);
         assert_eq!(
             web.take_owed(),
             Owed {
@@ -1693,13 +1723,19 @@ mod tests {
                 fetches: vec![IconFetch {
                     key: IconKey::of(&page).unwrap(),
                     url: page.clone(),
-                    declared: vec![page],
+                    declared: vec![page.clone()],
                 }],
                 externals: vec![(mail, false)],
                 reveals: vec![],
                 copies: vec![emblem_engine::ClipText::from("https://a.test/")],
                 updates: vec![],
                 profile_ops: vec![],
+                save_paths: vec![(
+                    TabId(1),
+                    emblem_engine::SaveKind::Pdf,
+                    "Page.pdf".to_owned()
+                )],
+                shares: vec![page],
             }
         );
         assert_eq!(web.take_owed(), Owed::default());

@@ -70,7 +70,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use emblem_blueprint::{Keymap, WindowAction};
+use emblem_blueprint::{Flags, Keymap, WindowAction};
 use emblem_domain::{BrowserState, FindStatus, FindStep, Pressure};
 use emblem_engine::{Call, Engine, EngineError, Outcome, WebEvent};
 use emblem_primitives::{Clock, ReplyId, TabId};
@@ -792,6 +792,13 @@ impl Browser {
                 self.engine.snapshot().world_is_test,
             );
         }
+        // P3e: a save panel for Export as PDF… and Save Page As…, the share picker.
+        for (tab, kind, name) in owed.save_paths {
+            crate::page_tools::choose_save_path(self, tab, kind, &name, cx);
+        }
+        for url in owed.shares {
+            crate::page_tools::share(self, &url, cx);
+        }
         // A profile switched or deleted (P5): the engine's half is done (the leaving profile's views
         // are gone); the app opens the files and gives the engine the new profile's state.
         if !owed.profile_ops.is_empty() {
@@ -1305,28 +1312,44 @@ actions!(
         FindNext,
         FindPrev,
         PasteAndGo,
-        PasteAndGoMenu
+        PasteAndGoMenu,
+        SearchTabs,
+        RecentTab,
+        RecentTabBack,
+        ClearHistory
     ]
 );
 
-/// The window's own shortcuts (`Keymap::window_keys`) as GPUI actions.
+/// The window's own shortcuts (`Keymap::window_keys`, whatever the flags) as GPUI actions.
+#[cfg(test)]
 pub fn window_actions(keymap: &Keymap) -> Vec<(&'static str, Box<dyn gpui::Action>)> {
-    keymap
-        .window_keys()
-        .iter()
+    window_actions_of(keymap.window_keys())
+}
+
+/// `keys` as GPUI actions.
+fn window_actions_of(
+    keys: &[emblem_blueprint::WindowKey],
+) -> Vec<(&'static str, Box<dyn gpui::Action>)> {
+    keys.iter()
         .map(|key| {
             let action: Box<dyn gpui::Action> = match key.action {
                 WindowAction::FindOpen => Box::new(FindOpen),
                 WindowAction::FindNext => Box::new(FindNext),
                 WindowAction::FindPrev => Box::new(FindPrev),
                 WindowAction::PasteAndGo => Box::new(PasteAndGo),
+                WindowAction::SearchTabs => Box::new(SearchTabs),
+                WindowAction::RecentTab => Box::new(RecentTab),
+                WindowAction::RecentTabBack => Box::new(RecentTabBack),
+                WindowAction::ClearHistory => Box::new(ClearHistory),
             };
             (key.accel, action)
         })
         .collect()
 }
 
-/// The keymap's `(accelerator, command)` pairs; each command carries its binding's params.
+/// The keymap's `(accelerator, command)` pairs, whatever the flags; each command carries its
+/// binding's params.
+#[cfg(test)]
 pub fn keymap_commands(keymap: &Keymap) -> Vec<(&'static str, RunCommand)> {
     keymap
         .bindings()
@@ -1343,30 +1366,49 @@ pub fn keymap_commands(keymap: &Keymap) -> Vec<(&'static str, RunCommand)> {
         .collect()
 }
 
-/// Every key the whole app answers (no key context): the keymap's commands, the window's own keys
-/// and the Mac's standard keys, as `(accelerator, action)`. The menu bar's shortcuts come from
-/// these bindings, and the tests read the same list. All of them: `global_bindings_for` is what is
-/// bound for a flag.
+/// The flags with every key-gating flag on (`spaces`, `web_inspector`, `tab_switching`): what the
+/// tests read as "every key there is".
 #[cfg(test)]
-pub fn global_bindings(keymap: &Keymap) -> Vec<(&'static str, Box<dyn gpui::Action>)> {
-    global_bindings_for(keymap, true)
+pub fn every_key_flag_on() -> Flags {
+    Flags {
+        spaces: true,
+        web_inspector: true,
+        tab_switching: true,
+        ..Flags::default()
+    }
 }
 
-/// The keys the app binds while the `spaces` flag is `spaces_on`: with it off the keymap's space
-/// and profile keys (⌃1 to ⌃9) are left out, so GPUI does not take them from a page that wants them
-/// (a web terminal, an in-browser editor): exactly the keys the app had before spaces (R6).
+/// Every key the whole app answers (no key context) with every key-gating flag on: the keymap's
+/// commands, the window's own keys and the Mac's standard keys, as `(accelerator, action)`. The
+/// menu bar's shortcuts come from these bindings, and the tests read the same list.
+/// `global_bindings_for` is what is bound for a set of flags.
+#[cfg(test)]
+pub fn global_bindings(keymap: &Keymap) -> Vec<(&'static str, Box<dyn gpui::Action>)> {
+    global_bindings_for(keymap, &every_key_flag_on())
+}
+
+/// The keys the app binds for the flags `flags`: with `spaces` off the keymap's space and profile
+/// keys (⌃1 to ⌃9) are left out, so GPUI does not take them from a page that wants them (a web
+/// terminal, an in-browser editor): exactly the keys the app had before spaces (R6). The keys a
+/// P3e flag gates (`KeyBinding::flag` and `unless`: ⌥⌘I, ⌘K, ⌃Tab) follow their flag the same way.
 pub fn global_bindings_for(
     keymap: &Keymap,
-    spaces_on: bool,
+    flags: &Flags,
 ) -> Vec<(&'static str, Box<dyn gpui::Action>)> {
     let mut all: Vec<(&'static str, Box<dyn gpui::Action>)> = Vec::new();
-    for (accelerator, command) in keymap_commands(keymap) {
-        if silent_without_spaces(command.id, spaces_on) {
+    for binding in keymap.active_bindings(flags) {
+        if silent_without_spaces(binding.id, flags.spaces) {
             continue;
         }
-        all.push((accelerator, Box::new(command)));
+        all.push((
+            binding.accel,
+            Box::new(RunCommand {
+                id: binding.id,
+                params: binding.params,
+            }),
+        ));
     }
-    all.extend(window_actions(keymap));
+    all.extend(window_actions_of(&keymap.active_window_keys(flags)));
     all.extend(crate::menu::system_actions(keymap));
     all
 }
@@ -1380,9 +1422,9 @@ pub const FIELD_CONTEXT: &str = "EmblemField";
 /// shortcut from its binding).
 pub fn install_keys_and_menus(browser: &Entity<Browser>, cx: &mut App) {
     let mut shown = MenuModel::of(browser.read(cx).state());
-    bind_keys(shown.spaces_on(), cx);
+    bind_keys(&shown.key_flags(), cx);
     install_command_handlers(browser, cx);
-    set_menu_bar(&shown, cx);
+    set_menu_bar(&shown, browser, cx);
     // The bar follows the state, but is rebuilt only when what it shows changes (the flag, the
     // spaces and the profiles: `MenuModel`), never for the state's other changes and never per
     // frame. ⌃1 to ⌃9 are bound only while the flag is on, so the keys follow the flag with the bar.
@@ -1390,12 +1432,13 @@ pub fn install_keys_and_menus(browser: &Entity<Browser>, cx: &mut App) {
     cx.observe(browser, move |browser, cx| {
         trampoline::guard(|| {
             let now = MenuModel::of(browser.read(cx).state());
-            let flag_changed = now.spaces_on() != shown.spaces_on();
+            // `spaces`, `web_inspector` or `tab_switching`: each gates keys (P3e).
+            let flag_changed = now.key_flags() != shown.key_flags();
             if crate::menu::refresh(&mut shown, now) {
                 if flag_changed {
-                    bind_keys(shown.spaces_on(), cx);
+                    bind_keys(&shown.key_flags(), cx);
                 }
-                set_menu_bar(&shown, cx);
+                set_menu_bar(&shown, &browser, cx);
             }
         });
     })
@@ -1447,12 +1490,12 @@ impl KeyTable for App {
     }
 }
 
-/// The keys the app answers, for the flag `spaces_on`: the keymap's commands (the space and
-/// profile ones only with the flag on, so with it off a key such as ⌃1 is not taken from a page
-/// that wants it: R6), the window's own keys, the Mac's standard keys, and the field's and the
-/// dialogs' keys.
-fn key_specs(spaces_on: bool) -> Vec<KeySpec> {
-    let mut keys: Vec<KeySpec> = global_bindings_for(&Keymap::default(), spaces_on)
+/// The keys the app answers, for the flags `flags`: the keymap's commands (the space and profile
+/// ones only with `spaces` on, so with it off a key such as ⌃1 is not taken from a page that wants
+/// it: R6; the inspector's and ⌘K, ⌃Tab only with their flags), the window's own keys, the Mac's
+/// standard keys, and the field's and the dialogs' keys.
+fn key_specs(flags: &Flags) -> Vec<KeySpec> {
+    let mut keys: Vec<KeySpec> = global_bindings_for(&Keymap::default(), flags)
         .into_iter()
         .map(|(accelerator, action)| KeySpec {
             accelerator,
@@ -1504,16 +1547,17 @@ fn key_specs(spaces_on: bool) -> Vec<KeySpec> {
     keys
 }
 
-/// Binds the keys for the flag `spaces_on` from nothing: every earlier binding is cleared first (the
-/// flag going on and then off must leave ⌃1 to ⌃9 unbound, or a page loses them: R6).
-fn rebind(table: &mut impl KeyTable, spaces_on: bool) {
+/// Binds the keys for the flags `flags` from nothing: every earlier binding is cleared first (a
+/// flag going on and then off must leave its keys, ⌃1 to ⌃9, ⌘K, ⌥⌘I, unbound, or a page loses
+/// them: R6).
+fn rebind(table: &mut impl KeyTable, flags: &Flags) {
     table.clear();
-    table.bind(key_specs(spaces_on));
+    table.bind(key_specs(flags));
 }
 
 /// `rebind` on GPUI's keymap.
-fn bind_keys(spaces_on: bool, cx: &mut App) {
-    rebind(cx, spaces_on);
+fn bind_keys(flags: &Flags, cx: &mut App) {
+    rebind(cx, flags);
 }
 
 /// What a menu item or a key that runs command `id` does: nothing, and says nothing, for a space
@@ -1578,6 +1622,20 @@ fn install_command_handlers(browser: &Entity<Browser>, cx: &mut App) {
     cx.on_action(move |_: &PasteAndGoMenu, cx: &mut App| {
         paste_and_go_from_clipboard(&paster, false, cx);
     });
+    // P3e's window actions: the main window does each (the field's tabs mode, the switcher, the
+    // History page's Clear menu). Each only starts something the person then finishes.
+    cx.on_action(|_: &SearchTabs, cx: &mut App| {
+        on_window_view(cx, |root, window, cx| root.search_tabs(window, cx));
+    });
+    cx.on_action(|_: &RecentTab, cx: &mut App| {
+        on_window_view(cx, |root, window, cx| root.recent_tab(false, window, cx));
+    });
+    cx.on_action(|_: &RecentTabBack, cx: &mut App| {
+        on_window_view(cx, |root, window, cx| root.recent_tab(true, window, cx));
+    });
+    cx.on_action(|_: &ClearHistory, cx: &mut App| {
+        on_window_view(cx, |root, window, cx| root.ask_clear_history(window, cx));
+    });
     let quitter = browser.clone();
     cx.on_action(move |_: &Quit, cx: &mut App| {
         trampoline::guard(|| Browser::quit(&quitter, cx));
@@ -1592,9 +1650,32 @@ fn install_command_handlers(browser: &Entity<Browser>, cx: &mut App) {
     crate::menu::install_handlers(browser, cx);
 }
 
-/// Builds the menu bar for `model` and names its Help menu to AppKit.
-fn set_menu_bar(model: &MenuModel, cx: &mut App) {
+/// Runs `f` on the main window's view at the end of the turn (an action runs while GPUI is
+/// updating the window the key or the menu reached, and a window cannot be updated again inside
+/// its own update), under the guard (R5). Nothing when there is no main window.
+fn on_window_view(
+    cx: &mut App,
+    f: impl FnOnce(&mut WindowView, &mut gpui::Window, &mut Context<WindowView>) + 'static,
+) {
+    let Some(main) = cx
+        .windows()
+        .into_iter()
+        .find_map(|w| w.downcast::<WindowView>())
+    else {
+        return;
+    };
+    cx.defer(move |cx| {
+        trampoline::guard(|| {
+            let _gone = main.update(cx, |root, window, cx| f(root, window, cx));
+        });
+    });
+}
+
+/// Builds the menu bar for `model`, names its Help menu to AppKit and attaches the lazy lists
+/// (`menu_lists::attach_all`: a rebuilt bar has new, empty submenus).
+fn set_menu_bar(model: &MenuModel, browser: &Entity<Browser>, cx: &mut App) {
     cx.set_menus(crate::menu::menus_for(model));
+    crate::menu_lists::attach_all(browser, cx);
     // After the bar is set (a rebuilt bar is new menus): AppKit puts its search field in the Help
     // menu.
     if !trampoline::guard(|| emblem_sys_mac::set_help_menu(crate::menu::HELP_MENU)) {
@@ -1629,6 +1710,14 @@ mod tests {
     use super::*;
     use emblem_engine::{Registry, cmds};
     use gpui::MenuItem;
+
+    /// The flags with only `spaces` as given (the P3e flags off).
+    fn spaces(on: bool) -> Flags {
+        Flags {
+            spaces: on,
+            ..Flags::default()
+        }
+    }
 
     #[test]
     fn keymap_installs_all_commands_known() {
@@ -1733,11 +1822,11 @@ mod tests {
     #[test]
     fn with_the_flag_off_ctrl_1_to_9_are_not_bound_and_with_it_on_they_are() {
         let keymap = Keymap::default();
-        let off: Vec<&str> = global_bindings_for(&keymap, false)
+        let off: Vec<&str> = global_bindings_for(&keymap, &spaces(false))
             .iter()
             .map(|(a, _)| *a)
             .collect();
-        let on: Vec<&str> = global_bindings_for(&keymap, true)
+        let on: Vec<&str> = global_bindings_for(&keymap, &spaces(true))
             .iter()
             .map(|(a, _)| *a)
             .collect();
@@ -1762,9 +1851,8 @@ mod tests {
             .collect();
         assert_eq!(rest, off);
         assert_eq!(on.len(), off.len() + 9);
-        assert_eq!(global_bindings(&keymap).len(), on.len());
         // No key of the flag-off app runs a space or profile command.
-        for (accelerator, action) in global_bindings_for(&keymap, false) {
+        for (accelerator, action) in global_bindings_for(&keymap, &spaces(false)) {
             if let Some(command) = action.as_any().downcast_ref::<RunCommand>() {
                 assert!(
                     !silent_without_spaces(command.id, false),
@@ -1793,12 +1881,16 @@ mod tests {
         assert!(install.contains("trampoline::guard(|| {"), "{install}");
         assert!(install.contains("flag_changed"), "{install}");
         assert!(
-            install.contains("bind_keys(shown.spaces_on(), cx)"),
+            install.contains("now.key_flags() != shown.key_flags()"),
+            "{install}"
+        );
+        assert!(
+            install.contains("bind_keys(&shown.key_flags(), cx)"),
             "{install}"
         );
         let guard_at = install.find("trampoline::guard(|| {").unwrap();
-        let bind_at = install.rfind("bind_keys(shown.spaces_on(), cx)").unwrap();
-        let bar_at = install.rfind("set_menu_bar(&shown, cx)").unwrap();
+        let bind_at = install.rfind("bind_keys(&shown.key_flags(), cx)").unwrap();
+        let bar_at = install.rfind("set_menu_bar(&shown, &browser, cx)").unwrap();
         assert!(
             guard_at < bind_at && bind_at < bar_at,
             "keys, then the bar, in the guard"
@@ -1842,23 +1934,80 @@ mod tests {
     #[test]
     fn the_flag_going_on_and_then_off_leaves_ctrl_1_to_9_unbound() {
         let mut table = Bound::default();
-        rebind(&mut table, false);
+        rebind(&mut table, &spaces(false));
         assert_eq!(ctrl_digits(&table), 0, "flag off at launch");
-        rebind(&mut table, true);
+        rebind(&mut table, &spaces(true));
         assert_eq!(ctrl_digits(&table), 9, "flag on");
-        rebind(&mut table, false);
+        rebind(&mut table, &spaces(false));
         assert_eq!(ctrl_digits(&table), 0, "flag off again: nothing stale");
         // The whole table is what a fresh flag-off one is, not only the nine.
         let mut fresh = Bound::default();
-        rebind(&mut fresh, false);
+        rebind(&mut fresh, &spaces(false));
         assert_eq!(table.0, fresh.0);
         // Binding for the same flag twice does not bind a key twice.
-        rebind(&mut table, true);
-        rebind(&mut table, true);
+        rebind(&mut table, &spaces(true));
+        rebind(&mut table, &spaces(true));
         assert_eq!(ctrl_digits(&table), 9);
         let mut once = Bound::default();
-        rebind(&mut once, true);
+        rebind(&mut once, &spaces(true));
         assert_eq!(table.0, once.0);
+    }
+
+    /// P3e (R6): ⌘K and the inspector's keys are bound only with their flags, ⌃Tab is next tab with
+    /// `tab_switching` off and the switcher with it on, and a flag going on then off leaves the
+    /// table as a fresh flag-off one.
+    #[test]
+    fn the_p3e_keys_follow_their_flags_and_go_away_when_they_go_off() {
+        let global = |table: &Bound| -> Vec<String> {
+            table
+                .0
+                .iter()
+                .filter(|(_, context)| context.is_none())
+                .map(|(accelerator, _)| accelerator.clone())
+                .collect()
+        };
+        let mut table = Bound::default();
+        rebind(&mut table, &Flags::default());
+        let off = global(&table);
+        for chord in ["cmd-k", "cmd-alt-i", "cmd-alt-j", "cmd-alt-c"] {
+            assert!(
+                !off.iter().any(|a| a == chord),
+                "{chord} bound with its flag off"
+            );
+        }
+        assert!(
+            off.iter().any(|a| a == "cmd-shift-backspace"),
+            "Clear History… is always bound"
+        );
+        let on = Flags {
+            web_inspector: true,
+            tab_switching: true,
+            ..Flags::default()
+        };
+        rebind(&mut table, &on);
+        let all = global(&table);
+        for chord in ["cmd-k", "cmd-alt-i", "cmd-alt-j", "cmd-alt-c", "ctrl-tab"] {
+            assert_eq!(all.iter().filter(|a| *a == chord).count(), 1, "{chord}");
+        }
+        rebind(&mut table, &Flags::default());
+        let mut fresh = Bound::default();
+        rebind(&mut fresh, &Flags::default());
+        assert_eq!(table.0, fresh.0, "nothing stale after the flags go off");
+        // What ⌃Tab runs on each side of `tab_switching`.
+        let ctrl_tab = |flags: &Flags| -> String {
+            global_bindings_for(&Keymap::default(), flags)
+                .into_iter()
+                .find(|(accelerator, _)| *accelerator == "ctrl-tab")
+                .map(
+                    |(_, action)| match action.as_any().downcast_ref::<RunCommand>() {
+                        Some(command) => command.id.to_owned(),
+                        None => action.name().to_owned(),
+                    },
+                )
+                .unwrap()
+        };
+        assert_eq!(ctrl_tab(&Flags::default()), "tab.selectNext");
+        assert_eq!(ctrl_tab(&on), "emblem::RecentTab");
     }
 
     /// Source: the table GPUI really has is cleared by `clear_key_bindings` (the line the test above
@@ -1877,9 +2026,9 @@ mod tests {
         assert!(clear_at < bind_at, "{rebind}");
         let bind_keys = &source[source.find("fn bind_keys(").unwrap()..];
         let bind_keys = &bind_keys[..bind_keys.find("\n}\n").unwrap()];
-        assert!(bind_keys.contains("rebind(cx, spaces_on)"), "{bind_keys}");
+        assert!(bind_keys.contains("rebind(cx, flags)"), "{bind_keys}");
         // The flag-dependent keys come only through `key_specs`.
-        assert!(rebind.contains("key_specs(spaces_on)"), "{rebind}");
+        assert!(rebind.contains("key_specs(flags)"), "{rebind}");
     }
 
     /// The decision both handlers share: a space or profile command with the flag off is not run
@@ -1930,7 +2079,11 @@ mod tests {
                 ("cmd-f", "emblem::FindOpen"),
                 ("cmd-g", "emblem::FindNext"),
                 ("cmd-shift-g", "emblem::FindPrev"),
-                ("cmd-shift-v", "emblem::PasteAndGo")
+                ("cmd-shift-v", "emblem::PasteAndGo"),
+                ("cmd-k", "emblem::SearchTabs"),
+                ("ctrl-tab", "emblem::RecentTab"),
+                ("ctrl-shift-tab", "emblem::RecentTabBack"),
+                ("cmd-shift-backspace", "emblem::ClearHistory"),
             ]
         );
         for (accelerator, _) in &actions {
@@ -1999,11 +2152,7 @@ mod tests {
         }
         assert_eq!(
             found,
-            [(
-                "View".to_owned(),
-                "Show or Hide Sidebar".to_owned(),
-                json!({})
-            )]
+            [("View".to_owned(), "Hide Sidebar".to_owned(), json!({}))]
         );
         // ⌘S is the one key for it, and it takes no params.
         let keys: Vec<_> = keymap_commands(&Keymap::default())
@@ -2482,6 +2631,11 @@ mod tests {
         "tab.closeOthers",
         "space.next",
         "space.prev",
+        // P3e: Search has no key for these either.
+        "page.share",
+        "page.savePage",
+        "page.exportPdf",
+        "tab.copyMarkdownLink",
     ];
 
     #[test]

@@ -64,5 +64,7 @@ pub use shield::{Rule, RuleSet};
 pub use site_identity::Identity;
 pub use spaces::{Space, Spaces};
 pub use state::BrowserState;
-pub use tabs::{ClosedTab, Hold, Life, Pressure, Strip, Tab, TabOrigin, Transition};
+pub use tabs::{
+    ClosedTab, Hold, Life, Pressure, Strip, Tab, TabOrigin, Transition, clean_tab_name,
+};
 pub use zoom::Zoom;

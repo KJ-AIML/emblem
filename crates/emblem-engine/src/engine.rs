@@ -824,6 +824,12 @@ impl Engine {
             Effect::RestoreView { tab }
             | Effect::AdoptView { tab, .. }
             | Effect::Reload { tab }
+            | Effect::ReloadFromOrigin { tab }
+            | Effect::Print { tab }
+            | Effect::SavePage { tab, .. }
+            | Effect::Inspect { tab, .. }
+            | Effect::StopLoading { tab }
+            | Effect::PauseMedia { tab }
             | Effect::Back { tab }
             | Effect::Forward { tab }
             | Effect::Eval { tab, .. }
@@ -1251,6 +1257,20 @@ impl Engine {
                     self.deliver(host, *reply, answer);
                 }
             }
+            // A save (`page.exportPdf`, `page.savePage` with a path) waits as `Wait::Eval(tab)`, as
+            // a screenshot does: answered here, failed when its tab closes or crashes.
+            WebEvent::PageSaved { reply, value } => {
+                if self
+                    .take_wait(*reply, |w| matches!(w, Wait::Eval(_)))
+                    .is_some()
+                {
+                    let answer = match value {
+                        Ok(bytes) => Ok(serde_json::json!({ "bytes": bytes })),
+                        Err(why) => Err(EngineError::new(ErrorCode::WebEngine, why.clone())),
+                    };
+                    self.deliver(host, *reply, answer);
+                }
+            }
             WebEvent::TimerFired { reply } => {
                 // A timer is either what the reply waits for, or its timeout.
                 if let Some(wait) = self.take_wait(*reply, |_| true) {
@@ -1546,6 +1566,7 @@ fn starts_load(effect: &Effect) -> Option<TabId> {
     match effect {
         Effect::Navigate { tab, .. }
         | Effect::Reload { tab }
+        | Effect::ReloadFromOrigin { tab }
         | Effect::Back { tab }
         | Effect::Forward { tab }
         | Effect::RestoreView { tab }
