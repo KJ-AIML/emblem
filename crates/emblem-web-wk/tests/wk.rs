@@ -10287,6 +10287,22 @@ fn inspector_capability_matches_the_runtime(mtm: MainThreadMarker, port: u16, r:
         answered.join(" ")
     );
     println!("  probe: methods {}", methods.join(" "));
+    let all: Vec<String> = class
+        .instance_methods()
+        .iter()
+        .map(|m| m.name().name().to_string_lossy().into_owned())
+        .collect();
+    println!("  probe: every _WKInspector method {}", all.join(" "));
+    let prefs: Vec<String> = <objc2_web_kit::WKPreferences as objc2::ClassType>::class()
+        .instance_methods()
+        .iter()
+        .map(|m| m.name().name().to_string_lossy().into_owned())
+        .filter(|n| n.contains("nspector") || n.contains("ttach"))
+        .collect();
+    println!(
+        "  probe: WKPreferences inspector methods {}",
+        prefs.join(" ")
+    );
     println!(
         "  probe: macOS {}",
         NSProcessInfo::processInfo().operatingSystemVersionString()
@@ -10342,7 +10358,6 @@ fn inspector_opens_for_one_view_and_never_for_a_private_one(
         format!("{extras_before:?}"),
     );
     let app = NSApplication::sharedApplication(mtm);
-    let windows_before = app.windows().count();
     let frame_before = web.as_deref().map(|w| w.frame());
     let shown = h.apply(Effect::Inspect {
         tab: T1,
@@ -10362,44 +10377,52 @@ fn inspector_opens_for_one_view_and_never_for_a_private_one(
         shown == Ok(None) && visible && extras == Some(true) && other_extras == Some(false),
         format!("{shown:?} visible {visible}, extras {extras:?}, other {other_extras:?}"),
     );
-    let windows_after = app.windows().count();
+    // WebKit remembers whether the last inspector was docked, so dock this one by hand first
+    // (`attach`), put it away, and open it again: the engine's own `detach` must undock it.
+    if let Some(inspector) = inspector_object(&h, T1) {
+        // SAFETY: the probe found `attach` on `_WKInspector` (no argument, no answer); main thread.
+        unsafe {
+            let () = objc2::msg_send![&inspector, attach];
+        }
+    }
+    h.spin(2000);
+    let attached = web.as_deref().map(|w| w.frame());
+    let _ = h.apply(Effect::Inspect {
+        tab: T1,
+        panel: emblem_engine::InspectPanel::Inspector,
+    });
+    h.until(5000, |h| inspector_visible(h, T1) == Some(false));
+    h.spin(500);
+    let windows_before = app.windows().iter().filter(|w| w.isVisible()).count();
+    let _ = h.apply(Effect::Inspect {
+        tab: T1,
+        panel: emblem_engine::InspectPanel::Inspector,
+    });
+    h.until(8000, |h| inspector_visible(h, T1) == Some(true));
+    h.spin(2000);
+    let windows_after = app.windows().iter().filter(|w| w.isVisible()).count();
     let window_classes: Vec<String> = app
         .windows()
         .iter()
+        .filter(|w| w.isVisible())
         .map(|w| format!("{}:{}", w.class().name().to_string_lossy(), w.title()))
         .collect();
     let content = h.window.contentView();
     let docked = content.as_deref().map(subview_classes).unwrap_or_default();
     let frame_after = web.as_deref().map(|w| w.frame());
     println!(
-        "  inspector: windows {windows_before} -> {windows_after} {window_classes:?}; content \
-         subviews {docked:?}; page frame {frame_before:?} -> {frame_after:?}"
+        "  inspector: docked by hand {attached:?}; reopened: visible windows {windows_before} -> \
+         {windows_after} {window_classes:?}; content subviews {docked:?}; page frame \
+         {frame_before:?} -> {frame_after:?}"
     );
     r.check(
-        "the inspector is in a window of its own, not docked in the page's slot",
-        windows_after > windows_before
+        "docked by hand, then reopened: in a window of its own, the page's slot untouched",
+        attached != frame_before
+            && windows_after > windows_before
             && !docked.iter().any(|c| c.starts_with("WKInspector"))
             && frame_before == frame_after,
-        format!("windows {windows_before} -> {windows_after}, subviews {docked:?}"),
+        format!("attached {attached:?}, windows {windows_before} -> {windows_after}, subviews {docked:?}"),
     );
-    if let Some(inspector) = inspector_object(&h, T1) {
-        // SAFETY: probe only: `_WKInspector` answers `detach` (asked in the capability test).
-        unsafe {
-            let () = objc2::msg_send![&inspector, detach];
-        }
-        h.spin(2500);
-        let docked = h
-            .window
-            .contentView()
-            .as_deref()
-            .map(subview_classes)
-            .unwrap_or_default();
-        println!(
-            "  probe: a detach once visible: windows {}, content subviews {docked:?}, page frame {:?}",
-            app.windows().count(),
-            web.as_deref().map(|w| w.frame())
-        );
-    }
     // ⌥⌘I again puts it away.
     let closed = h.apply(Effect::Inspect {
         tab: T1,

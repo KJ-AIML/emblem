@@ -31,11 +31,16 @@
 //!   inspects, just before the inspector is shown; `isInspectable` is never set (it would let
 //!   Safari's Develop menu reach every page). Inspector: close it when it is up, else show it;
 //!   console: `showConsole`; element: show it if it is not up, then `toggleElementSelection`.
-//!   Before any of them the inspector is told to `detach` (when it answers it), so it opens in a
-//!   window of its own (`_WKInspectorWindow`) and never docks into the page's slot: GPUI lays the
-//!   page view out and knows nothing of a sibling, and a docked inspector shrinks the page view
-//!   (measured on macOS 27.2: to 150 of its 600 points, the inspector's `WKInspectorWKWebView`
-//!   beside it in the same superview).
+//!   The inspector must never dock into the page's slot: GPUI lays the page view out and knows
+//!   nothing of a sibling, and a docked inspector shrinks the page view (measured on macOS 27.2: to
+//!   150 of its 600 points, its `WKInspectorWKWebView` beside the page in the same superview). So
+//!   before any of them the inspector is told to `detach` (when it answers it), and it gets an
+//!   `InspectorDetacher` as its delegate, whose `inspectorFrontendLoaded:` (WebKit's
+//!   `_WKInspectorDelegate`, called each time the inspector's page has loaded) sends `detach`
+//!   again. Measured: a `detach` before the first `show` is enough for a fresh inspector, but
+//!   WebKit remembers a docked one, and after a dock, a close and a reopen only the delegate's
+//!   `detach` undocks it (`inspector_opens_for_one_view_and_never_for_a_private_one`). Between the
+//!   show and its page's load the inspector may sit docked for that moment.
 
 #![allow(unsafe_code)]
 
@@ -50,8 +55,8 @@ use block2::RcBlock;
 use emblem_engine::{InspectPanel, SaveKind, WebError, WebEvent};
 use emblem_primitives::{ReplyId, TabId};
 use objc2::rc::Retained;
-use objc2::runtime::NSObjectProtocol;
-use objc2::{msg_send, sel};
+use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol};
+use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{NSPrintInfo, NSPrintingPaginationMode};
 use objc2_foundation::{NSData, NSError};
 use objc2_web_kit::WKPDFConfiguration;
@@ -67,6 +72,54 @@ pub(crate) fn has_inspector() -> bool {
 thread_local! {
     /// Numbers the temporary files of saves, so two saves into one folder at once never share one.
     static NEXT_TEMP: Cell<u64> = const { Cell::new(0) };
+}
+
+define_class!(
+    // SAFETY: NSObject is a valid superclass with no subclassing rules; no ivars; main thread only.
+    // The one method has the signature WebKit's `_WKInspectorDelegate` declares
+    // (`- (void)inspectorFrontendLoaded:(_WKInspector *)inspector`, optional).
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "EmblemWkInspectorDetacher"]
+    pub(crate) struct InspectorDetacher;
+
+    // SAFETY: NSObjectProtocol has no requirements beyond being an NSObject.
+    unsafe impl NSObjectProtocol for InspectorDetacher {}
+
+    impl InspectorDetacher {
+        // SAFETY: `- inspectorFrontendLoaded:` of `_WKInspectorDelegate`: one object argument (the
+        // inspector), no answer; WebKit calls it on the main thread.
+        #[unsafe(method(inspectorFrontendLoaded:))]
+        fn frontend_loaded(&self, inspector: &AnyObject) {
+            wk::guard(|| {
+                spi::inspector_send(inspector, InspectorCall::Detach);
+            });
+        }
+    }
+);
+
+impl InspectorDetacher {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(());
+        // SAFETY: NSObject's `init` on a freshly allocated object.
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
+thread_local! {
+    /// The one inspector delegate (`_WKInspector` keeps its delegate weakly): made on the first
+    /// inspect, kept for the life of the main thread. No timer, no observer: WebKit calls it once
+    /// per inspector page load.
+    static DETACHER: std::cell::OnceCell<Retained<InspectorDetacher>> = const { std::cell::OnceCell::new() };
+}
+
+/// Sets the shared `InspectorDetacher` as `inspector`'s delegate (when it answers `setDelegate:`),
+/// so the inspector detaches as soon as its page has loaded, whatever WebKit remembered.
+fn detach_when_loaded(mtm: MainThreadMarker, inspector: &AnyObject) {
+    DETACHER.with(|cell| {
+        let detacher = cell.get_or_init(|| InspectorDetacher::new(mtm));
+        spi::set_inspector_delegate(inspector, detacher);
+    });
 }
 
 /// Why a save did not write its file: words for the person, never the path (it may name their
@@ -235,6 +288,7 @@ impl WkEngine {
         // page's slot (measured: a `detach` sent right after `show` comes too early and the
         // inspector docks, shrinking the page view to a quarter of its height).
         spi::inspector_send(&inspector, InspectorCall::Detach);
+        detach_when_loaded(self.mtm, &inspector);
         match panel {
             InspectPanel::Inspector => {
                 spi::inspector_send(&inspector, InspectorCall::Show);
