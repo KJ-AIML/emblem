@@ -6,7 +6,8 @@
 //! - **Every test world** (`--world NAME`, `dev`, the bench bundle): a file keychain in the world's
 //!   own folder (`<folder>/vault/emblem-test.keychain-db`: making it leaves the user's keychain
 //!   search list as it was, measured by the live suite), read only quietly (a test world never
-//!   shows a prompt); `EMBLEM_TEST_AUTH` read once at launch (`allow` allows, anything else
+//!   shows a prompt), under a label of the world's own (`Emblem (test <world>)`, `label_for`: never
+//!   the real `Emblem`); `EMBLEM_TEST_AUTH` read once at launch (`allow` allows, anything else
 //!   denies); and the named pasteboard `app.emblem.test.<world>`. A test world NEVER gets the login
 //!   keychain (R9): if its file keychain cannot be opened, it keeps its passwords in memory.
 //!
@@ -18,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use emblem_domain::vault::Site;
-use emblem_engine::{Authenticator, KeptItem, SecretBoard, VaultError, VaultStore};
+use emblem_engine::{Authenticator, KeptItem, SaveMode, SecretBoard, VaultError, VaultStore};
 use emblem_primitives::{Secret, Username, World};
 use emblem_sys_mac::auth::{self, AuthResult};
 use emblem_sys_mac::keychain::{self, Keychain, KeychainError, KeychainItem, Location};
@@ -45,16 +46,36 @@ pub struct VaultBackend {
     pub search: Option<Arc<dyn ForeignVault>>,
 }
 
-/// The keychain `world` uses, whose folder is `folder`: the login keychain for the real world,
-/// the world's own file keychain for every other. Never `Login` for a test world.
-pub fn location_for(world: &World, folder: &Path) -> Location {
+/// The label (and so the security domain: `keychain` names Emblem's own items by both) of
+/// `world`'s items: `Emblem` for the real world only; a test world's own `Emblem (test <world>)`
+/// (V-M3, R9 in depth). A test world's queries are kept in its file keychain by the search list;
+/// if one ever escaped it, its label would still match none of the owner's real items.
+pub fn label_for(world: &World) -> String {
     match world {
-        World::Real => Location::Login {
-            label: keychain::LABEL.to_owned(),
-        },
+        World::Real => keychain::LABEL.to_owned(),
+        World::Named(name) => format!("{} (test {})", keychain::LABEL, name.as_str()),
+    }
+}
+
+/// The label of Search's items `world` imports: `Search` for the real world only; a test world's
+/// own `Search (test <world>)` (V-M3, as `label_for`).
+pub fn search_label_for(world: &World) -> String {
+    match world {
+        World::Real => search_import::SEARCH_LABEL.to_owned(),
+        World::Named(name) => format!("{} (test {})", search_import::SEARCH_LABEL, name.as_str()),
+    }
+}
+
+/// The keychain `world` uses, whose folder is `folder`: the login keychain for the real world,
+/// the world's own file keychain for every other, each with `label_for` its world. Never `Login`
+/// for a test world.
+pub fn location_for(world: &World, folder: &Path) -> Location {
+    let label = label_for(world);
+    match world {
+        World::Real => Location::Login { label },
         World::Named(_) => Location::File {
             path: file_keychain_path(folder),
-            label: keychain::LABEL.to_owned(),
+            label,
         },
     }
 }
@@ -77,18 +98,35 @@ pub fn test_auth_allows(value: Option<&str>) -> bool {
     value == Some("allow")
 }
 
+/// Which authenticator a world gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthKind {
+    /// Touch ID, the watch or the Mac's password (`auth::prove`): the real world, always.
+    Mac,
+    /// A test world's: `EMBLEM_TEST_AUTH`, nobody asked.
+    Test { allow: bool },
+}
+
+/// The authenticator `world` gets. `env` reads `EMBLEM_TEST_AUTH`, and is called for a test world
+/// only: the real world's is the real one whatever the environment says.
+pub fn auth_kind(world: &World, env: impl FnOnce() -> Option<String>) -> AuthKind {
+    match world {
+        World::Real => AuthKind::Mac,
+        World::Named(_) => AuthKind::Test {
+            allow: test_auth_allows(env().as_deref()),
+        },
+    }
+}
+
 /// The backend of `world`, whose folder is `folder` (see the module docs). Nothing is opened
 /// here: the keychain is opened by the first call that needs it (with the `passwords` flag off
 /// there is none, so a launch makes no keychain call at all).
 pub fn for_world(world: &World, folder: &Path) -> VaultBackend {
     let test = !matches!(world, World::Real);
-    let auth: Arc<dyn Authenticator> = if test {
-        let value = std::env::var(TEST_AUTH_ENV).ok();
-        Arc::new(TestAuth {
-            allow: test_auth_allows(value.as_deref()),
-        })
-    } else {
-        Arc::new(MacAuth)
+    let auth: Arc<dyn Authenticator> = match auth_kind(world, || std::env::var(TEST_AUTH_ENV).ok())
+    {
+        AuthKind::Mac => Arc::new(MacAuth),
+        AuthKind::Test { allow } => Arc::new(TestAuth { allow }),
     };
     let keychain = Arc::new(Lazy {
         location: location_for(world, folder),
@@ -105,7 +143,7 @@ pub fn for_world(world: &World, folder: &Path) -> VaultBackend {
         }),
         search: Some(Arc::new(SearchItems {
             keychain,
-            label: search_import::SEARCH_LABEL,
+            label: search_label_for(world),
             quiet: test,
         })),
     }
@@ -145,6 +183,7 @@ pub fn vault_error(e: KeychainError) -> VaultError {
         KeychainError::Denied => VaultError::Denied,
         KeychainError::WouldPrompt => VaultError::WouldPrompt,
         KeychainError::Unavailable => VaultError::Unavailable,
+        KeychainError::Duplicate => VaultError::Duplicate,
         KeychainError::Os(s) => VaultError::Os(s),
     }
 }
@@ -194,12 +233,15 @@ impl VaultStore for KeychainStore {
         user: &Username,
         secret: &Secret,
         last_used_s: Option<u64>,
+        mode: SaveMode,
     ) -> Result<(), VaultError> {
         match self.keychain.get() {
-            Opened::Keychain(kc) => kc
-                .save(site, user, secret, last_used_s)
-                .map_err(vault_error),
-            Opened::Memory(m) => m.save(site, user, secret, last_used_s),
+            Opened::Keychain(kc) => match mode {
+                SaveMode::AddOnly => kc.add(site, user, secret, last_used_s),
+                SaveMode::Replace => kc.replace(site, user, secret, last_used_s),
+            }
+            .map_err(vault_error),
+            Opened::Memory(m) => m.save(site, user, secret, last_used_s, mode),
         }
     }
 
@@ -221,14 +263,14 @@ impl VaultStore for KeychainStore {
 /// Search's items in the same keychain, under their own label.
 struct SearchItems {
     keychain: Arc<Lazy>,
-    label: &'static str,
+    label: String,
     quiet: bool,
 }
 
 impl ForeignVault for SearchItems {
     fn list(&self) -> Result<Vec<KeptItem>, VaultError> {
         match self.keychain.get() {
-            Opened::Keychain(kc) => search_import::items(kc, self.label)
+            Opened::Keychain(kc) => search_import::items(kc, &self.label)
                 .map(|items| items.into_iter().map(kept_item).collect())
                 .map_err(vault_error),
             Opened::Memory(_) => Ok(Vec::new()),
@@ -238,7 +280,7 @@ impl ForeignVault for SearchItems {
     fn read(&self, site: &Site, user: &Username) -> Result<Secret, VaultError> {
         match self.keychain.get() {
             Opened::Keychain(kc) => kc
-                .read_labelled(self.label, site, user, self.quiet)
+                .read_labelled(&self.label, site, user, self.quiet)
                 .map_err(vault_error),
             Opened::Memory(_) => Err(VaultError::NotFound),
         }
@@ -337,19 +379,17 @@ impl VaultStore for MemoryVault {
         user: &Username,
         secret: &Secret,
         last_used_s: Option<u64>,
+        mode: SaveMode,
     ) -> Result<(), VaultError> {
         self.with(|items| {
-            let last = last_used_s.or_else(|| {
-                items
-                    .get(&(site.clone(), user.clone()))
-                    .and_then(|(_, last)| *last)
-            });
-            items.insert(
-                (site.clone(), user.clone()),
-                (Secret::new(secret.expose().to_owned()), last),
-            );
-        });
-        Ok(())
+            let key = (site.clone(), user.clone());
+            if mode == SaveMode::AddOnly && items.contains_key(&key) {
+                return Err(VaultError::Duplicate);
+            }
+            let last = last_used_s.or_else(|| items.get(&key).and_then(|(_, last)| *last));
+            items.insert(key, (Secret::new(secret.expose().to_owned()), last));
+            Ok(())
+        })
     }
 
     fn touch(&self, site: &Site, user: &Username, at_s: u64) -> Result<(), VaultError> {
@@ -391,7 +431,13 @@ mod tests {
             match location_for(&world, folder) {
                 Location::File { path, label } => {
                     assert_eq!(path, folder.join("vault").join("emblem-test.keychain-db"));
-                    assert_eq!(label, "Emblem");
+                    assert_ne!(
+                        label,
+                        keychain::LABEL,
+                        "{world:?}: never the real label (V-M3)"
+                    );
+                    assert_eq!(label, label_for(&world));
+                    assert_ne!(search_label_for(&world), search_import::SEARCH_LABEL);
                 }
                 Location::Login { .. } => panic!("{world:?} got the login keychain"),
             }
@@ -412,6 +458,52 @@ mod tests {
             }
         );
         assert_eq!(board_for(&World::Real), Board::General);
+        assert_eq!(label_for(&World::Real), "Emblem");
+        assert_eq!(search_label_for(&World::Real), "Search");
+    }
+
+    /// V-M3: each test world has a label of its own, the real one's never.
+    #[test]
+    fn each_test_world_labels_its_items_as_its_own() {
+        let t4z = World::parse("t4z").unwrap();
+        assert_eq!(label_for(&t4z), "Emblem (test t4z)");
+        assert_eq!(search_label_for(&t4z), "Search (test t4z)");
+        assert_eq!(
+            label_for(&World::parse("dev").unwrap()),
+            "Emblem (test dev)"
+        );
+        assert_ne!(
+            label_for(&World::parse("bench").unwrap()),
+            label_for(&World::parse("dev").unwrap())
+        );
+    }
+
+    /// The real world's authenticator is the real one, and `EMBLEM_TEST_AUTH` is never even read
+    /// for it (Task M survivor: the test and real branches of `for_world` swapped).
+    #[test]
+    fn the_real_world_always_gets_the_real_authenticator() {
+        let read = std::cell::Cell::new(false);
+        let kind = auth_kind(&World::Real, || {
+            read.set(true);
+            Some("allow".to_owned())
+        });
+        assert_eq!(kind, AuthKind::Mac);
+        assert!(
+            !read.get(),
+            "the environment is not read for the real world"
+        );
+        for world in worlds() {
+            assert_eq!(
+                auth_kind(&world, || Some("allow".to_owned())),
+                AuthKind::Test { allow: true },
+                "{world:?}"
+            );
+            assert_eq!(auth_kind(&world, || None), AuthKind::Test { allow: false });
+            assert_eq!(
+                auth_kind(&world, || Some("yes".to_owned())),
+                AuthKind::Test { allow: false }
+            );
+        }
     }
 
     #[test]
@@ -443,6 +535,7 @@ mod tests {
             VaultError::WouldPrompt
         );
         assert_eq!(vault_error(KeychainError::Os(-1)), VaultError::Os(-1));
+        assert_eq!(vault_error(KeychainError::Duplicate), VaultError::Duplicate);
     }
 
     #[test]
@@ -451,8 +544,22 @@ mod tests {
         let site = Site::parse("https://example.com").unwrap();
         let user = Username::new("t4-user").unwrap();
         let pass = Secret::new("Throwaway-Pass-1".to_owned());
-        v.save(&site, &user, &pass, Some(3)).unwrap();
-        v.save(&site, &user, &pass, None).unwrap();
+        v.save(&site, &user, &pass, Some(3), SaveMode::AddOnly)
+            .unwrap();
+        assert_eq!(
+            v.save(
+                &site,
+                &user,
+                &Secret::new("Throwaway-Pass-9".to_owned()),
+                Some(4),
+                SaveMode::AddOnly
+            ),
+            Err(VaultError::Duplicate),
+            "an add never overwrites (V-M4)"
+        );
+        assert!(v.read(&site, &user).unwrap().same_as(&pass));
+        v.save(&site, &user, &pass, None, SaveMode::Replace)
+            .unwrap();
         assert_eq!(v.list().unwrap()[0].last_used_s, Some(3), "kept on update");
         assert!(v.read(&site, &user).unwrap().same_as(&pass));
         v.touch(&site, &user, 7).unwrap();

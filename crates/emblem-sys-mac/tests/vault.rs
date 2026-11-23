@@ -2,7 +2,8 @@
 //! folder, and the pasteboard over a NAMED pasteboard. Never the login keychain, never the
 //! person's clipboard, never Touch ID (`auth::prove` is an owner check).
 //!
-//! - a round trip (save, list, read, quiet read, touch, update, delete);
+//! - a round trip (add, list, read, quiet read, touch, replace, delete), and an add of a saved
+//!   one is `Duplicate` and changes nothing;
 //! - an item with no account (the empty username);
 //! - a non-default port, and http apart from https;
 //! - the label filter: an item labelled `Other (t4a…)` is never listed, changed or deleted;
@@ -98,8 +99,8 @@ fn keychain_suite(c: &mut Checks, path: &Path, pid: u32, before: &str) -> Option
         kc.list().is_ok_and(|l| l.is_empty()),
     );
     c.check(
-        "save adds",
-        kc.save(&a, &t4, &pass("Throwaway-Pass-1"), Some(1_700_000_000))
+        "add adds",
+        kc.add(&a, &t4, &pass("Throwaway-Pass-1"), Some(1_700_000_000))
             .is_ok(),
     );
     let listed = kc.list().unwrap_or_default();
@@ -133,8 +134,16 @@ fn keychain_suite(c: &mut Checks, path: &Path, pid: u32, before: &str) -> Option
                 .is_ok_and(|s| s.same_as(&pass("Throwaway-Pass-1"))),
     );
     c.check(
-        "save again updates in place",
-        kc.save(&a, &t4, &pass("Throwaway-Pass-2"), None).is_ok()
+        "an add of a saved one is Duplicate and keeps the saved password (V-M4)",
+        kc.add(&a, &t4, &pass("Throwaway-Pass-9"), None).err() == Some(KeychainError::Duplicate)
+            && kc.list().is_ok_and(|l| l.len() == 1)
+            && kc
+                .read(&a, &t4, true)
+                .is_ok_and(|s| s.same_as(&pass("Throwaway-Pass-1"))),
+    );
+    c.check(
+        "replace updates in place",
+        kc.replace(&a, &t4, &pass("Throwaway-Pass-2"), None).is_ok()
             && kc.list().is_ok_and(|l| l.len() == 1)
             && kc
                 .read(&a, &t4, true)
@@ -145,8 +154,7 @@ fn keychain_suite(c: &mut Checks, path: &Path, pid: u32, before: &str) -> Option
     let nobody = user("")?;
     c.check(
         "an item with no username saves",
-        kc.save(&a, &nobody, &pass("Throwaway-Pass-3"), None)
-            .is_ok(),
+        kc.add(&a, &nobody, &pass("Throwaway-Pass-3"), None).is_ok(),
     );
     c.check(
         "it is listed as the empty username, beside the other",
@@ -168,10 +176,10 @@ fn keychain_suite(c: &mut Checks, path: &Path, pid: u32, before: &str) -> Option
     let a_clear = site("http://t4a.example")?;
     c.check(
         "a non-default port and http are items of their own",
-        kc.save(&a_port, &t4, &pass("Throwaway-Pass-4"), None)
+        kc.add(&a_port, &t4, &pass("Throwaway-Pass-4"), None)
             .is_ok()
             && kc
-                .save(&a_clear, &t4, &pass("Throwaway-Pass-5"), None)
+                .add(&a_clear, &t4, &pass("Throwaway-Pass-5"), None)
                 .is_ok()
             && kc.list().is_ok_and(|l| l.len() == 3),
     );
@@ -244,7 +252,7 @@ fn keychain_suite(c: &mut Checks, path: &Path, pid: u32, before: &str) -> Option
                 .read_labelled(&format!("Git (t4a{pid})"), &a, &t4, true)
                 .is_ok_and(|s| s.same_as(&pass("Throwaway-Git-1")))
     };
-    let saved = kc.save(&a, &t4, &pass("Throwaway-Pass-6"), None);
+    let saved = kc.replace(&a, &t4, &pass("Throwaway-Pass-6"), None);
     let read = kc
         .read(&a, &t4, true)
         .map(|s| s.same_as(&pass("Throwaway-Pass-6")));
@@ -268,7 +276,7 @@ fn keychain_suite(c: &mut Checks, path: &Path, pid: u32, before: &str) -> Option
     );
     c.check(
         "with theirs there, a new save of ours is no duplicate",
-        kc.save(&a, &t4, &pass("Throwaway-Pass-7"), None).is_ok()
+        kc.add(&a, &t4, &pass("Throwaway-Pass-7"), None).is_ok()
             && kc
                 .read(&a, &t4, true)
                 .is_ok_and(|s| s.same_as(&pass("Throwaway-Pass-7")))
@@ -334,6 +342,15 @@ fn pasteboard_suite(c: &mut Checks, pid: u32) {
             && types.iter().any(|t| t == pasteboard::TEXT_TYPE)
             && types.iter().any(|t| t == pasteboard::CONCEALED_TYPE)
             && types.iter().any(|t| t == pasteboard::TRANSIENT_TYPE),
+    );
+    c.check(
+        "the text and both markers are ONE item, written in one write (V-L6)",
+        pasteboard::item_types(&board).len() == 1
+            && pasteboard::item_types(&board).first().is_some_and(|t| {
+                t.iter().any(|t| t == pasteboard::TEXT_TYPE)
+                    && t.iter().any(|t| t == pasteboard::CONCEALED_TYPE)
+                    && t.iter().any(|t| t == pasteboard::TRANSIENT_TYPE)
+            }),
     );
     c.check(
         "the change count answered is the board's",

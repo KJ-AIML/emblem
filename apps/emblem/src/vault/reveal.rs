@@ -1,12 +1,23 @@
 //! A password shown on the Passwords page (P4 decision 18): `REVEAL_MS` (15 s), then hidden by a
 //! one-shot timer. The secret lives only here; leaving the page hides it (`hide`).
+//!
+//! **Drawing it (V-L10).** GPUI draws only a `SharedString`, so the one text the row draws is made
+//! ONCE per reveal (`Shown::text`), and every frame draws that same shared text, never a fresh
+//! heap `String` of the password per frame (a long one is one shared buffer under a reference
+//! count; GPUI keeps a short one, up to 23 bytes, inline in the `SharedString` value itself, so a
+//! frame's clone of it is a copy inside that value, on no heap). It goes with the reveal. Neither
+//! it nor GPUI's own shaped-text cache can be zeroed (best effort, as the threat model says); the
+//! `Secret` it came from is, at once.
 
 use emblem_primitives::{LoginId, Millis, Secret};
+use gpui::SharedString;
 
 /// The password shown now.
 pub struct Shown {
     pub login: LoginId,
-    pub secret: Secret,
+    /// What the row draws: made once from the secret when it is shown (the `Secret` is dropped,
+    /// and so zeroed, right then).
+    text: SharedString,
     pub until: Millis,
     /// Which showing this is: a timer hides only its own.
     pub serial: u64,
@@ -33,9 +44,11 @@ impl Reveal {
     /// timer hides.
     pub fn show(&mut self, login: LoginId, secret: Secret, until: Millis) -> u64 {
         self.serial = self.serial.saturating_add(1);
+        let text = SharedString::from(secret.expose().to_owned());
+        drop(secret);
         self.shown = Some(Shown {
             login,
-            secret,
+            text,
             until,
             serial: self.serial,
         });
@@ -58,12 +71,22 @@ impl Reveal {
         self.shown.take().is_some()
     }
 
-    /// The password shown for `login`, if it is the one shown.
+    /// The text the row of `login` draws, if its password is the one shown: the same shared text
+    /// every frame (no copy of the password per frame).
+    pub fn shown_text(&self, login: LoginId) -> Option<SharedString> {
+        self.shown
+            .as_ref()
+            .filter(|s| s.login == login)
+            .map(|s| s.text.clone())
+    }
+
+    /// The password shown for `login`, if it is the one shown (the tests' check).
+    #[cfg(test)]
     pub fn shown_for(&self, login: LoginId) -> Option<&str> {
         self.shown
             .as_ref()
             .filter(|s| s.login == login)
-            .map(|s| s.secret.expose())
+            .map(|s| s.text.as_str())
     }
 }
 
@@ -97,5 +120,21 @@ mod tests {
         assert!(!format!("{r:?}").contains("Throwaway"));
         assert!(r.hide());
         assert!(!r.hide());
+    }
+
+    /// V-L10: every frame draws the one text made when it was shown, never a fresh copy.
+    #[test]
+    fn the_shown_text_is_made_once_not_per_frame() {
+        let mut r = Reveal::default();
+        // Longer than GPUI's 23 inline bytes: one shared heap buffer, so a copy would show.
+        let long = "Throwaway-Pass-1-long-enough-for-the-heap";
+        r.show(LoginId(1), Secret::new(long.to_owned()), Millis(15));
+        let first = r.shown_text(LoginId(1)).unwrap();
+        let again = r.shown_text(LoginId(1)).unwrap();
+        assert_eq!(first.as_str(), long);
+        assert_eq!(first.as_ptr(), again.as_ptr(), "the same text, not a copy");
+        assert!(r.shown_text(LoginId(2)).is_none());
+        r.hide();
+        assert!(r.shown_text(LoginId(1)).is_none());
     }
 }

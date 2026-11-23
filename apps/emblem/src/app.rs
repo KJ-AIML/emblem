@@ -973,11 +973,15 @@ impl Browser {
         .detach();
     }
 
-    /// Removes the script socket's file, writes what is pending and stops the writer. Safe to
-    /// call twice.
+    /// Removes the script socket's file, clears a copied password still waiting for its 90 s
+    /// timer (P4 V-M1: the timer dies with the process; cleared only if nothing was copied since),
+    /// writes what is pending and stops the writer. Safe to call twice.
     pub fn shutdown(&mut self) {
         if let Some(server) = self.script.take() {
             server.remove();
+        }
+        if let Some(vault) = &self.vault {
+            vault.with(crate::vault::effects::Keeper::on_quit);
         }
         self.host.shutdown();
     }
@@ -1775,6 +1779,22 @@ mod tests {
     /// P3e F1 (PT-10): the answers of the saves are taken after every call and event (`settle`),
     /// and a save that is out is watched, so "Saved <name>" is said. The taking itself is
     /// `page_tools::reap_saves`'s (tested there).
+    /// P4 V-M1: every quit (the menu, the last window, the system: `on_app_quit` and `quit` both
+    /// run `shutdown`) clears a copied password still waiting (`Keeper::on_quit`, tested in
+    /// `vault::tests`).
+    #[test]
+    fn the_quit_path_clears_a_copied_password_still_waiting() {
+        let app = include_str!("app.rs");
+        let shutdown = &app[app.find("    pub fn shutdown(&mut self) {").unwrap()..];
+        let shutdown = &shutdown[..shutdown.find("\n    }\n").unwrap()];
+        assert!(
+            shutdown.contains("vault.with(crate::vault::effects::Keeper::on_quit);"),
+            "{shutdown}"
+        );
+        let new = &app[app.find("        cx.on_app_quit(").unwrap()..];
+        assert!(new[..200].contains("browser.shutdown()"));
+    }
+
     #[test]
     fn the_saves_are_watched_and_reaped_after_every_call() {
         let app = include_str!("app.rs");

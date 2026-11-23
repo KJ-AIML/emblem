@@ -94,10 +94,21 @@ impl Drop for Secret {
 /// The most bytes a username may have.
 pub const MAX_USERNAME_BYTES: usize = 512;
 
-/// An account name on a site. It may be empty (a password-only sign-in: Search's lesson).
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema)]
+/// An account name on a site. It may be empty (a password-only sign-in: Search's lesson). Its
+/// `Deserialize` goes through `Username::new` (a JSON value it refuses is an error that names no
+/// value), so no serde path can build one that breaks its rules.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, JsonSchema)]
 #[serde(transparent)]
 pub struct Username(String);
+
+impl<'de> Deserialize<'de> for Username {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Username, D::Error> {
+        let text = String::deserialize(d)?;
+        Username::new(&text).ok_or_else(|| {
+            serde::de::Error::custom("a username is at most 512 bytes, with no control characters")
+        })
+    }
+}
 
 impl Username {
     /// Trimmed; `None` when longer than `MAX_USERNAME_BYTES` or holding a control character.
@@ -239,6 +250,27 @@ mod tests {
         assert!(Username::new("a\u{7}b").is_none());
         assert!(Username::new(&"a".repeat(MAX_USERNAME_BYTES)).is_some());
         assert!(Username::new(&"a".repeat(MAX_USERNAME_BYTES + 1)).is_none());
+    }
+
+    /// V-L9: the serde boundary keeps `Username::new`'s rules (a JSON command param or a tracker in
+    /// an event cannot build one that `new` refuses), and its error names no value.
+    #[test]
+    fn a_username_deserializes_only_through_new() {
+        let long = format!("\"{}\"", "a".repeat(MAX_USERNAME_BYTES + 1));
+        let err = serde_json::from_str::<Username>(&long)
+            .map(|_| ())
+            .unwrap_err();
+        assert!(
+            !err.to_string().contains("aaaa"),
+            "the error names no value"
+        );
+        assert!(serde_json::from_str::<Username>(r#""t4\u0007user""#).is_err());
+        assert!(serde_json::from_str::<Username>(r#""t4\nuser""#).is_err());
+        let fine: Username = serde_json::from_str(r#"" t4-user ""#).unwrap();
+        assert_eq!(fine.as_str(), "t4-user", "trimmed as `new` trims");
+        let at_cap = format!("\"{}\"", "a".repeat(MAX_USERNAME_BYTES));
+        assert!(serde_json::from_str::<Username>(&at_cap).is_ok());
+        assert!(serde_json::from_str::<Username>("7").is_err());
     }
 
     #[test]

@@ -95,6 +95,31 @@ pub(crate) fn ui_fail() -> &'static CFString {
     old::ui_fail()
 }
 
+thread_local! {
+    /// This thread is inside `no_prompt` already: the switch is off, and the lock is held.
+    static INSIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The one lock of the process's interaction switch (V-L2): `no_prompt` holds it exclusively
+/// while the switch is off; every keychain call that may show the system's prompt (the real
+/// world's own read, save, touch, delete and list: `may_prompt`) holds it shared, so it never runs
+/// while another thread has the switch off under it (its prompt would be refused for nothing).
+static SWITCH: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+/// Puts the switch back as it was before `no_prompt` turned it off, and this thread outside, even
+/// when the call panics (V-L1): a panic in CF or objc2 code must not leave the process's keychain
+/// interaction off for the rest of the run.
+struct PutBack {
+    before: bool,
+}
+
+impl Drop for PutBack {
+    fn drop(&mut self) {
+        INSIDE.with(|i| i.set(false));
+        old::set_interaction_allowed(self.before);
+    }
+}
+
 /// Runs `call` with the process's keychain user interaction turned off
 /// (`SecKeychainSetUserInteractionAllowed(false)`, then the earlier state again), so that it can
 /// never show a dialog: what would have asked answers an error instead. Every call on a file
@@ -105,33 +130,61 @@ pub(crate) fn ui_fail() -> &'static CFString {
 /// 2026-11-23: a live-suite quiet read of an item trusting no app showed that dialog on the owner's
 /// screen). **Fail closed:** the switch is read back after it is turned off, and if it still allows
 /// interaction the call is not made (`WouldPrompt`). The switch is the process's, so these calls
-/// go one at a time; a call inside one (on the same thread) just runs.
+/// hold `SWITCH` exclusively (one at a time, and no `may_prompt` call meanwhile); a call inside
+/// one (on the same thread) just runs. The earlier state comes back on return and on a panic
+/// (`PutBack`).
 pub(crate) fn no_prompt<R>(
     call: impl FnOnce() -> Result<R, KeychainError>,
 ) -> Result<R, KeychainError> {
-    thread_local! {
-        /// This thread is inside `no_prompt` already: the switch is off, and the lock is held.
-        static INSIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    }
     if INSIDE.with(std::cell::Cell::get) {
         return call();
     }
-    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _held = ONE_AT_A_TIME
-        .lock()
+    let _held = SWITCH
+        .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let before = old::interaction_allowed();
-    old::set_interaction_allowed(false);
-    let got = if old::interaction_allowed() {
-        Err(KeychainError::WouldPrompt)
-    } else {
-        INSIDE.with(|i| i.set(true));
-        let got = call();
-        INSIDE.with(|i| i.set(false));
-        got
+    let _put_back = PutBack {
+        before: old::interaction_allowed(),
     };
-    old::set_interaction_allowed(before);
-    got
+    old::set_interaction_allowed(false);
+    if old::interaction_allowed() {
+        return Err(KeychainError::WouldPrompt);
+    }
+    INSIDE.with(|i| i.set(true));
+    call()
+}
+
+/// Runs `call`, a keychain call that may show the system's prompt (the real world's own calls),
+/// with `SWITCH` held shared: never while another thread is inside `no_prompt`. Inside
+/// `no_prompt` on this thread it just runs (the switch is off: it fails closed).
+pub(crate) fn may_prompt<R>(
+    call: impl FnOnce() -> Result<R, KeychainError>,
+) -> Result<R, KeychainError> {
+    if INSIDE.with(std::cell::Cell::get) {
+        return call();
+    }
+    let _held = SWITCH
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    call()
+}
+
+/// Sets the process's switch (the unit test's earlier state).
+#[cfg(test)]
+pub(crate) fn set_interaction_allowed_for_test(on: bool) {
+    old::set_interaction_allowed(on);
+}
+
+/// While on, this thread's `set_interaction_allowed` does nothing: a switch that will not turn
+/// off (the unit test of the fail-closed read-back).
+#[cfg(test)]
+pub(crate) fn ignore_switch_for_test(on: bool) {
+    old::IGNORE_SET.with(|i| i.set(on));
+}
+
+/// Whether this thread is inside `no_prompt` now (the unit test of `PutBack`).
+#[cfg(test)]
+pub(crate) fn inside_now() -> bool {
+    INSIDE.with(std::cell::Cell::get)
 }
 
 /// Whether the process's keychain user interaction is allowed now (the tests' check of
@@ -233,7 +286,16 @@ mod old {
         status != errSecSuccess || state != 0
     }
 
+    #[cfg(test)]
+    thread_local! {
+        pub(super) static IGNORE_SET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
     pub(super) fn set_interaction_allowed(on: bool) {
+        #[cfg(test)]
+        if IGNORE_SET.with(std::cell::Cell::get) {
+            return;
+        }
         // SAFETY: a process-wide switch of the Security framework, called with a plain bool.
         let _status = unsafe { SecKeychain::set_user_interaction_allowed(on) };
     }

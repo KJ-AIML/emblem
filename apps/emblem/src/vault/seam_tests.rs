@@ -18,8 +18,8 @@ use emblem_blueprint::{Keymap, Settings};
 use emblem_domain::BrowserState;
 use emblem_domain::vault::{CLICK_GUARD_MS, FieldKind, Kept, PageRect, Site};
 use emblem_engine::{
-    Authenticator as _, Call, Effect, Engine, EngineError, Outcome, Registry, SecretBoard,
-    VaultError, VaultStore as _, WebError, WebEvent, cmds,
+    Authenticator as _, Call, Effect, Engine, EngineError, Outcome, Registry, SaveMode,
+    SecretBoard, VaultError, VaultStore as _, WebError, WebEvent, cmds,
 };
 use emblem_primitives::{ErrorCode, HoldId, LoginId, ProfileId, Secret, SiteUrl, TabId, Username};
 use emblem_testkit::{
@@ -156,7 +156,13 @@ impl App {
         )
         .unwrap();
         app.vault
-            .save(&site(), &user(USER), &Secret::new(PASS.to_owned()), Some(5))
+            .save(
+                &site(),
+                &user(USER),
+                &Secret::new(PASS.to_owned()),
+                Some(5),
+                SaveMode::AddOnly,
+            )
             .unwrap();
         let tab = app.open(PAGE);
         (app, tab)
@@ -215,7 +221,8 @@ impl App {
     }
 
     fn answer(&mut self, done: Done) -> Vec<Step> {
-        self.keeper.answer(done)
+        let on = self.state().settings.flags.passwords;
+        self.keeper.answer(done, on)
     }
 
     /// What `vault::effects::drive` does with each step, at once.
@@ -815,4 +822,62 @@ fn a_profile_switch_tells_the_web_engine_the_flag_and_off_drops_the_vault_state(
     assert!(vault.offer.is_none() && vault.prompt.is_none());
     off.host.shutdown();
     Ok(())
+}
+
+// ---- P4 F-vault (V-M4, V-L8) -----------------------------------------------------------------------
+
+/// V-M4: Add… while the index is not loaded (a slow or failed first list) cannot overwrite the
+/// saved password: the engine's own check cannot see it, the add-only write can.
+#[test]
+fn add_with_the_index_unloaded_cannot_overwrite() {
+    let (mut app, _) = App::on(FakeAuth::deny());
+    assert!(app.state().vault.index.is_none(), "not loaded");
+    let pad = app
+        .keeper
+        .pads
+        .put(Secret::new("Throwaway-Pass-9".to_owned()));
+    app.press(
+        "vault.add",
+        json!({ "site": SITE, "user": USER, "pad": pad }),
+    )
+    .unwrap();
+    assert_eq!(
+        app.vault.password_of(&site(), &user(USER)).as_deref(),
+        Some(PASS),
+        "the saved password is kept"
+    );
+    assert_eq!(app.vault.last_used_of(&site(), &user(USER)), Some(5));
+    assert_eq!(app.notices, vec![super::effects::SAVED_ALREADY.to_owned()]);
+    // The index followed (the write lists again), and a new sign-in still adds.
+    assert_eq!(app.index().len(), 1);
+    let pad = app
+        .keeper
+        .pads
+        .put(Secret::new("Throwaway-Pass-2".to_owned()));
+    app.press(
+        "vault.add",
+        json!({ "site": SITE, "user": NEW_USER, "pad": pad }),
+    )
+    .unwrap();
+    assert_eq!(
+        app.vault.password_of(&site(), &user(NEW_USER)).as_deref(),
+        Some("Throwaway-Pass-2")
+    );
+    app.all_tells_taken();
+}
+
+/// V-L8: a failed first list (a locked keychain, its unlock cancelled) is not the end: the next
+/// need (the field left and focused again, or the Passwords page's Try Again) lists again.
+#[test]
+fn a_failed_first_list_is_tried_again_on_the_next_need() {
+    let (mut app, _) = App::on(FakeAuth::deny());
+    app.vault.fail_with(Some(VaultError::WouldPrompt));
+    app.ui("vault.load", json!({})).unwrap();
+    assert!(app.state().vault.index.is_none());
+    assert!(app.keeper.list_failed());
+    app.vault.fail_with(None);
+    app.ui("vault.load", json!({})).unwrap();
+    assert!(!app.keeper.list_failed());
+    assert_eq!(app.index().len(), 1, "loaded on the next need");
+    app.all_tells_taken();
 }

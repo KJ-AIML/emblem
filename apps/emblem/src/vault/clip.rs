@@ -1,9 +1,10 @@
 //! A copied password waiting to be cleared (P4 decision 17): one one-shot timer at
-//! `clear_after_ms` (90 s) that clears the clipboard only if its change count is unchanged
-//! (`emblem_domain::vault::clip::should_clear`, then the board's own `clear_if_unchanged`). No copy,
-//! no timer; a second copy replaces the first's wait.
+//! `clear_after_ms` (90 s) that clears the clipboard only if its change count is unchanged (the
+//! board's own `clear_if_unchanged`); quitting clears it at once on the same condition. No copy,
+//! no timer; a second copy replaces the first's wait. The timer is the clock: its wake is never
+//! weighed against the wall clock (`ClipGuard::due` is when it was meant for, kept for the record).
 
-use emblem_domain::vault::clip::{ClipGuard, should_clear};
+use emblem_domain::vault::clip::ClipGuard;
 use emblem_engine::SecretBoard;
 use emblem_primitives::Millis;
 
@@ -35,18 +36,28 @@ impl Clip {
         self.waiting.as_ref().map(|(_, g)| g)
     }
 
-    /// The timer of copy `serial` ran out at `now`: the board is cleared if the domain says it is
-    /// time and the clipboard is still ours, and the board agrees its count is unchanged. Answers
-    /// whether it was cleared. The wait is over either way (one timer per copy).
-    pub fn due(&mut self, serial: u64, board: &mut dyn SecretBoard, now: Millis) -> bool {
-        let Some((waiting, guard)) = self.waiting else {
-            return false;
-        };
-        if waiting != serial {
-            return false;
+    /// The one-shot timer of copy `serial` fired: the board is cleared if that copy is still the
+    /// one waiting and the board agrees its change count is unchanged (nothing copied since).
+    /// Answers whether it was cleared. The wait is over either way (one timer per copy).
+    ///
+    /// The timer IS the clock (V-M2): its wake is not checked against the wall clock (`SystemTime`
+    /// may step back, or be slewed, while the monotonic timer runs), so a wake can never be judged
+    /// "not yet" and its wait dropped with nothing cleared and no timer left.
+    pub fn due(&mut self, serial: u64, board: &mut dyn SecretBoard) -> bool {
+        match self.waiting {
+            Some((waiting, _)) if waiting == serial => {}
+            _ => return false,
         }
-        self.waiting = None;
-        should_clear(&guard, board.change_count(), now)
-            && board.clear_if_unchanged(guard.change_count)
+        self.waiting
+            .take()
+            .is_some_and(|(_, guard)| board.clear_if_unchanged(guard.change_count))
+    }
+
+    /// The app quits (V-M1): a copy still waiting is cleared now, if nothing was copied since (its
+    /// timer dies with the process). Answers whether it was cleared.
+    pub fn quit(&mut self, board: &mut dyn SecretBoard) -> bool {
+        self.waiting
+            .take()
+            .is_some_and(|(_, guard)| board.clear_if_unchanged(guard.change_count))
     }
 }

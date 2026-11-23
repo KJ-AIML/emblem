@@ -10,7 +10,7 @@ use emblem_domain::BrowserState;
 use emblem_domain::vault::import::{CsvFormat, ImportRow, Parsed, Skip};
 use emblem_domain::vault::{CLIP_CLEAR_MS, REVEAL_MS, Site};
 use emblem_engine::{
-    Authenticator, Call, Effect, Engine, ImportSource, Registry, SecretBoard, VaultError,
+    Authenticator, Call, Effect, Engine, ImportSource, Registry, SaveMode, SecretBoard, VaultError,
     VaultStore, cmds,
 };
 use emblem_primitives::{HoldId, LoginId, PadId, Secret, SecretRef, SiteUrl, TabId, Username};
@@ -109,6 +109,8 @@ struct Rig {
     seen: Seen,
     fill_ok: bool,
     pick: Option<PathBuf>,
+    /// The `passwords` flag as the driver reads it at each answer.
+    on: bool,
 }
 
 impl Rig {
@@ -136,6 +138,7 @@ impl Rig {
             seen: Seen::default(),
             fill_ok: true,
             pick: None,
+            on: true,
         }
     }
 
@@ -143,7 +146,13 @@ impl Rig {
     fn with_one(auth: FakeAuth) -> (Rig, LoginId) {
         let rig = Rig::new(auth);
         rig.vault
-            .save(&site(), &user(), &Secret::new(PASS.to_owned()), Some(5))
+            .save(
+                &site(),
+                &user(),
+                &Secret::new(PASS.to_owned()),
+                Some(5),
+                SaveMode::AddOnly,
+            )
             .unwrap();
         let mut rig = rig;
         rig.run(&Effect::VaultLoadIndex);
@@ -175,13 +184,13 @@ impl Rig {
     }
 
     fn fire(&mut self, wake: Wake) {
-        let steps = self.keeper.answer(Done::Due(wake));
+        let steps = self.keeper.answer(Done::Due(wake), true);
         self.drive(steps);
     }
 
     fn answer(&mut self, done: Done) {
         self.seen.debug.push(format!("{done:?}"));
-        let steps = self.keeper.answer(done);
+        let steps = self.keeper.answer(done, self.on);
         self.drive(steps);
     }
 
@@ -567,7 +576,13 @@ fn ids_stay_the_same_across_reloads() {
     let (mut rig, id) = Rig::with_one(FakeAuth::deny());
     let b = Site::parse("https://t4a-b.example").unwrap();
     rig.vault
-        .save(&b, &user(), &Secret::new(PASS.to_owned()), None)
+        .save(
+            &b,
+            &user(),
+            &Secret::new(PASS.to_owned()),
+            None,
+            SaveMode::AddOnly,
+        )
         .unwrap();
     rig.run(&Effect::VaultLoadIndex);
     assert_eq!(rig.login_of(&site(), &user()), id);
@@ -612,6 +627,7 @@ fn importing_the_same_rows_twice_adds_nothing_the_second_time() {
             &user(),
             &Secret::new("Throwaway-Kept".to_owned()),
             None,
+            SaveMode::AddOnly,
         )
         .unwrap();
     let first = write_rows(parsed_fixture(), &vault, existing(&vault));
@@ -829,4 +845,281 @@ fn with_the_flag_off_a_launch_browse_and_passwords_page_call_no_fake() {
     assert_eq!(rig.auth.calls(), 0);
     assert!(rig.board_holds().is_none());
     assert_eq!(rig.board.lock().unwrap().change_count(), 0);
+}
+
+// ---- P4 F-vault: the review's findings ------------------------------------------------------------
+
+/// V-M1: a copy still waiting when the app quits is cleared then, not left for good.
+#[test]
+fn a_copy_still_waiting_is_cleared_when_the_app_quits() {
+    let (mut rig, id) = Rig::with_one(FakeAuth::allow());
+    rig.run(&Effect::VaultCopyPassword {
+        login: id,
+        clear_after_ms: CLIP_CLEAR_MS,
+    });
+    assert_eq!(rig.board_holds().as_deref(), Some(PASS));
+    rig.keeper.on_quit();
+    assert!(rig.board_holds().is_none(), "cleared at quit");
+    assert!(rig.keeper.clip.guard().is_none(), "the wait is over");
+}
+
+/// V-M1: another app's copy since ours is left alone at quit.
+#[test]
+fn another_copy_is_left_alone_when_the_app_quits() {
+    let (mut rig, id) = Rig::with_one(FakeAuth::allow());
+    rig.run(&Effect::VaultCopyPassword {
+        login: id,
+        clear_after_ms: CLIP_CLEAR_MS,
+    });
+    rig.board.lock().unwrap().bump();
+    rig.keeper.on_quit();
+    assert_eq!(
+        rig.board_holds().as_deref(),
+        Some(emblem_testkit::ANOTHER_COPY)
+    );
+}
+
+/// V-M2: the timer is the clock. The wall clock stepped back an hour after the copy: the timer's
+/// wake still clears.
+#[test]
+fn the_clear_is_not_lost_when_the_wall_clock_steps_back() {
+    let (mut rig, id) = Rig::with_one(FakeAuth::allow());
+    rig.run(&Effect::VaultCopyPassword {
+        login: id,
+        clear_after_ms: CLIP_CLEAR_MS,
+    });
+    let (_, wake) = rig.seen.timers[0];
+    rig.clock.set(1_700_000_000_000 - 3_600_000);
+    rig.fire(wake);
+    assert!(rig.board_holds().is_none(), "cleared on the timer's wake");
+}
+
+/// V-M2: a wake 1 ms short of the wall clock's due still clears; a bump since is left alone.
+#[test]
+fn a_wake_short_of_the_wall_clock_still_clears_but_never_another_copy() {
+    let (mut rig, id) = Rig::with_one(FakeAuth::allow());
+    rig.run(&Effect::VaultCopyPassword {
+        login: id,
+        clear_after_ms: CLIP_CLEAR_MS,
+    });
+    let (_, wake) = rig.seen.timers[0];
+    rig.clock.advance(CLIP_CLEAR_MS - 1);
+    rig.fire(wake);
+    assert!(rig.board_holds().is_none());
+
+    rig.seen = Seen::default();
+    rig.run(&Effect::VaultCopyPassword {
+        login: id,
+        clear_after_ms: CLIP_CLEAR_MS,
+    });
+    let (_, wake) = rig.seen.timers[0];
+    rig.board.lock().unwrap().bump();
+    rig.clock.set(1_000);
+    rig.fire(wake);
+    assert_eq!(
+        rig.board_holds().as_deref(),
+        Some(emblem_testkit::ANOTHER_COPY)
+    );
+}
+
+/// V-M4: a save with no login to update (Add…, or a "Save password?" prompt shown while the index
+/// was not loaded) is add-only: the saved password stays, and the person hears why.
+#[test]
+fn a_save_with_nothing_to_update_never_overwrites_a_saved_password() {
+    let mut rig = Rig::new(FakeAuth::deny());
+    rig.vault
+        .save(
+            &site(),
+            &user(),
+            &Secret::new(PASS.to_owned()),
+            Some(5),
+            SaveMode::AddOnly,
+        )
+        .unwrap();
+    // No index loaded: this run knows no login.
+    let pad = rig
+        .keeper
+        .pads
+        .put(Secret::new("Throwaway-Pass-9".to_owned()));
+    rig.run(&Effect::VaultSave {
+        secret: SecretRef::Pad(pad),
+        site: site(),
+        user: user(),
+        replace: None,
+    });
+    rig.holds
+        .held
+        .insert(HoldId(4), "Throwaway-Pass-8".to_owned());
+    rig.run(&Effect::VaultSave {
+        secret: SecretRef::Hold(HoldId(4)),
+        site: site(),
+        user: user(),
+        replace: Some(LoginId(77)),
+    });
+    assert_eq!(
+        rig.vault.password_of(&site(), &user()).as_deref(),
+        Some(PASS),
+        "the saved password was never overwritten"
+    );
+    assert_eq!(rig.vault.last_used_of(&site(), &user()), Some(5));
+    assert_eq!(
+        rig.seen.notices,
+        vec![super::effects::SAVED_ALREADY.to_owned(); 2]
+    );
+    assert_eq!(rig.holds.dropped, vec![HoldId(4)]);
+}
+
+/// V-M4: an edit onto another saved sign-in's name overwrites nothing and keeps the old one.
+#[test]
+fn an_edit_onto_a_saved_name_overwrites_nothing() {
+    let (mut rig, id) = Rig::with_one(FakeAuth::deny());
+    let other = Username::new("t4-user2").unwrap();
+    rig.vault
+        .save(
+            &site(),
+            &other,
+            &Secret::new("Throwaway-Pass-2".to_owned()),
+            None,
+            SaveMode::AddOnly,
+        )
+        .unwrap();
+    rig.run(&Effect::VaultEdit {
+        login: id,
+        site: site(),
+        user: other.clone(),
+        secret: None,
+    });
+    assert_eq!(
+        rig.vault.password_of(&site(), &other).as_deref(),
+        Some("Throwaway-Pass-2")
+    );
+    assert_eq!(
+        rig.vault.password_of(&site(), &user()).as_deref(),
+        Some(PASS),
+        "the old one is kept"
+    );
+    assert_eq!(
+        rig.seen.notices,
+        vec![super::effects::SAVED_ALREADY.to_owned()]
+    );
+}
+
+/// V-M4 / V-L4: the import's "never overwrite" holds at write time, even when its snapshot of what
+/// is saved is stale (empty here): importing twice adds 0, and the saved password is kept.
+#[test]
+fn import_twice_with_a_stale_snapshot_adds_0_and_overwrites_nothing() {
+    let vault = FakeVault::new();
+    vault
+        .save(
+            &site(),
+            &user(),
+            &Secret::new("Throwaway-Kept".to_owned()),
+            None,
+            SaveMode::AddOnly,
+        )
+        .unwrap();
+    let first = write_rows(parsed_fixture(), &vault, BTreeSet::new());
+    assert_eq!(first.added, 1);
+    assert_eq!(first.skipped.get(&Skip::AlreadySaved), Some(&1));
+    assert_eq!(first.failed, 0);
+    let second = write_rows(parsed_fixture(), &vault, BTreeSet::new());
+    assert_eq!(second.added, 0);
+    assert_eq!(second.skipped.get(&Skip::AlreadySaved), Some(&2));
+    assert_eq!(
+        vault.password_of(&site(), &user()).as_deref(),
+        Some("Throwaway-Kept")
+    );
+    assert_eq!(vault.len(), 2);
+}
+
+/// V-L7: an answer that comes after the flag went off makes no keychain or LocalAuthentication
+/// call, fills nothing and shows nothing.
+#[test]
+fn an_answer_after_the_flag_went_off_reaches_no_keychain() {
+    let (mut rig, id) = Rig::with_one(FakeAuth::allow());
+    rig.on = false;
+    let before = rig.vault.calls().total();
+    rig.answer(Done::Proved(super::effects::Proving::Reveal(id), true));
+    rig.answer(Done::Proved(
+        super::effects::Proving::Copy {
+            login: id,
+            clear_after_ms: CLIP_CLEAR_MS,
+        },
+        true,
+    ));
+    rig.answer(Done::Read {
+        purpose: super::effects::Purpose::Reveal(id),
+        result: Ok(Secret::new(PASS.to_owned())),
+    });
+    rig.answer(Done::Wrote {
+        what: "save",
+        failed: 0,
+        saved_already: 0,
+    });
+    rig.answer(Done::Filled {
+        login: id,
+        ok: true,
+    });
+    rig.answer(Done::Listed(Ok(vec![])));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t4f2-export.csv");
+    std::fs::write(
+        &path,
+        format!("name,url,username,password\nt4,https://t4f2.example,{USER},{PASS}\n"),
+    )
+    .unwrap();
+    rig.keeper.import.running = true;
+    rig.answer(Done::Picked(Some(path)));
+    assert_eq!(rig.vault.calls().total(), before, "no keychain call");
+    assert_eq!(rig.auth.calls(), 0);
+    assert!(rig.keeper.reveal.shown_for(id).is_none());
+    assert!(rig.board_holds().is_none());
+    assert!(rig.seen.fills.is_empty() && rig.seen.tells.is_empty());
+    assert!(!rig.keeper.import.running, "the import ended");
+}
+
+/// V-L8: a failed first list does not leave the vault dead: the page is told (Try Again), and
+/// the next need lists again. One list at a time.
+#[test]
+fn a_failed_list_is_tried_again_on_the_next_need_one_at_a_time() {
+    let mut rig = Rig::new(FakeAuth::deny());
+    rig.vault.fail_with(Some(VaultError::WouldPrompt));
+    rig.run(&Effect::VaultLoadIndex);
+    assert!(rig.keeper.list_failed());
+    assert_eq!(rig.seen.notices, vec![REFUSED.to_owned()]);
+    rig.vault.fail_with(None);
+    rig.run(&Effect::VaultLoadIndex);
+    assert!(!rig.keeper.list_failed());
+    assert!(
+        rig.seen
+            .tells
+            .iter()
+            .any(|(id, _)| *id == "vault.indexLoaded")
+    );
+    // A list out: a second need meanwhile asks for no other.
+    let first = rig.keeper.start(&Effect::VaultLoadIndex, &mut rig.holds);
+    let second = rig.keeper.start(&Effect::VaultLoadIndex, &mut rig.holds);
+    assert_eq!(first.len(), 1);
+    assert!(second.is_empty(), "one list at a time");
+    rig.drive(first);
+    assert_eq!(
+        rig.keeper
+            .start(&Effect::VaultLoadIndex, &mut rig.holds)
+            .len(),
+        1
+    );
+}
+
+/// Task M survivor: `forget_page` drops the pads too (the page went or the flag went off).
+#[test]
+fn forgetting_the_page_drops_the_pads_and_the_reveal() {
+    let (mut rig, id) = Rig::with_one(FakeAuth::allow());
+    rig.keeper
+        .pads
+        .put(Secret::new("Throwaway-Pass-2".to_owned()));
+    rig.run(&Effect::VaultReveal { login: id });
+    assert!(rig.keeper.reveal.shown_for(id).is_some());
+    rig.keeper.forget_page();
+    assert!(rig.keeper.pads.is_empty(), "the pads went");
+    assert!(rig.keeper.reveal.shown_for(id).is_none());
 }

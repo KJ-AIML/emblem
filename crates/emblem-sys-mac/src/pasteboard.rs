@@ -1,5 +1,5 @@
 //! The clipboard for a copied password (P4 decision 17): prepared `currentHostOnly` (no Universal
-//! Clipboard), with the string plus `org.nspasteboard.ConcealedType` and
+//! Clipboard), with ONE item written in one write holding the string plus `org.nspasteboard.ConcealedType` and
 //! `org.nspasteboard.TransientType` (empty data: clipboard managers read these as "do not keep, do
 //! not show"); cleared later only if its change count is unchanged (another copy since is left
 //! alone).
@@ -11,8 +11,11 @@
 
 use emblem_primitives::Secret;
 use objc2::rc::Retained;
-use objc2_app_kit::{NSPasteboard, NSPasteboardContentsOptions, NSPasteboardTypeString};
-use objc2_foundation::{NSData, NSString};
+use objc2::runtime::ProtocolObject;
+use objc2_app_kit::{
+    NSPasteboard, NSPasteboardContentsOptions, NSPasteboardItem, NSPasteboardTypeString,
+};
+use objc2_foundation::{NSArray, NSData, NSString};
 
 /// The marker type for a secret (nspasteboard.org): clipboard managers do not show or keep it.
 pub const CONCEALED_TYPE: &str = "org.nspasteboard.ConcealedType";
@@ -53,16 +56,26 @@ fn count_of(n: isize) -> i64 {
     i64::try_from(n).unwrap_or(i64::MAX)
 }
 
-/// Puts `s` on `board`, concealed and transient, this Mac only; answers the new change count.
+/// One pasteboard item holding `s` as text AND both markers (V-L6), so that one `writeObjects:`
+/// puts all three at once: a clipboard manager that reads the board at any moment after the write
+/// sees the markers with the text, never the text alone.
+fn concealed_item(s: &Secret) -> Option<Retained<NSPasteboardItem>> {
+    let item = NSPasteboardItem::new();
+    let empty = NSData::new();
+    let made = item.setString_forType(&NSString::from_str(s.expose()), text_type())
+        && item.setData_forType(&empty, &NSString::from_str(CONCEALED_TYPE))
+        && item.setData_forType(&empty, &NSString::from_str(TRANSIENT_TYPE));
+    made.then_some(item)
+}
+
+/// Puts `s` on `board`, concealed and transient, this Mac only, in ONE write (one item with the
+/// text and both markers: `concealed_item`); answers the new change count.
 pub fn put_concealed(board: &Board, s: &Secret) -> Result<i64, PasteboardError> {
     let pb = pasteboard(board);
+    let item = concealed_item(s).ok_or(PasteboardError::Unavailable)?;
     pb.prepareForNewContentsWithOptions(NSPasteboardContentsOptions::CurrentHostOnly);
-    let text = NSString::from_str(s.expose());
-    let empty = NSData::new();
-    let wrote = pb.setString_forType(&text, text_type())
-        && pb.setData_forType(Some(&empty), &NSString::from_str(CONCEALED_TYPE))
-        && pb.setData_forType(Some(&empty), &NSString::from_str(TRANSIENT_TYPE));
-    if !wrote {
+    let items = NSArray::from_retained_slice(&[ProtocolObject::from_retained(item)]);
+    if !pb.writeObjects(&items) {
         pb.clearContents();
         return Err(PasteboardError::Unavailable);
     }
@@ -103,6 +116,21 @@ pub fn types(board: &Board) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// The types of each item `board` holds now (the live suite checks that a concealed copy is one
+/// item with all three types; never logged).
+#[doc(hidden)]
+pub fn item_types(board: &Board) -> Vec<Vec<String>> {
+    pasteboard(board)
+        .pasteboardItems()
+        .map(|items| {
+            items
+                .iter()
+                .map(|item| item.types().iter().map(|t| t.to_string()).collect())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Whether `board` holds the text `expected` (the live suite; the text itself is never returned).
 #[doc(hidden)]
 pub fn holds_text(board: &Board, expected: &str) -> bool {
@@ -120,5 +148,22 @@ mod tests {
         assert_eq!(CONCEALED_TYPE, "org.nspasteboard.ConcealedType");
         assert_eq!(TRANSIENT_TYPE, "org.nspasteboard.TransientType");
         assert_eq!(text_type().to_string(), TEXT_TYPE);
+    }
+
+    /// V-L6: the copy is one item with the text and both markers (no pasteboard is touched: the
+    /// item is only made, never written).
+    #[test]
+    fn a_concealed_copy_is_one_item_with_the_text_and_both_markers() {
+        let item = concealed_item(&Secret::new("Throwaway-Pass-1".to_owned())).unwrap();
+        let types: Vec<String> = item.types().iter().map(|t| t.to_string()).collect();
+        for want in [TEXT_TYPE, CONCEALED_TYPE, TRANSIENT_TYPE] {
+            assert!(types.iter().any(|t| t == want), "{want}");
+        }
+        assert_eq!(
+            item.stringForType(text_type())
+                .map(|s| s.to_string())
+                .as_deref(),
+            Some("Throwaway-Pass-1")
+        );
     }
 }

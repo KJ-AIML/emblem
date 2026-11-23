@@ -52,6 +52,10 @@ pub const EMPTY: &str = "The passwords you save will be listed here.";
 /// While the index is read.
 pub const LOADING: &str = "Reading the keychain\u{2026}";
 
+/// The last read of the index failed (V-L8: the keychain was locked, its unlock cancelled): the
+/// page says so, with Try Again, instead of reading forever.
+pub const LIST_FAILED: &str = "Couldn't read the keychain.";
+
 /// What a search that finds nothing says.
 pub const NOTHING_FOUND: &str = "No passwords match.";
 
@@ -688,13 +692,14 @@ impl PasswordsPage {
         &self,
         n: usize,
         row: &Row,
-        shown: Option<&str>,
+        shown: Option<SharedString>,
         theme: Theme,
         cx: &mut Context<PasswordsPage>,
     ) -> AnyElement {
         let login = row.login;
         let revealed = shown.is_some();
-        let secret_text: SharedString = shown.map_or_else(|| DOTS.into(), |s| s.to_owned().into());
+        // Hidden: ten dots, whatever the length. Shown: the reveal's one shared text (V-L10).
+        let secret_text: SharedString = shown.unwrap_or_else(|| DOTS.into());
         let (site, user) = (
             row.site.clone(),
             if row.no_user {
@@ -899,6 +904,31 @@ impl Render for PasswordsPage {
         let mut list = div().flex().flex_col().w_full();
         let mut count = 0;
         match &index {
+            None if ctx.as_ref().and_then(|c| c.with(|k| k.list_failed())) == Some(true) => {
+                list = list.child(
+                    div()
+                        .py(px(24.))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .text_size(px(13.))
+                        .text_color(theme.ink_dim)
+                        .child(LIST_FAILED)
+                        .child(self.button(
+                            "passwords-try-again",
+                            "Try Again",
+                            theme,
+                            false,
+                            cx,
+                            |this, _, cx| {
+                                with_browser(&this.browser, cx, |b, cx| {
+                                    b.ui("vault.load", json!({}), cx);
+                                });
+                                cx.notify();
+                            },
+                        )),
+                );
+            }
             None => {
                 list = list.child(
                     div()
@@ -958,11 +988,9 @@ impl Render for PasswordsPage {
                     for row in &group.rows {
                         let shown = ctx
                             .as_ref()
-                            .and_then(|c| {
-                                c.with(|k| k.reveal.shown_for(row.login).map(str::to_owned))
-                            })
+                            .and_then(|c| c.with(|k| k.reveal.shown_text(row.login)))
                             .flatten();
-                        list = list.child(self.row_view(n, row, shown.as_deref(), theme, cx));
+                        list = list.child(self.row_view(n, row, shown, theme, cx));
                         n += 1;
                     }
                 }

@@ -832,7 +832,9 @@ vault_command!(
 
 vault_command!(
     /// `vault.add {site, user, pad}`, UI, a gesture: a new saved sign-in from the Passwords page,
-    /// its password in the app's pad `pad`. Not one that is saved already (edit that one).
+    /// its password in the app's pad `pad`. Not one that is saved already (edit that one): refused
+    /// here when the index lists it, and the app's write is add-only (`replace: None`), so with no
+    /// index loaded it still never overwrites one (V-M4).
     VaultAdd, "vault.add", Access::Gesture, Surfaces::UI, AddParams,
     examples: vec![
         Example::ok(
