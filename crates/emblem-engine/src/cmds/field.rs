@@ -5,6 +5,7 @@
 //! tabs (`rank`), the search text becomes a URL (`interpret`), and the only thing that ever goes
 //! out is the page the person asked for, loaded by their own tab.
 
+use emblem_domain::tabs::find_open;
 use emblem_domain::{BookmarkTree, History, Intent, Tab, interpret, rank, strip_click_ids};
 use emblem_primitives::{ErrorCode, TabId};
 use schemars::JsonSchema;
@@ -12,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use super::tab::{check_address_len, navigate_tab, open_tab};
 use super::window::give_field_the_keyboard;
-use super::{NoParams, hidden_from_script, refuse_private_for_script};
+use super::{NoParams, hidden_from_script, refuse_private_for_script, visible_strip};
 use crate::{
     Access, CmdError, Command, CommandSpec, Ctx, Example, Kind, Outcome, Surface, Surfaces, spec,
 };
@@ -59,7 +60,6 @@ pub(crate) struct SuggestParams {
     /// What has been typed so far.
     pub text: String,
     /// Search Tabs (⌘K, P3e): only the open tabs that match (`tabs::find_open`). Default `false`.
-    /// Stream B reads it; until then it is accepted and ignored.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tabs: bool,
 }
@@ -110,12 +110,23 @@ impl From<emblem_domain::Suggestion> for SuggestionLine {
 /// R4: a private tab is offered ("switch to it") to the window, which shows it anyway, and to a
 /// script only in a test world, like `window.probe`. Its page is never in the history.
 ///
+/// **Search Tabs** (`tabs: true`, ⌘K, P3e): only open tabs (`OpenTab` lines), those
+/// `tabs::find_open` picks (this space's tabs but the selected one and the blank ones, whose label
+/// or pretty address holds the text, the most recently used first), at most `SEARCH_TABS_ROWS`,
+/// an empty text giving all of them. No page from the history, no bookmark, no search line, no
+/// inline completion. A script on a real world is offered no private tab (`visible_strip`).
+///
+/// A line names a tab by its label (`Tab::label`: the name the person gave it, else its title).
+///
 /// The bookmarks and the history are the person's own and no script may read them (the
 /// `bookmark.*` and `history.*` commands are UI only, and this is the one other door into the same
 /// lists): a script on a real world is offered none of either, as it is offered no private tab.
 /// The window always is, and a test world's script is too (R9: the bench and the MCP server run
 /// there). A private tab makes no difference to them.
 pub(crate) struct FieldSuggest;
+
+/// The most rows Search Tabs shows, typing or not.
+const SEARCH_TABS_ROWS: usize = 8;
 
 impl Command for FieldSuggest {
     const ID: &'static str = "field.suggest";
@@ -141,10 +152,29 @@ impl Command for FieldSuggest {
                 },
                 "nothing typed: no suggestions",
             ),
+            Example::ok(
+                SuggestParams {
+                    text: String::new(),
+                    tabs: true,
+                },
+                "Search Tabs: the other open tabs, the most recently used first",
+            ),
         ]
     }
 
     fn run(ctx: &mut Ctx<'_>, p: SuggestParams) -> Result<Outcome<Vec<SuggestionLine>>, CmdError> {
+        if p.tabs {
+            let strip = visible_strip(ctx);
+            let lines = find_open(&strip, &p.text, SEARCH_TABS_ROWS)
+                .into_iter()
+                .filter_map(|id| strip.get(id))
+                .map(|t| SuggestionLine::OpenTab {
+                    id: t.id,
+                    title: t.label().to_owned(),
+                })
+                .collect();
+            return Ok(Outcome::Ready(lines));
+        }
         let st = ctx.state();
         let may_see_private = st.world_is_test || ctx.surface() == Surface::Ui;
         let offered = |t: &&Tab| !t.private || may_see_private;
@@ -156,7 +186,7 @@ impl Command for FieldSuggest {
             .filter(offered)
             .filter_map(|t| {
                 let url = t.url.as_ref()?.display_without_credentials();
-                Some((t.id, t.title.as_str(), url))
+                Some((t.id, t.label(), url))
             })
             .collect();
         let open: Vec<(TabId, &str, &str)> = tabs
