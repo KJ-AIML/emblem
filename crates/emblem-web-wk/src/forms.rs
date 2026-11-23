@@ -19,8 +19,11 @@
 //!
 //! **What a message must be (decision 11).** Before anything is read of it (`admits`, then the
 //! token bucket, then `read_message`): the posting frame is the main frame; the view is a tab's (not
-//! a pending window's), not private, not a reading view; the flag is on; the page's URL is http or
-//! https; at most `RATE_PER_S` messages a second per view (`Bucket`, monotonic clock). The body is a
+//! a pending window's), not private, not a reading view; the flag is on; the page the view
+//! committed (the delegate's, never `WKWebView.URL`, which during a provisional load is the
+//! address it is going to) is http or https, and the posting document's origin
+//! (`frameInfo.securityOrigin`) is that page's (review H1: a page that is leaving is never
+//! named by the site it goes to); at most `RATE_PER_S` messages a second per view (`Bucket`, monotonic clock). The body is a
 //! dictionary whose keys are exactly the kind's, `kind` one of `focus`, `left`, `sent`, `name`,
 //! `gone`, every value of its exact type (a boolean is not a number), a user name at most
 //! `MAX_USER_CHARS` characters, a password 1 to `MAX_PASSWORD_BYTES` bytes, neither with a control
@@ -29,8 +32,9 @@
 //!
 //! **Holds (decision 5).** A `sent` password becomes a `Secret` in the hold table (`Holds`:
 //! `HoldId -> (TabId, Site at send time, Secret, Instant)`), at most `HOLDS_PER_TAB` per tab (the
-//! oldest goes), never older than `HOLD_MAX` (checked whenever the table is touched: no timer), and
-//! dropped when its tab's view goes (`DestroyView`), on `vault_drop_hold`, and when the flag goes
+//! oldest goes), never older than `HOLD_MAX`: each hold has its own one-shot timer that drops it
+//! then, and every touch of the table and every effect the engine applies expire the old ones too
+//! (review L3); dropped when its tab's view goes (`DestroyView`), on `vault_drop_hold`, and when the flag goes
 //! off. Only `WebEvent::SignInSent {hold}` leaves web-wk; the app reads the password with
 //! `vault_with_hold`, inside a closure. The JavaScript string is copied out once (its UTF-16 units,
 //! zeroed after decoding) and the `Secret` zeroes its bytes on drop, as a best effort.
@@ -63,10 +67,12 @@ use emblem_primitives::{HoldId, Secret, SiteUrl, TabId, Username};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send};
-use objc2_foundation::{NSDictionary, NSError, NSNumber, NSRange, NSString};
+use objc2_foundation::{
+    NSDictionary, NSError, NSNumber, NSRange, NSRunLoop, NSRunLoopCommonModes, NSString, NSTimer,
+};
 use objc2_web_kit::{
-    WKContentWorld, WKScriptMessage, WKScriptMessageHandler, WKUserContentController, WKUserScript,
-    WKUserScriptInjectionTime, WKWebView,
+    WKContentWorld, WKFrameInfo, WKScriptMessage, WKScriptMessageHandler, WKUserContentController,
+    WKUserScript, WKUserScriptInjectionTime, WKWebView,
 };
 
 use crate::delegates::Delegate;
@@ -290,12 +296,46 @@ pub(crate) struct Sender {
     pub(crate) private: bool,
     pub(crate) reader: bool,
     pub(crate) flag_on: bool,
-    /// The view's page now.
+    /// The page the view committed last (`Delegate::committed_page`), not `WKWebView.URL`: during
+    /// a provisional load that is the address the view is going to, while the old document is
+    /// still there and posting (review H1).
     pub(crate) page: Option<SiteUrl>,
+    /// The origin of the document that posted (`frameInfo.securityOrigin`, as it was when it
+    /// posted).
+    pub(crate) origin: Option<Origin>,
+}
+
+/// A document's origin as WebKit gives it (`WKSecurityOrigin`): its port `None` when WebKit says
+/// 0 (the scheme's own).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Origin {
+    pub(crate) scheme: String,
+    pub(crate) host: String,
+    pub(crate) port: Option<u16>,
+}
+
+/// Is `origin` the origin of `page`: the same scheme, host and port (the scheme's own when left
+/// out)?
+fn same_origin(origin: &Origin, page: &SiteUrl) -> bool {
+    let bare = |h: &str| {
+        h.trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_ascii_lowercase()
+    };
+    let default = match page.scheme() {
+        "http" => 80,
+        "https" => 443,
+        _ => return false,
+    };
+    origin.scheme.eq_ignore_ascii_case(page.scheme())
+        && page.host_str().map(bare) == Some(bare(&origin.host))
+        && page.port_or_known_default() == Some(origin.port.unwrap_or(default))
 }
 
 /// The tab and page a message is let in for: the main frame of a tab's view that is not private
-/// or a reading view, the flag on, an http or https page. `None`: dropped.
+/// or a reading view, the flag on, an http or https page that the view committed, and a message
+/// posted by that page's origin (a document that is leaving, or one whose message comes after the
+/// next commit, is not the page's). `None`: dropped.
 pub(crate) fn admits(s: &Sender) -> Option<(TabId, SiteUrl)> {
     if !s.flag_on || !s.main_frame || s.private || s.reader {
         return None;
@@ -305,6 +345,9 @@ pub(crate) fn admits(s: &Sender) -> Option<(TabId, SiteUrl)> {
         .page
         .clone()
         .filter(|p| matches!(p.scheme(), "http" | "https"))?;
+    if !s.origin.as_ref().is_some_and(|o| same_origin(o, &page)) {
+        return None;
+    }
     Some((tab, page))
 }
 
@@ -522,13 +565,23 @@ fn delegate_of(web: &WKWebView) -> Option<Retained<Delegate>> {
         .map(Message::retain)
 }
 
-/// The page `web` shows now, as a tab's address.
+/// The page `web` has committed (its delegate's), as a tab's address. Not `WKWebView.URL`, which
+/// during a provisional load is the address the view is going to (review H1).
 fn page_of(web: &WKWebView) -> Option<SiteUrl> {
-    // SAFETY: a property read of a live view on the main thread.
-    let url = unsafe { web.URL() }?;
-    match crate::text::read_url(&*url.absoluteString()?) {
-        crate::text::UrlRead::Url(url) => Some(url),
-        crate::text::UrlRead::TooLong(_) | crate::text::UrlRead::Unusable => None,
+    delegate_of(web)?.committed_page()
+}
+
+/// The origin of the document a message came from.
+fn origin_of(frame: &WKFrameInfo) -> Origin {
+    // SAFETY: property reads of a live frame info and its origin on the main thread.
+    let (scheme, host, port) = unsafe {
+        let origin = frame.securityOrigin();
+        (origin.protocol(), origin.host(), origin.port())
+    };
+    Origin {
+        scheme: scheme.to_string(),
+        host: host.to_string(),
+        port: u16::try_from(port).ok().filter(|p| *p != 0),
     }
 }
 
@@ -593,8 +646,16 @@ impl FormsHandler {
 /// The engine's forms: the switch, the holds, the rate buckets, and the two scripts and the
 /// handler every installed controller shares.
 pub(crate) struct Forms {
+    /// Itself, for the hold timers.
+    me: Weak<Forms>,
     on: Cell<bool>,
     holds: RefCell<Holds>,
+    /// The delay of the one-shot timer that drops each new hold (`HOLD_MAX`; shorter in tests).
+    hold_life: Cell<Duration>,
+    /// Hold timers armed and not fired yet (diagnostics).
+    hold_timers: Cell<u64>,
+    /// Every message the handler was handed, before any check (diagnostics: what the script posts).
+    heard: Cell<u64>,
     buckets: RefCell<HashMap<TabId, Bucket>>,
     world: Retained<WKContentWorld>,
     script: Retained<WKUserScript>,
@@ -629,8 +690,12 @@ impl Forms {
             )
         };
         Rc::new_cyclic(|weak| Forms {
+            me: weak.clone(),
             on: Cell::new(false),
             holds: RefCell::new(Holds::default()),
+            hold_life: Cell::new(HOLD_MAX),
+            hold_timers: Cell::new(0),
+            heard: Cell::new(0),
             buckets: RefCell::new(HashMap::new()),
             world,
             script,
@@ -668,6 +733,46 @@ impl Forms {
 
     pub(crate) fn holds(&self) -> &RefCell<Holds> {
         &self.holds
+    }
+
+    /// Forgets every hold older than `HOLD_MAX` now (every effect the web engine applies does
+    /// this: review L3).
+    pub(crate) fn expire_holds(&self) {
+        if let Ok(mut holds) = self.holds.try_borrow_mut() {
+            holds.expire(Instant::now());
+        }
+    }
+
+    /// Drops `hold` when its life is over, on a one-shot timer of the main run loop, whether or
+    /// not anything touches the table by then (review L3). By its id: a monotonic clock stops
+    /// while the Mac sleeps, the timer's does not.
+    fn drop_later(&self, hold: HoldId) {
+        let forms = self.me.clone();
+        let tick = RcBlock::new(move |_timer: NonNull<NSTimer>| {
+            wk::guard(|| {
+                if let Some(forms) = forms.upgrade() {
+                    forms
+                        .hold_timers
+                        .set(forms.hold_timers.get().saturating_sub(1));
+                    if let Ok(mut holds) = forms.holds.try_borrow_mut() {
+                        holds.drop_hold(hold);
+                    }
+                }
+            });
+        });
+        self.hold_timers
+            .set(self.hold_timers.get().saturating_add(1));
+        // SAFETY: the timer is made and added on the main thread's run loop (the handler runs
+        // there), so its block, which holds a weak reference only, is called there; the run loop
+        // keeps the timer until it has fired once.
+        unsafe {
+            let timer = NSTimer::timerWithTimeInterval_repeats_block(
+                self.hold_life.get().as_secs_f64(),
+                false,
+                &tick,
+            );
+            NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes);
+        }
     }
 
     /// Is `script` one of ours (the same object, or the same source)?
@@ -745,6 +850,7 @@ impl Forms {
 
     /// A message from a page (see the module docs): checked, then an event for the engine.
     fn receive(&self, message: &WKScriptMessage) {
+        self.heard.set(self.heard.get().saturating_add(1));
         // SAFETY: property reads of a live message on the main thread.
         let (frame, web) = unsafe { (message.frameInfo(), message.webView()) };
         // SAFETY: a property read of a live frame info on the main thread.
@@ -761,7 +867,8 @@ impl Forms {
             private: delegate.is_private(),
             reader: delegate.is_reader(),
             flag_on: self.on.get(),
-            page: page_of(&web),
+            page: delegate.committed_page(),
+            origin: Some(origin_of(&frame)),
         };
         let Some((tab, page)) = admits(&sender) else {
             return;
@@ -794,6 +901,7 @@ impl Forms {
                 };
                 let hold = holds.hold(tab, site, password, Instant::now());
                 drop(holds);
+                self.drop_later(hold);
                 WebEvent::SignInSent {
                     tab,
                     page,
@@ -926,6 +1034,23 @@ impl WkEngine {
     /// Is the forms switch on (`set_forms_enabled`)? For tests and diagnostics.
     pub fn forms_enabled(&self) -> bool {
         self.forms.on()
+    }
+
+    /// How many messages the forms handler was handed, before any check (each one is a string
+    /// WebKit copied across processes). For tests and diagnostics.
+    pub fn vault_messages_heard(&self) -> u64 {
+        self.forms.heard.get()
+    }
+
+    /// How many hold timers are armed and have not fired. For tests and diagnostics.
+    pub fn vault_hold_timers(&self) -> u64 {
+        self.forms.hold_timers.get()
+    }
+
+    /// For tests: the timer that drops each new hold fires after `life` (at most `HOLD_MAX`, so a
+    /// hold never lives longer than decision 5 says).
+    pub fn set_hold_life(&mut self, life: Duration) {
+        self.forms.hold_life.set(life.min(HOLD_MAX));
     }
 
     /// Fills `tab`'s page on `site`: `user` into an empty name box, and `secret` into the password
@@ -1436,6 +1561,14 @@ mod tests {
         assert!(read_message(&Lone).is_none());
     }
 
+    fn origin(scheme: &str, host: &str, port: Option<u16>) -> Option<Origin> {
+        Some(Origin {
+            scheme: scheme.to_owned(),
+            host: host.to_owned(),
+            port,
+        })
+    }
+
     fn sender() -> Sender {
         Sender {
             main_frame: true,
@@ -1444,7 +1577,66 @@ mod tests {
             reader: false,
             flag_on: true,
             page: Some(SiteUrl::parse("https://example.com/login").unwrap()),
+            origin: origin("https", "example.com", None),
         }
+    }
+
+    /// Review H1: the message is the committed page's only when the document that posted it is of
+    /// that page's origin (a page that is leaving, or a message that comes after the next commit,
+    /// is dropped).
+    #[test]
+    fn a_message_from_another_origin_than_the_committed_page_is_dropped() {
+        let from = |o: Option<Origin>| {
+            admits(&Sender {
+                origin: o,
+                ..sender()
+            })
+            .is_some()
+        };
+        assert!(from(origin("https", "example.com", None)));
+        assert!(from(origin("https", "EXAMPLE.com", None)), "hosts by case");
+        assert!(
+            from(origin("https", "example.com", Some(443))),
+            "the scheme's own port"
+        );
+        assert!(!from(origin("https", "bank.example", None)), "another host");
+        assert!(!from(origin("http", "example.com", None)), "another scheme");
+        assert!(
+            !from(origin("https", "example.com", Some(8443))),
+            "another port"
+        );
+        assert!(
+            !from(origin("https", "www.example.com", None)),
+            "not the site: the origin"
+        );
+        assert!(!from(None), "no origin");
+        let local = |page: &str, o: Option<Origin>| {
+            admits(&Sender {
+                page: SiteUrl::parse(page).ok(),
+                origin: o,
+                ..sender()
+            })
+            .is_some()
+        };
+        assert!(local(
+            "http://127.0.0.1:8123/a",
+            origin("http", "127.0.0.1", Some(8123))
+        ));
+        assert!(!local(
+            "http://127.0.0.1:8123/a",
+            origin("http", "localhost", Some(8123))
+        ));
+        assert!(local("http://[::1]:9/", origin("http", "::1", Some(9))));
+    }
+
+    /// Review L2: the script sends nothing longer than the handler takes (and the handler's own
+    /// limits stay the backstop). A user name of `MAX_USER_CHARS` characters is at most twice as
+    /// many UTF-16 units; a password of `MAX_PASSWORD_BYTES` bytes at most as many units.
+    #[test]
+    fn the_script_caps_what_it_posts_at_the_handlers_limits() {
+        assert!(SCRIPT.contains(&format!("m.user.length > {}", MAX_USER_CHARS * 2)));
+        assert!(SCRIPT.contains(&format!("m.password.length > {}", MAX_PASSWORD_BYTES)));
+        assert!(SCRIPT.contains("if (!fits(m)) return;"));
     }
 
     /// Decision 11 and Task M row 26: who may post.
@@ -1456,6 +1648,7 @@ mod tests {
         );
         let http = Sender {
             page: Some(SiteUrl::parse("http://127.0.0.1:8123/").unwrap()),
+            origin: origin("http", "127.0.0.1", Some(8123)),
             ..sender()
         };
         assert!(admits(&http).is_some());

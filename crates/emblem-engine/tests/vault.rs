@@ -597,12 +597,15 @@ fn a_first_step_name_crosses_to_the_second_step_on_the_same_domain_only() -> Res
     assert_eq!(prompts(&w).map(|p| p.user.as_str()), Some("t4-user"));
     w.press("vault.answerPrompt", json!({ "answer": "notNow" }))?;
 
-    // From another registrable domain: not used.
+    // From another registrable domain: not used. (Each report comes from the page the tab is on:
+    // one from another site is not the tab's at all, review H1.)
+    commit(&mut w, tab, "https://login.other.org/")?;
     w.ev(sign_in_name(
         tab,
         url("https://login.other.org/")?,
         user("t4-user")?,
     ))?;
+    commit(&mut w, tab, "https://example.com/password")?;
     send(&mut w, tab, "https://example.com/password", "", 8)?;
     commit(&mut w, tab, "https://example.com/home")?;
     w.ev(sign_in_checked(tab, HoldId(8), false))?;
@@ -610,12 +613,14 @@ fn a_first_step_name_crosses_to_the_second_step_on_the_same_domain_only() -> Res
     w.press("vault.answerPrompt", json!({ "answer": "notNow" }))?;
 
     // Older than five minutes: not used.
+    commit(&mut w, tab, "https://login.example.com/")?;
     w.ev(sign_in_name(
         tab,
         url("https://login.example.com/")?,
         user("t4-user")?,
     ))?;
     w.clock.advance(emblem_domain::vault::FIRST_STEP_MS);
+    commit(&mut w, tab, "https://auth.example.com/password")?;
     send(&mut w, tab, "https://auth.example.com/password", "", 9)?;
     commit(&mut w, tab, "https://example.com/home")?;
     w.ev(sign_in_checked(tab, HoldId(9), false))?;
@@ -1135,5 +1140,278 @@ fn no_password_and_no_stray_username_anywhere() -> Res<()> {
             "{debug}"
         );
     }
+    Ok(())
+}
+
+// ---- P4 F-page: the review's findings (`review-p4-page.md`) -------------------------------------
+
+/// H1: during a navigation the page that is leaving still posts, and the web engine used to name
+/// it by the address it is going to. A `SignInSent` or a `SignInName` whose page is not on the
+/// tab's site holds nothing, prompts nothing and plants no first-step name.
+#[test]
+fn a_page_that_is_leaving_holds_nothing_for_the_site_it_goes_to() -> Res<()> {
+    let mut w = W::on(false)?;
+    let tab = w.open("https://evil.example/", false)?;
+    w.index(json!([]))?;
+    // evil.example sends itself to bank.example; before the commit it posts as bank.example.
+    let from = w.mark();
+    send(&mut w, tab, "https://bank.example/", "victim@mail", 7)?;
+    assert_eq!(drops(w.since(from)), [HoldId(7)], "its hold is dropped");
+    assert!(w.vault().signin.holds().is_empty(), "nothing in flight");
+    w.ev(sign_in_name(
+        tab,
+        url("https://bank.example/")?,
+        user("victim@mail")?,
+    ))?;
+    commit(&mut w, tab, "https://bank.example/")?;
+    w.ev(sign_in_checked(tab, HoldId(7), false))?;
+    assert!(prompts(&w).is_none(), "no prompt for the bank");
+    // The bank's own password-only step: the planted name is not its username.
+    send(&mut w, tab, "https://bank.example/", "", 8)?;
+    commit(&mut w, tab, "https://bank.example/home")?;
+    w.ev(sign_in_checked(tab, HoldId(8), false))?;
+    assert_eq!(prompts(&w).map(|p| p.user.as_str()), Some(""));
+    Ok(())
+}
+
+/// H1, the other way round: the person typed the bank's address (the tab is on it already) and the
+/// old page, still alive, posts as itself.
+#[test]
+fn the_old_page_of_a_typed_address_holds_nothing() -> Res<()> {
+    let mut w = W::on(false)?;
+    let tab = w.open("https://evil.example/", false)?;
+    w.index(json!([]))?;
+    w.ui("tab.navigate", json!({ "url": "https://bank.example/" }))?;
+    let from = w.mark();
+    send(&mut w, tab, "https://evil.example/", "victim@mail", 7)?;
+    assert_eq!(drops(w.since(from)), [HoldId(7)]);
+    assert!(w.vault().signin.holds().is_empty());
+    Ok(())
+}
+
+/// M4: `field_site`'s two checks, each on its own.
+#[test]
+fn an_offer_needs_the_selected_tab_and_the_tabs_own_site() -> Res<()> {
+    let mut w = W::on(false)?;
+    let tab = w.open(PAGE, false)?;
+    // Another site than the tab's: no offer, and the index is not even asked for.
+    let from = w.mark();
+    w.ev(sign_in_field(
+        tab,
+        url("https://bank.example/login")?,
+        FieldKind::Password,
+        true,
+    ))?;
+    assert!(w.since(from).is_empty(), "{:?}", w.since(from));
+    assert!(w.vault().pending_field.is_none());
+    w.index(json!([
+        { "id": 1, "site": SITE, "user": "t4-user", "lastUsedS": null },
+        { "id": 2, "site": "https://bank.example", "user": "t4-user", "lastUsedS": null }
+    ]))?;
+    w.ev(sign_in_field(
+        tab,
+        url("https://bank.example/login")?,
+        FieldKind::Password,
+        true,
+    ))?;
+    assert!(
+        w.vault().offer.is_none(),
+        "the bank's accounts on example.com"
+    );
+    // A tab that is not selected: no offer, though its page is its own site.
+    let other = w.open("https://example.org/", false)?;
+    assert_ne!(other, tab);
+    let from = w.mark();
+    w.ev(sign_in_field(tab, url(PAGE)?, FieldKind::Password, true))?;
+    assert!(w.vault().offer.is_none(), "a background tab");
+    assert!(w.since(from).is_empty());
+    // Control: selected, on its own site.
+    w.ui("tab.select", json!({ "id": tab.0 }))?;
+    w.ev(sign_in_field(tab, url(PAGE)?, FieldKind::Password, true))?;
+    assert_eq!(
+        w.vault().offer.as_ref().map(|o| o.offers.exact.clone()),
+        Some(vec![LoginId(1)])
+    );
+    Ok(())
+}
+
+/// M1: the check at the commit runs before the new page's forms script exists (it answers "a box
+/// is there"); the page is asked again when it has loaded.
+#[test]
+fn a_sign_in_that_loads_a_new_page_is_checked_again_when_it_has_loaded() -> Res<()> {
+    let mut w = W::on(false)?;
+    let tab = w.open(PAGE, false)?;
+    w.index(json!([]))?;
+    send(&mut w, tab, PAGE, "t4-user", 7)?;
+    // A load that ends with no commit (an XHR sign-in, a 204) is not a reason to ask.
+    let from = w.mark();
+    w.ev(WebEvent::LoadFinished { tab })?;
+    assert_eq!(checks(w.since(from)), 0);
+    let from = w.mark();
+    commit(&mut w, tab, "https://example.com/home")?;
+    assert_eq!(checks(w.since(from)), 1, "asked at the commit");
+    // What web-wk answers while the new document has no forms script yet.
+    w.ev(sign_in_checked(tab, HoldId(7), true))?;
+    assert!(prompts(&w).is_none());
+    let from = w.mark();
+    w.ev(WebEvent::LoadFinished { tab })?;
+    assert_eq!(
+        w.since(from)
+            .iter()
+            .filter(|e| matches!(e, Effect::VaultCheckSignIn { .. }))
+            .collect::<Vec<_>>(),
+        [&Effect::VaultCheckSignIn {
+            tab,
+            hold: HoldId(7)
+        }],
+        "asked again when the page has loaded"
+    );
+    w.ev(sign_in_checked(tab, HoldId(7), false))?;
+    assert!(prompts(&w).is_some(), "and it worked");
+    Ok(())
+}
+
+/// M2: an offer's ids are a snapshot. `vault.fill` asks the index as it is now whether the login
+/// is still offered for the offer's site.
+#[test]
+fn fill_refuses_a_login_that_now_names_another_sites_sign_in() -> Res<()> {
+    let (mut w, tab) = offered()?;
+    w.clock.advance(CLICK_GUARD_MS);
+    // The index changed under the open offer: id 1 is now the bank's.
+    let bank = serde_json::from_value(json!([
+        { "id": 1, "site": "https://bank.example", "user": "me", "lastUsedS": null }
+    ]))?;
+    w.engine.install_state(
+        |mut st| {
+            st.vault.index = Some(bank);
+            st
+        },
+        &mut w.web,
+        &mut w.host,
+    );
+    assert!(w.vault().offer.is_some(), "the offer is still up");
+    let from = w.mark();
+    let got = w.press("vault.fill", json!({ "tab": tab.0, "login": 1 }));
+    assert_eq!(got.err().map(|e| e.code), Some(ErrorCode::BadParams));
+    assert!(
+        !w.since(from)
+            .iter()
+            .any(|e| matches!(e, Effect::VaultFill { .. }))
+    );
+    Ok(())
+}
+
+/// M2: a reloaded index refreshes the open offer (or closes it): an id that is another site's now
+/// is no longer listed, and an offer that changed re-arms its click guard.
+#[test]
+fn a_reloaded_index_refreshes_the_open_offer() -> Res<()> {
+    let mut w = W::on(false)?;
+    let tab = w.open(PAGE, false)?;
+    w.index(json!([
+        { "id": 1, "site": SITE, "user": "t4-user", "lastUsedS": null },
+        { "id": 2, "site": SITE, "user": "t4-other", "lastUsedS": null }
+    ]))?;
+    w.ev(sign_in_field(tab, url(PAGE)?, FieldKind::Password, true))?;
+    let shown = w
+        .vault()
+        .offer
+        .as_ref()
+        .map(|o| o.shown_at)
+        .ok_or("an offer")?;
+    w.clock.advance(CLICK_GUARD_MS);
+    // The same index again: the offer stays as it was.
+    w.index(json!([
+        { "id": 1, "site": SITE, "user": "t4-user", "lastUsedS": null },
+        { "id": 2, "site": SITE, "user": "t4-other", "lastUsedS": null }
+    ]))?;
+    assert_eq!(w.vault().offer.as_ref().map(|o| o.shown_at), Some(shown));
+    // Id 1 is the bank's now.
+    w.index(json!([
+        { "id": 1, "site": "https://bank.example", "user": "me", "lastUsedS": null },
+        { "id": 2, "site": SITE, "user": "t4-other", "lastUsedS": null }
+    ]))?;
+    let offer = w.vault().offer.clone().ok_or("still an offer")?;
+    assert_eq!(offer.offers.exact, [LoginId(2)]);
+    assert!(offer.shown_at > shown, "a changed offer re-arms the guard");
+    let got = w.press("vault.fill", json!({ "login": 2 }));
+    assert_eq!(got.err().map(|e| e.code), Some(ErrorCode::Unavailable));
+    // Nothing of this site any more: the offer goes.
+    w.index(one_saved(1, "https://bank.example", "me"))?;
+    assert!(w.vault().offer.is_none());
+    Ok(())
+}
+
+/// L1: a prompt belongs to its tab. A sign-in in a background tab never replaces the selected
+/// tab's prompt or drops its hold.
+#[test]
+fn a_background_tab_never_replaces_the_selected_tabs_prompt() -> Res<()> {
+    let mut w = W::on(false)?;
+    let a = w.open(PAGE, false)?;
+    let b = w.open("https://other.example/login", false)?;
+    w.ui("tab.select", json!({ "id": a.0 }))?;
+    w.index(json!([]))?;
+    send(&mut w, a, PAGE, "t4-user", 7)?;
+    commit(&mut w, a, "https://example.com/home")?;
+    w.ev(sign_in_checked(a, HoldId(7), false))?;
+    assert_eq!(prompts(&w).map(|p| p.hold), Some(HoldId(7)));
+    // Tab B, in the background, fakes a sign-in that "worked".
+    let from = w.mark();
+    send(&mut w, b, "https://other.example/login", "t4-user", 8)?;
+    commit(&mut w, b, "https://other.example/home")?;
+    w.ev(sign_in_checked(b, HoldId(8), false))?;
+    assert_eq!(
+        prompts(&w).map(|p| p.hold),
+        Some(HoldId(7)),
+        "A's prompt stays"
+    );
+    let dropped = drops(w.since(from));
+    assert!(!dropped.contains(&HoldId(7)), "A's hold stays: {dropped:?}");
+    assert!(dropped.contains(&HoldId(8)), "B's goes: {dropped:?}");
+    // A's own next sign-in replaces A's prompt, as before.
+    send(&mut w, a, "https://example.com/home", "t4-user", 9)?;
+    commit(&mut w, a, "https://example.com/next")?;
+    w.ev(sign_in_checked(a, HoldId(9), false))?;
+    assert_eq!(prompts(&w).map(|p| p.hold), Some(HoldId(9)));
+    Ok(())
+}
+
+/// L5: `vault.fill`'s own private-tab wall, with an offer and an index that would let it fill.
+#[test]
+fn fill_refuses_a_private_tab_that_has_an_offer() -> Res<()> {
+    let mut w = W::on(false)?;
+    let tab = w.open(PAGE, true)?;
+    let index = serde_json::from_value(one_saved(1, SITE, "t4-user"))?;
+    let offer = emblem_domain::vault::OfferShown {
+        tab,
+        site: site(SITE)?,
+        kind: FieldKind::Password,
+        rect: PageRect {
+            x: 0.0,
+            y: 0.0,
+            w: 10.0,
+            h: 10.0,
+        },
+        offers: emblem_domain::vault::Offers {
+            exact: vec![LoginId(1)],
+            siblings: vec![],
+        },
+        shown_at: Millis(1),
+    };
+    w.engine.install_state(
+        |mut st| {
+            st.vault.index = Some(index);
+            st.vault.offer = Some(offer);
+            st
+        },
+        &mut w.web,
+        &mut w.host,
+    );
+    w.clock.advance(CLICK_GUARD_MS);
+    let from = w.mark();
+    let got = w.press("vault.fill", json!({ "tab": tab.0, "login": 1 }));
+    let err = got.err().ok_or("refused")?;
+    assert_eq!(err.code, ErrorCode::Unavailable);
+    assert!(err.message.contains("private"), "{}", err.message);
+    assert!(w.since(from).is_empty());
     Ok(())
 }

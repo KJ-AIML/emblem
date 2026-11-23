@@ -167,6 +167,8 @@ fn counts(st: &BrowserState, id: TabId) -> Option<&Tab> {
 struct Flight {
     tracker: Tracker,
     prompt: Option<SavePrompt>,
+    /// The window's selected tab when the call began.
+    selected: Option<TabId>,
 }
 
 impl Flight {
@@ -174,11 +176,14 @@ impl Flight {
         Flight {
             tracker: st.vault.signin.clone(),
             prompt: st.vault.prompt.clone(),
+            selected: st.strip.selected,
         }
     }
 
-    /// Each step as an effect or an event. One prompt at a time: a new one replaces the one up,
-    /// whose hold is dropped.
+    /// Each step as an effect or an event. One prompt at a time, and a prompt belongs to its tab
+    /// (review L1): a new one replaces the one up (whose hold is dropped) only when that one is the
+    /// same tab's, or when the new one is the selected tab's. A prompt of another tab that is not
+    /// selected never replaces it: the new one's hold is dropped instead.
     fn steps(&mut self, ctx: &mut Ctx<'_>, steps: Vec<Step>) {
         for step in steps {
             match step {
@@ -187,6 +192,13 @@ impl Flight {
                 Step::Compare { hold, login } => ctx.effect(Effect::VaultCompare { hold, login }),
                 Step::Drop { hold } => ctx.effect(Effect::VaultDropHold { hold }),
                 Step::Prompt(prompt) => {
+                    let yields = self.prompt.as_ref().is_some_and(|up| {
+                        up.tab != prompt.tab && self.selected != Some(prompt.tab)
+                    });
+                    if yields {
+                        ctx.effect(Effect::VaultDropHold { hold: prompt.hold });
+                        continue;
+                    }
                     self.close_prompt(ctx);
                     ctx.emit(Event::VaultPromptShown {
                         prompt: prompt.clone(),
@@ -288,14 +300,20 @@ fn show_offer(ctx: &mut Ctx<'_>, field: PendingField, index: &[Kept]) {
     });
 }
 
+/// The site of `page`, if it is the site `tab` is on: a report from a page that is leaving (or
+/// one the web engine named by the address the tab is going to) is not the tab's (review H1).
+fn page_site(tab: &Tab, page: &SiteUrl) -> Option<Site> {
+    let site = Site::of_url(page)?;
+    (tab.url.as_ref().and_then(Site::of_url).as_ref() == Some(&site)).then_some(site)
+}
+
 /// May `tab` show an offer for a field on `page`: it is the selected tab, and `page` is on the
 /// site the tab is on? Then that site.
 fn field_site(st: &BrowserState, tab: &Tab, page: &SiteUrl) -> Option<Site> {
     if st.strip.selected != Some(tab.id) {
         return None;
     }
-    let site = Site::of_url(page)?;
-    (tab.url.as_ref().and_then(Site::of_url).as_ref() == Some(&site)).then_some(site)
+    page_site(tab, page)
 }
 
 fn close_offer_of(ctx: &mut Ctx<'_>, tab: TabId, flight: &mut Flight) {
@@ -359,7 +377,7 @@ pub(super) fn on_web_event(ctx: &mut Ctx<'_>, ev: &WebEvent) {
         WebEvent::SignInFieldLeft { .. } => close_offer_of(ctx, id, &mut flight),
         WebEvent::SignInSent {
             page, user, hold, ..
-        } => match Site::of_url(page) {
+        } => match page_site(tab, page) {
             Some(site) => {
                 // The saved list decides between a prompt and a compare: load it now.
                 if st.vault.index.is_none() && flight.tracker.pending_field().is_none() {
@@ -371,10 +389,11 @@ pub(super) fn on_web_event(ctx: &mut Ctx<'_>, ev: &WebEvent) {
                         .on_sent(id, site, user.clone(), *hold, now, &st.vault.never);
                 flight.steps(ctx, steps);
             }
+            // Not the tab's site: held for nothing (review H1).
             None => ctx.effect(Effect::VaultDropHold { hold: *hold }),
         },
         WebEvent::SignInName { page, user, .. } => {
-            if let Some(site) = Site::of_url(page) {
+            if let Some(site) = page_site(tab, page) {
                 let steps = flight.tracker.on_first_step(id, site, user.clone(), now);
                 flight.steps(ctx, steps);
             }
@@ -408,6 +427,20 @@ pub(super) fn on_committed(ctx: &mut Ctx<'_>, id: TabId) {
     let mut flight = Flight::of(st);
     close_offer_of(ctx, id, &mut flight);
     let steps = flight.tracker.on_committed(id, ctx.now());
+    flight.steps(ctx, steps);
+    flight.finish(ctx);
+}
+
+/// `tab`'s page has loaded (`tab.webEvent`'s `LoadFinished`): a sign-in in flight whose tab
+/// committed a new document since is checked again, now that the document's forms script is
+/// there (review M1).
+pub(super) fn on_load_finished(ctx: &mut Ctx<'_>, id: TabId) {
+    let st = ctx.state();
+    if counts(st, id).is_none() {
+        return;
+    }
+    let mut flight = Flight::of(st);
+    let steps = flight.tracker.on_load_finished(id, ctx.now());
     flight.steps(ctx, steps);
     flight.finish(ctx);
 }
@@ -657,6 +690,26 @@ impl Command for VaultFill {
             ));
         }
         kept(ctx, p.login)?;
+        // The offer's ids are a snapshot: the index as it is now must still offer the login for
+        // the offer's site, in the same group (review M2). `wide` is not kept in the offer; with
+        // it, the exact group is the same and the siblings are a superset, so a sibling that the
+        // offer listed must still be one.
+        let now = offers(
+            &offer.site,
+            offer.kind,
+            true,
+            ctx.state().vault.index.as_deref().unwrap_or_default(),
+        );
+        let still = if offer.offers.exact.contains(&p.login) {
+            now.exact.contains(&p.login)
+        } else {
+            now.siblings.contains(&p.login)
+        };
+        if !still {
+            return Err(CmdError::bad_params(
+                "that saved sign-in is not offered here any more",
+            ));
+        }
         if ctx.now().0.saturating_sub(offer.shown_at.0) < CLICK_GUARD_MS {
             return Err(CmdError::new(
                 ErrorCode::Unavailable,
@@ -965,6 +1018,16 @@ vault_command!(
         ctx.emit(Event::VaultIndexLoaded {
             entries: p.entries.clone(),
         });
+        // The open offer's ids are the old index's: it is worked out again from the new one (the
+        // same stays as it is; a change re-arms its guard; nothing left closes it) (review M2).
+        if let Some(open) = st.vault.offer.as_ref()
+            && waiting.as_ref().is_none_or(|f| f.0 != open.tab)
+        {
+            // `wide` is not kept in the offer: an offer with siblings was wide.
+            let wide = !open.offers.siblings.is_empty();
+            let field = (open.tab, open.site.clone(), open.kind, wide, open.rect);
+            show_offer(ctx, field, &p.entries);
+        }
         if let Some(field) = waiting {
             let still = counts(st, field.0)
                 .and_then(|tab| tab.url.as_ref().map(|u| (tab, u)))

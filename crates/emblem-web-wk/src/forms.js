@@ -5,7 +5,11 @@
 // `__emblemVault`, not the handler, not the prototypes this world uses.
 (() => {
   if (window.__emblemVault) return;
+  // Nothing longer than the handler takes is posted: WebKit would copy it across processes first.
+  const fits = (m) => !(typeof m.user === 'string' && m.user.length > 512)
+    && !(typeof m.password === 'string' && m.password.length > 4096);
   const post = (m) => {
+    if (!fits(m)) return;
     try { window.webkit.messageHandlers.emblemVault.postMessage(m); } catch (_) {}
   };
 

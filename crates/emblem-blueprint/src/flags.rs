@@ -62,7 +62,9 @@ pub struct Flags {
     /// Passwords (P4): offer to save a sign-in after it worked, and offer saved accounts under
     /// sign-in fields, kept in the Mac's keychain. Off by default (R6): with it off there is no
     /// forms script, no keychain call, and the vault commands answer `Unavailable`; the Passwords
-    /// page shows only its switch.
+    /// page shows only its switch. While it is on, the page-world passkey shim (P4 decision 21)
+    /// hides WebAuthn from every site, so security keys used as a second factor are refused too
+    /// (review M3, accepted as a limit the Settings text states).
     pub passwords: bool,
 }
 
@@ -253,7 +255,7 @@ impl Flags {
                 "flags.passwords",
                 Section::Privacy,
                 "Passwords",
-                "Offer to save sign-ins and offer saved accounts under sign-in fields (kept in your Mac's keychain).",
+                "Offer to save sign-ins and offer saved accounts under sign-in fields (kept in your Mac's keychain). While it is on, sites cannot offer passkeys or security keys in Emblem.",
                 FieldKind::Bool,
             ),
         ];
@@ -512,7 +514,7 @@ mod tests {
         assert_eq!(field.label, "Passwords");
         assert_eq!(
             field.help,
-            "Offer to save sign-ins and offer saved accounts under sign-in fields (kept in your Mac's keychain)."
+            "Offer to save sign-ins and offer saved accounts under sign-in fields (kept in your Mac's keychain). While it is on, sites cannot offer passkeys or security keys in Emblem."
         );
         assert!(!field.needs_restart);
         assert_eq!(field.warning, None);

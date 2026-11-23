@@ -143,7 +143,9 @@ macro_rules! define_secret_ids {
 }
 
 define_secret_ids! {
-    /// One saved sign-in in the vault's index, for as long as the index is loaded.
+    /// One saved sign-in in the vault's index. Stable within a run: the same saved sign-in keeps
+    /// its id across every reload of the index, and an id is never reused for another one (P4
+    /// review M2: an open offer's ids must not come to name another site's account).
     LoginId,
     /// One password a page sent, held by the web engine (at most 5 minutes).
     HoldId,

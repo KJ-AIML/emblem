@@ -6,7 +6,9 @@
 //! - **Hold.** A sent sign-in (`on_sent`) is held as (site at send time, username, hold), one per
 //!   tab: a second one from the same tab drops the first. A "Never" site is dropped at once.
 //! - **Check.** Within `SENT_WINDOW_MS`, a new main-frame document (`on_committed`) asks at once
-//!   whether a password box is still on the page; a form gone in place (`on_forms_gone`) asks after
+//!   whether a password box is still on the page, and again when it has loaded
+//!   (`on_load_finished`: at the commit its forms script is not there yet, which answers "a box is
+//!   there"); a form gone in place (`on_forms_gone`) asks after
 //!   `SETTLE_MS` (`expire` gives the `Check` when the time has come; `next_due` says when).
 //! - **Settle.** No box (`on_checked(.., false, ..)`): a prompt, or a `Compare` when the same
 //!   (site, username) is saved already; a box: keep waiting until the window ends, then drop.
@@ -56,6 +58,10 @@ struct Sent {
     settle_due: Option<Millis>,
     /// The page said it worked and the same (site, username) is saved: compared off-screen.
     comparing: Option<LoginId>,
+    /// A new main-frame document committed since the send: it is asked again when it has loaded
+    /// (`on_load_finished`), since at the commit its forms script is not there yet.
+    #[serde(default)]
+    committed: bool,
 }
 
 /// A first step's name, for the password-only step after it.
@@ -155,6 +161,7 @@ impl Tracker {
             at: now,
             settle_due: None,
             comparing: None,
+            committed: false,
         });
         steps
     }
@@ -192,6 +199,28 @@ impl Tracker {
                 return false;
             }
             s.settle_due = None;
+            s.committed = true;
+            steps.push(Step::Check { tab, hold: s.hold });
+            true
+        });
+        steps
+    }
+
+    /// `tab`'s page has loaded: a sign-in whose tab committed a new document since the send is
+    /// asked again now (at the commit the new document had no forms script yet, and a check then
+    /// answers "a password box is still there"). A load with no commit since the send asks
+    /// nothing. Still bounded by `SENT_WINDOW_MS`.
+    pub fn on_load_finished(&mut self, tab: TabId, now: Millis) -> Vec<Step> {
+        let mut steps = Vec::new();
+        self.sent.retain_mut(|s| {
+            if s.tab != tab || s.comparing.is_some() || !s.committed {
+                return true;
+            }
+            if since(now, s.at) >= SENT_WINDOW_MS {
+                steps.push(Step::Drop { hold: s.hold });
+                return false;
+            }
+            s.committed = false;
             steps.push(Step::Check { tab, hold: s.hold });
             true
         });
