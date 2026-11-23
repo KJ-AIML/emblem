@@ -61,6 +61,9 @@ pub enum VaultError {
     WouldPrompt,
     /// No keychain, no authenticator, or not built yet.
     Unavailable,
+    /// An add-only save found a sign-in saved already for that site and username: nothing was
+    /// written (V-M4).
+    Duplicate,
     /// Another `OSStatus`.
     Os(i32),
 }
@@ -73,6 +76,17 @@ pub struct KeptItem {
     pub last_used_s: Option<u64>,
 }
 
+/// How a save writes (V-M4). A save never overwrites by accident: only an explicit replace of a
+/// login the person knows (the "Update password?" prompt, an edit of that login) may.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveMode {
+    /// A new sign-in only: one saved already for (site, username) is `VaultError::Duplicate`, and
+    /// is left exactly as it was (Add, a prompt with no login to update, every import row).
+    AddOnly,
+    /// The explicit update of a known login: its password is replaced (added if it went meanwhile).
+    Replace,
+}
+
 /// Where passwords are kept (P4): the login keychain, a test world's file keychain, or memory. The
 /// app and the testkit implement it; the engine never calls it.
 pub trait VaultStore: Send + Sync {
@@ -80,13 +94,16 @@ pub trait VaultStore: Send + Sync {
     fn read(&self, site: &Site, user: &Username) -> Result<Secret, VaultError>;
     /// Never shows a prompt: `WouldPrompt` instead.
     fn read_quiet(&self, site: &Site, user: &Username) -> Result<Secret, VaultError>;
-    /// Updates the saved one or adds it.
+    /// Writes the password for (`site`, `user`) as `mode` says: `AddOnly` never touches a saved
+    /// one (`Duplicate`); `Replace` updates it (or adds it). `last_used_s: None` keeps a saved
+    /// one's last-used time.
     fn save(
         &self,
         site: &Site,
         user: &Username,
         secret: &Secret,
         last_used_s: Option<u64>,
+        mode: SaveMode,
     ) -> Result<(), VaultError>;
     fn touch(&self, site: &Site, user: &Username, at_s: u64) -> Result<(), VaultError>;
     fn delete(&self, site: &Site, user: &Username) -> Result<(), VaultError>;

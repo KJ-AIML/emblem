@@ -11,7 +11,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use emblem_domain::vault::Site;
-use emblem_engine::{Authenticator, KeptItem, SecretBoard, VaultError, VaultStore};
+use emblem_engine::{Authenticator, KeptItem, SaveMode, SecretBoard, VaultError, VaultStore};
 use emblem_primitives::{Secret, Username};
 
 /// How many times each `VaultStore` method was called (failed calls included).
@@ -163,21 +163,29 @@ impl VaultStore for FakeVault {
         )
     }
 
+    /// As the keychain does: `AddOnly` of a saved one is `Duplicate` and changes nothing;
+    /// `Replace` overwrites (or adds); `None` keeps a saved one's last-used time.
     fn save(
         &self,
         site: &Site,
         user: &Username,
         secret: &Secret,
         last_used_s: Option<u64>,
+        mode: SaveMode,
     ) -> Result<(), VaultError> {
         self.call(
             |c| &mut c.save,
             |items| {
+                let key = (site.clone(), user.clone());
+                let saved = items.get(&key).and_then(|i| i.last_used_s);
+                if mode == SaveMode::AddOnly && items.contains_key(&key) {
+                    return Err(VaultError::Duplicate);
+                }
                 items.insert(
-                    (site.clone(), user.clone()),
+                    key,
                     Item {
                         password: secret.expose().to_owned(),
-                        last_used_s,
+                        last_used_s: last_used_s.or(saved),
                     },
                 );
                 Ok(())
@@ -315,7 +323,8 @@ mod tests {
         let v = FakeVault::new();
         assert!(v.is_empty());
         let pass = Secret::new("Throwaway-Pass-1".to_owned());
-        v.save(&site(), &user(), &pass, Some(5)).unwrap();
+        v.save(&site(), &user(), &pass, Some(5), SaveMode::AddOnly)
+            .unwrap();
         assert_eq!(v.len(), 1);
         assert!(v.read(&site(), &user()).unwrap().same_as(&pass));
         assert!(v.read_quiet(&site(), &user()).unwrap().same_as(&pass));
@@ -325,12 +334,30 @@ mod tests {
         assert_eq!(listed[0].last_used_s, Some(5));
         v.touch(&site(), &user(), 9).unwrap();
         assert_eq!(v.last_used_of(&site(), &user()), Some(9));
-        // Saving again updates.
+        // An add-only save of a saved one is refused and changes nothing (V-M4).
+        assert_eq!(
+            v.save(
+                &site(),
+                &user(),
+                &Secret::new("Throwaway-Pass-9".to_owned()),
+                Some(1),
+                SaveMode::AddOnly,
+            )
+            .unwrap_err(),
+            VaultError::Duplicate
+        );
+        assert_eq!(
+            v.password_of(&site(), &user()).as_deref(),
+            Some("Throwaway-Pass-1")
+        );
+        assert_eq!(v.last_used_of(&site(), &user()), Some(9));
+        // A replace updates, and keeps the last use when given none.
         v.save(
             &site(),
             &user(),
             &Secret::new("Throwaway-Pass-2".to_owned()),
             None,
+            SaveMode::Replace,
         )
         .unwrap();
         assert_eq!(v.len(), 1);
@@ -338,6 +365,7 @@ mod tests {
             v.password_of(&site(), &user()).as_deref(),
             Some("Throwaway-Pass-2")
         );
+        assert_eq!(v.last_used_of(&site(), &user()), Some(9));
         v.delete(&site(), &user()).unwrap();
         assert!(v.is_empty());
         assert_eq!(v.read(&site(), &user()).unwrap_err(), VaultError::NotFound);
@@ -355,12 +383,12 @@ mod tests {
                 list: 1,
                 read: 2,
                 read_quiet: 1,
-                save: 2,
+                save: 3,
                 touch: 2,
                 delete: 2,
             }
         );
-        assert_eq!(v.calls().total(), 10);
+        assert_eq!(v.calls().total(), 11);
     }
 
     #[test]
@@ -369,8 +397,14 @@ mod tests {
         v.fail_with(Some(VaultError::WouldPrompt));
         assert_eq!(v.list().unwrap_err(), VaultError::WouldPrompt);
         assert_eq!(
-            v.save(&site(), &user(), &Secret::new("x".to_owned()), None)
-                .unwrap_err(),
+            v.save(
+                &site(),
+                &user(),
+                &Secret::new("x".to_owned()),
+                None,
+                SaveMode::Replace
+            )
+            .unwrap_err(),
             VaultError::WouldPrompt
         );
         assert!(v.is_empty(), "a failed save keeps nothing");

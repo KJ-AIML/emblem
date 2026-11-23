@@ -28,7 +28,7 @@ use std::time::Duration;
 
 use emblem_domain::vault::{Kept, import::ImportReport};
 use emblem_domain::vault::{REVEAL_MS, Site};
-use emblem_engine::{Effect, ImportSource, KeptItem, VaultError, VaultStore, WebError};
+use emblem_engine::{Effect, ImportSource, KeptItem, SaveMode, VaultError, VaultStore, WebError};
 use emblem_primitives::{Clock, HoldId, LoginId, Millis, Secret, SecretRef, TabId, Username};
 use emblem_web_wk::WkEngine;
 use gpui::{AsyncApp, Context, Global, WeakEntity};
@@ -49,6 +49,9 @@ use crate::wiring::{SystemClock, log};
 pub const FIELDS_GONE: &str = "Couldn't find the sign-in fields anymore";
 /// A keychain call that failed or was refused (a Deny in the system's prompt included).
 pub const REFUSED: &str = "The keychain refused it";
+/// An add (Add…, a "Save password?" with no saved login to update, an edit onto another's name)
+/// that found a sign-in saved already for that site and username: nothing was overwritten (V-M4).
+pub const SAVED_ALREADY: &str = "A password for that site and username is saved already";
 /// A login the index named that this run no longer knows.
 pub const GONE: &str = "That password isn't saved anymore";
 /// The Trash offer went.
@@ -244,10 +247,12 @@ pub enum Done {
         hold: HoldId,
         result: Result<Secret, VaultError>,
     },
-    /// A save, edit, delete or touch: how many of its calls failed.
+    /// A save, edit, delete or touch: how many of its calls failed, and how many add-only writes
+    /// found the sign-in saved already (nothing overwritten).
     Wrote {
         what: &'static str,
         failed: usize,
+        saved_already: usize,
     },
     Imported(Result<ImportReport, ImportFail>),
     Proved(Proving, bool),
@@ -318,6 +323,11 @@ pub struct Keeper {
     pub reveal: Reveal,
     pub import: Import,
     clock: Arc<dyn Clock + Send + Sync>,
+    /// A list is out (its answer has not come): a `VaultLoadIndex` meanwhile asks for no other.
+    listing: bool,
+    /// The last list failed (V-L8): the Passwords page says so and offers to try again; the next
+    /// need (a field, the page, Try Again) lists again.
+    list_failed: bool,
 }
 
 impl Keeper {
@@ -330,6 +340,8 @@ impl Keeper {
             reveal: Reveal::default(),
             import: Import::default(),
             clock,
+            listing: false,
+            list_failed: false,
         }
     }
 
@@ -349,8 +361,22 @@ impl Keeper {
         }
     }
 
-    fn list() -> Step {
+    fn list(&mut self) -> Step {
+        self.listing = true;
+        self.list_failed = false;
         Step::Off(Job::new(|s| Done::Listed(s.store.list())))
+    }
+
+    /// Whether the last list failed and none has worked since (the Passwords page's "Try Again").
+    pub fn list_failed(&self) -> bool {
+        self.list_failed
+    }
+
+    /// The app quits (V-M1): a copied password still waiting for its 90 s timer is cleared now if
+    /// nothing was copied since (the timer dies with the process); what is shown and the pads go.
+    pub fn on_quit(&mut self) {
+        self.clip.quit(self.backend.board.as_mut());
+        self.forget_page();
     }
 
     fn read(site: Site, user: Username, purpose: Purpose) -> Step {
@@ -376,7 +402,9 @@ impl Keeper {
     /// What to do for `effect`. Not a vault effect: nothing.
     pub fn start(&mut self, effect: &Effect, held: &mut dyn Holds) -> Vec<Step> {
         match effect {
-            Effect::VaultLoadIndex => vec![Keeper::list()],
+            // One list at a time (bounded: a failed one is tried again only by the next need).
+            Effect::VaultLoadIndex if self.listing => vec![],
+            Effect::VaultLoadIndex => vec![self.list()],
             Effect::VaultFill {
                 tab,
                 site,
@@ -429,13 +457,20 @@ impl Keeper {
                 };
                 let site = site.clone();
                 let user = user.clone();
-                let old = (*replace)
-                    .and_then(|r| self.ids.get(r).cloned())
-                    .filter(|old| *old != (site.clone(), user.clone()));
+                // V-M4: only the explicit update of a login this run knows, under its own name,
+                // replaces; everything else (Add, a prompt with nothing to update) is add-only.
+                let known = (*replace).and_then(|r| self.ids.get(r).cloned());
+                let mode = if known.as_ref() == Some(&(site.clone(), user.clone())) {
+                    SaveMode::Replace
+                } else {
+                    SaveMode::AddOnly
+                };
+                let old = known.filter(|old| *old != (site.clone(), user.clone()));
                 let at = self.now_s();
                 vec![Step::Off(Job::new(move |s| {
                     let mut failed = 0;
-                    match s.store.save(&site, &user, &secret, Some(at)) {
+                    let mut saved_already = 0;
+                    match s.store.save(&site, &user, &secret, Some(at), mode) {
                         Ok(()) => {
                             if let Some((old_site, old_user)) = old
                                 && s.store.delete(&old_site, &old_user).is_err()
@@ -443,12 +478,14 @@ impl Keeper {
                                 failed += 1;
                             }
                         }
+                        Err(VaultError::Duplicate) => saved_already += 1,
                         Err(_) => failed += 1,
                     }
                     drop(secret);
                     Done::Wrote {
                         what: "save",
                         failed,
+                        saved_already,
                     }
                 }))]
             }
@@ -495,14 +532,18 @@ impl Keeper {
                 };
                 let site = site.clone();
                 let user = user.clone();
-                vec![Step::Off(Job::new(move |s| Done::Wrote {
-                    what: "edit",
-                    failed: edit(
+                vec![Step::Off(Job::new(move |s| {
+                    let wrote = edit(
                         s.store.as_ref(),
                         (&old_site, &old_user),
                         (&site, &user),
                         new_secret,
-                    ),
+                    );
+                    Done::Wrote {
+                        what: "edit",
+                        failed: usize::from(wrote.is_err_and(|e| e != VaultError::Duplicate)),
+                        saved_already: usize::from(wrote == Err(VaultError::Duplicate)),
+                    }
                 }))]
             }
             Effect::VaultDelete { logins } => {
@@ -519,6 +560,7 @@ impl Keeper {
                     Done::Wrote {
                         what: "delete",
                         failed: failed + unknown,
+                        saved_already: 0,
                     }
                 }))]
             }
@@ -548,10 +590,18 @@ impl Keeper {
         }
     }
 
-    /// What to do with `done`.
-    pub fn answer(&mut self, done: Done) -> Vec<Step> {
+    /// What to do with `done`; `on`: the `passwords` flag is on NOW (V-L7). An answer that comes
+    /// after the flag went off makes no keychain, LocalAuthentication, fill or reveal step: its
+    /// secret drops, and only what tidies up runs (a reveal's hide, the clipboard's clear, an
+    /// import's end).
+    pub fn answer(&mut self, done: Done, on: bool) -> Vec<Step> {
+        if !on {
+            return self.answer_off(done);
+        }
         match done {
             Done::Listed(Ok(items)) => {
+                self.listing = false;
+                self.list_failed = false;
                 let kept = self.ids.assign(items);
                 vec![Step::Tell(
                     "vault.indexLoaded",
@@ -560,7 +610,9 @@ impl Keeper {
             }
             Done::Listed(Err(e)) => {
                 log(&format!("vault list: {e:?}"));
-                vec![Step::Notice(REFUSED.to_owned())]
+                self.listing = false;
+                self.list_failed = true;
+                vec![Step::Notice(REFUSED.to_owned()), Step::Redraw]
             }
             Done::Read { purpose, result } => match (purpose, result) {
                 (
@@ -621,11 +673,18 @@ impl Keeper {
                 }
             },
             Done::QuietRead { hold, result } => vec![Step::Compare { hold, read: result }],
-            Done::Wrote { what, failed } => {
-                let mut steps = vec![Keeper::list()];
+            Done::Wrote {
+                what,
+                failed,
+                saved_already,
+            } => {
+                let mut steps = vec![self.list()];
                 if failed > 0 {
                     log(&format!("vault {what}: {failed} failed"));
                     steps.push(Step::Notice(REFUSED.to_owned()));
+                } else if saved_already > 0 {
+                    log(&format!("vault {what}: {saved_already} saved already"));
+                    steps.push(Step::Notice(SAVED_ALREADY.to_owned()));
                 }
                 steps
             }
@@ -636,7 +695,7 @@ impl Keeper {
                 }
                 vec![
                     Step::Tell("vault.imported", Wire(json!({ "report": report }))),
-                    Keeper::list(),
+                    self.list(),
                 ]
             }
             Done::Imported(Err(fail)) => {
@@ -670,6 +729,7 @@ impl Keeper {
                     vec![Step::Off(Job::new(move |s| Done::Wrote {
                         what: "touch",
                         failed: usize::from(s.store.touch(&site, &user, at).is_err()),
+                        saved_already: 0,
                     }))]
                 }
                 None => vec![],
@@ -683,8 +743,7 @@ impl Keeper {
                 }
             }
             Done::Due(Wake::Clear(serial)) => {
-                let now = self.now();
-                self.clip.due(serial, self.backend.board.as_mut(), now);
+                self.clip.due(serial, self.backend.board.as_mut());
                 vec![]
             }
             Done::Picked(None) => {
@@ -703,6 +762,43 @@ impl Keeper {
         }
     }
 
+    /// `answer` with the flag off: nothing that reaches the keychain, LocalAuthentication, a
+    /// page's fill or the reveal; every secret in `done` drops here.
+    fn answer_off(&mut self, done: Done) -> Vec<Step> {
+        match done {
+            Done::Listed(_) => {
+                self.listing = false;
+                vec![]
+            }
+            Done::Due(Wake::Hide(serial)) => {
+                if self.reveal.due(serial) {
+                    vec![Step::Redraw]
+                } else {
+                    vec![]
+                }
+            }
+            // The clipboard is not the keychain: a copy made before the flag went off is still
+            // cleared on time.
+            Done::Due(Wake::Clear(serial)) => {
+                self.clip.due(serial, self.backend.board.as_mut());
+                vec![]
+            }
+            Done::Imported(_) | Done::Picked(_) => {
+                self.import.running = false;
+                self.import.path = None;
+                vec![]
+            }
+            Done::Trashed(went) => vec![Step::Notice(
+                if went { TRASHED } else { NOT_TRASHED }.to_owned(),
+            )],
+            Done::Read { .. }
+            | Done::QuietRead { .. }
+            | Done::Wrote { .. }
+            | Done::Proved(..)
+            | Done::Filled { .. } => vec![],
+        }
+    }
+
     /// The page went, or the flag went off: the password shown and the pads go.
     pub fn forget_page(&mut self) {
         self.reveal.hide();
@@ -716,34 +812,35 @@ fn compared(hold: HoldId, same: bool) -> Value {
 }
 
 /// An edit: the new name gets the password (the new one, or the old one read back), then the old
-/// name goes if the name changed (added first, so a failure loses nothing). Answers how many calls
-/// failed.
+/// name goes if the name changed (added first, so a failure loses nothing). The same name is
+/// replaced; a new name is add-only (V-M4: a rename onto a sign-in saved already is `Duplicate`
+/// and overwrites nothing, the old one kept).
 fn edit(
     store: &dyn VaultStore,
     old: (&Site, &Username),
     new: (&Site, &Username),
     secret: Option<Secret>,
-) -> usize {
+) -> Result<(), VaultError> {
     let secret = match secret {
         Some(s) => s,
-        None => match store.read(old.0, old.1) {
-            Ok(s) => s,
-            Err(_) => return 1,
-        },
+        None => store.read(old.0, old.1)?,
     };
     let last = store
         .list()
         .ok()
         .and_then(|l| l.into_iter().find(|i| i.site == *old.0 && i.user == *old.1))
         .and_then(|i| i.last_used_s);
-    if store.save(new.0, new.1, &secret, last).is_err() {
-        return 1;
-    }
+    let mode = if old == new {
+        SaveMode::Replace
+    } else {
+        SaveMode::AddOnly
+    };
+    store.save(new.0, new.1, &secret, last, mode)?;
     drop(secret);
-    if old != new && store.delete(old.0, old.1).is_err() {
-        return 1;
+    if old != new {
+        store.delete(old.0, old.1)?;
     }
-    0
+    Ok(())
 }
 
 // ---- the GPUI driver ------------------------------------------------------------------------------
@@ -805,9 +902,11 @@ pub fn trash_imported_file(cx: &mut Context<Browser>) {
     }
 }
 
-/// Hands `done` to the keeper and does what it says next.
-fn answer(ctx: &VaultCtx, done: Done, cx: &mut Context<Browser>) {
-    if let Some(steps) = ctx.with(|k| k.answer(done)) {
+/// Hands `done` to the keeper, with whether the `passwords` flag is on NOW (`b`'s state: an answer
+/// can come long after its call, the flag turned off meanwhile, V-L7), and does what it says next.
+fn answer(ctx: &VaultCtx, done: Done, b: &Browser, cx: &mut Context<Browser>) {
+    let on = b.state().settings.flags.passwords;
+    if let Some(steps) = ctx.with(|k| k.answer(done, on)) {
         drive(ctx, steps, cx);
     }
 }
@@ -834,7 +933,7 @@ fn drive(ctx: &VaultCtx, steps: Vec<Step>, cx: &mut Context<Browser>) {
                         .background_executor()
                         .spawn(async move { job.run(&stores) })
                         .await;
-                    with_weak_browser(&this, cx, |_, cx| answer(&ctx, done, cx));
+                    with_weak_browser(&this, cx, |b, cx| answer(&ctx, done, b, cx));
                 })
                 .detach();
             }
@@ -851,8 +950,8 @@ fn drive(ctx: &VaultCtx, steps: Vec<Step>, cx: &mut Context<Browser>) {
                 );
                 cx.spawn(async move |this: WeakEntity<Browser>, cx: &mut AsyncApp| {
                     let ok = rx.await.unwrap_or(false);
-                    with_weak_browser(&this, cx, |_, cx| {
-                        answer(&ctx, Done::Proved(then, ok), cx);
+                    with_weak_browser(&this, cx, |b, cx| {
+                        answer(&ctx, Done::Proved(then, ok), b, cx);
                     });
                 })
                 .detach();
@@ -873,8 +972,8 @@ fn drive(ctx: &VaultCtx, steps: Vec<Step>, cx: &mut Context<Browser>) {
                 let answered = ctx.clone();
                 let done: Box<dyn FnOnce(bool)> = Box::new(move |ok| {
                     back.spawn(async move |cx: &mut AsyncApp| {
-                        with_weak_browser(&weak, cx, |_, cx| {
-                            answer(&answered, Done::Filled { login, ok }, cx);
+                        with_weak_browser(&weak, cx, |b, cx| {
+                            answer(&answered, Done::Filled { login, ok }, b, cx);
                         });
                     })
                     .detach();
@@ -883,7 +982,7 @@ fn drive(ctx: &VaultCtx, steps: Vec<Step>, cx: &mut Context<Browser>) {
                 drop(secret);
                 if let Err(e) = started {
                     log(&format!("vault fill: {e}"));
-                    answer(&ctx, Done::Filled { login, ok: false }, cx);
+                    answer(&ctx, Done::Filled { login, ok: false }, b, cx);
                 }
             }),
             Step::Compare { hold, read } => later(cx, move |b, cx| {
@@ -898,7 +997,7 @@ fn drive(ctx: &VaultCtx, steps: Vec<Step>, cx: &mut Context<Browser>) {
                     cx.background_executor()
                         .timer(Duration::from_millis(ms))
                         .await;
-                    with_weak_browser(&this, cx, |_, cx| answer(&ctx, Done::Due(wake), cx));
+                    with_weak_browser(&this, cx, |b, cx| answer(&ctx, Done::Due(wake), b, cx));
                 })
                 .detach();
             }
@@ -908,7 +1007,9 @@ fn drive(ctx: &VaultCtx, steps: Vec<Step>, cx: &mut Context<Browser>) {
                 let weak = cx.weak_entity();
                 emblem_sys_mac::search_import::choose_csv(PICK_CSV, move |path| {
                     back.spawn(async move |cx: &mut AsyncApp| {
-                        with_weak_browser(&weak, cx, |_, cx| answer(&ctx, Done::Picked(path), cx));
+                        with_weak_browser(&weak, cx, |b, cx| {
+                            answer(&ctx, Done::Picked(path), b, cx)
+                        });
                     })
                     .detach();
                 });
@@ -918,7 +1019,9 @@ fn drive(ctx: &VaultCtx, steps: Vec<Step>, cx: &mut Context<Browser>) {
                 let weak = cx.weak_entity();
                 emblem_sys_mac::trash::recycle(&path, move |went| {
                     back.spawn(async move |cx: &mut AsyncApp| {
-                        with_weak_browser(&weak, cx, |_, cx| answer(&ctx, Done::Trashed(went), cx));
+                        with_weak_browser(&weak, cx, |b, cx| {
+                            answer(&ctx, Done::Trashed(went), b, cx)
+                        });
                     })
                     .detach();
                 });

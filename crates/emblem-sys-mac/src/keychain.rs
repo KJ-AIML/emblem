@@ -27,7 +27,8 @@ use objc2_core_foundation::{
 };
 use objc2_security::{
     SecItemAdd, SecItemCopyMatching, SecItemDelete, SecItemUpdate, errSecAuthFailed,
-    errSecInteractionNotAllowed, errSecItemNotFound, errSecSuccess, errSecUserCanceled,
+    errSecDuplicateItem, errSecInteractionNotAllowed, errSecItemNotFound, errSecSuccess,
+    errSecUserCanceled,
 };
 
 use crate::keychain_file::{self, FileKeychain};
@@ -55,6 +56,9 @@ pub enum KeychainError {
     WouldPrompt,
     #[error("no keychain here")]
     Unavailable,
+    /// An add found an item saved already for that site and username (nothing was written).
+    #[error("saved already")]
+    Duplicate,
     #[error("keychain error {0}")]
     Os(i32),
 }
@@ -72,6 +76,7 @@ pub fn status_error(status: i32) -> KeychainError {
         s if s == errSecItemNotFound => KeychainError::NotFound,
         s if s == errSecAuthFailed || s == errSecUserCanceled => KeychainError::Denied,
         s if s == errSecInteractionNotAllowed => KeychainError::WouldPrompt,
+        s if s == errSecDuplicateItem => KeychainError::Duplicate,
         s => KeychainError::Os(s),
     }
 }
@@ -168,21 +173,41 @@ impl Keychain {
         self.read_as(&self.label, Whose::Own, site, user, quiet)
     }
 
-    /// Updates the item for (`site`, `user`), or adds it. The comment is set only for `Some`.
-    pub fn save(
+    /// Adds a NEW item for (`site`, `user`), and only that (V-M4): an item saved already for them
+    /// is `Duplicate`, and is left exactly as it was (`SecItemAdd`, never an update). The comment
+    /// is set only for `Some`.
+    pub fn add(
         &self,
         site: &Site,
         user: &Username,
         secret: &Secret,
         last_used_s: Option<u64>,
     ) -> Result<(), KeychainError> {
-        self.with_file(|file| {
+        self.with_file(false, |file| {
+            self.add_in(file, site, user, secret, last_used_s)
+        })
+    }
+
+    /// Replaces the password of the item for (`site`, `user`) (the explicit update of a known
+    /// login: "Update password?", an edit), or adds it when it has gone meanwhile. The comment is
+    /// set only for `Some`.
+    pub fn replace(
+        &self,
+        site: &Site,
+        user: &Username,
+        secret: &Secret,
+        last_used_s: Option<u64>,
+    ) -> Result<(), KeychainError> {
+        self.with_file(false, |file| {
             let data = CFData::from_bytes(secret.expose().as_bytes());
-            let comment = last_used_s.map(|s| CFString::from_str(&s.to_string()));
             let fields = new_query();
             set(&fields, k_sec_value_data(), &data);
-            if let Some(comment) = &comment {
-                set(&fields, k_sec_attr_comment(), comment);
+            if let Some(s) = last_used_s {
+                set(
+                    &fields,
+                    k_sec_attr_comment(),
+                    &CFString::from_str(&s.to_string()),
+                );
             }
             let query = self.identity(&self.label, Whose::Own, site, user, Use::Search, file);
             // SAFETY: both dictionaries are live CF dictionaries of CF keys and values.
@@ -190,19 +215,39 @@ impl Keychain {
             if status != errSecItemNotFound {
                 return checked(status);
             }
-            let add = self.identity(&self.label, Whose::Own, site, user, Use::Add, file);
-            set(&add, k_sec_value_data(), &data);
-            if let Some(comment) = &comment {
-                set(&add, k_sec_attr_comment(), comment);
-            }
-            // SAFETY: `add` is a live CF dictionary; no result is asked for (null out-parameter).
-            checked(unsafe { SecItemAdd(as_dict(&add), std::ptr::null_mut()) })
+            self.add_in(file, site, user, secret, last_used_s)
         })
+    }
+
+    /// `SecItemAdd` of Emblem's own item (`add`, and `replace` of an item that went).
+    fn add_in(
+        &self,
+        file: Option<&FileKeychain>,
+        site: &Site,
+        user: &Username,
+        secret: &Secret,
+        last_used_s: Option<u64>,
+    ) -> Result<(), KeychainError> {
+        let add = self.identity(&self.label, Whose::Own, site, user, Use::Add, file);
+        set(
+            &add,
+            k_sec_value_data(),
+            &CFData::from_bytes(secret.expose().as_bytes()),
+        );
+        if let Some(s) = last_used_s {
+            set(
+                &add,
+                k_sec_attr_comment(),
+                &CFString::from_str(&s.to_string()),
+            );
+        }
+        // SAFETY: `add` is a live CF dictionary; no result is asked for (null out-parameter).
+        checked(unsafe { SecItemAdd(as_dict(&add), std::ptr::null_mut()) })
     }
 
     /// Sets the item's last-used time.
     pub fn touch(&self, site: &Site, user: &Username, at_s: u64) -> Result<(), KeychainError> {
-        self.with_file(|file| {
+        self.with_file(false, |file| {
             let query = self.identity(&self.label, Whose::Own, site, user, Use::Search, file);
             let changes = new_query();
             set(
@@ -217,7 +262,7 @@ impl Keychain {
 
     /// Deletes the item for (`site`, `user`) with the label, and nothing else.
     pub fn delete(&self, site: &Site, user: &Username) -> Result<(), KeychainError> {
-        self.with_file(|file| {
+        self.with_file(false, |file| {
             let query = self.identity(&self.label, Whose::Own, site, user, Use::Search, file);
             // SAFETY: `query` is a live CF dictionary of CF keys and values.
             checked(unsafe { SecItemDelete(as_dict(&query)) })
@@ -256,16 +301,9 @@ impl Keychain {
         quiet: bool,
     ) -> Result<Secret, KeychainError> {
         let no_ui = no_ui(quiet, self.file.is_some());
-        self.with_file(|file| {
+        self.with_file(no_ui, |file| {
             let query = self.read_query(label, whose, site, user, no_ui, file);
-            // A file keychain's call is inside `no_prompt` already (`with_file`): the login
-            // keychain's quiet read goes through it here (never twice: its lock is not reentrant).
-            let found = if no_ui && file.is_none() {
-                keychain_file::no_prompt(|| copy_matching(&query))
-            } else {
-                copy_matching(&query)
-            }
-            .map_err(|e| {
+            let found = copy_matching(&query).map_err(|e| {
                 // With the prompt refused up front, the legacy keychain says "denied" (measured):
                 // nobody was asked, so it is the prompt that was refused.
                 if no_ui && e == KeychainError::Denied {
@@ -295,7 +333,7 @@ impl Keychain {
         if self.file.is_none() {
             return Err(KeychainError::Unavailable);
         }
-        self.with_file(|file| {
+        self.with_file(true, |file| {
             let (whose, auth_type, access) = match kind {
                 TestItem::AnotherApp { html_form } => (
                     Whose::Foreign,
@@ -328,7 +366,7 @@ impl Keychain {
     }
 
     fn list_labelled(&self, label: &str) -> Result<Vec<KeychainItem>, KeychainError> {
-        self.with_file(|file| {
+        self.with_file(false, |file| {
             let query = self.base(label, Use::Search, file);
             set(&query, k_sec_return_attributes(), CFBoolean::new(true));
             set(&query, k_sec_match_limit(), k_sec_match_limit_all());
@@ -358,15 +396,20 @@ impl Keychain {
         })
     }
 
-    /// Runs `f` with the file keychain held (calls on one file keychain go one at a time), and,
-    /// for a file keychain, with the keychain's user interaction off for the whole call
-    /// (`keychain_file::no_prompt`): a test keychain never shows a dialog, whatever the call.
+    /// Runs `f` under the process's interaction switch's lock (`keychain_file`):
+    /// - a file keychain: with the file keychain held (its calls go one at a time) and inside
+    ///   `no_prompt` (a test keychain never shows a dialog, whatever the call);
+    /// - the login keychain, `quiet`: inside `no_prompt` (the quiet read);
+    /// - the login keychain otherwise: `may_prompt` (never while another thread has the switch
+    ///   off).
     fn with_file<R>(
         &self,
+        quiet: bool,
         f: impl FnOnce(Option<&FileKeychain>) -> Result<R, KeychainError>,
     ) -> Result<R, KeychainError> {
         match &self.file {
-            None => f(None),
+            None if quiet => keychain_file::no_prompt(|| f(None)),
+            None => keychain_file::may_prompt(|| f(None)),
             Some(file) => {
                 let held = file
                     .lock()
@@ -581,7 +624,8 @@ mod tests {
         assert_eq!(status_error(-25293), KeychainError::Denied);
         assert_eq!(status_error(-128), KeychainError::Denied);
         assert_eq!(status_error(-25308), KeychainError::WouldPrompt);
-        assert_eq!(status_error(-25299), KeychainError::Os(-25299));
+        assert_eq!(status_error(-25299), KeychainError::Duplicate);
+        assert_eq!(status_error(-25291), KeychainError::Os(-25291));
         assert_eq!(
             KeychainError::Os(-25300).to_string(),
             "keychain error -25300"
@@ -618,9 +662,11 @@ mod tests {
         assert!(asking.get(k_sec_use_authentication_ui()).is_none());
     }
 
+    /// Every check of the process's interaction switch is in this one test: the switch is the
+    /// process's, so two tests flipping it at once would see each other. No keychain is touched:
+    /// only the switch, read back.
     #[test]
-    fn the_no_prompt_switch_is_off_inside_and_back_after() {
-        // No keychain is touched: only the process's switch, read back.
+    fn the_no_prompt_switch_is_off_inside_and_put_back_as_it_was() {
         let seen = keychain_file::no_prompt(|| Ok(keychain_file::interaction_allowed_now()));
         assert_eq!(seen, Ok(false), "interaction is off inside");
         let nested = keychain_file::no_prompt(|| {
@@ -634,6 +680,70 @@ mod tests {
         assert!(
             keychain_file::interaction_allowed_now(),
             "and back on after"
+        );
+
+        // The EARLIER state comes back, not `true` (Task M survivor: restoring `true`).
+        keychain_file::set_interaction_allowed_for_test(false);
+        let inside = keychain_file::no_prompt(|| Ok(keychain_file::interaction_allowed_now()));
+        let after = keychain_file::interaction_allowed_now();
+        keychain_file::set_interaction_allowed_for_test(true);
+        assert_eq!(inside, Ok(false));
+        assert!(!after, "the switch was off before, so it is off after");
+
+        // V-L1: a panic inside puts the switch back, and the thread is not left "inside".
+        let caught = std::panic::catch_unwind(|| {
+            keychain_file::no_prompt::<()>(|| panic!("t4 a panic inside a quiet call"))
+        });
+        assert!(caught.is_err());
+        assert!(
+            keychain_file::interaction_allowed_now(),
+            "a panic inside leaves the switch as it was"
+        );
+        assert!(!keychain_file::inside_now(), "and this thread outside");
+        keychain_file::set_interaction_allowed_for_test(false);
+        let caught = std::panic::catch_unwind(|| {
+            keychain_file::no_prompt::<()>(|| panic!("t4 a panic inside a quiet call"))
+        });
+        let after = keychain_file::interaction_allowed_now();
+        keychain_file::set_interaction_allowed_for_test(true);
+        assert!(caught.is_err());
+        assert!(!after, "the earlier state, off, after a panic too");
+
+        // Fail closed (Task M survivor: the read-back): a switch that will not turn off means the
+        // call is never made.
+        keychain_file::ignore_switch_for_test(true);
+        let ran = std::cell::Cell::new(false);
+        let got = keychain_file::no_prompt(|| {
+            ran.set(true);
+            Ok(())
+        });
+        keychain_file::ignore_switch_for_test(false);
+        assert_eq!(got, Err(KeychainError::WouldPrompt));
+        assert!(!ran.get(), "the call was not made");
+        assert!(keychain_file::interaction_allowed_now());
+
+        // V-L2: a call that may prompt waits while another thread has the switch off, so it never
+        // runs with the switch off under it.
+        let (in_tx, in_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let quiet = std::thread::spawn(move || {
+            keychain_file::no_prompt(|| {
+                let _told = in_tx.send(());
+                let _waited = go_rx.recv();
+                Ok(())
+            })
+        });
+        in_rx.recv().unwrap();
+        let prompting = std::thread::spawn(|| {
+            keychain_file::may_prompt(|| Ok(keychain_file::interaction_allowed_now()))
+        });
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        go_tx.send(()).unwrap();
+        assert_eq!(quiet.join().unwrap(), Ok(()));
+        assert_eq!(
+            prompting.join().unwrap(),
+            Ok(true),
+            "the prompting call ran only once the switch was back on"
         );
     }
 

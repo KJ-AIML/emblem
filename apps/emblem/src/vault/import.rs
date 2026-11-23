@@ -2,9 +2,11 @@
 //! main thread), the domain's `parse_csv` and `plan`, the writes, and the report; and the Search
 //! keychain import (Search's items, each password read one by one).
 //!
-//! An item already saved for a (site, username) is **kept, never overwritten**: the domain's `plan`
-//! moves such rows aside, and the writer checks again against the keychain as it is when it
-//! writes (an index can be stale), so importing the same file twice adds nothing. Each row's
+//! An item already saved for a (site, username) is **kept, never overwritten**, and that is a
+//! write-time guarantee (V-M4, V-L4): every row is written add-only (`SaveMode::AddOnly`), so a
+//! sign-in saved meanwhile (a prompt's Save while a long import runs) answers `Duplicate` and is
+//! counted "already saved", never replaced. The domain's `plan` and the writer's list only spare
+//! the keychain the calls; importing the same file twice adds nothing. Each row's
 //! password is dropped as soon as it is written or refused. The file's path stays here, app-side,
 //! for the Trash offer; the engine never sees it.
 
@@ -16,7 +18,7 @@ use emblem_domain::vault::import::{
     ImportError, ImportReport, MAX_IMPORT_BYTES, Parsed, Skip, parse_csv, plan,
 };
 use emblem_domain::vault::{Kept, Site};
-use emblem_engine::{KeptItem, VaultStore};
+use emblem_engine::{KeptItem, SaveMode, VaultError, VaultStore};
 use emblem_primitives::{LoginId, Username};
 
 use super::backend::ForeignVault;
@@ -112,9 +114,10 @@ pub fn import_csv_file(path: &Path, store: &dyn VaultStore) -> Result<ImportRepo
     Ok(write_rows(planned, store, keys(&items)))
 }
 
-/// Writes the planned rows: a row already saved (in `existing`, or written earlier in this run)
-/// is counted `AlreadySaved` and not written; a write that fails is counted `failed`. Each row's
-/// password drops as the loop moves on.
+/// Writes the planned rows, each add-only: a row already saved (in `existing`, written earlier in
+/// this run, or found by the add itself: `Duplicate`) is counted `AlreadySaved` and never
+/// overwritten; a write that fails is counted `failed`. Each row's password drops as the loop
+/// moves on.
 pub fn write_rows(
     parsed: Parsed,
     store: &dyn VaultStore,
@@ -133,9 +136,19 @@ pub fn write_rows(
             *skipped.entry(Skip::AlreadySaved).or_default() += 1;
             continue;
         }
-        match store.save(&row.site, &row.user, &row.password, row.last_used_s) {
+        match store.save(
+            &row.site,
+            &row.user,
+            &row.password,
+            row.last_used_s,
+            SaveMode::AddOnly,
+        ) {
             Ok(()) => {
                 added += 1;
+                existing.insert(key);
+            }
+            Err(VaultError::Duplicate) => {
+                *skipped.entry(Skip::AlreadySaved).or_default() += 1;
                 existing.insert(key);
             }
             Err(_) => failed += 1,
@@ -170,12 +183,22 @@ pub fn import_search(
             *report.skipped.entry(Skip::AlreadySaved).or_default() += 1;
             continue;
         }
-        let written = search
-            .read(&item.site, &item.user)
-            .and_then(|secret| store.save(&item.site, &item.user, &secret, item.last_used_s));
+        let written = search.read(&item.site, &item.user).and_then(|secret| {
+            store.save(
+                &item.site,
+                &item.user,
+                &secret,
+                item.last_used_s,
+                SaveMode::AddOnly,
+            )
+        });
         match written {
             Ok(()) => {
                 report.added += 1;
+                existing.insert(key);
+            }
+            Err(VaultError::Duplicate) => {
+                *report.skipped.entry(Skip::AlreadySaved).or_default() += 1;
                 existing.insert(key);
             }
             Err(_) => report.failed += 1,
