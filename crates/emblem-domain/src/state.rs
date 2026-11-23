@@ -451,8 +451,10 @@ impl BrowserState {
                 self.curtain_tabs.remove(id);
                 self.picks.remove(id);
                 self.zoom.forget_tab(*id);
+                self.vault.forget_tab(*id);
             }
             Event::TabSelected { id, at } => {
+                self.vault.on_selected(*id);
                 let before = self.strip.selected;
                 if self.strip.select(*id) {
                     if let Some(left) = before {
@@ -817,7 +819,7 @@ impl BrowserState {
                     self.vault.offer = None;
                 }
             }
-            Event::VaultSignIn { tracker } => self.vault.signin = tracker.clone(),
+            Event::VaultSignIn { tracker } => self.vault.take_tracker(tracker),
             Event::VaultPromptShown { prompt } => self.vault.prompt = Some(prompt.clone()),
             Event::VaultPromptClosed { tab } => {
                 if self.vault.prompt.as_ref().is_some_and(|p| p.tab == *tab) {

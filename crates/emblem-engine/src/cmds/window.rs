@@ -9,6 +9,7 @@
 //! through `SettingsChanged`): dragging its edge ends in one `window.setSidebarWidth`.
 
 use emblem_blueprint::{TabsPosition, clamp_sidebar_width};
+use emblem_domain::vault::PageRect;
 use emblem_domain::{BrowserState, Event, IconKey, Life};
 use emblem_primitives::{DisabledReason, DownloadId, ErrorCode, TabId};
 use schemars::JsonSchema;
@@ -215,6 +216,22 @@ pub(crate) struct Probe {
     /// The downloads list, newest first. A private tab's download is left out unless the world
     /// is a test world (R4).
     pub downloads: Vec<ProbeDownload>,
+    /// Passwords (P4), in a test world only (absent in a real one): whether an offer list or a
+    /// save prompt is up, where the list is and how many rows it has. Never a site or a username.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vault: Option<ProbeVault>,
+}
+
+/// The vault's facts in `window.probe` (test worlds).
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ProbeVault {
+    pub offer_open: bool,
+    /// The field's box in the page, in points.
+    pub offer_rect: Option<PageRect>,
+    /// Both groups' rows.
+    pub offer_rows: usize,
+    pub prompt_open: bool,
 }
 
 /// `window.probe {}`, SCRIPT, a query: the tabs, in order, which one is selected, and the
@@ -275,10 +292,20 @@ impl Command for WindowProbe {
                 state: d.state.name(),
             })
             .collect();
+        let vault = st.world_is_test.then(|| {
+            let offer = st.vault.offer.as_ref();
+            ProbeVault {
+                offer_open: offer.is_some(),
+                offer_rect: offer.map(|o| o.rect),
+                offer_rows: offer.map_or(0, |o| o.offers.exact.len() + o.offers.siblings.len()),
+                prompt_open: st.vault.prompt.is_some(),
+            }
+        });
         Ok(Outcome::Ready(Probe {
             tabs,
             selected,
             downloads,
+            vault,
         }))
     }
 }
