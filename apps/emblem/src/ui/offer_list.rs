@@ -68,7 +68,7 @@ pub struct Frame {
 }
 
 impl Frame {
-    fn of(b: Bounds<Pixels>) -> Frame {
+    pub(crate) fn of(b: Bounds<Pixels>) -> Frame {
         Frame {
             x: f32::from(b.origin.x),
             y: f32::from(b.origin.y),
@@ -77,7 +77,7 @@ impl Frame {
         }
     }
 
-    fn bounds(self) -> Bounds<Pixels> {
+    pub(crate) fn bounds(self) -> Bounds<Pixels> {
         Bounds::new(point(px(self.x), px(self.y)), size(px(self.w), px(self.h)))
     }
 }
@@ -241,6 +241,15 @@ struct Place {
 thread_local! {
     /// The window's offer overlay (one browser window; main thread only).
     static PLACE: RefCell<Place> = RefCell::new(Place::default());
+    /// The page slot as the last frame measured it (points of the window): a test world's
+    /// `window.probe` adds it (`save_prompt::probe_ui`), so a drive can turn
+    /// `OfferShown.rect` into a place to click.
+    static SLOT: std::cell::Cell<Option<Frame>> = const { std::cell::Cell::new(None) };
+}
+
+/// The page slot the last frame measured (points of the window), if one was drawn.
+pub fn last_slot() -> Option<Frame> {
+    SLOT.with(std::cell::Cell::get)
 }
 
 /// The page slot's canvas: it measures the slot every frame and asks for the overlay the state
@@ -262,6 +271,7 @@ pub fn anchor(browser: &Entity<Browser>, host: &SharedHost) -> impl IntoElement 
 /// Records what this frame wants; starts a task when that differs from what is applied, so a
 /// still page starts none (and with no offer and no overlay, nothing happens at all).
 fn want(browser: &Entity<Browser>, host: &SharedHost, slot: Frame, cx: &mut App) {
+    SLOT.with(|s| s.set(Some(slot)));
     let wanted = want_of(browser.read(cx).state(), slot);
     let go = PLACE.with(|p| {
         let Ok(mut p) = p.try_borrow_mut() else {

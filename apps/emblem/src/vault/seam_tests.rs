@@ -595,6 +595,75 @@ fn the_probes_offer_rect_is_the_field_the_overlay_hangs_under() {
     assert!(!probe.to_string().contains(USER));
 }
 
+/// Integrator (Task I): the window adds the page slot's origin and the save prompt's buttons to a
+/// test world's probe, so a drive can click a row (slot + `offerRect`) or a button. A real world's
+/// probe has no `vault` at all, and the window adds nothing to it.
+#[test]
+fn the_probe_adds_the_slot_in_a_test_world_and_nothing_in_a_real_one() {
+    use crate::ui::save_prompt::add_ui;
+    let slot = offer_list::Frame {
+        x: 220.0,
+        y: 52.0,
+        w: 1000.0,
+        h: 700.0,
+    };
+    let bar = crate::ui::save_prompt::place(slot, crate::ui::save_prompt::BAR_H).unwrap();
+    let save = offer_list::Frame {
+        x: 700.0,
+        y: 10.0,
+        w: 50.0,
+        h: 24.0,
+    };
+    // A test world: the engine's `vault` gets the slot, the bar and the buttons in window points.
+    let (mut test, tab) = App::on(FakeAuth::deny());
+    test.ev(sign_in_field(tab, url(PAGE), FieldKind::Password, true));
+    let probe = test
+        .exec("window.probe", json!({}), Call::script())
+        .unwrap();
+    let probe = add_ui(probe, Some(slot), Some(bar), [Some(save), None, None]);
+    assert_eq!(
+        probe["vault"]["slot"],
+        json!({ "x": 220.0, "y": 52.0, "w": 1000.0, "h": 700.0 })
+    );
+    assert_eq!(probe["vault"]["promptRect"]["y"], json!(52.0));
+    assert_eq!(
+        probe["vault"]["promptButtons"]["save"],
+        json!({ "x": 920.0, "y": 62.0, "w": 50.0, "h": 24.0 })
+    );
+    assert!(probe["vault"]["promptButtons"].get("notNow").is_none());
+    assert!(!probe.to_string().contains(USER));
+
+    // A real world: the same sign-in field and offer, but no vault fact in the probe, before and
+    // after the window's part.
+    let mut real = App::new(
+        BrowserState {
+            has_sign_in_forms: true,
+            world_is_test: false,
+            ..BrowserState::default()
+        },
+        FakeAuth::deny(),
+    );
+    real.ui(
+        "settings.set",
+        json!({ "key": "flags.passwords", "value": true }),
+    )
+    .unwrap();
+    let tab = real.open(PAGE);
+    real.ev(sign_in_field(tab, url(PAGE), FieldKind::Password, true));
+    let probe = real
+        .exec("window.probe", json!({}), Call::script())
+        .unwrap();
+    assert!(probe.get("vault").is_none(), "{probe}");
+    let added = add_ui(probe.clone(), Some(slot), Some(bar), [Some(save); 3]);
+    assert_eq!(
+        added, probe,
+        "the window adds nothing to a real world's probe"
+    );
+    for word in ["vault", "slot", "promptRect", "promptButtons", "offer"] {
+        assert!(!added.to_string().contains(word), "{word} in {added}");
+    }
+}
+
 // ---- the menu and the page ----------------------------------------------------------------------
 
 #[test]

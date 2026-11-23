@@ -1,5 +1,14 @@
-//! The save prompt (P4 decision 10): a bar at the top of the page card, as the held-dialog banner
-//! is, while `state.vault.prompt` is the selected tab's.
+//! The save prompt (P4 decision 10): a bar over the top of the page, while `state.vault.prompt`
+//! is the selected tab's.
+//!
+//! - **An overlay, never a flex child (review V-M5).** The bar is a native overlay window over the
+//!   top `bar_height` points of the page slot (`place`), as the offer list is: it never takes room
+//!   from the page, so the page view keeps its frame and a page cannot learn from a `resize` (or a
+//!   new `innerHeight`) whether a prompt came, when, or not at all: whether the keychain already
+//!   holds that username, and that password, for the site. It is placed from the page slot's
+//!   canvas (`anchor`, mounted in `page_slot`) after the frame (AppKit's resize must not happen
+//!   inside GPUI's draw); no prompt, no window (idle cost 0). The overlay never takes the keyboard
+//!   (`Overlay` is `becomesKeyOnlyIfNeeded`), so the buttons are answered by a click.
 //!
 //! - It reads "Save password for **user** on **site**?" ("Update password for …?" when the
 //!   prompt replaces a saved sign-in, `update_of`; "Save password on **site**?" for a sign-in with
@@ -18,23 +27,25 @@
 //! The bar belongs to its tab and its hold: the engine closes it on an answer, the tab's close or
 //! expiry (`VaultPromptClosed`), and it is not drawn for another tab.
 
+use std::cell::{Cell, RefCell};
 use std::time::Instant;
 
 use emblem_domain::BrowserState;
 use emblem_domain::vault::{PromptAnswer, SavePrompt};
 use emblem_engine::Call;
 use emblem_primitives::HoldId;
-use emblem_sys_mac::trampoline;
+use emblem_sys_mac::{Overlay, trampoline};
 use gpui::{
-    AnyElement, Context, Entity, FocusHandle, FontWeight, IntoElement, KeyDownEvent, MouseButton,
-    MouseUpEvent, Render, Subscription, Window, div, prelude::*, px,
+    AnyElement, App, AsyncApp, Context, Entity, FocusHandle, FontWeight, IntoElement, KeyDownEvent,
+    MouseButton, MouseUpEvent, Render, Subscription, Window, canvas, div, prelude::*, px,
 };
 use serde_json::{Value, json};
 
 use crate::app::{Browser, with_browser};
 use crate::ui::dialog_banner::{Choice, click_counts, key_counts};
 use crate::ui::guarded;
-use crate::ui::offer_list::site_label;
+use crate::ui::offer_list::{Frame, site_label};
+use crate::ui::page_slot::SharedHost;
 use crate::ui::theme::Theme;
 
 /// What the bar says.
@@ -98,6 +109,214 @@ pub fn shown_prompt(state: &BrowserState) -> Option<&SavePrompt> {
 /// a click or a key meant for the one before, whose click guard it would skip (review L4).
 pub fn answerable(prompt: Option<&SavePrompt>, drawn: Option<HoldId>) -> Option<&SavePrompt> {
     prompt.filter(|p| drawn == Some(p.hold))
+}
+
+/// The bar's height in points: one line of words, and a second for "Not secure" on plain http.
+pub const BAR_H: f32 = 44.;
+pub const BAR_H_NOT_SECURE: f32 = 58.;
+
+/// How tall the bar is for `look` (fixed: the overlay is placed before the bar is drawn).
+pub fn bar_height(look: &Look) -> f32 {
+    if look.not_secure {
+        BAR_H_NOT_SECURE
+    } else {
+        BAR_H
+    }
+}
+
+/// Where the bar goes over the page slot `slot` (points of the window): its top edge, its full
+/// width, `height` tall (never taller than the slot). `None` for an empty slot. The slot itself is
+/// not changed: the bar covers the page, it does not push it down (V-M5).
+pub fn place(slot: Frame, height: f32) -> Option<Frame> {
+    if slot.w <= 0. || slot.h <= 0. {
+        return None;
+    }
+    Some(Frame {
+        x: slot.x,
+        y: slot.y,
+        w: slot.w,
+        h: height.min(slot.h),
+    })
+}
+
+/// What the overlay should be: where, for which prompt.
+#[derive(Debug, Clone, PartialEq)]
+struct Want {
+    frame: Frame,
+    hold: HoldId,
+}
+
+fn want_of(state: &BrowserState, slot: Frame) -> Option<Want> {
+    let prompt = shown_prompt(state)?;
+    let frame = place(slot, bar_height(&look(prompt)))?;
+    Some(Want {
+        frame,
+        hold: prompt.hold,
+    })
+}
+
+/// The overlay and what was asked of it (as the offer list's `Place`).
+#[derive(Default)]
+struct Placed {
+    overlay: Option<Overlay<SavePromptBar>>,
+    wanted: Option<Want>,
+    applied: Option<Option<Want>>,
+    scheduled: bool,
+}
+
+thread_local! {
+    /// The window's save prompt overlay (one browser window; main thread only).
+    static PLACED: RefCell<Placed> = RefCell::new(Placed::default());
+    /// Where the overlay is (points of the main window), while it is shown: for the probe.
+    static SHOWN: Cell<Option<Frame>> = const { Cell::new(None) };
+    /// The buttons' boxes, in points of the overlay, as the last frame drew them: for the probe.
+    static BUTTONS: RefCell<[Option<Frame>; 3]> = const { RefCell::new([None; 3]) };
+}
+
+/// The page slot's canvas: it measures the slot every frame and asks for the overlay the state
+/// wants there (mounted in `page_slot`, beside the offer list's `anchor`).
+pub fn anchor(browser: &Entity<Browser>, host: &SharedHost) -> impl IntoElement {
+    let (browser, host) = (browser.clone(), host.clone());
+    canvas(
+        move |bounds, _, cx| {
+            trampoline::guard(|| want(&browser, &host, Frame::of(bounds), cx));
+        },
+        |_, (), _, _| {},
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
+/// Records what this frame wants; starts a task when that differs from what is applied.
+fn want(browser: &Entity<Browser>, host: &SharedHost, slot: Frame, cx: &mut App) {
+    let wanted = want_of(browser.read(cx).state(), slot);
+    let go = PLACED.with(|p| {
+        let Ok(mut p) = p.try_borrow_mut() else {
+            return false;
+        };
+        let applied_none = p.applied.is_none() && p.overlay.is_none();
+        p.wanted = wanted;
+        if (applied_none && p.wanted.is_none())
+            || p.applied.as_ref() == Some(&p.wanted)
+            || p.scheduled
+        {
+            return false;
+        }
+        p.scheduled = true;
+        true
+    });
+    if go {
+        let (browser, host) = (browser.clone(), host.clone());
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            trampoline::guard(|| apply(&browser, &host, cx));
+        })
+        .detach();
+    }
+}
+
+/// Shows, moves or closes the overlay as the latest frame wanted, outside any GPUI update.
+fn apply(browser: &Entity<Browser>, host: &SharedHost, cx: &mut AsyncApp) {
+    let (wanted, overlay) = PLACED.with(|p| match p.try_borrow_mut() {
+        Ok(mut p) => {
+            p.scheduled = false;
+            p.applied = Some(p.wanted.clone());
+            (p.wanted.clone(), p.overlay.take())
+        }
+        Err(_) => (None, None),
+    });
+    let Some(want) = wanted else {
+        SHOWN.with(|s| s.set(None));
+        if let Some(overlay) = overlay {
+            cx.update(|cx| overlay.close(cx));
+        }
+        return;
+    };
+    let overlay = match overlay {
+        Some(overlay) => Some(overlay),
+        None => {
+            let browser = browser.clone();
+            cx.update(|cx| {
+                let host = host.try_borrow().ok()?;
+                let view = host.as_ref()?;
+                Overlay::open(cx, view, move |_, cx| {
+                    cx.new(|cx| SavePromptBar::new(browser, cx))
+                })
+                .map_err(|e| crate::wiring::log(&format!("no save prompt: {e}")))
+                .ok()
+            })
+        }
+    };
+    let Some(overlay) = overlay else {
+        return;
+    };
+    overlay.show_at(want.frame.bounds());
+    SHOWN.with(|s| s.set(Some(want.frame)));
+    let _gone = overlay.handle().update(cx, |_, window, cx| {
+        window.bounds_changed(cx);
+        window.refresh();
+        cx.notify();
+    });
+    PLACED.with(|p| {
+        if let Ok(mut p) = p.try_borrow_mut() {
+            p.overlay = Some(overlay);
+        }
+    });
+}
+
+/// A test world's `window.probe`, with what only the window knows added under `vault` (the engine
+/// puts `vault` there in a test world only, so a real world's probe is returned as it is): `slot`,
+/// the page slot in points of the window (an offer row is at `slot` + `offerRect`, see
+/// `offer_list::place`), and while the bar is up `promptRect` and `promptButtons` (each label's
+/// box), in points of the window. Never a site, a username or a password.
+pub fn probe_ui(probe: serde_json::Value) -> serde_json::Value {
+    let buttons = BUTTONS.with(|b| b.try_borrow().map(|b| *b).unwrap_or([None; 3]));
+    add_ui(
+        probe,
+        crate::ui::offer_list::last_slot(),
+        SHOWN.with(Cell::get),
+        buttons,
+    )
+}
+
+fn frame_json(f: Frame) -> Value {
+    json!({ "x": f.x, "y": f.y, "w": f.w, "h": f.h })
+}
+
+/// `probe_ui`'s pure part: `buttons` are in points of the overlay at `prompt`.
+pub fn add_ui(
+    mut probe: Value,
+    slot: Option<Frame>,
+    prompt: Option<Frame>,
+    buttons: [Option<Frame>; 3],
+) -> Value {
+    let Some(vault) = probe.get_mut("vault").and_then(Value::as_object_mut) else {
+        return probe;
+    };
+    vault.insert("slot".into(), slot.map_or(Value::Null, frame_json));
+    vault.insert("promptRect".into(), prompt.map_or(Value::Null, frame_json));
+    let labels = ["save", "notNow", "never"];
+    let placed: serde_json::Map<String, Value> = match prompt {
+        Some(at) => labels
+            .iter()
+            .zip(buttons)
+            .filter_map(|(label, b)| {
+                b.map(|b| {
+                    let f = Frame {
+                        x: at.x + b.x,
+                        y: at.y + b.y,
+                        w: b.w,
+                        h: b.h,
+                    };
+                    ((*label).to_owned(), frame_json(f))
+                })
+            })
+            .collect(),
+        None => serde_json::Map::new(),
+    };
+    vault.insert("promptButtons".into(), Value::Object(placed));
+    probe
 }
 
 /// Is a key a press of the focused button? Enter and Space.
@@ -218,6 +437,26 @@ impl SavePromptBar {
                 },
             )))
             .child(label)
+            .child(
+                // Measures the button for the probe (`probe_ui`); draws nothing.
+                canvas(
+                    move |bounds, _, _| {
+                        BUTTONS.with(|b| {
+                            if let Ok(mut b) = b.try_borrow_mut()
+                                && let Some(slot) = b.get_mut(n)
+                            {
+                                *slot = Some(Frame::of(bounds));
+                            }
+                        });
+                    },
+                    |_, (), _, _| {},
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            )
+            .relative()
             .into_any_element()
     }
 }
@@ -232,13 +471,19 @@ impl Render for SavePromptBar {
             self.shown_at = Instant::now();
         }
         let Some(prompt) = prompt else {
+            BUTTONS.with(|b| {
+                if let Ok(mut b) = b.try_borrow_mut() {
+                    *b = [None; 3];
+                }
+            });
             return div().into_any_element();
         };
         let look = look(&prompt);
         let bold = |text: String| div().font_weight(FontWeight::SEMIBOLD).child(text);
         let mut words = div()
             .flex()
-            .flex_wrap()
+            .whitespace_nowrap()
+            .overflow_hidden()
             .items_baseline()
             .gap(px(4.))
             .text_color(theme.ink)
@@ -266,11 +511,11 @@ impl Render for SavePromptBar {
         }
         let mut row = div()
             .id("save-prompt")
+            .size_full()
             .flex()
-            .flex_none()
             .items_center()
             .gap(px(8.))
-            .min_h(px(44.))
+            .overflow_hidden()
             .px(px(12.))
             .py(px(6.))
             .bg(theme.panel)
@@ -390,6 +635,98 @@ mod tests {
         );
         assert_eq!(answerable(Some(&p), None), None, "drawn nothing yet");
         assert_eq!(answerable(None, Some(HoldId(5))), None);
+    }
+
+    fn slot() -> Frame {
+        Frame {
+            x: 220.,
+            y: 52.,
+            w: 1000.,
+            h: 700.,
+        }
+    }
+
+    /// Review V-M5: the bar covers the top of the page slot and never takes room from it, so the
+    /// page view's bounds are the same with a prompt and without one (no `resize`, no new
+    /// `innerHeight` for a page to watch).
+    #[test]
+    fn the_bar_covers_the_page_and_the_page_keeps_its_bounds() {
+        let slot = slot();
+        let mut state = BrowserState::default();
+        state
+            .strip
+            .tabs
+            .push(emblem_domain::Tab::new(TabId(2), Millis(0)));
+        state.strip.selected = Some(TabId(2));
+        let p = prompt("https://example.com", "t4-user", false);
+        assert_eq!(want_of(&state, slot), None, "no prompt: no overlay");
+        state.vault.prompt = Some(p.clone());
+        let want = want_of(&state, slot).unwrap();
+        assert_eq!(
+            want.frame,
+            Frame {
+                x: 220.,
+                y: 52.,
+                w: 1000.,
+                h: BAR_H
+            },
+            "over the slot's top, its full width"
+        );
+        assert_eq!(want.hold, p.hold);
+        let clear = prompt("http://127.0.0.1:8123", "t4-user", false);
+        assert_eq!(
+            place(slot, bar_height(&look(&clear))).unwrap().h,
+            BAR_H_NOT_SECURE
+        );
+        assert_eq!(place(Frame { h: 30., ..slot }, BAR_H).unwrap().h, 30.);
+        assert_eq!(place(Frame { w: 0., ..slot }, BAR_H), None);
+
+        // The page view is placed from the page slot's bounds (`page_slot::place_pages`), and the
+        // slot is a flex child of the card. The bar is not in that flow (in either layout), so the
+        // slot's bounds, and the page view's, cannot depend on the prompt: the bar is mounted in
+        // the slot, as an overlay, beside the offer list's.
+        let window = include_str!("window.rs");
+        let window = window.split("#[cfg(test)]").next().unwrap();
+        assert!(
+            !window.contains("save_prompt"),
+            "the bar is not a child of the card"
+        );
+        assert!(!window.contains("SavePromptBar"));
+        let slot_src = include_str!("page_slot.rs");
+        assert!(slot_src.contains(".child(crate::ui::save_prompt::anchor(&browser, &host))"));
+        let source = include_str!("save_prompt.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap();
+        assert!(source.contains("Overlay::open(cx, view"));
+        assert!(
+            !source.contains("min_h("),
+            "a fixed height: the overlay is placed first"
+        );
+    }
+
+    /// The probe's window facts: added under a test world's `vault` only.
+    #[test]
+    fn the_probe_gets_the_slot_and_the_buttons_only_under_vault() {
+        let bar = place(slot(), BAR_H).unwrap();
+        let b = Frame {
+            x: 10.,
+            y: 8.,
+            w: 40.,
+            h: 24.,
+        };
+        let real = json!({ "tabs": [], "selected": null, "downloads": [] });
+        assert_eq!(
+            add_ui(real.clone(), Some(slot()), Some(bar), [Some(b); 3]),
+            real
+        );
+        let test = json!({ "tabs": [], "vault": { "offerOpen": false, "promptOpen": true } });
+        let got = add_ui(test, Some(slot()), Some(bar), [Some(b), Some(b), None]);
+        assert_eq!(got["vault"]["slot"]["x"], json!(220.0));
+        assert_eq!(got["vault"]["promptButtons"]["save"]["x"], json!(230.0));
+        assert_eq!(got["vault"]["promptButtons"]["notNow"]["y"], json!(60.0));
+        assert!(got["vault"]["promptButtons"].get("never").is_none());
+        let none = add_ui(json!({ "vault": {} }), None, None, [Some(b); 3]);
+        assert_eq!(none["vault"]["promptRect"], Value::Null);
+        assert_eq!(none["vault"]["promptButtons"], json!({}));
     }
 
     #[test]

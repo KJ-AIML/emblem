@@ -1254,7 +1254,15 @@ impl script::Runs for ScriptRun<'_, '_> {
     }
 
     fn run(&mut self, cmd: &str, params: Value) -> Result<Outcome<Value>, EngineError> {
-        self.browser.run(cmd, params, Call::script(), self.cx)
+        let out = self.browser.run(cmd, params, Call::script(), self.cx);
+        // A test world's probe gets the window's facts (the page slot, the save prompt's
+        // buttons); a real world's has no `vault` and is returned as it is.
+        match out {
+            Ok(Outcome::Ready(probe)) if cmd == "window.probe" => {
+                Ok(Outcome::Ready(crate::ui::save_prompt::probe_ui(probe)))
+            }
+            other => other,
+        }
     }
 
     fn host(&mut self) -> &mut AppHost {
