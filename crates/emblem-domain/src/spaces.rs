@@ -116,22 +116,14 @@ fn accent_of(value: &serde_json::Value) -> u8 {
     u8::try_from(clamped).unwrap_or(0)
 }
 
-/// Characters that draw nothing and are not control characters (category Cf): the zero-width
-/// space, joiners and direction marks (U+200B to U+200F), the embedding and override controls
-/// (U+202A to U+202E), the word joiner and the invisible operators (U+2060 to U+2064), the
-/// isolates (U+2066 to U+2069), the byte-order mark (U+FEFF) and the soft hyphen (U+00AD). In a
-/// name they would make it look blank or read the wrong way round, so a name keeps none of them
-/// (but for a joiner between two visible characters, `without_format_marks`).
+/// Characters that draw nothing or change how the text around them is laid out: the one table,
+/// `tabs::is_hidden_mark` (the format characters, Cf, among them the zero-width space, joiners,
+/// direction marks, embedding, override and isolate controls, the byte-order mark and the soft
+/// hyphen; and the line and paragraph separators). In a name they would make it look blank or
+/// read the wrong way round, so a name keeps none of them (but for a joiner between two visible
+/// characters, `without_format_marks`).
 fn is_format_mark(c: char) -> bool {
-    matches!(
-        c,
-        '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'..='\u{2064}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-            | '\u{00AD}'
-    )
+    crate::tabs::is_hidden_mark(c)
 }
 
 /// The two joiners: the zero width non-joiner (U+200C, between letters of some scripts) and the zero
@@ -1170,5 +1162,50 @@ mod tests {
             (one.next_id(), one.prev_id()),
             (SpaceId::FIRST, SpaceId::FIRST)
         );
+    }
+
+    #[test]
+    fn shown_text_and_tab_names_hide_the_same_characters() {
+        use crate::tabs::{clean_tab_name, is_hidden_mark};
+        // One rule (`tabs::is_hidden_mark`) for both: a menu row's title (`shown_text`) and a
+        // tab's name (`clean_tab_name`) drop exactly the same characters.
+        let hidden: Vec<char> = ('\u{202A}'..='\u{202E}')
+            .chain('\u{2066}'..='\u{2069}')
+            .chain(['\u{200E}', '\u{200F}'])
+            .chain('\u{200B}'..='\u{200D}')
+            .chain(['\u{2060}', '\u{FEFF}', '\u{2028}', '\u{2029}', '\u{061C}'])
+            .collect();
+        for c in hidden {
+            assert!(is_hidden_mark(c), "{:04X}", u32::from(c));
+            // Alone, and next to white space, both drop it (a joiner between two visible
+            // characters is the one place `shown_text` keeps one: it is part of the text).
+            assert_eq!(shown_text(&c.to_string()), "", "{:04X}", u32::from(c));
+            assert_eq!(clean_tab_name(&c.to_string()), None, "{:04X}", u32::from(c));
+            let raw = format!("a{c} b");
+            assert_eq!(shown_text(&raw), "a b", "{:04X}", u32::from(c));
+            assert_eq!(
+                clean_tab_name(&raw).as_deref(),
+                Some("a b"),
+                "{:04X}",
+                u32::from(c)
+            );
+        }
+        // What draws stays in both: letters, emoji, Thai, Arabic, combining marks.
+        for kept in [
+            "Work",
+            "\u{1F4BC}",
+            "\u{2764}\u{FE0F}",
+            "\u{0E07}\u{0E32}\u{0E19}",
+            "\u{0E01}\u{0E34}\u{0E48}",
+            "\u{0645}\u{0631}\u{062D}\u{0628}\u{0627}",
+            "e\u{0301}",
+            "\u{0628}\u{064E}",
+        ] {
+            assert_eq!(shown_text(kept), kept, "{kept:?}");
+            assert_eq!(clean_tab_name(kept).as_deref(), Some(kept), "{kept:?}");
+            for c in kept.chars() {
+                assert!(!is_hidden_mark(c), "{:04X}", u32::from(c));
+            }
+        }
     }
 }

@@ -262,7 +262,8 @@ pub const TAB_NAME_MAX: usize = 100;
 /// U+200B-200D and U+2060, the byte-order mark U+FEFF, the soft hyphen, the invisible operators,
 /// the tag characters and the rest of Cf) and the line and paragraph separators U+2028/2029 (Zl,
 /// Zp). The control characters (Cc) are not in it: each caller says what becomes of them. The
-/// table is Cf, Zl and Zp of Unicode 16.
+/// table is Cf, Zl and Zp of Unicode 16. It is the one table of hidden characters: a space's
+/// or profile's name and a menu row's title (`spaces::shown_text`, `spaces::clean_name`) use it too.
 pub fn is_hidden_mark(c: char) -> bool {
     matches!(
         c,

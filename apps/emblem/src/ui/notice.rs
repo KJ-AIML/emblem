@@ -114,6 +114,8 @@ pub const PIP_NO_VIDEO: &str = "No playing video on this page.";
 /// What is said when Duplicate Tab or a Copy item finds no web page in the tab (a blank tab, an
 /// Emblem page, a reading view).
 pub const NO_WEB_PAGE: &str = "This tab has no web page to copy.";
+/// Rename Tab… refused: the tab has no web page (an internal page, a blank tab).
+pub const NO_WEB_PAGE_TO_RENAME: &str = "This tab has no web page to rename.";
 
 /// What is said when Paste and Go finds no text on the clipboard.
 pub const PASTE_EMPTY: &str = "The clipboard has no address or search to open.";
@@ -301,9 +303,10 @@ pub fn error_text(command: &str, code: ErrorCode, message: &str) -> Option<Strin
     // The Tabs menu's commands refuse with one fixed sentence each.
     if code == ErrorCode::Unavailable {
         match command {
-            "tab.duplicate" | "tab.copyAddress" | "tab.copyCleanLink" => {
+            "tab.duplicate" | "tab.copyAddress" | "tab.copyCleanLink" | "tab.copyMarkdownLink" => {
                 return Some(NO_WEB_PAGE.to_owned());
             }
+            "tab.rename" => return Some(NO_WEB_PAGE_TO_RENAME.to_owned()),
             "tab.closeOthers" => return Some(NO_OTHER_TAB.to_owned()),
             _ => {}
         }
@@ -1186,7 +1189,12 @@ mod tests {
             Some("Paused")
         );
         // The engine's words are never shown: the sentence is ours.
-        for id in ["tab.duplicate", "tab.copyAddress", "tab.copyCleanLink"] {
+        for id in [
+            "tab.duplicate",
+            "tab.copyAddress",
+            "tab.copyCleanLink",
+            "tab.copyMarkdownLink",
+        ] {
             assert_eq!(
                 say(
                     id,
@@ -1204,6 +1212,15 @@ mod tests {
             )
             .as_deref(),
             Some(NO_OTHER_TAB)
+        );
+        // Rename Tab… on a tab with no web page (an internal page, a blank tab) says why (P3e F3).
+        assert_eq!(
+            say(
+                "tab.rename",
+                &err(ErrorCode::Unavailable, "rename: this tab has no page yet")
+            )
+            .as_deref(),
+            Some(NO_WEB_PAGE_TO_RENAME)
         );
         // Opening and closing say nothing when they work (the window changes), except that
         // Reopen Closed Tab keeps the last 20: more closed than that is said once.
