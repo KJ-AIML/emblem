@@ -1212,6 +1212,33 @@ mod tests {
         assert!(CHECK_SCRIPT.ends_with(": true"));
     }
 
+    /// The fill's script text is one of the two fixed bodies (never built from a value), and the
+    /// password's only way out of `fill` is the `password` argument (threat model: no secret in
+    /// script source, which WebKit may log, cache or show in the Web Inspector).
+    #[test]
+    fn the_password_goes_only_into_the_arguments() {
+        let src = include_str!("forms.rs");
+        let body = src
+            .split("    fn fill(\n")
+            .nth(1)
+            .and_then(|s| s.split("\nimpl WkEngine {").next())
+            .unwrap();
+        assert!(body.contains(
+            "let script = if secret.is_some() {\n            FILL_SCRIPT\n        } else {\n            NAME_SCRIPT\n        };"
+        ));
+        assert!(body.contains("&NSString::from_str(script),"));
+        assert!(
+            !body.contains("format!") && !body.contains("concat!") && !body.contains("push_str")
+        );
+        assert_eq!(
+            body.matches(".expose()").count(),
+            1,
+            "one read of the secret"
+        );
+        assert!(body.contains("let password = secret.map(|s| NSString::from_str(s.expose()));"));
+        assert!(body.contains("&[&*user, &**password, &*expected]"));
+    }
+
     #[test]
     fn the_expected_origin_is_what_location_says() {
         let o = |u: &str| origin_text(&SiteUrl::parse(u).unwrap());

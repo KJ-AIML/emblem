@@ -178,6 +178,7 @@ const TESTS: &[&str] = &[
     "forms_focus_says_where_the_field_is",
     "forms_gone_in_place",
     "forms_frame_gives_no_events",
+    "forms_a_same_origin_frame_is_not_heard",
     "forms_first_step_gives_its_name",
     "forms_a_leaving_page_is_named_by_its_own_address",
     "forms_caps_what_it_posts",
@@ -5172,6 +5173,9 @@ fn run(name: &str, mtm: MainThreadMarker, port: u16, r: &mut Report) {
         "forms_focus_says_where_the_field_is" => forms_focus_says_where_the_field_is(mtm, port, r),
         "forms_gone_in_place" => forms_gone_in_place(mtm, port, r),
         "forms_frame_gives_no_events" => forms_frame_gives_no_events(mtm, port, r),
+        "forms_a_same_origin_frame_is_not_heard" => {
+            forms_a_same_origin_frame_is_not_heard(mtm, port, r)
+        }
         "forms_first_step_gives_its_name" => forms_first_step_gives_its_name(mtm, port, r),
         "forms_a_leaving_page_is_named_by_its_own_address" => {
             forms_a_leaving_page_is_named_by_its_own_address(mtm, port, r)
@@ -10775,6 +10779,9 @@ fn vault_page(path: &str) -> String {
             "<p>outer</p><iframe id=\"fr\" src=\"http://localhost:{port}/vault/signin?auto=1&next=stay\" \
              style=\"width:500px;height:300px\"></iframe>"
         ),
+        "sameframe" => "<p>outer</p><iframe id=\"fr\" src=\"/vault/ok\" \
+             style=\"width:500px;height:300px\"></iframe>"
+            .to_owned(),
         _ => "<p>no such vault page</p>".to_owned(),
     };
     format!(
@@ -11503,6 +11510,66 @@ fn forms_frame_gives_no_events(mtm: MainThreadMarker, port: u16, r: &mut Report)
         format!(
             "alone {}, {inner:?}, {:?}",
             alone.is_some(),
+            h.seen.iter().filter(|e| is_sign_in(e)).collect::<Vec<_>>()
+        ),
+    );
+}
+
+/// The handler's own main-frame wall (`WKFrameInfo.isMainFrame`), apart from the script's
+/// `forMainFrameOnly` and the origin check: a SAME-origin frame whose `EmblemVault` world posts
+/// (a test script put there, as a WebKit bug or a later `forMainFrameOnly: false` would) reaches
+/// the handler and is dropped. `forms_frame_gives_no_events` cannot see this wall: its frame has
+/// no script (nothing posts) and is cross-origin (the origin check drops it first).
+fn forms_a_same_origin_frame_is_not_heard(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = vault_harness(mtm, port, true, r) else {
+        return;
+    };
+    h.open(T1, "/vault/ok", false);
+    let Some(web) = h.web(T1) else {
+        r.check("the view", false, "none");
+        return;
+    };
+    // SAFETY: a property read of a live view on the main thread.
+    let controller = unsafe { web.configuration().userContentController() };
+    // SAFETY: a class method on the main thread with a live name.
+    let world = unsafe {
+        WKContentWorld::worldWithName(&NSString::from_str(emblem_web_wk::forms::WORLD), mtm)
+    };
+    // In every frame but the top one: one well-formed message to our handler.
+    let source = "if (window !== window.top) { try { \
+        window.webkit.messageHandlers.emblemVault.postMessage({ kind: 'gone' }); \
+        document.documentElement.dataset.posted = 'yes'; } catch (e) { \
+        document.documentElement.dataset.posted = 'threw'; } }";
+    // SAFETY: WKUserScript's initializer on a fresh allocation with live arguments, on the main
+    // thread.
+    let script = unsafe {
+        WKUserScript::initWithSource_injectionTime_forMainFrameOnly_inContentWorld(
+            WKUserScript::alloc(mtm),
+            &NSString::from_str(source),
+            WKUserScriptInjectionTime::AtDocumentEnd,
+            false,
+            &world,
+        )
+    };
+    // SAFETY: live objects on the main thread.
+    unsafe { controller.addUserScript(&script) };
+    h.seen.clear();
+    let heard = h.engine.vault_messages_heard();
+    let url = h.url("/vault/sameframe");
+    let _ = h.apply(Effect::Navigate { tab: T1, url });
+    h.wait(5000, |e| *e == WebEvent::LoadFinished { tab: T1 });
+    h.spin(1500);
+    let posted = h.engine.vault_messages_heard() - heard;
+    r.check(
+        "control: the same-origin frame's post reached the handler",
+        posted >= 1,
+        format!("{posted} heard"),
+    );
+    r.check(
+        "and the handler dropped it: not the main frame",
+        h.count(is_sign_in) == 0,
+        format!(
+            "{:?}",
             h.seen.iter().filter(|e| is_sign_in(e)).collect::<Vec<_>>()
         ),
     );
