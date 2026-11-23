@@ -918,6 +918,82 @@ mod tests {
         assert_eq!(Checked::UpToDate.into_offer(), None);
     }
 
+    /// ADR-008: GitHub Releases' URL shapes. The feed is `releases/latest/download/appcast.json` on
+    /// `github.com`, the zip `releases/download/<tag>/Emblem-<version>.zip` on the same host: an
+    /// offer. A query or a fragment is malformed, and a zip on the CDN's own name (or any other
+    /// host) is the wrong host: only the network layer may follow GitHub's redirect there, the
+    /// feed never names it. Another repo's path on `github.com` is not refused here (the feed's
+    /// signature is what says the release is ours).
+    #[test]
+    fn github_release_url_shapes() {
+        let signer = TestSigner::generate().unwrap();
+        let feed = SiteUrl::parse(
+            "https://github.com/KJ-AIML/emblem/releases/latest/download/appcast.json",
+        )
+        .unwrap();
+        let trust = Trust {
+            key: signer.public_key(),
+            feed: &feed,
+            loopback_http: false,
+        };
+        let with_url = |zip: &str| {
+            let mut value = good();
+            value["url"] = json!(zip);
+            let bytes = value.to_string();
+            let sig = signer.sign(bytes.as_bytes()).unwrap();
+            check(bytes.as_bytes(), sig.as_bytes(), &trust, &running())
+        };
+        let zip = "https://github.com/KJ-AIML/emblem/releases/download/v0.1.1/Emblem-0.1.1.zip";
+        let Ok(Checked::Offer(offer)) = with_url(zip) else {
+            panic!("the GitHub shape is not an offer");
+        };
+        assert_eq!(offer.url.as_str(), zip);
+        assert_eq!(
+            offer.signature_url().unwrap().as_str(),
+            "https://github.com/KJ-AIML/emblem/releases/download/v0.1.1/Emblem-0.1.1.zip.minisig"
+        );
+        assert!(matches!(
+            with_url("https://github.com/someone/else/releases/download/v9/Emblem.zip"),
+            Ok(Checked::Offer(_))
+        ));
+        for (zip, want) in [
+            (
+                "https://github.com/KJ-AIML/emblem/releases/download/v0.1.1/Emblem-0.1.1.zip?x=1",
+                UpdateError::Malformed,
+            ),
+            (
+                "https://github.com/KJ-AIML/emblem/releases/download/v0.1.1/Emblem-0.1.1.zip#x",
+                UpdateError::Malformed,
+            ),
+            (
+                "https://release-assets.githubusercontent.com/github-production-release-asset/1/2",
+                UpdateError::WrongHost,
+            ),
+            (
+                "https://objects.githubusercontent.com/github-production-release-asset-2e65be/1",
+                UpdateError::WrongHost,
+            ),
+            (
+                "https://api.github.com/repos/KJ-AIML/emblem/releases/assets/1",
+                UpdateError::WrongHost,
+            ),
+            (
+                "https://github.com.evil.example/KJ-AIML/emblem/Emblem-0.1.1.zip",
+                UpdateError::WrongHost,
+            ),
+            (
+                "http://github.com/KJ-AIML/emblem/Emblem-0.1.1.zip",
+                UpdateError::WrongHost,
+            ),
+            (
+                "https://github.com:8443/KJ-AIML/emblem/Emblem-0.1.1.zip",
+                UpdateError::WrongHost,
+            ),
+        ] {
+            assert_eq!(with_url(zip), Err(want), "{zip}");
+        }
+    }
+
     #[test]
     fn loopback_http_is_only_for_a_test_world_and_only_for_loopback() {
         let signer = TestSigner::generate().unwrap();

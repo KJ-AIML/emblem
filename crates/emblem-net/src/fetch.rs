@@ -1,7 +1,10 @@
 //! One blocking GET, as R2 allows it: checked by `allowed` before any connection, an ephemeral
 //! agent (no connection kept, no cookies), the system's TLS and trust store, an 8 s budget for
-//! the whole request, redirects followed by hand and only to the same host, and the body read
-//! with `max_bytes` enforced as it comes.
+//! the whole request, redirects followed by hand and only to the same host (an update's may also
+//! go to the blueprint's asset hosts, GitHub's CDN: `follow_update_redirect`, ADR-008), and the
+//! body read with `max_bytes` enforced as it comes. Every hop is a new request on a new agent with
+//! the same two headers (`Accept`, `User-Agent`): no cookie, no `Authorization`, nothing the
+//! previous answer set is ever carried to the next host.
 //!
 //! Two ways to take the body, with the same purpose check and the same redirect rule:
 //! - `fetch`: the body in memory, for a small answer (an icon, the update feed: at most
@@ -19,7 +22,7 @@ use std::time::{Duration, Instant};
 use sha2::{Digest, Sha256};
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
-use crate::purpose::{allowed, redirect_allowed};
+use crate::purpose::{UpdateRedirects, allowed, follow_update_redirect, redirect_allowed};
 use crate::{NetError, NetRequest, Purpose};
 use emblem_primitives::SiteUrl;
 
@@ -28,7 +31,7 @@ pub const TIMEOUT: Duration = Duration::from_secs(8);
 /// The most time a download to a file may take, redirects and the whole body included: a 15 MB
 /// archive on a slow line needs minutes, not 8 s, and a server that drips the body is cut off here.
 pub const FILE_TIMEOUT: Duration = Duration::from_secs(600);
-/// The most redirects followed (each one to the same host).
+/// The most redirects followed (each one to the same host, or for an update to an asset host).
 pub const MAX_REDIRECTS: usize = 3;
 /// How much is read at a time.
 const CHUNK: usize = 16 * 1024;
@@ -166,8 +169,8 @@ fn stream_to(
 
 /// The final successful response to a GET of `url` under `purpose`: `allowed` is asked before any
 /// connection, and again for every redirect (`redirect_allowed`: the same host, never down from
-/// https, at most `MAX_REDIRECTS`), all within `budget`. A status that is not 2xx is
-/// `NetError::Status`.
+/// https, at most `MAX_REDIRECTS`; for an update `follow_update_redirect`, whose every refusal is
+/// `NetError::Denied`), all within `budget`. A status that is not 2xx is `NetError::Status`.
 fn open(
     purpose: &Purpose,
     url: &SiteUrl,
@@ -177,7 +180,10 @@ fn open(
 ) -> Result<ureq::http::Response<ureq::Body>, NetError> {
     allowed(purpose, url).map_err(|_| NetError::Denied)?;
     let deadline = Instant::now() + budget;
-    let mut url = url.clone();
+    let start = url;
+    let update_rule = UpdateRedirects::of(purpose, start);
+    let mut visited = vec![start.clone()];
+    let mut url = start.clone();
     for _ in 0..=MAX_REDIRECTS {
         let left = deadline
             .checked_duration_since(Instant::now())
@@ -190,15 +196,24 @@ fn open(
             .map_err(from_ureq)?;
         let status = response.status().as_u16();
         if (300..400).contains(&status) {
-            let next = response
+            let location = response
                 .headers()
                 .get("location")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|location| url.join(location))
-                .ok_or(NetError::Status(status))?;
-            if !redirect_allowed(purpose, &url, &next) {
-                return Err(NetError::Denied);
-            }
+                .and_then(|v| v.to_str().ok());
+            let next = match &update_rule {
+                Some(rule) => follow_update_redirect(rule, &url, &visited, status, location)
+                    .map_err(|_| NetError::Denied)?,
+                None => {
+                    let next = location
+                        .and_then(|location| url.join(location))
+                        .ok_or(NetError::Status(status))?;
+                    if !redirect_allowed(purpose, &url, &next) {
+                        return Err(NetError::Denied);
+                    }
+                    next
+                }
+            };
+            visited.push(next.clone());
             url = next;
             continue;
         }

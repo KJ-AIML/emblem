@@ -127,6 +127,77 @@ fn serve(mut stream: TcpStream, port: u16, log: &Mutex<Vec<String>>) {
             );
             let _ = stream.write_all(head.as_bytes());
         }
+        // GitHub Releases' shape (ADR-008): the feed host (127.0.0.1) sends `latest` to the tag on
+        // itself (relative, with a cookie it hopes to get back), the tag to the "asset host"
+        // (localhost, the CDN's stand-in) with a signed query, and that serves the body.
+        "/latest/asset.zip" => {
+            let head = "HTTP/1.1 302 Found\r\nLocation: /v1/asset.zip\r\nSet-Cookie: session=secret; Path=/\r\nContent-Length: 0\r\n\r\n";
+            let _ = stream.write_all(head.as_bytes());
+        }
+        "/v1/asset.zip" => {
+            let head = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://localhost:{port}/cdn/asset.zip?sig=abc\r\nSet-Cookie: cdn=secret\r\nContent-Length: 0\r\n\r\n"
+            );
+            let _ = stream.write_all(head.as_bytes());
+        }
+        "/cdn/asset.zip?sig=abc" => {
+            let _ = stream.write_all(&ok(100_000, None));
+        }
+        // To a host that is not on the list ([::1] is loopback too, but not "the CDN").
+        "/to-evil" => {
+            let head = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://[::1]:{port}/cdn/asset.zip?sig=abc\r\nContent-Length: 0\r\n\r\n"
+            );
+            let _ = stream.write_all(head.as_bytes());
+        }
+        // To the asset host with credentials in the address.
+        "/to-cred" => {
+            let head = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://user:pw@localhost:{port}/cdn/asset.zip?sig=abc\r\nContent-Length: 0\r\n\r\n"
+            );
+            let _ = stream.write_all(head.as_bytes());
+        }
+        // To the asset host on another port.
+        "/to-port" => {
+            let head = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://localhost:{}/cdn/asset.zip?sig=abc\r\nContent-Length: 0\r\n\r\n",
+                port.wrapping_add(1)
+            );
+            let _ = stream.write_all(head.as_bytes());
+        }
+        // A 303 to the asset host: not one of the followed statuses.
+        "/see-other" => {
+            let head = format!(
+                "HTTP/1.1 303 See Other\r\nLocation: http://localhost:{port}/cdn/asset.zip?sig=abc\r\nContent-Length: 0\r\n\r\n"
+            );
+            let _ = stream.write_all(head.as_bytes());
+        }
+        // A loop between two addresses on the asset host.
+        "/loop-a" => {
+            let head = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://localhost:{port}/loop-b\r\nContent-Length: 0\r\n\r\n"
+            );
+            let _ = stream.write_all(head.as_bytes());
+        }
+        "/loop-b" => {
+            let head = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/loop-a\r\nContent-Length: 0\r\n\r\n"
+            );
+            let _ = stream.write_all(head.as_bytes());
+        }
+        // Four hops before the body: one too many.
+        p if p.starts_with("/hop") => {
+            let n: u8 = p.trim_start_matches("/hop").parse().unwrap_or(9);
+            let next = if n >= 4 {
+                "/cdn/asset.zip?sig=abc".to_owned()
+            } else {
+                format!("/hop{}", n + 1)
+            };
+            let head = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://localhost:{port}{next}\r\nContent-Length: 0\r\n\r\n"
+            );
+            let _ = stream.write_all(head.as_bytes());
+        }
         "/same" => {
             let head = "HTTP/1.1 301 Moved\r\nLocation: /ok\r\nContent-Length: 0\r\n\r\n";
             let _ = stream.write_all(head.as_bytes());
@@ -342,6 +413,7 @@ fn a_url_the_purpose_does_not_allow_opens_no_connection() -> Res<()> {
     // before any connection, whatever host it names.
     let update = Purpose::Update {
         feed_host: "127.0.0.1".to_owned(),
+        asset_hosts: &["localhost"],
     };
     let http = server.url("127.0.0.1", "/ok")?;
     let got = download(&worker(), request(update, http, &dest(&dir), 1_000_000))?;
@@ -463,7 +535,10 @@ fn the_update_seam_downloads_from_its_one_loopback_port() -> Res<()> {
     let server = Fixture::start()?;
     let dir = tempfile::tempdir()?;
     let url = server.url("127.0.0.1", "/ok")?;
-    let seam = Purpose::UpdateTestLoopback { port: server.port };
+    let seam = Purpose::UpdateTestLoopback {
+        port: server.port,
+        asset_hosts: &[],
+    };
     let got = download(
         &worker(),
         request(seam, url.clone(), &dest(&dir), 1_000_000),
@@ -472,6 +547,7 @@ fn the_update_seam_downloads_from_its_one_loopback_port() -> Res<()> {
     // Another port is refused before any connection.
     let wrong = Purpose::UpdateTestLoopback {
         port: server.port.wrapping_add(1),
+        asset_hosts: &[],
     };
     let before = server.requests().len();
     let dir2 = tempfile::tempdir()?;
@@ -480,9 +556,134 @@ fn the_update_seam_downloads_from_its_one_loopback_port() -> Res<()> {
     assert_eq!(server.requests().len(), before);
     // A redirect to another host (localhost is not 127.0.0.1) is refused for the seam too.
     let away = server.url("127.0.0.1", "/away")?;
-    let seam = Purpose::UpdateTestLoopback { port: server.port };
+    let seam = Purpose::UpdateTestLoopback {
+        port: server.port,
+        asset_hosts: &[],
+    };
     let dir3 = tempfile::tempdir()?;
     let got = download(&worker(), request(seam, away, &dest(&dir3), 1_000_000))?;
     assert_eq!(got, Err(NetError::Denied));
+    Ok(())
+}
+
+/// The seam with `localhost` as the asset host: what the real `Update` purpose does with GitHub's
+/// CDN names, on loopback (ADR-008).
+#[cfg(debug_assertions)]
+fn github_like(port: u16) -> Purpose {
+    Purpose::UpdateTestLoopback {
+        port,
+        asset_hosts: &["localhost"],
+    }
+}
+
+/// ADR-008 on the wire: the feed host's redirect to itself, then to the allowed asset host, is
+/// followed (two hops), the body is the asset host's and its hash is of exactly those bytes, and
+/// no hop carries a cookie (the server set two) or an `Authorization` header.
+#[cfg(debug_assertions)]
+#[test]
+fn an_update_redirect_to_the_asset_host_is_followed_and_carries_nothing() -> Res<()> {
+    let server = Fixture::start()?;
+    let dir = tempfile::tempdir()?;
+    let url = server.url("127.0.0.1", "/latest/asset.zip")?;
+    let got = download(
+        &worker(),
+        request(github_like(server.port), url, &dest(&dir), 1_000_000),
+    )?;
+    let want = body(100_000);
+    assert_eq!(
+        got,
+        Ok(Received {
+            bytes: 100_000,
+            sha256: sha(&want)
+        })
+    );
+    assert_eq!(std::fs::read(dest(&dir))?, want);
+    let seen = server.requests();
+    assert_eq!(seen.len(), 3, "{seen:?}");
+    assert!(seen[0].starts_with("GET /latest/asset.zip "), "{seen:?}");
+    assert!(seen[1].starts_with("GET /v1/asset.zip "), "{seen:?}");
+    assert!(
+        seen[2].starts_with("GET /cdn/asset.zip?sig=abc "),
+        "{seen:?}"
+    );
+    assert!(
+        seen[2]
+            .to_ascii_lowercase()
+            .contains(&format!("\r\nhost: localhost:{}\r\n", server.port)),
+        "{seen:?}"
+    );
+    for head in &seen {
+        let lower = head.to_ascii_lowercase();
+        assert!(!lower.contains("\r\ncookie:"), "{head}");
+        assert!(!lower.contains("\r\nauthorization:"), "{head}");
+        assert!(!lower.contains("\r\nproxy-authorization:"), "{head}");
+        assert!(!lower.contains("secret"), "{head}");
+    }
+    // The same through `get` (the feed and the signatures go this way).
+    let small = {
+        let (tx, rx) = channel();
+        let url = server.url("127.0.0.1", "/latest/asset.zip")?;
+        let purpose = github_like(server.port);
+        worker().run(move |fetcher| {
+            let _ = tx.send(fetcher.get(&NetRequest {
+                id: 0,
+                purpose,
+                url,
+                max_bytes: 1_000_000,
+                accept: ACCEPT,
+            }));
+        });
+        rx.recv_timeout(Duration::from_secs(30))?
+    };
+    assert_eq!(small.map(|b| sha(&b)), Ok(sha(&want)));
+    Ok(())
+}
+
+/// ADR-008: every redirect the rule refuses is `Denied` (`EgressDenied`), its target is never asked
+/// for, and no file is made: another host, credentials, another port, a 303, a loop, a fourth hop.
+#[cfg(debug_assertions)]
+#[test]
+fn an_update_redirect_the_rule_refuses_downloads_nothing() -> Res<()> {
+    let server = Fixture::start()?;
+    // (start, requests the server sees: the refused target is never one of them)
+    for (start, asked) in [
+        ("/to-evil", 1),
+        ("/to-cred", 1),
+        ("/to-port", 1),
+        ("/see-other", 1),
+        ("/loop-a", 2),
+        ("/hop1", 4),
+    ] {
+        let before = server.requests().len();
+        let dir = tempfile::tempdir()?;
+        let url = server.url("127.0.0.1", start)?;
+        let got = download(
+            &worker(),
+            request(github_like(server.port), url, &dest(&dir), 1_000_000),
+        )?;
+        assert_eq!(got, Err(NetError::Denied), "{start}");
+        assert_eq!(
+            got.err().map(|e| e.code()),
+            Some(emblem_primitives::ErrorCode::EgressDenied)
+        );
+        assert!(!dest(&dir).exists(), "{start}: a file was made");
+        let seen = server.requests();
+        let new: Vec<_> = seen.get(before..).unwrap_or_default().to_vec();
+        assert_eq!(new.len(), asked, "{start}: {new:?}");
+        assert!(
+            new.iter().all(|h| !h.starts_with("GET /cdn/")),
+            "{start}: the refused target was asked for: {new:?}"
+        );
+    }
+    // With no asset host on the list, the very redirect that worked above is refused.
+    let dir = tempfile::tempdir()?;
+    let url = server.url("127.0.0.1", "/latest/asset.zip")?;
+    let bare = Purpose::UpdateTestLoopback {
+        port: server.port,
+        asset_hosts: &[],
+    };
+    let got = download(&worker(), request(bare, url, &dest(&dir), 1_000_000))?;
+    assert_eq!(got, Err(NetError::Denied));
+    assert!(!dest(&dir).exists());
     Ok(())
 }
