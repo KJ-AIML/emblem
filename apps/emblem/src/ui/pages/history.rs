@@ -15,13 +15,14 @@
 
 use emblem_domain::InternalPage;
 use gpui::{
-    AnyElement, App, Context, Entity, FontWeight, IntoElement, MouseButton, Render, Subscription,
-    Window, div, prelude::*, px,
+    AnyElement, App, Context, Entity, FocusHandle, FontWeight, IntoElement, KeyDownEvent,
+    MouseButton, Render, Subscription, Window, div, prelude::*, px,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::app::{Browser, with_browser};
+use crate::ui::guarded;
 use crate::ui::text_input::{InputEvent, TextInput};
 use crate::ui::theme::Theme;
 
@@ -192,18 +193,136 @@ pub const RANGES: [(&str, &str); 3] = [
     ("all", "All history"),
 ];
 
+/// A key in the **Clear…** menu or its question.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClearKey {
+    /// Tab or →: the next button.
+    Next,
+    /// ⇧Tab or ←: the one before.
+    Prev,
+    /// Return or Space: the button that has the keyboard.
+    Press,
+    Escape,
+}
+
+impl ClearKey {
+    /// The key GPUI names (`keystroke.key`, with ⇧ for ⇧Tab), if it is one of the menu's.
+    pub fn named(key: &str, shift: bool) -> Option<ClearKey> {
+        match key {
+            "tab" if shift => Some(ClearKey::Prev),
+            "tab" | "right" | "down" => Some(ClearKey::Next),
+            "left" | "up" => Some(ClearKey::Prev),
+            "enter" | "space" => Some(ClearKey::Press),
+            "escape" => Some(ClearKey::Escape),
+            _ => None,
+        }
+    }
+}
+
+/// The **Clear…** menu (P3e decision 11): closed, open on its three ranges, or asking about the
+/// range chosen. `focus` is the button with the keyboard: a range's index in the menu; in the
+/// question 0 is **Cancel** (the default: Return on a question just opened cancels) and 1 **Clear**.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ClearMenu {
+    pub open: bool,
+    /// The range that waits for a confirmation.
+    pub confirming: Option<&'static str>,
+    pub focus: usize,
+}
+
+/// The question's buttons, in their order on screen and for the keyboard.
+const CANCEL: usize = 0;
+const CLEAR: usize = 1;
+
+impl ClearMenu {
+    /// The menu open on its ranges, the keyboard on the first one, nothing asked yet.
+    pub fn opened() -> ClearMenu {
+        ClearMenu {
+            open: true,
+            confirming: None,
+            focus: 0,
+        }
+    }
+
+    /// Closed, and whatever it asked forgotten.
+    pub fn close(&mut self) {
+        *self = ClearMenu::default();
+    }
+
+    /// A range was chosen (a click, or Return on it): the question, on **Cancel**.
+    pub fn choose(&mut self, range: &'static str) {
+        self.confirming = Some(range);
+        self.focus = CANCEL;
+    }
+
+    /// A key: what it does to the menu, and the range to clear when it pressed **Clear** (the only
+    /// way to one). Keys do nothing while the menu is closed.
+    pub fn key(&mut self, key: ClearKey) -> Option<&'static str> {
+        if !self.open {
+            return None;
+        }
+        let buttons = if self.confirming.is_some() {
+            2
+        } else {
+            RANGES.len()
+        };
+        match key {
+            ClearKey::Escape => self.close(),
+            ClearKey::Next => self.focus = (self.focus + 1) % buttons,
+            ClearKey::Prev => self.focus = (self.focus + buttons - 1) % buttons,
+            ClearKey::Press => match self.confirming {
+                None => {
+                    if let Some((range, _)) = RANGES.get(self.focus) {
+                        self.choose(range);
+                    }
+                }
+                Some(range) if self.focus == CLEAR => {
+                    self.close();
+                    return Some(range);
+                }
+                // Cancel: back to the ranges, on the one that was chosen.
+                Some(range) => {
+                    self.confirming = None;
+                    self.focus = RANGES.iter().position(|(r, _)| *r == range).unwrap_or(0);
+                }
+            },
+        }
+        None
+    }
+}
+
+/// What Clear History… does to the page, given how to run a command: it opens (or selects) the
+/// History page and opens its **Clear…** menu on the ranges. Nothing else runs: no range is chosen
+/// and nothing is cleared.
+pub fn begin_clear(menu: &mut ClearMenu, run: &mut dyn FnMut(&'static str, Value)) {
+    run("page.open", json!({ "page": "history" }));
+    *menu = ClearMenu::opened();
+}
+
 /// Clear History… (⇧⌘⌫, P3e decision 11): opens (or selects) the History page with its **Clear…**
 /// menu open and the keyboard on it. It never clears: a range and then **Clear** must be pressed,
-/// and the question's default is Cancel.
-///
-/// Stream C of P3e builds this; the skeleton does nothing.
+/// and the question's default is Cancel. The page is drawn after `page.open` (it is not on screen
+/// yet when another tab was selected), so the keyboard is given to the menu after the next frame.
 pub fn ask_clear(
     browser: &Entity<Browser>,
     page: &Entity<HistoryPage>,
     window: &mut Window,
     cx: &mut App,
 ) {
-    let _ = (browser, page, window, cx);
+    let mut asked = Vec::new();
+    page.update(cx, |page, _| {
+        begin_clear(&mut page.clear, &mut |id, params| asked.push((id, params)));
+    });
+    for (id, params) in asked {
+        with_browser(browser, cx, |b, cx| b.ui(id, params, cx));
+    }
+    let focus = page.update(cx, |page, cx| {
+        cx.notify();
+        page.clear_focus.clone()
+    });
+    window.on_next_frame(move |window, cx| {
+        emblem_sys_mac::trampoline::guard(|| window.focus(&focus, cx));
+    });
 }
 
 /// The question that comes before `history.clear {range}` runs.
@@ -244,10 +363,10 @@ pub struct HistoryPage {
     tz_offset_min: i32,
     /// What the answer was asked for: the history's revision and the text.
     asked: Option<(u64, String)>,
-    /// The **Clear…** menu is open.
-    menu: bool,
-    /// The range that waits for a confirmation.
-    confirming: Option<&'static str>,
+    /// The **Clear…** menu and its question.
+    clear: ClearMenu,
+    /// The keyboard of the Clear menu (Clear History… gives it to the menu).
+    clear_focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -285,8 +404,8 @@ impl HistoryPage {
             answer: Answer::default(),
             tz_offset_min: 0,
             asked: None,
-            menu: false,
-            confirming: None,
+            clear: ClearMenu::default(),
+            clear_focus: cx.focus_handle(),
             _subscriptions: subscriptions,
         }
     }
@@ -306,6 +425,12 @@ impl HistoryPage {
     /// Asks `history.search` again if the history or the text is not what the answer was for.
     fn look(&mut self, cx: &mut Context<HistoryPage>) {
         if !self.on_screen(cx) {
+            // Another tab (or space) took the screen: the menu and its question close, so nothing
+            // waits to be confirmed behind the person's back.
+            if self.clear != ClearMenu::default() {
+                self.clear.close();
+                cx.notify();
+            }
             return;
         }
         let rev = self.browser.read(cx).state().history_rev;
@@ -335,6 +460,7 @@ impl HistoryPage {
         id: &'static str,
         label: &'static str,
         theme: Theme,
+        focused: bool,
         cx: &mut Context<HistoryPage>,
         on: impl Fn(&mut HistoryPage, &mut Context<HistoryPage>) + 'static,
     ) -> AnyElement {
@@ -345,7 +471,8 @@ impl HistoryPage {
             .py(px(2.))
             .rounded(px(5.))
             .border_1()
-            .border_color(theme.rule)
+            // The button with the keyboard (Return presses it) has the accent's ring.
+            .border_color(if focused { theme.accent } else { theme.rule })
             .text_size(px(12.))
             .text_color(theme.ink)
             .hover(|s| s.bg(theme.tab_hover))
@@ -359,14 +486,46 @@ impl HistoryPage {
             .into_any_element()
     }
 
-    /// The menu under **Clear…**, or the question that follows a choice.
+    /// A key while the Clear menu has the keyboard (`ClearMenu::key`); **Clear** pressed runs
+    /// `history.clear` for its range, the one place that does.
+    fn clear_key(&mut self, e: &KeyDownEvent, cx: &mut Context<HistoryPage>) {
+        let m = &e.keystroke.modifiers;
+        if m.platform || m.control || m.alt || m.function {
+            return;
+        }
+        let Some(key) = ClearKey::named(&e.keystroke.key, m.shift) else {
+            return;
+        };
+        if let Some(range) = self.clear.key(key) {
+            self.run("history.clear", json!({ "range": range }), cx);
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    /// The menu under **Clear…**, or the question that follows a choice. It holds the keyboard of
+    /// the menu (`clear_focus`).
     fn clear_panel(&self, theme: Theme, cx: &mut Context<HistoryPage>) -> Option<AnyElement> {
-        if let Some(range) = self.confirming {
-            let panel = div()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .py(px(8.))
+        if !self.clear.open {
+            return None;
+        }
+        let panel = div()
+            .id("history-clear-panel")
+            .track_focus(&self.clear_focus)
+            .on_key_down(cx.listener(guarded(
+                |this: &mut HistoryPage,
+                 e: &KeyDownEvent,
+                 _: &mut Window,
+                 cx: &mut Context<HistoryPage>| this.clear_key(e, cx),
+            )))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .py(px(8.));
+        let focus = self.clear.focus;
+        if let Some(range) = self.clear.confirming {
+            // Cancel first: the default, and what Return presses on a question just opened.
+            let panel = panel
                 .child(
                     div()
                         .flex_1()
@@ -375,26 +534,35 @@ impl HistoryPage {
                         .text_color(theme.ink)
                         .child(confirm_text(range)),
                 )
-                .child(
-                    self.button("history-clear-go", "Clear", theme, cx, move |this, cx| {
-                        this.confirming = None;
-                        this.menu = false;
-                        this.run("history.clear", json!({ "range": range }), cx);
+                .child(self.button(
+                    "history-clear-cancel",
+                    "Cancel",
+                    theme,
+                    focus == CANCEL,
+                    cx,
+                    move |this, cx| {
+                        this.clear.focus = CANCEL;
+                        this.clear.key(ClearKey::Press);
                         cx.notify();
-                    }),
-                )
-                .child(
-                    self.button("history-clear-cancel", "Cancel", theme, cx, |this, cx| {
-                        this.confirming = None;
+                    },
+                ))
+                .child(self.button(
+                    "history-clear-go",
+                    "Clear",
+                    theme,
+                    focus == CLEAR,
+                    cx,
+                    move |this, cx| {
+                        this.clear.focus = CLEAR;
+                        if let Some(range) = this.clear.key(ClearKey::Press) {
+                            this.run("history.clear", json!({ "range": range }), cx);
+                        }
                         cx.notify();
-                    }),
-                );
+                    },
+                ));
             return Some(panel.into_any_element());
         }
-        if !self.menu {
-            return None;
-        }
-        let mut panel = div().flex().items_center().gap(px(8.)).py(px(8.));
+        let mut panel = panel;
         for (n, (range, label)) in RANGES.into_iter().enumerate() {
             let id: &'static str = [
                 "history-range-hour",
@@ -404,10 +572,12 @@ impl HistoryPage {
             .get(n)
             .copied()
             .unwrap_or("history-range");
-            panel = panel.child(self.button(id, label, theme, cx, move |this, cx| {
-                this.confirming = Some(range);
-                cx.notify();
-            }));
+            panel = panel.child(
+                self.button(id, label, theme, focus == n, cx, move |this, cx| {
+                    this.clear.choose(range);
+                    cx.notify();
+                }),
+            );
         }
         Some(panel.into_any_element())
     }
@@ -507,13 +677,21 @@ impl Render for HistoryPage {
                     .text_color(theme.ink)
                     .child("History"),
             )
-            .child(
-                self.button("history-clear", "Clear\u{2026}", theme, cx, |this, cx| {
-                    this.menu = !this.menu;
-                    this.confirming = None;
+            .child(self.button(
+                "history-clear",
+                "Clear\u{2026}",
+                theme,
+                false,
+                cx,
+                |this, cx| {
+                    if this.clear.open {
+                        this.clear.close();
+                    } else {
+                        this.clear = ClearMenu::opened();
+                    }
                     cx.notify();
-                }),
-            );
+                },
+            ));
         let searching = !self.search.read(cx).text().trim().is_empty();
         let mut list = div().flex().flex_col().w_full();
         if self.answer.days.is_empty() {
@@ -651,6 +829,89 @@ mod tests {
         assert_eq!(thousands(999), "999");
         assert_eq!(thousands(1_000), "1,000");
         assert_eq!(thousands(1_234_567), "1,234,567");
+    }
+
+    #[test]
+    fn clear_history_opens_the_menu_and_runs_nothing_but_the_page() {
+        let mut menu = ClearMenu::default();
+        let mut ran = Vec::new();
+        begin_clear(&mut menu, &mut |id, params| ran.push((id, params)));
+        assert_eq!(ran, [("page.open", json!({ "page": "history" }))]);
+        assert!(menu.open);
+        assert_eq!(menu.confirming, None);
+        assert_eq!(menu.focus, 0);
+        // Again while it is open (⇧⌘⌫ twice): the menu, still nothing asked.
+        menu.choose("all");
+        begin_clear(&mut menu, &mut |id, params| ran.push((id, params)));
+        assert_eq!(menu, ClearMenu::opened());
+        assert!(ran.iter().all(|(id, _)| *id == "page.open"));
+    }
+
+    #[test]
+    fn the_clear_history_action_never_names_the_clearing_command() {
+        // The action's whole path (`begin_clear`, `ask_clear`) runs no `history.clear`: only the
+        // menu's Clear button and Return on it do (`clear_key`, `clear_panel`).
+        let source = include_str!("history.rs");
+        let source = &source[..source.find("#[cfg(test)]").unwrap()];
+        let path = &source[source.find("pub fn begin_clear(").unwrap()
+            ..source.find("/// The question that comes before").unwrap()];
+        assert!(path.contains("pub fn ask_clear("));
+        assert!(!path.contains("history.clear"), "{path}");
+        assert!(!path.contains(".choose("), "the action chooses no range");
+        // And the window's handler only calls it.
+        let window = include_str!("../window.rs");
+        let handler = &window[window.find("pub(crate) fn ask_clear_history(").unwrap()..];
+        let handler = &handler[..handler.find("\n    }\n").unwrap()];
+        assert!(handler.contains("ask_clear("));
+        assert!(!handler.contains("history.clear"));
+    }
+
+    #[test]
+    fn the_keyboard_moves_through_the_ranges_and_the_question_defaults_to_cancel() {
+        let mut menu = ClearMenu::opened();
+        assert_eq!(menu.key(ClearKey::Next), None);
+        assert_eq!(menu.focus, 1);
+        assert_eq!(menu.key(ClearKey::Next), None);
+        assert_eq!(menu.key(ClearKey::Next), None);
+        assert_eq!(menu.focus, 0, "wraps after the third range");
+        assert_eq!(menu.key(ClearKey::Prev), None);
+        assert_eq!(menu.focus, 2);
+        // Return on "All history": the question, on Cancel.
+        assert_eq!(menu.key(ClearKey::Press), None);
+        assert_eq!((menu.confirming, menu.focus), (Some("all"), CANCEL));
+        // Return again: Cancel. Back to the ranges, on the one chosen; nothing cleared.
+        assert_eq!(menu.key(ClearKey::Press), None);
+        assert_eq!((menu.open, menu.confirming, menu.focus), (true, None, 2));
+        // Only Tab to Clear, then Return, clears.
+        menu.key(ClearKey::Press);
+        assert_eq!(menu.key(ClearKey::Next), None);
+        assert_eq!(menu.focus, CLEAR);
+        assert_eq!(menu.key(ClearKey::Press), Some("all"));
+        assert_eq!(menu, ClearMenu::default());
+        // Esc closes the menu, and the question.
+        let mut menu = ClearMenu::opened();
+        menu.key(ClearKey::Escape);
+        assert_eq!(menu, ClearMenu::default());
+        let mut menu = ClearMenu::opened();
+        menu.choose("hour");
+        assert_eq!(menu.key(ClearKey::Escape), None);
+        assert_eq!(menu, ClearMenu::default());
+        // A closed menu takes no key.
+        let mut closed = ClearMenu::default();
+        assert_eq!(closed.key(ClearKey::Press), None);
+        assert_eq!(closed, ClearMenu::default());
+    }
+
+    #[test]
+    fn the_menus_keys_are_tab_arrows_return_space_and_escape() {
+        assert_eq!(ClearKey::named("tab", false), Some(ClearKey::Next));
+        assert_eq!(ClearKey::named("tab", true), Some(ClearKey::Prev));
+        assert_eq!(ClearKey::named("right", false), Some(ClearKey::Next));
+        assert_eq!(ClearKey::named("left", false), Some(ClearKey::Prev));
+        assert_eq!(ClearKey::named("enter", false), Some(ClearKey::Press));
+        assert_eq!(ClearKey::named("space", false), Some(ClearKey::Press));
+        assert_eq!(ClearKey::named("escape", false), Some(ClearKey::Escape));
+        assert_eq!(ClearKey::named("a", false), None);
     }
 
     #[test]
