@@ -1376,6 +1376,16 @@ impl Delegate {
         self.ivars().tab.get()
     }
 
+    /// A private tab's view (P4: the forms handler hears nothing from one, `forms::admits`).
+    pub(crate) fn is_private(&self) -> bool {
+        self.ivars().private
+    }
+
+    /// A reading view (P4: the forms handler hears nothing from one).
+    pub(crate) fn is_reader(&self) -> bool {
+        self.ivars().reader
+    }
+
     /// The tab to name in an event: the view's, or a placeholder for a held one.
     fn tab_or_held(&self) -> TabId {
         self.tab().unwrap_or(NO_TAB)

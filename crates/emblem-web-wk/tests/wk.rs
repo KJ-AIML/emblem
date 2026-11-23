@@ -170,6 +170,17 @@ const TESTS: &[&str] = &[
     "print_runs_as_a_sheet_on_the_window",
     "inspector_capability_matches_the_runtime",
     "inspector_opens_for_one_view_and_never_for_a_private_one",
+    "forms_handler_is_not_in_the_page_world",
+    "forms_verdicts_match_search",
+    "forms_fill_writes_and_checks_the_origin",
+    "forms_nothing_in_a_private_view_or_with_the_flag_off",
+    "forms_sent_then_checked",
+    "forms_focus_says_where_the_field_is",
+    "forms_gone_in_place",
+    "forms_frame_gives_no_events",
+    "forms_first_step_gives_its_name",
+    "forms_streaming_page_costs_under_a_second",
+    "forms_handler_drops_floods_and_malformed_messages",
 ];
 
 const WORLD: &str = "wk-test";
@@ -259,6 +270,9 @@ fn answer(mut stream: TcpStream) {
         }
     }
     let path = first.split(' ').nth(1).unwrap_or("/").to_owned();
+    if path.starts_with("/vault/") {
+        return reply(&mut stream, &vault_page(&path));
+    }
     if path.starts_with("/curtain") {
         return reply_curtain(&mut stream, &path);
     }
@@ -5119,6 +5133,27 @@ fn run(name: &str, mtm: MainThreadMarker, port: u16, r: &mut Report) {
         "picker_is_taken_out_by_end_pick" => picker_is_taken_out_by_end_pick(mtm, port, r),
         "page_cannot_post_to_curtain_handler" => page_cannot_post_to_curtain_handler(mtm, port, r),
         "curtain_handler_checks_lengths" => curtain_handler_checks_lengths(mtm, port, r),
+        "forms_handler_is_not_in_the_page_world" => {
+            forms_handler_is_not_in_the_page_world(mtm, port, r)
+        }
+        "forms_verdicts_match_search" => forms_verdicts_match_search(mtm, port, r),
+        "forms_fill_writes_and_checks_the_origin" => {
+            forms_fill_writes_and_checks_the_origin(mtm, port, r)
+        }
+        "forms_nothing_in_a_private_view_or_with_the_flag_off" => {
+            forms_nothing_in_a_private_view_or_with_the_flag_off(mtm, port, r)
+        }
+        "forms_sent_then_checked" => forms_sent_then_checked(mtm, port, r),
+        "forms_focus_says_where_the_field_is" => forms_focus_says_where_the_field_is(mtm, port, r),
+        "forms_gone_in_place" => forms_gone_in_place(mtm, port, r),
+        "forms_frame_gives_no_events" => forms_frame_gives_no_events(mtm, port, r),
+        "forms_first_step_gives_its_name" => forms_first_step_gives_its_name(mtm, port, r),
+        "forms_streaming_page_costs_under_a_second" => {
+            forms_streaming_page_costs_under_a_second(mtm, port, r)
+        }
+        "forms_handler_drops_floods_and_malformed_messages" => {
+            forms_handler_drops_floods_and_malformed_messages(mtm, port, r)
+        }
         _ => r.check(name, false, "unknown test"),
     }
 }
@@ -10602,6 +10637,883 @@ fn inspector_opens_for_one_view_and_never_for_a_private_one(
         "closing the tab closes its inspector",
         gone,
         format!("{with} windows before"),
+    );
+}
+
+// ---- the vault's page side (P4 Stream C) ---------------------------------------------------------
+
+/// What every `/vault/…` page carries in its head (the page's own world): whether it can see the
+/// forms handler (`data-handler`), whether posting to it worked (`data-posted`), whether it sees the
+/// forms script's object a moment after load (`data-vault`) and `PublicKeyCredential` (`data-pkc`).
+const VAULT_PROBE: &str = r#"<script>
+(function () {
+  var d = document.documentElement.dataset;
+  var h = window.webkit && window.webkit.messageHandlers;
+  d.handler = String(typeof (h && h.emblemVault));
+  try { window.webkit.messageHandlers.emblemVault.postMessage({ kind: 'gone' }); d.posted = 'ok'; }
+  catch (e) { d.posted = 'threw'; }
+  d.pkc = String(typeof window.PublicKeyCredential);
+  setTimeout(function () { d.vault = String(typeof window.__emblemVault); }, 300);
+})();
+</script>"#;
+
+/// The sign-in form of the fixtures: a name, a password, "Sign in", at a known place.
+const VAULT_FORM: &str = r#"<form id="f" action="/vault/after" style="position:absolute;left:40px;top:100px;margin:0">
+<input id="u" name="username" type="text" autocomplete="username" style="display:block;width:240px;height:28px">
+<input id="p" name="password" type="password" autocomplete="current-password" style="display:block;width:240px;height:28px">
+<button id="b" type="submit">Sign in</button></form>"#;
+
+/// The loopback pages of the vault tests (`/vault/<name>?…`):
+/// - `signin`: the form; a submit goes to `/vault/<next>` 100 ms later (`next=ok` by default,
+///   `refused`, or `stay` for none); with `auto=1` the page fills its own boxes and submits after
+///   300 ms;
+/// - `ok`: a page with no password box ("Signed in"); `refused`: the form again;
+/// - `step1`: a first step (an email box and "Next"); `new`: a new-password form; `search`: a
+///   search form; `chat`: a composer and a reply that streams 3,000 words, one a task (a message
+///   channel: a timer of a page that does not show is slowed down to once a second), then writes
+///   how long it took (`data-done`, ms);
+/// - `react`: the form with React-style controlled boxes (the page tracks each box's value through
+///   an own `value` property and updates its state only on an `input` event whose value differs),
+///   its state echoed in `#echo`;
+/// - `inplace`: the form, taken out of the page 50 ms after a submit (a sign-in done in place);
+/// - `frame`: a cross-origin frame (`localhost`) holding `signin?auto=1&next=stay`.
+fn vault_page(path: &str) -> String {
+    let port = SERVER_PORT.load(std::sync::atomic::Ordering::Relaxed);
+    let name = path
+        .trim_start_matches("/vault/")
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("");
+    let body = match name {
+        "ok" => "<p id=\"w\">Signed in</p>".to_owned(),
+        "signin" | "refused" | "inplace" => format!(
+            "{VAULT_FORM}<script>\
+             var q = new URLSearchParams(location.search), f = document.getElementById('f');\
+             var next = q.get('next') || (location.pathname.indexOf('refused') >= 0 ? 'refused' : 'ok');\
+             f.addEventListener('submit', function (e) {{ e.preventDefault();\
+               if ({inplace}) {{ setTimeout(function () {{ f.remove(); }}, 50); return; }}\
+               if (next !== 'stay') setTimeout(function () {{ location.href = '/vault/' + next; }}, 100); }});\
+             if (q.get('auto')) setTimeout(function () {{\
+               document.getElementById('u').value = 't4-user';\
+               document.getElementById('p').value = 'Throwaway-Pass-1';\
+               f.requestSubmit(); }}, 300);\
+             </script>",
+            inplace = name == "inplace"
+        ),
+        "step1" => "<form id=\"f\" action=\"/vault/step2\" style=\"margin:40px\">\
+             <label for=\"e\">Email</label><input id=\"e\" type=\"email\" name=\"email\" autocomplete=\"username\">\
+             <button id=\"n\" type=\"submit\">Next</button></form>\
+             <script>document.getElementById('f').addEventListener('submit', function (e) { e.preventDefault(); });</script>"
+            .to_owned(),
+        "new" => "<form id=\"f\" style=\"margin:40px\"><input id=\"u\" name=\"username\" type=\"text\" autocomplete=\"username\">\
+             <input id=\"p\" type=\"password\" name=\"password\" autocomplete=\"new-password\">\
+             <button type=\"submit\">Create account</button></form>"
+            .to_owned(),
+        "search" => "<form id=\"f\" role=\"search\" style=\"margin:40px\"><input id=\"q\" name=\"q\" type=\"search\">\
+             <input id=\"t\" name=\"query\" type=\"text\"><button type=\"submit\">Search</button></form>"
+            .to_owned(),
+        "chat" => "<textarea id=\"c\" style=\"width:400px;height:60px\"></textarea><div id=\"out\"></div>\
+             <script>(function () {\
+               var out = document.getElementById('out'), n = 0, t0 = performance.now();\
+               var ch = new MessageChannel();\
+               document.getElementById('c').focus();\
+               function tick() {\
+                 var s = document.createElement('span'); s.textContent = 'word' + n + ' '; out.appendChild(s); n++;\
+                 if (n < 3000) ch.port2.postMessage(0);\
+                 else document.documentElement.dataset.done = String(Math.round(performance.now() - t0));\
+               }\
+               ch.port1.onmessage = tick;\
+               ch.port2.postMessage(0);\
+             })();</script>"
+            .to_owned(),
+        "react" => format!(
+            "{VAULT_FORM}<p id=\"echo\">user= pass=0</p><script>(function () {{\
+               var state = {{ u: '', p: '' }}, desc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');\
+               function render() {{ document.getElementById('echo').textContent = 'user=' + state.u + ' pass=' + state.p.length; }}\
+               ['u', 'p'].forEach(function (id) {{\
+                 var el = document.getElementById(id), tracked = '';\
+                 Object.defineProperty(el, 'value', {{ configurable: true,\
+                   get: function () {{ return desc.get.call(this); }},\
+                   set: function (v) {{ tracked = String(v); desc.set.call(this, v); }} }});\
+                 el.addEventListener('input', function () {{ var now = desc.get.call(el);\
+                   if (now !== tracked) {{ tracked = now; state[id] = now; render(); }} }});\
+               }});\
+               document.getElementById('f').addEventListener('submit', function (e) {{ e.preventDefault(); }});\
+             }})();</script>"
+        ),
+        "frame" => format!(
+            "<p>outer</p><iframe id=\"fr\" src=\"http://localhost:{port}/vault/signin?auto=1&next=stay\" \
+             style=\"width:500px;height:300px\"></iframe>"
+        ),
+        _ => "<p>no such vault page</p>".to_owned(),
+    };
+    format!(
+        "<!doctype html><html><head><title>vault {name}</title>{VAULT_PROBE}</head>\
+         <body style=\"margin:0\">{body}</body></html>"
+    )
+}
+
+/// A harness whose forms switch is `on`.
+fn vault_harness(mtm: MainThreadMarker, port: u16, on: bool, r: &mut Report) -> Option<H> {
+    let mut h = H::new(mtm, port, r)?;
+    h.engine.set_forms_enabled(on);
+    Some(h)
+}
+
+/// Runs `script` in the forms script's own world (`EmblemVault`) of `tab`'s main frame and waits
+/// for its answer (a string; anything else is `Err`).
+fn vault_eval(h: &mut H, tab: TabId, script: &str) -> Result<String, String> {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return Err("not on the main thread".to_owned());
+    };
+    let Some(web) = h.web(tab) else {
+        return Err("no view".to_owned());
+    };
+    let slot: Rc<RefCell<Option<Result<String, String>>>> = Rc::default();
+    let put = Rc::clone(&slot);
+    let done = RcBlock::new(
+        move |result: *mut objc2::runtime::AnyObject, error: *mut NSError| {
+            wk::guard(|| {
+                // SAFETY: WebKit passes a valid error or nil, alive for the call.
+                let value = match unsafe { error.as_ref() } {
+                    Some(e) => Err(e.localizedDescription().to_string()),
+                    // SAFETY: WebKit passes a valid object or nil, alive for the call.
+                    None => match unsafe { result.as_ref() } {
+                        None => Ok("null".to_owned()),
+                        Some(r) => r
+                            .downcast_ref::<NSString>()
+                            .map(NSString::to_string)
+                            .ok_or_else(|| "not a string".to_owned()),
+                    },
+                };
+                *put.borrow_mut() = Some(value);
+            })
+        },
+    );
+    // SAFETY: a class method on the main thread with a live name.
+    let world = unsafe {
+        WKContentWorld::worldWithName(&NSString::from_str(emblem_web_wk::forms::WORLD), mtm)
+    };
+    // SAFETY: a live view, script, world and handler on the main thread; a nil frame is the main
+    // frame; WebKit copies the handler and calls it once.
+    unsafe {
+        web.evaluateJavaScript_inFrame_inContentWorld_completionHandler(
+            &NSString::from_str(script),
+            None,
+            &world,
+            Some(&done),
+        );
+    }
+    h.until(5000, |_| slot.borrow().is_some());
+    slot.borrow_mut()
+        .take()
+        .unwrap_or_else(|| Err("no answer in 5 s".to_owned()))
+}
+
+/// A data attribute the page's own world wrote on `<html>`.
+fn page_said(h: &mut H, tab: TabId, key: &str) -> String {
+    h.eval(
+        tab,
+        &format!("String(document.documentElement.dataset.{key})"),
+    )
+    .unwrap_or_else(|e| format!("Err({e})"))
+}
+
+fn is_sign_in(e: &WebEvent) -> bool {
+    matches!(
+        e,
+        WebEvent::SignInField { .. }
+            | WebEvent::SignInFieldLeft { .. }
+            | WebEvent::SignInSent { .. }
+            | WebEvent::SignInName { .. }
+            | WebEvent::SignInFormsGone { .. }
+            | WebEvent::SignInChecked { .. }
+    )
+}
+
+/// Fills the sign-in form of `tab`'s page and submits it, from the `Emblem` world (as the page's
+/// own script would: no keystroke, the owner's input source is not ours to use).
+fn submit_sign_in(h: &mut H, tab: TabId) -> Result<String, String> {
+    h.eval(
+        tab,
+        "document.getElementById('u').value = 't4-user';\
+         document.getElementById('p').value = 'Throwaway-Pass-1';\
+         document.getElementById('f').requestSubmit(); 'sent'",
+    )
+}
+
+fn vault_site(h: &H, path: &str) -> Option<emblem_domain::vault::Site> {
+    emblem_domain::vault::Site::of_url(&h.url(path))
+}
+
+fn forms_handler_is_not_in_the_page_world(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = vault_harness(mtm, port, true, r) else {
+        return;
+    };
+    h.open(T1, "/vault/signin?next=stay", false);
+    h.spin(500);
+    let (handler, posted, vault) = (
+        page_said(&mut h, T1, "handler"),
+        page_said(&mut h, T1, "posted"),
+        page_said(&mut h, T1, "vault"),
+    );
+    r.check(
+        "the page's world has no emblemVault handler, its post throws, and it cannot see __emblemVault",
+        handler == "undefined" && posted == "threw" && vault == "undefined",
+        format!("{handler} {posted} {vault}"),
+    );
+    let ours = vault_eval(
+        &mut h,
+        T1,
+        "String(typeof window.webkit.messageHandlers.emblemVault) + ' ' + String(typeof window.__emblemVault)",
+    );
+    r.check(
+        "the EmblemVault world has both (control)",
+        ours.as_deref() == Ok("object object"),
+        format!("{ours:?}"),
+    );
+    let emblem = h.eval(
+        T1,
+        "String(typeof (window.webkit.messageHandlers.emblemVault)) + ' ' + String(typeof window.__emblemVault)",
+    );
+    r.check(
+        "the Emblem world (page.text, find, eval) has neither",
+        emblem.as_deref() == Ok("undefined undefined"),
+        format!("{emblem:?}"),
+    );
+    r.check(
+        "the page's attempted post said nothing",
+        h.count(is_sign_in) == 0,
+        format!(
+            "{:?}",
+            h.seen.iter().filter(|e| is_sign_in(e)).collect::<Vec<_>>()
+        ),
+    );
+}
+
+/// Each fixture's verdict, as Search's `judge` gives it for the same box (Search's `{name, wide}`:
+/// `name: true` is our `firstStep`, a password box our `password`, the name box beside it our
+/// `username`; `null` is no offer). Table in the devlog.
+fn forms_verdicts_match_search(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = vault_harness(mtm, port, true, r) else {
+        return;
+    };
+    let username = r#"{"field":"username","wide":true}"#;
+    let password = r#"{"field":"password","wide":true}"#;
+    let cases = [
+        ("/vault/signin?next=stay", "u", username),
+        ("/vault/signin?next=stay", "p", password),
+        ("/vault/step1", "e", r#"{"field":"firstStep","wide":true}"#),
+        ("/vault/new", "u", "null"),
+        ("/vault/new", "p", "null"),
+        ("/vault/search", "q", "null"),
+        ("/vault/search", "t", "null"),
+        ("/vault/chat", "c", "null"),
+        ("/vault/react", "u", username),
+        ("/vault/react", "p", password),
+    ];
+    let mut last = "";
+    for (path, id, want) in cases {
+        if path != last {
+            h.open(T1, path, false);
+            last = path;
+        }
+        let got = vault_eval(
+            &mut h,
+            T1,
+            &format!(
+                "JSON.stringify(window.__emblemVault.verdict(document.getElementById('{id}')))"
+            ),
+        );
+        r.check(
+            &format!("{path} #{id}: {want}"),
+            got.as_deref() == Ok(want),
+            format!("{got:?}"),
+        );
+    }
+}
+
+/// Runs `vault_fill` and waits for its `done`.
+fn fill_and_wait(
+    h: &mut H,
+    tab: TabId,
+    site: &emblem_domain::vault::Site,
+    secret: Option<&emblem_primitives::Secret>,
+) -> Result<Option<bool>, String> {
+    let wrote: Rc<std::cell::Cell<Option<bool>>> = Rc::default();
+    let put = Rc::clone(&wrote);
+    let user = emblem_primitives::Username::new("t4-user").ok_or("no user")?;
+    h.engine
+        .vault_fill(
+            tab,
+            site,
+            &user,
+            secret,
+            Box::new(move |ok| put.set(Some(ok))),
+        )
+        .map_err(|e| e.to_string())?;
+    h.until(5000, |_| wrote.get().is_some());
+    Ok(wrote.get())
+}
+
+fn forms_fill_writes_and_checks_the_origin(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = vault_harness(mtm, port, true, r) else {
+        return;
+    };
+    let secret = emblem_primitives::Secret::new("Throwaway-Pass-1".to_owned());
+    h.open(T1, "/vault/react", false);
+    let Some(site) = vault_site(&h, "/vault/react") else {
+        r.check("the fixture's site", false, "none");
+        return;
+    };
+    let wrote = fill_and_wait(&mut h, T1, &site, Some(&secret));
+    let echo = h.eval(T1, "document.getElementById('echo').textContent");
+    let boxes = h.eval(
+        T1,
+        "document.getElementById('u').value + ' ' + document.getElementById('p').value.length",
+    );
+    r.check(
+        "fill on the React-style form writes both boxes and the page's state follows (input events)",
+        wrote == Ok(Some(true))
+            && echo.as_deref() == Ok("user=t4-user pass=16")
+            && boxes.as_deref() == Ok("t4-user 16"),
+        format!("{wrote:?} {echo:?} {boxes:?}"),
+    );
+
+    // The script's own origin check: another `expected` writes nothing.
+    h.open(T2, "/vault/signin?next=stay", false);
+    let origin = format!("http://127.0.0.1:{port}");
+    let elsewhere = format!("http://localhost:{port}");
+    let mut refused = Vec::new();
+    for expected in [
+        "http://evil.test",
+        elsewhere.as_str(),
+        "",
+        "https://127.0.0.1",
+    ] {
+        refused.push(vault_eval(
+            &mut h,
+            T2,
+            &format!(
+                "String(window.__emblemVault.fill('t4-user', 'Throwaway-Pass-1', '{expected}'))"
+            ),
+        ));
+    }
+    let untouched = h.eval(
+        T2,
+        "document.getElementById('u').value + '|' + document.getElementById('p').value",
+    );
+    r.check(
+        "fill with another expected origin answers false and writes nothing",
+        refused.iter().all(|a| a.as_deref() == Ok("false")) && untouched.as_deref() == Ok("|"),
+        format!("{refused:?} {untouched:?}"),
+    );
+    let typed = vault_eval(
+        &mut h,
+        T2,
+        &format!("String(window.__emblemVault.fill(1, 2, '{origin}'))"),
+    );
+    r.check(
+        "fill with values that are not strings writes nothing",
+        typed.as_deref() == Ok("false"),
+        format!("{typed:?}"),
+    );
+    // A name already there is kept; the password always goes in.
+    let _ = h.eval(T2, "document.getElementById('u').value = 'someone'; 1");
+    let wrote = fill_and_wait(&mut h, T2, &site, Some(&secret));
+    let boxes = h.eval(
+        T2,
+        "document.getElementById('u').value + ' ' + document.getElementById('p').value.length",
+    );
+    r.check(
+        "a name box that is not empty keeps its name",
+        wrote == Ok(Some(true)) && boxes.as_deref() == Ok("someone 16"),
+        format!("{wrote:?} {boxes:?}"),
+    );
+    // Never a new-password box.
+    h.open(T3, "/vault/new", false);
+    let wrote = fill_and_wait(&mut h, T3, &site, Some(&secret));
+    let boxes = h.eval(
+        T3,
+        "document.getElementById('u').value + '|' + document.getElementById('p').value",
+    );
+    r.check(
+        "a new-password form is never filled",
+        wrote == Ok(Some(false)) && boxes.as_deref() == Ok("|"),
+        format!("{wrote:?} {boxes:?}"),
+    );
+    // A first step: the name alone.
+    h.open(T3, "/vault/step1", false);
+    let wrote = fill_and_wait(&mut h, T3, &site, None);
+    let name = h.eval(T3, "document.getElementById('e').value");
+    r.check(
+        "a first step gets the name alone",
+        wrote == Ok(Some(true)) && name.as_deref() == Ok("t4-user"),
+        format!("{wrote:?} {name:?}"),
+    );
+    // The engine's own check: a site the page is not on is refused before any script.
+    let other = emblem_domain::vault::Site::parse(&format!("http://localhost:{port}"));
+    let refused = other.map(|other| fill_and_wait(&mut h, T1, &other, Some(&secret)));
+    r.check(
+        "vault_fill refuses a site the tab is not on",
+        matches!(refused, Some(Err(_))),
+        format!("{refused:?}"),
+    );
+}
+
+fn forms_nothing_in_a_private_view_or_with_the_flag_off(
+    mtm: MainThreadMarker,
+    port: u16,
+    r: &mut Report,
+) {
+    let Some(mut h) = vault_harness(mtm, port, true, r) else {
+        return;
+    };
+    let none = "undefined undefined";
+    let both = "object object";
+    let ask = "String(typeof (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.emblemVault)) + ' ' + String(typeof window.__emblemVault)";
+    h.open(T1, "/vault/signin?next=stay", true);
+    let private = vault_eval(&mut h, T1, ask);
+    let pkc_private = page_said(&mut h, T1, "pkc");
+    r.check(
+        "a private view gets no forms script, no handler and no shim, with the flag on",
+        private.as_deref() == Ok(none) && pkc_private != "undefined",
+        format!("{private:?} pkc {pkc_private}"),
+    );
+    let _ = submit_sign_in(&mut h, T1);
+    h.spin(800);
+    r.check(
+        "and its sign-in gives no event and holds nothing",
+        h.count(is_sign_in) == 0 && h.engine.vault_holds().is_empty(),
+        format!("{} held", h.engine.vault_holds().len()),
+    );
+
+    h.engine.set_forms_enabled(false);
+    h.open(T2, "/vault/signin?next=stay", false);
+    let off = vault_eval(&mut h, T2, ask);
+    let pkc_off = page_said(&mut h, T2, "pkc");
+    r.check(
+        "with the flag off a new view gets none",
+        off.as_deref() == Ok(none),
+        format!("{off:?}"),
+    );
+    // On again: the live view gets the handler now, the script with its next document; the private
+    // one still nothing.
+    h.engine.set_forms_enabled(true);
+    h.engine.set_forms_enabled(true);
+    let live = vault_eval(&mut h, T2, ask);
+    let _ = h.apply(Effect::Reload { tab: T2 });
+    h.wait(5000, |e| *e == WebEvent::LoadFinished { tab: T2 });
+    let next = vault_eval(&mut h, T2, ask);
+    let pkc_on = page_said(&mut h, T2, "pkc");
+    let still = vault_eval(&mut h, T1, ask);
+    r.check(
+        "turned on: a live view's handler at once, its script from the next document, a private view nothing",
+        live.as_deref() == Ok("object undefined")
+            && next.as_deref() == Ok(both)
+            && still.as_deref() == Ok(none),
+        format!("{live:?} {next:?} {still:?}"),
+    );
+    r.check(
+        "PublicKeyCredential is hidden with the flag on and there with it off",
+        pkc_on == "undefined" && pkc_off != "undefined" && !pkc_off.starts_with("Err"),
+        format!("on {pkc_on}, off {pkc_off}"),
+    );
+    // A hold, then the flag off: it goes, and so do the handler and (from the next document) the
+    // script.
+    let _ = submit_sign_in(&mut h, T2);
+    let sent = h.wait(
+        3000,
+        |e| matches!(e, WebEvent::SignInSent { tab, .. } if *tab == T2),
+    );
+    let held = h.engine.vault_holds().len();
+    h.engine.set_forms_enabled(false);
+    let after = vault_eval(&mut h, T2, ask);
+    let hold = match &sent {
+        Some(WebEvent::SignInSent { hold, .. }) => Some(*hold),
+        _ => None,
+    };
+    let read = hold.and_then(|hold| h.engine.vault_with_hold(hold, |_| ()));
+    let _ = h.apply(Effect::Reload { tab: T2 });
+    h.wait(5000, |e| *e == WebEvent::LoadFinished { tab: T2 });
+    let reloaded = vault_eval(&mut h, T2, ask);
+    r.check(
+        "turned off: every hold dropped, the handler gone at once, the script from the next document",
+        sent.is_some()
+            && held == 1
+            && h.engine.vault_holds().is_empty()
+            && read.is_none()
+            && after.as_deref() == Ok("undefined object")
+            && reloaded.as_deref() == Ok(none),
+        format!("{sent:?} held {held} {after:?} {reloaded:?}"),
+    );
+    let _ = submit_sign_in(&mut h, T2);
+    h.spin(800);
+    r.check(
+        "and with it off a sign-in gives no event",
+        h.count(is_sign_in) == 0,
+        format!(
+            "{:?}",
+            h.seen.iter().filter(|e| is_sign_in(e)).collect::<Vec<_>>()
+        ),
+    );
+}
+
+fn forms_sent_then_checked(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = vault_harness(mtm, port, true, r) else {
+        return;
+    };
+    let url = h.url("/vault/signin");
+    h.open(T1, "/vault/signin", false);
+    let _ = submit_sign_in(&mut h, T1);
+    let sent = h.wait(
+        3000,
+        |e| matches!(e, WebEvent::SignInSent { tab, .. } if *tab == T1),
+    );
+    let Some(WebEvent::SignInSent {
+        page, user, hold, ..
+    }) = sent
+    else {
+        r.check("a submit sends SignInSent", false, "none");
+        return;
+    };
+    let same = h
+        .engine
+        .vault_with_hold(hold, |s| s.expose() == "Throwaway-Pass-1");
+    let listed = h.engine.vault_holds();
+    r.check(
+        "a submit sends SignInSent with the page, the name and a hold of the password",
+        page == url
+            && user.as_str() == "t4-user"
+            && same == Some(true)
+            && listed.len() == 1
+            && listed.first().map(|l| (l.0, l.1)) == Some((hold, T1))
+            && listed.first().map(|l| l.2.clone()) == vault_site(&h, "/vault/signin"),
+        format!("{page:?} {same:?} {} held", listed.len()),
+    );
+    // The page went on to one with no password box: the check says so.
+    h.wait(5000, |e| matches!(e, WebEvent::Committed { tab, url } if *tab == T1 && url.as_str().contains("/vault/ok")));
+    h.wait(5000, |e| *e == WebEvent::LoadFinished { tab: T1 });
+    let _ = h.apply(Effect::VaultCheckSignIn { tab: T1, hold });
+    let checked = h.wait(3000, |e| matches!(e, WebEvent::SignInChecked { .. }));
+    r.check(
+        "after a sign-in that worked: SignInChecked {password_box: false}",
+        checked
+            == Some(WebEvent::SignInChecked {
+                tab: T1,
+                hold,
+                password_box: false,
+            }),
+        format!("{checked:?}"),
+    );
+    // A refused one: the form comes back.
+    h.open(T2, "/vault/signin?next=refused", false);
+    let _ = submit_sign_in(&mut h, T2);
+    let sent = h.wait(
+        3000,
+        |e| matches!(e, WebEvent::SignInSent { tab, .. } if *tab == T2),
+    );
+    h.wait(
+        5000,
+        |e| matches!(e, WebEvent::Committed { tab, .. } if *tab == T2),
+    );
+    h.wait(5000, |e| *e == WebEvent::LoadFinished { tab: T2 });
+    let hold2 = match sent {
+        Some(WebEvent::SignInSent { hold, .. }) => hold,
+        _ => emblem_primitives::HoldId(0),
+    };
+    let _ = h.apply(Effect::VaultCheckSignIn {
+        tab: T2,
+        hold: hold2,
+    });
+    let checked = h.wait(
+        3000,
+        |e| matches!(e, WebEvent::SignInChecked { tab, .. } if *tab == T2),
+    );
+    r.check(
+        "after a refused one: SignInChecked {password_box: true}",
+        hold2 != emblem_primitives::HoldId(0)
+            && checked
+                == Some(WebEvent::SignInChecked {
+                    tab: T2,
+                    hold: hold2,
+                    password_box: true,
+                }),
+        format!("{checked:?}"),
+    );
+    // A tab with no view: true at once (nothing saved on doubt).
+    let _ = h.apply(Effect::VaultCheckSignIn {
+        tab: TabId(77),
+        hold,
+    });
+    let nobody = h.wait(
+        1000,
+        |e| matches!(e, WebEvent::SignInChecked { tab, .. } if *tab == TabId(77)),
+    );
+    r.check(
+        "a check with no view to ask: password_box true",
+        matches!(
+            nobody,
+            Some(WebEvent::SignInChecked {
+                password_box: true,
+                ..
+            })
+        ),
+        format!("{nobody:?}"),
+    );
+    // Holds go on vault_drop_hold and with their tab's view.
+    h.engine.vault_drop_hold(hold);
+    let dropped = h.engine.vault_with_hold(hold, |_| ()).is_none();
+    let _ = h.apply(Effect::DestroyView {
+        tab: T2,
+        snapshot: false,
+    });
+    r.check(
+        "a hold goes on vault_drop_hold, and with its tab's view",
+        dropped && h.engine.vault_holds().is_empty(),
+        format!("{} held", h.engine.vault_holds().len()),
+    );
+}
+
+/// `(x, y, w, h)` of `#id` on `tab`'s page, in CSS pixels.
+fn css_rect(h: &mut H, tab: TabId, id: &str) -> Option<[f32; 4]> {
+    let text = h
+        .eval(
+            tab,
+            &format!(
+                "(function () {{ var r = document.getElementById('{id}').getBoundingClientRect();\
+                 return [r.left, r.top, r.width, r.height].join(' '); }})()"
+            ),
+        )
+        .ok()?;
+    let v: Vec<f32> = text.split(' ').filter_map(|n| n.parse().ok()).collect();
+    <[f32; 4]>::try_from(v).ok()
+}
+
+fn near(rect: &emblem_domain::vault::PageRect, want: [f32; 4], zoom: f32) -> bool {
+    let got = [rect.x, rect.y, rect.w, rect.h];
+    got.iter()
+        .zip(want.iter())
+        .all(|(g, w)| (g - w * zoom).abs() <= 1.0)
+}
+
+fn forms_focus_says_where_the_field_is(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = vault_harness(mtm, port, true, r) else {
+        return;
+    };
+    h.open(T1, "/vault/signin?next=stay", false);
+    let want = css_rect(&mut h, T1, "p");
+    let _ = h.eval(T1, "document.getElementById('p').focus(); 1");
+    let got = h.wait(3000, |e| matches!(e, WebEvent::SignInField { .. }));
+    let ok = matches!(&got, Some(WebEvent::SignInField { tab, kind: emblem_domain::vault::FieldKind::Password, wide: true, rect, page })
+        if *tab == T1 && want.is_some_and(|w| near(rect, w, 1.0)) && page.as_str().contains("/vault/signin"));
+    r.check(
+        "the password box with the caret: SignInField {password, wide, its rect}",
+        ok,
+        format!("{got:?} {want:?}"),
+    );
+    let _ = h.eval(T1, "document.getElementById('u').focus(); 1");
+    let got = h.wait(3000, |e| matches!(e, WebEvent::SignInField { .. }));
+    r.check(
+        "the name box: SignInField {username}",
+        matches!(
+            got,
+            Some(WebEvent::SignInField {
+                kind: emblem_domain::vault::FieldKind::Username,
+                ..
+            })
+        ),
+        format!("{got:?}"),
+    );
+    let _ = h.eval(T1, "document.activeElement.blur(); 1");
+    let left = h.wait(3000, |e| matches!(e, WebEvent::SignInFieldLeft { .. }));
+    r.check(
+        "the caret leaving: SignInFieldLeft",
+        left == Some(WebEvent::SignInFieldLeft { tab: T1 }),
+        format!("{left:?}"),
+    );
+    // Nothing is said again while nothing changed.
+    h.seen.clear();
+    let _ = h.eval(T1, "document.getElementById('b').focus(); 1");
+    h.spin(500);
+    r.check(
+        "a button with the caret says nothing more",
+        h.count(is_sign_in) == 0,
+        format!(
+            "{:?}",
+            h.seen.iter().filter(|e| is_sign_in(e)).collect::<Vec<_>>()
+        ),
+    );
+    // Page zoom: the rect is in points of the view.
+    let _ = h.apply(Effect::SetPageZoom {
+        tab: T1,
+        permille: 2000,
+    });
+    h.spin(300);
+    let want = css_rect(&mut h, T1, "p");
+    let _ = h.eval(T1, "document.getElementById('p').focus(); 1");
+    let got = h.wait(3000, |e| matches!(e, WebEvent::SignInField { .. }));
+    let ok = matches!(&got, Some(WebEvent::SignInField { rect, .. }) if want.is_some_and(|w| near(rect, w, 2.0)));
+    r.check(
+        "at 200 % the rect is twice the CSS one",
+        ok,
+        format!("{got:?} {want:?}"),
+    );
+}
+
+fn forms_gone_in_place(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = vault_harness(mtm, port, true, r) else {
+        return;
+    };
+    h.open(T1, "/vault/inplace", false);
+    let _ = submit_sign_in(&mut h, T1);
+    let sent = h.wait(3000, |e| matches!(e, WebEvent::SignInSent { .. }));
+    let started = Instant::now();
+    let gone = h.wait(3000, |e| matches!(e, WebEvent::SignInFormsGone { .. }));
+    let ms = started.elapsed().as_millis();
+    r.check(
+        "a form taken out in place: SignInSent, then SignInFormsGone after the debounce",
+        sent.is_some() && gone == Some(WebEvent::SignInFormsGone { tab: T1 }) && ms >= 300,
+        format!("{sent:?} {gone:?} {ms} ms"),
+    );
+}
+
+fn forms_frame_gives_no_events(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = vault_harness(mtm, port, true, r) else {
+        return;
+    };
+    // Control: the frame's page on its own signs itself in and is heard.
+    h.open(T2, "/vault/signin?auto=1&next=stay", false);
+    let alone = h.wait(
+        3000,
+        |e| matches!(e, WebEvent::SignInSent { tab, .. } if *tab == T2),
+    );
+    let _ = h.apply(Effect::DestroyView {
+        tab: T2,
+        snapshot: false,
+    });
+    h.seen.clear();
+    h.open(T1, "/vault/frame", false);
+    h.spin(2000);
+    let inner = h.eval(
+        T1,
+        "String(document.getElementById('fr').contentWindow !== null)",
+    );
+    r.check(
+        "a cross-origin frame's sign-in gives no event (the script is the main frame's only)",
+        alone.is_some() && h.count(is_sign_in) == 0 && h.engine.vault_holds().is_empty(),
+        format!(
+            "alone {}, {inner:?}, {:?}",
+            alone.is_some(),
+            h.seen.iter().filter(|e| is_sign_in(e)).collect::<Vec<_>>()
+        ),
+    );
+}
+
+fn forms_first_step_gives_its_name(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = vault_harness(mtm, port, true, r) else {
+        return;
+    };
+    h.open(T1, "/vault/step1", false);
+    let _ = h.eval(
+        T1,
+        // An address: `requestSubmit` checks the email box first.
+        "document.getElementById('e').value = 't4-user@t4.test'; document.getElementById('f').requestSubmit(); 1",
+    );
+    let got = h.wait(3000, |e| matches!(e, WebEvent::SignInName { .. }));
+    r.check(
+        "a first step's submit: SignInName {its name}",
+        matches!(&got, Some(WebEvent::SignInName { tab, user, page }) if *tab == T1 && user.as_str() == "t4-user@t4.test" && page.as_str().contains("/vault/step1")),
+        format!("{got:?}"),
+    );
+}
+
+/// The time a streaming page takes to write 3,000 words, with the forms script and without.
+fn forms_streaming_page_costs_under_a_second(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let mut took = Vec::new();
+    for on in [false, true] {
+        let Some(mut h) = vault_harness(mtm, port, on, r) else {
+            return;
+        };
+        h.open(T1, "/vault/chat", false);
+        let mut done = String::new();
+        let until = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < until {
+            done = page_said(&mut h, T1, "done");
+            if done != "undefined" {
+                break;
+            }
+            h.spin(200);
+        }
+        let installed = vault_eval(&mut h, T1, "String(typeof window.__emblemVault)");
+        took.push((on, done.parse::<u64>().ok(), installed, h.count(is_sign_in)));
+    }
+    let off = took.first().and_then(|t| t.1);
+    let on = took.get(1).and_then(|t| t.1);
+    r.check(
+        "a 3,000-word streaming reply costs the forms script under 1 s (and says nothing)",
+        matches!((off, on), (Some(off), Some(on)) if on < off + 1000)
+            && took
+                .get(1)
+                .is_some_and(|t| t.2.as_deref() == Ok("object") && t.3 == 0),
+        format!("{took:?}"),
+    );
+}
+
+fn forms_handler_drops_floods_and_malformed_messages(
+    mtm: MainThreadMarker,
+    port: u16,
+    r: &mut Report,
+) {
+    let Some(mut h) = vault_harness(mtm, port, true, r) else {
+        return;
+    };
+    h.open(T1, "/vault/signin?next=stay", false);
+    h.spin(1200);
+    h.seen.clear();
+    let _ = vault_eval(
+        &mut h,
+        T1,
+        "for (var i = 0; i < 100; i++) window.webkit.messageHandlers.emblemVault.postMessage({ kind: 'gone' }); 'ok'",
+    );
+    h.spin(500);
+    let flood = h.count(|e| matches!(e, WebEvent::SignInFormsGone { .. }));
+    r.check(
+        "a hundred messages at once: twenty heard",
+        flood == 20,
+        format!("{flood}"),
+    );
+    h.spin(1200);
+    h.seen.clear();
+    let _ = vault_eval(
+        &mut h,
+        T1,
+        "var post = function (m) { window.webkit.messageHandlers.emblemVault.postMessage(m); };\
+         post({ kind: 'sent', user: 'a', password: 5 });\
+         post({ kind: 'sent', user: 'a', password: 'p'.repeat(5000) });\
+         post({ kind: 'sent', user: 'a', password: '' });\
+         post({ kind: 'sent', user: 'a\\u0000', password: 'p' });\
+         post({ kind: 'focus', field: 'password', wide: 1, rect: { x: 0, y: 0, w: 1, h: 1 } });\
+         post({ kind: 'focus', field: 'password', wide: true, rect: { x: -5, y: 0, w: 1, h: 1 } });\
+         post({ kind: 'focus', field: 'password', wide: true, rect: { x: 0, y: 0, w: 1 } });\
+         post({ kind: 'focus', field: 'email', wide: true, rect: { x: 0, y: 0, w: 1, h: 1 } });\
+         post({ kind: 'name', user: '' });\
+         post({ kind: 'left', extra: 1 });\
+         post({ kind: 'submit' }); post('gone'); post([1, 2]); post(null); post(7);\
+         'ok'",
+    );
+    h.spin(500);
+    let malformed = h.count(is_sign_in);
+    let _ = vault_eval(
+        &mut h,
+        T1,
+        "window.webkit.messageHandlers.emblemVault.postMessage({ kind: 'focus', field: 'password', wide: true, rect: { x: 1, y: 2, w: 3, h: 4 } }); 'ok'",
+    );
+    let control = h.wait(2000, |e| matches!(e, WebEvent::SignInField { .. }));
+    r.check(
+        "every malformed message is dropped (and a good one is heard)",
+        malformed == 0 && control.is_some() && h.engine.vault_holds().is_empty(),
+        format!("{malformed} heard, control {control:?}"),
     );
 }
 
