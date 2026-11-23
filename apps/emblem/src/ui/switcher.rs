@@ -22,6 +22,7 @@
 //! commits at once: the keyboard's state says so (`key_watch::control_down`).
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -48,26 +49,43 @@ pub const RING_CAP: usize = 10;
 /// How long ⌃ must be held before the panel shows: a quick tap switches with no panel.
 pub const PANEL_DELAY: Duration = Duration::from_millis(150);
 
-/// A switch in progress: the ring, the tab pointed at, whether the panel shows.
+/// The tabs a switch walks (`recent_ring`), and whether the first is the selected tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ring {
+    pub tabs: Vec<TabId>,
+    pub from_selected: bool,
+}
+
+/// A switch in progress: the ring, the tab pointed at, whether the panel shows, and whether the
+/// ring's first tab is the selected one (then it is never selected again).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Switch {
     ring: Vec<TabId>,
     at: usize,
     shown: bool,
+    from_selected: bool,
 }
 
 impl Switch {
-    /// A switch over `ring` (the selected tab first), pointing at `ring[1]`, or at the last with
-    /// `back`. `None` for a ring of fewer than two tabs: there is nothing to switch to.
-    pub fn start(ring: Vec<TabId>, back: bool) -> Option<Switch> {
-        if ring.len() < 2 {
+    /// A switch over `ring`, pointing at the first tab after the selected one (`ring[1]`), or at
+    /// the last with `back`. `None` when there is nothing to switch to: a ring of the selected tab
+    /// alone, or none. With nothing selected (`from_selected` false) the first tab, the newest, is
+    /// one to switch to: the switch points at it, and a ring of one is enough.
+    pub fn start(ring: Ring, back: bool) -> Option<Switch> {
+        let Ring {
+            tabs: ring,
+            from_selected,
+        } = ring;
+        let first = usize::from(from_selected);
+        if ring.len() <= first {
             return None;
         }
-        let at = if back { ring.len() - 1 } else { 1 };
+        let at = if back { ring.len() - 1 } else { first };
         Some(Switch {
             ring,
             at,
             shown: false,
+            from_selected,
         })
     }
 
@@ -100,11 +118,12 @@ impl Switch {
 
     /// The tab to select as ⌃ is let go: the one pointed at, or, if it closed meanwhile, the next
     /// in the ring that is still open (`is_open`). `None` when that comes round to the first
-    /// (the tab that was selected: nothing changes) or nothing is left.
+    /// (the tab that was selected: nothing changes; with nothing selected the first is a tab
+    /// like the others) or nothing is left.
     pub fn commit(self, is_open: impl Fn(TabId) -> bool) -> Option<TabId> {
         let n = self.ring.len();
         (self.at..n)
-            .take_while(|i| *i != 0)
+            .take_while(|i| !(self.from_selected && *i == 0))
             .filter_map(|i| self.ring.get(i).copied())
             .find(|id| is_open(*id))
     }
@@ -170,7 +189,7 @@ impl Switcher {
     pub fn input(
         &mut self,
         input: Input,
-        ring: impl FnOnce() -> Vec<TabId>,
+        ring: impl FnOnce() -> Ring,
         control_down: bool,
         is_open: impl Fn(TabId) -> bool,
     ) -> Vec<Do> {
@@ -234,6 +253,29 @@ impl Switcher {
         }
         out
     }
+}
+
+/// What follows `Do::Watch` in an answer (`rest`): as it was when the monitor was installed
+/// (`watched`). Without one the release of ⌃ can never be seen, so the switch ends at once as a
+/// tap would (the pointed tab is selected), and the rest (the panel's timer) is dropped.
+pub fn after_watch(
+    machine: &mut Switcher,
+    watched: bool,
+    rest: Vec<Do>,
+    is_open: impl Fn(TabId) -> bool,
+) -> Vec<Do> {
+    if watched {
+        return rest;
+    }
+    machine.input(
+        Input::Key(WatchedKey::ControlUp),
+        || Ring {
+            tabs: Vec::new(),
+            from_selected: true,
+        },
+        true,
+        is_open,
+    )
 }
 
 // ---- the window's part ------------------------------------------------------------------------
@@ -342,6 +384,28 @@ impl SwitcherHost {
     pub fn running(&self) -> bool {
         self.machine.running().is_some()
     }
+
+    /// The window's view is going: a switch in progress ends with nothing selected (its monitor,
+    /// timer, observer and panel go), so no key is swallowed for a window that is gone.
+    pub fn release(&mut self, cx: &mut App) {
+        if self.machine.switch.take().is_some() {
+            key_watch::stop();
+        }
+        self.timer = None;
+        self.activation = None;
+        if let Some(panel) = self.panel.take() {
+            panel.close(cx);
+        }
+    }
+}
+
+impl Drop for SwitcherHost {
+    /// The backstop of `release`: a host dropped mid-switch removes its monitor.
+    fn drop(&mut self) {
+        if self.machine.switch.take().is_some() {
+            key_watch::stop();
+        }
+    }
 }
 
 /// What of the window the switcher uses: the browser, the native view (the panel is a child
@@ -377,14 +441,28 @@ pub fn input(
         let state = browser.read(cx).state();
         host.machine.input(
             input,
-            || recent_ring(&state.strip, RING_CAP),
+            || Ring {
+                tabs: recent_ring(&state.strip, RING_CAP),
+                from_selected: state.strip.selected_tab().is_some(),
+            },
             !starting || key_watch::control_down(),
             |id| state.strip.get(id).is_some(),
         )
     };
-    for what in todo {
+    let mut todo: VecDeque<Do> = todo.into();
+    while let Some(what) = todo.pop_front() {
         match what {
-            Do::Watch => watch(host, window, cx),
+            Do::Watch => {
+                let watched = watch(host, window, cx);
+                if !watched {
+                    let rest = todo.drain(..).collect();
+                    let state = browser.read(cx).state();
+                    todo = after_watch(&mut host.machine, watched, rest, |id| {
+                        state.strip.get(id).is_some()
+                    })
+                    .into();
+                }
+            }
             Do::Unwatch => {
                 key_watch::stop();
                 host.timer = None;
@@ -425,11 +503,18 @@ pub fn input(
 
 /// The key monitor for this switch, and the observer that cancels it when the window loses the
 /// keyboard. The monitor's callback only answers whether it takes the key and hands the key to the
-/// window in a task (it runs inside AppKit's dispatch of the event).
-fn watch(host: &mut SwitcherHost, window: &mut Window, cx: &mut Context<WindowView>) {
+/// window in a task (it runs inside AppKit's dispatch of the event). Once the view is gone it
+/// takes no key and removes the monitor. `false` when no monitor could be installed.
+fn watch(host: &mut SwitcherHost, window: &mut Window, cx: &mut Context<WindowView>) -> bool {
     let view = cx.weak_entity();
     let async_window = window.to_async(cx);
     let started = key_watch::start(Box::new(move |key| {
+        if view.upgrade().is_none() {
+            // The window is gone (its `release` should have stopped this): let every key
+            // through. A stop from inside the call is safe (`key_watch` keeps the handler).
+            key_watch::stop();
+            return false;
+        }
         let view = view.clone();
         async_window
             .spawn(async move |cx: &mut AsyncWindowContext| {
@@ -441,7 +526,8 @@ fn watch(host: &mut SwitcherHost, window: &mut Window, cx: &mut Context<WindowVi
         takes(key)
     }));
     if !started {
-        log("switcher: no key monitor");
+        log("switcher: no key monitor: the switch ends at once");
+        return false;
     }
     host.activation = Some(cx.observe_window_activation(window, |view, window, cx| {
         trampoline::guard(|| {
@@ -450,6 +536,7 @@ fn watch(host: &mut SwitcherHost, window: &mut Window, cx: &mut Context<WindowVi
             }
         });
     }));
+    true
 }
 
 /// The panel, made now, over the page.
@@ -527,13 +614,29 @@ mod tests {
         (1..=n).map(TabId).collect()
     }
 
+    /// The ring 1..=n with 1 the selected tab.
+    fn ring(n: u64) -> Ring {
+        Ring {
+            tabs: ids(n),
+            from_selected: true,
+        }
+    }
+
+    /// The ring 1..=n of a strip with nothing selected: 1 is the newest, not the selected tab.
+    fn unselected(n: u64) -> Ring {
+        Ring {
+            tabs: ids(n),
+            from_selected: false,
+        }
+    }
+
     /// Runs `inputs` through a switcher over the ring 1..=n (1 selected), ⌃ held, tabs open unless
     /// in `closed`; every answer in order.
     fn run(n: u64, inputs: &[Input], closed: &[u64]) -> Vec<Do> {
         let mut s = Switcher::default();
         let mut out = Vec::new();
         for i in inputs {
-            out.extend(s.input(*i, || ids(n), true, |id| !closed.contains(&id.0)));
+            out.extend(s.input(*i, || ring(n), true, |id| !closed.contains(&id.0)));
         }
         out
     }
@@ -552,7 +655,7 @@ mod tests {
         // ⌃ let go before the switch began: the same tab, with no monitor at all.
         let mut s = Switcher::default();
         assert_eq!(
-            s.input(PRESS, || ids(4), false, |_| true),
+            s.input(PRESS, || ring(4), false, |_| true),
             [Do::Select(TabId(2))]
         );
         assert!(s.running().is_none());
@@ -586,7 +689,7 @@ mod tests {
             run(4, &[BACK, Input::Key(WatchedKey::Up), UP], &[]).last(),
             Some(&Do::Select(TabId(3)))
         );
-        let mut sw = Switch::start(ids(3), true).unwrap();
+        let mut sw = Switch::start(ring(3), true).unwrap();
         sw.step(false);
         assert_eq!(sw.at(), 0);
         sw.step(false);
@@ -639,7 +742,7 @@ mod tests {
         );
         // The pass does not come round to the selected tab.
         assert_eq!(
-            Switch::start(ids(3), true).unwrap().commit(|id| id.0 != 3),
+            Switch::start(ring(3), true).unwrap().commit(|id| id.0 != 3),
             None
         );
     }
@@ -658,7 +761,7 @@ mod tests {
             UP,
         ];
         for (n, i) in script.iter().enumerate() {
-            for what in s.input(*i, || ids(5), true, |_| true) {
+            for what in s.input(*i, || ring(5), true, |_| true) {
                 match what {
                     Do::Watch => {
                         assert!(!live, "one monitor at a time");
@@ -718,5 +821,90 @@ mod tests {
         let at = source.find("\"tab.select\"").unwrap();
         let before = &source[..at];
         assert_eq!(before.rfind("Do::"), before.rfind("Do::Select(id) =>"));
+    }
+
+    #[test]
+    fn with_nothing_selected_the_newest_tab_is_reachable() {
+        // L5: `recent_ring` puts the newest tab first when nothing is selected; it is a tab to
+        // switch to, not the one to stay on.
+        let mut s = Switcher::default();
+        let out = s.input(PRESS, || unselected(3), true, |_| true);
+        assert_eq!(out, [Do::Watch, Do::Timer]);
+        assert_eq!(
+            s.input(UP, || unselected(3), true, |_| true).last(),
+            Some(&Do::Select(TabId(1)))
+        );
+        // A tap with ⌃ already up: the newest, at once.
+        let mut s = Switcher::default();
+        assert_eq!(
+            s.input(PRESS, || unselected(3), false, |_| true),
+            [Do::Select(TabId(1))]
+        );
+        // One tab, none selected: ⌃Tab selects it.
+        let mut s = Switcher::default();
+        assert_eq!(
+            s.input(PRESS, || unselected(1), false, |_| true),
+            [Do::Select(TabId(1))]
+        );
+        // Back starts at the last; on from the last comes round to the newest, and selects it.
+        let mut sw = Switch::start(unselected(3), true).unwrap();
+        assert_eq!(sw.at(), 2);
+        sw.step(false);
+        assert_eq!(sw.at(), 0);
+        assert_eq!(sw.commit(|_| true), Some(TabId(1)));
+        // With a selected tab the first is still never selected.
+        assert!(Switch::start(ring(1), false).is_none());
+        assert!(Switch::start(unselected(0), false).is_none());
+    }
+
+    #[test]
+    fn with_no_key_monitor_the_switch_ends_at_once_as_a_tap() {
+        // L2: AppKit gave no monitor, so the release can never be seen: the switch commits now
+        // and the panel's timer never starts.
+        let mut s = Switcher::default();
+        let todo = s.input(PRESS, || ring(4), true, |_| true);
+        assert_eq!(todo, [Do::Watch, Do::Timer]);
+        let rest = todo[1..].to_vec();
+        assert_eq!(
+            after_watch(&mut s, false, rest.clone(), |_| true),
+            [Do::Unwatch, Do::Select(TabId(2))]
+        );
+        assert!(s.running().is_none());
+        // With a monitor the rest goes on as it was.
+        let mut s = Switcher::default();
+        let _start = s.input(PRESS, || ring(4), true, |_| true);
+        assert_eq!(after_watch(&mut s, true, rest, |_| true), [Do::Timer]);
+        assert!(s.running().is_some());
+    }
+
+    #[test]
+    fn a_missed_release_lets_the_next_key_through_and_ends_the_switch() {
+        // M1: ⌃ let go inside a menu's tracking loop. The monitor's next key-down has no ⌃
+        // (`key_watch` names it `Other`), and the beginning of the menu's tracking is `Other`
+        // too: the switch ends, the key is not swallowed.
+        let out = run(4, &[PRESS, TAB, Input::Key(WatchedKey::Other)], &[]);
+        assert_eq!(out, [Do::Watch, Do::Timer, Do::Show, Do::Unwatch, Do::Hide]);
+        assert!(!takes(WatchedKey::Other));
+    }
+
+    #[test]
+    fn a_window_that_goes_mid_switch_takes_its_key_monitor_with_it() {
+        // L1: the window's release ends the switch, a dropped host removes the monitor, and the
+        // callback of a view that is gone takes no key and removes the monitor.
+        let window = include_str!("window.rs");
+        let release = &window[window.find("cx.on_release(").unwrap()..];
+        let release = &release[..release.find("}),").unwrap()];
+        assert!(release.contains("this.switcher.release(cx);"), "{release}");
+        let source = include_str!("switcher.rs");
+        let source = &source[..source.find("#[cfg(test)]").unwrap()];
+        let body = |from: &str, to: &str| {
+            let at = &source[source.find(from).unwrap()..];
+            at[..at.find(to).unwrap()].to_owned()
+        };
+        assert!(body("pub fn release(", "\n    }\n").contains("key_watch::stop();"));
+        assert!(body("impl Drop for SwitcherHost", "\n}\n").contains("key_watch::stop();"));
+        let gone = body("fn watch(", "let view = view.clone();");
+        assert!(gone.contains("view.upgrade().is_none()"), "{gone}");
+        assert!(gone.contains("key_watch::stop();") && gone.contains("return false;"));
     }
 }

@@ -175,14 +175,21 @@ pub fn clean_name(raw: &str) -> Option<String> {
     fits.then(|| name.to_owned())
 }
 
-/// A stored name made fit for use: control characters and the invisible ones
-/// (`without_format_marks`) dropped, trimmed, cut to 40 characters, and `fallback` when nothing is
-/// left.
-pub(crate) fn repair_name(raw: &str, fallback: &str) -> String {
-    let kept: String = without_format_marks(raw)
+/// `raw` with only what draws: control characters (tabs and line breaks among them) and the
+/// invisible ones (`without_format_marks`: direction overrides and isolates, zero-width
+/// characters) dropped. Not trimmed. The one rule for text that comes from elsewhere and is shown
+/// as a label (a stored name, a menu row's page or bookmark title).
+pub fn shown_text(raw: &str) -> String {
+    without_format_marks(raw)
         .chars()
         .filter(|c| !c.is_control())
-        .collect();
+        .collect()
+}
+
+/// A stored name made fit for use: `shown_text`, trimmed, cut to 40 characters, and `fallback`
+/// when nothing is left.
+pub(crate) fn repair_name(raw: &str, fallback: &str) -> String {
+    let kept = shown_text(raw);
     let name: String = kept.trim().chars().take(MAX_NAME_CHARS).collect();
     // A cut can leave a space at the end.
     let name = name.trim_end();
