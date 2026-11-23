@@ -177,7 +177,12 @@ impl Lists {
         };
         let table = &mut self.tables[list.index()];
         if root {
-            *table = Table::default();
+            // Its old rows are forgotten, but the numbers go on: a stale item (held from an
+            // earlier fill) names no row of this one.
+            *table = Table {
+                next: table.next,
+                ..Table::default()
+            };
         }
         rows.into_iter().map(|row| table.item(list, row)).collect()
     }
@@ -245,9 +250,12 @@ fn or_nothing_yet(rows: Vec<Row>) -> Vec<Row> {
     }
 }
 
-/// `text` cut to `TITLE_CHARS` characters, the last an ellipsis when it was cut; blank is `""`.
+/// `text` as a row's title: only what draws (`spaces::shown_text`: no direction override, no
+/// zero-width or control character, so a title cannot read the wrong way round or break the row),
+/// trimmed, cut to `TITLE_CHARS` characters, the last an ellipsis when it was cut; blank is `""`.
 pub fn cut(text: &str) -> String {
-    let text = text.trim();
+    let shown = emblem_domain::spaces::shown_text(text);
+    let text = shown.trim();
     if text.chars().count() <= TITLE_CHARS {
         return text.to_owned();
     }
@@ -258,8 +266,9 @@ pub fn cut(text: &str) -> String {
 
 /// A page's row title: its title, else its host without `www.`, else its address.
 fn page_title(title: &str, url: &SiteUrl) -> String {
-    if !title.trim().is_empty() {
-        return cut(title);
+    let title = cut(title);
+    if !title.is_empty() {
+        return title;
     }
     match url.host_str() {
         Some(host) if !host.is_empty() => cut(host.strip_prefix("www.").unwrap_or(host)),
@@ -293,12 +302,12 @@ pub fn recently_closed(state: &BrowserState) -> Vec<Row> {
             .rev()
             .take(CLOSED_ROWS)
             .map(|c| {
-                let label = c.tab.label();
+                let label = cut(c.tab.label());
                 Row::Pick {
-                    title: if label.trim().is_empty() {
+                    title: if label.is_empty() {
                         NEW_TAB.to_owned()
                     } else {
-                        cut(label)
+                        label
                     },
                     pick: Pick::Reopen(c.tab.id),
                 }
@@ -834,6 +843,70 @@ mod tests {
             panic!()
         };
         assert!(lists.pick(visit_tag).is_some());
+    }
+
+    #[test]
+    fn a_stale_rows_tag_names_no_row_of_a_later_build() {
+        // L3: an item held from an earlier fill (the Help menu's search, an accessibility client)
+        // and pressed after the menu was filled again: its tag must be "not found", not the new
+        // row with the same number.
+        let mut state = BrowserState::default();
+        for n in 0..3_u64 {
+            state.history.record(
+                &url(&format!("https://p{n}.example/")),
+                &format!("Page {n}"),
+                emblem_primitives::Millis(10 + n),
+            );
+        }
+        let mut lists = Lists::default();
+        let first = lists.rows(ROOT_VISITED, &state);
+        let again = lists.rows(ROOT_VISITED, &state);
+        for (old, new) in first.iter().zip(&again) {
+            let (LazyKind::Pick(old), LazyKind::Pick(new)) = (old.kind, new.kind) else {
+                panic!("{old:?} {new:?}");
+            };
+            assert_ne!(old, new, "a tag is never reused across builds");
+            assert_eq!(lists.pick(old), None);
+            assert!(lists.pick(new).is_some());
+        }
+    }
+
+    #[test]
+    fn row_titles_lose_direction_zero_width_and_control_characters() {
+        // L4: a page title that would read backwards, or draw a broken row.
+        assert_eq!(cut("\u{202E}moc.knab"), "moc.knab");
+        assert_eq!(cut("a\u{2066}b\u{2069}c\u{200B}d\u{FEFF}"), "abcd");
+        assert_eq!(cut("Tab\there\nnow\u{7}"), "Tabherenow");
+        assert_eq!(cut(" \u{202D} "), "");
+        // A joiner inside an emoji stays (one cleaning rule, the space names').
+        assert_eq!(
+            cut("\u{1F469}\u{200D}\u{1F4BB}"),
+            "\u{1F469}\u{200D}\u{1F4BB}"
+        );
+        let mut state = BrowserState::default();
+        state.history.record(
+            &url("https://bank.example/"),
+            "\u{202E}moc.knab",
+            emblem_primitives::Millis(1),
+        );
+        state
+            .bookmarks
+            .add(
+                BookmarkTree::ROOT,
+                "Wo\u{202E}rk",
+                &url("https://b.example/"),
+            )
+            .unwrap();
+        assert_eq!(titles(&recently_visited(&state)), ["moc.knab"]);
+        assert_eq!(titles(&bookmarks(&state, BookmarkTree::ROOT)), ["Work"]);
+        // Nothing visible left of a title: the host stands in.
+        let mut blank = BrowserState::default();
+        blank.history.record(
+            &url("https://host.example/"),
+            "\u{202E}\u{200B}",
+            emblem_primitives::Millis(1),
+        );
+        assert_eq!(titles(&recently_visited(&blank)), ["host.example"]);
     }
 
     #[test]

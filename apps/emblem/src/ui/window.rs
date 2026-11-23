@@ -860,6 +860,8 @@ impl WindowView {
                 if let Some(panel) = this.peek_overlay.take() {
                     panel.close(cx);
                 }
+                // A switch in progress ends: its key monitor must not outlive the window.
+                this.switcher.release(cx);
             }),
         ];
         let selection = selection_of(browser.read(cx).state());

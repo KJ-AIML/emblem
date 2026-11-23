@@ -229,17 +229,40 @@ fn action_item(mtm: MainThreadMarker, title: &str) -> Retained<NSMenuItem> {
     }
 }
 
-/// An attached submenu: its place in the bar (the titles), the `NSMenu`, its delegate.
-struct Attached {
+/// An attached submenu: its place in the bar (the titles), the menu, its delegate (an `NSMenu`
+/// and a `LazyDelegate` in the app, plain values in a test).
+struct Attached<M, D> {
     menu: String,
     submenu: String,
-    ns_menu: Retained<NSMenu>,
-    _delegate: Retained<LazyDelegate>,
+    ns_menu: M,
+    _delegate: D,
+}
+
+/// Keeps `new` in `attached` in place of the entry with the same titles, so there is at most one
+/// per pair however often the bar is rebuilt. The old entry's menu, unless it is the same menu
+/// again (`same`), lets go of its delegate (`unhook`); the old delegate goes with the entry.
+fn keep<M, D>(
+    attached: &mut Vec<Attached<M, D>>,
+    new: Attached<M, D>,
+    same: impl Fn(&M, &M) -> bool,
+    unhook: impl Fn(&M),
+) {
+    if let Some(at) = attached
+        .iter()
+        .position(|a| a.menu == new.menu && a.submenu == new.submenu)
+    {
+        let old = attached.remove(at);
+        if !same(&old.ns_menu, &new.ns_menu) {
+            unhook(&old.ns_menu);
+        }
+    }
+    attached.push(new);
 }
 
 thread_local! {
     /// The submenus attached now, at most one per pair of titles.
-    static ATTACHED: RefCell<Vec<Attached>> = const { RefCell::new(Vec::new()) };
+    static ATTACHED: RefCell<Vec<Attached<Retained<NSMenu>, Retained<LazyDelegate>>>> =
+        const { RefCell::new(Vec::new()) };
 }
 
 /// Attaches the lazy filler to the submenu titled `submenu` of the top menu titled `menu` in the
@@ -270,22 +293,19 @@ pub fn attach(
         let Ok(mut attached) = attached.try_borrow_mut() else {
             return;
         };
-        if let Some(at) = attached
-            .iter()
-            .position(|a| a.menu == menu && a.submenu == submenu)
-        {
-            let old = attached.remove(at);
-            // The old bar's menu lets go of its delegate (unless it is this same menu again).
-            if !std::ptr::eq(&*old.ns_menu, &*target) {
-                old.ns_menu.setDelegate(None);
-            }
-        }
-        attached.push(Attached {
+        let new = Attached {
             menu: menu.to_owned(),
             submenu: submenu.to_owned(),
             ns_menu: target,
             _delegate: delegate,
-        });
+        };
+        // The old bar's menu lets go of its delegate (unless it is this same menu again).
+        keep(
+            &mut attached,
+            new,
+            |old, new| std::ptr::eq(&**old, &**new),
+            |old| old.setDelegate(None),
+        );
     });
     true
 }
@@ -310,6 +330,8 @@ fn find_by_titles<M>(
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use super::*;
 
     /// A menu as a plain tree: a title and the items, each with its submenu.
@@ -355,5 +377,78 @@ mod tests {
         let on_pick: OnPick = Rc::new(|_| {});
         assert!(!attach("History", "Recently Visited", 1, provider, on_pick));
         assert_eq!(attached(), 0);
+    }
+
+    /// A plain menu: its name and whether a delegate is set on it.
+    struct Menu(&'static str, Cell<bool>);
+
+    fn entry(
+        menu: &str,
+        submenu: &str,
+        ns_menu: &Rc<Menu>,
+        delegate: &Rc<()>,
+    ) -> Attached<Rc<Menu>, Rc<()>> {
+        ns_menu.1.set(true);
+        Attached {
+            menu: menu.to_owned(),
+            submenu: submenu.to_owned(),
+            ns_menu: ns_menu.clone(),
+            _delegate: delegate.clone(),
+        }
+    }
+
+    #[test]
+    fn a_rebuilt_bar_replaces_its_entry_and_unhooks_the_old_menu() {
+        // L6: what `attach` keeps, on plain values: one entry per pair of titles however often
+        // the bar is rebuilt, the old menu without a delegate, the old delegate let go.
+        let mut attached = Vec::new();
+        let same = |a: &Rc<Menu>, b: &Rc<Menu>| Rc::ptr_eq(a, b);
+        let unhook = |m: &Rc<Menu>| m.1.set(false);
+        let (old_menu, old_delegate) = (Rc::new(Menu("old", Cell::new(false))), Rc::new(()));
+        let closed = Rc::new(Menu("closed", Cell::new(false)));
+        let closed_delegate = Rc::new(());
+        keep(
+            &mut attached,
+            entry("History", "Recently Visited", &old_menu, &old_delegate),
+            same,
+            unhook,
+        );
+        keep(
+            &mut attached,
+            entry("History", "Recently Closed", &closed, &closed_delegate),
+            same,
+            unhook,
+        );
+        assert_eq!(attached.len(), 2);
+        for _ in 0..3 {
+            let (menu, delegate) = (Rc::new(Menu("new", Cell::new(false))), Rc::new(()));
+            keep(
+                &mut attached,
+                entry("History", "Recently Visited", &menu, &delegate),
+                same,
+                unhook,
+            );
+            assert_eq!(attached.len(), 2, "one entry per pair of titles");
+        }
+        assert!(!old_menu.1.get(), "the old menu lets go of its delegate");
+        assert_eq!(
+            Rc::strong_count(&old_delegate),
+            1,
+            "the old delegate is let go"
+        );
+        assert!(
+            closed.1.get() && Rc::strong_count(&closed_delegate) == 2,
+            "the other entry stays"
+        );
+        // The same menu attached again keeps its (new) delegate.
+        keep(
+            &mut attached,
+            entry("History", "Recently Closed", &closed, &Rc::new(())),
+            same,
+            unhook,
+        );
+        assert!(closed.1.get());
+        assert_eq!(Rc::strong_count(&closed_delegate), 1);
+        assert_eq!(attached.iter().filter(|a| a.ns_menu.0 == "new").count(), 1);
     }
 }
