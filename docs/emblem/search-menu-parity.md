@@ -1,12 +1,12 @@
 # Search's menu bar, item by item, against Emblem's
 
-This plans the tasks that follow P3d. Search's menus are the spec: `Sources/Search/App.swift` (the menus) and `Sources/Search/Shortcuts.swift` (the shortcut of each item, `Command.all`). Emblem's menus are `apps/emblem/src/menu.rs` and every key is in `crates/emblem-blueprint/src/keymap.rs` (the one table: commands, the window's keys and the Mac's standard keys).
+This plans the tasks that follow P3d; updated after P3e (page tools and menu parity, 2026-11-23). Search's menus are the spec: `Sources/Search/App.swift` (the menus) and `Sources/Search/Shortcuts.swift` (the shortcut of each item, `Command.all`). Emblem's menus are `apps/emblem/src/menu.rs` and every key is in `crates/emblem-blueprint/src/keymap.rs` (the one table: commands, the window's keys and the Mac's standard keys).
 
-Status words: **has** (was there before P3d), **added in P3d** (the first round: the standard menus, Close Window, Pin or Unpin, next and previous tab), **added in round 2** (Duplicate Tab, Copy Address, Copy Clean Link, Paste and Go, Close Other Tabs, page zoom), **added in P5a** (spaces and profiles, behind the `spaces` flag: the Profile, Space and Move Tab to Space menus and `⌃1` to `⌃9`), **buildable now** (every part exists; a small task), **needs feature X** (a new view or system call), **P5** (spaces, profiles, several windows), **not planned**.
+Status words: **has** (was there before P3d), **added in P3d** (the first round: the standard menus, Close Window, Pin or Unpin, next and previous tab), **added in round 2** (Duplicate Tab, Copy Address, Copy Clean Link, Paste and Go, Close Other Tabs, page zoom), **added in P5a** (spaces and profiles, behind the `spaces` flag: the Profile, Space and Move Tab to Space menus and `⌃1` to `⌃9`), **added in P3e** (page tools, menu words and checks that follow the state, lists built lazily from the state, Search Tabs and the recent-tab switcher behind the `tab_switching` flag, the Web Inspector behind the `web_inspector` flag, Search's menu order), **buildable now** (every part exists; a small task), **needs feature X** (a new view or system call), **P5** (spaces, profiles, several windows), **not planned**.
 
-Keys that differ: Search has `⌘1` to `⌘9` for tabs too (`Shortcuts.swift` reserves them; it has no menu items for them, Emblem shows "Tab 1" to "Last Tab"), and uses `⌃1` to `⌃9` for spaces. Search's `⌃Tab` is the recent-tab switcher (most recently used first); Emblem's is plain next tab, and `⇧⌘]` and `⇧⌘[` are the linear steps in both. `⌥⌘B` for the bookmarks page is Emblem's (Safari's; Search has no key for it).
+Keys that differ: Search has `⌘1` to `⌘9` for tabs too (`Shortcuts.swift` reserves them; it has no menu items for them, Emblem shows "Tab 1" to "Last Tab"), and uses `⌃1` to `⌃9` for spaces. Search's `⌃Tab` is the recent-tab switcher (most recently used first); Emblem's is the same switcher with the `tab_switching` flag on (P3e) and plain next tab with it off (the default), and `⇧⌘]` and `⇧⌘[` are the linear steps in both. `⌘K` (Search Tabs) is Emblem's only with `tab_switching` on; with it off the key reaches the page. `⌥⌘I`, `⌥⌘J`, `⌥⌘C` are Emblem's only with `web_inspector` on. `⌥⌘B` for the bookmarks page is Emblem's (Safari's; Search has no key for it).
 
-**Menu order.** Search's order is File, Edit, View, Tabs, Bookmarks, History (Back and Forward are in Tabs); Emblem's is File, Edit, View, History, Bookmarks, Tabs, then Window and Help. Moving them is a one-line reorder in `menu.rs` if the owner wants it.
+**Menu order.** Search's order is File, Edit, View, Tabs, Bookmarks, History (Back and Forward are in Tabs). Emblem's is the same since P3e (then Window and Help): Back and Forward moved into Tabs, Open Location… `⌘L` into File, Show Downloads `⇧⌘J` into History, and File ends with Share…, Save Page As…, Export as PDF…, Print… `⌘P`. The flags-off bar is `TODAYS_MENUS` in `apps/emblem/src/menu.rs`; the running app's bar was read through System Events on 2026-11-23 and matched it line for line (AppKit adds AutoFill, Start Dictation, Emoji & Symbols, Enter Full Screen and its Window items).
 
 ## Emblem (the app menu; Search's "Search")
 
@@ -16,7 +16,7 @@ Keys that differ: Search has `⌘1` to `⌘9` for tabs too (`Shortcuts.swift` re
 | Check for Updates… | none | has (one state) | `update.checkNow`. No key, as in any Mac app. Search's item changes with the updater (Checking…, Install Update, Downloading Update…, Restart to Update, Download Update…, `App.swift` `UpdateMenuItem`); Emblem's is one static line and the states are on the Settings page (needs feature: dynamic menu state). |
 | Settings… | `⌘,` | has | `page.open {settings}`. |
 | Welcome… | none | needs feature: a Welcome page | No such page in Emblem yet. |
-| Passwords… | `⌥⌘L` | needs feature: the password manager's view | The vault only offers (R7); the manager is a later view. |
+| Passwords… | `⌥⌘L` | needs P4 | The vault only offers (R7); the manager's view is P4 (`docs/emblem/2026-11-23-emblem-p4-passwords-plan.md`). |
 | Services | none | added in P3d | AppKit fills it. |
 | Hide Search, Hide Others, Show All | `⌘H`, `⌥⌘H`, none | added in P3d | GPUI's `App::hide`, `hide_other_apps`, `unhide_other_apps`. Emblem's own `⇧⌘H` (Hide Part of the Page) stays clear of `⌘H`. |
 | Quit Search | `⌘Q` | has | Search can ask first (Settings, General): Emblem never asks (needs feature: a confirm-quit setting). |
@@ -30,15 +30,15 @@ Keys that differ: Search has `⌘1` to `⌘9` for tabs too (`Shortcuts.swift` re
 | Profile > (profiles), New Profile… | none | added in P5a | File > Profile, only with the `spaces` flag on. The profiles are listed (a check on the current one, `profile.switch`) once there are two; New Profile… is there from the first, and so is Rename Profile…; Delete Profile… is there for every profile but Personal. Rename and Delete act on the current profile. The three that need a name or a confirmation end in an ellipsis and open a card of the sidebar foot (`app::open_space_card`; the integration wires the card), so a menu never asks. Search's menu has no Rename or Delete (they are in its Settings card). |
 | New Tab | `⌘T` | has | `tab.new`. |
 | New Private Tab | `⇧⌘N` | has | `tab.newPrivate`. |
-| Reopen Closed Tab | `⇧⌘T` | has | `tab.reopen`. Search greys it when nothing was closed; Emblem leaves it always enabled (needs feature: dynamic enabling of menu items). |
-| Open Address… | `⌘L` | has | In Emblem's Tabs menu as "Open Location…" (`field.focus`). The address is the pill in the page's toolbar (P6), which a folded sidebar does not hide: `⌘L` and `⌘T` leave the fold as it is. On a blank tab the new-tab page's search box takes the keyboard. |
+| Reopen Closed Tab | `⇧⌘T` | has | `tab.reopen` (P3e: `tab.reopen {tab}` reopens one given closed tab, which History > Recently Closed uses). Search greys it when nothing was closed; Emblem leaves it always enabled (needs feature: dynamic enabling of menu items). |
+| Open Address… | `⌘L` | has (moved in P3e) | File > "Open Location…" (`field.focus`; in the Tabs menu before P3e). `⌘L` in the field's Search Tabs or Rename mode ends the mode and edits the address, as Search's `⌘L` always does. The address is the pill in the page's toolbar (P6), which a folded sidebar does not hide: `⌘L` and `⌘T` leave the fold as it is. On a blank tab the new-tab page's search box takes the keyboard. |
 | Bring Things Over… | none | needs feature: import from other browsers | Emblem imports a bookmarks HTML file from the Bookmarks page (`bookmark.import`, the page runs the file panel); a menu item needs the panel lifted out of the page. |
 | Close Tab | `⌘W` | has | `tab.close`. |
 | Close Window | `⇧⌘W` | added in P3d | Does what the red button does: closes the one window, which quits the app (`Browser::quit`). Search keeps running after its last window closes; Emblem has always quit. See "Still open" in the devlog. |
-| Share… | none | needs feature: sharing (the share picker) | |
-| Save Page As… | none | needs feature: save page | |
-| Export as PDF… | none | needs feature: export PDF | |
-| Print… | `⌘P` | needs feature: print | `⌘P` is free in Emblem's keymap. |
+| Share… | none | added in P3e | `page.share` (UI only): `NSSharingServicePicker` with the address only, 12 pt in from the page card's top-right. A test world shows nothing and logs one line. |
+| Save Page As… | none | added in P3e | `page.savePage`: a web archive (`.webarchive`), `NSSavePanel` sheet in Downloads, Search's name rule (`suggested_file_name`); the web engine writes atomically. A test world saves to `<world>/saved/` with no panel. Says "Saved <name>" or "Couldn't save page". |
+| Export as PDF… | none | added in P3e | `page.exportPdf`: `createPDF`, the same panel and name rule, `.pdf`. Says "Saved <name>" or "Couldn't export page". |
+| Print… | `⌘P` | added in P3e | `page.print`: `printOperationWithPrintInfo:` with Search's print info, run as a sheet on the window. A page's own `window.print()` is not wired (needs SPI; later). |
 
 ## Edit
 
@@ -54,12 +54,13 @@ Keys that differ: Search has `⌘1` to `⌘9` for tabs too (`Shortcuts.swift` re
 
 | Search menu item | Search shortcut | Emblem status | Note |
 |---|---|---|---|
-| Show Tabs in Sidebar | `⇧⌘S` | has | "Move Tabs to the Side or Top", `window.toggleTabsPosition`. |
-| Hide Sidebar / Hide Tab Bar | `⌘S` | has | "Show or Hide Sidebar", `window.toggleSidebar`. |
+| Show Tabs in Sidebar | `⇧⌘S` | has (words added in P3e) | `window.toggleTabsPosition`; the item says "Move Tabs to the Top" or "Move Tabs to the Sidebar" by the state (`MenuModel`; words, not a check). |
+| Hide Sidebar / Hide Tab Bar | `⌘S` | has (words added in P3e) | `window.toggleSidebar`; the item says "Hide Sidebar" or "Show Sidebar" by the fold (tabs on the left), "Show or Hide Sidebar" with tabs on top. Each toggle rebuilds the bar once (GPUI keeps the old actions: 200 rebuilds grew the footprint by about 0.4 MB, under 0.01 MB a rebuild and inside the idle noise; `log/devlog/2026-11-23-p3e-integration-2.md`). |
 | Tabs Wear (the glyph picker) | none | needs feature: tab glyph styles | |
 | Fold All Groups, Unfold All Groups | `⌥⌘[`, `⌥⌘]` | needs feature: tab groups | ADR-001 F1 lists groups as a non-goal for now. |
 | Reload Page | `⌘R` | has | `tab.reload`. |
-| Reload Page From Origin | `⌥⌘R` | buildable now | A `fromOrigin` parameter on `tab.reload` and `WKWebView.reloadFromOrigin`; the key is free. |
+| Reload Page From Origin | `⌥⌘R` | added in P3e | `tab.reload {fromOrigin: true}`, `WKWebView.reloadFromOrigin`, a load like Reload (the toolbar shows Stop while it runs). |
+| (no item; Search's toolbar stop) | none | added in P3e | View > Stop Loading `⌘.` (Safari's key), `tab.stop` (UI and script): `stopLoading`, and the load always ends (`LoadFinished`) even when stopped before WebKit started it. The toolbar's reload button becomes Stop while loading, as Search's. |
 | Reading Mode | `⇧⌘R` | has | "Show Reader", `reader.toggle`. |
 | Float Video | `⇧⌘P` | has | "Picture in Picture", `pip.toggle`. |
 | Side Panel > … | none | needs feature: websites in a side panel | Off by default in Search too. |
@@ -68,27 +69,27 @@ Keys that differ: Search has `⌘1` to `⌘9` for tabs too (`Shortcuts.swift` re
 | Hide Elements… | `⇧⌘H` | has | "Hide Part of the Page…", `curtain.pick`. |
 | Hidden on This Site… | `⇧⌘U` | has | "Show What I Hid", `curtain.list`. |
 | Zoom In, Zoom Out, Actual Size | `⌘+`, `⌘-`, `⌘0` | added in round 2 | `page.zoom {step}`: a tenth a press (×1.1, as Search), 30 % to 500 % (Search: 40 % to 300 %), `WKWebView.pageZoom`. Remembered **per site in memory** for normal tabs (a private tab remembers no site: its level is the tab's own and goes with it); every view a tab gets (a new tab, a copy, a woken or reopened tab) is given its site's level; a zoom is forgotten at quit: keeping it is needs feature: a store table for per-site zoom. `⌘=` also zooms in. |
-| Web Inspector, JavaScript Console, Inspect Element | `⌥⌘I`, `⌥⌘J`, `⌥⌘C` | needs feature: web inspector | |
+| Web Inspector, JavaScript Console, Inspect Element | `⌥⌘I`, `⌥⌘J`, `⌥⌘C` | added in P3e (flag) | `page.inspect {panel}`, shown and bound only with the `web_inspector` flag on (Settings > Advanced, default off, R6). The same private WebKit calls as Search, each asked with `respondsToSelector:`; developer extras set lazily on the one view inspected; `isInspectable` never set; a private tab or a reading view is refused. Opens as a detached window (seen 2026-11-23). |
 | (AppKit) Enter Full Screen | none | AppKit adds it | Seen in the View menu of the running app. |
 
 ## Tabs
 
 | Search menu item | Search shortcut | Emblem status | Note |
 |---|---|---|---|
-| Back, Forward | `⌘[`, `⌘]` | has | In Emblem's History menu (Search puts them in Tabs). |
-| Next Tab, Previous Tab | `⇧⌘]`, `⇧⌘[` | added in P3d | The menu shows these; `⌃Tab` and `⌃⇧Tab` still work (the same commands). Not yet driven with a page focused. |
-| Switch to Recent Tab | `⌃Tab` | needs feature: the recent-tab switcher | In Emblem `⌃Tab` is plain next tab, not most-recent-first. |
-| Search Tabs… | `⌘K` | needs feature: tab search | |
+| Back, Forward | `⌘[`, `⌘]` | has (moved in P3e) | In Tabs, as Search (in History before P3e). |
+| Next Tab, Previous Tab | `⇧⌘]`, `⇧⌘[` | added in P3d | The menu shows these; with `tab_switching` off `⌃Tab` and `⌃⇧Tab` are the same commands (driven 2026-11-23). |
+| Switch to Recent Tab | `⌃Tab` | added in P3e (flag) | With `tab_switching` on: a ring of this space's tabs, most recently used first (at most 10); a tap goes to the previous tab, holding `⌃` shows a panel after 150 ms, release commits, Esc cancels; nothing is woken until release. No previews. Search has no menu item, nor does Emblem. |
+| Search Tabs… | `⌘K` | added in P3e (flag) | With `tab_switching` on: the address field's Search Tabs mode (`field.suggest {tabs: true}`): this space's other non-blank tabs, label or address, most recently used first, up to 8 rows; `⌘K` again steps down, Enter picks, Esc ends. No land-on-release of `⌘`. |
 | Split Current Page, Focus Left Page, Focus Right Page, Focus Other Page, Swap Pages, Separate Split Tabs, Close Both Pages | `⌥⌘N`, `⌃←`, `⌃→`, none, none, none, none | needs feature: split view | Off by default in Search too. |
 | Pin Tab, Unpin Tab | none | added in P3d | One item, "Pin or Unpin Tab": it runs the engine's `tab.pin` for the selected tab with the opposite of what it is. Nothing in the window ran `tab.pin` before. Greyed when no tab is selected (see "Dynamic menu state" below). |
 | Pin Tab as Row, Show Pin as Square or Row, Change Letter | none | needs feature: pin rows and letters | |
-| Rename Tab | none | needs feature: tab rename | |
+| Rename Tab | none | added in P3e | Tabs > Rename Tab… (the field's rename mode), `tab.rename` for scripts. The name is the tab's label everywhere (rows, suggestions, the Markdown link), saved in the session, never for a private tab (R4), and kept by Recently Closed reopen. Enter commits; Esc, Tab or a click elsewhere cancel (Search commits on a click elsewhere). |
 | Duplicate Tab | `⌘D` | added in round 2 | `tab.duplicate`: the same page in a new tab beside it, selected; a private tab is copied as a private tab on its own store (a sign-in carries over, R4). A blank tab, an Emblem page and a reading view say "This tab has no web page to copy." |
 | Copy Address | `⇧⌘C` | added in round 2 | `tab.copyAddress`: the address without a user name and password. Says "Address copied". |
-| Copy as Markdown Link | none | buildable now | `Effect::CopyText` exists; it needs a `tab.copyMarkdownLink` that escapes the title (Search's `markdownLink`). |
+| Copy as Markdown Link | none | added in P3e | `tab.copyMarkdownLink`: `[label](url)`, Search's escaping of the label, the URL without credentials and with `(`, `)` and spaces percent-encoded. Says "Link copied". |
 | Paste and Go | `⇧⌘V` | added in round 2 | The window reads the clipboard on the key press or the menu click (nothing fills itself, R7) and runs `field.submit {text}`: an address or a search, in the selected tab. One line only: text of more than one line (or over 2 MiB) is refused with a notice, because a copied paragraph would run into one `http(s)` address with blanks in it. **The chord yields to typing**, as Search's does: with the address field, a dialog's or page's text input, or the find bar focused, `⇧⌘V` is a plain paste into it (the field's own paste); with a web page selected, the page is asked first (`page.editing`: does the page have the keyboard, and is its focused element a text field, a text area, a content-editable element, a content-editable body or `designMode`, an open shadow root's field, a frame, a custom element or shadow roots nested more than eight deep? the last four cannot be looked into and fail closed), and a page that is being typed in, or does not answer in 2 s, is left alone **with a line in the notice bar** ("a text field on the page has the keyboard" or "the page could not be asked"); an answer that arrives after the person switched to another tab does nothing. **The loss, an owner decision: a web page no longer receives `⇧⌘V` (paste without formatting in Google Docs, Notion, Gmail) while a field of it has the keyboard; the alternative is another accelerator.** **The menu item (Tabs > Paste and Go) always runs, without the page question** (it is a separate action that shows the chord's key through a binding in a context no window has): a person who clicks a menu item is not typing into a page. |
 | Close Other Tabs | none | added in round 2 | `tab.closeOthers`: every tab but the selected one and the pinned ones, each closed as `tab.close` closes it (a normal tab goes on the reopen list, which holds the last 20, so `⇧⌘T` brings back no more than that, and the notice says how many cannot be brought back, whether past the 20 or because a private or reading tab is never on the list, R4). Nothing asks first, as in Search; a confirmation is the owner's call. |
-| Stop Sound in Tab | `⇧⌘M` | needs feature: tab audio | `⌘M` is Minimize, so this one is `⇧⌘M`. |
+| Stop Sound in Tab | `⇧⌘M` | added in P3e | `tab.stopSound`: `pauseAllMediaPlayback` (a pause, not a mute), says "Paused". Mute Tab (SPI) is not done. `⌘M` is Minimize, so this one is `⇧⌘M`. |
 | Space 1 to Space 9 | `⌃1` to `⌃9` | added in P5a | `space.enterIndex {"index": N}`, bound only while the `spaces` flag is on (the keys are rebound with the menu bar): with it off the keys are not Emblem's and a ⌃1 to ⌃9 reaches the page as before. Search has the keys and no menu items; Emblem shows them as Tabs > Space > (one item per space), with the key on the first nine. If the person turned on Mission Control's own `⌃1` to `⌃9`, macOS takes those keys before the app does and the menu items stay the way in. |
 | Space > New Space…, Rename “<current>”…, Next Space, Previous Space | none | added in P5a | Tabs > Space, only with the flag on. New Space… and Rename… open the foot's cards (a notice says where they are when no foot is drawn: tabs on top, sidebar folded); Next and Previous Space are `space.next` and `space.prev` (no key: `⌃Tab` is the tabs'). |
 | Move to Space (a tab's menu) | none | added in P5a | Tabs > Move Tab to Space: every space but the current one, `tab.moveToSpace {space}`; the item is greyed with one space. Search has it in a tab's context menu, with New Space… at its foot; Emblem's menu does not. Its tab context menu is a later task. |
@@ -100,18 +101,18 @@ Keys that differ: Search has `⌘1` to `⌘9` for tabs too (`Shortcuts.swift` re
 |---|---|---|---|
 | Add This Page / Edit Bookmark… | `⇧⌘B` | has (add) | "Add Bookmark", `bookmark.add`. The edit form when the page is already kept needs feature: a bookmark edit sheet (renaming is on the Bookmarks page). |
 | Show Bookmarks… | none | has | "Show Bookmarks", `⌥⌘B`. |
-| Show Bookmarks Bar | none | has (Settings) | The `bookmarks_bar` flag. A menu item needs feature: a toggle-a-setting action (a checkmark item). |
-| The bookmarks themselves, listed in the menu | none | needs feature: a bookmarks submenu rebuilt on change | |
+| Show Bookmarks Bar | none | added in P3e | A checkmark item that runs `settings.set {flags.bookmarks_bar: <the opposite>}`; the check follows the flag (driven 2026-11-23). Still in Settings too. |
+| The bookmarks themselves, listed in the menu | none | added in P3e | Bookmarks > All Bookmarks ▸, a native submenu filled lazily when opened (folders as submenus, 200 rows a folder then Show All Bookmarks…), never by a bar rebuild. No favicons. |
 
 ## History
 
 | Search menu item | Search shortcut | Emblem status | Note |
 |---|---|---|---|
-| Recently Visited, Recently Closed (lists) | none | needs feature: menu items built from the history and closed tabs | |
+| Recently Visited, Recently Closed (lists) | none | added in P3e | History > Recently Visited ▸ (the last 8, title else host) and Recently Closed ▸ (up to 10, a click reopens that tab with its name), lazy submenus rather than Search's inline sections. A private or script tab never appears (R4). No grouped closes. |
 | Show History… | `⌘Y` | has | "Show All History". |
-| Downloads… | `⇧⌘J` | has | "Show Downloads", in Emblem's View menu (Search: History). Move it when the menus are next touched. |
-| Clear Browsing Data… | `⇧⌘⌫` | needs feature: a clear sheet reachable from the menu | `history.clear {range}` exists, and the History page's Clear… asks first. A key that clears with no question is wrong, so no menu item until the sheet can be opened from it. |
-| Clear History | none | needs feature: as above | |
+| Downloads… | `⇧⌘J` | has (moved in P3e) | "Show Downloads", in History as Search. |
+| Clear Browsing Data… | `⇧⌘⌫` | added in P3e (history only) | History > Clear History… `⇧⌘⌫` opens the History page's Clear… menu (three ranges), then asks with Cancel as the default; nothing is cleared without both clicks. Cookies, sign-ins and the cache need a website-data effect per profile store (not done). |
+| Clear History | none | added in P3e | The same item as above (one item, named for what it does). |
 
 ## Window and Help (standard menus)
 
@@ -136,7 +137,7 @@ The test `every_window_command_is_in_a_menu_or_listed_with_where_it_is` (`apps/e
 | `field.submit`, `field.suggest`, `tab.navigate` | the address field |
 | `history.clear`, `history.remove`, `history.search` | the History page |
 | `popup.allowSite`, `popup.open` | the blocked-popups banner |
-| `settings.set` | the Settings page |
+| `settings.set` | the Settings page (and since P3e Bookmarks > Show Bookmarks Bar runs it, so it is no longer listed in `NOT_IN_THE_MENUS`) |
 | `shield.pause` | **nothing: no control runs it** (needs feature: a Shield pause control; Search has no menu item for it either) |
 | `tab.move`, `tab.select`, `window.setSidebarWidth` | dragging and clicking |
 | `space.delete`, `space.move`, `space.rename`, `space.setIcon` (P5a) | the bottom bar's space menu (the chevron, a right click on a dot) and its cards (the test checks these lines only when the space commands exist) |
@@ -148,20 +149,21 @@ The test `every_window_command_is_in_a_menu_or_listed_with_where_it_is` (`apps/e
 GPUI enables a menu item exactly when some listener takes its action (`App::is_action_available`: the window's focus path, or a global listener). Two things follow, both used in P3d:
 
 - A menu item whose action has nobody listening is greyed. The test `every_menu_action_has_a_handler_or_gpui_would_grey_it` reads the sources for each action's listener.
-- An item can be enabled by state when the window listens for its action only then: "Pin or Unpin Tab" is answered by the window root only while a tab is selected, so it is greyed with none. The same would grey Copy Address and Duplicate Tab on a blank tab, Back and Forward at the ends of the history, and Reopen Closed Tab with nothing closed. Changing an item's *words* (Search's "Hide Sidebar" or "Show Sidebar", "Edit Bookmark…" or "Add This Page") still needs the menu rebuilt (`set_menus`), which is the real "dynamic menu state" task, together with lists built from state (Recently Visited, Recently Closed, bookmarks).
+- An item can be enabled by state when the window listens for its action only then: "Pin or Unpin Tab" is answered by the window root only while a tab is selected, so it is greyed with none. The same would grey Copy Address and Duplicate Tab on a blank tab, Back and Forward at the ends of the history, and Reopen Closed Tab with nothing closed. Changing an item's *words* needs the menu rebuilt (`set_menus`). P3e does it through `MenuModel` for Hide/Show Sidebar, the tabs position and the Show Bookmarks Bar check, rebuilt only on a person's toggle (GPUI keeps every old item's action alive, so a rebuild per page visit would leak); "Edit Bookmark…" or "Add This Page" is still to do. Lists built from state (Recently Visited, Recently Closed, bookmarks) are lazy native submenus filled by an `NSMenuDelegate` when opened (`emblem-sys-mac::lazy_menu`), so they cost nothing per visit or close.
 - P5a built the first such list: the spaces and profiles. `menu::MenuModel` is what the bar shows of the state (the flag, each space's id and name and the current one, each profile's id and name and the current one); `app` rebuilds the bar with `set_menus` (and names the Help menu again) only when a new model is not equal to the one on show, never per frame. A busy browser (tabs, loads, pins) does not change it. GPUI's macOS menu code ignores an *action* item's `disabled` flag (AppKit asks the app, and the app answers by whether some listener takes the action), so only a greyed *submenu* shows: Move Tab to Space with one space; Next Space and Previous Space look live with one space and the engine answers.
 
 ## Not done on purpose
 
-- **Print `⌘P`** needs `NSPrintOperation` on the page's view (and the print settings); Save Page As, Export as PDF, Share, the web inspector, split view, the side panel, AI, dark pages and new windows (several windows, Split View, swiping between spaces) are later tasks, listed above. Spaces and profiles are P5a.
+- Print, Save Page As, Export as PDF, Share and the web inspector are done (P3e). A page's own `window.print()`, Mute Tab (SPI), Edit Bookmark…, greying Reopen/Back/Forward by state, favicons in the lazy menus, land-on-release for `⌘K`, split view, the side panel, AI, dark pages and new windows are later tasks, listed above. Spaces and profiles are P5a.
 - **Per-site zoom on disk** needs a store table (format stamp) and a Settings entry to clear it.
-- **Clear History `⇧⌘⌫`** has no key until the clear sheet can be opened from the menu (see History).
+- **Clear Browsing Data** for cookies, sign-ins and the cache (Search's sheet) needs a website-data effect per profile store; P3e's `⇧⌘⌫` clears history only, after asking.
 
 ## Next tasks this suggests
 
-1. **Small commands, parts exist**: Copy as Markdown Link (`Effect::CopyText` is there), a from-origin reload `⌥⌘R`, Rename Tab.
-2. **Page zoom on disk** (a store table), and **print, save and PDF**, and **the web inspector** `⌥⌘I`, `⌥⌘J`, `⌥⌘C`.
-3. **A menu-reachable clear sheet** (History `⇧⌘⌫`), and **toggle-a-setting menu items** (Show Bookmarks Bar).
-4. **Dynamic menu state**: items greyed by state through listeners (above), items renamed by state, and lists built from state (Recently Visited, Recently Closed, bookmarks).
-5. **Search Tabs `⌘K`**, the recent-tab switcher for `⌃Tab`, pin rows and letters, tab groups.
-6. **P5**: New Window `⌘N` (several windows). Profile and Spaces `⌃1` to `⌃9` are done (P5a).
+Done in P3e: Copy as Markdown Link, Reload From Origin, Rename Tab, Print, Save Page As, Export as PDF, Share, the web inspector, Stop, Stop Sound, Show Bookmarks Bar, Clear History `⇧⌘⌫` (history only), menu words by state, the three lazy lists, Search Tabs `⌘K`, the recent-tab switcher, Search's menu order.
+
+1. **P4**: Passwords… `⌥⌘L` (the manager's view).
+2. **Page zoom on disk** (a store table); **Clear Browsing Data** for cookies and cache (a website-data effect).
+3. **Dynamic menu state, the rest**: items greyed by state through listeners (Reopen, Back, Forward), Edit Bookmark… with an edit sheet, favicons in the lazy menus, grouped closes in Recently Closed.
+4. **Mute Tab** and a page's own `window.print()` (both SPI), land-on-release for `⌘K`, pin rows and letters, tab groups.
+5. **P5**: New Window `⌘N` (several windows). Profile and Spaces `⌃1` to `⌃9` are done (P5a).
