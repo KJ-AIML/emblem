@@ -1601,12 +1601,18 @@ fn the_launch_state_is_the_one_a_switch_builds_and_carries_the_facts_it_is_given
             kill_for_test: true,
             sheets_missing: true,
             pip_missing: true,
+            has_inspector: true,
             ..LaunchFacts::default()
         },
     );
-    // The facts of the machine.
+    // The facts of the machine (P3e F1, PT-10: the inspector too, or `page.inspect` would be
+    // `Unavailable` for everyone).
     assert!(
-        state.world_is_test && state.kill_for_test && state.sheets_missing && state.pip_missing
+        state.world_is_test
+            && state.kill_for_test
+            && state.sheets_missing
+            && state.pip_missing
+            && state.has_inspector
     );
     // The world's: the settings and the list of profiles, with p2 current.
     assert!(state.settings.flags.spaces);

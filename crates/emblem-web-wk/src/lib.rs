@@ -1041,6 +1041,10 @@ impl WebEngine for WkEngine {
             Effect::StopLoading { tab } => self.stop_loading(*tab).map(|()| None),
             Effect::ReloadFromOrigin { tab } => self.reload_from_origin(*tab).map(|()| None),
             Effect::PauseMedia { tab } => self.pause_media(*tab).map(|()| None),
+            Effect::InspectorOff => {
+                self.inspectors_off();
+                Ok(None)
+            }
             // The app's: a save panel, the share picker.
             Effect::ChooseSavePath { .. } | Effect::Share { .. } => Ok(None),
         }

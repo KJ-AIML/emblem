@@ -1,13 +1,13 @@
 //! The share picker (`NSSharingServicePicker`) for a page's address (Share…, P3e): the address
 //! only, as Search does, shown from a 1 × 1 point rect near the page's top-right corner.
 //!
-//! The app gives the anchor in screen points (`ScreenRect`, from its layout: 12 points in from the
-//! page card's top-right corner, under the toolbar). It is turned into the coordinates of the key
-//! window's content view; one that falls outside that view (or a zero rect) is replaced by Search's
+//! The app gives the browser window and the anchor in screen points (`ScreenRect`, from its
+//! layout: 12 points in from the page card's top-right corner, under the toolbar). It is turned
+//! into the coordinates of that window's content view; one that falls outside that view (or a zero rect) is replaced by Search's
 //! own rule, 12 points in from the content view's top-right corner. The picker hangs below the
 //! anchor, flipped view or not (Search's edge: `MaxY` in a flipped view, `MinY` otherwise).
 //!
-//! Main thread only: off it, or with no key or main window, nothing is shown and `show` answers
+//! Main thread only: off it, or without the window's AppKit window, nothing is shown and `show` answers
 //! `false`. Nothing is shared until the person picks a service in the picker (which AppKit runs).
 
 #![allow(unsafe_code)]
@@ -15,7 +15,7 @@
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{AnyThread, MainThreadMarker};
-use objc2_app_kit::{NSApplication, NSSharingServicePicker};
+use objc2_app_kit::NSSharingServicePicker;
 use objc2_foundation::{NSArray, NSPoint, NSRect, NSRectEdge, NSSize, NSString, NSURL};
 
 /// A rect on the screen, in points, AppKit's way: the origin at the bottom left of the main
@@ -72,14 +72,11 @@ pub fn screen_rect(window: &gpui::Window, x: f32, y: f32) -> Option<ScreenRect> 
     })
 }
 
-/// Shows the share picker for `url`, pointing at `anchor`. `false` when nothing was shown (off the
-/// main thread, no window, an address AppKit cannot read).
-pub fn show(url: &str, anchor: ScreenRect) -> bool {
-    let Some(mtm) = MainThreadMarker::new() else {
-        return false;
-    };
-    let app = NSApplication::sharedApplication(mtm);
-    let Some(window) = app.keyWindow().or_else(|| app.mainWindow()) else {
+/// Shows the share picker for `url` in the browser window `on`, pointing at `anchor`, never in
+/// whatever window is key (P3e F1, PT-8). `false` when nothing was shown (off the main thread, no
+/// AppKit window, an address AppKit cannot read).
+pub fn show(on: &gpui::Window, url: &str, anchor: ScreenRect) -> bool {
+    let Some(window) = crate::panels::ns_window(on) else {
         return false;
     };
     let Some(view) = window.contentView() else {
@@ -144,11 +141,5 @@ mod tests {
         );
         // A view smaller than the inset does not go negative.
         assert_eq!(anchor_in(None, 5.0, 5.0, false), (0.0, 0.0));
-    }
-
-    #[test]
-    fn off_the_main_thread_nothing_is_shown() {
-        // libtest runs this on a worker thread.
-        assert!(!show("https://example.com/", ScreenRect::default()));
     }
 }

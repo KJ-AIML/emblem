@@ -9938,6 +9938,31 @@ fn save_page_writes_a_pdf_and_a_web_archive(mtm: MainThreadMarker, port: u16, r:
         left.is_empty(),
         format!("{left:?}"),
     );
+    // P3e F1 (PT-3): a save whose view goes to sleep before WebKit answers writes nothing and
+    // says nothing (the engine failed its wait when the view went).
+    let t4 = TabId(4);
+    h.open(t4, "/saved-page", false);
+    let asleep = h.dir.join("asleep.pdf");
+    let applied = h.apply(Effect::SavePage {
+        tab: t4,
+        kind: emblem_engine::SaveKind::Pdf,
+        path: asleep.to_string_lossy().into_owned(),
+        reply: ReplyId(5),
+    });
+    let slept = h.apply(Effect::DestroyView {
+        tab: t4,
+        snapshot: true,
+    });
+    h.spin(4000);
+    let said = h.count(|e| matches!(e, WebEvent::PageSaved { reply, .. } if *reply == ReplyId(5)));
+    r.check(
+        "a save whose view went to sleep writes no file and sends no answer",
+        applied == Ok(None) && slept == Ok(None) && !asleep.exists() && said == 0,
+        format!(
+            "{applied:?} {slept:?}, file {}, answers {said}",
+            asleep.exists()
+        ),
+    );
     let none = h.apply(Effect::SavePage {
         tab: T3,
         kind: emblem_engine::SaveKind::Pdf,
@@ -10080,6 +10105,37 @@ fn stop_loading_ends_the_load_once(mtm: MainThreadMarker, port: u16, r: &mut Rep
         stopped == Ok(None) && ends == 1,
         format!("ends {ends}, {:?}", h.seen),
     );
+    // P3e F1 (PT-1): right after waking a sleeping tab (`RestoreView` loads through
+    // `setInteractionState`, a navigation WebKit does not name), before WebKit starts it.
+    // Measured on macOS 27.2: the stop does not cancel it; WebKit starts the restored load after
+    // it, commits and finishes it, so its own `didFinish` is the one `LoadFinished` (the review's
+    // "loading for ever" does not happen, and a delegate that ended it at the stop sent two).
+    let _ = h.apply(Effect::Navigate {
+        tab: T1,
+        url: h.url("/restored"),
+    });
+    h.wait(5000, |e| *e == WebEvent::LoadFinished { tab: T1 });
+    let slept = h.apply(Effect::DestroyView {
+        tab: T1,
+        snapshot: true,
+    });
+    let pictured = h.until(5000, |h| h.engine.sleep_snapshot(T1).is_some());
+    h.seen.clear();
+    let restored = h.apply(Effect::RestoreView { tab: T1 });
+    if let Ok(Some(s)) = restored {
+        h.show(s);
+    }
+    let stopped = h.apply(Effect::StopLoading { tab: T1 });
+    let ends = finishes_in(&mut h, T1, 3000);
+    r.check(
+        "stopLoading right after RestoreView: exactly one LoadFinished, no cover left",
+        slept == Ok(None)
+            && matches!(restored, Ok(Some(_)))
+            && stopped == Ok(None)
+            && ends == 1
+            && !has_cover(&h, T1),
+        format!("picture {pictured}, ends {ends}, {:?}", h.seen),
+    );
     // Nothing loading: nothing.
     h.seen.clear();
     let stopped = h.apply(Effect::StopLoading { tab: T1 });
@@ -10171,6 +10227,19 @@ fn print_runs_as_a_sheet_on_the_window(mtm: MainThreadMarker, port: u16, r: &mut
         "the print panel is a sheet on the page's window",
         printed == Ok(None) && up,
         format!("{printed:?}"),
+    );
+    // P3e F1 (PT-2): a second ⌘P while the sheet is up is refused in words, never an exception.
+    let sheet_before = h.window.attachedSheet();
+    let again = h.apply(Effect::Print { tab: T1 });
+    h.spin(300);
+    let sheet_after = h.window.attachedSheet();
+    r.check(
+        "a second print while the sheet is up is refused and the sheet stays",
+        again.is_err()
+            && sheet_before.is_some()
+            && sheet_before.as_deref().map(std::ptr::from_ref)
+                == sheet_after.as_deref().map(std::ptr::from_ref),
+        format!("{again:?}"),
     );
     if let Some(sheet) = h.window.attachedSheet() {
         // Cancel, as the person would: nothing is printed.
@@ -10431,6 +10500,58 @@ fn inspector_opens_for_one_view_and_never_for_a_private_one(
         "again, it closes",
         closed == Ok(None) && hidden,
         format!("{closed:?}"),
+    );
+    // P3e F1 (PT-4): with it, developer extras go ("Inspect Element" leaves the page's menu).
+    let extras_closed = h.until(3000, |h| {
+        h.web(T1)
+            .as_deref()
+            .and_then(emblem_web_wk::spi::developer_extras_on)
+            == Some(false)
+    });
+    r.check("closed: developer extras are off again", extras_closed, "");
+    // Closed some other way (its own window's close, here the SPI's `close` straight): the
+    // delegate's `_webView:willCloseLocalInspector:` turns them off too.
+    let _ = h.apply(Effect::Inspect {
+        tab: T1,
+        panel: emblem_engine::InspectPanel::Inspector,
+    });
+    h.until(8000, |h| inspector_visible(h, T1) == Some(true));
+    h.spin(500);
+    if let Some(inspector) = inspector_object(&h, T1) {
+        // SAFETY: the probe found `close` on `_WKInspector` (no argument, no answer); main thread.
+        unsafe {
+            let () = objc2::msg_send![&inspector, close];
+        }
+    }
+    let hidden = h.until(5000, |h| inspector_visible(h, T1) == Some(false));
+    let extras_other_close = h.until(3000, |h| {
+        h.web(T1)
+            .as_deref()
+            .and_then(emblem_web_wk::spi::developer_extras_on)
+            == Some(false)
+    });
+    r.check(
+        "closed by its own close: developer extras are off again",
+        hidden && extras_other_close,
+        format!("hidden {hidden}"),
+    );
+    // The flag going off (`InspectorOff`): an open inspector closes and the extras go.
+    let _ = h.apply(Effect::Inspect {
+        tab: T1,
+        panel: emblem_engine::InspectPanel::Inspector,
+    });
+    let up = h.until(8000, |h| inspector_visible(h, T1) == Some(true));
+    h.spin(500);
+    let off = h.apply(Effect::InspectorOff);
+    let hidden = h.until(5000, |h| inspector_visible(h, T1) == Some(false));
+    let extras_off = h
+        .web(T1)
+        .as_deref()
+        .and_then(emblem_web_wk::spi::developer_extras_on);
+    r.check(
+        "InspectorOff closes the inspector and turns developer extras off",
+        up && off == Ok(None) && hidden && extras_off == Some(false),
+        format!("up {up}, {off:?}, hidden {hidden}, extras {extras_off:?}"),
     );
     // The console and the element picker open it too.
     let console = h.apply(Effect::Inspect {

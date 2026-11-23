@@ -8,7 +8,7 @@
 #![allow(unsafe_code)]
 
 use std::cell::Cell;
-use std::rc::Weak;
+use std::rc::{Rc, Weak};
 
 use emblem_engine::WebError;
 use emblem_primitives::{SiteUrl, SurfaceId, TabId};
@@ -50,6 +50,9 @@ pub(crate) struct View {
     /// key, a private tab's own, or (for a pending view) the opener's, which WebKit's copy of the
     /// opener's configuration carries. A nap keeps it, so the view comes back on the same one.
     pub(crate) store: Retained<WKWebsiteDataStore>,
+    /// Alive as long as this view: a save's completion that comes after the view went writes
+    /// nothing (`page_tools::SaveTicket`).
+    pub(crate) life: Rc<()>,
     attached: Cell<bool>,
 }
 
@@ -82,6 +85,7 @@ impl View {
             delegate,
             private_store,
             store,
+            life: Rc::new(()),
             attached: Cell::new(true),
         }
     }

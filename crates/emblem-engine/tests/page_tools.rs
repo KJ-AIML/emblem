@@ -363,6 +363,34 @@ fn inspect_needs_the_flag_and_the_inspector() -> Res<()> {
     Ok(())
 }
 
+/// P3e F1 (PT-4): the flag going off tells the web engine once (`InspectorOff`), so no view keeps
+/// its inspector or the developer extras behind "Inspect Element"; on, or off again, says nothing.
+#[test]
+fn the_inspector_flag_going_off_turns_the_inspectors_off() -> Res<()> {
+    let off_count = |w: &W| {
+        w.web
+            .applied
+            .iter()
+            .filter(|e| matches!(e, Effect::InspectorOff))
+            .count()
+    };
+    let mut w = W::inspecting(true)?;
+    w.page()?;
+    w.ui("page.inspect", json!({ "panel": "inspector" }))?;
+    assert_eq!(off_count(&w), 0);
+    let flag = |on: bool| json!({ "key": "flags.web_inspector", "value": on });
+    w.ui("settings.set", flag(false))?;
+    assert_eq!(off_count(&w), 1);
+    w.ui("settings.set", flag(false))?;
+    w.page()?;
+    assert_eq!(off_count(&w), 1, "off already: nothing more");
+    w.ui("settings.set", flag(true))?;
+    assert_eq!(off_count(&w), 1, "on: nothing");
+    w.ui("settings.set", flag(false))?;
+    assert_eq!(off_count(&w), 2);
+    Ok(())
+}
+
 // ---- page.exportPdf, page.savePage ------------------------------------------------------------
 
 #[test]
@@ -440,7 +468,7 @@ fn with_a_path_the_save_waits_for_page_saved() -> Res<()> {
         w.web
             .applied
             .iter()
-            .any(|e| matches!(e, Effect::Timer { after_ms: 30_000, reply: r } if *r == reply))
+            .any(|e| matches!(e, Effect::Timer { after_ms: 35_000, reply: r } if *r == reply))
     );
     assert!(w.answers(reply).is_empty());
     w.web_event(WebEvent::PageSaved {
@@ -469,8 +497,44 @@ fn with_a_path_the_save_waits_for_page_saved() -> Res<()> {
     Ok(())
 }
 
+/// P3e F1 (PT-3): a tab whose view goes (it sleeps) fails its save at once, as a close does; the
+/// web engine's late answer finds nothing.
 #[test]
-fn a_save_nobody_answers_times_out_at_30_seconds() -> Res<()> {
+fn a_save_whose_view_goes_fails_at_once() -> Res<()> {
+    let mut w = W::new()?;
+    let saved = w.page()?;
+    let reply = w.pending(
+        "page.exportPdf",
+        json!({ "id": saved.0, "path": "/tmp/a.pdf" }),
+    )?;
+    let _other = w.page()?;
+    w.exec(
+        "tabs.memoryPressure",
+        json!({ "level": "critical" }),
+        Call::internal(),
+    )?;
+    let life = w.engine.snapshot().strip.get(saved).ok_or("no tab")?.life;
+    assert_eq!(life, Life::Sleeping);
+    let answers = w.answers(reply);
+    let [Err(e)] = answers.as_slice() else {
+        return Err(format!("want one error, got {answers:?}").into());
+    };
+    assert_eq!(e.code, ErrorCode::NotFound);
+    w.web_event(WebEvent::PageSaved {
+        reply,
+        value: Ok(1),
+    })?;
+    w.web_event(WebEvent::TimerFired { reply })?;
+    assert_eq!(w.answers(reply).len(), 1);
+    Ok(())
+}
+
+/// The engine's backstop is past the web engine's own timeout (`SAVE_TIMEOUT_MS`, after which it
+/// answers and never writes), so the engine never says `Timeout` while the web engine may still
+/// write.
+#[test]
+fn a_save_nobody_answers_times_out_after_the_web_engines_own_timeout() -> Res<()> {
+    const { assert!(cmds::SAVE_BACKSTOP_MS > cmds::SAVE_TIMEOUT_MS) };
     let mut w = W::new()?;
     w.page()?;
     let reply = w.pending("page.exportPdf", json!({ "path": "/tmp/a.pdf" }))?;
@@ -483,7 +547,7 @@ fn a_save_nobody_answers_times_out_at_30_seconds() -> Res<()> {
             _ => None,
         })
         .ok_or("no timer")?;
-    assert_eq!(timer, 30_000);
+    assert_eq!(timer, 35_000);
     w.web_event(WebEvent::TimerFired { reply })?;
     let answers = w.answers(reply);
     let [Err(e)] = answers.as_slice() else {
