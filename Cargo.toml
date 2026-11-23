@@ -8,7 +8,7 @@ exclude = ["spikes/*"]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.99"
-license = "LicenseRef-Proprietary"
+license = "MIT"
 
 [workspace.dependencies]
 # internal crates (layers: ADR-001 "Crate tree"). Later tasks add the external ones below.

@@ -16,7 +16,7 @@ confidence-threshold = 0.8
 # No external dependency yet, and later most of the list stays unused on any given day.
 unused-allowed-license = "allow"
 
-# Our own crates are `publish = false` with `LicenseRef-Proprietary`.
+# Our own crates are `publish = false` (MIT, LICENSE).
 [licenses.private]
 ignore = true
 
