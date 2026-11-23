@@ -4417,10 +4417,8 @@ fn vault_commands_are_unavailable_until_the_flag_is_on() -> Res<()> {
         "settings.set",
         json!({ "key": "flags.passwords", "value": true }),
     )?;
-    // On: past the flag (Task 0's run answers "not built yet").
-    let on = w.exec("vault.load", json!({}), Call::ui());
-    let on = on.err().ok_or("vault.load is a stub")?;
-    assert!(!on.message.contains("turn on Passwords"), "{}", on.message);
+    // On: past the flag.
+    w.exec("vault.load", json!({}), Call::ui())?;
     // `vault.fill` without the capability: refused for that, even with the flag on.
     let fill = w.exec("vault.fill", json!({ "login": 1 }), Call::ui_with_gesture());
     let fill = fill.err().ok_or("vault.fill ran with no forms world")?;
@@ -4464,6 +4462,8 @@ fn page_text_and_screenshot_refuse_internal_pages() -> Res<()> {
 fn example_world(id: &str) -> Res<World> {
     let mut w = if id.starts_with("update.") {
         World::updates_world()?
+    } else if id.starts_with("vault.") {
+        vault_example_world()?
     } else {
         World::test_world()?
     };
@@ -4524,6 +4524,9 @@ fn example_world(id: &str) -> Res<World> {
         w.ui("bookmark.add", json!({ "tab": 2 }))?;
         w.ui("bookmark.newFolder", json!({ "title": "Reading" }))?;
     }
+    if id.starts_with("vault.") {
+        vault_example_flow(&mut w)?;
+    }
     if id.starts_with("download.") {
         // Tab 1 downloads file 1: running, or paused for `download.resume`.
         w.web_event(started(TabId(1), 1, "f.bin")?)?;
@@ -4532,6 +4535,60 @@ fn example_world(id: &str) -> Res<World> {
         }
     }
     Ok(w)
+}
+
+/// The vault's examples (P4): a test world with the `passwords` flag on, a web engine that can
+/// fill, and "https://never.example" on the Never list.
+fn vault_example_world() -> Res<World> {
+    let mut settings = Settings::default();
+    settings.flags.passwords = true;
+    World::with_state(BrowserState {
+        world_is_test: true,
+        kill_for_test: true,
+        has_sign_in_forms: true,
+        settings,
+        vault: emblem_domain::VaultState {
+            never: ["https://never.example".to_owned()].into(),
+            ..emblem_domain::VaultState::default()
+        },
+        ..BrowserState::default()
+    })
+}
+
+/// On tab 1 (`https://site-1.example`): two saved sign-ins (1 `t4-user`, 2 `t4-other`); a sign-in
+/// as `t4-new` that worked (hold 7, the save prompt is up); one as `t4-user` that worked and is
+/// being compared (hold 8); then the password box of the next page has the caret and its offer
+/// has been up for 600 ms.
+fn vault_example_flow(w: &mut World) -> Res<()> {
+    use emblem_domain::vault::FieldKind;
+    use emblem_primitives::{HoldId, Username};
+    use emblem_testkit::{sign_in_checked, sign_in_field, sign_in_sent};
+    let user = |s: &str| Username::new(s).ok_or("a username");
+    w.internal(
+        "vault.indexLoaded",
+        json!({ "entries": [
+            { "id": 1, "site": "https://site-1.example", "user": "t4-user", "lastUsedS": null },
+            { "id": 2, "site": "https://site-1.example", "user": "t4-other", "lastUsedS": 5 },
+        ] }),
+    )?;
+    let login = url("https://site-1.example/login")?;
+    let home = url("https://site-1.example/home")?;
+    for (name, hold) in [("t4-new", 7), ("t4-user", 8)] {
+        w.web_event(sign_in_sent(
+            TabId(1),
+            login.clone(),
+            user(name)?,
+            HoldId(hold),
+        ))?;
+        w.web_event(WebEvent::Committed {
+            tab: TabId(1),
+            url: home.clone(),
+        })?;
+        w.web_event(sign_in_checked(TabId(1), HoldId(hold), false))?;
+    }
+    w.web_event(sign_in_field(TabId(1), home, FieldKind::Password, true))?;
+    w.clock.advance(600);
+    Ok(())
 }
 
 #[test]

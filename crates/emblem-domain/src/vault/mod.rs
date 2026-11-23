@@ -4,13 +4,13 @@
 //! Nothing here holds a password except `import::ImportRow` (which is not `Clone`): the state
 //! carries only ids (`LoginId`, `HoldId`, `PadId`) and `Username`s, whose `Debug` is redacted.
 //! The password type is `emblem_primitives::Secret` (not the dialogs' `crate::Secret`).
-//!
-//! P4 Task 0: the types and constants are final; the bodies are inert (Stream B writes them).
 
 pub mod clip;
 pub mod import;
 pub mod manage;
 pub mod offers;
+#[cfg(test)]
+mod props;
 pub mod signin;
 pub mod site;
 
@@ -94,6 +94,46 @@ pub struct VaultState {
     /// A focused sign-in field waiting for the index: (tab, site, kind, wide, rect).
     pub pending_field: Option<(TabId, Site, FieldKind, bool, PageRect)>,
     pub last_import: Option<import::ImportReport>,
+}
+
+impl VaultState {
+    /// `Event::VaultSignIn`: the tracker is replaced whole, and the two facts it carries for the
+    /// state are mirrored (the waiting field; the last import's report, which a tracker reset
+    /// by `VaultOff` or a profile switch does not forget).
+    pub(crate) fn take_tracker(&mut self, tracker: &signin::Tracker) {
+        self.signin = tracker.clone();
+        self.pending_field = tracker.pending_field().cloned();
+        if let Some(report) = tracker.last_import() {
+            self.last_import = Some(report.clone());
+        }
+    }
+
+    /// `Event::TabClosed`: what was `tab`'s goes (its offer, prompt, waiting field, sign-ins in
+    /// flight and first-step name). The engine has told the web engine to drop the holds.
+    pub(crate) fn forget_tab(&mut self, tab: TabId) {
+        let _dropped = self.signin.on_tab_closed(tab);
+        if self.offer.as_ref().is_some_and(|o| o.tab == tab) {
+            self.offer = None;
+        }
+        if self.prompt.as_ref().is_some_and(|p| p.tab == tab) {
+            self.prompt = None;
+        }
+        if self.pending_field.as_ref().is_some_and(|f| f.0 == tab) {
+            self.pending_field = None;
+        }
+    }
+
+    /// Another tab was selected: an offer, or a field waiting for the index, of any other tab
+    /// goes (the list is drawn over the selected tab's page only).
+    pub(crate) fn on_selected(&mut self, tab: TabId) {
+        if self.offer.as_ref().is_some_and(|o| o.tab != tab) {
+            self.offer = None;
+        }
+        if self.pending_field.as_ref().is_some_and(|f| f.0 != tab) {
+            self.pending_field = None;
+            self.signin.set_pending_field(None);
+        }
+    }
 }
 
 #[cfg(test)]

@@ -1,7 +1,5 @@
 //! The clipboard's clock (P4 decision 17): a copied password is cleared after `CLIP_CLEAR_MS`,
 //! and only if nothing else was copied since (the pasteboard's change count is unchanged).
-//!
-//! P4 Task 0: `should_clear` never clears (Stream B).
 
 use emblem_primitives::Millis;
 
@@ -13,6 +11,26 @@ pub struct ClipGuard {
 }
 
 /// Is it time to clear, and is the clipboard still ours?
-pub fn should_clear(_g: &ClipGuard, _now_count: i64, _now: Millis) -> bool {
-    false
+pub fn should_clear(g: &ClipGuard, now_count: i64, now: Millis) -> bool {
+    now >= g.due && now_count == g.change_count
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clears_only_when_due_and_unchanged() {
+        let g = ClipGuard {
+            change_count: 4,
+            due: Millis(90_000),
+        };
+        assert!(!should_clear(&g, 4, Millis(89_999)));
+        assert!(should_clear(&g, 4, Millis(90_000)));
+        assert!(should_clear(&g, 4, Millis(200_000)));
+        assert!(
+            !should_clear(&g, 5, Millis(90_000)),
+            "something else was copied"
+        );
+    }
 }

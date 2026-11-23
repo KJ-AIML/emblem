@@ -389,6 +389,7 @@ pub(super) fn close_tab_events(ctx: &mut Ctx<'_>, tab: &Tab) {
     dialog::drop_dialogs(ctx, tab);
     // What a private or bench tab hid for itself goes with it (the web engine forgets it too).
     super::curtain::forget_tab(ctx, tab);
+    super::vault::on_tab_closed(ctx, tab);
     ctx.emit(Event::TabClosed(tab.id));
     if tab.life.has_view() || tab.life == Life::Sleeping {
         ctx.effect(Effect::DestroyView {
@@ -1325,6 +1326,7 @@ impl Command for TabWebEvent {
                             at: ctx.now(),
                         });
                     }
+                    super::vault::on_committed(ctx, tab);
                 }
             }
             WebEvent::Title { tab, title } => {
@@ -1376,7 +1378,6 @@ impl Command for TabWebEvent {
             | WebEvent::ScreenshotDone { .. }
             | WebEvent::PageSaved { .. }
             | WebEvent::FindResult { .. }
-            | WebEvent::TimerFired { .. }
             | WebEvent::Opened { .. }
             | WebEvent::Dialog { .. }
             | WebEvent::DownloadStarted { .. }
@@ -1389,6 +1390,7 @@ impl Command for TabWebEvent {
             | WebEvent::UpdateFeed { .. }
             | WebEvent::UpdateStaged { .. }
             | WebEvent::UpdateFailed { .. } => {}
+            WebEvent::TimerFired { reply } => super::vault::on_timer(ctx, reply),
             // Passwords (P4): the forms script's reports (`vault::on_web_event`).
             ev @ (WebEvent::SignInField { .. }
             | WebEvent::SignInFieldLeft { .. }
