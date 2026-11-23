@@ -18,9 +18,10 @@
 //!   that stays is selected first.
 //! - `tab.copyMarkdownLink {id?}` (P3e): `[label](url)` on the clipboard (`markdown_link`).
 //! - `tab.rename {id?, name}` (P3e, UI and SCRIPT): the tab's name (`clean_tab_name`), an empty one
-//!   gives the title back; `Event::TabRenamed`, never written for a private tab (R4).
+//!   gives the title back; `Event::TabRenamed`, never written for a private tab (R4). A blank tab,
+//!   an internal page and a reading view keep no name (`Unavailable`, `web_address`'s words).
 
-use emblem_domain::tabs::{CLOSED_CAP, clean_tab_name};
+use emblem_domain::tabs::{CLOSED_CAP, clean_tab_name, is_hidden_mark};
 use emblem_domain::{Event, Life, Persistence, Strip, Tab, strip_click_ids};
 use emblem_primitives::{ErrorCode, SiteUrl};
 use schemars::JsonSchema;
@@ -277,18 +278,24 @@ impl Command for TabCloseOthers {
 
 /// `[label](url)`, for notes and messages that read Markdown (Search's `markdownLink`): in the label
 /// a `\` is escaped first (so the ones added next are not doubled), then `[` and `]`, either of
-/// which would end the link's text, and a control character (a line break) becomes a space; the URL
-/// is shown without user name and password (as Copy Address), with `(`, `)` and spaces
-/// percent-encoded so a renderer does not end the link early (Search leaves them: ours is stricter).
+/// which would end the link's text, and `<`, `>` and the backtick (P3e review F5: the label is
+/// usually the page's title, and a `<` opens raw HTML or an autolink, a backtick a code span that
+/// eats the link's end; `*` and `_` stay, emphasis cannot cross the link's brackets); a control
+/// character (a line break) becomes a space, and a hidden mark (`tabs::is_hidden_mark`: a bidi
+/// override that would turn the address around, a zero-width character) is dropped, as in a tab's
+/// name. The URL is shown without user name and password (as Copy Address), with `(`, `)` and
+/// spaces percent-encoded so a renderer does not end the link early (Search leaves them: ours is
+/// stricter).
 pub fn markdown_link(label: &str, url: &SiteUrl) -> String {
     let mut text = String::with_capacity(label.len() + 8);
     for c in label.chars() {
         match c {
-            '\\' | '[' | ']' => {
+            '\\' | '[' | ']' | '<' | '>' | '`' => {
                 text.push('\\');
                 text.push(c);
             }
             c if c.is_control() => text.push(' '),
+            c if is_hidden_mark(c) => {}
             c => text.push(c),
         }
     }
@@ -352,13 +359,12 @@ pub(crate) struct RenameParams {
     pub name: String,
 }
 
-/// What an internal page (Settings, History, a reading view) says to a rename.
-const KEEPS_ITS_NAME: &str = "rename: an Emblem page keeps its name";
-
 /// `tab.rename {id?, name}`: see the module docs. The name is cleaned (`clean_tab_name`: control
-/// characters out, trimmed, at most 100 characters); nothing left gives the title back
-/// (`name: None`). A name the tab already has emits nothing. An internal page (and a reading view,
-/// whose title says what it reads) is `Unavailable`. A script on a real world cannot name a
+/// characters and hidden marks out, trimmed, at most 100 characters); nothing left gives the title
+/// back (`name: None`). A name the tab already has emits nothing. A blank tab, an internal page
+/// and a reading view (whose title says what it reads) are `Unavailable`, with Copy Address's
+/// words (`web_address`; P3e review F9: the window says them when Rename Tab… begins on such a
+/// tab, and runs this command with the tab's own name to ask). A script on a real world cannot name a
 /// private tab (`target`: `NotFound`), and a private tab's `TabRenamed` is `Persistence::Never`
 /// (R4): the name lives as long as the tab.
 pub(crate) struct TabRename;
@@ -400,8 +406,12 @@ impl Command for TabRename {
 
     fn run(ctx: &mut Ctx<'_>, p: RenameParams) -> Result<Outcome<()>, CmdError> {
         let tab = target(ctx, p.id)?;
-        if tab.life == Life::Internal || tab.url.as_ref().is_some_and(SiteUrl::is_internal) {
-            return Err(CmdError::new(ErrorCode::Unavailable, KEEPS_ITS_NAME));
+        web_address(tab, "rename")?;
+        if tab.life == Life::Internal {
+            return Err(CmdError::new(
+                ErrorCode::Unavailable,
+                "rename: this is not a web page",
+            ));
         }
         let name = clean_tab_name(&p.name);
         if tab.name != name {
