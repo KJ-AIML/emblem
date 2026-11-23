@@ -1,7 +1,9 @@
-//! File panels (`NSOpenPanel`, `NSSavePanel`) for the bookmarks page: **Import…** reads one text
+//! File panels (`NSOpenPanel`, `NSSavePanel`) for the bookmarks page and the page tools: **Import…** reads one text
 //! file the person picks, **Export…** writes one text file where the person says.
 //!
-//! Both panels are shown without blocking (`beginWithCompletionHandler`): the call returns at once
+//! The page tools' save panel (`choose_save_path`, P3e) only chooses a path: the web engine writes.
+//!
+//! The panels are shown without blocking (`beginWithCompletionHandler`): the call returns at once
 //! and `done` runs later, on the main thread, from AppKit's run loop, outside any GPUI update. So a
 //! click handler can start a panel and the answer comes back through a task, never inside the
 //! handler. The completion block goes through `trampoline::guard` (R5): a panic in `done` is
@@ -17,15 +19,20 @@
 //! Off the main thread no panel is shown and `done` gets `PanelError::OffMainThread` at once.
 //! A cancelled panel is `Ok(None)` / `Ok(false)`, not an error.
 
+#![allow(unsafe_code)]
+
 use std::cell::RefCell;
 use std::io::Read as _;
 use std::path::Path;
 
 use block2::RcBlock;
-use objc2::MainThreadMarker;
 use objc2::rc::Retained;
-use objc2_app_kit::{NSModalResponse, NSModalResponseOK, NSOpenPanel, NSSavePanel};
-use objc2_foundation::NSString;
+use objc2::runtime::{AnyClass, AnyObject};
+use objc2::{MainThreadMarker, msg_send, sel};
+use objc2_app_kit::{NSApplication, NSModalResponse, NSModalResponseOK, NSOpenPanel, NSSavePanel};
+use objc2_foundation::{
+    NSArray, NSFileManager, NSSearchPathDirectory, NSSearchPathDomainMask, NSString, NSURL,
+};
 
 use crate::trampoline;
 
@@ -149,18 +156,85 @@ pub fn save_text_file(
 
 /// Shows a save panel for a page (Export as PDF…, Save Page As…, P3e): `name` suggested, only the
 /// extension `kind_ext` (without the dot) allowed, in `folder` (the Downloads folder when `None`),
-/// as a sheet. `done` gets the chosen path, or `Ok(None)` when the panel is cancelled. Nothing is
-/// written here: the web engine writes the page.
+/// as a sheet on the key window (`beginSheetModalForWindow:completionHandler:`; with no window, a
+/// panel of its own). Folders can be made in it. `done` gets the chosen path, or `Ok(None)` when
+/// the panel is cancelled; it runs later, from AppKit's run loop, under `trampoline::guard`.
+/// Nothing is written here: the web engine writes the page. (The panel itself asks before
+/// replacing a file.)
 ///
-/// Stream A of P3e builds this; the skeleton shows nothing and answers `Ok(None)`.
+/// The allowed type is `+[UTType typeWithFilenameExtension:]` of `kind_ext`, asked of the runtime
+/// (`UniformTypeIdentifiers` is loaded with AppKit; the class is looked up by name, so this crate
+/// needs no binding of its own for it). Without it the panel allows any name, and the command
+/// checks the extension anyway (`page.exportPdf`).
 pub fn choose_save_path(
     name: &str,
     kind_ext: &str,
     folder: Option<&Path>,
     done: impl FnOnce(Result<Option<std::path::PathBuf>, PanelError>) + 'static,
 ) {
-    let _ = (name, kind_ext, folder);
-    done(Ok(None));
+    let Some(mtm) = MainThreadMarker::new() else {
+        trampoline::guard(|| done(Err(PanelError::OffMainThread)));
+        return;
+    };
+    let panel = NSSavePanel::savePanel(mtm);
+    panel.setNameFieldStringValue(&NSString::from_str(name));
+    panel.setCanCreateDirectories(true);
+    if let Some(kind) = content_type(kind_ext) {
+        let types = NSArray::from_retained_slice(&[kind]);
+        // SAFETY: `setAllowedContentTypes:` takes an `NSArray` of `UTType`, which `types` is (made
+        // by `UTType` itself); main thread.
+        unsafe {
+            let () = msg_send![&panel, setAllowedContentTypes: &*types];
+        }
+    }
+    let folder = folder.map(Path::to_path_buf).or_else(downloads_folder);
+    if let Some(url) = folder
+        .as_deref()
+        .and_then(|f| f.to_str())
+        .map(|f| NSURL::fileURLWithPath_isDirectory(&NSString::from_str(f), true))
+    {
+        panel.setDirectoryURL(Some(&url));
+    }
+    let shown: Retained<NSSavePanel> = panel.clone();
+    let done = RefCell::new(Some(done));
+    let handler = RcBlock::new(move |response: NSModalResponse| {
+        trampoline::guard(|| {
+            let Some(done) = done.borrow_mut().take() else {
+                return;
+            };
+            if response != NSModalResponseOK {
+                done(Ok(None));
+                return;
+            }
+            done(Ok(shown.URL().as_deref().and_then(path_of)));
+        });
+    });
+    let app = NSApplication::sharedApplication(mtm);
+    match app.keyWindow().or_else(|| app.mainWindow()) {
+        Some(window) => panel.beginSheetModalForWindow_completionHandler(&window, &handler),
+        None => panel.beginWithCompletionHandler(&handler),
+    }
+}
+
+/// `+[UTType typeWithFilenameExtension:]` of `ext`, when the class is there and knows it.
+fn content_type(ext: &str) -> Option<Retained<AnyObject>> {
+    let class = AnyClass::get(c"UTType")?;
+    if !class.responds_to(sel!(typeWithFilenameExtension:)) {
+        return None;
+    }
+    let ext = NSString::from_str(ext);
+    // SAFETY: the class answers the selector (checked above); it takes an `NSString` and returns a
+    // `UTType` or nil (autoreleased: `Retained` retains it); main thread.
+    unsafe { msg_send![class, typeWithFilenameExtension: &*ext] }
+}
+
+/// The person's Downloads folder (`NSDownloadsDirectory` in the user domain).
+fn downloads_folder() -> Option<std::path::PathBuf> {
+    let urls = NSFileManager::defaultManager().URLsForDirectory_inDomains(
+        NSSearchPathDirectory::DownloadsDirectory,
+        NSSearchPathDomainMask::UserDomainMask,
+    );
+    urls.firstObject().as_deref().and_then(path_of)
 }
 
 #[cfg(test)]
@@ -236,6 +310,11 @@ mod tests {
             assert_eq!(r, Err(PanelError::OffMainThread));
             h.set(h.get() + 1);
         });
-        assert_eq!(heard.get(), 2);
+        let h = heard.clone();
+        choose_save_path("Page.pdf", "pdf", None, move |r| {
+            assert_eq!(r, Err(PanelError::OffMainThread));
+            h.set(h.get() + 1);
+        });
+        assert_eq!(heard.get(), 3);
     }
 }
