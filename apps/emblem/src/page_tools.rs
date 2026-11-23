@@ -18,11 +18,11 @@
 
 use std::path::{Path, PathBuf};
 
-use emblem_engine::SaveKind;
+use emblem_engine::{Call, EngineError, Outcome, SaveKind};
 use emblem_primitives::{SiteUrl, TabId};
 use emblem_sys_mac::panels::PanelError;
 use gpui::{AsyncApp, Context, WeakEntity};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::app::{Browser, with_weak_browser};
 use crate::ui::layout::{self, Plan};
@@ -133,13 +133,37 @@ fn save_later(tab: TabId, kind: SaveKind, path: PathBuf, cx: &mut Context<Browse
     .detach();
 }
 
-/// `page.exportPdf` / `page.savePage` with `{id, path}`: the web engine writes the file.
+/// `page.exportPdf` / `page.savePage` with `{id, path}`: the web engine writes the file. The
+/// answer comes later (`Outcome::Pending`): the browser keeps its reply (`Browser::watch_save`) and
+/// says "Saved <name>" or why not when it comes (`saved_notice`). A refusal now says why at once.
 fn save(browser: &mut Browser, tab: TabId, kind: SaveKind, path: &Path, cx: &mut Context<Browser>) {
-    let Some(path) = path.to_str() else {
+    let Some(text) = path.to_str() else {
         browser.show_notice(Notice::problem(could_not(kind)), cx);
         return;
     };
-    browser.ui(save_command(kind), json!({ "id": tab.0, "path": path }), cx);
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_owned();
+    let id = save_command(kind);
+    match browser.run(id, json!({ "id": tab.0, "path": text }), Call::ui(), cx) {
+        Ok(Outcome::Pending(reply)) => browser.watch_save(reply, kind, name, cx),
+        Ok(Outcome::Ready(_)) => {}
+        Err(e) => {
+            log(&format!("{id}: {e}"));
+            browser.show_notice(Notice::problem(could_not(kind)), cx);
+        }
+    }
+}
+
+/// What the person is told when save `kind` of file `name` has answered: "Saved <name>", or the
+/// kind's "Couldn't …" (the reason is logged, never shown: it may hold more than the name).
+pub fn saved_notice(kind: SaveKind, name: &str, answer: &Result<Value, EngineError>) -> Notice {
+    match answer {
+        Ok(_) => Notice::info(format!("Saved {name}")),
+        Err(_) => Notice::problem(could_not(kind)),
+    }
 }
 
 /// Where the share picker points, in window points from the top-left: `INSET` in from the page's
@@ -228,6 +252,24 @@ mod tests {
         // What `suggested_file_name` makes is always a plain name.
         let name = emblem_engine::cmds::suggested_file_name("a/../b: c", None, SaveKind::Pdf);
         assert!(test_world_path(world.path(), &name).is_ok(), "{name}");
+    }
+
+    #[test]
+    fn a_save_that_answered_says_saved_and_its_name_or_couldnt_without_the_reason() {
+        use crate::ui::notice::NoticeKind;
+        use emblem_primitives::ErrorCode;
+        let ok = Ok(json!({ "bytes": 19_194 }));
+        let said = saved_notice(SaveKind::Pdf, "Lighthouse Notes.pdf", &ok);
+        assert_eq!(said.text, "Saved Lighthouse Notes.pdf");
+        assert_eq!(said.kind, NoticeKind::Info);
+        let said = saved_notice(SaveKind::WebArchive, "a.webarchive", &ok);
+        assert_eq!(said.text, "Saved a.webarchive");
+        let failed = Err(EngineError::new(ErrorCode::Timeout, "/Users/x/secret.pdf"));
+        let said = saved_notice(SaveKind::Pdf, "secret.pdf", &failed);
+        assert_eq!(said.text, "Couldn't export page");
+        assert_eq!(said.kind, NoticeKind::Problem);
+        let said = saved_notice(SaveKind::WebArchive, "secret.webarchive", &failed);
+        assert_eq!(said.text, "Couldn't save page");
     }
 
     #[test]

@@ -10072,14 +10072,12 @@ fn stop_loading_ends_the_load_once(mtm: MainThreadMarker, port: u16, r: &mut Rep
     println!("  probe: isLoading right after stopLoading {:?}", probe(&h));
     let ends = finishes_in(&mut h, T1, 3000);
     // Measured on macOS 27.2: WebKit reports nothing for a navigation stopped before it started
-    // (no provisional start, no cancel), and `isLoading` stays YES. The delegate must end it
-    // itself (`Loads::cancelled_unstarted`, as for a policy cancel), which needs a hook in
-    // `delegates.rs` (not this stream's file: the P3e-A devlog has the change). Until then this
-    // checks only the half that holds: never two.
+    // (no provisional start, no cancel), and `isLoading` stays YES. The delegate ends it itself
+    // (`Delegate::stopped`: `Loads::cancelled_unstarted`, as for a policy cancel): exactly one.
     println!("  probe: LoadFinished after a stop before the start: {ends}");
     r.check(
-        "stopLoading right after loadRequest: never two LoadFinished",
-        stopped == Ok(None) && ends <= 1,
+        "stopLoading right after loadRequest: exactly one LoadFinished",
+        stopped == Ok(None) && ends == 1,
         format!("ends {ends}, {:?}", h.seen),
     );
     // Nothing loading: nothing.

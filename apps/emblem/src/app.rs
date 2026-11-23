@@ -72,7 +72,7 @@ use std::sync::Arc;
 
 use emblem_blueprint::{Flags, Keymap, WindowAction};
 use emblem_domain::{BrowserState, FindStatus, FindStep, Pressure};
-use emblem_engine::{Call, Engine, EngineError, Outcome, WebEvent};
+use emblem_engine::{Call, Engine, EngineError, Outcome, SaveKind, WebEvent};
 use emblem_primitives::{Clock, ReplyId, TabId};
 use emblem_sys_mac::{Edit, PressureSubscription, pressure, trampoline};
 use emblem_web_wk::WkEngine;
@@ -173,6 +173,9 @@ pub struct Browser {
     /// asked, until its answer is taken (`reap_update`). The engine refuses a second one while it
     /// runs, so there is at most one.
     update_wait: Option<(ReplyId, &'static str)>,
+    /// The saves of Export as PDF… and Save Page As… that are out (the reply, the kind, the file's
+    /// name), until each answer is taken (`reap_saves`): two saves at once both answer.
+    save_waits: Vec<(ReplyId, SaveKind, String)>,
 }
 
 impl EventEmitter<BrowserEvent> for Browser {}
@@ -224,6 +227,7 @@ impl Browser {
             pip_wait: None,
             paste_wait: None,
             update_wait: None,
+            save_waits: Vec::new(),
         }
     }
 
@@ -729,6 +733,38 @@ impl Browser {
         }
     }
 
+    /// Keeps the reply of a save that is out (`page_tools::save`) until it answers (`reap_saves`).
+    pub(crate) fn watch_save(
+        &mut self,
+        reply: ReplyId,
+        kind: SaveKind,
+        name: String,
+        cx: &mut Context<Browser>,
+    ) {
+        self.save_waits.push((reply, kind, name));
+        self.reap_saves(cx);
+    }
+
+    /// The answers of the saves that are out, those that have come: "Saved <name>", or "Couldn't
+    /// export page" / "Couldn't save page" (`page_tools::saved_notice`; the reason only logged).
+    fn reap_saves(&mut self, cx: &mut Context<Browser>) {
+        if self.save_waits.is_empty() {
+            return;
+        }
+        for (reply, kind, name) in std::mem::take(&mut self.save_waits) {
+            match self.host.take_reply(reply) {
+                Some(answer) => {
+                    if let Err(e) = &answer {
+                        log(&format!("save: {e}"));
+                    }
+                    let said = crate::page_tools::saved_notice(kind, &name, &answer);
+                    self.show_notice(said, cx);
+                }
+                None => self.save_waits.push((reply, kind, name)),
+            }
+        }
+    }
+
     /// The answer of the `curtain.pick` that is out, if it has come: the picking notice goes down
     /// (or is replaced by the pick's own: "Hidden", or why it could not hide that). Esc, the
     /// timeout, a second ⇧⌘H and the page moving on say nothing.
@@ -827,6 +863,7 @@ impl Browser {
         self.reap_pip(cx);
         self.reap_paste(cx);
         self.reap_update(cx);
+        self.reap_saves(cx);
         cx.notify();
     }
 

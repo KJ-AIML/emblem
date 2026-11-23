@@ -17,11 +17,10 @@
 //!   latest navigation's cancel ends it, an older one's is ignored). Measured by the live suite
 //!   (`stop_loading_ends_the_load_once`, macOS 27.2): after the commit of a page that never
 //!   finishes sending, and during a provisional load that gets no answer, exactly one
-//!   `LoadFinished`; on a view that is not loading, none. **Known gap:** a stop right after
-//!   `loadRequest`, before WebKit starts the navigation, gets no report at all from WebKit
-//!   (`isLoading` stays YES), so no `LoadFinished` comes and the tab stays loading until its next
-//!   load. Ending it needs the delegate's own `Loads::cancelled_unstarted` (as for a policy
-//!   cancel), a hook in `delegates.rs`: the P3e-A devlog has the change for the integrator.
+//!   `LoadFinished`; on a view that is not loading, none. A stop right after `loadRequest`,
+//!   before WebKit starts the navigation, gets no report at all from WebKit (`isLoading` stays
+//!   YES), so the delegate ends it itself (`Delegate::stopped`: `Loads::cancelled_unstarted`, as
+//!   for a policy cancel): exactly one `LoadFinished` there too.
 //! - **ReloadFromOrigin**: `reloadFromOrigin`, a load like `Reload` (`View::started`: `nil` is a
 //!   `LoadFinished` at once).
 //! - **PauseMedia**: `pauseAllMediaPlaybackWithCompletionHandler:` (public, macOS 12+; asked with
@@ -312,6 +311,7 @@ impl WkEngine {
         let view = self.view(tab)?;
         // SAFETY: a call on a live view on the main thread.
         unsafe { view.web.stopLoading() };
+        view.delegate.stopped();
         Ok(())
     }
 

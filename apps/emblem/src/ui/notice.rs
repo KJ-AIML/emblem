@@ -383,6 +383,8 @@ pub fn for_result(command: &str, result: &Result<Value, EngineError>) -> Option<
             .map(|_| Notice::info(emblem_engine::cmds::DOWNLOADS_STOPPED)),
         ("tab.copyAddress", Ok(_)) => Some(Notice::info("Address copied")),
         ("tab.copyCleanLink", Ok(_)) => Some(Notice::info("Clean link copied")),
+        ("tab.copyMarkdownLink", Ok(_)) => Some(Notice::info("Link copied")),
+        ("tab.stopSound", Ok(_)) => Some(Notice::info("Paused")),
         ("update.checkNow" | "update.install", Ok(report)) => update_notice(report),
         ("pip.toggle", Ok(answer)) => match answer.get("outcome").and_then(Value::as_str) {
             Some("none") => Some(Notice::info(PIP_NO_VIDEO)),
@@ -1173,6 +1175,15 @@ mod tests {
         assert_eq!(
             say("tab.copyCleanLink", &Ok(Value::Null)).as_deref(),
             Some("Clean link copied")
+        );
+        assert_eq!(
+            say("tab.copyMarkdownLink", &Ok(Value::Null)).as_deref(),
+            Some("Link copied")
+        );
+        // Stop Sound in Tab says it paused (P3e), as Search does.
+        assert_eq!(
+            say("tab.stopSound", &Ok(Value::Null)).as_deref(),
+            Some("Paused")
         );
         // The engine's words are never shown: the sentence is ours.
         for id in ["tab.duplicate", "tab.copyAddress", "tab.copyCleanLink"] {

@@ -1171,6 +1171,21 @@ impl Delegate {
         }
     }
 
+    /// The engine stopped the view (`Effect::StopLoading`): a load it asked for that WebKit had not
+    /// started yet gets no report from WebKit at all (measured, macOS 27.2), so it is over now:
+    /// `LoadFinished`, once (`Loads::cancelled_unstarted`, as for a policy cancel). A load that
+    /// started ends with WebKit's own cancel (`ended`).
+    pub(crate) fn stopped(&self) {
+        let over = self
+            .ivars()
+            .loads
+            .try_borrow_mut()
+            .is_ok_and(|mut loads| loads.cancelled_unstarted());
+        if over {
+            self.load_over();
+        }
+    }
+
     /// The load is over: the restore cover goes and `LoadFinished` goes out. Every
     /// `LoadFinished` of a view is sent here, so none can leave the cover up.
     pub(crate) fn load_over(&self) {

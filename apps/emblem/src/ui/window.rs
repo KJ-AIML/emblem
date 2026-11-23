@@ -200,6 +200,21 @@ fn opens_in_field(left: bool, blank_page: bool) -> bool {
     !left && blank_page
 }
 
+/// Who gives the address field the keyboard (`WindowView::focus_field`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Asked {
+    /// The engine asked for the address (`FocusField`: ⌘L, ⌘T, the first focus).
+    Address,
+    /// A click in the field, or a mode's own begin (`FieldEvent::Clicked`): an edit begun stays.
+    Keep,
+}
+
+/// Whether `focus_field` begins an address edit, from the field's state: when nothing is being
+/// edited, and when the address is asked for while another mode (Search Tabs, Rename) is on.
+fn begins_address(editing: bool, mode: FieldMode, asked: Asked) -> bool {
+    !editing || (asked == Asked::Address && mode != FieldMode::Address)
+}
+
 /// Where the peek's panel starts, from the window's top: under the toolbar (`top`, the last frame's
 /// bottom of it), never so far down that no panel is left.
 fn peek_panel_top(top: f32, window_height: f32) -> f32 {
@@ -813,7 +828,7 @@ impl WindowView {
             }),
             cx.subscribe_in(&browser, window, |this, _, e: &BrowserEvent, window, cx| {
                 trampoline::guard(|| match e {
-                    BrowserEvent::FocusField => this.focus_field(window, cx),
+                    BrowserEvent::FocusField => this.focus_field(Asked::Address, window, cx),
                     BrowserEvent::FocusFind => this.focus_find(window, cx),
                     // A pick began: Esc must reach the page's picker.
                     BrowserEvent::FocusPage => {
@@ -988,17 +1003,31 @@ impl WindowView {
             .and_then(|t| t.surface)
     }
 
-    fn focus_field(&mut self, window: &mut Window, cx: &mut Context<WindowView>) {
+    /// Gives the address field the keyboard. `Asked::Address` (⌘L, ⌘T, the first focus: the
+    /// engine's `FocusField`) always ends up editing the address: Search Tabs or Rename end and an
+    /// address edit begins, as Search's ⌘L always opens the address. `Asked::Keep` (a click in the
+    /// field, a mode's own begin) keeps an edit already begun, in its mode (`begins_address`).
+    fn focus_field(&mut self, asked: Asked, window: &mut Window, cx: &mut Context<WindowView>) {
         // The edit begins on the selection as it is now. (The engine asks for the field in the same
         // settle that may have changed the selection, ⌘T for one, before `browser_changed` hears of
         // it: that change is not a stale edit.)
         self.selection = selection_of(self.browser.read(cx).state());
-        self.field.update(cx, |field, cx| {
-            if !field.is_editing() {
+        let (editing, mode) = {
+            let field = self.field.read(cx);
+            (field.is_editing(), field.mode())
+        };
+        if begins_address(editing, mode, asked) {
+            if editing {
+                // A mode's rows (Search Tabs) are not the address's.
+                self.lines.clear();
+                self.chosen = None;
+                self.sync_overlay(cx);
+            }
+            self.field.update(cx, |field, cx| {
                 let address = field.address(cx);
                 field.begin(address, cx);
-            }
-        });
+            });
+        }
         let focus = self.field.read(cx).focus_handle().clone();
         window.focus(&focus, cx);
         // The pill is in this window: if the peek's panel was the key window (a click in it), the
@@ -1036,7 +1065,7 @@ impl WindowView {
         let state = self.browser.read(cx).state();
         let left = state.settings.tabs_position == TabsPosition::Left;
         if opens_in_field(left, new_tab_page_shown(state)) {
-            self.focus_field(window, cx);
+            self.focus_field(Asked::Address, window, cx);
         } else {
             self.focus_page(window, cx);
         }
@@ -1142,7 +1171,7 @@ impl WindowView {
             }
             FieldEvent::Up => self.choose(-1, cx),
             FieldEvent::Down => self.choose(1, cx),
-            FieldEvent::Clicked => self.focus_field(window, cx),
+            FieldEvent::Clicked => self.focus_field(Asked::Keep, window, cx),
         }
     }
 
@@ -2306,6 +2335,38 @@ mod tests {
         assert!(!opens_in_field(true, false));
         assert!(opens_in_field(false, true), "the strip's field wins");
         assert!(!opens_in_field(false, false));
+    }
+
+    /// P3e integration (ruling 6b): ⌘L in Search Tabs or Rename ends the mode and opens the address
+    /// (Search's ⌘L always does); a click in the field, or a mode's own begin (`Clicked`), keeps
+    /// the edit that has begun; an address edit is never restarted (what is typed stays).
+    #[test]
+    fn cmd_l_in_a_mode_opens_the_address_and_a_click_keeps_the_edit() {
+        let rename = FieldMode::Rename(TabId(3));
+        for asked in [Asked::Address, Asked::Keep] {
+            for mode in [FieldMode::Address, FieldMode::SearchTabs, rename] {
+                assert!(begins_address(false, mode, asked), "{asked:?} {mode:?}");
+            }
+            assert!(
+                !begins_address(true, FieldMode::Address, asked),
+                "{asked:?}"
+            );
+        }
+        assert!(begins_address(true, FieldMode::SearchTabs, Asked::Address));
+        assert!(begins_address(true, rename, Asked::Address));
+        assert!(!begins_address(true, FieldMode::SearchTabs, Asked::Keep));
+        assert!(!begins_address(true, rename, Asked::Keep));
+        // The window's wiring: the engine's `FocusField` asks for the address, the field's
+        // `Clicked` (`begin_mode` sends it) keeps the mode.
+        let source = production_source();
+        assert!(
+            source.contains(
+                "BrowserEvent::FocusField => this.focus_field(Asked::Address, window, cx),"
+            )
+        );
+        assert!(
+            source.contains("FieldEvent::Clicked => self.focus_field(Asked::Keep, window, cx),")
+        );
     }
 
     /// The part of this file before its tests.

@@ -50,10 +50,6 @@ pub(super) fn all() -> Vec<CommandSpec> {
     ]
 }
 
-/// What a command of the P3e skeleton answers until its stream builds it (`tab_menu` still uses
-/// it until Stream B lands).
-pub(crate) const NOT_BUILT_YET: &str = "not built yet";
-
 /// How long a save waits for the web engine's `PageSaved` before it answers `Timeout`.
 pub const SAVE_TIMEOUT_MS: u64 = 30_000;
 
