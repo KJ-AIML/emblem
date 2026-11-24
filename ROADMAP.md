@@ -45,7 +45,7 @@ Owner decisions and checks: [#16](https://github.com/KJ-AIML/emblem/issues/16).
 
 ## Windows: P7 (milestone `windows`, next, built on the owner's Windows PC)
 
-Read first: `docs/emblem/windows-handoff.md`, then `docs/plans/2026-11-24-emblem-p7-windows-plan.md`.
+Read first: `CONTRIBUTING-WINDOWS.md`, then `docs/emblem/windows-handoff.md`, then `docs/plans/2026-11-24-emblem-p7-windows-plan.md`.
 
 | Step | Issue |
 |---|---|

@@ -50,7 +50,7 @@ After a dependency change, run `scripts/notices.sh` and commit the updated `THIR
 
 ## 2. Set up on Windows
 
-Emblem does not run on Windows yet; the port (P7) is in progress. **Read [docs/emblem/windows-handoff.md](docs/emblem/windows-handoff.md) first**: it has the full, paste-ready steps. In short:
+Emblem does not run on Windows yet; the port (P7) is in progress. **Read [CONTRIBUTING-WINDOWS.md](CONTRIBUTING-WINDOWS.md) first** (set-up, first task, branches, checks), then [docs/emblem/windows-handoff.md](docs/emblem/windows-handoff.md), the long version written for an AI agent. In short:
 
 - Visual Studio 2022 Build Tools with the C++ toolchain and the Windows 11 SDK (GPUI's release build needs `fxc.exe`), Git, rustup (`x86_64-pc-windows-msvc`, or `aarch64` on ARM), `cargo-deny`.
 - The WebView2 runtime (preinstalled on Windows 11; `winget install --id Microsoft.EdgeWebView2Runtime` otherwise).

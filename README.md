@@ -2,11 +2,11 @@
 
 A light, fast desktop web browser written in Rust. [GPUI](https://github.com/zed-industries/zed) (the UI library of the Zed editor) draws the window, the sidebar and the address field; pages are shown by the system's own web engine (WKWebView on macOS), hosted as native child views. The aim is a browser that uses less CPU and memory than the ones in daily use: one field, tabs down the side, tabs that sleep, ads blocked before they load, and passwords kept in the system keychain.
 
-macOS comes first. Windows (WebView2) and Linux (WPE WebKit) come next, behind the same `WebEngine` port.
+macOS comes first. Windows (WebView2) and Linux (WPE WebKit) come next, behind the same `WebEngine` port. **Windows contributors: start at [CONTRIBUTING-WINDOWS.md](CONTRIBUTING-WINDOWS.md).**
 
-## Status: 0.1.0 (macOS)
+## Status: 0.1.0 (macOS, release in preparation)
 
-Release 0.1.0 is the Mac browser with everything up to and including the passwords phase (P4). See [ROADMAP.md](ROADMAP.md) and the pinned issue "Where we are: phase status" for the live state.
+Release 0.1.0 is the Mac browser with everything up to and including the passwords phase (P4). The release itself (signed update feed, tag, public repo) is tracked in issue #18; until it is cut, build from source. See [ROADMAP.md](ROADMAP.md) and the pinned issue "Where we are: phase status" for the live state.
 
 **What works**
 
@@ -27,7 +27,7 @@ Release 0.1.0 is the Mac browser with everything up to and including the passwor
 - Several windows (`⌘N`) and split view: planned for 0.2 (P5b).
 - Extensions: planned for 0.3 (P6x).
 - Passkeys and security keys: hidden while Passwords is on (P4b; needs an Apple developer account).
-- Windows and Linux: not built yet (P7, P8).
+- Windows and Linux: not built yet. Windows (P7) is next and open for contributors: [CONTRIBUTING-WINDOWS.md](CONTRIBUTING-WINDOWS.md), issues #19 to #26. Linux is P8 (#27).
 - Some menu items Search has (Welcome, tab groups, Mute Tab, Edit Bookmark, Clear Browsing Data for cookies and cache): see [docs/emblem/search-menu-parity.md](docs/emblem/search-menu-parity.md).
 
 ## Performance
@@ -55,6 +55,10 @@ cargo xtask bundle        # release build, writes dist/Emblem.app (signed ad-hoc
 ```
 
 [CONTRIBUTING.md](CONTRIBUTING.md) has the full set-up, the rules and the bench.
+
+### Build from source (Windows)
+
+Emblem **does not run on Windows yet**. The port (P7) is under way and the first step, making the shared code compile there, is open: issue [#19](https://github.com/KJ-AIML/emblem/issues/19). [CONTRIBUTING-WINDOWS.md](CONTRIBUTING-WINDOWS.md) has the tools to install (Git, Visual Studio 2022 Build Tools with the Windows 11 SDK, rustup, `cargo-deny`), how to clone, the branch and PR flow, and the checks to pass. The two macOS crates (`emblem-sys-mac`, `emblem-web-wk`) and `xtask` do not build on Windows yet; on Windows, `cargo test --workspace` needs `--exclude xtask --exclude emblem-sys-mac --exclude emblem-web-wk`.
 
 ### Test worlds: never your real profile
 
@@ -93,7 +97,8 @@ log/devlog/  one file per piece of work, newest last
 
 ## Read next
 
-- [CONTRIBUTING.md](CONTRIBUTING.md): set-up on macOS and Windows, the rules, the workflow.
+- [CONTRIBUTING.md](CONTRIBUTING.md): set-up on macOS, the rules, the workflow.
+- [CONTRIBUTING-WINDOWS.md](CONTRIBUTING-WINDOWS.md): set-up, first task, branches and checks for the Windows port.
 - [docs/CODEMAP.md](docs/CODEMAP.md): where to put code, and the port seams for other platforms.
 - [ROADMAP.md](ROADMAP.md): what is done, what is next.
 - [SECURITY.md](SECURITY.md): how to report a vulnerability.
