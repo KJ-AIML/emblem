@@ -110,6 +110,24 @@ pub fn suggested_file_name(title: &str, host: Option<&str>, kind: SaveKind) -> S
     }
 }
 
+/// Is `path` absolute: Unix (`/...`), Windows drive-rooted (`[A-Za-z]:\...`), or UNC /
+/// extended-length (`\\server\share\...`, `\\?\C:\...`)? Pure; the same on every OS.
+fn is_absolute_save_path(path: &str) -> bool {
+    if path.starts_with('/') {
+        return true;
+    }
+    if let Some(rest) = path.strip_prefix("\\\\") {
+        let mut parts = rest.split('\\');
+        return parts.next().is_some_and(|s| !s.is_empty())
+            && parts.next().is_some_and(|s| !s.is_empty())
+            && parts.next().is_some();
+    }
+    matches!(
+        path.as_bytes(),
+        [b'A'..=b'Z' | b'a'..=b'z', b':', b'\\', ..]
+    )
+}
+
 /// `path` if a save may be asked to write there: absolute, at most `MAX_PATH_BYTES` bytes, no
 /// NUL, and a file name that ends in the kind's extension (in any case) after at least one
 /// character. Anything else is `BadParams`; what is at the path (a link, a folder, nothing) is the
@@ -124,10 +142,10 @@ fn check_save_path(path: &str, kind: SaveKind) -> Result<&str, CmdError> {
             "path must be at most {MAX_PATH_BYTES} bytes"
         )));
     }
-    if !path.starts_with('/') {
+    if !is_absolute_save_path(path) {
         return Err(CmdError::bad_params("path must be absolute"));
     }
-    let file = path.rsplit('/').next().unwrap_or_default();
+    let file = path.rsplit(['/', '\\']).next().unwrap_or_default();
     if file.len() <= ext.len() || !file.to_lowercase().ends_with(&ext) {
         return Err(CmdError::bad_params(format!(
             "path must name a file ending in {ext}"

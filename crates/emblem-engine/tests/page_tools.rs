@@ -455,6 +455,67 @@ fn a_bad_path_is_refused_and_nothing_is_written() -> Res<()> {
     Ok(())
 }
 
+/// P7 W0-S (audit b4): drive-rooted (`C:\...`) and UNC / extended-length (`\\server\share\...`,
+/// `\\?\C:\...`) paths are accepted on every OS; drive-relative, single-backslash, bare-UNC and
+/// missing-filename paths are refused with the same messages as Unix paths.
+#[test]
+fn windows_drive_and_unc_save_paths_are_checked_on_every_os() -> Res<()> {
+    let mut w = W::new()?;
+    let a = w.page()?;
+    for (id, kind, path) in [
+        ("page.exportPdf", SaveKind::Pdf, r"C:\Users\me\a.pdf"),
+        ("page.exportPdf", SaveKind::Pdf, r"d:\out\Page.PDF"),
+        ("page.exportPdf", SaveKind::Pdf, r"\\server\share\a.pdf"),
+        ("page.exportPdf", SaveKind::Pdf, r"\\?\C:\a.pdf"),
+        (
+            "page.savePage",
+            SaveKind::WebArchive,
+            r"\\server\share\Page.webarchive",
+        ),
+    ] {
+        let before = w.web.saved.len();
+        let reply = w.pending(id, json!({ "path": path }))?;
+        assert_eq!(
+            w.web.saved[before..],
+            [(a, kind, path.to_owned())],
+            "{path}"
+        );
+        w.web_event(WebEvent::PageSaved {
+            reply,
+            value: Ok(42),
+        })?;
+    }
+
+    let before = w.web.saved.len();
+    for (path, want_msg) in [
+        ("C:a.pdf", "path must be absolute"),
+        ("a.pdf", "path must be absolute"),
+        (r"\a.pdf", "path must be absolute"),
+        (r"\\a.pdf", "path must be absolute"),
+        (r"\\server\a.pdf", "path must be absolute"),
+        (r"\\", "path must be absolute"),
+        (r"1:\a.pdf", "path must be absolute"),
+        (r"C:\", "path must name a file ending in .pdf"),
+        (r"C:\x\.pdf", "path must name a file ending in .pdf"),
+        (r"C:\x\a.pdf\", "path must name a file ending in .pdf"),
+        (r"C:\x\a.txt", "path must name a file ending in .pdf"),
+        (r"\\server\share\", "path must name a file ending in .pdf"),
+        (
+            r"\\server\share\.pdf",
+            "path must name a file ending in .pdf",
+        ),
+    ] {
+        let got = w.exec("page.exportPdf", json!({ "path": path }), Call::ui());
+        let Err(e) = got else {
+            return Err(format!("expected refusal for {path:?}, got {got:?}").into());
+        };
+        assert_eq!(e.code, ErrorCode::BadParams, "{path:?}");
+        assert_eq!(e.message, want_msg, "{path:?}");
+    }
+    assert_eq!(w.web.saved.len(), before);
+    Ok(())
+}
+
 #[test]
 fn with_a_path_the_save_waits_for_page_saved() -> Res<()> {
     let mut w = W::new()?;
