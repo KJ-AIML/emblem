@@ -16,8 +16,6 @@ emblem-blueprint.workspace = true
 emblem-domain.workspace = true
 emblem-store.workspace = true
 emblem-engine.workspace = true
-emblem-sys-mac.workspace = true
-emblem-web-wk.workspace = true
 emblem-net.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
@@ -25,8 +23,12 @@ serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 futures.workspace = true
 thiserror.workspace = true
-nix.workspace = true
 unicode-segmentation.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+emblem-sys-mac.workspace = true
+emblem-web-wk.workspace = true
+nix.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
