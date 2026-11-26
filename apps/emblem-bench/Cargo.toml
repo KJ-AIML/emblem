@@ -14,6 +14,8 @@ workspace = true
 emblem-primitives.workspace = true
 emblem-store.workspace = true
 serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
 # The server's uid (`getpeereid`), without `unsafe`: a socket planted by another user is refused.
 nix.workspace = true
 

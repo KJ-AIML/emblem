@@ -1,6 +1,8 @@
 //! The real `emblem-mcp` binary, over its stdio, against a fake Emblem on a real socket: what a
 //! host would see. No Emblem is started, and nothing here touches a real profile or the network.
 
+#![cfg(unix)]
+
 use std::error::Error;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::os::unix::net::UnixListener;
