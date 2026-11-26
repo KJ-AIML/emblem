@@ -213,6 +213,7 @@ fn an_open_profile_is_not_removed() -> Res<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn a_profile_folder_that_is_a_link_is_not_followed() -> Res<()> {
     let world = tempfile::tempdir()?;

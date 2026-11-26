@@ -14,6 +14,7 @@
 //!   not need the check: it verifies who is on the other end of the socket instead.
 
 use std::ffi::OsStr;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
@@ -151,6 +152,7 @@ pub fn socket_dir_problem(
 
 /// Checks the folder `dir` (`lstat` of the path without a trailing slash, so a link is seen as one)
 /// with `socket_dir_problem`, for the user `ours`.
+#[cfg(unix)]
 pub fn check_socket_dir(dir: &Path, ours: u32) -> Result<(), SocketDirProblem> {
     // A trailing slash makes `lstat` follow a link: the path is looked at without it (the system
     // writes its per-user folder with one).
@@ -172,17 +174,20 @@ pub fn check_socket_dir(dir: &Path, ours: u32) -> Result<(), SocketDirProblem> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::{PermissionsExt as _, symlink};
 
     const ME: u32 = 501;
 
     /// A temporary folder with the mode `mode`.
+    #[cfg(unix)]
     fn folder_with(mode: u32) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(mode)).unwrap();
         dir
     }
 
+    #[cfg(unix)]
     fn our_uid() -> u32 {
         std::fs::metadata(tempfile::tempdir().unwrap().path())
             .unwrap()
@@ -279,56 +284,60 @@ mod tests {
         }
 
         // The real call, on folders this test makes.
-        let me = our_uid();
-        let good = folder_with(0o700);
-        assert_eq!(check_socket_dir(good.path(), me), Ok(()));
-        for (mode, bits) in [
-            (0o755, 0o755),
-            (0o770, 0o770),
-            (0o777, 0o777),
-            (0o750, 0o750),
-        ] {
-            let dir = folder_with(mode);
+        #[cfg(unix)]
+        {
+            let me = our_uid();
+            let good = folder_with(0o700);
+            assert_eq!(check_socket_dir(good.path(), me), Ok(()));
+            for (mode, bits) in [
+                (0o755, 0o755),
+                (0o770, 0o770),
+                (0o777, 0o777),
+                (0o750, 0o750),
+            ] {
+                let dir = folder_with(mode);
+                assert_eq!(
+                    check_socket_dir(dir.path(), me),
+                    Err(SocketDirProblem::Mode { mode: bits }),
+                    "{mode:o}"
+                );
+            }
+            // Not ours: the same good folder, asked about for another user.
             assert_eq!(
-                check_socket_dir(dir.path(), me),
-                Err(SocketDirProblem::Mode { mode: bits }),
-                "{mode:o}"
+                check_socket_dir(good.path(), me.wrapping_add(1)),
+                Err(SocketDirProblem::NotOurs { owner: me })
             );
+            // A link to a good folder is refused, though the folder it points at is fine.
+            let holder = tempfile::tempdir().unwrap();
+            let link = holder.path().join("link");
+            symlink(good.path(), &link).unwrap();
+            assert_eq!(check_socket_dir(&link, me), Err(SocketDirProblem::IsALink));
+            // The same with a trailing slash, which makes `lstat` follow a link (the system's own
+            // per-user folder is written with one).
+            let mut with_slash = link.as_os_str().to_owned();
+            with_slash.push("/");
+            assert_eq!(
+                check_socket_dir(Path::new(&with_slash), me),
+                Err(SocketDirProblem::IsALink)
+            );
+            let mut good_slash = good.path().as_os_str().to_owned();
+            good_slash.push("/");
+            assert_eq!(check_socket_dir(Path::new(&good_slash), me), Ok(()));
+            // A file, and a path that is not there.
+            let file = holder.path().join("file");
+            std::fs::write(&file, b"x").unwrap();
+            assert_eq!(
+                check_socket_dir(&file, me),
+                Err(SocketDirProblem::NotAFolder)
+            );
+            assert!(matches!(
+                check_socket_dir(&holder.path().join("missing"), me),
+                Err(SocketDirProblem::Unreadable(_))
+            ));
         }
-        // Not ours: the same good folder, asked about for another user.
-        assert_eq!(
-            check_socket_dir(good.path(), me.wrapping_add(1)),
-            Err(SocketDirProblem::NotOurs { owner: me })
-        );
-        // A link to a good folder is refused, though the folder it points at is fine.
-        let holder = tempfile::tempdir().unwrap();
-        let link = holder.path().join("link");
-        symlink(good.path(), &link).unwrap();
-        assert_eq!(check_socket_dir(&link, me), Err(SocketDirProblem::IsALink));
-        // The same with a trailing slash, which makes `lstat` follow a link (the system's own
-        // per-user folder is written with one).
-        let mut with_slash = link.as_os_str().to_owned();
-        with_slash.push("/");
-        assert_eq!(
-            check_socket_dir(Path::new(&with_slash), me),
-            Err(SocketDirProblem::IsALink)
-        );
-        let mut good_slash = good.path().as_os_str().to_owned();
-        good_slash.push("/");
-        assert_eq!(check_socket_dir(Path::new(&good_slash), me), Ok(()));
-        // A file, and a path that is not there.
-        let file = holder.path().join("file");
-        std::fs::write(&file, b"x").unwrap();
-        assert_eq!(
-            check_socket_dir(&file, me),
-            Err(SocketDirProblem::NotAFolder)
-        );
-        assert!(matches!(
-            check_socket_dir(&holder.path().join("missing"), me),
-            Err(SocketDirProblem::Unreadable(_))
-        ));
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_temporary_folder_decision_table() {
         let env = |s: &'static str| Some(OsStr::new(s));
@@ -384,6 +393,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_client_looks_in_the_temporary_folder_only_when_it_must() {
         let t1 = World::parse("t1").unwrap();

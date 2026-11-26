@@ -61,10 +61,12 @@ pub use profile_files::{
     MAX_PENDING_REMOVES, PENDING_REMOVE_FILE, note_pending_remove, pending_removes, profile_folder,
     remove_profile, retry_pending_removes,
 };
+#[cfg(unix)]
+pub use socket::check_socket_dir;
 pub use socket::{
     MAX_SOCKET_PATH, SCRIPT_SOCKET_FILE, SOCKET_DIR_MODE, SocketDirProblem, SocketPlace,
-    check_socket_dir, client_socket_path, script_socket_path, script_socket_place,
-    socket_dir_problem, socket_tmp_dir,
+    client_socket_path, script_socket_path, script_socket_place, socket_dir_problem,
+    socket_tmp_dir,
 };
 use tx::IconRow;
 pub use tx::ProfileTx;

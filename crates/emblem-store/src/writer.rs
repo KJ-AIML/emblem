@@ -1224,6 +1224,11 @@ mod tests {
         // left in it.
         let after = std::fs::metadata(file_of(dir.path())).unwrap().len();
         assert!(after < before / 4, "before {before}, after {after}");
+        assert_eq!(stats.failed_writes(), 0);
+        // On Windows `redb`'s `LockFileEx` is a mandatory byte-range lock, so a second handle
+        // cannot read the file while the writer still holds it open; shutdown does no compaction
+        // (nothing is pending), so reading after it checks the same compacted bytes on every OS.
+        writer.shutdown().unwrap();
         let bytes = std::fs::read(file_of(dir.path())).unwrap();
         for marker in [
             "q-old-marker",
@@ -1237,8 +1242,6 @@ mod tests {
         }
         // What is not history is still there (so the scan does not pass by finding nothing).
         assert!(contains(&bytes, "q-settings-marker"));
-        assert_eq!(stats.failed_writes(), 0);
-        writer.shutdown().unwrap();
         let store = Store::open(dir.path()).unwrap();
         assert!(store.raw_keys(VISITS).is_empty());
         assert_eq!(store.raw_keys(QUARANTINE), ["settings.unreadable-5000"]);
