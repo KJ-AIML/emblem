@@ -245,6 +245,7 @@ fn dest(dir: &tempfile::TempDir) -> PathBuf {
     dir.path().join("Emblem.zip")
 }
 
+#[cfg(unix)]
 #[test]
 fn the_body_lands_in_the_file_with_its_hash_and_a_private_mode() -> Res<()> {
     use std::os::unix::fs::PermissionsExt as _;
@@ -438,6 +439,7 @@ fn a_file_that_is_already_there_is_never_overwritten() -> Res<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn a_link_at_the_destination_is_not_followed() -> Res<()> {
     let server = Fixture::start()?;

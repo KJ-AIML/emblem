@@ -116,17 +116,19 @@ fn fetch_to_file_within(
     done
 }
 
-/// Creates `path` as a new file for writing, mode 0600. It must not exist: an existing file or a
-/// link (even a dangling one) there is refused, never followed and never overwritten
-/// (`O_CREAT | O_EXCL`).
+/// Creates `path` as a new file for writing (mode 0600 on Unix; on Windows it inherits the
+/// destination folder's user ACL). It must not exist: an existing file or a link (even a dangling
+/// one) there is refused, never followed and never overwritten (`O_CREAT | O_EXCL` on Unix,
+/// `create_new` on Windows).
 fn create_new_private(path: &Path) -> Result<std::fs::File, NetError> {
-    use std::os::unix::fs::OpenOptionsExt as _;
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-        .map_err(disk_error)
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    opts.open(path).map_err(disk_error)
 }
 
 fn disk_error(e: std::io::Error) -> NetError {
