@@ -36,8 +36,8 @@ use serde_json::{Value, json};
 
 use crate::wiring::{
     AppHost, AppWeb, Dest, Launch, LaunchFacts, ProfileOp, ProfileReads, RecordKind, SwitchReport,
-    dest_of, launch as boot, load_parts, load_profile_part, load_world_part, open_profile_in,
-    profile_to_open, restore_params, spawn_writer, with_delete_answer,
+    dest_of, first_run, launch as boot, load_parts, load_profile_part, load_world_part,
+    open_profile_in, profile_to_open, restore_params, spawn_writer, with_delete_answer,
 };
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
@@ -364,6 +364,10 @@ struct Run {
     reports: Vec<SwitchReport>,
     /// What the launch said (a profile that could not be opened).
     fell_back: Option<(ProfileId, String)>,
+    /// The command `main` runs after the restore for a new profile (`wiring::first_run`): the
+    /// Welcome page. Kept, not run, so the other tests see the launch they always did;
+    /// `Run::welcome` runs it as `main` does.
+    first_run: Option<(&'static str, Value)>,
 }
 
 impl Run {
@@ -393,6 +397,7 @@ impl Run {
             clock,
             reports: Vec::new(),
             fell_back,
+            first_run: None,
         };
         run.engine.execute(
             "session.restore",
@@ -401,8 +406,19 @@ impl Run {
             &mut run.web,
             &mut run.host,
         )?;
+        run.first_run = first_run(run.engine.snapshot(), session.as_ref());
         run.check()?;
         Ok(run)
+    }
+
+    /// What `main` does after the restore: the first-run command, from the window (`Browser::ui`).
+    /// The id of the tab it opened, if it ran.
+    fn welcome(&mut self) -> Res<Option<TabId>> {
+        let Some((id, params)) = self.first_run.take() else {
+            return Ok(None);
+        };
+        let out = self.ui(id, params)?;
+        Ok(Some(serde_json::from_value(out["id"].clone())?))
     }
 
     /// The state tells the truth about the views (R1) and nothing was refused for an internal page.
@@ -549,6 +565,55 @@ fn files_under(dir: &Path) -> Vec<PathBuf> {
     }
     found.sort();
     found
+}
+
+/// The first-run Welcome page (Review Focus 1 to 3): a new world shows it once, in a normal tab, and
+/// sets the marker as it opens, so the next launch (or one after a crash) does not show it again.
+#[test]
+fn a_new_profile_gets_welcome_once_and_a_relaunch_does_not() -> Res<()> {
+    let dir = tempfile::tempdir()?;
+    let mut run = Run::launch(dir.path())?;
+    let id = run
+        .welcome()?
+        .ok_or("a new profile was not shown Welcome")?;
+    let tab = run
+        .state()
+        .strip
+        .tabs
+        .iter()
+        .find(|t| t.id == id)
+        .ok_or("no Welcome tab")?;
+    assert_eq!(
+        tab.url.as_ref().map(SiteUrl::as_str),
+        Some("emblem://welcome")
+    );
+    assert!(!tab.private);
+    assert_eq!(run.state().strip.selected, Some(id));
+    assert!(run.state().settings.welcome_shown);
+    // A crash right after: the marker was written when the page opened.
+    run.finish();
+    let mut run = Run::launch(dir.path())?;
+    assert!(run.state().settings.welcome_shown);
+    assert_eq!(run.welcome()?, None);
+    // Nor is the page itself restored.
+    assert!(!run.urls().iter().any(|u| u == "emblem://welcome"));
+    run.finish();
+    Ok(())
+}
+
+/// Review Focus 1: a profile with data from before the Welcome page (no marker) is not shown it.
+#[test]
+fn an_upgraded_profile_with_history_is_not_shown_welcome() -> Res<()> {
+    let dir = tempfile::tempdir()?;
+    let mut run = Run::launch(dir.path())?;
+    let a = run.open("https://a.example/")?;
+    run.visit(a, "https://a.example/", "A")?;
+    run.finish();
+    let mut run = Run::launch(dir.path())?;
+    assert!(!run.state().settings.welcome_shown);
+    assert_eq!(run.welcome()?, None);
+    run.finish();
+    Ok(())
 }
 
 #[test]

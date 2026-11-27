@@ -1618,6 +1618,20 @@ pub fn test_shield_extra(value: &str) -> Vec<Rule> {
         .collect()
 }
 
+/// What the launch runs after `session.restore` for a new profile (`main` and the profile tests
+/// both call this): `page.open {page: "welcome"}` from the window, which opens the Welcome page in a
+/// normal tab, selected, and sets `welcome_shown` as it opens. `None` for a profile that has seen
+/// it, has data, or whose selected tab is private (`welcome::first_run_decision`). `state` is the
+/// state after the restore; `session` the stored session it was given. A test world follows the
+/// same rule with its own profile and marker (R9).
+pub fn first_run(
+    state: &BrowserState,
+    session: Option<&SessionDoc>,
+) -> Option<(&'static str, Value)> {
+    let facts = crate::ui::pages::welcome::ProfileFacts::of(state, session);
+    crate::ui::pages::welcome::first_run_command(&facts)
+}
+
 /// The params of `session.restore`: the stored session, or one with no tabs.
 pub fn restore_params(session: Option<&SessionDoc>) -> Value {
     let doc = session

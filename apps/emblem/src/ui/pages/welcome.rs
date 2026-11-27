@@ -1,0 +1,2440 @@
+//! The Welcome page (`emblem://welcome`, issue #4): three short screens shown once to a new
+//! profile, and again from Emblem > Welcome….
+//!
+//! **The model.** Every rule the page follows is `WelcomeModel`'s or `first_run_decision`'s, plain
+//! data with no GPUI in it, so each is a unit test (the `PageModel` pattern of `newtab.rs`).
+//!
+//! - **Screens.** Hello, Make it yours, Light on your Mac. Next and Back move between them; Back
+//!   keeps every choice.
+//! - **Choices.** Tabs down the side or along the top (`settings.set tabs_position`); a Spaces
+//!   switch, off, which shows the eight accents when on and pre-selects Blue (6). The choices are
+//!   applied when the person presses Next on screen 2 or Start browsing (`commands_on_finish`):
+//!   `settings.set tabs_position`, `settings.set flags.spaces` only when Spaces are on (or were
+//!   turned on by an earlier Next and are now off again), then `space.setAccent` when on. Skip and
+//!   Esc apply nothing (`commands_on_skip`). Spaces are never turned on silently (R6).
+//! - **Bookmarks.** One optional step: pick a file (the bookmarks page's panel), then Import
+//!   (`bookmark.import {html}`): `BookmarkStep` moves Idle, Picked, Importing, then Done with the
+//!   count or Failed (a file that is no bookmarks export, or one that could not be read: nothing is
+//!   imported either way).
+//!
+//! **When it opens on its own** (`first_run_decision`): only for a new profile, one with no
+//! `welcome_shown` marker and no stored session, history or bookmarks, and never with a private tab
+//! as the host. A profile that already has data is treated as having seen it, so a person who
+//! upgrades is never shown it. The marker is set by `page.open` when the page opens (not when it
+//! ends), so a crash cannot show it twice. A test world (`--world`) follows the same rule: its own
+//! profile, its own marker (R9).
+
+use emblem_blueprint::{Settings, TabsPosition};
+use emblem_domain::spaces::SPACE_ACCENT_NAMES;
+use emblem_domain::{BrowserState, InternalPage, SessionDoc};
+use emblem_primitives::TabId;
+use emblem_sys_mac::panels::PickedText;
+use emblem_sys_mac::trampoline;
+use gpui::{
+    AnyElement, App, AsyncApp, BoxShadow, ClickEvent, Context, Div, Entity, FocusHandle,
+    FontWeight, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, Render, SharedString, Stateful,
+    Subscription, Window, div, hsla, linear_color_stop, linear_gradient, point, prelude::*, px,
+    relative, rgba,
+};
+use serde_json::{Value, json};
+
+use crate::app::{Browser, with_browser};
+use crate::ui::guarded;
+use crate::ui::page_slot::SharedHost;
+use crate::ui::theme::{
+    CARD_EDGE, CHROME, FRAME, NEUTRAL_CARD, PAGE, Pair, Theme, accent_swatch, frame_colours,
+};
+
+/// One command the page runs: its id and its params.
+pub type Cmd = (String, Value);
+
+/// The accent Spaces start with when the switch is turned on here: Blue.
+pub const FIRST_ACCENT: u8 = 6;
+
+/// The highest accent (`emblem_domain::spaces::SPACE_ACCENT_NAMES` has eight).
+const LAST_ACCENT: u8 = 7;
+
+// ---- when it opens on its own -----------------------------------------------------------------
+
+/// What the launch knows about the profile it opened, for `first_run_decision`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ProfileFacts {
+    /// `Settings::welcome_shown`: the page has opened in this world before.
+    pub welcome_shown: bool,
+    /// The stored session had a tab (in any space).
+    pub has_session: bool,
+    /// The profile has history.
+    pub has_history: bool,
+    /// The profile has a bookmark or a folder of its own.
+    pub has_bookmarks: bool,
+    /// The tab the page would open beside is private.
+    pub private: bool,
+}
+
+impl ProfileFacts {
+    /// The facts of the launch: the state after `session.restore` and the session it was given.
+    pub fn of(state: &BrowserState, session: Option<&SessionDoc>) -> ProfileFacts {
+        ProfileFacts {
+            welcome_shown: state.settings.welcome_shown,
+            has_session: session.is_some_and(|s| !s.tabs.is_empty() || !s.spaces.is_empty()),
+            has_history: !state.history.is_empty(),
+            has_bookmarks: !state.bookmarks.is_empty(),
+            private: state.strip.selected_tab().is_some_and(|t| t.private),
+        }
+    }
+}
+
+/// Does the launch open the Welcome page?
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FirstRun {
+    Show,
+    Skip,
+}
+
+/// The first-run rule (see the module docs).
+pub fn first_run_decision(profile: &ProfileFacts) -> FirstRun {
+    let has_data = profile.has_session || profile.has_history || profile.has_bookmarks;
+    if profile.welcome_shown || has_data || profile.private {
+        FirstRun::Skip
+    } else {
+        FirstRun::Show
+    }
+}
+
+/// The command the launch runs for `facts`: `page.open {page: "welcome"}` for a new profile (a
+/// window command: it opens a normal tab, selected, and sets the marker), else none.
+pub fn first_run_command(facts: &ProfileFacts) -> Option<(&'static str, Value)> {
+    (first_run_decision(facts) == FirstRun::Show)
+        .then(|| ("page.open", json!({ "page": "welcome" })))
+}
+
+// ---- the page's own state ---------------------------------------------------------------------
+
+/// The three screens, in order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Screen {
+    Hello,
+    MakeItYours,
+    Light,
+}
+
+impl Screen {
+    /// 0, 1 or 2: which of the three dots is the long one.
+    pub fn index(self) -> usize {
+        match self {
+            Screen::Hello => 0,
+            Screen::MakeItYours => 1,
+            Screen::Light => 2,
+        }
+    }
+}
+
+/// Where the bookmark import is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BookmarkStep {
+    /// Nothing picked: "Choose file…".
+    Idle,
+    /// A file was read and waits for Import.
+    Picked { name: String },
+    /// `bookmark.import` runs.
+    Importing { name: String },
+    /// Imported: the folders and links it made.
+    Done { count: usize },
+    /// The file is no bookmarks export, or could not be read: nothing was imported. `name` is the
+    /// file's when it is known.
+    Failed { name: String },
+}
+
+/// What a press of Next did: the commands to run now, and whether the page closes.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Next {
+    pub run: Vec<Cmd>,
+    pub leave: bool,
+}
+
+/// The page's state: the screen, the choices so far, the bookmark step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WelcomeModel {
+    pub screen: Screen,
+    pub tabs: TabsPosition,
+    pub spaces: bool,
+    /// 0 to 7; what Spaces take when on.
+    pub accent: u8,
+    pub bookmarks: BookmarkStep,
+    /// `flags.spaces` as last applied (at first, as the settings had it): turning Spaces off after an
+    /// earlier Next turned them on must turn them off again.
+    spaces_applied: bool,
+}
+
+impl WelcomeModel {
+    /// The page as it opens over `settings`, with `accent` the current space's: the choices start
+    /// as they are, so pressing Start browsing changes nothing that was not touched.
+    pub fn new(settings: &Settings, accent: u8) -> WelcomeModel {
+        let spaces = settings.flags.spaces;
+        WelcomeModel {
+            screen: Screen::Hello,
+            tabs: settings.tabs_position,
+            spaces,
+            // With Spaces off the stored colour does not show (R6): the switch offers Blue.
+            accent: if spaces {
+                accent.min(LAST_ACCENT)
+            } else {
+                FIRST_ACCENT
+            },
+            bookmarks: BookmarkStep::Idle,
+            spaces_applied: spaces,
+        }
+    }
+
+    /// Next (or Right, or Enter): the next screen; from screen 2 the choices are applied, and from
+    /// screen 3 they are applied again and the page closes.
+    pub fn next(&mut self) -> Next {
+        match self.screen {
+            Screen::Hello => {
+                self.screen = Screen::MakeItYours;
+                Next::default()
+            }
+            Screen::MakeItYours => {
+                self.screen = Screen::Light;
+                Next {
+                    run: self.apply(),
+                    leave: false,
+                }
+            }
+            Screen::Light => Next {
+                run: self.apply(),
+                leave: true,
+            },
+        }
+    }
+
+    /// Back (or Left): the screen before, every choice kept.
+    pub fn back(&mut self) {
+        self.screen = match self.screen {
+            Screen::Hello | Screen::MakeItYours => Screen::Hello,
+            Screen::Light => Screen::MakeItYours,
+        };
+    }
+
+    /// The Spaces switch. A colour picked before stays; the first one offered is Blue
+    /// (`WelcomeModel::new`).
+    pub fn set_spaces(&mut self, on: bool) {
+        self.spaces = on;
+    }
+
+    /// A swatch. Above 7 is 7.
+    pub fn set_accent(&mut self, a: u8) {
+        self.accent = a.min(LAST_ACCENT);
+    }
+
+    pub fn set_tabs(&mut self, tabs: TabsPosition) {
+        self.tabs = tabs;
+    }
+
+    /// The commands that apply the choices, in order (see the module docs).
+    pub fn commands_on_finish(&self) -> Vec<Cmd> {
+        let position = match self.tabs {
+            TabsPosition::Left => "left",
+            TabsPosition::Top => "top",
+        };
+        let mut run = vec![set_command("tabs_position", json!(position))];
+        if self.spaces || self.spaces_applied {
+            run.push(set_command("flags.spaces", json!(self.spaces)));
+        }
+        if self.spaces {
+            run.push((
+                "space.setAccent".to_owned(),
+                json!({ "accent": self.accent }),
+            ));
+        }
+        run
+    }
+
+    /// `commands_on_finish`, remembered as applied.
+    fn apply(&mut self) -> Vec<Cmd> {
+        let run = self.commands_on_finish();
+        self.spaces_applied = self.spaces;
+        run
+    }
+
+    /// Skip and Esc: nothing.
+    pub fn commands_on_skip(&self) -> Vec<Cmd> {
+        Vec::new()
+    }
+
+    // ---- the bookmark step ----
+
+    /// A file was read: it waits for Import.
+    pub fn picked(&mut self, name: String) {
+        self.bookmarks = BookmarkStep::Picked { name };
+    }
+
+    /// The picked file could not be read.
+    pub fn unreadable(&mut self, name: String) {
+        self.bookmarks = BookmarkStep::Failed { name };
+    }
+
+    /// Import was pressed: `true` when there is a picked file to import.
+    pub fn import_started(&mut self) -> bool {
+        let BookmarkStep::Picked { name } = &self.bookmarks else {
+            return false;
+        };
+        self.bookmarks = BookmarkStep::Importing { name: name.clone() };
+        true
+    }
+
+    /// `bookmark.import` answered: the number it added, or `None` when it refused the file.
+    pub fn import_finished(&mut self, added: Option<usize>) {
+        let BookmarkStep::Importing { name } = &self.bookmarks else {
+            return;
+        };
+        self.bookmarks = match added {
+            Some(count) => BookmarkStep::Done { count },
+            None => BookmarkStep::Failed { name: name.clone() },
+        };
+    }
+}
+
+// ---- the keyboard ----------------------------------------------------------------------------
+
+/// What can hold the keyboard on the page, in the order Tab visits it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Control {
+    Skip,
+    /// Tabs: Down the side.
+    Side,
+    /// Tabs: Along the top.
+    Top,
+    /// The Spaces switch.
+    Spaces,
+    /// The chosen swatch (the row is one stop; Left and Right move the choice).
+    Swatch,
+    /// Choose file… (Choose another file… after an error).
+    Choose,
+    Import,
+    /// Choose another, beside Import.
+    ChooseAnother,
+    Back,
+    Next,
+}
+
+/// A key the page answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Key {
+    Left,
+    Right,
+    Enter,
+    Space,
+    Escape,
+    Tab,
+    BackTab,
+}
+
+/// What a key asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Act {
+    Nothing,
+    Next,
+    Back,
+    Skip,
+    /// A click on this control.
+    Press(Control),
+    Focus(Control),
+    Accent(u8),
+}
+
+/// The controls of the screen shown, in Tab order: Skip, the screen's own, then Back (not on the
+/// first screen, where it is hidden) and Next.
+pub fn focus_order(m: &WelcomeModel) -> Vec<Control> {
+    let mut order = vec![Control::Skip];
+    match m.screen {
+        Screen::Hello => {}
+        Screen::MakeItYours => {
+            order.extend([Control::Side, Control::Top, Control::Spaces]);
+            if m.spaces {
+                order.push(Control::Swatch);
+            }
+        }
+        Screen::Light => match m.bookmarks {
+            BookmarkStep::Idle | BookmarkStep::Failed { .. } => order.push(Control::Choose),
+            BookmarkStep::Picked { .. } => {
+                order.extend([Control::Import, Control::ChooseAnother]);
+            }
+            BookmarkStep::Importing { .. } | BookmarkStep::Done { .. } => {}
+        },
+    }
+    if m.screen != Screen::Hello {
+        order.push(Control::Back);
+    }
+    order.push(Control::Next);
+    order
+}
+
+/// What `key` does with `focus` on the keyboard (`None`: the page itself): Esc skips; Enter presses
+/// the focused control, or Next; Right and Left move between screens unless a control other than
+/// Next has the keyboard (on the swatch they move the colour, wrapping); Tab and Shift-Tab walk
+/// `focus_order`.
+pub fn on_key(m: &WelcomeModel, focus: Option<Control>, key: Key) -> Act {
+    let on_control = focus.is_some_and(|c| c != Control::Next);
+    match key {
+        Key::Escape => Act::Skip,
+        Key::Enter => match focus {
+            Some(c) if c != Control::Next => Act::Press(c),
+            _ => Act::Next,
+        },
+        Key::Space => focus.map_or(Act::Nothing, Act::Press),
+        Key::Right if focus == Some(Control::Swatch) => Act::Accent((m.accent + 1) % 8),
+        Key::Left if focus == Some(Control::Swatch) => Act::Accent((m.accent + 7) % 8),
+        Key::Right if on_control || m.screen == Screen::Light => Act::Nothing,
+        Key::Right => Act::Next,
+        Key::Left if on_control || m.screen == Screen::Hello => Act::Nothing,
+        Key::Left => Act::Back,
+        Key::Tab | Key::BackTab => {
+            let order = focus_order(m);
+            let at = focus.and_then(|c| order.iter().position(|o| *o == c));
+            let len = order.len();
+            let to = match (key, at) {
+                (Key::Tab, Some(i)) => (i + 1) % len,
+                (Key::Tab, None) => 0,
+                (_, Some(i)) => (i + len - 1) % len,
+                (_, None) => len - 1,
+            };
+            order.get(to).copied().map_or(Act::Nothing, Act::Focus)
+        }
+    }
+}
+
+/// The key GPUI names `name` (no modifier but Shift on Tab), if the page answers it.
+pub fn key_of(name: &str, shift: bool) -> Option<Key> {
+    Some(match (name, shift) {
+        ("left", false) => Key::Left,
+        ("right", false) => Key::Right,
+        ("enter", false) => Key::Enter,
+        ("space", false) => Key::Space,
+        ("escape", false) => Key::Escape,
+        ("tab", false) => Key::Tab,
+        ("tab", true) => Key::BackTab,
+        _ => return None,
+    })
+}
+
+/// How the page closes (Skip, Esc, Start browsing): its tab goes. When what is then selected is
+/// not a blank tab (the page was opened beside web pages), a new blank tab opens, so the person
+/// lands on the new-tab page either way.
+pub fn leave_commands(welcome: TabId) -> Vec<Cmd> {
+    vec![("tab.close".to_owned(), json!({ "id": welcome.0 }))]
+}
+
+/// After `leave_commands`: does a blank tab still have to open?
+pub fn needs_new_tab(strip: &emblem_domain::Strip) -> bool {
+    !strip
+        .selected_tab()
+        .is_some_and(crate::ui::pages::newtab::shows)
+}
+
+/// `settings.set {key, value}`.
+fn set_command(key: &str, value: Value) -> Cmd {
+    (
+        "settings.set".to_owned(),
+        json!({ "key": key, "value": value }),
+    )
+}
+
+// ---- the view ---------------------------------------------------------------------------------
+//
+// The page is a 960 x 640 point frame (`onboarding.html`) centred in the slot, on a ground that fills
+// the slot: the cobalt field on screen 1, `PAGE` on screens 2 and 3. Colours and sizes are
+// `docs/emblem/design/peel/STYLE.md`'s; neutral surfaces come from `theme.rs`.
+
+/// The frame the design is drawn in.
+const FRAME_W: f32 = 960.;
+const FRAME_H: f32 = 640.;
+/// The left and right margin of the screens and the nav.
+const MARGIN: f32 = 56.;
+
+/// An opaque colour from `0xRRGGBB`.
+fn hex(rgb: u32) -> Hsla {
+    rgba((rgb << 8) | 0xff).into()
+}
+
+/// `0xRRGGBB` at `alpha`.
+fn hex_a(rgb: u32, alpha: f32) -> Hsla {
+    hex(rgb).opacity(alpha)
+}
+
+/// One `theme::Pair` in the appearance.
+fn pick(pair: Pair, dark: bool) -> Hsla {
+    rgba(if dark { pair.dark } else { pair.light }).into()
+}
+
+/// The page's colours in one appearance (STYLE.md's token table).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Look {
+    pub dark: bool,
+    pub page: Hsla,
+    pub ink: Hsla,
+    pub dim: Hsla,
+    pub rule: Hsla,
+    pub edge: Hsla,
+    /// Fact cards, the segmented track, the file row: `NEUTRAL_CARD` light, `CHROME` dark (the
+    /// dark neutral card leaves the dim ink at 4.1:1; `CHROME` gives 4.8:1).
+    pub track: Hsla,
+    pub field: Hsla,
+    pub hover: Hsla,
+    pub selected: Hsla,
+    pub pressed: Hsla,
+    pub accent: Hsla,
+    pub accent_hover: Hsla,
+    pub accent_press: Hsla,
+    pub on_accent: Hsla,
+    pub warn: Hsla,
+    /// The fact card's peel corner and the file glyph's flap.
+    pub corner: Hsla,
+    /// The shade under the peel corner.
+    pub shade: Hsla,
+    /// The cobalt field of screen 1: its top-left, middle and bottom-right.
+    pub field_hi: Hsla,
+    pub field_mid: Hsla,
+    pub field_lo: Hsla,
+}
+
+impl Look {
+    pub fn new(dark: bool) -> Look {
+        let t = Theme::new(dark);
+        Look {
+            dark,
+            page: t.page.into(),
+            ink: t.ink.into(),
+            dim: t.ink_dim.into(),
+            rule: t.rule.into(),
+            edge: pick(CARD_EDGE, dark),
+            track: if dark {
+                pick(CHROME, dark)
+            } else {
+                pick(NEUTRAL_CARD, dark)
+            },
+            field: t.field.into(),
+            hover: t.tab_hover.into(),
+            selected: t.tab_selected.into(),
+            pressed: t.tile.into(),
+            accent: t.accent.into(),
+            accent_hover: hex(if dark { 0x62a7ff } else { 0x095ac2 }),
+            accent_press: hex(if dark { 0x4388e0 } else { 0x0850ad }),
+            on_accent: hex(if dark { 0x0b1630 } else { 0xffffff }),
+            warn: t.warn.into(),
+            corner: hex(if dark { 0x4070ac } else { 0x91b9ed }),
+            shade: if dark {
+                hex_a(0x000000, 0.35)
+            } else {
+                hex_a(0x000000, 0.10)
+            },
+            field_hi: hex(if dark { 0x2c4fe0 } else { 0x3d64f5 }),
+            field_mid: hex(if dark { 0x1e36b4 } else { 0x2647d8 }),
+            field_lo: hex(if dark { 0x12207a } else { 0x1a2e9e }),
+        }
+    }
+}
+
+/// The brand colours of screen 1, the same in both appearances.
+const PAPER: u32 = 0xf6eedd;
+const PAPER_HI: u32 = 0xfff8ea;
+const PAPER_LO: u32 = 0xebddc2;
+const COBALT_LO: u32 = 0x1a2e9e;
+
+/// The keyboard ring of a control: its corner radius, the ring's colour and the gap's (the
+/// ground under it).
+#[derive(Debug, Clone, Copy)]
+struct Ring {
+    radius: f32,
+    ring: Hsla,
+    gap: Hsla,
+}
+
+impl Ring {
+    fn new(radius: f32, ring: Hsla, gap: Hsla) -> Ring {
+        Ring { radius, ring, gap }
+    }
+}
+
+/// A filled button's words and state.
+#[derive(Debug, Clone, Copy)]
+struct Button {
+    control: Control,
+    id: &'static str,
+    label: &'static str,
+    small: bool,
+    enabled: bool,
+    /// Paper on the cobalt field (screen 1).
+    brand: bool,
+}
+
+/// The Welcome page's view over `WelcomeModel`. It lives as long as the window (like the settings
+/// page's) and starts the model again each time a Welcome tab is shown anew.
+pub struct WelcomePage {
+    browser: Entity<Browser>,
+    host: SharedHost,
+    /// The page slot's focus: GPUI focus on it means "the page has the keyboard".
+    slot: FocusHandle,
+    focus: FocusHandle,
+    model: WelcomeModel,
+    /// The Welcome tab the model is for.
+    tab: Option<TabId>,
+    /// The tab the keyboard was last handed to the page for.
+    handed: Option<TabId>,
+    /// The control with the keyboard ring (Tab put it there); `None` after a click.
+    focused: Option<Control>,
+    /// The picked file's text, waiting for Import.
+    pending: Option<String>,
+    /// How many times screen 1 was shown: its animation's id, so it plays each time it appears.
+    hello_shown: usize,
+    /// How many times the choices on screen 2 changed: the preview cross-fades on each.
+    changes: usize,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl WelcomePage {
+    pub fn new(
+        browser: Entity<Browser>,
+        host: SharedHost,
+        slot: FocusHandle,
+        cx: &mut Context<WelcomePage>,
+    ) -> WelcomePage {
+        let subscriptions = vec![cx.observe(&browser, |this, _, cx| {
+            if this.shown_tab(cx).is_some() {
+                cx.notify();
+            }
+        })];
+        let model = WelcomeModel::new(&browser.read(cx).state().settings, 0);
+        WelcomePage {
+            browser,
+            host,
+            slot,
+            focus: cx.focus_handle(),
+            model,
+            tab: None,
+            handed: None,
+            focused: None,
+            pending: None,
+            hello_shown: 0,
+            changes: 0,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    /// The selected tab when it shows the Welcome page.
+    fn shown_tab(&self, cx: &App) -> Option<TabId> {
+        let tab = self.browser.read(cx).state().strip.selected_tab()?;
+        (tab.url.as_ref().and_then(InternalPage::from_url) == Some(InternalPage::Welcome))
+            .then_some(tab.id)
+    }
+
+    /// A Welcome tab shown anew starts from the first screen, with the settings as they are now.
+    fn sync(&mut self, cx: &mut Context<WelcomePage>) {
+        let now = self.shown_tab(cx);
+        if now.is_none() || now == self.tab {
+            return;
+        }
+        let state = self.browser.read(cx).state();
+        self.model = WelcomeModel::new(&state.settings, state.spaces.current_space().accent);
+        self.tab = now;
+        self.focused = None;
+        self.pending = None;
+        self.hello_shown += 1;
+        // The person's "reduce motion", read again each time the page appears (cheap).
+        cx.set_reduce_motion(emblem_sys_mac::os::reduce_motion());
+    }
+
+    fn run(&mut self, id: &str, params: Value, cx: &mut Context<WelcomePage>) -> Option<Value> {
+        with_browser(&self.browser, cx, |b, cx| b.ui(id, params, cx))
+    }
+
+    fn run_all(&mut self, commands: Vec<Cmd>, cx: &mut Context<WelcomePage>) {
+        for (id, params) in commands {
+            self.run(&id, params, cx);
+        }
+    }
+
+    /// Next, Right, Enter.
+    fn next(&mut self, cx: &mut Context<WelcomePage>) {
+        let step = self.model.next();
+        self.run_all(step.run, cx);
+        if step.leave {
+            self.leave(cx);
+        } else {
+            self.focused = None;
+            cx.notify();
+        }
+    }
+
+    fn back(&mut self, cx: &mut Context<WelcomePage>) {
+        if self.model.screen == Screen::MakeItYours {
+            self.hello_shown += 1;
+        }
+        self.model.back();
+        self.focused = None;
+        cx.notify();
+    }
+
+    /// Skip and Esc: nothing applied, the page closes.
+    fn skip(&mut self, cx: &mut Context<WelcomePage>) {
+        let none = self.model.commands_on_skip();
+        self.run_all(none, cx);
+        self.leave(cx);
+    }
+
+    /// The page's tab closes; a blank tab is shown (`leave_commands`, `needs_new_tab`).
+    fn leave(&mut self, cx: &mut Context<WelcomePage>) {
+        let Some(tab) = self.tab.take() else {
+            return;
+        };
+        self.run_all(leave_commands(tab), cx);
+        if needs_new_tab(&self.browser.read(cx).state().strip) {
+            self.run("tab.new", json!({}), cx);
+        }
+        self.pending = None;
+        cx.notify();
+    }
+
+    fn changed(&mut self, cx: &mut Context<WelcomePage>) {
+        self.changes += 1;
+        cx.notify();
+    }
+
+    /// A click on `control`, or Enter or Space on it.
+    fn press(&mut self, control: Control, cx: &mut Context<WelcomePage>) {
+        match control {
+            Control::Skip => self.skip(cx),
+            Control::Back => self.back(cx),
+            Control::Next => self.next(cx),
+            Control::Side => {
+                self.model.set_tabs(TabsPosition::Left);
+                self.changed(cx);
+            }
+            Control::Top => {
+                self.model.set_tabs(TabsPosition::Top);
+                self.changed(cx);
+            }
+            Control::Spaces => {
+                self.model.set_spaces(!self.model.spaces);
+                self.changed(cx);
+            }
+            Control::Swatch => {}
+            Control::Choose | Control::ChooseAnother => self.choose(cx),
+            Control::Import => self.import(cx),
+        }
+    }
+
+    fn set_accent(&mut self, accent: u8, cx: &mut Context<WelcomePage>) {
+        self.model.set_accent(accent);
+        self.changed(cx);
+    }
+
+    /// Choose file…: the bookmarks page's open panel (`panels::open_named_text_file`); its answer
+    /// comes back to `picked`.
+    fn choose(&mut self, cx: &mut Context<WelcomePage>) {
+        let weak = cx.entity().downgrade();
+        let async_cx = cx.to_async();
+        emblem_sys_mac::panels::open_named_text_file(
+            "Choose a bookmarks file (HTML) to import",
+            emblem_domain::bookmarks::MAX_DOC_BYTES,
+            move |result| {
+                async_cx
+                    .spawn(async move |cx: &mut AsyncApp| {
+                        trampoline::guard(|| {
+                            let _gone = weak.update(cx, |page, cx| page.picked(result, cx));
+                        });
+                    })
+                    .detach();
+            },
+        );
+    }
+
+    fn picked(
+        &mut self,
+        result: Result<Option<PickedText>, emblem_sys_mac::panels::PanelError>,
+        cx: &mut Context<WelcomePage>,
+    ) {
+        match result {
+            Ok(Some(PickedText {
+                name,
+                text: Ok(html),
+            })) => {
+                self.pending = Some(html);
+                self.model.picked(name);
+                self.focused = self.focused.map(|_| Control::Import);
+            }
+            Ok(Some(PickedText { name, text: Err(_) })) => {
+                self.pending = None;
+                self.model.unreadable(name);
+            }
+            // Cancelled; off the main thread (never: the click handler is on it).
+            Ok(None) | Err(_) => {}
+        }
+        cx.notify();
+    }
+
+    /// Import: `bookmark.import {html}`; the answer moves the step to Done or Failed (Review Focus
+    /// 6: a file that is no bookmarks export imports nothing).
+    fn import(&mut self, cx: &mut Context<WelcomePage>) {
+        let Some(html) = self.pending.take() else {
+            return;
+        };
+        if !self.model.import_started() {
+            return;
+        }
+        cx.notify();
+        let answer = self.run(
+            "bookmark.import",
+            crate::ui::pages::bookmarks::import_params(&html),
+            cx,
+        );
+        let added = answer
+            .as_ref()
+            .and_then(|v| v.get("added"))
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok());
+        self.model.import_finished(added);
+        if self.focused.is_some() {
+            self.focused = Some(Control::Next);
+        }
+        cx.notify();
+    }
+
+    fn key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<WelcomePage>) {
+        let stroke = &event.keystroke;
+        let m = stroke.modifiers;
+        if m.control || m.alt || m.platform || m.function {
+            return;
+        }
+        let Some(key) = key_of(stroke.key.as_str(), m.shift) else {
+            return;
+        };
+        match on_key(&self.model, self.focused, key) {
+            Act::Nothing => return,
+            Act::Next => self.next(cx),
+            Act::Back => self.back(cx),
+            Act::Skip => self.skip(cx),
+            Act::Press(control) => self.press(control, cx),
+            Act::Focus(control) => {
+                self.focused = Some(control);
+                cx.notify();
+            }
+            Act::Accent(a) => self.set_accent(a, cx),
+        }
+        cx.stop_propagation();
+    }
+
+    /// Gives the page the keyboard: GPUI focus, and AppKit's first responder to the GPUI view.
+    fn take_keyboard(&mut self, window: &mut Window, cx: &mut Context<WelcomePage>) {
+        window.focus(&self.focus, cx);
+        if let Ok(mut host) = self.host.try_borrow_mut()
+            && let Some(host) = host.as_mut()
+        {
+            let _moved = host.focus_gpui();
+        }
+    }
+
+    /// A control: an element with an id, a click that presses it, and the keyboard ring (2 points
+    /// of `ring` 2 points outside, the ground between) when Tab put the keyboard on it.
+    fn control(
+        &self,
+        control: Control,
+        id: &'static str,
+        ring: Ring,
+        body: Stateful<Div>,
+        cx: &mut Context<WelcomePage>,
+    ) -> AnyElement {
+        let Ring { radius, ring, gap } = ring;
+        let focused = self.focused == Some(control);
+        let body = body.on_click(cx.listener(guarded(
+            move |this: &mut WelcomePage, _: &ClickEvent, _, cx| {
+                this.focused = None;
+                this.press(control, cx);
+            },
+        )));
+        div()
+            .id(SharedString::from(format!("{id}-ring")))
+            .flex_none()
+            .m(px(-4.))
+            .p(px(2.))
+            .rounded(px(radius + 4.))
+            .border_2()
+            .border_color(if focused { ring } else { ring.opacity(0.) })
+            .child(
+                div()
+                    .rounded(px(radius + 2.))
+                    .border_2()
+                    .border_color(if focused { gap } else { gap.opacity(0.) })
+                    .m(px(-2.))
+                    .child(body),
+            )
+            .into_any_element()
+    }
+
+    /// A text button (Skip, Back, Choose another): no fill until hovered.
+    fn text_button(
+        &self,
+        control: Control,
+        id: &'static str,
+        label: &'static str,
+        brand: bool,
+        look: &Look,
+        cx: &mut Context<WelcomePage>,
+    ) -> AnyElement {
+        let (ink, hover_ink, hover, press) = if brand {
+            (
+                hex_a(PAPER, 0.82),
+                hex(PAPER),
+                hex_a(PAPER, 0.14),
+                hex_a(PAPER, 0.22),
+            )
+        } else {
+            (look.dim, look.ink, look.hover, look.pressed)
+        };
+        let ring = self.ring(6., brand, look);
+        let body = div()
+            .id(id)
+            .h(px(30.))
+            .px(px(10.))
+            .flex()
+            .items_center()
+            .rounded(px(6.))
+            .text_size(px(13.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(ink)
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover).text_color(hover_ink))
+            .active(move |s| s.bg(press).text_color(hover_ink))
+            .child(label);
+        self.control(control, id, ring, body, cx)
+    }
+
+    /// The ring and its gap: the accent on the page, paper on the cobalt field.
+    fn ring(&self, radius: f32, brand: bool, look: &Look) -> Ring {
+        if brand {
+            Ring::new(radius, hex(PAPER), look.field_mid)
+        } else {
+            Ring::new(radius, look.accent, look.page)
+        }
+    }
+
+    /// A filled button: Next and Start browsing (paper on screen 1), Import.
+    fn primary(&self, button: Button, look: &Look, cx: &mut Context<WelcomePage>) -> AnyElement {
+        let Button {
+            control,
+            id,
+            label,
+            small,
+            enabled,
+            brand,
+        } = button;
+        let (bg, hover, press, ink) = if brand {
+            (hex(PAPER), hex(PAPER_HI), hex(PAPER_LO), hex(COBALT_LO))
+        } else {
+            (
+                look.accent,
+                look.accent_hover,
+                look.accent_press,
+                look.on_accent,
+            )
+        };
+        let (h, pad, radius, size) = if small {
+            (28., 12., 6., 12.)
+        } else {
+            (34., 18., 8., 13.)
+        };
+        let body = div()
+            .id(id)
+            .h(px(h))
+            .px(px(pad))
+            .flex()
+            .items_center()
+            .rounded(px(radius))
+            .bg(bg)
+            .text_size(px(size))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(ink)
+            .child(label);
+        if !enabled {
+            return div().child(body.opacity(0.4)).into_any_element();
+        }
+        let body = body
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover))
+            .active(move |s| s.bg(press));
+        let ring = self.ring(radius, brand, look);
+        self.control(control, id, ring, body, cx)
+    }
+
+    /// A bordered button: Choose file….
+    fn secondary(
+        &self,
+        control: Control,
+        id: &'static str,
+        label: &'static str,
+        look: &Look,
+        cx: &mut Context<WelcomePage>,
+    ) -> AnyElement {
+        let (hover, press) = (look.hover, look.pressed);
+        let body = div()
+            .id(id)
+            .h(px(28.))
+            .px(px(12.))
+            .flex()
+            .items_center()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(look.rule)
+            .text_size(px(12.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(look.ink)
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover))
+            .active(move |s| s.bg(press))
+            .child(label);
+        self.control(control, id, Ring::new(6., look.accent, look.page), body, cx)
+    }
+
+    /// Skip, at the top right of every screen.
+    fn skip_button(&self, brand: bool, look: &Look, cx: &mut Context<WelcomePage>) -> AnyElement {
+        div()
+            .absolute()
+            .top(px(18.))
+            .right(px(22.))
+            .child(self.text_button(Control::Skip, "welcome-skip", copy::SKIP, brand, look, cx))
+            .into_any_element()
+    }
+
+    /// The bottom row: Back, the three dots, Next (Start browsing on the last screen).
+    fn nav(&self, look: &Look, cx: &mut Context<WelcomePage>) -> AnyElement {
+        let brand = self.model.screen == Screen::Hello;
+        let back = if brand {
+            // Hidden, but its room kept so the dots stay centred.
+            div().w(px(56.)).into_any_element()
+        } else {
+            self.text_button(Control::Back, "welcome-back", copy::BACK, false, look, cx)
+        };
+        let (dot, dot_on) = if brand {
+            (hex_a(PAPER, 0.32), hex(PAPER))
+        } else {
+            (look.rule, look.ink)
+        };
+        let current = self.model.screen.index();
+        let dots = div()
+            .flex()
+            .gap(px(6.))
+            .items_center()
+            .children((0..3).map(|i| {
+                div()
+                    .h(px(6.))
+                    .w(px(if i == current { 18. } else { 6. }))
+                    .rounded(px(3.))
+                    .bg(if i == current { dot_on } else { dot })
+            }));
+        let label = if self.model.screen == Screen::Light {
+            copy::START
+        } else {
+            copy::NEXT
+        };
+        let next = self.primary(
+            Button {
+                control: Control::Next,
+                id: "welcome-next",
+                label,
+                small: false,
+                enabled: true,
+                brand,
+            },
+            look,
+            cx,
+        );
+        div()
+            .absolute()
+            .left_0()
+            .bottom_0()
+            .w(px(FRAME_W))
+            .h(px(88.))
+            .px(px(MARGIN))
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(back)
+            .child(dots)
+            .child(next)
+            .into_any_element()
+    }
+}
+
+// ---- the screens ------------------------------------------------------------------------------
+
+/// The copy, exactly as `onboarding.html` has it.
+pub mod copy {
+    pub const HELLO: &str = "Hello. This is Emblem.";
+    pub const HELLO_LEAD: &str = "A small browser that sits lightly on your Mac.";
+    pub const HELLO_SUB: &str = "It\u{2019}s open source, so you can always lift the corner.";
+    pub const YOURS: &str = "Make it yours";
+    pub const YOURS_LEAD: &str = "You can change both later in Settings.";
+    pub const TABS: &str = "Tabs";
+    pub const SIDE: &str = "Down the side";
+    pub const TOP: &str = "Along the top";
+    pub const SPACES: &str = "Spaces";
+    pub const SPACES_HINT: &str =
+        "Spaces keep groups of tabs apart, each with its own colour. This also turns on profiles.";
+    pub const COLOUR: &str = "Colour of your first Space";
+    pub const COLOUR_AFTER: &str = ". Your first Space takes this colour.";
+    pub const PREVIEW: &str = "Preview";
+    pub const LIGHT: &str = "Light on your Mac, quiet about you";
+    pub const LIGHT_LEAD: &str = "Emblem does this from the first tab. Nothing to set up.";
+    pub const FACTS: [(&str, &str); 4] = [
+        (
+            "About 18 MB",
+            "That\u{2019}s the whole app. Its own memory stays around 75 to 90 MB.",
+        ),
+        (
+            "Tabs that sleep",
+            "Only the front tab and a few recent ones stay live. Restore 50 tabs and one loads.",
+        ),
+        (
+            "Ads stopped early",
+            "Ads and trackers are blocked before they load.",
+        ),
+        (
+            "Private stays private",
+            "Private tabs write nothing to disk.",
+        ),
+    ];
+    pub const BRING: &str = "Bring your bookmarks";
+    pub const OPTIONAL: &str = "Optional";
+    pub const EXPORT_THEM: &str =
+        "Export them from your old browser as an HTML file, then pick it here.";
+    pub const CHOOSE: &str = "Choose file\u{2026}";
+    pub const READY: &str = "Ready to bring these in.";
+    pub const IMPORT: &str = "Import";
+    pub const IMPORTING: &str = "Importing\u{2026}";
+    pub const CHOOSE_ANOTHER: &str = "Choose another";
+    pub const FIND_THEM: &str = "Find them in the address field and on the Bookmarks page.";
+    pub const NOT_AN_EXPORT: &str =
+        "This file isn\u{2019}t a bookmarks export. Pick the HTML file your old browser saved.";
+    pub const CHOOSE_ANOTHER_FILE: &str = "Choose another file\u{2026}";
+    pub const NEXT: &str = "Next";
+    pub const START: &str = "Start browsing";
+    pub const BACK: &str = "Back";
+    pub const SKIP: &str = "Skip";
+
+    /// "Imported 214 bookmarks" (one bookmark: "Imported 1 bookmark").
+    pub fn imported(count: usize) -> String {
+        if count == 1 {
+            "Imported 1 bookmark".to_owned()
+        } else {
+            format!("Imported {count} bookmarks")
+        }
+    }
+}
+
+/// Does the page take the keyboard now? When a Welcome tab appears (or another one is shown), and
+/// when the window sent the keyboard "to the page" (GPUI focus on the slot) while the page does not
+/// have it (`newtab::wants_keyboard`'s rule).
+pub fn wants_keyboard(
+    before: Option<TabId>,
+    now: Option<TabId>,
+    slot_focused: bool,
+    page_focused: bool,
+) -> bool {
+    now.is_some() && (before != now || (slot_focused && !page_focused))
+}
+
+/// A heading, a lead or a line of body text.
+fn text(
+    size: f32,
+    line: f32,
+    weight: FontWeight,
+    colour: Hsla,
+    words: impl Into<SharedString>,
+) -> Div {
+    div()
+        .text_size(px(size))
+        .line_height(px(line))
+        .font_weight(weight)
+        .text_color(colour)
+        .child(words.into())
+}
+
+impl WelcomePage {
+    /// Screen 1 without its sticker (`hero`): the two lines of copy.
+    fn hello(&self, _look: &Look) -> AnyElement {
+        div()
+            .absolute()
+            .left(px(504.))
+            .top(px(226.))
+            .w(px(400.))
+            .child(text(40., 44., FontWeight::BOLD, hex(PAPER), copy::HELLO))
+            .child(
+                text(
+                    17.,
+                    24.,
+                    FontWeight::NORMAL,
+                    hex_a(PAPER, 0.92),
+                    copy::HELLO_LEAD,
+                )
+                .mt(px(16.)),
+            )
+            .child(
+                text(
+                    17.,
+                    24.,
+                    FontWeight::NORMAL,
+                    hex_a(PAPER, 0.70),
+                    copy::HELLO_SUB,
+                )
+                .mt(px(6.)),
+            )
+            .into_any_element()
+    }
+
+    /// One segment of the Tabs control, with its little window glyph.
+    fn segment(
+        &self,
+        control: Control,
+        id: &'static str,
+        label: &'static str,
+        chosen: bool,
+        look: &Look,
+        cx: &mut Context<WelcomePage>,
+    ) -> AnyElement {
+        let ink = if chosen { look.ink } else { look.dim };
+        let bar = if control == Control::Side {
+            div()
+                .absolute()
+                .left(px(2.))
+                .top(px(2.))
+                .bottom(px(2.))
+                .w(px(3.))
+        } else {
+            div()
+                .absolute()
+                .left(px(2.))
+                .right(px(2.))
+                .top(px(2.))
+                .h(px(2.5))
+        };
+        let glyph = div()
+            .relative()
+            .flex_none()
+            .w(px(16.))
+            .h(px(12.))
+            .rounded(px(3.))
+            .border(px(1.5))
+            .border_color(ink)
+            .child(bar.rounded(px(1.)).bg(ink));
+        let (hover, press, ink_hover) = (look.hover, look.pressed, look.ink);
+        let mut body = div()
+            .id(id)
+            .w_full()
+            .h(px(34.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(8.))
+            .rounded(px(7.))
+            .text_size(px(13.))
+            .text_color(ink)
+            .cursor_pointer()
+            .child(glyph)
+            .child(label);
+        body = if chosen {
+            body.bg(look.selected)
+                .font_weight(FontWeight::SEMIBOLD)
+                .border_1()
+                .border_color(look.edge)
+        } else {
+            body.font_weight(FontWeight::MEDIUM)
+                .hover(move |s| s.bg(hover).text_color(ink_hover))
+                .active(move |s| s.bg(press))
+        };
+        div()
+            .flex_1()
+            .child(self.control(control, id, Ring::new(7., look.accent, look.page), body, cx))
+            .into_any_element()
+    }
+
+    /// The Spaces switch: Settings' own (36 x 20, the knob at 2 or 18).
+    fn switch(&self, look: &Look, cx: &mut Context<WelcomePage>) -> AnyElement {
+        let on = self.model.spaces;
+        let off_hover = hex(if look.dark { 0x525258 } else { 0xcdcdd4 });
+        let on_hover = look.accent_hover;
+        let body = div()
+            .id("welcome-switch")
+            .relative()
+            .w(px(36.))
+            .h(px(20.))
+            .rounded(px(10.))
+            .bg(if on { look.accent } else { look.pressed })
+            .cursor_pointer()
+            .hover(move |s| s.bg(if on { on_hover } else { off_hover }))
+            .child(
+                div()
+                    .absolute()
+                    .top(px(2.))
+                    .left(px(if on { 18. } else { 2. }))
+                    .size(px(16.))
+                    .rounded(px(8.))
+                    .bg(look.page),
+            );
+        self.control(
+            Control::Spaces,
+            "welcome-switch",
+            Ring::new(10., look.accent, look.page),
+            body,
+            cx,
+        )
+    }
+
+    /// The eight swatches, the chosen one ringed in its own colour (and the accent ring outside
+    /// that when Tab put the keyboard on it).
+    fn swatches(&self, look: &Look, cx: &mut Context<WelcomePage>) -> AnyElement {
+        let chosen = self.model.accent;
+        let keyboard = self.focused == Some(Control::Swatch);
+        let mut row = div().flex().gap(px(10.)).pt(px(4.)).pl(px(4.));
+        for a in 0..8_u8 {
+            let colour = accent_swatch(a);
+            let on = a == chosen;
+            let ring = if on { colour } else { colour.opacity(0.) };
+            let rule = look.rule;
+            let outer = if on && keyboard {
+                look.accent
+            } else {
+                look.accent.opacity(0.)
+            };
+            let dot = div()
+                .id(("welcome-swatch", usize::from(a)))
+                .size(px(38.))
+                .m(px(-6.))
+                .rounded_full()
+                .border_2()
+                .border_color(outer)
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .child(
+                    div()
+                        .size(px(34.))
+                        .rounded_full()
+                        .border_2()
+                        .border_color(ring)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(div().size(px(26.)).rounded_full().bg(colour)),
+                )
+                .when(!on, move |d| d.hover(move |s| s.border_color(rule)))
+                .on_click(cx.listener(guarded(
+                    move |this: &mut WelcomePage, _: &ClickEvent, _, cx| {
+                        this.focused = None;
+                        this.set_accent(a, cx);
+                    },
+                )));
+            row = row.child(dot);
+        }
+        let name = SPACE_ACCENT_NAMES
+            .get(usize::from(chosen))
+            .copied()
+            .unwrap_or_default();
+        div()
+            .mt(px(18.))
+            .child(text(12., 16., FontWeight::SEMIBOLD, look.dim, copy::COLOUR).mb(px(8.)))
+            .child(row)
+            .child(
+                div()
+                    .mt(px(10.))
+                    .flex()
+                    .text_size(px(12.))
+                    .text_color(look.dim)
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(look.ink)
+                            .child(name),
+                    )
+                    .child(copy::COLOUR_AFTER),
+            )
+            .into_any_element()
+    }
+
+    /// Screen 2: the choices on the left, the live preview on the right.
+    fn make_it_yours(&self, look: &Look, cx: &mut Context<WelcomePage>) -> AnyElement {
+        let side = self.model.tabs == TabsPosition::Left;
+        let tabs = div()
+            .mt(px(28.))
+            .child(text(12., 16., FontWeight::SEMIBOLD, look.dim, copy::TABS).mb(px(8.)))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(2.))
+                    .p(px(3.))
+                    .rounded(px(10.))
+                    .bg(look.track)
+                    .border_1()
+                    .border_color(look.edge)
+                    .child(self.segment(Control::Side, "welcome-side", copy::SIDE, side, look, cx))
+                    .child(self.segment(Control::Top, "welcome-top", copy::TOP, !side, look, cx)),
+            );
+        let mut spaces = div()
+            .mt(px(28.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(16.))
+                    .child(text(13., 18., FontWeight::SEMIBOLD, look.ink, copy::SPACES))
+                    .child(self.switch(look, cx)),
+            )
+            .child(text(13., 18., FontWeight::NORMAL, look.dim, copy::SPACES_HINT).mt(px(6.)));
+        if self.model.spaces {
+            spaces = spaces.child(self.swatches(look, cx));
+        }
+        div()
+            .absolute()
+            .size_full()
+            .bg(look.page)
+            .child(
+                div()
+                    .absolute()
+                    .left(px(MARGIN))
+                    .top(px(88.))
+                    .w(px(328.))
+                    .child(text(28., 34., FontWeight::BOLD, look.ink, copy::YOURS))
+                    .child(
+                        text(15., 22., FontWeight::NORMAL, look.dim, copy::YOURS_LEAD).mt(px(8.)),
+                    )
+                    .child(tabs)
+                    .child(spaces),
+            )
+            .child(
+                text(12., 16., FontWeight::SEMIBOLD, look.dim, copy::PREVIEW)
+                    .absolute()
+                    .left(px(432.))
+                    .top(px(88.)),
+            )
+            .child(self.preview(look))
+            .into_any_element()
+    }
+
+    /// The live preview: a small window with the chosen tab position and colour.
+    fn preview(&self, look: &Look) -> AnyElement {
+        let accent = if self.model.spaces {
+            self.model.accent
+        } else {
+            0
+        };
+        mock_window(
+            self.model.tabs == TabsPosition::Left,
+            self.model.spaces,
+            accent,
+            look,
+        )
+    }
+
+    /// Screen 3: four facts and the bookmark step.
+    fn light(&self, look: &Look, cx: &mut Context<WelcomePage>) -> AnyElement {
+        let facts = div()
+            .absolute()
+            .left(px(MARGIN))
+            .top(px(188.))
+            .w(px(568.))
+            .flex()
+            .flex_wrap()
+            .gap(px(16.))
+            .children(
+                copy::FACTS
+                    .iter()
+                    .map(|(title, body)| fact_card(title, body, look)),
+            );
+        div()
+            .absolute()
+            .size_full()
+            .bg(look.page)
+            .child(
+                div()
+                    .absolute()
+                    .left(px(MARGIN))
+                    .top(px(84.))
+                    .w(px(560.))
+                    .child(text(28., 34., FontWeight::BOLD, look.ink, copy::LIGHT))
+                    .child(
+                        text(15., 22., FontWeight::NORMAL, look.dim, copy::LIGHT_LEAD).mt(px(8.)),
+                    ),
+            )
+            .child(facts)
+            .child(self.import_panel(look, cx))
+            .into_any_element()
+    }
+
+    /// Bring your bookmarks: one of the five steps of `BookmarkStep`.
+    fn import_panel(&self, look: &Look, cx: &mut Context<WelcomePage>) -> AnyElement {
+        let top = div()
+            .flex()
+            .items_end()
+            .justify_between()
+            .child(text(15., 20., FontWeight::SEMIBOLD, look.ink, copy::BRING))
+            .child(text(11., 15., FontWeight::NORMAL, look.dim, copy::OPTIONAL));
+        let say = |words: &'static str| {
+            text(13., 18., FontWeight::NORMAL, look.dim, words)
+                .mt(px(6.))
+                .mb(px(16.))
+        };
+        let actions = || div().flex().gap(px(8.)).items_center();
+        let mut panel = div()
+            .absolute()
+            .left(px(648.))
+            .top(px(188.))
+            .w(px(256.))
+            .h(px(264.))
+            .pt(px(18.))
+            .px(px(20.))
+            .pb(px(20.))
+            .rounded(px(10.))
+            .border_1()
+            .border_color(look.rule)
+            .child(top);
+        panel = match &self.model.bookmarks {
+            BookmarkStep::Idle => {
+                panel
+                    .child(say(copy::EXPORT_THEM))
+                    .child(actions().child(self.secondary(
+                        Control::Choose,
+                        "welcome-choose",
+                        copy::CHOOSE,
+                        look,
+                        cx,
+                    )))
+            }
+            BookmarkStep::Picked { name } | BookmarkStep::Importing { name } => {
+                let busy = matches!(self.model.bookmarks, BookmarkStep::Importing { .. });
+                let import = self.primary(
+                    Button {
+                        control: Control::Import,
+                        id: "welcome-import",
+                        label: if busy { copy::IMPORTING } else { copy::IMPORT },
+                        small: true,
+                        enabled: !busy,
+                        brand: false,
+                    },
+                    look,
+                    cx,
+                );
+                let another = if busy {
+                    text(12., 16., FontWeight::MEDIUM, look.dim, copy::CHOOSE_ANOTHER)
+                        .px(px(10.))
+                        .opacity(0.4)
+                        .into_any_element()
+                } else {
+                    self.text_button(
+                        Control::ChooseAnother,
+                        "welcome-another",
+                        copy::CHOOSE_ANOTHER,
+                        false,
+                        look,
+                        cx,
+                    )
+                };
+                panel
+                    .child(say(copy::READY))
+                    .child(file_row(name, look))
+                    .child(actions().child(import).child(another))
+            }
+            BookmarkStep::Done { count } => panel.child(
+                div()
+                    .mt(px(14.))
+                    .flex()
+                    .gap(px(10.))
+                    .items_start()
+                    .child(tick(look))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(text(
+                                15.,
+                                20.,
+                                FontWeight::SEMIBOLD,
+                                look.ink,
+                                copy::imported(*count),
+                            ))
+                            .child(
+                                text(13., 18., FontWeight::NORMAL, look.dim, copy::FIND_THEM)
+                                    .mt(px(4.)),
+                            ),
+                    ),
+            ),
+            BookmarkStep::Failed { name } => panel
+                .child(say(copy::EXPORT_THEM))
+                .child(file_row(name, look))
+                .child(
+                    text(12., 17., FontWeight::NORMAL, look.warn, copy::NOT_AN_EXPORT)
+                        .mt(px(-2.))
+                        .mb(px(14.)),
+                )
+                .child(actions().child(self.secondary(
+                    Control::Choose,
+                    "welcome-choose",
+                    copy::CHOOSE_ANOTHER_FILE,
+                    look,
+                    cx,
+                ))),
+        };
+        panel.into_any_element()
+    }
+}
+
+/// One fact card (2 by 2, 124 points tall).
+fn fact_card(title: &'static str, body: &'static str, look: &Look) -> AnyElement {
+    div()
+        .relative()
+        .w(px(276.))
+        .h(px(124.))
+        .pt(px(18.))
+        .px(px(20.))
+        .rounded(px(10.))
+        .bg(look.track)
+        .border_1()
+        .border_color(look.edge)
+        .child(text(17., 22., FontWeight::SEMIBOLD, look.ink, title))
+        .child(
+            text(13., 18., FontWeight::NORMAL, look.dim, body)
+                .mt(px(6.))
+                .pr(px(18.)),
+        )
+        .into_any_element()
+}
+
+/// The picked file: a page glyph and the name, cut with an ellipsis.
+fn file_row(name: &str, look: &Look) -> AnyElement {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .h(px(40.))
+        .px(px(10.))
+        .mb(px(12.))
+        .rounded(px(8.))
+        .bg(look.track)
+        .border_1()
+        .border_color(look.edge)
+        .child(file_glyph(look))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_size(px(13.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(look.ink)
+                .child(name.to_owned()),
+        )
+        .into_any_element()
+}
+
+/// A page with three lines on it.
+fn file_glyph(look: &Look) -> AnyElement {
+    let line = |w: f32| div().h(px(1.5)).w(px(w)).rounded(px(1.)).bg(look.rule);
+    div()
+        .flex_none()
+        .w(px(16.))
+        .h(px(20.))
+        .rounded(px(2.5))
+        .border(px(1.5))
+        .border_color(look.dim)
+        .bg(look.page)
+        .pt(px(4.))
+        .px(px(2.5))
+        .flex()
+        .flex_col()
+        .gap(px(1.5))
+        .child(line(8.))
+        .child(line(8.))
+        .child(line(5.))
+        .into_any_element()
+}
+
+/// The import's tick: an accent disc with a check.
+fn tick(look: &Look) -> AnyElement {
+    div()
+        .flex_none()
+        .size(px(20.))
+        .rounded_full()
+        .bg(look.accent)
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(12.))
+        .font_weight(FontWeight::BOLD)
+        .text_color(look.on_accent)
+        .child("\u{2713}")
+        .into_any_element()
+}
+
+/// The preview window of screen 2 (`onboarding.html`'s `drawMock`): the tints of
+/// `theme::frame_colours`, the neutral frame with Spaces off.
+fn mock_window(side: bool, spaces: bool, accent: u8, look: &Look) -> AnyElement {
+    let dark = look.dark;
+    let tint = frame_colours(accent, dark);
+    let tile = look.pressed;
+    let tile_on = if accent == 0 {
+        tile
+    } else {
+        accent_swatch(accent)
+    };
+    let sel = if dark {
+        hsla(0., 0., 1., 0.08)
+    } else {
+        hsla(0., 0., 1., 0.95)
+    };
+    let card_fill = pick(NEUTRAL_CARD, dark);
+    let bar = |w: f32, alpha: f32| {
+        div()
+            .h(px(5.))
+            .w(px(w))
+            .rounded(px(3.))
+            .bg(look.ink.opacity(alpha))
+    };
+    let tab = move |selected: bool, w: f32, width: Option<f32>| {
+        let mut row = div()
+            .h(px(24.))
+            .rounded(px(6.))
+            .flex()
+            .items_center()
+            .gap(px(7.))
+            .px(px(7.))
+            .child(
+                div()
+                    .flex_none()
+                    .size(px(12.))
+                    .rounded(px(3.))
+                    .bg(if selected { tile_on } else { tile }),
+            )
+            .child(bar(w, if selected { 0.34 } else { 0.18 }));
+        if selected {
+            row = row.bg(sel);
+        }
+        if let Some(width) = width {
+            row = row.w(px(width)).flex_none();
+        }
+        row
+    };
+    let address = |fill: f32| {
+        div()
+            .h(px(24.))
+            .rounded(px(7.))
+            .bg(look.field)
+            .border_1()
+            .border_color(look.edge)
+            .flex()
+            .items_center()
+            .px(px(8.))
+            .child(
+                div()
+                    .h(px(5.))
+                    .w(relative(fill))
+                    .rounded(px(3.))
+                    .bg(look.rule),
+            )
+    };
+    let new_tab =
+        |top: f32| {
+            div()
+                .absolute()
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .pt(px(top))
+                .child(div().size(px(84.)))
+                .child(
+                    div()
+                        .mt(px(18.))
+                        .w(px(210.))
+                        .h(px(30.))
+                        .rounded(px(9.))
+                        .bg(card_fill)
+                        .flex()
+                        .items_center()
+                        .px(px(10.))
+                        .child(
+                            div()
+                                .h(px(5.))
+                                .w(relative(0.38))
+                                .rounded(px(3.))
+                                .bg(look.ink.opacity(0.2)),
+                        ),
+                )
+                .child(
+                    div().mt(px(18.)).flex().gap(px(12.)).children(
+                        (0..4).map(|_| div().size(px(38.)).rounded(px(9.)).bg(card_fill)),
+                    ),
+                )
+        };
+    let lights = div()
+        .absolute()
+        .left(px(14.))
+        .top(px(13.))
+        .flex()
+        .gap(px(6.))
+        .children((0..3).map(|_| div().size(px(10.)).rounded(px(5.)).bg(tile)));
+    let mut window = div()
+        .absolute()
+        .left(px(432.))
+        .top(px(112.))
+        .w(px(472.))
+        .h(px(384.))
+        .rounded(px(12.))
+        .overflow_hidden()
+        .border_1()
+        .border_color(look.edge)
+        .shadow(vec![BoxShadow {
+            color: hsla(0., 0., 0., if dark { 0.40 } else { 0.10 }),
+            offset: point(px(0.), px(10.)),
+            blur_radius: px(28.),
+            spread_radius: px(0.),
+            inset: false,
+        }])
+        .child(lights);
+    if side {
+        let mut column = div()
+            .absolute()
+            .left(px(10.))
+            .top(px(36.))
+            .bottom(px(10.))
+            .w(px(126.))
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .child(address(0.46).mb(px(8.)))
+            .child(tab(true, 64., None))
+            .child(tab(false, 52., None))
+            .child(tab(false, 70., None))
+            .child(tab(false, 44., None))
+            .child(tab(false, 58., None));
+        if spaces {
+            let current = accent_swatch(accent);
+            column = column.child(
+                div()
+                    .mt_auto()
+                    .flex()
+                    .gap(px(7.))
+                    .items_center()
+                    .px(px(7.))
+                    .pb(px(4.))
+                    .child(
+                        div()
+                            .size(px(15.))
+                            .m(px(-3.5))
+                            .rounded_full()
+                            .border(px(1.5))
+                            .border_color(current)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(div().size(px(8.)).rounded(px(4.)).bg(current)),
+                    )
+                    .children((0..2).map(|_| div().size(px(8.)).rounded(px(4.)).bg(tile))),
+            );
+        }
+        window = window
+            .bg(linear_gradient(
+                180.,
+                linear_color_stop(tint.sidebar_top, 0.),
+                linear_color_stop(tint.sidebar_bottom, 1.),
+            ))
+            .child(column)
+            .child(
+                div()
+                    .absolute()
+                    .left(px(144.))
+                    .right(px(10.))
+                    .top(px(10.))
+                    .bottom(px(10.))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(look.edge)
+                    .bg(tint.card)
+                    .child(new_tab(64.)),
+            );
+    } else {
+        window = window
+            .bg(pick(FRAME, dark))
+            .child(
+                div()
+                    .absolute()
+                    .left(px(78.))
+                    .right(px(10.))
+                    .top(px(7.))
+                    .h(px(24.))
+                    .flex()
+                    .gap(px(4.))
+                    .child(tab(true, 52., Some(120.)))
+                    .child(tab(false, 44., Some(104.)))
+                    .child(tab(false, 60., Some(104.))),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(px(10.))
+                    .right(px(10.))
+                    .top(px(38.))
+                    .child(address(0.22)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top(px(70.))
+                    .bottom_0()
+                    .border_t_1()
+                    .border_color(look.rule)
+                    .bg(pick(PAGE, dark))
+                    .child(new_tab(52.)),
+            );
+    }
+    window.into_any_element()
+}
+
+impl Render for WelcomePage {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<WelcomePage>) -> impl IntoElement {
+        self.sync(cx);
+        if wants_keyboard(
+            self.handed,
+            self.tab,
+            self.slot.is_focused(window),
+            self.focus.is_focused(window),
+        ) {
+            self.handed = self.tab;
+            cx.defer_in(window, |this, window, cx| {
+                trampoline::guard(|| this.take_keyboard(window, cx));
+            });
+        }
+        let look = Look::new(Theme::for_appearance(window.appearance()).dark);
+        let brand = self.model.screen == Screen::Hello;
+        let screen = match self.model.screen {
+            Screen::Hello => self.hello(&look),
+            Screen::MakeItYours => self.make_it_yours(&look, cx),
+            Screen::Light => self.light(&look, cx),
+        };
+        let frame = div()
+            .relative()
+            .flex_none()
+            .w(px(FRAME_W))
+            .h(px(FRAME_H))
+            .child(screen)
+            .child(self.skip_button(brand, &look, cx))
+            .child(self.nav(&look, cx));
+        let mut page = div()
+            .id("welcome-page")
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(guarded(
+                |this: &mut WelcomePage, e: &KeyDownEvent, _, cx| this.key_down(e, cx),
+            )))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(guarded(
+                    |this: &mut WelcomePage, _: &MouseDownEvent, window, cx| {
+                        this.take_keyboard(window, cx);
+                    },
+                )),
+            )
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .justify_center();
+        page = if brand {
+            page.bg(linear_gradient(
+                135.,
+                linear_color_stop(look.field_hi, 0.),
+                linear_color_stop(look.field_lo, 1.),
+            ))
+            .child(
+                // The 160-degree veil that lights the field's top left (no radial gradient).
+                div().absolute().size_full().bg(linear_gradient(
+                    160.,
+                    linear_color_stop(hsla(223. / 360., 1., 0.794, 0.26), 0.),
+                    linear_color_stop(hsla(223. / 360., 1., 0.794, 0.), 0.46),
+                )),
+            )
+        } else {
+            page.bg(look.page)
+        };
+        page.child(frame)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use emblem_domain::{BookmarkTree, Tab};
+    use emblem_primitives::{Millis, SiteUrl, TabId};
+
+    fn fresh() -> WelcomeModel {
+        WelcomeModel::new(&Settings::default(), 0)
+    }
+
+    fn set(key: &str, value: Value) -> Cmd {
+        (
+            "settings.set".to_owned(),
+            json!({ "key": key, "value": value }),
+        )
+    }
+
+    fn accent(a: u8) -> Cmd {
+        ("space.setAccent".to_owned(), json!({ "accent": a }))
+    }
+
+    // ---- the first-run rule ----
+
+    #[test]
+    fn a_new_profile_is_shown_welcome() {
+        assert_eq!(first_run_decision(&ProfileFacts::default()), FirstRun::Show);
+        assert_eq!(
+            first_run_command(&ProfileFacts::default()),
+            Some(("page.open", json!({ "page": "welcome" })))
+        );
+    }
+
+    #[test]
+    fn a_profile_with_data_and_no_marker_is_not() {
+        // Review Focus 1: an upgrade never shows it.
+        for facts in [
+            ProfileFacts {
+                has_session: true,
+                ..ProfileFacts::default()
+            },
+            ProfileFacts {
+                has_history: true,
+                ..ProfileFacts::default()
+            },
+            ProfileFacts {
+                has_bookmarks: true,
+                ..ProfileFacts::default()
+            },
+        ] {
+            assert_eq!(first_run_decision(&facts), FirstRun::Skip, "{facts:?}");
+            assert_eq!(first_run_command(&facts), None, "{facts:?}");
+        }
+    }
+
+    #[test]
+    fn a_private_tab_is_never_the_first_run_host() {
+        let facts = ProfileFacts {
+            private: true,
+            ..ProfileFacts::default()
+        };
+        assert_eq!(first_run_decision(&facts), FirstRun::Skip);
+    }
+
+    #[test]
+    fn the_marker_stops_it_even_for_a_new_profile() {
+        // Review Focus 3: the marker is set on open, so a crash right after does not loop it.
+        let facts = ProfileFacts {
+            welcome_shown: true,
+            ..ProfileFacts::default()
+        };
+        assert_eq!(first_run_decision(&facts), FirstRun::Skip);
+    }
+
+    #[test]
+    fn the_facts_are_read_from_the_state_and_the_session() {
+        let mut state = BrowserState::default();
+        assert_eq!(ProfileFacts::of(&state, None), ProfileFacts::default());
+        // A session with no tab is no data (what a first launch is given).
+        let empty = SessionDoc::from_json(br#"{"version":1,"tabs":[]}"#).unwrap();
+        assert!(!ProfileFacts::of(&state, Some(&empty)).has_session);
+        let one = SessionDoc::from_json(br#"{"version":1,"tabs":[{"url":"https://a.example/"}]}"#)
+            .unwrap();
+        assert!(ProfileFacts::of(&state, Some(&one)).has_session);
+
+        state.settings.welcome_shown = true;
+        assert!(ProfileFacts::of(&state, None).welcome_shown);
+
+        let page = SiteUrl::parse("https://a.example/").unwrap();
+        state.history.record(&page, "A", Millis(1));
+        assert!(ProfileFacts::of(&state, None).has_history);
+
+        let mut tree = BookmarkTree::new();
+        assert!(
+            !ProfileFacts {
+                has_bookmarks: !tree.is_empty(),
+                ..ProfileFacts::default()
+            }
+            .has_bookmarks
+        );
+        tree.new_folder(BookmarkTree::ROOT, "Mine").unwrap();
+        state.bookmarks = tree;
+        assert!(ProfileFacts::of(&state, None).has_bookmarks);
+
+        let mut private = Tab::new(TabId(9), Millis(0));
+        private.private = true;
+        state.strip.tabs.push(private);
+        state.strip.selected = Some(TabId(9));
+        assert!(ProfileFacts::of(&state, None).private);
+    }
+
+    // ---- screens and choices ----
+
+    #[test]
+    fn the_page_starts_on_hello_with_the_settings_as_they_are() {
+        let m = fresh();
+        assert_eq!(m.screen, Screen::Hello);
+        assert_eq!(m.tabs, TabsPosition::Left);
+        assert!(!m.spaces);
+        assert_eq!(m.bookmarks, BookmarkStep::Idle);
+        // A person with tabs on top and Spaces on in Teal sees that.
+        let mut s = Settings {
+            tabs_position: TabsPosition::Top,
+            ..Settings::default()
+        };
+        s.flags.spaces = true;
+        let m = WelcomeModel::new(&s, 5);
+        assert_eq!((m.tabs, m.spaces, m.accent), (TabsPosition::Top, true, 5));
+        // Spaces on with the neutral colour: it stays as it is (Slate is one of the eight).
+        let m = WelcomeModel::new(&s, 0);
+        assert_eq!(m.accent, 0);
+        // Spaces off: whatever is stored, the switch offers Blue.
+        let m = WelcomeModel::new(&Settings::default(), 3);
+        assert_eq!(m.accent, FIRST_ACCENT);
+    }
+
+    #[test]
+    fn spaces_off_runs_no_flag_and_no_accent() {
+        // Review Focus 5: Spaces off applies no accent and leaves `flags.spaces` false.
+        let mut m = fresh();
+        assert_eq!(m.next(), Next::default());
+        assert_eq!(m.screen, Screen::MakeItYours);
+        let applied = m.next();
+        assert_eq!(m.screen, Screen::Light);
+        assert_eq!(applied.run, [set("tabs_position", json!("left"))]);
+        assert!(!applied.leave);
+        let end = m.next();
+        assert!(end.leave);
+        assert_eq!(end.run, [set("tabs_position", json!("left"))]);
+    }
+
+    #[test]
+    fn spaces_on_without_a_pick_applies_blue() {
+        let mut m = fresh();
+        m.next();
+        m.set_tabs(TabsPosition::Top);
+        m.set_spaces(true);
+        assert_eq!(m.accent, FIRST_ACCENT);
+        assert_eq!(
+            m.next().run,
+            [
+                set("tabs_position", json!("top")),
+                set("flags.spaces", json!(true)),
+                accent(6)
+            ]
+        );
+        // A pick wins, and survives the switch going off and on.
+        let mut m = fresh();
+        m.set_spaces(true);
+        m.set_accent(2);
+        m.set_spaces(false);
+        m.set_spaces(true);
+        assert_eq!(m.accent, 2);
+        assert_eq!(m.commands_on_finish()[2], accent(2));
+        m.set_accent(200);
+        assert_eq!(m.accent, 7);
+    }
+
+    #[test]
+    fn spaces_turned_off_after_an_earlier_next_are_turned_off_again() {
+        let mut m = fresh();
+        m.next();
+        m.set_spaces(true);
+        m.next();
+        m.back();
+        m.set_spaces(false);
+        assert_eq!(
+            m.next().run,
+            [
+                set("tabs_position", json!("left")),
+                set("flags.spaces", json!(false))
+            ]
+        );
+        // Applied off now: the end sends no flag.
+        assert_eq!(m.next().run, [set("tabs_position", json!("left"))]);
+    }
+
+    #[test]
+    fn skip_applies_nothing() {
+        let mut m = fresh();
+        m.next();
+        m.set_tabs(TabsPosition::Top);
+        m.set_spaces(true);
+        assert!(m.commands_on_skip().is_empty());
+    }
+
+    #[test]
+    fn back_keeps_the_choices() {
+        let mut m = fresh();
+        m.back();
+        assert_eq!(m.screen, Screen::Hello);
+        m.next();
+        m.set_tabs(TabsPosition::Top);
+        m.set_spaces(true);
+        m.set_accent(1);
+        m.back();
+        assert_eq!(m.screen, Screen::Hello);
+        m.next();
+        assert_eq!(m.screen, Screen::MakeItYours);
+        assert_eq!((m.tabs, m.spaces, m.accent), (TabsPosition::Top, true, 1));
+        m.next();
+        m.back();
+        assert_eq!(m.screen, Screen::MakeItYours);
+        assert_eq!(Screen::Light.index(), 2);
+    }
+
+    #[test]
+    fn the_import_step_moves_idle_picked_done_and_failed() {
+        let mut m = fresh();
+        // Nothing picked: Import does nothing.
+        assert!(!m.import_started());
+        assert_eq!(m.bookmarks, BookmarkStep::Idle);
+        m.picked("bookmarks.html".to_owned());
+        assert_eq!(
+            m.bookmarks,
+            BookmarkStep::Picked {
+                name: "bookmarks.html".to_owned()
+            }
+        );
+        assert!(m.import_started());
+        assert_eq!(
+            m.bookmarks,
+            BookmarkStep::Importing {
+                name: "bookmarks.html".to_owned()
+            }
+        );
+        // A second press while it runs starts nothing.
+        assert!(!m.import_started());
+        m.import_finished(Some(214));
+        assert_eq!(m.bookmarks, BookmarkStep::Done { count: 214 });
+        // A file that is not a bookmarks export (Review Focus 6).
+        m.picked("Reading list.txt".to_owned());
+        assert!(m.import_started());
+        m.import_finished(None);
+        assert_eq!(
+            m.bookmarks,
+            BookmarkStep::Failed {
+                name: "Reading list.txt".to_owned()
+            }
+        );
+        // One that cannot be read says the same, and can be picked again.
+        m.unreadable("locked.html".to_owned());
+        assert_eq!(
+            m.bookmarks,
+            BookmarkStep::Failed {
+                name: "locked.html".to_owned()
+            }
+        );
+        m.picked("good.html".to_owned());
+        assert!(matches!(m.bookmarks, BookmarkStep::Picked { .. }));
+        // An answer that comes with nothing running changes nothing.
+        m.import_finished(Some(3));
+        assert!(matches!(m.bookmarks, BookmarkStep::Picked { .. }));
+    }
+
+    // ---- the keyboard ----
+
+    #[test]
+    fn keyboard_left_right_enter_and_esc() {
+        let mut m = fresh();
+        // Hello: Right and Enter go on, Left does nothing, Esc skips.
+        assert_eq!(on_key(&m, None, Key::Right), Act::Next);
+        assert_eq!(on_key(&m, None, Key::Enter), Act::Next);
+        assert_eq!(on_key(&m, None, Key::Left), Act::Nothing);
+        assert_eq!(on_key(&m, None, Key::Escape), Act::Skip);
+        assert_eq!(on_key(&m, Some(Control::Next), Key::Right), Act::Next);
+        m.next();
+        assert_eq!(on_key(&m, None, Key::Left), Act::Back);
+        // A control with the keyboard keeps the arrows; Enter and Space press it.
+        assert_eq!(on_key(&m, Some(Control::Top), Key::Right), Act::Nothing);
+        assert_eq!(on_key(&m, Some(Control::Top), Key::Left), Act::Nothing);
+        assert_eq!(
+            on_key(&m, Some(Control::Top), Key::Enter),
+            Act::Press(Control::Top)
+        );
+        assert_eq!(
+            on_key(&m, Some(Control::Spaces), Key::Space),
+            Act::Press(Control::Spaces)
+        );
+        assert_eq!(on_key(&m, None, Key::Space), Act::Nothing);
+        assert_eq!(on_key(&m, Some(Control::Back), Key::Escape), Act::Skip);
+        // On the swatch the arrows move the colour, round the row.
+        m.set_spaces(true);
+        m.set_accent(7);
+        assert_eq!(
+            on_key(&m, Some(Control::Swatch), Key::Right),
+            Act::Accent(0)
+        );
+        m.set_accent(0);
+        assert_eq!(on_key(&m, Some(Control::Swatch), Key::Left), Act::Accent(7));
+        // The last screen: Right stays, Enter is Start browsing.
+        m.next();
+        assert_eq!(on_key(&m, None, Key::Right), Act::Nothing);
+        assert_eq!(on_key(&m, None, Key::Enter), Act::Next);
+        assert_eq!(on_key(&m, Some(Control::Next), Key::Enter), Act::Next);
+        // GPUI's names.
+        assert_eq!(key_of("right", false), Some(Key::Right));
+        assert_eq!(key_of("tab", true), Some(Key::BackTab));
+        assert_eq!(key_of("escape", false), Some(Key::Escape));
+        assert_eq!(key_of("enter", true), None);
+        assert_eq!(key_of("a", false), None);
+    }
+
+    #[test]
+    fn focus_order_follows_the_screen() {
+        let mut m = fresh();
+        assert_eq!(focus_order(&m), [Control::Skip, Control::Next]);
+        m.next();
+        assert_eq!(
+            focus_order(&m),
+            [
+                Control::Skip,
+                Control::Side,
+                Control::Top,
+                Control::Spaces,
+                Control::Back,
+                Control::Next
+            ]
+        );
+        m.set_spaces(true);
+        assert!(focus_order(&m).contains(&Control::Swatch));
+        // Tab walks it and wraps; Shift-Tab goes back; from nothing, the first or the last.
+        assert_eq!(on_key(&m, None, Key::Tab), Act::Focus(Control::Skip));
+        assert_eq!(on_key(&m, None, Key::BackTab), Act::Focus(Control::Next));
+        assert_eq!(
+            on_key(&m, Some(Control::Spaces), Key::Tab),
+            Act::Focus(Control::Swatch)
+        );
+        assert_eq!(
+            on_key(&m, Some(Control::Next), Key::Tab),
+            Act::Focus(Control::Skip)
+        );
+        assert_eq!(
+            on_key(&m, Some(Control::Skip), Key::BackTab),
+            Act::Focus(Control::Next)
+        );
+        m.next();
+        assert_eq!(
+            focus_order(&m),
+            [Control::Skip, Control::Choose, Control::Back, Control::Next]
+        );
+        m.picked("b.html".to_owned());
+        assert_eq!(
+            focus_order(&m),
+            [
+                Control::Skip,
+                Control::Import,
+                Control::ChooseAnother,
+                Control::Back,
+                Control::Next
+            ]
+        );
+        m.import_started();
+        assert_eq!(
+            focus_order(&m),
+            [Control::Skip, Control::Back, Control::Next]
+        );
+    }
+
+    #[test]
+    fn leaving_closes_the_page_and_lands_on_a_new_tab() {
+        assert_eq!(
+            leave_commands(TabId(4)),
+            [("tab.close".to_owned(), json!({ "id": 4 }))]
+        );
+        // A blank tab is selected after the close: nothing more. A web page: a new tab.
+        let blank = Tab::new(TabId(1), Millis(0));
+        let mut web = Tab::new(TabId(2), Millis(0));
+        web.url = Some(SiteUrl::parse("https://a.example/").unwrap());
+        let mut strip = emblem_domain::Strip {
+            tabs: vec![blank, web],
+            selected: Some(TabId(1)),
+            ..emblem_domain::Strip::default()
+        };
+        assert!(!needs_new_tab(&strip));
+        strip.selected = Some(TabId(2));
+        assert!(needs_new_tab(&strip));
+        strip.selected = None;
+        assert!(needs_new_tab(&strip));
+    }
+
+    #[test]
+    fn the_page_takes_the_keyboard_when_it_appears_and_when_sent_to_the_page() {
+        let (a, b) = (Some(TabId(1)), Some(TabId(2)));
+        assert!(wants_keyboard(None, a, false, false));
+        assert!(wants_keyboard(a, b, false, false));
+        // Already handed for this tab: only when the window sent the keyboard to the page.
+        assert!(!wants_keyboard(a, a, false, false));
+        assert!(wants_keyboard(a, a, true, false));
+        assert!(!wants_keyboard(a, a, true, true));
+        // No Welcome tab shown: never.
+        assert!(!wants_keyboard(a, None, true, false));
+    }
+
+    #[test]
+    fn the_copy_is_the_designs_and_its_only_numbers_are_the_published_ones() {
+        let design = include_str!("../../../../../docs/emblem/design/peel/onboarding.html");
+        let mut all = vec![
+            copy::HELLO,
+            copy::HELLO_LEAD,
+            copy::HELLO_SUB,
+            copy::YOURS,
+            copy::YOURS_LEAD,
+            copy::SIDE,
+            copy::TOP,
+            copy::SPACES_HINT,
+            copy::COLOUR,
+            copy::COLOUR_AFTER,
+            copy::LIGHT,
+            copy::LIGHT_LEAD,
+            copy::BRING,
+            copy::EXPORT_THEM,
+            copy::CHOOSE,
+            copy::READY,
+            copy::IMPORTING,
+            copy::CHOOSE_ANOTHER_FILE,
+            copy::FIND_THEM,
+            copy::NOT_AN_EXPORT,
+            copy::START,
+        ];
+        for (title, body) in copy::FACTS {
+            all.extend([title, body]);
+        }
+        for line in &all {
+            assert!(design.contains(line), "not in onboarding.html: {line}");
+        }
+        // The numbers: about 18 MB, 75 to 90 MB, 50 tabs (README's), and nothing else.
+        let digits: Vec<String> = all
+            .iter()
+            .flat_map(|l| l.split(|c: char| !c.is_ascii_digit()))
+            .filter(|d| !d.is_empty())
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(digits, ["18", "75", "90", "50"]);
+        assert_eq!(copy::imported(214), "Imported 214 bookmarks");
+        assert_eq!(copy::imported(1), "Imported 1 bookmark");
+        // No "make default browser" in this release.
+        assert!(!all.iter().any(|l| l.to_lowercase().contains("default")));
+    }
+
+    #[test]
+    fn the_last_accent_is_seven() {
+        assert_eq!(LAST_ACCENT, 7);
+        assert_eq!(emblem_domain::spaces::SPACE_ACCENT_NAMES[6], "Blue");
+    }
+}
