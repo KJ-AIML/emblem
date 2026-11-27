@@ -43,10 +43,10 @@
 //! is kept with no width); it is dropped, and a popover open in it with it, only when the tabs move
 //! to the top.
 
+use crate::platform::sys::trampoline;
 use emblem_blueprint::TabsPosition;
 use emblem_domain::BrowserState;
 use emblem_primitives::{ProfileId, SpaceId};
-use emblem_sys_mac::trampoline;
 use gpui::{
     Anchor as Corner, AnyElement, App, Bounds, Context, ElementId, Entity, FocusHandle, Global,
     Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, ScrollHandle,

@@ -23,11 +23,11 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
+use crate::platform::sys::lazy_menu::{self, LazyItem, LazyKind};
+use crate::platform::sys::trampoline;
 use emblem_domain::BrowserState;
 use emblem_domain::bookmarks::{BookmarkId, BookmarkTree, Kind};
 use emblem_primitives::{SiteUrl, TabId};
-use emblem_sys_mac::lazy_menu::{self, LazyItem, LazyKind};
-use emblem_sys_mac::trampoline;
 use gpui::{App, AsyncApp, Entity, WeakEntity};
 use serde_json::{Value, json};
 

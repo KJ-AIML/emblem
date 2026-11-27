@@ -23,14 +23,14 @@ use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::platform::sys::relaunch::{self, Applied, Install, RealOps};
+use crate::platform::sys::staged;
 use emblem_domain::BrowserState;
 use emblem_domain::update::{
     OsVersion, Running, UpdateConfig, UpdateFailure, UpdateRuntime, to_hex,
 };
 use emblem_engine::{Call, Engine, Outcome, Registry, WebEvent, cmds};
 use emblem_primitives::World;
-use emblem_sys_mac::relaunch::{self, Applied, Install, RealOps};
-use emblem_sys_mac::staged;
 use emblem_testkit::{FakeClock, FakeHost, FakeWeb, TestSigner};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -960,14 +960,14 @@ fn a_big_download_never_holds_the_archive_in_memory() -> Res<()> {
     let mut rig = Rig::new(&release.feed_url(), release.signer.public_key(), false)?;
     rig.press("update.checkNow")?.map_err(|e| e.to_string())?;
     let pid = i32::try_from(std::process::id())?;
-    let baseline = emblem_sys_mac::proc::footprint_bytes(pid)?;
+    let baseline = crate::platform::sys::proc::footprint_bytes(pid)?;
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let peak = Arc::new(std::sync::atomic::AtomicU64::new(baseline));
     let sampler = {
         let (stop, peak) = (Arc::clone(&stop), Arc::clone(&peak));
         std::thread::spawn(move || {
             while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                if let Ok(now) = emblem_sys_mac::proc::footprint_bytes(pid) {
+                if let Ok(now) = crate::platform::sys::proc::footprint_bytes(pid) {
                     peak.fetch_max(now, std::sync::atomic::Ordering::Relaxed);
                 }
                 std::thread::sleep(Duration::from_millis(2));
@@ -1006,14 +1006,14 @@ fn a_big_download_never_holds_the_archive_in_memory() -> Res<()> {
     std::fs::create_dir_all(target.join("Contents/MacOS"))?;
     std::fs::write(target.join("Contents/Info.plist"), plist("0.1.0", "0.1.0"))?;
     std::fs::write(target.join("Contents/MacOS/emblem"), b"OLD")?;
-    let before = emblem_sys_mac::proc::footprint_bytes(pid)?;
+    let before = crate::platform::sys::proc::footprint_bytes(pid)?;
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let peak = Arc::new(std::sync::atomic::AtomicU64::new(before));
     let sampler = {
         let (stop, peak) = (Arc::clone(&stop), Arc::clone(&peak));
         std::thread::spawn(move || {
             while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                if let Ok(now) = emblem_sys_mac::proc::footprint_bytes(pid) {
+                if let Ok(now) = crate::platform::sys::proc::footprint_bytes(pid) {
                     peak.fetch_max(now, std::sync::atomic::Ordering::Relaxed);
                 }
                 std::thread::sleep(Duration::from_millis(2));
@@ -1718,7 +1718,7 @@ fn the_runbooks_zip_of_the_real_bundle_unpacks_and_still_verifies() -> Res<()> {
         .arg(&zip)
         .status()?;
     assert!(status.success());
-    let app = emblem_sys_mac::unpack::unpack(&zip, &work.path().join("out"))
+    let app = crate::platform::sys::unpack::unpack(&zip, &work.path().join("out"))
         .map_err(|e| e.to_string())?;
     let plist = std::fs::read(dist.join("Contents/Info.plist"))?;
     let info = emblem_domain::update::read_info(&plist).ok_or("no plist")?;
@@ -1735,7 +1735,7 @@ fn the_runbooks_zip_of_the_real_bundle_unpacks_and_still_verifies() -> Res<()> {
             sig: String::new(),
         },
     };
-    emblem_sys_mac::unpack::check_extracted(&app, &offer, build - 1)
+    crate::platform::sys::unpack::check_extracted(&app, &offer, build - 1)
         .map_err(|e| format!("{e:?}"))?;
     assert!(
         codesign_verifies(&app),

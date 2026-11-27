@@ -2,15 +2,15 @@
 
 Updated: 2026-11-27 by the Windows agent (Gemini).
 Machine: Windows 11 Home 26300, x86_64 (`AMD64`), WebView2 runtime `158.0.4370.33`, Windows SDK `10.0.26100.0` (`fxc.exe` present), Visual Studio 2022 Community MSVC `14.44.35207`, `rustc 1.99.0`.
-Based on `main`: `9d55f74` (last merged from the Mac: 2026-11-27).
+Based on `main`: `83e4dc2` (W0-G PR #34 merged: 2026-11-27).
 
 ## Steps
 
 | Step | Branch | State | Last commit | Notes |
 |---|---|---|---|---|
-| W0-S | `win/w0-cfg` | done | (this commit) | Shared crates + CLIs + `apps/emblem` (with GPUI / `gpui_windows`) build, clippy `-D warnings`, tests `--locked`, and `cargo deny` green on Windows; ADR-007 Proposed; W0-G patch proposed below. |
-| W0-G | `w0g` (Mac) | written, in review | — | Owner-only gate patch (#20), applied by the Mac controller from the proposal below; to be run on Windows after the merge. |
-| W1 | — | not started | — | Window + one WebView2 page (#21). |
+| W0-S | `win/w0-cfg` | merged (`9b7ab76`) | `b66723e` | PR #32 merged (Mac + Windows green, #19 closed). |
+| W0-G | `w0g` (Mac) | merged (`83e4dc2`) | `9a5dedb` | PR #34 merged (#20 closed); `scripts/ci-local.ps1` and `cargo xtask verify` verified green on real Windows 11 (`layers`, `never-abort`, `purity`, `unsafe`, `tests` [102 xtask tests], `commands-complete` 128, `cargo deny`) and GitHub Actions `windows-latest`. |
+| W1 | `win/w1-window` | in progress (shared prep ready) | `0fb1fb9` | Shared prep `b6` (`Keymap::for_pc`), `b1` (`data_root` + `profile_dir_in`), and `b7` (`platform.rs` facade + `WkEngine::native_view`) complete and green on Mac + Windows CI (PR #33). Owner approved ADR-007 and W1 deps (`webview2-com`, `windows` `0.62`) on 2026-11-27; building `emblem-sys-win` + `emblem-web-wv2` next. |
 | W1b | — | not started | — | Script pipe (#17). |
 | W2 | — | not started | — | Tabs, sleep, session, crashes, profiles, private, first numbers (#22). |
 | W3 | — | not started | — | Shield + isolated-world proof + user scripts (#23). |
@@ -20,17 +20,17 @@ Based on `main`: `9d55f74` (last merged from the Mac: 2026-11-27).
 
 ## Needs Mac verify (shared code)
 
-All five shared-code commits on `win/w0-cfg` (nothing changes on macOS):
+All four shared-code commits on `win/w1-window` (zero behavioural change on macOS; zero gate files edited; `Cargo.lock` untouched):
 
-- `e307557` `chore(P7-W0): cfg-gate Unix socket/symlink checks and close redb before raw reads in emblem-store`: `crates/emblem-store/src/lib.rs`, `crates/emblem-store/src/socket.rs`, `crates/emblem-store/src/writer.rs`, `crates/emblem-store/tests/clear_history_erases.rs`, `crates/emblem-store/tests/icons_bounded.rs`, `crates/emblem-store/tests/profile_files.rs`
-- `e743c3c` `chore(P7-W0): cfg-gate Unix file mode and symlink tests in emblem-net`: `crates/emblem-net/src/fetch.rs`, `crates/emblem-net/tests/file.rs`
-- `8c9a999` `feat(P7-W0): accept Windows drive and UNC save paths in page_tools (audit b4)`: `crates/emblem-engine/src/cmds/page_tools.rs`, `crates/emblem-engine/tests/page_tools.rs`
-- `0be5593` `chore(P7-W0): target-gate emblem-bench and emblem-mcp with Windows stubs (audit a7-a9)`: `apps/emblem-bench/Cargo.toml`, `apps/emblem-bench/src/main.rs`, `apps/emblem-mcp/Cargo.toml`, `apps/emblem-mcp/src/main.rs`, `apps/emblem-mcp/src/world.rs`, `apps/emblem-mcp/tests/live.rs`, `apps/emblem-mcp/tests/stdio.rs`
-- `4ae9fbe` `chore(P7-W0): target-gate apps/emblem Mac deps and add Windows stub (audit a6)`: `apps/emblem/Cargo.toml`, `apps/emblem/src/main.rs`
+- `b151f4d` `feat(P7-W1): add pure Keymap::for_pc for Windows bindings (audit b6)`: `crates/emblem-blueprint/src/keymap.rs` (`+3` tests, 2/2 mutations killed; `Keymap::default()` unchanged).
+- `9f4154f` `feat(P7-W1): add pure data_root and profile_dir_in for macOS and Windows (audit b1)`: `crates/emblem-store/src/lib.rs` (`+2` tests, 2/2 mutations killed; kept `profile_dir(home, world)` intact because gate file `xtask/src/bench/mod.rs:302` calls it).
+- `53fefcc` `refactor(P7-W1): rename WkEngine::ns_view to native_view (audit b7)`: `crates/emblem-web-wk/src/lib.rs`, `crates/emblem-web-wk/src/view.rs`, `crates/emblem-web-wk/tests/wk.rs`, `apps/emblem/src/ui/page_slot.rs` (mechanical rename; `appkit.ns_view` untouched).
+- `0fb1fb9` `refactor(P7-W1): route apps/emblem platform calls through platform.rs facade (audit b7)`: `apps/emblem/src/platform.rs` + 33 files in `apps/emblem/src/` (mechanical routing of `emblem_sys_mac::` → `crate::platform::sys::` and `WkEngine`/`DownloadSetup`/`EventSink`/`wk::set_sink` → `crate::platform`; `update_flow_tests.rs`'s Mac-only `emblem_web_wk::config` lookup left in place to avoid unused imports in the bin target).
 
 Note for Mac verification:
 - `Cargo.lock` is untouched (`--locked` stayed green throughout).
-- On macOS, `cargo xtask verify` (including `commands-complete` scanning top-level `pub const HELP: &str` in `apps/emblem-bench/src/main.rs`), `cargo clippy --workspace --all-targets -- -D warnings`, and test counts should remain unchanged (plus +1 new test in `crates/emblem-engine/tests/page_tools.rs` for b4).
+- On macOS, `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo xtask verify` should pass cleanly with `+5` tests (`+3` in `emblem-blueprint`, `+2` in `emblem-store`).
+- **Especially verify `53fefcc` and `0fb1fb9`** since `emblem-web-wk` and macOS modules of `apps/emblem` cannot be compiled on Windows.
 
 ## Proposed gate changes (for the Mac controller, after the owner's OK — issue #20 / W0-G)
 

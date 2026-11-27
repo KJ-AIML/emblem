@@ -26,11 +26,11 @@
 use std::cell::RefCell;
 use std::time::Instant;
 
+use crate::platform::sys::{Overlay, trampoline};
 use emblem_domain::BrowserState;
 use emblem_domain::vault::{Kept, OfferShown, PageRect, Site};
 use emblem_engine::Call;
 use emblem_primitives::{LoginId, TabId};
-use emblem_sys_mac::{Overlay, trampoline};
 use gpui::{
     App, AsyncApp, Bounds, Context, DispatchPhase, Entity, FontWeight, IntoElement, MouseButton,
     MouseDownEvent, Pixels, Render, Window, canvas, div, point, prelude::*, px, size,

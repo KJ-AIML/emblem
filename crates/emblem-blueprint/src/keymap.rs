@@ -425,6 +425,168 @@ impl Keymap {
             .find(|b| b.accel == accelerator)
             .map(|b| b.id)
     }
+
+    /// Converts a Mac-first keymap to Windows/PC bindings (P7 audit `b6`):
+    ///
+    /// - replaces the `cmd` modifier with `ctrl` (deduplicating if `ctrl` was already present);
+    /// - drops macOS-only system actions (`Hide`, `HideOthers`, `Minimize`);
+    /// - maps `SystemAction::Quit` (`cmd-q`) to `ctrl-shift-q` (Chrome/Edge convention);
+    /// - keeps `cmd-,` Settings as `ctrl-,`;
+    /// - resolves collisions after translation in keymap order (commands, window keys, system
+    ///   keys): the first owner keeps the accelerator and any later colliding entry is dropped,
+    ///   while mutually exclusive `flag` / `unless` pairs (such as `ctrl-tab` across
+    ///   `tab_switching`) both survive.
+    pub fn for_pc(&self) -> Keymap {
+        let mut claimed: Vec<(&'static str, Option<&'static str>, Option<&'static str>)> =
+            Vec::new();
+
+        let mut bindings = Vec::with_capacity(self.bindings.len());
+        for b in &self.bindings {
+            let Some(accel) = pc_accel(b.accel) else {
+                continue;
+            };
+            if claim_accel(&mut claimed, accel, b.flag, b.unless) {
+                bindings.push(KeyBinding { accel, ..*b });
+            }
+        }
+
+        let mut window_keys = Vec::with_capacity(self.window_keys.len());
+        for k in &self.window_keys {
+            let Some(accel) = pc_accel(k.accel) else {
+                continue;
+            };
+            if claim_accel(&mut claimed, accel, k.flag, k.unless) {
+                window_keys.push(WindowKey { accel, ..*k });
+            }
+        }
+
+        let mut system_keys = Vec::with_capacity(self.system_keys.len());
+        for k in &self.system_keys {
+            let accel = match k.action {
+                SystemAction::Hide | SystemAction::HideOthers | SystemAction::Minimize => continue,
+                SystemAction::Quit => Some("ctrl-shift-q"),
+                SystemAction::Undo
+                | SystemAction::Redo
+                | SystemAction::Cut
+                | SystemAction::Copy
+                | SystemAction::Paste
+                | SystemAction::SelectAll
+                | SystemAction::CloseWindow => pc_accel(k.accel),
+            };
+            let Some(accel) = accel else {
+                continue;
+            };
+            if claim_accel(&mut claimed, accel, None, None) {
+                system_keys.push(SystemKey {
+                    action: k.action,
+                    accel,
+                });
+            }
+        }
+
+        Keymap {
+            bindings,
+            window_keys,
+            system_keys,
+        }
+    }
+}
+
+/// Can two flag-gated entries ever be active under the same `Flags`?
+fn gates_overlap(a: (Option<&str>, Option<&str>), b: (Option<&str>, Option<&str>)) -> bool {
+    let mutually_exclusive = (a.0.is_some() && a.0 == b.1) || (a.1.is_some() && a.1 == b.0);
+    !mutually_exclusive
+}
+
+/// Claims `accel` for `(flag, unless)` if no earlier entry can be active with it at the same time.
+fn claim_accel(
+    claimed: &mut Vec<(&'static str, Option<&'static str>, Option<&'static str>)>,
+    accel: &'static str,
+    flag: Option<&'static str>,
+    unless: Option<&'static str>,
+) -> bool {
+    if claimed
+        .iter()
+        .any(|&(a, f, u)| a == accel && gates_overlap((f, u), (flag, unless)))
+    {
+        return false;
+    }
+    claimed.push((accel, flag, unless));
+    true
+}
+
+/// Translates a Mac accelerator's leading `cmd-` modifier to `ctrl-`, returning `&'static str`
+/// without allocating. Accelerators without `cmd` pass through unchanged.
+fn pc_accel(accel: &'static str) -> Option<&'static str> {
+    let Some(rest) = accel.strip_prefix("cmd-") else {
+        return Some(accel);
+    };
+    if rest.starts_with("ctrl-") {
+        return Some(rest);
+    }
+    Some(match accel {
+        "cmd-0" => "ctrl-0",
+        "cmd-1" => "ctrl-1",
+        "cmd-2" => "ctrl-2",
+        "cmd-3" => "ctrl-3",
+        "cmd-4" => "ctrl-4",
+        "cmd-5" => "ctrl-5",
+        "cmd-6" => "ctrl-6",
+        "cmd-7" => "ctrl-7",
+        "cmd-8" => "ctrl-8",
+        "cmd-9" => "ctrl-9",
+        "cmd-+" => "ctrl-+",
+        "cmd-=" => "ctrl-=",
+        "cmd--" => "ctrl--",
+        "cmd-," => "ctrl-,",
+        "cmd-." => "ctrl-.",
+        "cmd-[" => "ctrl-[",
+        "cmd-]" => "ctrl-]",
+        "cmd-a" => "ctrl-a",
+        "cmd-c" => "ctrl-c",
+        "cmd-d" => "ctrl-d",
+        "cmd-f" => "ctrl-f",
+        "cmd-g" => "ctrl-g",
+        "cmd-k" => "ctrl-k",
+        "cmd-l" => "ctrl-l",
+        "cmd-p" => "ctrl-p",
+        "cmd-r" => "ctrl-r",
+        "cmd-s" => "ctrl-s",
+        "cmd-t" => "ctrl-t",
+        "cmd-v" => "ctrl-v",
+        "cmd-w" => "ctrl-w",
+        "cmd-x" => "ctrl-x",
+        "cmd-y" => "ctrl-y",
+        "cmd-z" => "ctrl-z",
+        "cmd-tab" => "ctrl-tab",
+        "cmd-alt-b" => "ctrl-alt-b",
+        "cmd-alt-c" => "ctrl-alt-c",
+        "cmd-alt-i" => "ctrl-alt-i",
+        "cmd-alt-j" => "ctrl-alt-j",
+        "cmd-alt-l" => "ctrl-alt-l",
+        "cmd-alt-r" => "ctrl-alt-r",
+        "cmd-alt-shift-c" => "ctrl-alt-shift-c",
+        "cmd-shift-[" => "ctrl-shift-[",
+        "cmd-shift-]" => "ctrl-shift-]",
+        "cmd-shift-b" => "ctrl-shift-b",
+        "cmd-shift-c" => "ctrl-shift-c",
+        "cmd-shift-g" => "ctrl-shift-g",
+        "cmd-shift-h" => "ctrl-shift-h",
+        "cmd-shift-j" => "ctrl-shift-j",
+        "cmd-shift-m" => "ctrl-shift-m",
+        "cmd-shift-n" => "ctrl-shift-n",
+        "cmd-shift-p" => "ctrl-shift-p",
+        "cmd-shift-r" => "ctrl-shift-r",
+        "cmd-shift-s" => "ctrl-shift-s",
+        "cmd-shift-t" => "ctrl-shift-t",
+        "cmd-shift-u" => "ctrl-shift-u",
+        "cmd-shift-v" => "ctrl-shift-v",
+        "cmd-shift-w" => "ctrl-shift-w",
+        "cmd-shift-z" => "ctrl-shift-z",
+        "cmd-shift-tab" => "ctrl-shift-tab",
+        "cmd-shift-backspace" => "ctrl-shift-backspace",
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
@@ -953,11 +1115,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn accelerators_are_well_formed() {
+    fn assert_well_formed(keymap: &Keymap) {
         const MODIFIERS: [&str; 4] = ["cmd", "ctrl", "alt", "shift"];
-        assert!(!Keymap::default().bindings().is_empty());
-        let keymap = Keymap::default();
+        assert!(!keymap.bindings().is_empty());
         let window = keymap
             .window_keys()
             .iter()
@@ -1005,11 +1165,163 @@ mod tests {
     }
 
     #[test]
+    fn accelerators_are_well_formed() {
+        assert_well_formed(&Keymap::default());
+    }
+
+    #[test]
     fn command_for_looks_up_an_accelerator() {
         let keymap = Keymap::default();
         assert_eq!(keymap.command_for("cmd-t"), Some("tab.new"));
         assert_eq!(keymap.command_for("cmd-7"), Some("tab.selectIndex"));
         assert_eq!(keymap.command_for("cmd-y"), Some("page.open"));
         assert_eq!(keymap.command_for("cmd-z"), None);
+    }
+
+    #[test]
+    fn pc_keymap_maps_cmd_to_ctrl_and_keeps_well_formed_unique_chords() {
+        let mac = Keymap::default();
+        let pc = Keymap::for_pc(&mac);
+
+        // No `cmd` modifier survives on Windows/PC.
+        for accel in pc.accelerators() {
+            assert!(!accel.starts_with("cmd-"), "untranslated chord: {accel}");
+            assert!(!accel.contains("-cmd-"), "untranslated chord: {accel}");
+        }
+        assert_well_formed(&pc);
+
+        // No duplicates under any combination of flags, across commands, window and system keys.
+        for flags in flag_combinations() {
+            let all = pc.accelerators_for(&flags);
+            let unique: BTreeSet<&str> = all.iter().copied().collect();
+            assert_eq!(unique.len(), all.len(), "{flags:?}: {all:?}");
+        }
+
+        // Core command bindings: `cmd` -> `ctrl`, including Settings (`cmd-,` -> `ctrl-,`) and
+        // zoom minus (`cmd--` -> `ctrl--`).
+        assert_eq!(pc.command_for("ctrl-t"), Some("tab.new"));
+        assert_eq!(pc.command_for("ctrl-w"), Some("tab.close"));
+        assert_eq!(pc.command_for("ctrl-l"), Some("field.focus"));
+        assert_eq!(pc.command_for("ctrl-,"), Some("page.open"));
+        assert_eq!(pc.command_for("ctrl--"), Some("page.zoom"));
+        assert_eq!(pc.command_for("ctrl-alt-r"), Some("tab.reload"));
+        assert_eq!(
+            pc.command_for("ctrl-alt-shift-c"),
+            Some("tab.copyCleanLink")
+        );
+        assert_eq!(pc.command_for("cmd-l"), None);
+
+        // Window keys translate `cmd` -> `ctrl` and keep `ctrl-tab` / `ctrl-shift-tab` mutually
+        // exclusive with `tab.selectNext` / `tab.selectPrev` across `tab_switching`.
+        let window_accel = |action| {
+            pc.window_keys()
+                .iter()
+                .find(|k| k.action == action)
+                .map(|k| k.accel)
+        };
+        assert_eq!(window_accel(WindowAction::FindOpen), Some("ctrl-f"));
+        assert_eq!(window_accel(WindowAction::FindNext), Some("ctrl-g"));
+        assert_eq!(window_accel(WindowAction::FindPrev), Some("ctrl-shift-g"));
+        assert_eq!(window_accel(WindowAction::PasteAndGo), Some("ctrl-shift-v"));
+        assert_eq!(window_accel(WindowAction::SearchTabs), Some("ctrl-k"));
+        assert_eq!(window_accel(WindowAction::RecentTab), Some("ctrl-tab"));
+        assert_eq!(
+            window_accel(WindowAction::RecentTabBack),
+            Some("ctrl-shift-tab")
+        );
+        assert_eq!(
+            window_accel(WindowAction::ClearHistory),
+            Some("ctrl-shift-backspace")
+        );
+        assert_eq!(pc.window_keys().len(), 8);
+
+        let off = Flags::default();
+        let on = Flags {
+            tab_switching: true,
+            ..Flags::default()
+        };
+        assert!(
+            pc.active_bindings(&off)
+                .iter()
+                .any(|b| (b.id, b.accel) == ("tab.selectNext", "ctrl-tab"))
+        );
+        assert!(
+            pc.active_window_keys(&on)
+                .iter()
+                .any(|k| (k.action, k.accel) == (WindowAction::RecentTab, "ctrl-tab"))
+        );
+    }
+
+    #[test]
+    fn pc_keymap_drops_mac_only_system_actions_and_maps_quit_to_ctrl_shift_q() {
+        let pc = Keymap::for_pc(&Keymap::default());
+        let sys = |action| {
+            pc.system_keys()
+                .iter()
+                .filter(|k| k.action == action)
+                .map(|k| k.accel)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(sys(SystemAction::Undo), ["ctrl-z"]);
+        assert_eq!(sys(SystemAction::Redo), ["ctrl-shift-z"]);
+        assert_eq!(sys(SystemAction::Cut), ["ctrl-x"]);
+        assert_eq!(sys(SystemAction::Copy), ["ctrl-c"]);
+        assert_eq!(sys(SystemAction::Paste), ["ctrl-v"]);
+        assert_eq!(sys(SystemAction::SelectAll), ["ctrl-a"]);
+        assert_eq!(sys(SystemAction::CloseWindow), ["ctrl-shift-w"]);
+        assert_eq!(sys(SystemAction::Quit), ["ctrl-shift-q"]);
+        // Mac-only system actions are dropped on PC.
+        assert!(sys(SystemAction::Hide).is_empty());
+        assert!(sys(SystemAction::HideOthers).is_empty());
+        assert!(sys(SystemAction::Minimize).is_empty());
+        assert_eq!(pc.system_keys().len(), 8);
+    }
+
+    #[test]
+    fn pc_keymap_collision_keeps_first_owner_and_drops_loser() {
+        // In the default keymap, `tab.selectIndex` (`cmd-1`..`cmd-9` -> `ctrl-1`..`ctrl-9`)
+        // comes before `space.enterIndex` (`ctrl-1`..`ctrl-9`). First owner wins, so the nine
+        // `space.enterIndex` bindings are the exact collision losers.
+        let mac = Keymap::default();
+        let pc = Keymap::for_pc(&mac);
+        assert_eq!(pc.bindings().len(), mac.bindings().len() - 9);
+        for n in 1..=9 {
+            assert_eq!(
+                pc.command_for(&format!("ctrl-{n}")),
+                Some("tab.selectIndex"),
+                "ctrl-{n}"
+            );
+        }
+        assert!(pc.bindings().iter().all(|b| b.id != "space.enterIndex"));
+
+        // Synthetic collision: an earlier `ctrl-tab` keeps ownership when a later `cmd-tab`
+        // translates to `ctrl-tab`, and a later window/system key colliding with a binding is
+        // likewise dropped.
+        let custom = Keymap {
+            bindings: vec![
+                key("tab.selectNext", "ctrl-tab"),
+                key("tab.new", "cmd-tab"),
+                key("tab.close", "cmd-w"),
+                key("tab.reload", "cmd-r"),
+                key("tab.stop", "cmd-ctrl-k"),
+            ],
+            window_keys: vec![
+                window(WindowAction::FindOpen, "cmd-w"),
+                window(WindowAction::FindNext, "cmd-g"),
+            ],
+            system_keys: vec![
+                system(SystemAction::Copy, "cmd-r"),
+                system(SystemAction::Paste, "cmd-v"),
+            ],
+        };
+        let converted = Keymap::for_pc(&custom);
+        assert_eq!(converted.bindings().len(), 4);
+        assert_eq!(converted.command_for("ctrl-tab"), Some("tab.selectNext"));
+        assert_eq!(converted.command_for("ctrl-k"), Some("tab.stop"));
+        assert!(converted.bindings().iter().all(|b| b.id != "tab.new"));
+        assert_eq!(converted.window_keys().len(), 1);
+        assert_eq!(converted.window_keys()[0].action, WindowAction::FindNext);
+        assert_eq!(converted.system_keys().len(), 1);
+        assert_eq!(converted.system_keys()[0].action, SystemAction::Paste);
     }
 }

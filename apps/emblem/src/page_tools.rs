@@ -19,9 +19,9 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::platform::sys::panels::PanelError;
 use emblem_engine::{Call, EngineError, Outcome, SaveKind};
 use emblem_primitives::{ReplyId, SiteUrl, TabId};
-use emblem_sys_mac::panels::PanelError;
 use gpui::{App, AsyncApp, Context, WeakEntity, WindowHandle};
 use serde_json::{Value, json};
 
@@ -144,10 +144,16 @@ pub fn choose_save_path(
         cx.update(|cx| match browser_window(cx) {
             Some(main) => {
                 let _gone = main.update(cx, |_, window, _| {
-                    emblem_sys_mac::panels::choose_save_path(&name, ext, None, Some(window), done);
+                    crate::platform::sys::panels::choose_save_path(
+                        &name,
+                        ext,
+                        None,
+                        Some(window),
+                        done,
+                    );
                 });
             }
-            None => emblem_sys_mac::panels::choose_save_path(&name, ext, None, None, done),
+            None => crate::platform::sys::panels::choose_save_path(&name, ext, None, None, done),
         });
     })
     .detach();
@@ -260,13 +266,13 @@ pub fn share(browser: &mut Browser, url: &SiteUrl, cx: &mut Context<Browser>) {
                         window: (f32::from(viewport.width), f32::from(viewport.height)),
                         left,
                         folded,
-                        full_screen: emblem_sys_mac::is_full_screen(window),
+                        full_screen: crate::platform::sys::is_full_screen(window),
                         sidebar_w,
                     });
                     let (x, y) = share_point(&plan, left);
                     let anchor =
-                        emblem_sys_mac::share::screen_rect(window, x, y).unwrap_or_default();
-                    emblem_sys_mac::share::show(window, &url, anchor)
+                        crate::platform::sys::share::screen_rect(window, x, y).unwrap_or_default();
+                    crate::platform::sys::share::show(window, &url, anchor)
                 })
                 .ok()
         });

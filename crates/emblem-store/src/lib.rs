@@ -43,6 +43,7 @@ mod tx;
 mod writer;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -778,13 +779,49 @@ impl Store {
     }
 }
 
-/// The folder of the profile of `world` under `home`: `<home>/Library/Application Support/Emblem`
-/// for the real world and `.../Emblem (<name>)` for a named one (R9: every test world has a
-/// folder of its own, so a test run never opens the real profile).
+/// The operating system whose per-user application-data convention `data_root` applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Platform {
+    MacOs,
+    Windows,
+}
+
+/// The parent folder that holds Emblem's world folders (`Emblem`, `Emblem (dev)`, ...):
+///
+/// - macOS: `<$HOME>/Library/Application Support`
+/// - Windows: `<%LOCALAPPDATA%>` (non-roaming, so large WebView2 caches never roam; ADR-007)
+///
+/// Pure: reads environment variables only through `env` (pass `std::env::var_os` in real code, or
+/// a closure in tests). Returns `None` when the required variable is missing or empty.
+pub fn data_root(
+    platform: Platform,
+    mut env: impl FnMut(&str) -> Option<OsString>,
+) -> Option<PathBuf> {
+    match platform {
+        Platform::MacOs => env("HOME").filter(|v| !v.is_empty()).map(|home| {
+            PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+        }),
+        Platform::Windows => env("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from),
+    }
+}
+
+/// The folder of the profile of `world` under `root` (`data_root`): `<root>/Emblem` for the real
+/// world and `<root>/Emblem (<name>)` for a named one (R9: every test world has a folder of its
+/// own, so a test run never opens the real profile).
+pub fn profile_dir_in(root: &Path, world: &World) -> PathBuf {
+    root.join(world.folder_name())
+}
+
+/// The folder of the profile of `world` under macOS `home`:
+/// `<home>/Library/Application Support/Emblem` for the real world and `.../Emblem (<name>)` for a
+/// named one (R9). Cross-platform callers use `data_root` + `profile_dir_in`.
 pub fn profile_dir(home: &Path, world: &World) -> PathBuf {
-    home.join("Library")
-        .join("Application Support")
-        .join(world.folder_name())
+    let root = home.join("Library").join("Application Support");
+    profile_dir_in(&root, world)
 }
 
 /// Test helpers: raw reads and writes of a table, to set up what the store itself would never
@@ -1016,6 +1053,107 @@ mod tests {
         assert_ne!(profile_dir(home, &t1), profile_dir(home, &t2));
         assert_ne!(profile_dir(home, &t1), real);
         assert_ne!(profile_dir(home, &t2), real);
+    }
+
+    #[test]
+    fn data_root_picks_platform_folder_from_env() {
+        let env = |pairs: &[(&str, &str)]| {
+            let map: BTreeMap<String, OsString> = pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), OsString::from(v)))
+                .collect();
+            move |key: &str| map.get(key).cloned()
+        };
+
+        // macOS reads `$HOME` and appends `Library/Application Support`.
+        assert_eq!(
+            data_root(Platform::MacOs, env(&[("HOME", "/Users/me")])),
+            Some(
+                Path::new("/Users/me")
+                    .join("Library")
+                    .join("Application Support")
+            )
+        );
+        // Empty or missing `HOME` returns `None`, even when `LOCALAPPDATA` is set.
+        assert_eq!(
+            data_root(
+                Platform::MacOs,
+                env(&[("HOME", ""), ("LOCALAPPDATA", r"C:\Users\me\AppData\Local")])
+            ),
+            None
+        );
+        assert_eq!(
+            data_root(
+                Platform::MacOs,
+                env(&[("LOCALAPPDATA", r"C:\Users\me\AppData\Local")])
+            ),
+            None
+        );
+
+        // Windows reads `%LOCALAPPDATA%` (non-roaming).
+        assert_eq!(
+            data_root(
+                Platform::Windows,
+                env(&[("LOCALAPPDATA", r"C:\Users\me\AppData\Local")])
+            ),
+            Some(PathBuf::from(r"C:\Users\me\AppData\Local"))
+        );
+        // Empty or missing `LOCALAPPDATA` returns `None` and never falls back to roaming
+        // `APPDATA` or Unix `HOME`.
+        assert_eq!(
+            data_root(
+                Platform::Windows,
+                env(&[
+                    ("LOCALAPPDATA", ""),
+                    ("APPDATA", r"C:\Users\me\AppData\Roaming"),
+                    ("HOME", "/Users/me"),
+                ])
+            ),
+            None
+        );
+        assert_eq!(
+            data_root(
+                Platform::Windows,
+                env(&[
+                    ("APPDATA", r"C:\Users\me\AppData\Roaming"),
+                    ("HOME", "/Users/me"),
+                ])
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn profile_dir_in_joins_world_folder_under_data_root() {
+        let win_root = data_root(Platform::Windows, |key| {
+            (key == "LOCALAPPDATA").then(|| OsString::from(r"C:\Users\me\AppData\Local"))
+        })
+        .unwrap();
+        let dev = World::parse("dev").unwrap();
+        let t1 = World::parse("t1").unwrap();
+
+        let real = profile_dir_in(&win_root, &World::Real);
+        assert_eq!(real, win_root.join("Emblem"));
+        assert_eq!(
+            profile_dir_in(&win_root, &dev),
+            win_root.join("Emblem (dev)")
+        );
+        assert_eq!(profile_dir_in(&win_root, &t1), win_root.join("Emblem (t1)"));
+        assert_ne!(real, profile_dir_in(&win_root, &dev));
+        assert_ne!(
+            profile_dir_in(&win_root, &dev),
+            profile_dir_in(&win_root, &t1)
+        );
+
+        // Existing `profile_dir(home, world)` agrees with `data_root(MacOs)` + `profile_dir_in`.
+        let home = Path::new("/Users/someone");
+        let mac_root = data_root(Platform::MacOs, |key| {
+            (key == "HOME").then(|| home.as_os_str().to_owned())
+        })
+        .unwrap();
+        for w in [&World::Real, &dev, &t1] {
+            assert_eq!(profile_dir(home, w), profile_dir_in(&mac_root, w));
+        }
     }
 
     #[test]

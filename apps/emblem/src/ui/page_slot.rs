@@ -38,9 +38,9 @@ use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
+use crate::platform::sys::{HostView, trampoline};
 use emblem_domain::Strip;
 use emblem_primitives::SurfaceId;
-use emblem_sys_mac::{HostView, trampoline};
 use gpui::{App, Bounds, Entity, FocusHandle, Hsla, Pixels, canvas, div, prelude::*, px};
 
 use crate::app::Browser;
@@ -170,7 +170,7 @@ pub fn prune_pages(browser: &Entity<Browser>, host: &SharedHost, cx: &App) {
     };
     let b = browser.read(cx);
     let strip = &b.state().strip;
-    let live = live_surfaces(strip, |s| b.wk().ns_view(s).is_some());
+    let live = live_surfaces(strip, |s| b.wk().native_view(s).is_some());
     let selected = newtab::placed_surface(strip);
     prune_and_refocus(host, &live, selected);
 }
@@ -197,12 +197,12 @@ fn place_pages(
     let b = browser.read(cx);
     let strip = &b.state().strip;
     let selected = newtab::placed_surface(strip);
-    let live = live_surfaces(strip, |s| b.wk().ns_view(s).is_some());
+    let live = live_surfaces(strip, |s| b.wk().native_view(s).is_some());
     let had_keyboard = host.page_has_focus();
 
     host.prune(&live);
     if let Some(surface) = selected
-        && let Some(view) = b.wk().ns_view(surface)
+        && let Some(view) = b.wk().native_view(surface)
     {
         host.place(surface, view, bounds);
     }

@@ -321,7 +321,7 @@ pub fn ask_clear(
         page.clear_focus.clone()
     });
     window.on_next_frame(move |window, cx| {
-        emblem_sys_mac::trampoline::guard(|| window.focus(&focus, cx));
+        crate::platform::sys::trampoline::guard(|| window.focus(&focus, cx));
     });
 }
 
@@ -393,7 +393,7 @@ impl HistoryPage {
         cx.spawn(
             async move |this: gpui::WeakEntity<HistoryPage>, cx: &mut gpui::AsyncApp| {
                 let _gone = this.update(cx, |page, cx| {
-                    emblem_sys_mac::trampoline::guard(|| page.look(cx));
+                    crate::platform::sys::trampoline::guard(|| page.look(cx));
                 });
             },
         )
@@ -439,7 +439,7 @@ impl HistoryPage {
             cx.notify();
             return;
         }
-        let tz = emblem_sys_mac::time_zone::utc_offset_min();
+        let tz = crate::platform::sys::time_zone::utc_offset_min();
         let params = search_params(&text, tz);
         let answer = with_browser(&self.browser, cx, |b, cx| {
             b.ui("history.search", params, cx)
@@ -479,7 +479,7 @@ impl HistoryPage {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
-                    emblem_sys_mac::trampoline::guard(|| on(this, cx));
+                    crate::platform::sys::trampoline::guard(|| on(this, cx));
                 }),
             )
             .child(label)
@@ -604,7 +604,7 @@ impl HistoryPage {
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
                     let key = key.clone();
-                    emblem_sys_mac::trampoline::guard(|| {
+                    crate::platform::sys::trampoline::guard(|| {
                         this.run("history.remove", json!({ "key": key }), cx);
                     });
                     cx.stop_propagation();
@@ -632,7 +632,7 @@ impl HistoryPage {
                         .selected_tab()
                         .is_some_and(|t| t.life == emblem_domain::Life::Internal);
                     let (command, params) = open_command(internal, &url);
-                    emblem_sys_mac::trampoline::guard(|| this.run(command, params, cx));
+                    crate::platform::sys::trampoline::guard(|| this.run(command, params, cx));
                 }),
             )
             .child(

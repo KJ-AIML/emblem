@@ -21,7 +21,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use emblem_sys_mac::Overlay;
+use crate::platform::sys::Overlay;
 use gpui::{
     Context, Entity, ScrollHandle, UniformListScrollHandle, WeakEntity, Window, div, prelude::*, px,
 };

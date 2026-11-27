@@ -1,7 +1,7 @@
 //! One page view: a `WKWebView` with its own configuration, its delegate, and (for a private
 //! tab) its own data store.
 //!
-//! The view is handed out bare (`WkEngine::ns_view`): the app's `HostView` puts it inside its
+//! The view is handed out bare (`WkEngine::native_view`): the app's `HostView` puts it inside its
 //! own key-swallowing container, so this crate adds none. A sleep snapshot shown after a restore
 //! is a subview of the web view itself, sized with it, removed when the page has loaded.
 

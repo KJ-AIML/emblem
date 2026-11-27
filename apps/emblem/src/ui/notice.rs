@@ -653,7 +653,7 @@ pub fn bar(notice: &Notice, theme: Theme, browser: &Entity<Browser>) -> AnyEleme
                 .text_color(theme.ink_dim)
                 .hover(|s| s.bg(theme.tab_hover))
                 .on_mouse_up(MouseButton::Left, move |_, _, cx| {
-                    emblem_sys_mac::trampoline::guard(|| {
+                    crate::platform::sys::trampoline::guard(|| {
                         with_browser(&browser, cx, |b, cx| b.dismiss_notice(cx));
                     });
                 })

@@ -24,10 +24,10 @@
 
 use std::time::{Duration, Instant};
 
+use crate::platform::sys::trampoline;
 use emblem_domain::dialogs::{Dialog, DialogKind};
 use emblem_domain::popups;
 use emblem_primitives::{DialogId, SiteUrl};
-use emblem_sys_mac::trampoline;
 use gpui::{
     AnyElement, Context, Entity, EventEmitter, FocusHandle, MouseButton, Subscription, Window, div,
     prelude::*, px,
@@ -245,7 +245,7 @@ impl DialogBanner {
         self.second = None;
         self._inputs.clear();
         self.app = match dialog.as_ref().map(|d| &d.kind) {
-            Some(DialogKind::External { url }) => emblem_sys_mac::app::app_name_for(url),
+            Some(DialogKind::External { url }) => crate::platform::sys::app::app_name_for(url),
             _ => None,
         };
         let inputs = dialog.as_ref().map(|d| look(d, None).inputs);

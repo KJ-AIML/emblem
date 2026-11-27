@@ -20,10 +20,10 @@
 
 use std::time::Instant;
 
+use crate::platform::sys::trampoline;
 use emblem_domain::BrowserState;
 use emblem_domain::spaces::{MAX_NAME_CHARS, SPACE_ACCENT_NAMES, SPACE_ICONS, clean_name};
 use emblem_primitives::{ProfileId, SpaceId};
-use emblem_sys_mac::trampoline;
 use gpui::{
     Context, Entity, EventEmitter, FocusHandle, FontWeight, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseUpEvent, Rgba, ScrollHandle, Subscription, Window, div, prelude::*, px,

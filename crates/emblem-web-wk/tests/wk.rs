@@ -1005,7 +1005,7 @@ impl H {
 
     fn show(&self, surface: SurfaceId) {
         if let (Some(view), Some(content)) =
-            (self.engine.ns_view(surface), self.window.contentView())
+            (self.engine.native_view(surface), self.window.contentView())
         {
             view.setFrame(content.bounds());
             content.addSubview(&view);
@@ -1013,7 +1013,7 @@ impl H {
     }
 
     fn web(&self, tab: TabId) -> Option<Retained<WKWebView>> {
-        let view: Retained<NSView> = self.engine.ns_view(self.engine.surface_of(tab)?)?;
+        let view: Retained<NSView> = self.engine.native_view(self.engine.surface_of(tab)?)?;
         view.downcast::<WKWebView>().ok()
     }
 
@@ -2026,7 +2026,7 @@ fn sleep_and_restore(mtm: MainThreadMarker, port: u16, r: &mut Report) {
         tab: T1,
         snapshot: true,
     });
-    let gone = first.is_some_and(|s| h.engine.ns_view(s).is_none());
+    let gone = first.is_some_and(|s| h.engine.native_view(s).is_none());
     r.check(
         "DestroyView {snapshot} drops the view",
         slept == Ok(None) && gone,
@@ -2964,7 +2964,7 @@ fn window_open_on_load_is_rejected(mtm: MainThreadMarker, port: u16, r: &mut Rep
         "pending views are no tab's",
         surfaces.len() == 2
             && h.engine.pending_surfaces() == surfaces
-            && surfaces.iter().all(|s| h.engine.ns_view(*s).is_none()),
+            && surfaces.iter().all(|s| h.engine.native_view(*s).is_none()),
         format!("{surfaces:?} {:?}", h.engine.pending_surfaces()),
     );
     // Rejected: the view goes, and nothing more comes from it.
@@ -3050,7 +3050,7 @@ fn window_open_with_click_is_adopted(mtm: MainThreadMarker, port: u16, r: &mut R
     r.check(
         "it is T2's view now",
         h.engine.surface_of(T2) == Some(surface)
-            && h.engine.ns_view(surface).is_some()
+            && h.engine.native_view(surface).is_some()
             && h.engine.pending_surfaces().is_empty(),
         format!("{:?}", h.engine.surface_of(T2)),
     );
@@ -4464,7 +4464,7 @@ fn a_second_create_view_replaces_the_first(mtm: MainThreadMarker, port: u16, r: 
             && first.is_some()
             && second.is_some()
             && first != second
-            && first.is_some_and(|s| h.engine.ns_view(s).is_none())
+            && first.is_some_and(|s| h.engine.native_view(s).is_none())
             && h.engine.views_held() == 1
             && h.engine.surface_of(T1) == second
             && h.engine.pending_surfaces().is_empty()

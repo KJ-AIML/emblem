@@ -127,7 +127,7 @@ fn remove_button(
         .hover(|s| s.bg(theme.tab_hover))
         .on_mouse_up(MouseButton::Left, move |_, _, cx: &mut App| {
             let params = remove_params(&row);
-            emblem_sys_mac::trampoline::guard(|| {
+            crate::platform::sys::trampoline::guard(|| {
                 with_browser(&browser, cx, |b, cx| b.ui("curtain.remove", params, cx));
             });
         })
@@ -137,7 +137,7 @@ fn remove_button(
 
 /// The page for `state`.
 pub fn page(state: &BrowserState, theme: Theme, browser: &Entity<Browser>) -> AnyElement {
-    let tz = emblem_sys_mac::time_zone::utc_offset_min();
+    let tz = crate::platform::sys::time_zone::utc_offset_min();
     let groups = groups(state, SystemClock.now(), tz);
     let mut list = div().flex().flex_col().w_full().gap(px(14.));
     if groups.is_empty() {

@@ -152,7 +152,7 @@ fn button(
         .text_size(px(12.))
         .hover(|s| s.bg(theme.tab_hover))
         .on_mouse_up(MouseButton::Left, move |_, _, cx| {
-            emblem_sys_mac::trampoline::guard(|| run(&browser, command, id, cx));
+            crate::platform::sys::trampoline::guard(|| run(&browser, command, id, cx));
         })
         .child(label)
         .into_any_element()
