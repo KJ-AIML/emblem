@@ -20,6 +20,8 @@ emblem-engine = { path = "crates/emblem-engine" }
 emblem-testkit = { path = "crates/emblem-testkit" }
 emblem-sys-mac = { path = "crates/emblem-sys-mac" }
 emblem-web-wk = { path = "crates/emblem-web-wk" }
+emblem-sys-win = { path = "crates/emblem-sys-win" }
+emblem-web-wv2 = { path = "crates/emblem-web-wv2" }
 emblem-net = { path = "crates/emblem-net" }
 
 # external
@@ -108,6 +110,12 @@ minisign = "0.10"
 # The script socket's peer check (`getpeereid`, `getuid`) without `unsafe`: apps/emblem only
 # (R9, ADR-001 F13). `socket` + `user` are the two features `getpeereid` needs.
 nix = { version = "0.31", default-features = false, features = ["socket", "user"] }
+# Windows bindings: emblem-sys-win and emblem-web-wv2 only (gate `layers`, ADR-007). Matches the
+# exact `windows` 0.62 series GPUI already pulls in on Windows so only one copy is linked.
+windows = "0.62"
+windows-core = "0.62"
+# WebView2 COM bindings built on `windows` 0.62: emblem-web-wv2 only (gate `layers`, ADR-007). MIT.
+webview2-com = "0.39"
 
 # ---- Lints: gate file (CODEOWNERS). Deny centrally; tests are allowed via clippy.toml.
 # emblem-sys-mac and emblem-web-wk (ADR-002), and emblem-sys-win and emblem-web-wv2 once they exist
