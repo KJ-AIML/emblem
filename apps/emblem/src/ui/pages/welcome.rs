@@ -428,6 +428,15 @@ pub fn leave_commands(welcome: TabId) -> Vec<Cmd> {
     vec![("tab.close".to_owned(), json!({ "id": welcome.0 }))]
 }
 
+/// What Skip and Esc run for the page in tab `welcome`: none of the choices
+/// (`WelcomeModel::commands_on_skip`), then `leave_commands`. `WelcomePage::skip` runs exactly
+/// this, then opens a blank tab if `needs_new_tab` says so.
+pub fn skip_commands(m: &WelcomeModel, welcome: TabId) -> Vec<Cmd> {
+    let mut run = m.commands_on_skip();
+    run.extend(leave_commands(welcome));
+    run
+}
+
 /// After `leave_commands`: does a blank tab still have to open?
 pub fn needs_new_tab(strip: &emblem_domain::Strip) -> bool {
     !strip
@@ -684,11 +693,14 @@ impl WelcomePage {
         cx.notify();
     }
 
-    /// Skip and Esc: nothing applied, the page closes.
+    /// Skip and Esc: nothing applied, the page closes (`skip_commands`).
     fn skip(&mut self, cx: &mut Context<WelcomePage>) {
-        let none = self.model.commands_on_skip();
-        self.run_all(none, cx);
-        self.leave(cx);
+        let Some(tab) = self.tab.take() else {
+            return;
+        };
+        let run = skip_commands(&self.model, tab);
+        self.run_all(run, cx);
+        self.land(cx);
     }
 
     /// The page's tab closes; a blank tab is shown (`leave_commands`, `needs_new_tab`).
@@ -697,6 +709,11 @@ impl WelcomePage {
             return;
         };
         self.run_all(leave_commands(tab), cx);
+        self.land(cx);
+    }
+
+    /// After the page's tab closed: a blank tab is shown (`needs_new_tab`).
+    fn land(&mut self, cx: &mut Context<WelcomePage>) {
         if needs_new_tab(&self.browser.read(cx).state().strip) {
             self.run("tab.new", json!({}), cx);
         }
@@ -2431,7 +2448,9 @@ mod tests {
         m.next();
         m.set_tabs(TabsPosition::Top);
         m.set_spaces(true);
-        assert!(m.commands_on_skip().is_empty());
+        // What `WelcomePage::skip` runs: the page's tab closes, nothing else (the engine run of it
+        // is `profile_tests::skip_runs_no_choice_and_closes_the_welcome_tab`).
+        assert_eq!(skip_commands(&m, TabId(3)), leave_commands(TabId(3)));
     }
 
     #[test]

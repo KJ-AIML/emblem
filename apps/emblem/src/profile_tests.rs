@@ -601,6 +601,141 @@ fn a_new_profile_gets_welcome_once_and_a_relaunch_does_not() -> Res<()> {
     Ok(())
 }
 
+/// A crash: what is on disk under `dir` now, while the run still holds its files, copied to a new
+/// world folder. Nothing is flushed and no writer stops (a dropped `WriterHandle` writes what waits,
+/// so a drop is a clean end, not a crash): what a writer still holds in its window is lost, as it
+/// would be if the process died here. The copy is a new file, so it opens without the run's lock.
+fn crash_copy(dir: &Path) -> Res<tempfile::TempDir> {
+    let copy = tempfile::tempdir()?;
+    for file in files_under(dir) {
+        let to = copy.path().join(file.strip_prefix(dir)?);
+        if let Some(parent) = to.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::copy(&file, &to)?;
+    }
+    Ok(copy)
+}
+
+/// Review Focus 3: a crash right after the first-run Welcome opens does not show it again. The
+/// marker is written to the file as the page opens, not when the writer's window (1 s) closes.
+#[test]
+fn a_crash_right_after_welcome_opens_does_not_show_it_again() -> Res<()> {
+    let dir = tempfile::tempdir()?;
+    let mut run = Run::launch(dir.path())?;
+    run.welcome()?
+        .ok_or("a new profile was not shown Welcome")?;
+    // The process dies now: no shutdown, no flush.
+    let crashed = crash_copy(dir.path())?;
+    let mut again = Run::launch(crashed.path())?;
+    assert!(again.state().settings.welcome_shown, "the marker was lost");
+    assert_eq!(again.welcome()?, None, "Welcome was shown a second time");
+    again.finish();
+    run.finish();
+    Ok(())
+}
+
+/// Review Focus 1: a profile that has only history, or only bookmarks (no stored session), is not
+/// new and is not shown Welcome.
+#[test]
+fn a_profile_with_only_history_or_only_bookmarks_is_not_shown_welcome() -> Res<()> {
+    let mut state = with_tab();
+    let history_only = visit(&mut state, "https://a.example/", 5);
+    let mut tree = BookmarkTree::new();
+    tree.add(BookmarkTree::ROOT, "A", &url("https://a.example/"))?;
+    let event = Event::BookmarksChanged(Box::new(tree));
+    state.apply(&event);
+    let bookmarks_only = Persisted::from_event(&event, &state).ok_or("no bookmarks record")?;
+    for (what, record) in [("history", history_only), ("bookmarks", bookmarks_only)] {
+        let dir = tempfile::tempdir()?;
+        let writer = spawn_writer(Store::open(dir.path())?);
+        writer.submit(record);
+        writer.shutdown()?;
+        let mut run = Run::launch(dir.path())?;
+        assert!(
+            run.urls().is_empty(),
+            "{what}: a session was stored: {:?}",
+            run.urls()
+        );
+        assert!(!run.state().settings.welcome_shown, "{what}");
+        assert_eq!(run.welcome()?, None, "{what}: shown Welcome");
+        run.finish();
+    }
+    Ok(())
+}
+
+/// Review Focus 4: Skip (and Esc, which is Skip: `welcome::on_key`) after choices were made on
+/// screen 2 runs none of them, closes the page's tab and lands on a blank tab.
+#[test]
+fn skip_runs_no_choice_and_closes_the_welcome_tab() -> Res<()> {
+    use crate::ui::pages::welcome::{self, WelcomeModel};
+    let dir = tempfile::tempdir()?;
+    let mut run = Run::launch(dir.path())?;
+    let tab = run.welcome()?.ok_or("no Welcome")?;
+    let before = run.state().settings.clone();
+    let accent = run.state().spaces.current_space().accent;
+    let mut model = WelcomeModel::new(&before, accent);
+    model.next();
+    model.set_tabs(emblem_blueprint::TabsPosition::Top);
+    model.set_spaces(true);
+    model.set_accent(3);
+    assert_eq!(
+        welcome::on_key(&model, None, welcome::Key::Escape),
+        welcome::Act::Skip
+    );
+    let commands = welcome::skip_commands(&model, tab);
+    assert!(
+        !commands
+            .iter()
+            .any(|(id, _)| id == "settings.set" || id == "space.setAccent"),
+        "{commands:?}"
+    );
+    for (id, params) in commands {
+        run.ui(&id, params)?;
+    }
+    if welcome::needs_new_tab(&run.state().strip) {
+        run.ui("tab.new", json!({}))?;
+    }
+    assert_eq!(run.state().settings, before, "a setting changed");
+    assert_eq!(run.state().spaces.current_space().accent, accent);
+    assert!(!run.state().strip.tabs.iter().any(|t| t.id == tab));
+    assert!(!run.urls().iter().any(|u| u == "emblem://welcome"));
+    let selected = run.state().strip.selected_tab().ok_or("nothing selected")?;
+    assert!(crate::ui::pages::newtab::shows(selected));
+    run.finish();
+    Ok(())
+}
+
+/// Review Focus 5, through the engine: Spaces on with no swatch picked applies Blue; Spaces off runs
+/// neither `flags.spaces` nor `space.setAccent` and leaves both as they were.
+#[test]
+fn the_finish_commands_set_blue_with_spaces_on_and_nothing_with_them_off() -> Res<()> {
+    use crate::ui::pages::welcome::{FIRST_ACCENT, WelcomeModel};
+    for spaces in [true, false] {
+        let dir = tempfile::tempdir()?;
+        let mut run = Run::launch(dir.path())?;
+        run.welcome()?;
+        let mut model = WelcomeModel::new(&run.state().settings, 0);
+        model.next();
+        model.set_spaces(spaces);
+        let step = model.next();
+        let ids: Vec<&str> = step.run.iter().map(|(id, _)| id.as_str()).collect();
+        if !spaces {
+            assert_eq!(ids, ["settings.set"], "{:?}", step.run);
+        }
+        for (id, params) in step.run {
+            run.ui(&id, params)?;
+        }
+        let state = run.state();
+        assert_eq!(state.settings.flags.spaces, spaces);
+        let want = if spaces { FIRST_ACCENT } else { 0 };
+        assert_eq!(state.spaces.current_space().accent, want, "spaces {spaces}");
+        assert_eq!(emblem_domain::spaces::SPACE_ACCENT_NAMES[6], "Blue");
+        run.finish();
+    }
+    Ok(())
+}
+
 /// Review Focus 1: a profile with data from before the Welcome page (no marker) is not shown it.
 #[test]
 fn an_upgraded_profile_with_history_is_not_shown_welcome() -> Res<()> {
