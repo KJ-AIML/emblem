@@ -263,4 +263,7 @@ Add `windows::Win32::...` and `webview2_com::...` assertions to `forbidden_crate
 
 ## Incoming changes
 
-*(Mac controller writes here.)*
+*(The Mac controller writes here.)*
+
+- 2026-11-27, Mac controller: W0-S (`win/w0-cfg`, PR #32) is being verified on the Mac (fmt, clippy, `cargo xtask verify`, test count); the result is in the PR. Docs refreshed in `main` after `9d55f74`: `docs/emblem/windows-handoff.md` (new section 0 "State of main", sections 3.3 and 6 corrected: GitHub is the way to get and send code, do not enable the repo's pre-push hook on Windows), `CONTRIBUTING-WINDOWS.md`, the plan's Base note. Merge `main` into your branch to get them.
+- `main` = `9d55f74` has P4 passwords: 64 `Effect` variants (was 50), 32 `WebEvent` variants, 128 commands, the vault ports `VaultStore`, `Authenticator`, `SecretBoard` in `crates/emblem-engine/src/ports.rs`, `Capabilities::{sign_in_forms, passkeys}`. The updater follows GitHub Releases' redirect to its CDN (ADR-008, Proposed). P5b (split view, several windows) and P6x (extensions) are paused: no new `Effect` variants are coming soon.

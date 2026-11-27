@@ -20,7 +20,7 @@
 - `docs/decisions/ADR-002-unsafe-crates.md` (the unsafe allow-list a new platform crate joins "by an ADR that supersedes the list").
 - `AGENTS.md`.
 
-**Base:** `main` = `d6b94d4` (P3e close-out) at planning. `p4` (passwords) is in progress and adds 14 `Effect` variants (50 on `main`, 64 on `p4`) and the vault ports (`VaultStore`, `Authenticator`, `SecretBoard`, `ports.rs` on `p4` only). P5b adds `Effect::OpenWindow`/`CloseWindow`; P6x adds about ten `Extension*` effects, `Capabilities::extensions` and ADR-006. W0 to W4 start from `main` as it is when each step starts; W5 needs P4 merged.
+**Base:** `main` = `d6b94d4` (P3e close-out) at planning. `p4` (passwords) is in progress and adds 14 `Effect` variants (50 on `main`, 64 on `p4`) and the vault ports (`VaultStore`, `Authenticator`, `SecretBoard`, `ports.rs` on `p4` only). P5b adds `Effect::OpenWindow`/`CloseWindow`; P6x adds about ten `Extension*` effects, `Capabilities::extensions` and ADR-006. W0 to W4 start from `main` as it is when each step starts; W5 needs P4 merged. **Update 2026-11-27: P4 is merged (`main` = `9d55f74`): 64 `Effect` variants, 32 `WebEvent`s, 128 commands, the vault ports are in `main`; P5b and P6x are paused. W5 now waits only for W2.**
 
 ---
 

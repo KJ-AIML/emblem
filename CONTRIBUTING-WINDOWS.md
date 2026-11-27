@@ -117,7 +117,7 @@ The full text is [AGENTS.md](AGENTS.md) and ADR-001 section 4.
 ## 7. Reporting back
 
 - **A devlog entry per task:** a new file `log/devlog/YYYY-MM-DD-p7-<step>-<slug>.md` with what landed, numbers (tests passed and failed per crate), `[decided-by-agent]` choices with the reason, what needs a Mac check, and what is still open. Never edit an old entry. The template is in the handoff, section 8.1.
-- **The status file** `docs/emblem/windows-status.md` (you create it in W0-S; template in the handoff, section 8.2): steps and their state, "Needs Mac verify", "Proposed gate changes", "Owner items", the API the app needs from the Windows crates. The Mac side reads it, and writes "Incoming changes" for you in the same file.
+- **The status file** `docs/emblem/windows-status.md` (it exists: fill in your machine and step rows; template in the handoff, section 8.2): steps and their state, "Needs Mac verify", "Proposed gate changes", "Owner items", the API the app needs from the Windows crates. The Mac side reads it, and writes "Incoming changes" for you in the same file.
 - **Decide, do not ask.** When you must choose, choose, record it as `[decided-by-agent]` with the reason and keep going. What only the owner can do goes under "Owner items".
 
 ## 8. If you are an AI agent: the first message
