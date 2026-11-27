@@ -64,3 +64,41 @@ After the rebase, `cargo test --workspace --locked`: 3,023 passed, 0 failed, 149
 - **Windows (after the rebase onto W1):** `welcome.rs` now reaches the OS through `crate::platform::sys`, as the other pages do. `emblem-sys-win` gained the same facade: `panels::PickedText` and `panels::open_named_text_file` (a cancelled no-op like its sibling panels until W4) and `os::reduce_motion()` (always `false` until W4 reads `SPI_GETCLIENTAREAANIMATION`). `mark.rs` and the model are plain GPUI and Rust. **Not compiled for Windows:** `cargo check --target x86_64-pc-windows-gnu` stops in gpui's Windows build script on this Mac, so the `emblem-sys-win` additions and the `apps/emblem` Windows build are unchecked. On Windows the menu's Welcome… and the keymap go through `platform::keymap()`; nothing in the page names a Mac key.
 - **Dark-mode contrast of the mark on dark chrome** is tested by numbers (paper on `#232326` is over 12:1; cobalt would be under 3:1), not by eye.
 - **Commit trailer:** the brief asked for `Co-Authored-By: Claude Sonnet 5.5`; the commits carry `Claude Opus 5.5`, which is the model that did the work (the session's attribution rule).
+
+## Review fixes
+
+An independent review found no blockers and the items below. Each is a new commit on `feat/welcome-peel` (no amend, no rebase), tests first where behaviour changed.
+
+### What changed
+
+1. **Small windows (`d2c2fc9`).** `welcome::page_layout(slot_w, slot_h)` (pure) places the page: the 960 x 640 frame whole and centred at that size and above (the design, unchanged), else the slot's size in each axis with the screen scrolling inside it (`overflow_scroll`); Skip pinned to the frame's top right; the bottom row pinned to its bottom (88 high, or 64 when the slot is shorter than 640), its margin `56 * w / 960` clamped to 12..56, the dots dropped when they do not fit between Back and Next. With the screen scrolling, Skip's row and the bottom row get the page's ground on screens 2 and 3. The view measures the slot with a canvas each frame and draws once more when the size changed. Test `skip_back_and_next_stay_in_the_smallest_slot`: at 520 x 360 (the window minimum), the narrowest card (320 x 300), 960 x 640 and 1400 x 900, Skip, Back and Next are inside the slot and the frame and do not overlap; at 960 x 640 it is the design's frame exactly.
+2. **Windows bookmark step (`d7bc33a`).** `platform::CAN_PICK_FILE` (true on macOS, false on Windows until W4). Without it screen 3 is the four fact cards across the row (416 points each instead of 276; `welcome::light_layout`, pure data) and Tab never stops on Choose file…. Test `screen_three_has_the_bookmark_panel_only_where_a_file_can_be_picked`.
+3. **Reduce motion (`9b704da`).** No more `cx.set_reduce_motion` (it was app-wide and ran from render). The page reads `os::reduce_motion()` when it is made and when a Welcome tab is shown anew (never per frame) into its own `still` flag; with it on, screen 1 draws `settled_hero()` with no animation (`hero_shown(still, delta)`), the preview does not cross-fade and the cards do not rise. The tests that searched the source text are gone; `reduced_motion_shows_the_settled_frame` and `the_peel_animation_has_a_fixed_end` now test `hero_shown`, `settled_hero` and `hero_frame`.
+4. **Tests that could not fail, and the marker (`51d79e2`).**
+   - (b) **The marker was debounced.** `page.open` emits `SettingsChanged`; the settings record went to the world writer, which writes at most once per `WRITE_DEBOUNCE` (1 s). A crash in that second lost the marker and showed Welcome again (Review Focus 3 broken). `AppHost::persist` now has the writer write that one record at once (`WriterHandle::with_store(|_| ())`, the existing write-what-waits path), once per world (`marker_on_disk`, true at launch when the stored settings have it). No new command, no gate file. Test `a_crash_right_after_welcome_opens_does_not_show_it_again`: after Welcome opens, the world's files are copied while the run still holds them (no shutdown, no flush; a dropped `WriterHandle` flushes in `Drop`, so a drop is a clean end, not a crash), and the copy is launched: no Welcome. It failed before the fix (the copy had no marker) and passes after.
+   - (a) `welcome::skip_commands` is what `WelcomePage::skip` runs; `skip_runs_no_choice_and_closes_the_welcome_tab` runs it through the engine after choices were made (tabs top, Spaces on, a colour): no `settings.set` or `space.setAccent`, settings and accent unchanged, the Welcome tab closed, a blank tab selected. GPUI has no test context in this crate (no `test-support` feature), so the `WelcomePage` entity itself is not driven.
+   - (c) `a_profile_with_only_history_or_only_bookmarks_is_not_shown_welcome`: a world with only a visit row, and one with only a bookmarks document (no session), are not shown Welcome.
+   - (d) `the_finish_commands_set_blue_with_spaces_on_and_nothing_with_them_off`: the model's commands run through the engine: Spaces on with no pick gives `flags.spaces` true and accent 6 (Blue); Spaces off runs only `settings.set tabs_position`, and both stay as they were.
+5. **Nits.** `40e2002`: `Stops::faded` multiplied the alpha twice; fixed, test with a half see-through colour (`fading_a_stop_multiplies_its_alpha_once`). `b091235`: "Imported N bookmarks" counted folders too (`bookmark.import`'s `added` is folders and links); the page now counts the links under the folder the answer names (`welcome::imported_links`); tested through the engine (a nested file: `added` 4, the page says 2; one link: "Imported 1 bookmark").
+
+### Numbers
+
+- `emblem`: 835 passed, 6 ignored (827 before the review fixes; new: the 5 profile tests above, `skip_back_and_next_…`, `screen_three_…`, `fading_a_stop_…`; `skip_applies_nothing` now checks `skip_commands`).
+- `cargo test --workspace --locked`: 3,031 passed, 0 failed, 149 ignored. `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo xtask verify` (128 commands): pass.
+
+### [decided-by-agent]
+
+These replace decision 8 (a small slot clipped the frame) and decision 11 (GPUI's app-wide reduce motion) above.
+
+12. **Scroll, not scale**, for small slots: GPUI cannot scale a tree of `div`s. The screen scrolls in both axes (at 520 wide the design's right column is past the edge; vertical only would hide it).
+13. **The slot is measured** (a canvas in the page, like `page_slot`'s) so the layout is the tested function itself, not a flex copy of it. The first frame of a new window size uses the last size; a change asks for one more frame (`on_next_frame`), then nothing.
+14. **Bands only on screens 2 and 3**: on screen 1 the bottom row stays on the field (a band of one colour would cut the gradient); its buttons are drawn over the sticker when the slot is short.
+15. **The marker is written at once inside `AppHost::persist`**, not in `main` after `page.open`: it covers both the first run and the first Emblem > Welcome…, and the profile tests go through the same host.
+16. **The bookmark count is taken from the tree** (links under the answer's `folder`), not by changing `bookmark.import`'s answer (that would change a command's output schema).
+17. **Windows screen 3**: the cards widen to fill the panel's room (416 points) rather than staying 276 with a gap.
+
+### Still open (review fixes)
+
+- **The import's line is said twice**: after an import from the page, `notice::for_result` also puts "Imported N bookmarks." in the notice bar, and that line still counts folders (`bookmarks::import_note` reads `added`). Left as it was, per the review.
+- **Not compiled for Windows**: `platform::CAN_PICK_FILE` (one `cfg(windows)` const) and the page code that reads it are unchecked on Windows, as before (`cargo check --target x86_64-pc-windows-gnu` stops in gpui's build script on this Mac). No `emblem-sys-win` code changed.
+- **Not looked at**: the small-window layout and the scroll were tested as arithmetic only; the app was not run (no screenshots, no System Events). A keyboard stop (Tab) on a control scrolled out of view does not scroll it into view.

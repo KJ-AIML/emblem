@@ -12,10 +12,11 @@
 //!   `settings.set tabs_position`, `settings.set flags.spaces` only when Spaces are on (or were
 //!   turned on by an earlier Next and are now off again), then `space.setAccent` when on. Skip and
 //!   Esc apply nothing (`commands_on_skip`). Spaces are never turned on silently (R6).
-//! - **Bookmarks.** One optional step: pick a file (the bookmarks page's panel), then Import
-//!   (`bookmark.import {html}`): `BookmarkStep` moves Idle, Picked, Importing, then Done with the
-//!   count or Failed (a file that is no bookmarks export, or one that could not be read: nothing is
-//!   imported either way).
+//! - **Bookmarks.** One optional step, offered only where the OS's file picker is in
+//!   (`platform::CAN_PICK_FILE`: not on Windows until W4): pick a file (the bookmarks page's
+//!   panel), then Import (`bookmark.import {html}`): `BookmarkStep` moves Idle, Picked, Importing,
+//!   then Done with the count of bookmarks or Failed (a file that is no bookmarks export, or one
+//!   that could not be read: nothing is imported either way).
 //!
 //! **When it opens on its own** (`first_run_decision`): only for a new profile, one with no
 //! `welcome_shown` marker and no stored session, history or bookmarks, and never with a private tab
