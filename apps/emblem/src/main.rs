@@ -70,7 +70,7 @@ mod update_flow_tests;
 mod updater;
 #[cfg(any(target_os = "macos", windows))]
 mod vault;
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(windows, test))]
 mod win_accel;
 #[cfg(any(target_os = "macos", windows))]
 mod wiring;

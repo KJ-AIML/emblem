@@ -4,12 +4,16 @@
 //! Emblem never downloads the installer itself (R2): clicking the button asks Windows to open
 //! Microsoft's download page in the system default browser.
 
+// The window is Windows only; on other systems the module holds the copy for its tests.
+#[cfg(windows)]
 use gpui::{
     App, AppContext as _, Bounds, Context, MouseButton, TitlebarOptions, Window, WindowBounds,
     WindowOptions, div, prelude::*, px, size,
 };
 
+#[cfg(windows)]
 use crate::platform::sys::trampoline;
+#[cfg(windows)]
 use crate::ui::theme::Theme;
 
 /// Official Microsoft WebView2 Runtime download page (never fetched by Emblem, R2).
@@ -22,8 +26,10 @@ pub const HEADING: &str = "Microsoft Edge WebView2 Runtime is required";
 pub const MESSAGE: &str = "Emblem uses the Microsoft Edge WebView2 Runtime to display web pages. \
     Install the Evergreen Runtime from Microsoft, then reopen Emblem.";
 
+#[cfg(windows)]
 struct Wv2MissingView;
 
+#[cfg(windows)]
 impl Render for Wv2MissingView {
     fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::for_appearance(window.appearance());

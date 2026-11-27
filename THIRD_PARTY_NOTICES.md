@@ -543,6 +543,9 @@ After you add, remove or upgrade a dependency, regenerate the table and commit t
 | web-sys | 0.3.107 | Apache-2.0, MIT |
 | web-time | 1.1.0 | Apache-2.0, MIT |
 | web_atoms | 0.3.0 | Apache-2.0, MIT |
+| webview2-com | 0.39.1 | MIT |
+| webview2-com-macros | 0.8.1 | MIT |
+| webview2-com-sys | 0.39.1 | MIT |
 | weezl | 0.1.12 | Apache-2.0, MIT |
 | wgpu | 30.0.0 | Apache-2.0, MIT |
 | wgpu-core | 30.0.0 | Apache-2.0, MIT |
@@ -17880,6 +17883,9 @@ Their licence is the standard text in "Standard licence texts" above; for MIT, t
 | spirv | 0.4.0+sdk-1.4.341.0 | Apache-2.0 | Lei Zhang <antiagainst@gmail.com> |
 | svg_fmt | 0.4.5 | MIT/Apache-2.0 | Nicolas Silva <nical@fastmail.com> |
 | taffy | 0.15.0 | MIT | Alice Cecile <alice.i.cecile@gmail.com>, Johnathan Kelley <jkelleyrtp@gmail.com>, Nico Burns <nico@nicoburns.com> |
+| webview2-com-macros | 0.8.1 | MIT | not named |
+| webview2-com-sys | 0.39.1 | MIT | not named |
+| webview2-com | 0.39.1 | MIT | not named |
 | winapi-i686-pc-windows-gnu | 0.4.0 | MIT/Apache-2.0 | Peter Atashian <retep998@gmail.com> |
 | winapi-x86_64-pc-windows-gnu | 0.4.0 | MIT/Apache-2.0 | Peter Atashian <retep998@gmail.com> |
 | zune-inflate | 0.2.54 | MIT OR Apache-2.0 OR Zlib | not named |
