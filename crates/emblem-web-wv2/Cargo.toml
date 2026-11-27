@@ -30,6 +30,7 @@ undocumented_unsafe_blocks = "deny"
 emblem-primitives.workspace = true
 emblem-domain.workspace = true
 emblem-engine.workspace = true
+serde_json.workspace = true
 webview2-com.workspace = true
 windows-core.workspace = true
 windows = { workspace = true, features = [

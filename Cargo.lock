@@ -1296,6 +1296,7 @@ dependencies = [
  "emblem-domain",
  "emblem-engine",
  "emblem-primitives",
+ "serde_json",
  "tempfile",
  "webview2-com",
  "windows 0.62.2",
