@@ -247,7 +247,7 @@ impl WkEngine {
     }
 
     /// The view of `surface`, for the app to place (`HostView::place`). `None` once it is gone.
-    pub fn ns_view(&self, surface: SurfaceId) -> Option<Retained<NSView>> {
+    pub fn native_view(&self, surface: SurfaceId) -> Option<Retained<NSView>> {
         self.views
             .values()
             .find(|v| v.surface == surface)
