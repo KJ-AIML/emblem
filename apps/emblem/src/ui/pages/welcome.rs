@@ -24,12 +24,12 @@
 //! ends), so a crash cannot show it twice. A test world (`--world`) follows the same rule: its own
 //! profile, its own marker (R9).
 
+use crate::platform::sys::panels::PickedText;
+use crate::platform::sys::trampoline;
 use emblem_blueprint::{Settings, TabsPosition};
 use emblem_domain::spaces::SPACE_ACCENT_NAMES;
 use emblem_domain::{BrowserState, InternalPage, SessionDoc};
 use emblem_primitives::TabId;
-use emblem_sys_mac::panels::PickedText;
-use emblem_sys_mac::trampoline;
 use std::time::Duration;
 
 use gpui::{
@@ -647,7 +647,7 @@ impl WelcomePage {
         self.pending = None;
         self.hello_shown += 1;
         // The person's "reduce motion", read again each time the page appears (cheap).
-        cx.set_reduce_motion(emblem_sys_mac::os::reduce_motion());
+        cx.set_reduce_motion(crate::platform::sys::os::reduce_motion());
     }
 
     fn run(&mut self, id: &str, params: Value, cx: &mut Context<WelcomePage>) -> Option<Value> {
@@ -743,7 +743,7 @@ impl WelcomePage {
     fn choose(&mut self, cx: &mut Context<WelcomePage>) {
         let weak = cx.entity().downgrade();
         let async_cx = cx.to_async();
-        emblem_sys_mac::panels::open_named_text_file(
+        crate::platform::sys::panels::open_named_text_file(
             "Choose a bookmarks file (HTML) to import",
             emblem_domain::bookmarks::MAX_DOC_BYTES,
             move |result| {
@@ -760,7 +760,7 @@ impl WelcomePage {
 
     fn picked(
         &mut self,
-        result: Result<Option<PickedText>, emblem_sys_mac::panels::PanelError>,
+        result: Result<Option<PickedText>, crate::platform::sys::panels::PanelError>,
         cx: &mut Context<WelcomePage>,
     ) {
         match result {
@@ -2723,7 +2723,7 @@ mod tests {
         // `App::reduce_motion` is set; the page sets it from the system each time it appears.
         assert_eq!(hero_at(1.), hero_frame(HERO_MS));
         let source = include_str!("welcome.rs");
-        assert!(source.contains("cx.set_reduce_motion(emblem_sys_mac::os::reduce_motion())"));
+        assert!(source.contains("cx.set_reduce_motion(crate::platform::sys::os::reduce_motion())"));
     }
 
     #[test]

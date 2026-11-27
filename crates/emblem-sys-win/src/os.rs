@@ -9,6 +9,12 @@ use windows::core::{PCSTR, w};
 
 type RtlGetVersionFn = unsafe extern "system" fn(*mut OSVERSIONINFOW) -> i32;
 
+/// Does the person ask for less motion? Always `false` until W4 reads Windows' "Show animations"
+/// setting (`SPI_GETCLIENTAREAANIMATION`): the Welcome page then plays its one 1.5 s animation.
+pub fn reduce_motion() -> bool {
+    false
+}
+
 /// The running Windows version (`10.0.26300` on Windows 11 24H2+), or `None` if unavailable.
 pub fn os_version() -> Option<OsVersion> {
     // SAFETY: `ntdll.dll` is always loaded in every Win32 process; `w!("ntdll.dll")` is NUL-terminated.

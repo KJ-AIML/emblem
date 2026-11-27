@@ -1,6 +1,6 @@
 # 2026-11-27: Peel, the Welcome page and the in-app mark (Tasks 2 to 4)
 
-Branch `feat/welcome-peel`. Plan: `docs/plans/2026-11-27-emblem-peel-icon-welcome-plan.md`, Tasks 2, 3, 4. Design: `docs/plans/2026-11-27-emblem-peel-icon-welcome-design.md`. Visual source: `docs/emblem/design/peel/` (`STYLE.md`, `onboarding.html`). Task 1 (the icon, `xtask/src/icon.rs`, `assets/Emblem.icns`) is on `feat/icon-peel` and was not touched here.
+Branch `feat/welcome-peel`, rebased onto `fix/main-mac-build` (`3417b01`, origin/main `7d1cba1` with the W1 Windows merges plus the macOS build fix). The rebase had no conflicts. Plan: `docs/plans/2026-11-27-emblem-peel-icon-welcome-plan.md`, Tasks 2, 3, 4. Design: `docs/plans/2026-11-27-emblem-peel-icon-welcome-design.md`. Visual source: `docs/emblem/design/peel/` (`STYLE.md`, `onboarding.html`). Task 1 (the icon, `xtask/src/icon.rs`, `assets/Emblem.icns`) is on `feat/icon-peel` and was not touched here.
 
 ## What landed
 
@@ -24,15 +24,15 @@ Branch `feat/welcome-peel`. Plan: `docs/plans/2026-11-27-emblem-peel-icon-welcom
 ## Tests
 
 Counts after the last commit (`cargo test -p <crate>`; all pass):
-- `emblem`: 820 passed, 6 ignored (was 793 before Task 2). New: the 14 model and rule tests, 3 keyboard and leave tests, `the_page_takes_the_keyboard_…`, `the_copy_is_the_designs_and_its_only_numbers_are_the_published_ones`, `the_peel_animation_has_a_fixed_end`, `reduced_motion_shows_the_settled_frame`, `the_preview_mark_takes_the_accent_with_spaces_on`, the 4 mark tests (`mark_paths_are_inside_their_box`, `an_uncut_sticker_…`, `the_dark_mark_uses_paper_for_the_sticker`, `the_new_tab_page_draws_the_mark_and_no_picture`), `welcome_is_in_the_emblem_menu_after_about`, and 2 profile tests (`a_new_profile_gets_welcome_once_and_a_relaunch_does_not`, `an_upgraded_profile_with_history_is_not_shown_welcome`).
+- `emblem`: 827 passed, 6 ignored after the rebase (820 before it, on the old main; 793 before Task 2). New: the 14 model and rule tests, 3 keyboard and leave tests, `the_page_takes_the_keyboard_…`, `the_copy_is_the_designs_and_its_only_numbers_are_the_published_ones`, `the_peel_animation_has_a_fixed_end`, `reduced_motion_shows_the_settled_frame`, `the_preview_mark_takes_the_accent_with_spaces_on`, the 4 mark tests (`mark_paths_are_inside_their_box`, `an_uncut_sticker_…`, `the_dark_mark_uses_paper_for_the_sticker`, `the_new_tab_page_draws_the_mark_and_no_picture`), `welcome_is_in_the_emblem_menu_after_about`, and 2 profile tests (`a_new_profile_gets_welcome_once_and_a_relaunch_does_not`, `an_upgraded_profile_with_history_is_not_shown_welcome`).
 - `emblem-engine`: 681 (new: `page_open_welcome_opens_the_page`).
 - `emblem-domain`: 661 (new: `welcome_page_has_name_title_and_parses`; the session test now also checks that a Welcome tab is not kept).
-- `emblem-blueprint`: 81 (new: `old_settings_files_read_with_welcome_shown_false`; the round trip covers the new field).
+- `emblem-blueprint`: 84 after the rebase (81 before; new: `old_settings_files_read_with_welcome_shown_false`; the round trip covers the new field).
 - `emblem-primitives`: 56; `emblem-sys-mac`: 121, 2 ignored (new: `a_picked_file_carries_its_name_…`, `reduce_motion_is_read_without_a_crash`).
 
 Review Focus 1 to 6 each have a test: 1 (`a_profile_with_data_and_no_marker_is_not`, `an_upgraded_profile_with_history_…`), 2 (`a_private_tab_is_never_the_first_run_host`, the profile test checks a normal tab; a test world follows the same rule with its own profile), 3 (`the_marker_stops_it_…`, the relaunch in the profile test), 4 (`skip_applies_nothing`, `back_keeps_the_choices`, `spaces_off_…`), 5 (`spaces_on_without_a_pick_applies_blue`, `spaces_off_runs_no_flag_and_no_accent`), 6 (`the_import_step_moves_idle_picked_done_and_failed`). 7 and 8 are Task 1's.
 
-`cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo xtask verify` (layers, never-abort, purity, unsafe, tests, commands-complete 128) all pass at each commit.
+After the rebase, `cargo test --workspace --locked`: 3,023 passed, 0 failed, 149 ignored. `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo xtask verify` (layers, never-abort, purity, unsafe, tests, commands-complete 128) all pass at each commit.
 
 ## In the running app (bench bundle only)
 
@@ -60,6 +60,7 @@ Review Focus 1 to 6 each have a test: 1 (`a_profile_with_data_and_no_marker_is_n
 
 - **Look at it:** with Screen Recording allowed for the terminal (or by hand), compare the three screens in light and dark with `onboarding.html#1-still`, `#2`, `#2-spaces-on`, `#3`, `#3-done`, `#3-error`, and the new-tab mark at 64 points. Things to check: the field's missing middle stop, the flap gradients, the segment and swatch rings, and text metrics against the HTML (GPUI's system font has no letter-spacing setting here).
 - **`cargo xtask bench daily`** was not run. Its fresh world now opens with a Welcome tab (decision 3). The checks diff tab sets and should not care, but that is unverified.
-- **Left behind by the app check:** the test world folder `~/Library/Application Support/Emblem (bench-welcome-25011)` and its WebKit store under `~/Library/WebKit/app.emblem.Emblem.bench/WebsiteDataStore/`. I was told not to delete recursively; remove them by hand.
+- **Left behind by the app check:** remove these two folders by hand (I was told not to delete recursively): `/Users/kjct0s_/Library/Application Support/Emblem (bench-welcome-25011)` and its WebKit store `/Users/kjct0s_/Library/WebKit/app.emblem.Emblem.bench/WebsiteDataStore/b262dbf3-c7af-55c3-a973-fb2a8b842eb5` (the UUID v5 of the world name; the other folder there, `2015a14a-…`, is an older world's and is not this run's).
+- **Windows (after the rebase onto W1):** `welcome.rs` now reaches the OS through `crate::platform::sys`, as the other pages do. `emblem-sys-win` gained the same facade: `panels::PickedText` and `panels::open_named_text_file` (a cancelled no-op like its sibling panels until W4) and `os::reduce_motion()` (always `false` until W4 reads `SPI_GETCLIENTAREAANIMATION`). `mark.rs` and the model are plain GPUI and Rust. **Not compiled for Windows:** `cargo check --target x86_64-pc-windows-gnu` stops in gpui's Windows build script on this Mac, so the `emblem-sys-win` additions and the `apps/emblem` Windows build are unchecked. On Windows the menu's Welcome… and the keymap go through `platform::keymap()`; nothing in the page names a Mac key.
 - **Dark-mode contrast of the mark on dark chrome** is tested by numbers (paper on `#232326` is over 12:1; cobalt would be under 3:1), not by eye.
 - **Commit trailer:** the brief asked for `Co-Authored-By: Claude Sonnet 5.5`; the commits carry `Claude Opus 5.5`, which is the model that did the work (the session's attribution rule).
