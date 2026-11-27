@@ -1,6 +1,6 @@
 # Emblem: the Peel icon and the Welcome page (design)
 
-Status: **Proposed**, waiting for the owner's approval. Date: 2026-11-27. Size: a project (an icon, a new mark in the app, a first-run page, two settings it acts on).
+Status: **Approved** by the owner on 2026-11-27 (the design, the gate change to `xtask/src/icon.rs` and `assets/Emblem.icns`, and the finished screens and style guide in `docs/emblem/design/peel/`: "wow love it"). Plan: `docs/plans/2026-11-27-emblem-peel-icon-welcome-plan.md`. Date: 2026-11-27. Size: a project (an icon, a new mark in the app, a first-run page, two settings it acts on).
 Reference files (a prototype, not product code): `docs/emblem/design/peel/` (`icon.svg`, `mark.svg`, `mark-mono.svg`, `onboarding.html`).
 
 ## Intent and why
@@ -73,6 +73,7 @@ Copy is English, plain and short. Numbers come only from the measurements in `RE
 7. Reduced motion means no animation (the page appears settled).
 8. People who already have a profile never see the Welcome page automatically (a new profile only); Emblem > Welcome… still opens it.
 9. **Scope and order.** In scope without a gate: a new `InternalPage::Welcome` in `emblem-domain` and its `page.open` parsing, the settings key, the Welcome view, the new in-app mark. **Work in two tasks:** (T1) mark artwork, Welcome page and first-run rule (no gate file touched); (T2) the icon port into `xtask icon`, which starts only after the owner's OK on the gate and rewrites the tests `committed_icns_is_what_the_generator_makes` and `the_icon_is_a_rounded_square_with_a_mark…`. The controller decides "A took too long, use B": if the 16 and 32 px renders are not acceptable after two review rounds, switch to B.
+11. **When choices apply.** The choices on screen 2 are applied when the person presses Next on that screen or Start browsing; Skip and Esc apply nothing. Turning Spaces on pre-selects Blue.
 10. **Which mark where.** On light surfaces (new-tab page, Welcome light) the in-app mark is `mark.svg` as drawn: a **cobalt sticker with a light flap**. On dark surfaces it is the variant described above (cream sticker, cobalt flap). The icon with its tile is the cream sticker on cobalt. `newtab-mark.png` is replaced by the mark that matches the page's appearance (light or dark).
 
 ## What is left to the builder

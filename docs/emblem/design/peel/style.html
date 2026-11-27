@@ -1,0 +1,303 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Emblem Peel: Welcome style guide</title>
+<style>
+.t-light{--chrome:#F2F2F4;--page:#FFFFFF;--rule:#D9D9DE;--ink:#1D1D1F;--ink-dim:#65656B;--field:#FFFFFF;--panel:#FFFFFF;--card-edge:rgba(0,0,0,.08);--neutral-card:#F2F2F2;--accent:#0A64D8;--accent-hover:#095AC2;--accent-press:#0850AD;--on-accent:#FFFFFF;--tab-hover:#E4E4E8;--tab-selected:#FFFFFF;--tile:#DCDCE2;--tile-hover:#CDCDD4;--frame:#F4F4F4;--warn:#C0392B;--corner-a:#91B9ED;--shade:rgba(0,0,0,.10);--lift:0 10px 28px rgba(0,0,0,.10)}
+.t-dark{--chrome:#232326;--page:#1B1B1D;--rule:#3A3A3F;--ink:#F2F2F4;--ink-dim:#8E8E94;--field:#2C2C30;--panel:#2C2C30;--card-edge:rgba(255,255,255,.08);--neutral-card:#232326;--accent:#4C9BFF;--accent-hover:#62A7FF;--accent-press:#4388E0;--on-accent:#0B1630;--tab-hover:#2E2E32;--tab-selected:#3A3A3F;--tile:#46464C;--tile-hover:#525258;--frame:#131313;--warn:#FF6B5B;--corner-a:#4070AC;--shade:rgba(0,0,0,.35);--lift:0 10px 28px rgba(0,0,0,.40)}
+*{box-sizing:border-box}
+body{margin:0;background:#FAFAFA;color:#1D1D1F;font:13px/18px -apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;-webkit-font-smoothing:antialiased}
+.wrap{width:1200px;padding:56px 56px 72px}
+header{display:flex;align-items:center;gap:20px;margin-bottom:48px}
+header h1{font-size:32px;line-height:38px;margin:0;letter-spacing:-.02em}
+header p{margin:4px 0 0;color:#65656B}
+section{margin-top:56px}
+h2{font-size:20px;line-height:26px;margin:0 0 4px;letter-spacing:-.01em}
+.note{color:#65656B;margin:0 0 20px;max-width:760px}
+h3{font-size:12px;font-weight:600;color:#65656B;margin:24px 0 10px}
+code,.mono{font:11px/15px ui-monospace,"SF Mono",Menlo,monospace}
+
+/* colour chips */
+.chips{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}
+.chip{border-radius:10px;overflow:hidden;box-shadow:0 0 0 1px rgba(0,0,0,.08);background:#fff}
+.chip .sw{height:56px;display:flex}
+.chip .sw i{flex:1}
+.chip .meta{padding:8px 10px 10px}
+.chip b{display:block;font-size:12px}
+.chip .mono{color:#65656B}
+.pairs{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}
+.acc{display:grid;grid-template-columns:repeat(8,1fr);gap:10px}
+.acc .c{height:40px;border-radius:20px;width:40px}
+.acc div{font-size:12px}
+
+/* type */
+.type{display:grid;grid-template-columns:170px 1fr;row-gap:14px;align-items:baseline}
+.type .spec{color:#65656B}
+
+/* spacing, radii, elevation */
+.row{display:flex;gap:24px;align-items:flex-end;flex-wrap:wrap}
+.sp{display:flex;flex-direction:column;align-items:center;gap:6px;font-size:11px;color:#65656B}
+.sp i{display:block;background:#0A64D8;opacity:.8;width:16px}
+.rad{width:84px;height:64px;background:#F2F2F2;box-shadow:inset 0 0 0 1px rgba(0,0,0,.12)}
+.cap{font-size:11px;color:#65656B;margin-top:6px;text-align:center}
+
+/* specimen panels */
+.pair{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+.pair.stack{grid-template-columns:1fr;gap:8px}
+.pair.stack .panel{padding:14px 22px}
+.panel{border-radius:12px;padding:20px 22px;background:var(--page);color:var(--ink);box-shadow:0 0 0 1px rgba(0,0,0,.08)}
+.panel .lab{font-size:11px;color:var(--ink-dim);margin-top:8px;text-align:center}
+.states{display:grid;grid-template-columns:repeat(5,1fr);gap:8px;align-items:center;justify-items:center}
+.states .h{font-size:11px;color:var(--ink-dim);margin-bottom:6px}
+
+.btn{height:34px;padding:0 16px;border-radius:8px;border:0;font:600 13px/1 -apple-system,sans-serif;display:inline-flex;align-items:center;white-space:nowrap}
+.btn.primary{background:var(--accent);color:var(--on-accent)}
+.btn.primary.is-hover{background:var(--accent-hover)} .btn.primary.is-press{background:var(--accent-press)}
+.btn.brand{background:#F6EEDD;color:#1A2E9E} .btn.brand.is-hover{background:#FFF8EA} .btn.brand.is-press{background:#EBDDC2}
+.btn.secondary{background:transparent;color:var(--ink);box-shadow:inset 0 0 0 1px var(--rule)}
+.btn.secondary.is-hover{background:var(--tab-hover)} .btn.secondary.is-press{background:var(--tile)}
+.text-btn{height:30px;padding:0 10px;border-radius:6px;border:0;background:transparent;color:var(--ink-dim);font:500 13px/1 -apple-system,sans-serif}
+.text-btn.is-hover{background:var(--tab-hover);color:var(--ink)} .text-btn.is-press{background:var(--tile);color:var(--ink)}
+.is-focus{box-shadow:0 0 0 2px var(--gap,var(--page)),0 0 0 4px var(--ring,var(--accent))!important}
+.btn.secondary.is-focus{box-shadow:inset 0 0 0 1px var(--rule),0 0 0 2px var(--page),0 0 0 4px var(--accent)!important}
+.is-off{opacity:.4}
+.brandbg{background:linear-gradient(135deg,#3D64F5,#2647D8 55%,#1A2E9E);--ring:#F6EEDD;--gap:#2647D8}
+.t-dark.brandbg{background:linear-gradient(135deg,#2C4FE0,#1E36B4 55%,#12207A);--gap:#1E36B4}
+
+.switch{position:relative;width:36px;height:20px;border-radius:10px;background:var(--tile)}
+.switch::after{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:8px;background:var(--page)}
+.switch.on{background:var(--accent)} .switch.on::after{left:18px}
+.switch.is-hover{background:var(--tile-hover)} .switch.on.is-hover{background:var(--accent-hover)}
+.switch.is-press::after{width:19px} .switch.on.is-press::after{left:15px}
+
+.seg{display:flex;gap:2px;padding:3px;border-radius:10px;background:var(--neutral-card);box-shadow:inset 0 0 0 1px var(--card-edge);width:200px}
+.seg span{flex:1;height:28px;border-radius:7px;display:flex;align-items:center;justify-content:center;color:var(--ink-dim);font-size:12px;font-weight:500}
+.seg span.sel{background:var(--tab-selected);color:var(--ink);font-weight:600;box-shadow:0 0 0 1px var(--card-edge),0 1px 2px rgba(0,0,0,.08)}
+.seg span.is-hover{background:var(--tab-hover);color:var(--ink)} .seg span.is-press{background:var(--tile);color:var(--ink)}
+
+.swr{display:flex;gap:10px;padding:4px}
+.swr i{width:22px;height:22px;border-radius:11px;background:var(--c)}
+.swr i.sel{box-shadow:0 0 0 2px var(--page),0 0 0 4px var(--c)}
+.swr i.is-hover{box-shadow:0 0 0 2px var(--page),0 0 0 4px var(--rule)}
+.swr i.sel.is-focus{box-shadow:0 0 0 2px var(--page),0 0 0 4px var(--c),0 0 0 6px var(--accent)!important}
+
+.fact{position:relative;width:100%;height:96px;padding:14px 16px;border-radius:10px;background:var(--neutral-card);box-shadow:inset 0 0 0 1px var(--card-edge)}
+.fact strong{display:block;font-size:15px;line-height:20px;font-weight:600}
+.fact span{display:block;margin-top:4px;color:var(--ink-dim);font-size:12px;line-height:16px}
+.corner{position:absolute;right:0;bottom:0;width:30px;height:30px}
+.dots{display:flex;gap:6px;align-items:center}
+.dots i{width:6px;height:6px;border-radius:3px;background:var(--rule)} .dots i.on{width:18px;background:var(--ink)}
+.dots.b i{background:rgba(246,238,221,.32)} .dots.b i.on{background:#F6EEDD}
+
+.marks{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+.mk{border-radius:12px;padding:20px 22px}
+.mk .line{display:flex;align-items:center;gap:28px;margin:6px 0 14px}
+.mk .lab{font-size:11px;opacity:.7}
+.mono-m{display:inline-block;background:currentColor;-webkit-mask-size:100% 100%}
+.icons{display:flex;align-items:flex-end;gap:28px;flex-wrap:wrap}
+.zoom{image-rendering:pixelated}
+.frames{display:grid;grid-template-columns:repeat(6,1fr);gap:10px}
+.frames div{border-radius:10px;background:linear-gradient(135deg,#3D64F5,#2647D8 55%,#1A2E9E);aspect-ratio:1;display:flex;align-items:center;justify-content:center}
+table{border-collapse:collapse;width:100%;font-size:12px}
+td,th{text-align:left;padding:6px 8px;border-bottom:1px solid #E4E4E8;vertical-align:top}
+th{color:#65656B;font-weight:600}
+</style>
+</head>
+<body>
+<div class="wrap">
+<header>
+  <span id="hdmark"></span>
+  <div><h1>Emblem Peel: Welcome style guide</h1>
+  <p>Tokens, components and artwork for <code>emblem://welcome</code>. Everything on the page is a rounded rect, circle, path, solid or linear fill, opacity or rotation.</p></div>
+</header>
+
+<section>
+  <h2>Colour</h2>
+  <p class="note">Brand colours appear only on screen 1 (the hero field, the sticker, its primary button) and in the marks. Every other surface and control uses the app’s own pairs from <code>theme.rs</code>, so the page matches Settings.</p>
+  <h3>Brand</h3>
+  <div class="chips" id="brand"></div>
+  <h3>App pairs (light | dark)</h3>
+  <div class="pairs" id="pairs"></div>
+  <h3>Space accents (theme.rs SWATCHES, HSL to hex; same in both appearances)</h3>
+  <div class="acc" id="acc"></div>
+</section>
+
+<section>
+  <h2>Type</h2>
+  <p class="note">The system font (SF Pro), as GPUI uses it. Sizes in points; one weight step between levels.</p>
+  <div class="type">
+    <div class="spec">Display 40/44 Bold, -2 %</div><div style="font-size:40px;line-height:44px;font-weight:700;letter-spacing:-.02em">Hello. This is Emblem.</div>
+    <div class="spec">Title 28/34 Bold, -1.5 %</div><div style="font-size:28px;line-height:34px;font-weight:700;letter-spacing:-.015em">Make it yours</div>
+    <div class="spec">Lead 17/24 Regular (hero)</div><div style="font-size:17px;line-height:24px">A small browser that sits lightly on your Mac.</div>
+    <div class="spec">Lead 15/22 Regular, INK_DIM</div><div style="font-size:15px;line-height:22px;color:#65656B">You can change both later in Settings.</div>
+    <div class="spec">Card title 17/22 Semibold</div><div style="font-size:17px;line-height:22px;font-weight:600">Tabs that sleep</div>
+    <div class="spec">Panel title 15/20 Semibold</div><div style="font-size:15px;line-height:20px;font-weight:600">Bring your bookmarks</div>
+    <div class="spec">Body 13/18 Regular</div><div>Spaces keep groups of tabs apart, each with its own colour. This also turns on profiles.</div>
+    <div class="spec">Button 13 Semibold; small 12</div><div style="font-weight:600">Start browsing</div>
+    <div class="spec">Label 12/16 Semibold, INK_DIM</div><div style="font-size:12px;font-weight:600;color:#65656B">Colour of your first Space</div>
+    <div class="spec">Caption 11/15 Regular</div><div style="font-size:11px;line-height:15px;color:#65656B">Optional</div>
+  </div>
+</section>
+
+<section>
+  <h2>Spacing, radii, elevation</h2>
+  <p class="note">A 4-point scale. Page margin 56. Title to lead 8, lead to first section 28 (section rhythm), label to control 8, card gap 16, nav band 88 tall at the bottom.</p>
+  <div class="row" id="space"></div>
+  <h3>Radii</h3>
+  <div class="row">
+    <div><div class="rad" style="border-radius:3px"></div><div class="cap">3 tile glyph</div></div>
+    <div><div class="rad" style="border-radius:6px"></div><div class="cap">6 small button</div></div>
+    <div><div class="rad" style="border-radius:8px"></div><div class="cap">8 button, file row</div></div>
+    <div><div class="rad" style="border-radius:10px"></div><div class="cap">10 card, panel, track</div></div>
+    <div><div class="rad" style="border-radius:12px"></div><div class="cap">12 mock window</div></div>
+    <div><div class="rad" style="border-radius:14px"></div><div class="cap">14 CARD_RADIUS (newtab)</div></div>
+    <div><div class="rad" style="border-radius:32px;height:32px;margin-top:32px"></div><div class="cap">pill = h / 2</div></div>
+    <div><div class="rad" style="border-radius:50%;width:64px"></div><div class="cap">sticker r 305/1024</div></div>
+    <div><svg width="84" height="64" viewBox="0 0 84 64"><path d="M10 0.5H83.5V33.5L53.5 63.5H10A9.5 9.5 0 0 1 0.5 54V10A9.5 9.5 0 0 1 10 0.5Z" fill="#F2F2F2" stroke="rgba(0,0,0,.12)"/><path d="M53.5 63.5 L83.5 33.5 Q59.5 39.5 53.5 63.5Z" fill="#91B9ED"/></svg><div class="cap">peel corner 30</div></div>
+  </div>
+  <h3>Elevation (GPUI: a border, plus at most one low-alpha shadow)</h3>
+  <div class="pair">
+    <div class="panel t-light" style="display:flex;gap:24px">
+      <div style="flex:1"><div style="height:64px;border-radius:10px;background:var(--neutral-card);box-shadow:inset 0 0 0 1px var(--card-edge)"></div><div class="lab">e0 · fill + CARD_EDGE</div></div>
+      <div style="flex:1"><div style="height:64px;border-radius:10px;box-shadow:inset 0 0 0 1px var(--rule)"></div><div class="lab">e0 · RULE outline</div></div>
+      <div style="flex:1"><div style="height:64px;border-radius:12px;background:var(--frame);box-shadow:0 0 0 1px var(--card-edge),var(--lift)"></div><div class="lab">e1 · edge + 0 10 28 / 10 %</div></div>
+    </div>
+    <div class="panel t-dark" style="display:flex;gap:24px">
+      <div style="flex:1"><div style="height:64px;border-radius:10px;background:var(--neutral-card);box-shadow:inset 0 0 0 1px var(--card-edge)"></div><div class="lab">e0 · fill + CARD_EDGE</div></div>
+      <div style="flex:1"><div style="height:64px;border-radius:10px;box-shadow:inset 0 0 0 1px var(--rule)"></div><div class="lab">e0 · RULE outline</div></div>
+      <div style="flex:1"><div style="height:64px;border-radius:12px;background:var(--frame);box-shadow:0 0 0 1px var(--card-edge),var(--lift)"></div><div class="lab">e1 · edge + 0 10 28 / 40 %</div></div>
+    </div>
+  </div>
+</section>
+
+<section>
+  <h2>Components</h2>
+  <p class="note">Each in default, hover, pressed, focus and disabled. Focus is a 2-point ring in ACCENT, 2 points outside (cream on the cobalt field). Disabled is 40 % opacity and takes no input, as Settings’ <code>Look::Off</code>.</p>
+  <div id="comps"></div>
+</section>
+
+<section>
+  <h2>The mark</h2>
+  <p class="note">Three artworks. Cobalt sticker with a light flap for light surfaces; cream sticker with a cobalt flap for dark surfaces (cream on dark CHROME #232326 is 13.6:1; the cobalt one there is only 2.2:1); one colour for menus and trays. Each is two paths, at most two linear gradients and one 45° rotation.</p>
+  <div class="marks" id="marks"></div>
+  <h3>16 and 32 px, zoomed 6x (each pixel as drawn)</h3>
+  <div class="row" id="zooms"></div>
+</section>
+
+<section>
+  <h2>The icon</h2>
+  <p class="note">824-point tile with Apple’s margin and corner. The icon alone may use a blur and a radial glow (it is rendered to a picture once).</p>
+  <div class="icons" id="icons"></div>
+</section>
+
+<section>
+  <h2>Motion: screen 1, once, about 1.5 s</h2>
+  <p class="note">0 to 560 ms the sticker drops 70 pt and settles (ease-out-back, scale 1.07 to 1, opacity in by 240 ms); 200 to 600 ms its shadow slides out; 640 to 1460 ms the chord moves in from the edge and the flap folds over (ease-in-out cubic); the copy rises 10 pt in three steps, last one done by 1480 ms. Then the frame loop stops. Reduce motion: the last frame, straight away.</p>
+  <div class="frames" id="frames"></div>
+</section>
+</div>
+
+<script>
+(function(){
+  var R=305,CX=512,EDGE=817,CHORD=672,FOLD=1.7,uid=0;
+  function peel(c,lift){ if(c>=EDGE-0.5) return {body:'M207,512 a305,305 0 1 0 610,0 a305,305 0 1 0 -610,0 Z',flap:'',shade:'',apex:EDGE};
+    var h=Math.sqrt(R*R-(c-CX)*(c-CX)),y1=(512-h).toFixed(1),y2=(512+h).toFixed(1),q=c-FOLD*(EDGE-c)*lift,qs=c-FOLD*(EDGE-c)*lift*1.22;
+    return {body:'M'+c+','+y1+' A305,305 0 1 0 '+c+','+y2+' Z',flap:'M'+c+','+y1+' Q'+q.toFixed(1)+',512 '+c+','+y2+' Z',shade:'M'+c+','+y1+' Q'+qs.toFixed(1)+',512 '+c+','+y2+' Z',apex:(c+q)/2}; }
+  var T='translate(12 12) rotate(45 512 512)';
+  function mark(size,body,flap){ var i='m'+(++uid),p=peel(CHORD,1);
+    return '<svg width="'+size+'" height="'+size+'" viewBox="0 0 1024 1024"><defs><linearGradient id="'+i+'b" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="'+body[0]+'"/><stop offset="1" stop-color="'+body[1]+'"/></linearGradient><linearGradient id="'+i+'f" gradientUnits="userSpaceOnUse" x1="672" y1="512" x2="548.75" y2="512" gradientTransform="'+T+'"><stop offset="0" stop-color="'+flap[0]+'"/><stop offset="1" stop-color="'+flap[1]+'"/></linearGradient></defs><path transform="'+T+'" d="'+p.body+'" fill="url(#'+i+'b)"/><path transform="'+T+'" d="'+p.flap+'" fill="url(#'+i+'f)"/></svg>'; }
+  function mono(size){ return '<svg width="'+size+'" height="'+size+'" viewBox="0 0 1024 1024"><path transform="'+T+'" fill-rule="evenodd" d="M672,252.3 A305,305 0 1 0 672,771.7 Z M672,252.3 Q250,512 672,771.7 Z" fill="currentColor"/><path transform="'+T+'" d="M672,252.3 Q425.5,512 672,771.7 Z" fill="currentColor"/></svg>'; }
+  var LIGHT=[['#2F56F0','#1C33B8'],['#7C9BFF','#C8D7FF']], DARK=[['#FFF8EA','#EBDDC2'],['#2647D8','#5B82FF']];
+  var ICON='<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024"><defs><linearGradient id="tile" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#3D64F5"/><stop offset=".55" stop-color="#2647D8"/><stop offset="1" stop-color="#1A2E9E"/></linearGradient><radialGradient id="glow" cx=".28" cy=".2" r=".75"><stop offset="0" stop-color="#7FA0FF" stop-opacity=".55"/><stop offset="1" stop-color="#7FA0FF" stop-opacity="0"/></radialGradient><linearGradient id="paper" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#FFF8EA"/><stop offset="1" stop-color="#EBDDC2"/></linearGradient><linearGradient id="under" gradientUnits="userSpaceOnUse" x1="672" y1="512" x2="548.75" y2="512" gradientTransform="translate(12 12) rotate(45 512 512)"><stop offset="0" stop-color="#5B82FF"/><stop offset=".6" stop-color="#93B0FF"/><stop offset="1" stop-color="#B4C8FF"/></linearGradient><filter id="soft" x="-20%" y="-20%" width="140%" height="140%"><feGaussianBlur stdDeviation="14"/></filter><filter id="soft2" x="-20%" y="-20%" width="140%" height="140%"><feGaussianBlur stdDeviation="4"/></filter><clipPath id="tc"><rect x="100" y="100" width="824" height="824" rx="185"/></clipPath><clipPath id="bc"><path transform="translate(12 12) rotate(45 512 512)" d="M672,252.3 A305,305 0 1 0 672,771.7 Z"/></clipPath></defs><rect x="100" y="100" width="824" height="824" rx="185" fill="url(#tile)"/><rect x="100" y="100" width="824" height="824" rx="185" fill="url(#glow)"/><g clip-path="url(#tc)"><path transform="translate(0 18) translate(12 12) rotate(45 512 512)" d="M672,252.3 A305,305 0 1 0 672,771.7 Z" fill="#0B1660" opacity=".35" filter="url(#soft)"/><path transform="translate(12 12) rotate(45 512 512)" d="M672,252.3 A305,305 0 1 0 672,771.7 Z" fill="url(#paper)"/><g clip-path="url(#bc)"><path transform="translate(-10 8) translate(12 12) rotate(45 512 512)" d="M672,252.3 Q425.5,512 672,771.7 Z" fill="#5A4A2E" opacity=".42" filter="url(#soft2)"/></g><path transform="translate(12 12) rotate(45 512 512)" d="M672,252.3 Q425.5,512 672,771.7 Z" fill="url(#under)"/><path transform="translate(12 12) rotate(45 512 512)" d="M672,252.3 L672,771.7" stroke="#2A49D0" stroke-width="5" opacity=".6"/></g></svg>';
+  var ICONURI='data:image/svg+xml;charset=utf-8,'+encodeURIComponent(ICON);
+  function $(id){return document.getElementById(id);}
+  $('hdmark').innerHTML='<img src="'+ICONURI+'" width="72" height="72">';
+
+  var brand=[['Cobalt','#2647D8','tile, hero field, mark'],['Cobalt high','#3D64F5','gradient start'],['Cobalt low','#1A2E9E','gradient end; text on cream button'],['Paper','#F6EEDD','sticker; text on the field'],['Paper high','#FFF8EA','paper gradient start; hover'],['Paper low','#EBDDC2','paper gradient end; pressed'],['Flap','#5B82FF','sticker back, at the chord'],['Flap pale','#C8D7FF','sticker back, at the fold']];
+  $('brand').innerHTML=brand.map(function(b){return '<div class="chip"><div class="sw"><i style="background:'+b[1]+'"></i></div><div class="meta"><b>'+b[0]+'</b><span class="mono">'+b[1]+'</span><div style="font-size:11px;color:#65656B">'+b[2]+'</div></div></div>';}).join('');
+  var pairs=[['CHROME','#F2F2F4','#232326'],['PAGE','#FFFFFF','#1B1B1D'],['RULE','#D9D9DE','#3A3A3F'],['INK','#1D1D1F','#F2F2F4'],['INK_DIM','#65656B','#8E8E94'],['FIELD / PANEL','#FFFFFF','#2C2C30'],['CARD_EDGE','#00000014','#FFFFFF14'],['NEUTRAL_CARD','#F2F2F2','#2F2F2F'],['ACCENT','#0A64D8','#4C9BFF'],['TAB_HOVER','#E4E4E8','#2E2E32'],['TAB_SELECTED','#FFFFFF','#3A3A3F'],['TILE','#DCDCE2','#46464C'],['FRAME','#F4F4F4','#131313'],['WARN','#C0392B','#FF6B5B'],['Fact card (dark uses CHROME)','#F2F2F2','#232326'],['Peel corner (accent mix)','#91B9ED','#4070AC']];
+  function css(h){ return h.length===9?'#'+h.slice(1,7)+h.slice(7):h; }
+  $('pairs').innerHTML=pairs.map(function(p){return '<div class="chip"><div class="sw"><i style="background:'+css(p[1])+'"></i><i style="background:'+(p[0]==='CARD_EDGE'?'#1B1B1D':'transparent')+';display:flex"><i style="flex:1;background:'+css(p[2])+'"></i></i></div><div class="meta"><b>'+p[0]+'</b><span class="mono">'+p[1]+' | '+p[2]+'</span></div></div>';}).join('');
+  var ACC=[['Slate','#6E7D91','215 14 50'],['Maroon','#D0435B','350 60 54'],['Orange','#EB6B0A','26 92 48'],['Olive','#808B23','66 60 34'],['Green','#2C964F','140 55 38'],['Teal','#238995','186 62 36'],['Blue','#2077E9','214 82 52'],['Violet','#9F6ADC','268 62 64']];
+  $('acc').innerHTML=ACC.map(function(a,i){return '<div><div class="c" style="background:'+a[1]+'"></div><b>'+i+' '+a[0]+'</b><div class="mono">'+a[1]+'</div><div class="mono" style="color:#65656B">hsl '+a[2]+'</div></div>';}).join('');
+  $('space').innerHTML=[4,8,12,16,20,24,28,32,40,56].map(function(s){return '<div class="sp"><i style="height:'+s+'px"></i>'+s+'</div>';}).join('');
+
+  /* components */
+  var ST=['Default','Hover','Pressed','Focus','Disabled'], CL=['','is-hover','is-press','is-focus','is-off'];
+  function row(title,fn,extra){
+    var h='<h3>'+title+'</h3><div class="pair stack">';
+    ['t-light','t-dark'].forEach(function(t){
+      h+='<div class="panel '+t+' '+(extra||'')+'"><div class="states">'+ST.map(function(s){return '<div class="h" style="'+(extra?'color:rgba(246,238,221,.7)':'')+'">'+s+'</div>';}).join('')+CL.map(fn).join('')+'</div></div>';
+    });
+    return h+'</div>';
+  }
+  var C='';
+  C+=row('Primary button (ACCENT): Next, Start browsing, Import',function(c){return '<button class="btn primary '+c+'">Start browsing</button>';});
+  C+=row('Primary button on the cobalt field (screen 1 only)',function(c){return '<button class="btn brand '+c+'">Next</button>';},'brandbg');
+  C+=row('Secondary button: Choose file…',function(c){return '<button class="btn secondary '+c+'" style="height:28px;padding:0 12px;border-radius:6px;font-size:12px">Choose file…</button>';});
+  C+=row('Text button: Skip, Back, Choose another',function(c){return '<button class="text-btn '+c+'">Skip</button>';});
+  C+=row('Switch (exactly Settings’ switch: 36 x 20, knob 16) off',function(c){return '<div class="switch '+c+'"></div>';});
+  C+=row('Switch on',function(c){return '<div class="switch on '+c+'"></div>';});
+  C+=row('Segmented control (state shown on the second segment; focus on the chosen one)',function(c){
+    if(c==='is-focus') return '<div class="seg" style="width:150px"><span class="sel is-focus">Side</span><span>Top</span></div>';
+    return '<div class="seg '+(c==='is-off'?'is-off':'')+'" style="width:150px"><span class="sel">Side</span><span class="'+(c==='is-off'?'':c)+'">Top</span></div>';});
+  C+=row('Swatch row (hover on Teal; focus on the chosen Blue)',function(c){
+    var cols=['#6E7D91','#238995','#2077E9','#9F6ADC'];
+    return '<div class="swr '+(c==='is-off'?'is-off':'')+'">'+cols.map(function(x,i){var k=i===2?'sel':''; if(c==='is-hover'&&i===1)k='is-hover'; if(c==='is-focus'&&i===2)k='sel is-focus'; if(c==='is-press'&&i===1)k='sel'; if(c==='is-press'&&i===2)k=''; return '<i class="'+k+'" style="--c:'+x+'"></i>';}).join('')+'</div>';});
+  $('comps').innerHTML=C+
+   '<h3>Peel-cornered fact card (not interactive: one state) · step dots</h3><div class="pair">'+
+   ['t-light','t-dark'].map(function(t){return '<div class="panel '+t+'" style="display:grid;grid-template-columns:1fr 120px;gap:20px;align-items:center"><div class="fact"><strong>Tabs that sleep</strong><span>Only the front tab and a few recent ones stay live.</span><svg class="corner" viewBox="0 0 30 30"><path d="M0 30 L30 0 L30 30 Z" fill="var(--page)"/><path d="M0 30 L30 0 Q2 2 0 30 Z" fill="var(--shade)"/><path d="M0 30 L30 0 Q6 6 0 30 Z" fill="var(--corner-a)"/></svg></div><div><div class="dots"><i></i><i class="on"></i><i></i></div><div class="lab" style="text-align:left">step 2 of 3</div></div></div>';}).join('')+'</div>'+
+   '<h3>Mock window (sidebar, neutral · top, Teal) · see onboarding.html#2 for the live one</h3><div class="pair" id="mocks"></div>';
+  function mini(t,side,acc){
+    var d=t==='t-dark', tint=acc? (d?['#151818','#1B1F1F','#161919']:['#EEF8F8','#F3FAFA','#FCFEFE']) : (d?['#131313','#131313','#1B1B1D']:['#F4F4F4','#F4F4F4','#FFFFFF']);
+    var m=d?mark(40,DARK[0],acc?['#238995','#65ACB5']:DARK[1]):mark(40,LIGHT[0],acc?['#58A0AA','#BCDCE0']:LIGHT[1]);
+    var bar=function(w){return '<i style="display:block;height:4px;width:'+w+'px;border-radius:2px;background:var(--ink);opacity:.2"></i>';};
+    var body=side?
+      '<div style="position:absolute;left:8px;top:28px;width:70px;bottom:8px"><div style="height:16px;border-radius:5px;background:var(--field);box-shadow:0 0 0 1px var(--card-edge);margin-bottom:8px"></div>'+[1,0,0,0].map(function(s){return '<div style="height:16px;border-radius:4px;display:flex;align-items:center;gap:5px;padding:0 5px;margin-bottom:2px;'+(s?'background:'+(d?'rgba(255,255,255,.08)':'#fff'):'')+'"><b style="width:8px;height:8px;border-radius:2px;background:var(--tile)"></b>'+bar(30)+'</div>';}).join('')+'</div><div style="position:absolute;left:84px;right:8px;top:8px;bottom:8px;border-radius:8px;background:'+tint[2]+';box-shadow:0 0 0 1px var(--card-edge);display:flex;align-items:center;justify-content:center">'+m+'</div>'
+     :'<div style="position:absolute;left:52px;top:6px;display:flex;gap:4px"><div style="width:64px;height:16px;border-radius:4px;background:'+(d?'#3A3A3F':'#fff')+';display:flex;align-items:center;gap:5px;padding:0 5px"><b style="width:8px;height:8px;border-radius:2px;background:#238995"></b>'+bar(30)+'</div></div><div style="position:absolute;left:8px;right:8px;top:28px;height:16px;border-radius:5px;background:var(--field);box-shadow:0 0 0 1px var(--card-edge)"></div><div style="position:absolute;left:0;right:0;top:50px;bottom:0;border-top:1px solid var(--rule);background:var(--page);display:flex;align-items:center;justify-content:center">'+m+'</div>';
+    return '<div style="position:relative;flex:1;height:150px;border-radius:12px;overflow:hidden;background:'+(side?'linear-gradient('+tint[0]+','+tint[1]+')':'var(--frame)')+';box-shadow:0 0 0 1px var(--card-edge),var(--lift)"><div style="position:absolute;left:10px;top:9px;display:flex;gap:4px"><i style="width:7px;height:7px;border-radius:4px;background:var(--tile)"></i><i style="width:7px;height:7px;border-radius:4px;background:var(--tile)"></i><i style="width:7px;height:7px;border-radius:4px;background:var(--tile)"></i></div>'+body+'</div>';
+  }
+  $('mocks').innerHTML=['t-light','t-dark'].map(function(t){return '<div class="panel '+t+'" style="display:flex;gap:20px">'+mini(t,true,false)+mini(t,false,true)+'</div>';}).join('');
+
+  /* marks */
+  var sizes=[128,64,32,16];
+  function line(label,fn){ return '<div class="lab">'+label+'</div><div class="line">'+sizes.map(fn).join('')+'</div>'; }
+  ['#F2F2F4','#232326'].forEach(function(bg,k){
+    var ink=k?'#F2F2F4':'#1D1D1F';
+    $('marks').insertAdjacentHTML('beforeend','<div class="mk" style="background:'+bg+';color:'+ink+'">'+
+      line('mark.svg · cobalt sticker'+(k?' (not for dark: 2.2:1)':' · use on light'),function(s){return mark(s,LIGHT[0],LIGHT[1]);})+
+      line('mark-dark.svg · cream sticker'+(k?' · use on dark':' (not for light)'),function(s){return mark(s,DARK[0],DARK[1]);})+
+      line('mark-mono.svg · currentColor',function(s){return mono(s);})+'</div>');
+  });
+  /* zooms: rasterise at true size on a canvas, then draw 6x without smoothing */
+  function zoom(src,px,bg){
+    var cv=document.createElement('canvas'); cv.width=px*6; cv.height=px*6; cv.style.width=px*6+'px'; cv.style.borderRadius='6px';
+    var wrap=document.createElement('div'); wrap.appendChild(cv); var cap=document.createElement('div'); cap.className='cap'; wrap.appendChild(cap);
+    $('zooms').appendChild(wrap);
+    var img=new Image(); img.onload=function(){ var s=document.createElement('canvas'); s.width=px; s.height=px; var x=s.getContext('2d'); x.fillStyle=bg; x.fillRect(0,0,px,px); x.drawImage(img,0,0,px,px);
+      var c=cv.getContext('2d'); c.imageSmoothingEnabled=false; c.drawImage(s,0,0,px*6,px*6); };
+    img.src=src; return cap;
+  }
+  function uri(svg){ return 'data:image/svg+xml;charset=utf-8,'+encodeURIComponent(svg.replace('<svg ','<svg xmlns="http://www.w3.org/2000/svg" ')); }
+  [[ICONURI,'icon','#FFFFFF'],[uri(mark(64,LIGHT[0],LIGHT[1])),'mark','#F2F2F4'],[uri(mark(64,DARK[0],DARK[1])),'mark-dark','#232326'],[uri(mono(64).replace(/currentColor/g,'#1D1D1F')),'mono','#F2F2F4']].forEach(function(z){
+    [32,16].forEach(function(px){ zoom(z[0],px,z[2]).textContent=z[1]+' '+px; });
+  });
+  $('icons').innerHTML=[512,256,128,64,32,16].map(function(s){return '<div><img src="'+ICONURI+'" width="'+s+'" height="'+s+'"><div class="cap">'+s+(s===512?' (from 1024)':'')+'</div></div>';}).join('')+
+    '<div style="background:#1E1E1E;padding:14px 16px;border-radius:12px;display:flex;gap:16px;align-items:flex-end">'+[128,64,32,16].map(function(s){return '<img src="'+ICONURI+'" width="'+s+'" height="'+s+'">';}).join('')+'</div>';
+
+  /* motion frames */
+  function clamp(x){return x<0?0:x>1?1:x;} function outBack(x){var s=1.4;x=x-1;return x*x*((s+1)*x+s)+1;} function inOut(x){return x<.5?4*x*x*x:1-Math.pow(-2*x+2,3)/2;} function outCubic(x){return 1-Math.pow(1-x,3);}
+  $('frames').innerHTML=[120,400,800,1000,1200,1500].map(function(t){
+    var d=clamp(t/560),e=outBack(d),dy=-70*(1-e),s=1.07-0.07*outCubic(d),op=clamp(t/240),land=clamp((t-200)/400);
+    var p=inOut(clamp((t-640)/820)),c=EDGE-(EDGE-CHORD)*p,g=peel(c,0.7+0.3*p),i='f'+t;
+    return '<div><svg width="150" height="150" viewBox="0 0 1024 1024"><defs><linearGradient id="'+i+'p" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#FFF8EA"/><stop offset="1" stop-color="#EBDDC2"/></linearGradient><linearGradient id="'+i+'f" gradientUnits="userSpaceOnUse" x1="'+c+'" y1="512" x2="'+Math.min(g.apex,c-.1)+'" y2="512"><stop offset="0" stop-color="#5B82FF"/><stop offset=".6" stop-color="#93B0FF"/><stop offset="1" stop-color="#B4C8FF"/></linearGradient></defs>'+
+      '<g opacity="'+op+'" transform="translate(0 '+dy+') translate(512 512) scale('+s+') translate(-512 -512)"><g transform="translate('+(4+10*land)+' '+(6+16*land)+')"><path transform="'+T+'" d="'+g.body+'" fill="#0B1660" opacity="'+(0.3*land)+'"/></g>'+
+      '<path transform="'+T+'" d="'+g.body+'" fill="url(#'+i+'p)"/><path transform="'+T+'" d="'+g.shade+'" fill="#5A4A2E" opacity="'+(0.2*p)+'"/><path transform="'+T+'" d="'+g.flap+'" fill="url(#'+i+'f)"/></g></svg></div>';
+  }).join('');
+  [120,400,800,1000,1200,1500].forEach(function(t,k){ $('frames').children[k].insertAdjacentHTML('beforeend',''); });
+  $('frames').insertAdjacentHTML('afterend','<div class="frames" style="margin-top:6px">'+['120 ms drop','400 ms land','800 ms edge lifts','1000 ms','1200 ms','1500 ms settled'].map(function(x){return '<span class="cap" style="text-align:center">'+x+'</span>';}).join('')+'</div>');
+})();
+</script>
+</body>
+</html>
