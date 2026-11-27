@@ -3,7 +3,8 @@
 //! - `--world NAME` runs the test world `NAME` (`World::parse`: 1 to 32 of `a-z`, `0-9`, `-`),
 //!   with a profile folder, settings and WebKit data store of its own.
 //! - No `--world`: the real profile only for an installed app, a release build whose executable
-//!   is in an app bundle (`….app/Contents/MacOS/`) that is not under a `target/` folder. Anything
+//!   is in a macOS app bundle (`….app/Contents/MacOS/`) or a Windows install folder
+//!   (`Emblem/emblem.exe`) that is not under a `target/` folder. Anything
 //!   else (a debug build, a binary run from `target/`, a bundle built into `target/`) runs the
 //!   world `dev`, so a build never opens the person's real profile (R9).
 //! - `--update-feed URL --update-key KEY --update-build N [--update-version V]`: a test world's own
@@ -141,17 +142,31 @@ impl UpdateFlags {
     }
 }
 
-/// Is `exe` an installed app's executable: inside `<name>.app/Contents/MacOS/`, with no `target`
-/// folder anywhere on its path?
+/// Is `exe` an installed app's executable: inside `<name>.app/Contents/MacOS/` (macOS) or
+/// `Emblem/emblem.exe` (Windows), with no `target` folder anywhere on its path (R9)?
 pub fn is_installed_app(exe: &Path) -> bool {
     let parts: Vec<&OsStr> = exe.components().map(|c| c.as_os_str()).collect();
-    let in_bundle = parts.windows(4).any(|w| {
+    if parts
+        .iter()
+        .any(|p| p.to_str().is_some_and(|s| s.eq_ignore_ascii_case("target")))
+    {
+        return false;
+    }
+    let in_macos_bundle = parts.windows(4).any(|w| {
         matches!(w, [app, contents, macos, _exe]
             if Path::new(app).extension() == Some(OsStr::new("app"))
                 && *contents == "Contents"
                 && *macos == "MacOS")
     });
-    in_bundle && !parts.iter().any(|p| *p == "target")
+    let in_windows_install = matches!(
+        parts.last_chunk::<2>(),
+        Some([dir, file])
+            if *dir == "Emblem"
+                && file
+                    .to_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("emblem.exe"))
+    );
+    in_macos_bundle || in_windows_install
 }
 
 /// Reads the arguments after the program name. `debug` is whether this is a debug build
@@ -274,6 +289,74 @@ mod tests {
         )
         .unwrap();
         assert_eq!(named.world, World::parse("bundle-smoke").unwrap());
+    }
+
+    #[test]
+    fn windows_installed_exe_resolves_the_real_world() {
+        let dev = World::parse("dev").unwrap();
+        for exe in [
+            "C:/Users/me/AppData/Local/Programs/Emblem/emblem.exe",
+            "C:/Program Files/Emblem/emblem.exe",
+            "D:/src/emblem/dist/Emblem/emblem.exe",
+            "C:/Users/me/AppData/Local/Programs/Emblem/Emblem.EXE",
+        ] {
+            assert_eq!(world_of(false, exe), World::Real, "{exe}");
+            // A debug build is `dev` wherever it lives (R9).
+            assert_eq!(world_of(true, exe), dev, "debug {exe}");
+        }
+        // Build outputs, stray copies, and the lowercase repo root stay `dev` (R9).
+        for exe in [
+            "C:/Users/me/src/emblem/target/release/emblem.exe",
+            "C:/Users/me/src/emblem/target/debug/emblem.exe",
+            "C:/Users/me/src/emblem/target/bench/Emblem/emblem.exe",
+            "C:/Users/me/src/emblem/Target/Emblem/emblem.exe",
+            "C:/Users/me/Downloads/emblem.exe",
+            "C:/Users/me/src/emblem/emblem.exe",
+            "C:/Users/me/AppData/Local/Programs/Emblem/other.exe",
+        ] {
+            assert_eq!(world_of(false, exe), dev, "{exe}");
+        }
+        // Named `--world` still overrides an installed Windows copy.
+        let named = parse(
+            ["--world".to_owned(), "smoke".to_owned()],
+            false,
+            Some(Path::new(
+                "C:/Users/me/AppData/Local/Programs/Emblem/emblem.exe",
+            )),
+        )
+        .unwrap();
+        assert_eq!(named.world, World::parse("smoke").unwrap());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn windows_backslash_and_extended_paths_resolve_correctly() {
+        let dev = World::parse("dev").unwrap();
+        assert_eq!(
+            world_of(
+                false,
+                r"C:\Users\me\AppData\Local\Programs\Emblem\emblem.exe"
+            ),
+            World::Real
+        );
+        assert_eq!(
+            world_of(
+                false,
+                r"\\?\C:\Users\me\AppData\Local\Programs\Emblem\emblem.exe"
+            ),
+            World::Real
+        );
+        assert_eq!(
+            world_of(false, r"D:\KJ\expriments\emblem\target\release\emblem.exe"),
+            dev
+        );
+        assert_eq!(
+            world_of(
+                false,
+                r"D:\KJ\expriments\emblem\target\bench\Emblem\emblem.exe"
+            ),
+            dev
+        );
     }
 
     #[test]
