@@ -2,15 +2,16 @@
 
 Updated: 2026-11-27 by the Windows agent (Gemini).
 Machine: Windows 11 Home 26300, x86_64 (`AMD64`), WebView2 runtime `158.0.4370.33`, Windows SDK `10.0.26100.0` (`fxc.exe` present), Visual Studio 2022 Community MSVC `14.44.35207`, `rustc 1.99.0`.
-Based on `main`: `83e4dc2` (W0-G PR #34 merged: 2026-11-27).
+Based on `main`: `9978414` (W0-G PR #34 + W1 shared prep PR #33 merged: 2026-11-27).
 
 ## Steps
 
 | Step | Branch | State | Last commit | Notes |
 |---|---|---|---|---|
 | W0-S | `win/w0-cfg` | merged (`9b7ab76`) | `b66723e` | PR #32 merged (Mac + Windows green, #19 closed). |
-| W0-G | `w0g` (Mac) | merged (`83e4dc2`) | `9a5dedb` | PR #34 merged (#20 closed); `scripts/ci-local.ps1` and `cargo xtask verify` verified green on real Windows 11 (`layers`, `never-abort`, `purity`, `unsafe`, `tests` [102 xtask tests], `commands-complete` 128, `cargo deny`) and GitHub Actions `windows-latest`. |
-| W1 | `win/w1-window` | in progress (shared prep ready) | `0fb1fb9` | Shared prep `b6` (`Keymap::for_pc`), `b1` (`data_root` + `profile_dir_in`), and `b7` (`platform.rs` facade + `WkEngine::native_view`) complete and green on Mac + Windows CI (PR #33). Owner approved ADR-007 and W1 deps (`webview2-com`, `windows` `0.62`) on 2026-11-27; building `emblem-sys-win` + `emblem-web-wv2` next. |
+| W0-G | `w0g` (Mac) | merged (`83e4dc2`) | `9a5dedb` | PR #34 merged (#20 closed); `scripts/ci-local.ps1` and `cargo xtask verify` verified green on real Windows 11 and GitHub Actions `windows-latest`. |
+| W1 (prep) | `win/w1-window` | merged (`9978414`) | `0fb1fb9` | PR #33 merged (Mac + Windows CI green): `b6` (`Keymap::for_pc`), `b1` (`data_root` + `profile_dir_in`), `b7` (`platform.rs` facade + `WkEngine::native_view`). |
+| W1 | `win/w1-webview2` | PR open / awaiting Mac CI + owner visual check | `b60e299` | Real Windows GPUI window + live WebView2 pages (`emblem-sys-win`, `emblem-web-wv2`, `apps/emblem` wiring, custom Windows caption buttons, `win_accel` `Ctrl+L` bridge, WebView2-missing fallback). `scripts/ci-local.ps1` ok (**2,595 tests passed, 0 failed**), live smoke tests (`--world w1smoke2`, `--world w1single`) green, 4/4 mutations killed. |
 | W1b | — | not started | — | Script pipe (#17). |
 | W2 | — | not started | — | Tabs, sleep, session, crashes, profiles, private, first numbers (#22). |
 | W3 | — | not started | — | Shield + isolated-world proof + user scripts (#23). |
@@ -20,17 +21,14 @@ Based on `main`: `83e4dc2` (W0-G PR #34 merged: 2026-11-27).
 
 ## Needs Mac verify (shared code)
 
-All four shared-code commits on `win/w1-window` (zero behavioural change on macOS; zero gate files edited; `Cargo.lock` untouched):
+Branch `win/w1-webview2` (zero gate files edited; `emblem-sys-win` and `emblem-web-wv2` compile empty on macOS via `#![cfg(windows)]`):
 
-- `b151f4d` `feat(P7-W1): add pure Keymap::for_pc for Windows bindings (audit b6)`: `crates/emblem-blueprint/src/keymap.rs` (`+3` tests, 2/2 mutations killed; `Keymap::default()` unchanged).
-- `9f4154f` `feat(P7-W1): add pure data_root and profile_dir_in for macOS and Windows (audit b1)`: `crates/emblem-store/src/lib.rs` (`+2` tests, 2/2 mutations killed; kept `profile_dir(home, world)` intact because gate file `xtask/src/bench/mod.rs:302` calls it).
-- `53fefcc` `refactor(P7-W1): rename WkEngine::ns_view to native_view (audit b7)`: `crates/emblem-web-wk/src/lib.rs`, `crates/emblem-web-wk/src/view.rs`, `crates/emblem-web-wk/tests/wk.rs`, `apps/emblem/src/ui/page_slot.rs` (mechanical rename; `appkit.ns_view` untouched).
-- `0fb1fb9` `refactor(P7-W1): route apps/emblem platform calls through platform.rs facade (audit b7)`: `apps/emblem/src/platform.rs` + 33 files in `apps/emblem/src/` (mechanical routing of `emblem_sys_mac::` → `crate::platform::sys::` and `WkEngine`/`DownloadSetup`/`EventSink`/`wk::set_sink` → `crate::platform`; `update_flow_tests.rs`'s Mac-only `emblem_web_wk::config` lookup left in place to avoid unused imports in the bin target).
+- `dbd71a5` `chore(P7-W1): scaffold emblem-sys-win and emblem-web-wv2 with approved Windows deps`: root `Cargo.toml` `[workspace.dependencies]` + `Cargo.lock` (+3 crates: `webview2-com` 0.39.1 / `-sys` / `-macros`; shares GPUI's `windows v0.62.2` with zero duplicate `windows` crates).
+- `b60e299` `feat(P7-W1): wire apps/emblem for Windows GPUI window and WebView2`: `apps/emblem/Cargo.toml`, `apps/emblem/src/{main,app,platform,wiring,script,replies,updater,profile_tests,win_accel}.rs`, `apps/emblem/src/ui/{mod,field,offer_list,save_prompt,toolbar,window,win_caption,wv2_missing}.rs`.
 
 Note for Mac verification:
-- `Cargo.lock` is untouched (`--locked` stayed green throughout).
-- On macOS, `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo xtask verify` should pass cleanly with `+5` tests (`+3` in `emblem-blueprint`, `+2` in `emblem-store`).
-- **Especially verify `53fefcc` and `0fb1fb9`** since `emblem-web-wk` and macOS modules of `apps/emblem` cannot be compiled on Windows.
+- On macOS, `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo xtask verify`, and `cargo deny check licenses bans` should pass cleanly with zero warnings (plus new cross-platform unit tests in `win_accel.rs`, `ui/win_caption.rs`, `ui/wv2_missing.rs`, and `ui/toolbar.rs`).
+- All Windows-only behavior is behind `#[cfg(windows)]` or `cfg!(windows)`; macOS `Keymap::default()`, traffic lights, menu bar, Unix script socket, and `emblem-sys-mac`/`emblem-web-wk` paths are unchanged.
 
 ## Proposed gate changes (for the Mac controller, after the owner's OK — issue #20 / W0-G)
 
@@ -253,9 +251,9 @@ Add `windows::Win32::...` and `webview2_com::...` assertions to `forbidden_crate
 
 ## Owner items
 
-1. **Accept ADR-007** (`docs/decisions/ADR-007-windows-platform.md`, status Proposed): unsafe allow-list of four crates, `windows*`/`webview2-com*` restrictions, script-pipe trust rule, `%LOCALAPPDATA%` data root, and one WebView2 user-data folder per world with WebView2 profiles per Emblem profile.
-2. **Approve and land W0-G** (#20): the gate patch proposed above (`xtask/**`, `.github/workflows/ci.yml`, `scripts/ci-local.ps1`, root `Cargo.toml` lint-table comment).
-3. **Upcoming W1 dependencies (not added yet):** approve `webview2-com` (+ `webview2-com-sys`, `webview2-com-macros`, MIT) and direct `windows` `0.62` (`windows` `0.62.2` is the only active `windows` crate on `x86_64-pc-windows-msvc`, brought in by `gpui`, `gpui_windows`, and `accesskit_windows` — we will pin direct use to `0.62` and pick the `webview2-com` release built on `windows` `0.62`).
+1. **Interactive visual check for W1 (#21):** run `cargo run -p emblem -- --world t1` on Windows and verify navigation, Back/Forward/Reload, `Ctrl+L` while a page has focus, suggestions overlay above the WebView2 page, resize + 100%/150% DPI move, and custom Windows caption buttons.
+2. **ADR-007 status flip:** owner gave green light on 2026-11-27 (`docs/decisions/ADR-007-windows-platform.md` status flip to Accepted is owned by the owner / Mac controller since `docs/decisions/**` is a gate path).
+3. ~~**W0-G (#20)** and **W1 dependencies (`webview2-com`, `windows` `0.62`)**:~~ approved and landed on 2026-11-27.
 
 ## API the app now needs from `emblem-sys-win` / `emblem-web-wv2`
 
