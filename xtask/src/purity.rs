@@ -64,6 +64,14 @@ const FORBIDDEN_CRATES: &[(&str, &str)] = &[
         "objc2*",
         "L0-L2 know no OS: only the two unsafe crates use objc2",
     ),
+    (
+        "windows*",
+        "L0-L2 know no OS: only the Windows platform crates use windows*",
+    ),
+    (
+        "webview2*",
+        "L0-L2 know no OS: only emblem-web-wv2 uses webview2*",
+    ),
 ];
 
 /// `Type::now` calls that are a clock read whatever way the type was imported.
@@ -483,6 +491,15 @@ fn f(m: &mut HashMap<String, Duration>) -> std::time::Duration { std::time::Dura
         assert_eq!(whats("#[tokio::main]\nasync fn main() {}"), ["tokio"]);
         assert_eq!(whats("use redb::Database;"), ["redb"]);
         assert_eq!(whats("use gpui::App;"), ["gpui"]);
+        assert_eq!(whats("use windows::Win32::Foundation::HWND;"), ["windows"]);
+        assert_eq!(
+            whats("use windows_sys::Win32::Foundation::HWND;"),
+            ["windows_sys"]
+        );
+        assert_eq!(
+            whats("use webview2_com::Microsoft::Web::WebView2::Win32::*;"),
+            ["webview2_com"]
+        );
         assert_eq!(whats("use objc2::rc::Retained;"), ["objc2"]);
         assert_eq!(
             whats("use objc2_foundation::NSString;"),

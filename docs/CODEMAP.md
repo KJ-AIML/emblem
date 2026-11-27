@@ -113,7 +113,7 @@ From the P7 audit (`docs/plans/2026-11-24-emblem-p7-windows-plan.md`, Part 1):
 - `apps/emblem` (links the Mac crates and `nix`; names the Mac layer in about 30 files: the facade `apps/emblem/src/platform.rs` is P7 b7), `apps/emblem-bench` and `apps/emblem-mcp` (Unix sockets).
 - `crates/emblem-store/src/socket.rs` (Unix folder owner/mode check), `crates/emblem-net/src/fetch.rs` (file mode 0600), a few Unix-only tests.
 - `crates/emblem-store/src/lib.rs` `profile_dir` (`Library/Application Support`), `crates/emblem-domain/src/user_agent.rs` (a Safari user agent), `crates/emblem-blueprint/src/keymap.rs` (`cmd-` keys), `crates/emblem-domain/src/update/` (`Emblem.app` layout), `crates/emblem-engine/src/cmds/page_tools.rs` `check_save_path` (Unix paths only).
-- `xtask`: `bench`, `bundle`, `sign-setup`, `icon` are macOS tools, and xtask does not compile on Windows until W0-G.
+- `xtask`: `bench`, `bundle`, `sign-setup`, `icon` are macOS tools (`cfg(target_os = "macos")`); `verify` runs on macOS and Windows (W0-G).
 
 ## 6. The gates
 

@@ -57,7 +57,7 @@ Emblem does not run on Windows yet; the port (P7) is in progress. **Read [CONTRI
 - `git config --global core.autocrlf false` and long paths on; clone to a short path such as `C:\dev\emblem`.
 - The plan is [docs/plans/2026-11-24-emblem-p7-windows-plan.md](docs/plans/2026-11-24-emblem-p7-windows-plan.md) (steps W0 to W6, one issue each, milestone `windows`).
 - Work on `win/<step>` branches (`win/w0-cfg`, `win/w1-window`, ...) cut from `main`; merge `main` into them (never rebase a shared branch); keep `docs/emblem/windows-status.md` current.
-- `cargo xtask verify` does **not** compile on Windows until the gate patch W0-G lands. That patch edits gate files, so it waits for the owner's approval; until then use the `--exclude emblem-sys-mac --exclude emblem-web-wk` commands in the handoff, section 6.
+- `cargo xtask verify` runs on Windows since the gate patch W0-G (it leaves the two macOS-only crates out of the test gate by itself; `bench`, `bundle`, `icon` and `sign-setup` are macOS-only for now). `scripts/ci-local.ps1` is the Windows twin of `scripts/ci-local.sh`. Clippy still needs `--exclude emblem-sys-mac --exclude emblem-web-wk`.
 - `crates/emblem-sys-mac` and `crates/emblem-web-wk` are macOS-only: never build them on Windows.
 
 ## 3. The golden rules, in plain words

@@ -44,6 +44,8 @@ pub const TABLE: &[(&str, Class)] = &[
     ("emblem-engine", Class::Layer(4)),
     ("emblem-sys-mac", Class::Layer(5)),
     ("emblem-web-wk", Class::Layer(5)),
+    ("emblem-sys-win", Class::Layer(5)),
+    ("emblem-web-wv2", Class::Layer(5)),
     ("emblem-net", Class::Layer(5)),
     ("emblem-testkit", Class::Testkit),
     ("emblem", Class::Binary),
@@ -71,13 +73,23 @@ pub const RESTRICTED: &[(&str, &[&str], &str)] = &[
     ),
     (
         "gpui",
-        &["emblem", "emblem-sys-mac"],
-        "gpui draws the window: only apps/emblem and emblem-sys-mac use it. Expose a trait from emblem-engine instead.",
+        &["emblem", "emblem-sys-mac", "emblem-sys-win"],
+        "gpui draws the window: only apps/emblem, emblem-sys-mac and emblem-sys-win use it. Expose a trait from emblem-engine instead.",
     ),
     (
         "objc2*",
         &["emblem-sys-mac", "emblem-web-wk"],
         "the Objective-C bindings are unsafe territory: only the two unsafe crates use them (ADR-002, R8).",
+    ),
+    (
+        "windows*",
+        &["emblem-sys-win", "emblem-web-wv2"],
+        "the Windows bindings are unsafe territory: only the two Windows platform crates use them (ADR-007, R8).",
+    ),
+    (
+        "webview2-com*",
+        &["emblem-sys-win", "emblem-web-wv2"],
+        "the WebView2 COM bindings are unsafe territory: only the Windows platform crates use them (ADR-007, R8).",
     ),
     ("reqwest", &["emblem-net"], NET_ONLY),
     ("hyper", &["emblem-net"], NET_ONLY),
@@ -93,6 +105,8 @@ pub const RESTRICTED: &[(&str, &[&str], &str)] = &[
             "emblem-engine",
             "emblem-sys-mac",
             "emblem-web-wk",
+            "emblem-sys-win",
+            "emblem-web-wv2",
             "emblem-net",
             "emblem-testkit",
             "emblem",
@@ -107,6 +121,8 @@ pub const RESTRICTED: &[(&str, &[&str], &str)] = &[
             "emblem-engine",
             "emblem-sys-mac",
             "emblem-web-wk",
+            "emblem-sys-win",
+            "emblem-web-wv2",
             "emblem-net",
             "emblem-testkit",
             "emblem",
@@ -117,8 +133,8 @@ pub const RESTRICTED: &[(&str, &[&str], &str)] = &[
     ),
     (
         "gpui-*",
-        &["emblem", "emblem-sys-mac"],
-        "GPUI's own crates draw the window like gpui: only apps/emblem and emblem-sys-mac use them. Expose a trait from emblem-engine instead.",
+        &["emblem", "emblem-sys-mac", "emblem-sys-win"],
+        "GPUI's own crates draw the window like gpui: only apps/emblem, emblem-sys-mac and emblem-sys-win use them. Expose a trait from emblem-engine instead.",
     ),
 ];
 
@@ -454,6 +470,8 @@ mod tests {
                 ("emblem-engine", Layer(4)),
                 ("emblem-sys-mac", Layer(5)),
                 ("emblem-web-wk", Layer(5)),
+                ("emblem-sys-win", Layer(5)),
+                ("emblem-web-wv2", Layer(5)),
                 ("emblem-net", Layer(5)),
                 ("emblem-testkit", Testkit),
                 ("emblem", Binary),
@@ -618,6 +636,73 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// ADR-007: the Windows bindings and the WebView2 COM bindings live in the two Windows
+    /// platform crates only, as the Objective-C ones live in the two Mac crates.
+    #[test]
+    fn windows_bindings_only_in_the_two_windows_crates() {
+        for dep in [
+            "windows",
+            "windows-sys",
+            "windows-core",
+            "webview2-com",
+            "webview2-com-sys",
+        ] {
+            for k in [
+                "emblem-engine",
+                "emblem",
+                "emblem-testkit",
+                "emblem-sys-mac",
+            ] {
+                let v = check(&model(vec![c(k, &[(dep, Normal, false)])]));
+                assert!(
+                    matches!(&v[..], [Violation::Restricted { dep: d, .. }] if d == dep),
+                    "{k} -> {dep}: {v:?}"
+                );
+            }
+            for k in ["emblem-sys-win", "emblem-web-wv2"] {
+                assert!(
+                    check(&model(vec![c(k, &[(dep, Normal, false)])])).is_empty(),
+                    "{k} -> {dep}"
+                );
+            }
+        }
+    }
+
+    /// L5 crates are siblings that never depend on each other, the two Windows ones included.
+    #[test]
+    fn the_windows_l5_crates_are_siblings_too() {
+        for (from, to) in [
+            ("emblem-web-wv2", "emblem-sys-win"),
+            ("emblem-sys-win", "emblem-web-wv2"),
+            ("emblem-sys-win", "emblem-sys-mac"),
+            ("emblem-web-wv2", "emblem-web-wk"),
+            ("emblem-sys-mac", "emblem-sys-win"),
+        ] {
+            let v = check(&model(vec![c(from, &[(to, Normal, true)])]));
+            assert!(!v.is_empty(), "{from} -> {to} must be refused");
+        }
+    }
+
+    /// Only `apps/emblem`, `emblem-sys-mac` and `emblem-sys-win` may draw with GPUI.
+    #[test]
+    fn gpui_is_allowed_in_the_windows_system_crate_only_of_the_new_two() {
+        assert!(
+            check(&model(vec![c(
+                "emblem-sys-win",
+                &[("gpui", Normal, false)]
+            )]))
+            .is_empty()
+        );
+        let v = check(&model(vec![c(
+            "emblem-web-wv2",
+            &[("gpui", Normal, false)],
+        )]));
+        assert!(
+            matches!(&v[..], [Violation::Restricted { dep, .. }] if dep == "gpui"),
+            "{v:?}"
+        );
     }
 
     /// R2: an HTTP client (and the TLS stacks under one) is allowed in `emblem-net` only.

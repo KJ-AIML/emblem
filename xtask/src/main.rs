@@ -27,16 +27,23 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
+#[cfg(target_os = "macos")]
 mod bench;
+#[cfg(target_os = "macos")]
 mod bundle;
 mod commands_complete;
+#[cfg(target_os = "macos")]
 mod icon;
 mod layers;
 mod lex;
 mod never_abort;
 mod purity;
+#[cfg(target_os = "macos")]
 mod sign_setup;
+// Only the macOS-only modules' tests use it (kept as two attributes: clippy's allow-unwrap-in-tests
+// sees `#[cfg(test)]` only when it stands alone).
 #[cfg(test)]
+#[cfg(target_os = "macos")]
 mod testdir;
 mod unsafe_gate;
 mod verify;
@@ -348,13 +355,24 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("verify") => run_verify(&repo_root(), args.get(1..).unwrap_or_default()),
+        #[cfg(target_os = "macos")]
         Some("bench") => bench::run(&repo_root(), args.get(1..).unwrap_or_default()),
+        #[cfg(target_os = "macos")]
         Some("bundle") => bundle::run(&repo_root(), args.get(1..).unwrap_or_default()),
+        #[cfg(target_os = "macos")]
         Some("sign-setup") => {
             sign_setup::run();
             ExitCode::SUCCESS
         }
+        #[cfg(target_os = "macos")]
         Some("icon") => icon::run(&repo_root(), args.get(1..).unwrap_or_default()),
+        #[cfg(not(target_os = "macos"))]
+        Some(cmd @ ("bench" | "bundle" | "sign-setup" | "icon")) => {
+            eprintln!(
+                "cargo xtask {cmd}: macOS only for now (P7 adds the Windows variants in W2 and W6)"
+            );
+            ExitCode::from(2)
+        }
         Some(other) => {
             eprintln!("xtask: unknown command `{other}`\n\n{USAGE}");
             ExitCode::from(2)

@@ -8,7 +8,7 @@ This page is for anyone (a person or an AI agent) who works on Emblem from a Win
 - The pure crates (`emblem-primitives`, `-blueprint`, `-domain`) should build and pass their tests on Windows as they are (the audit found no OS calls in them; not yet confirmed on a real PC: if one fails, that is your first finding).
 - `emblem-store`, `emblem-net`, `emblem-engine`, `emblem-testkit` and the three apps need small `cfg` changes first (W0-S).
 - `crates/emblem-sys-mac` and `crates/emblem-web-wk` are macOS-only. **Never build them on Windows.**
-- `cargo xtask verify` does not compile on Windows until the gate patch (#20, W0-G) lands. That patch edits gate files, so it waits for the owner. Until then use the commands in "Before you open a PR".
+- `cargo xtask verify` runs on Windows since the gate patch (#20, W0-G): it leaves the two Mac crates out of its test gate by itself. `bench`, `bundle`, `icon` and `sign-setup` are macOS-only for now. `scripts/ci-local.ps1` runs the whole Windows CI job locally. (Nobody had run `verify` on a real Windows PC when the patch was written: if a gate or an `xtask` test fails there, that is a finding for the status file.)
 - Pages on Windows will be shown by **WebView2**, hosted as a child window inside the GPUI window, behind the same `WebEngine` port the Mac uses. The plan is [docs/plans/2026-11-24-emblem-p7-windows-plan.md](docs/plans/2026-11-24-emblem-p7-windows-plan.md): Part 1 is the audit (every Windows problem, with file and line), Part 2 the decisions and the steps.
 
 ## 1. Set up the PC (once)
@@ -66,7 +66,7 @@ Issues carry the labels `platform:windows` and `phase:p7`; the milestone is `win
 | Step | Issue | What | State |
 |---|---|---|---|
 | W0-S | #19 | `cfg`-gate the shared code so it compiles on Windows; ADR-007 (Proposed); start the status file | **start here** (`good first issue`) |
-| W0-G | #20 | the xtask/CI patch so `cargo xtask verify` runs on Windows | owner-only (gate files) |
+| W0-G | #20 | the xtask/CI patch so `cargo xtask verify` runs on Windows | **done on the Mac side; run it on Windows and report** |
 | W1 | #21 | Windows window and one WebView2 page | after W0-S |
 | W1b | #17 | the script pipe (bench and MCP) | after W1 |
 | W2 | #22 | tabs, sleep, session, crashes, profiles, private tabs | after W1 |
@@ -88,7 +88,7 @@ Say in a comment on the issue that you are on it. The pinned issue #1 shows wher
 
 ## 5. Before you open a PR
 
-All of these must pass on Windows (the two Mac crates and `xtask` are always excluded until W0-G lands):
+All of these must pass on Windows (clippy and tests always leave out the two Mac crates):
 
 ```powershell
 cargo fmt --all --check
@@ -97,7 +97,7 @@ cargo test   --workspace --exclude xtask --exclude emblem-sys-mac --exclude embl
 cargo deny check licenses bans
 ```
 
-After W0-G is merged, `cargo xtask verify` replaces the test line. Then write the devlog entry and update the status file (section 7).
+`cargo xtask verify` (or `pwsh scripts/ci-local.ps1`, which runs all four) replaces the test line. Then write the devlog entry and update the status file (section 7).
 
 ## 6. The rules, short
 
@@ -134,7 +134,7 @@ Open the folder `C:\dev\emblem` in your agent IDE and start with:
 | `link.exe not found`, or `cl.exe` missing | The C++ workload is not installed: re-run the Build Tools command in section 1 and open a new terminal. |
 | `fxc.exe not found` in a **release** build | The Windows 11 SDK component is missing (section 1), or set `GPUI_FXC_PATH`. Debug builds do not need it. |
 | `path too long` or odd Git errors | Long paths are off: run the registry line as Administrator, check `git config core.longpaths`, and clone to `C:\dev\emblem`. |
-| `error: could not compile xtask` | Expected until W0-G (#20). Leave `xtask` out: `--exclude xtask`. |
+| `error: could not compile xtask` | After W0-G this is a bug: record it in the status file with the error. |
 | `emblem-sys-mac` or `emblem-web-wk` fails to build | Never build them on Windows: add `--exclude emblem-sys-mac --exclude emblem-web-wk`. |
 | `--locked` fails: "the lock file needs to be updated" | A dependency changed. Outside the plan's named crates that is not expected in W0: find out why. After a merge of `main`, take `main`'s `Cargo.lock` and run `cargo update --workspace` (handoff section 7). |
 | A pure-crate test fails on Windows | That is a finding. Record it in the devlog; do not edit the test to pass. |
