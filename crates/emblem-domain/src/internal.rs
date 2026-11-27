@@ -2,8 +2,8 @@
 //!
 //! `SiteUrl::parse` takes an `emblem:` URL only with one of the pages' hosts. This module reads
 //! which page a URL is (`InternalPage::from_url`) and writes a page's URL (`InternalPage::url`).
-//! A tab whose URL is one of the six pages (`is_drawn`) has `Life::Internal`: it never gets a web
-//! view, and the lifecycle never wakes it or puts it to sleep (R1). The seventh, the reader, is the
+//! A tab whose URL is one of the seven pages (`is_drawn`) has `Life::Internal`: it never gets a web
+//! view, and the lifecycle never wakes it or puts it to sleep (R1). The eighth, the reader, is the
 //! exception: it is a web view of static HTML (`reader`), a tab with a view like any other.
 
 use emblem_primitives::{SiteUrl, TabId};
@@ -26,7 +26,10 @@ pub enum InternalPage {
     /// `emblem://passwords`: the saved sign-ins (P4). With the `passwords` flag off it shows only
     /// the switch and one line.
     Passwords,
-    /// `emblem://reader?tab=N`: the reading view of tab `N`. Unlike the five pages above it is
+    /// `emblem://welcome`: the first-run page (three short screens: tab position, Spaces and an
+    /// accent, bookmark import). Shown once to a new profile, and from Emblem > Welcome….
+    Welcome,
+    /// `emblem://reader?tab=N`: the reading view of tab `N`. Unlike the pages above it is
     /// not drawn by the window: it is a web view of static HTML (JavaScript off, a data store of
     /// its own), a tab with a view like any other. Tab ids belong to one run, so a session does
     /// not keep it.
@@ -35,7 +38,7 @@ pub enum InternalPage {
 
 impl InternalPage {
     /// The page `url` is, if it is one: `emblem://<host>` with an empty path (or `/`) for the
-    /// five pages, whatever the query; `emblem://reader?tab=N` with `N` a tab id for the reader.
+    /// drawn pages, whatever the query; `emblem://reader?tab=N` with `N` a tab id for the reader.
     /// `None` for anything else: a web page, a sub-path, a reader without its tab.
     pub fn from_url(url: &SiteUrl) -> Option<InternalPage> {
         if !url.is_internal() {
@@ -52,6 +55,7 @@ impl InternalPage {
             "settings" => Some(InternalPage::Settings),
             "hidden" => Some(InternalPage::Hidden),
             "passwords" => Some(InternalPage::Passwords),
+            "welcome" => Some(InternalPage::Welcome),
             "reader" => query
                 .split('&')
                 .find_map(|pair| pair.strip_prefix("tab="))
@@ -89,6 +93,7 @@ impl InternalPage {
             InternalPage::Settings => "settings",
             InternalPage::Hidden => "hidden",
             InternalPage::Passwords => "passwords",
+            InternalPage::Welcome => "welcome",
             InternalPage::Reader { .. } => "reader",
         }
     }
@@ -102,6 +107,7 @@ impl InternalPage {
             InternalPage::Settings => "Settings",
             InternalPage::Hidden => "Hidden",
             InternalPage::Passwords => "Passwords",
+            InternalPage::Welcome => "Welcome",
             InternalPage::Reader { .. } => "Reader",
         }
     }
@@ -116,13 +122,14 @@ mod tests {
         SiteUrl::parse(s).unwrap()
     }
 
-    const PAGES: [InternalPage; 7] = [
+    const PAGES: [InternalPage; 8] = [
         InternalPage::History,
         InternalPage::Bookmarks,
         InternalPage::Downloads,
         InternalPage::Settings,
         InternalPage::Hidden,
         InternalPage::Passwords,
+        InternalPage::Welcome,
         InternalPage::Reader { tab: TabId(7) },
     ];
 
@@ -141,6 +148,7 @@ mod tests {
                 "emblem://settings",
                 "emblem://hidden",
                 "emblem://passwords",
+                "emblem://welcome",
                 "emblem://reader?tab=7",
             ]
         );
@@ -186,7 +194,23 @@ mod tests {
     fn only_the_reader_is_not_drawn_by_the_window() {
         // The reader is a web view showing static HTML; the five pages are the window's own.
         let drawn: Vec<bool> = PAGES.iter().map(|p| p.is_drawn()).collect();
-        assert_eq!(drawn, [true, true, true, true, true, true, false]);
+        assert_eq!(drawn, [true, true, true, true, true, true, true, false]);
+    }
+
+    #[test]
+    fn welcome_page_has_name_title_and_parses() {
+        let page = InternalPage::Welcome;
+        assert_eq!(page.host(), "welcome");
+        assert_eq!(page.title(), "Welcome");
+        assert!(page.is_drawn());
+        let u = page.url().unwrap();
+        assert_eq!(u.as_str(), "emblem://welcome");
+        assert_eq!(InternalPage::from_url(&u), Some(InternalPage::Welcome));
+        assert_eq!(
+            InternalPage::from_url(&url("EMBLEM://Welcome/")),
+            Some(InternalPage::Welcome)
+        );
+        assert_eq!(InternalPage::from_url(&url("emblem://welcome/2")), None);
     }
 
     #[test]
@@ -201,6 +225,7 @@ mod tests {
                 "Settings",
                 "Hidden",
                 "Passwords",
+                "Welcome",
                 "Reader"
             ]
         );

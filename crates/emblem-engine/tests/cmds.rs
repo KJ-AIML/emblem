@@ -4771,6 +4771,54 @@ fn page_open_reuses_existing_tab() -> Res<()> {
     Ok(())
 }
 
+/// The Welcome page (`emblem://welcome`): `page.open` opens it as any page (Internal, no view,
+/// titled, selected), and sets the first-run marker `welcome_shown` as it opens, saved like any
+/// other setting, once: opening it again writes nothing more.
+#[test]
+fn page_open_welcome_opens_the_page() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    assert!(!w.state().settings.welcome_shown);
+    let from = w.web.applied.len();
+
+    let id = open_page(&mut w, "welcome")?;
+    assert_ne!(id, a);
+    assert_eq!(w.selected(), Some(id));
+    assert_eq!(w.life(id)?, Life::Internal);
+    assert_eq!(w.tab(id)?.url, Some(url("emblem://welcome")?));
+    assert_eq!(w.tab(id)?.title, "Welcome");
+    assert!(!w.tab(id)?.private);
+    assert_eq!(effects_for(&w, id, from), []);
+
+    // The marker is set on open, and written.
+    assert!(w.state().settings.welcome_shown);
+    let written = |w: &World| {
+        w.host
+            .persisted
+            .iter()
+            .filter(|r| matches!(r, Record::Settings(s) if s.welcome_shown))
+            .count()
+    };
+    assert_eq!(written(&w), 1);
+
+    // Again (Emblem > Welcome…): the same tab, and no second write.
+    w.ui("tab.select", json!({ "id": a.0 }))?;
+    assert_eq!(open_page(&mut w, "welcome")?, id);
+    assert_eq!(w.selected(), Some(id));
+    assert_eq!(written(&w), 1);
+    // Closed and opened again: a new tab, the marker as it was.
+    w.ui("tab.close", json!({ "id": id.0 }))?;
+    let again = open_page(&mut w, "welcome")?;
+    assert_eq!(w.tab(again)?.title, "Welcome");
+    assert_eq!(written(&w), 1);
+    // The window's only, as every page.
+    assert_eq!(
+        code(w.script("page.open", json!({ "page": "welcome" })))?,
+        ErrorCode::SurfaceDenied
+    );
+    Ok(())
+}
+
 #[test]
 fn navigating_into_and_out_of_an_internal_page() -> Res<()> {
     let mut w = World::new()?;

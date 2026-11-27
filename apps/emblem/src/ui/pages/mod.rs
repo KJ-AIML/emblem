@@ -45,6 +45,7 @@ pub fn view_for(page: InternalPage) -> Option<PageView> {
         InternalPage::Settings => settings::EMPTY,
         InternalPage::Hidden => hidden::EMPTY,
         InternalPage::Passwords => passwords::OFF,
+        InternalPage::Welcome => "Welcome to Emblem.",
         InternalPage::Reader { .. } => return None,
     };
     Some(PageView {
@@ -138,13 +139,14 @@ mod tests {
     use emblem_domain::{InternalPage, Life, Strip, Tab};
     use emblem_primitives::{Millis, SiteUrl, SurfaceId, TabId};
 
-    const PAGES: [InternalPage; 6] = [
+    const PAGES: [InternalPage; 7] = [
         InternalPage::History,
         InternalPage::Bookmarks,
         InternalPage::Downloads,
         InternalPage::Settings,
         InternalPage::Hidden,
         InternalPage::Passwords,
+        InternalPage::Welcome,
     ];
 
     #[test]
