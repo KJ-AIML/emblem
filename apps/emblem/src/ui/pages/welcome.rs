@@ -167,6 +167,9 @@ pub struct WelcomeModel {
     /// `flags.spaces` as last applied (at first, as the settings had it): turning Spaces off after an
     /// earlier Next turned them on must turn them off again.
     spaces_applied: bool,
+    /// Screen 3 offers "Bring your bookmarks": only where the OS's file picker is in
+    /// (`platform::CAN_PICK_FILE`; `offering_bookmarks`).
+    pub offer_bookmarks: bool,
 }
 
 impl WelcomeModel {
@@ -186,7 +189,14 @@ impl WelcomeModel {
             },
             bookmarks: BookmarkStep::Idle,
             spaces_applied: spaces,
+            offer_bookmarks: true,
         }
+    }
+
+    /// The same page, with the bookmark step offered or not (`platform::CAN_PICK_FILE`).
+    pub fn offering_bookmarks(mut self, offer: bool) -> WelcomeModel {
+        self.offer_bookmarks = offer;
+        self
     }
 
     /// Next (or Right, or Enter): the next screen; from screen 2 the choices are applied, and from
@@ -358,6 +368,7 @@ pub fn focus_order(m: &WelcomeModel) -> Vec<Control> {
                 order.push(Control::Swatch);
             }
         }
+        Screen::Light if !m.offer_bookmarks => {}
         Screen::Light => match m.bookmarks {
             BookmarkStep::Idle | BookmarkStep::Failed { .. } => order.push(Control::Choose),
             BookmarkStep::Picked { .. } => {
@@ -622,7 +633,8 @@ impl WelcomePage {
                 cx.notify();
             }
         })];
-        let model = WelcomeModel::new(&browser.read(cx).state().settings, 0);
+        let model = WelcomeModel::new(&browser.read(cx).state().settings, 0)
+            .offering_bookmarks(crate::platform::CAN_PICK_FILE);
         WelcomePage {
             browser,
             host,
@@ -655,7 +667,8 @@ impl WelcomePage {
             return;
         }
         let state = self.browser.read(cx).state();
-        self.model = WelcomeModel::new(&state.settings, state.spaces.current_space().accent);
+        self.model = WelcomeModel::new(&state.settings, state.spaces.current_space().accent)
+            .offering_bookmarks(crate::platform::CAN_PICK_FILE);
         self.tab = now;
         self.focused = None;
         self.pending = None;
@@ -1310,6 +1323,33 @@ fn peel_corner(look: &Look) -> AnyElement {
 
 // ---- the screens ------------------------------------------------------------------------------
 
+/// How screen 3 is laid out: the width of a fact card, and whether the bookmark panel is beside
+/// the 2 by 2 cards. Without the panel the cards take its room.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LightLayout {
+    pub card_w: f32,
+    pub panel: bool,
+}
+
+/// The width the cards (and the panel) fill: the frame between its margins.
+const LIGHT_W: f32 = FRAME_W - 2. * MARGIN;
+const CARD_GAP: f32 = 16.;
+const PANEL_W: f32 = 256.;
+const PANEL_GAP: f32 = 24.;
+
+/// Screen 3 with the bookmark step offered (`WelcomeModel::offer_bookmarks`) or not.
+pub fn light_layout(offer_bookmarks: bool) -> LightLayout {
+    let beside = if offer_bookmarks {
+        PANEL_W + PANEL_GAP
+    } else {
+        0.
+    };
+    LightLayout {
+        card_w: (LIGHT_W - beside - CARD_GAP) / 2.,
+        panel: offer_bookmarks,
+    }
+}
+
 /// The copy, exactly as `onboarding.html` has it.
 pub mod copy {
     pub const HELLO: &str = "Hello. This is Emblem.";
@@ -1675,19 +1715,20 @@ impl WelcomePage {
             .into_any_element()
     }
 
-    /// Screen 3: four facts and the bookmark step.
+    /// Screen 3: four facts and, where a file can be picked, the bookmark step.
     fn light(&self, look: &Look, cx: &mut Context<WelcomePage>) -> AnyElement {
+        let layout = light_layout(self.model.offer_bookmarks);
         let facts = div()
             .absolute()
             .left(px(MARGIN))
             .top(px(188.))
-            .w(px(568.))
+            .w(px(2. * layout.card_w + CARD_GAP))
             .flex()
             .flex_wrap()
-            .gap(px(16.))
+            .gap(px(CARD_GAP))
             .children(copy::FACTS.iter().zip([0_u16, 60, 120, 180]).map(
                 |((title, body), delay)| {
-                    let card = fact_card(title, body, look);
+                    let card = fact_card(title, body, layout.card_w, look);
                     if self.still {
                         return card.into_any_element();
                     }
@@ -1724,7 +1765,9 @@ impl WelcomePage {
                     ),
             )
             .child(facts)
-            .child(self.import_panel(look, cx))
+            .when(layout.panel, |screen| {
+                screen.child(self.import_panel(look, cx))
+            })
             .into_any_element()
     }
 
@@ -1744,9 +1787,9 @@ impl WelcomePage {
         let actions = || div().flex().gap(px(8.)).items_center();
         let mut panel = div()
             .absolute()
-            .left(px(648.))
+            .left(px(FRAME_W - MARGIN - PANEL_W))
             .top(px(188.))
-            .w(px(256.))
+            .w(px(PANEL_W))
             .h(px(264.))
             .pt(px(18.))
             .px(px(20.))
@@ -1889,11 +1932,11 @@ fn hello_screen(screen: Div, f: HeroFrame) -> Div {
         )
 }
 
-/// One fact card (2 by 2, 124 points tall).
-fn fact_card(title: &'static str, body: &'static str, look: &Look) -> Div {
+/// One fact card (2 by 2, `w` wide, 124 points tall).
+fn fact_card(title: &'static str, body: &'static str, w: f32, look: &Look) -> Div {
     div()
         .relative()
-        .w(px(276.))
+        .w(px(w))
         .h(px(124.))
         .pt(px(18.))
         .px(px(20.))
@@ -2782,6 +2825,46 @@ mod tests {
         let light = preview_mark(5, false);
         assert_eq!(light.body, mark::colours(false).body);
         assert_ne!(light.flap, mark::colours(false).flap);
+    }
+
+    #[test]
+    fn screen_three_has_the_bookmark_panel_only_where_a_file_can_be_picked() {
+        // The design's (macOS): 276-point cards, the 256-point panel 24 to their right.
+        assert_eq!(
+            light_layout(true),
+            LightLayout {
+                card_w: 276.,
+                panel: true
+            }
+        );
+        // No picker (Windows until W4): the four cards take the row.
+        assert_eq!(
+            light_layout(false),
+            LightLayout {
+                card_w: 416.,
+                panel: false
+            }
+        );
+        // Either way the row is the frame between its margins.
+        for offer in [true, false] {
+            let l = light_layout(offer);
+            let panel = if l.panel { PANEL_GAP + PANEL_W } else { 0. };
+            assert_eq!(2. * l.card_w + CARD_GAP + panel, FRAME_W - 2. * MARGIN);
+        }
+        // Without the panel, Tab never stops on Choose file….
+        let mut m = fresh().offering_bookmarks(false);
+        m.next();
+        m.next();
+        assert_eq!(m.screen, Screen::Light);
+        assert_eq!(
+            focus_order(&m),
+            [Control::Skip, Control::Back, Control::Next]
+        );
+        assert!(fresh().offer_bookmarks);
+        #[cfg(target_os = "macos")]
+        const {
+            assert!(crate::platform::CAN_PICK_FILE)
+        };
     }
 
     #[test]
