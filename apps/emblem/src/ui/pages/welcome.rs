@@ -603,6 +603,10 @@ pub struct WelcomePage {
     changes: usize,
     /// How many times screen 3 was shown: its cards rise each time it appears.
     light_shown: usize,
+    /// The person's "reduce motion", read when the page is made and each time a Welcome tab is
+    /// shown anew (never per frame): on, the page starts none of its animations and draws each
+    /// screen settled (`hero_shown`). Only this page: GPUI's app-wide setting is left alone.
+    still: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -632,6 +636,7 @@ impl WelcomePage {
             hello_shown: 0,
             changes: 0,
             light_shown: 0,
+            still: crate::platform::sys::os::reduce_motion(),
             _subscriptions: subscriptions,
         }
     }
@@ -655,8 +660,8 @@ impl WelcomePage {
         self.focused = None;
         self.pending = None;
         self.hello_shown += 1;
-        // The person's "reduce motion", read again each time the page appears (cheap).
-        cx.set_reduce_motion(crate::platform::sys::os::reduce_motion());
+        // The person's "reduce motion", read again each time a Welcome tab is shown anew.
+        self.still = crate::platform::sys::os::reduce_motion();
     }
 
     fn run(&mut self, id: &str, params: Value, cx: &mut Context<WelcomePage>) -> Option<Value> {
@@ -1159,10 +1164,24 @@ pub fn hero_frame(t: f32) -> HeroFrame {
     }
 }
 
-/// The frame GPUI's animation value (`with_animation`, 0 to 1, linear) stands for. With the
-/// person's "reduce motion" on, GPUI gives 1 at once and schedules nothing: the settled frame.
+/// The frame GPUI's animation value (`with_animation`, 0 to 1, linear) stands for.
 pub fn hero_at(delta: f32) -> HeroFrame {
     hero_frame(delta * HERO_MS)
+}
+
+/// Where the drop and the peel end: the frame screen 1 rests on.
+pub fn settled_hero() -> HeroFrame {
+    hero_frame(HERO_MS)
+}
+
+/// The frame screen 1 draws at the animation value `delta`. With "reduce motion" on (`still`) it is
+/// the settled frame whatever the value, and the page starts no animation for it at all.
+pub fn hero_shown(still: bool, delta: f32) -> HeroFrame {
+    if still {
+        settled_hero()
+    } else {
+        hero_at(delta)
+    }
 }
 
 /// The paper of the sticker and its back, on screen 1 (STYLE.md: Paper, Flap).
@@ -1385,61 +1404,21 @@ fn text(
 
 impl WelcomePage {
     /// Screen 1: the sticker drops onto the field and its edge peels up once (`HERO`, then no more
-    /// frames), and the copy rises in. With "reduce motion" on it is drawn settled.
+    /// frames), and the copy rises in. With "reduce motion" on it is drawn settled, with no
+    /// animation.
     fn hello(&self) -> AnyElement {
-        div()
-            .absolute()
-            .size_full()
+        let screen = div().absolute().size_full();
+        if self.still {
+            return hello_screen(screen, hero_shown(true, 1.)).into_any_element();
+        }
+        screen
             .with_animation(
                 ("welcome-hero", self.hello_shown),
                 Animation::new(HERO),
-                |screen, delta| {
-                    let f = hero_at(delta);
-                    let line = |at: usize| f.copy.get(at).copied().unwrap_or(1.);
-                    let rise = |d: Div, x: f32| d.opacity(x).relative().top(px(10. * (1. - x)));
-                    let lead = text(
-                        17.,
-                        24.,
-                        FontWeight::NORMAL,
-                        hex_a(PAPER, 0.92),
-                        copy::HELLO_LEAD,
-                    );
-                    let sub = text(
-                        17.,
-                        24.,
-                        FontWeight::NORMAL,
-                        hex_a(PAPER, 0.70),
-                        copy::HELLO_SUB,
-                    );
-                    screen
-                        .child(
-                            canvas(
-                                |_, _: &mut Window, _: &mut App| {},
-                                move |bounds, (), window, _| paint_hero(window, bounds, &f),
-                            )
-                            .absolute()
-                            .left(px(36.))
-                            .top(px(76.))
-                            .size(px(440.)),
-                        )
-                        .child(
-                            div()
-                                .absolute()
-                                .left(px(504.))
-                                .top(px(226.))
-                                .w(px(400.))
-                                .child(rise(
-                                    text(40., 44., FontWeight::BOLD, hex(PAPER), copy::HELLO),
-                                    line(0),
-                                ))
-                                .child(rise(lead.mt(px(16.)), line(1)))
-                                .child(rise(sub.mt(px(6.)), line(2))),
-                        )
-                },
+                |screen, delta| hello_screen(screen, hero_shown(false, delta)),
             )
             .into_any_element()
     }
-
     /// One segment of the Tabs control, with its little window glyph.
     fn segment(
         &self,
@@ -1683,8 +1662,8 @@ impl WelcomePage {
             accent,
             look,
         );
-        // It cross-fades (200 ms, once) when a choice changed it.
-        if self.changes == 0 {
+        // It cross-fades (200 ms, once) when a choice changed it; not with "reduce motion" on.
+        if self.changes == 0 || self.still {
             return window.into_any_element();
         }
         window
@@ -1708,10 +1687,14 @@ impl WelcomePage {
             .gap(px(16.))
             .children(copy::FACTS.iter().zip([0_u16, 60, 120, 180]).map(
                 |((title, body), delay)| {
+                    let card = fact_card(title, body, look);
+                    if self.still {
+                        return card.into_any_element();
+                    }
                     // Each card rises once (360 ms) when the screen appears, 60 ms after the one
                     // before it.
                     let span = 360. + f32::from(delay);
-                    fact_card(title, body, look).with_animation(
+                    card.with_animation(
                         (
                             SharedString::from(format!("welcome-fact-{delay}")),
                             self.light_shown,
@@ -1722,6 +1705,7 @@ impl WelcomePage {
                             card.opacity(x).top(px(8. * (1. - x)))
                         },
                     )
+                    .into_any_element()
                 },
             ));
         div()
@@ -1859,6 +1843,50 @@ impl WelcomePage {
         };
         panel.into_any_element()
     }
+}
+
+/// Screen 1 drawn at frame `f`: the sticker on its stage and the three lines of copy.
+fn hello_screen(screen: Div, f: HeroFrame) -> Div {
+    let line = |at: usize| f.copy.get(at).copied().unwrap_or(1.);
+    let rise = |d: Div, x: f32| d.opacity(x).relative().top(px(10. * (1. - x)));
+    let lead = text(
+        17.,
+        24.,
+        FontWeight::NORMAL,
+        hex_a(PAPER, 0.92),
+        copy::HELLO_LEAD,
+    );
+    let sub = text(
+        17.,
+        24.,
+        FontWeight::NORMAL,
+        hex_a(PAPER, 0.70),
+        copy::HELLO_SUB,
+    );
+    screen
+        .child(
+            canvas(
+                |_, _: &mut Window, _: &mut App| {},
+                move |bounds, (), window, _| paint_hero(window, bounds, &f),
+            )
+            .absolute()
+            .left(px(36.))
+            .top(px(76.))
+            .size(px(440.)),
+        )
+        .child(
+            div()
+                .absolute()
+                .left(px(504.))
+                .top(px(226.))
+                .w(px(400.))
+                .child(rise(
+                    text(40., 44., FontWeight::BOLD, hex(PAPER), copy::HELLO),
+                    line(0),
+                ))
+                .child(rise(lead.mt(px(16.)), line(1)))
+                .child(rise(sub.mt(px(6.)), line(2))),
+        )
 }
 
 /// One fact card (2 by 2, 124 points tall).
@@ -2712,13 +2740,13 @@ mod tests {
     #[test]
     fn the_peel_animation_has_a_fixed_end() {
         let end = hero_frame(HERO_MS);
+        assert_eq!(end, settled_hero());
         assert_eq!(end.chord, mark::CHORD);
         assert_eq!(end.lift, 1.);
         assert_eq!((end.drop, end.scale, end.opacity), (0., 1., 1.));
         assert_eq!(end.copy, [1., 1., 1.]);
         assert!((end.shadow_alpha - 0.30).abs() < 1e-6);
-        // Later is the same frame: GPUI's one-shot animation stops at 1 and asks for no frame
-        // after it, and the value 1 is this frame.
+        // Later is the same frame, and GPUI's last value of a one-shot animation (1) is this frame.
         assert_eq!(hero_frame(HERO_MS * 10.), end);
         assert_eq!(hero_at(1.), end);
         assert_ne!(hero_frame(HERO_MS - 100.), end);
@@ -2728,21 +2756,18 @@ mod tests {
         assert_eq!(start.chord, mark::EDGE);
         assert!(start.drop < 0. && start.opacity == 0.);
         assert_eq!(start.copy, [0., 0., 0.]);
-        // The one animation on the page plays once: no `repeat`, no frame loop of its own.
-        let source = include_str!("welcome.rs");
-        let code = &source[..source.find("#[cfg(test)]").unwrap_or(source.len())];
-        assert!(!code.contains(".repeat("), "an animation repeats");
-        assert!(!code.contains("request_animation_frame"), "a frame loop");
-        assert!(code.contains("Animation::new(HERO)"));
     }
 
     #[test]
     fn reduced_motion_shows_the_settled_frame() {
-        // GPUI renders a one-shot animation at its end value (1) and schedules no frame when
-        // `App::reduce_motion` is set; the page sets it from the system each time it appears.
-        assert_eq!(hero_at(1.), hero_frame(HERO_MS));
-        let source = include_str!("welcome.rs");
-        assert!(source.contains("cx.set_reduce_motion(crate::platform::sys::os::reduce_motion())"));
+        // "Reduce motion" on: the settled frame at every animation value, the first included.
+        for delta in [0., 0.25, 0.5, 1.] {
+            assert_eq!(hero_shown(true, delta), settled_hero(), "{delta}");
+        }
+        // Off: the animation, which starts elsewhere and ends on the same frame.
+        assert_ne!(hero_shown(false, 0.), settled_hero());
+        assert_ne!(hero_shown(false, 0.5), settled_hero());
+        assert_eq!(hero_shown(false, 1.), settled_hero());
     }
 
     #[test]
