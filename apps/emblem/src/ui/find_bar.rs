@@ -28,10 +28,10 @@
 use std::fmt;
 use std::time::Duration;
 
+use crate::platform::sys::trampoline;
 use emblem_domain::find::MAX_QUERY_CHARS;
 use emblem_domain::{FindStatus, FindStep, Tab};
 use emblem_primitives::{ReplyId, SiteUrl, TabId};
-use emblem_sys_mac::trampoline;
 use gpui::{
     App, Context, Entity, EventEmitter, FocusHandle, MouseButton, Subscription, Window, div,
     prelude::*, px,

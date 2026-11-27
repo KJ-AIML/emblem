@@ -51,10 +51,10 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use crate::platform::sys::{HostView, Overlay, Pointer, trampoline};
 use emblem_blueprint::{SIDEBAR_WIDTH_DEFAULT, SIDEBAR_WIDTH_MAX, SIDEBAR_WIDTH_MIN, TabsPosition};
 use emblem_domain::{BrowserState, Life};
 use emblem_primitives::{SpaceId, SurfaceId, TabId};
-use emblem_sys_mac::{HostView, Overlay, Pointer, trampoline};
 use gpui::{
     AnyElement, App, AppContext as _, AsyncApp, AsyncWindowContext, Background, BorderStyle,
     Bounds, ContentMask, Context, CursorStyle, Div, Entity, FocusHandle, Global, Hsla, MouseButton,
@@ -104,7 +104,7 @@ const PANEL_MIN_W: f32 = 420.;
 
 /// `DRAWABLES` on a GPUI window.
 pub(crate) fn limit_drawables(window: &Window) {
-    match emblem_sys_mac::window::limit_drawables(window, DRAWABLES) {
+    match crate::platform::sys::window::limit_drawables(window, DRAWABLES) {
         Ok(true) => {}
         Ok(false) => log("drawable count: the window's layer is not a CAMetalLayer"),
         Err(e) => log(&format!("drawable count: {e}")),
@@ -923,7 +923,7 @@ impl WindowView {
     fn planned(&self, window: &Window, cx: &App) -> Planned {
         let state = self.browser.read(cx).state();
         let left = state.settings.tabs_position == TabsPosition::Left;
-        let full_screen = emblem_sys_mac::is_full_screen(window);
+        let full_screen = crate::platform::sys::is_full_screen(window);
         let viewport = window.viewport_size();
         let size = (f32::from(viewport.width), f32::from(viewport.height));
         let plan = layout::plan(layout::Input {
@@ -1294,7 +1294,7 @@ impl WindowView {
     /// One timer report: where the pointer is now, asked of AppKit. True while more are due.
     fn peek_tick(&mut self, cx: &mut Context<WindowView>) -> bool {
         let Some(p) =
-            self.with_host_value(|host| emblem_sys_mac::window::pointer_in(host.ns_window()))
+            self.with_host_value(|host| crate::platform::sys::window::pointer_in(host.ns_window()))
         else {
             self.peek
                 .borrow_mut()

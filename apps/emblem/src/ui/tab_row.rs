@@ -26,9 +26,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::platform::sys::trampoline;
 use emblem_domain::{BrowserState, IconKey, Life, Tab, site_identity};
 use emblem_primitives::TabId;
-use emblem_sys_mac::trampoline;
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, FontWeight, Hsla, Image, ImageFormat,
     MouseButton, MouseDownEvent, ObjectFit, SharedString, WeakEntity, Window, div, img, prelude::*,

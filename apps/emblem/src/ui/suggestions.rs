@@ -153,7 +153,7 @@ impl Render for Suggestions {
                     row.hover(|row| row.bg(theme.panel_chosen)).on_mouse_down(
                         MouseButton::Left,
                         move |_, _, cx| {
-                            emblem_sys_mac::trampoline::guard(|| {
+                            crate::platform::sys::trampoline::guard(|| {
                                 if let Some(main) = main {
                                     let _gone = main
                                         .update(cx, |root, window, cx| root.pick(i, window, cx));

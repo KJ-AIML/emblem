@@ -436,7 +436,7 @@ impl BookmarksPage {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(move |this, _, window, cx| {
-                    emblem_sys_mac::trampoline::guard(|| on(this, window, cx));
+                    crate::platform::sys::trampoline::guard(|| on(this, window, cx));
                     cx.stop_propagation();
                 }),
             )
@@ -553,13 +553,13 @@ impl BookmarksPage {
     fn import(&mut self, cx: &mut Context<BookmarksPage>) {
         let weak = cx.entity().downgrade();
         let async_cx = cx.to_async();
-        emblem_sys_mac::panels::open_text_file(
+        crate::platform::sys::panels::open_text_file(
             "Choose a bookmarks file (HTML) to import",
             IMPORT_MAX_BYTES,
             move |result| {
                 async_cx
                     .spawn(async move |cx: &mut AsyncApp| {
-                        emblem_sys_mac::trampoline::guard(|| {
+                        crate::platform::sys::trampoline::guard(|| {
                             let _gone = weak.update(cx, |page, cx| page.imported(result, cx));
                         });
                     })
@@ -570,7 +570,7 @@ impl BookmarksPage {
 
     fn imported(
         &mut self,
-        result: Result<Option<String>, emblem_sys_mac::panels::PanelError>,
+        result: Result<Option<String>, crate::platform::sys::panels::PanelError>,
         cx: &mut Context<BookmarksPage>,
     ) {
         match result {
@@ -600,14 +600,14 @@ impl BookmarksPage {
             .to_owned();
         let weak = cx.entity().downgrade();
         let async_cx = cx.to_async();
-        emblem_sys_mac::panels::save_text_file(
+        crate::platform::sys::panels::save_text_file(
             "Save your bookmarks as a file other browsers can import",
             EXPORT_NAME,
             html,
             move |result| {
                 async_cx
                     .spawn(async move |cx: &mut AsyncApp| {
-                        emblem_sys_mac::trampoline::guard(|| {
+                        crate::platform::sys::trampoline::guard(|| {
                             let _gone = weak.update(cx, |page, cx| page.exported(result, cx));
                         });
                     })
@@ -618,7 +618,7 @@ impl BookmarksPage {
 
     fn exported(
         &mut self,
-        result: Result<bool, emblem_sys_mac::panels::PanelError>,
+        result: Result<bool, crate::platform::sys::panels::PanelError>,
         cx: &mut Context<BookmarksPage>,
     ) {
         match result {
@@ -733,7 +733,7 @@ impl BookmarksPage {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
-                    emblem_sys_mac::trampoline::guard(|| match &url {
+                    crate::platform::sys::trampoline::guard(|| match &url {
                         Some(url) => {
                             let internal = this.selected_is_internal(cx);
                             let (command, params) = open_command(internal, url);
@@ -899,7 +899,7 @@ impl BookmarksPage {
                         .on_mouse_up(
                             MouseButton::Left,
                             cx.listener(move |this, _, _, cx| {
-                                emblem_sys_mac::trampoline::guard(|| {
+                                crate::platform::sys::trampoline::guard(|| {
                                     this.moving = None;
                                     this.run("bookmark.move", move_params(id, folder), cx);
                                     cx.notify();

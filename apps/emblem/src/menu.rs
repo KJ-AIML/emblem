@@ -34,10 +34,10 @@
 //! act on the browser window, `CloseWindow` does what the red button does. Each handler runs under
 //! `trampoline::guard` (R5).
 
+use crate::platform::sys::{AboutInfo, trampoline};
 use emblem_blueprint::{Flags, Keymap, SystemAction, TabsPosition};
 use emblem_domain::BrowserState;
 use emblem_primitives::{ProfileId, SpaceId};
-use emblem_sys_mac::{AboutInfo, trampoline};
 use gpui::{App, Menu, MenuItem, OsAction, SharedString, SystemMenuType, WindowHandle, actions};
 use serde_json::{Value, json};
 
@@ -275,7 +275,7 @@ pub fn system_actions(keymap: &Keymap) -> Vec<(&'static str, Box<dyn gpui::Actio
 pub fn install_handlers(browser: &gpui::Entity<Browser>, cx: &mut App) {
     cx.on_action(|_: &About, _: &mut App| {
         trampoline::guard(|| {
-            emblem_sys_mac::show_about(&about_info());
+            crate::platform::sys::show_about(&about_info());
         });
     });
     cx.on_action(|_: &Hide, cx: &mut App| {

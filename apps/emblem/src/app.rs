@@ -74,8 +74,6 @@ use emblem_blueprint::{Flags, Keymap, WindowAction};
 use emblem_domain::{BrowserState, FindStatus, FindStep, Pressure};
 use emblem_engine::{Call, Engine, EngineError, Outcome, SaveKind, WebEvent};
 use emblem_primitives::{Clock, ReplyId, TabId};
-use emblem_sys_mac::{Edit, PressureSubscription, pressure, trampoline};
-use emblem_web_wk::WkEngine;
 use futures::StreamExt as _;
 use futures::channel::mpsc::UnboundedReceiver;
 use gpui::{
@@ -86,6 +84,8 @@ use serde_json::{Value, json};
 
 use crate::menu::{CardKind, MenuModel};
 use crate::net::NetBridge;
+use crate::platform::PageEngine;
+use crate::platform::sys::{Edit, PressureSubscription, pressure, trampoline};
 use crate::script::{self, Router};
 use crate::timers;
 use crate::ui::find_bar::{self, Anchor, FindEdit, FindModel, Search};
@@ -142,7 +142,7 @@ pub struct Browser {
     /// The script socket, when R9 let it open; its file is removed on quit.
     script: Option<script::Server>,
     /// The Dock tile: a badge and a bar while downloads run, redrawn from the state only.
-    dock: emblem_sys_mac::Dock,
+    dock: crate::platform::sys::Dock,
     /// The writer is shut down once (on quit), and the app quits once.
     quitting: Rc<Cell<bool>>,
     /// What the notice bar says now, and the notice that waits for it.
@@ -218,7 +218,7 @@ impl Browser {
             net,
             pressure: None,
             script: None,
-            dock: emblem_sys_mac::Dock::default(),
+            dock: crate::platform::sys::Dock::default(),
             quitting: Rc::new(Cell::new(false)),
             board: Board::default(),
             notice_timer: None,
@@ -571,7 +571,7 @@ impl Browser {
     }
 
     /// The page side, for the page slot to find a surface's view.
-    pub fn wk(&self) -> &WkEngine {
+    pub fn wk(&self) -> &PageEngine {
         &self.web.page
     }
 
@@ -1177,7 +1177,7 @@ fn open_external(url: &emblem_domain::ExternalUrl, confirmed: bool, world_is_tes
             "open external (test world, not opened, confirmed {confirmed}): {}",
             url.as_str()
         ));
-    } else if !emblem_sys_mac::app::open_external(url, confirmed) {
+    } else if !crate::platform::sys::app::open_external(url, confirmed) {
         log(&format!("open external: no app took {}", url.scheme()));
     }
 }
@@ -1196,7 +1196,7 @@ fn reveal(path: &std::path::Path, dir: &std::path::Path, world_is_test: bool) {
             "reveal in Finder (test world, not shown): {}",
             path.display()
         ));
-    } else if !emblem_sys_mac::reveal_in_finder(path) {
+    } else if !crate::platform::sys::reveal_in_finder(path) {
         log(&format!("reveal in Finder: cannot show {}", path.display()));
     }
 }
@@ -1707,10 +1707,10 @@ fn install_command_handlers(browser: &Entity<Browser>, cx: &mut App) {
     });
     // With a page focused, undo and redo go to it (nothing in GPUI handles them there).
     cx.on_action(|_: &EditUndo, _: &mut App| {
-        trampoline::guard(|| emblem_sys_mac::send_edit(Edit::Undo));
+        trampoline::guard(|| crate::platform::sys::send_edit(Edit::Undo));
     });
     cx.on_action(|_: &EditRedo, _: &mut App| {
-        trampoline::guard(|| emblem_sys_mac::send_edit(Edit::Redo));
+        trampoline::guard(|| crate::platform::sys::send_edit(Edit::Redo));
     });
     crate::menu::install_handlers(browser, cx);
 }
@@ -1743,7 +1743,7 @@ fn set_menu_bar(model: &MenuModel, browser: &Entity<Browser>, cx: &mut App) {
     crate::menu_lists::attach_all(browser, cx);
     // After the bar is set (a rebuilt bar is new menus): AppKit puts its search field in the Help
     // menu.
-    if !trampoline::guard(|| emblem_sys_mac::set_help_menu(crate::menu::HELP_MENU)) {
+    if !trampoline::guard(|| crate::platform::sys::set_help_menu(crate::menu::HELP_MENU)) {
         log("the Help menu could not be named to AppKit");
     }
 }

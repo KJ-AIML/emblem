@@ -27,9 +27,9 @@ use emblem_store::{
     BookmarksLoad, BookmarksOutcome, CurtainLoad, Persisted, Record, Store, StoreError, Writer,
     WriterHandle,
 };
-use emblem_web_wk::WkEngine;
 use serde_json::Value;
 
+use crate::platform::PageEngine;
 use crate::replies::{Replies, Sink};
 
 /// The file in the profile folder that names the process holding the profile (its pid, in
@@ -775,7 +775,7 @@ impl<P: WebEngine> WebEngine for AppWeb<P> {
 }
 
 /// The web engine of the app.
-pub type Web = AppWeb<WkEngine>;
+pub type Web = AppWeb<PageEngine>;
 
 // ---- the profile, before the window ----------------------------------------------------------
 

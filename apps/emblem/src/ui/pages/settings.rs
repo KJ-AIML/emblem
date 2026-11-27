@@ -466,7 +466,7 @@ impl SettingsPage {
                 .on_mouse_up(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
-                        emblem_sys_mac::trampoline::guard(|| on(this, cx));
+                        crate::platform::sys::trampoline::guard(|| on(this, cx));
                     }),
                 )
                 .into_any_element()
@@ -495,7 +495,7 @@ impl SettingsPage {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
-                    emblem_sys_mac::trampoline::guard(|| {
+                    crate::platform::sys::trampoline::guard(|| {
                         this.set(key, json!(!on), cx);
                     });
                 }),

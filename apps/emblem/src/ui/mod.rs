@@ -50,7 +50,7 @@
 //! `with_browser`). The input-handler and element callbacks that GPUI makes into `Field` and
 //! `TextInput` (`EntityInputHandler`, `Element`) are not listeners and are not wrapped.
 
-use emblem_sys_mac::trampoline;
+use crate::platform::sys::trampoline;
 use gpui::{Context, Window};
 
 /// `f` as a GPUI listener body that cannot unwind into AppKit: a panic in it is caught, reported

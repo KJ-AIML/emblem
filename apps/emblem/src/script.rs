@@ -3037,7 +3037,7 @@ mod tests {
     /// ours with mode 0700 (it is written with a trailing slash, which `check_socket_dir` copes with).
     #[test]
     fn the_systems_per_user_folder_passes_the_fallback_check() {
-        let dir = emblem_sys_mac::user_temp_dir().unwrap();
+        let dir = crate::platform::sys::user_temp_dir().unwrap();
         assert_eq!(
             emblem_store::check_socket_dir(&dir, our_uid()),
             Ok(()),

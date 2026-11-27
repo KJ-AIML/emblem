@@ -30,7 +30,6 @@ use emblem_domain::vault::{Kept, import::ImportReport};
 use emblem_domain::vault::{REVEAL_MS, Site};
 use emblem_engine::{Effect, ImportSource, KeptItem, SaveMode, VaultError, VaultStore, WebError};
 use emblem_primitives::{Clock, HoldId, LoginId, Millis, Secret, SecretRef, TabId, Username};
-use emblem_web_wk::WkEngine;
 use gpui::{AsyncApp, Context, Global, WeakEntity};
 use serde_json::{Value, json};
 
@@ -40,6 +39,7 @@ use super::import::{self, Import, ImportFail};
 use super::pad::Pads;
 use super::reveal::Reveal;
 use crate::app::{Browser, with_weak_browser};
+use crate::platform::PageEngine;
 use crate::ui::notice::Notice;
 use crate::wiring::{SystemClock, log};
 
@@ -287,7 +287,7 @@ pub trait Holds {
     ) -> Result<(), WebError>;
 }
 
-impl Holds for WkEngine {
+impl Holds for PageEngine {
     fn copy_hold(&self, hold: HoldId) -> Option<Secret> {
         self.vault_with_hold(hold, |s| Secret::new(s.expose().to_owned()))
     }
@@ -874,7 +874,7 @@ impl VaultCtx {
 }
 
 /// Runs one vault effect (`wiring::Owed::vault`, after the call that made it).
-pub fn run(effect: &Effect, ctx: &mut VaultCtx, web: &mut WkEngine, cx: &mut Context<Browser>) {
+pub fn run(effect: &Effect, ctx: &mut VaultCtx, web: &mut PageEngine, cx: &mut Context<Browser>) {
     if !cx.has_global::<VaultGlobal>() {
         cx.set_global(VaultGlobal(ctx.clone()));
     }
@@ -1005,7 +1005,7 @@ fn drive(ctx: &VaultCtx, steps: Vec<Step>, cx: &mut Context<Browser>) {
             Step::PickCsv => {
                 let back = cx.to_async();
                 let weak = cx.weak_entity();
-                emblem_sys_mac::search_import::choose_csv(PICK_CSV, move |path| {
+                crate::platform::sys::search_import::choose_csv(PICK_CSV, move |path| {
                     back.spawn(async move |cx: &mut AsyncApp| {
                         with_weak_browser(&weak, cx, |b, cx| {
                             answer(&ctx, Done::Picked(path), b, cx)
@@ -1017,7 +1017,7 @@ fn drive(ctx: &VaultCtx, steps: Vec<Step>, cx: &mut Context<Browser>) {
             Step::Trash(path) => {
                 let back = cx.to_async();
                 let weak = cx.weak_entity();
-                emblem_sys_mac::trash::recycle(&path, move |went| {
+                crate::platform::sys::trash::recycle(&path, move |went| {
                     back.spawn(async move |cx: &mut AsyncApp| {
                         with_weak_browser(&weak, cx, |b, cx| {
                             answer(&ctx, Done::Trashed(went), b, cx)

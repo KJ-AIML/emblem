@@ -48,6 +48,8 @@ mod menu_lists;
 mod net;
 #[cfg(target_os = "macos")]
 mod page_tools;
+#[cfg(target_os = "macos")]
+mod platform;
 #[cfg(test)]
 #[cfg(target_os = "macos")]
 mod profile_tests;
@@ -83,10 +85,6 @@ use emblem_engine::{Engine, Registry, WebEngine as _, WebEvent, cmds};
 #[cfg(target_os = "macos")]
 use emblem_primitives::World;
 #[cfg(target_os = "macos")]
-use emblem_sys_mac::{safari, trampoline};
-#[cfg(target_os = "macos")]
-use emblem_web_wk::{EventSink, WkEngine};
-#[cfg(target_os = "macos")]
 use gpui::{App, AppContext as _};
 #[cfg(target_os = "macos")]
 use serde_json::json;
@@ -94,13 +92,17 @@ use serde_json::json;
 #[cfg(target_os = "macos")]
 use crate::app::Browser;
 #[cfg(target_os = "macos")]
+use crate::platform::sys::{safari, trampoline};
+#[cfg(target_os = "macos")]
+use crate::platform::{DownloadSetup, EventSink, PageEngine};
+#[cfg(target_os = "macos")]
 use crate::wiring::{AppWeb, OpenError, Profile, SystemClock, log};
 
 #[cfg(target_os = "macos")]
 fn main() -> ExitCode {
     // 1. Both sinks: the first call wins, and nothing else sets them.
     trampoline::set_sink(wiring::log_panic);
-    emblem_web_wk::wk::set_sink(wiring::log_panic);
+    crate::platform::set_web_panic_sink(wiring::log_panic);
 
     // 2.
     let args = match world_args::parse(
@@ -160,28 +162,29 @@ fn main() -> ExitCode {
     }
 
     // 3 to 5.
-    let profile =
-        match wiring::home().and_then(|home| wiring::open_profile(&home, &world, &SystemClock)) {
-            Ok(profile) => profile,
-            Err(OpenError::Locked(dir)) => {
-                // The Emblem that holds this world wrote its pid next to the store.
-                let shown = wiring::read_pid_file(&dir).is_some_and(emblem_sys_mac::activate_pid);
-                log(&format!(
-                    "Emblem is already running for world {}{}",
-                    world_name(&world),
-                    if shown {
-                        "; brought it to the front"
-                    } else {
-                        ""
-                    }
-                ));
-                return ExitCode::SUCCESS;
-            }
-            Err(OpenError::Failed(why)) => {
-                log(&format!("cannot open the profile: {why}"));
-                return ExitCode::FAILURE;
-            }
-        };
+    let profile = match wiring::home()
+        .and_then(|home| wiring::open_profile(&home, &world, &SystemClock))
+    {
+        Ok(profile) => profile,
+        Err(OpenError::Locked(dir)) => {
+            // The Emblem that holds this world wrote its pid next to the store.
+            let shown = wiring::read_pid_file(&dir).is_some_and(crate::platform::sys::activate_pid);
+            log(&format!(
+                "Emblem is already running for world {}{}",
+                world_name(&world),
+                if shown {
+                    "; brought it to the front"
+                } else {
+                    ""
+                }
+            ));
+            return ExitCode::SUCCESS;
+        }
+        Err(OpenError::Failed(why)) => {
+            log(&format!("cannot open the profile: {why}"));
+            return ExitCode::FAILURE;
+        }
+    };
 
     gpui_platform::application()
         .with_assets(ui::icons::Assets)
@@ -251,9 +254,9 @@ fn start(
     let bundle = exe
         .as_deref()
         .filter(|e| world_args::is_installed_app(e))
-        .and_then(emblem_sys_mac::relaunch::bundle_path)
+        .and_then(crate::platform::sys::relaunch::bundle_path)
         .and_then(|b| updater::bundle_facts(&b));
-    let os = emblem_sys_mac::os::os_version().unwrap_or(emblem_domain::update::OsVersion {
+    let os = crate::platform::sys::os::os_version().unwrap_or(emblem_domain::update::OsVersion {
         major: 0,
         minor: 0,
         patch: 0,
@@ -277,7 +280,7 @@ fn start(
             "updates: this copy of Emblem cannot update itself (it or its folder is not one this user can change: {}); \
              a newer version is shown but never downloaded",
             exe.as_deref()
-                .and_then(emblem_sys_mac::relaunch::bundle_path)
+                .and_then(crate::platform::sys::relaunch::bundle_path)
                 .map_or_else(String::new, |b| b.display().to_string())
         ));
     }
@@ -285,7 +288,7 @@ fn start(
         Arc::new(updater::Runtime::new(
             config,
             setup.running.clone(),
-            emblem_sys_mac::staged::updates_dir(&profile_dir),
+            crate::platform::sys::staged::updates_dir(&profile_dir),
         ))
     });
 
@@ -308,11 +311,11 @@ fn start(
         let _gone = events_in.unbounded_send(e);
     }));
     let home = wiring::home().map_err(|_| "HOME is not set".to_owned())?;
-    let download_setup = emblem_web_wk::DownloadSetup {
+    let download_setup = DownloadSetup {
         dir: wiring::downloads_dir(&home, world, &profile_dir),
         first_id: first_download_id,
     };
-    let wk = WkEngine::new(
+    let wk = PageEngine::new(
         world,
         profile_dir.clone(),
         safari_version,
@@ -408,7 +411,7 @@ fn start(
         let tmp = || {
             emblem_store::socket_tmp_dir(
                 std::env::var_os("TMPDIR").as_deref(),
-                emblem_sys_mac::user_temp_dir,
+                crate::platform::sys::user_temp_dir,
             )
         };
         match script::open(world, script_on, &profile_dir, &tmp, forward) {

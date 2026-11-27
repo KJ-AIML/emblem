@@ -18,13 +18,13 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use crate::platform::sys::auth::{self, AuthResult};
+use crate::platform::sys::keychain::{self, Keychain, KeychainError, KeychainItem, Location};
+use crate::platform::sys::pasteboard::{self, Board};
+use crate::platform::sys::search_import;
 use emblem_domain::vault::Site;
 use emblem_engine::{Authenticator, KeptItem, SaveMode, SecretBoard, VaultError, VaultStore};
 use emblem_primitives::{Secret, Username, World};
-use emblem_sys_mac::auth::{self, AuthResult};
-use emblem_sys_mac::keychain::{self, Keychain, KeychainError, KeychainItem, Location};
-use emblem_sys_mac::pasteboard::{self, Board};
-use emblem_sys_mac::search_import;
 
 /// The environment switch of a test world's authenticator: `allow`, or anything else (deny).
 pub const TEST_AUTH_ENV: &str = "EMBLEM_TEST_AUTH";

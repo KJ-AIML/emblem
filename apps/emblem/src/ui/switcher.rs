@@ -26,10 +26,10 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 use std::time::Duration;
 
+use crate::platform::sys::key_watch::{self, WatchedKey};
+use crate::platform::sys::{Overlay, trampoline};
 use emblem_domain::tabs::recent_ring;
 use emblem_primitives::TabId;
-use emblem_sys_mac::key_watch::{self, WatchedKey};
-use emblem_sys_mac::{Overlay, trampoline};
 use gpui::{
     AnyElement, App, AsyncWindowContext, Bounds, Context, Entity, FontWeight, IntoElement, Pixels,
     Render, Subscription, Task, WeakEntity, Window, div, img, point, prelude::*, px, size,

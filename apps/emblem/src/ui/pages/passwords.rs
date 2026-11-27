@@ -22,11 +22,11 @@
 
 use std::collections::BTreeSet;
 
+use crate::platform::sys::trampoline;
 use emblem_domain::vault::{Kept, import::ImportReport, manage};
 use emblem_domain::{BrowserState, InternalPage};
 use emblem_engine::Call;
 use emblem_primitives::{LoginId, PadId, Secret};
-use emblem_sys_mac::trampoline;
 use gpui::{
     AnyElement, App, Context, Entity, FocusHandle, FontWeight, IntoElement, KeyDownEvent,
     MouseButton, Render, RenderOnce, SharedString, Subscription, Window, div, prelude::*, px,

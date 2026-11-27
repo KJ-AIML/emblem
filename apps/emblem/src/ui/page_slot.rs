@@ -38,9 +38,9 @@ use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
+use crate::platform::sys::{HostView, trampoline};
 use emblem_domain::Strip;
 use emblem_primitives::SurfaceId;
-use emblem_sys_mac::{HostView, trampoline};
 use gpui::{App, Bounds, Entity, FocusHandle, Hsla, Pixels, canvas, div, prelude::*, px};
 
 use crate::app::Browser;

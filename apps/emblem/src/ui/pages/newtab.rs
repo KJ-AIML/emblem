@@ -55,10 +55,10 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use crate::platform::sys::trampoline;
 use emblem_blueprint::{Settings, TabsPosition};
 use emblem_domain::{BrowserState, History, IconKey, Strip, Tab};
 use emblem_primitives::{Millis, SiteUrl, SurfaceId, TabId};
-use emblem_sys_mac::trampoline;
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, Context, CursorStyle, Empty, Entity, FocusHandle,
     FontWeight, Hsla, Image, ImageFormat, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
@@ -440,7 +440,7 @@ fn page_width(window: &Window, state: &BrowserState) -> f32 {
         window: (f32::from(viewport.width), f32::from(viewport.height)),
         left: state.settings.tabs_position == TabsPosition::Left,
         folded: state.sidebar_folded,
-        full_screen: emblem_sys_mac::is_full_screen(window),
+        full_screen: crate::platform::sys::is_full_screen(window),
         sidebar_w: count(usize::try_from(state.settings.sidebar_width).unwrap_or(usize::MAX)),
     })
     .card

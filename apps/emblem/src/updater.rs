@@ -46,6 +46,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::platform::sys::relaunch::{self, Applied, Install, RealOps};
+use crate::platform::sys::staged::{self, Replace, Staging, System};
 use emblem_domain::update::{
     ConfigError, MAX_ARCHIVE_BYTES, MAX_FEED_BYTES, MAX_SIG_BYTES, Offer, OsVersion, Running,
     UpdateConfig, UpdateFailure, build_of, read_info, to_hex,
@@ -53,8 +55,6 @@ use emblem_domain::update::{
 use emblem_engine::WebEvent;
 use emblem_net::{Fetcher, FileRequest, NetError, NetRequest, Purpose};
 use emblem_primitives::{ReplyId, SiteUrl, World};
-use emblem_sys_mac::relaunch::{self, Applied, Install, RealOps};
-use emblem_sys_mac::staged::{self, Replace, Staging, System};
 
 use crate::world_args::{UpdateInjection, is_installed_app};
 
@@ -279,7 +279,7 @@ pub fn launch_update(
     let Some((version, build)) = bundle_facts(&target) else {
         return Launch::Start;
     };
-    let os = emblem_sys_mac::os::os_version().unwrap_or(OsVersion {
+    let os = crate::platform::sys::os::os_version().unwrap_or(OsVersion {
         major: 0,
         minor: 0,
         patch: 0,
