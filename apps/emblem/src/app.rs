@@ -86,6 +86,7 @@ use crate::menu::{CardKind, MenuModel};
 use crate::net::NetBridge;
 use crate::platform::PageEngine;
 use crate::platform::sys::{Edit, PressureSubscription, pressure, trampoline};
+#[cfg(unix)]
 use crate::script::{self, Router};
 use crate::timers;
 use crate::ui::find_bar::{self, Anchor, FindEdit, FindModel, Search};
@@ -140,6 +141,7 @@ pub struct Browser {
     /// The memory-pressure source; dropping it cancels it.
     pressure: Option<PressureSubscription>,
     /// The script socket, when R9 let it open; its file is removed on quit.
+    #[cfg(unix)]
     script: Option<script::Server>,
     /// The Dock tile: a badge and a bar while downloads run, redrawn from the state only.
     dock: crate::platform::sys::Dock,
@@ -217,6 +219,7 @@ impl Browser {
             host,
             net,
             pressure: None,
+            #[cfg(unix)]
             script: None,
             dock: crate::platform::sys::Dock::default(),
             quitting: Rc::new(Cell::new(false)),
@@ -573,6 +576,13 @@ impl Browser {
     /// The page side, for the page slot to find a surface's view.
     pub fn wk(&self) -> &PageEngine {
         &self.web.page
+    }
+
+    /// Mutable access to the page engine, used on Windows to install the WebView2 focus callback
+    /// once `HostView` is attached to the window.
+    #[cfg(windows)]
+    pub fn wk_mut(&mut self) -> &mut PageEngine {
+        &mut self.web.page
     }
 
     /// Runs command `id` through `Engine::execute`, then settles what it left (see the module
@@ -940,6 +950,7 @@ impl Browser {
     /// Serves the script socket `server`, whose threads push into `events`: one task takes each
     /// event (a request, or a connection that ended) and each answer the host delivers for an id the
     /// router claimed, and hands it to a `Router` inside the browser's lease (see the module docs).
+    #[cfg(unix)]
     pub fn serve_script(
         &mut self,
         server: script::Server,
@@ -977,6 +988,7 @@ impl Browser {
     /// timer (P4 V-M1: the timer dies with the process; cleared only if nothing was copied since),
     /// writes what is pending and stops the writer. Safe to call twice.
     pub fn shutdown(&mut self) {
+        #[cfg(unix)]
         if let Some(server) = self.script.take() {
             server.remove();
         }
@@ -1234,6 +1246,7 @@ pub fn with_weak_browser<R: Default>(
 }
 
 /// What wakes the script socket's task.
+#[cfg(unix)]
 enum Wake {
     /// A request from a connection, or the news that one ended.
     Event(script::Event),
@@ -1243,11 +1256,13 @@ enum Wake {
 
 /// The browser as the script router sees it (`script::Runs`): a command runs as `Browser::run` with
 /// `Call::script()`; the claim of a `Pending` id is `script::Hosted`'s (tested without a window).
+#[cfg(unix)]
 struct ScriptRun<'a, 'b> {
     browser: &'a mut Browser,
     cx: &'a mut Context<'b, Browser>,
 }
 
+#[cfg(unix)]
 impl script::Runs for ScriptRun<'_, '_> {
     fn knows(&self, cmd: &str) -> bool {
         self.browser.engine.knows(cmd)
@@ -1557,10 +1572,19 @@ impl KeyTable for App {
 
 /// The keys the app answers, for the flags `flags`: the keymap's commands (the space and profile
 /// ones only with `spaces` on, so with it off a key such as ⌃1 is not taken from a page that wants
-/// it: R6; the inspector's and ⌘K, ⌃Tab only with their flags), the window's own keys, the Mac's
+/// it: R6; the inspector's and ⌘K, ⌃Tab only with their flags), the window's own keys, the OS's
 /// standard keys, and the field's and the dialogs' keys.
 fn key_specs(flags: &Flags) -> Vec<KeySpec> {
-    let mut keys: Vec<KeySpec> = global_bindings_for(&Keymap::default(), flags)
+    key_specs_for(
+        &crate::platform::keymap(),
+        crate::platform::PLAIN_PASTE_ACCEL,
+        flags,
+    )
+}
+
+/// Parameterized `key_specs` so tests can exercise both Mac and PC keymaps on any OS.
+fn key_specs_for(keymap: &Keymap, plain_paste_accel: &'static str, flags: &Flags) -> Vec<KeySpec> {
+    let mut keys: Vec<KeySpec> = global_bindings_for(keymap, flags)
         .into_iter()
         .map(|(accelerator, action)| KeySpec {
             accelerator,
@@ -1568,6 +1592,32 @@ fn key_specs(flags: &Flags) -> Vec<KeySpec> {
             context: None,
         })
         .collect();
+    #[cfg(windows)]
+    {
+        keys.push(KeySpec {
+            accelerator: "f5",
+            action: Box::new(RunCommand::new("tab.reload")),
+            context: None,
+        });
+        keys.push(KeySpec {
+            accelerator: "ctrl-f5",
+            action: Box::new(RunCommand {
+                id: "tab.reload",
+                params: Some(r#"{"fromOrigin":true}"#),
+            }),
+            context: None,
+        });
+        keys.push(KeySpec {
+            accelerator: "alt-left",
+            action: Box::new(RunCommand::new("tab.back")),
+            context: None,
+        });
+        keys.push(KeySpec {
+            accelerator: "alt-right",
+            action: Box::new(RunCommand::new("tab.forward")),
+            context: None,
+        });
+    }
     // ⇧Enter in the find bar goes to the previous match (Enter, Escape and Tab are its field's).
     keys.push(KeySpec {
         accelerator: "shift-enter",
@@ -1593,23 +1643,67 @@ fn key_specs(flags: &Flags) -> Vec<KeySpec> {
             context: Some(crate::ui::text_input::INPUT_CONTEXT),
         });
     }
-    // ⇧⌘V in a text input of ours is a plain paste, not Paste and Go.
+    // ⇧⌘V (Ctrl+Shift+V on Windows) in a text input of ours is a plain paste, not Paste and Go.
     for context in PLAIN_PASTE_CONTEXTS {
         keys.push(KeySpec {
-            accelerator: "cmd-shift-v",
+            accelerator: plain_paste_accel,
             action: Box::new(EditPaste),
             context: Some(context),
         });
     }
     // The menu item "Paste and Go" has an action of its own (it does not ask the page), and shows
-    // ⇧⌘V through a binding in a context no window ever has, so the chord itself stays the guarded
-    // `PasteAndGo` (`MENU_ONLY_CONTEXT`).
+    // the chord through a binding in a context no window ever has, so the chord itself stays the
+    // guarded `PasteAndGo` (`MENU_ONLY_CONTEXT`).
     keys.push(KeySpec {
-        accelerator: "cmd-shift-v",
+        accelerator: plain_paste_accel,
         action: Box::new(PasteAndGoMenu),
         context: Some(MENU_ONLY_CONTEXT),
     });
     keys
+}
+
+/// Dispatches an accelerator captured by WebView2 while the page has Win32 focus (P7 W1).
+#[cfg(windows)]
+pub(crate) fn run_win_accel(
+    browser: &Entity<Browser>,
+    action: crate::win_accel::AccelAction,
+    cx: &mut App,
+) {
+    use crate::win_accel::AccelAction;
+    match action {
+        AccelAction::Command { id, params } => {
+            let val = params
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .unwrap_or_else(|| json!({}));
+            with_browser(browser, cx, |b, cx| {
+                let _ran =
+                    run_unless_silent(id, b.state().settings.flags.spaces, || b.ui(id, val, cx));
+            });
+        }
+        AccelAction::Window(action) => match action {
+            WindowAction::FindOpen => with_browser(browser, cx, |b, cx| b.find_open(cx)),
+            WindowAction::FindNext => {
+                with_browser(browser, cx, |b, cx| b.find_step(FindStep::Next, cx));
+            }
+            WindowAction::FindPrev => {
+                with_browser(browser, cx, |b, cx| b.find_step(FindStep::Prev, cx));
+            }
+            WindowAction::PasteAndGo => paste_and_go_from_clipboard(browser, true, cx),
+            WindowAction::SearchTabs => {
+                on_window_view(cx, |root, window, cx| root.search_tabs(window, cx));
+            }
+            WindowAction::RecentTab => {
+                on_window_view(cx, |root, window, cx| root.recent_tab(false, window, cx));
+            }
+            WindowAction::RecentTabBack => {
+                on_window_view(cx, |root, window, cx| root.recent_tab(true, window, cx));
+            }
+            WindowAction::ClearHistory => {
+                on_window_view(cx, |root, window, cx| root.ask_clear_history(window, cx));
+            }
+        },
+        AccelAction::Quit => trampoline::guard(|| Browser::quit(browser, cx)),
+    }
 }
 
 /// Binds the keys for the flags `flags` from nothing: every earlier binding is cleared first (a
@@ -2040,31 +2134,69 @@ mod tests {
     /// would stay bound and a page that wants them would lose them after a flag flip.
     #[test]
     fn the_flag_going_on_and_then_off_leaves_ctrl_1_to_9_unbound() {
+        // The Mac keymap rule (`Keymap::default()`) holds on every OS.
+        let mut mac_table = Bound::default();
+        mac_table.clear();
+        mac_table.bind(key_specs_for(
+            &Keymap::default(),
+            "cmd-shift-v",
+            &spaces(false),
+        ));
+        assert_eq!(ctrl_digits(&mac_table), 0, "flag off at launch");
+        mac_table.clear();
+        mac_table.bind(key_specs_for(
+            &Keymap::default(),
+            "cmd-shift-v",
+            &spaces(true),
+        ));
+        assert_eq!(ctrl_digits(&mac_table), 9, "flag on");
+        mac_table.clear();
+        mac_table.bind(key_specs_for(
+            &Keymap::default(),
+            "cmd-shift-v",
+            &spaces(false),
+        ));
+        assert_eq!(ctrl_digits(&mac_table), 0, "flag off again: nothing stale");
+
+        // On the active platform, `rebind` is idempotent and leaves nothing stale across toggles.
         let mut table = Bound::default();
         rebind(&mut table, &spaces(false));
-        assert_eq!(ctrl_digits(&table), 0, "flag off at launch");
-        rebind(&mut table, &spaces(true));
-        assert_eq!(ctrl_digits(&table), 9, "flag on");
-        rebind(&mut table, &spaces(false));
-        assert_eq!(ctrl_digits(&table), 0, "flag off again: nothing stale");
-        // The whole table is what a fresh flag-off one is, not only the nine.
         let mut fresh = Bound::default();
         rebind(&mut fresh, &spaces(false));
+        assert_eq!(table.0, fresh.0);
+        rebind(&mut table, &spaces(true));
+        rebind(&mut table, &spaces(false));
         assert_eq!(table.0, fresh.0);
         // Binding for the same flag twice does not bind a key twice.
         rebind(&mut table, &spaces(true));
         rebind(&mut table, &spaces(true));
-        assert_eq!(ctrl_digits(&table), 9);
         let mut once = Bound::default();
         rebind(&mut once, &spaces(true));
         assert_eq!(table.0, once.0);
     }
 
-    /// P3e (R6): ⌘K and the inspector's keys are bound only with their flags, ⌃Tab is next tab with
-    /// `tab_switching` off and the switcher with it on, and a flag going on then off leaves the
-    /// table as a fresh flag-off one.
+    /// P3e (R6): ⌘K (Ctrl+K on Windows) and the inspector's keys are bound only with their flags,
+    /// ⌃Tab is next tab with `tab_switching` off and the switcher with it on, and a flag going on
+    /// then off leaves the table as a fresh flag-off one.
     #[test]
     fn the_p3e_keys_follow_their_flags_and_go_away_when_they_go_off() {
+        let (k, i, j, c, clear) = if cfg!(windows) {
+            (
+                "ctrl-k",
+                "ctrl-alt-i",
+                "ctrl-alt-j",
+                "ctrl-alt-c",
+                "ctrl-shift-backspace",
+            )
+        } else {
+            (
+                "cmd-k",
+                "cmd-alt-i",
+                "cmd-alt-j",
+                "cmd-alt-c",
+                "cmd-shift-backspace",
+            )
+        };
         let global = |table: &Bound| -> Vec<String> {
             table
                 .0
@@ -2076,14 +2208,14 @@ mod tests {
         let mut table = Bound::default();
         rebind(&mut table, &Flags::default());
         let off = global(&table);
-        for chord in ["cmd-k", "cmd-alt-i", "cmd-alt-j", "cmd-alt-c"] {
+        for chord in [k, i, j, c] {
             assert!(
                 !off.iter().any(|a| a == chord),
                 "{chord} bound with its flag off"
             );
         }
         assert!(
-            off.iter().any(|a| a == "cmd-shift-backspace"),
+            off.iter().any(|a| a == clear),
             "Clear History… is always bound"
         );
         let on = Flags {
@@ -2093,7 +2225,7 @@ mod tests {
         };
         rebind(&mut table, &on);
         let all = global(&table);
-        for chord in ["cmd-k", "cmd-alt-i", "cmd-alt-j", "cmd-alt-c", "ctrl-tab"] {
+        for chord in [k, i, j, c, "ctrl-tab"] {
             assert_eq!(all.iter().filter(|a| *a == chord).count(), 1, "{chord}");
         }
         rebind(&mut table, &Flags::default());
@@ -2812,16 +2944,27 @@ mod tests {
         std::fs::write(&file, b"x").unwrap();
         let outside = tmp.path().join("secret.txt");
         std::fs::write(&outside, b"x").unwrap();
-        let link = dir.join("link");
-        std::os::unix::fs::symlink(&outside, &link).unwrap();
         assert!(may_reveal(&dir, &file));
-        for bad in [
+        let mut bad_paths = vec![
             outside.clone(),
-            link,
             dir.join("../secret.txt"),
             dir.clone(),
             dir.join("gone"),
-        ] {
+        ];
+        #[cfg(unix)]
+        {
+            let link = dir.join("link");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            bad_paths.push(link);
+        }
+        #[cfg(windows)]
+        {
+            let link = dir.join("link");
+            if std::os::windows::fs::symlink_file(&outside, &link).is_ok() {
+                bad_paths.push(link);
+            }
+        }
+        for bad in bad_paths {
             assert!(!may_reveal(&dir, &bad), "{}", bad.display());
         }
     }

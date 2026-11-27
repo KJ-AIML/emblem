@@ -248,6 +248,7 @@ thread_local! {
 }
 
 /// The page slot the last frame measured (points of the window), if one was drawn.
+#[cfg(unix)]
 pub fn last_slot() -> Option<Frame> {
     SLOT.with(std::cell::Cell::get)
 }

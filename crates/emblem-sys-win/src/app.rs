@@ -8,8 +8,9 @@ use emblem_domain::ExternalUrl;
 use windows::Win32::Foundation::{HWND, LPARAM};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, EnumWindows, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-    SW_RESTORE, SW_SHOWNORMAL, SetForegroundWindow, ShowWindow,
+    AllowSetForegroundWindow, EnumWindows, GWL_EXSTYLE, GetWindowLongPtrW, GetWindowTextLengthW,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, SW_RESTORE, SW_SHOWNORMAL,
+    SetForegroundWindow, ShowWindow, WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, HSTRING, w};
 
@@ -40,10 +41,19 @@ unsafe extern "system" fn find_window_for_pid(hwnd: HWND, lparam: LPARAM) -> BOO
         let mut pid = 0_u32;
         // SAFETY: queries owning process id of `hwnd`.
         let _tid = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-        // SAFETY: checks whether `hwnd` is a visible top-level window.
-        if pid == state.target_pid && unsafe { IsWindowVisible(hwnd).as_bool() } {
-            state.found = Some(hwnd);
-            return BOOL(0);
+        // SAFETY: checks whether `hwnd` is a visible, non-toolwindow top-level window with a title
+        // (skips Windows IME/UAC overlay windows such as `UAC_InputIndicatorOverlayWnd`).
+        let visible = unsafe { IsWindowVisible(hwnd).as_bool() };
+        if pid == state.target_pid && visible {
+            // SAFETY: reads extended style bits of the live enumerated window.
+            let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) }.cast_unsigned();
+            let tool = usize::try_from(WS_EX_TOOLWINDOW.0).unwrap_or(0);
+            // SAFETY: reads title length of the live enumerated window.
+            let title_len = unsafe { GetWindowTextLengthW(hwnd) };
+            if (ex & tool) == 0 && title_len > 0 {
+                state.found = Some(hwnd);
+                return BOOL(0);
+            }
         }
         BOOL(1)
     })

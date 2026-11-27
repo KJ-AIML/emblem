@@ -657,7 +657,10 @@ fn create_a_profile_switch_add_history_switch_back_and_read_the_right_rows_from_
     Ok(())
 }
 
+// Reads `emblem.redb` while `Store` still holds it open, which relies on POSIX advisory locking
+// (Windows `LockFileEx` is mandatory and refuses `std::fs::read` with ERROR_LOCK_VIOLATION).
 #[test]
+#[cfg(unix)]
 fn another_profiles_activity_leaves_personals_file_untouched() -> Res<()> {
     let dir = tempfile::tempdir()?;
     let mut run = Run::launch(dir.path())?;
@@ -1632,12 +1635,14 @@ fn the_launch_state_is_the_one_a_switch_builds_and_carries_the_facts_it_is_given
 
 // ---- private tabs in a parked space, in files (P5 F1) -------------------------------------------
 
+#[cfg(unix)]
 fn private_tab(run: &mut Run, page: &str) -> Res<TabId> {
     let out = run.ui("tab.new", json!({ "url": page, "private": true }))?;
     Ok(serde_json::from_value(out["id"].clone())?)
 }
 
 /// Is `needle` in the bytes of any file under `dir` (read, never changed)?
+#[cfg(unix)]
 fn files_mentioning(dir: &Path, needle: &str) -> Vec<PathBuf> {
     files_under(dir)
         .into_iter()
@@ -1648,6 +1653,7 @@ fn files_mentioning(dir: &Path, needle: &str) -> Vec<PathBuf> {
         .collect()
 }
 
+#[cfg(unix)]
 const SECRETS: [&str; 6] = [
     "secret-one",
     "secret-two",
@@ -1657,6 +1663,7 @@ const SECRETS: [&str; 6] = [
     "Secret three",
 ];
 
+#[cfg(unix)]
 fn assert_no_secret_in_any_file(dir: &Path, when: &str) {
     for needle in SECRETS {
         let found = files_mentioning(dir, needle);
@@ -1666,6 +1673,7 @@ fn assert_no_secret_in_any_file(dir: &Path, when: &str) {
 
 /// A private tab in the space that is parked, one in the space that is shown, and a normal page in
 /// each: what the person did in a profile with two spaces.
+#[cfg(unix)]
 fn private_tabs_in_two_spaces(run: &mut Run, suffix: &str) -> Res<(TabId, TabId)> {
     let normal = run.open(&format!("https://normal-{suffix}.example/"))?;
     run.visit(
@@ -1700,7 +1708,9 @@ fn private_tabs_in_two_spaces(run: &mut Run, suffix: &str) -> Res<(TabId, TabId)
     Ok((parked, shown))
 }
 
+// Scans `emblem.redb` while `Store` still holds it open (POSIX advisory lock; see above).
 #[test]
+#[cfg(unix)]
 fn private_tabs_in_a_parked_space_and_in_the_shown_one_of_two_profiles_leave_no_byte_in_any_file()
 -> Res<()> {
     let dir = tempfile::tempdir()?;

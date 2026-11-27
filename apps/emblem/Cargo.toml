@@ -30,6 +30,10 @@ emblem-sys-mac.workspace = true
 emblem-web-wk.workspace = true
 nix.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+emblem-sys-win.workspace = true
+emblem-web-wv2.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true
 emblem-testkit.workspace = true

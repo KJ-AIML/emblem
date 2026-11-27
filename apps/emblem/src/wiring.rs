@@ -30,7 +30,9 @@ use emblem_store::{
 use serde_json::Value;
 
 use crate::platform::PageEngine;
-use crate::replies::{Replies, Sink};
+use crate::replies::Replies;
+#[cfg(any(unix, test))]
+use crate::replies::Sink;
 
 /// The file in the profile folder that names the process holding the profile (its pid, in
 /// decimal). Written once the store's lock is ours, removed on a clean quit; a second launch on
@@ -304,12 +306,14 @@ impl AppHost {
     }
 
     /// From now on the answers of the ids the script router claims (`claim_outcome`) go to `sink`.
+    #[cfg(any(unix, test))]
     pub fn deliver_claimed_replies(&mut self, sink: Sink) {
         self.replies.set_sink(sink);
     }
 
     /// The outcome of a script command, with a `Pending` id claimed for the router, or turned into
     /// its answer when that has landed already (`Replies::claim_outcome`).
+    #[cfg(any(unix, test))]
     pub fn claim_outcome(
         &mut self,
         outcome: Result<Outcome<Value>, EngineError>,
@@ -1130,12 +1134,24 @@ pub enum OpenError {
     Failed(String),
 }
 
-/// The home folder (`$HOME`).
+/// The home folder (`$HOME` on macOS/Unix, `%USERPROFILE%` on Windows).
+#[cfg(not(windows))]
 pub fn home() -> Result<PathBuf, OpenError> {
     std::env::var_os("HOME")
         .filter(|h| !h.is_empty())
         .map(PathBuf::from)
         .ok_or_else(|| OpenError::Failed("HOME is not set".to_owned()))
+}
+
+/// The home folder (`%USERPROFILE%`, falling back to `%LOCALAPPDATA%` or `$HOME`).
+#[cfg(windows)]
+pub fn home() -> Result<PathBuf, OpenError> {
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("LOCALAPPDATA"))
+        .or_else(|| std::env::var_os("HOME"))
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| OpenError::Failed("USERPROFILE is not set".to_owned()))
 }
 
 /// Which profile this launch opens (P5): the one the list says is current, but only while the
@@ -1158,8 +1174,23 @@ fn entered(profiles: &Profiles, current: &ProfileId) -> Profiles {
 }
 
 /// Opens the world's profile under `home` and loads it (`open_profile_in`).
+#[cfg(not(windows))]
 pub fn open_profile(home: &Path, world: &World, clock: &dyn Clock) -> Result<Profile, OpenError> {
     open_profile_in(emblem_store::profile_dir(home, world), clock)
+}
+
+/// Opens the world's profile under the OS-native data root (`emblem_store::data_root`, P7 `b1`).
+pub fn open_profile_current(world: &World, clock: &dyn Clock) -> Result<Profile, OpenError> {
+    #[cfg(not(windows))]
+    {
+        home().and_then(|h| open_profile(&h, world, clock))
+    }
+    #[cfg(windows)]
+    {
+        let root = crate::platform::data_root()
+            .ok_or_else(|| OpenError::Failed("cannot locate the profile folder root".to_owned()))?;
+        open_profile_in(emblem_store::profile_dir_in(&root, world), clock)
+    }
 }
 
 /// Opens the world whose folder is `dir`: its file, then the list of profiles, then the file of the

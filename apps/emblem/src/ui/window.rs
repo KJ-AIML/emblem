@@ -134,6 +134,15 @@ fn new_tab_page_shown(state: &BrowserState) -> bool {
         .is_some_and(crate::ui::pages::newtab::shows)
 }
 
+/// The toolbar's left inset for traffic lights: none on Windows (caption buttons sit on the right).
+fn toolbar_inset(plan: &layout::Plan) -> f32 {
+    if cfg!(windows) {
+        0.
+    } else {
+        plan.toolbar_inset()
+    }
+}
+
 /// Whether the address field is on screen this frame: always with the tabs on top (the bar has
 /// it), and with the tabs on the left where the toolbar has room for the pill and the page is not
 /// the new-tab page (which has a search box of its own: the toolbar shows buttons only, as in the
@@ -141,9 +150,15 @@ fn new_tab_page_shown(state: &BrowserState) -> bool {
 fn field_visible(plan: &layout::Plan, left: bool, new_tab_page: bool) -> bool {
     !left
         || (!new_tab_page
-            && plan
-                .toolbar
-                .is_some_and(|t| toolbar::geometry(t.w, plan.toolbar_inset()).pill.is_some()))
+            && plan.toolbar.is_some_and(|t| {
+                toolbar::geometry_with_right(
+                    t.w,
+                    toolbar_inset(plan),
+                    crate::ui::win_caption::right_reserve(cfg!(windows)),
+                )
+                .pill
+                .is_some()
+            }))
 }
 
 /// What the window does with the address field this frame (`pill_state`).
@@ -757,7 +772,7 @@ fn window_options(bounds: Bounds<Pixels>) -> WindowOptions {
         titlebar: Some(TitlebarOptions {
             title: Some("Emblem".into()),
             appears_transparent: true,
-            traffic_light_position: Some(point(px(14.), px(13.))),
+            traffic_light_position: (!cfg!(windows)).then(|| point(px(14.), px(13.))),
         }),
         window_min_size: Some(window_min_size()),
         app_owns_titlebar_drag: true,
@@ -996,6 +1011,19 @@ impl WindowView {
                         });
                     })
                     .detach();
+            });
+        }
+        #[cfg(windows)]
+        {
+            let host = self.host.clone();
+            self.browser.update(cx, |b, _| {
+                b.wk_mut().set_focus_handler(Box::new(move |surface| {
+                    if let Ok(h) = host.try_borrow()
+                        && let Some(h) = h.as_ref()
+                    {
+                        h.notify_page_focus(surface);
+                    }
+                }));
             });
         }
         let browser = self.browser.clone();
@@ -1945,8 +1973,9 @@ impl Render for WindowView {
                     &colours,
                     toolbar::Bar {
                         width: t.w,
-                        inset: plan.toolbar_inset(),
+                        inset: toolbar_inset(&plan),
                         drags: !full_screen,
+                        maximized: window.is_maximized(),
                     },
                     pill.shown.then(|| field.into_any_element()),
                 )
@@ -1995,7 +2024,11 @@ impl Render for WindowView {
                     parts,
                     sidebar::Frame {
                         width: rect.w,
-                        traffic_room: plan.traffic_room,
+                        traffic_room: if cfg!(windows) {
+                            plan.traffic_room.map(|r| layout::Rect { w: 12., ..r })
+                        } else {
+                            plan.traffic_room
+                        },
                         drags: true,
                         corner: 0.,
                         top_row: true,
@@ -2138,9 +2171,13 @@ impl Render for WindowView {
                 cx.weak_entity(),
                 &mut self.icons.borrow_mut(),
             );
-            let room = plan
-                .traffic_room
-                .map(|r| drag_area().flex_none().w(px(r.w)).h(px(TOP_HEIGHT)));
+            let room = (!cfg!(windows))
+                .then(|| {
+                    plan.traffic_room
+                        .map(|r| drag_area().flex_none().w(px(r.w)).h(px(TOP_HEIGHT)))
+                })
+                .flatten();
+            let captions = crate::ui::win_caption::controls(theme, window.is_maximized());
             let toolbar = div()
                 .flex()
                 .flex_none()
@@ -2161,7 +2198,8 @@ impl Render for WindowView {
                         .border_b_1()
                         .border_color(theme.rule)
                         .children(room)
-                        .child(tabs),
+                        .child(tabs)
+                        .children(captions),
                 )
                 .child(toolbar)
                 .children(notice)
@@ -2518,11 +2556,18 @@ mod tests {
     }
 
     /// P6: the pill is on screen in every Left state at the window's minimum width and above it,
-    /// folded or not, and only a toolbar narrower than the pill's minimum hides it.
+    /// folded or not, and only a toolbar narrower than the pill's minimum hides it. On Windows
+    /// caption buttons reserve `CAPTION_W` on the right of the toolbar, so an unfolded sidebar
+    /// needs 600 pt for the 140 pt pill (a folded sidebar still fits at 520 pt).
     #[test]
     fn the_pill_is_on_screen_wherever_the_window_can_be() {
         for folded in [false, true] {
-            for width in (520..2000_u16).step_by(11).map(f32::from) {
+            let start = if cfg!(windows) && !folded {
+                600_u16
+            } else {
+                520
+            };
+            for width in (start..2000_u16).step_by(11).map(f32::from) {
                 let plan = plan_of(true, folded, false, width);
                 assert!(
                     field_visible(&plan, true, false),
@@ -2542,7 +2587,8 @@ mod tests {
     #[test]
     fn the_new_tab_page_has_no_pill_in_the_toolbar() {
         for folded in [false, true] {
-            for width in [520., 800., 1400.] {
+            let min = if cfg!(windows) && !folded { 600. } else { 520. };
+            for width in [min, 800., 1400.] {
                 let plan = plan_of(true, folded, false, width);
                 assert!(field_visible(&plan, true, false), "{folded} {width}");
                 assert!(!field_visible(&plan, true, true), "{folded} {width}");

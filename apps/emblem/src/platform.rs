@@ -2,15 +2,77 @@
 //! `apps/emblem` goes through this module so the rest of the app stays platform-agnostic.
 //!
 //! On macOS this re-exports `emblem_sys_mac` as `sys` and `emblem_web_wk::WkEngine` as
-//! `PageEngine`. On Windows (W1) it will re-export `emblem_sys_win` and `emblem_web_wv2`.
+//! `PageEngine`. On Windows (P7 W1) it re-exports `emblem_sys_win` and `emblem_web_wv2::WvEngine`.
+
+use std::path::PathBuf;
+
+use emblem_blueprint::Keymap;
 
 #[cfg(target_os = "macos")]
 pub use emblem_sys_mac as sys;
 #[cfg(target_os = "macos")]
 pub use emblem_web_wk::{DownloadSetup, EventSink, WkEngine as PageEngine};
 
+#[cfg(windows)]
+pub use emblem_sys_win as sys;
+#[cfg(windows)]
+pub use emblem_web_wv2::{DownloadSetup, EventSink, WvEngine as PageEngine};
+
 /// Installs the panic sink for the web engine's FFI trampoline (R5).
 #[cfg(target_os = "macos")]
 pub fn set_web_panic_sink(sink: fn(&str)) {
     emblem_web_wk::wk::set_sink(sink);
+}
+
+/// Installs the panic sink for the web engine's FFI trampoline (R5).
+#[cfg(windows)]
+pub fn set_web_panic_sink(sink: fn(&str)) {
+    emblem_web_wv2::wv::set_sink(sink);
+}
+
+/// The active OS keymap: Mac `cmd-*` bindings on macOS, PC `ctrl-*` bindings (`Keymap::for_pc`)
+/// on Windows (P7 audit `b6`).
+#[cfg(target_os = "macos")]
+pub fn keymap() -> Keymap {
+    Keymap::default()
+}
+
+/// The active OS keymap: PC `ctrl-*` bindings (`Keymap::for_pc`) on Windows (P7 audit `b6`).
+#[cfg(windows)]
+pub fn keymap() -> Keymap {
+    Keymap::default().for_pc()
+}
+
+/// The Paste-and-Go / plain-paste chord on this platform (`cmd-shift-v` on macOS, `ctrl-shift-v`
+/// on Windows).
+#[cfg(target_os = "macos")]
+pub const PLAIN_PASTE_ACCEL: &str = "cmd-shift-v";
+
+/// The Paste-and-Go / plain-paste chord on Windows.
+#[cfg(windows)]
+pub const PLAIN_PASTE_ACCEL: &str = "ctrl-shift-v";
+
+/// Whether the web runtime is missing on this machine (always `false` on macOS where WebKit ships
+/// with the OS; `true` on Windows when Microsoft Edge WebView2 Runtime is not installed).
+#[cfg(target_os = "macos")]
+pub fn webview2_missing() -> bool {
+    false
+}
+
+/// Whether Microsoft Edge WebView2 Runtime is missing on this machine.
+#[cfg(windows)]
+pub fn webview2_missing() -> bool {
+    emblem_web_wv2::env::runtime_version().is_none()
+}
+
+/// The OS-native application-data root for profile folders (`emblem_store::data_root`, P7 `b1`).
+#[cfg(target_os = "macos")]
+pub fn data_root() -> Option<PathBuf> {
+    emblem_store::data_root(emblem_store::Platform::Mac, |k| std::env::var_os(k))
+}
+
+/// The OS-native application-data root (`%LOCALAPPDATA%`) on Windows (P7 `b1`).
+#[cfg(windows)]
+pub fn data_root() -> Option<PathBuf> {
+    emblem_store::data_root(emblem_store::Platform::Windows, |k| std::env::var_os(k))
 }

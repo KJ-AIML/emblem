@@ -67,7 +67,7 @@ enum EnvState {
 pub struct WvEngine {
     _world: World,
     profile_dir: PathBuf,
-    _downloads: DownloadSetup,
+    downloads: DownloadSetup,
     events: Events,
     env: Rc<RefCell<EnvState>>,
     views: BTreeMap<TabId, View>,
@@ -149,7 +149,7 @@ impl WvEngine {
         Ok(WvEngine {
             _world: world.clone(),
             profile_dir,
-            _downloads: downloads,
+            downloads,
             events: Rc::from(events),
             env: env_state,
             views: BTreeMap::new(),
@@ -182,6 +182,11 @@ impl WvEngine {
     /// The world's profile folder.
     pub fn profile_dir(&self) -> &Path {
         &self.profile_dir
+    }
+
+    /// The world's downloads folder (R9).
+    pub fn downloads_dir(&self) -> &Path {
+        &self.downloads.dir
     }
 
     /// Password forms flag hook (no-op in W1; `Capabilities::sign_in_forms == false` until W5).

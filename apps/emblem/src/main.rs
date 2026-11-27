@@ -38,67 +38,69 @@
 //!
 //! and then the window (`ui::window`).
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 mod app;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 mod menu;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 mod menu_lists;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 mod net;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 mod page_tools;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 mod platform;
 #[cfg(test)]
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 mod profile_tests;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 mod replies;
-#[cfg(target_os = "macos")]
+#[cfg(any(unix, test))]
 mod script;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 mod timers;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 mod titles;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 mod ui;
 #[cfg(test)]
 #[cfg(target_os = "macos")]
 mod update_flow_tests;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 mod updater;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 mod vault;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
+mod win_accel;
+#[cfg(any(target_os = "macos", windows))]
 mod wiring;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 mod world_args;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 use std::process::ExitCode;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 use std::sync::Arc;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 use emblem_engine::{Engine, Registry, WebEngine as _, WebEvent, cmds};
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 use emblem_primitives::World;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 use gpui::{App, AppContext as _};
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 use serde_json::json;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 use crate::app::Browser;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 use crate::platform::sys::{safari, trampoline};
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 use crate::platform::{DownloadSetup, EventSink, PageEngine};
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 use crate::wiring::{AppWeb, OpenError, Profile, SystemClock, log};
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn main() -> ExitCode {
     // 1. Both sinks: the first call wins, and nothing else sets them.
     trampoline::set_sink(wiring::log_panic);
@@ -118,6 +120,25 @@ fn main() -> ExitCode {
     };
     let world = args.world;
     let injected = args.update;
+
+    // 2a. On Windows, show the dedicated "WebView2 Runtime missing" window before touching profiles
+    // if Microsoft Edge WebView2 Runtime is not installed on this machine (P7 W1).
+    #[cfg(windows)]
+    if crate::platform::webview2_missing() {
+        log("Microsoft Edge WebView2 Runtime is not installed");
+        gpui_platform::application()
+            .with_assets(ui::icons::Assets)
+            .run(|cx: &mut App| {
+                trampoline::guard(|| {
+                    if let Err(why) = ui::wv2_missing::open(cx) {
+                        log(&format!("cannot open fallback window: {why}"));
+                        std::process::exit(1);
+                    }
+                    cx.activate(true);
+                });
+            });
+        return ExitCode::SUCCESS;
+    }
 
     // 2b. A staged update is swapped in before anything else is opened (no window, no profile):
     // the real world and an installed bundle only (R9), with the blueprint's feed and key filled in.
@@ -162,9 +183,7 @@ fn main() -> ExitCode {
     }
 
     // 3 to 5.
-    let profile = match wiring::home()
-        .and_then(|home| wiring::open_profile(&home, &world, &SystemClock))
-    {
+    let profile = match wiring::open_profile_current(&world, &SystemClock) {
         Ok(profile) => profile,
         Err(OpenError::Locked(dir)) => {
             // The Emblem that holds this world wrote its pid next to the store.
@@ -201,7 +220,7 @@ fn main() -> ExitCode {
 
 /// The extra Shield rules of a test world (`EMBLEM_TEST_SHIELD_EXTRA`); none in the real world,
 /// whatever the environment says (R9).
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn test_shield_extra(world: &World) -> Vec<emblem_domain::shield::Rule> {
     if !world.is_test() {
         return Vec::new();
@@ -211,7 +230,7 @@ fn test_shield_extra(world: &World) -> Vec<emblem_domain::shield::Rule> {
         .unwrap_or_default()
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn world_name(world: &World) -> &str {
     match world {
         World::Real => "Emblem",
@@ -220,7 +239,7 @@ fn world_name(world: &World) -> &str {
 }
 
 /// Steps 6 to 12, and the window.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn start(
     world: &World,
     profile: Profile,
@@ -242,6 +261,7 @@ fn start(
         }),
     );
     let announced = ui::notice::announced(&profile.read_only);
+    #[cfg(unix)]
     let script_on = script::allowed(world, profile.settings.script_socket);
     let profile_dir = profile.dir.clone();
     // The first download id the web engine hands out: after the ones the open profile has.
@@ -358,6 +378,27 @@ fn start(
     // view gets it); a change later comes as `Effect::SetFormsEnabled`.
     let mut wk = wk;
     wk.set_forms_enabled(engine.snapshot().settings.flags.passwords);
+    #[cfg(windows)]
+    let (win_flags, mut win_accel_rx) = {
+        let flags = std::rc::Rc::new(std::cell::RefCell::new(
+            engine.snapshot().settings.flags.clone(),
+        ));
+        let (accel_tx, accel_rx) = futures::channel::mpsc::unbounded::<win_accel::AccelAction>();
+        let keymap = emblem_blueprint::Keymap::default().for_pc();
+        let flags_read = std::rc::Rc::clone(&flags);
+        wk.set_accelerator_handler(Box::new(move |key| {
+            let current = flags_read.borrow();
+            if let Some(action) =
+                win_accel::match_key(&keymap, &current, key.vk, key.ctrl, key.alt, key.shift)
+            {
+                let _gone = accel_tx.unbounded_send(action);
+                true
+            } else {
+                false
+            }
+        }));
+        (flags, accel_rx)
+    };
     // The vault of this world (`vault::backend::for_world`): the login keychain for the real
     // world, a file keychain for a test world, opened by the first vault call (none with the
     // flag off).
@@ -365,6 +406,30 @@ fn start(
     let browser = cx.new(|cx| {
         Browser::new(engine, AppWeb::new(wk), host, net, events_out, cx).with_vault(vault)
     });
+
+    #[cfg(windows)]
+    {
+        use futures::StreamExt as _;
+        let flags_write = std::rc::Rc::clone(&win_flags);
+        cx.observe(&browser, move |b, cx| {
+            trampoline::guard(|| {
+                *flags_write.borrow_mut() = b.read(cx).state().settings.flags.clone();
+            });
+        })
+        .detach();
+        let accel_browser = browser.downgrade();
+        cx.spawn(async move |cx: &mut gpui::AsyncApp| {
+            while let Some(action) = win_accel_rx.next().await {
+                let Some(b) = accel_browser.upgrade() else {
+                    break;
+                };
+                cx.update(|cx| {
+                    trampoline::guard(|| app::run_win_accel(&b, action, cx));
+                });
+            }
+        })
+        .detach();
+    }
 
     // What could not be read (or was mended) is said once, in the notice bar.
     if let Some(notice) = startup_notice {
@@ -402,7 +467,8 @@ fn start(
         timers::start_tick(cx);
     });
 
-    // 13.
+    // 13. Unix script socket (Windows named-pipe transport lands in P7 W1b, Issue #17).
+    #[cfg(unix)]
     if script_on {
         let (events_in, events) = futures::channel::mpsc::unbounded::<script::Event>();
         let forward: script::Forward = Arc::new(move |e| events_in.unbounded_send(e).is_ok());
@@ -431,8 +497,8 @@ fn start(
     Ok(())
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 fn main() -> std::process::ExitCode {
-    eprintln!("Emblem for Windows is not built yet (P7 W1)");
+    eprintln!("Emblem is not built for this operating system yet");
     std::process::ExitCode::from(2)
 }

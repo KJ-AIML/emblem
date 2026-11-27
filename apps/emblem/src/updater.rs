@@ -771,8 +771,9 @@ mod tests {
 
     /// The swap runs only in the real world from an installed bundle: never in a test world, never
     /// from an unbundled binary, never from a debug build's `target/` (R9: nothing in a test may
-    /// touch a real bundle).
+    /// touch a real bundle). macOS `.app` bundle layout only (Windows updater lands in P7 W6).
     #[test]
+    #[cfg(target_os = "macos")]
     fn the_swap_does_not_run_in_a_test_world_or_from_an_unbundled_binary() {
         let installed = Path::new("/Applications/Emblem.app/Contents/MacOS/emblem");
         assert_eq!(
@@ -800,6 +801,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn whether_an_update_can_apply_is_decided_by_the_apps_folder() {
         use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().unwrap();
