@@ -14,6 +14,7 @@ pub mod auth;
 pub mod dock;
 mod error;
 pub mod host_view;
+pub mod icon;
 pub mod key_watch;
 pub mod keychain;
 pub mod lazy_menu;

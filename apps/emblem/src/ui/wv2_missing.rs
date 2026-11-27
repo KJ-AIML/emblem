@@ -119,6 +119,7 @@ pub fn open(cx: &mut App) -> Result<(), String> {
     };
     let handle = cx
         .open_window(options, |window, cx| {
+            let _applied = crate::platform::sys::icon::apply_to_window(window);
             window.on_window_should_close(cx, |_, cx| {
                 trampoline::guard(|| cx.quit());
                 true

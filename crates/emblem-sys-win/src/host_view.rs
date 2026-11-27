@@ -235,6 +235,7 @@ impl HostView {
     /// Attaches to GPUI's Win32 window. Call inside `open_window`'s build closure or later.
     pub fn attach(window: &gpui::Window) -> Result<HostView, SysError> {
         let hwnd = native_of(window)?;
+        let _applied = crate::icon::apply_to_hwnd(hwnd);
         let pages: Pages = Rc::default();
         let overlays: Rc<RefCell<Vec<Weak<OverlayTrack>>>> = Rc::default();
         let on_click: ClickSlot = Rc::default();
