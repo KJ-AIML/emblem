@@ -141,7 +141,7 @@ pub enum BookmarkStep {
     Picked { name: String },
     /// `bookmark.import` runs.
     Importing { name: String },
-    /// Imported: the folders and links it made.
+    /// Imported: the bookmarks (links) it made.
     Done { count: usize },
     /// The file is no bookmarks export, or could not be read: nothing was imported. `name` is the
     /// file's when it is known.
@@ -437,6 +437,27 @@ pub fn key_of(name: &str, shift: bool) -> Option<Key> {
 /// lands on the new-tab page either way.
 pub fn leave_commands(welcome: TabId) -> Vec<Cmd> {
     vec![("tab.close".to_owned(), json!({ "id": welcome.0 }))]
+}
+
+/// How many bookmarks `bookmark.import` made, for "Imported N bookmarks": the links (not the
+/// folders, which its `added` also counts) under the folder its answer names, in `tree`, the
+/// bookmarks after the import. `None` when the answer names no folder `tree` has.
+pub fn imported_links(answer: &Value, tree: &emblem_domain::BookmarkTree) -> Option<usize> {
+    use emblem_domain::bookmarks::{BookmarkId, Kind};
+    let folder: BookmarkId = serde_json::from_value(answer.get("folder")?.clone()).ok()?;
+    tree.get(folder)?;
+    let mut todo = vec![folder];
+    let mut links = 0;
+    while let Some(id) = todo.pop() {
+        for child in tree.children(id) {
+            match tree.get(*child).map(|item| &item.kind) {
+                Some(Kind::Folder(_)) => todo.push(*child),
+                Some(Kind::Link(_)) => links += 1,
+                None => {}
+            }
+        }
+    }
+    Some(links)
 }
 
 /// What Skip and Esc run for the page in tab `welcome`: none of the choices
@@ -832,11 +853,10 @@ impl WelcomePage {
             crate::ui::pages::bookmarks::import_params(&html),
             cx,
         );
+        // The bookmarks it made, not the folders (`imported_links`).
         let added = answer
             .as_ref()
-            .and_then(|v| v.get("added"))
-            .and_then(Value::as_u64)
-            .and_then(|n| usize::try_from(n).ok());
+            .and_then(|v| imported_links(v, &self.browser.read(cx).state().bookmarks));
         self.model.import_finished(added);
         if self.focused.is_some() {
             self.focused = Some(Control::Next);

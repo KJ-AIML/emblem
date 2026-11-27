@@ -736,6 +736,47 @@ fn the_finish_commands_set_blue_with_spaces_on_and_nothing_with_them_off() -> Re
     Ok(())
 }
 
+/// The Welcome page says how many bookmarks an import made: the links, not the folders that
+/// `bookmark.import`'s `added` counts with them.
+#[test]
+fn the_welcome_import_counts_bookmarks_not_folders() -> Res<()> {
+    use crate::ui::pages::welcome::{copy, imported_links};
+    let dir = tempfile::tempdir()?;
+    let mut run = Run::launch(dir.path())?;
+    let html = concat!(
+        "<DL><DT><H3>Reading</H3><DL>",
+        "<DT><A HREF=\"https://a.example/\">A</A>",
+        "<DT><H3>Deeper</H3><DL><DT><A HREF=\"https://b.example/\">B</A></DL>",
+        "<DT><A HREF=\"javascript:alert(1)\">left out</A>",
+        "</DL></DL>"
+    );
+    let answer = run.ui(
+        "bookmark.import",
+        crate::ui::pages::bookmarks::import_params(html),
+    )?;
+    // Two folders and two links made; the page says two bookmarks.
+    assert_eq!(answer["added"], json!(4));
+    let count = imported_links(&answer, &run.state().bookmarks);
+    assert_eq!(count, Some(2));
+    assert_eq!(copy::imported(2), "Imported 2 bookmarks");
+    // One link alone: "Imported 1 bookmark".
+    let one = run.ui(
+        "bookmark.import",
+        crate::ui::pages::bookmarks::import_params(
+            "<DL><DT><A HREF=\"https://c.example/\">C</A></DL>",
+        ),
+    )?;
+    let count = imported_links(&one, &run.state().bookmarks).ok_or("no count")?;
+    assert_eq!(copy::imported(count), "Imported 1 bookmark");
+    // An answer with no folder in it gives no count.
+    assert_eq!(
+        imported_links(&json!({ "added": 3 }), &run.state().bookmarks),
+        None
+    );
+    run.finish();
+    Ok(())
+}
+
 /// Review Focus 1: a profile with data from before the Welcome page (no marker) is not shown it.
 #[test]
 fn an_upgraded_profile_with_history_is_not_shown_welcome() -> Res<()> {
