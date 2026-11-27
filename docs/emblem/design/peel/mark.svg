@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+<defs><linearGradient id="mp" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#2F56F0"/><stop offset="1" stop-color="#1C33B8"/></linearGradient>
+<linearGradient id="mu" gradientUnits="userSpaceOnUse" x1="672" y1="512" x2="548.75" y2="512" gradientTransform="translate(12 12) rotate(45.0 512 512)"><stop offset="0" stop-color="#7C9BFF"/><stop offset="1" stop-color="#C8D7FF"/></linearGradient></defs>
+<path transform="translate(12 12) rotate(45.0 512 512)" d="M672.0,252.3 A305,305 0 1 0 672.0,771.7 Z" fill="url(#mp)"/>
+<path transform="translate(12 12) rotate(45.0 512 512)" d="M672.0,252.3 Q425.5,512 672.0,771.7 Z" fill="url(#mu)"/>
+</svg>

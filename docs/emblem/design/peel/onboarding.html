@@ -1,0 +1,298 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Welcome to Emblem</title>
+<meta name="viewport" content="width=960">
+<style>
+:root{
+  --paper:#F6EEDD; --paper-2:#EADCC0; --cobalt:#2647D8; --cobalt-hi:#3D64F5; --cobalt-lo:#1A2E9E;
+  --ink:#10195A; --sky:#A9C1FF; --text:#151a3a; --muted:#5b5f78; --line:rgba(16,25,90,.12);
+  --bg:#FBF7EE; --card:#FFFDF8; --space:#2647D8;
+}
+@media (prefers-color-scheme: dark){
+  :root{ --bg:#11142A; --card:#1A1E3A; --text:#F3ECDD; --muted:#A8AAC4; --line:rgba(246,238,221,.14); --paper:#F2E8D3; }
+}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--bg);color:var(--text);font:15px/1.45 -apple-system,BlinkMacSystemFont,"SF Pro Text","Helvetica Neue",sans-serif}
+.app{position:relative;width:960px;height:640px;overflow:hidden;background:var(--bg)}
+.screen{position:absolute;inset:0;display:none}
+.screen.active{display:block}
+h1{font-size:40px;line-height:1.08;letter-spacing:-.02em;margin:0 0 14px;font-weight:700}
+h2{font-size:30px;line-height:1.1;letter-spacing:-.015em;margin:0 0 10px;font-weight:700}
+p{margin:0 0 12px}
+.muted{color:var(--muted)}
+
+/* chrome */
+.skip{position:absolute;top:18px;right:22px;z-index:5;color:inherit;opacity:.75;text-decoration:none;font-size:14px;padding:6px 10px;border-radius:8px}
+.skip:hover,.skip:focus-visible{opacity:1;background:rgba(127,127,160,.14);outline:none}
+.nav{position:absolute;left:0;right:0;bottom:0;height:76px;display:flex;align-items:center;justify-content:space-between;padding:0 32px;z-index:4}
+.dots{display:flex;gap:8px}
+.dots i{width:22px;height:6px;border-radius:3px;background:var(--line)}
+.dots i.on{background:var(--cobalt)}
+.btn{font:inherit;font-weight:600;border:0;border-radius:12px;padding:11px 20px;cursor:pointer}
+.btn.primary{background:linear-gradient(180deg,var(--cobalt-hi),var(--cobalt));color:#fff}
+.btn.ghost{background:transparent;color:inherit;opacity:.8}
+.btn.ghost:hover{opacity:1;background:rgba(127,127,160,.12)}
+.btn:focus-visible{outline:3px solid var(--sky);outline-offset:2px}
+.btn[hidden]{visibility:hidden;display:inline-block}
+.s1-dark .nav,.s1-dark .skip{color:#F6EEDD}
+.s1-dark .dots i{background:rgba(246,238,221,.25)} .s1-dark .dots i.on{background:#F6EEDD}
+.s1-dark .btn.primary{background:var(--paper);color:var(--ink)}
+
+/* ---------- screen 1: the sticker ---------- */
+#s1{background:linear-gradient(135deg,var(--cobalt-hi) 0%,var(--cobalt) 52%,var(--cobalt-lo) 100%);color:#F6EEDD}
+#s1 .wash{position:absolute;inset:0;background:linear-gradient(160deg,rgba(150,180,255,.30) 0%,rgba(150,180,255,0) 45%)}
+#s1 .stage{position:absolute;left:58px;top:92px;width:420px;height:420px}
+#s1 .copy{position:absolute;left:520px;top:178px;width:380px}
+#s1 .copy p{color:rgba(246,238,221,.86);font-size:17px}
+#s1 .note{margin-top:22px;font-size:13px;color:rgba(246,238,221,.62)}
+#s1 .rot{position:absolute;inset:0;transform:rotate(45deg)}
+#s1 .clip{position:absolute;left:0;top:0;bottom:0;width:65.625%;overflow:hidden}
+#s1 .layer{position:absolute;left:0;top:0;width:420px;height:420px}
+#s1 .flap{transform-origin:65.625% 50%}
+.screen.active #s1 .stage{animation:drop .55s cubic-bezier(.2,.9,.25,1.15) both}
+.screen.active #s1 .clip{animation:cut .7s cubic-bezier(.3,.7,.2,1) .75s both}
+.screen.active #s1 .flap{animation:peel .7s cubic-bezier(.3,.7,.2,1) .75s both}
+.screen.active #s1 .copy > *{animation:rise .5s ease-out both}
+.screen.active #s1 .copy > :nth-child(2){animation-delay:.12s}
+.screen.active #s1 .copy > :nth-child(3){animation-delay:1.3s}
+@keyframes drop{0%{transform:translateY(-60px) scale(1.12);opacity:0}60%{opacity:1}100%{transform:none;opacity:1}}
+@keyframes shade{0%{opacity:0}100%{opacity:.38}}
+@keyframes cut{from{width:100%}to{width:65.625%}}
+@keyframes peel{from{transform:scaleX(0)}to{transform:scaleX(1)}}
+@keyframes rise{from{transform:translateY(12px)}to{transform:none}}
+
+/* ---------- screen 2: make it yours ---------- */
+#s2 .left{position:absolute;left:56px;top:84px;width:330px}
+.group{margin-top:22px}
+.label{font-size:12px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);margin-bottom:10px}
+.seg{display:flex;gap:6px;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:5px}
+.seg button{flex:1;font:inherit;font-size:14px;border:0;border-radius:10px;padding:9px 10px;background:transparent;color:inherit;cursor:pointer}
+.seg button[aria-pressed=true]{background:var(--space);color:#fff;font-weight:600}
+.seg button:focus-visible,.swatches button:focus-visible{outline:3px solid var(--sky);outline-offset:2px}
+.swatches{display:flex;gap:12px}
+.swatches button{width:40px;height:40px;border-radius:50%;border:0;cursor:pointer;position:relative;background:var(--c)}
+.swatches button[aria-pressed=true]::after{content:"";position:absolute;inset:-5px;border-radius:50%;border:2px solid var(--c)}
+.swname{margin-top:10px;font-size:14px;color:var(--muted)}
+#s2 .mock{position:absolute;left:420px;top:92px;width:496px;height:388px;border-radius:16px;background:var(--card);border:1px solid var(--line);overflow:hidden;transition:none}
+.mock .bar{height:34px;display:flex;align-items:center;gap:7px;padding:0 14px}
+.mock .bar i{width:11px;height:11px;border-radius:50%;background:var(--line)}
+.mock .side{position:absolute;left:0;top:34px;bottom:0;width:150px;padding:10px 10px;background:linear-gradient(180deg,color-mix(in srgb,var(--space) 16%,transparent),color-mix(in srgb,var(--space) 6%,transparent))}
+.mock .addr{height:28px;border-radius:9px;background:var(--card);border:1px solid var(--line);margin-bottom:12px}
+.mock .tab{height:26px;border-radius:8px;margin-bottom:6px;display:flex;align-items:center;gap:8px;padding:0 8px}
+.mock .tab b{width:12px;height:12px;border-radius:4px;background:color-mix(in srgb,var(--space) 55%,transparent)}
+.mock .tab s{flex:1;height:6px;border-radius:3px;background:var(--line);text-decoration:none}
+.mock .tab.on{background:var(--card);box-shadow:0 1px 0 var(--line)}
+.mock .tab.on b{background:var(--space)}
+.mock .page{position:absolute;left:160px;right:10px;top:34px;bottom:10px;border-radius:12px;background:linear-gradient(180deg,var(--bg),var(--card));border:1px solid var(--line);padding:26px}
+.mock .page .h{height:14px;width:58%;border-radius:7px;background:color-mix(in srgb,var(--text) 22%,transparent);margin-bottom:14px}
+.mock .page .l{height:8px;border-radius:4px;background:var(--line);margin-bottom:9px}
+.mock .top{display:none;position:absolute;left:10px;right:10px;top:34px;height:34px;gap:6px;align-items:center}
+.mock .top .tab{flex:0 0 96px;margin:0;background:color-mix(in srgb,var(--space) 12%,transparent)}
+.mock .top .tab.on{background:var(--space)} .mock .top .tab.on s{background:rgba(255,255,255,.5)} .mock .top .tab.on b{background:#fff}
+.mock .top .addr2{flex:1;height:26px;border-radius:9px;border:1px solid var(--line);background:var(--card)}
+.mock.ontop .side{display:none}
+.mock.ontop .top{display:flex}
+.mock.ontop .page{left:10px;top:76px}
+.mock .badge{position:absolute;right:18px;bottom:16px;width:92px;height:92px}
+.mock .page,.mock .side,.mock .top{transition:left .25s ease,top .25s ease}
+@media (prefers-reduced-motion: reduce){ .mock .page,.mock .side,.mock .top{transition:none} }
+
+/* ---------- screen 3: light, private, yours ---------- */
+#s3 .head{position:absolute;left:56px;top:70px;width:560px}
+.sheet{position:absolute;left:56px;top:176px;width:560px;display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.fact{position:relative;background:var(--paper);color:#1b2050;border-radius:18px;padding:16px 18px 16px;min-height:104px;overflow:hidden}
+.fact strong{display:block;font-size:20px;letter-spacing:-.01em;margin-bottom:4px;color:var(--ink)}
+.fact span{font-size:13.5px;color:#4a4e6c}
+.fact .corner{position:absolute;right:0;bottom:0;width:40px;height:40px}
+.screen.active .fact{animation:rise .4s ease-out both}
+.screen.active .fact:nth-child(2){animation-delay:.08s}.screen.active .fact:nth-child(3){animation-delay:.16s}.screen.active .fact:nth-child(4){animation-delay:.24s}
+#s3 .opt{position:absolute;left:660px;top:176px;width:250px}
+.opt .row{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:14px 16px;margin-bottom:12px}
+.opt .row p{font-size:13.5px;color:var(--muted);margin:4px 0 10px}
+.opt .row .t{font-weight:600}
+.small{font:inherit;font-size:13.5px;font-weight:600;border-radius:10px;padding:7px 12px;border:1px solid var(--line);background:transparent;color:inherit;cursor:pointer}
+.small:focus-visible{outline:3px solid var(--sky);outline-offset:2px}
+.small[aria-pressed=true]{background:var(--cobalt);border-color:var(--cobalt);color:#fff}
+.optional{font-size:12px;color:var(--muted);margin-bottom:10px}
+
+/* end state */
+.done{position:absolute;inset:0;z-index:9;display:none;align-items:center;justify-content:center;flex-direction:column;gap:10px;background:var(--bg)}
+.done.show{display:flex}
+.done svg{width:84px;height:84px}
+
+@media (prefers-reduced-motion: reduce){
+  *,*::before,*::after{animation-duration:0s !important;animation-delay:0s !important}
+}
+</style>
+</head>
+<body>
+<div class="app" id="app">
+  <a class="skip" href="#" id="skip">Skip</a>
+
+  <!-- Screen 1 -->
+  <section class="screen" id="s1" aria-label="Welcome">
+    <div class="wash"></div>
+    <div class="stage" role="img" aria-label="A cream round sticker with its edge peeling up to show a blue back">
+      <div class="rot">
+        <div class="clip">
+          <svg class="layer" viewBox="0 0 1024 1024" aria-hidden="true">
+            <defs><linearGradient id="g-paper" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#FFF8EA"/><stop offset="1" stop-color="#EBDDC2"/></linearGradient></defs>
+            <circle cx="526" cy="526" r="305" fill="#0B1660" opacity=".32"/>
+            <circle cx="512" cy="512" r="305" fill="url(#g-paper)"/>
+          </svg>
+        </div>
+        <svg class="layer flap" viewBox="0 0 1024 1024" aria-hidden="true">
+          <defs><linearGradient id="g-under" gradientUnits="userSpaceOnUse" x1="672" y1="512" x2="549" y2="512"><stop offset="0" stop-color="#5B82FF"/><stop offset=".6" stop-color="#9DB8FF"/><stop offset="1" stop-color="#C8D7FF"/></linearGradient></defs>
+          <path d="M672,252.3 Q425.5,512 672,771.7 Z" fill="url(#g-under)"/>
+        </svg>
+      </div>
+    </div>
+    <div class="copy">
+      <h1>Hello. This is Emblem.</h1>
+      <p>A small browser that sits lightly on your Mac, like a sticker. Press it on, use it every day, and lift the corner whenever you want to see how it works.</p>
+      <p class="note">The corner is the logo. Emblem is open source (MIT), so the back is never hidden.</p>
+    </div>
+  </section>
+
+  <!-- Screen 2 -->
+  <section class="screen" id="s2" aria-label="Make it yours">
+    <div class="left">
+      <h2>Make it yours</h2>
+      <p class="muted">Pick where tabs live and the colour of your first Space. You can change both later in Settings.</p>
+      <div class="group">
+        <div class="label" id="lbl-layout">Tabs</div>
+        <div class="seg" role="group" aria-labelledby="lbl-layout">
+          <button type="button" data-layout="side" aria-pressed="true">Down the side</button>
+          <button type="button" data-layout="top" aria-pressed="false">Along the top</button>
+        </div>
+      </div>
+      <div class="group">
+        <div class="label" id="lbl-space">First Space colour</div>
+        <div class="swatches" role="group" aria-labelledby="lbl-space">
+          <button type="button" style="--c:#2647D8" data-c="#2647D8" data-n="Cobalt" aria-label="Cobalt" aria-pressed="true"></button>
+          <button type="button" style="--c:#12857A" data-c="#12857A" data-n="Sea" aria-label="Sea" aria-pressed="false"></button>
+          <button type="button" style="--c:#C93C64" data-c="#C93C64" data-n="Rose" aria-label="Rose" aria-pressed="false"></button>
+          <button type="button" style="--c:#56782A" data-c="#56782A" data-n="Moss" aria-label="Moss" aria-pressed="false"></button>
+          <button type="button" style="--c:#474D5E" data-c="#474D5E" data-n="Slate" aria-label="Slate" aria-pressed="false"></button>
+        </div>
+        <div class="swname" id="swname">Cobalt. The back of your sticker turns this colour too.</div>
+      </div>
+    </div>
+    <div class="mock" id="mock" aria-hidden="true">
+      <div class="bar"><i></i><i></i><i></i></div>
+      <div class="side">
+        <div class="addr"></div>
+        <div class="tab on"><b></b><s></s></div>
+        <div class="tab"><b></b><s></s></div>
+        <div class="tab"><b></b><s></s></div>
+        <div class="tab"><b></b><s></s></div>
+      </div>
+      <div class="top">
+        <div class="tab on"><b></b><s></s></div>
+        <div class="tab"><b></b><s></s></div>
+        <div class="addr2"></div>
+      </div>
+      <div class="page">
+        <div class="h"></div><div class="l"></div><div class="l" style="width:86%"></div><div class="l" style="width:72%"></div>
+        <svg class="badge" viewBox="0 0 1024 1024">
+          <g transform="rotate(45 512 512)">
+            <circle cx="512" cy="512" r="305" fill="#F6EEDD" stroke="#10195A" stroke-opacity=".18" stroke-width="16" clip-path="url(#c-body2)"/>
+            <clipPath id="c-body2"><rect x="197" y="190" width="475" height="644"/></clipPath>
+            <path id="badgeflap" d="M672,252.3 Q425.5,512 672,771.7 Z" fill="#2647D8"/>
+          </g>
+        </svg>
+      </div>
+    </div>
+  </section>
+
+  <!-- Screen 3 -->
+  <section class="screen" id="s3" aria-label="Light and private">
+    <div class="head">
+      <h2>Light on your Mac, quiet about you</h2>
+      <p class="muted">What Emblem does from the first tab. No setup needed.</p>
+    </div>
+    <div class="sheet">
+      <div class="fact"><strong>About 18 MB</strong><span>to download. Its own memory sits around 75 to 90 MB.</span>
+        <svg class="corner" viewBox="0 0 34 34"><path d="M34 0 L34 34 L0 34 Z" fill="var(--bg)"/><path d="M34 0 L0 34 Q2 2 34 0 Z" fill="#9DB8FF"/></svg></div>
+      <div class="fact"><strong>Tabs that sleep</strong><span>Only the front tab and a few recent ones keep a live page. Restore 50 tabs and one loads.</span>
+        <svg class="corner" viewBox="0 0 34 34"><path d="M34 0 L34 34 L0 34 Z" fill="var(--bg)"/><path d="M34 0 L0 34 Q2 2 34 0 Z" fill="#9DB8FF"/></svg></div>
+      <div class="fact"><strong>Ads stopped early</strong><span>Ads and trackers are blocked before they load.</span>
+        <svg class="corner" viewBox="0 0 34 34"><path d="M34 0 L34 34 L0 34 Z" fill="var(--bg)"/><path d="M34 0 L0 34 Q2 2 34 0 Z" fill="#9DB8FF"/></svg></div>
+      <div class="fact"><strong>Private stays private</strong><span>Private tabs write nothing to disk.</span>
+        <svg class="corner" viewBox="0 0 34 34"><path d="M34 0 L34 34 L0 34 Z" fill="var(--bg)"/><path d="M34 0 L0 34 Q2 2 34 0 Z" fill="#9DB8FF"/></svg></div>
+    </div>
+    <div class="opt">
+      <div class="optional">Optional, and you can do these later.</div>
+      <div class="row"><div class="t">Bring your bookmarks</div><p>Export them from your old browser as an HTML file, then pick it here.</p><button type="button" class="small" id="bm">Choose file…</button></div>
+      <div class="row"><div class="t">Default browser</div><p>Open links from other apps in Emblem.</p><button type="button" class="small" id="def" aria-pressed="false">Make Emblem default</button></div>
+    </div>
+  </section>
+
+  <div class="nav">
+    <button type="button" class="btn ghost" id="back">Back</button>
+    <div class="dots" aria-hidden="true"><i></i><i></i><i></i></div>
+    <button type="button" class="btn primary" id="next">Next</button>
+  </div>
+
+  <div class="done" id="done" role="status">
+    <svg viewBox="0 0 1024 1024" aria-hidden="true"><defs><linearGradient id="g-paper3" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#FFF8EA"/><stop offset="1" stop-color="#EBDDC2"/></linearGradient></defs><g transform="rotate(45 512 512)"><circle cx="512" cy="512" r="305" fill="url(#g-paper3)" clip-path="url(#c-body3)"/><clipPath id="c-body3"><rect x="197" y="190" width="475" height="644"/></clipPath><path d="M672,252.3 Q425.5,512 672,771.7 Z" fill="#9DB8FF"/></g></svg>
+    <div>Opening your first tab.</div>
+  </div>
+</div>
+
+<script>
+(function(){
+  var app=document.getElementById('app');
+  var screens=[].slice.call(document.querySelectorAll('.screen'));
+  var dots=[].slice.call(document.querySelectorAll('.dots i'));
+  var back=document.getElementById('back'), next=document.getElementById('next');
+  var cur=0;
+  function show(i){
+    cur=Math.max(0,Math.min(screens.length-1,i));
+    screens.forEach(function(s,k){ s.classList.remove('active'); });
+    void app.offsetWidth; /* restart the one-shot animation */
+    screens[cur].classList.add('active');
+    dots.forEach(function(d,k){ d.classList.toggle('on',k===cur); });
+    app.classList.toggle('s1-dark',cur===0);
+    back.hidden=(cur===0);
+    next.textContent=(cur===screens.length-1)?'Start browsing':'Next';
+    if(location.hash!=='#'+(cur+1)) history.replaceState(null,'','#'+(cur+1));
+  }
+  function finish(){ document.getElementById('done').classList.add('show'); }
+  next.onclick=function(){ cur===screens.length-1?finish():show(cur+1); };
+  back.onclick=function(){ show(cur-1); };
+  document.getElementById('skip').onclick=function(e){ e.preventDefault(); finish(); };
+  document.addEventListener('keydown',function(e){
+    if(e.key==='ArrowRight'){ if(cur<screens.length-1) show(cur+1); }
+    else if(e.key==='ArrowLeft'){ show(cur-1); }
+    else if(e.key==='Enter'){ var t=e.target; if(t&&t.tagName==='BUTTON'&&t!==next) return; e.preventDefault(); next.click(); }
+    else if(e.key==='Escape'){ finish(); }
+  });
+
+  /* screen 2 choices */
+  var mock=document.getElementById('mock');
+  [].forEach.call(document.querySelectorAll('[data-layout]'),function(b){
+    b.onclick=function(){
+      [].forEach.call(document.querySelectorAll('[data-layout]'),function(o){ o.setAttribute('aria-pressed',o===b?'true':'false'); });
+      mock.classList.toggle('ontop',b.dataset.layout==='top');
+    };
+  });
+  [].forEach.call(document.querySelectorAll('.swatches button'),function(b){
+    b.onclick=function(){
+      [].forEach.call(document.querySelectorAll('.swatches button'),function(o){ o.setAttribute('aria-pressed',o===b?'true':'false'); });
+      document.documentElement.style.setProperty('--space',b.dataset.c);
+      document.getElementById('badgeflap').setAttribute('fill',b.dataset.c);
+      document.getElementById('swname').textContent=b.dataset.n+'. The back of your sticker turns this colour too.';
+    };
+  });
+  var def=document.getElementById('def');
+  def.onclick=function(){ var on=def.getAttribute('aria-pressed')!=='true'; def.setAttribute('aria-pressed',on); def.textContent=on?'Emblem is default':'Make Emblem default'; };
+
+  var n=parseInt((location.hash||'').slice(1),10);
+  show(n>=1&&n<=3?n-1:0);
+})();
+</script>
+</body>
+</html>
