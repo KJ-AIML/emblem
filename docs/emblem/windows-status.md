@@ -12,8 +12,8 @@ Based on `main`: `69c06a4` (Mac 0.1.0 release, Peel icon #38, Welcome page #39, 
 | W0-G | `w0g` (Mac) | merged (`83e4dc2`) | `9a5dedb` | PR #34 merged (#20 closed); `scripts/ci-local.ps1` and `cargo xtask verify` verified green on real Windows 11 and GitHub Actions `windows-latest`. |
 | W1 (prep) | `win/w1-window` | merged (`9978414`) | `0fb1fb9` | PR #33 merged (Mac + Windows CI green): `b6` (`Keymap::for_pc`), `b1` (`data_root` + `profile_dir_in`), `b7` (`platform.rs` facade + `WkEngine::native_view`). |
 | W1 | `win/w1-webview2` | merged (`7d1cba1`) | `86a9760` | PR #35 merged (#21): Windows GPUI window + live WebView2 pages, custom caption buttons, `win_accel` `Ctrl+L` bridge, WebView2-missing fallback, taskbar/Alt+Tab icon from `assets/Emblem.icns`. |
-| S0 (sync `main`) | `win/s0-sync-main` | PR open / awaiting Mac verify | *(this branch)* | Synced to `origin/main` `69c06a4` (+61 commits). Fixed the one Windows `LockFileEx` test failure in `profile_tests.rs` (`crash_copy` -> `#[cfg(unix)]` + new cross-platform immediate-commit test via `AppHost::world_write_count`). `scripts/ci-local.ps1` ok (**2,673 passed, 0 failed, 2 ignored**); live `--world s0smoke` green with Peel icon. |
-| S1 (W6 setup) | `win/w6-setup` | PR #36 rebasing onto `main` | — | Per-user setup, Inno Setup 6 `.iss`, `build-release.ps1` with `v0.1.0-win-preview.1` `--prerelease` tag (#26 part 1). |
+| S0 (sync `main`) | `win/s0-sync-main` | PR #43 open / awaiting Mac verify | `9242bd1` | Synced to `origin/main` `69c06a4` (+61 commits). Fixed the one Windows `LockFileEx` test failure in `profile_tests.rs` (`crash_copy` -> `#[cfg(unix)]` + new cross-platform immediate-commit test via `AppHost::world_write_count`). `scripts/ci-local.ps1` ok (**2,673 passed, 0 failed, 2 ignored**); live `--world s0smoke` green with Peel icon. |
+| S1 (W6 setup) | `win/w6-setup` | PR #36 rebased on S0 / awaiting Mac verify | *(this branch)* | Windows release packaging & setup (#26 part 1, #42 S1): `windows_subsystem = "windows"` on release, `apps/emblem/build.rs` embedded Peel `.ico` + `VERSIONINFO` from `assets/Emblem.icns`, R9 `Emblem\emblem.exe` installed-app rule, `packaging/windows/` per-user installer + uninstaller + Inno Setup 6 `.iss` + `build-release.ps1` using pre-release tag `v0.1.0-win-preview.1` (`--prerelease`, leaving Mac `v0.1.0` / `releases/latest` untouched). |
 | S2 (W2) | — | not started | — | Tabs, sleep, session restore, crashes, pop-ups, dialogs, profiles, private, `WebEvent::LoadFailed`, first Windows numbers (#22). |
 | S3 (W4 min) | — | not started | — | Find and page zoom (#24 minimum preview subset). |
 | S4 (preview) | — | not started | — | Preview package (`Emblem-0.1.0-win-x64.zip` + `setup.exe` + `SHA256SUMS.txt` + release notes) for owner to publish as `v0.1.0-win-preview.1`. |
@@ -21,13 +21,12 @@ Based on `main`: `69c06a4` (Mac 0.1.0 release, Peel icon #38, Welcome page #39, 
 
 ## Needs Mac verify (shared code)
 
-Branch `win/s0-sync-main` (zero gate files edited, zero `Cargo.toml`/`Cargo.lock` changes):
+Branch `win/w6-setup` (rebased onto S0 PR #43 / `origin/main` `69c06a4`; zero gate files edited, zero `Cargo.toml`/`Cargo.lock` changes):
 
-- `apps/emblem/src/wiring.rs`: adds `#[cfg(test)] pub(crate) fn world_write_count(&self) -> u64`.
-- `apps/emblem/src/profile_tests.rs`: gates `crash_copy` and `a_crash_right_after_welcome_opens_does_not_show_it_again` to `#[cfg(unix)]` (two separate attributes `#[test]` + `#[cfg(unix)]`) and adds cross-platform `a_welcome_marker_is_committed_before_the_debounce_window_closes`.
-
-Note for Mac verification:
-- On macOS, `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo xtask verify`, and `cargo deny check licenses bans` should pass with zero warnings; both `a_crash_right_after_welcome_opens_does_not_show_it_again` and `a_welcome_marker_is_committed_before_the_debounce_window_closes` run and pass on macOS.
+- S0 (`48f21f9`): `apps/emblem/src/wiring.rs`, `apps/emblem/src/profile_tests.rs`.
+- S1 (`apps/emblem/build.rs`, `apps/emblem/src/main.rs`, `apps/emblem/src/world_args.rs`):
+  - `build.rs` exits immediately when `CARGO_CFG_TARGET_OS != "windows"` (check zero `dead_code`/clippy warnings on macOS under `-D warnings`).
+  - `world_args::is_installed_app` keeps macOS `.app/Contents/MacOS/` behavior unchanged and adds cross-platform tests for Windows `Emblem/emblem.exe`.
 
 ## Proposed gate changes (for the Mac controller, after the owner's OK — issue #20 / W0-G)
 
