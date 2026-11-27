@@ -123,6 +123,14 @@ pub fn bindings() -> Vec<(&'static str, Box<dyn Action>)> {
         ("cmd-shift-right", Box::new(SelectEnd)),
         ("alt-shift-left", Box::new(SelectWordLeft)),
         ("alt-shift-right", Box::new(SelectWordRight)),
+        #[cfg(windows)]
+        ("ctrl-left", Box::new(WordLeft)),
+        #[cfg(windows)]
+        ("ctrl-right", Box::new(WordRight)),
+        #[cfg(windows)]
+        ("ctrl-shift-left", Box::new(SelectWordLeft)),
+        #[cfg(windows)]
+        ("ctrl-shift-right", Box::new(SelectWordRight)),
         ("enter", Box::new(Submit)),
         ("escape", Box::new(Cancel)),
         ("up", Box::new(Up)),

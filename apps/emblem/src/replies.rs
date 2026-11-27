@@ -21,7 +21,9 @@
 
 use std::collections::VecDeque;
 
-use emblem_engine::{EngineError, Outcome};
+use emblem_engine::EngineError;
+#[cfg(any(unix, test))]
+use emblem_engine::Outcome;
 use emblem_primitives::ReplyId;
 use futures::channel::mpsc::UnboundedSender;
 use serde_json::Value;
@@ -32,6 +34,7 @@ pub const MAX_REPLIES: usize = 256;
 /// The most ids the router may have claimed at once: the router's own cap on waiting requests
 /// (`script::MAX_PARKED`), so it never bites while every `Pending` is answered. If one never is (a bug
 /// in the engine), the oldest claim is let go beyond this, so claims cannot pile up.
+#[cfg(any(unix, test))]
 pub const MAX_CLAIMS: usize = 256;
 
 /// An answer on its way: what a `Pending` command ends with.
@@ -51,6 +54,7 @@ pub struct Replies {
 
 impl Replies {
     /// From now on the answers of claimed ids go to `sink`.
+    #[cfg(any(unix, test))]
     pub fn set_sink(&mut self, sink: Sink) {
         self.sink = Some(sink);
     }
@@ -82,6 +86,7 @@ impl Replies {
     /// answer has landed already (see the module docs) is that answer, ready; any other `Pending(id)`
     /// is claimed: its answer will come to the sink. `Ready` and errors pass through. A `Pending`
     /// is only claimed when there is a sink to deliver to.
+    #[cfg(any(unix, test))]
     pub fn claim_outcome(
         &mut self,
         outcome: Result<Outcome<Value>, EngineError>,

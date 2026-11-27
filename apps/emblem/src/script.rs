@@ -134,10 +134,15 @@
 //! bypasses it.
 
 use std::collections::HashMap;
+#[cfg(unix)]
 use std::io::{self, BufRead as _, BufReader, Read as _, Write as _};
+#[cfg(unix)]
 use std::net::Shutdown;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
@@ -179,6 +184,7 @@ pub const MAX_REQUEST_BYTES: usize = MAX_CONNECTIONS * (MAX_IN_FLIGHT + 3) * MAX
 const _: () = assert!(MAX_REQUEST_BYTES <= 64 << 20);
 
 /// The socket's file mode: the owner only.
+#[cfg(unix)]
 pub const SOCKET_MODE: u32 = 0o600;
 
 /// The most connections open at once; the next one is answered `busy` and closed.
@@ -218,10 +224,12 @@ const ORPHAN_TTL: Duration = Duration::from_secs(11 * 60);
 
 /// How long the accept thread waits after `accept` fails (out of file descriptors, say) before it
 /// tries again. Only on an error: an idle socket never wakes.
+#[cfg(unix)]
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(250);
 
 /// The longest the accept thread waits to write the one `busy` line to a refused connection (the
 /// line fits in an empty socket buffer, so this only matters for a broken socket).
+#[cfg(unix)]
 const BUSY_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// R9: may this world open the socket? A test world always; the real world only when the person
@@ -268,6 +276,7 @@ pub fn response_line(id: Option<u64>, result: &Result<Value, EngineError>) -> St
 }
 
 /// The answer of a connection refused for the cap on connections.
+#[cfg(unix)]
 fn busy_connections() -> EngineError {
     EngineError::new(
         ErrorCode::Busy,
@@ -287,6 +296,7 @@ fn busy_requests() -> EngineError {
 /// flight, how many bytes of its answers are queued, and a way to close it from any of them.
 pub struct ConnState {
     /// A handle on the socket, to shut it down; `None` in tests that have no socket.
+    #[cfg(unix)]
     stream: Option<UnixStream>,
     in_flight: Mutex<usize>,
     /// Told when an in-flight request ends or the connection is closed.
@@ -301,6 +311,7 @@ pub struct ConnState {
     /// the last of them is answered or dropped, not when the two threads end: a client that
     /// connects, sends its requests and closes, again and again, is counted for as long as the
     /// main thread has not dealt with what it queued. `None` in tests that have no socket.
+    #[cfg(unix)]
     _slot: Option<Slot>,
 }
 
@@ -333,9 +344,11 @@ pub struct Queued {
     _charge: Option<Charge>,
     /// The writer closes the connection after it has written this line (the last answer of a
     /// connection that is being closed: a line over `MAX_LINE`).
+    #[cfg(unix)]
     then_close: bool,
 }
 
+#[cfg(unix)]
 impl Queued {
     /// A line that is not charged (a `bad-params` answer: short, and its sender waits for room).
     fn uncharged(line: String) -> Queued {
@@ -357,6 +370,7 @@ impl Queued {
 }
 
 impl ConnState {
+    #[cfg(unix)]
     fn new(stream: UnixStream, all: Arc<AtomicUsize>, slot: Slot) -> Arc<ConnState> {
         Arc::new(ConnState {
             stream: Some(stream),
@@ -379,12 +393,14 @@ impl ConnState {
     #[cfg(test)]
     pub fn detached_with(all: Arc<AtomicUsize>) -> Arc<ConnState> {
         Arc::new(ConnState {
+            #[cfg(unix)]
             stream: None,
             in_flight: Mutex::new(0),
             freed: Condvar::new(),
             closed: AtomicBool::new(false),
             queued: AtomicUsize::new(0),
             all,
+            #[cfg(unix)]
             _slot: None,
         })
     }
@@ -416,18 +432,21 @@ impl ConnState {
                 conn: Arc::clone(self),
                 bytes,
             }),
+            #[cfg(unix)]
             then_close: false,
         })
     }
 
     /// How many bytes of this connection's answers are queued.
     #[cfg(test)]
+    #[cfg(unix)]
     pub fn queued(&self) -> usize {
         self.queued.load(Ordering::SeqCst)
     }
 
     /// The reader asks for room for one more request: waits while `MAX_IN_FLIGHT` are in flight,
     /// `false` once the connection is closed.
+    #[cfg(unix)]
     fn acquire(&self) -> bool {
         let mut n = self
             .in_flight
@@ -462,6 +481,7 @@ impl ConnState {
     /// Says whether this call closed it (not an earlier one).
     pub fn close(&self) -> bool {
         let first = !self.closed.swap(true, Ordering::SeqCst);
+        #[cfg(unix)]
         if let Some(stream) = &self.stream {
             close(stream);
         }
@@ -477,6 +497,7 @@ impl ConnState {
 
     /// How many requests of the connection are in flight.
     #[cfg(test)]
+    #[cfg(unix)]
     pub fn in_flight(&self) -> usize {
         *self
             .in_flight
@@ -575,6 +596,7 @@ pub struct Request {
 }
 
 /// What the socket's threads tell the main thread, in the order it happened on each connection.
+#[cfg(unix)]
 pub enum Event {
     Request(Request),
     /// The connection's reader has ended: no more requests will come from it.
@@ -662,6 +684,7 @@ impl Router {
     }
 
     /// Does what the socket's threads reported.
+    #[cfg(unix)]
     pub fn event(&mut self, event: Event, target: &mut dyn Target) {
         match event {
             Event::Request(req) => self.handle(req, target),
@@ -756,6 +779,7 @@ impl Router {
     /// How many params trees `handle` has built: one for each request that ran, none for one that
     /// was refused first (an unknown command, the cap).
     #[cfg(test)]
+    #[cfg(unix)]
     pub fn trees_built(&self) -> usize {
         self.trees
     }
@@ -776,12 +800,15 @@ impl Router {
 // ---- the socket -------------------------------------------------------------------------------
 
 /// How the server learns who is on the other end: the peer's uid. `getpeereid` in the app.
+#[cfg(unix)]
 pub type PeerUid = fn(&UnixStream) -> io::Result<u32>;
 
 /// Where the reader hands what happens on its connection: `false` once the main thread is gone.
+#[cfg(unix)]
 pub type Forward = Arc<dyn Fn(Event) -> bool + Send + Sync>;
 
 /// The peer's effective uid (`getpeereid`).
+#[cfg(unix)]
 pub fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
     nix::unistd::getpeereid(stream)
         .map(|(uid, _gid)| uid.as_raw())
@@ -789,11 +816,13 @@ pub fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
 }
 
 /// Our own uid.
+#[cfg(unix)]
 pub fn our_uid() -> u32 {
     nix::unistd::getuid().as_raw()
 }
 
 /// How many connections are open (admitted and not ended): the count the cap is checked against.
+#[cfg(unix)]
 pub type Live = Arc<AtomicUsize>;
 
 /// One open connection's place in the count. The connection's `ConnState` holds it, and that is held
@@ -801,8 +830,10 @@ pub type Live = Arc<AtomicUsize>;
 /// dropped, so it is given back when the last of them is gone, whichever way: a client that closes
 /// (once the main thread has dealt with what it queued), an error, an oversized line, a browser that
 /// is gone, a thread that could not be started.
+#[cfg(unix)]
 struct Slot(Arc<AtomicUsize>);
 
+#[cfg(unix)]
 impl Drop for Slot {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
@@ -810,11 +841,13 @@ impl Drop for Slot {
 }
 
 /// A listening socket. Its file is removed by `remove` (the browser does on quit).
+#[cfg(unix)]
 #[derive(Debug)]
 pub struct Server {
     path: PathBuf,
 }
 
+#[cfg(unix)]
 impl Server {
     pub fn path(&self) -> &Path {
         &self.path
@@ -834,6 +867,7 @@ impl Server {
 /// Where the socket of `world` is bound: the profile folder's path when it fits, else a file in
 /// the per-user temporary folder `tmp` gives, which must be ours with mode `0700` (see the module
 /// docs). `ours` is our uid.
+#[cfg(unix)]
 fn socket_path(
     world: &World,
     profile_dir: &Path,
@@ -871,6 +905,7 @@ fn socket_path(
 /// Opens the socket of `world` if R9 allows it (`allowed`), and serves it: `Ok(None)` when it is
 /// not allowed (no file is created). `profile_dir` is the world's profile folder and `tmp` gives
 /// the per-user temporary folder (asked only when the profile path is too long for `sun_path`).
+#[cfg(unix)]
 pub fn open(
     world: &World,
     script_socket: bool,
@@ -897,6 +932,7 @@ pub fn open(
 
 /// Serves the socket bound at `path` with `start` (`serve`). If it cannot be served its file is
 /// removed, so no client connects to a socket nobody accepts on.
+#[cfg(unix)]
 fn serve_bound(
     path: PathBuf,
     listener: UnixListener,
@@ -914,6 +950,7 @@ fn serve_bound(
 
 /// Binds a Unix socket at `path`: a stale file there is removed first, and the socket is made
 /// `0600` once bound.
+#[cfg(unix)]
 pub fn bind(path: &Path) -> io::Result<UnixListener> {
     match std::fs::remove_file(path) {
         Ok(()) => {}
@@ -929,6 +966,7 @@ pub fn bind(path: &Path) -> io::Result<UnixListener> {
 /// `peer_uid` says; a failed check counts as other) is closed at once, one beyond
 /// `MAX_CONNECTIONS` is answered `busy` and closed, every other gets its reader and writer
 /// threads. Answers how many connections are open.
+#[cfg(unix)]
 pub fn serve(
     listener: UnixListener,
     ours: u32,
@@ -960,6 +998,7 @@ pub fn serve(
 }
 
 /// The peer check, the cap, then the connection's threads.
+#[cfg(unix)]
 fn admit(
     stream: UnixStream,
     conn: ConnId,
@@ -1031,6 +1070,7 @@ fn admit(
 
 /// Answers a connection beyond the cap with one `busy` line, and closes it. The reader never
 /// starts: nothing it sends is read.
+#[cfg(unix)]
 fn refuse_busy(stream: &UnixStream) {
     let mut line = response_line(None, &Err(busy_connections()));
     line.push('\n');
@@ -1040,6 +1080,7 @@ fn refuse_busy(stream: &UnixStream) {
     close(stream);
 }
 
+#[cfg(unix)]
 fn close(stream: &UnixStream) {
     // Err when the peer has already gone: closed either way.
     let _closed = stream.shutdown(Shutdown::Both);
@@ -1050,6 +1091,7 @@ fn close(stream: &UnixStream) {
 /// when the writer takes it off the queue, before it is written (Task 17: a line being written is no
 /// longer waiting, so it must not count against an answer queued behind it); lines left in the queue
 /// when this ends are dropped with it, and given back then.
+#[cfg(unix)]
 fn write_loop(mut stream: UnixStream, lines: &mpsc::Receiver<Queued>, state: &ConnState) {
     for queued in lines {
         let Queued {
@@ -1069,6 +1111,7 @@ fn write_loop(mut stream: UnixStream, lines: &mpsc::Receiver<Queued>, state: &Co
 }
 
 /// What reading one line gave.
+#[cfg(unix)]
 #[derive(Debug, PartialEq, Eq)]
 enum Line {
     /// A line (its newline taken off), or the last bytes before the end of the stream.
@@ -1079,6 +1122,7 @@ enum Line {
     End,
 }
 
+#[cfg(unix)]
 fn read_line(reader: &mut impl io::BufRead) -> io::Result<Line> {
     let mut buf = Vec::new();
     let limit = u64::try_from(MAX_LINE + 1).unwrap_or(u64::MAX);
@@ -1099,11 +1143,13 @@ fn read_line(reader: &mut impl io::BufRead) -> io::Result<Line> {
 
 /// Tells the main thread that a connection's reader has ended, however it ends (a return, or a
 /// panic that unwinds).
+#[cfg(unix)]
 struct Closing {
     conn: ConnId,
     forward: Forward,
 }
 
+#[cfg(unix)]
 impl Drop for Closing {
     fn drop(&mut self) {
         // False once the main thread is gone: nobody to tell.
@@ -1113,6 +1159,7 @@ impl Drop for Closing {
 
 /// Reads request lines until the end of the stream, an oversized line (which closes the
 /// connection) or a browser that is gone.
+#[cfg(unix)]
 fn read_loop(
     stream: UnixStream,
     conn: ConnId,
@@ -1191,6 +1238,7 @@ fn read_loop(
 mod tests {
     use super::*;
     use std::sync::Arc as StdArc;
+    #[cfg(unix)]
     use std::sync::Mutex;
 
     use emblem_domain::{BrowserState, SessionDoc, TabOrigin};
@@ -1580,1470 +1628,1482 @@ mod tests {
     }
 
     // ---- the socket, end to end -------------------------------------------------------------
+    #[cfg(unix)]
+    mod unix_socket_tests {
+        use super::*;
 
-    /// What the "main thread" of the test hears.
-    enum Heard {
-        Event(Event),
-        Deliver(ReplyId, Result<Value, EngineError>),
-    }
-
-    /// A served socket in a fresh folder, whose events a "main thread" of the test runs on a
-    /// `Fake` through a `Router`.
-    struct Served {
-        _dir: tempfile::TempDir,
-        path: PathBuf,
-        live: Live,
-        /// The bytes of answers queued for writers, all connections (what `serve` was given).
-        queued: StdArc<AtomicUsize>,
-        /// The most of it the main thread saw right after running an event.
-        peak: StdArc<AtomicUsize>,
-        forwarded: StdArc<AtomicUsize>,
-        /// The bytes of the requests forwarded so far: each one's command and params text.
-        request_bytes: StdArc<AtomicUsize>,
-        /// `(parked, outstanding)` after the latest event.
-        counts: StdArc<(AtomicUsize, AtomicUsize)>,
-        inbox: mpsc::Sender<Heard>,
-        /// While set, `forward` says the main thread is gone.
-        gone: StdArc<AtomicBool>,
-        /// While set, the main thread of the harness runs nothing: events wait in its queue.
-        hold: StdArc<AtomicBool>,
-        /// How many connections' readers have ended (`Event::Closed`, counted on the reader's own
-        /// thread, as soon as the connection is closed, whatever the main thread has left to do).
-        closed: StdArc<AtomicUsize>,
-        /// While set, the harness's main thread drops what it is handed instead of running it (a
-        /// dropped request is answered `internal` and gives its connection's place back), so a test
-        /// that has seen what it came for does not leave a slow drain running behind it.
-        discard: StdArc<AtomicBool>,
-    }
-
-    impl Served {
-        /// Waits until `what` holds (the threads end a moment after a client closes).
-        fn until(&self, what: &str, holds: impl FnMut(&Served) -> bool) {
-            self.until_within(10, what, holds);
+        /// What the "main thread" of the test hears.
+        enum Heard {
+            Event(Event),
+            Deliver(ReplyId, Result<Value, EngineError>),
         }
 
-        /// `until`, for up to `secs` seconds: a connection's slot is given back when the main
-        /// thread has dealt with everything the connection queued, which takes a while for
-        /// requests whose answers are page-sized (a debug build makes each one in milliseconds).
-        fn until_within(&self, secs: u64, what: &str, mut holds: impl FnMut(&Served) -> bool) {
-            let end = Instant::now() + Duration::from_secs(secs);
-            while !holds(self) {
-                assert!(Instant::now() < end, "timed out waiting for: {what}");
-                std::thread::sleep(Duration::from_millis(5));
+        /// A served socket in a fresh folder, whose events a "main thread" of the test runs on a
+        /// `Fake` through a `Router`.
+        struct Served {
+            _dir: tempfile::TempDir,
+            path: PathBuf,
+            live: Live,
+            /// The bytes of answers queued for writers, all connections (what `serve` was given).
+            queued: StdArc<AtomicUsize>,
+            /// The most of it the main thread saw right after running an event.
+            peak: StdArc<AtomicUsize>,
+            forwarded: StdArc<AtomicUsize>,
+            /// The bytes of the requests forwarded so far: each one's command and params text.
+            request_bytes: StdArc<AtomicUsize>,
+            /// `(parked, outstanding)` after the latest event.
+            counts: StdArc<(AtomicUsize, AtomicUsize)>,
+            inbox: mpsc::Sender<Heard>,
+            /// While set, `forward` says the main thread is gone.
+            gone: StdArc<AtomicBool>,
+            /// While set, the main thread of the harness runs nothing: events wait in its queue.
+            hold: StdArc<AtomicBool>,
+            /// How many connections' readers have ended (`Event::Closed`, counted on the reader's own
+            /// thread, as soon as the connection is closed, whatever the main thread has left to do).
+            closed: StdArc<AtomicUsize>,
+            /// While set, the harness's main thread drops what it is handed instead of running it (a
+            /// dropped request is answered `internal` and gives its connection's place back), so a test
+            /// that has seen what it came for does not leave a slow drain running behind it.
+            discard: StdArc<AtomicBool>,
+        }
+
+        impl Served {
+            /// Waits until `what` holds (the threads end a moment after a client closes).
+            fn until(&self, what: &str, holds: impl FnMut(&Served) -> bool) {
+                self.until_within(10, what, holds);
             }
-        }
 
-        fn live(&self) -> usize {
-            self.live.load(Ordering::SeqCst)
-        }
-
-        fn queued(&self) -> usize {
-            self.queued.load(Ordering::SeqCst)
-        }
-
-        fn peak(&self) -> usize {
-            self.peak.load(Ordering::SeqCst)
-        }
-
-        fn parked(&self) -> usize {
-            self.counts.0.load(Ordering::SeqCst)
-        }
-
-        fn outstanding(&self) -> usize {
-            self.counts.1.load(Ordering::SeqCst)
-        }
-    }
-
-    /// Task 16 note (Task 17): a socket that is bound but cannot be served (the accept thread did
-    /// not start) leaves no file behind: a client finds nothing, not a socket nobody accepts on.
-    #[test]
-    fn a_socket_that_cannot_be_served_leaves_no_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("script.sock");
-        let listener = bind(&path).unwrap();
-        assert!(std::fs::symlink_metadata(&path).is_ok(), "bound");
-        let got = serve_bound(path.clone(), listener, |_| {
-            Err(io::Error::other("no accept thread"))
-        });
-        assert_eq!(got.unwrap_err().to_string(), "no accept thread");
-        assert!(
-            std::fs::symlink_metadata(&path).is_err(),
-            "the socket file was left behind"
-        );
-    }
-
-    fn served(peer: PeerUid) -> Served {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("script.sock");
-        // A stale file is replaced.
-        std::fs::write(&path, b"stale").unwrap();
-        let listener = bind(&path).unwrap();
-        let (tx, rx) = mpsc::channel::<Heard>();
-        let forwarded = StdArc::new(AtomicUsize::new(0));
-        let counts = StdArc::new((AtomicUsize::new(0), AtomicUsize::new(0)));
-        let gone = StdArc::new(AtomicBool::new(false));
-        let count = StdArc::clone(&forwarded);
-        let closed = StdArc::new(AtomicUsize::new(0));
-        let closed_count = StdArc::clone(&closed);
-        let discard = StdArc::new(AtomicBool::new(false));
-        let discarding = StdArc::clone(&discard);
-        let request_bytes = StdArc::new(AtomicUsize::new(0));
-        let bytes = StdArc::clone(&request_bytes);
-        let gone_flag = StdArc::clone(&gone);
-        let forward_tx = Mutex::new(tx.clone());
-        let forward: Forward = Arc::new(move |event| {
-            if gone_flag.load(Ordering::SeqCst) {
-                return false;
-            }
-            if let Event::Request(req) = &event {
-                count.fetch_add(1, Ordering::SeqCst);
-                bytes.fetch_add(req.cmd.len() + req.params.get().len(), Ordering::SeqCst);
-            } else if matches!(event, Event::Closed(_)) {
-                closed_count.fetch_add(1, Ordering::SeqCst);
-            }
-            forward_tx
-                .lock()
-                .map(|tx| tx.send(Heard::Event(event)).is_ok())
-                .unwrap_or(false)
-        });
-        let published = StdArc::clone(&counts);
-        let queued = StdArc::new(AtomicUsize::new(0));
-        let peak = StdArc::new(AtomicUsize::new(0));
-        let (seen_queued, seen_peak) = (StdArc::clone(&queued), StdArc::clone(&peak));
-        let hold = StdArc::new(AtomicBool::new(false));
-        let held = StdArc::clone(&hold);
-        std::thread::spawn(move || {
-            let mut fake = Fake::default();
-            let mut router = Router::default();
-            while let Ok(first) = rx.recv() {
-                while held.load(Ordering::SeqCst) {
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                // Everything that is queued now, the requests of different connections side by side
-                // (the first of each, then the second of each...), as if they had arrived together.
-                let mut batch = vec![first];
-                batch.extend(rx.try_iter());
-                let mut seen: std::collections::HashMap<ConnId, usize> =
-                    std::collections::HashMap::new();
-                let mut ordered: Vec<(usize, Heard)> = batch
-                    .into_iter()
-                    .map(|heard| {
-                        let place = match &heard {
-                            Heard::Event(Event::Request(r)) => {
-                                let n = seen.entry(r.conn).or_insert(0);
-                                *n += 1;
-                                *n
-                            }
-                            // Not a request (a connection ended, an answer is delivered): after them.
-                            _ => usize::MAX,
-                        };
-                        (place, heard)
-                    })
-                    .collect();
-                ordered.sort_by_key(|(place, _)| *place);
-                for (_, heard) in ordered {
-                    if discarding.load(Ordering::SeqCst) {
-                        drop(heard);
-                        continue;
-                    }
-                    match heard {
-                        Heard::Event(event) => router.event(event, &mut fake),
-                        Heard::Deliver(id, answer) => router.deliver(id, answer),
-                    }
-                    published.0.store(router.parked(), Ordering::SeqCst);
-                    published.1.store(router.outstanding(), Ordering::SeqCst);
-                    seen_peak.fetch_max(seen_queued.load(Ordering::SeqCst), Ordering::SeqCst);
+            /// `until`, for up to `secs` seconds: a connection's slot is given back when the main
+            /// thread has dealt with everything the connection queued, which takes a while for
+            /// requests whose answers are page-sized (a debug build makes each one in milliseconds).
+            fn until_within(&self, secs: u64, what: &str, mut holds: impl FnMut(&Served) -> bool) {
+                let end = Instant::now() + Duration::from_secs(secs);
+                while !holds(self) {
+                    assert!(Instant::now() < end, "timed out waiting for: {what}");
+                    std::thread::sleep(Duration::from_millis(5));
                 }
             }
-        });
-        let live = serve(listener, our_uid(), peer, forward, StdArc::clone(&queued)).unwrap();
-        Served {
-            _dir: dir,
-            path,
-            live,
-            queued,
-            peak,
-            forwarded,
-            request_bytes,
-            counts,
-            inbox: tx,
-            gone,
-            hold,
-            closed,
-            discard,
-        }
-    }
 
-    struct Client {
-        stream: UnixStream,
-        reader: BufReader<UnixStream>,
-    }
+            fn live(&self) -> usize {
+                self.live.load(Ordering::SeqCst)
+            }
 
-    impl Client {
-        fn connect(path: &Path) -> Client {
-            let stream = UnixStream::connect(path).unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(10)))
-                .unwrap();
-            let reader = BufReader::new(stream.try_clone().unwrap());
-            Client { stream, reader }
-        }
+            fn queued(&self) -> usize {
+                self.queued.load(Ordering::SeqCst)
+            }
 
-        fn send(&mut self, line: &str) {
-            self.stream.write_all(line.as_bytes()).unwrap();
-            self.stream.write_all(b"\n").unwrap();
-        }
+            fn peak(&self) -> usize {
+                self.peak.load(Ordering::SeqCst)
+            }
 
-        /// The next line, or `None` at the end of the stream (or a reset).
-        fn recv(&mut self) -> Option<Value> {
-            let mut text = String::new();
-            match self.reader.read_line(&mut text) {
-                Ok(0) | Err(_) => None,
-                Ok(_) => Some(serde_json::from_str(&text).unwrap()),
+            fn parked(&self) -> usize {
+                self.counts.0.load(Ordering::SeqCst)
+            }
+
+            fn outstanding(&self) -> usize {
+                self.counts.1.load(Ordering::SeqCst)
             }
         }
-    }
 
-    #[test]
-    fn protocol_round_trip() {
-        let s = served(peer_uid);
-        let mode = std::fs::metadata(&s.path).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
-        let mut c = Client::connect(&s.path);
-        c.send(r#"{"id":1,"cmd":"echo","params":{"url":"https://example.com/"}}"#);
-        assert_eq!(
-            c.recv(),
-            Some(json!({ "id": 1, "ok": { "url": "https://example.com/" } }))
-        );
-        c.send(r#"{"id":2,"cmd":"tab.nope","params":{}}"#);
-        assert_eq!(
-            c.recv(),
-            Some(
-                json!({ "id": 2, "err": { "code": "not-found", "message": "no command `tab.nope`" } })
-            )
-        );
-        // Two requests in one write, two answers in order.
-        c.send(
-            "{\"id\":3,\"cmd\":\"echo\",\"params\":3}\n{\"id\":4,\"cmd\":\"echo\",\"params\":4}",
-        );
-        assert_eq!(c.recv(), Some(json!({ "id": 3, "ok": 3 })));
-        assert_eq!(c.recv(), Some(json!({ "id": 4, "ok": 4 })));
-        // A second client at the same time.
-        let mut d = Client::connect(&s.path);
-        d.send(r#"{"id":1,"cmd":"echo","params":"d"}"#);
-        assert_eq!(d.recv(), Some(json!({ "id": 1, "ok": "d" })));
-        assert_eq!(s.live(), 2);
-    }
-
-    fn other_uid(_: &UnixStream) -> io::Result<u32> {
-        Ok(our_uid().wrapping_add(1))
-    }
-
-    fn no_uid(_: &UnixStream) -> io::Result<u32> {
-        Err(io::Error::other("no peer"))
-    }
-
-    #[test]
-    fn peer_uid_mismatch_rejected() {
-        let peers: [PeerUid; 2] = [other_uid, no_uid];
-        for peer in peers {
-            let s = served(peer);
-            let mut c = Client::connect(&s.path);
-            // Closed before anything is read: the request goes nowhere and nothing comes back,
-            // not even a `busy` line, and the refused connection takes no place.
-            let _maybe_closed = c
-                .stream
-                .write_all(b"{\"id\":1,\"cmd\":\"echo\",\"params\":1}\n");
-            assert_eq!(c.recv(), None);
-            assert_eq!(s.forwarded.load(Ordering::SeqCst), 0);
-            assert_eq!(s.live(), 0);
-        }
-    }
-
-    #[test]
-    fn malformed_line_keeps_connection() {
-        let s = served(peer_uid);
-        let mut c = Client::connect(&s.path);
-        for bad in [
-            "not json",
-            r#"{"id":1,"params":{}}"#,
-            r#"{"id":1,"cmd":"echo"}"#,
-        ] {
-            c.send(bad);
-            let got = c.recv().unwrap();
-            assert_eq!(got["id"], Value::Null, "{bad}");
-            assert_eq!(got["err"]["code"], "bad-params", "{bad}");
-        }
-        // Blank lines are skipped.
-        c.send("");
-        c.send(r#"{"id":8,"cmd":"echo","params":"still here"}"#);
-        assert_eq!(c.recv(), Some(json!({ "id": 8, "ok": "still here" })));
-    }
-
-    /// The biggest request a script has any reason to send: `download.startForTest` with every
-    /// field at its cap (`from` 8 KiB, `name` 1 KiB, `path` 4 KiB, the engine's `MAX_*_BYTES`). With
-    /// `escaped`, the name and path are two-byte characters each written as a six-byte `\uXXXX`
-    /// escape, as a client that escapes everything would (a worst case no real client sends).
-    fn largest_legitimate_request(escaped: bool) -> String {
-        let text = |bytes: usize| {
-            if escaped {
-                "\\u00e9".repeat(bytes / 2)
-            } else {
-                "n".repeat(bytes)
-            }
-        };
-        format!(
-            r#"{{"id":18446744073709551615,"cmd":"download.startForTest","params":{{"from":"https://a.example/{}","name":"{}","path":"{}"}}}}"#,
-            "x".repeat(8 * 1024 - 22),
-            text(1024),
-            text(4 * 1024),
-        )
-    }
-
-    /// The doc of `MAX_LINE` says what it leaves out: a full host set of long names is over it, a
-    /// realistic one is not. This keeps that sentence true.
-    #[test]
-    fn a_full_host_set_of_long_names_is_over_the_line_cap_and_a_realistic_one_is_not() {
-        let set = |len: usize| {
-            let host = format!("{}.test", "a".repeat(len - ".test".len()));
-            json!({ "id": 1, "cmd": "settings.setForTest",
-                    "params": { "key": "popup_sites", "value": vec![host; 200] } })
-            .to_string()
-        };
-        assert!(set(250).len() > MAX_LINE, "{}", set(250).len());
-        assert!(set(250).len() < 60 * 1024);
-        assert!(set(25).len() < MAX_LINE, "{}", set(25).len());
-    }
-
-    #[test]
-    fn the_line_cap_is_just_above_the_largest_legitimate_request() {
-        let plain = largest_legitimate_request(false).len();
-        let escaped = largest_legitimate_request(true).len();
-        assert!(
-            plain > 13 * 1024 && escaped > 23 * 1024,
-            "{plain} {escaped}"
-        );
-        // The worst request fits, even all escaped; the plain one with more than twice the room.
-        assert!(MAX_LINE > escaped, "{MAX_LINE} <= {escaped}");
-        assert!(MAX_LINE >= 2 * plain, "{MAX_LINE} < 2 x {plain}");
-        // And the cap is small enough that the requests the socket can hold fit in 64 MiB: on each
-        // connection, the `MAX_IN_FLIGHT` requests in flight, the request parsed and waiting for
-        // room, and the line being read (a buffer that may have doubled) next to the request
-        // parsed from it, which are three more lines at most.
-        let per_connection = MAX_IN_FLIGHT * MAX_LINE + 3 * MAX_LINE;
-        assert!(
-            MAX_CONNECTIONS * per_connection <= 64 << 20,
-            "{} bytes",
-            MAX_CONNECTIONS * per_connection
-        );
-        assert_eq!(MAX_REQUEST_BYTES, MAX_CONNECTIONS * per_connection);
-    }
-
-    /// A request line of exactly `len` bytes whose params are an array of zeros, with the spacing
-    /// of a client that is not careful: `[0, 0, 0, ...]`. Parsed into a `serde_json::Value` it is
-    /// 16 times its size (a `Value` is 32 bytes for each 3-byte element) and built twice.
-    fn hostile_line(len: usize) -> String {
-        let head = r#"{"id":1,"cmd":"x","params":["#;
-        let tail = "0]}";
-        let zeros = (len - head.len() - tail.len()) / 3;
-        let line = format!("{head}{}{tail}", "0, ".repeat(zeros));
-        // Pad with JSON whitespace to the exact length.
-        format!("{line}{}", " ".repeat(len - line.len()))
-    }
-
-    /// What this shows: the params come out as the exact text that went in (spacing and key order
-    /// kept, which a tree written back would lose), at most the line's length, and the line is
-    /// still checked to be JSON. What it cannot show: that no tree is built and dropped on the way
-    /// (that is by construction; a counting allocator needs `unsafe`, which R8 forbids here).
-    #[test]
-    fn the_params_of_a_request_are_kept_as_the_text_that_came_not_as_a_tree() {
-        // Irregular spacing and key order survive: a `Value` written back would not have them.
-        let params = r#"{ "b" : [1 ,2,  3] ,"a":  null }"#;
-        let text = format!(r#"{{"id":3,"cmd":"echo","params":{params} }}"#);
-        let wire = parse_line(text.as_bytes()).unwrap();
-        assert_eq!(wire.params.get(), params);
-        // The hostile line at the cap: the params are text of at most the line's own length.
-        let hostile = hostile_line(MAX_LINE);
-        assert_eq!(hostile.len(), MAX_LINE);
-        let wire = parse_line(hostile.as_bytes()).unwrap();
-        assert!(wire.params.get().len() < MAX_LINE);
-        assert!(wire.params.get().starts_with("[0, 0, 0,"));
-        // Still checked to be JSON, and only an object is a request.
-        assert!(parse_line(br#"{"id":1,"cmd":"x","params":[0,}"#).is_err());
-        assert!(parse_line(br#"  [1,"x",{}]"#).is_err());
-        assert!(parse_line(br#"{"id":1,"cmd":"x","params":{} } trailing"#).is_err());
-        // Nesting past serde_json's limit of 128 is not looked at by the check that the text is
-        // JSON (it keeps no tree, only a scratch stack of a byte for each level), so the reader passes it on; the request
-        // is refused where the tree is built, on the main thread, and the command never runs.
-        let deep = format!(
-            r#"{{"id":9,"cmd":"echo","params":{}{}}}"#,
-            "[".repeat(200),
-            "]".repeat(200)
-        );
-        let wire = parse_line(deep.as_bytes()).unwrap();
-        let (tx, rx) = mpsc::sync_channel(WRITER_QUEUE);
-        let req = Request {
-            conn: CONN,
-            cmd: wire.cmd,
-            params: wire.params,
-            reply: Responder::new(wire.id, tx, ConnState::detached()),
-        };
-        let mut fake = Fake::default();
-        Router::default().handle(req, &mut fake);
-        let got = line(&rx);
-        assert_eq!(
-            (got["id"].clone(), got["err"]["code"].clone()),
-            (json!(9), json!("bad-params"))
-        );
-        assert!(fake.ran.is_empty());
-    }
-
-    /// Whole-branch review WA-6: the main thread looks the command up before it builds a params tree,
-    /// so a flood of `{"cmd":"x","params":[0,0,...]}` costs it a lookup, not a parse each. A known
-    /// command builds exactly one tree.
-    #[test]
-    fn an_unknown_command_is_answered_before_any_params_tree_is_built() {
-        let hostile = hostile_line(MAX_LINE);
-        let wire = parse_line(hostile.as_bytes()).unwrap();
-        assert!(wire.params.get().len() > MAX_LINE / 2);
-        let (tx, rx) = mpsc::sync_channel(WRITER_QUEUE);
-        let req = Request {
-            conn: CONN,
-            cmd: wire.cmd,
-            params: wire.params,
-            reply: Responder::new(wire.id, tx, ConnState::detached()),
-        };
-        let mut fake = Fake::default();
-        let mut router = Router::default();
-        router.handle(req, &mut fake);
-        let got = line(&rx);
-        assert_eq!(
-            (got["id"].clone(), got["err"]["code"].clone()),
-            (json!(1), json!("not-found"))
-        );
-        assert_eq!(got["err"]["message"], "no command `x`");
-        assert_eq!(
-            router.trees_built(),
-            0,
-            "a tree was built for a command that is not there"
-        );
-        assert!(fake.ran.is_empty(), "the target was asked to run it");
-        // A command that is there: one tree, built for it alone.
-        let (req, rx) = request(2, "echo");
-        router.handle(req, &mut fake);
-        assert_eq!(line(&rx), json!({ "id": 2, "ok": { "n": 2 } }));
-        assert_eq!(router.trees_built(), 1);
-        // A request refused at the cap is not parsed either.
-        let mut full = Router::default();
-        for id in 0..parked_cap() {
-            let (req, _rx) = request(id, "later");
-            full.handle(req, &mut fake);
-        }
-        let before = full.trees_built();
-        let (req, rx) = request(9_999, "echo");
-        full.handle(req, &mut fake);
-        assert_eq!(line(&rx)["err"]["code"], "busy");
-        assert_eq!(full.trees_built(), before);
-    }
-
-    #[test]
-    fn a_hostile_line_at_the_cap_is_answered_and_the_connection_goes_on() {
-        let s = served(peer_uid);
-        let mut c = Client::connect(&s.path);
-        c.send(&hostile_line(MAX_LINE));
-        // The command is unknown to the fake browser, so the tree is built on the main thread and
-        // the request is refused there, not on the reader.
-        let got = c.recv().unwrap();
-        assert_eq!(got["id"], 1);
-        assert_eq!(got["err"]["code"], "not-found");
-        c.send(r#"{"id":2,"cmd":"echo","params":[1, 2]}"#);
-        assert_eq!(c.recv(), Some(json!({ "id": 2, "ok": [1, 2] })));
-    }
-
-    /// Sixteen connections each send hostile lines at the cap while the main thread runs nothing:
-    /// each connection gets 64 requests in, and no more are read. What is held is what
-    /// `MAX_REQUEST_BYTES` says: the text of 64 requests on each connection.
-    #[test]
-    fn requests_waiting_for_the_main_thread_hold_at_most_the_documented_bytes() {
-        let s = served(peer_uid);
-        s.hold.store(true, Ordering::SeqCst);
-        let line = hostile_line(MAX_LINE);
-        let mut clients: Vec<UnixStream> = Vec::new();
-        for _ in 0..MAX_CONNECTIONS {
-            let stream = UnixStream::connect(&s.path).unwrap();
-            let mut writer = stream.try_clone().unwrap();
-            let payload = format!("{line}\n").repeat(MAX_IN_FLIGHT + 40);
-            // Blocks once the server stops reading (that is the backpressure); ends when the
-            // connection is closed at the end of the test.
-            std::thread::spawn(move || {
-                let _closed = writer.write_all(payload.as_bytes());
+        /// Task 16 note (Task 17): a socket that is bound but cannot be served (the accept thread did
+        /// not start) leaves no file behind: a client finds nothing, not a socket nobody accepts on.
+        #[test]
+        fn a_socket_that_cannot_be_served_leaves_no_file() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("script.sock");
+            let listener = bind(&path).unwrap();
+            assert!(std::fs::symlink_metadata(&path).is_ok(), "bound");
+            let got = serve_bound(path.clone(), listener, |_| {
+                Err(io::Error::other("no accept thread"))
             });
-            clients.push(stream);
+            assert_eq!(got.unwrap_err().to_string(), "no accept thread");
+            assert!(
+                std::fs::symlink_metadata(&path).is_err(),
+                "the socket file was left behind"
+            );
         }
-        let per_connection = MAX_IN_FLIGHT;
-        s.until("every connection has its 64 requests in", |s| {
-            s.forwarded.load(Ordering::SeqCst) >= MAX_CONNECTIONS * per_connection
-        });
-        // No more come while they wait: give the readers time to prove it.
-        std::thread::sleep(Duration::from_millis(300));
-        let forwarded = s.forwarded.load(Ordering::SeqCst);
-        assert_eq!(forwarded, MAX_CONNECTIONS * per_connection);
-        let held = s.request_bytes.load(Ordering::SeqCst);
-        assert!(
-            held <= MAX_CONNECTIONS * per_connection * MAX_LINE,
-            "{held}"
-        );
-        assert!(held <= MAX_REQUEST_BYTES, "{held} > {MAX_REQUEST_BYTES}");
-        // The requests really are the size of the lines (the text is kept whole).
-        assert!(
-            held > MAX_CONNECTIONS * per_connection * (MAX_LINE - 100),
-            "{held}"
-        );
-        s.hold.store(false, Ordering::SeqCst);
-        for client in &clients {
-            let _closed = client.shutdown(Shutdown::Both);
-        }
-    }
 
-    /// Whole-branch review WA-1: a client that sends 64 requests and a malformed line and closes,
-    /// again and again, while the main thread lags. The connection's slot used to be given back as
-    /// soon as its two threads ended, whatever was still queued for the main thread, so each cycle
-    /// queued 64 more requests (200 cycles: 12,800). The slot lives as long as the connection's
-    /// last request, so the queue holds what `MAX_CONNECTIONS` connections can have in flight and
-    /// the next connection is told `busy`.
-    #[test]
-    fn a_client_that_recycles_connections_cannot_queue_more_than_the_cap_while_the_main_thread_lags()
-     {
-        let s = served(peer_uid);
-        s.hold.store(true, Ordering::SeqCst);
-        let line = hostile_line(MAX_LINE);
-        let mut payload = format!("{line}\n").repeat(MAX_IN_FLIGHT);
-        payload.push_str("x\n");
-        // Polls `what` for `ms` milliseconds; did it hold?
-        let within = |ms: u64, what: &dyn Fn() -> bool| {
-            let end = Instant::now() + Duration::from_millis(ms);
-            while !what() {
-                if Instant::now() >= end {
+        fn served(peer: PeerUid) -> Served {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("script.sock");
+            // A stale file is replaced.
+            std::fs::write(&path, b"stale").unwrap();
+            let listener = bind(&path).unwrap();
+            let (tx, rx) = mpsc::channel::<Heard>();
+            let forwarded = StdArc::new(AtomicUsize::new(0));
+            let counts = StdArc::new((AtomicUsize::new(0), AtomicUsize::new(0)));
+            let gone = StdArc::new(AtomicBool::new(false));
+            let count = StdArc::clone(&forwarded);
+            let closed = StdArc::new(AtomicUsize::new(0));
+            let closed_count = StdArc::clone(&closed);
+            let discard = StdArc::new(AtomicBool::new(false));
+            let discarding = StdArc::clone(&discard);
+            let request_bytes = StdArc::new(AtomicUsize::new(0));
+            let bytes = StdArc::clone(&request_bytes);
+            let gone_flag = StdArc::clone(&gone);
+            let forward_tx = Mutex::new(tx.clone());
+            let forward: Forward = Arc::new(move |event| {
+                if gone_flag.load(Ordering::SeqCst) {
                     return false;
                 }
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            true
-        };
-        let mut cycles = 0_usize;
-        for _ in 0..200 {
-            // A server that stays full (its slots are held by queued requests) is the bound
-            // holding: the next connection would only be told `busy`.
-            if !within(50, &|| s.live() < MAX_CONNECTIONS) {
-                break;
-            }
-            let before = s.forwarded.load(Ordering::SeqCst);
-            let mut client = UnixStream::connect(&s.path).unwrap();
-            // The write may fail on a connection that is refused: that is the point.
-            let _written = client.write_all(payload.as_bytes());
-            // Closed for real, at once: the answer to the malformed line has nowhere to go.
-            drop(client);
-            // Its 64 requests are in, then the malformed line is answered into a closed socket.
-            let _in = within(200, &|| {
-                s.forwarded.load(Ordering::SeqCst) >= before + MAX_IN_FLIGHT
+                if let Event::Request(req) = &event {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    bytes.fetch_add(req.cmd.len() + req.params.get().len(), Ordering::SeqCst);
+                } else if matches!(event, Event::Closed(_)) {
+                    closed_count.fetch_add(1, Ordering::SeqCst);
+                }
+                forward_tx
+                    .lock()
+                    .map(|tx| tx.send(Heard::Event(event)).is_ok())
+                    .unwrap_or(false)
             });
-            std::thread::sleep(Duration::from_millis(3));
-            cycles += 1;
+            let published = StdArc::clone(&counts);
+            let queued = StdArc::new(AtomicUsize::new(0));
+            let peak = StdArc::new(AtomicUsize::new(0));
+            let (seen_queued, seen_peak) = (StdArc::clone(&queued), StdArc::clone(&peak));
+            let hold = StdArc::new(AtomicBool::new(false));
+            let held = StdArc::clone(&hold);
+            std::thread::spawn(move || {
+                let mut fake = Fake::default();
+                let mut router = Router::default();
+                while let Ok(first) = rx.recv() {
+                    while held.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    // Everything that is queued now, the requests of different connections side by side
+                    // (the first of each, then the second of each...), as if they had arrived together.
+                    let mut batch = vec![first];
+                    batch.extend(rx.try_iter());
+                    let mut seen: std::collections::HashMap<ConnId, usize> =
+                        std::collections::HashMap::new();
+                    let mut ordered: Vec<(usize, Heard)> = batch
+                        .into_iter()
+                        .map(|heard| {
+                            let place = match &heard {
+                                Heard::Event(Event::Request(r)) => {
+                                    let n = seen.entry(r.conn).or_insert(0);
+                                    *n += 1;
+                                    *n
+                                }
+                                // Not a request (a connection ended, an answer is delivered): after them.
+                                _ => usize::MAX,
+                            };
+                            (place, heard)
+                        })
+                        .collect();
+                    ordered.sort_by_key(|(place, _)| *place);
+                    for (_, heard) in ordered {
+                        if discarding.load(Ordering::SeqCst) {
+                            drop(heard);
+                            continue;
+                        }
+                        match heard {
+                            Heard::Event(event) => router.event(event, &mut fake),
+                            Heard::Deliver(id, answer) => router.deliver(id, answer),
+                        }
+                        published.0.store(router.parked(), Ordering::SeqCst);
+                        published.1.store(router.outstanding(), Ordering::SeqCst);
+                        seen_peak.fetch_max(seen_queued.load(Ordering::SeqCst), Ordering::SeqCst);
+                    }
+                }
+            });
+            let live = serve(listener, our_uid(), peer, forward, StdArc::clone(&queued)).unwrap();
+            Served {
+                _dir: dir,
+                path,
+                live,
+                queued,
+                peak,
+                forwarded,
+                request_bytes,
+                counts,
+                inbox: tx,
+                gone,
+                hold,
+                closed,
+                discard,
+            }
         }
-        std::thread::sleep(Duration::from_millis(300));
-        let forwarded = s.forwarded.load(Ordering::SeqCst);
-        assert!(
-            forwarded <= MAX_CONNECTIONS * MAX_IN_FLIGHT,
-            "{forwarded} requests queued by connections that were closed ({cycles} cycles)"
-        );
-        let held = s.request_bytes.load(Ordering::SeqCst);
-        assert!(held <= MAX_REQUEST_BYTES, "{held} > {MAX_REQUEST_BYTES}");
-        // The main thread catches up: every request is answered or dropped and every slot is free.
-        s.hold.store(false, Ordering::SeqCst);
-        s.until("every slot is given back", |s| s.live() == 0);
-    }
 
-    #[test]
-    fn oversized_line_closes_connection() {
-        let s = served(peer_uid);
-        // A line of exactly MAX_LINE bytes is read (the padding is JSON whitespace).
-        let mut c = Client::connect(&s.path);
-        let req = r#"{"id":1,"cmd":"echo","params":"max"}"#;
-        let padded = format!("{req}{}", " ".repeat(MAX_LINE - req.len()));
-        assert_eq!(padded.len(), MAX_LINE);
-        c.send(&padded);
-        assert_eq!(c.recv(), Some(json!({ "id": 1, "ok": "max" })));
-        // One byte more: the client is told why (`bad-params`, no id, a request that is not
-        // one), and then the connection is closed: the next request is not answered.
-        let mut c = Client::connect(&s.path);
-        let writer = c.stream.try_clone().unwrap();
-        let sent = std::thread::spawn(move || {
-            let mut writer = writer;
-            let long = vec![b'x'; MAX_LINE + 1];
-            // Fails once the server has closed: that is the point.
-            let _closed = writer
-                .write_all(&long)
-                .and_then(|()| writer.write_all(b"\n{\"id\":2,\"cmd\":\"echo\",\"params\":2}\n"));
-        });
-        let told = c.recv().expect("an answer before the close");
-        assert_eq!(told["id"], Value::Null);
-        assert_eq!(told["err"]["code"], "bad-params");
-        let why = told["err"]["message"].as_str().unwrap_or_default();
-        assert!(
-            why.contains("32768") && why.contains("closing"),
-            "the answer says why: {why}"
-        );
-        assert_eq!(c.recv(), None, "and then the connection is closed");
-        sent.join().unwrap();
-        assert_eq!(s.forwarded.load(Ordering::SeqCst), 1);
-        // The one that was closed gives its place back (the first client is still open).
-        s.until("the closed connection's slot is given back", |s| {
-            s.live() == 1
-        });
-    }
+        struct Client {
+            stream: UnixStream,
+            reader: BufReader<UnixStream>,
+        }
 
-    /// The 16th connection is admitted, the 17th is answered with one `busy` line and closed (its
-    /// request is never read); a place freed by a closed connection is taken by the next one.
-    #[test]
-    fn connection_cap_busy() {
-        let s = served(peer_uid);
-        let mut clients: Vec<Client> = Vec::new();
-        for i in 0..u64::try_from(MAX_CONNECTIONS).unwrap() {
+        impl Client {
+            fn connect(path: &Path) -> Client {
+                let stream = UnixStream::connect(path).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(10)))
+                    .unwrap();
+                let reader = BufReader::new(stream.try_clone().unwrap());
+                Client { stream, reader }
+            }
+
+            fn send(&mut self, line: &str) {
+                self.stream.write_all(line.as_bytes()).unwrap();
+                self.stream.write_all(b"\n").unwrap();
+            }
+
+            /// The next line, or `None` at the end of the stream (or a reset).
+            fn recv(&mut self) -> Option<Value> {
+                let mut text = String::new();
+                match self.reader.read_line(&mut text) {
+                    Ok(0) | Err(_) => None,
+                    Ok(_) => Some(serde_json::from_str(&text).unwrap()),
+                }
+            }
+        }
+
+        #[test]
+        fn protocol_round_trip() {
+            let s = served(peer_uid);
+            let mode = std::fs::metadata(&s.path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
             let mut c = Client::connect(&s.path);
-            c.send(&format!(r#"{{"id":{i},"cmd":"echo","params":{i}}}"#));
-            assert_eq!(c.recv(), Some(json!({ "id": i, "ok": i })), "client {i}");
-            clients.push(c);
-        }
-        assert_eq!(s.live(), MAX_CONNECTIONS);
-        let seen = s.forwarded.load(Ordering::SeqCst);
-        // The 17th: one `busy` line with a null id, then the end. Exactly this shape.
-        let mut seventeenth = Client::connect(&s.path);
-        let mut text = String::new();
-        seventeenth.reader.read_line(&mut text).unwrap();
-        assert!(
-            text.ends_with('\n') && text.matches('\n').count() == 1,
-            "{text:?}"
+            c.send(r#"{"id":1,"cmd":"echo","params":{"url":"https://example.com/"}}"#);
+            assert_eq!(
+                c.recv(),
+                Some(json!({ "id": 1, "ok": { "url": "https://example.com/" } }))
+            );
+            c.send(r#"{"id":2,"cmd":"tab.nope","params":{}}"#);
+            assert_eq!(
+                c.recv(),
+                Some(
+                    json!({ "id": 2, "err": { "code": "not-found", "message": "no command `tab.nope`" } })
+                )
+            );
+            // Two requests in one write, two answers in order.
+            c.send(
+            "{\"id\":3,\"cmd\":\"echo\",\"params\":3}\n{\"id\":4,\"cmd\":\"echo\",\"params\":4}",
         );
-        assert_eq!(
-            serde_json::from_str::<Value>(&text).unwrap(),
-            json!({ "id": null, "err": {
+            assert_eq!(c.recv(), Some(json!({ "id": 3, "ok": 3 })));
+            assert_eq!(c.recv(), Some(json!({ "id": 4, "ok": 4 })));
+            // A second client at the same time.
+            let mut d = Client::connect(&s.path);
+            d.send(r#"{"id":1,"cmd":"echo","params":"d"}"#);
+            assert_eq!(d.recv(), Some(json!({ "id": 1, "ok": "d" })));
+            assert_eq!(s.live(), 2);
+        }
+
+        fn other_uid(_: &UnixStream) -> io::Result<u32> {
+            Ok(our_uid().wrapping_add(1))
+        }
+
+        fn no_uid(_: &UnixStream) -> io::Result<u32> {
+            Err(io::Error::other("no peer"))
+        }
+
+        #[test]
+        fn peer_uid_mismatch_rejected() {
+            let peers: [PeerUid; 2] = [other_uid, no_uid];
+            for peer in peers {
+                let s = served(peer);
+                let mut c = Client::connect(&s.path);
+                // Closed before anything is read: the request goes nowhere and nothing comes back,
+                // not even a `busy` line, and the refused connection takes no place.
+                let _maybe_closed = c
+                    .stream
+                    .write_all(b"{\"id\":1,\"cmd\":\"echo\",\"params\":1}\n");
+                assert_eq!(c.recv(), None);
+                assert_eq!(s.forwarded.load(Ordering::SeqCst), 0);
+                assert_eq!(s.live(), 0);
+            }
+        }
+
+        #[test]
+        fn malformed_line_keeps_connection() {
+            let s = served(peer_uid);
+            let mut c = Client::connect(&s.path);
+            for bad in [
+                "not json",
+                r#"{"id":1,"params":{}}"#,
+                r#"{"id":1,"cmd":"echo"}"#,
+            ] {
+                c.send(bad);
+                let got = c.recv().unwrap();
+                assert_eq!(got["id"], Value::Null, "{bad}");
+                assert_eq!(got["err"]["code"], "bad-params", "{bad}");
+            }
+            // Blank lines are skipped.
+            c.send("");
+            c.send(r#"{"id":8,"cmd":"echo","params":"still here"}"#);
+            assert_eq!(c.recv(), Some(json!({ "id": 8, "ok": "still here" })));
+        }
+
+        /// The biggest request a script has any reason to send: `download.startForTest` with every
+        /// field at its cap (`from` 8 KiB, `name` 1 KiB, `path` 4 KiB, the engine's `MAX_*_BYTES`). With
+        /// `escaped`, the name and path are two-byte characters each written as a six-byte `\uXXXX`
+        /// escape, as a client that escapes everything would (a worst case no real client sends).
+        fn largest_legitimate_request(escaped: bool) -> String {
+            let text = |bytes: usize| {
+                if escaped {
+                    "\\u00e9".repeat(bytes / 2)
+                } else {
+                    "n".repeat(bytes)
+                }
+            };
+            format!(
+                r#"{{"id":18446744073709551615,"cmd":"download.startForTest","params":{{"from":"https://a.example/{}","name":"{}","path":"{}"}}}}"#,
+                "x".repeat(8 * 1024 - 22),
+                text(1024),
+                text(4 * 1024),
+            )
+        }
+
+        /// The doc of `MAX_LINE` says what it leaves out: a full host set of long names is over it, a
+        /// realistic one is not. This keeps that sentence true.
+        #[test]
+        fn a_full_host_set_of_long_names_is_over_the_line_cap_and_a_realistic_one_is_not() {
+            let set = |len: usize| {
+                let host = format!("{}.test", "a".repeat(len - ".test".len()));
+                json!({ "id": 1, "cmd": "settings.setForTest",
+                    "params": { "key": "popup_sites", "value": vec![host; 200] } })
+                .to_string()
+            };
+            assert!(set(250).len() > MAX_LINE, "{}", set(250).len());
+            assert!(set(250).len() < 60 * 1024);
+            assert!(set(25).len() < MAX_LINE, "{}", set(25).len());
+        }
+
+        #[test]
+        fn the_line_cap_is_just_above_the_largest_legitimate_request() {
+            let plain = largest_legitimate_request(false).len();
+            let escaped = largest_legitimate_request(true).len();
+            assert!(
+                plain > 13 * 1024 && escaped > 23 * 1024,
+                "{plain} {escaped}"
+            );
+            // The worst request fits, even all escaped; the plain one with more than twice the room.
+            assert!(MAX_LINE > escaped, "{MAX_LINE} <= {escaped}");
+            assert!(MAX_LINE >= 2 * plain, "{MAX_LINE} < 2 x {plain}");
+            // And the cap is small enough that the requests the socket can hold fit in 64 MiB: on each
+            // connection, the `MAX_IN_FLIGHT` requests in flight, the request parsed and waiting for
+            // room, and the line being read (a buffer that may have doubled) next to the request
+            // parsed from it, which are three more lines at most.
+            let per_connection = MAX_IN_FLIGHT * MAX_LINE + 3 * MAX_LINE;
+            assert!(
+                MAX_CONNECTIONS * per_connection <= 64 << 20,
+                "{} bytes",
+                MAX_CONNECTIONS * per_connection
+            );
+            assert_eq!(MAX_REQUEST_BYTES, MAX_CONNECTIONS * per_connection);
+        }
+
+        /// A request line of exactly `len` bytes whose params are an array of zeros, with the spacing
+        /// of a client that is not careful: `[0, 0, 0, ...]`. Parsed into a `serde_json::Value` it is
+        /// 16 times its size (a `Value` is 32 bytes for each 3-byte element) and built twice.
+        fn hostile_line(len: usize) -> String {
+            let head = r#"{"id":1,"cmd":"x","params":["#;
+            let tail = "0]}";
+            let zeros = (len - head.len() - tail.len()) / 3;
+            let line = format!("{head}{}{tail}", "0, ".repeat(zeros));
+            // Pad with JSON whitespace to the exact length.
+            format!("{line}{}", " ".repeat(len - line.len()))
+        }
+
+        /// What this shows: the params come out as the exact text that went in (spacing and key order
+        /// kept, which a tree written back would lose), at most the line's length, and the line is
+        /// still checked to be JSON. What it cannot show: that no tree is built and dropped on the way
+        /// (that is by construction; a counting allocator needs `unsafe`, which R8 forbids here).
+        #[test]
+        fn the_params_of_a_request_are_kept_as_the_text_that_came_not_as_a_tree() {
+            // Irregular spacing and key order survive: a `Value` written back would not have them.
+            let params = r#"{ "b" : [1 ,2,  3] ,"a":  null }"#;
+            let text = format!(r#"{{"id":3,"cmd":"echo","params":{params} }}"#);
+            let wire = parse_line(text.as_bytes()).unwrap();
+            assert_eq!(wire.params.get(), params);
+            // The hostile line at the cap: the params are text of at most the line's own length.
+            let hostile = hostile_line(MAX_LINE);
+            assert_eq!(hostile.len(), MAX_LINE);
+            let wire = parse_line(hostile.as_bytes()).unwrap();
+            assert!(wire.params.get().len() < MAX_LINE);
+            assert!(wire.params.get().starts_with("[0, 0, 0,"));
+            // Still checked to be JSON, and only an object is a request.
+            assert!(parse_line(br#"{"id":1,"cmd":"x","params":[0,}"#).is_err());
+            assert!(parse_line(br#"  [1,"x",{}]"#).is_err());
+            assert!(parse_line(br#"{"id":1,"cmd":"x","params":{} } trailing"#).is_err());
+            // Nesting past serde_json's limit of 128 is not looked at by the check that the text is
+            // JSON (it keeps no tree, only a scratch stack of a byte for each level), so the reader passes it on; the request
+            // is refused where the tree is built, on the main thread, and the command never runs.
+            let deep = format!(
+                r#"{{"id":9,"cmd":"echo","params":{}{}}}"#,
+                "[".repeat(200),
+                "]".repeat(200)
+            );
+            let wire = parse_line(deep.as_bytes()).unwrap();
+            let (tx, rx) = mpsc::sync_channel(WRITER_QUEUE);
+            let req = Request {
+                conn: CONN,
+                cmd: wire.cmd,
+                params: wire.params,
+                reply: Responder::new(wire.id, tx, ConnState::detached()),
+            };
+            let mut fake = Fake::default();
+            Router::default().handle(req, &mut fake);
+            let got = line(&rx);
+            assert_eq!(
+                (got["id"].clone(), got["err"]["code"].clone()),
+                (json!(9), json!("bad-params"))
+            );
+            assert!(fake.ran.is_empty());
+        }
+
+        /// Whole-branch review WA-6: the main thread looks the command up before it builds a params tree,
+        /// so a flood of `{"cmd":"x","params":[0,0,...]}` costs it a lookup, not a parse each. A known
+        /// command builds exactly one tree.
+        #[test]
+        fn an_unknown_command_is_answered_before_any_params_tree_is_built() {
+            let hostile = hostile_line(MAX_LINE);
+            let wire = parse_line(hostile.as_bytes()).unwrap();
+            assert!(wire.params.get().len() > MAX_LINE / 2);
+            let (tx, rx) = mpsc::sync_channel(WRITER_QUEUE);
+            let req = Request {
+                conn: CONN,
+                cmd: wire.cmd,
+                params: wire.params,
+                reply: Responder::new(wire.id, tx, ConnState::detached()),
+            };
+            let mut fake = Fake::default();
+            let mut router = Router::default();
+            router.handle(req, &mut fake);
+            let got = line(&rx);
+            assert_eq!(
+                (got["id"].clone(), got["err"]["code"].clone()),
+                (json!(1), json!("not-found"))
+            );
+            assert_eq!(got["err"]["message"], "no command `x`");
+            assert_eq!(
+                router.trees_built(),
+                0,
+                "a tree was built for a command that is not there"
+            );
+            assert!(fake.ran.is_empty(), "the target was asked to run it");
+            // A command that is there: one tree, built for it alone.
+            let (req, rx) = request(2, "echo");
+            router.handle(req, &mut fake);
+            assert_eq!(line(&rx), json!({ "id": 2, "ok": { "n": 2 } }));
+            assert_eq!(router.trees_built(), 1);
+            // A request refused at the cap is not parsed either.
+            let mut full = Router::default();
+            for id in 0..parked_cap() {
+                let (req, _rx) = request(id, "later");
+                full.handle(req, &mut fake);
+            }
+            let before = full.trees_built();
+            let (req, rx) = request(9_999, "echo");
+            full.handle(req, &mut fake);
+            assert_eq!(line(&rx)["err"]["code"], "busy");
+            assert_eq!(full.trees_built(), before);
+        }
+
+        #[test]
+        fn a_hostile_line_at_the_cap_is_answered_and_the_connection_goes_on() {
+            let s = served(peer_uid);
+            let mut c = Client::connect(&s.path);
+            c.send(&hostile_line(MAX_LINE));
+            // The command is unknown to the fake browser, so the tree is built on the main thread and
+            // the request is refused there, not on the reader.
+            let got = c.recv().unwrap();
+            assert_eq!(got["id"], 1);
+            assert_eq!(got["err"]["code"], "not-found");
+            c.send(r#"{"id":2,"cmd":"echo","params":[1, 2]}"#);
+            assert_eq!(c.recv(), Some(json!({ "id": 2, "ok": [1, 2] })));
+        }
+
+        /// Sixteen connections each send hostile lines at the cap while the main thread runs nothing:
+        /// each connection gets 64 requests in, and no more are read. What is held is what
+        /// `MAX_REQUEST_BYTES` says: the text of 64 requests on each connection.
+        #[test]
+        fn requests_waiting_for_the_main_thread_hold_at_most_the_documented_bytes() {
+            let s = served(peer_uid);
+            s.hold.store(true, Ordering::SeqCst);
+            let line = hostile_line(MAX_LINE);
+            let mut clients: Vec<UnixStream> = Vec::new();
+            for _ in 0..MAX_CONNECTIONS {
+                let stream = UnixStream::connect(&s.path).unwrap();
+                let mut writer = stream.try_clone().unwrap();
+                let payload = format!("{line}\n").repeat(MAX_IN_FLIGHT + 40);
+                // Blocks once the server stops reading (that is the backpressure); ends when the
+                // connection is closed at the end of the test.
+                std::thread::spawn(move || {
+                    let _closed = writer.write_all(payload.as_bytes());
+                });
+                clients.push(stream);
+            }
+            let per_connection = MAX_IN_FLIGHT;
+            s.until("every connection has its 64 requests in", |s| {
+                s.forwarded.load(Ordering::SeqCst) >= MAX_CONNECTIONS * per_connection
+            });
+            // No more come while they wait: give the readers time to prove it.
+            std::thread::sleep(Duration::from_millis(300));
+            let forwarded = s.forwarded.load(Ordering::SeqCst);
+            assert_eq!(forwarded, MAX_CONNECTIONS * per_connection);
+            let held = s.request_bytes.load(Ordering::SeqCst);
+            assert!(
+                held <= MAX_CONNECTIONS * per_connection * MAX_LINE,
+                "{held}"
+            );
+            assert!(held <= MAX_REQUEST_BYTES, "{held} > {MAX_REQUEST_BYTES}");
+            // The requests really are the size of the lines (the text is kept whole).
+            assert!(
+                held > MAX_CONNECTIONS * per_connection * (MAX_LINE - 100),
+                "{held}"
+            );
+            s.hold.store(false, Ordering::SeqCst);
+            for client in &clients {
+                let _closed = client.shutdown(Shutdown::Both);
+            }
+        }
+
+        /// Whole-branch review WA-1: a client that sends 64 requests and a malformed line and closes,
+        /// again and again, while the main thread lags. The connection's slot used to be given back as
+        /// soon as its two threads ended, whatever was still queued for the main thread, so each cycle
+        /// queued 64 more requests (200 cycles: 12,800). The slot lives as long as the connection's
+        /// last request, so the queue holds what `MAX_CONNECTIONS` connections can have in flight and
+        /// the next connection is told `busy`.
+        #[test]
+        fn a_client_that_recycles_connections_cannot_queue_more_than_the_cap_while_the_main_thread_lags()
+         {
+            let s = served(peer_uid);
+            s.hold.store(true, Ordering::SeqCst);
+            let line = hostile_line(MAX_LINE);
+            let mut payload = format!("{line}\n").repeat(MAX_IN_FLIGHT);
+            payload.push_str("x\n");
+            // Polls `what` for `ms` milliseconds; did it hold?
+            let within = |ms: u64, what: &dyn Fn() -> bool| {
+                let end = Instant::now() + Duration::from_millis(ms);
+                while !what() {
+                    if Instant::now() >= end {
+                        return false;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                true
+            };
+            let mut cycles = 0_usize;
+            for _ in 0..200 {
+                // A server that stays full (its slots are held by queued requests) is the bound
+                // holding: the next connection would only be told `busy`.
+                if !within(50, &|| s.live() < MAX_CONNECTIONS) {
+                    break;
+                }
+                let before = s.forwarded.load(Ordering::SeqCst);
+                let mut client = UnixStream::connect(&s.path).unwrap();
+                // The write may fail on a connection that is refused: that is the point.
+                let _written = client.write_all(payload.as_bytes());
+                // Closed for real, at once: the answer to the malformed line has nowhere to go.
+                drop(client);
+                // Its 64 requests are in, then the malformed line is answered into a closed socket.
+                let _in = within(200, &|| {
+                    s.forwarded.load(Ordering::SeqCst) >= before + MAX_IN_FLIGHT
+                });
+                std::thread::sleep(Duration::from_millis(3));
+                cycles += 1;
+            }
+            std::thread::sleep(Duration::from_millis(300));
+            let forwarded = s.forwarded.load(Ordering::SeqCst);
+            assert!(
+                forwarded <= MAX_CONNECTIONS * MAX_IN_FLIGHT,
+                "{forwarded} requests queued by connections that were closed ({cycles} cycles)"
+            );
+            let held = s.request_bytes.load(Ordering::SeqCst);
+            assert!(held <= MAX_REQUEST_BYTES, "{held} > {MAX_REQUEST_BYTES}");
+            // The main thread catches up: every request is answered or dropped and every slot is free.
+            s.hold.store(false, Ordering::SeqCst);
+            s.until("every slot is given back", |s| s.live() == 0);
+        }
+
+        #[test]
+        fn oversized_line_closes_connection() {
+            let s = served(peer_uid);
+            // A line of exactly MAX_LINE bytes is read (the padding is JSON whitespace).
+            let mut c = Client::connect(&s.path);
+            let req = r#"{"id":1,"cmd":"echo","params":"max"}"#;
+            let padded = format!("{req}{}", " ".repeat(MAX_LINE - req.len()));
+            assert_eq!(padded.len(), MAX_LINE);
+            c.send(&padded);
+            assert_eq!(c.recv(), Some(json!({ "id": 1, "ok": "max" })));
+            // One byte more: the client is told why (`bad-params`, no id, a request that is not
+            // one), and then the connection is closed: the next request is not answered.
+            let mut c = Client::connect(&s.path);
+            let writer = c.stream.try_clone().unwrap();
+            let sent = std::thread::spawn(move || {
+                let mut writer = writer;
+                let long = vec![b'x'; MAX_LINE + 1];
+                // Fails once the server has closed: that is the point.
+                let _closed = writer.write_all(&long).and_then(|()| {
+                    writer.write_all(b"\n{\"id\":2,\"cmd\":\"echo\",\"params\":2}\n")
+                });
+            });
+            let told = c.recv().expect("an answer before the close");
+            assert_eq!(told["id"], Value::Null);
+            assert_eq!(told["err"]["code"], "bad-params");
+            let why = told["err"]["message"].as_str().unwrap_or_default();
+            assert!(
+                why.contains("32768") && why.contains("closing"),
+                "the answer says why: {why}"
+            );
+            assert_eq!(c.recv(), None, "and then the connection is closed");
+            sent.join().unwrap();
+            assert_eq!(s.forwarded.load(Ordering::SeqCst), 1);
+            // The one that was closed gives its place back (the first client is still open).
+            s.until("the closed connection's slot is given back", |s| {
+                s.live() == 1
+            });
+        }
+
+        /// The 16th connection is admitted, the 17th is answered with one `busy` line and closed (its
+        /// request is never read); a place freed by a closed connection is taken by the next one.
+        #[test]
+        fn connection_cap_busy() {
+            let s = served(peer_uid);
+            let mut clients: Vec<Client> = Vec::new();
+            for i in 0..u64::try_from(MAX_CONNECTIONS).unwrap() {
+                let mut c = Client::connect(&s.path);
+                c.send(&format!(r#"{{"id":{i},"cmd":"echo","params":{i}}}"#));
+                assert_eq!(c.recv(), Some(json!({ "id": i, "ok": i })), "client {i}");
+                clients.push(c);
+            }
+            assert_eq!(s.live(), MAX_CONNECTIONS);
+            let seen = s.forwarded.load(Ordering::SeqCst);
+            // The 17th: one `busy` line with a null id, then the end. Exactly this shape.
+            let mut seventeenth = Client::connect(&s.path);
+            let mut text = String::new();
+            seventeenth.reader.read_line(&mut text).unwrap();
+            assert!(
+                text.ends_with('\n') && text.matches('\n').count() == 1,
+                "{text:?}"
+            );
+            assert_eq!(
+                serde_json::from_str::<Value>(&text).unwrap(),
+                json!({ "id": null, "err": {
                 "code": "busy",
                 "message": "too many connections (16 are open): try again later",
             } })
-        );
-        assert_eq!(seventeenth.recv(), None);
-        // Nothing it sends is read.
-        let _maybe_closed = seventeenth
-            .stream
-            .write_all(b"{\"id\":99,\"cmd\":\"echo\",\"params\":99}\n");
-        assert_eq!(
-            s.forwarded.load(Ordering::SeqCst),
-            seen,
-            "a refused request ran"
-        );
-        assert_eq!(s.live(), MAX_CONNECTIONS);
-        // The others are untouched.
-        clients[0].send(r#"{"id":50,"cmd":"echo","params":"still"}"#);
-        assert_eq!(clients[0].recv(), Some(json!({ "id": 50, "ok": "still" })));
-        // One closes; its place comes back; a new connection is admitted and answered.
-        drop(clients.remove(3));
-        s.until("a place is free", |s| s.live() == MAX_CONNECTIONS - 1);
-        let mut again = Client::connect(&s.path);
-        again.send(r#"{"id":1,"cmd":"echo","params":"in"}"#);
-        assert_eq!(again.recv(), Some(json!({ "id": 1, "ok": "in" })));
-        assert_eq!(s.live(), MAX_CONNECTIONS);
-        // Everything closed: nothing is left counted (no leak).
-        drop(again);
-        clients.clear();
-        s.until("all places are free", |s| s.live() == 0);
-    }
+            );
+            assert_eq!(seventeenth.recv(), None);
+            // Nothing it sends is read.
+            let _maybe_closed = seventeenth
+                .stream
+                .write_all(b"{\"id\":99,\"cmd\":\"echo\",\"params\":99}\n");
+            assert_eq!(
+                s.forwarded.load(Ordering::SeqCst),
+                seen,
+                "a refused request ran"
+            );
+            assert_eq!(s.live(), MAX_CONNECTIONS);
+            // The others are untouched.
+            clients[0].send(r#"{"id":50,"cmd":"echo","params":"still"}"#);
+            assert_eq!(clients[0].recv(), Some(json!({ "id": 50, "ok": "still" })));
+            // One closes; its place comes back; a new connection is admitted and answered.
+            drop(clients.remove(3));
+            s.until("a place is free", |s| s.live() == MAX_CONNECTIONS - 1);
+            let mut again = Client::connect(&s.path);
+            again.send(r#"{"id":1,"cmd":"echo","params":"in"}"#);
+            assert_eq!(again.recv(), Some(json!({ "id": 1, "ok": "in" })));
+            assert_eq!(s.live(), MAX_CONNECTIONS);
+            // Everything closed: nothing is left counted (no leak).
+            drop(again);
+            clients.clear();
+            s.until("all places are free", |s| s.live() == 0);
+        }
 
-    /// Whichever way a connection ends, its place is given back.
-    #[test]
-    fn connection_count_decrements_on_every_exit_path() {
-        let s = served(peer_uid);
-        // The client closes after a request.
-        let mut c = Client::connect(&s.path);
-        c.send(r#"{"id":1,"cmd":"echo","params":1}"#);
-        assert!(c.recv().is_some());
-        assert_eq!(s.live(), 1);
-        drop(c);
-        s.until("close", |s| s.live() == 0);
-        // The client closes in the middle of a line.
-        let mut c = Client::connect(&s.path);
-        c.stream.write_all(b"{\"id\":1,\"cmd\":\"ec").unwrap();
-        s.until("one open", |s| s.live() == 1);
-        drop(c);
-        s.until("close in a line", |s| s.live() == 0);
-        // The client closes with a command waiting.
-        let mut c = Client::connect(&s.path);
-        c.send(r#"{"id":1,"cmd":"later","params":{}}"#);
-        s.until("parked", |s| s.parked() == 1);
-        drop(c);
-        s.until("close with a request waiting", |s| s.live() == 0);
-        // An oversized line.
-        let mut c = Client::connect(&s.path);
-        c.send(r#"{"id":1,"cmd":"echo","params":1}"#);
-        assert!(c.recv().is_some());
-        assert_eq!(s.live(), 1);
-        let mut writer = c.stream.try_clone().unwrap();
-        let sent = std::thread::spawn(move || {
-            // Fails once the server has closed.
-            let _closed = writer.write_all(&vec![b'x'; MAX_LINE + 1]);
-        });
-        s.until("oversized line", |s| s.live() == 0);
-        sent.join().unwrap();
-        drop(c);
-        // A client that sends and never reads: its answers fill the writer's queue and the
-        // connection is closed, and its place given back.
-        let stream = UnixStream::connect(&s.path).unwrap();
-        let mut writer = stream.try_clone().unwrap();
-        let flood = std::thread::spawn(move || {
-            let padding = "y".repeat(2_000);
-            for id in 0..20_000_u64 {
-                let line = format!("{{\"id\":{id},\"cmd\":\"echo\",\"params\":\"{padding}\"}}\n");
-                if writer.write_all(line.as_bytes()).is_err() {
-                    break;
+        /// Whichever way a connection ends, its place is given back.
+        #[test]
+        fn connection_count_decrements_on_every_exit_path() {
+            let s = served(peer_uid);
+            // The client closes after a request.
+            let mut c = Client::connect(&s.path);
+            c.send(r#"{"id":1,"cmd":"echo","params":1}"#);
+            assert!(c.recv().is_some());
+            assert_eq!(s.live(), 1);
+            drop(c);
+            s.until("close", |s| s.live() == 0);
+            // The client closes in the middle of a line.
+            let mut c = Client::connect(&s.path);
+            c.stream.write_all(b"{\"id\":1,\"cmd\":\"ec").unwrap();
+            s.until("one open", |s| s.live() == 1);
+            drop(c);
+            s.until("close in a line", |s| s.live() == 0);
+            // The client closes with a command waiting.
+            let mut c = Client::connect(&s.path);
+            c.send(r#"{"id":1,"cmd":"later","params":{}}"#);
+            s.until("parked", |s| s.parked() == 1);
+            drop(c);
+            s.until("close with a request waiting", |s| s.live() == 0);
+            // An oversized line.
+            let mut c = Client::connect(&s.path);
+            c.send(r#"{"id":1,"cmd":"echo","params":1}"#);
+            assert!(c.recv().is_some());
+            assert_eq!(s.live(), 1);
+            let mut writer = c.stream.try_clone().unwrap();
+            let sent = std::thread::spawn(move || {
+                // Fails once the server has closed.
+                let _closed = writer.write_all(&vec![b'x'; MAX_LINE + 1]);
+            });
+            s.until("oversized line", |s| s.live() == 0);
+            sent.join().unwrap();
+            drop(c);
+            // A client that sends and never reads: its answers fill the writer's queue and the
+            // connection is closed, and its place given back.
+            let stream = UnixStream::connect(&s.path).unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            let flood = std::thread::spawn(move || {
+                let padding = "y".repeat(2_000);
+                for id in 0..20_000_u64 {
+                    let line =
+                        format!("{{\"id\":{id},\"cmd\":\"echo\",\"params\":\"{padding}\"}}\n");
+                    if writer.write_all(line.as_bytes()).is_err() {
+                        break;
+                    }
                 }
+            });
+            s.until("a client that never reads is closed", |s| {
+                s.live() == 0 && s.forwarded.load(Ordering::SeqCst) > 100
+            });
+            flood.join().unwrap();
+            drop(stream);
+            // A browser that is gone: the reader closes the connection when it cannot forward.
+            s.gone.store(true, Ordering::SeqCst);
+            let mut c = Client::connect(&s.path);
+            c.send(r#"{"id":1,"cmd":"echo","params":1}"#);
+            // The request is dropped unanswered, which tells the client `internal` if its writer gets the
+            // line out before the connection is shut down; either way the connection ends.
+            while let Some(line) = c.recv() {
+                assert_eq!(line["err"]["code"], "internal", "{line}");
             }
-        });
-        s.until("a client that never reads is closed", |s| {
-            s.live() == 0 && s.forwarded.load(Ordering::SeqCst) > 100
-        });
-        flood.join().unwrap();
-        drop(stream);
-        // A browser that is gone: the reader closes the connection when it cannot forward.
-        s.gone.store(true, Ordering::SeqCst);
-        let mut c = Client::connect(&s.path);
-        c.send(r#"{"id":1,"cmd":"echo","params":1}"#);
-        // The request is dropped unanswered, which tells the client `internal` if its writer gets the
-        // line out before the connection is shut down; either way the connection ends.
-        while let Some(line) = c.recv() {
-            assert_eq!(line["err"]["code"], "internal", "{line}");
+            s.until("a browser that is gone", |s| s.live() == 0);
+            // A connection refused for its uid takes no place (see `peer_uid_mismatch_rejected`), and
+            // neither does one refused as `busy` (see `connection_cap_busy`).
         }
-        s.until("a browser that is gone", |s| s.live() == 0);
-        // A connection refused for its uid takes no place (see `peer_uid_mismatch_rejected`), and
-        // neither does one refused as `busy` (see `connection_cap_busy`).
-    }
 
-    /// A client that sends its commands and shuts down its writing side still gets the answers
-    /// that were ready.
-    #[test]
-    fn half_closed_client_still_gets_ready_answers() {
-        let s = served(peer_uid);
-        let mut c = Client::connect(&s.path);
-        c.send(r#"{"id":1,"cmd":"echo","params":"a"}"#);
-        c.send(r#"{"id":2,"cmd":"echo","params":"b"}"#);
-        c.stream.shutdown(Shutdown::Write).unwrap();
-        assert_eq!(c.recv(), Some(json!({ "id": 1, "ok": "a" })));
-        assert_eq!(c.recv(), Some(json!({ "id": 2, "ok": "b" })));
-        assert_eq!(c.recv(), None);
-        s.until("done", |s| s.live() == 0);
-    }
-
-    /// The router drops what a closed connection parked, through the socket's own events.
-    #[test]
-    fn closed_connection_drops_parked_over_the_socket() {
-        let s = served(peer_uid);
-        let mut waiting = Client::connect(&s.path);
-        for i in 1..=3 {
-            waiting.send(&format!(r#"{{"id":{i},"cmd":"later","params":{{}}}}"#));
+        /// A client that sends its commands and shuts down its writing side still gets the answers
+        /// that were ready.
+        #[test]
+        fn half_closed_client_still_gets_ready_answers() {
+            let s = served(peer_uid);
+            let mut c = Client::connect(&s.path);
+            c.send(r#"{"id":1,"cmd":"echo","params":"a"}"#);
+            c.send(r#"{"id":2,"cmd":"echo","params":"b"}"#);
+            c.stream.shutdown(Shutdown::Write).unwrap();
+            assert_eq!(c.recv(), Some(json!({ "id": 1, "ok": "a" })));
+            assert_eq!(c.recv(), Some(json!({ "id": 2, "ok": "b" })));
+            assert_eq!(c.recv(), None);
+            s.until("done", |s| s.live() == 0);
         }
-        s.until("three parked", |s| s.parked() == 3);
-        let mut other = Client::connect(&s.path);
-        other.send(r#"{"id":1,"cmd":"later","params":{}}"#);
-        s.until("four parked", |s| s.parked() == 4);
-        drop(waiting);
-        s.until("the closed connection's requests are dropped", |s| {
-            s.parked() == 1
-        });
-        // They still count until their answers land (Fake's ids are 1, 2, 3 for the first three).
-        assert_eq!(s.outstanding(), 4);
-        for id in 1..=3 {
+
+        /// The router drops what a closed connection parked, through the socket's own events.
+        #[test]
+        fn closed_connection_drops_parked_over_the_socket() {
+            let s = served(peer_uid);
+            let mut waiting = Client::connect(&s.path);
+            for i in 1..=3 {
+                waiting.send(&format!(r#"{{"id":{i},"cmd":"later","params":{{}}}}"#));
+            }
+            s.until("three parked", |s| s.parked() == 3);
+            let mut other = Client::connect(&s.path);
+            other.send(r#"{"id":1,"cmd":"later","params":{}}"#);
+            s.until("four parked", |s| s.parked() == 4);
+            drop(waiting);
+            s.until("the closed connection's requests are dropped", |s| {
+                s.parked() == 1
+            });
+            // They still count until their answers land (Fake's ids are 1, 2, 3 for the first three).
+            assert_eq!(s.outstanding(), 4);
+            for id in 1..=3 {
+                s.inbox
+                    .send(Heard::Deliver(ReplyId(id), Ok(json!("late"))))
+                    .unwrap();
+            }
+            s.until("the late answers are dropped", |s| s.outstanding() == 1);
+            // The other connection got none of them; its own answer (id 4) still comes.
             s.inbox
-                .send(Heard::Deliver(ReplyId(id), Ok(json!("late"))))
+                .send(Heard::Deliver(ReplyId(4), Ok(json!("mine"))))
                 .unwrap();
+            assert_eq!(other.recv(), Some(json!({ "id": 1, "ok": "mine" })));
+            assert_eq!(s.outstanding(), 0);
         }
-        s.until("the late answers are dropped", |s| s.outstanding() == 1);
-        // The other connection got none of them; its own answer (id 4) still comes.
-        s.inbox
-            .send(Heard::Deliver(ReplyId(4), Ok(json!("mine"))))
-            .unwrap();
-        assert_eq!(other.recv(), Some(json!({ "id": 1, "ok": "mine" })));
-        assert_eq!(s.outstanding(), 0);
-    }
 
-    // ---- the byte budgets for queued answers --------------------------------------------------
+        // ---- the byte budgets for queued answers --------------------------------------------------
 
-    /// What a queued answer costs is charged to its connection and to the process when it is queued, and
-    /// given back exactly once when it is written or dropped (the same two numbers, never below the sum
-    /// of what is still queued, never wrapped).
-    #[test]
-    fn queued_bytes_are_charged_and_given_back_exactly_once() {
-        let all = StdArc::new(AtomicUsize::new(0));
-        let a = ConnState::detached_with(StdArc::clone(&all));
-        let b = ConnState::detached_with(StdArc::clone(&all));
-        let a1 = a.charge("a".repeat(100)).unwrap();
-        let a2 = a.charge("a".repeat(200)).unwrap();
-        let b1 = b.charge("b".repeat(300)).unwrap();
-        assert_eq!(
-            (a.queued(), b.queued(), all.load(Ordering::SeqCst)),
-            (300, 300, 600)
-        );
-        // Each drop gives back its own bytes, once: the counts are exact at every step.
-        drop(a1);
-        assert_eq!(
-            (a.queued(), b.queued(), all.load(Ordering::SeqCst)),
-            (200, 300, 500)
-        );
-        drop(b1);
-        assert_eq!(
-            (a.queued(), b.queued(), all.load(Ordering::SeqCst)),
-            (200, 0, 200)
-        );
-        drop(a2);
-        assert_eq!(
-            (a.queued(), b.queued(), all.load(Ordering::SeqCst)),
-            (0, 0, 0)
-        );
-        // A line that is not charged (a `bad-params` answer) costs nothing to drop.
-        drop(Queued::uncharged("x".to_owned()));
-        assert_eq!(all.load(Ordering::SeqCst), 0);
-    }
-
-    /// Over a connection's budget, or the process's, an answer is refused (its connection is closed
-    /// by the caller); one that is the only thing queued for its connection is accepted whatever its
-    /// size, so a single big `page.text` still reaches a reading client.
-    #[test]
-    fn an_answer_over_a_byte_budget_is_refused_unless_it_is_alone() {
-        let all = StdArc::new(AtomicUsize::new(0));
-        let one = ConnState::detached_with(StdArc::clone(&all));
-        // Alone: bigger than both budgets, accepted. Nothing more fits next to it.
-        let big = one.charge("x".repeat(MAX_QUEUED_BYTES_ALL + 1)).unwrap();
-        assert!(one.charge("y".to_owned()).is_err());
-        // The refused line left no charge behind.
-        assert_eq!(all.load(Ordering::SeqCst), MAX_QUEUED_BYTES_ALL + 1);
-        drop(big);
-        assert_eq!((one.queued(), all.load(Ordering::SeqCst)), (0, 0));
-        // The connection's own budget: filled, then one byte over is refused; room again once written.
-        let first = one.charge("x".repeat(MAX_QUEUED_BYTES)).unwrap();
-        assert!(one.charge("y".to_owned()).is_err());
-        drop(first);
-        assert!(one.charge("y".to_owned()).is_ok());
-        // The process's budget: connections that each fit their own, together over the process's.
-        let all = StdArc::new(AtomicUsize::new(0));
-        let each = MAX_QUEUED_BYTES_ALL / MAX_QUEUED_BYTES;
-        let conns: Vec<Arc<ConnState>> = (0..each + 1)
-            .map(|_| ConnState::detached_with(StdArc::clone(&all)))
-            .collect();
-        let held: Vec<Queued> = conns[..each]
-            .iter()
-            .map(|c| c.charge("x".repeat(MAX_QUEUED_BYTES)).unwrap())
-            .collect();
-        assert_eq!(all.load(Ordering::SeqCst), MAX_QUEUED_BYTES_ALL);
-        // A connection with nothing queued gets its first answer in; its second is over the process's.
-        let extra = &conns[each];
-        let first = extra.charge("x".repeat(10)).unwrap();
-        assert!(extra.charge("y".to_owned()).is_err());
-        drop(first);
-        drop(held);
-        assert_eq!(all.load(Ordering::SeqCst), 0);
-    }
-
-    /// Over the byte budget an answer closes its connection exactly as a full queue does: the answer
-    /// is dropped, the connection is closed, and nothing stays charged.
-    #[test]
-    fn an_answer_over_the_byte_budget_closes_the_connection_like_a_full_queue() {
-        let all = StdArc::new(AtomicUsize::new(0));
-        let state = ConnState::detached_with(StdArc::clone(&all));
-        let (tx, rx) = mpsc::sync_channel(WRITER_QUEUE);
-        let piece = MAX_QUEUED_BYTES / 4;
-        let responders: Vec<Responder> = (0..6_u64)
-            .map(|id| {
-                assert!(state.acquire());
-                Responder::new(id, tx.clone(), Arc::clone(&state))
-            })
-            .collect();
-        // Answers of a quarter of the budget: four fit (the fourth reaches it, and the 4 x 16 byte
-        // envelopes of the JSON make it a little over, so the third is the last that surely fits).
-        for (id, responder) in responders.into_iter().enumerate() {
-            responder.answer(Ok(Value::String("x".repeat(piece - 64 * (id + 1)))));
+        /// What a queued answer costs is charged to its connection and to the process when it is queued, and
+        /// given back exactly once when it is written or dropped (the same two numbers, never below the sum
+        /// of what is still queued, never wrapped).
+        #[test]
+        fn queued_bytes_are_charged_and_given_back_exactly_once() {
+            let all = StdArc::new(AtomicUsize::new(0));
+            let a = ConnState::detached_with(StdArc::clone(&all));
+            let b = ConnState::detached_with(StdArc::clone(&all));
+            let a1 = a.charge("a".repeat(100)).unwrap();
+            let a2 = a.charge("a".repeat(200)).unwrap();
+            let b1 = b.charge("b".repeat(300)).unwrap();
+            assert_eq!(
+                (a.queued(), b.queued(), all.load(Ordering::SeqCst)),
+                (300, 300, 600)
+            );
+            // Each drop gives back its own bytes, once: the counts are exact at every step.
+            drop(a1);
+            assert_eq!(
+                (a.queued(), b.queued(), all.load(Ordering::SeqCst)),
+                (200, 300, 500)
+            );
+            drop(b1);
+            assert_eq!(
+                (a.queued(), b.queued(), all.load(Ordering::SeqCst)),
+                (200, 0, 200)
+            );
+            drop(a2);
+            assert_eq!(
+                (a.queued(), b.queued(), all.load(Ordering::SeqCst)),
+                (0, 0, 0)
+            );
+            // A line that is not charged (a `bad-params` answer) costs nothing to drop.
+            drop(Queued::uncharged("x".to_owned()));
+            assert_eq!(all.load(Ordering::SeqCst), 0);
         }
-        let queued: Vec<Queued> = rx.try_iter().collect();
-        assert!(
-            !queued.is_empty() && queued.len() < 6,
-            "{} queued",
-            queued.len()
-        );
-        assert!(!state.acquire(), "the connection was not closed");
-        let bytes: usize = queued.iter().map(|q| q.line.len()).sum();
-        assert_eq!(state.queued(), bytes);
-        assert!(bytes <= MAX_QUEUED_BYTES);
-        // Dropped (by a writer that ended, say): all of it is given back.
-        drop(queued);
-        drop(rx);
-        assert_eq!((state.queued(), all.load(Ordering::SeqCst)), (0, 0));
-    }
 
-    /// A client's requests for page-sized answers, `count` of them with ids from 1, written without
-    /// reading: its socket, and the thread that writes them (which ends when the writes fail or time
-    /// out: a server that stops reading, or closes, must not hang a test).
-    fn send_bigs(
-        path: &Path,
-        count: u64,
-        bytes: usize,
-    ) -> (UnixStream, std::thread::JoinHandle<()>) {
-        let stream = UnixStream::connect(path).unwrap();
-        let mut writer = stream.try_clone().unwrap();
-        writer
-            .set_write_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        let sender = std::thread::spawn(move || {
-            for id in 1..=count {
-                let line =
-                    format!("{{\"id\":{id},\"cmd\":\"big\",\"params\":{{\"bytes\":{bytes}}}}}\n");
-                if writer.write_all(line.as_bytes()).is_err() {
-                    break;
-                }
+        /// Over a connection's budget, or the process's, an answer is refused (its connection is closed
+        /// by the caller); one that is the only thing queued for its connection is accepted whatever its
+        /// size, so a single big `page.text` still reaches a reading client.
+        #[test]
+        fn an_answer_over_a_byte_budget_is_refused_unless_it_is_alone() {
+            let all = StdArc::new(AtomicUsize::new(0));
+            let one = ConnState::detached_with(StdArc::clone(&all));
+            // Alone: bigger than both budgets, accepted. Nothing more fits next to it.
+            let big = one.charge("x".repeat(MAX_QUEUED_BYTES_ALL + 1)).unwrap();
+            assert!(one.charge("y".to_owned()).is_err());
+            // The refused line left no charge behind.
+            assert_eq!(all.load(Ordering::SeqCst), MAX_QUEUED_BYTES_ALL + 1);
+            drop(big);
+            assert_eq!((one.queued(), all.load(Ordering::SeqCst)), (0, 0));
+            // The connection's own budget: filled, then one byte over is refused; room again once written.
+            let first = one.charge("x".repeat(MAX_QUEUED_BYTES)).unwrap();
+            assert!(one.charge("y".to_owned()).is_err());
+            drop(first);
+            assert!(one.charge("y".to_owned()).is_ok());
+            // The process's budget: connections that each fit their own, together over the process's.
+            let all = StdArc::new(AtomicUsize::new(0));
+            let each = MAX_QUEUED_BYTES_ALL / MAX_QUEUED_BYTES;
+            let conns: Vec<Arc<ConnState>> = (0..each + 1)
+                .map(|_| ConnState::detached_with(StdArc::clone(&all)))
+                .collect();
+            let held: Vec<Queued> = conns[..each]
+                .iter()
+                .map(|c| c.charge("x".repeat(MAX_QUEUED_BYTES)).unwrap())
+                .collect();
+            assert_eq!(all.load(Ordering::SeqCst), MAX_QUEUED_BYTES_ALL);
+            // A connection with nothing queued gets its first answer in; its second is over the process's.
+            let extra = &conns[each];
+            let first = extra.charge("x".repeat(10)).unwrap();
+            assert!(extra.charge("y".to_owned()).is_err());
+            drop(first);
+            drop(held);
+            assert_eq!(all.load(Ordering::SeqCst), 0);
+        }
+
+        /// Over the byte budget an answer closes its connection exactly as a full queue does: the answer
+        /// is dropped, the connection is closed, and nothing stays charged.
+        #[test]
+        fn an_answer_over_the_byte_budget_closes_the_connection_like_a_full_queue() {
+            let all = StdArc::new(AtomicUsize::new(0));
+            let state = ConnState::detached_with(StdArc::clone(&all));
+            let (tx, rx) = mpsc::sync_channel(WRITER_QUEUE);
+            let piece = MAX_QUEUED_BYTES / 4;
+            let responders: Vec<Responder> = (0..6_u64)
+                .map(|id| {
+                    assert!(state.acquire());
+                    Responder::new(id, tx.clone(), Arc::clone(&state))
+                })
+                .collect();
+            // Answers of a quarter of the budget: four fit (the fourth reaches it, and the 4 x 16 byte
+            // envelopes of the JSON make it a little over, so the third is the last that surely fits).
+            for (id, responder) in responders.into_iter().enumerate() {
+                responder.answer(Ok(Value::String("x".repeat(piece - 64 * (id + 1)))));
             }
-        });
-        (stream, sender)
-    }
+            let queued: Vec<Queued> = rx.try_iter().collect();
+            assert!(
+                !queued.is_empty() && queued.len() < 6,
+                "{} queued",
+                queued.len()
+            );
+            assert!(!state.acquire(), "the connection was not closed");
+            let bytes: usize = queued.iter().map(|q| q.line.len()).sum();
+            assert_eq!(state.queued(), bytes);
+            assert!(bytes <= MAX_QUEUED_BYTES);
+            // Dropped (by a writer that ended, say): all of it is given back.
+            drop(queued);
+            drop(rx);
+            assert_eq!((state.queued(), all.load(Ordering::SeqCst)), (0, 0));
+        }
 
-    /// One connection that never reads, asking for answers of 512 KB: it is closed at its byte budget
-    /// (a few answers, not the 128 the queue's line limit alone would allow, 64 MiB), the main thread
-    /// still runs, and everything charged is given back.
-    #[test]
-    fn a_connection_that_never_reads_is_closed_at_its_byte_budget() {
-        let s = served(peer_uid);
-        let size = 512 * 1024;
-        let (stream, sender) = send_bigs(&s.path, 300, size);
-        s.until("it was read", |s| s.forwarded.load(Ordering::SeqCst) > 0);
-        s.until("it is closed", |s| s.live() == 0);
-        // Bounded by its budget and the one answer that crossed it.
-        assert!(
-            s.peak() <= MAX_QUEUED_BYTES + size + 4096,
-            "{} bytes were queued for one connection",
-            s.peak()
-        );
-        s.until("everything is given back", |s| s.queued() == 0);
-        drop(stream);
-        sender.join().unwrap();
-    }
+        /// A client's requests for page-sized answers, `count` of them with ids from 1, written without
+        /// reading: its socket, and the thread that writes them (which ends when the writes fail or time
+        /// out: a server that stops reading, or closes, must not hang a test).
+        fn send_bigs(
+            path: &Path,
+            count: u64,
+            bytes: usize,
+        ) -> (UnixStream, std::thread::JoinHandle<()>) {
+            let stream = UnixStream::connect(path).unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            writer
+                .set_write_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let sender = std::thread::spawn(move || {
+                for id in 1..=count {
+                    let line = format!(
+                        "{{\"id\":{id},\"cmd\":\"big\",\"params\":{{\"bytes\":{bytes}}}}}\n"
+                    );
+                    if writer.write_all(line.as_bytes()).is_err() {
+                        break;
+                    }
+                }
+            });
+            (stream, sender)
+        }
 
-    /// The reviewer's flood: `page.text` of a 1 MB page, never read, over several connections: what is
-    /// queued stays under the process's budget (plus one answer each that was alone), where the line
-    /// limit alone allowed 128 answers per connection (12 x 64 MiB here).
-    #[test]
-    fn page_sized_answers_never_read_over_several_connections_stay_under_the_budget() {
-        let s = served(peer_uid);
-        let size = 512 * 1024;
-        let connections = 12;
-        // The main thread waits until every connection has its requests queued (each reader stops at
-        // `MAX_IN_FLIGHT`), so the answers are made side by side, not one connection after another.
-        s.hold.store(true, Ordering::SeqCst);
-        let floods: Vec<_> = (0..connections)
-            .map(|_| send_bigs(&s.path, 300, size))
-            .collect();
-        s.until("every connection has its requests queued", |s| {
-            s.forwarded.load(Ordering::SeqCst) >= connections * MAX_IN_FLIGHT
-        });
-        s.hold.store(false, Ordering::SeqCst);
-        // What the test is about ends when the budgets have closed every connection (a closed one
-        // refuses what is made for it, so nothing more is queued: the peak is final). That takes the
-        // few answers each connection's 4 MiB holds, not the 768 requests still queued behind them, so
-        // the wait is on that event and not on how fast a debug build makes 384 MiB of answers.
-        s.until_within(60, "every connection was closed by a budget", |s| {
-            s.closed.load(Ordering::SeqCst) == connections
-        });
-        let bound = MAX_QUEUED_BYTES_ALL + connections * size + 4096;
-        assert!(
-            s.peak() <= bound,
-            "{} bytes were queued over {connections} connections; the bound is {bound}",
-            s.peak()
-        );
-        // The process's budget did something: the connections' own budgets together are more.
-        assert!(connections * MAX_QUEUED_BYTES > MAX_QUEUED_BYTES_ALL);
-        // The rest of the queue is dropped, not run: every request is answered `internal` into a
-        // closed connection and each connection's place is given back.
-        s.discard.store(true, Ordering::SeqCst);
-        s.until_within(30, "everything is given back", |s| {
-            s.queued() == 0 && s.live() == 0
-        });
-        for (stream, sender) in floods {
+        /// One connection that never reads, asking for answers of 512 KB: it is closed at its byte budget
+        /// (a few answers, not the 128 the queue's line limit alone would allow, 64 MiB), the main thread
+        /// still runs, and everything charged is given back.
+        #[test]
+        fn a_connection_that_never_reads_is_closed_at_its_byte_budget() {
+            let s = served(peer_uid);
+            let size = 512 * 1024;
+            let (stream, sender) = send_bigs(&s.path, 300, size);
+            s.until("it was read", |s| s.forwarded.load(Ordering::SeqCst) > 0);
+            s.until("it is closed", |s| s.live() == 0);
+            // Bounded by its budget and the one answer that crossed it.
+            assert!(
+                s.peak() <= MAX_QUEUED_BYTES + size + 4096,
+                "{} bytes were queued for one connection",
+                s.peak()
+            );
+            s.until("everything is given back", |s| s.queued() == 0);
             drop(stream);
             sender.join().unwrap();
         }
-    }
 
-    /// A client that reads gets what it asks for: an answer bigger than both budgets, alone, and several
-    /// big ones asked together, whose queue drains as the client reads.
-    #[test]
-    fn a_reading_client_still_gets_a_large_answer() {
-        let s = served(peer_uid);
-        let mut c = Client::connect(&s.path);
-        let huge = MAX_QUEUED_BYTES_ALL + (1 << 20);
-        c.send(&format!(
-            r#"{{"id":1,"cmd":"big","params":{{"bytes":{huge}}}}}"#
-        ));
-        let got = c.recv().unwrap();
-        assert_eq!(got["id"], 1);
-        assert_eq!(got["ok"].as_str().map(str::len), Some(huge));
-        // Four asked together, 1 MiB each, all read.
-        for id in 2..=5 {
-            c.send(&format!(
-                r#"{{"id":{id},"cmd":"big","params":{{"bytes":{}}}}}"#,
-                1 << 20
-            ));
+        /// The reviewer's flood: `page.text` of a 1 MB page, never read, over several connections: what is
+        /// queued stays under the process's budget (plus one answer each that was alone), where the line
+        /// limit alone allowed 128 answers per connection (12 x 64 MiB here).
+        #[test]
+        fn page_sized_answers_never_read_over_several_connections_stay_under_the_budget() {
+            let s = served(peer_uid);
+            let size = 512 * 1024;
+            let connections = 12;
+            // The main thread waits until every connection has its requests queued (each reader stops at
+            // `MAX_IN_FLIGHT`), so the answers are made side by side, not one connection after another.
+            s.hold.store(true, Ordering::SeqCst);
+            let floods: Vec<_> = (0..connections)
+                .map(|_| send_bigs(&s.path, 300, size))
+                .collect();
+            s.until("every connection has its requests queued", |s| {
+                s.forwarded.load(Ordering::SeqCst) >= connections * MAX_IN_FLIGHT
+            });
+            s.hold.store(false, Ordering::SeqCst);
+            // What the test is about ends when the budgets have closed every connection (a closed one
+            // refuses what is made for it, so nothing more is queued: the peak is final). That takes the
+            // few answers each connection's 4 MiB holds, not the 768 requests still queued behind them, so
+            // the wait is on that event and not on how fast a debug build makes 384 MiB of answers.
+            s.until_within(60, "every connection was closed by a budget", |s| {
+                s.closed.load(Ordering::SeqCst) == connections
+            });
+            let bound = MAX_QUEUED_BYTES_ALL + connections * size + 4096;
+            assert!(
+                s.peak() <= bound,
+                "{} bytes were queued over {connections} connections; the bound is {bound}",
+                s.peak()
+            );
+            // The process's budget did something: the connections' own budgets together are more.
+            assert!(connections * MAX_QUEUED_BYTES > MAX_QUEUED_BYTES_ALL);
+            // The rest of the queue is dropped, not run: every request is answered `internal` into a
+            // closed connection and each connection's place is given back.
+            s.discard.store(true, Ordering::SeqCst);
+            s.until_within(30, "everything is given back", |s| {
+                s.queued() == 0 && s.live() == 0
+            });
+            for (stream, sender) in floods {
+                drop(stream);
+                sender.join().unwrap();
+            }
         }
-        for _ in 2..=5 {
+
+        /// A client that reads gets what it asks for: an answer bigger than both budgets, alone, and several
+        /// big ones asked together, whose queue drains as the client reads.
+        #[test]
+        fn a_reading_client_still_gets_a_large_answer() {
+            let s = served(peer_uid);
+            let mut c = Client::connect(&s.path);
+            let huge = MAX_QUEUED_BYTES_ALL + (1 << 20);
+            c.send(&format!(
+                r#"{{"id":1,"cmd":"big","params":{{"bytes":{huge}}}}}"#
+            ));
             let got = c.recv().unwrap();
-            assert_eq!(got["ok"].as_str().map(str::len), Some(1 << 20));
+            assert_eq!(got["id"], 1);
+            assert_eq!(got["ok"].as_str().map(str::len), Some(huge));
+            // Four asked together, 1 MiB each, all read.
+            for id in 2..=5 {
+                c.send(&format!(
+                    r#"{{"id":{id},"cmd":"big","params":{{"bytes":{}}}}}"#,
+                    1 << 20
+                ));
+            }
+            for _ in 2..=5 {
+                let got = c.recv().unwrap();
+                assert_eq!(got["ok"].as_str().map(str::len), Some(1 << 20));
+            }
+            s.until("everything is given back", |s| s.queued() == 0);
+            assert_eq!(s.live(), 1);
         }
-        s.until("everything is given back", |s| s.queued() == 0);
-        assert_eq!(s.live(), 1);
-    }
 
-    /// Task 17 (B2): an answer over the connection's budget, accepted alone, stops counting once its
-    /// writer has taken it off the queue, so a small answer queued while it is still being written (a
-    /// client that pipelines a big answer with another request) is not over the budget: the
-    /// connection stays open and both answers arrive. What is queued counts as before.
-    #[test]
-    fn a_small_answer_behind_a_big_one_being_written_is_not_over_the_budget() {
-        let s = served(peer_uid);
-        let mut c = Client::connect(&s.path);
-        let big = MAX_QUEUED_BYTES + (1 << 20);
-        c.send(&format!(
-            r#"{{"id":1,"cmd":"big","params":{{"bytes":{big}}}}}"#
-        ));
-        // The writer has taken the big line and is writing it: its first bytes can be read, and the
-        // rest (5 MiB) does not fit in the socket's buffer while the client reads nothing.
-        assert!(!c.reader.fill_buf().unwrap().is_empty());
-        c.send(r#"{"id":2,"cmd":"echo","params":"small"}"#);
-        let small = response_line(Some(2), &Ok(json!("small"))).len();
-        s.until(
-            "the small answer is queued, or the connection closed",
-            |s| s.queued() == small || s.live() == 0,
-        );
-        assert_eq!(
-            s.live(),
-            1,
-            "the connection was closed for the small answer"
-        );
-        let got = c.recv().unwrap();
-        assert_eq!(
-            (got["id"].clone(), got["ok"].as_str().map(str::len)),
-            (json!(1), Some(big))
-        );
-        assert_eq!(c.recv(), Some(json!({ "id": 2, "ok": "small" })));
-        s.until("everything is given back", |s| s.queued() == 0);
-    }
-
-    /// Whichever way a connection ends, what was charged for its queued answers is given back: it
-    /// read them all and closed, it closed with them queued, the budget closed it.
-    #[test]
-    fn queued_bytes_return_to_zero_on_every_exit_path() {
-        let s = served(peer_uid);
-        let size = 256 * 1024;
-        // It reads everything, then closes.
-        let mut c = Client::connect(&s.path);
-        for id in 1..=3 {
+        /// Task 17 (B2): an answer over the connection's budget, accepted alone, stops counting once its
+        /// writer has taken it off the queue, so a small answer queued while it is still being written (a
+        /// client that pipelines a big answer with another request) is not over the budget: the
+        /// connection stays open and both answers arrive. What is queued counts as before.
+        #[test]
+        fn a_small_answer_behind_a_big_one_being_written_is_not_over_the_budget() {
+            let s = served(peer_uid);
+            let mut c = Client::connect(&s.path);
+            let big = MAX_QUEUED_BYTES + (1 << 20);
             c.send(&format!(
-                r#"{{"id":{id},"cmd":"big","params":{{"bytes":{size}}}}}"#
+                r#"{{"id":1,"cmd":"big","params":{{"bytes":{big}}}}}"#
             ));
-            assert_eq!(c.recv().unwrap()["ok"].as_str().map(str::len), Some(size));
+            // The writer has taken the big line and is writing it: its first bytes can be read, and the
+            // rest (5 MiB) does not fit in the socket's buffer while the client reads nothing.
+            assert!(!c.reader.fill_buf().unwrap().is_empty());
+            c.send(r#"{"id":2,"cmd":"echo","params":"small"}"#);
+            let small = response_line(Some(2), &Ok(json!("small"))).len();
+            s.until(
+                "the small answer is queued, or the connection closed",
+                |s| s.queued() == small || s.live() == 0,
+            );
+            assert_eq!(
+                s.live(),
+                1,
+                "the connection was closed for the small answer"
+            );
+            let got = c.recv().unwrap();
+            assert_eq!(
+                (got["id"].clone(), got["ok"].as_str().map(str::len)),
+                (json!(1), Some(big))
+            );
+            assert_eq!(c.recv(), Some(json!({ "id": 2, "ok": "small" })));
+            s.until("everything is given back", |s| s.queued() == 0);
         }
-        drop(c);
-        s.until("read and closed", |s| s.live() == 0 && s.queued() == 0);
-        // It asks for a lot, reads nothing, and closes with answers queued.
-        let (stream, sender) = send_bigs(&s.path, 40, size);
-        s.until("answers are queued", |s| s.queued() > 0);
-        // Its requests are all written (they are short), so dropping the socket closes it for real.
-        sender.join().unwrap();
-        drop(stream);
-        s.until("closed with answers queued", |s| {
-            s.live() == 0 && s.queued() == 0
-        });
-        // The budget closes it.
-        let before = s.forwarded.load(Ordering::SeqCst);
-        let (stream, sender) = send_bigs(&s.path, 300, size);
-        s.until("it was read", |s| {
-            s.forwarded.load(Ordering::SeqCst) > before + 4
-        });
-        s.until("closed by the budget", |s| s.live() == 0 && s.queued() == 0);
-        sender.join().unwrap();
-        drop(stream);
-        assert_eq!(s.queued(), 0);
-    }
 
-    /// A request is in flight from when its reader takes it until it is answered, abandoned or
-    /// dropped; each of those gives the place back exactly once.
-    #[test]
-    fn a_responder_gives_its_place_back_once_however_it_ends() {
-        let state = ConnState::detached();
-        let (tx, rx) = mpsc::sync_channel(WRITER_QUEUE);
-        let mut responders = Vec::new();
-        for id in 0..4 {
-            assert!(state.acquire());
-            responders.push(Responder::new(id, tx.clone(), Arc::clone(&state)));
+        /// Whichever way a connection ends, what was charged for its queued answers is given back: it
+        /// read them all and closed, it closed with them queued, the budget closed it.
+        #[test]
+        fn queued_bytes_return_to_zero_on_every_exit_path() {
+            let s = served(peer_uid);
+            let size = 256 * 1024;
+            // It reads everything, then closes.
+            let mut c = Client::connect(&s.path);
+            for id in 1..=3 {
+                c.send(&format!(
+                    r#"{{"id":{id},"cmd":"big","params":{{"bytes":{size}}}}}"#
+                ));
+                assert_eq!(c.recv().unwrap()["ok"].as_str().map(str::len), Some(size));
+            }
+            drop(c);
+            s.until("read and closed", |s| s.live() == 0 && s.queued() == 0);
+            // It asks for a lot, reads nothing, and closes with answers queued.
+            let (stream, sender) = send_bigs(&s.path, 40, size);
+            s.until("answers are queued", |s| s.queued() > 0);
+            // Its requests are all written (they are short), so dropping the socket closes it for real.
+            sender.join().unwrap();
+            drop(stream);
+            s.until("closed with answers queued", |s| {
+                s.live() == 0 && s.queued() == 0
+            });
+            // The budget closes it.
+            let before = s.forwarded.load(Ordering::SeqCst);
+            let (stream, sender) = send_bigs(&s.path, 300, size);
+            s.until("it was read", |s| {
+                s.forwarded.load(Ordering::SeqCst) > before + 4
+            });
+            s.until("closed by the budget", |s| s.live() == 0 && s.queued() == 0);
+            sender.join().unwrap();
+            drop(stream);
+            assert_eq!(s.queued(), 0);
         }
-        assert_eq!(state.in_flight(), 4);
-        let mut it = responders.into_iter();
-        it.next().unwrap().answer(Ok(json!(0)));
-        assert_eq!(state.in_flight(), 3);
-        it.next().unwrap().abandon();
-        assert_eq!(state.in_flight(), 2);
-        // Dropped unanswered: the client is told `internal`, and the place is given back.
-        drop(it.next().unwrap());
-        assert_eq!(state.in_flight(), 1);
-        let lines: Vec<String> = rx.try_iter().map(|q| q.line.clone()).collect();
-        assert_eq!(lines.len(), 2);
-        assert!(lines[1].contains("internal"), "{}", lines[1]);
-        drop(it.next());
-        assert_eq!(state.in_flight(), 0);
-    }
 
-    /// A reader waiting for room is woken by `close` (a failed write, a full writer queue): it asks again
-    /// and is told the connection is closed. Nothing else wakes it here (no request ends), so without
-    /// the wake it waits for ever.
-    #[test]
-    fn a_reader_waiting_for_room_wakes_when_the_connection_is_closed() {
-        let state = ConnState::detached();
-        for _ in 0..MAX_IN_FLIGHT {
-            assert!(state.acquire());
-        }
-        let (told, hears) = mpsc::channel();
-        let waiting = Arc::clone(&state);
-        std::thread::spawn(move || {
-            let _ = told.send(waiting.acquire());
-        });
-        // It is waiting: nothing comes while the connection is open.
-        assert!(hears.recv_timeout(Duration::from_millis(200)).is_err());
-        assert!(state.close());
-        assert_eq!(hears.recv_timeout(Duration::from_secs(5)), Ok(false));
-        // And one that waits and then gets room (an answer) is told yes.
-        let state = ConnState::detached();
-        for _ in 0..MAX_IN_FLIGHT {
-            assert!(state.acquire());
-        }
-        let (told, hears) = mpsc::channel();
-        let waiting = Arc::clone(&state);
-        std::thread::spawn(move || {
-            let _ = told.send(waiting.acquire());
-        });
-        assert!(hears.recv_timeout(Duration::from_millis(200)).is_err());
-        state.release();
-        assert_eq!(hears.recv_timeout(Duration::from_secs(5)), Ok(true));
-    }
-
-    /// The main thread never waits for a client: an answer for a connection whose writer queue is full
-    /// closes the connection (and drops the answer) at once; a reader that asks for room after that
-    /// is told the connection is closed.
-    #[test]
-    fn a_full_writer_queue_closes_the_connection_and_never_blocks() {
-        let state = ConnState::detached();
-        let (tx, rx) = mpsc::sync_channel(2);
-        let responders: Vec<Responder> = (0..5_u64)
-            .map(|id| {
+        /// A request is in flight from when its reader takes it until it is answered, abandoned or
+        /// dropped; each of those gives the place back exactly once.
+        #[test]
+        fn a_responder_gives_its_place_back_once_however_it_ends() {
+            let state = ConnState::detached();
+            let (tx, rx) = mpsc::sync_channel(WRITER_QUEUE);
+            let mut responders = Vec::new();
+            for id in 0..4 {
                 assert!(state.acquire());
-                Responder::new(id, tx.clone(), Arc::clone(&state))
-            })
-            .collect();
-        // The answers are given on a thread, so a send that waits for room makes this test fail (after
-        // five seconds) instead of hanging it.
-        let (done, finished) = mpsc::channel();
-        std::thread::spawn(move || {
-            for (id, responder) in responders.into_iter().enumerate() {
-                responder.answer(Ok(json!(id)));
+                responders.push(Responder::new(id, tx.clone(), Arc::clone(&state)));
             }
-            let _ = done.send(());
-        });
-        assert!(
-            finished.recv_timeout(Duration::from_secs(5)).is_ok(),
-            "an answer waited for a full writer queue"
-        );
-        // Two lines fit; the third found the queue full and closed the connection.
-        assert_eq!(rx.try_iter().count(), 2);
-        assert!(!state.acquire());
-        assert!(!state.close(), "already closed");
-        // A queue whose receiver is gone (the client closed) is not an error to close over.
-        let state = ConnState::detached();
-        let (tx, rx) = mpsc::sync_channel(2);
-        drop(rx);
-        assert!(state.acquire());
-        Responder::new(1, tx, Arc::clone(&state)).answer(Ok(json!(1)));
-        assert!(state.acquire());
-    }
+            assert_eq!(state.in_flight(), 4);
+            let mut it = responders.into_iter();
+            it.next().unwrap().answer(Ok(json!(0)));
+            assert_eq!(state.in_flight(), 3);
+            it.next().unwrap().abandon();
+            assert_eq!(state.in_flight(), 2);
+            // Dropped unanswered: the client is told `internal`, and the place is given back.
+            drop(it.next().unwrap());
+            assert_eq!(state.in_flight(), 1);
+            let lines: Vec<String> = rx.try_iter().map(|q| q.line.clone()).collect();
+            assert_eq!(lines.len(), 2);
+            assert!(lines[1].contains("internal"), "{}", lines[1]);
+            drop(it.next());
+            assert_eq!(state.in_flight(), 0);
+        }
 
-    /// A client that writes `later` requests `from` to `to` (each waits for an answer) without reading:
-    /// its socket, to read answers on, and the thread that writes. The thread ends when everything is
-    /// written or the socket is closed; it can wait for ever while the server does not read (that is
-    /// the backpressure), so a test closes the socket before it joins.
-    fn send_laters(path: &Path, from: u64, to: u64) -> (UnixStream, std::thread::JoinHandle<()>) {
-        let stream = UnixStream::connect(path).unwrap();
-        let mut writer = stream.try_clone().unwrap();
-        // A write that waits for ever would hang a test that went wrong.
-        writer
-            .set_write_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        let sender = std::thread::spawn(move || {
-            for id in from..=to {
-                let line = format!("{{\"id\":{id},\"cmd\":\"later\",\"params\":{{}}}}\n");
-                if writer.write_all(line.as_bytes()).is_err() {
-                    break;
+        /// A reader waiting for room is woken by `close` (a failed write, a full writer queue): it asks again
+        /// and is told the connection is closed. Nothing else wakes it here (no request ends), so without
+        /// the wake it waits for ever.
+        #[test]
+        fn a_reader_waiting_for_room_wakes_when_the_connection_is_closed() {
+            let state = ConnState::detached();
+            for _ in 0..MAX_IN_FLIGHT {
+                assert!(state.acquire());
+            }
+            let (told, hears) = mpsc::channel();
+            let waiting = Arc::clone(&state);
+            std::thread::spawn(move || {
+                let _ = told.send(waiting.acquire());
+            });
+            // It is waiting: nothing comes while the connection is open.
+            assert!(hears.recv_timeout(Duration::from_millis(200)).is_err());
+            assert!(state.close());
+            assert_eq!(hears.recv_timeout(Duration::from_secs(5)), Ok(false));
+            // And one that waits and then gets room (an answer) is told yes.
+            let state = ConnState::detached();
+            for _ in 0..MAX_IN_FLIGHT {
+                assert!(state.acquire());
+            }
+            let (told, hears) = mpsc::channel();
+            let waiting = Arc::clone(&state);
+            std::thread::spawn(move || {
+                let _ = told.send(waiting.acquire());
+            });
+            assert!(hears.recv_timeout(Duration::from_millis(200)).is_err());
+            state.release();
+            assert_eq!(hears.recv_timeout(Duration::from_secs(5)), Ok(true));
+        }
+
+        /// The main thread never waits for a client: an answer for a connection whose writer queue is full
+        /// closes the connection (and drops the answer) at once; a reader that asks for room after that
+        /// is told the connection is closed.
+        #[test]
+        fn a_full_writer_queue_closes_the_connection_and_never_blocks() {
+            let state = ConnState::detached();
+            let (tx, rx) = mpsc::sync_channel(2);
+            let responders: Vec<Responder> = (0..5_u64)
+                .map(|id| {
+                    assert!(state.acquire());
+                    Responder::new(id, tx.clone(), Arc::clone(&state))
+                })
+                .collect();
+            // The answers are given on a thread, so a send that waits for room makes this test fail (after
+            // five seconds) instead of hanging it.
+            let (done, finished) = mpsc::channel();
+            std::thread::spawn(move || {
+                for (id, responder) in responders.into_iter().enumerate() {
+                    responder.answer(Ok(json!(id)));
                 }
-            }
-        });
-        (stream, sender)
-    }
+                let _ = done.send(());
+            });
+            assert!(
+                finished.recv_timeout(Duration::from_secs(5)).is_ok(),
+                "an answer waited for a full writer queue"
+            );
+            // Two lines fit; the third found the queue full and closed the connection.
+            assert_eq!(rx.try_iter().count(), 2);
+            assert!(!state.acquire());
+            assert!(!state.close(), "already closed");
+            // A queue whose receiver is gone (the client closed) is not an error to close over.
+            let state = ConnState::detached();
+            let (tx, rx) = mpsc::sync_channel(2);
+            drop(rx);
+            assert!(state.acquire());
+            Responder::new(1, tx, Arc::clone(&state)).answer(Ok(json!(1)));
+            assert!(state.acquire());
+        }
 
-    /// The reader of a connection stops reading at `MAX_IN_FLIGHT` requests that are not answered
-    /// (the client's writes then wait: backpressure), stays there, and goes on as answers are written.
-    #[test]
-    fn the_reader_stops_at_the_in_flight_cap_and_goes_on_when_answers_come() {
-        let s = served(peer_uid);
-        let (stream, sender) = send_laters(&s.path, 1, 100);
-        let cap = MAX_IN_FLIGHT;
-        s.until("the cap is reached", |s| s.parked() == cap);
-        // It stays there: the other 36 lines are not read, whatever the wait.
-        std::thread::sleep(Duration::from_millis(300));
-        assert_eq!(s.parked(), cap);
-        assert_eq!(s.forwarded.load(Ordering::SeqCst), cap);
-        // Ten answers are written (the client reads them): ten more requests are read.
-        stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
-            .unwrap();
-        let mut client = BufReader::new(stream.try_clone().unwrap());
-        for id in 1..=10_u64 {
-            s.inbox
-                .send(Heard::Deliver(ReplyId(id), Ok(json!(id))))
+        /// A client that writes `later` requests `from` to `to` (each waits for an answer) without reading:
+        /// its socket, to read answers on, and the thread that writes. The thread ends when everything is
+        /// written or the socket is closed; it can wait for ever while the server does not read (that is
+        /// the backpressure), so a test closes the socket before it joins.
+        fn send_laters(
+            path: &Path,
+            from: u64,
+            to: u64,
+        ) -> (UnixStream, std::thread::JoinHandle<()>) {
+            let stream = UnixStream::connect(path).unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            // A write that waits for ever would hang a test that went wrong.
+            writer
+                .set_write_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
-            let mut text = String::new();
-            client.read_line(&mut text).unwrap();
-            let got: Value = serde_json::from_str(&text).unwrap();
-            assert_eq!(got, json!({ "id": id, "ok": id }));
-        }
-        s.until("the reader went on", |s| {
-            s.forwarded.load(Ordering::SeqCst) == cap + 10
-        });
-        std::thread::sleep(Duration::from_millis(200));
-        assert_eq!(s.forwarded.load(Ordering::SeqCst), cap + 10);
-        assert_eq!(s.parked(), cap);
-        // Closed for real (shut down: the writer thread holds a copy of the socket), so it can end.
-        stream.shutdown(Shutdown::Both).unwrap();
-        sender.join().unwrap();
-    }
-
-    /// A reader that waits at the cap ends when its client has gone: the next answer that is written
-    /// finds the connection dead (or just frees a place and lets the reader see the end), the router
-    /// is told, and the connection's place is given back.
-    #[test]
-    fn a_reader_waiting_at_the_cap_ends_when_its_client_closes() {
-        let s = served(peer_uid);
-        let (stream, sender) = send_laters(&s.path, 1, 100);
-        s.until("the cap is reached", |s| s.parked() == MAX_IN_FLIGHT);
-        // The client goes: its lines are all written (they fit in the socket's buffers), so the writer
-        // thread has ended, and dropping the socket closes it for real.
-        sender.join().unwrap();
-        drop(stream);
-        std::thread::sleep(Duration::from_millis(100));
-        assert_eq!(
-            s.live(),
-            1,
-            "the connection stays until something wakes its reader"
-        );
-        // An answer for the connection: written to nobody, it closes the connection and wakes the
-        // reader, which ends; the router drops what the connection had parked.
-        s.inbox
-            .send(Heard::Deliver(ReplyId(1), Ok(json!(1))))
-            .unwrap();
-        s.until("the connection ended", |s| s.live() == 0);
-        s.until("the router was told", |s| s.parked() == 0);
-        // Their commands still count (orphans) until their answers land: the 63 that were left, and
-        // one more if the reader read a line before it saw the connection closed.
-        assert!(
-            (MAX_IN_FLIGHT - 1..=MAX_IN_FLIGHT).contains(&s.outstanding()),
-            "{}",
-            s.outstanding()
-        );
-    }
-
-    /// A client that sends requests and never reads (the reviewer's flood: 50,000 requests of about
-    /// 2 KB, 100 MB) cannot make the browser hold them or their answers: what it has in flight is at
-    /// most `MAX_IN_FLIGHT`, the answers waiting to be written at most `WRITER_QUEUE` lines, and when
-    /// that queue is full the connection is closed (the main thread never waits for a client). So the
-    /// main thread runs a few hundred of them, not 50,000, and everyone else is answered meanwhile.
-    #[test]
-    fn a_client_that_never_reads_is_closed_and_the_queues_stay_bounded() {
-        let s = served(peer_uid);
-        let mut other = Client::connect(&s.path);
-        other.send(r#"{"id":1,"cmd":"echo","params":"first"}"#);
-        assert_eq!(other.recv(), Some(json!({ "id": 1, "ok": "first" })));
-        let seen = s.forwarded.load(Ordering::SeqCst);
-        let stream = UnixStream::connect(&s.path).unwrap();
-        let mut writer = stream.try_clone().unwrap();
-        let flood = std::thread::spawn(move || {
-            let padding = "x".repeat(2_000);
-            for id in 0..50_000_u64 {
-                let line = format!("{{\"id\":{id},\"cmd\":\"echo\",\"params\":\"{padding}\"}}\n");
-                if writer.write_all(line.as_bytes()).is_err() {
-                    break;
+            let sender = std::thread::spawn(move || {
+                for id in from..=to {
+                    let line = format!("{{\"id\":{id},\"cmd\":\"later\",\"params\":{{}}}}\n");
+                    if writer.write_all(line.as_bytes()).is_err() {
+                        break;
+                    }
                 }
-            }
-        });
-        // Meanwhile another client is answered, whatever the flood does to the main thread.
-        for id in 2..20_u64 {
-            other.send(&format!(r#"{{"id":{id},"cmd":"echo","params":{id}}}"#));
-            assert_eq!(other.recv(), Some(json!({ "id": id, "ok": id })));
+            });
+            (stream, sender)
         }
-        s.until("the flood's connection is closed", |s| s.live() == 1);
-        flood.join().unwrap();
-        let ran = s.forwarded.load(Ordering::SeqCst) - seen - 18;
-        // Bounded by what fits: the writer's queue, what is in flight, and the socket's own buffers.
-        let bound = WRITER_QUEUE + MAX_IN_FLIGHT + 200;
-        assert!(
-            ran <= bound,
-            "the main thread ran {ran} of the flood's requests; bound {bound}"
-        );
-        // (Not asserted: how much the client managed to write. After the server shuts a socket down its
-        // peer's writes may be thrown away without an error until the last copy of it is closed, so a
-        // client can "send" everything; what bounds the browser is what it ran.)
-        drop(stream);
-        drop(other);
-        s.until("everything is given back", |s| s.live() == 0);
-    }
 
-    fn forward_nowhere() -> Forward {
-        Arc::new(|_| false)
-    }
+        /// The reader of a connection stops reading at `MAX_IN_FLIGHT` requests that are not answered
+        /// (the client's writes then wait: backpressure), stays there, and goes on as answers are written.
+        #[test]
+        fn the_reader_stops_at_the_in_flight_cap_and_goes_on_when_answers_come() {
+            let s = served(peer_uid);
+            let (stream, sender) = send_laters(&s.path, 1, 100);
+            let cap = MAX_IN_FLIGHT;
+            s.until("the cap is reached", |s| s.parked() == cap);
+            // It stays there: the other 36 lines are not read, whatever the wait.
+            std::thread::sleep(Duration::from_millis(300));
+            assert_eq!(s.parked(), cap);
+            assert_eq!(s.forwarded.load(Ordering::SeqCst), cap);
+            // Ten answers are written (the client reads them): ten more requests are read.
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let mut client = BufReader::new(stream.try_clone().unwrap());
+            for id in 1..=10_u64 {
+                s.inbox
+                    .send(Heard::Deliver(ReplyId(id), Ok(json!(id))))
+                    .unwrap();
+                let mut text = String::new();
+                client.read_line(&mut text).unwrap();
+                let got: Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(got, json!({ "id": id, "ok": id }));
+            }
+            s.until("the reader went on", |s| {
+                s.forwarded.load(Ordering::SeqCst) == cap + 10
+            });
+            std::thread::sleep(Duration::from_millis(200));
+            assert_eq!(s.forwarded.load(Ordering::SeqCst), cap + 10);
+            assert_eq!(s.parked(), cap);
+            // Closed for real (shut down: the writer thread holds a copy of the socket), so it can end.
+            stream.shutdown(Shutdown::Both).unwrap();
+            sender.join().unwrap();
+        }
 
-    /// The per-user temporary folder of a test, as the system makes it: a fresh folder of ours,
-    /// mode 0700.
-    fn private_dir() -> tempfile::TempDir {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        dir
-    }
+        /// A reader that waits at the cap ends when its client has gone: the next answer that is written
+        /// finds the connection dead (or just frees a place and lets the reader see the end), the router
+        /// is told, and the connection's place is given back.
+        #[test]
+        fn a_reader_waiting_at_the_cap_ends_when_its_client_closes() {
+            let s = served(peer_uid);
+            let (stream, sender) = send_laters(&s.path, 1, 100);
+            s.until("the cap is reached", |s| s.parked() == MAX_IN_FLIGHT);
+            // The client goes: its lines are all written (they fit in the socket's buffers), so the writer
+            // thread has ended, and dropping the socket closes it for real.
+            sender.join().unwrap();
+            drop(stream);
+            std::thread::sleep(Duration::from_millis(100));
+            assert_eq!(
+                s.live(),
+                1,
+                "the connection stays until something wakes its reader"
+            );
+            // An answer for the connection: written to nobody, it closes the connection and wakes the
+            // reader, which ends; the router drops what the connection had parked.
+            s.inbox
+                .send(Heard::Deliver(ReplyId(1), Ok(json!(1))))
+                .unwrap();
+            s.until("the connection ended", |s| s.live() == 0);
+            s.until("the router was told", |s| s.parked() == 0);
+            // Their commands still count (orphans) until their answers land: the 63 that were left, and
+            // one more if the reader read a line before it saw the connection closed.
+            assert!(
+                (MAX_IN_FLIGHT - 1..=MAX_IN_FLIGHT).contains(&s.outstanding()),
+                "{}",
+                s.outstanding()
+            );
+        }
 
-    fn tmp_of(dir: &Path) -> impl Fn() -> Option<PathBuf> + '_ {
-        move || Some(dir.to_path_buf())
-    }
+        /// A client that sends requests and never reads (the reviewer's flood: 50,000 requests of about
+        /// 2 KB, 100 MB) cannot make the browser hold them or their answers: what it has in flight is at
+        /// most `MAX_IN_FLIGHT`, the answers waiting to be written at most `WRITER_QUEUE` lines, and when
+        /// that queue is full the connection is closed (the main thread never waits for a client). So the
+        /// main thread runs a few hundred of them, not 50,000, and everyone else is answered meanwhile.
+        #[test]
+        fn a_client_that_never_reads_is_closed_and_the_queues_stay_bounded() {
+            let s = served(peer_uid);
+            let mut other = Client::connect(&s.path);
+            other.send(r#"{"id":1,"cmd":"echo","params":"first"}"#);
+            assert_eq!(other.recv(), Some(json!({ "id": 1, "ok": "first" })));
+            let seen = s.forwarded.load(Ordering::SeqCst);
+            let stream = UnixStream::connect(&s.path).unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            let flood = std::thread::spawn(move || {
+                let padding = "x".repeat(2_000);
+                for id in 0..50_000_u64 {
+                    let line =
+                        format!("{{\"id\":{id},\"cmd\":\"echo\",\"params\":\"{padding}\"}}\n");
+                    if writer.write_all(line.as_bytes()).is_err() {
+                        break;
+                    }
+                }
+            });
+            // Meanwhile another client is answered, whatever the flood does to the main thread.
+            for id in 2..20_u64 {
+                other.send(&format!(r#"{{"id":{id},"cmd":"echo","params":{id}}}"#));
+                assert_eq!(other.recv(), Some(json!({ "id": id, "ok": id })));
+            }
+            s.until("the flood's connection is closed", |s| s.live() == 1);
+            flood.join().unwrap();
+            let ran = s.forwarded.load(Ordering::SeqCst) - seen - 18;
+            // Bounded by what fits: the writer's queue, what is in flight, and the socket's own buffers.
+            let bound = WRITER_QUEUE + MAX_IN_FLIGHT + 200;
+            assert!(
+                ran <= bound,
+                "the main thread ran {ran} of the flood's requests; bound {bound}"
+            );
+            // (Not asserted: how much the client managed to write. After the server shuts a socket down its
+            // peer's writes may be thrown away without an error until the last copy of it is closed, so a
+            // client can "send" everything; what bounds the browser is what it ran.)
+            drop(stream);
+            drop(other);
+            s.until("everything is given back", |s| s.live() == 0);
+        }
 
-    #[test]
-    fn socket_absent_on_real_world_without_setting() {
-        let dir = tempfile::tempdir().unwrap();
-        let tmp = private_dir();
-        let none = open(
-            &World::Real,
-            false,
-            dir.path(),
-            &tmp_of(tmp.path()),
-            forward_nowhere(),
-        )
-        .unwrap();
-        assert!(none.is_none());
-        assert!(!dir.path().join("script.sock").exists());
-        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
-        // Switched on, the real world has one; so does a test world, always.
-        for (world, on) in [(World::Real, true), (World::parse("t1").unwrap(), false)] {
-            let server = open(
-                &world,
-                on,
+        fn forward_nowhere() -> Forward {
+            Arc::new(|_| false)
+        }
+
+        /// The per-user temporary folder of a test, as the system makes it: a fresh folder of ours,
+        /// mode 0700.
+        fn private_dir() -> tempfile::TempDir {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+            dir
+        }
+
+        fn tmp_of(dir: &Path) -> impl Fn() -> Option<PathBuf> + '_ {
+            move || Some(dir.to_path_buf())
+        }
+
+        #[test]
+        fn socket_absent_on_real_world_without_setting() {
+            let dir = tempfile::tempdir().unwrap();
+            let tmp = private_dir();
+            let none = open(
+                &World::Real,
+                false,
                 dir.path(),
                 &tmp_of(tmp.path()),
                 forward_nowhere(),
             )
-            .unwrap()
             .unwrap();
-            assert_eq!(server.path(), dir.path().join("script.sock"));
-            assert!(server.path().exists());
-            server.remove();
-            assert!(!server.path().exists());
+            assert!(none.is_none());
+            assert!(!dir.path().join("script.sock").exists());
+            assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+            // Switched on, the real world has one; so does a test world, always.
+            for (world, on) in [(World::Real, true), (World::parse("t1").unwrap(), false)] {
+                let server = open(
+                    &world,
+                    on,
+                    dir.path(),
+                    &tmp_of(tmp.path()),
+                    forward_nowhere(),
+                )
+                .unwrap()
+                .unwrap();
+                assert_eq!(server.path(), dir.path().join("script.sock"));
+                assert!(server.path().exists());
+                server.remove();
+                assert!(!server.path().exists());
+            }
         }
-    }
 
-    #[test]
-    fn long_profile_path_falls_back_to_tmpdir() {
-        let tmp = private_dir();
-        let home = tempfile::tempdir().unwrap();
-        let long = home.path().join("p".repeat(110));
-        std::fs::create_dir_all(&long).unwrap();
-        let t1 = World::parse("t1").unwrap();
-        let server = open(&t1, false, &long, &tmp_of(tmp.path()), forward_nowhere())
-            .unwrap()
-            .unwrap();
-        assert_eq!(server.path(), tmp.path().join("emblem-t1.sock"));
-        let mode = std::fs::metadata(server.path())
-            .unwrap()
-            .permissions()
-            .mode();
-        assert_eq!(mode & 0o777, 0o600);
-        assert!(!long.join("script.sock").exists());
-        UnixStream::connect(server.path()).unwrap();
-        server.remove();
-    }
+        #[test]
+        fn long_profile_path_falls_back_to_tmpdir() {
+            let tmp = private_dir();
+            let home = tempfile::tempdir().unwrap();
+            let long = home.path().join("p".repeat(110));
+            std::fs::create_dir_all(&long).unwrap();
+            let t1 = World::parse("t1").unwrap();
+            let server = open(&t1, false, &long, &tmp_of(tmp.path()), forward_nowhere())
+                .unwrap()
+                .unwrap();
+            assert_eq!(server.path(), tmp.path().join("emblem-t1.sock"));
+            let mode = std::fs::metadata(server.path())
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+            assert!(!long.join("script.sock").exists());
+            UnixStream::connect(server.path()).unwrap();
+            server.remove();
+        }
 
-    /// F1: a socket that has to go in the temporary folder goes only in a folder that is ours
-    /// with mode 0700; otherwise nothing is bound, and the reason is the error.
-    #[test]
-    fn open_checks_the_fallback_folder() {
-        let home = tempfile::tempdir().unwrap();
-        let long = home.path().join("p".repeat(110));
-        std::fs::create_dir_all(&long).unwrap();
-        let t1 = World::parse("t1").unwrap();
-        let try_open =
-            |tmp: &dyn Fn() -> Option<PathBuf>| open(&t1, false, &long, tmp, forward_nowhere());
-        // Shared folders (every mode with a group or other bit) are refused, and no file is made.
-        for mode in [0o755, 0o770, 0o777, 0o701] {
-            let tmp = tempfile::tempdir().unwrap();
-            std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(mode)).unwrap();
-            let err = try_open(&tmp_of(tmp.path())).unwrap_err();
-            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{mode:o}");
-            assert!(err.to_string().contains("no socket"), "{err}");
+        /// F1: a socket that has to go in the temporary folder goes only in a folder that is ours
+        /// with mode 0700; otherwise nothing is bound, and the reason is the error.
+        #[test]
+        fn open_checks_the_fallback_folder() {
+            let home = tempfile::tempdir().unwrap();
+            let long = home.path().join("p".repeat(110));
+            std::fs::create_dir_all(&long).unwrap();
+            let t1 = World::parse("t1").unwrap();
+            let try_open =
+                |tmp: &dyn Fn() -> Option<PathBuf>| open(&t1, false, &long, tmp, forward_nowhere());
+            // Shared folders (every mode with a group or other bit) are refused, and no file is made.
+            for mode in [0o755, 0o770, 0o777, 0o701] {
+                let tmp = tempfile::tempdir().unwrap();
+                std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(mode))
+                    .unwrap();
+                let err = try_open(&tmp_of(tmp.path())).unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{mode:o}");
+                assert!(err.to_string().contains("no socket"), "{err}");
+                assert_eq!(
+                    std::fs::read_dir(tmp.path()).unwrap().count(),
+                    0,
+                    "{mode:o}"
+                );
+            }
+            // A link to a good folder is refused.
+            let good = private_dir();
+            let holder = tempfile::tempdir().unwrap();
+            let link = holder.path().join("tmp");
+            std::os::unix::fs::symlink(good.path(), &link).unwrap();
+            let err = try_open(&tmp_of(&link)).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+            assert_eq!(std::fs::read_dir(good.path()).unwrap().count(), 0);
+            // No temporary folder at all (`$TMPDIR` unset and the system names none): no socket.
+            let err = try_open(&|| None).unwrap_err();
+            assert!(
+                err.to_string().contains("no per-user temporary folder"),
+                "{err}"
+            );
+            // The profile folder holds the socket, so the temporary folder is never looked at.
+            let short = tempfile::tempdir().unwrap();
+            let boom = || -> Option<PathBuf> { panic!("the temporary folder was looked at") };
+            let server = open(&t1, false, short.path(), &boom, forward_nowhere())
+                .unwrap()
+                .unwrap();
+            server.remove();
+            // A good one is used.
+            let server = try_open(&tmp_of(good.path())).unwrap().unwrap();
+            assert_eq!(server.path(), good.path().join("emblem-t1.sock"));
+            server.remove();
+        }
+
+        /// The premise of the fallback: the folder the system names for the user is a real folder of
+        /// ours with mode 0700 (it is written with a trailing slash, which `check_socket_dir` copes with).
+        #[test]
+        fn the_systems_per_user_folder_passes_the_fallback_check() {
+            let dir = crate::platform::sys::user_temp_dir().unwrap();
             assert_eq!(
-                std::fs::read_dir(tmp.path()).unwrap().count(),
-                0,
-                "{mode:o}"
+                emblem_store::check_socket_dir(&dir, our_uid()),
+                Ok(()),
+                "{}",
+                dir.display()
             );
         }
-        // A link to a good folder is refused.
-        let good = private_dir();
-        let holder = tempfile::tempdir().unwrap();
-        let link = holder.path().join("tmp");
-        std::os::unix::fs::symlink(good.path(), &link).unwrap();
-        let err = try_open(&tmp_of(&link)).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
-        assert_eq!(std::fs::read_dir(good.path()).unwrap().count(), 0);
-        // No temporary folder at all (`$TMPDIR` unset and the system names none): no socket.
-        let err = try_open(&|| None).unwrap_err();
-        assert!(
-            err.to_string().contains("no per-user temporary folder"),
-            "{err}"
-        );
-        // The profile folder holds the socket, so the temporary folder is never looked at.
-        let short = tempfile::tempdir().unwrap();
-        let boom = || -> Option<PathBuf> { panic!("the temporary folder was looked at") };
-        let server = open(&t1, false, short.path(), &boom, forward_nowhere())
-            .unwrap()
-            .unwrap();
-        server.remove();
-        // A good one is used.
-        let server = try_open(&tmp_of(good.path())).unwrap().unwrap();
-        assert_eq!(server.path(), good.path().join("emblem-t1.sock"));
-        server.remove();
-    }
-
-    /// The premise of the fallback: the folder the system names for the user is a real folder of
-    /// ours with mode 0700 (it is written with a trailing slash, which `check_socket_dir` copes with).
-    #[test]
-    fn the_systems_per_user_folder_passes_the_fallback_check() {
-        let dir = crate::platform::sys::user_temp_dir().unwrap();
-        assert_eq!(
-            emblem_store::check_socket_dir(&dir, our_uid()),
-            Ok(()),
-            "{}",
-            dir.display()
-        );
     }
 
     /// The app's glue, without a window: `Hosted` (what `app::ScriptRun` is the browser's half of) over

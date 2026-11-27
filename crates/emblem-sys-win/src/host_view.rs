@@ -1,0 +1,627 @@
+//! Native page containers inside a GPUI window on Windows (P7 W1, audit `c1`, decisions 3–5).
+//!
+//! GPUI draws via DirectComposition (`CreateTargetForHwnd(hwnd, topmost = false)`), so a child
+//! `HWND` parented to GPUI's window sits **above** GPUI drawing, mirroring macOS's `NSView`
+//! hierarchy. `emblem-web-wv2` owns each view's container `HWND` (and resizes the WebView2
+//! controller on `WM_SIZE`); `HostView` reparents it under the GPUI window, positions it in
+//! physical pixels (`bounds * dpi_scale`), hides/prunes it, moves Win32 keyboard focus between
+//! GPUI and the page, and keeps owned [`crate::Overlay`] windows moving with the main window on
+//! `WM_MOVE` / `WM_WINDOWPOSCHANGED`.
+
+#![allow(unsafe_code)]
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::rc::{Rc, Weak};
+
+use emblem_primitives::SurfaceId;
+use gpui::{Bounds, Pixels};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    ClientToScreen, CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, HRGN, RGN_OR,
+    SetWindowRgn,
+};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
+use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GWL_STYLE, GetWindowLongPtrW, HWND_TOP, IsChild, IsWindow, IsWindowVisible, SW_HIDE,
+    SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_MOUSEMOVE, WM_MOVE,
+    WM_NCDESTROY, WM_PARENTNOTIFY, WM_WINDOWPOSCHANGED, WS_CHILD, WS_CLIPSIBLINGS, WS_POPUP,
+};
+
+use crate::{SysError, trampoline};
+
+/// Unique subclass id for `HostView`'s hook on the main GPUI window.
+const HOST_SUBCLASS_ID: usize = 0x454D_4248;
+
+/// Tracked state of one owned overlay so the main window's `WM_MOVE` / `WM_WINDOWPOSCHANGED`
+/// keeps it locked to its logical rect inside the main window.
+pub(crate) struct OverlayTrack {
+    pub(crate) hwnd: HWND,
+    pub(crate) rect: RefCell<Option<Bounds<Pixels>>>,
+}
+
+impl OverlayTrack {
+    /// Repositions the overlay to match its last logical `rect` in `parent_hwnd`'s current
+    /// screen position and DPI.
+    pub(crate) fn sync_to_parent(&self, parent_hwnd: HWND) {
+        let Some(bounds) = *self.rect.borrow() else {
+            return;
+        };
+        // SAFETY: `IsWindow` and `IsWindowVisible` accept any `HWND` value safely on the UI thread.
+        let visible =
+            unsafe { IsWindow(Some(self.hwnd)).as_bool() && IsWindowVisible(self.hwnd).as_bool() };
+        if !visible {
+            return;
+        }
+        let (sx, sy, w, h) = screen_physical_rect(parent_hwnd, bounds);
+        // SAFETY: `self.hwnd` is a live owned popup window on the UI thread.
+        let _ignored =
+            unsafe { SetWindowPos(self.hwnd, None, sx, sy, w, h, SWP_NOACTIVATE | SWP_NOZORDER) };
+    }
+}
+
+type ClickSlot = Rc<RefCell<Option<Box<dyn Fn(SurfaceId)>>>>;
+type MoveSlot = Rc<RefCell<Option<Box<dyn Fn(crate::Pointer)>>>>;
+
+/// Shared state read by `host_subclass_proc` on the UI thread.
+struct SubclassState {
+    hwnd: HWND,
+    overlays: Rc<RefCell<Vec<Weak<OverlayTrack>>>>,
+    pages: Pages,
+    on_click: ClickSlot,
+    on_move: MoveSlot,
+}
+
+/// One placed page: the container `HWND` owned by `emblem-web-wv2` and its last physical placement.
+struct Page {
+    hwnd: HWND,
+    last_rect: Option<(i32, i32, i32, i32)>,
+    last_rgn: Option<(i32, i32, i32, bool)>,
+}
+
+type Pages = Rc<RefCell<BTreeMap<SurfaceId, Page>>>;
+
+/// GPUI's Win32 main window and the WebView2 container child windows placed inside it.
+pub struct HostView {
+    hwnd: HWND,
+    pages: Pages,
+    overlays: Rc<RefCell<Vec<Weak<OverlayTrack>>>>,
+    on_click: ClickSlot,
+    on_move: MoveSlot,
+    subclass_installed: bool,
+    subclass_ptr: usize,
+    corner_radius: f64,
+    round_top: bool,
+}
+
+/// Extracts the Win32 `HWND` from a GPUI window.
+pub(crate) fn native_of(window: &gpui::Window) -> Result<HWND, SysError> {
+    let handle = HasWindowHandle::window_handle(window)
+        .map_err(|e| SysError::NoNativeWindow(e.to_string()))?;
+    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+        return Err(SysError::NoNativeWindow("not a Win32 window".to_owned()));
+    };
+    let raw = std::ptr::with_exposed_provenance_mut(win32.hwnd.get().cast_unsigned());
+    Ok(HWND(raw))
+}
+
+/// Current DPI scale factor of `hwnd` (`1.0` at 96 DPI, `1.5` at 144 DPI, etc.).
+pub(crate) fn dpi_scale(hwnd: HWND) -> f32 {
+    // SAFETY: `GetDpiForWindow` accepts any `HWND` and returns 0 when invalid.
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    if dpi == 0 {
+        return 1.0;
+    }
+    let dpi_f = u16::try_from(dpi).map_or(96.0_f32, f32::from);
+    dpi_f / 96.0
+}
+
+/// Converts a finite float coordinate into an `i32` without `as` (clamped to ±30,000 px).
+fn px_i32(v: f64) -> i32 {
+    let clamped = if v.is_finite() {
+        v.round().clamp(-30_000.0, 30_000.0)
+    } else {
+        0.0
+    };
+    // SAFETY: `clamped` is finite, rounded, and within -30,000..=30,000 which fits in `i32`.
+    unsafe { clamped.to_int_unchecked() }
+}
+
+/// Converts logical GPUI `bounds` (in DIPs, top-left origin) to physical pixel `(x, y, w, h)` for
+/// `scale`. Width and height are clamped to at least 1 px.
+pub(crate) fn physical_rect(bounds: Bounds<Pixels>, scale: f32) -> (i32, i32, i32, i32) {
+    let s = if scale.is_finite() && scale > 0.0 {
+        f64::from(scale)
+    } else {
+        1.0
+    };
+    let left = f64::from(f32::from(bounds.origin.x)) * s;
+    let top = f64::from(f32::from(bounds.origin.y)) * s;
+    let right = f64::from(f32::from(bounds.origin.x) + f32::from(bounds.size.width)) * s;
+    let bottom = f64::from(f32::from(bounds.origin.y) + f32::from(bounds.size.height)) * s;
+    let x = px_i32(left);
+    let y = px_i32(top);
+    let w = (px_i32(right) - x).max(1);
+    let h = (px_i32(bottom) - y).max(1);
+    (x, y, w, h)
+}
+
+/// Converts logical GPUI `bounds` relative to `parent_hwnd`'s client area into screen physical
+/// `(x, y, w, h)` for an owned popup window.
+pub(crate) fn screen_physical_rect(
+    parent_hwnd: HWND,
+    bounds: Bounds<Pixels>,
+) -> (i32, i32, i32, i32) {
+    let (cx, cy, w, h) = physical_rect(bounds, dpi_scale(parent_hwnd));
+    let mut pt = POINT { x: cx, y: cy };
+    // SAFETY: `ClientToScreen` converts a point from `parent_hwnd`'s client coords to screen coords.
+    let _ok = unsafe { ClientToScreen(parent_hwnd, &mut pt) };
+    (pt.x, pt.y, w, h)
+}
+
+/// Subclass procedure installed on GPUI's main `HWND`: moves owned overlays when the main window
+/// moves or resizes, and reports mouse-move / child-click notifications.
+// SAFETY: matches Win32 `SUBCLASSPROC` (`extern "system"`) ABI; body starts with `trampoline::guard`.
+unsafe extern "system" fn host_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    uid: usize,
+    ref_data: usize,
+) -> LRESULT {
+    trampoline::guard(|| {
+        if ref_data != 0 {
+            let state_ptr = std::ptr::with_exposed_provenance::<SubclassState>(ref_data);
+            // SAFETY: `ref_data` points to the heap-allocated `SubclassState` owned by `HostView`
+            // until `Drop` or `WM_NCDESTROY` removes the subclass.
+            let state = unsafe { &*state_ptr };
+            match msg {
+                WM_MOVE | WM_WINDOWPOSCHANGED => {
+                    let tracks: Vec<Rc<OverlayTrack>> = {
+                        let mut list = state.overlays.borrow_mut();
+                        list.retain(|w| w.strong_count() > 0);
+                        list.iter().filter_map(Weak::upgrade).collect()
+                    };
+                    for track in tracks {
+                        track.sync_to_parent(state.hwnd);
+                    }
+                }
+                WM_MOUSEMOVE => {
+                    if let Ok(cb) = state.on_move.try_borrow()
+                        && let Some(on_move) = cb.as_ref()
+                    {
+                        on_move(crate::window::pointer_in(state.hwnd));
+                    }
+                }
+                WM_PARENTNOTIFY => {
+                    // Low word of wparam is the child message; WM_LBUTTONDOWN=0x0201,
+                    // WM_RBUTTONDOWN=0x0204, WM_MBUTTONDOWN=0x0207.
+                    let event_msg = wparam.0 & 0xFFFF;
+                    if matches!(event_msg, 0x0201 | 0x0204 | 0x0207)
+                        && let Ok(cb) = state.on_click.try_borrow()
+                        && let Some(on_click) = cb.as_ref()
+                    {
+                        let clicked = state.pages.try_borrow().ok().and_then(|pages| {
+                            pages.iter().find_map(|(surface, page)| {
+                                // SAFETY: `IsWindowVisible` accepts any `HWND`.
+                                let vis = unsafe { IsWindowVisible(page.hwnd).as_bool() };
+                                vis.then_some(*surface)
+                            })
+                        });
+                        if let Some(surface) = clicked {
+                            on_click(surface);
+                        }
+                    }
+                }
+                WM_NCDESTROY => {
+                    // SAFETY: remove our subclass before the HWND is torn down.
+                    let _removed =
+                        unsafe { RemoveWindowSubclass(hwnd, Some(host_subclass_proc), uid) };
+                }
+                _ => {}
+            }
+        }
+        // SAFETY: forwards every message unmodified to the next subclass / GPUI window procedure.
+        unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+    })
+}
+
+impl HostView {
+    /// Attaches to GPUI's Win32 window. Call inside `open_window`'s build closure or later.
+    pub fn attach(window: &gpui::Window) -> Result<HostView, SysError> {
+        let hwnd = native_of(window)?;
+        let _applied = crate::icon::apply_to_hwnd(hwnd);
+        let pages: Pages = Rc::default();
+        let overlays: Rc<RefCell<Vec<Weak<OverlayTrack>>>> = Rc::default();
+        let on_click: ClickSlot = Rc::default();
+        let on_move: MoveSlot = Rc::default();
+
+        let state = Box::new(SubclassState {
+            hwnd,
+            overlays: Rc::clone(&overlays),
+            pages: Rc::clone(&pages),
+            on_click: Rc::clone(&on_click),
+            on_move: Rc::clone(&on_move),
+        });
+        let raw = Box::into_raw(state);
+        let subclass_ptr = raw.expose_provenance();
+        // SAFETY: `hwnd` is a live GPUI window on the UI thread; `raw` stays valid until `Drop`
+        // removes the subclass and frees the `Box`.
+        let installed = unsafe {
+            SetWindowSubclass(
+                hwnd,
+                Some(host_subclass_proc),
+                HOST_SUBCLASS_ID,
+                subclass_ptr,
+            )
+            .as_bool()
+        };
+        if !installed {
+            // SAFETY: subclass was not installed, so reclaim the Box immediately.
+            drop(unsafe { Box::from_raw(raw) });
+        }
+
+        Ok(HostView {
+            hwnd,
+            pages,
+            overlays,
+            on_click,
+            on_move,
+            subclass_installed: installed,
+            subclass_ptr: if installed { subclass_ptr } else { 0 },
+            corner_radius: 0.0,
+            round_top: true,
+        })
+    }
+
+    /// The Win32 `HWND` GPUI draws into (named `ns_window` to match `emblem-sys-mac`'s facade
+    /// surface used by `apps/emblem/src/ui/window.rs`).
+    pub fn ns_window(&self) -> HWND {
+        self.hwnd
+    }
+
+    /// The Win32 `HWND` GPUI draws into.
+    pub fn hwnd(&self) -> HWND {
+        self.hwnd
+    }
+
+    /// Registers an owned overlay to move automatically with the main window.
+    pub(crate) fn register_overlay(&self, track: &Rc<OverlayTrack>) {
+        let mut list = self.overlays.borrow_mut();
+        list.retain(|w| w.strong_count() > 0);
+        list.push(Rc::downgrade(track));
+    }
+
+    /// Reparents and positions `view` (owned by `emblem-web-wv2`) for `surface` at `bounds`.
+    pub fn place(&mut self, surface: SurfaceId, view: HWND, bounds: Bounds<Pixels>) {
+        // SAFETY: `IsWindow` safely validates `view` on the UI thread.
+        if !unsafe { IsWindow(Some(view)).as_bool() } {
+            return;
+        }
+        let scale = dpi_scale(self.hwnd);
+        let rect = physical_rect(bounds, scale);
+        let (x, y, w, h) = rect;
+
+        let mut pages = self.pages.borrow_mut();
+        let needs_reparent = match pages.get(&surface) {
+            Some(existing) if existing.hwnd == view => false,
+            Some(existing) => {
+                hide_if_valid(existing.hwnd);
+                true
+            }
+            None => true,
+        };
+
+        if needs_reparent {
+            attach_child_hwnd(view, self.hwnd);
+            pages.insert(
+                surface,
+                Page {
+                    hwnd: view,
+                    last_rect: None,
+                    last_rgn: None,
+                },
+            );
+        }
+
+        if let Some(page) = pages.get_mut(&surface) {
+            if page.last_rect != Some(rect) {
+                // SAFETY: `view` is a live child window of `self.hwnd` on the UI thread.
+                let _ok = unsafe {
+                    SetWindowPos(
+                        view,
+                        Some(HWND_TOP),
+                        x,
+                        y,
+                        w,
+                        h,
+                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    )
+                };
+                page.last_rect = Some(rect);
+            }
+            let radius_px = px_i32(self.corner_radius * f64::from(scale)).max(0);
+            let rgn_key = (w, h, radius_px, self.round_top);
+            if page.last_rgn != Some(rgn_key) {
+                apply_corner_rgn(view, w, h, radius_px, self.round_top);
+                page.last_rgn = Some(rgn_key);
+            }
+            // SAFETY: `IsWindowVisible` and `ShowWindow` accept a live child `HWND`.
+            if !unsafe { IsWindowVisible(view).as_bool() } {
+                // SAFETY: `view` is live on the UI thread.
+                let _was = unsafe { ShowWindow(view, SW_SHOWNOACTIVATE) };
+            }
+        }
+    }
+
+    /// Rounds the corners of every placed page (and those placed later). `0` is square.
+    pub fn set_corner_radius(&mut self, radius: f64) {
+        let radius = sane_radius(radius);
+        if radius.to_bits() == self.corner_radius.to_bits() {
+            return;
+        }
+        self.corner_radius = radius;
+        let scale = dpi_scale(self.hwnd);
+        let radius_px = px_i32(radius * f64::from(scale)).max(0);
+        for page in self.pages.borrow_mut().values_mut() {
+            if let Some((_, _, w, h)) = page.last_rect {
+                apply_corner_rgn(page.hwnd, w, h, radius_px, self.round_top);
+                page.last_rgn = Some((w, h, radius_px, self.round_top));
+            }
+        }
+    }
+
+    /// Whether the pages' top corners are rounded as well as their bottom ones.
+    pub fn set_round_top(&mut self, top: bool) {
+        if top == self.round_top {
+            return;
+        }
+        self.round_top = top;
+        let scale = dpi_scale(self.hwnd);
+        let radius_px = px_i32(self.corner_radius * f64::from(scale)).max(0);
+        for page in self.pages.borrow_mut().values_mut() {
+            if let Some((_, _, w, h)) = page.last_rect {
+                apply_corner_rgn(page.hwnd, w, h, radius_px, top);
+                page.last_rgn = Some((w, h, radius_px, top));
+            }
+        }
+    }
+
+    /// The corner radius pages get now.
+    pub fn corner_radius(&self) -> f64 {
+        self.corner_radius
+    }
+
+    /// Hides `surface`'s container child window (stays placed until removed or pruned).
+    pub fn hide(&mut self, surface: SurfaceId) {
+        if let Some(page) = self.pages.borrow().get(&surface) {
+            hide_if_valid(page.hwnd);
+        }
+    }
+
+    /// Removes `surface` from the host and hides its container `HWND`.
+    pub fn remove(&mut self, surface: SurfaceId) {
+        if let Some(page) = self.pages.borrow_mut().remove(&surface) {
+            hide_if_valid(page.hwnd);
+        }
+    }
+
+    /// Removes every placed page whose surface is not in `live`.
+    pub fn prune(&mut self, live: &BTreeSet<SurfaceId>) {
+        let gone: Vec<HWND> = {
+            let mut pages = self.pages.borrow_mut();
+            let dead: Vec<SurfaceId> = pages
+                .keys()
+                .filter(|s| !live.contains(s))
+                .copied()
+                .collect();
+            dead.iter()
+                .filter_map(|s| pages.remove(s))
+                .map(|p| p.hwnd)
+                .collect()
+        };
+        for hwnd in gone {
+            hide_if_valid(hwnd);
+        }
+    }
+
+    /// The surfaces placed now, in id order.
+    pub fn surfaces(&self) -> Vec<SurfaceId> {
+        self.pages.borrow().keys().copied().collect()
+    }
+
+    /// Moves Win32 keyboard focus back to GPUI's main window (for Ctrl+L, field click, etc.).
+    pub fn focus_gpui(&self) -> bool {
+        // SAFETY: `SetFocus` on a live top-level GPUI window on the UI thread.
+        unsafe { SetFocus(Some(self.hwnd)).is_ok() }
+    }
+
+    /// Moves Win32 keyboard focus into `surface`'s WebView2 container.
+    pub fn focus_page(&self, surface: SurfaceId) -> bool {
+        let hwnd = self.pages.borrow().get(&surface).map(|p| p.hwnd);
+        let Some(hwnd) = hwnd else {
+            return false;
+        };
+        // SAFETY: `IsWindow` and `SetFocus` on a live child `HWND` on the UI thread.
+        unsafe { IsWindow(Some(hwnd)).as_bool() && SetFocus(Some(hwnd)).is_ok() }
+    }
+
+    /// The page surface that currently holds Win32 keyboard focus (its container or any WebView2
+    /// descendant window inside it).
+    pub fn page_has_focus(&self) -> Option<SurfaceId> {
+        // SAFETY: `GetFocus` returns the calling thread's focused window (or null).
+        let focused = unsafe { GetFocus() };
+        if focused.is_invalid() {
+            return None;
+        }
+        self.pages
+            .borrow()
+            .iter()
+            .find(|(_, page)| {
+                page.hwnd == focused
+                    // SAFETY: `IsChild` safely checks parent/descendant window relationship.
+                    || unsafe { IsChild(page.hwnd, focused).as_bool() }
+            })
+            .map(|(surface, _)| *surface)
+    }
+
+    /// Registers a callback invoked when the user clicks/focuses a placed page.
+    pub fn on_page_click(&mut self, on: impl Fn(SurfaceId) + 'static) {
+        *self.on_click.borrow_mut() = Some(Box::new(on));
+    }
+
+    /// Called by the app when WebView2 reports `GotFocus` for `surface` (Plan Decision 8).
+    pub fn notify_page_focus(&self, surface: SurfaceId) {
+        if let Ok(cb) = self.on_click.try_borrow()
+            && let Some(on_click) = cb.as_ref()
+        {
+            on_click(surface);
+        }
+    }
+
+    /// Registers a callback invoked on mouse move over the main window.
+    pub fn on_pointer_move(&mut self, on: impl Fn(crate::Pointer) + 'static) {
+        *self.on_move.borrow_mut() = Some(Box::new(on));
+    }
+}
+
+impl Drop for HostView {
+    fn drop(&mut self) {
+        if self.subclass_installed {
+            // SAFETY: removes the subclass installed in `attach`; safe even if `WM_NCDESTROY`
+            // already removed it.
+            let _removed = unsafe {
+                RemoveWindowSubclass(self.hwnd, Some(host_subclass_proc), HOST_SUBCLASS_ID)
+            };
+            if self.subclass_ptr != 0 {
+                let raw = std::ptr::with_exposed_provenance_mut::<SubclassState>(self.subclass_ptr);
+                // SAFETY: subclass is removed above, so no callback can dereference `raw` again.
+                drop(unsafe { Box::from_raw(raw) });
+                self.subclass_ptr = 0;
+            }
+            self.subclass_installed = false;
+        }
+        let pages = std::mem::take(&mut *self.pages.borrow_mut());
+        for page in pages.values() {
+            hide_if_valid(page.hwnd);
+        }
+    }
+}
+
+/// Ensures `child` has `WS_CHILD | WS_CLIPSIBLINGS` (not `WS_POPUP`) and is parented to `parent`.
+fn attach_child_hwnd(child: HWND, parent: HWND) {
+    // SAFETY: `GetWindowLongPtrW` reads the style bits of a live window.
+    let style = unsafe { GetWindowLongPtrW(child, GWL_STYLE) }.cast_unsigned();
+    let popup_bits = usize::try_from(WS_POPUP.0).unwrap_or(0);
+    let child_bits = usize::try_from((WS_CHILD | WS_CLIPSIBLINGS).0).unwrap_or(0);
+    let new_style = (style & !popup_bits) | child_bits;
+    if new_style != style {
+        // SAFETY: updates style bits of a live container `HWND` before reparenting.
+        let _prev = unsafe { SetWindowLongPtrW(child, GWL_STYLE, new_style.cast_signed()) };
+    }
+    // SAFETY: reparents `child` under the live GPUI `parent` window on the UI thread.
+    let _prev_parent = unsafe { SetParent(child, Some(parent)) };
+    // SAFETY: applies style/parent frame change without activating or moving.
+    let _ok = unsafe {
+        SetWindowPos(
+            child,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        )
+    };
+}
+
+/// Hides `hwnd` if it is still a live window.
+fn hide_if_valid(hwnd: HWND) {
+    // SAFETY: `IsWindow` and `ShowWindow` safely operate on the UI thread.
+    if unsafe { IsWindow(Some(hwnd)).as_bool() } {
+        // SAFETY: `hwnd` is live.
+        let _was = unsafe { ShowWindow(hwnd, SW_HIDE) };
+    }
+}
+
+/// Clips `hwnd` to rounded corners (`radius_px > 0`) or resets to square (`radius_px == 0`).
+/// When `round_top` is false (toolbar sits above the page), unions the rounded rect with a solid
+/// top rectangle so only the bottom two corners are rounded.
+fn apply_corner_rgn(hwnd: HWND, w: i32, h: i32, radius_px: i32, round_top: bool) {
+    if radius_px <= 0 || w <= 0 || h <= 0 {
+        // SAFETY: `SetWindowRgn(..., None, true)` clears any window region on a live window.
+        let _rc = unsafe { SetWindowRgn(hwnd, None, true) };
+        return;
+    }
+    let diam = radius_px.saturating_mul(2).min(w).min(h);
+    // SAFETY: `CreateRoundRectRgn` allocates a GDI region with valid coordinates.
+    let rgn: HRGN =
+        unsafe { CreateRoundRectRgn(0, 0, w.saturating_add(1), h.saturating_add(1), diam, diam) };
+    if rgn.is_invalid() {
+        return;
+    }
+    if !round_top {
+        let top_h = radius_px.min(h);
+        // SAFETY: creates a temporary rect region covering the top corners, unions it into `rgn`,
+        // then deletes the temporary region.
+        let top_rgn = unsafe { CreateRectRgn(0, 0, w.saturating_add(1), top_h.saturating_add(1)) };
+        if !top_rgn.is_invalid() {
+            // SAFETY: `rgn` and `top_rgn` are valid GDI regions.
+            let _res = unsafe { CombineRgn(Some(rgn), Some(rgn), Some(top_rgn), RGN_OR) };
+            // SAFETY: `top_rgn` is no longer needed; `rgn` owns the combined geometry.
+            let _del = unsafe { DeleteObject(top_rgn.into()) };
+        }
+    }
+    // SAFETY: on non-zero return, Win32 takes ownership of `rgn`; on zero, we must delete it.
+    let applied = unsafe { SetWindowRgn(hwnd, Some(rgn), true) };
+    if applied == 0 {
+        // SAFETY: `SetWindowRgn` failed so `rgn` is still owned by us.
+        let _del = unsafe { DeleteObject(rgn.into()) };
+    }
+}
+
+/// `radius` as a finite, non-negative corner radius, else `0.0`.
+fn sane_radius(radius: f64) -> f64 {
+    if radius.is_finite() && radius > 0.0 {
+        radius
+    } else {
+        0.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{point, px, size};
+
+    #[test]
+    fn physical_rect_scales_across_100_125_150_and_200_percent_dpi() {
+        let b = Bounds::new(point(px(200.0), px(36.0)), size(px(800.0), px(600.0)));
+        assert_eq!(physical_rect(b, 1.0), (200, 36, 800, 600));
+        assert_eq!(physical_rect(b, 1.25), (250, 45, 1000, 750));
+        assert_eq!(physical_rect(b, 1.5), (300, 54, 1200, 900));
+        assert_eq!(physical_rect(b, 2.0), (400, 72, 1600, 1200));
+    }
+
+    #[test]
+    fn physical_rect_clamps_non_finite_and_empty_sizes() {
+        let zero = Bounds::new(point(px(10.0), px(10.0)), size(px(0.0), px(-5.0)));
+        assert_eq!(physical_rect(zero, 1.5), (15, 15, 1, 1));
+        assert_eq!(physical_rect(zero, f32::NAN), (10, 10, 1, 1));
+        assert_eq!(physical_rect(zero, 0.0), (10, 10, 1, 1));
+    }
+
+    #[test]
+    fn corner_radius_is_finite_and_non_negative() {
+        assert_eq!(sane_radius(10.0), 10.0);
+        assert_eq!(sane_radius(0.0), 0.0);
+        for odd in [-1.0, -0.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(sane_radius(odd).to_bits(), 0.0_f64.to_bits(), "{odd}");
+        }
+    }
+}

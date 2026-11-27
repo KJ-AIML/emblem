@@ -102,6 +102,33 @@ pub fn geometry(width: f32, inset: f32) -> Geometry {
     }
 }
 
+/// `geometry`, also reserving `right_reserve` points at the right end of the toolbar (for Windows
+/// caption buttons; `0` on macOS). The pill stays centred when it fits with `PILL_GAP` clear of
+/// both sides, falls back to `PILL_MIN_W` left-anchored next to the buttons while it clears
+/// `right_reserve + PAD_RIGHT`, and hides when even that does not fit.
+pub fn geometry_with_right(width: f32, inset: f32, right_reserve: f32) -> Geometry {
+    let right_reserve = length(right_reserve);
+    if right_reserve == 0. {
+        return geometry(width, inset);
+    }
+    let (width, inset) = (length(width), length(inset));
+    let buttons_end = inset + PAD_LEFT + BUTTONS * BUTTON + (BUTTONS - 1.) * BUTTON_GAP;
+    let from_left = buttons_end + PILL_GAP;
+    let right_edge = (width - right_reserve).max(0.);
+    let side_margin = from_left.max(right_reserve + PILL_GAP);
+    let centred = PILL_MAX_W.min(width - 2. * side_margin);
+    if centred >= PILL_MIN_W {
+        return Geometry {
+            buttons_end,
+            pill: Some(((width - centred) / 2., centred)),
+        };
+    }
+    Geometry {
+        buttons_end,
+        pill: (right_edge - PAD_RIGHT - from_left >= PILL_MIN_W).then_some((from_left, PILL_MIN_W)),
+    }
+}
+
 /// Reload, or stop while the page loads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReloadSlot {
@@ -207,6 +234,7 @@ pub struct Bar {
     pub width: f32,
     pub inset: f32,
     pub drags: bool,
+    pub maximized: bool,
 }
 
 /// The toolbar element: `field` is the address pill's field box (the window's, with its
@@ -227,12 +255,14 @@ pub fn toolbar(
         width,
         inset,
         drags,
+        maximized,
     } = bar;
     let who = (browser, root);
     let tab = state.strip.selected_tab();
     let loading = tab.is_some_and(|t| t.loading);
     let states = button_states(tab, STOP_COMMAND.is_some());
-    let place = geometry(width, inset);
+    let reserve = crate::ui::win_caption::right_reserve(cfg!(windows));
+    let place = geometry_with_right(width, inset, reserve);
     let grab = |d: gpui::Div| if drags { drag_area() } else { d };
     let act = |on: bool, command: &'static str| on.then_some(command);
     let reload = reload_button(states);
@@ -260,6 +290,7 @@ pub fn toolbar(
         ),
         button(who, reload.0, reload.1, reload.2, theme),
     ];
+    let captions = crate::ui::win_caption::controls(theme, maximized);
     let row = div()
         .id("toolbar")
         .flex()
@@ -300,8 +331,9 @@ pub fn toolbar(
                     .h(px(PILL_H))
                     .child(field),
             )
-            .child(grab(div()).flex_1().h_full()),
-        _ => row.child(grab(div()).flex_1().h_full()),
+            .child(grab(div()).flex_1().h_full())
+            .children(captions),
+        _ => row.child(grab(div()).flex_1().h_full()).children(captions),
     }
     .into_any_element()
 }
@@ -570,5 +602,24 @@ mod tests {
             call.starts_with("toolbar::toolbar(&self.browser,&weak,"),
             "{call}"
         );
+    }
+
+    /// P7 W1: reserving room for Windows caption buttons keeps the pill clear of them at every
+    /// width without breaking macOS's `right_reserve = 0` geometry.
+    #[test]
+    fn windows_caption_reserve_never_overlaps_the_pill() {
+        let cap = crate::ui::win_caption::CAPTION_W;
+        for width in (0..2000_u16).step_by(5).map(f32::from) {
+            let g = geometry_with_right(width, 0., cap);
+            if let Some((x, w)) = g.pill {
+                assert!((PILL_MIN_W..=PILL_MAX_W).contains(&w), "{width}: {w}");
+                assert!(x >= g.buttons_end + PILL_GAP - 1e-3, "{width}: {x}");
+                assert!(x + w <= width - cap - PAD_RIGHT + 1e-3, "{width}: {x}+{w}");
+            }
+        }
+        // Standard desktop width: pill is still centred at PILL_MAX_W with room for captions.
+        assert_eq!(geometry_with_right(994., 0., cap).pill, Some((217., 560.)));
+        // Narrow card where 140 pt pill would collide with caption buttons: hides cleanly.
+        assert_eq!(geometry_with_right(320., 0., cap).pill, None);
     }
 }

@@ -274,6 +274,7 @@ fn apply(browser: &Entity<Browser>, host: &SharedHost, cx: &mut AsyncApp) {
 /// the page slot in points of the window (an offer row is at `slot` + `offerRect`, see
 /// `offer_list::place`), and while the bar is up `promptRect` and `promptButtons` (each label's
 /// box), in points of the window. Never a site, a username or a password.
+#[cfg(unix)]
 pub fn probe_ui(probe: serde_json::Value) -> serde_json::Value {
     let buttons = BUTTONS.with(|b| b.try_borrow().map(|b| *b).unwrap_or([None; 3]));
     add_ui(
@@ -284,11 +285,13 @@ pub fn probe_ui(probe: serde_json::Value) -> serde_json::Value {
     )
 }
 
+#[cfg(any(unix, test))]
 fn frame_json(f: Frame) -> Value {
     json!({ "x": f.x, "y": f.y, "w": f.w, "h": f.h })
 }
 
 /// `probe_ui`'s pure part: `buttons` are in points of the overlay at `prompt`.
+#[cfg(any(unix, test))]
 pub fn add_ui(
     mut probe: Value,
     slot: Option<Frame>,
