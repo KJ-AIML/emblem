@@ -4,6 +4,7 @@
 //! On macOS this re-exports `emblem_sys_mac` as `sys` and `emblem_web_wk::WkEngine` as
 //! `PageEngine`. On Windows (P7 W1) it re-exports `emblem_sys_win` and `emblem_web_wv2::WvEngine`.
 
+#[cfg(windows)]
 use std::path::PathBuf;
 
 use emblem_blueprint::Keymap;
@@ -52,26 +53,16 @@ pub const PLAIN_PASTE_ACCEL: &str = "cmd-shift-v";
 #[cfg(windows)]
 pub const PLAIN_PASTE_ACCEL: &str = "ctrl-shift-v";
 
-/// Whether the web runtime is missing on this machine (always `false` on macOS where WebKit ships
-/// with the OS; `true` on Windows when Microsoft Edge WebView2 Runtime is not installed).
-#[cfg(target_os = "macos")]
-pub fn webview2_missing() -> bool {
-    false
-}
-
-/// Whether Microsoft Edge WebView2 Runtime is missing on this machine.
+/// Whether Microsoft Edge WebView2 Runtime is missing on this machine. Windows only: on macOS
+/// WebKit ships with the OS and nothing asks.
 #[cfg(windows)]
 pub fn webview2_missing() -> bool {
     emblem_web_wv2::env::runtime_version().is_none()
 }
 
-/// The OS-native application-data root for profile folders (`emblem_store::data_root`, P7 `b1`).
-#[cfg(target_os = "macos")]
-pub fn data_root() -> Option<PathBuf> {
-    emblem_store::data_root(emblem_store::Platform::Mac, |k| std::env::var_os(k))
-}
-
-/// The OS-native application-data root (`%LOCALAPPDATA%`) on Windows (P7 `b1`).
+/// The OS-native application-data root (`%LOCALAPPDATA%`) on Windows (P7 `b1`). macOS keeps
+/// opening profiles under the home folder (`wiring::open_profile_current`), so it has no caller
+/// there.
 #[cfg(windows)]
 pub fn data_root() -> Option<PathBuf> {
     emblem_store::data_root(emblem_store::Platform::Windows, |k| std::env::var_os(k))

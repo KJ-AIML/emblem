@@ -104,6 +104,7 @@ pub mod theme;
 pub mod toolbar;
 pub mod win_caption;
 pub mod window;
+#[cfg(any(windows, test))]
 pub mod wv2_missing;
 
 #[cfg(test)]
