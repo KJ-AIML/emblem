@@ -522,7 +522,8 @@ fn main() -> std::process::ExitCode {
     std::process::ExitCode::from(2)
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
+#[cfg(unix)]
 mod tests {
     use super::*;
     use std::os::unix::net::UnixListener;

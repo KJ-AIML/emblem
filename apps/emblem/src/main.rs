@@ -48,7 +48,8 @@ mod menu_lists;
 mod net;
 #[cfg(target_os = "macos")]
 mod page_tools;
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
+#[cfg(target_os = "macos")]
 mod profile_tests;
 #[cfg(target_os = "macos")]
 mod replies;
@@ -60,7 +61,8 @@ mod timers;
 mod titles;
 #[cfg(target_os = "macos")]
 mod ui;
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
+#[cfg(target_os = "macos")]
 mod update_flow_tests;
 #[cfg(target_os = "macos")]
 mod updater;

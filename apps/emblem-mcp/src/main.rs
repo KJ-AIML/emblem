@@ -19,7 +19,8 @@
 //! `TMPDIR` when the socket is not in the profile folder: it says what to set); 1 when stdin or
 //! stdout fails.
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
+#[cfg(unix)]
 mod fakes;
 #[cfg(unix)]
 mod link;
