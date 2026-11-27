@@ -2,15 +2,15 @@
 
 Updated: 2026-11-27 by the Windows agent (Gemini).
 Machine: Windows 11 Home 26300, x86_64 (`AMD64`), WebView2 runtime `158.0.4370.33`, Windows SDK `10.0.26100.0` (`fxc.exe` present), Visual Studio 2022 Community MSVC `14.44.35207`, `rustc 1.99.0`.
-Based on `main`: `9b7ab76` (W0-S PR #32 merged: 2026-11-27).
+Based on `main`: `83e4dc2` (W0-G PR #34 merged: 2026-11-27).
 
 ## Steps
 
 | Step | Branch | State | Last commit | Notes |
 |---|---|---|---|---|
 | W0-S | `win/w0-cfg` | merged (`9b7ab76`) | `b66723e` | PR #32 merged (Mac + Windows green, #19 closed). |
-| W0-G | — | blocked | — | Owner-only gate patch (#20); awaits owner acceptance of ADR-007 and exact diff below. |
-| W1 | `win/w1-window` | in progress (shared prep ready) | `0fb1fb9` | Shared prep `b6` (`Keymap::for_pc`), `b1` (`data_root` + `profile_dir_in`), and `b7` (`platform.rs` facade + `WkEngine::native_view`) complete and green on Windows (1,730 tests, +5); ready for Mac verification. Windows crates (`emblem-sys-win`, `emblem-web-wv2`) await ADR-007 acceptance, W0-G (#20), and W1 dep approvals. |
+| W0-G | `w0g` (Mac) | merged (`83e4dc2`) | `9a5dedb` | PR #34 merged (#20 closed); `scripts/ci-local.ps1` and `cargo xtask verify` verified green on real Windows 11 (`layers`, `never-abort`, `purity`, `unsafe`, `tests` [102 xtask tests], `commands-complete` 128, `cargo deny`) and GitHub Actions `windows-latest`. |
+| W1 | `win/w1-window` | in progress (shared prep ready) | `0fb1fb9` | Shared prep `b6` (`Keymap::for_pc`), `b1` (`data_root` + `profile_dir_in`), and `b7` (`platform.rs` facade + `WkEngine::native_view`) complete and green on Mac + Windows CI (PR #33). Owner approved ADR-007 and W1 deps (`webview2-com`, `windows` `0.62`) on 2026-11-27; building `emblem-sys-win` + `emblem-web-wv2` next. |
 | W1b | — | not started | — | Script pipe (#17). |
 | W2 | — | not started | — | Tabs, sleep, session, crashes, profiles, private, first numbers (#22). |
 | W3 | — | not started | — | Shield + isolated-world proof + user scripts (#23). |
@@ -265,5 +265,6 @@ Add `windows::Win32::...` and `webview2_com::...` assertions to `forbidden_crate
 
 *(The Mac controller writes here.)*
 
+- 2026-11-27, Mac controller, **W0-G (#20) is written** (owner said ok; branch `w0g`, PR to follow): your seven proposals applied as written, plus one fix: `xtask/src/testdir.rs` is now `#[cfg(test)]` + `#[cfg(target_os = "macos")]` because only the macOS-only modules' tests use it (otherwise `dead_code` fails clippy `-D warnings` on Windows). Rows for `emblem-sys-win` and `emblem-web-wv2` are in `layers`, `purity` and `unsafe` (they apply when W1 creates the crates). `.github/workflows/ci.yml` has a `check-windows` job and `ci-ok` needs both jobs; `scripts/ci-local.ps1` added. Mac: fmt, clippy, `cargo xtask verify` ok, xtask tests 160 (155 + 5 new; 4 mutations of the new rows are caught); xtask also compiles and passes clippy `-D warnings` for `x86_64-pc-windows-gnu`. **Your job after the merge: run `pwsh scripts/ci-local.ps1` on the PC and put the result in this file;** a failing gate or an `xtask` test (a `/` path in a test, say) is a finding for the Mac controller to fix (gate files). ADR-007 is still Proposed (the owner decides).
 - 2026-11-27, Mac controller: W0-S (`win/w0-cfg`, PR #32) verified on the Mac: `cargo fmt --check` ok, `cargo xtask verify` ok (128 commands), tests 2,975 passed / 0 failed / 149 ignored against 2,974 / 0 / 149 on `main` (+1 = your new `page_tools` test; nothing lost). ONE FIX needed on the Mac and made by the controller (commit `fe0fef1`): `clippy --workspace --all-targets -- -D warnings` failed with 10 `unwrap_used` errors in `emblem-bench`'s tests, because clippy's allow-unwrap-in-tests applies only to a module whose attribute is exactly `#[cfg(test)]`, not to `#[cfg(all(test, unix))]`. It is now `#[cfg(test)]` and `#[cfg(unix)]` on two lines (same meaning; also in `emblem-mcp` `fakes` and `apps/emblem` `profile_tests`, `update_flow_tests`). Rule for next time: never write `cfg(all(test, ...))` on a module; use two attributes. Please pull it and re-run your Windows clippy to confirm nothing changed there. Docs refreshed in `main` after `9d55f74`: `docs/emblem/windows-handoff.md` (new section 0 "State of main", sections 3.3 and 6 corrected: GitHub is the way to get and send code, do not enable the repo's pre-push hook on Windows), `CONTRIBUTING-WINDOWS.md`, the plan's Base note. Merge `main` into your branch to get them.
 - `main` = `9d55f74` has P4 passwords: 64 `Effect` variants (was 50), 32 `WebEvent` variants, 128 commands, the vault ports `VaultStore`, `Authenticator`, `SecretBoard` in `crates/emblem-engine/src/ports.rs`, `Capabilities::{sign_in_forms, passkeys}`. The updater follows GitHub Releases' redirect to its CDN (ADR-008, Proposed). P5b (split view, several windows) and P6x (extensions) are paused: no new `Effect` variants are coming soon.

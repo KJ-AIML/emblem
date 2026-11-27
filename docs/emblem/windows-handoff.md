@@ -87,7 +87,7 @@ xtask/                  the gates: `cargo xtask verify`
 
 1. `cargo fmt --all`
 2. `cargo clippy` with `-D warnings` (the exact form for your stage is in section 6)
-3. `cargo xtask verify` (once the W0-G gate patch is on your branch; before that, the commands in section 6)
+3. `cargo xtask verify` (W0-G is in `main` after the Mac side merged it: merge `main` into your branch first)
 4. the tests (`cargo test ... --locked`)
 5. a devlog entry (section 8) and a commit.
 
@@ -219,8 +219,8 @@ The other plans in `docs/plans/` are the Mac line's. P4 passwords is already in 
 
 - `crates/emblem-sys-mac`, `crates/emblem-web-wk`: macOS only. **On Windows, never build them**: every command you run excludes them (`--exclude emblem-sys-mac --exclude emblem-web-wk`). Do not edit them except when the plan says so (a rename for the app facade, b7).
 - `apps/emblem`, `apps/emblem-bench`, `apps/emblem-mcp`: use the Mac crates and Unix sockets; W0 makes them compile on Windows as stubs, W1/W1b make them real.
-- `xtask`: does not compile on Windows until the W0-G gate patch (its `bench`/`bundle` use `emblem-sys-mac` and `UnixStream`). Until then you cannot run `cargo xtask verify` on Windows; use the commands in section 6.
-- `scripts/*.sh`: bash; run them from Git Bash if needed. A PowerShell twin comes with W0-G.
+- `xtask`: after the W0-G gate patch (written by the Mac controller, 2026-11-27, owner-approved) `cargo xtask verify` is meant to run on Windows; `bench`, `bundle`, `icon` and `sign-setup` stay macOS-only (`cfg(target_os = "macos")`) and print "macOS only for now" elsewhere. **Nobody has run it on a real Windows PC yet: you are the first.** Cross-checks done on the Mac: xtask compiles and passes clippy `-D warnings` for `x86_64-pc-windows-gnu`. If a gate or an `xtask` test fails on Windows (path separators in a test, a gate that reads paths with `/`), record it in the status file with the exact error; fixes to `xtask/**` come back to the Mac controller (gate files).
+- `scripts/*.sh`: bash; run them from Git Bash if needed. `scripts/ci-local.ps1` is the PowerShell twin of `ci-local.sh` (fmt, clippy, `cargo xtask verify`, `cargo deny`), the same steps as the `check-windows` CI job.
 
 ## 6. Your first task: W0-S (cfg-gating), exactly
 
@@ -267,7 +267,7 @@ cargo deny check licenses bans
 
 Paste the last lines of each into the devlog ("test result: ok. N passed; 0 failed" per crate; note the total). If `--locked` fails because `Cargo.lock` would change, you added or moved a dependency in a way that changes resolution: that is expected only when the plan adds a dependency (not in W0); find out why.
 
-Once the Mac controller has merged the W0-G gate patch into `main` and you have merged `main` into your branch, the full gate runs on Windows too:
+With the W0-G gate patch in `main` (merge `main` into your branch), the full gate runs on Windows too (`pwsh scripts/ci-local.ps1` does all of it):
 
 ```powershell
 cargo xtask verify

@@ -110,8 +110,9 @@ minisign = "0.10"
 nix = { version = "0.31", default-features = false, features = ["socket", "user"] }
 
 # ---- Lints: gate file (CODEOWNERS). Deny centrally; tests are allowed via clippy.toml.
-# emblem-sys-mac and emblem-web-wk (ADR-002) repeat this table with `unsafe_code = "deny"`:
-# Cargo cannot override a single lint next to `workspace = true`. Keep the three in step.
+# emblem-sys-mac and emblem-web-wk (ADR-002), and emblem-sys-win and emblem-web-wv2 once they exist
+# (ADR-007), repeat this table with `unsafe_code = "deny"`: Cargo cannot override a single lint
+# next to `workspace = true`. Keep them in step.
 [workspace.lints.rust]
 unsafe_code = "forbid"
 

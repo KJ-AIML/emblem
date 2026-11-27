@@ -50,7 +50,7 @@ Read first: `CONTRIBUTING-WINDOWS.md`, then `docs/emblem/windows-handoff.md`, th
 | Step | Issue |
 |---|---|
 | W0-S cfg-gate the shared code | [#19](https://github.com/KJ-AIML/emblem/issues/19) |
-| W0-G gate patch so `cargo xtask verify` runs on Windows (owner-only) | [#20](https://github.com/KJ-AIML/emblem/issues/20) |
+| W0-G gate patch so `cargo xtask verify` runs on Windows (owner-approved 2026-11-27; written on the Mac, to be run on Windows) | [#20](https://github.com/KJ-AIML/emblem/issues/20) |
 | W1 window and one WebView2 page | [#21](https://github.com/KJ-AIML/emblem/issues/21) |
 | W1b script pipe | [#17](https://github.com/KJ-AIML/emblem/issues/17) |
 | W2 tabs, sleep, session, crashes, profiles, private; first numbers | [#22](https://github.com/KJ-AIML/emblem/issues/22) |

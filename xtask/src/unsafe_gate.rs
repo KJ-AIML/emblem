@@ -3,7 +3,7 @@
 //!
 //! Five checks:
 //! 1. **Allow-list.** The `unsafe` keyword appears only in the crates of [`UNSAFE_ALLOWED`]
-//!    (`emblem-sys-mac`, `emblem-web-wk`). Any `unsafe` token elsewhere is a violation, the
+//!    (`emblem-sys-mac`, `emblem-web-wk`, and from P7 `emblem-sys-win`, `emblem-web-wv2`: ADR-007). Any `unsafe` token elsewhere is a violation, the
 //!    `#[unsafe(no_mangle)]` attribute form included.
 //! 2. **`// SAFETY:` comment.** Every `unsafe` block, `unsafe fn`, `unsafe impl`, `unsafe trait`
 //!    and `unsafe extern` block has a plain `//` comment line starting with `SAFETY:` in a
@@ -72,11 +72,24 @@ pub const UNSAFE_ALLOWED: &[(&str, &str)] = &[
         "emblem-web-wk",
         "WKWebView, content rule lists, user scripts",
     ),
+    (
+        "emblem-sys-win",
+        "child HWND hosting, overlays, memory pressure, process stats, script pipe, Credential Manager, Windows Hello, the updater's system half (ADR-007)",
+    ),
+    (
+        "emblem-web-wv2",
+        "WebView2 WebEngine, request filters, user scripts (ADR-007)",
+    ),
 ];
 
 /// The module that holds the FFI guard in each unsafe crate (ADR-002 item 4): L5 crates never
 /// depend on each other, so each has its own, with the same contract.
-pub const GUARDS: &[(&str, &str)] = &[("emblem-sys-mac", "trampoline"), ("emblem-web-wk", "wk")];
+pub const GUARDS: &[(&str, &str)] = &[
+    ("emblem-sys-mac", "trampoline"),
+    ("emblem-web-wk", "wk"),
+    ("emblem-sys-win", "trampoline"),
+    ("emblem-web-wv2", "wv"),
+];
 
 /// One crate's sources: every `.rs` file under the crate directory, with its path relative to the
 /// repo root.
@@ -166,7 +179,7 @@ impl Violation {
                     show(file)
                 ),
                 None => format!(
-                    "verify[unsafe] FAIL {}:{line}  {what} in {krate}: this crate has no FFI guard\n  fix: FFI callbacks live in emblem-sys-mac (trampoline::guard) or emblem-web-wk (wk::guard) (R5, ADR-002 item 4)",
+                    "verify[unsafe] FAIL {}:{line}  {what} in {krate}: this crate has no FFI guard\n  fix: FFI callbacks live in the unsafe crates: emblem-sys-mac (trampoline::guard), emblem-web-wk (wk::guard), and on Windows emblem-sys-win (trampoline::guard) and emblem-web-wv2 (wv::guard) (R5, ADR-002 item 4, ADR-007)",
                     show(file)
                 ),
             },
@@ -190,13 +203,13 @@ impl Violation {
                         .map_or("absent".to_owned(), |v| format!("`{lint} = {v:?}`"))
                 };
                 format!(
-                    "verify[unsafe] FAIL {file}  [{section}] {lint}: expected {}, found {}\n  fix: keep the three lint tables in step (ADR-002 'Mechanics'): the root [workspace.lints] and, in emblem-sys-mac and emblem-web-wk, the same clippy table plus `undocumented_unsafe_blocks = \"deny\"` and `[lints.rust] unsafe_code = \"deny\"`",
+                    "verify[unsafe] FAIL {file}  [{section}] {lint}: expected {}, found {}\n  fix: keep the lint tables in step (ADR-002 'Mechanics', ADR-007): the root [workspace.lints] and, in every unsafe crate (emblem-sys-mac, emblem-web-wk, emblem-sys-win, emblem-web-wv2), the same clippy table plus `undocumented_unsafe_blocks = \"deny\"` and `[lints.rust] unsafe_code = \"deny\"`",
                     text(expected),
                     text(found)
                 )
             }
             Violation::NoWorkspaceLints { krate, manifest } => format!(
-                "verify[unsafe] FAIL {manifest}  {krate} does not take the workspace's lints (`[lints] workspace = true`): its own table, or none, can drop a deny lint (AGENTS.md 'Never crash, lints')\n  fix: add `[lints]` with `workspace = true` to {manifest} and no other lint table; only emblem-sys-mac and emblem-web-wk repeat the tables (ADR-002)"
+                "verify[unsafe] FAIL {manifest}  {krate} does not take the workspace's lints (`[lints] workspace = true`): its own table, or none, can drop a deny lint (AGENTS.md 'Never crash, lints')\n  fix: add `[lints]` with `workspace = true` to {manifest} and no other lint table; only the unsafe crates (emblem-sys-mac, emblem-web-wk, emblem-sys-win, emblem-web-wv2) repeat the tables (ADR-002, ADR-007)"
             ),
         }
     }
@@ -1603,7 +1616,22 @@ level = "deny"
         }
         assert_eq!(
             GUARDS,
-            &[("emblem-sys-mac", "trampoline"), ("emblem-web-wk", "wk")]
+            &[
+                ("emblem-sys-mac", "trampoline"),
+                ("emblem-web-wk", "wk"),
+                ("emblem-sys-win", "trampoline"),
+                ("emblem-web-wv2", "wv"),
+            ]
+        );
+        let names: Vec<&str> = UNSAFE_ALLOWED.iter().map(|(k, _)| *k).collect();
+        assert_eq!(
+            names,
+            [
+                "emblem-sys-mac",
+                "emblem-web-wk",
+                "emblem-sys-win",
+                "emblem-web-wv2"
+            ]
         );
     }
 }
