@@ -100,10 +100,11 @@ impl Stops {
         Stops { from, to }
     }
 
+    /// Both stops at `alpha` of their own alpha (`Hsla::opacity` already multiplies by it).
     fn faded(self, alpha: f32) -> Stops {
         Stops {
-            from: self.from.opacity(self.from.a * alpha),
-            to: self.to.opacity(self.to.a * alpha),
+            from: self.from.opacity(alpha),
+            to: self.to.opacity(alpha),
         }
     }
 }
@@ -387,5 +388,22 @@ mod tests {
         let code = &newtab[..newtab.find("#[cfg(test)]").unwrap_or(newtab.len())];
         assert!(!code.contains("include_bytes!"), "the PNG mark is back");
         assert!(code.contains("mark::mark("), "the new-tab page has no mark");
+    }
+
+    #[test]
+    fn fading_a_stop_multiplies_its_alpha_once() {
+        // A colour that is already half see-through, faded to half, is a quarter: not an eighth
+        // (`Hsla::opacity` multiplies by itself).
+        let half = gpui::hsla(0.6, 0.8, 0.5, 0.5);
+        let opaque = gpui::hsla(0.1, 0.5, 0.9, 1.);
+        let faded = Stops::new(half, opaque).faded(0.5);
+        assert!((faded.from.a - 0.25).abs() < 1e-6, "{}", faded.from.a);
+        assert!((faded.to.a - 0.5).abs() < 1e-6, "{}", faded.to.a);
+        assert_eq!(
+            (faded.from.h, faded.from.s, faded.from.l),
+            (half.h, half.s, half.l)
+        );
+        // Not faded at all: unchanged.
+        assert_eq!(Stops::new(half, opaque).faded(1.), Stops::new(half, opaque));
     }
 }
