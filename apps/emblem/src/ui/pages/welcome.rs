@@ -30,6 +30,8 @@ use emblem_blueprint::{Settings, TabsPosition};
 use emblem_domain::spaces::SPACE_ACCENT_NAMES;
 use emblem_domain::{BrowserState, InternalPage, SessionDoc};
 use emblem_primitives::TabId;
+use std::cell::Cell;
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
@@ -488,13 +490,161 @@ fn set_command(key: &str, value: Value) -> Cmd {
 //
 // The page is a 960 x 640 point frame (`onboarding.html`) centred in the slot, on a ground that fills
 // the slot: the cobalt field on screen 1, `PAGE` on screens 2 and 3. Colours and sizes are
-// `docs/emblem/design/peel/STYLE.md`'s; neutral surfaces come from `theme.rs`.
+// `docs/emblem/design/peel/STYLE.md`'s; neutral surfaces come from `theme.rs`. A slot smaller than
+// the frame (the window goes down to 520 x 360) keeps Skip and the bottom row on its edges and
+// scrolls the screen between them (`page_layout`).
 
 /// The frame the design is drawn in.
 const FRAME_W: f32 = 960.;
 const FRAME_H: f32 = 640.;
 /// The left and right margin of the screens and the nav.
 const MARGIN: f32 = 56.;
+/// The bottom row's margin in the narrowest slot.
+const MIN_MARGIN: f32 = 12.;
+/// Skip: its row's distance from the frame's top and right, and the room its button takes.
+const SKIP_TOP: f32 = 18.;
+const SKIP_RIGHT: f32 = 22.;
+const SKIP_W: f32 = 64.;
+const SKIP_H: f32 = 30.;
+/// The bottom row: the design's height, and the height when the slot is shorter than the frame.
+const NAV_H: f32 = 88.;
+const NAV_H_SHORT: f32 = 64.;
+/// The room Back (30 high) and Next / Start browsing (34 high) take in the bottom row, and the
+/// dots with room on each side.
+const BACK_W: f32 = 56.;
+const BACK_H: f32 = 30.;
+const NEXT_W: f32 = 150.;
+const NEXT_H: f32 = 34.;
+const DOTS_W: f32 = 42.;
+const DOTS_ROOM: f32 = 16.;
+
+/// A box in the slot, in points from its top left.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Rect {
+    pub fn right(&self) -> f32 {
+        self.x + self.w
+    }
+
+    pub fn bottom(&self) -> f32 {
+        self.y + self.h
+    }
+}
+
+#[cfg(test)]
+impl Rect {
+    /// `inner` lies wholly in this box.
+    pub fn holds(&self, inner: &Rect) -> bool {
+        inner.x >= self.x
+            && inner.y >= self.y
+            && inner.right() <= self.right()
+            && inner.bottom() <= self.bottom()
+    }
+
+    /// The two boxes share some area.
+    pub fn meets(&self, other: &Rect) -> bool {
+        self.x < other.right()
+            && other.x < self.right()
+            && self.y < other.bottom()
+            && other.y < self.bottom()
+    }
+}
+
+/// Where the page's parts go in a slot of a given size.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PageLayout {
+    /// What shows of the 960 x 640 frame: all of it, centred, when the slot is as big; else as
+    /// much as the slot has in each axis, and the screen scrolls inside it.
+    pub frame: Rect,
+    pub scrolls: bool,
+    /// Skip's row at the frame's top (a band of the page's ground when the screen scrolls).
+    pub header: Rect,
+    /// The room of Skip, at the frame's top right.
+    pub skip: Rect,
+    /// The bottom row, at the frame's bottom.
+    pub nav: Rect,
+    /// The bottom row's side margin.
+    pub margin: f32,
+    /// The room of Back (left) and of Next / Start browsing (right) in the bottom row.
+    pub back: Rect,
+    pub next: Rect,
+    /// The three dots fit between them.
+    pub dots: bool,
+}
+
+/// The page in a slot `slot_w` by `slot_h` points: see `PageLayout`. At 960 x 640 and above it is
+/// the design's frame exactly; below it Skip, Back and Next stay on the slot's edges.
+pub fn page_layout(slot_w: f32, slot_h: f32) -> PageLayout {
+    let (slot_w, slot_h) = (slot_w.max(0.), slot_h.max(0.));
+    let (w, h) = (slot_w.min(FRAME_W), slot_h.min(FRAME_H));
+    let frame = Rect {
+        x: (slot_w - w) / 2.,
+        y: (slot_h - h) / 2.,
+        w,
+        h,
+    };
+    let scrolls = w < FRAME_W || h < FRAME_H;
+    let header = Rect {
+        x: frame.x,
+        y: frame.y,
+        w,
+        h: SKIP_TOP * 2. + SKIP_H,
+    };
+    let skip = Rect {
+        x: frame.right() - SKIP_RIGHT - SKIP_W,
+        y: frame.y + SKIP_TOP,
+        w: SKIP_W,
+        h: SKIP_H,
+    };
+    let nav_h = if h < FRAME_H { NAV_H_SHORT } else { NAV_H };
+    let nav = Rect {
+        x: frame.x,
+        y: frame.bottom() - nav_h,
+        w,
+        h: nav_h,
+    };
+    // The design's margin at full width, narrowing with the frame.
+    let margin = (MARGIN * w / FRAME_W).clamp(MIN_MARGIN, MARGIN);
+    let back = Rect {
+        x: nav.x + margin,
+        y: nav.y + (nav_h - BACK_H) / 2.,
+        w: BACK_W,
+        h: BACK_H,
+    };
+    let next = Rect {
+        x: nav.right() - margin - NEXT_W,
+        y: nav.y + (nav_h - NEXT_H) / 2.,
+        w: NEXT_W,
+        h: NEXT_H,
+    };
+    PageLayout {
+        frame,
+        scrolls,
+        header,
+        skip,
+        nav,
+        margin,
+        back,
+        next,
+        dots: next.x - back.right() >= DOTS_W + 2. * DOTS_ROOM,
+    }
+}
+
+/// A `div` placed on `r` in the slot.
+fn at(r: Rect) -> Div {
+    div()
+        .absolute()
+        .left(px(r.x))
+        .top(px(r.y))
+        .w(px(r.w))
+        .h(px(r.h))
+}
 
 /// An opaque colour from `0xRRGGBB`.
 fn hex(rgb: u32) -> Hsla {
@@ -635,6 +785,9 @@ pub struct WelcomePage {
     changes: usize,
     /// How many times screen 3 was shown: its cards rise each time it appears.
     light_shown: usize,
+    /// The slot's size (width, height) as the last frame measured it: the page's layout
+    /// (`page_layout`) is made for it.
+    slot_size: Rc<Cell<Option<(f32, f32)>>>,
     /// The person's "reduce motion", read when the page is made and each time a Welcome tab is
     /// shown anew (never per frame): on, the page starts none of its animations and draws each
     /// screen settled (`hero_shown`). Only this page: GPUI's app-wide setting is left alone.
@@ -669,6 +822,7 @@ impl WelcomePage {
             hello_shown: 0,
             changes: 0,
             light_shown: 0,
+            slot_size: Rc::new(Cell::new(None)),
             still: crate::platform::sys::os::reduce_motion(),
             _subscriptions: subscriptions,
         }
@@ -1059,22 +1213,28 @@ impl WelcomePage {
         self.control(control, id, Ring::new(6., look.accent, look.page), body, cx)
     }
 
-    /// Skip, at the top right of every screen.
-    fn skip_button(&self, brand: bool, look: &Look, cx: &mut Context<WelcomePage>) -> AnyElement {
-        div()
-            .absolute()
-            .top(px(18.))
-            .right(px(22.))
+    /// Skip, at the top right of every screen (`PageLayout::skip`, in the slot).
+    fn skip_button(
+        &self,
+        l: &PageLayout,
+        brand: bool,
+        look: &Look,
+        cx: &mut Context<WelcomePage>,
+    ) -> AnyElement {
+        at(l.skip)
+            .flex()
+            .justify_end()
             .child(self.text_button(Control::Skip, "welcome-skip", copy::SKIP, brand, look, cx))
             .into_any_element()
     }
 
-    /// The bottom row: Back, the three dots, Next (Start browsing on the last screen).
-    fn nav(&self, look: &Look, cx: &mut Context<WelcomePage>) -> AnyElement {
+    /// The bottom row: Back, the three dots, Next (Start browsing on the last screen), at the
+    /// frame's bottom (`PageLayout::nav`, in the slot). The dots go when the row is too narrow.
+    fn nav(&self, l: &PageLayout, look: &Look, cx: &mut Context<WelcomePage>) -> AnyElement {
         let brand = self.model.screen == Screen::Hello;
         let back = if brand {
             // Hidden, but its room kept so the dots stay centred.
-            div().w(px(56.)).into_any_element()
+            div().w(px(BACK_W)).into_any_element()
         } else {
             self.text_button(Control::Back, "welcome-back", copy::BACK, false, look, cx)
         };
@@ -1112,18 +1272,20 @@ impl WelcomePage {
             look,
             cx,
         );
-        div()
-            .absolute()
-            .left_0()
-            .bottom_0()
-            .w(px(FRAME_W))
-            .h(px(88.))
-            .px(px(MARGIN))
+        let row = at(l.nav)
+            .px(px(l.margin))
             .flex()
             .items_center()
             .justify_between()
-            .child(back)
-            .child(dots)
+            .child(back);
+        // With the screen scrolling under it, the row has the page's ground (the field of screen
+        // 1 shows through: its sticker is drawn under the row either way).
+        let row = if l.scrolls && !brand {
+            row.bg(look.page)
+        } else {
+            row
+        };
+        row.when(l.dots, |row| row.child(dots))
             .child(next)
             .into_any_element()
     }
@@ -2288,14 +2450,36 @@ impl Render for WelcomePage {
             Screen::MakeItYours => self.make_it_yours(&look, cx),
             Screen::Light => self.light(&look, cx),
         };
-        let frame = div()
-            .relative()
-            .flex_none()
-            .w(px(FRAME_W))
-            .h(px(FRAME_H))
-            .child(screen)
-            .child(self.skip_button(brand, &look, cx))
-            .child(self.nav(&look, cx));
+        // The slot's size as the last frame measured it (the design's before the first): a change
+        // draws again once, with the new layout.
+        let (slot_w, slot_h) = self.slot_size.get().unwrap_or((FRAME_W, FRAME_H));
+        let l = page_layout(slot_w, slot_h);
+        let measured = self.slot_size.clone();
+        let me = cx.entity_id();
+        let measure = canvas(
+            move |bounds, window, _| {
+                let now = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+                if measured.get() != Some(now) {
+                    measured.set(Some(now));
+                    window.on_next_frame(move |_, cx| cx.notify(me));
+                }
+            },
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full();
+        // The design's 960 x 640 frame, in a box that scrolls when the slot is smaller.
+        let frame = at(l.frame).id("welcome-frame").overflow_scroll().child(
+            div()
+                .relative()
+                .flex_none()
+                .w(px(FRAME_W))
+                .h(px(FRAME_H))
+                .child(screen),
+        );
+        let header = (l.scrolls && !brand).then(|| at(l.header).bg(look.page));
         let mut page = div()
             .id("welcome-page")
             .track_focus(&self.focus)
@@ -2313,9 +2497,7 @@ impl Render for WelcomePage {
             .relative()
             .size_full()
             .overflow_hidden()
-            .flex()
-            .items_center()
-            .justify_center();
+            .child(measure);
         page = if brand {
             page.bg(linear_gradient(
                 135.,
@@ -2334,6 +2516,9 @@ impl Render for WelcomePage {
             page.bg(look.page)
         };
         page.child(frame)
+            .children(header)
+            .child(self.skip_button(&l, brand, &look, cx))
+            .child(self.nav(&l, &look, cx))
     }
 }
 
@@ -2885,6 +3070,71 @@ mod tests {
         const {
             assert!(crate::platform::CAN_PICK_FILE)
         };
+    }
+
+    #[test]
+    fn skip_back_and_next_stay_in_the_smallest_slot() {
+        use crate::ui::layout::{WINDOW_MIN_H, WINDOW_MIN_W};
+        // The window's minimum, and the slot inside it at its narrowest (the narrowest card under
+        // the toolbar).
+        let small = [
+            (WINDOW_MIN_W, WINDOW_MIN_H),
+            (520., 360.),
+            (crate::ui::layout::MIN_CARD_W, WINDOW_MIN_H - 60.),
+        ];
+        for (w, h) in small.into_iter().chain([(FRAME_W, FRAME_H), (1400., 900.)]) {
+            let l = page_layout(w, h);
+            let slot = Rect { x: 0., y: 0., w, h };
+            for (name, r) in [("skip", l.skip), ("back", l.back), ("next", l.next)] {
+                assert!(slot.holds(&r), "{name} {r:?} is outside the {w} x {h} slot");
+                assert!(
+                    l.frame.holds(&r),
+                    "{name} is outside the frame at {w} x {h}"
+                );
+            }
+            assert!(l.nav.holds(&l.back) && l.nav.holds(&l.next), "{w} x {h}");
+            assert!(l.header.holds(&l.skip), "{w} x {h}");
+            assert!(!l.back.meets(&l.next), "Back and Next overlap at {w} x {h}");
+            assert!(
+                !l.header.meets(&l.nav),
+                "Skip's row meets the bottom row at {w} x {h}"
+            );
+            assert!(slot.holds(&l.frame), "{w} x {h}");
+            assert_eq!(l.scrolls, w < FRAME_W || h < FRAME_H, "{w} x {h}");
+        }
+        // The window's minimum still has the dots; the narrowest card keeps Back and Next.
+        assert!(page_layout(520., 360.).dots);
+        // At the design's size it is the design: the frame whole, the margins and the row as
+        // `onboarding.html` has them, nothing scrolling.
+        let l = page_layout(FRAME_W, FRAME_H);
+        assert_eq!(
+            l.frame,
+            Rect {
+                x: 0.,
+                y: 0.,
+                w: FRAME_W,
+                h: FRAME_H
+            }
+        );
+        assert!(!l.scrolls && l.dots);
+        assert_eq!(
+            (l.margin, l.nav.h, l.nav.y),
+            (MARGIN, NAV_H, FRAME_H - NAV_H)
+        );
+        assert_eq!((l.skip.right(), l.skip.y), (FRAME_W - SKIP_RIGHT, SKIP_TOP));
+        // Bigger: the same frame, centred.
+        let big = page_layout(1400., 900.);
+        assert_eq!(
+            big.frame,
+            Rect {
+                x: 220.,
+                y: 130.,
+                w: FRAME_W,
+                h: FRAME_H
+            }
+        );
+        assert_eq!(big.margin, MARGIN);
+        assert_eq!(big.next.right(), 220. + FRAME_W - MARGIN);
     }
 
     #[test]
