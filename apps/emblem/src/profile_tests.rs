@@ -36,8 +36,8 @@ use serde_json::{Value, json};
 
 use crate::wiring::{
     AppHost, AppWeb, Dest, Launch, LaunchFacts, ProfileOp, ProfileReads, RecordKind, SwitchReport,
-    dest_of, launch as boot, load_parts, load_profile_part, load_world_part, open_profile_in,
-    profile_to_open, restore_params, spawn_writer, with_delete_answer,
+    dest_of, first_run, launch as boot, load_parts, load_profile_part, load_world_part,
+    open_profile_in, profile_to_open, restore_params, spawn_writer, with_delete_answer,
 };
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
@@ -364,6 +364,10 @@ struct Run {
     reports: Vec<SwitchReport>,
     /// What the launch said (a profile that could not be opened).
     fell_back: Option<(ProfileId, String)>,
+    /// The command `main` runs after the restore for a new profile (`wiring::first_run`): the
+    /// Welcome page. Kept, not run, so the other tests see the launch they always did;
+    /// `Run::welcome` runs it as `main` does.
+    first_run: Option<(&'static str, Value)>,
 }
 
 impl Run {
@@ -393,6 +397,7 @@ impl Run {
             clock,
             reports: Vec::new(),
             fell_back,
+            first_run: None,
         };
         run.engine.execute(
             "session.restore",
@@ -401,8 +406,19 @@ impl Run {
             &mut run.web,
             &mut run.host,
         )?;
+        run.first_run = first_run(run.engine.snapshot(), session.as_ref());
         run.check()?;
         Ok(run)
+    }
+
+    /// What `main` does after the restore: the first-run command, from the window (`Browser::ui`).
+    /// The id of the tab it opened, if it ran.
+    fn welcome(&mut self) -> Res<Option<TabId>> {
+        let Some((id, params)) = self.first_run.take() else {
+            return Ok(None);
+        };
+        let out = self.ui(id, params)?;
+        Ok(Some(serde_json::from_value(out["id"].clone())?))
     }
 
     /// The state tells the truth about the views (R1) and nothing was refused for an internal page.
@@ -549,6 +565,231 @@ fn files_under(dir: &Path) -> Vec<PathBuf> {
     }
     found.sort();
     found
+}
+
+/// The first-run Welcome page (Review Focus 1 to 3): a new world shows it once, in a normal tab, and
+/// sets the marker as it opens, so the next launch (or one after a crash) does not show it again.
+#[test]
+fn a_new_profile_gets_welcome_once_and_a_relaunch_does_not() -> Res<()> {
+    let dir = tempfile::tempdir()?;
+    let mut run = Run::launch(dir.path())?;
+    let id = run
+        .welcome()?
+        .ok_or("a new profile was not shown Welcome")?;
+    let tab = run
+        .state()
+        .strip
+        .tabs
+        .iter()
+        .find(|t| t.id == id)
+        .ok_or("no Welcome tab")?;
+    assert_eq!(
+        tab.url.as_ref().map(SiteUrl::as_str),
+        Some("emblem://welcome")
+    );
+    assert!(!tab.private);
+    assert_eq!(run.state().strip.selected, Some(id));
+    assert!(run.state().settings.welcome_shown);
+    // A crash right after: the marker was written when the page opened.
+    run.finish();
+    let mut run = Run::launch(dir.path())?;
+    assert!(run.state().settings.welcome_shown);
+    assert_eq!(run.welcome()?, None);
+    // Nor is the page itself restored.
+    assert!(!run.urls().iter().any(|u| u == "emblem://welcome"));
+    run.finish();
+    Ok(())
+}
+
+/// A crash: what is on disk under `dir` now, while the run still holds its files, copied to a new
+/// world folder. Nothing is flushed and no writer stops (a dropped `WriterHandle` writes what waits,
+/// so a drop is a clean end, not a crash): what a writer still holds in its window is lost, as it
+/// would be if the process died here. The copy is a new file, so it opens without the run's lock.
+fn crash_copy(dir: &Path) -> Res<tempfile::TempDir> {
+    let copy = tempfile::tempdir()?;
+    for file in files_under(dir) {
+        let to = copy.path().join(file.strip_prefix(dir)?);
+        if let Some(parent) = to.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::copy(&file, &to)?;
+    }
+    Ok(copy)
+}
+
+/// Review Focus 3: a crash right after the first-run Welcome opens does not show it again. The
+/// marker is written to the file as the page opens, not when the writer's window (1 s) closes.
+#[test]
+fn a_crash_right_after_welcome_opens_does_not_show_it_again() -> Res<()> {
+    let dir = tempfile::tempdir()?;
+    let mut run = Run::launch(dir.path())?;
+    run.welcome()?
+        .ok_or("a new profile was not shown Welcome")?;
+    // The process dies now: no shutdown, no flush.
+    let crashed = crash_copy(dir.path())?;
+    let mut again = Run::launch(crashed.path())?;
+    assert!(again.state().settings.welcome_shown, "the marker was lost");
+    assert_eq!(again.welcome()?, None, "Welcome was shown a second time");
+    again.finish();
+    run.finish();
+    Ok(())
+}
+
+/// Review Focus 1: a profile that has only history, or only bookmarks (no stored session), is not
+/// new and is not shown Welcome.
+#[test]
+fn a_profile_with_only_history_or_only_bookmarks_is_not_shown_welcome() -> Res<()> {
+    let mut state = with_tab();
+    let history_only = visit(&mut state, "https://a.example/", 5);
+    let mut tree = BookmarkTree::new();
+    tree.add(BookmarkTree::ROOT, "A", &url("https://a.example/"))?;
+    let event = Event::BookmarksChanged(Box::new(tree));
+    state.apply(&event);
+    let bookmarks_only = Persisted::from_event(&event, &state).ok_or("no bookmarks record")?;
+    for (what, record) in [("history", history_only), ("bookmarks", bookmarks_only)] {
+        let dir = tempfile::tempdir()?;
+        let writer = spawn_writer(Store::open(dir.path())?);
+        writer.submit(record);
+        writer.shutdown()?;
+        let mut run = Run::launch(dir.path())?;
+        assert!(
+            run.urls().is_empty(),
+            "{what}: a session was stored: {:?}",
+            run.urls()
+        );
+        assert!(!run.state().settings.welcome_shown, "{what}");
+        assert_eq!(run.welcome()?, None, "{what}: shown Welcome");
+        run.finish();
+    }
+    Ok(())
+}
+
+/// Review Focus 4: Skip (and Esc, which is Skip: `welcome::on_key`) after choices were made on
+/// screen 2 runs none of them, closes the page's tab and lands on a blank tab.
+#[test]
+fn skip_runs_no_choice_and_closes_the_welcome_tab() -> Res<()> {
+    use crate::ui::pages::welcome::{self, WelcomeModel};
+    let dir = tempfile::tempdir()?;
+    let mut run = Run::launch(dir.path())?;
+    let tab = run.welcome()?.ok_or("no Welcome")?;
+    let before = run.state().settings.clone();
+    let accent = run.state().spaces.current_space().accent;
+    let mut model = WelcomeModel::new(&before, accent);
+    model.next();
+    model.set_tabs(emblem_blueprint::TabsPosition::Top);
+    model.set_spaces(true);
+    model.set_accent(3);
+    assert_eq!(
+        welcome::on_key(&model, None, welcome::Key::Escape),
+        welcome::Act::Skip
+    );
+    let commands = welcome::skip_commands(&model, tab);
+    assert!(
+        !commands
+            .iter()
+            .any(|(id, _)| id == "settings.set" || id == "space.setAccent"),
+        "{commands:?}"
+    );
+    for (id, params) in commands {
+        run.ui(&id, params)?;
+    }
+    if welcome::needs_new_tab(&run.state().strip) {
+        run.ui("tab.new", json!({}))?;
+    }
+    assert_eq!(run.state().settings, before, "a setting changed");
+    assert_eq!(run.state().spaces.current_space().accent, accent);
+    assert!(!run.state().strip.tabs.iter().any(|t| t.id == tab));
+    assert!(!run.urls().iter().any(|u| u == "emblem://welcome"));
+    let selected = run.state().strip.selected_tab().ok_or("nothing selected")?;
+    assert!(crate::ui::pages::newtab::shows(selected));
+    run.finish();
+    Ok(())
+}
+
+/// Review Focus 5, through the engine: Spaces on with no swatch picked applies Blue; Spaces off runs
+/// neither `flags.spaces` nor `space.setAccent` and leaves both as they were.
+#[test]
+fn the_finish_commands_set_blue_with_spaces_on_and_nothing_with_them_off() -> Res<()> {
+    use crate::ui::pages::welcome::{FIRST_ACCENT, WelcomeModel};
+    for spaces in [true, false] {
+        let dir = tempfile::tempdir()?;
+        let mut run = Run::launch(dir.path())?;
+        run.welcome()?;
+        let mut model = WelcomeModel::new(&run.state().settings, 0);
+        model.next();
+        model.set_spaces(spaces);
+        let step = model.next();
+        let ids: Vec<&str> = step.run.iter().map(|(id, _)| id.as_str()).collect();
+        if !spaces {
+            assert_eq!(ids, ["settings.set"], "{:?}", step.run);
+        }
+        for (id, params) in step.run {
+            run.ui(&id, params)?;
+        }
+        let state = run.state();
+        assert_eq!(state.settings.flags.spaces, spaces);
+        let want = if spaces { FIRST_ACCENT } else { 0 };
+        assert_eq!(state.spaces.current_space().accent, want, "spaces {spaces}");
+        assert_eq!(emblem_domain::spaces::SPACE_ACCENT_NAMES[6], "Blue");
+        run.finish();
+    }
+    Ok(())
+}
+
+/// The Welcome page says how many bookmarks an import made: the links, not the folders that
+/// `bookmark.import`'s `added` counts with them.
+#[test]
+fn the_welcome_import_counts_bookmarks_not_folders() -> Res<()> {
+    use crate::ui::pages::welcome::{copy, imported_links};
+    let dir = tempfile::tempdir()?;
+    let mut run = Run::launch(dir.path())?;
+    let html = concat!(
+        "<DL><DT><H3>Reading</H3><DL>",
+        "<DT><A HREF=\"https://a.example/\">A</A>",
+        "<DT><H3>Deeper</H3><DL><DT><A HREF=\"https://b.example/\">B</A></DL>",
+        "<DT><A HREF=\"javascript:alert(1)\">left out</A>",
+        "</DL></DL>"
+    );
+    let answer = run.ui(
+        "bookmark.import",
+        crate::ui::pages::bookmarks::import_params(html),
+    )?;
+    // Two folders and two links made; the page says two bookmarks.
+    assert_eq!(answer["added"], json!(4));
+    let count = imported_links(&answer, &run.state().bookmarks);
+    assert_eq!(count, Some(2));
+    assert_eq!(copy::imported(2), "Imported 2 bookmarks");
+    // One link alone: "Imported 1 bookmark".
+    let one = run.ui(
+        "bookmark.import",
+        crate::ui::pages::bookmarks::import_params(
+            "<DL><DT><A HREF=\"https://c.example/\">C</A></DL>",
+        ),
+    )?;
+    let count = imported_links(&one, &run.state().bookmarks).ok_or("no count")?;
+    assert_eq!(copy::imported(count), "Imported 1 bookmark");
+    // An answer with no folder in it gives no count.
+    assert_eq!(
+        imported_links(&json!({ "added": 3 }), &run.state().bookmarks),
+        None
+    );
+    run.finish();
+    Ok(())
+}
+
+/// Review Focus 1: a profile with data from before the Welcome page (no marker) is not shown it.
+#[test]
+fn an_upgraded_profile_with_history_is_not_shown_welcome() -> Res<()> {
+    let dir = tempfile::tempdir()?;
+    let mut run = Run::launch(dir.path())?;
+    let a = run.open("https://a.example/")?;
+    run.visit(a, "https://a.example/", "A")?;
+    run.finish();
+    let mut run = Run::launch(dir.path())?;
+    assert!(!run.state().settings.welcome_shown);
+    assert_eq!(run.welcome()?, None);
+    run.finish();
+    Ok(())
 }
 
 #[test]

@@ -77,12 +77,43 @@ fn path_of(url: &objc2_foundation::NSURL) -> Option<std::path::PathBuf> {
     url.path().map(|p| std::path::PathBuf::from(p.to_string()))
 }
 
+/// A file the person picked: its name (the last part of its path) and its text, or why it could
+/// not be read. The Welcome page shows the name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PickedText {
+    pub name: String,
+    pub text: Result<String, PanelError>,
+}
+
+/// The picked file at `path`: its name, and its text as `read_text_limited` reads it.
+fn picked(path: &Path, max_bytes: usize) -> PickedText {
+    PickedText {
+        name: path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        text: read_text_limited(path, max_bytes),
+    }
+}
+
 /// Shows an open panel with `message`; when the person picks a file, `done` gets its text (at most
 /// `max_bytes`). `Ok(None)` when the panel is cancelled. See the module docs.
 pub fn open_text_file(
     message: &str,
     max_bytes: usize,
     done: impl FnOnce(Result<Option<String>, PanelError>) + 'static,
+) {
+    open_named_text_file(message, max_bytes, move |result| {
+        done(result.and_then(|chosen| chosen.map(|p| p.text).transpose()));
+    });
+}
+
+/// `open_text_file`, with the file's name kept even when it could not be read (`PickedText`).
+/// `Ok(None)` when the panel is cancelled; `Err` only off the main thread.
+pub fn open_named_text_file(
+    message: &str,
+    max_bytes: usize,
+    done: impl FnOnce(Result<Option<PickedText>, PanelError>) + 'static,
 ) {
     let Some(mtm) = MainThreadMarker::new() else {
         trampoline::guard(|| done(Err(PanelError::OffMainThread)));
@@ -107,7 +138,7 @@ pub fn open_text_file(
             }
             let chosen = shown.URL().as_deref().and_then(path_of);
             match chosen {
-                Some(path) => done(read_text_limited(&path, max_bytes).map(Some)),
+                Some(path) => done(Ok(Some(picked(&path, max_bytes)))),
                 None => done(Ok(None)),
             }
         });
@@ -252,6 +283,25 @@ mod tests {
     use super::*;
     use std::cell::Cell;
     use std::rc::Rc;
+
+    #[test]
+    fn a_picked_file_carries_its_name_and_its_text_or_why_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("bookmarks_11_27_26.html");
+        std::fs::write(&file, "<DL></DL>").unwrap();
+        assert_eq!(
+            picked(&file, 100),
+            PickedText {
+                name: "bookmarks_11_27_26.html".to_owned(),
+                text: Ok("<DL></DL>".to_owned()),
+            }
+        );
+        // Too big, or not there: the name is still known, and nothing is read.
+        assert_eq!(picked(&file, 3).text, Err(PanelError::TooLarge(3)));
+        let gone = picked(&dir.path().join("Reading list.txt"), 10);
+        assert_eq!(gone.name, "Reading list.txt");
+        assert!(matches!(gone.text, Err(PanelError::Io(_))));
+    }
 
     #[test]
     fn a_file_is_read_up_to_the_limit_and_no_further() {

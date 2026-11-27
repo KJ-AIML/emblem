@@ -2842,9 +2842,13 @@ mod tests {
                     // Every menu command has its shortcut, so the menu shows it, except the ones
                     // that have none by convention or by design (Next and Previous Space).
                     let command = action.as_any().downcast_ref::<RunCommand>().unwrap();
+                    // Emblem > Welcome… (issue #4) opens a page no key opens: Search has none.
+                    let welcome = command.id == "page.open"
+                        && command.params == Some(crate::menu::WELCOME_PARAMS);
                     assert!(
                         keymap.iter().any(|(_, c)| c == command)
-                            || NO_SHORTCUT_BY_CONVENTION.contains(&command.id),
+                            || NO_SHORTCUT_BY_CONVENTION.contains(&command.id)
+                            || welcome,
                         "{command:?} has no shortcut"
                     );
                 }
@@ -2930,7 +2934,8 @@ mod tests {
                 json!("downloads"),
                 json!("history"),
                 json!("passwords"),
-                json!("settings")
+                json!("settings"),
+                json!("welcome")
             ]
         );
     }

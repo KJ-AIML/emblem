@@ -6,7 +6,7 @@
 //! The tests read the same data: every shortcut is a menu item and every menu item that has no
 //! shortcut says why, and no chord is bound twice.
 //!
-//! - **Emblem**: About, Check for Updates…, Settings…, Passwords… ⌥⌘L (P4), Services (AppKit
+//! - **Emblem**: About, Welcome… (issue #4), Check for Updates…, Settings…, Passwords… ⌥⌘L (P4), Services (AppKit
 //!   fills it), Hide Emblem
 //!   ⌘H, Hide Others ⌥⌘H, Show All, Quit Emblem ⌘Q.
 //! - **File**, **Edit**, **View**, **Tabs**, **Bookmarks**, **History**: Emblem's commands, in
@@ -334,6 +334,9 @@ fn main_window(cx: &App) -> Option<WindowHandle<WindowView>> {
         .find_map(|w| w.downcast::<WindowView>())
 }
 
+/// The params of Emblem > Welcome… (`page.open`).
+pub(crate) const WELCOME_PARAMS: &str = r#"{"page":"welcome"}"#;
+
 fn command(name: &'static str, id: &'static str) -> MenuItem {
     MenuItem::action(name, RunCommand::new(id))
 }
@@ -561,6 +564,14 @@ pub fn menus_for(model: &MenuModel) -> Vec<Menu> {
     vec![
         Menu::new("Emblem").items([
             MenuItem::action("About Emblem", About),
+            // Issue #4: the first-run page, again. No key (Search has none either).
+            MenuItem::action(
+                "Welcome\u{2026}",
+                RunCommand {
+                    id: "page.open",
+                    params: Some(WELCOME_PARAMS),
+                },
+            ),
             command("Check for Updates\u{2026}", UPDATE_CHECK_NOW),
             MenuItem::separator(),
             bound("Settings\u{2026}", "page.open", "cmd-,"),
@@ -720,6 +731,11 @@ mod tests {
             // macOS apps leave Check for Updates… unbound, and an update is never installed by a
             // key press mid-session.
             Box::new(RunCommand::new(UPDATE_CHECK_NOW)),
+            // Welcome… (issue #4): Search's has no key either.
+            Box::new(RunCommand {
+                id: "page.open",
+                params: Some(WELCOME_PARAMS),
+            }),
             // The standard app and window items macOS leaves unbound.
             Box::new(About),
             Box::new(ShowAll),
@@ -764,6 +780,7 @@ mod tests {
     const TODAYS_MENUS: &[&str] = &[
         "# Emblem",
         "About Emblem = emblem::About",
+        "Welcome… = page.open {\"page\":\"welcome\"}",
         "Check for Updates… = update.checkNow",
         "-",
         "Settings… = page.open {\"page\":\"settings\"}",
@@ -1422,6 +1439,7 @@ mod tests {
             lines(&menu_named("Emblem")),
             [
                 "About Emblem",
+                "Welcome\u{2026}",
                 "Check for Updates\u{2026}",
                 "-",
                 "Settings\u{2026}",
@@ -1435,6 +1453,28 @@ mod tests {
                 "-",
                 "Quit Emblem",
             ]
+        );
+    }
+
+    /// Issue #4: Emblem > Welcome… opens the Welcome page, right after About, with no key.
+    #[test]
+    fn welcome_is_in_the_emblem_menu_after_about() {
+        let app = tree(&menus()[..1]);
+        let about = app.iter().position(|l| l == "About Emblem = emblem::About");
+        let welcome = app
+            .iter()
+            .position(|l| l == "Welcome\u{2026} = page.open {\"page\":\"welcome\"}");
+        assert_eq!(welcome, about.map(|i| i + 1), "{app:?}");
+        // Nothing binds a key to it.
+        let action = RunCommand {
+            id: "page.open",
+            params: Some(WELCOME_PARAMS),
+        };
+        assert!(
+            !global_bindings(&Keymap::default())
+                .iter()
+                .any(|(_, a)| a.partial_eq(&action)),
+            "Welcome… has a key"
         );
     }
 

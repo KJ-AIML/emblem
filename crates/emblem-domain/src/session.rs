@@ -21,7 +21,8 @@
 //!   closed-tab list.
 //! - **Internal pages** are kept by their URL (`emblem://history`, ...) and come back as
 //!   `Life::Internal`, never with a web view. A reader tab (`emblem://reader?tab=N`) is not kept:
-//!   it names a tab by an id that only lasts one run.
+//!   it names a tab by an id that only lasts one run. Neither is the Welcome page
+//!   (`emblem://welcome`): it is shown once.
 //!
 //! Reading never crashes (Review Focus 1). `from_json` returns `SessionError::Unreadable` for
 //! bytes that are not a session and `SessionError::NewerVersion` for one a later Emblem wrote, so
@@ -365,8 +366,9 @@ fn restore_strip(
 }
 
 /// Does a session keep a tab at `url`? Every web page and blank tab, and the internal pages
-/// that stand on their own (`emblem://history`, `bookmarks`, `downloads`, `settings`, `hidden`). Not a
-/// reader (`emblem://reader?tab=N`), which names a tab by an id that a restart does not keep, nor
+/// that stand on their own (`emblem://history`, `bookmarks`, `downloads`, `settings`, `hidden`,
+/// `passwords`). Not the Welcome page (`emblem://welcome`), which is shown once and is not brought
+/// back by a relaunch, nor a reader (`emblem://reader?tab=N`), which names a tab by an id that a restart does not keep, nor
 /// an `emblem:` URL that is no page at all.
 fn keeps(url: Option<&SiteUrl>) -> bool {
     match url {
@@ -381,6 +383,7 @@ fn keeps(url: Option<&SiteUrl>) -> bool {
                     | InternalPage::Passwords
             )
         ),
+        // The Welcome page and a reader are not kept (see above).
         _ => true,
     }
 }
@@ -688,12 +691,15 @@ mod tests {
         // A reader names a tab by its id, which a restart does not keep: it is left out. (It is a
         // web-view tab, not an internal page: it has a view while it is open.)
         let reader = with_url(tab(4, Life::Background, 0), "emblem://reader?tab=1");
+        // The Welcome page is shown once: a relaunch does not bring it back.
+        let welcome = with_url(tab(6, Life::Internal, 0), "emblem://welcome");
         let s = strip(
             vec![
                 with_url(tab(1, Life::Background, 0), "https://one.example/"),
                 history,
                 settings,
                 reader,
+                welcome,
                 hidden,
             ],
             Some(2),

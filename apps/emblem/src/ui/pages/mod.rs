@@ -3,7 +3,7 @@
 //!
 //! The downloads page (`downloads`), the history page (`history`), the bookmarks page
 //! (`bookmarks`), the settings page (`settings`), the hidden-items page (`hidden`) and the
-//! Passwords page (`passwords`, P4) are their own.
+//! Passwords page (`passwords`, P4) are their own, and so is the Welcome page (`welcome`, issue #4).
 //! The new-tab page (`newtab`) is the page of a blank tab, a tab with no address that no page
 //! opened: it is not an `emblem://` page (the tab is not `Life::Internal`), the page slot draws it
 //! where a web view would be placed (`newtab::shows`). The reader is not one of them:
@@ -19,6 +19,7 @@ pub mod history;
 pub mod newtab;
 pub mod passwords;
 pub mod settings;
+pub mod welcome;
 
 use emblem_domain::{BrowserState, InternalPage, Life, Strip};
 use gpui::{
@@ -45,6 +46,7 @@ pub fn view_for(page: InternalPage) -> Option<PageView> {
         InternalPage::Settings => settings::EMPTY,
         InternalPage::Hidden => hidden::EMPTY,
         InternalPage::Passwords => passwords::OFF,
+        InternalPage::Welcome => "Welcome to Emblem.",
         InternalPage::Reader { .. } => return None,
     };
     Some(PageView {
@@ -83,6 +85,7 @@ pub fn slot_page(
     history: &Entity<history::HistoryPage>,
     bookmarks: &Entity<bookmarks::BookmarksPage>,
     settings: &Entity<settings::SettingsPage>,
+    welcome: &Entity<welcome::WelcomePage>,
 ) -> Option<AnyElement> {
     let view = selected_page(&state.strip)?;
     if view.title == InternalPage::Downloads.title() {
@@ -102,6 +105,9 @@ pub fn slot_page(
     }
     if view.title == InternalPage::Settings.title() {
         return Some(settings.clone().into_any_element());
+    }
+    if view.title == InternalPage::Welcome.title() {
+        return Some(welcome.clone().into_any_element());
     }
     Some(view.into_any_element())
 }
@@ -138,13 +144,14 @@ mod tests {
     use emblem_domain::{InternalPage, Life, Strip, Tab};
     use emblem_primitives::{Millis, SiteUrl, SurfaceId, TabId};
 
-    const PAGES: [InternalPage; 6] = [
+    const PAGES: [InternalPage; 7] = [
         InternalPage::History,
         InternalPage::Bookmarks,
         InternalPage::Downloads,
         InternalPage::Settings,
         InternalPage::Hidden,
         InternalPage::Passwords,
+        InternalPage::Welcome,
     ];
 
     #[test]

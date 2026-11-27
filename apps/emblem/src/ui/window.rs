@@ -82,6 +82,7 @@ use crate::ui::pages::bookmarks::BookmarksPage;
 use crate::ui::pages::history::HistoryPage;
 use crate::ui::pages::settings::SettingsPage;
 use crate::ui::pages::slot_page;
+use crate::ui::pages::welcome::WelcomePage;
 use crate::ui::peek::{Outcome, PEEK_EDGE, PeekAction, Reporter};
 use crate::ui::peek_panel::{PeekOverlay, SidebarPanel};
 use crate::ui::sidebar::{self, ScrollKey};
@@ -712,6 +713,8 @@ pub struct WindowView {
     bookmarks: Entity<BookmarksPage>,
     /// The settings page's view (`emblem://settings`): it keeps its search and its open picker.
     settings: Entity<SettingsPage>,
+    /// The Welcome page's view (`emblem://welcome`): its screen and choices while it is open.
+    welcome: Entity<WelcomePage>,
     /// The bookmarks bar under the toolbar, drawn only while its flag is on.
     bar: Entity<BookmarksBar>,
     slot_focus: FocusHandle,
@@ -834,6 +837,9 @@ impl WindowView {
         let history = cx.new(|cx| HistoryPage::new(browser.clone(), cx));
         let bookmarks = cx.new(|cx| BookmarksPage::new(browser.clone(), cx));
         let settings = cx.new(|cx| SettingsPage::new(browser.clone(), cx));
+        let slot_focus = cx.focus_handle();
+        let welcome =
+            cx.new(|cx| WelcomePage::new(browser.clone(), host.clone(), slot_focus.clone(), cx));
         let bar = cx.new(|cx| BookmarksBar::new(browser.clone(), cx));
         let subscriptions = vec![
             cx.subscribe_in(&banner, window, |this, _, e: &BannerEvent, window, cx| {
@@ -902,8 +908,9 @@ impl WindowView {
             history,
             bookmarks,
             settings,
+            welcome,
             bar,
-            slot_focus: cx.focus_handle(),
+            slot_focus,
             host,
             overlay,
             overlay_place: SharedPlace::default(),
@@ -1918,6 +1925,7 @@ impl Render for WindowView {
                 &self.history,
                 &self.bookmarks,
                 &self.settings,
+                &self.welcome,
             ),
         );
 

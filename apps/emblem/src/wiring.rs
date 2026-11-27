@@ -257,6 +257,9 @@ pub struct AppHost {
     /// A profile that was deleted left its database file behind (`DeleteOutcome::files_left`) since
     /// `take_files_left`.
     files_left: bool,
+    /// The world's file has `Settings::welcome_shown` set: it was read so at launch, or the first
+    /// settings record that set it was written at once (`persist`).
+    marker_on_disk: bool,
 }
 
 impl AppHost {
@@ -281,7 +284,15 @@ impl AppHost {
             replies: Replies::default(),
             pid_file,
             files_left: false,
+            marker_on_disk: false,
         }
+    }
+
+    /// The world's file already has the Welcome page's marker (it was read so at launch): no
+    /// settings record has to be written at once for it.
+    pub fn with_marker_on_disk(mut self, on_disk: bool) -> AppHost {
+        self.marker_on_disk = on_disk;
+        self
     }
 
     /// Says where the world's folder is, so that `enter_profile` can open another profile's file in
@@ -557,12 +568,24 @@ impl Host for AppHost {
             }
             return;
         }
+        // The settings record that first sets the Welcome page's marker is written now, not when
+        // the writer's window closes: a crash in that window would lose it and show the page again
+        // (Review Focus 3). Once per world; every other record waits as before.
+        let marker =
+            !self.marker_on_disk && matches!(p.get(), Record::Settings(s) if s.welcome_shown);
         let writer = match dest_of(p.get()) {
             Dest::World => self.world.as_ref(),
             Dest::Profile => self.profile_writer(),
         };
         if let Some(writer) = writer {
             writer.submit(p);
+            if marker {
+                // `with_store` writes what is pending before it runs, and waits for it.
+                match writer.with_store(|_| ()) {
+                    Ok(()) => self.marker_on_disk = true,
+                    Err(e) => log(&format!("the Welcome marker was not written at once: {e}")),
+                }
+            }
         }
     }
 
@@ -1336,7 +1359,9 @@ pub fn launch(profile: Profile, facts: LaunchFacts) -> Launch {
         ..BrowserState::with_settings(settings)
     }
     .enter_profile(parts);
-    let mut host = AppHost::new(spawn_writer(store), pid_file, read_only).with_world_dir(dir);
+    let mut host = AppHost::new(spawn_writer(store), pid_file, read_only)
+        .with_world_dir(dir)
+        .with_marker_on_disk(state.settings.welcome_shown);
     if let Some((id, profile_store)) = other {
         host = host.with_open_profile(id, spawn_writer(profile_store));
     }
@@ -1616,6 +1641,20 @@ pub fn test_shield_extra(value: &str) -> Vec<Rule> {
             }
         })
         .collect()
+}
+
+/// What the launch runs after `session.restore` for a new profile (`main` and the profile tests
+/// both call this): `page.open {page: "welcome"}` from the window, which opens the Welcome page in a
+/// normal tab, selected, and sets `welcome_shown` as it opens. `None` for a profile that has seen
+/// it, has data, or whose selected tab is private (`welcome::first_run_decision`). `state` is the
+/// state after the restore; `session` the stored session it was given. A test world follows the
+/// same rule with its own profile and marker (R9).
+pub fn first_run(
+    state: &BrowserState,
+    session: Option<&SessionDoc>,
+) -> Option<(&'static str, Value)> {
+    let facts = crate::ui::pages::welcome::ProfileFacts::of(state, session);
+    crate::ui::pages::welcome::first_run_command(&facts)
 }
 
 /// The params of `session.restore`: the stored session, or one with no tabs.

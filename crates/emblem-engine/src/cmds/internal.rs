@@ -1,8 +1,11 @@
-//! The internal pages (`emblem://history`, `bookmarks`, `downloads`, `settings`, `hidden`, `passwords`, `reader`): tabs
+//! The internal pages (`emblem://history`, `bookmarks`, `downloads`, `settings`, `hidden`, `passwords`, `welcome`, `reader`): tabs
 //! the window draws itself, with `Life::Internal` and never a web view (R1).
 //!
 //! - `page.open {page}`, UI only: the page's tab, selected, or a new one after the selected tab.
-//!   The keymap binds ⌘Y, ⇧⌘J, ⌘, ⌥⌘B and ⌥⌘L to it.
+//!   The keymap binds ⌘Y, ⇧⌘J, ⌘, ⌥⌘B and ⌥⌘L to it. `page.open {page: "welcome"}` (the launch
+//!   for a new profile, and Emblem > Welcome…) also sets the first-run marker
+//!   `Settings::welcome_shown` the first time, when the page opens rather than when it ends, so a
+//!   crash cannot show it again.
 //! - `open_page`: what `page.open` does, and what `tab.new`, `tab.navigate` and `field.submit`
 //!   do with a page's URL. There is at most one tab per page: an opener finds the page's tab
 //!   before it makes one.
@@ -39,6 +42,7 @@ pub(crate) enum PageName {
     Settings,
     Hidden,
     Passwords,
+    Welcome,
 }
 
 impl From<PageName> for InternalPage {
@@ -50,6 +54,7 @@ impl From<PageName> for InternalPage {
             PageName::Settings => InternalPage::Settings,
             PageName::Hidden => InternalPage::Hidden,
             PageName::Passwords => InternalPage::Passwords,
+            PageName::Welcome => InternalPage::Welcome,
         }
     }
 }
@@ -62,7 +67,7 @@ pub(crate) struct OpenPageParams {
 
 /// `page.open {page}`, UI: selects the tab that shows `page`, or opens one after the selected
 /// tab and selects it. The tab is `Life::Internal`, titled with the page's name, and gets no web
-/// view. Answers the tab's id.
+/// view. Answers the tab's id. For the Welcome page it also sets `welcome_shown` (once).
 pub(crate) struct PageOpen;
 
 impl Command for PageOpen {
@@ -92,6 +97,11 @@ impl Command for PageOpen {
 
     fn run(ctx: &mut Ctx<'_>, p: OpenPageParams) -> Result<Outcome<Opened>, CmdError> {
         let id = open_page(ctx, p.page.into(), false)?;
+        if p.page == PageName::Welcome && !ctx.state().settings.welcome_shown {
+            let mut settings = ctx.state().settings.clone();
+            settings.welcome_shown = true;
+            ctx.emit(Event::SettingsChanged(settings));
+        }
         Ok(Outcome::Ready(Opened { id }))
     }
 }

@@ -448,6 +448,11 @@ fn start(
             wiring::restore_params(session.as_ref()),
             cx,
         );
+        // The Welcome page, for a new profile only (issue #4): a normal tab, the marker set as it
+        // opens (`wiring::first_run`).
+        if let Some((id, params)) = wiring::first_run(b.state(), session.as_ref()) {
+            b.ui(id, params, cx);
+        }
         if cfg!(debug_assertions) {
             let tabs = &b.state().strip.tabs;
             let with_view = tabs.iter().filter(|t| t.life.has_view()).count();

@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+<!-- One-colour mark (currentColor) for menus, trays, 16 px. The sticker body has a gap cut along the flap so the peel
+     reads in one colour; the gap is widened from the prototype (cut control 303.7 -> 250) so it stays open at 16 px. -->
+<path transform="translate(12 12) rotate(45 512 512)" fill-rule="evenodd" d="M672,252.3 A305,305 0 1 0 672,771.7 Z M672,252.3 Q250,512 672,771.7 Z" fill="currentColor"/>
+<path transform="translate(12 12) rotate(45 512 512)" d="M672,252.3 Q425.5,512 672,771.7 Z" fill="currentColor"/>
+</svg>

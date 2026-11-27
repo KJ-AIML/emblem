@@ -53,6 +53,16 @@ pub const PLAIN_PASTE_ACCEL: &str = "cmd-shift-v";
 #[cfg(windows)]
 pub const PLAIN_PASTE_ACCEL: &str = "ctrl-shift-v";
 
+/// The OS's open panel is in, so a page can ask the person for a file. The Welcome page offers
+/// "Bring your bookmarks" only then (`welcome::light_layout`).
+#[cfg(target_os = "macos")]
+pub const CAN_PICK_FILE: bool = true;
+
+/// Windows: `emblem_sys_win::panels` answer "cancelled" at once until W4, so a "Choose file…"
+/// would do nothing: the Welcome page does not offer the step.
+#[cfg(windows)]
+pub const CAN_PICK_FILE: bool = false;
+
 /// Whether Microsoft Edge WebView2 Runtime is missing on this machine. Windows only: on macOS
 /// WebKit ships with the OS and nothing asks.
 #[cfg(windows)]

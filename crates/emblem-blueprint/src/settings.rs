@@ -109,6 +109,11 @@ pub struct Settings {
     /// not a whole number takes the default. Not on the Settings page: it has no control there, the
     /// drag handle is its control.
     pub sidebar_width: u32,
+    /// Has the Welcome page (`emblem://welcome`) been shown in this world? False until it first
+    /// opens; `page.open {page: "welcome"}` sets it then (not when it ends, so a crash cannot show
+    /// it again). The launch shows the page only to a new profile without this marker. Not on the
+    /// Settings page: Emblem > Welcome… is its way back.
+    pub welcome_shown: bool,
     /// One switch per add-on, all off until turned on (R6). The Settings page lists them from
     /// the schema, so a flag cannot exist without its switch.
     pub flags: Flags,
@@ -127,6 +132,7 @@ impl Default for Settings {
             keep_awake_hosts: BTreeSet::new(),
             popup_sites: BTreeSet::new(),
             sidebar_width: SIDEBAR_WIDTH_DEFAULT,
+            welcome_shown: false,
             flags: Flags::default(),
         }
     }
@@ -285,6 +291,8 @@ struct Stored {
     #[serde(deserialize_with = "tolerant")]
     sidebar_width: Option<u64>,
     #[serde(deserialize_with = "tolerant")]
+    welcome_shown: Option<bool>,
+    #[serde(deserialize_with = "tolerant")]
     flags: Option<Flags>,
 }
 
@@ -308,6 +316,7 @@ impl From<Stored> for Settings {
             sidebar_width: stored
                 .sidebar_width
                 .map_or(default.sidebar_width, clamp_sidebar_width),
+            welcome_shown: stored.welcome_shown.unwrap_or(default.welcome_shown),
             flags: stored.flags.unwrap_or(default.flags),
         }
     }
@@ -480,6 +489,25 @@ mod tests {
     }
 
     #[test]
+    fn old_settings_files_read_with_welcome_shown_false() {
+        assert!(!Settings::default().welcome_shown);
+        // A file from before the Welcome page has no key: it reads as not shown, and the rest of
+        // it is read as usual.
+        for text in ["{}", r#"{"shield":false,"tabs_position":"top"}"#] {
+            let s: Settings = serde_json::from_str(text).unwrap();
+            assert!(!s.welcome_shown, "{text}");
+        }
+        let s: Settings = serde_json::from_str(r#"{"welcome_shown":true,"shield":false}"#).unwrap();
+        assert!(s.welcome_shown);
+        assert!(!s.shield);
+        // A value of the wrong type is the default for this field only.
+        let s: Settings =
+            serde_json::from_str(r#"{"welcome_shown":"yes","shield":false}"#).unwrap();
+        assert!(!s.welcome_shown);
+        assert!(!s.shield);
+    }
+
+    #[test]
     fn sidebar_width_defaults_to_200() {
         assert_eq!(Settings::default().sidebar_width, 200);
         assert_eq!(Settings::default().sidebar_width, SIDEBAR_WIDTH_DEFAULT);
@@ -568,6 +596,9 @@ mod tests {
     const NOT_ON_THE_PAGE: &[&str] = &[
         // Dragged on the sidebar's edge (`window.setSidebarWidth`); double-click resets it.
         "sidebar_width",
+        // The first-run marker: set by `page.open {page: "welcome"}` when the Welcome page opens,
+        // never by a person (Emblem > Welcome… opens the page again whatever it says).
+        "welcome_shown",
     ];
 
     #[test]
@@ -597,6 +628,7 @@ mod tests {
             keep_awake_hosts: BTreeSet::from(["meet.example".to_owned()]),
             popup_sites: BTreeSet::from(["popups.example".to_owned()]),
             sidebar_width: 300,
+            welcome_shown: true,
             flags: Flags {
                 search_suggest: true,
                 bookmarks_bar: true,
