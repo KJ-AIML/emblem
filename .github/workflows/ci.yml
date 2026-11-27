@@ -1,10 +1,11 @@
 # CI. Gate file: CODEOWNERS (the owner reviews .github/**).
 #
-# `check` is the one job: fmt, clippy (also the backstop for SAFETY comments), xtask verify,
-# the licence check and the notices check, on macOS because Emblem builds only there for now.
-# `ci-ok` always runs and is the one check to require in branch protection: it fails when
-# `check` failed, was cancelled or was skipped. Do not require `check` directly.
-# `scripts/ci-local.sh` runs the same steps on a laptop.
+# `check` is the macOS job: fmt, clippy (also the backstop for SAFETY comments), xtask verify,
+# the licence check and the notices check. `check-windows` is the Windows job (P7, ADR-007): the same
+# gates without the two macOS-only crates (emblem-sys-mac, emblem-web-wk), which cannot be built
+# there. `ci-ok` always runs and is the one check to require in branch protection: it fails when
+# `check` or `check-windows` failed, was cancelled or was skipped. Do not require the jobs directly.
+# `scripts/ci-local.sh` (macOS) and `scripts/ci-local.ps1` (Windows) run the same steps on a laptop.
 #
 # No remote exists yet, so this file does nothing until the owner adds one. Until then
 # scripts/ci-local.sh and the pre-push hook (scripts/git-hooks/pre-push) are the gate.
@@ -57,20 +58,49 @@ jobs:
       - name: THIRD_PARTY_NOTICES.md is up to date
         run: scripts/notices.sh --check
 
+  # Windows 11 (P7, ADR-007). The two macOS-only crates are excluded from clippy; `cargo xtask
+  # verify` excludes them from its test gate by itself. The notices check is a bash script: it
+  # runs in the macOS job.
+  check-windows:
+    name: windows · fmt · clippy · verify · licences
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the pinned toolchain (rust-toolchain.toml)
+        shell: pwsh
+        run: |
+          $channel = (Select-String -Path rust-toolchain.toml -Pattern '^channel = "(.*)"').Matches[0].Groups[1].Value
+          rustup toolchain install $channel --profile minimal --component rustfmt --component clippy
+          rustup show active-toolchain
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.20.2
+      - name: cargo fmt --all --check
+        run: cargo fmt --all --check
+      - name: cargo clippy (deny warnings; the macOS-only crates excluded)
+        run: cargo clippy --workspace --exclude emblem-sys-mac --exclude emblem-web-wk --all-targets --locked -- -D warnings
+      - name: cargo xtask verify
+        run: cargo xtask verify
+      - name: cargo deny check licenses bans
+        run: cargo deny check licenses bans
+
   # Always runs. This is the branch-protection check.
   ci-ok:
     name: ci-ok
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    needs: [check]
+    needs: [check, check-windows]
     if: always()
     steps:
-      - name: Fail if the check job failed, was cancelled or was skipped
+      - name: Fail if a job failed, was cancelled or was skipped
         run: |
           set -eu
           echo "check=${{ needs.check.result }}"
-          if [ "${{ needs.check.result }}" != "success" ]; then
-            echo "ci-ok: the check job failed, was cancelled or was skipped"
+          echo "check-windows=${{ needs.check-windows.result }}"
+          if [ "${{ needs.check.result }}" != "success" ] || [ "${{ needs.check-windows.result }}" != "success" ]; then
+            echo "ci-ok: a job failed, was cancelled or was skipped"
             exit 1
           fi
           echo "ci-ok: every job succeeded"

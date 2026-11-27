@@ -51,10 +51,26 @@ pub fn selected(gate: &str, opts: &Options) -> bool {
     opts.only.as_deref().is_none_or(|only| only == gate)
 }
 
-/// `cargo test` arguments of the `tests` gate: the whole workspace, nothing excluded. (The P0
-/// spike is outside the workspace, so there is nothing to exclude.)
+/// `cargo test` arguments of the `tests` gate: the whole workspace, nothing excluded on macOS.
+/// (The P0 spike is outside the workspace, so there is nothing to exclude.) On Windows the two
+/// macOS-only crates cannot be built, so they are excluded (ADR-007).
 pub fn test_args() -> Vec<&'static str> {
-    vec!["test", "--workspace", "--locked"]
+    #[cfg(windows)]
+    {
+        vec![
+            "test",
+            "--workspace",
+            "--exclude",
+            "emblem-sys-mac",
+            "--exclude",
+            "emblem-web-wk",
+            "--locked",
+        ]
+    }
+    #[cfg(not(windows))]
+    {
+        vec!["test", "--workspace", "--locked"]
+    }
 }
 
 /// What one gate reports.
@@ -155,7 +171,20 @@ mod tests {
         let args = test_args();
         assert_eq!(args[0], "test");
         assert!(args.contains(&"--workspace"));
-        assert!(!args.iter().any(|a| a.starts_with("--exclude")), "{args:?}");
+        // macOS (and any other Unix) builds everything; Windows excludes exactly the two crates
+        // that only build on macOS.
+        let excluded: Vec<&str> = args
+            .windows(2)
+            .filter(|w| w[0] == "--exclude")
+            .map(|w| w[1])
+            .collect();
+        #[cfg(windows)]
+        assert_eq!(excluded, ["emblem-sys-mac", "emblem-web-wk"], "{args:?}");
+        #[cfg(not(windows))]
+        assert!(
+            excluded.is_empty() && !args.contains(&"--exclude"),
+            "{args:?}"
+        );
         assert!(
             !args.contains(&"-p") && !args.contains(&"--package"),
             "{args:?}"
