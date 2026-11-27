@@ -14,18 +14,26 @@
 //! be reached (no Emblem running on that world, it closed the connection, or the server is not
 //! ours); 64 for a command line that is not one of the verbs.
 
+#[cfg(unix)]
 use std::io::{self, BufRead as _, BufReader, Write as _};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::ExitCode;
+#[cfg(unix)]
 use std::time::Duration;
 
+#[cfg(unix)]
 use emblem_primitives::World;
+#[cfg(unix)]
 use serde_json::{Value, json};
 
 /// What `emblem-bench help` prints. It names every command a script may call (the commands on
 /// the SCRIPT surface): `cargo xtask verify` (gate `commands-complete`) reads this constant and
 /// fails when a SCRIPT command of the registry is not named in it.
+#[cfg(unix)]
 pub const HELP: &str = "\
 usage: emblem-bench --world NAME <verb> [args]
 
@@ -102,17 +110,21 @@ tab.moveToSpace
 ";
 
 /// `wait`'s timeout when none is given, in milliseconds.
+#[cfg(unix)]
 const DEFAULT_WAIT_MS: u64 = 15_000;
 
 /// How long the CLI waits for an answer beyond what the command itself may take: the engine
 /// answers every pending request (a load, a page script, a screenshot within 10 s), so this only
 /// fires when the app is stuck.
+#[cfg(unix)]
 const ANSWER_SLACK: Duration = Duration::from_secs(30);
 
 /// The longest a page command waits in the engine (`page.text`, `page.screenshot`).
+#[cfg(unix)]
 const PAGE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// What went wrong, and so the exit status.
+#[cfg(unix)]
 #[derive(Debug, PartialEq)]
 enum Fail {
     /// 64: the command line.
@@ -123,6 +135,7 @@ enum Fail {
     Unreachable(String),
 }
 
+#[cfg(unix)]
 impl Fail {
     fn code(&self) -> u8 {
         match self {
@@ -134,6 +147,7 @@ impl Fail {
 }
 
 /// A verb and its arguments.
+#[cfg(unix)]
 #[derive(Debug, Clone, PartialEq)]
 enum Verb {
     Help,
@@ -149,16 +163,19 @@ enum Verb {
 }
 
 /// The command line, read.
+#[cfg(unix)]
 #[derive(Debug, Clone, PartialEq)]
 struct Cli {
     world: Option<World>,
     verb: Verb,
 }
 
+#[cfg(unix)]
 fn usage(why: impl Into<String>) -> Fail {
     Fail::Usage(why.into())
 }
 
+#[cfg(unix)]
 fn tab_id(s: &str) -> Result<u64, Fail> {
     s.parse::<u64>()
         .map_err(|_| usage(format!("`{s}` is not a tab id (a number)")))
@@ -166,6 +183,7 @@ fn tab_id(s: &str) -> Result<u64, Fail> {
 
 /// Reads the arguments after the program name, by hand. `--world NAME` (or `--world=NAME`) may
 /// come anywhere; the first other argument is the verb.
+#[cfg(unix)]
 fn parse(args: &[String]) -> Result<Cli, Fail> {
     let mut world = None;
     let mut rest: Vec<&str> = Vec::new();
@@ -237,6 +255,7 @@ fn parse(args: &[String]) -> Result<Cli, Fail> {
 }
 
 /// Where the world's profile and socket are.
+#[cfg(unix)]
 struct Paths {
     profile: PathBuf,
     socket: PathBuf,
@@ -245,6 +264,7 @@ struct Paths {
 /// The socket of `world` the way the app binds it (`emblem_store::client_socket_path`): in the
 /// profile folder, or in the folder `$TMPDIR` names when the profile path is too long for a socket
 /// (with no `$TMPDIR` it says what to set: this CLI does not link the window stack to ask the system).
+#[cfg(unix)]
 fn paths(world: &World) -> Result<Paths, Fail> {
     let home = std::env::var_os("HOME")
         .filter(|h| !h.is_empty())
@@ -254,6 +274,7 @@ fn paths(world: &World) -> Result<Paths, Fail> {
 }
 
 /// `paths` for the given `HOME` and `TMPDIR`.
+#[cfg(unix)]
 fn paths_in(home: &Path, tmpdir: Option<&std::ffi::OsStr>, world: &World) -> Result<Paths, Fail> {
     let profile = emblem_store::profile_dir(home, world);
     let socket =
@@ -262,6 +283,7 @@ fn paths_in(home: &Path, tmpdir: Option<&std::ffi::OsStr>, world: &World) -> Res
 }
 
 /// The uid of the process on the other end of `stream` (`getpeereid`).
+#[cfg(unix)]
 fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
     nix::unistd::getpeereid(stream)
         .map(|(uid, _gid)| uid.as_raw())
@@ -269,12 +291,14 @@ fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
 }
 
 /// Our own uid.
+#[cfg(unix)]
 fn our_uid() -> u32 {
     nix::unistd::getuid().as_raw()
 }
 
 /// Is the server whose uid is `peer` the one we may talk to? Only us: another user's process on
 /// the socket's path, or a peer whose uid cannot be read, is refused.
+#[cfg(unix)]
 fn check_server(peer: io::Result<u32>, ours: u32, socket: &Path) -> Result<(), Fail> {
     match peer {
         Ok(uid) if uid == ours => Ok(()),
@@ -290,12 +314,14 @@ fn check_server(peer: io::Result<u32>, ours: u32, socket: &Path) -> Result<(), F
 }
 
 /// One connection to the socket.
+#[cfg(unix)]
 struct Conn {
     stream: UnixStream,
     reader: BufReader<UnixStream>,
     next_id: u64,
 }
 
+#[cfg(unix)]
 impl Conn {
     /// Connects to `socket`, and only to a server that is us (`check_server`).
     fn open(socket: &Path) -> Result<Conn, Fail> {
@@ -368,6 +394,7 @@ impl Conn {
 }
 
 /// `<code>: <message>` of an `err` object.
+#[cfg(unix)]
 fn error_line(err: &Value) -> String {
     let code = err.get("code").and_then(Value::as_str).unwrap_or("?");
     let message = err.get("message").and_then(Value::as_str).unwrap_or("");
@@ -375,6 +402,7 @@ fn error_line(err: &Value) -> String {
 }
 
 /// The `ok` of an answer, or its `err` as a failure.
+#[cfg(unix)]
 fn answer_value(mut answer: Value) -> Result<Value, Fail> {
     if let Some(err) = answer.get("err") {
         return Err(Fail::Command(error_line(err)));
@@ -386,11 +414,13 @@ fn answer_value(mut answer: Value) -> Result<Value, Fail> {
 }
 
 /// The screenshot's file name in the world's `screenshots` folder: ours, by pid and tab.
+#[cfg(unix)]
 fn shot_name(pid: u32, id: u64) -> String {
     format!("bench-{pid}-{id}.png")
 }
 
 /// Runs `verb` over `conn` and returns what to print.
+#[cfg(unix)]
 fn run(verb: &Verb, conn: &mut Conn, profile: &Path) -> Result<Value, Fail> {
     let quick = Duration::ZERO;
     match verb {
@@ -449,11 +479,13 @@ fn run(verb: &Verb, conn: &mut Conn, profile: &Path) -> Result<Value, Fail> {
     }
 }
 
+#[cfg(unix)]
 fn say(to: &mut dyn io::Write, text: &str) {
     // Nowhere to report a closed stdout or stderr.
     let _ignored = writeln!(to, "{text}");
 }
 
+#[cfg(unix)]
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let done = parse(&args).and_then(|cli| {
@@ -484,7 +516,14 @@ fn main() -> ExitCode {
     }
 }
 
+#[cfg(windows)]
+fn main() -> std::process::ExitCode {
+    eprintln!("emblem-bench: the Windows script pipe comes with P7 W1b");
+    std::process::ExitCode::from(2)
+}
+
 #[cfg(test)]
+#[cfg(unix)]
 mod tests {
     use super::*;
     use std::os::unix::net::UnixListener;

@@ -196,6 +196,7 @@ mod tests {
 
     /// An argument that is not UTF-8 (the system allows any bytes in one) is refused like any other
     /// bad name, in one line, where `std::env::args()` would have panicked.
+    #[cfg(unix)]
     #[test]
     fn a_non_utf8_argument_is_refused_not_a_panic() {
         use std::os::unix::ffi::OsStringExt as _;

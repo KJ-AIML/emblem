@@ -20,23 +20,36 @@
 //! stdout fails.
 
 #[cfg(test)]
+#[cfg(unix)]
 mod fakes;
+#[cfg(unix)]
 mod link;
+#[cfg(unix)]
 mod rpc;
+#[cfg(unix)]
 mod server;
+#[cfg(unix)]
 mod tools;
+#[cfg(unix)]
 mod untrusted;
+#[cfg(unix)]
 mod world;
 
+#[cfg(unix)]
 use std::ffi::{OsStr, OsString};
+#[cfg(unix)]
 use std::io::{self, Write as _};
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::ExitCode;
 
+#[cfg(unix)]
 use emblem_primitives::World;
 
 /// The socket of `world` and its profile folder, the way the app and `emblem-bench` find them
 /// (`HOME`, and `TMPDIR` when the socket does not fit in the profile folder).
+#[cfg(unix)]
 fn locate(world: &World) -> Result<(PathBuf, PathBuf), String> {
     let home = std::env::var_os("HOME")
         .filter(|h| !h.is_empty())
@@ -47,6 +60,7 @@ fn locate(world: &World) -> Result<(PathBuf, PathBuf), String> {
 
 /// `locate` for the given `HOME` and `TMPDIR`. It does not ask the system for a folder when there is
 /// no `TMPDIR` (that would link the window stack into a headless server): it says what to set.
+#[cfg(unix)]
 fn locate_in(
     home: &Path,
     tmpdir: Option<&OsStr>,
@@ -57,11 +71,13 @@ fn locate_in(
     Ok((socket, profile))
 }
 
+#[cfg(unix)]
 fn say(text: &str) {
     // Nowhere to report a closed stderr.
     let _ignored = writeln!(io::stderr(), "emblem-mcp: {text}");
 }
 
+#[cfg(unix)]
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     // First of all, before anything is looked for: which world, and refusing the ones it must not
@@ -99,4 +115,10 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+#[cfg(windows)]
+fn main() -> std::process::ExitCode {
+    eprintln!("emblem-mcp: the Windows script pipe comes with P7 W1b");
+    std::process::ExitCode::from(2)
 }

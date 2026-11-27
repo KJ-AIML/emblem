@@ -115,14 +115,25 @@ struct Engine {
 
 impl Engine {
     fn new(dir: &Path) -> Res<Engine> {
-        let mut e = Engine {
-            state: BrowserState::default(),
-            writer: Writer::spawn(Store::open(dir)?, Duration::from_millis(20)),
-        };
+        let mut e = Engine::resume(dir, BrowserState::default())?;
         let mut tab = Tab::new(TabId(1), Millis(0));
         tab.url = Some(url("https://example.com/")?);
         e.emit(Event::TabOpened(tab));
         Ok(e)
+    }
+
+    /// Reopens the writer on `dir` with the in-memory `state` (used after shutting down the writer
+    /// so Windows' mandatory `LockFileEx` lock lets `rows_on_disk` read `emblem.redb`).
+    fn resume(dir: &Path, state: BrowserState) -> Res<Engine> {
+        Ok(Engine {
+            state,
+            writer: Writer::spawn(Store::open(dir)?, Duration::from_millis(20)),
+        })
+    }
+
+    fn shutdown(self) -> Res<BrowserState> {
+        self.writer.shutdown()?;
+        Ok(self.state)
     }
 
     fn emit(&mut self, event: Event) {
@@ -169,10 +180,12 @@ fn icons_dropped_for_room_are_not_in_the_file_and_a_restart_loads_within_the_lim
         e.store_icon(&run, n, &png)?;
     }
     e.wait_for(u64::try_from(ICON_CAP)? + 1)?;
+    let state = e.shutdown()?;
     assert_eq!(
         shape(&rows_on_disk(dir.path())?),
         (Some(0), Some(ICON_CAP - 1), ICON_CAP)
     );
+    let mut e = Engine::resume(dir.path(), state)?;
 
     // 1,000 more sites: the 1,000 oldest are dropped, in memory and from the table.
     for n in ICON_CAP..ICON_CAP + 1_000 {
@@ -215,7 +228,9 @@ fn icons_over_the_byte_budget_are_dropped_from_the_file_too() -> Res<()> {
     }
     // The first 100 are on disk (the tab's session record is the 101st record) before any is dropped.
     e.wait_for(101)?;
+    let state = e.shutdown()?;
     assert_eq!(shape(&rows_on_disk(dir.path())?), (Some(0), Some(99), 100));
+    let mut e = Engine::resume(dir.path(), state)?;
     for n in 100..200 {
         e.store_icon(&run, n, &big)?;
     }

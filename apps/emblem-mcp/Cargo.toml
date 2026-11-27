@@ -14,10 +14,12 @@ workspace = true
 emblem-primitives.workspace = true
 emblem-store.workspace = true
 serde_json.workspace = true
-# The server's uid (`getpeereid`), without `unsafe`: a socket planted by another user is refused.
-nix.workspace = true
 # A screenshot goes back as base64 text. Already in the tree.
 base64.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+# The server's uid (`getpeereid`), without `unsafe`: a socket planted by another user is refused.
+nix.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
@@ -25,6 +27,8 @@ tempfile.workspace = true
 # test worlds only.
 emblem-engine.workspace = true
 emblem-domain.workspace = true
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
 # The live test (`tests/live.rs`, ignored) removes the WebKit data store of its own test world:
 # `config::world_store_id` names it.
 emblem-web-wk.workspace = true

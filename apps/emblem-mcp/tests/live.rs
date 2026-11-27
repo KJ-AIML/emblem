@@ -8,6 +8,8 @@
 //! is `t16mcp<pid>`: its profile folder and its WebKit data store are removed at the end, by exact
 //! path, and the app is stopped. Nothing of the real profile is opened (R9).
 
+#![cfg(target_os = "macos")]
+
 use std::error::Error;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::TcpListener;

@@ -2,7 +2,19 @@
 
 You are an AI coding agent on the owner's Windows PC. You have never seen this project. This file tells you what it is, the rules you must obey, how to set up the machine, what to do first, and how to report back. Read all of it before you run anything. Every command here is meant to be pasted as written (PowerShell unless it says otherwise).
 
-Written 2026-11-24 by the P7 planner on the Mac. The plan you execute is `docs/plans/2026-11-24-emblem-p7-windows-plan.md` (the Mac workspace keeps a twin of it outside the repo). This handoff summarises it; where they differ, the plan wins, and `docs/decisions/ADR-*.md` win over both.
+Written 2026-11-24 by the P7 planner on the Mac. **Refreshed 2026-11-27** for `main` = `9d55f74` (P4 passwords is in `main`, the repo is on GitHub, issues exist): section 0 is the new state, sections 3.3, 6, 7, 8.2 and 9 were corrected. The short version of the set-up and the flow is `CONTRIBUTING-WINDOWS.md` at the repo root. The plan you execute is `docs/plans/2026-11-24-emblem-p7-windows-plan.md` (the Mac workspace keeps a twin of it outside the repo). This handoff summarises it; where they differ, the plan wins, and `docs/decisions/ADR-*.md` win over both.
+
+---
+
+## 0. State of `main` when you start (2026-11-27)
+
+- **Where:** `https://github.com/KJ-AIML/emblem`, branch `main` = `9d55f74`. The repo is **private** until release 0.1.0 (the owner gives you access: sign in with `gh auth login`).
+- **What is in `main`:** everything the Mac browser has up to and including **P4 passwords** (flag `passwords`, off by default), P3e page tools, P5a spaces, P6 chrome and the F15 updater core (its feed follows GitHub Releases, ADR-008 Proposed; updates are off until the owner makes a signing key). So the P7 plan's "P4 is in progress, 50 Effect variants on `main`" is out of date: **`main` has 64 `Effect` variants, 32 `WebEvent` variants, 128 commands, and the vault ports** (`VaultStore`, `Authenticator`, `SecretBoard` in `crates/emblem-engine/src/ports.rs`; `Capabilities` has `sign_in_forms` and `passkeys`). W5 (passwords) is no longer waiting for P4; it waits for W2.
+- **What is not in `main`, and will not arrive soon:** split view and several windows (P5b, `Effect::OpenWindow`/`CloseWindow`), extensions (P6x, about ten `Extension*` effects, `Capabilities::extensions`, ADR-006). They are paused until after 0.1.0, so you will not get surprise `Effect` variants for a while. When they come, section 7 tells you what to do.
+- **Release 0.1.0 is macOS only.** Windows is not part of it; your work lands in `main` step by step and ships in a later release.
+- **Mac test numbers at this commit:** 2,956 passed, 0 failed, 148 ignored (live-window tests are ignored by default). Your Windows numbers will differ (the Mac crates and `xtask` are excluded, Unix-only tests are `cfg`-ed out): write the totals you see in the devlog.
+- **Where the work is tracked:** GitHub issues, milestone `windows`, labels `platform:windows` and `phase:p7`. Pinned issue #1 is the phase status. The steps: #19 W0-S (**yours, first**), #20 W0-G (owner-only gate patch), #21 W1, #17 W1b, #22 W2, #23 W3, #24 W4, #25 W5, #26 W6. Say in a comment that you are on a step.
+- **Docs for contributors:** `CONTRIBUTING-WINDOWS.md` (set-up, flow, checks, troubleshooting), `docs/CODEMAP.md` (where code goes, the port seams), `ROADMAP.md`.
 
 ---
 
@@ -63,6 +75,7 @@ xtask/                  the gates: `cargo xtask verify`
 - **Never add `#[allow(...)]`** (the only exception is `#![allow(unsafe_code)]` at the top of a module in a platform crate). Fix the warning instead; on Windows that usually means a `#[cfg(...)]` on the item that is unused there.
 - Edition 2024, toolchain `1.99.0` (pinned in `rust-toolchain.toml`), no `tokio` in L0-L3, env vars prefixed `EMBLEM_`.
 - **Tests first:** write the failing test, then the code. The tree must build at every commit.
+- **Test modules: never `#[cfg(all(test, unix))]`.** Clippy's allow-unwrap-in-tests only sees a module whose attribute is exactly `#[cfg(test)]`. Write `#[cfg(test)]` and `#[cfg(unix)]` (or `#[cfg(target_os = "macos")]`) as two attributes: otherwise it passes on Windows (the module is not compiled there) and fails clippy on the Mac.
 - **An `Effect` match in the Windows engine has no `_ =>` arm.** Every variant gets its own arm, so a new variant added on the Mac line fails to compile on Windows and forces a decision. An effect Windows cannot do returns `Err(WebError::new("unsupported on Windows: <Variant>"))`, never a panic.
 - `Capabilities` on Windows is built as a full struct literal (no `..Default::default()`), for the same reason.
 
@@ -130,9 +143,25 @@ A version number (`pv`) means it is there. If not: `winget install --id Microsof
 
 ### 3.3 Get the repo
 
-The repo is on GitHub: `https://github.com/KJ-AIML/emblem` (private until the 0.1.0 release; the owner gives you access). Use way **B** with that URL; way A (a bundle file) stays as a fallback. The pinned issue #1 and the issues of the `windows` milestone track the steps.
+The repo is on GitHub: `https://github.com/KJ-AIML/emblem` (private until the 0.1.0 release; the owner gives you access). Sign in first (`gh auth login`, or the Git Credential Manager prompt on the first clone), then use way **B**. Way A (a bundle file) is only a fallback if GitHub is not available: the bundle the Mac side made earlier (`emblem-main.bundle`) is **older than `main`** (before P4), so refresh it before you rely on it.
 
-**A. A git bundle file (default).** On the Mac, the controller runs (Mac shell, for reference):
+**B. The GitHub remote (default).**
+
+```powershell
+mkdir C:\dev -Force; cd C:\dev
+git clone https://github.com/KJ-AIML/emblem.git emblem
+cd C:\dev\emblem
+git log --oneline -3          # the newest commit must be 9d55f74 or later
+# your work:
+git checkout -b win/w0-cfg
+git push -u origin win/w0-cfg
+```
+
+Push only `win/*` branches. Never push `main` (the repo's pre-push hook also refuses a push to an existing `main`), never force-push a branch the Mac side has fetched. Open a pull request into `main` when a step is done; the Mac side builds it on macOS and merges it. **Do not turn on the repo's pre-push hook** (`git config core.hooksPath scripts/git-hooks`): it runs `scripts/ci-local.sh`, a bash script that builds the Mac crates, which cannot work on Windows until W0-G adds the PowerShell twin. A fresh clone does not have the hook on.
+
+Use a short path like `C:\dev\emblem`: deep paths and Windows' 260-character limit do not mix.
+
+**A. A git bundle file (fallback only).** On the Mac, the controller runs (Mac shell, for reference):
 
 ```sh
 git -C <the Mac checkout of emblem> bundle create ~/emblem-main.bundle main
@@ -161,21 +190,6 @@ git bundle verify C:\dev\win-w0-cfg.bundle
 
 The owner copies it to the Mac, where the controller runs `git fetch ~/win-w0-cfg.bundle win/w0-cfg:win/w0-cfg`.
 
-**B. A private git remote (if the owner creates one, for example a private GitHub repository).**
-
-```powershell
-cd C:\dev
-git clone <URL the owner gives you> emblem
-cd C:\dev\emblem
-git checkout main
-# your work:
-git push -u origin win/w0-cfg
-```
-
-Push only `win/*` branches. Never push `main`, never force-push a branch the Mac side has fetched.
-
-Use a short path like `C:\dev\emblem`: deep paths and Windows' 260-character limit do not mix.
-
 ### 3.4 First build (proves the toolchain)
 
 ```powershell
@@ -199,7 +213,7 @@ These pure crates (L0-L2) should compile and pass on Windows unchanged: the audi
 5. `docs/decisions/ADR-002-unsafe-crates.md` (how an unsafe crate is allowed and checked).
 6. `crates/emblem-engine/src/ports.rs` and `effects.rs` (what your engine implements), `crates/emblem-web-wk/src/lib.rs` around `impl WebEngine for WkEngine` (how the Mac engine does it), `crates/emblem-sys-mac/src/lib.rs` (the list of what the system layer offers the app).
 
-The other plans in `docs/plans/` are the Mac line's (P4 passwords, P5b split view and windows, P6x extensions). Skim them only to know what will arrive in `main`.
+The other plans in `docs/plans/` are the Mac line's. P4 passwords is already in `main` (its plan tells you what the vault ports mean for W5); P5b split view and windows and P6x extensions are paused. Skim them only to know what will arrive later in `main`.
 
 ## 5. What is macOS-only today
 
@@ -222,11 +236,11 @@ Goal: everything except the two Mac crates and `xtask` compiles, passes clippy a
 
 Do these, each as its own commit, tests first where there is behaviour:
 
-1. **`crates/emblem-store/src/socket.rs`**: line 17 `use std::os::unix::fs::MetadataExt as _;` and `check_socket_dir` (about lines 154-170) become `#[cfg(unix)]`. The pure `socket_dir_problem` stays. The test module's Unix tests (line 175 imports `PermissionsExt`, `symlink`) become `#[cfg(unix)]`. The tests of the `sun_path` and `$TMPDIR` rules (`script_socket_place`, `script_socket_path`, `client_socket_path`; around lines 360-400 they compare against paths like `/Users/me/Library/Application Support/Emblem (t1)/script.sock`) describe a Unix-only rule and will fail on Windows only because `Path::join` writes `\`: put `#[cfg(unix)]` on them and say so in the devlog. Callers of `check_socket_dir` in the apps are Unix-only anyway (step 5).
+1. **`crates/emblem-store/src/socket.rs`**: line 17 `use std::os::unix::fs::MetadataExt as _;` and `check_socket_dir` (about lines 154-170) become `#[cfg(unix)]`. The pure `socket_dir_problem` stays. The test module's Unix tests (its `use std::os::unix::fs::{PermissionsExt as _, symlink}` is at line 175; the helpers `folder_with`, `our_uid` and the test `fallback_dir_must_be_ours_0700` use it) become `#[cfg(unix)]`. The tests of the `sun_path` and `$TMPDIR` rules (`the_temporary_folder_decision_table`, `the_place_follows_the_length_of_the_profile_path`, `a_client_looks_in_the_temporary_folder_only_when_it_must`, lines 332-400; they compare against paths like `/var/folders/ab/cd/T/` and `/Users/me/Library/Application Support/Emblem (t1)`) describe a Unix-only rule and will fail on Windows only because `Path::join` writes `\`: put `#[cfg(unix)]` on them and say so in the devlog. (Line numbers moved when P4 landed; find the items by name.) Callers of `check_socket_dir` in the apps are Unix-only anyway (step 5).
 
    **General rule for a test that fails on Windows:** first decide whether the rule it tests is Unix-only by nature (Unix sockets, file modes, symlinks, `/`-rooted macOS paths): then `#[cfg(unix)]` on that test and a line in the devlog. If the rule should hold on Windows too, the test stays and the code (or an expected value built with string literals where `Path::join` would be right) is fixed. Never delete a test, never `#[ignore]` it.
-2. **`crates/emblem-net/src/fetch.rs:118-127`** `create_new_private`: `.mode(0o600)` and its `use std::os::unix::fs::OpenOptionsExt` only `#[cfg(unix)]`; on Windows the same `create_new(true)` without a mode (the folder's ACL is the user's). Update the doc comment to say so.
-3. **Tests that use Unix links or modes** become `#[cfg(unix)]`, nothing else about them changes: `crates/emblem-store/tests/profile_files.rs:223` (its test fn), `crates/emblem-net/tests/file.rs:179, 375, 386` (their test fns).
+2. **`crates/emblem-net/src/fetch.rs`, `create_new_private` (about lines 119-129)**: `.mode(0o600)` and its `use std::os::unix::fs::OpenOptionsExt` only `#[cfg(unix)]`; on Windows the same `create_new(true)` without a mode (the folder's ACL is the user's). Update the doc comment to say so.
+3. **Tests that use Unix links or modes** become `#[cfg(unix)]`, nothing else about them changes: in `crates/emblem-store/tests/profile_files.rs` the test `a_profile_folder_that_is_a_link_is_not_followed` (its `symlink` is at line 223); in `crates/emblem-net/tests/file.rs` the tests `the_body_lands_in_the_file_with_its_hash_and_a_private_mode` (uses `PermissionsExt`, line 250) and `a_link_at_the_destination_is_not_followed` (uses `symlink`, lines 447 and 458). That is two tests in `emblem-net`, not three: the line numbers in the first version of this file were from before P4.
 4. **`crates/emblem-engine/src/cmds/page_tools.rs:117-138`** `check_save_path` (audit b4). Write tests first in `crates/emblem-engine/tests/page_tools.rs`: `C:\Users\me\a.pdf` and `\\server\share\a.pdf` and `\\?\C:\a.pdf` are accepted; `C:a.pdf`, `a.pdf`, `C:\` and `C:\x\.pdf` are refused with the same messages as today. Then accept a drive path (`[A-Za-z]:\`) or a UNC path (`\\`) as absolute, and take the file name after the last `/` or `\`. No `cfg`: the rule is the same on every OS. Every existing test must still pass unchanged.
 5. **`apps/emblem-bench`, `apps/emblem-mcp`**: in each `Cargo.toml`, move `nix` to `[target.'cfg(unix)'.dependencies]`; in `apps/emblem-mcp/Cargo.toml` move the dev-dependency `emblem-web-wk` to `[target.'cfg(target_os = "macos")'.dev-dependencies]`. In each `src/main.rs`, put `#[cfg(unix)]` on every `mod` line and on the existing `main` and its helpers, and add:
    ```rust
@@ -240,7 +254,7 @@ Do these, each as its own commit, tests first where there is behaviour:
 6. **`apps/emblem`**: in `Cargo.toml` move `emblem-sys-mac`, `emblem-web-wk` and `nix` to `[target.'cfg(target_os = "macos")'.dependencies]` (and `emblem-web-wk`'s uses in dev-dependencies, if any, likewise). In `src/main.rs` put `#[cfg(target_os = "macos")]` on every `mod` line, every `use` and the existing `main`, and add a `#[cfg(not(target_os = "macos"))] fn main() -> std::process::ExitCode` that prints `Emblem for Windows is not built yet (P7 W1)` and returns 2. `gpui` and `gpui_platform` stay normal dependencies: they must compile on Windows (this is the real test of the toolchain: `gpui_windows` builds here).
 7. **ADR-007** (new file `docs/decisions/ADR-007-windows-platform.md`, status Proposed; copy the header format of ADR-005): the two Windows crates join the unsafe list (superseding ADR-002's two-crate list), `windows*`/`webview2-com*` are restricted to them, the script pipe's trust rule (plan audit b3), the data root `%LOCALAPPDATA%` (b1), one WebView2 user-data folder per world with WebView2 profiles per Emblem profile (plan decision 9).
 8. **The gate patch proposal (W0-G)**: write it under "Proposed gate changes" in `docs/emblem/windows-status.md`, as the exact diff you want (plan audit a10 plus the W0-G row: layers table rows, restricted rows, purity rows, unsafe allow-list and guard rows, `test_args` excludes on Windows, a `windows-latest` CI job, `scripts/ci-local.ps1`). Do not apply it.
-9. **`docs/emblem/windows-status.md`** (create it; section 8 has the template) and your devlog entry.
+9. **`docs/emblem/windows-status.md`** (the Mac side created it with the "Incoming changes" section filled; fill in the machine line and your step rows, keep the section headings; section 8.2 has the template) and your devlog entry. Also comment on issue #19 when you start and when the branch is ready.
 
 **"Green" for W0-S on Windows** (all must exit 0):
 
@@ -274,7 +288,7 @@ Then W1 (window and one page) and the rest follow the plan's step table. Before 
   git fetch mac-bundle main:refs/remotes/mac-bundle/main   # bundle route; or: git fetch origin
   git merge --no-ff mac-bundle/main                         # or: origin/main
   ```
-  Do this whenever the Mac side lands a phase (P4 passwords, P5b windows, P6x extensions: they add `Effect` variants, `Capabilities` fields and `WebEvent`s) and before you hand a branch back.
+  Do this whenever `main` moves (the Mac side writes what changed under "Incoming changes" in the status file; P4 passwords is already in; P5b windows and P6x extensions are paused and, when they land, add `Effect` variants, `Capabilities` fields and `WebEvent`s) and before you hand a branch back.
 - **After a merge**, the Windows build will fail where the Mac line added things: a new `Effect` variant (add its arm), a new `Capabilities` field (decide it), a new function the app calls on the platform crates (add the Windows twin in `emblem-sys-win`/`emblem-web-wv2`). That failure is intended.
 - **`Cargo.lock` conflicts:** take `main`'s file, then re-resolve only the workspace:
   ```powershell
@@ -342,7 +356,7 @@ Based on main: <commit> (last merged from the Mac: <date>).
 - ...
 ```
 
-Send the branch back (bundle or push, section 3.3) when a step is done or when you are blocked on an owner item.
+Send the branch back (push `win/<step>` and open a pull request; the bundle route in section 3.3 is the fallback) when a step is done or when you are blocked on an owner item. Say so in a comment on the step's issue (#19 to #26, #17).
 
 ## 9. Do not
 
@@ -353,7 +367,7 @@ Send the branch back (bundle or push, section 3.3) when a step is done or when y
 - Do not use `unwrap`/`expect`/`panic!` in non-test code, or `as` conversions.
 - Do not run Emblem without `--world NAME`; do not point it at the owner's real profile, Edge profile or any real account; do not use real credentials in tests (R9).
 - Do not open network connections in tests (R2): use the local fixtures the Mac tests use (`crates/emblem-web-wk/tests/` shows how; your live tests serve files from a local folder or a `127.0.0.1` server started by the test).
-- Do not touch the Mac side's branches (`p4*`, `p5*`, `p6*`) or its worktrees; do not merge into `main`.
+- Do not touch any branch that is not yours (yours are `win/*`; the Mac side's `p*` and `rel-*` branches are local to the Mac) and do not merge into `main`.
 - Do not ship an installer, sign anything, or publish an update feed: those are the owner's.
 
 ## 10. Facts about the pinned GPUI you will need (checked on the Mac, 2026-11-24)

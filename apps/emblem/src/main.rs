@@ -38,38 +38,65 @@
 //!
 //! and then the window (`ui::window`).
 
+#[cfg(target_os = "macos")]
 mod app;
+#[cfg(target_os = "macos")]
 mod menu;
+#[cfg(target_os = "macos")]
 mod menu_lists;
+#[cfg(target_os = "macos")]
 mod net;
+#[cfg(target_os = "macos")]
 mod page_tools;
 #[cfg(test)]
+#[cfg(target_os = "macos")]
 mod profile_tests;
+#[cfg(target_os = "macos")]
 mod replies;
+#[cfg(target_os = "macos")]
 mod script;
+#[cfg(target_os = "macos")]
 mod timers;
+#[cfg(target_os = "macos")]
 mod titles;
+#[cfg(target_os = "macos")]
 mod ui;
 #[cfg(test)]
+#[cfg(target_os = "macos")]
 mod update_flow_tests;
+#[cfg(target_os = "macos")]
 mod updater;
+#[cfg(target_os = "macos")]
 mod vault;
+#[cfg(target_os = "macos")]
 mod wiring;
+#[cfg(target_os = "macos")]
 mod world_args;
 
+#[cfg(target_os = "macos")]
 use std::process::ExitCode;
+#[cfg(target_os = "macos")]
 use std::sync::Arc;
 
+#[cfg(target_os = "macos")]
 use emblem_engine::{Engine, Registry, WebEngine as _, WebEvent, cmds};
+#[cfg(target_os = "macos")]
 use emblem_primitives::World;
+#[cfg(target_os = "macos")]
 use emblem_sys_mac::{safari, trampoline};
+#[cfg(target_os = "macos")]
 use emblem_web_wk::{EventSink, WkEngine};
+#[cfg(target_os = "macos")]
 use gpui::{App, AppContext as _};
+#[cfg(target_os = "macos")]
 use serde_json::json;
 
+#[cfg(target_os = "macos")]
 use crate::app::Browser;
+#[cfg(target_os = "macos")]
 use crate::wiring::{AppWeb, OpenError, Profile, SystemClock, log};
 
+#[cfg(target_os = "macos")]
 fn main() -> ExitCode {
     // 1. Both sinks: the first call wins, and nothing else sets them.
     trampoline::set_sink(wiring::log_panic);
@@ -171,6 +198,7 @@ fn main() -> ExitCode {
 
 /// The extra Shield rules of a test world (`EMBLEM_TEST_SHIELD_EXTRA`); none in the real world,
 /// whatever the environment says (R9).
+#[cfg(target_os = "macos")]
 fn test_shield_extra(world: &World) -> Vec<emblem_domain::shield::Rule> {
     if !world.is_test() {
         return Vec::new();
@@ -180,6 +208,7 @@ fn test_shield_extra(world: &World) -> Vec<emblem_domain::shield::Rule> {
         .unwrap_or_default()
 }
 
+#[cfg(target_os = "macos")]
 fn world_name(world: &World) -> &str {
     match world {
         World::Real => "Emblem",
@@ -188,6 +217,7 @@ fn world_name(world: &World) -> &str {
 }
 
 /// Steps 6 to 12, and the window.
+#[cfg(target_os = "macos")]
 fn start(
     world: &World,
     profile: Profile,
@@ -396,4 +426,10 @@ fn start(
     ui::window::open(browser, cx)?;
     cx.activate(true);
     Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn main() -> std::process::ExitCode {
+    eprintln!("Emblem for Windows is not built yet (P7 W1)");
+    std::process::ExitCode::from(2)
 }

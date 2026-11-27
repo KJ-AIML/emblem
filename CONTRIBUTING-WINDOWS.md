@@ -106,6 +106,7 @@ The full text is [AGENTS.md](AGENTS.md) and ADR-001 section 4.
 - **Layers.** A crate may use only the crates above it; the platform crates never depend on each other. `windows*` and `webview2-com*` live only in the Windows platform crates (`emblem-sys-win`, `emblem-web-wv2`, added in P7; ADR-007 proposes them). Where the code goes: [docs/CODEMAP.md](docs/CODEMAP.md).
 - **Tests first.** A failing test, then the code; the tree builds at every commit. Never weaken, delete or `#[ignore]` a test. A test that is Unix-only by nature (a symlink, a file mode, a Unix socket) gets `#[cfg(unix)]` and a line in the devlog.
 - **No `unwrap`, `expect`, `panic!`, `todo!`, `unreachable!`, `dbg!` or `as` casts** in non-test code, and never `panic = "abort"`. No new `#[allow(...)]`: fix the warning, usually with a `#[cfg(...)]` on the item that is unused on Windows.
+- **Test modules: never `#[cfg(all(test, unix))]`.** Clippy lets tests use `unwrap` only in a module whose attribute is exactly `#[cfg(test)]`; write `#[cfg(test)]` and `#[cfg(unix)]` as two attributes. (A `cfg(all(test, ...))` module passes on Windows, where it is not compiled, and fails clippy on macOS.)
 - **Every callback from the OS or WebView2 into Rust goes through the crate's `trampoline::guard`** (R5: a panic must never cross the FFI line). Every `unsafe` block has a `// SAFETY:` line right above it.
 - **An `Effect` match in the Windows engine has no `_ =>` arm.** An effect Windows cannot do returns `Err(WebError::new("unsupported on Windows: <Variant>"))`, never a panic.
 - **R9: always run Emblem with `--world NAME`.** A test world has its own profile folder, settings and WebView2 data. Never point a run at your real profile, at Edge or Chrome data, or at a real account; never use real credentials in a test.
@@ -117,7 +118,7 @@ The full text is [AGENTS.md](AGENTS.md) and ADR-001 section 4.
 ## 7. Reporting back
 
 - **A devlog entry per task:** a new file `log/devlog/YYYY-MM-DD-p7-<step>-<slug>.md` with what landed, numbers (tests passed and failed per crate), `[decided-by-agent]` choices with the reason, what needs a Mac check, and what is still open. Never edit an old entry. The template is in the handoff, section 8.1.
-- **The status file** `docs/emblem/windows-status.md` (you create it in W0-S; template in the handoff, section 8.2): steps and their state, "Needs Mac verify", "Proposed gate changes", "Owner items", the API the app needs from the Windows crates. The Mac side reads it, and writes "Incoming changes" for you in the same file.
+- **The status file** `docs/emblem/windows-status.md` (it exists: fill in your machine and step rows; template in the handoff, section 8.2): steps and their state, "Needs Mac verify", "Proposed gate changes", "Owner items", the API the app needs from the Windows crates. The Mac side reads it, and writes "Incoming changes" for you in the same file.
 - **Decide, do not ask.** When you must choose, choose, record it as `[decided-by-agent]` with the reason and keep going. What only the owner can do goes under "Owner items".
 
 ## 8. If you are an AI agent: the first message

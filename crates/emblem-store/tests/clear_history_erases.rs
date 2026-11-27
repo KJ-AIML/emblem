@@ -67,14 +67,25 @@ struct Engine {
 
 impl Engine {
     fn new(dir: &Path) -> Res<Engine> {
+        Engine::resume(dir, BrowserState::default())
+    }
+
+    /// Reopens the writer on `dir` with the in-memory `state` (used after shutting down the writer
+    /// so Windows' mandatory `LockFileEx` lock lets raw-byte scans read `emblem.redb`).
+    fn resume(dir: &Path, state: BrowserState) -> Res<Engine> {
         let writer = Writer::spawn(Store::open(dir)?, Duration::ZERO);
         let stats = writer.stats();
         Ok(Engine {
-            state: BrowserState::default(),
+            state,
             writer,
             submitted: 0,
             stats,
         })
+    }
+
+    fn shutdown(self) -> Res<BrowserState> {
+        self.writer.shutdown()?;
+        Ok(self.state)
     }
 
     fn emit(&mut self, event: Event) {
@@ -148,6 +159,7 @@ fn cleared_pages_are_nowhere_in_the_profile_folder() -> Res<()> {
         },
     });
     e.settle()?;
+    let state = e.shutdown()?;
     // Before the clear the scan finds every marker it looks for after it (so a scan that finds
     // nothing means something): the page, its title, its query, and its icon's site key.
     let site_key = format!("{host}:443");
@@ -157,6 +169,7 @@ fn cleared_pages_are_nowhere_in_the_profile_folder() -> Res<()> {
             "{marker} should be on disk before the clear"
         );
     }
+    let mut e = Engine::resume(dir.path(), state)?;
 
     // Clear everything since the start. The state forgets first, then the store is told.
     let before = e.state.history.len();
@@ -288,6 +301,7 @@ fn a_range_clear_takes_what_is_in_the_range_and_leaves_the_rest() -> Res<()> {
     });
     e.emit(icon(&both_host, 5_210)?);
     e.settle()?;
+    let state = e.shutdown()?;
     // Every marker is on disk before the clear, so a scan that finds one gone means something.
     for marker in [
         &old_host,
@@ -304,6 +318,7 @@ fn a_range_clear_takes_what_is_in_the_range_and_leaves_the_rest() -> Res<()> {
             "{marker} should be on disk before the clear"
         );
     }
+    let mut e = Engine::resume(dir.path(), state)?;
 
     // The last hour, for a clock that reads 6_000: everything since 1_000.
     e.emit(Event::HistoryCleared {
@@ -403,10 +418,12 @@ fn clear_history_keeps_bookmarks() -> Res<()> {
     tree.add(folder, "Other", &url("https://other.test/")?)?;
     e.emit(Event::BookmarksChanged(Box::new(tree.clone())));
     e.settle()?;
+    let state = e.shutdown()?;
     assert!(
         !found_in(dir.path(), &host)?.is_empty(),
         "the marker must be on disk before the clear"
     );
+    let mut e = Engine::resume(dir.path(), state)?;
 
     e.emit(Event::HistoryCleared {
         since: Millis(0),
@@ -418,6 +435,7 @@ fn clear_history_keeps_bookmarks() -> Res<()> {
     let store = Store::open(dir.path())?;
     assert_eq!(store.load_history(&FakeClock::new(0))?.len(), 0);
     assert_eq!(store.load_bookmarks(&FakeClock::new(0))?, tree);
+    drop(store);
     assert!(!found_in(dir.path(), &host)?.is_empty());
     Ok(())
 }
