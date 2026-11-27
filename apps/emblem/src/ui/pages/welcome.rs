@@ -30,16 +30,19 @@ use emblem_domain::{BrowserState, InternalPage, SessionDoc};
 use emblem_primitives::TabId;
 use emblem_sys_mac::panels::PickedText;
 use emblem_sys_mac::trampoline;
+use std::time::Duration;
+
 use gpui::{
-    AnyElement, App, AsyncApp, BoxShadow, ClickEvent, Context, Div, Entity, FocusHandle,
-    FontWeight, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, Render, SharedString, Stateful,
-    Subscription, Window, div, hsla, linear_color_stop, linear_gradient, point, prelude::*, px,
-    relative, rgba,
+    Animation, AnimationExt, AnyElement, App, AsyncApp, Bounds, BoxShadow, ClickEvent, Context,
+    Div, Entity, FocusHandle, FontWeight, Hsla, KeyDownEvent, MouseButton, MouseDownEvent,
+    PathBuilder, Pixels, Render, Rgba, SharedString, Stateful, Subscription, Window, canvas, div,
+    hsla, linear_color_stop, linear_gradient, point, prelude::*, px, relative, rgba,
 };
 use serde_json::{Value, json};
 
 use crate::app::{Browser, with_browser};
 use crate::ui::guarded;
+use crate::ui::mark::{self, MarkColours, Stops};
 use crate::ui::page_slot::SharedHost;
 use crate::ui::theme::{
     CARD_EDGE, CHROME, FRAME, NEUTRAL_CARD, PAGE, Pair, Theme, accent_swatch, frame_colours,
@@ -589,6 +592,8 @@ pub struct WelcomePage {
     hello_shown: usize,
     /// How many times the choices on screen 2 changed: the preview cross-fades on each.
     changes: usize,
+    /// How many times screen 3 was shown: its cards rise each time it appears.
+    light_shown: usize,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -617,6 +622,7 @@ impl WelcomePage {
             pending: None,
             hello_shown: 0,
             changes: 0,
+            light_shown: 0,
             _subscriptions: subscriptions,
         }
     }
@@ -661,6 +667,9 @@ impl WelcomePage {
         if step.leave {
             self.leave(cx);
         } else {
+            if self.model.screen == Screen::Light {
+                self.light_shown += 1;
+            }
             self.focused = None;
             cx.notify();
         }
@@ -1065,6 +1074,204 @@ impl WelcomePage {
     }
 }
 
+// ---- the first screen's sticker --------------------------------------------------------------
+
+/// How long the sticker takes to drop and peel: once, then nothing asks for another frame.
+pub const HERO: Duration = Duration::from_millis(1500);
+/// `HERO` in milliseconds, for the tween.
+pub const HERO_MS: f32 = 1500.;
+
+/// One frame of screen 1 (`onboarding.html`'s `frame(t)`): the drop, the shadow landing, the peel,
+/// and the copy rising in.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HeroFrame {
+    /// The drop, in box units (negative is above where it lands).
+    pub drop: f32,
+    pub scale: f32,
+    pub opacity: f32,
+    /// The shadow's offset in box units, and its strength.
+    pub shadow: (f32, f32),
+    pub shadow_alpha: f32,
+    /// The chord (`mark::EDGE` uncut to `mark::CHORD`) and the flap's lift.
+    pub chord: f32,
+    pub lift: f32,
+    pub shade_alpha: f32,
+    /// Each line of copy: 0 (not yet) to 1 (in place).
+    pub copy: [f32; 3],
+}
+
+fn clamp01(x: f32) -> f32 {
+    x.clamp(0., 1.)
+}
+
+fn out_back(x: f32) -> f32 {
+    let s = 1.4;
+    let x = x - 1.;
+    x * x * ((s + 1.) * x + s) + 1.
+}
+
+fn in_out_cubic(x: f32) -> f32 {
+    if x < 0.5 {
+        4. * x * x * x
+    } else {
+        1. - (-2. * x + 2.).powi(3) / 2.
+    }
+}
+
+fn out_cubic(x: f32) -> f32 {
+    1. - (1. - x).powi(3)
+}
+
+/// The frame at `t` milliseconds; past `HERO_MS` it is the settled frame.
+pub fn hero_frame(t: f32) -> HeroFrame {
+    let t = t.clamp(0., HERO_MS);
+    let d = clamp01(t / 560.);
+    let land = clamp01((t - 200.) / 400.);
+    let p = in_out_cubic(clamp01((t - 640.) / 820.));
+    let line = |start: f32| out_cubic(clamp01((t - start) / 420.));
+    HeroFrame {
+        drop: -70. * (1. - out_back(d)),
+        scale: 1.07 - 0.07 * out_cubic(d),
+        opacity: clamp01(t / 240.),
+        shadow: (4. + 10. * land, 6. + 16. * land),
+        shadow_alpha: 0.30 * land,
+        chord: mark::EDGE - (mark::EDGE - mark::CHORD) * p,
+        lift: 0.7 + 0.3 * p,
+        shade_alpha: 0.20 * p,
+        copy: [line(260.), line(380.), line(1060.)],
+    }
+}
+
+/// The frame GPUI's animation value (`with_animation`, 0 to 1, linear) stands for. With the
+/// person's "reduce motion" on, GPUI gives 1 at once and schedules nothing: the settled frame.
+pub fn hero_at(delta: f32) -> HeroFrame {
+    hero_frame(delta * HERO_MS)
+}
+
+/// The paper of the sticker and its back, on screen 1 (STYLE.md: Paper, Flap).
+fn hero_colours() -> (Stops, Stops) {
+    (
+        Stops::new(hex(mark::PAPER_HI), hex(mark::PAPER_LO)),
+        Stops::new(hex(0x5b82ff), hex(0xb4c8ff)),
+    )
+}
+
+/// Paints the sticker of `f` in `bounds` (the 440-point stage).
+fn paint_hero(window: &mut Window, bounds: Bounds<Pixels>, f: &HeroFrame) {
+    let place = mark::Place::of(bounds);
+    let p = mark::peel(f.chord, f.lift);
+    let (paper, back) = hero_colours();
+    let (body_angle, flap_angle) = mark::angles();
+    let at = mark::Lift {
+        dx: 0.,
+        dy: f.drop,
+        scale: f.scale,
+    };
+    let shadow = mark::Lift {
+        dx: f.shadow.0 * f.scale,
+        dy: f.drop + f.shadow.1 * f.scale,
+        scale: f.scale,
+    };
+    let fade = |s: Stops| Stops::new(s.from.opacity(f.opacity), s.to.opacity(f.opacity));
+    // A flat, offset copy of the body (no blur), then the body, the shade under the flap, the flap.
+    mark::paint_body(
+        window,
+        &place,
+        &p,
+        &shadow,
+        hex(0x0b1660).opacity(f.shadow_alpha * f.opacity),
+    );
+    mark::paint_body(
+        window,
+        &place,
+        &p,
+        &at,
+        mark::gradient(body_angle, fade(paper)),
+    );
+    mark::paint_fold(
+        window,
+        &place,
+        &p,
+        p.shade,
+        &at,
+        hex(0x5a4a2e).opacity(f.shade_alpha * f.opacity),
+    );
+    mark::paint_fold(
+        window,
+        &place,
+        &p,
+        p.control,
+        &at,
+        mark::gradient(flap_angle, fade(back)),
+    );
+}
+
+/// The preview's mark (`onboarding.html`'s `drawMock`): the appearance's mark with Spaces off; with
+/// them on, the flap takes the chosen colour (lighter on a light surface).
+pub fn preview_mark(accent: u8, dark: bool) -> MarkColours {
+    let base = mark::colours(dark);
+    if accent == 0 {
+        return base;
+    }
+    let c = accent_swatch(accent);
+    MarkColours {
+        body: base.body,
+        flap: if dark {
+            Stops::new(c, toward_white(c, 0.3))
+        } else {
+            Stops::new(toward_white(c, 0.25), toward_white(c, 0.7))
+        },
+    }
+}
+
+/// `c` moved `by` (0 to 1) of the way to white.
+fn toward_white(c: Hsla, by: f32) -> Hsla {
+    let r = Rgba::from(c);
+    Rgba {
+        r: r.r + (1. - r.r) * by,
+        g: r.g + (1. - r.g) * by,
+        b: r.b + (1. - r.b) * by,
+        a: 1.,
+    }
+    .into()
+}
+
+/// The fact card's peel corner (30 points, bottom right): the ground over the card's corner, the
+/// shade, then the flap, each a chord closed by a quadratic curve.
+fn peel_corner(look: &Look) -> AnyElement {
+    let (ground, shade, flap) = (look.page, look.shade, look.corner);
+    canvas(
+        |_, _: &mut Window, _: &mut App| {},
+        move |bounds, (), window, _| {
+            let o = bounds.origin;
+            let at = |x: f32, y: f32| point(o.x + px(x), o.y + px(y));
+            let mut under = PathBuilder::fill();
+            under.move_to(at(0., 30.));
+            under.line_to(at(30., 0.));
+            under.line_to(at(30., 30.));
+            under.close();
+            if let Ok(path) = under.build() {
+                window.paint_path(path, ground);
+            }
+            for (control, fill) in [(2., shade), (6., flap)] {
+                let mut fold = PathBuilder::fill();
+                fold.move_to(at(0., 30.));
+                fold.line_to(at(30., 0.));
+                fold.curve_to(at(0., 30.), at(control, control));
+                fold.close();
+                if let Ok(path) = fold.build() {
+                    window.paint_path(path, fill);
+                }
+            }
+        },
+    )
+    .absolute()
+    .right_0()
+    .bottom_0()
+    .size(px(30.))
+    .into_any_element()
+}
+
 // ---- the screens ------------------------------------------------------------------------------
 
 /// The copy, exactly as `onboarding.html` has it.
@@ -1160,33 +1367,58 @@ fn text(
 }
 
 impl WelcomePage {
-    /// Screen 1 without its sticker (`hero`): the two lines of copy.
-    fn hello(&self, _look: &Look) -> AnyElement {
+    /// Screen 1: the sticker drops onto the field and its edge peels up once (`HERO`, then no more
+    /// frames), and the copy rises in. With "reduce motion" on it is drawn settled.
+    fn hello(&self) -> AnyElement {
         div()
             .absolute()
-            .left(px(504.))
-            .top(px(226.))
-            .w(px(400.))
-            .child(text(40., 44., FontWeight::BOLD, hex(PAPER), copy::HELLO))
-            .child(
-                text(
-                    17.,
-                    24.,
-                    FontWeight::NORMAL,
-                    hex_a(PAPER, 0.92),
-                    copy::HELLO_LEAD,
-                )
-                .mt(px(16.)),
-            )
-            .child(
-                text(
-                    17.,
-                    24.,
-                    FontWeight::NORMAL,
-                    hex_a(PAPER, 0.70),
-                    copy::HELLO_SUB,
-                )
-                .mt(px(6.)),
+            .size_full()
+            .with_animation(
+                ("welcome-hero", self.hello_shown),
+                Animation::new(HERO),
+                |screen, delta| {
+                    let f = hero_at(delta);
+                    let line = |at: usize| f.copy.get(at).copied().unwrap_or(1.);
+                    let rise = |d: Div, x: f32| d.opacity(x).relative().top(px(10. * (1. - x)));
+                    let lead = text(
+                        17.,
+                        24.,
+                        FontWeight::NORMAL,
+                        hex_a(PAPER, 0.92),
+                        copy::HELLO_LEAD,
+                    );
+                    let sub = text(
+                        17.,
+                        24.,
+                        FontWeight::NORMAL,
+                        hex_a(PAPER, 0.70),
+                        copy::HELLO_SUB,
+                    );
+                    screen
+                        .child(
+                            canvas(
+                                |_, _: &mut Window, _: &mut App| {},
+                                move |bounds, (), window, _| paint_hero(window, bounds, &f),
+                            )
+                            .absolute()
+                            .left(px(36.))
+                            .top(px(76.))
+                            .size(px(440.)),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px(504.))
+                                .top(px(226.))
+                                .w(px(400.))
+                                .child(rise(
+                                    text(40., 44., FontWeight::BOLD, hex(PAPER), copy::HELLO),
+                                    line(0),
+                                ))
+                                .child(rise(lead.mt(px(16.)), line(1)))
+                                .child(rise(sub.mt(px(6.)), line(2))),
+                        )
+                },
             )
             .into_any_element()
     }
@@ -1428,12 +1660,23 @@ impl WelcomePage {
         } else {
             0
         };
-        mock_window(
+        let window = mock_window(
             self.model.tabs == TabsPosition::Left,
             self.model.spaces,
             accent,
             look,
-        )
+        );
+        // It cross-fades (200 ms, once) when a choice changed it.
+        if self.changes == 0 {
+            return window.into_any_element();
+        }
+        window
+            .with_animation(
+                ("welcome-preview", self.changes),
+                Animation::new(Duration::from_millis(200)),
+                |w, delta| w.opacity(0.25 + 0.75 * delta),
+            )
+            .into_any_element()
     }
 
     /// Screen 3: four facts and the bookmark step.
@@ -1446,11 +1689,24 @@ impl WelcomePage {
             .flex()
             .flex_wrap()
             .gap(px(16.))
-            .children(
-                copy::FACTS
-                    .iter()
-                    .map(|(title, body)| fact_card(title, body, look)),
-            );
+            .children(copy::FACTS.iter().zip([0_u16, 60, 120, 180]).map(
+                |((title, body), delay)| {
+                    // Each card rises once (360 ms) when the screen appears, 60 ms after the one
+                    // before it.
+                    let span = 360. + f32::from(delay);
+                    fact_card(title, body, look).with_animation(
+                        (
+                            SharedString::from(format!("welcome-fact-{delay}")),
+                            self.light_shown,
+                        ),
+                        Animation::new(Duration::from_millis(360 + u64::from(delay))),
+                        move |card, delta| {
+                            let x = out_cubic(clamp01((delta * span - (span - 360.)) / 360.));
+                            card.opacity(x).top(px(8. * (1. - x)))
+                        },
+                    )
+                },
+            ));
         div()
             .absolute()
             .size_full()
@@ -1589,7 +1845,7 @@ impl WelcomePage {
 }
 
 /// One fact card (2 by 2, 124 points tall).
-fn fact_card(title: &'static str, body: &'static str, look: &Look) -> AnyElement {
+fn fact_card(title: &'static str, body: &'static str, look: &Look) -> Div {
     div()
         .relative()
         .w(px(276.))
@@ -1606,7 +1862,7 @@ fn fact_card(title: &'static str, body: &'static str, look: &Look) -> AnyElement
                 .mt(px(6.))
                 .pr(px(18.)),
         )
-        .into_any_element()
+        .child(peel_corner(look))
 }
 
 /// The picked file: a page glyph and the name, cut with an ellipsis.
@@ -1679,7 +1935,7 @@ fn tick(look: &Look) -> AnyElement {
 
 /// The preview window of screen 2 (`onboarding.html`'s `drawMock`): the tints of
 /// `theme::frame_colours`, the neutral frame with Spaces off.
-fn mock_window(side: bool, spaces: bool, accent: u8, look: &Look) -> AnyElement {
+fn mock_window(side: bool, spaces: bool, accent: u8, look: &Look) -> Div {
     let dark = look.dark;
     let tint = frame_colours(accent, dark);
     let tile = look.pressed;
@@ -1752,7 +2008,7 @@ fn mock_window(side: bool, spaces: bool, accent: u8, look: &Look) -> AnyElement 
                 .flex_col()
                 .items_center()
                 .pt(px(top))
-                .child(div().size(px(84.)))
+                .child(mark::mark_with(px(84.), preview_mark(accent, dark)))
                 .child(
                     div()
                         .mt(px(18.))
@@ -1900,7 +2156,7 @@ fn mock_window(side: bool, spaces: bool, accent: u8, look: &Look) -> AnyElement 
                     .child(new_tab(52.)),
             );
     }
-    window.into_any_element()
+    window
 }
 
 impl Render for WelcomePage {
@@ -1920,7 +2176,7 @@ impl Render for WelcomePage {
         let look = Look::new(Theme::for_appearance(window.appearance()).dark);
         let brand = self.model.screen == Screen::Hello;
         let screen = match self.model.screen {
-            Screen::Hello => self.hello(&look),
+            Screen::Hello => self.hello(),
             Screen::MakeItYours => self.make_it_yours(&look, cx),
             Screen::Light => self.light(&look, cx),
         };
@@ -2430,6 +2686,58 @@ mod tests {
         assert_eq!(copy::imported(1), "Imported 1 bookmark");
         // No "make default browser" in this release.
         assert!(!all.iter().any(|l| l.to_lowercase().contains("default")));
+    }
+
+    // ---- the peel ----
+
+    #[test]
+    fn the_peel_animation_has_a_fixed_end() {
+        let end = hero_frame(HERO_MS);
+        assert_eq!(end.chord, mark::CHORD);
+        assert_eq!(end.lift, 1.);
+        assert_eq!((end.drop, end.scale, end.opacity), (0., 1., 1.));
+        assert_eq!(end.copy, [1., 1., 1.]);
+        assert!((end.shadow_alpha - 0.30).abs() < 1e-6);
+        // Later is the same frame: GPUI's one-shot animation stops at 1 and asks for no frame
+        // after it, and the value 1 is this frame.
+        assert_eq!(hero_frame(HERO_MS * 10.), end);
+        assert_eq!(hero_at(1.), end);
+        assert_ne!(hero_frame(HERO_MS - 100.), end);
+        assert_eq!(HERO.as_millis(), 1500);
+        // It starts uncut, above where it lands, faded out, the copy not yet in.
+        let start = hero_frame(0.);
+        assert_eq!(start.chord, mark::EDGE);
+        assert!(start.drop < 0. && start.opacity == 0.);
+        assert_eq!(start.copy, [0., 0., 0.]);
+        // The one animation on the page plays once: no `repeat`, no frame loop of its own.
+        let source = include_str!("welcome.rs");
+        let code = &source[..source.find("#[cfg(test)]").unwrap_or(source.len())];
+        assert!(!code.contains(".repeat("), "an animation repeats");
+        assert!(!code.contains("request_animation_frame"), "a frame loop");
+        assert!(code.contains("Animation::new(HERO)"));
+    }
+
+    #[test]
+    fn reduced_motion_shows_the_settled_frame() {
+        // GPUI renders a one-shot animation at its end value (1) and schedules no frame when
+        // `App::reduce_motion` is set; the page sets it from the system each time it appears.
+        assert_eq!(hero_at(1.), hero_frame(HERO_MS));
+        let source = include_str!("welcome.rs");
+        assert!(source.contains("cx.set_reduce_motion(emblem_sys_mac::os::reduce_motion())"));
+    }
+
+    #[test]
+    fn the_preview_mark_takes_the_accent_with_spaces_on() {
+        // Spaces off (accent 0): the mark of the appearance.
+        assert_eq!(preview_mark(0, false), mark::colours(false));
+        assert_eq!(preview_mark(0, true), mark::colours(true));
+        // On, the flap takes the colour; the sticker stays cobalt (light) or paper (dark).
+        let teal = preview_mark(5, true);
+        assert_eq!(teal.body, mark::colours(true).body);
+        assert_eq!(teal.flap.from, accent_swatch(5));
+        let light = preview_mark(5, false);
+        assert_eq!(light.body, mark::colours(false).body);
+        assert_ne!(light.flap, mark::colours(false).flap);
     }
 
     #[test]

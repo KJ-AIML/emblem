@@ -9,8 +9,8 @@
 //! (`TabNavigated`) the page is gone and the slot places the view as for any tab.
 //!
 //! **What it draws.** On the card colour of the space (`theme::frame_colours`), a centred column:
-//! Emblem's mark (the app icon, `assets/newtab-mark.png`, 9.7 KB; a rounded square with an "E" if
-//! it cannot be decoded), a search card at most 600 points wide with one large input (17 point
+//! Emblem's mark (the Peel mark, `ui::mark`: drawn from two paths and two gradients, cobalt on a
+//! light page and paper on a dark one; no picture), a search card at most 600 points wide with one large input (17 point
 //! text) and a hint row on a neutral grey (`theme::neutral_card`: the same on every tint, radius
 //! `CARD_RADIUS`), and under it up to 8 site tiles in two rows of four (`Metrics` is the
 //! arithmetic; fewer columns and more rows on a narrow page). At the top-left a chip with the
@@ -72,6 +72,7 @@ use crate::ui::foot;
 use crate::ui::guarded;
 use crate::ui::icons::{Icon, icon};
 use crate::ui::layout;
+use crate::ui::mark;
 use crate::ui::page_slot::SharedHost;
 use crate::ui::suggestions::{self, Line};
 use crate::ui::tab_row::{Stand, is_machine_host};
@@ -581,7 +582,6 @@ pub struct NewTabPage {
     /// The slot's own focus handle: GPUI focus on it while this page is drawn means "to the page".
     slot: FocusHandle,
     input: Entity<TextInput>,
-    mark: Arc<Image>,
     /// The page's decisions and state: the tab, its privacy, the tiles, what is asked.
     model: PageModel,
     /// The blank tab the input was last given the keyboard for.
@@ -622,10 +622,6 @@ impl NewTabPage {
             host,
             slot,
             input,
-            mark: Arc::new(Image::from_bytes(
-                ImageFormat::Png,
-                include_bytes!("../../../assets/newtab-mark.png").to_vec(),
-            )),
             model: PageModel::default(),
             handed: None,
             images: HashMap::new(),
@@ -801,25 +797,9 @@ impl Render for NewTabPage {
         let (ink, dim): (Hsla, Hsla) = (theme.ink.into(), theme.ink_dim.into());
         let (fill, hover) = (veil(theme.dark), veil(theme.dark).opacity(1.6));
 
-        // The mark: the app icon, or a rounded square with an E.
-        let mark = img(Arc::clone(&self.mark))
-            .size(px(64.))
-            .flex_none()
-            .object_fit(ObjectFit::Contain)
-            .with_fallback(move || {
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .size(px(64.))
-                    .rounded(px(16.))
-                    .bg(fill)
-                    .text_size(px(30.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(ink)
-                    .child("E")
-                    .into_any_element()
-            });
+        // The Peel mark, drawn (two paths, two gradients): cobalt on a light page, paper on a
+        // dark one.
+        let mark = mark::mark(px(64.), theme.dark);
 
         // The search card: the input row and the hint row. A press in it gives the input the keyboard
         // (with the tabs across the top the input does not take it by itself).

@@ -85,6 +85,7 @@ pub mod find_bar;
 pub mod foot;
 pub mod icons;
 pub mod layout;
+pub mod mark;
 pub mod notice;
 pub mod offer_list;
 pub mod page_slot;
