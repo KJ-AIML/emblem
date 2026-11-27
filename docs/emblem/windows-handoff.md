@@ -75,6 +75,7 @@ xtask/                  the gates: `cargo xtask verify`
 - **Never add `#[allow(...)]`** (the only exception is `#![allow(unsafe_code)]` at the top of a module in a platform crate). Fix the warning instead; on Windows that usually means a `#[cfg(...)]` on the item that is unused there.
 - Edition 2024, toolchain `1.99.0` (pinned in `rust-toolchain.toml`), no `tokio` in L0-L3, env vars prefixed `EMBLEM_`.
 - **Tests first:** write the failing test, then the code. The tree must build at every commit.
+- **Test modules: never `#[cfg(all(test, unix))]`.** Clippy's allow-unwrap-in-tests only sees a module whose attribute is exactly `#[cfg(test)]`. Write `#[cfg(test)]` and `#[cfg(unix)]` (or `#[cfg(target_os = "macos")]`) as two attributes: otherwise it passes on Windows (the module is not compiled there) and fails clippy on the Mac.
 - **An `Effect` match in the Windows engine has no `_ =>` arm.** Every variant gets its own arm, so a new variant added on the Mac line fails to compile on Windows and forces a decision. An effect Windows cannot do returns `Err(WebError::new("unsupported on Windows: <Variant>"))`, never a panic.
 - `Capabilities` on Windows is built as a full struct literal (no `..Default::default()`), for the same reason.
 
