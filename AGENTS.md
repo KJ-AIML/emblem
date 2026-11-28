@@ -1,6 +1,6 @@
 # AGENTS.md: guide for AI agents (Emblem)
 
-Emblem is a light, fast macOS browser in Rust: GPUI draws the window, WKWebView pages are hosted as native child views. It follows the owner's layered-crate architecture (ported from `talvyn-mesh`, never depended on). Read this file first. If it disagrees with `docs/decisions/ADR-*.md`, the ADR wins. The owner owns the ADRs and the gate files.
+Emblem is a light, fast macOS browser in Rust: GPUI draws the window, WKWebView pages are hosted as native child views. It follows the owner's layered-crate architecture. Read this file first. If it disagrees with `docs/decisions/ADR-*.md`, the ADR wins. The owner owns the ADRs and the gate files.
 
 ## 1. Agent loop (in this order, every task)
 1. Read this file and the "Still open" section of the latest entry in `log/devlog/` (files are `YYYY-MM-DD-<slug>.md`; the latest sorts last by name).
