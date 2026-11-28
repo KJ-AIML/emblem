@@ -23,7 +23,8 @@
 ///
 /// **How the owner fills it:** replace the empty string with the address the feed is uploaded to
 /// (runbook step 2), then rebuild (`cargo xtask bundle`). Empty: updates are off.
-pub const FEED_URL: &str = "";
+pub const FEED_URL: &str =
+    "https://github.com/KJ-AIML/emblem/releases/latest/download/appcast.json";
 
 /// The only hosts, besides the feed's own, that an update request may be REDIRECTED to (ADR-008,
 /// R2 widened for `Purpose::Update` only). GitHub Releases answers a release asset on `github.com`
@@ -50,7 +51,7 @@ pub const UPDATE_ASSET_HOSTS: &[&str] = &[
 /// (a password manager or an offline disk), and paste the public line here (runbook step 1), then
 /// rebuild. Empty: updates are off. A key that is not a minisign public key leaves updates off too
 /// and is logged at launch, never guessed at.
-pub const UPDATE_KEY: &str = "";
+pub const UPDATE_KEY: &str = "RWQOtTmh11ayQd7PROMaOFGC89/vVb86Yn37v0jbTwC34nuVhrvK0cmz";
 
 #[cfg(test)]
 mod tests {
