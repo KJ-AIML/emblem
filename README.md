@@ -1,51 +1,131 @@
+<div align="center">
+
+<img src="docs/emblem/design/peel/icon.svg" width="112" height="112" alt="Emblem app icon: a cream sticker with one peeled corner on a cobalt tile">
+
 # Emblem
 
-A light, fast desktop web browser written in Rust. [GPUI](https://github.com/zed-industries/zed) (the UI library of the Zed editor) draws the window, the sidebar and the address field; pages are shown by the system's own web engine (WKWebView on macOS), hosted as native child views. The aim is a browser that uses less CPU and memory than the ones in daily use: one field, tabs down the side, tabs that sleep, ads blocked before they load, and passwords kept in the system keychain.
+**Browse light.**<br>
+A web browser for the Mac with tabs down the side, one field for everything, and ads stopped before they load. An 18 MB app that opens in about 354 ms.
 
-macOS comes first. Windows (WebView2) and Linux (WPE WebKit) come next, behind the same `WebEngine` port. **Windows contributors: start at [CONTRIBUTING-WINDOWS.md](CONTRIBUTING-WINDOWS.md).**
+[![macOS 14+](https://img.shields.io/badge/macOS-14%2B-2647D8?style=flat-square&logo=apple&logoColor=white)](#install)
+[![Windows in progress](https://img.shields.io/badge/Windows-in%20progress-6B7280?style=flat-square&logo=windows11&logoColor=white)](#roadmap)
+[![Rust 2024](https://img.shields.io/badge/Rust-2024-CE422B?style=flat-square&logo=rust&logoColor=white)](#build-from-source)
+[![License: MIT](https://img.shields.io/badge/license-MIT-10B981?style=flat-square)](LICENSE)
 
-## Status: 0.1.0 (macOS, release in preparation)
+**[Install](#install)** · [A quick tour](#a-quick-tour) · [Performance](#performance) · [Architecture](#architecture) · [Guarantees](#guarantees) · [Roadmap](#roadmap)
 
-Release 0.1.0 is the Mac browser with everything up to and including the passwords phase (P4). The release itself (signed update feed, tag, public repo) is tracked in issue #18; until it is cut, build from source. See [ROADMAP.md](ROADMAP.md) and the pinned issue "Where we are: phase status" for the live state.
+<br>
 
-**What works**
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/hero-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/media/hero-light.png">
+  <img src="docs/media/hero-dark.png" width="840" alt="Emblem with tabs down the left side and one address field above an article page">
+</picture>
 
-- Sidebar window (tabs down the left, as in Arc, Zen or Dia) with a toolbar in the page card; tabs on top is a setting.
-- One address field: addresses, searches, open tabs, history and bookmarks; `⌘K` searches open tabs.
-- Tabs that sleep: only the front tab and recent background tabs hold a web view; 50 restored tabs load one page.
-- Shield: ads and trackers blocked before load (WebKit content rules), and hide part of a page.
-- Private tabs that write nothing to disk.
-- Downloads, find, reading mode, picture in picture, print, export as PDF, save page, share, page zoom.
-- Bookmarks (with HTML import), history (with clear by range), the new-tab page, settings.
-- Spaces and profiles, colour per space (flag `spaces`, off by default).
-- Passwords: save prompt, offers under the sign-in field, the Passwords page with Touch ID, import from CSV (flag `passwords`, **off by default**; known defects are listed in the issues).
-- The automatic updater: checks this repo's GitHub Releases once a day, verifies a minisign signature, and swaps the new app in at the next launch, never mid-session.
-- A script socket and an MCP server for driving **test worlds** only.
+<sub>Tabs down the side, one field on top. The page shown is a sample page, not a real site.</sub>
 
-**What does not work yet**
+</div>
 
-- Several windows (`⌘N`) and split view: planned for 0.2 (P5b).
-- Extensions: planned for 0.3 (P6x).
-- Passkeys and security keys: hidden while Passwords is on (P4b; needs an Apple developer account).
-- Windows and Linux: not built yet. Windows (P7) is next and open for contributors: [CONTRIBUTING-WINDOWS.md](CONTRIBUTING-WINDOWS.md), issues #19 to #26. Linux is P8 (#27).
-- Some menu items Search has (Welcome, tab groups, Mute Tab, Edit Bookmark, Clear Browsing Data for cookies and cache): see [docs/emblem/search-menu-parity.md](docs/emblem/search-menu-parity.md).
+## What is Emblem
+
+**Emblem is a web browser for the Mac.** You use it like any browser: type a search or an address, open tabs, keep bookmarks, download files, print. What is different is how it looks and how light it is.
+
+- **Tabs sit down the side**, and **one field** does addresses, searches, your open tabs, history and bookmarks.
+- **Ads and trackers are stopped before a page loads**, and tabs you are not using go to sleep. It stays small: about 354 ms to open, under 0.1 % CPU when idle.
+- **It is open source** (MIT) and written in Rust. Pages are shown by the web engine already on your Mac, so there is no second engine to download or keep running.
+
+## Install
+
+macOS 14 or later, Apple Silicon. [Download `Emblem-0.1.0.zip`](https://github.com/KJ-AIML/emblem/releases/latest), unzip it and move `Emblem.app` to `/Applications`.
+
+Emblem is not notarised, so macOS blocks a downloaded copy the first time. Open System Settings > Privacy & Security, find the message about Emblem, click **Open Anyway** and confirm. After that it updates itself from this repository's Releases (a signed feed, applied at the next launch, never mid-session). Windows and Linux are not released yet.
+
+## A quick tour
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <picture><source media="(prefers-color-scheme: dark)" srcset="docs/media/welcome-dark.png"><img src="docs/media/welcome-light.png" width="400" alt="The Welcome screen: Hello. This is Emblem, with the cream Peel sticker on a cobalt background"></picture><br>
+      <sub><b>First run</b>: a short welcome</sub>
+    </td>
+    <td align="center" width="50%">
+      <picture><source media="(prefers-color-scheme: dark)" srcset="docs/media/welcome2-dark.png"><img src="docs/media/welcome2-light.png" width="400" alt="The Welcome screen Make it yours: tabs down the side or along the top, a Spaces switch and eight colours to pick from"></picture><br>
+      <sub><b>Make it yours</b>: tabs down the side or along the top, and one of eight colours</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <picture><source media="(prefers-color-scheme: dark)" srcset="docs/media/field-typing-dark.gif"><img src="docs/media/field-typing-light.gif" width="400" alt="Typing dai in the address field: open tabs, a bookmark and a search appear and update"></picture><br>
+      <sub><b>One field</b>: open tabs, bookmarks and history as you type (sample pages)</sub>
+    </td>
+    <td align="center" width="50%">
+      <picture><source media="(prefers-color-scheme: dark)" srcset="docs/media/tabs-dark.png"><img src="docs/media/tabs-light.png" width="400" alt="The sidebar with the front tab bright and the background tabs drawn dimmer because they are asleep"></picture><br>
+      <sub><b>Tabs that sleep</b>: with 15 tabs open, 14 are asleep and hold no web view</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <picture><source media="(prefers-color-scheme: dark)" srcset="docs/media/private-dark.png"><img src="docs/media/private-light.png" width="400" alt="A private tab marked Private in the sidebar"></picture><br>
+      <sub><b>Private tabs</b> are marked, and write nothing to disk</sub>
+    </td>
+    <td align="center" width="50%">
+      <picture><source media="(prefers-color-scheme: dark)" srcset="docs/media/reader-dark.png"><img src="docs/media/reader-light.png" width="400" alt="Reading mode showing an article in a plain serif layout"></picture><br>
+      <sub><b>Reading mode</b> for long articles</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" colspan="2">
+      <picture><source media="(prefers-color-scheme: dark)" srcset="docs/media/shield-dark.png"><img src="docs/media/shield-light.png" width="820" alt="The same news page twice: with Shield off a sample ad slot shows at the top, with Shield on the slot is gone"></picture><br>
+      <sub><b>Shield</b>: ads and trackers are blocked before the page loads (left: off, right: on)</sub>
+    </td>
+  </tr>
+</table>
+
+Also in it: `⌘K` to search your open tabs; find, picture in picture, print, export as PDF, save page, share, zoom and downloads; bookmarks with HTML import; history with clear by range; spaces and profiles (a flag, off by default); passwords in the system keychain with Touch ID (a flag, off by default; known defects are listed in the issues).
 
 ## Performance
 
-The owner's priorities are, in order: low memory, low CPU, then features. Idle CPU must be near zero (no polling timers). Measured with `cargo xtask bench daily` on an Apple Silicon Mac (release bundle, test world; numbers from `log/devlog/2026-11-23-p3e-close-out.md` and `log/devlog/2026-11-23-p4-close-out.md`):
+Measured with `cargo xtask bench daily` on an Apple Silicon Mac (release bundle, a quiet machine); the P3e and P4 close-outs in [`log/devlog/`](log/devlog/) have the runs. Page memory lives in WebKit's own processes and is counted separately.
 
-| | measured | budget |
-|---|---|---|
-| cold start (median of 3) | ~354 ms (quiet machine) | within 5 % of the P2 baseline |
-| idle CPU (median of 3) | ~0.05 to 0.07 % of one core | ≤ 0.5 % |
-| own memory footprint | ~75 MB (low mode) to ~90 MB (high mode; one extra 15 MB GPU drawable in some launches) | P2 + 5 % |
-| app bundle (`dist/Emblem.app`) | ~18 MB (17.9 MB at P4) | ≤ 20 MB |
+| | Measured | Budget |
+| :--- | :--- | :--- |
+| Cold start (median of 3) | about 354 ms | within 5 % of the P2 baseline |
+| Idle CPU (median of 3) | about 0.05 to 0.07 % of one core | 0.5 % or less |
+| Own memory | about 75 MB (low mode) to 90 MB | P2 + 5 % |
+| App bundle | about 18 MB | 20 MB or less |
 
-Pages themselves run in WebKit's own processes; their memory is counted separately by the bench.
+## Architecture
 
-## Build from source (macOS)
+[GPUI](https://github.com/zed-industries/zed), the UI library of the Zed editor, draws the window, the sidebar and the address field. The system's own web engine (WKWebView on macOS) shows the pages.
 
-You need macOS 14 or later (the bundle's minimum), the Xcode Command Line Tools (`xcode-select --install`) and [rustup](https://rustup.rs). The toolchain is pinned in `rust-toolchain.toml` (Rust 1.99.0, edition 2024); `rustup` installs it on the first `cargo` call.
+```mermaid
+flowchart LR
+  UI["apps/emblem<br/>GPUI window, sidebar, field"] --> ENG["emblem-engine<br/>every action is Engine::execute"]
+  ENG --> DOM["emblem-domain<br/>tabs, history, Shield (pure)"]
+  ENG --> STO["emblem-store<br/>profile on disk (redb)"]
+  ENG --> WEB["emblem-web-wk<br/>pages in WKWebView"]
+  ENG --> NET["emblem-net<br/>the only code that opens a connection"]
+  ENG --> SYS["emblem-sys-mac<br/>native views, keychain"]
+```
+
+Layers L0 to L2 (`emblem-primitives`, `emblem-blueprint`, `emblem-domain`) are pure: no files, network or threads. L3 is the only user of the database, L4 is the engine, and the L5 platform crates never depend on each other. The engine defines the ports (traits); the L5 crates fill them and `apps/emblem` wires everything together. A crate may depend only on lower layers, and `cargo xtask verify` checks that. Windows (`emblem-sys-win`, `emblem-web-wv2`) plugs into the same ports. The code map is in [`docs/CODEMAP.md`](docs/CODEMAP.md).
+
+## Guarantees
+
+Five of the rules in [ADR-001](docs/decisions/ADR-001-emblem-design.md) section 4 (the others cover crashes, fills, unsafe code and test worlds):
+
+| Rule | What it means |
+| :---: | :--- |
+| **R1** | Memory has a budget. Every tab is in one lifecycle state, and only Active and Background tabs hold a web view. |
+| **R2** | The network is an allow-list. Only `emblem-net` opens a connection, and every request names a purpose with a fixed host rule. |
+| **R3** | Secrets stay with you. Revealing or copying a password needs Touch ID or your password. |
+| **R4** | Private means nothing on disk. Private-tab events cannot be written to the store. |
+| **R6** | New things are off until you turn them on. Every feature beyond the core is a flag, default off. |
+
+## Build from source
+
+<details>
+<summary><strong>macOS</strong>: needs macOS 14+, the Xcode Command Line Tools and <a href="https://rustup.rs">rustup</a> (the toolchain is pinned to Rust 1.99.0)</summary>
 
 ```sh
 cargo build --workspace
@@ -54,56 +134,33 @@ cargo xtask verify        # the repo's gates: layers, never-abort, purity, unsaf
 cargo xtask bundle        # release build, writes dist/Emblem.app (signed ad-hoc), checks the 20 MB budget
 ```
 
-[CONTRIBUTING.md](CONTRIBUTING.md) has the full set-up, the rules and the bench.
+Every run from `target/`, and every run with `--world NAME`, uses a **test world** with its own profile, so it never touches yours. [CONTRIBUTING.md](CONTRIBUTING.md) has the full set-up.
 
-### Build from source (Windows)
+</details>
 
-Emblem **does not run on Windows yet**. The port (P7) is under way and the first step, making the shared code compile there, is open: issue [#19](https://github.com/KJ-AIML/emblem/issues/19). [CONTRIBUTING-WINDOWS.md](CONTRIBUTING-WINDOWS.md) has the tools to install (Git, Visual Studio 2022 Build Tools with the Windows 11 SDK, rustup, `cargo-deny`), how to clone, the branch and PR flow, and the checks to pass. The two macOS crates (`emblem-sys-mac`, `emblem-web-wk`) and `xtask` do not build on Windows yet; on Windows, `cargo test --workspace` needs `--exclude xtask --exclude emblem-sys-mac --exclude emblem-web-wk`.
+<details>
+<summary><strong>Windows</strong>: the port is under way and open for contributors</summary>
 
-### Test worlds: never your real profile
+[CONTRIBUTING-WINDOWS.md](CONTRIBUTING-WINDOWS.md) lists the tools, the branch flow and the checks. The two macOS crates and `xtask` do not build on Windows yet; there, `cargo test --workspace` needs `--exclude xtask --exclude emblem-sys-mac --exclude emblem-web-wk`.
 
-Every run from `target/`, and every run with `--world NAME`, uses a **test world**: its own profile folder, settings, WebKit data and (for passwords) its own file keychain. A debug build without `--world` is world `dev`.
+</details>
 
-```sh
-cargo run -p emblem -- --world t1
-dist/Emblem.app/Contents/MacOS/emblem --world t1     # try the bundle without touching your profile
-```
+## Roadmap
 
-Only an app started from `/Applications` (or `dist/Emblem.app` opened in place) uses your real profile.
+| Version or track | Scope | State |
+| :--- | :--- | :--- |
+| **0.1.0** | The Mac browser, with passwords behind a flag | This release |
+| **0.2** | Split view and several windows | Planned |
+| **0.3** | Extensions | Planned |
+| **Windows** (WebView2) | A Windows window with live pages is merged; the rest of the browser is still to come | Under way, not released |
+| **Linux** (WPE WebKit) | Epic [#27](https://github.com/KJ-AIML/emblem/issues/27) | Planned |
+| **Passkeys** | Needs an Apple developer account | Later |
 
-### Install
-
-Quit Emblem if it is running, move the old `/Applications/Emblem.app` to the Trash, then:
-
-```sh
-ditto dist/Emblem.app /Applications/Emblem.app
-```
-
-Emblem is not notarised. A copy you built yourself opens directly. A downloaded copy is blocked on its first launch: open System Settings > Privacy & Security, find the message about Emblem, click Open Anyway and confirm.
-
-An ad-hoc signature changes with every build, so macOS asks again for keychain access after a rebuild. `cargo xtask sign-setup` prints the steps to make a local signing identity once; then `cargo xtask bundle --identity "Emblem Local Signing"`.
-
-Updates: `docs/emblem/updates.md` is the release runbook (the key, the feed, signing, rolling back by hand).
-
-## Layout
-
-```text
-crates/   emblem-primitives, -blueprint, -domain (pure) < -store < -engine < -sys-mac, -web-wk, -net;  emblem-testkit
-apps/     emblem (the GPUI app), emblem-bench (script-socket CLI), emblem-mcp (MCP server, test worlds only)
-xtask/    the gates, the bench, the app bundle
-docs/     decisions/ (ADRs), plans/ (phase plans), emblem/ (handoffs, runbooks, parity)
-log/devlog/  one file per piece of work, newest last
-```
+Live state: [ROADMAP.md](ROADMAP.md) and the pinned issue "Where we are: phase status".
 
 ## Read next
 
-- [CONTRIBUTING.md](CONTRIBUTING.md): set-up on macOS, the rules, the workflow.
-- [CONTRIBUTING-WINDOWS.md](CONTRIBUTING-WINDOWS.md): set-up, first task, branches and checks for the Windows port.
-- [docs/CODEMAP.md](docs/CODEMAP.md): where to put code, and the port seams for other platforms.
-- [ROADMAP.md](ROADMAP.md): what is done, what is next.
-- [SECURITY.md](SECURITY.md): how to report a vulnerability.
-- [AGENTS.md](AGENTS.md): the short rule book (written for AI agents, binding for everyone).
-- `docs/decisions/ADR-001-emblem-design.md`: the design.
+[CONTRIBUTING.md](CONTRIBUTING.md) · [CONTRIBUTING-WINDOWS.md](CONTRIBUTING-WINDOWS.md) · [docs/CODEMAP.md](docs/CODEMAP.md) · [ROADMAP.md](ROADMAP.md) · [SECURITY.md](SECURITY.md) (how to report a vulnerability) · [AGENTS.md](AGENTS.md) (the short rule book, written for AI agents and binding for everyone) · [update runbook](docs/emblem/updates.md)
 
 ## Licence
 
