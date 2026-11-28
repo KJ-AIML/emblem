@@ -441,9 +441,15 @@ impl PressOrigin {
         self.0 = None;
     }
 
-    /// A release off the button the press began on (the pointer left it).
-    pub fn up_outside(&mut self) {
-        self.0 = None;
+    /// A release that was NOT over `button` (GPUI tells every button the release is not over, one
+    /// by one, before it tells the button that is under the pointer). It forgets the press only
+    /// when the press began on THIS `button`: the pointer left it. A release over Cancel is "outside"
+    /// for Delete too, and Delete must not erase the press that began on Cancel; it did, and then no
+    /// click on either button ever counted (only the keyboard answered a card).
+    pub fn up_outside(&mut self, button: Button) {
+        if self.0 == Some(button) {
+            self.0 = None;
+        }
     }
 
     /// A release over `button`: does it count? It takes the origin either way.
@@ -1319,11 +1325,11 @@ impl CardView {
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(guarded(
-                    |this: &mut CardView,
-                     _: &MouseUpEvent,
-                     _: &mut Window,
-                     _: &mut Context<CardView>| {
-                        this.pressed.up_outside();
+                    move |this: &mut CardView,
+                          _: &MouseUpEvent,
+                          _: &mut Window,
+                          _: &mut Context<CardView>| {
+                        this.pressed.up_outside(button);
                     },
                 )),
             )
@@ -2524,14 +2530,14 @@ mod tests {
         // on the card's title is dragged onto Delete: not a click.
         let mut origin = PressOrigin::default();
         origin.down_on(Confirm);
-        origin.up_outside();
+        origin.up_outside(Confirm);
         origin.down_elsewhere();
         assert!(!origin.up_on(Confirm), "press-away");
         // The same without a press in between: a release over Delete with no press behind it (the
         // aborted one was already forgotten by the release off the button).
         let mut origin = PressOrigin::default();
         origin.down_on(Confirm);
-        origin.up_outside();
+        origin.up_outside(Confirm);
         assert!(!origin.up_on(Confirm), "mouse-leave");
         // The press elsewhere alone clears an aborted press that nothing released (the pointer left
         // the window): the next press on the title and a drag onto Delete is not a click either.
@@ -2580,10 +2586,53 @@ mod tests {
         let out = pill
             .find(".on_mouse_up_out(MouseButton::Left,")
             .expect("release off the button");
-        assert!(pill[out..].contains("this.pressed.up_outside()"), "{pill}");
+        assert!(
+            pill[out..].contains("this.pressed.up_outside(button)"),
+            "{pill}"
+        );
         // No other writer of the field.
         assert_eq!(production.matches("this.pressed").count(), 4);
         assert!(!production.contains("this.pressed = "));
+    }
+
+    /// The bug that made every card unanswerable by the mouse: a card has TWO buttons and one press
+    /// origin. GPUI runs each button's "release outside" listener (capture phase) BEFORE the "release
+    /// over" listener of the button under the pointer (bubble phase), so a release over Cancel first
+    /// told Delete "the release was outside you". Delete's `up_outside` wiped the press that began on
+    /// Cancel, and the release over Cancel then found no press behind it: no click ever counted.
+    /// This replays GPUI's order for both buttons.
+    #[test]
+    fn a_release_outside_one_button_does_not_erase_a_press_on_the_other() {
+        use Button::{Cancel, Confirm};
+        // GPUI's order for one release: every button the pointer is not over hears "outside" first
+        // (capture), then the button it is over hears "over" (bubble).
+        let release = |origin: &mut PressOrigin, over: Option<Button>| -> bool {
+            for b in [Cancel, Confirm] {
+                if over != Some(b) {
+                    origin.up_outside(b);
+                }
+            }
+            over.is_some_and(|b| origin.up_on(b))
+        };
+        for button in [Cancel, Confirm] {
+            // Press and release on the same button: a click, whichever button it is.
+            let mut origin = PressOrigin::default();
+            origin.down_on(button);
+            assert!(release(&mut origin, Some(button)), "{button:?}");
+            // Press on it, release off every button (the card's padding, the page): not a click,
+            // and nothing is left behind for a later drag.
+            let mut origin = PressOrigin::default();
+            origin.down_on(button);
+            assert!(!release(&mut origin, None), "{button:?} released away");
+            assert!(!origin.up_on(button), "{button:?} left a press behind");
+        }
+        // Press on one, release over the other: not a click on either.
+        let mut origin = PressOrigin::default();
+        origin.down_on(Cancel);
+        assert!(!release(&mut origin, Some(Confirm)));
+        let mut origin = PressOrigin::default();
+        origin.down_on(Confirm);
+        assert!(!release(&mut origin, Some(Cancel)));
     }
 
     #[test]
