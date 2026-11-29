@@ -73,7 +73,7 @@ use std::sync::Arc;
 use emblem_blueprint::{Flags, Keymap, WindowAction};
 use emblem_domain::{BrowserState, FindStatus, FindStep, Pressure};
 use emblem_engine::{Call, Engine, EngineError, Outcome, SaveKind, WebEvent};
-use emblem_primitives::{Clock, ReplyId, TabId};
+use emblem_primitives::{Clock, DownloadId, ReplyId, TabId};
 use futures::StreamExt as _;
 use futures::channel::mpsc::UnboundedReceiver;
 use gpui::{
@@ -819,8 +819,31 @@ impl Browser {
 
     /// A web event (from WebKit, or a timer of ours) through `Engine::on_web_event`.
     pub fn web_event(&mut self, e: WebEvent, cx: &mut Context<Browser>) {
+        // A download that starts, finishes or fails says so in the notice bar (`notice::for_download`,
+        // from its row before and after the engine took the event).
+        let download = download_of(&e).map(|id| {
+            let row = self.engine.snapshot().downloads.entries.get(&id).cloned();
+            (id, row, e.clone())
+        });
         if let Err(err) = self.engine.on_web_event(e, &mut self.web, &mut self.host) {
             log(&format!("web event: {err}"));
+        }
+        if let Some((id, before, e)) = download {
+            let after = self.engine.snapshot().downloads.entries.get(&id);
+            match notice::for_download(&e, before.as_ref(), after) {
+                // The start answers the person's click: it takes the bar.
+                Some(said) if matches!(e, WebEvent::DownloadStarted { .. }) => {
+                    let serial = self.board.show(said);
+                    self.start_notice_timer(serial, cx);
+                }
+                // The end comes later, on its own: it waits for a notice that shows.
+                Some(said) => {
+                    if let Some(serial) = self.board.offer(said) {
+                        self.start_notice_timer(serial, cx);
+                    }
+                }
+                None => {}
+            }
         }
         self.settle("web event", cx);
     }
@@ -1045,6 +1068,17 @@ pub(crate) fn pin_toggle_params(tab: &emblem_domain::Tab) -> Value {
 /// (`is_action_available`), so the item is enabled exactly then.
 pub(crate) fn can_pin(state: &BrowserState) -> bool {
     state.strip.selected_tab().is_some()
+}
+
+/// The download a web event is about when it may change what the notice bar says: one that
+/// starts, finishes or fails (never its progress).
+fn download_of(e: &WebEvent) -> Option<DownloadId> {
+    match e {
+        WebEvent::DownloadStarted { id, .. }
+        | WebEvent::DownloadFinished { id }
+        | WebEvent::DownloadFailed { id, .. } => Some(*id),
+        _ => None,
+    }
 }
 
 /// Does **×** on the notice that is up end a pick: a pick is out (`pick_wait`) and the notice is the

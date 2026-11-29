@@ -28,6 +28,11 @@
 //!   in picture." and the two refusals (this macOS, this page) are fixed sentences chosen by the engine's
 //!   fixed answer; nothing of a page's or a message's text is ever shown. `float_on_leave`'s own
 //!   requests never say anything (the engine does not answer anyone for them).
+//! - Downloads (`for_download`): a download that starts, finishes or fails says so ("Downloading
+//!   <name>. See Downloads.", "Downloaded <name>.", "Couldn't download <name>."), with the file's
+//!   name only (`download_name`: sanitised and cut, never its address or folder). The start takes
+//!   the bar (it answers the person's click); the end is offered, so it waits for a notice that
+//!   shows. A private tab's download says the same, and nothing of it is written or logged (R4).
 //! - Hiding things (`curtain.pick`, ⇧⌘H): `PICKING` goes up when a pick starts and stays while it
 //!   runs (`picking`, held for the pick's whole minute) and goes down when the pick ends
 //!   (`Browser::reap_pick`); the pick's answer says "Hidden" or why it could not hide that
@@ -188,6 +193,97 @@ fn update_notice(report: &Value) -> Option<Notice> {
         (Some("staged"), Some(v)) => Some(Notice::info(format!(
             "Version {v} will be installed the next time you open Emblem."
         ))),
+        _ => None,
+    }
+}
+
+/// The most characters of a file name a download notice shows; a longer name keeps its start and its
+/// end (the extension) around an ellipsis.
+pub const DOWNLOAD_NAME_CHARS: usize = 60;
+
+/// How many of `DOWNLOAD_NAME_CHARS` a cut name keeps from its end.
+const DOWNLOAD_NAME_TAIL: usize = 16;
+
+/// A download's file name as a notice shows it: what `downloads::sanitize` keeps (the part after the
+/// last `/` or `\`, no control or bidi characters), with the other invisible characters (zero-width,
+/// line and paragraph separators, a soft hyphen) dropped and any other blank turned into a space,
+/// at most `DOWNLOAD_NAME_CHARS`. Never an address or a folder: only the name is given to it.
+pub fn download_name(name: &str) -> String {
+    let clean: String = emblem_domain::downloads::sanitize(name)
+        .chars()
+        .filter(|c| {
+            !matches!(
+                c,
+                '\u{00ad}'
+                    | '\u{180e}'
+                    | '\u{200b}'..='\u{200d}'
+                    | '\u{2028}'..='\u{2029}'
+                    | '\u{2060}'..='\u{2064}'
+                    | '\u{feff}'
+            )
+        })
+        .map(|c| if c.is_whitespace() { ' ' } else { c })
+        .collect();
+    let count = clean.chars().count();
+    if count <= DOWNLOAD_NAME_CHARS {
+        return clean;
+    }
+    let head: String = clean
+        .chars()
+        .take(DOWNLOAD_NAME_CHARS - DOWNLOAD_NAME_TAIL - 1)
+        .collect();
+    let tail: String = clean
+        .chars()
+        .skip(count.saturating_sub(DOWNLOAD_NAME_TAIL))
+        .collect();
+    format!("{}\u{2026}{tail}", head.trim_end())
+}
+
+/// What the notice bar says about a download web event (QA 0.1.0, downloads 2), from the row
+/// before the engine took the event (`before`) and after (`after`): fixed sentences around the
+/// file's name (`download_name`), one notice per event and only for a real change.
+/// - It started (it was not listed and now is): "Downloading <name>. See Downloads."
+/// - It finished (it ran or was paused): "Downloaded <name>."
+/// - It failed (it ran, and the engine took the failure: the row is failed, or gone for a private
+///   one): "Couldn't download <name>.", or, when it was paused (the pause kept no resume data),
+///   "Couldn't pause <name>: the server doesn't allow it."
+///
+/// A private tab's download says the same (a notice is never written or logged, R4). A failure
+/// the engine itself caused (a cancel, the pause that kept its data) says nothing.
+pub fn for_download(
+    event: &emblem_engine::WebEvent,
+    before: Option<&emblem_domain::DownloadEntry>,
+    after: Option<&emblem_domain::DownloadEntry>,
+) -> Option<Notice> {
+    use emblem_domain::DownloadState;
+    use emblem_engine::WebEvent;
+    match event {
+        WebEvent::DownloadStarted { .. } if before.is_none() => {
+            let name = download_name(&after?.name);
+            Some(Notice::info(format!("Downloading {name}. See Downloads.")))
+        }
+        WebEvent::DownloadFinished { .. } => {
+            let was = before.filter(|d| d.state.is_live())?;
+            let finished = after.is_none_or(|d| d.state == DownloadState::Finished);
+            finished.then(|| Notice::info(format!("Downloaded {}.", download_name(&was.name))))
+        }
+        WebEvent::DownloadFailed { .. } => {
+            let was = before.filter(|d| d.state.is_live())?;
+            let failed = match after {
+                Some(d) => matches!(d.state, DownloadState::Failed { .. }),
+                // R4: a private row goes when it is over.
+                None => was.private,
+            };
+            if !failed {
+                return None;
+            }
+            let name = download_name(&was.name);
+            Some(Notice::problem(if was.state == DownloadState::Paused {
+                format!("Couldn't pause {name}: the server doesn't allow it.")
+            } else {
+                format!("Couldn't download {name}.")
+            }))
+        }
         _ => None,
     }
 }
@@ -771,6 +867,202 @@ pub fn bar(notice: &Notice, theme: Theme, browser: &Entity<Browser>) -> AnyEleme
 mod tests {
     use super::*;
     use serde_json::json;
+
+    mod downloads {
+        use super::*;
+        use emblem_domain::{DownloadEntry, DownloadState};
+        use emblem_engine::WebEvent;
+        use emblem_primitives::{DownloadId, Millis, SiteUrl, TabId};
+
+        fn row(name: &str, state: DownloadState, private: bool) -> DownloadEntry {
+            DownloadEntry {
+                name: name.to_owned(),
+                from: SiteUrl::parse("https://u:secret@files.example/dir/a.bin?token=xyz").ok(),
+                path: "/Users/someone/Downloads/a.bin".to_owned(),
+                at: Millis(1),
+                state,
+                done: 0,
+                total: None,
+                private,
+                no_pause: false,
+            }
+        }
+
+        fn started() -> WebEvent {
+            WebEvent::DownloadStarted {
+                tab: TabId(1),
+                id: DownloadId(1),
+                url: SiteUrl::parse("https://files.example/a.bin").ok(),
+                name: "a.bin".to_owned(),
+                path: "/Users/someone/Downloads/a.bin".to_owned(),
+                no_pause: false,
+            }
+        }
+
+        const FINISHED: WebEvent = WebEvent::DownloadFinished { id: DownloadId(1) };
+
+        fn failed(resumable: bool) -> WebEvent {
+            WebEvent::DownloadFailed {
+                id: DownloadId(1),
+                resumable,
+            }
+        }
+
+        fn text(n: Option<Notice>) -> Option<(String, NoticeKind)> {
+            n.map(|n| (n.text, n.kind))
+        }
+
+        /// QA 0.1.0 (downloads 2): a download that starts, finishes or fails says so, once, with its
+        /// file name; the start and the end are good news, a failure is a problem.
+        #[test]
+        fn a_download_says_when_it_starts_finishes_or_fails() {
+            use DownloadState::{Cancelled, Failed, Finished, Paused, Running};
+            let running = row("report.pdf", Running, false);
+            assert_eq!(
+                text(for_download(&started(), None, Some(&running))),
+                Some((
+                    "Downloading report.pdf. See Downloads.".to_owned(),
+                    NoticeKind::Info
+                ))
+            );
+            // A second start of a row already listed (a resumed download): nothing.
+            assert_eq!(
+                for_download(&started(), Some(&running), Some(&running)),
+                None
+            );
+            let done = row("report.pdf", Finished, false);
+            assert_eq!(
+                text(for_download(&FINISHED, Some(&running), Some(&done))),
+                Some(("Downloaded report.pdf.".to_owned(), NoticeKind::Info))
+            );
+            let gone = row("report.pdf", Failed { resumable: false }, false);
+            assert_eq!(
+                text(for_download(&failed(false), Some(&running), Some(&gone))),
+                Some((
+                    "Couldn't download report.pdf.".to_owned(),
+                    NoticeKind::Problem
+                ))
+            );
+            let kept = row("report.pdf", Failed { resumable: true }, false);
+            assert_eq!(
+                text(for_download(&failed(true), Some(&running), Some(&kept))),
+                Some((
+                    "Couldn't download report.pdf.".to_owned(),
+                    NoticeKind::Problem
+                ))
+            );
+            // A pause that kept no resume data: the reason, not a mystery failure.
+            let paused = row("report.pdf", Paused, false);
+            assert_eq!(
+                text(for_download(&failed(false), Some(&paused), Some(&gone))),
+                Some((
+                    "Couldn't pause report.pdf: the server doesn't allow it.".to_owned(),
+                    NoticeKind::Problem
+                ))
+            );
+            // What the engine itself caused says nothing: the pause's own report (the row stays
+            // paused), a cancel's, a row that is not there, or one that is over already.
+            assert_eq!(
+                for_download(&failed(true), Some(&paused), Some(&paused)),
+                None
+            );
+            let cancelled = row("report.pdf", Cancelled, false);
+            assert_eq!(
+                for_download(&failed(false), Some(&cancelled), Some(&cancelled)),
+                None
+            );
+            assert_eq!(for_download(&failed(false), None, None), None);
+            assert_eq!(for_download(&FINISHED, Some(&done), Some(&done)), None);
+            // Progress never says anything.
+            let progress = WebEvent::DownloadProgress {
+                id: DownloadId(1),
+                done: 5,
+                total: None,
+            };
+            assert_eq!(
+                for_download(&progress, Some(&running), Some(&running)),
+                None
+            );
+        }
+
+        /// R4: a private tab's download says the same, even after its row went (a private row is
+        /// listed only while it runs); a private row that went for another reason says nothing.
+        #[test]
+        fn a_private_download_says_the_same() {
+            let running = row("p.bin", DownloadState::Running, true);
+            assert_eq!(
+                text(for_download(&started(), None, Some(&running))).map(|t| t.0),
+                Some("Downloading p.bin. See Downloads.".to_owned())
+            );
+            assert_eq!(
+                text(for_download(&FINISHED, Some(&running), None)).map(|t| t.0),
+                Some("Downloaded p.bin.".to_owned())
+            );
+            assert_eq!(
+                text(for_download(&failed(false), Some(&running), None)).map(|t| t.0),
+                Some("Couldn't download p.bin.".to_owned())
+            );
+            let normal = row("n.bin", DownloadState::Running, false);
+            assert_eq!(for_download(&failed(false), Some(&normal), None), None);
+        }
+
+        /// The name is the file's name only, sanitised and cut: never the address, the folder, a
+        /// control or bidi character, or a line break, whatever the server called it.
+        #[test]
+        fn a_hostile_name_is_cleaned_and_cut() {
+            let hostile = format!(
+                "../../etc/\u{202e}gpj.exe\u{0}\u{7}\n\r\u{2028}\u{200b}evil\u{feff}{}.zip",
+                "x".repeat(500)
+            );
+            let shown = download_name(&hostile);
+            assert!(shown.chars().count() <= DOWNLOAD_NAME_CHARS, "{shown}");
+            assert!(shown.starts_with("gpj.exeevil"), "{shown}");
+            assert!(shown.ends_with("xxx.zip"), "the extension stays: {shown}");
+            assert!(shown.contains('\u{2026}'), "{shown}");
+            for bad in [
+                '/', '\\', '\u{202e}', '\u{0}', '\u{7}', '\n', '\r', '\u{2028}', '\u{200b}',
+                '\u{feff}',
+            ] {
+                assert!(!shown.contains(bad), "{bad:?} in {shown:?}");
+            }
+            // A Windows path, a tab (dropped), another blank (a space), and a name that is nothing.
+            assert_eq!(download_name("C:\\Users\\a\\b.txt"), "b.txt");
+            assert_eq!(download_name("a\tb.txt"), "ab.txt");
+            assert_eq!(download_name("a\u{a0}b\u{3000}c.txt"), "a b c.txt");
+            assert_eq!(
+                download_name("../.."),
+                emblem_domain::downloads::FALLBACK_NAME
+            );
+            // Thai and emoji are kept and cut on a character, not a byte.
+            let wide = format!("{}.zip", "ไทย🎉".repeat(30));
+            let shown = download_name(&wide);
+            assert_eq!(shown.chars().count(), DOWNLOAD_NAME_CHARS);
+            assert!(shown.starts_with("ไทย🎉"));
+            assert!(shown.ends_with(".zip"));
+            // Short names are as they are.
+            assert_eq!(download_name("report.pdf"), "report.pdf");
+
+            // And the notice holds that name and nothing of the row's address or path.
+            let mut r = row(&hostile, DownloadState::Running, false);
+            r.from = SiteUrl::parse("https://u:secret@files.example/dir/a.bin?token=xyz").ok();
+            let said = for_download(&started(), None, Some(&r)).map(|n| n.text);
+            let said = said.unwrap_or_default();
+            assert_eq!(
+                said,
+                format!("Downloading {}. See Downloads.", download_name(&hostile))
+            );
+            for leak in [
+                "files.example",
+                "secret",
+                "token",
+                "/Users",
+                "Downloads/",
+                "\n",
+            ] {
+                assert!(!said.contains(leak), "{leak} in {said}");
+            }
+        }
+    }
 
     fn failed(code: ErrorCode) -> Result<Value, EngineError> {
         Err(EngineError::new(code, "for developers"))
