@@ -272,6 +272,16 @@ impl Browser {
     /// The person pressed **×**: the notice goes, and its timer with it; a notice that waited goes
     /// up.
     pub fn dismiss_notice(&mut self, cx: &mut Context<Browser>) {
+        // **×** on "Click what you want to hide" is Esc: the pick in the page ends with it. A second
+        // ⇧⌘H is how the engine cancels one, and `settle` then takes the notice down (`reap_pick`);
+        // taking down only the words left the picker on in the page with no word of how to leave.
+        let showing = self.board.showing().map(|n| n.text.as_str());
+        if dismiss_cancels_pick(self.pick_wait.is_some(), showing) {
+            let _ = self.ui(CURTAIN_PICK, json!({}), cx);
+            if self.pick_wait.is_none() {
+                return;
+            }
+        }
         match self.board.take_down(None) {
             Down::Nothing => {}
             Down::Cleared => {
@@ -1019,6 +1029,12 @@ pub(crate) fn pin_toggle_params(tab: &emblem_domain::Tab) -> Value {
 /// (`is_action_available`), so the item is enabled exactly then.
 pub(crate) fn can_pin(state: &BrowserState) -> bool {
     state.strip.selected_tab().is_some()
+}
+
+/// Does **×** on the notice that is up end a pick: a pick is out (`pick_wait`) and the notice is the
+/// one that told the person how to choose? (`Browser::dismiss_notice`)
+fn dismiss_cancels_pick(pick_out: bool, showing: Option<&str>) -> bool {
+    pick_out && showing == Some(notice::PICKING)
 }
 
 /// A Paste and Go that waits for the page's answer.
@@ -2972,6 +2988,37 @@ mod tests {
         for bad in bad_paths {
             assert!(!may_reveal(&dir, &bad), "{}", bad.display());
         }
+    }
+
+    /// B3 pass: **×** on "Click what you want to hide. Esc cancels." took the words down and left the
+    /// picker on in the page, so the next click hid a whole `<main>` with no word of how to leave.
+    /// × on that notice, and only that one, ends the pick like Esc (a second ⇧⌘H).
+    #[test]
+    fn the_cross_on_the_picking_notice_ends_the_pick() {
+        assert!(dismiss_cancels_pick(true, Some(notice::PICKING)));
+        assert!(
+            !dismiss_cancels_pick(false, Some(notice::PICKING)),
+            "no pick out"
+        );
+        assert!(
+            !dismiss_cancels_pick(true, Some("Hidden")),
+            "another notice"
+        );
+        assert!(!dismiss_cancels_pick(true, None), "no notice");
+        // The wiring: the cross runs the same command the key does, and a pick that is still out
+        // afterwards (it could not be cancelled) leaves the old way: the words go down.
+        let app = include_str!("app.rs");
+        let body = &app[app.find("    pub fn dismiss_notice(").unwrap()..];
+        let body = &body[..body.find("\n    }\n").unwrap()];
+        assert!(
+            body.contains("dismiss_cancels_pick(self.pick_wait.is_some(), showing)"),
+            "{body}"
+        );
+        assert!(
+            body.contains("self.ui(CURTAIN_PICK, json!({}), cx)"),
+            "{body}"
+        );
+        assert!(body.contains("self.board.take_down(None)"), "{body}");
     }
 
     #[test]
