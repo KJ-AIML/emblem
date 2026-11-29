@@ -159,10 +159,53 @@ pub fn count_line(n: usize) -> String {
     }
 }
 
-/// The question before a remove of `n` sign-ins.
-pub fn remove_question(n: usize) -> String {
+/// The longest part (the site, the username) of an entry's name a card shows, in characters; a
+/// cut one ends in an ellipsis.
+pub const ENTRY_PART_CHARS: usize = 40;
+
+/// `text` as part of a sentence: no control or direction-changing characters (a username is
+/// whatever a site or an import put there), blanks run together, cut at `ENTRY_PART_CHARS`.
+fn entry_part(text: &str) -> String {
+    let clean: String = text
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                )
+        })
+        .collect();
+    let words = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = words.chars();
+    let mut part: String = chars.by_ref().take(ENTRY_PART_CHARS).collect();
+    if chars.next().is_some() {
+        part.push('\u{2026}');
+    }
+    part
+}
+
+/// How a card names one saved sign-in: "alice on example.com", or the site alone when it has no
+/// username (`user` empty). Built from the row's site and username only: never the password,
+/// which the page does not have.
+pub fn entry_name(site: &str, user: &str) -> String {
+    let site = entry_part(site);
+    let user = entry_part(user);
+    if user.is_empty() {
+        site
+    } else {
+        format!("{user} on {site}")
+    }
+}
+
+/// The question before a remove of `n` sign-ins; one row's Remove names its entry (`entry`, from
+/// `entry_name`).
+pub fn remove_question(n: usize, entry: Option<&str>) -> String {
     match n {
-        1 => "Remove this password from your keychain?".to_owned(),
+        1 => match entry.filter(|name| !name.is_empty()) {
+            Some(name) => format!("Remove the password for {name} from your keychain?"),
+            None => "Remove this password from your keychain?".to_owned(),
+        },
         n => format!("Remove these {n} passwords from your keychain?"),
     }
 }
@@ -198,6 +241,8 @@ pub enum Card {
     },
     Remove {
         logins: Vec<LoginId>,
+        /// The entry's name (`entry_name`) when one row's Remove opened the card.
+        entry: Option<String>,
     },
     Import,
     FromSearch,
@@ -508,7 +553,7 @@ impl PasswordsPage {
                     None => {}
                 }
             }
-            (Card::Remove { logins }, Button::Remove) => {
+            (Card::Remove { logins, .. }, Button::Remove) => {
                 gesture(
                     &self.browser,
                     "vault.delete",
@@ -626,7 +671,7 @@ impl PasswordsPage {
         let title: String = match &card {
             Card::Add => "Add a password".to_owned(),
             Card::Edit { .. } => "Edit the password".to_owned(),
-            Card::Remove { logins } => remove_question(logins.len()),
+            Card::Remove { logins, entry } => remove_question(logins.len(), entry.as_deref()),
             Card::Import => "Import passwords from\u{2026}".to_owned(),
             Card::FromSearch => SEARCH_PROMPT_NOTE.to_owned(),
         };
@@ -708,6 +753,8 @@ impl PasswordsPage {
                 row.user.clone()
             },
         );
+        // What the Remove card calls this entry: its site and username, never its password.
+        let entry = entry_name(&site, &user);
         div()
             .id(("passwords-row", n))
             .flex()
@@ -809,6 +856,7 @@ impl PasswordsPage {
                     this.open(
                         Card::Remove {
                             logins: vec![login],
+                            entry: Some(entry.clone()),
                         },
                         window,
                         cx,
@@ -967,6 +1015,7 @@ impl Render for PasswordsPage {
                             this.open(
                                 Card::Remove {
                                     logins: logins.clone(),
+                                    entry: None,
                                 },
                                 window,
                                 cx,
@@ -1112,6 +1161,7 @@ mod tests {
         for card in [
             Card::Remove {
                 logins: vec![LoginId(1)],
+                entry: None,
             },
             Card::Import,
             Card::FromSearch,
@@ -1156,13 +1206,49 @@ mod tests {
         assert_eq!(count_line(1), "1 password");
         assert_eq!(count_line(0), "0 passwords");
         assert_eq!(
-            remove_question(1),
+            remove_question(1, None),
             "Remove this password from your keychain?"
         );
         assert_eq!(
-            remove_question(3),
+            remove_question(3, None),
             "Remove these 3 passwords from your keychain?"
         );
+    }
+
+    /// QA: the card before one row's Remove did not say which entry it removes.
+    #[test]
+    fn one_rows_remove_names_its_entry_never_its_password() {
+        let name = entry_name("example.com", "alice@example.com");
+        assert_eq!(name, "alice@example.com on example.com");
+        assert_eq!(
+            remove_question(1, Some(&name)),
+            "Remove the password for alice@example.com on example.com from your keychain?"
+        );
+        // No username: the site alone.
+        assert_eq!(entry_name("example.com", ""), "example.com");
+        assert_eq!(
+            remove_question(1, Some("example.com")),
+            "Remove the password for example.com from your keychain?"
+        );
+        // Many: the count, never one name.
+        assert_eq!(
+            remove_question(2, Some(&name)),
+            "Remove these 2 passwords from your keychain?"
+        );
+        // Long parts are cut, each with an ellipsis; control and direction marks never show.
+        let long = entry_name(&format!("{}.example", "s".repeat(80)), &"u".repeat(80));
+        let (user, site) = long.split_once(" on ").unwrap_or_default();
+        assert_eq!(user.chars().count(), ENTRY_PART_CHARS + 1);
+        assert!(user.ends_with('\u{2026}') && site.ends_with('\u{2026}'));
+        let odd = entry_name("example.com", "bob\n\u{202e}evil\u{0007}  x");
+        assert_eq!(odd, "bobevil x on example.com");
+        // What the page draws for a row's Remove is built from the row's site and username.
+        let row_group = groups(&[kept(1, "https://example.com", "alice")], "");
+        let row = row_group
+            .first()
+            .and_then(|g| g.rows.first())
+            .map(|r| entry_name(&r.site, if r.no_user { "" } else { &r.user }));
+        assert_eq!(row.as_deref(), Some("alice on https://example.com"));
     }
 
     fn kept(id: u64, site: &str, user: &str) -> Kept {
