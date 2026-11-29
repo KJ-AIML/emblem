@@ -104,6 +104,7 @@ mod window;
 mod zoom;
 
 pub(crate) use curtain::{MAX_LABEL_BYTES, PickResult};
+pub use field::NO_SUCH_PAGE;
 pub(crate) use page::text_answer;
 pub use page::{EDITING_TIMEOUT_MS, MAX_PAGE_TEXT_UNITS, page_editing_script, page_text_script};
 pub use page_tools::{SAVE_BACKSTOP_MS, SAVE_TIMEOUT_MS, suggested_file_name};

@@ -2472,6 +2472,51 @@ fn submit_with_nothing_typed_is_bad_params() -> Res<()> {
     Ok(())
 }
 
+/// QA F-E: `emblem://nonsense` and `emblem://` were sent to the search engine. Now nothing is
+/// opened, navigated or written, and the answer names the page for the notice.
+#[test]
+fn submit_of_an_unknown_emblem_page_sends_nothing_anywhere() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    let before = w.tab(a)?.url.clone();
+    let applied = w.web.applied.len();
+    let records = w.host.persisted.len();
+    for (text, name) in [
+        ("emblem://nonsense", "nonsense"),
+        ("  EMBLEM://NonSense/x ", "nonsense"),
+        ("emblem://", ""),
+        ("emblem:", ""),
+        ("emblem://newtab", "newtab"),
+    ] {
+        for private in [false, true] {
+            let err = w
+                .ui("field.submit", json!({ "text": text, "private": private }))
+                .expect_err(text);
+            assert_eq!(err.code, ErrorCode::NotFound, "{text:?}");
+            assert_eq!(
+                err.message,
+                format!("{}: {name}", cmds::NO_SUCH_PAGE),
+                "{text:?}"
+            );
+        }
+    }
+    // No navigation (to a search engine or anywhere), no new tab, nothing written.
+    assert_eq!(w.web.applied.len(), applied);
+    assert!(
+        !w.web.applied.iter().any(
+            |e| matches!(e, Effect::Navigate { url, .. } if url.as_str().contains("duckduckgo"))
+        )
+    );
+    assert_eq!(w.ids(), [a.0]);
+    assert_eq!(w.tab(a)?.url, before);
+    assert_eq!(w.host.persisted.len(), records);
+    // A page Emblem has still opens from the field.
+    let out = w.ui("field.submit", json!({ "text": "emblem://history" }))?;
+    assert_eq!(out["intent"], json!("go"));
+    assert_eq!(w.tab(a)?.url, Some(url("emblem://history")?));
+    Ok(())
+}
+
 #[test]
 fn focus_is_a_window_command_that_asks_for_the_focus() -> Res<()> {
     let mut w = World::new()?;
