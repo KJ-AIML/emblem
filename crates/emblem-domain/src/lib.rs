@@ -67,7 +67,8 @@ pub use site_identity::Identity;
 pub use spaces::{Space, Spaces};
 pub use state::BrowserState;
 pub use tabs::{
-    ClosedTab, Hold, Life, Pressure, Strip, Tab, TabOrigin, Transition, clean_tab_name,
+    ClosedTab, Hold, Life, LoadFailed, LoadFailure, Pressure, Strip, Tab, TabOrigin, Transition,
+    clean_tab_name,
 };
 pub use vault::VaultState;
 pub use zoom::Zoom;

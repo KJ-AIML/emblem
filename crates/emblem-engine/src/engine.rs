@@ -1385,7 +1385,9 @@ impl Engine {
                 self.fail_pick_waits_of(*tab, ErrorCode::NotFound, "the page navigated", host);
                 self.fail_pip_waits_of(*tab, ErrorCode::NotFound, "the page navigated", host);
             }
+            // `LoadFinished` follows it: the waits end there.
             WebEvent::Title { .. }
+            | WebEvent::LoadFailed { .. }
             | WebEvent::IconLinks { .. }
             | WebEvent::IconFetched { .. }
             | WebEvent::Opened { .. }

@@ -90,7 +90,7 @@ use crate::platform::sys::{Edit, PressureSubscription, pressure, trampoline};
 use crate::script::{self, Router};
 use crate::timers;
 use crate::ui::find_bar::{self, Anchor, FindEdit, FindModel, Search};
-use crate::ui::notice::{self, Board, Down, Notice};
+use crate::ui::notice::{self, Board, Down, FailureNotice, Notice};
 use crate::ui::window::WindowView;
 use crate::wiring::{self, AppHost, ProfileOp, RecordKind, SystemClock, Web, log};
 
@@ -152,6 +152,8 @@ pub struct Browser {
     /// The timer that takes the notice down. It exists only while a notice does (dropping it
     /// cancels it), so an idle browser has no timer for this.
     notice_timer: Option<Task<()>>,
+    /// Which failed load of the selected tab the bar says (`FailureNotice`).
+    failure: FailureNotice,
     /// The kinds the last call dropped a record for (`AppHost::take_dropped`), for `ui`.
     dropped: Vec<RecordKind>,
     /// The find bar (⌘F): what it searches, its text, its answer (`find_bar::FindModel`). R4: only
@@ -225,6 +227,7 @@ impl Browser {
             quitting: Rc::new(Cell::new(false)),
             board: Board::default(),
             notice_timer: None,
+            failure: FailureNotice::default(),
             dropped: Vec::new(),
             find: FindModel::default(),
             find_timer: None,
@@ -883,6 +886,12 @@ impl Browser {
         // person hears it once per kind, since what they just changed is not being saved.
         self.dropped = self.host.take_dropped();
         if let Some(serial) = self.board.after_call(&self.host.take_withheld()) {
+            self.start_notice_timer(serial, cx);
+        }
+        // A page the selected tab could not load: said while it stands, and taken down as soon as
+        // it does not (a page came, another load, another tab).
+        let failed = self.engine.snapshot().selected_load_failure();
+        if let Some(serial) = self.failure.follow(&mut self.board, failed) {
             self.start_notice_timer(serial, cx);
         }
         // Find: the bar leaves a page that is not the one it opened on, and takes its answers.
