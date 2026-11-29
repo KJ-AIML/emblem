@@ -40,6 +40,8 @@ macOS 14 or later, Apple Silicon. [Download `Emblem-0.1.0.zip`](https://github.c
 
 Emblem is not notarised, so macOS blocks a downloaded copy the first time. Open System Settings > Privacy & Security, find the message about Emblem, click **Open Anyway** and confirm. After that it updates itself from this repository's Releases (a signed feed, applied at the next launch, never mid-session). Windows and Linux are not released yet.
 
+To open the links you click in other apps in Emblem, make it your default browser: System Settings > Desktop & Dock > Default web browser. Links and local HTML files then open as a new tab.
+
 ## A quick tour
 
 <table>

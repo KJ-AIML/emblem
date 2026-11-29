@@ -40,6 +40,8 @@
 
 #[cfg(any(target_os = "macos", windows))]
 mod app;
+#[cfg(target_os = "macos")]
+mod links;
 #[cfg(any(target_os = "macos", windows))]
 mod menu;
 #[cfg(any(target_os = "macos", windows))]
@@ -205,16 +207,27 @@ fn main() -> ExitCode {
         }
     };
 
-    gpui_platform::application()
-        .with_assets(ui::icons::Assets)
-        .run(move |cx: &mut App| {
-            trampoline::guard(|| {
-                if let Err(why) = start(&world, profile, injected, cx) {
-                    log(&format!("cannot start: {why}"));
-                    std::process::exit(1);
-                }
-            });
+    // Links and HTML files other apps open in Emblem (it is a web browser to macOS): the callback has
+    // no app context, so it only queues the text; `links::consume` opens the tabs (macOS).
+    #[cfg(target_os = "macos")]
+    let (links_in, links_out) = futures::channel::mpsc::unbounded::<Vec<String>>();
+    let application = gpui_platform::application().with_assets(ui::icons::Assets);
+    #[cfg(target_os = "macos")]
+    application.on_open_urls(move |urls| {
+        let _gone = links_in.unbounded_send(urls);
+    });
+    application.run(move |cx: &mut App| {
+        trampoline::guard(|| {
+            #[cfg(target_os = "macos")]
+            let links = Some(links_out);
+            #[cfg(not(target_os = "macos"))]
+            let links = None;
+            if let Err(why) = start(&world, profile, injected, links, cx) {
+                log(&format!("cannot start: {why}"));
+                std::process::exit(1);
+            }
         });
+    });
     ExitCode::SUCCESS
 }
 
@@ -240,10 +253,17 @@ fn world_name(world: &World) -> &str {
 
 /// Steps 6 to 12, and the window.
 #[cfg(any(target_os = "macos", windows))]
+/// The queue of links other apps asked Emblem to open (`links`); only macOS has one.
+#[cfg(target_os = "macos")]
+type Links = Option<futures::channel::mpsc::UnboundedReceiver<Vec<String>>>;
+#[cfg(not(target_os = "macos"))]
+type Links = Option<std::convert::Infallible>;
+
 fn start(
     world: &World,
     profile: Profile,
     injected: Option<world_args::UpdateInjection>,
+    links: Links,
     cx: &mut App,
 ) -> Result<(), String> {
     // Read before the profile is taken apart into the state and the host (`wiring::launch`).
@@ -406,6 +426,13 @@ fn start(
     let browser = cx.new(|cx| {
         Browser::new(engine, AppWeb::new(wk), host, net, events_out, cx).with_vault(vault)
     });
+    // Links and HTML files other apps open in Emblem become new tabs as they arrive.
+    #[cfg(target_os = "macos")]
+    if let Some(links) = links {
+        links::consume(links, &browser, cx);
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = links;
 
     #[cfg(windows)]
     {

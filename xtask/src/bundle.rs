@@ -77,6 +77,7 @@ enum Plist {
     Str(String),
     Bool(bool),
     Dict(Vec<(&'static str, Plist)>),
+    Array(Vec<Plist>),
 }
 
 impl Plist {
@@ -105,6 +106,15 @@ impl Plist {
                 out.push_str(&"\t".repeat(depth));
                 out.push_str("</dict>\n");
             }
+            Plist::Array(items) => {
+                out.push_str("<array>\n");
+                for item in items {
+                    out.push_str(&"\t".repeat(depth + 1));
+                    item.write(depth + 1, out);
+                }
+                out.push_str(&"\t".repeat(depth));
+                out.push_str("</array>\n");
+            }
         }
     }
 }
@@ -115,11 +125,14 @@ fn xml_escape(s: &str) -> String {
         .replace('>', "&gt;")
 }
 
-/// The bundle's `Info.plist` for app version `version`. Pure: the same text every time.
-///
+/// The URL schemes the app opens as a web browser (`CFBundleURLTypes`).
+pub const WEB_SCHEMES: [&str; 2] = ["http", "https"];
+
 /// What macOS shows under its "find devices on local networks" question (`NSLocalNetworkUsageDescription`).
 pub const LOCAL_NETWORK_USAGE: &str = "Emblem connects to devices on your own network only to open pages you ask for, such as your router's page or a site you are building.";
 
+/// The bundle's `Info.plist` for app version `version`. Pure: the same text every time.
+///
 /// `NSAllowsArbitraryLoadsInWebContent`: a browser's pages load `http://` sites, and without the
 /// key App Transport Security drops every cleartext load to a named host from a bundled app's
 /// web views (IP addresses and `localhost` are exempt, `ok.localhost` is not: the Shield control
@@ -179,6 +192,41 @@ pub fn info_plist(version: &str, id: &str) -> String {
         ("NSMicrophoneUsageDescription", usage("microphone")),
         ("NSLocationWhenInUseUsageDescription", usage("location")),
         ("NSLocalNetworkUsageDescription", text(LOCAL_NETWORK_USAGE)),
+        // A web browser to macOS: the app is offered as the default web browser (System Settings >
+        // Desktop & Dock) only when it says it opens these links and HTML documents; AppKit then
+        // hands a clicked link to `application:openURLs:` (`apps/emblem/src/links.rs`).
+        (
+            "CFBundleURLTypes",
+            Plist::Array(vec![Plist::Dict(vec![
+                ("CFBundleURLName", text("Web site URL")),
+                ("CFBundleTypeRole", text("Viewer")),
+                (
+                    "CFBundleURLSchemes",
+                    Plist::Array(WEB_SCHEMES.iter().map(|s| text(s)).collect()),
+                ),
+            ])]),
+        ),
+        // HTML files as an ALTERNATE handler: "Open With > Emblem" is offered, and Emblem never
+        // takes `.html` away from the app the person chose for it.
+        (
+            "CFBundleDocumentTypes",
+            Plist::Array(
+                [
+                    ("HTML document", "public.html"),
+                    ("XHTML document", "public.xhtml"),
+                ]
+                .iter()
+                .map(|(name, uti)| {
+                    Plist::Dict(vec![
+                        ("CFBundleTypeName", text(name)),
+                        ("CFBundleTypeRole", text("Viewer")),
+                        ("LSHandlerRank", text("Alternate")),
+                        ("LSItemContentTypes", Plist::Array(vec![text(uti)])),
+                    ])
+                })
+                .collect(),
+            ),
+        ),
     ]);
     let mut out = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
@@ -839,6 +887,7 @@ mod tests {
         Str(String),
         Bool(bool),
         Dict(Vec<(String, Pv)>),
+        Array(Vec<Pv>),
     }
 
     #[derive(Debug, PartialEq)]
@@ -926,6 +975,14 @@ mod tests {
                         other => return Err(format!("inside a dict: {other:?}")),
                     }
                 }
+            }
+            Some(Tok::Open(n)) if n == "array" => {
+                let mut items = Vec::new();
+                while !matches!(toks.peek(), Some(Tok::Close(n)) if n == "array") {
+                    items.push(value(toks)?);
+                }
+                expect_close(toks, "array")?;
+                Ok(Pv::Array(items))
             }
             other => Err(format!("a value was expected, got {other:?}")),
         }
@@ -1019,6 +1076,39 @@ mod tests {
             Some(&s(LOCAL_NETWORK_USAGE)),
         );
         assert!(LOCAL_NETWORK_USAGE.len() > 40 && LOCAL_NETWORK_USAGE.is_ascii());
+        // A web browser to macOS: http and https as URL schemes (what makes the app a candidate for
+        // the default web browser), and HTML only as an ALTERNATE handler (Emblem never claims the
+        // person's `.html` files).
+        let Some(Pv::Array(url_types)) = get(&plist, "CFBundleURLTypes") else {
+            panic!("CFBundleURLTypes is an array");
+        };
+        assert_eq!(url_types.len(), 1);
+        let Pv::Dict(url_type) = &url_types[0] else {
+            panic!("a URL type is a dict");
+        };
+        assert_eq!(
+            get(url_type, "CFBundleURLSchemes"),
+            Some(&Pv::Array(vec![s("http"), s("https")])),
+            "exactly the web schemes: never `file`, `javascript` or Emblem's own"
+        );
+        assert_eq!(get(url_type, "CFBundleTypeRole"), Some(&s("Viewer")));
+        assert_eq!(WEB_SCHEMES, ["http", "https"]);
+        let Some(Pv::Array(doc_types)) = get(&plist, "CFBundleDocumentTypes") else {
+            panic!("CFBundleDocumentTypes is an array");
+        };
+        let mut utis = Vec::new();
+        for doc in doc_types {
+            let Pv::Dict(doc) = doc else {
+                panic!("a document type is a dict");
+            };
+            assert_eq!(get(doc, "LSHandlerRank"), Some(&s("Alternate")), "{doc:?}");
+            assert_eq!(get(doc, "CFBundleTypeRole"), Some(&s("Viewer")), "{doc:?}");
+            let Some(Pv::Array(types)) = get(doc, "LSItemContentTypes") else {
+                panic!("LSItemContentTypes is an array");
+            };
+            utis.extend(types.iter().cloned());
+        }
+        assert_eq!(utis, vec![s("public.html"), s("public.xhtml")]);
         // no key twice (a dict reader would keep only one of them)
         let mut keys: Vec<&str> = plist.iter().map(|(k, _)| k.as_str()).collect();
         let n = keys.len();
