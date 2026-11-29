@@ -12,11 +12,11 @@ use std::rc::{Rc, Weak};
 
 use emblem_engine::WebError;
 use emblem_primitives::{SiteUrl, SurfaceId, TabId};
+use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2::{MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{NSAutoresizingMaskOptions, NSImage, NSImageScaling, NSImageView, NSView};
-use objc2_foundation::{NSRect, NSString, NSURL, NSURLRequest};
+use objc2_foundation::{NSString, NSURL, NSURLRequest};
 use objc2_web_kit::{
     WKNavigation, WKUserContentController, WKWebView, WKWebViewConfiguration, WKWebsiteDataStore,
 };
@@ -68,11 +68,8 @@ impl View {
         reader: bool,
         links: Links,
     ) -> View {
-        // SAFETY: WKWebView's designated initializer on a fresh allocation, with a live
-        // configuration, on the main thread.
-        let web = unsafe {
-            WKWebView::initWithFrame_configuration(WKWebView::alloc(mtm), NSRect::ZERO, config)
-        };
+        // A `WKWebView` that adjusts the page's context menu (`context_menu`).
+        let web = crate::context_menu::PageView::make(mtm, config);
         // R4: a private tab's page is never asked for its icons, and its bypasses are its own.
         let delegate = Delegate::new(mtm, tab, surface, private_store.is_some(), reader, links);
         delegate.attach(&web);

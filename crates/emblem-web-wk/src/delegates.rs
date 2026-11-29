@@ -14,7 +14,8 @@
 //! | (every main-frame navigation and its end)           | the Curtain's sheet for the page's host (`curtain`): put on at the policy decision of an allowed `http(s)` navigation, checked again at commit, at the end of a load and after a failed one |
 //! | `webView:decidePolicyForNavigationResponse:decisionHandler:` | a main-frame response the page cannot show, or `Content-Disposition: attachment`: `.download`; else allow |
 //! | `webView:navigation{Action,Response}:didBecomeDownload:` | the download is `download`'s (`DownloadStarted` when its file is chosen); a response's load ends there (`LoadFinished`, once) |
-//! | `webView:createWebViewWithConfiguration:…` (UI)    | with a gesture and room: a pending view (`popup`), `Opened {surface}`; else nil and `Opened {surface: None}`; a URL for another app: nil and `ExternalScheme` |
+//! | `webView:createWebViewWithConfiguration:…` (UI)    | after "Open … in New Tab" in the context menu (`context_menu`): nil and `Opened {surface: None, gesture: true, background: true}`; after "Download …" there: nil and a download (`startDownloadUsingRequest:`); with a gesture, or from a site on the allow list, and room: a pending view (`popup`), `Opened {surface}`; else nil and `Opened {surface: None}`; a URL for another app: nil and `ExternalScheme` |
+//! | `willOpenMenu:withEvent:` (the view, `context_menu::PageView`) | the context menu's new-window and download items are changed (or dropped) before it shows (`context_menu`) |
 //! | `webViewDidClose:` (UI, `window.close()`)          | `CloseRequested`; for a pending view: it is dropped (`Popups::close_by_page`) |
 //! | `webView:runJavaScript{Alert,Confirm,TextInput}Panel…` (UI) | `Dialog` (`Alert`, `Confirm`, `Prompt`): the handler is kept (`dialog::Desk`), the delegate returns at once |
 //! | `webView:didReceiveAuthenticationChallenge:completionHandler:` | HTTP Basic or Digest: `Dialog {BasicAuth}`; a server trust: let through (this machine, a site let through this run), default handling (trusted), or `Dialog {CertError}` (`dialog`); anything else: default handling |
@@ -107,12 +108,12 @@ use emblem_primitives::{SiteUrl, TabId};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send};
-use objc2_app_kit::{NSEventModifierFlags, NSView};
+use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSMenu, NSView};
 use objc2_foundation::{
     NSDictionary, NSError, NSHTTPURLResponse, NSInteger, NSKeyValueObservingOptions,
     NSObjectNSKeyValueObserverRegistration, NSString, NSURL, NSURLAuthenticationChallenge,
     NSURLAuthenticationMethodHTTPBasic, NSURLAuthenticationMethodHTTPDigest, NSURLCredential,
-    NSURLErrorCancelled, NSURLErrorDomain, NSURLSessionAuthChallengeDisposition,
+    NSURLErrorCancelled, NSURLErrorDomain, NSURLRequest, NSURLSessionAuthChallengeDisposition,
 };
 use objc2_web_kit::{
     WKDownload, WKFrameInfo, WKMediaCaptureType, WKNavigation, WKNavigationAction,
@@ -121,9 +122,10 @@ use objc2_web_kit::{
     WKUIDelegate, WKWebView, WKWebViewConfiguration, WKWindowFeatures,
 };
 
+use crate::context_menu;
 use crate::curtain::{self, Answer, Curtain, Slot};
 use crate::dialog::{Desk, Handler, Once};
-use crate::gesture::Ledger;
+use crate::gesture::{Ledger, MenuChoice, WindowPlan, window_plan};
 use crate::popup::Popups;
 use crate::reader_view::Gate;
 use crate::{collect, dialog, eval, wk};
@@ -530,6 +532,11 @@ pub(crate) struct Ivars {
     held: RefCell<Vec<WebEvent>>,
     /// When the person last clicked or pressed a key on the page (`gesture`).
     ledger: Ledger,
+    /// The person's pick in the page's context menu, waiting for the window it opens
+    /// (`context_menu`, `gesture::MenuChoice`).
+    menu: MenuChoice,
+    /// The changed items of the context menu last shown, and what WebKit had them do.
+    menu_items: RefCell<Vec<context_menu::Entry>>,
     /// The engine's pending views and surfaces, for a window the page opens.
     popups: Weak<Popups>,
     events: crate::Events,
@@ -577,6 +584,15 @@ define_class!(
     #[name = "EmblemWkDelegate"]
     #[ivars = Ivars]
     pub(crate) struct Delegate;
+
+    impl Delegate {
+        // SAFETY: an action method, `- (void)emblemMenuChosen:(id)sender`: the target of the
+        // context-menu items `context_menu::apply` changed.
+        #[unsafe(method(emblemMenuChosen:))]
+        fn menu_chosen(&self, sender: Option<&AnyObject>) {
+            wk::guard(|| self.run_menu_choice(sender));
+        }
+    }
 
     // SAFETY: NSObjectProtocol has no requirements beyond being an NSObject.
     unsafe impl NSObjectProtocol for Delegate {}
@@ -902,12 +918,12 @@ define_class!(
         #[unsafe(method_id(webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:))]
         fn create_web_view(
             &self,
-            _web: &WKWebView,
+            web: &WKWebView,
             configuration: &WKWebViewConfiguration,
             action: &WKNavigationAction,
             _features: &WKWindowFeatures,
         ) -> Option<Retained<WKWebView>> {
-            wk::guard(|| self.open_window(configuration, action))
+            wk::guard(|| self.open_window(web, configuration, action))
         }
 
         // SAFETY: `- webViewDidClose:`.
@@ -1089,6 +1105,8 @@ impl Delegate {
             gone: Cell::new(false),
             held: RefCell::new(Vec::new()),
             ledger: Ledger::default(),
+            menu: MenuChoice::default(),
+            menu_items: RefCell::new(Vec::new()),
             popups,
             events,
             loads: RefCell::new(Loads::default()),
@@ -1560,12 +1578,17 @@ impl Delegate {
         self.ivars().ledger.take(Instant::now())
     }
 
-    /// `createWebView…`: a window the page opened (see the module docs). Only a window opened
-    /// with a gesture, while the opener has room for one more (`Popups::has_room`), gets a view,
-    /// pending; any other gets nil and `Opened {surface: None}`. A URL for another app
+    /// `createWebView…`: a window the page opened (see the module docs), or the one WebKit asks
+    /// for after the person picked "Open … in New Tab" or "Download …" in the context menu
+    /// (`context_menu`). What it becomes is `gesture::window_plan`'s: a menu pick is a background
+    /// tab (nil for WebKit, `Opened {surface: None, gesture: true}`) or a download; a window
+    /// opened with a gesture, or from a site on the allow list, while the opener has room for one
+    /// more (`Popups::has_room`), gets a view, pending, so the page's `window.open` returns a live
+    /// window; any other gets nil and `Opened {surface: None}`. A URL for another app
     /// (`window.open('mailto:…')`) gets nil and `ExternalScheme`.
     fn open_window(
         &self,
+        web: &WKWebView,
         configuration: &WKWebViewConfiguration,
         action: &WKNavigationAction,
     ) -> Option<Retained<WKWebView>> {
@@ -1575,6 +1598,8 @@ impl Delegate {
         }
         let opener = self.tab()?;
         let popups = self.ivars().popups.upgrade()?;
+        // Taken first, whatever the window: a pick waits for this one window only.
+        let menu = self.ivars().menu.take(Instant::now());
         let text = match request_url(action) {
             Requested::Nothing => None,
             Requested::Text(text) => Some(text),
@@ -1594,7 +1619,8 @@ impl Delegate {
                 return None;
             }
         };
-        let gesture = self.take_gesture();
+        // A menu pick is the person's own; a page's click is spent only when there is none.
+        let gesture = menu.is_some() || self.take_gesture();
         if let Some(url) = text.as_deref().and_then(|t| ExternalUrl::parse(t).ok()) {
             self.send(WebEvent::ExternalScheme {
                 tab: opener,
@@ -1604,19 +1630,109 @@ impl Delegate {
             return None;
         }
         let url = text
-            .and_then(|u| SiteUrl::parse(&u).ok())
+            .as_deref()
+            .and_then(|u| SiteUrl::parse(u).ok())
             .filter(|u| !u.is_internal() && u.as_str() != "about:blank");
-        let made = (gesture && popups.has_room(opener))
-            .then(|| popups.open_pending(configuration, opener))
-            .flatten();
+        // F-G: the opener's page is on a site the person allowed (`Settings::popup_sites`, as the
+        // engine told us: `WkEngine::set_popup_sites`).
+        let allowed_site = self
+            .committed_page()
+            .as_ref()
+            .and_then(emblem_domain::popups::site_of)
+            .is_some_and(|site| popups.site_allowed(&site));
+        let mut made = None;
+        let (surface, background) =
+            match window_plan(menu, gesture, allowed_site, popups.has_room(opener)) {
+                WindowPlan::Download => {
+                    if let Some(url) = &url {
+                        self.download_address(web, url);
+                    }
+                    return None;
+                }
+                WindowPlan::Tab { background } => (None, background),
+                WindowPlan::Pending => {
+                    made = popups.open_pending(configuration, opener, gesture);
+                    (made.as_ref().map(|(surface, _)| *surface), false)
+                }
+                WindowPlan::NoView => (None, false),
+            };
         self.send(WebEvent::Opened {
             opener,
-            surface: made.as_ref().map(|(surface, _)| *surface),
+            surface,
             url,
             gesture,
-            background: false,
+            background,
         });
         made.map(|(_, web)| web)
+    }
+
+    /// The context menu is about to show (`context_menu::PageView`): its new-window and download
+    /// items are changed or dropped (`context_menu::apply`), with this delegate as their target.
+    pub(crate) fn rewrite_menu(&self, menu: &NSMenu) {
+        let opens = !self.ivars().reader && self.tab().is_some();
+        let entries = context_menu::apply(menu, opens, AsRef::<AnyObject>::as_ref(self));
+        if let Ok(mut kept) = self.ivars().menu_items.try_borrow_mut() {
+            *kept = entries;
+        }
+    }
+
+    /// The person picked a changed item (`emblemMenuChosen:`): its intent waits for the window
+    /// WebKit asks for (`MenuChoice`), and WebKit's own action runs, as if it had been picked.
+    fn run_menu_choice(&self, sender: Option<&AnyObject>) {
+        let Some(sender) = sender else {
+            return;
+        };
+        let found = self.ivars().menu_items.try_borrow().ok().and_then(|items| {
+            items
+                .iter()
+                .find(|e| std::ptr::eq(AsRef::<AnyObject>::as_ref(&*e.chosen), sender))
+                .map(|e| (e.intent, e.via.clone(), e.target.clone(), e.action))
+        });
+        let Some((intent, via, target, action)) = found else {
+            return;
+        };
+        self.ivars().menu.arm(intent, Instant::now());
+        let app = NSApplication::sharedApplication(self.mtm());
+        // SAFETY: the action, target and sender are those WebKit gave the item (`via`, a live
+        // menu item of the menu just shown), sent on the main thread as AppKit would have.
+        let sent = unsafe {
+            app.sendAction_to_from(
+                action,
+                target.as_deref(),
+                Some(AsRef::<AnyObject>::as_ref(&*via)),
+            )
+        };
+        if !sent {
+            self.ivars().menu.clear();
+        }
+    }
+
+    /// "Download …" from the context menu: `url` downloads from this view, on its data store
+    /// (a private tab's is its own: R4, `download`), as the person's own (no question).
+    fn download_address(&self, web: &WKWebView, url: &SiteUrl) {
+        let Some(ns_url) = NSURL::URLWithString(&NSString::from_str(url.as_str())) else {
+            return;
+        };
+        let request = NSURLRequest::requestWithURL(&ns_url);
+        let me = objc2::rc::Weak::new(self);
+        let done = RcBlock::new(move |download: std::ptr::NonNull<WKDownload>| {
+            wk::guard(|| {
+                // SAFETY: WebKit passes a live download, alive for the call.
+                let download = unsafe { download.as_ref() };
+                if let Some(me) = me.load() {
+                    me.adopt_download(download, true);
+                }
+            })
+        });
+        // SAFETY: a live view and request on the main thread; WebKit copies the handler and calls
+        // it once.
+        unsafe { web.startDownloadUsingRequest_completionHandler(&request, &done) };
+    }
+
+    /// A pending view made without a gesture (a site on the allow list): the opener vouched for
+    /// nothing, so the window's first navigation is not the person's (a download from it asks).
+    pub(crate) fn forget_opener_gesture(&self) {
+        self.ivars().opener_gesture.set(None);
     }
 
     /// The policy for a navigation (see the module docs).

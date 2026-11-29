@@ -50,6 +50,11 @@
 //! No page dialog, sign-in or certificate question is shown here, and none blocks: each becomes
 //! `WebEvent::Dialog` and waits for `AnswerDialog` (`dialog`).
 //!
+//! Every page view is a `context_menu::PageView` (a `WKWebView` that adjusts WebKit's context
+//! menu before it shows: "Open … in New Tab" and "Download …" work as the person's own, see
+//! `context_menu`). `set_popup_sites` (not an effect) tells the delegates which sites may open
+//! windows without a gesture.
+//!
 //! Every view's user content controller has the pop-up gesture ledger (`gesture`: an
 //! isolated-world script and its message handler). The events are listed in `delegates`; after each load of a view that is not private, the
 //! isolated-world collector (`collect`) reports the page's icon links (`WebEvent::IconLinks`). Every `WKWebView` call happens on the main thread:
@@ -62,6 +67,7 @@
 
 mod collect;
 pub mod config;
+mod context_menu;
 pub mod curtain;
 mod delegates;
 mod dialog;
@@ -252,6 +258,15 @@ impl WkEngine {
             .values()
             .find(|v| v.surface == surface)
             .map(View::ns_view)
+    }
+
+    /// The sites (registrable domains, `Settings::popup_sites`) whose pages may open windows
+    /// without a gesture. A page there gets a live window for its `window.open` (a pending view,
+    /// which the engine adopts), not nil. The app calls it after every engine call with the
+    /// settings it has (`Browser::settle`); only a change is kept. Not an effect: it is a mirror of
+    /// a setting, not something a command does.
+    pub fn set_popup_sites(&self, sites: &std::collections::BTreeSet<String>) {
+        self.popups.set_allowed(sites);
     }
 
     /// The surfaces of the pending views (pages that opened a window, not yet adopted or

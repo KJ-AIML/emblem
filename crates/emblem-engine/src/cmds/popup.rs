@@ -9,11 +9,13 @@
 //!     is selected unless it was a ⌘-click (`background`), the opener is not the selected tab
 //!     (a page off screen never takes the screen), or it is a bench tab. It remembers its opener
 //!     (`Tab::opener`), so its page may close it (`window.close()`). Its view is the pending one
-//!     the web engine made (`AdoptView`), or, when there is none (`surface: None`: a ⌘-click, a
-//!     pop-up past the web engine's cap, or one without a gesture from an allowed site), a new
-//!     one on the opener's store (`CreateView {share_store_with}`). A tab made that way has no
-//!     `window.opener` link back to the page that opened it: accepted, the price of never making
-//!     a view for a pop-up without a gesture.
+//!     the web engine made (`AdoptView`: after a gesture, or from an allowed site, which the web
+//!     engine mirrors, so the page's `window.open` returns a live window), or, when there is none
+//!     (`surface: None`: a ⌘-click, "Open … in New Tab" from the page's context menu, a pop-up
+//!     past the web engine's cap), a new one on the opener's store (`CreateView
+//!     {share_store_with}`). A tab made that way has no `window.opener` link back to the page that
+//!     opened it: accepted, the price of never making a view for a pop-up the person did not
+//!     ask for.
 //!   - Anything else is blocked: the pop-up is listed on the opener (`Event::PopupBlocked`, with
 //!     a fresh `PopupId`, runtime only, at most `BLOCKED_CAP`). The web engine makes no view for
 //!     a pop-up without a gesture; should one come anyway, it is destroyed (`RejectView`).
