@@ -41,10 +41,12 @@ use std::rc::Rc;
 use crate::platform::sys::{HostView, trampoline};
 use emblem_domain::Strip;
 use emblem_primitives::SurfaceId;
-use gpui::{App, Bounds, Entity, FocusHandle, Hsla, Pixels, canvas, div, prelude::*, px};
+use gpui::{
+    App, Bounds, Entity, FocusHandle, Hsla, KeyDownEvent, Pixels, canvas, div, prelude::*, px,
+};
 
 use crate::app::Browser;
-use crate::ui::pages::newtab;
+use crate::ui::pages::{newtab, settings};
 
 /// The window's `HostView`, shared by the window and the slot's canvas.
 pub type SharedHost = Rc<RefCell<Option<HostView>>>;
@@ -74,12 +76,32 @@ pub fn page_slot(
     let newtab = newtab::NewTabSlot::new(browser, host, focus);
     let browser = browser.clone();
     let host = host.clone();
-    div()
+    let keys = focus.clone();
+    slot_sizing(div())
         .id("page-slot")
         .track_focus(focus)
+        // Tab from the page itself (the slot has the keyboard, no control of the page has) goes to
+        // the page's first tab stop, Shift-Tab to its last (Settings' switches and buttons). A
+        // control's own Tab is its page's. Nothing for a web page: AppKit gives it its keys.
+        .on_key_down(move |e: &KeyDownEvent, window, cx| {
+            trampoline::guard(|| {
+                if !keys.is_focused(window) {
+                    return;
+                }
+                match settings::key_act_of(e) {
+                    settings::KeyAct::Next => {
+                        cx.stop_propagation();
+                        window.focus_next(cx);
+                    }
+                    settings::KeyAct::Back => {
+                        cx.stop_propagation();
+                        window.focus_prev(cx);
+                    }
+                    _ => {}
+                }
+            });
+        })
         .relative()
-        .flex_1()
-        .size_full()
         .rounded_bl(px(radii.gpui))
         .rounded_br(px(radii.gpui))
         .bg(background)
@@ -102,6 +124,22 @@ pub fn page_slot(
         .children(page)
         // P6-D: the new-tab page, for a blank tab (nothing for any other).
         .child(newtab)
+}
+
+/// How the slot takes its room in the column it ends (the card under the toolbar, the notice and
+/// the bookmarks bar; or the window under the strip): what is left (`flex_1`), and never more.
+///
+/// `min_h(0)` is the fix of QA 0.1.0 (settings 3: with the bookmarks bar on, the end of Settings
+/// could not be scrolled to). A flex item's automatic minimum height (CSS `min-height: auto`, which
+/// GPUI's Taffy follows) is its content's height capped at its own height, and the slot's own height
+/// is the whole column's (`size_full`). So an internal page taller than the card (Settings) kept the
+/// slot at the card's full height, and everything above it in the card (the toolbar, 33 points, and
+/// the bookmarks bar, 28) pushed its bottom out of the card, which clips: the page's last 61 points
+/// were never on screen. The page's own bottom padding hid the toolbar's 33; the bar's 28 cut text.
+/// With no minimum the slot is the card's height less what is above it, and the page scrolls to its
+/// end. A web page was not hit (the slot holds no content of its own then).
+pub fn slot_sizing<E: Styled>(element: E) -> E {
+    element.flex_1().size_full().min_h(px(0.))
 }
 
 /// What `prune_and_refocus` needs of the window's pages (`HostView`; a fake in the tests).
@@ -225,6 +263,19 @@ fn place_pages(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// QA 0.1.0 (settings 3): the slot may shrink below its content: its minimum height is 0, so
+    /// it is the room the toolbar and the bars leave, and a page taller than that scrolls to its end
+    /// instead of being cut by the card. It still takes all of that room.
+    #[test]
+    fn the_slot_has_no_minimum_height_and_takes_the_room_left() {
+        let mut slot = slot_sizing(div());
+        let style = slot.style();
+        assert_eq!(style.min_size.height, Some(px(0.).into()));
+        assert_eq!(style.flex_grow, Some(1.));
+        assert_eq!(style.flex_shrink, Some(1.));
+        assert_eq!(style.size.width, Some(gpui::relative(1.).into()));
+    }
     use std::cell::{Cell, RefCell};
 
     use emblem_domain::Tab;

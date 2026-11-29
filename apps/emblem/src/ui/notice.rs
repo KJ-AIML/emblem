@@ -28,16 +28,27 @@
 //!   in picture." and the two refusals (this macOS, this page) are fixed sentences chosen by the engine's
 //!   fixed answer; nothing of a page's or a message's text is ever shown. `float_on_leave`'s own
 //!   requests never say anything (the engine does not answer anyone for them).
+//! - Downloads (`for_download`): a download that starts, finishes or fails says so ("Downloading
+//!   <name>. See Downloads.", "Downloaded <name>.", "Couldn't download <name>."), with the file's
+//!   name only (`download_name`: sanitised and cut, never its address or folder). The start takes
+//!   the bar (it answers the person's click); the end is offered, so it waits for a notice that
+//!   shows. A private tab's download says the same, and nothing of it is written or logged (R4).
 //! - Hiding things (`curtain.pick`, ⇧⌘H): `PICKING` goes up when a pick starts and stays while it
 //!   runs (`picking`, held for the pick's whole minute) and goes down when the pick ends
 //!   (`Browser::reap_pick`); the pick's answer says "Hidden" or why it could not hide that
 //!   (`for_result` with the engine's own short reasons, never anything of the page).
+//! - A page that cannot be loaded (a wrong address, a name that does not resolve, a server that
+//!   refuses or does not answer, no network): `load_failed` says it in one fixed sentence per
+//!   reason with the address's host only, while that tab is selected (`FailureNotice`: a background
+//!   tab's failure is said when the person selects it, and the notice goes as soon as a page comes,
+//!   another load starts or another tab is selected).
 
 use std::collections::BTreeSet;
 use std::time::Duration;
 
+use emblem_domain::{LoadFailed, LoadFailure};
 use emblem_engine::EngineError;
-use emblem_primitives::ErrorCode;
+use emblem_primitives::{ErrorCode, SiteUrl, TabId};
 use emblem_store::{BookmarksOutcome, CurtainLoad};
 use gpui::{AnyElement, Entity, MouseButton, div, prelude::*, px};
 use serde_json::Value;
@@ -186,6 +197,97 @@ fn update_notice(report: &Value) -> Option<Notice> {
     }
 }
 
+/// The most characters of a file name a download notice shows; a longer name keeps its start and its
+/// end (the extension) around an ellipsis.
+pub const DOWNLOAD_NAME_CHARS: usize = 60;
+
+/// How many of `DOWNLOAD_NAME_CHARS` a cut name keeps from its end.
+const DOWNLOAD_NAME_TAIL: usize = 16;
+
+/// A download's file name as a notice shows it: what `downloads::sanitize` keeps (the part after the
+/// last `/` or `\`, no control or bidi characters), with the other invisible characters (zero-width,
+/// line and paragraph separators, a soft hyphen) dropped and any other blank turned into a space,
+/// at most `DOWNLOAD_NAME_CHARS`. Never an address or a folder: only the name is given to it.
+pub fn download_name(name: &str) -> String {
+    let clean: String = emblem_domain::downloads::sanitize(name)
+        .chars()
+        .filter(|c| {
+            !matches!(
+                c,
+                '\u{00ad}'
+                    | '\u{180e}'
+                    | '\u{200b}'..='\u{200d}'
+                    | '\u{2028}'..='\u{2029}'
+                    | '\u{2060}'..='\u{2064}'
+                    | '\u{feff}'
+            )
+        })
+        .map(|c| if c.is_whitespace() { ' ' } else { c })
+        .collect();
+    let count = clean.chars().count();
+    if count <= DOWNLOAD_NAME_CHARS {
+        return clean;
+    }
+    let head: String = clean
+        .chars()
+        .take(DOWNLOAD_NAME_CHARS - DOWNLOAD_NAME_TAIL - 1)
+        .collect();
+    let tail: String = clean
+        .chars()
+        .skip(count.saturating_sub(DOWNLOAD_NAME_TAIL))
+        .collect();
+    format!("{}\u{2026}{tail}", head.trim_end())
+}
+
+/// What the notice bar says about a download web event (QA 0.1.0, downloads 2), from the row
+/// before the engine took the event (`before`) and after (`after`): fixed sentences around the
+/// file's name (`download_name`), one notice per event and only for a real change.
+/// - It started (it was not listed and now is): "Downloading <name>. See Downloads."
+/// - It finished (it ran or was paused): "Downloaded <name>."
+/// - It failed (it ran, and the engine took the failure: the row is failed, or gone for a private
+///   one): "Couldn't download <name>.", or, when it was paused (the pause kept no resume data),
+///   "Couldn't pause <name>: the server doesn't allow it."
+///
+/// A private tab's download says the same (a notice is never written or logged, R4). A failure
+/// the engine itself caused (a cancel, the pause that kept its data) says nothing.
+pub fn for_download(
+    event: &emblem_engine::WebEvent,
+    before: Option<&emblem_domain::DownloadEntry>,
+    after: Option<&emblem_domain::DownloadEntry>,
+) -> Option<Notice> {
+    use emblem_domain::DownloadState;
+    use emblem_engine::WebEvent;
+    match event {
+        WebEvent::DownloadStarted { .. } if before.is_none() => {
+            let name = download_name(&after?.name);
+            Some(Notice::info(format!("Downloading {name}. See Downloads.")))
+        }
+        WebEvent::DownloadFinished { .. } => {
+            let was = before.filter(|d| d.state.is_live())?;
+            let finished = after.is_none_or(|d| d.state == DownloadState::Finished);
+            finished.then(|| Notice::info(format!("Downloaded {}.", download_name(&was.name))))
+        }
+        WebEvent::DownloadFailed { .. } => {
+            let was = before.filter(|d| d.state.is_live())?;
+            let failed = match after {
+                Some(d) => matches!(d.state, DownloadState::Failed { .. }),
+                // R4: a private row goes when it is over.
+                None => was.private,
+            };
+            if !failed {
+                return None;
+            }
+            let name = download_name(&was.name);
+            Some(Notice::problem(if was.state == DownloadState::Paused {
+                format!("Couldn't pause {name}: the server doesn't allow it.")
+            } else {
+                format!("Couldn't download {name}.")
+            }))
+        }
+        _ => None,
+    }
+}
+
 /// The notice of a pick that is running: held for the pick's whole minute; the browser takes it
 /// down when the pick ends.
 pub fn picking() -> Notice {
@@ -274,6 +376,14 @@ pub fn error_text(command: &str, code: ErrorCode, message: &str) -> Option<Strin
             _ => Some(READER_UNAVAILABLE.to_owned()),
         };
     }
+    // An `emblem:` address typed in the field that is none of Emblem's pages (QA F-E): nothing was
+    // opened or searched for; the person is told so, the name as the engine made it safe.
+    if command == "field.submit"
+        && code == ErrorCode::NotFound
+        && let Some(said) = no_such_page(message)
+    {
+        return Some(said);
+    }
     // A reader address typed in the field, or sent to a tab (`cmds::internal::page_of`).
     if matches!(command, "field.submit" | "tab.new" | "tab.navigate")
         && code == ErrorCode::Unavailable
@@ -323,6 +433,32 @@ pub fn error_text(command: &str, code: ErrorCode, message: &str) -> Option<Strin
         // A list that moved: the item the person pressed Remove on is not there any more.
         "curtain.remove" if code == ErrorCode::NotFound => "That is already gone.".to_owned(),
         _ => generic(code).to_owned(),
+    })
+}
+
+/// What is said for `emblem://` typed with no page name after it.
+pub const NO_PAGE_NAME: &str = "Type a page name after emblem://, like emblem://history.";
+
+/// The longest page name told back, in characters: `interpret`'s cap and its ellipsis.
+const SHOWN_PAGE_NAME_CHARS: usize = emblem_domain::MAX_PAGE_NAME_CHARS + 1;
+
+/// What `field.submit` says for `emblem:` text that is none of Emblem's pages: its message is
+/// `cmds::NO_SUCH_PAGE`, `: ` and the name (`None` for any other message). The name is filtered
+/// again here (letters, digits, `-`, `_`, `.`, the cut's ellipsis; capped), so the sentence
+/// holds nothing else whatever the message carried.
+pub fn no_such_page(message: &str) -> Option<String> {
+    let name = message
+        .strip_prefix(emblem_engine::cmds::NO_SUCH_PAGE)?
+        .strip_prefix(": ")?;
+    let name: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '\u{2026}'))
+        .take(SHOWN_PAGE_NAME_CHARS)
+        .collect();
+    Some(if name.is_empty() {
+        NO_PAGE_NAME.to_owned()
+    } else {
+        format!("There is no Emblem page called {name}.")
     })
 }
 
@@ -615,6 +751,71 @@ fn startup_parts(read_only: &BTreeSet<RecordKind>, bookmarks: BookmarksOutcome) 
     parts
 }
 
+/// How long a failed load's notice stays: longer than a command's, since the page under it still
+/// shows what it showed before and nothing else says the load failed. It goes sooner when the
+/// failure no longer stands (`FailureNotice`).
+pub const FAILED_LOAD_HOLD: Duration = Duration::from_secs(10);
+
+/// What is said when the selected tab's page could not be loaded: a fixed sentence for each
+/// reason, with the HOST of the address only (never its path, query, port or `user:pass@`), and
+/// nothing of WebKit's or the page's own words.
+pub fn load_failed(url: Option<&SiteUrl>, why: LoadFailure) -> Notice {
+    let host = url.and_then(SiteUrl::host_str).filter(|h| !h.is_empty());
+    let text = match (why, host) {
+        (LoadFailure::Other, Some(host)) => format!("Couldn't load the page from {host}."),
+        (LoadFailure::Other, None) => "Couldn't load the page.".to_owned(),
+        (why, host) => {
+            let host = host.unwrap_or("the site");
+            let reason = match why {
+                LoadFailure::NotFound => "no server has that name",
+                LoadFailure::Refused => "the server refused the connection",
+                LoadFailure::TimedOut => "the server took too long to answer",
+                LoadFailure::Offline => "you are not connected to the internet",
+                LoadFailure::Other => "the page could not be loaded",
+            };
+            format!("Can't reach {host}: {reason}.")
+        }
+    };
+    Notice::problem(text).held_for(FAILED_LOAD_HOLD)
+}
+
+/// The failed load the bar says (`Browser::settle`, after every call and web event): the selected
+/// tab's (`BrowserState::selected_load_failure`), put up once when it is new or the person selects
+/// a tab whose load failed, and taken down as soon as it no longer stands (the page came after
+/// all, the person asked for another address or a reload, or selected another tab), so a stale
+/// notice never says a page failed once it has loaded. Pure, with the `Board`, so it is unit
+/// tested.
+#[derive(Debug, Default)]
+pub struct FailureNotice {
+    /// The failure said (its tab and `LoadFailed::serial`), and the serial of its notice on the
+    /// board.
+    said: Option<((TabId, u64), u64)>,
+}
+
+impl FailureNotice {
+    /// Follows `now`, the selected tab's failure. `Some(serial)` when a notice went up (the
+    /// failure's, or one that waited for the bar after it went down) and needs its timer.
+    pub fn follow(&mut self, board: &mut Board, now: Option<(TabId, &LoadFailed)>) -> Option<u64> {
+        let key = now.map(|(tab, failed)| (tab, failed.serial));
+        let mut up = None;
+        if let Some((said, serial)) = self.said
+            && Some(said) != key
+        {
+            self.said = None;
+            // Only its own notice: one that replaced it since stays.
+            if board.take_down(Some(serial)) == Down::Next {
+                up = Some(board.serial());
+            }
+        }
+        if let (Some((tab, failed)), None) = (now, self.said) {
+            let serial = board.show(load_failed(failed.url.as_ref(), failed.why));
+            self.said = Some(((tab, failed.serial), serial));
+            up = Some(serial);
+        }
+        up
+    }
+}
+
 /// The bar for `notice`: its words, and **×**.
 pub fn bar(notice: &Notice, theme: Theme, browser: &Entity<Browser>) -> AnyElement {
     let browser = browser.clone();
@@ -666,6 +867,202 @@ pub fn bar(notice: &Notice, theme: Theme, browser: &Entity<Browser>) -> AnyEleme
 mod tests {
     use super::*;
     use serde_json::json;
+
+    mod downloads {
+        use super::*;
+        use emblem_domain::{DownloadEntry, DownloadState};
+        use emblem_engine::WebEvent;
+        use emblem_primitives::{DownloadId, Millis, SiteUrl, TabId};
+
+        fn row(name: &str, state: DownloadState, private: bool) -> DownloadEntry {
+            DownloadEntry {
+                name: name.to_owned(),
+                from: SiteUrl::parse("https://u:secret@files.example/dir/a.bin?token=xyz").ok(),
+                path: "/Users/someone/Downloads/a.bin".to_owned(),
+                at: Millis(1),
+                state,
+                done: 0,
+                total: None,
+                private,
+                no_pause: false,
+            }
+        }
+
+        fn started() -> WebEvent {
+            WebEvent::DownloadStarted {
+                tab: TabId(1),
+                id: DownloadId(1),
+                url: SiteUrl::parse("https://files.example/a.bin").ok(),
+                name: "a.bin".to_owned(),
+                path: "/Users/someone/Downloads/a.bin".to_owned(),
+                no_pause: false,
+            }
+        }
+
+        const FINISHED: WebEvent = WebEvent::DownloadFinished { id: DownloadId(1) };
+
+        fn failed(resumable: bool) -> WebEvent {
+            WebEvent::DownloadFailed {
+                id: DownloadId(1),
+                resumable,
+            }
+        }
+
+        fn text(n: Option<Notice>) -> Option<(String, NoticeKind)> {
+            n.map(|n| (n.text, n.kind))
+        }
+
+        /// QA 0.1.0 (downloads 2): a download that starts, finishes or fails says so, once, with its
+        /// file name; the start and the end are good news, a failure is a problem.
+        #[test]
+        fn a_download_says_when_it_starts_finishes_or_fails() {
+            use DownloadState::{Cancelled, Failed, Finished, Paused, Running};
+            let running = row("report.pdf", Running, false);
+            assert_eq!(
+                text(for_download(&started(), None, Some(&running))),
+                Some((
+                    "Downloading report.pdf. See Downloads.".to_owned(),
+                    NoticeKind::Info
+                ))
+            );
+            // A second start of a row already listed (a resumed download): nothing.
+            assert_eq!(
+                for_download(&started(), Some(&running), Some(&running)),
+                None
+            );
+            let done = row("report.pdf", Finished, false);
+            assert_eq!(
+                text(for_download(&FINISHED, Some(&running), Some(&done))),
+                Some(("Downloaded report.pdf.".to_owned(), NoticeKind::Info))
+            );
+            let gone = row("report.pdf", Failed { resumable: false }, false);
+            assert_eq!(
+                text(for_download(&failed(false), Some(&running), Some(&gone))),
+                Some((
+                    "Couldn't download report.pdf.".to_owned(),
+                    NoticeKind::Problem
+                ))
+            );
+            let kept = row("report.pdf", Failed { resumable: true }, false);
+            assert_eq!(
+                text(for_download(&failed(true), Some(&running), Some(&kept))),
+                Some((
+                    "Couldn't download report.pdf.".to_owned(),
+                    NoticeKind::Problem
+                ))
+            );
+            // A pause that kept no resume data: the reason, not a mystery failure.
+            let paused = row("report.pdf", Paused, false);
+            assert_eq!(
+                text(for_download(&failed(false), Some(&paused), Some(&gone))),
+                Some((
+                    "Couldn't pause report.pdf: the server doesn't allow it.".to_owned(),
+                    NoticeKind::Problem
+                ))
+            );
+            // What the engine itself caused says nothing: the pause's own report (the row stays
+            // paused), a cancel's, a row that is not there, or one that is over already.
+            assert_eq!(
+                for_download(&failed(true), Some(&paused), Some(&paused)),
+                None
+            );
+            let cancelled = row("report.pdf", Cancelled, false);
+            assert_eq!(
+                for_download(&failed(false), Some(&cancelled), Some(&cancelled)),
+                None
+            );
+            assert_eq!(for_download(&failed(false), None, None), None);
+            assert_eq!(for_download(&FINISHED, Some(&done), Some(&done)), None);
+            // Progress never says anything.
+            let progress = WebEvent::DownloadProgress {
+                id: DownloadId(1),
+                done: 5,
+                total: None,
+            };
+            assert_eq!(
+                for_download(&progress, Some(&running), Some(&running)),
+                None
+            );
+        }
+
+        /// R4: a private tab's download says the same, even after its row went (a private row is
+        /// listed only while it runs); a private row that went for another reason says nothing.
+        #[test]
+        fn a_private_download_says_the_same() {
+            let running = row("p.bin", DownloadState::Running, true);
+            assert_eq!(
+                text(for_download(&started(), None, Some(&running))).map(|t| t.0),
+                Some("Downloading p.bin. See Downloads.".to_owned())
+            );
+            assert_eq!(
+                text(for_download(&FINISHED, Some(&running), None)).map(|t| t.0),
+                Some("Downloaded p.bin.".to_owned())
+            );
+            assert_eq!(
+                text(for_download(&failed(false), Some(&running), None)).map(|t| t.0),
+                Some("Couldn't download p.bin.".to_owned())
+            );
+            let normal = row("n.bin", DownloadState::Running, false);
+            assert_eq!(for_download(&failed(false), Some(&normal), None), None);
+        }
+
+        /// The name is the file's name only, sanitised and cut: never the address, the folder, a
+        /// control or bidi character, or a line break, whatever the server called it.
+        #[test]
+        fn a_hostile_name_is_cleaned_and_cut() {
+            let hostile = format!(
+                "../../etc/\u{202e}gpj.exe\u{0}\u{7}\n\r\u{2028}\u{200b}evil\u{feff}{}.zip",
+                "x".repeat(500)
+            );
+            let shown = download_name(&hostile);
+            assert!(shown.chars().count() <= DOWNLOAD_NAME_CHARS, "{shown}");
+            assert!(shown.starts_with("gpj.exeevil"), "{shown}");
+            assert!(shown.ends_with("xxx.zip"), "the extension stays: {shown}");
+            assert!(shown.contains('\u{2026}'), "{shown}");
+            for bad in [
+                '/', '\\', '\u{202e}', '\u{0}', '\u{7}', '\n', '\r', '\u{2028}', '\u{200b}',
+                '\u{feff}',
+            ] {
+                assert!(!shown.contains(bad), "{bad:?} in {shown:?}");
+            }
+            // A Windows path, a tab (dropped), another blank (a space), and a name that is nothing.
+            assert_eq!(download_name("C:\\Users\\a\\b.txt"), "b.txt");
+            assert_eq!(download_name("a\tb.txt"), "ab.txt");
+            assert_eq!(download_name("a\u{a0}b\u{3000}c.txt"), "a b c.txt");
+            assert_eq!(
+                download_name("../.."),
+                emblem_domain::downloads::FALLBACK_NAME
+            );
+            // Thai and emoji are kept and cut on a character, not a byte.
+            let wide = format!("{}.zip", "ไทย🎉".repeat(30));
+            let shown = download_name(&wide);
+            assert_eq!(shown.chars().count(), DOWNLOAD_NAME_CHARS);
+            assert!(shown.starts_with("ไทย🎉"));
+            assert!(shown.ends_with(".zip"));
+            // Short names are as they are.
+            assert_eq!(download_name("report.pdf"), "report.pdf");
+
+            // And the notice holds that name and nothing of the row's address or path.
+            let mut r = row(&hostile, DownloadState::Running, false);
+            r.from = SiteUrl::parse("https://u:secret@files.example/dir/a.bin?token=xyz").ok();
+            let said = for_download(&started(), None, Some(&r)).map(|n| n.text);
+            let said = said.unwrap_or_default();
+            assert_eq!(
+                said,
+                format!("Downloading {}. See Downloads.", download_name(&hostile))
+            );
+            for leak in [
+                "files.example",
+                "secret",
+                "token",
+                "/Users",
+                "Downloads/",
+                "\n",
+            ] {
+                assert!(!said.contains(leak), "{leak} in {said}");
+            }
+        }
+    }
 
     fn failed(code: ErrorCode) -> Result<Value, EngineError> {
         Err(EngineError::new(code, "for developers"))
@@ -972,6 +1369,75 @@ mod tests {
                 .as_deref(),
             Some("Picture in picture is not available on this page.")
         );
+    }
+
+    /// QA F-E: what the window says for an `emblem:` address that is no page, from the real
+    /// engine's answer to `field.submit`.
+    #[test]
+    fn an_unknown_emblem_page_typed_says_there_is_no_such_page() {
+        use emblem_domain::BrowserState;
+        use emblem_engine::{Call, Engine, Outcome, Registry, cmds};
+        use emblem_testkit::{FakeClock, FakeHost, FakeWeb};
+        use std::sync::Arc;
+
+        let mut engine = Engine::new(
+            Registry::build(cmds::all()).unwrap(),
+            BrowserState::default(),
+            Arc::new(FakeClock::new(0)),
+        );
+        let (mut web, mut host) = (FakeWeb::new(), FakeHost::new());
+        let mut said = |text: &str| {
+            let got = engine.execute(
+                "field.submit",
+                json!({ "text": text }),
+                Call::ui(),
+                &mut web,
+                &mut host,
+            );
+            let got = got.map(|out| match out {
+                Outcome::Ready(v) => v,
+                Outcome::Pending(_) => Value::Null,
+            });
+            for_result("field.submit", &got).unwrap()
+        };
+        let nonsense = said("emblem://nonsense");
+        assert_eq!(nonsense.kind, NoticeKind::Problem);
+        assert_eq!(nonsense.text, "There is no Emblem page called nonsense.");
+        assert_eq!(
+            said("EMBLEM://NewTab/x?y").text,
+            "There is no Emblem page called newtab."
+        );
+        assert_eq!(said("emblem://").text, NO_PAGE_NAME);
+        assert_eq!(said("emblem://<>\u{202e}").text, NO_PAGE_NAME);
+        // A long name is cut, and the cut is shown.
+        let long = said(&format!("emblem://{}", "a".repeat(300))).text;
+        assert!(
+            long.contains('\u{2026}') && long.chars().count() < 80,
+            "{long}"
+        );
+        // Nothing went to the search engine.
+        assert!(web.applied.is_empty(), "{:?}", web.applied);
+    }
+
+    #[test]
+    fn only_the_engines_no_such_page_message_names_a_page() {
+        // Whatever a message carries beyond the safe characters is not shown.
+        let sent = format!(
+            "{}: a<script>b\nc\u{202e}d {}",
+            emblem_engine::cmds::NO_SUCH_PAGE,
+            "z".repeat(200)
+        );
+        let shown = no_such_page(&sent).unwrap();
+        assert!(
+            shown.starts_with("There is no Emblem page called ascriptbcdzz"),
+            "{shown}"
+        );
+        assert!(!shown.contains('<') && !shown.contains('\n') && !shown.contains('\u{202e}'));
+        assert!(shown.chars().count() < 80, "{shown}");
+        // Any other NotFound of the field is the generic words.
+        assert_eq!(no_such_page("no tab 3"), None);
+        let other = for_result("field.submit", &failed(ErrorCode::NotFound)).unwrap();
+        assert_eq!(other.text, generic(ErrorCode::NotFound));
     }
 
     #[test]
@@ -2008,5 +2474,166 @@ mod tests {
                 "{other}"
             );
         }
+    }
+
+    const EVERY_FAILURE: [LoadFailure; 5] = [
+        LoadFailure::NotFound,
+        LoadFailure::Refused,
+        LoadFailure::TimedOut,
+        LoadFailure::Offline,
+        LoadFailure::Other,
+    ];
+
+    /// The words the QA pass looks for: one fixed sentence per reason, with the host.
+    #[test]
+    fn a_failed_load_is_told_in_its_reasons_sentence_with_the_host() {
+        let url = SiteUrl::parse("http://example.test/").unwrap();
+        let said = |why| load_failed(Some(&url), why);
+        assert_eq!(
+            said(LoadFailure::NotFound).text,
+            "Can't reach example.test: no server has that name."
+        );
+        assert_eq!(
+            said(LoadFailure::Refused).text,
+            "Can't reach example.test: the server refused the connection."
+        );
+        assert_eq!(
+            said(LoadFailure::TimedOut).text,
+            "Can't reach example.test: the server took too long to answer."
+        );
+        assert_eq!(
+            said(LoadFailure::Offline).text,
+            "Can't reach example.test: you are not connected to the internet."
+        );
+        assert_eq!(
+            said(LoadFailure::Other).text,
+            "Couldn't load the page from example.test."
+        );
+        for why in EVERY_FAILURE {
+            assert_eq!(said(why).kind, NoticeKind::Problem, "{why:?}");
+            assert_eq!(said(why).hold, FAILED_LOAD_HOLD, "{why:?}");
+        }
+        // No address that could be read: the same reasons, with no host.
+        assert_eq!(
+            load_failed(None, LoadFailure::Refused).text,
+            "Can't reach the site: the server refused the connection."
+        );
+        assert_eq!(
+            load_failed(None, LoadFailure::Other).text,
+            "Couldn't load the page."
+        );
+    }
+
+    /// Only the host is ever shown: never the credentials, the port, the path, the query or the
+    /// fragment of the address that failed.
+    #[test]
+    fn a_failed_load_shows_the_host_and_nothing_else_of_the_address() {
+        let url = SiteUrl::parse(
+            "https://alice:hunter2@shop.example.test:8443/basketq/4271?tokenx=s3cr3t&refz=mailq#payz",
+        )
+        .unwrap();
+        for why in EVERY_FAILURE {
+            let text = load_failed(Some(&url), why).text;
+            assert!(text.contains("shop.example.test"), "{why:?}: {text}");
+            for leak in [
+                "alice", "hunter2", "8443", "basketq", "4271", "tokenx", "s3cr3t", "refz", "mailq",
+                "payz", "?", "#", "@", "/", "=", "&",
+            ] {
+                assert!(!text.contains(leak), "{why:?} shows {leak:?}: {text}");
+            }
+        }
+        // An IP address is a host too.
+        let local = SiteUrl::parse("http://127.0.0.1:9/x").unwrap();
+        assert_eq!(
+            load_failed(Some(&local), LoadFailure::Refused).text,
+            "Can't reach 127.0.0.1: the server refused the connection."
+        );
+    }
+
+    fn failure(url: &str, why: LoadFailure, serial: u64) -> LoadFailed {
+        LoadFailed {
+            url: SiteUrl::parse(url).ok(),
+            why,
+            serial,
+        }
+    }
+
+    /// The failure is said once when it is the selected tab's; it is not said again while it
+    /// stands (after its notice timed out, or after every other call); it goes down as soon as
+    /// it no longer stands, so a page that loaded is never followed by a stale "Can't reach".
+    #[test]
+    fn a_failed_loads_notice_follows_the_failure_and_never_outlives_it() {
+        let mut board = Board::default();
+        let mut watch = FailureNotice::default();
+        let a = TabId(1);
+        let b = TabId(2);
+        let refused = failure("http://a.test/", LoadFailure::Refused, 1);
+
+        // Nothing failed: nothing said.
+        assert_eq!(watch.follow(&mut board, None), None);
+        assert_eq!(board.showing(), None);
+
+        // The selected tab's load fails: said, once.
+        let up = watch.follow(&mut board, Some((a, &refused)));
+        assert_eq!(up, Some(board.serial()));
+        let text = board.showing().map(|n| n.text.clone());
+        assert_eq!(
+            text.as_deref(),
+            Some("Can't reach a.test: the server refused the connection.")
+        );
+        assert_eq!(watch.follow(&mut board, Some((a, &refused))), None);
+        // Its timer took it down: not said again for the same failure.
+        assert_eq!(board.take_down(up), Down::Cleared);
+        assert_eq!(watch.follow(&mut board, Some((a, &refused))), None);
+        assert_eq!(board.showing(), None);
+
+        // The same address fails again (a new failure): said again.
+        let again = failure("http://a.test/", LoadFailure::Refused, 2);
+        assert!(watch.follow(&mut board, Some((a, &again))).is_some());
+        assert!(board.showing().is_some());
+
+        // A page loaded (the failure is gone): the notice goes at once, not after its time.
+        assert_eq!(watch.follow(&mut board, None), None);
+        assert_eq!(board.showing(), None, "a stale failure is still said");
+
+        // A notice the person's own command put up since is not taken down with it.
+        let timed_out = failure("https://b.test/x", LoadFailure::TimedOut, 3);
+        watch.follow(&mut board, Some((b, &timed_out)));
+        board.show(Notice::info("Bookmarked"));
+        watch.follow(&mut board, None);
+        assert_eq!(board.showing().map(|n| n.text.as_str()), Some("Bookmarked"));
+        board.take_down(None);
+
+        // Another tab is selected: its failure is said in place of the first one's, and the
+        // first one's is said again when the person comes back to that tab.
+        watch.follow(&mut board, Some((a, &again)));
+        watch.follow(&mut board, Some((b, &timed_out)));
+        assert_eq!(
+            board.showing().map(|n| n.text.as_str()),
+            Some("Can't reach b.test: the server took too long to answer.")
+        );
+        // A tab that did not fail: nothing is said of the other one's.
+        assert_eq!(watch.follow(&mut board, None), None);
+        assert_eq!(board.showing(), None);
+        assert!(watch.follow(&mut board, Some((a, &again))).is_some());
+        let text = board.showing().map(|n| n.text.clone());
+        assert_eq!(
+            text.as_deref(),
+            Some("Can't reach a.test: the server refused the connection.")
+        );
+    }
+
+    /// When the failure's notice goes down, a notice that waited for the bar goes up and needs
+    /// its timer.
+    #[test]
+    fn a_notice_that_waited_goes_up_when_the_failure_ends() {
+        let mut board = Board::default();
+        let mut watch = FailureNotice::default();
+        let offline = failure("https://a.test/", LoadFailure::Offline, 1);
+        watch.follow(&mut board, Some((TabId(1), &offline)));
+        assert_eq!(board.offer(Notice::info("waiting")), None);
+        let up = watch.follow(&mut board, None);
+        assert_eq!(up, Some(board.serial()));
+        assert_eq!(board.showing().map(|n| n.text.as_str()), Some("waiting"));
     }
 }

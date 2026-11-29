@@ -79,12 +79,15 @@ const TESTS: &[&str] = &[
     "opaque_frame_prompt_is_not_shown",
     "restore_blank_tab_ends_load_and_uncovers",
     "restore_after_failed_first_load_ends",
+    "a_refused_load_says_why_before_it_ends",
     "screenshot_does_not_write_through_hard_link",
     "destroy_during_load_emits_nothing_after",
     "rules_prune_to_one_list",
     "icon_links_collected_not_for_private",
     "window_open_on_load_is_rejected",
     "window_open_with_click_is_adopted",
+    "context_menu_new_tab_and_download_are_the_persons",
+    "an_allowed_site_gets_a_live_window",
     "page_cannot_post_to_gesture_handler",
     "private_popup_shares_opener_store",
     "popup_flood_bounded",
@@ -94,6 +97,7 @@ const TESTS: &[&str] = &[
     "download_fixture_file_lands_in_dir",
     "navigation_that_becomes_download_ends_its_load",
     "download_progress_pause_resume",
+    "download_without_ranges_is_never_paused",
     "download_cancel_removes_partial_file",
     "concurrent_same_name_downloads",
     "popup_download_lands_under_its_tab",
@@ -300,6 +304,9 @@ fn answer(mut stream: TcpStream) {
     }
     if path.starts_with("/slow-file") {
         return reply_slow_file(&mut stream, range.unwrap_or(0), "slow.bin");
+    }
+    if path.starts_with("/slow-norange") {
+        return reply_slow_no_ranges(&mut stream);
     }
     if path.starts_with("/slow-x") {
         return reply_slow_file(&mut stream, range.unwrap_or(0), "x.bin");
@@ -564,6 +571,28 @@ fn reply_slow_file(stream: &mut TcpStream, from: usize, name: &str) {
     );
     let chunk = vec![b'z'; SLOW_CHUNK];
     let mut sent = from;
+    while sent < SLOW_SIZE {
+        let n = SLOW_CHUNK.min(SLOW_SIZE - sent);
+        if stream.write_all(&chunk[..n]).is_err() {
+            return;
+        }
+        sent += n;
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// `/slow-norange`: `/slow-file`'s bytes from a server that says nothing of ranges or of the
+/// file's version (no `Accept-Ranges`, no `ETag`, no `Last-Modified`), as the QA's slow server
+/// (`slow.py`): WebKit can keep no resume data for it.
+fn reply_slow_no_ranges(stream: &mut TcpStream) {
+    let _ = write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\
+         Content-Disposition: attachment; filename=\"norange.bin\"\r\n\
+         Content-Length: {SLOW_SIZE}\r\nConnection: close\r\n\r\n"
+    );
+    let chunk = vec![b'n'; SLOW_CHUNK];
+    let mut sent = 0;
     while sent < SLOW_SIZE {
         let n = SLOW_CHUNK.min(SLOW_SIZE - sent);
         if stream.write_all(&chunk[..n]).is_err() {
@@ -2162,6 +2191,70 @@ fn restore_after_failed_first_load_ends(mtm: MainThreadMarker, port: u16, r: &mu
         format!("{surface:?}"),
     );
     sleep_and_wake(&mut h, r, "after a failed first load");
+}
+
+/// A port nothing listens on (bound, then let go: no other test uses it in between), unlike port
+/// 9, which WebKit refuses itself (a restricted port).
+fn closed_port() -> Option<u16> {
+    let listener = TcpListener::bind("127.0.0.1:0").ok()?;
+    listener.local_addr().ok().map(|a| a.port())
+}
+
+/// A page whose server refuses the connection: the delegate says why (`LoadFailed {Refused}`,
+/// with the address that failed, credentials removed), before the load ends (`LoadFinished`);
+/// a load the engine stops sends no failure.
+fn a_refused_load_says_why_before_it_ends(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    let Some(closed) = closed_port() else {
+        r.check("a closed port", false, "could not bind 127.0.0.1:0");
+        return;
+    };
+    let url = SiteUrl::parse(&format!("http://user:pw@127.0.0.1:{closed}/x?q=1")).ok();
+    let surface = h.apply(Effect::CreateView {
+        tab: T1,
+        url,
+        private: false,
+        share_store_with: None,
+        store: StoreKey::World,
+    });
+    if let Ok(Some(s)) = surface {
+        h.show(s);
+    }
+    let failed = h.wait(
+        10000,
+        |e| matches!(e, WebEvent::LoadFailed { tab, .. } if *tab == T1),
+    );
+    let want = WebEvent::LoadFailed {
+        tab: T1,
+        url: SiteUrl::parse(&format!("http://127.0.0.1:{closed}/x?q=1")).ok(),
+        why: emblem_domain::LoadFailure::Refused,
+    };
+    r.check(
+        "a refused connection says Refused, with the address and no credentials",
+        failed.as_ref() == Some(&want),
+        format!("{failed:?}"),
+    );
+    let ended = h.wait(5000, |e| *e == WebEvent::LoadFinished { tab: T1 });
+    r.check("and the load ends", ended.is_some(), format!("{surface:?}"));
+
+    // Stopped by the engine before it could fail: a cancel, which says nothing.
+    let slow = h.url("/slow/stopped");
+    let _ = h.apply(Effect::Navigate { tab: T1, url: slow });
+    h.spin(200);
+    let _ = h.apply(Effect::StopLoading { tab: T1 });
+    let _ = h.wait(5000, |e| *e == WebEvent::LoadFinished { tab: T1 });
+    h.spin(500);
+    let said = h
+        .seen
+        .iter()
+        .any(|e| matches!(e, WebEvent::LoadFailed { .. }));
+    r.check(
+        "a stopped load says no failure",
+        !said,
+        format!("{:?}", h.seen),
+    );
 }
 
 fn screenshot_does_not_write_through_hard_link(mtm: MainThreadMarker, port: u16, r: &mut Report) {
@@ -5034,6 +5127,9 @@ fn run(name: &str, mtm: MainThreadMarker, port: u16, r: &mut Report) {
         "restore_after_failed_first_load_ends" => {
             restore_after_failed_first_load_ends(mtm, port, r)
         }
+        "a_refused_load_says_why_before_it_ends" => {
+            a_refused_load_says_why_before_it_ends(mtm, port, r)
+        }
         "screenshot_does_not_write_through_hard_link" => {
             screenshot_does_not_write_through_hard_link(mtm, port, r)
         }
@@ -5046,6 +5142,10 @@ fn run(name: &str, mtm: MainThreadMarker, port: u16, r: &mut Report) {
         }
         "window_open_on_load_is_rejected" => window_open_on_load_is_rejected(mtm, port, r),
         "window_open_with_click_is_adopted" => window_open_with_click_is_adopted(mtm, port, r),
+        "context_menu_new_tab_and_download_are_the_persons" => {
+            context_menu_new_tab_and_download_are_the_persons(mtm, port, r)
+        }
+        "an_allowed_site_gets_a_live_window" => an_allowed_site_gets_a_live_window(mtm, port, r),
         "page_cannot_post_to_gesture_handler" => page_cannot_post_to_gesture_handler(mtm, port, r),
         "private_popup_shares_opener_store" => private_popup_shares_opener_store(mtm, port, r),
         "popup_flood_bounded" => popup_flood_bounded(mtm, port, r),
@@ -5054,6 +5154,9 @@ fn run(name: &str, mtm: MainThreadMarker, port: u16, r: &mut Report) {
             navigation_that_becomes_download_ends_its_load(mtm, port, r)
         }
         "download_progress_pause_resume" => download_progress_pause_resume(mtm, port, r),
+        "download_without_ranges_is_never_paused" => {
+            download_without_ranges_is_never_paused(mtm, port, r)
+        }
         "download_cancel_removes_partial_file" => {
             download_cancel_removes_partial_file(mtm, port, r)
         }
@@ -5190,6 +5293,238 @@ fn run(name: &str, mtm: MainThreadMarker, port: u16, r: &mut Report) {
         }
         _ => r.check(name, false, "unknown test"),
     }
+}
+
+// ---- the page's context menu (0.1.0 F-B, F-C) and allowed sites (F-G) ------------------------
+
+/// A stand-in for WebKit's own menu target: its action records which item sent it and, as
+/// WebKit's "Open … in New Window" does, asks the page for a window on `url`.
+mod menu_probe {
+    use std::cell::RefCell;
+
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol};
+    use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
+    use objc2_app_kit::{NSMenuItem, NSUserInterfaceItemIdentification};
+    use objc2_foundation::NSString;
+    use objc2_web_kit::WKWebView;
+
+    pub struct Ivars {
+        web: Retained<WKWebView>,
+        url: String,
+        senders: RefCell<Vec<String>>,
+    }
+
+    define_class!(
+        // SAFETY: NSObject has no subclassing requirements; main thread only.
+        #[unsafe(super(NSObject))]
+        #[thread_kind = MainThreadOnly]
+        #[name = "EmblemWkTestMenuProbe"]
+        #[ivars = Ivars]
+        pub struct Probe;
+
+        // SAFETY: NSObjectProtocol has no requirements beyond being an NSObject.
+        unsafe impl NSObjectProtocol for Probe {}
+
+        impl Probe {
+            // SAFETY: an action method, `- (void)go:(id)sender`.
+            #[unsafe(method(go:))]
+            fn go(&self, sender: Option<&AnyObject>) {
+                let id = sender
+                    .and_then(|s| s.downcast_ref::<NSMenuItem>())
+                    .and_then(|i| i.identifier())
+                    .map(|s| s.to_string())
+                    .unwrap_or_default();
+                if let Ok(mut senders) = self.ivars().senders.try_borrow_mut() {
+                    senders.push(id);
+                }
+                let script = NSString::from_str(&format!("window.open('{}'); 1", self.ivars().url));
+                // SAFETY: a live view on the main thread; no completion handler.
+                unsafe {
+                    self.ivars()
+                        .web
+                        .evaluateJavaScript_completionHandler(&script, None)
+                };
+            }
+        }
+    );
+
+    impl Probe {
+        pub fn new(mtm: MainThreadMarker, web: Retained<WKWebView>, url: &str) -> Retained<Self> {
+            let this = Self::alloc(mtm).set_ivars(Ivars {
+                web,
+                url: url.to_owned(),
+                senders: RefCell::new(Vec::new()),
+            });
+            // SAFETY: NSObject's `init` on a fresh allocation whose ivars are set.
+            unsafe { msg_send![super(this), init] }
+        }
+
+        pub fn senders(&self) -> Vec<String> {
+            self.ivars()
+                .senders
+                .try_borrow()
+                .map(|s| s.clone())
+                .unwrap_or_default()
+        }
+    }
+}
+
+/// F-B and F-C: the page view adjusts the context menu before it shows (`willOpenMenu:`), and a
+/// pick of "Open Link in New Tab" or "Download Linked File" is the person's own: a background
+/// tab and a download, never a blocked pop-up or nothing. The page's own `window.open` right after
+/// is still blocked. (WebKit's real menu needs a real right click; its items are stood in for here
+/// by items with WebKit's identifiers and a target that does what WebKit's does: ask for a window.)
+fn context_menu_new_tab_and_download_are_the_persons(
+    mtm: MainThreadMarker,
+    port: u16,
+    r: &mut Report,
+) {
+    use objc2_app_kit::{NSMenu, NSMenuItem, NSUserInterfaceItemIdentification};
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    h.open(T1, "/popup", false);
+    let Some(web) = h.web(T1) else {
+        r.check("T1 has a view", false, "none");
+        return;
+    };
+    let probe = menu_probe::Probe::new(mtm, web.clone(), "/attach");
+    let menu = NSMenu::new(mtm);
+    let add = |id: &str, title: &str| {
+        let item = NSMenuItem::new(mtm);
+        item.setTitle(&NSString::from_str(title));
+        item.setIdentifier(Some(&NSString::from_str(id)));
+        // SAFETY: the probe outlives the menu's use of it; `go:` is its action method.
+        unsafe {
+            item.setTarget(Some(&probe));
+            item.setAction(Some(objc2::sel!(go:)));
+        }
+        menu.addItem(&item);
+        item
+    };
+    let _open = add(
+        "WKMenuItemIdentifierOpenLinkInNewWindow",
+        "Open Link in New Window",
+    );
+    let _download = add(
+        "WKMenuItemIdentifierDownloadLinkedFile",
+        "Download Linked File",
+    );
+    let copy = add("WKMenuItemIdentifierCopyLink", "Copy Link");
+    let _lone = add("WKMenuItemIdentifierDownloadImage", "Download Image");
+    let number = h.window.windowNumber();
+    let uptime = NSProcessInfo::processInfo().systemUptime();
+    let Some(event) = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+        NSEventType::RightMouseDown,
+        NSPoint::new(200.0, 300.0),
+        NSEventModifierFlags::empty(),
+        uptime,
+        number,
+        None,
+        0,
+        1,
+        1.0,
+    ) else {
+        r.check("a right-click event", false, "none");
+        return;
+    };
+    web.willOpenMenu_withEvent(&menu, &event);
+    let titles: Vec<String> = menu
+        .itemArray()
+        .iter()
+        .map(|i| i.title().to_string())
+        .collect();
+    r.check(
+        "the new-window item says New Tab, a download with nothing to carry it is gone, the rest stay",
+        titles == ["Open Link in New Tab", "Download Linked File", "Copy Link"],
+        format!("{titles:?}"),
+    );
+    let probe_obj: &objc2::runtime::AnyObject = &probe;
+    let copy_kept = copy.action() == Some(objc2::sel!(go:))
+        && copy.target().is_some_and(|t| std::ptr::eq(&*t, probe_obj));
+    r.check("Copy Link is left as it was", copy_kept, "changed");
+
+    // "Open Link in New Tab": WebKit's action asks for a window; it is a background tab, the
+    // person's own, with no view made for WebKit.
+    h.seen.clear();
+    menu.performActionForItemAtIndex(0);
+    let got = h.opened(3000).as_ref().and_then(parts);
+    let attach = h.url("/attach").as_str().to_owned();
+    r.check(
+        "Open Link in New Tab: Opened with a gesture, in the background, no view",
+        got == Some((T1, None, Some(attach), true, true)) && h.engine.pending_surfaces().is_empty(),
+        format!("{got:?}"),
+    );
+    // The page's own window.open right after has no pick to use: blocked as before.
+    let _ = h.eval(T1, "window.open('/attach?again'); 1");
+    let script = h.opened(3000).as_ref().and_then(parts);
+    r.check(
+        "then the page's own window.open has no gesture and no view",
+        matches!(&script, Some((o, None, _, false, false)) if *o == T1),
+        format!("{script:?}"),
+    );
+
+    // "Download Linked File": the Open Link item's action runs, and its window is a download.
+    h.seen.clear();
+    menu.performActionForItemAtIndex(1);
+    let started = h.wait(5000, |e| started_id(e).is_some());
+    r.check(
+        "Download Linked File: a download under T1",
+        matches!(&started, Some(WebEvent::DownloadStarted { tab, .. }) if *tab == T1),
+        format!("{started:?} {:?}", h.seen),
+    );
+    let asked = h.count(|e| matches!(e, WebEvent::Dialog { .. }));
+    let opened = h.count(|e| matches!(e, WebEvent::Opened { .. }));
+    r.check(
+        "no question, no window",
+        asked == 0 && opened == 0,
+        format!("{:?}", h.seen),
+    );
+    let senders = probe.senders();
+    r.check(
+        "both picks ran WebKit's action of the Open Link item",
+        senders
+            == [
+                "WKMenuItemIdentifierOpenLinkInNewWindow",
+                "WKMenuItemIdentifierOpenLinkInNewWindow",
+            ],
+        format!("{senders:?}"),
+    );
+    let done = h.wait(5000, |e| matches!(e, WebEvent::DownloadFinished { .. }));
+    r.check(
+        "it finishes in the downloads folder",
+        done.is_some() && h.dir.join("Downloads").join("x.bin").exists(),
+        format!("{done:?}"),
+    );
+}
+
+/// F-G: a page on a site the person allowed gets a live window for its `window.open` (a pending
+/// view the engine adopts), not null; off the list again, null and no view.
+fn an_allowed_site_gets_a_live_window(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    h.open(T1, "/popup", false);
+    h.engine
+        .set_popup_sites(&BTreeSet::from(["127.0.0.1".to_owned()]));
+    let live = h.eval(T1, "String(window.open('/allowed-child') !== null)");
+    let got = h.opened(3000).as_ref().and_then(parts);
+    r.check(
+        "an allowed site's window.open returns a window: a pending view, no gesture",
+        live.as_deref() == Ok("true")
+            && matches!(&got, Some((o, Some(_), _, false, false)) if *o == T1),
+        format!("{live:?} {got:?}"),
+    );
+    h.engine.set_popup_sites(&BTreeSet::new());
+    let none = h.eval(T1, "String(window.open('/blocked-child') !== null)");
+    let got = h.opened(3000).as_ref().and_then(parts);
+    r.check(
+        "off the list: null, and no view",
+        none.as_deref() == Ok("false")
+            && matches!(&got, Some((o, None, _, false, false)) if *o == T1),
+        format!("{none:?} {got:?}"),
+    );
 }
 
 // ---- downloads (P3 Task 5) ---------------------------------------------------------------------
@@ -5418,6 +5753,66 @@ fn download_progress_pause_resume(mtm: MainThreadMarker, port: u16, r: &mut Repo
     );
     h.spin(300);
     r.check("over: no timer", !h.engine.download_polling(), "over");
+}
+
+/// QA 0.1.0 (downloads 1): the paused-without-resume-data path. A server that says nothing of
+/// ranges or of the file's version gets `DownloadStarted {no_pause: true}`, and a pause of its
+/// download (which WebKit would answer with no resume data, ending it) leaves it running to its
+/// end: never a failure. One with ranges and an `ETag` is `no_pause: false`.
+fn download_without_ranges_is_never_paused(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    h.open(T1, "/page", false);
+    let url = h.url("/slow-norange");
+    h.apply(Effect::StartDownload { tab: T1, url }).ok();
+    let started = h.wait(5000, |e| started_id(e).is_some());
+    let Some(id) = started.as_ref().and_then(started_id) else {
+        r.check("the download starts", false, format!("{:?}", h.seen));
+        return;
+    };
+    r.check(
+        "a server with no ranges and no version: no pause",
+        matches!(
+            &started,
+            Some(WebEvent::DownloadStarted { no_pause: true, .. })
+        ),
+        format!("{started:?}"),
+    );
+    h.spin(400);
+    h.apply(Effect::PauseDownload { id }).ok();
+    let done = h.wait(15_000, |e| {
+        matches!(e, WebEvent::DownloadFinished { id: i } | WebEvent::DownloadFailed { id: i, .. } if *i == id)
+    });
+    r.check(
+        "the pause is ignored: it runs on to its end, never a failure",
+        done == Some(WebEvent::DownloadFinished { id }),
+        format!("{:?}", h.seen),
+    );
+    let size = std::fs::metadata(h.dir.join("Downloads").join("norange.bin")).map(|m| m.len());
+    r.check(
+        "the whole file is there",
+        size.as_ref().ok() == u64::try_from(SLOW_SIZE).ok().as_ref(),
+        format!("{size:?}"),
+    );
+    // A server that takes ranges and names the version: Pause is offered.
+    let url = h.url("/slow-file");
+    h.apply(Effect::StartDownload { tab: T1, url }).ok();
+    let ranged = h.wait(5000, |e| started_id(e).is_some_and(|i| i != id));
+    r.check(
+        "a server with ranges and an ETag: it can pause",
+        matches!(
+            &ranged,
+            Some(WebEvent::DownloadStarted {
+                no_pause: false,
+                ..
+            })
+        ),
+        format!("{ranged:?}"),
+    );
+    if let Some(other) = ranged.as_ref().and_then(started_id) {
+        h.apply(Effect::CancelDownload { id: other }).ok();
+    }
 }
 
 fn download_cancel_removes_partial_file(mtm: MainThreadMarker, port: u16, r: &mut Report) {

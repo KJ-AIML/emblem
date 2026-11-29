@@ -13,7 +13,8 @@
 //! - `Effect::RejectView {surface}`: the view is destroyed (`Popups::take`, then dropped).
 //!
 //! **Bounded.** A page gets a pending view only for a window opened with a gesture
-//! (`Delegate::open_window`, which spends the gesture), and at most `MAX_PENDING_PER_OPENER` per
+//! (`Delegate::open_window`, which spends the gesture) or from a site the person allowed
+//! (`Settings::popup_sites`, `set_allowed`: so its `window.open` returns a live window), and at most `MAX_PENDING_PER_OPENER` per
 //! opener and `MAX_PENDING` in all (`has_room`). Any other window gets no view at all (WebKit
 //! gets nil, so nothing loads and no tracker in it runs): it is `Opened {surface: None}`, and the
 //! engine lists it as blocked, or makes its tab's view itself.
@@ -39,7 +40,7 @@
 #![allow(unsafe_code)]
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
@@ -86,6 +87,9 @@ pub(crate) struct Popups {
     closed: RefCell<Vec<SurfaceId>>,
     /// Views closed by their page, released at the next `prune`.
     graveyard: RefCell<Vec<View>>,
+    /// The sites (registrable domains) whose pages may open windows without a gesture
+    /// (`Settings::popup_sites`, as the app last told us: `WkEngine::set_popup_sites`).
+    allowed: RefCell<BTreeSet<String>>,
     me: Weak<Popups>,
 }
 
@@ -107,6 +111,7 @@ impl Popups {
             pending: RefCell::new(BTreeMap::new()),
             closed: RefCell::new(Vec::new()),
             graveyard: RefCell::new(Vec::new()),
+            allowed: RefCell::new(BTreeSet::new()),
             me: me.clone(),
         })
     }
@@ -123,12 +128,34 @@ impl Popups {
         self.me.clone()
     }
 
+    /// The sites whose pages may open windows without a gesture are `sites` from now on. `true`
+    /// when that changed.
+    pub(crate) fn set_allowed(&self, sites: &BTreeSet<String>) -> bool {
+        let Ok(mut allowed) = self.allowed.try_borrow_mut() else {
+            return false;
+        };
+        if *allowed == *sites {
+            return false;
+        }
+        allowed.clone_from(sites);
+        true
+    }
+
+    /// May a page on `site` (a registrable domain, `popups::site_of`) open windows without a
+    /// gesture?
+    pub(crate) fn site_allowed(&self, site: &str) -> bool {
+        self.allowed.try_borrow().is_ok_and(|a| a.contains(site))
+    }
+
     /// Makes the view for a window `opener`'s page opened, with WebKit's `config`, and keeps it
-    /// pending. Answers its surface and the view WebKit must get back.
+    /// pending. Answers its surface and the view WebKit must get back. `gesture`: the person
+    /// clicked or pressed a key for it; without one (a site on the allow list) the window's first
+    /// navigation is not the person's (`Delegate::forget_opener_gesture`).
     pub(crate) fn open_pending(
         &self,
         config: &WKWebViewConfiguration,
         opener: TabId,
+        gesture: bool,
     ) -> Option<(SurfaceId, Retained<WKWebView>)> {
         // SAFETY: property reads of a live configuration on the main thread.
         let store = unsafe { config.websiteDataStore() };
@@ -150,6 +177,9 @@ impl Popups {
                 curtain: self.curtain.clone(),
             },
         );
+        if !gesture {
+            view.delegate.forget_opener_gesture();
+        }
         let web = view.web.clone();
         let mut pending = self.pending.try_borrow_mut().ok()?;
         pending.insert(

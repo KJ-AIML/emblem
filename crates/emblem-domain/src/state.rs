@@ -18,7 +18,7 @@ use crate::profiles::Profiles;
 use crate::reader::Readers;
 use crate::shield::Rule;
 use crate::spaces::Spaces;
-use crate::tabs::{Life, Pressure, Strip, Tab};
+use crate::tabs::{Life, LoadFailed, Pressure, Strip, Tab};
 use crate::update::UpdateRuntime;
 use crate::vault::{self, VaultState};
 use crate::zoom::Zoom;
@@ -153,6 +153,9 @@ pub struct BrowserState {
     /// Passwords (P4): the saved sign-ins' index, the offer list, the save prompt, the sign-in
     /// tracker and the Never sites. Only `never` is written (the world file, `Record::VaultNever`).
     pub vault: VaultState,
+    /// How many loads failed this run (`Event::TabLoadFailed`): the serial of the latest one
+    /// (`LoadFailed::serial`). Runtime only.
+    pub load_failures: u64,
 }
 
 impl Default for BrowserState {
@@ -194,6 +197,7 @@ impl Default for BrowserState {
             sidebar_folded: false,
             zoom: Zoom::default(),
             vault: VaultState::default(),
+            load_failures: 0,
         }
     }
 }
@@ -328,6 +332,13 @@ impl BrowserState {
             .tabs
             .iter()
             .chain(self.parked.values().flat_map(|strip| strip.tabs.iter()))
+    }
+
+    /// The failed load the window says now: the selected tab's (`Tab::failed`), with the tab. A
+    /// background tab's failure is said only once the person selects it.
+    pub fn selected_load_failure(&self) -> Option<(TabId, &LoadFailed)> {
+        let tab = self.strip.selected_tab()?;
+        tab.failed.as_ref().map(|f| (tab.id, f))
     }
 
     /// The open tab `tab`, to change it, wherever it is (`strip_holding_mut`).
@@ -473,6 +484,8 @@ impl BrowserState {
                     // The blocked pop-ups and the dialogs were the page before's.
                     tab.blocked.clear();
                     tab.dialogs.clear();
+                    // A new page, or a new address asked for: a failure before it is history.
+                    tab.failed = None;
                     // `pip` stays: this is a navigation that was ASKED for, and the old page may stay
                     // (a refused address, a `#fragment` of the page itself, a load that fails) with
                     // its floating video. The page's commit ends it (`Committed`, which the engine
@@ -521,6 +534,7 @@ impl BrowserState {
                         tab.dialogs.clear();
                         // The floating window went with the view.
                         tab.pip = false;
+                        tab.failed = None;
                         // The picker lived in the view's page.
                         self.picks.remove(id);
                     } else if surface.is_some() {
@@ -529,6 +543,7 @@ impl BrowserState {
                         // before it is gone.
                         tab.surface = *surface;
                         tab.reload_spent = false;
+                        tab.failed = None;
                         self.picks.remove(id);
                     }
                 }
@@ -592,6 +607,22 @@ impl BrowserState {
             Event::TabLoadBegan { id, at } => {
                 if let Some(tab) = self.tab_mut(*id) {
                     tab.load_began = Some(*at);
+                    // Another load (a reload, a history move): what failed before is not this one.
+                    tab.failed = None;
+                }
+            }
+            // Only a tab with a view loads, so only one can fail (a late report changes nothing).
+            Event::TabLoadFailed { id, url, why } => {
+                let serial = self.load_failures.wrapping_add(1);
+                if let Some(tab) = self.tab_mut(*id)
+                    && tab.life.has_view()
+                {
+                    tab.failed = Some(LoadFailed {
+                        url: url.clone(),
+                        why: *why,
+                        serial,
+                    });
+                    self.load_failures = serial;
                 }
             }
             Event::HistoryRemoved { key } => {
@@ -956,6 +987,83 @@ mod tests {
         }
         floating(&mut st, 2, false);
         assert!(!pip(&st, 2));
+    }
+
+    fn fail(st: &mut BrowserState, n: u64, why: crate::LoadFailure) {
+        st.apply(&Event::TabLoadFailed {
+            id: TabId(n),
+            url: Some(url("https://nowhere.invalid/")),
+            why,
+        });
+    }
+
+    fn failed(st: &BrowserState, n: u64) -> Option<(crate::LoadFailure, u64)> {
+        let tab = st.strip.get(TabId(n)).unwrap();
+        tab.failed.as_ref().map(|f| (f.why, f.serial))
+    }
+
+    #[test]
+    fn a_failed_load_stays_with_its_tab_until_the_tab_moves_on() {
+        use crate::LoadFailure::{Offline, Refused, TimedOut};
+        let mut st = BrowserState::default();
+        open(&mut st, 1, Life::Active);
+        open(&mut st, 2, Life::Background);
+        open(&mut st, 3, Life::Record);
+        st.apply(&Event::TabSelected {
+            id: TabId(1),
+            at: Millis(1),
+        });
+        // Each failure has its own serial; a tab with no view cannot be loading, so a report for
+        // it, or for a tab that is not there, is late and changes nothing (not even the count).
+        fail(&mut st, 1, Refused);
+        fail(&mut st, 3, Refused);
+        fail(&mut st, 99, Refused);
+        fail(&mut st, 2, TimedOut);
+        assert_eq!(failed(&st, 1), Some((Refused, 1)));
+        assert_eq!(failed(&st, 2), Some((TimedOut, 2)));
+        assert_eq!(failed(&st, 3), None);
+        assert_eq!(st.load_failures, 2);
+        // The window says the selected tab's only.
+        let said = st.selected_load_failure().map(|(t, f)| (t, f.serial));
+        assert_eq!(said, Some((TabId(1), 1)));
+        st.apply(&Event::TabSelected {
+            id: TabId(2),
+            at: Millis(2),
+        });
+        let said = st.selected_load_failure().map(|(t, f)| (t, f.serial));
+        assert_eq!(said, Some((TabId(2), 2)));
+        // The same failure again is another one.
+        fail(&mut st, 2, TimedOut);
+        assert_eq!(failed(&st, 2), Some((TimedOut, 3)));
+        // A page committed, or a new address asked for: the failure is over.
+        st.apply(&Event::TabNavigated {
+            id: TabId(2),
+            url: url("https://example.com/"),
+        });
+        assert_eq!(failed(&st, 2), None);
+        assert_eq!(st.selected_load_failure(), None);
+        // Another load (a reload, a history move): over too.
+        fail(&mut st, 1, Offline);
+        st.apply(&Event::TabLoadBegan {
+            id: TabId(1),
+            at: Millis(3),
+        });
+        assert_eq!(failed(&st, 1), None);
+        // The view goes (sleep, crash): over.
+        fail(&mut st, 1, Offline);
+        st.apply(&Event::TabLife {
+            id: TabId(1),
+            life: Life::Sleeping,
+            surface: None,
+        });
+        assert_eq!(failed(&st, 1), None);
+        // The page's own `TabLoading` changes nothing: the load that failed ends with it.
+        fail(&mut st, 2, Offline);
+        st.apply(&Event::TabLoading {
+            id: TabId(2),
+            loading: false,
+        });
+        assert_eq!(failed(&st, 2), Some((Offline, 6)));
     }
 
     #[test]
@@ -1362,6 +1470,7 @@ mod tests {
             done: 1,
             total: Some(1),
             private: false,
+            no_pause: false,
         }
     }
 
@@ -2142,6 +2251,7 @@ mod tests {
                 done: 1,
                 total: Some(1),
                 private: false,
+                no_pause: false,
             },
         );
         st.apply(&visited(1, "https://a.example/", "A", 10));

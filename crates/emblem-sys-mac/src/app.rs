@@ -5,7 +5,9 @@
 //!
 //! The standard menus' two AppKit halves that GPUI at the pinned revision does not do: the About
 //! panel (`show_about`) and the Help menu (`set_help_menu`, which makes AppKit put its search field
-//! in the menu the app names "Help"). Hide, Hide Others, Show All, Minimize and Zoom are GPUI's own
+//! in the menu the app names "Help"), and Close Tab's look at the key window
+//! (`close_tab_in_native_panel`: ⌘W with the About panel in front closes the panel, not a tab).
+//! Hide, Hide Others, Show All, Minimize and Zoom are GPUI's own
 //! (`App::hide`, `Window::minimize_window`, ...), so the app does them without AppKit calls.
 //!
 //! GPUI builds the menu bar (`set_menus`). Its `OsAction` items send `cut:`, `copy:`, `paste:` and
@@ -17,14 +19,14 @@
 
 use emblem_domain::ExternalUrl;
 use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
-use objc2::{AnyThread, MainThreadMarker, sel};
+use objc2::runtime::{AnyObject, NSObjectProtocol};
+use objc2::{AnyThread, ClassType, MainThreadMarker, sel};
 use objc2_app_kit::{
     NSAboutPanelOptionApplicationName, NSAboutPanelOptionApplicationVersion,
     NSAboutPanelOptionCredits, NSAboutPanelOptionKey, NSApplication,
     NSApplicationActivationOptions, NSColor, NSFont, NSFontAttributeName,
     NSForegroundColorAttributeName, NSMutableParagraphStyle, NSParagraphStyleAttributeName,
-    NSRunningApplication, NSTextAlignment, NSWorkspace,
+    NSRunningApplication, NSSavePanel, NSTextAlignment, NSWindow, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_foundation::{
     NSAttributedString, NSBundle, NSDictionary, NSFileManager, NSString, NSURL,
@@ -238,6 +240,97 @@ pub fn show_about(info: &AboutInfo<'_>) -> bool {
     true
 }
 
+/// What Objective-C puts before a class name when an object of it is observed with KVO: the object's
+/// class becomes a hidden subclass `NSKVONotifying_<Class>`. The browser window is one at run time
+/// (`NSKVONotifying_GPUIWindow`), which a check of the plain name misses (QA pass C, release-blocker:
+/// ⌘W closed the whole window).
+const KVO_PREFIX: &str = "NSKVONotifying_";
+
+/// Is `class_name` exactly AppKit's plain `NSPanel` (the standard About panel is one), looking past
+/// KVO's hidden subclass? GPUI's own windows (`GPUIWindow`, `GPUIPanel`) and every other class are not.
+pub fn is_plain_panel(class_name: &str) -> bool {
+    class_name.strip_prefix(KVO_PREFIX).unwrap_or(class_name) == "NSPanel"
+}
+
+/// What the window that has the keyboard is, as far as Close Tab (⌘W) cares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyWindow<'a> {
+    /// Its Objective-C class name (`NSKVONotifying_GPUIWindow` for the browser window at run time).
+    pub class_name: &'a str,
+    /// It is a sheet attached to another window.
+    pub sheet: bool,
+    /// It is an open or save panel (`NSSavePanel` or a subclass): its completion handler must run,
+    /// which closing its window would skip.
+    pub file_panel: bool,
+    /// It has a close button (`NSWindowStyleMask::Closable`).
+    pub closable: bool,
+}
+
+/// What Close Tab (⌘W, File > Close Tab) does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseTabTarget {
+    /// The browser has the keyboard (or no window has): the selected tab closes.
+    Tab,
+    /// AppKit's plain panel has it (the About panel): it closes,
+    /// as its close button would, and no tab does.
+    Panel,
+    /// A native window that must not be closed this way has it (a sheet, an open or save panel,
+    /// one with no close button): nothing happens, and no tab closes either.
+    Nothing,
+}
+
+/// Decides Close Tab from the window that has the keyboard (`None`: no window has it). The default
+/// is the tab: Close Tab closes a panel only when the key window is positively AppKit's plain
+/// `NSPanel` (the About panel), so ⌘W with the About panel in front never closes a tab behind it and
+/// no other window of the app, GPUI's above all, is ever closed instead of the tab. A sheet or an
+/// open or save panel is left alone (closing its window would skip its completion handler), and
+/// no tab closes either.
+pub fn close_tab_target(key: Option<&KeyWindow<'_>>) -> CloseTabTarget {
+    match key {
+        None => CloseTabTarget::Tab,
+        Some(window) if window.sheet || window.file_panel => CloseTabTarget::Nothing,
+        Some(window) if is_plain_panel(window.class_name) && window.closable => {
+            CloseTabTarget::Panel
+        }
+        Some(window) if is_plain_panel(window.class_name) => CloseTabTarget::Nothing,
+        Some(_) => CloseTabTarget::Tab,
+    }
+}
+
+/// `close_tab_target` for a real window: its class, whether it is a sheet or an open or save panel,
+/// and whether it has a close button.
+pub fn close_tab_target_of(window: &NSWindow) -> CloseTabTarget {
+    let class_name = window.class().name().to_string_lossy().into_owned();
+    let facts = KeyWindow {
+        class_name: &class_name,
+        sheet: window.isSheet(),
+        file_panel: window.isKindOfClass(NSSavePanel::class()),
+        closable: window.styleMask().contains(NSWindowStyleMask::Closable),
+    };
+    close_tab_target(Some(&facts))
+}
+
+/// Close Tab's first step: when a native (non-GPUI) window has the keyboard, closes it if it is a
+/// plain panel (`close_tab_target`: `performClose:`, the close button's own path) and answers
+/// `true`: the caller must not close a tab then. `false` when the browser (or nothing) has the
+/// keyboard, and off the main thread (the caller closes the tab, as before).
+pub fn close_tab_in_native_panel() -> bool {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return false;
+    };
+    let Some(window) = NSApplication::sharedApplication(mtm).keyWindow() else {
+        return false;
+    };
+    match close_tab_target_of(&window) {
+        CloseTabTarget::Tab => false,
+        CloseTabTarget::Panel => {
+            window.performClose(None);
+            true
+        }
+        CloseTabTarget::Nothing => true,
+    }
+}
+
 /// Makes the menu titled `title` in the app's menu bar the Help menu (`NSApp.helpMenu`), so AppKit
 /// puts its search field at the top: typing there finds any menu item of the app. GPUI at the
 /// pinned revision builds the menu but never names it (it does name "Window" and "Services").
@@ -404,6 +497,85 @@ mod tests {
         };
         assert!(!show_about(&info));
         assert!(!set_help_menu("Help"));
+    }
+
+    fn key(class_name: &str) -> KeyWindow<'_> {
+        KeyWindow {
+            class_name,
+            sheet: false,
+            file_panel: false,
+            closable: true,
+        }
+    }
+
+    /// QA F-D: ⌘W with the About panel in front closed the selected tab behind it. QA pass C: the
+    /// first fix closed the whole browser window, whose class at run time is
+    /// `NSKVONotifying_GPUIWindow`. The default is the tab; only a plain `NSPanel` is closed.
+    #[test]
+    fn close_tab_closes_the_about_panel_and_never_anything_else() {
+        assert_eq!(close_tab_target(None), CloseTabTarget::Tab);
+        // The browser window, with and without KVO's hidden subclass, GPUI's overlay panels, and
+        // every other kind of window: the tab closes, as it always did.
+        for tab in [
+            "GPUIWindow",
+            "NSKVONotifying_GPUIWindow",
+            "GPUIPanel",
+            "NSKVONotifying_GPUIPanel",
+            "NSWindow",
+            "NSKVONotifying_NSWindow",
+            "WKInspectorWindow",
+            "NSColorPanel",
+            "GPUIWindowX",
+            "NSPanelX",
+            "",
+        ] {
+            assert_eq!(
+                close_tab_target(Some(&key(tab))),
+                CloseTabTarget::Tab,
+                "{tab}"
+            );
+        }
+        // The About panel: the panel closes.
+        for panel in ["NSPanel", "NSKVONotifying_NSPanel"] {
+            assert_eq!(
+                close_tab_target(Some(&key(panel))),
+                CloseTabTarget::Panel,
+                "{panel}"
+            );
+        }
+        // A sheet, an open or save panel, a panel with no close button: left alone, and no tab
+        // closes either.
+        let sheet = KeyWindow {
+            sheet: true,
+            ..key("NSPanel")
+        };
+        let file = KeyWindow {
+            file_panel: true,
+            ..key("NSSavePanel")
+        };
+        let fixed = KeyWindow {
+            closable: false,
+            ..key("NSPanel")
+        };
+        for window in [sheet, file, fixed] {
+            assert_eq!(
+                close_tab_target(Some(&window)),
+                CloseTabTarget::Nothing,
+                "{window:?}"
+            );
+        }
+        // GPUI's own windows close the tab whatever their style says.
+        let browser = KeyWindow {
+            closable: false,
+            ..key("NSKVONotifying_GPUIWindow")
+        };
+        assert_eq!(close_tab_target(Some(&browser)), CloseTabTarget::Tab);
+    }
+
+    #[test]
+    fn close_tab_off_the_main_thread_leaves_it_to_the_tab() {
+        // libtest runs tests on worker threads: no key window is read, the tab closes as before.
+        assert!(!close_tab_in_native_panel());
     }
 
     #[test]

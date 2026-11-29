@@ -30,7 +30,10 @@
 //!   `DownloadFinished`. **Fail** keeps the resume data if WebKit gave some
 //!   (`DownloadFailed {resumable}`).
 //! - **Pause** is `cancel:` with a resume-data handler: the data is kept in memory only; none is
-//!   `DownloadFailed {resumable: false}`. A cancel that comes before that handler wins (the data
+//!   `DownloadFailed {resumable: false}`. A download whose response did not say the rest can be
+//!   asked for later (`can_resume`: `Accept-Ranges: bytes` and an `ETag` or a `Last-Modified`, what
+//!   WebKit needs to keep resume data) is `DownloadStarted {no_pause: true}`, and a pause of it is
+//!   ignored: it keeps running, since `cancel:` would only end it. A cancel that comes before that handler wins (the data
 //!   is not kept). **Resume** is `resumeDownloadFromResumeData:` on the tab's view, or a hidden
 //!   view on the same data store when the tab is gone; the data is kept until WebKit hands the
 //!   download back, so a pause in between keeps it. **Cancel** is `cancel:` with no handler, and
@@ -216,6 +219,8 @@ struct Item {
     /// The progress sent last.
     last: Option<(u64, Option<u64>)>,
     phase: Phase,
+    /// Its response did not say the rest can be asked for later (`can_resume`): never paused.
+    no_pause: bool,
 }
 
 impl Item {
@@ -371,6 +376,7 @@ impl Downloads {
                     helper: None,
                     last: None,
                     phase: Phase::Running,
+                    no_pause: false,
                 },
             );
         }
@@ -469,13 +475,22 @@ impl Downloads {
     /// WebKit asks where download `id` goes (`name`: the server's or WebKit's name). Answers
     /// `once` now (the person's own, or a site let through), or holds it on the desk behind a
     /// question (see the module docs). A resumed download keeps its path.
-    fn decide(&self, id: DownloadId, name: String, url: Option<SiteUrl>, mut once: Once) {
-        let Some((source, path)) = self
-            .items
-            .try_borrow()
-            .ok()
-            .and_then(|items| items.get(&id).map(|i| (i.source.clone(), i.path.clone())))
-        else {
+    fn decide(
+        &self,
+        id: DownloadId,
+        name: String,
+        url: Option<SiteUrl>,
+        no_pause: bool,
+        mut once: Once,
+    ) {
+        let Some((source, path)) = self.items.try_borrow_mut().ok().and_then(|mut items| {
+            let item = items.get_mut(&id)?;
+            // The first response says it; a resumed download's keeps what the first said.
+            if item.path.is_none() {
+                item.no_pause = no_pause;
+            }
+            Some((item.source.clone(), item.path.clone()))
+        }) else {
             return; // not ours: `once` answers nil on drop
         };
         if let Some(path) = path {
@@ -525,14 +540,14 @@ impl Downloads {
     /// Picks download `id`'s file (see the module docs) and sends `DownloadStarted`. `None` when
     /// the folder cannot be made (`DownloadStarted`, then `DownloadFailed`), or it is not ours.
     fn place(&self, id: DownloadId, suggested: &str, url: Option<SiteUrl>) -> Option<PathBuf> {
-        let tab = self
-            .items
-            .try_borrow()
-            .ok()?
-            .get(&id)?
-            .source
-            .tab
-            .unwrap_or(crate::delegates::NO_TAB);
+        let (tab, no_pause) = {
+            let items = self.items.try_borrow().ok()?;
+            let item = items.get(&id)?;
+            (
+                item.source.tab.unwrap_or(crate::delegates::NO_TAB),
+                item.no_pause,
+            )
+        };
         let dir = &self.setup.dir;
         let started = |path: &Path| WebEvent::DownloadStarted {
             tab,
@@ -543,6 +558,7 @@ impl Downloads {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default(),
             path: path.to_string_lossy().into_owned(),
+            no_pause,
         };
         if std::fs::create_dir_all(dir).is_err() {
             let would_be = dir.join(downloads::sanitize(suggested));
@@ -626,6 +642,11 @@ impl Downloads {
             let Some(item) = items.get_mut(&id).filter(|i| i.phase == Phase::Running) else {
                 return;
             };
+            // Its server cannot send the rest later: `cancel:` would keep no resume data and only
+            // end it. It keeps running (the engine offers no Pause for it either).
+            if !may_pause(item.no_pause) {
+                return;
+            }
             item.phase = Phase::Paused;
             // A resume in flight: its data stays, and the download it brings back is paused
             // when it comes (`reattach`).
@@ -1101,7 +1122,8 @@ define_class!(
                     // Over the cap: no name, and `sanitize` gives the fallback one.
                     .or_else(|| crate::text::text_of(suggested, crate::text::MAX_SUGGESTED_UNITS))
                     .unwrap_or_default();
-                downloads.decide(self.ivars().id, name, url_of(download), once);
+                let no_pause = !resumable_response(response);
+                downloads.decide(self.ivars().id, name, url_of(download), no_pause, once);
             });
         }
 
@@ -1133,6 +1155,42 @@ impl DownloadDelegate {
         // SAFETY: NSObject's `init` on a freshly allocated delegate whose ivars are set.
         unsafe { msg_send![super(this), init] }
     }
+}
+
+/// The most of an `Accept-Ranges` header read, in UTF-16 units (a real one is `bytes`).
+const MAX_ACCEPT_RANGES_UNITS: usize = 256;
+
+/// Can a pause of a download keep resume data, by its response's headers? WebKit's download
+/// (NSURLSession) keeps resume data only when the server takes byte ranges (`Accept-Ranges` names
+/// `bytes`) and names the file's version (an `ETag` or a `Last-Modified`), so that the rest can be
+/// asked for later and checked to be of the same file. Without them a pause (`cancel:` with a
+/// resume-data handler) gets no data and the download is over: such a download is never paused.
+pub(crate) fn can_resume(accept_ranges: Option<&str>, etag: bool, last_modified: bool) -> bool {
+    let ranges = accept_ranges.is_some_and(|value| {
+        value
+            .split(',')
+            .any(|unit| unit.trim().eq_ignore_ascii_case("bytes"))
+    });
+    ranges && (etag || last_modified)
+}
+
+/// May a running download be paused (`Downloads::pause`)? Not one whose server cannot send the
+/// rest later (`no_pause`): its pause would only end it.
+fn may_pause(no_pause: bool) -> bool {
+    !no_pause
+}
+
+/// `can_resume` for a WebKit response: an HTTP one's headers; any other (a `data:`, a `blob:`)
+/// cannot resume.
+fn resumable_response(response: &NSURLResponse) -> bool {
+    let Some(http) = response.downcast_ref::<NSHTTPURLResponse>() else {
+        return false;
+    };
+    let header = |name: &str| http.valueForHTTPHeaderField(&NSString::from_str(name));
+    let present = |name: &str| header(name).is_some_and(|v| v.length() > 0);
+    let ranges =
+        header("Accept-Ranges").and_then(|v| crate::text::text_of(&v, MAX_ACCEPT_RANGES_UNITS));
+    can_resume(ranges.as_deref(), present("ETag"), present("Last-Modified"))
 }
 
 /// Does a response with this `Content-Disposition` ask to be saved (`attachment`, any case)?
@@ -1213,6 +1271,27 @@ mod tests {
         assert_eq!(room(16, 0, 64), Room::TooManyLive);
         // The counting is by phase, not by how many items there are.
         assert_eq!(room_for_one_more(std::iter::empty()), Room::Yes);
+    }
+
+    /// QA 0.1.0 (downloads 1): a download is paused only when WebKit can keep resume data for it:
+    /// the server takes byte ranges and names the file's version. Any other is never stopped for a
+    /// pause (it would only end it).
+    #[test]
+    fn only_a_server_that_takes_ranges_and_names_a_version_can_resume() {
+        assert!(can_resume(Some("bytes"), true, false));
+        assert!(can_resume(Some("bytes"), false, true));
+        assert!(can_resume(Some(" Bytes "), true, true));
+        assert!(can_resume(Some("none, bytes"), true, false));
+        // No ranges (the QA's slow server sends neither header), or ranges with no version.
+        assert!(!can_resume(None, false, false));
+        assert!(!can_resume(None, true, true));
+        assert!(!can_resume(Some("none"), true, true));
+        assert!(!can_resume(Some(""), true, true));
+        assert!(!can_resume(Some("bytesx"), true, true));
+        assert!(!can_resume(Some("bytes"), false, false));
+        // The item's flag is what `pause` reads.
+        assert!(may_pause(false));
+        assert!(!may_pause(true));
     }
 
     #[test]

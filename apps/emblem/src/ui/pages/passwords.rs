@@ -159,10 +159,53 @@ pub fn count_line(n: usize) -> String {
     }
 }
 
-/// The question before a remove of `n` sign-ins.
-pub fn remove_question(n: usize) -> String {
+/// The longest part (the site, the username) of an entry's name a card shows, in characters; a
+/// cut one ends in an ellipsis.
+pub const ENTRY_PART_CHARS: usize = 40;
+
+/// `text` as part of a sentence: no control or direction-changing characters (a username is
+/// whatever a site or an import put there), blanks run together, cut at `ENTRY_PART_CHARS`.
+fn entry_part(text: &str) -> String {
+    let clean: String = text
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                )
+        })
+        .collect();
+    let words = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = words.chars();
+    let mut part: String = chars.by_ref().take(ENTRY_PART_CHARS).collect();
+    if chars.next().is_some() {
+        part.push('\u{2026}');
+    }
+    part
+}
+
+/// How a card names one saved sign-in: "alice on example.com", or the site alone when it has no
+/// username (`user` empty). Built from the row's site and username only: never the password,
+/// which the page does not have.
+pub fn entry_name(site: &str, user: &str) -> String {
+    let site = entry_part(site);
+    let user = entry_part(user);
+    if user.is_empty() {
+        site
+    } else {
+        format!("{user} on {site}")
+    }
+}
+
+/// The question before a remove of `n` sign-ins; one row's Remove names its entry (`entry`, from
+/// `entry_name`).
+pub fn remove_question(n: usize, entry: Option<&str>) -> String {
     match n {
-        1 => "Remove this password from your keychain?".to_owned(),
+        1 => match entry.filter(|name| !name.is_empty()) {
+            Some(name) => format!("Remove the password for {name} from your keychain?"),
+            None => "Remove this password from your keychain?".to_owned(),
+        },
         n => format!("Remove these {n} passwords from your keychain?"),
     }
 }
@@ -198,6 +241,8 @@ pub enum Card {
     },
     Remove {
         logins: Vec<LoginId>,
+        /// The entry's name (`entry_name`) when one row's Remove opened the card.
+        entry: Option<String>,
     },
     Import,
     FromSearch,
@@ -332,6 +377,12 @@ impl Drop for PasswordsPage {
     }
 }
 
+/// The field Tab goes to from field `at` of `count` in the Add form (site, username, password): the
+/// next one, and from the last back to the first.
+fn next_field(at: usize, count: usize) -> usize {
+    if count == 0 { 0 } else { (at + 1) % count }
+}
+
 impl PasswordsPage {
     fn new(browser: Entity<Browser>, cx: &mut Context<PasswordsPage>) -> PasswordsPage {
         let search = cx
@@ -351,11 +402,14 @@ impl PasswordsPage {
             }),
         ];
         for input in [&site, &user, &password] {
-            subscriptions.push(cx.subscribe(input, |this, _, e: &InputEvent, cx| {
+            subscriptions.push(cx.subscribe(input, |this, from, e: &InputEvent, cx| {
                 trampoline::guard(|| match e {
                     InputEvent::Submit => this.press(Button::Save, cx),
                     InputEvent::Cancel => this.close(cx),
-                    InputEvent::Next => {}
+                    // Tab: the keyboard goes to the next field of the form (QA pass C: it went
+                    // nowhere, so a person who tabbed to the password typed it, in plain text, into
+                    // the site field).
+                    InputEvent::Next => this.focus_next_field(&from, cx),
                 });
             }));
         }
@@ -378,6 +432,26 @@ impl PasswordsPage {
             asked_load: false,
             _subscriptions: subscriptions,
         }
+    }
+
+    /// Tab in the Add form: the field after `from` takes the keyboard (`next_field`). Done once the
+    /// event that asked has finished (`defer`): the window is being updated now.
+    fn focus_next_field(&mut self, from: &Entity<TextInput>, cx: &mut Context<PasswordsPage>) {
+        let fields = [&self.site, &self.user, &self.password];
+        let Some(at) = fields.iter().position(|field| *field == from) else {
+            return;
+        };
+        let to = fields[next_field(at, fields.len())]
+            .read(cx)
+            .focus_handle()
+            .clone();
+        // The person is typing in it, so the app's active window is the one the field is in.
+        let Some(window) = cx.active_window() else {
+            return;
+        };
+        cx.defer(move |cx| {
+            let _gone = cx.update_window(window, |_, window, cx| window.focus(&to, cx));
+        });
     }
 
     /// The keeper, if the app has one yet.
@@ -508,7 +582,7 @@ impl PasswordsPage {
                     None => {}
                 }
             }
-            (Card::Remove { logins }, Button::Remove) => {
+            (Card::Remove { logins, .. }, Button::Remove) => {
                 gesture(
                     &self.browser,
                     "vault.delete",
@@ -626,7 +700,7 @@ impl PasswordsPage {
         let title: String = match &card {
             Card::Add => "Add a password".to_owned(),
             Card::Edit { .. } => "Edit the password".to_owned(),
-            Card::Remove { logins } => remove_question(logins.len()),
+            Card::Remove { logins, entry } => remove_question(logins.len(), entry.as_deref()),
             Card::Import => "Import passwords from\u{2026}".to_owned(),
             Card::FromSearch => SEARCH_PROMPT_NOTE.to_owned(),
         };
@@ -708,6 +782,8 @@ impl PasswordsPage {
                 row.user.clone()
             },
         );
+        // What the Remove card calls this entry: its site and username, never its password.
+        let entry = entry_name(&site, &user);
         div()
             .id(("passwords-row", n))
             .flex()
@@ -809,6 +885,7 @@ impl PasswordsPage {
                     this.open(
                         Card::Remove {
                             logins: vec![login],
+                            entry: Some(entry.clone()),
                         },
                         window,
                         cx,
@@ -967,6 +1044,7 @@ impl Render for PasswordsPage {
                             this.open(
                                 Card::Remove {
                                     logins: logins.clone(),
+                                    entry: None,
                                 },
                                 window,
                                 cx,
@@ -1112,6 +1190,7 @@ mod tests {
         for card in [
             Card::Remove {
                 logins: vec![LoginId(1)],
+                entry: None,
             },
             Card::Import,
             Card::FromSearch,
@@ -1156,13 +1235,49 @@ mod tests {
         assert_eq!(count_line(1), "1 password");
         assert_eq!(count_line(0), "0 passwords");
         assert_eq!(
-            remove_question(1),
+            remove_question(1, None),
             "Remove this password from your keychain?"
         );
         assert_eq!(
-            remove_question(3),
+            remove_question(3, None),
             "Remove these 3 passwords from your keychain?"
         );
+    }
+
+    /// QA: the card before one row's Remove did not say which entry it removes.
+    #[test]
+    fn one_rows_remove_names_its_entry_never_its_password() {
+        let name = entry_name("example.com", "alice@example.com");
+        assert_eq!(name, "alice@example.com on example.com");
+        assert_eq!(
+            remove_question(1, Some(&name)),
+            "Remove the password for alice@example.com on example.com from your keychain?"
+        );
+        // No username: the site alone.
+        assert_eq!(entry_name("example.com", ""), "example.com");
+        assert_eq!(
+            remove_question(1, Some("example.com")),
+            "Remove the password for example.com from your keychain?"
+        );
+        // Many: the count, never one name.
+        assert_eq!(
+            remove_question(2, Some(&name)),
+            "Remove these 2 passwords from your keychain?"
+        );
+        // Long parts are cut, each with an ellipsis; control and direction marks never show.
+        let long = entry_name(&format!("{}.example", "s".repeat(80)), &"u".repeat(80));
+        let (user, site) = long.split_once(" on ").unwrap_or_default();
+        assert_eq!(user.chars().count(), ENTRY_PART_CHARS + 1);
+        assert!(user.ends_with('\u{2026}') && site.ends_with('\u{2026}'));
+        let odd = entry_name("example.com", "bob\n\u{202e}evil\u{0007}  x");
+        assert_eq!(odd, "bobevil x on example.com");
+        // What the page draws for a row's Remove is built from the row's site and username.
+        let row_group = groups(&[kept(1, "https://example.com", "alice")], "");
+        let row = row_group
+            .first()
+            .and_then(|g| g.rows.first())
+            .map(|r| entry_name(&r.site, if r.no_user { "" } else { &r.user }));
+        assert_eq!(row.as_deref(), Some("alice on https://example.com"));
     }
 
     fn kept(id: u64, site: &str, user: &str) -> Kept {
@@ -1194,5 +1309,20 @@ mod tests {
         assert_eq!(shown_logins(&g), vec![LoginId(3)]);
         let g = groups(&all, "a.example");
         assert_eq!(shown_logins(&g).len(), 2);
+    }
+    /// QA pass C: Tab did nothing in the Add form, so a password typed after a Tab landed, in plain
+    /// text, in the site field. Tab goes site -> username -> password -> site.
+    #[test]
+    fn tab_walks_the_add_form_fields_in_order_and_wraps() {
+        assert_eq!(next_field(0, 3), 1, "site to username");
+        assert_eq!(next_field(1, 3), 2, "username to password");
+        assert_eq!(next_field(2, 3), 0, "password back to site");
+        assert_eq!(next_field(0, 0), 0, "no field: no panic");
+        // Every field of the form asks for it (a field left out would trap the keyboard).
+        let source = include_str!("passwords.rs");
+        assert!(
+            source.contains("InputEvent::Next => this.focus_next_field(&from, cx)"),
+            "the form's fields must all run `focus_next_field` on Tab"
+        );
     }
 }

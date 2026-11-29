@@ -218,6 +218,16 @@ fn edit_is_stale(editing: bool, began_on: Selection, now: Selection) -> bool {
     editing && began_on != now
 }
 
+/// Has the keyboard lost its holder: the selected tab or the current space moved on and no edit of the
+/// address field is going (that one is `edit_is_stale`'s)? The old page's box (the new-tab page's
+/// search box, an internal page's search field) is no longer drawn but still has GPUI's focus, and
+/// GPUI then answers menu items as if nothing in the window had focus: "Rename Tab…" and "Pin or
+/// Unpin Tab", which the window root listens for (`WindowView::render`), went grey until a click in
+/// the page (B3 pass, F2).
+fn focus_is_orphaned(editing: bool, before: Selection, now: Selection) -> bool {
+    !editing && before != now
+}
+
 /// Whether the window's first keyboard focus goes to the address field instead of the page: with the
 /// tabs across the top and a blank tab, where the strip's field is on screen and the new-tab page's
 /// box does not take the keyboard by itself (`newtab::wants_keyboard`). With the tabs on the left the
@@ -836,8 +846,9 @@ impl WindowView {
         let offer_list = cx.new(|cx| OfferList::new(browser.clone(), cx));
         let history = cx.new(|cx| HistoryPage::new(browser.clone(), cx));
         let bookmarks = cx.new(|cx| BookmarksPage::new(browser.clone(), cx));
-        let settings = cx.new(|cx| SettingsPage::new(browser.clone(), cx));
         let slot_focus = cx.focus_handle();
+        let settings =
+            cx.new(|cx| SettingsPage::new(browser.clone(), slot_focus.clone(), window, cx));
         let welcome =
             cx.new(|cx| WelcomePage::new(browser.clone(), host.clone(), slot_focus.clone(), cx));
         let bar = cx.new(|cx| BookmarksBar::new(browser.clone(), cx));
@@ -1102,6 +1113,10 @@ impl WindowView {
         let now = selection_of(browser.read(cx).state());
         if edit_is_stale(self.field.read(cx).is_editing(), self.selection, now) {
             self.leave_field(cx);
+            self.focus_page(window, cx);
+        } else if focus_is_orphaned(self.field.read(cx).is_editing(), self.selection, now) {
+            // The page that held the keyboard (the new-tab box, an internal page's search box) went
+            // with the old selection: give the keyboard to the page that is up now.
             self.focus_page(window, cx);
         }
         self.selection = now;
@@ -2804,6 +2819,46 @@ mod tests {
             tab: tab.map(TabId),
             space: SpaceId::from_raw(space),
         }
+    }
+
+    /// B3 pass, F2: "Rename Tab…" and "Pin or Unpin Tab" went grey when the keyboard was left on a page
+    /// that is no longer drawn (the new-tab box, a Settings search box) and another tab's row was
+    /// clicked. When the selection moves and no edit of the field is going, the keyboard is given to
+    /// the page that is up. (Mutation: `focus_is_orphaned` always false.)
+    #[test]
+    fn the_keyboard_is_given_to_the_page_when_the_selection_moves_off_a_page_that_had_it() {
+        let before = selection(Some(4), 1);
+        assert!(
+            focus_is_orphaned(false, before, selection(Some(5), 1)),
+            "another tab's row"
+        );
+        assert!(
+            focus_is_orphaned(false, before, selection(None, 1)),
+            "the last tab closed"
+        );
+        assert!(
+            focus_is_orphaned(false, before, selection(Some(4), 2)),
+            "another space"
+        );
+        assert!(
+            !focus_is_orphaned(false, before, before),
+            "nothing moved: leave the focus alone"
+        );
+        assert!(
+            !focus_is_orphaned(true, before, selection(Some(5), 1)),
+            "an edit that is going is `edit_is_stale`'s"
+        );
+        let source = include_str!("window.rs");
+        let changed = &source[source.find("    fn browser_changed(").unwrap()..];
+        let changed = &changed[..changed
+            .find("    /// The window's first keyboard focus")
+            .unwrap()];
+        assert!(
+            changed.contains(
+                "} else if focus_is_orphaned(self.field.read(cx).is_editing(), self.selection, now) {"
+            ),
+            "{changed}"
+        );
     }
 
     /// P6 review layout M1: an edit of the pill that began on one tab is stale on another, and on the

@@ -1604,6 +1604,7 @@ fn a_download_a_parked_tab_starts_is_listed_as_the_person_s_not_a_private_one() 
         url: None,
         name: "report.pdf".to_owned(),
         path: "/tmp/report.pdf".to_owned(),
+        no_pause: false,
     })?;
     let entry = w
         .state()

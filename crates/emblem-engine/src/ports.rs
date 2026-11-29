@@ -8,7 +8,7 @@
 
 use emblem_domain::update::UpdateFailure;
 use emblem_domain::vault::{FieldKind, PageRect, Site};
-use emblem_domain::{DialogKind, ExternalUrl, FindStatus, IconKey, IconLink, Png};
+use emblem_domain::{DialogKind, ExternalUrl, FindStatus, IconKey, IconLink, LoadFailure, Png};
 use emblem_primitives::{
     DialogId, DownloadId, ErrorCode, HoldId, ReplyId, Secret, SiteUrl, SurfaceId, TabId, Username,
 };
@@ -281,6 +281,18 @@ pub enum WebEvent {
     LoadFinished { tab: TabId },
     /// The content process of the tab died.
     ContentCrashed { tab: TabId },
+    /// The main frame's load in the tab failed before it became a page (a name that does not
+    /// resolve, a server that refuses or does not answer, no network): the view still shows the
+    /// page it had. `why` is one of a fixed set, never the web engine's or the page's text; `url`
+    /// is the address that failed, when the web engine could read it. Not sent for a load that
+    /// was cancelled (a newer navigation, Stop), one a download took over, a certificate the
+    /// system does not trust (that is a `Dialog`), or a reading view's. `LoadFinished` follows, as
+    /// for every load that ends.
+    LoadFailed {
+        tab: TabId,
+        url: Option<SiteUrl>,
+        why: LoadFailure,
+    },
     /// The answer to an `Effect::Eval`: the result as text, or the page's error text.
     EvalResult {
         reply: ReplyId,
@@ -364,12 +376,17 @@ pub enum WebEvent {
     /// folder): `name` is the file's name, `path` where it goes. `url` is where it comes from
     /// (`None` for an address that is not a `SiteUrl`, a `blob:`). Its ids are the web engine's,
     /// from the first one the app gave it. Not for a pending view's page (`tab` 0 then).
+    /// `no_pause`: the server's response did not say it can send the rest later
+    /// (`Accept-Ranges: bytes` and an `ETag` or a `Last-Modified`), so a pause would keep no resume
+    /// data: the engine offers no Pause for it and the web engine never stops it for one.
     DownloadStarted {
         tab: TabId,
         id: DownloadId,
         url: Option<SiteUrl>,
         name: String,
         path: String,
+        #[serde(default)]
+        no_pause: bool,
     },
     /// Bytes received by the download `id` (`total`: the size, when known). Only while
     /// `Effect::WatchDownloads {on: true}` holds, and only when they changed.
@@ -485,6 +502,16 @@ mod tests {
             },
             WebEvent::LoadFinished { tab: TabId(1) },
             WebEvent::ContentCrashed { tab: TabId(2) },
+            WebEvent::LoadFailed {
+                tab: TabId(1),
+                url: Some(url()),
+                why: LoadFailure::NotFound,
+            },
+            WebEvent::LoadFailed {
+                tab: TabId(1),
+                url: None,
+                why: LoadFailure::Other,
+            },
             WebEvent::EvalResult {
                 reply: ReplyId(3),
                 value: Ok("hello".to_owned()),
@@ -562,6 +589,7 @@ mod tests {
                 url: Some(url()),
                 name: "a.bin".to_owned(),
                 path: "/d/a.bin".to_owned(),
+                no_pause: true,
             },
             WebEvent::DownloadProgress {
                 id: DownloadId(3),

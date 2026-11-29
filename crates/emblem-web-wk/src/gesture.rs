@@ -24,6 +24,11 @@
 //!   a window and download a file. A navigation that follows a gesture takes the download too
 //!   (`Loads::will_start`), so one click is one navigation or one file.
 //!
+//! - **A pick in the page's context menu** is no DOM event, so the ledger never sees it. The
+//!   menu items that open a window or download (`context_menu`) arm a `MenuChoice` when the person
+//!   picks them; the window WebKit then asks for takes it (`window_plan`): a background tab, or a
+//!   download, as the person's own. Only a native menu item arms it; a page's script cannot.
+//!
 //! The handler's callback runs inside `wk::guard` (R5).
 
 #![allow(unsafe_code)]
@@ -66,6 +71,88 @@ pub(crate) const GESTURE_SCRIPT: &str = r#"(() => {
     window.addEventListener(type, post, { capture: true, passive: true });
   }
 })();"#;
+
+/// How long a menu choice (`MenuChoice`) waits for the window WebKit opens for it. WebKit asks
+/// for the window (`createWebView…`) a round trip to the page's process after the item was
+/// chosen; a busy page may take a moment, and a choice that is never used must not lie in wait
+/// for long.
+pub(crate) const MENU_CHOICE_MS: u64 = 2_000;
+
+/// What the person chose in the page's context menu (`context_menu`): WebKit's "Open … in New
+/// Window" item, which Emblem shows as "Open … in New Tab", or a "Download …" item, which Emblem
+/// carries out through the same WebKit action (it names the same link or image) and downloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MenuIntent {
+    OpenTab,
+    Download,
+}
+
+/// The person's last pick in the context menu, waiting for the `createWebView…` it causes. Only
+/// a native menu item sets it (no page script can), and the next window takes it once
+/// (`take`): one pick, one tab or one file. Main thread only (a `Cell`).
+#[derive(Debug, Default)]
+pub(crate) struct MenuChoice {
+    armed: Cell<Option<(MenuIntent, Instant)>>,
+}
+
+impl MenuChoice {
+    /// The person chose `intent` at `now`.
+    pub(crate) fn arm(&self, intent: MenuIntent, now: Instant) {
+        self.armed.set(Some((intent, now)));
+    }
+
+    /// Forget a choice that will not reach WebKit (its action could not be sent).
+    pub(crate) fn clear(&self) {
+        self.armed.set(None);
+    }
+
+    /// The choice made within `MENU_CHOICE_MS` of `now`, spent: the next call says `None` until
+    /// the person picks again. A stale choice is dropped too.
+    pub(crate) fn take(&self, now: Instant) -> Option<MenuIntent> {
+        let (intent, at) = self.armed.take()?;
+        now.checked_duration_since(at)
+            .is_some_and(|d| d <= Duration::from_millis(MENU_CHOICE_MS))
+            .then_some(intent)
+    }
+}
+
+/// What a window a page asks for (`createWebView…`) becomes (`window_plan`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WindowPlan {
+    /// The person chose "Open … in New Tab" in the context menu: no view for WebKit (nil), and
+    /// `Opened {surface: None, gesture: true, background}`; the engine makes the tab's view on
+    /// the opener's store, like a ⌘-click.
+    Tab { background: bool },
+    /// The person chose "Download …" in the context menu: no window, the address is downloaded
+    /// as the person's own (no question).
+    Download,
+    /// A pending view (`popup`) WebKit gets back, so `window.open` returns a live window: after
+    /// a gesture on the page, or from a site the person allowed (`Settings::popup_sites`), while
+    /// the opener has room.
+    Pending,
+    /// No view (WebKit gets nil): `Opened {surface: None}`, and the engine lists it as blocked
+    /// (or, for a ⌘-click-like gesture past the cap, makes the view itself).
+    NoView,
+}
+
+/// What a window becomes: `menu` is the person's context-menu pick, if one is waiting
+/// (`MenuChoice::take`); `gesture`, a click or key on the page (`Ledger::take`); `allowed_site`,
+/// the opener's site is on the allow list; `room`, the opener may have one more pending view.
+/// A page's own `window.open` with none of these gets no view.
+pub(crate) fn window_plan(
+    menu: Option<MenuIntent>,
+    gesture: bool,
+    allowed_site: bool,
+    room: bool,
+) -> WindowPlan {
+    match menu {
+        // Chrome and Safari open a context-menu "new tab" behind the current one.
+        Some(MenuIntent::OpenTab) => WindowPlan::Tab { background: true },
+        Some(MenuIntent::Download) => WindowPlan::Download,
+        None if (gesture || allowed_site) && room => WindowPlan::Pending,
+        None => WindowPlan::NoView,
+    }
+}
 
 /// The page downloads one gesture vouches for: one click, one download (whole-branch review F-2).
 /// A page can make any number of `<a download>` activations inside the window; the first is the
@@ -272,6 +359,63 @@ mod tests {
             !ledger.take_download(t0 + Duration::from_millis(60)),
             "a pop-up that took the gesture first leaves the download to ask"
         );
+    }
+
+    /// F-B: "Open Link in New Tab" picked in the context menu is the person's own: a tab, not a
+    /// blocked pop-up, even with no click or key on the page (a native menu item is no DOM event).
+    #[test]
+    fn a_menu_pick_opens_a_tab_without_a_gesture_on_the_page() {
+        let choice = MenuChoice::default();
+        let t0 = Instant::now();
+        choice.arm(MenuIntent::OpenTab, t0);
+        let menu = choice.take(t0 + Duration::from_millis(300));
+        assert_eq!(menu, Some(MenuIntent::OpenTab));
+        assert_eq!(
+            window_plan(menu, false, false, true),
+            WindowPlan::Tab { background: true }
+        );
+        // Room or none: the engine makes the tab's view, so the pending cap does not matter.
+        assert_eq!(
+            window_plan(menu, false, false, false),
+            WindowPlan::Tab { background: true }
+        );
+        // F-C: "Download …" is a download, not a window.
+        choice.arm(MenuIntent::Download, t0);
+        let menu = choice.take(t0 + Duration::from_millis(300));
+        assert_eq!(window_plan(menu, false, false, true), WindowPlan::Download);
+    }
+
+    /// A page's own `window.open` with no gesture, no menu pick and no allowance stays blocked:
+    /// no view, and the engine lists it.
+    #[test]
+    fn a_script_window_open_without_a_gesture_is_still_blocked() {
+        let choice = MenuChoice::default();
+        let t0 = Instant::now();
+        let menu = choice.take(t0);
+        assert_eq!(menu, None, "nothing picked");
+        assert_eq!(window_plan(menu, false, false, true), WindowPlan::NoView);
+        // A pick is spent by the window it opened: the page's next `window.open` has none.
+        choice.arm(MenuIntent::OpenTab, t0);
+        assert!(choice.take(t0 + Duration::from_millis(10)).is_some());
+        let menu = choice.take(t0 + Duration::from_millis(20));
+        assert_eq!(menu, None, "spent");
+        assert_eq!(window_plan(menu, false, false, true), WindowPlan::NoView);
+        // A pick that never reached WebKit does not lie in wait.
+        choice.arm(MenuIntent::OpenTab, t0);
+        let late = t0 + Duration::from_millis(MENU_CHOICE_MS + 1);
+        assert_eq!(choice.take(late), None, "stale");
+        choice.arm(MenuIntent::Download, t0);
+        choice.clear();
+        assert_eq!(choice.take(t0), None, "cleared");
+    }
+
+    /// With a gesture, or from a site on the allow list (F-G), `window.open` gets a live window
+    /// (a pending view) while the opener has room; past the cap, none.
+    #[test]
+    fn a_gesture_or_an_allowed_site_gets_a_live_window() {
+        assert_eq!(window_plan(None, true, false, true), WindowPlan::Pending);
+        assert_eq!(window_plan(None, false, true, true), WindowPlan::Pending);
+        assert_eq!(window_plan(None, true, true, false), WindowPlan::NoView);
     }
 
     #[test]

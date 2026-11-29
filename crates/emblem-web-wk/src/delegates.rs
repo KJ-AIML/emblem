@@ -6,7 +6,7 @@
 //! | `webView:didCommitNavigation:`                     | `Committed {url}` (+ `Title`); an address over 2 MiB that still commits (the backstop): the load is stopped and the page is reported as its site |
 //! | `title` (KVO), and read again at `didFinish`       | `Title` (only when it changed)       |
 //! | `webView:didFinishNavigation:`                     | `LoadFinished`, then `IconLinks` (`collect`; not for a private view) |
-//! | `webView:didFail(Provisional)Navigation:withError:`| `LoadFinished`, or nothing (below)   |
+//! | `webView:didFail(Provisional)Navigation:withError:`| `LoadFinished`, or nothing (below); a provisional one that ends the load: `LoadFailed {why}` first, when `load_failure` gives a reason (not for a cancel, a download, a certificate, a reading view) |
 //! | `_webView:navigation:didSameDocumentNavigation:`   | `LoadFinished` for a load we started |
 //! | `_webView:willCloseLocalInspector:` (UI, SPI)      | nothing: developer extras go off (P3e F1) |
 //! | `webViewWebContentProcessDidTerminate:`            | `ContentCrashed`                     |
@@ -14,7 +14,8 @@
 //! | (every main-frame navigation and its end)           | the Curtain's sheet for the page's host (`curtain`): put on at the policy decision of an allowed `http(s)` navigation, checked again at commit, at the end of a load and after a failed one |
 //! | `webView:decidePolicyForNavigationResponse:decisionHandler:` | a main-frame response the page cannot show, or `Content-Disposition: attachment`: `.download`; else allow |
 //! | `webView:navigation{Action,Response}:didBecomeDownload:` | the download is `download`'s (`DownloadStarted` when its file is chosen); a response's load ends there (`LoadFinished`, once) |
-//! | `webView:createWebViewWithConfiguration:…` (UI)    | with a gesture and room: a pending view (`popup`), `Opened {surface}`; else nil and `Opened {surface: None}`; a URL for another app: nil and `ExternalScheme` |
+//! | `webView:createWebViewWithConfiguration:…` (UI)    | after "Open … in New Tab" in the context menu (`context_menu`): nil and `Opened {surface: None, gesture: true, background: true}`; after "Download …" there: nil and a download (`startDownloadUsingRequest:`); with a gesture, or from a site on the allow list, and room: a pending view (`popup`), `Opened {surface}`; else nil and `Opened {surface: None}`; a URL for another app: nil and `ExternalScheme` |
+//! | `willOpenMenu:withEvent:` (the view, `context_menu::PageView`) | the context menu's new-window and download items are changed (or dropped) before it shows (`context_menu`) |
 //! | `webViewDidClose:` (UI, `window.close()`)          | `CloseRequested`; for a pending view: it is dropped (`Popups::close_by_page`) |
 //! | `webView:runJavaScript{Alert,Confirm,TextInput}Panel…` (UI) | `Dialog` (`Alert`, `Confirm`, `Prompt`): the handler is kept (`dialog::Desk`), the delegate returns at once |
 //! | `webView:didReceiveAuthenticationChallenge:completionHandler:` | HTTP Basic or Digest: `Dialog {BasicAuth}`; a server trust: let through (this machine, a site let through this run), default handling (trusted), or `Dialog {CertError}` (`dialog`); anything else: default handling |
@@ -97,22 +98,28 @@ use std::rc::Weak;
 use std::time::{Duration, Instant};
 
 use block2::RcBlock;
-use emblem_domain::DialogKind;
 use emblem_domain::ExternalUrl;
 use emblem_domain::dialogs::{self, cert_excused};
 use emblem_domain::popups::GESTURE_WINDOW_MS;
+use emblem_domain::{DialogKind, LoadFailure};
 use emblem_engine::WebEvent;
 use emblem_primitives::SurfaceId;
 use emblem_primitives::{SiteUrl, TabId};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send};
-use objc2_app_kit::{NSEventModifierFlags, NSView};
+use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSMenu, NSView};
 use objc2_foundation::{
     NSDictionary, NSError, NSHTTPURLResponse, NSInteger, NSKeyValueObservingOptions,
     NSObjectNSKeyValueObserverRegistration, NSString, NSURL, NSURLAuthenticationChallenge,
     NSURLAuthenticationMethodHTTPBasic, NSURLAuthenticationMethodHTTPDigest, NSURLCredential,
-    NSURLErrorCancelled, NSURLErrorDomain, NSURLSessionAuthChallengeDisposition,
+    NSURLErrorCallIsActive, NSURLErrorCancelled, NSURLErrorCannotConnectToHost,
+    NSURLErrorCannotFindHost, NSURLErrorClientCertificateRequired, NSURLErrorDNSLookupFailed,
+    NSURLErrorDataNotAllowed, NSURLErrorDomain, NSURLErrorFailingURLErrorKey,
+    NSURLErrorFileDoesNotExist, NSURLErrorFileOutsideSafeArea, NSURLErrorInternationalRoamingOff,
+    NSURLErrorNotConnectedToInternet, NSURLErrorSecureConnectionFailed, NSURLErrorTimedOut,
+    NSURLErrorUserAuthenticationRequired, NSURLErrorUserCancelledAuthentication, NSURLRequest,
+    NSURLSessionAuthChallengeDisposition,
 };
 use objc2_web_kit::{
     WKDownload, WKFrameInfo, WKMediaCaptureType, WKNavigation, WKNavigationAction,
@@ -121,9 +128,10 @@ use objc2_web_kit::{
     WKUIDelegate, WKWebView, WKWebViewConfiguration, WKWindowFeatures,
 };
 
+use crate::context_menu;
 use crate::curtain::{self, Answer, Curtain, Slot};
 use crate::dialog::{Desk, Handler, Once};
-use crate::gesture::Ledger;
+use crate::gesture::{Ledger, MenuChoice, WindowPlan, window_plan};
 use crate::popup::Popups;
 use crate::reader_view::Gate;
 use crate::{collect, dialog, eval, wk};
@@ -168,6 +176,7 @@ pub(crate) fn retarget(e: WebEvent, tab: TabId) -> WebEvent {
         WebEvent::Title { title, .. } => WebEvent::Title { tab, title },
         WebEvent::LoadFinished { .. } => WebEvent::LoadFinished { tab },
         WebEvent::ContentCrashed { .. } => WebEvent::ContentCrashed { tab },
+        WebEvent::LoadFailed { url, why, .. } => WebEvent::LoadFailed { tab, url, why },
         WebEvent::IconLinks { page, links, .. } => WebEvent::IconLinks { tab, page, links },
         WebEvent::ExternalScheme { url, gesture, .. } => {
             WebEvent::ExternalScheme { tab, url, gesture }
@@ -185,6 +194,7 @@ pub(crate) fn retarget(e: WebEvent, tab: TabId) -> WebEvent {
             url,
             name,
             path,
+            no_pause,
             ..
         } => WebEvent::DownloadStarted {
             tab,
@@ -192,6 +202,7 @@ pub(crate) fn retarget(e: WebEvent, tab: TabId) -> WebEvent {
             url,
             name,
             path,
+            no_pause,
         },
         WebEvent::CloseRequested { .. } => WebEvent::CloseRequested { tab },
         WebEvent::PipChanged { active, .. } => WebEvent::PipChanged { tab, active },
@@ -530,6 +541,11 @@ pub(crate) struct Ivars {
     held: RefCell<Vec<WebEvent>>,
     /// When the person last clicked or pressed a key on the page (`gesture`).
     ledger: Ledger,
+    /// The person's pick in the page's context menu, waiting for the window it opens
+    /// (`context_menu`, `gesture::MenuChoice`).
+    menu: MenuChoice,
+    /// The changed items of the context menu last shown, and what WebKit had them do.
+    menu_items: RefCell<Vec<context_menu::Entry>>,
     /// The engine's pending views and surfaces, for a window the page opens.
     popups: Weak<Popups>,
     events: crate::Events,
@@ -577,6 +593,15 @@ define_class!(
     #[name = "EmblemWkDelegate"]
     #[ivars = Ivars]
     pub(crate) struct Delegate;
+
+    impl Delegate {
+        // SAFETY: an action method, `- (void)emblemMenuChosen:(id)sender`: the target of the
+        // context-menu items `context_menu::apply` changed.
+        #[unsafe(method(emblemMenuChosen:))]
+        fn menu_chosen(&self, sender: Option<&AnyObject>) {
+            wk::guard(|| self.run_menu_choice(sender));
+        }
+    }
 
     // SAFETY: NSObjectProtocol has no requirements beyond being an NSObject.
     unsafe impl NSObjectProtocol for Delegate {}
@@ -793,7 +818,15 @@ define_class!(
                 // The navigation never became a page: the view is still on the one it had, with
                 // its sheet (the policy decision may have put the destination's on).
                 self.curtain_settle(web);
-                self.ended(nav, is_cancelled(error));
+                // Why, as one of the fixed reasons (never WebKit's text): the engine tells the
+                // person. A reading view's own load is not the tab's page.
+                let failed = if self.ivars().reader {
+                    None
+                } else {
+                    load_failure(error_domain(error), error.code())
+                        .map(|why| (failing_url(error), why))
+                };
+                self.ended_failing(nav, is_cancelled(error), failed);
             });
         }
 
@@ -902,12 +935,12 @@ define_class!(
         #[unsafe(method_id(webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:))]
         fn create_web_view(
             &self,
-            _web: &WKWebView,
+            web: &WKWebView,
             configuration: &WKWebViewConfiguration,
             action: &WKNavigationAction,
             _features: &WKWindowFeatures,
         ) -> Option<Retained<WKWebView>> {
-            wk::guard(|| self.open_window(configuration, action))
+            wk::guard(|| self.open_window(web, configuration, action))
         }
 
         // SAFETY: `- webViewDidClose:`.
@@ -1089,6 +1122,8 @@ impl Delegate {
             gone: Cell::new(false),
             held: RefCell::new(Vec::new()),
             ledger: Ledger::default(),
+            menu: MenuChoice::default(),
+            menu_items: RefCell::new(Vec::new()),
             popups,
             events,
             loads: RefCell::new(Loads::default()),
@@ -1175,12 +1210,31 @@ impl Delegate {
     }
 
     fn ended(&self, nav: Option<&WKNavigation>, cancelled: bool) {
+        self.ended_failing(nav, cancelled, None);
+    }
+
+    /// `ended`, for a navigation that failed for `failed` (the address, when it could be read,
+    /// and why): when it is the end of the load (not an older navigation a newer one replaced,
+    /// not one a crash or a download already ended), `LoadFailed` goes out before `LoadFinished`.
+    fn ended_failing(
+        &self,
+        nav: Option<&WKNavigation>,
+        cancelled: bool,
+        failed: Option<(Option<SiteUrl>, LoadFailure)>,
+    ) {
         let done = self
             .ivars()
             .loads
             .try_borrow_mut()
             .is_ok_and(|mut loads| loads.ended(Nav::of(nav), cancelled));
         if done {
+            if let Some((url, why)) = failed {
+                self.send(WebEvent::LoadFailed {
+                    tab: self.tab_or_held(),
+                    url,
+                    why,
+                });
+            }
             self.load_over();
         }
     }
@@ -1560,12 +1614,17 @@ impl Delegate {
         self.ivars().ledger.take(Instant::now())
     }
 
-    /// `createWebView…`: a window the page opened (see the module docs). Only a window opened
-    /// with a gesture, while the opener has room for one more (`Popups::has_room`), gets a view,
-    /// pending; any other gets nil and `Opened {surface: None}`. A URL for another app
+    /// `createWebView…`: a window the page opened (see the module docs), or the one WebKit asks
+    /// for after the person picked "Open … in New Tab" or "Download …" in the context menu
+    /// (`context_menu`). What it becomes is `gesture::window_plan`'s: a menu pick is a background
+    /// tab (nil for WebKit, `Opened {surface: None, gesture: true}`) or a download; a window
+    /// opened with a gesture, or from a site on the allow list, while the opener has room for one
+    /// more (`Popups::has_room`), gets a view, pending, so the page's `window.open` returns a live
+    /// window; any other gets nil and `Opened {surface: None}`. A URL for another app
     /// (`window.open('mailto:…')`) gets nil and `ExternalScheme`.
     fn open_window(
         &self,
+        web: &WKWebView,
         configuration: &WKWebViewConfiguration,
         action: &WKNavigationAction,
     ) -> Option<Retained<WKWebView>> {
@@ -1575,6 +1634,8 @@ impl Delegate {
         }
         let opener = self.tab()?;
         let popups = self.ivars().popups.upgrade()?;
+        // Taken first, whatever the window: a pick waits for this one window only.
+        let menu = self.ivars().menu.take(Instant::now());
         let text = match request_url(action) {
             Requested::Nothing => None,
             Requested::Text(text) => Some(text),
@@ -1594,7 +1655,8 @@ impl Delegate {
                 return None;
             }
         };
-        let gesture = self.take_gesture();
+        // A menu pick is the person's own; a page's click is spent only when there is none.
+        let gesture = menu.is_some() || self.take_gesture();
         if let Some(url) = text.as_deref().and_then(|t| ExternalUrl::parse(t).ok()) {
             self.send(WebEvent::ExternalScheme {
                 tab: opener,
@@ -1604,19 +1666,109 @@ impl Delegate {
             return None;
         }
         let url = text
-            .and_then(|u| SiteUrl::parse(&u).ok())
+            .as_deref()
+            .and_then(|u| SiteUrl::parse(u).ok())
             .filter(|u| !u.is_internal() && u.as_str() != "about:blank");
-        let made = (gesture && popups.has_room(opener))
-            .then(|| popups.open_pending(configuration, opener))
-            .flatten();
+        // F-G: the opener's page is on a site the person allowed (`Settings::popup_sites`, as the
+        // engine told us: `WkEngine::set_popup_sites`).
+        let allowed_site = self
+            .committed_page()
+            .as_ref()
+            .and_then(emblem_domain::popups::site_of)
+            .is_some_and(|site| popups.site_allowed(&site));
+        let mut made = None;
+        let (surface, background) =
+            match window_plan(menu, gesture, allowed_site, popups.has_room(opener)) {
+                WindowPlan::Download => {
+                    if let Some(url) = &url {
+                        self.download_address(web, url);
+                    }
+                    return None;
+                }
+                WindowPlan::Tab { background } => (None, background),
+                WindowPlan::Pending => {
+                    made = popups.open_pending(configuration, opener, gesture);
+                    (made.as_ref().map(|(surface, _)| *surface), false)
+                }
+                WindowPlan::NoView => (None, false),
+            };
         self.send(WebEvent::Opened {
             opener,
-            surface: made.as_ref().map(|(surface, _)| *surface),
+            surface,
             url,
             gesture,
-            background: false,
+            background,
         });
         made.map(|(_, web)| web)
+    }
+
+    /// The context menu is about to show (`context_menu::PageView`): its new-window and download
+    /// items are changed or dropped (`context_menu::apply`), with this delegate as their target.
+    pub(crate) fn rewrite_menu(&self, menu: &NSMenu) {
+        let opens = !self.ivars().reader && self.tab().is_some();
+        let entries = context_menu::apply(menu, opens, AsRef::<AnyObject>::as_ref(self));
+        if let Ok(mut kept) = self.ivars().menu_items.try_borrow_mut() {
+            *kept = entries;
+        }
+    }
+
+    /// The person picked a changed item (`emblemMenuChosen:`): its intent waits for the window
+    /// WebKit asks for (`MenuChoice`), and WebKit's own action runs, as if it had been picked.
+    fn run_menu_choice(&self, sender: Option<&AnyObject>) {
+        let Some(sender) = sender else {
+            return;
+        };
+        let found = self.ivars().menu_items.try_borrow().ok().and_then(|items| {
+            items
+                .iter()
+                .find(|e| std::ptr::eq(AsRef::<AnyObject>::as_ref(&*e.chosen), sender))
+                .map(|e| (e.intent, e.via.clone(), e.target.clone(), e.action))
+        });
+        let Some((intent, via, target, action)) = found else {
+            return;
+        };
+        self.ivars().menu.arm(intent, Instant::now());
+        let app = NSApplication::sharedApplication(self.mtm());
+        // SAFETY: the action, target and sender are those WebKit gave the item (`via`, a live
+        // menu item of the menu just shown), sent on the main thread as AppKit would have.
+        let sent = unsafe {
+            app.sendAction_to_from(
+                action,
+                target.as_deref(),
+                Some(AsRef::<AnyObject>::as_ref(&*via)),
+            )
+        };
+        if !sent {
+            self.ivars().menu.clear();
+        }
+    }
+
+    /// "Download …" from the context menu: `url` downloads from this view, on its data store
+    /// (a private tab's is its own: R4, `download`), as the person's own (no question).
+    fn download_address(&self, web: &WKWebView, url: &SiteUrl) {
+        let Some(ns_url) = NSURL::URLWithString(&NSString::from_str(url.as_str())) else {
+            return;
+        };
+        let request = NSURLRequest::requestWithURL(&ns_url);
+        let me = objc2::rc::Weak::new(self);
+        let done = RcBlock::new(move |download: std::ptr::NonNull<WKDownload>| {
+            wk::guard(|| {
+                // SAFETY: WebKit passes a live download, alive for the call.
+                let download = unsafe { download.as_ref() };
+                if let Some(me) = me.load() {
+                    me.adopt_download(download, true);
+                }
+            })
+        });
+        // SAFETY: a live view and request on the main thread; WebKit copies the handler and calls
+        // it once.
+        unsafe { web.startDownloadUsingRequest_completionHandler(&request, &done) };
+    }
+
+    /// A pending view made without a gesture (a site on the allow list): the opener vouched for
+    /// nothing, so the window's first navigation is not the person's (a download from it asks).
+    pub(crate) fn forget_opener_gesture(&self) {
+        self.ivars().opener_gesture.set(None);
     }
 
     /// The policy for a navigation (see the module docs).
@@ -1876,9 +2028,114 @@ fn backstop_origin(
 
 /// `NSURLErrorCancelled` in `NSURLErrorDomain`: what a superseded navigation fails with.
 fn is_cancelled(error: &NSError) -> bool {
+    error.code() == NSURLErrorCancelled && error_domain(error) == ErrorDomain::Url
+}
+
+/// The domain of a failed load's `NSError`: what its code means depends on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ErrorDomain {
+    /// `NSURLErrorDomain`: the URL loading system (names, connections, time-outs, certificates).
+    Url,
+    /// `WebKitErrorDomain`: WebKit's own reasons (a policy that took the load, a download).
+    WebKit,
+    /// `WKErrorDomain`: the web view itself (its process went, it was invalidated). The crash
+    /// path says what there is to say.
+    View,
+    /// Any other (a `POSIX` or `CFNetwork` error that came through as it was).
+    Other,
+}
+
+/// `WebKitErrorFrameLoadInterruptedByPolicyChange`: the policy decision took the load (a
+/// download took over, a navigation Emblem cancelled: a ⌘-click, a link for another app).
+const WEBKIT_FRAME_LOAD_INTERRUPTED: NSInteger = 102;
+/// `WebKitErrorPlugInWillHandleLoad`: something else shows it.
+const WEBKIT_PLUGIN_WILL_HANDLE_LOAD: NSInteger = 204;
+
+// The `NSURLErrorDomain` codes `load_failure` reads, named so they can be patterns.
+const CANCELLED: NSInteger = NSURLErrorCancelled;
+const SIGN_IN_CANCELLED: NSInteger = NSURLErrorUserCancelledAuthentication;
+const SIGN_IN_REQUIRED: NSInteger = NSURLErrorUserAuthenticationRequired;
+const TLS_FIRST: NSInteger = NSURLErrorClientCertificateRequired; // -1206
+const TLS_LAST: NSInteger = NSURLErrorSecureConnectionFailed; // -1200
+const FILE_FIRST: NSInteger = NSURLErrorFileOutsideSafeArea; // -1104
+const FILE_LAST: NSInteger = NSURLErrorFileDoesNotExist; // -1100
+const NO_SUCH_HOST: NSInteger = NSURLErrorCannotFindHost;
+const DNS_FAILED: NSInteger = NSURLErrorDNSLookupFailed;
+const CANNOT_CONNECT: NSInteger = NSURLErrorCannotConnectToHost;
+const TIMED_OUT: NSInteger = NSURLErrorTimedOut;
+const NOT_CONNECTED: NSInteger = NSURLErrorNotConnectedToInternet;
+const ROAMING_OFF: NSInteger = NSURLErrorInternationalRoamingOff;
+const CALL_IS_ACTIVE: NSInteger = NSURLErrorCallIsActive;
+const DATA_NOT_ALLOWED: NSInteger = NSURLErrorDataNotAllowed;
+
+fn error_domain(error: &NSError) -> ErrorDomain {
+    let domain = error.domain();
     // SAFETY: reading an immutable framework constant.
-    let domain = unsafe { NSURLErrorDomain };
-    error.code() == NSURLErrorCancelled && *error.domain() == *domain
+    let url = unsafe { NSURLErrorDomain };
+    if *domain == *url {
+        return ErrorDomain::Url;
+    }
+    match domain.to_string().as_str() {
+        "WebKitErrorDomain" => ErrorDomain::WebKit,
+        "WKErrorDomain" => ErrorDomain::View,
+        _ => ErrorDomain::Other,
+    }
+}
+
+/// Why a main-frame load that failed before it became a page failed, as one of the fixed reasons
+/// the person is told (`LoadFailure`), from the error's domain and code alone (never its text).
+/// `None` for a failure that is no news to them or is said elsewhere:
+/// - a cancel (`NSURLErrorCancelled`, -999): a newer navigation replaced it, or the person pressed
+///   Stop;
+/// - WebKit's policy taking the load (102: a download took over, a navigation Emblem cancelled)
+///   or a plug-in handling it (204);
+/// - a certificate or TLS failure (-1200 to -1206): the certificate question (`Dialog
+///   {CertError}`) is how that is said;
+/// - a sign-in the person cancelled or did not give (-1012, -1013);
+/// - a `file:` address's own errors (-1100 to -1104): nothing a server did;
+/// - the web view's own errors (`WKErrorDomain`).
+///
+/// Every other code is `Other` ("could not be loaded"): a failure is never silent.
+pub(crate) fn load_failure(domain: ErrorDomain, code: NSInteger) -> Option<LoadFailure> {
+    match domain {
+        ErrorDomain::Url => match code {
+            CANCELLED
+            | SIGN_IN_CANCELLED
+            | SIGN_IN_REQUIRED
+            | TLS_FIRST..=TLS_LAST
+            | FILE_FIRST..=FILE_LAST => None,
+            NO_SUCH_HOST | DNS_FAILED => Some(LoadFailure::NotFound),
+            CANNOT_CONNECT => Some(LoadFailure::Refused),
+            TIMED_OUT => Some(LoadFailure::TimedOut),
+            NOT_CONNECTED | ROAMING_OFF | CALL_IS_ACTIVE | DATA_NOT_ALLOWED => {
+                Some(LoadFailure::Offline)
+            }
+            _ => Some(LoadFailure::Other),
+        },
+        ErrorDomain::WebKit => match code {
+            WEBKIT_FRAME_LOAD_INTERRUPTED | WEBKIT_PLUGIN_WILL_HANDLE_LOAD => None,
+            _ => Some(LoadFailure::Other),
+        },
+        ErrorDomain::View => None,
+        ErrorDomain::Other => Some(LoadFailure::Other),
+    }
+}
+
+/// The address a failed load was going to (`NSURLErrorFailingURLErrorKey`), without any
+/// `user:pass@` (it is only ever shown as its host). `None` when the error does not say, or the
+/// address is over the length a tab's address may have, or is not one a tab can have.
+fn failing_url(error: &NSError) -> Option<SiteUrl> {
+    // SAFETY: reading an immutable framework constant.
+    let key = unsafe { NSURLErrorFailingURLErrorKey };
+    let text = error
+        .userInfo()
+        .objectForKey(key)
+        .and_then(|u| u.downcast::<NSURL>().ok())?
+        .absoluteString()?;
+    match crate::text::read_url(&text) {
+        crate::text::UrlRead::Url(url) => SiteUrl::parse(&url.display_without_credentials()).ok(),
+        crate::text::UrlRead::TooLong(_) | crate::text::UrlRead::Unusable => None,
+    }
 }
 
 #[cfg(test)]
@@ -2324,5 +2581,154 @@ mod tests {
         assert!(!l.same_document(None));
         // ... but by its own same-document end (a history move back to a pushState entry).
         assert!(l.same_document(Some(3)));
+    }
+
+    /// A failed load's error, as WebKit hands it over: `domain`, `code`, and the address it was
+    /// going to under `NSURLErrorFailingURLErrorKey` (when `url` is given).
+    fn ns_error(domain: &str, code: NSInteger, url: Option<&str>) -> Retained<NSError> {
+        let domain = NSString::from_str(domain);
+        let Some(url) = url.and_then(|u| NSURL::URLWithString(&NSString::from_str(u))) else {
+            // SAFETY: no user info.
+            return unsafe { NSError::errorWithDomain_code_userInfo(&domain, code, None) };
+        };
+        // SAFETY: reading an immutable framework constant.
+        let key = unsafe { NSURLErrorFailingURLErrorKey };
+        let value: &AnyObject = &url;
+        let info = NSDictionary::<NSString, AnyObject>::from_slices(&[key], &[value]);
+        // SAFETY: the dictionary's keys are strings and its values objects, as `userInfo` declares.
+        unsafe { NSError::errorWithDomain_code_userInfo(&domain, code, Some(&info)) }
+    }
+
+    /// The person is told why a page did not load as one of five fixed reasons, from the error's
+    /// domain and code; a cancel (a newer navigation, Stop), a policy change (a download took
+    /// over), a certificate (it has its own question), a sign-in the person cancelled, a `file:`
+    /// error and the view's own errors say nothing. Anything else is "could not load", never
+    /// silence.
+    #[test]
+    fn each_error_code_gives_its_reason_or_nothing() {
+        use ErrorDomain::{Other, Url, View, WebKit};
+        use LoadFailure as F;
+        let table: &[(ErrorDomain, NSInteger, Option<LoadFailure>)] = &[
+            // Cancelled: superseded, or Stop.
+            (Url, -999, None),
+            // The name does not resolve.
+            (Url, -1003, Some(F::NotFound)),
+            (Url, -1006, Some(F::NotFound)),
+            // Nothing listens, or the server refused.
+            (Url, -1004, Some(F::Refused)),
+            (Url, -1001, Some(F::TimedOut)),
+            // No network.
+            (Url, -1009, Some(F::Offline)),
+            (Url, -1018, Some(F::Offline)),
+            (Url, -1019, Some(F::Offline)),
+            (Url, -1020, Some(F::Offline)),
+            // The certificate question says these.
+            (Url, -1200, None),
+            (Url, -1201, None),
+            (Url, -1202, None),
+            (Url, -1203, None),
+            (Url, -1204, None),
+            (Url, -1205, None),
+            (Url, -1206, None),
+            // A sign-in the person cancelled or did not give.
+            (Url, -1012, None),
+            (Url, -1013, None),
+            // `file:` addresses.
+            (Url, -1100, None),
+            (Url, -1101, None),
+            (Url, -1102, None),
+            (Url, -1103, None),
+            (Url, -1104, None),
+            // Everything else is "could not load": a lost connection, a bad response, too many
+            // redirects, a code this table does not know.
+            (Url, -1005, Some(F::Other)),
+            (Url, -1007, Some(F::Other)),
+            (Url, -1011, Some(F::Other)),
+            (Url, -1, Some(F::Other)),
+            (Url, -1199, Some(F::Other)),
+            (Url, -1207, Some(F::Other)),
+            (Url, -1099, Some(F::Other)),
+            (Url, -1105, Some(F::Other)),
+            (Url, 0, Some(F::Other)),
+            // WebKit: the policy took the load (a download), a plug-in handles it.
+            (WebKit, 102, None),
+            (WebKit, 204, None),
+            // A port WebKit will not use, a load the content blocker stopped: could not load.
+            (WebKit, 103, Some(F::Other)),
+            (WebKit, 104, Some(F::Other)),
+            (WebKit, -999, Some(F::Other)),
+            // The view's own errors: the crash path speaks.
+            (View, 2, None),
+            (View, 3, None),
+            (Other, 61, Some(F::Other)),
+            // A code of another domain that looks like a cancel is not one.
+            (Other, -999, Some(F::Other)),
+            (Other, 102, Some(F::Other)),
+        ];
+        for (domain, code, want) in table {
+            assert_eq!(load_failure(*domain, *code), *want, "{domain:?} {code}");
+        }
+    }
+
+    /// The domain is read from the error itself, and the address it failed on is kept without
+    /// its `user:pass@` (the window shows only its host).
+    #[test]
+    fn the_error_names_its_domain_and_its_address_without_credentials() {
+        let refused = ns_error(
+            "NSURLErrorDomain",
+            -1004,
+            Some("http://user:pw@127.0.0.1:9/path?q=1"),
+        );
+        assert_eq!(error_domain(&refused), ErrorDomain::Url);
+        assert!(!is_cancelled(&refused));
+        let url = failing_url(&refused);
+        assert_eq!(
+            url.as_ref().map(SiteUrl::as_str),
+            Some("http://127.0.0.1:9/path?q=1")
+        );
+        assert_eq!(
+            load_failure(error_domain(&refused), refused.code()),
+            Some(LoadFailure::Refused)
+        );
+
+        let cancelled = ns_error("NSURLErrorDomain", -999, None);
+        assert!(is_cancelled(&cancelled));
+        assert_eq!(failing_url(&cancelled), None);
+        assert_eq!(
+            load_failure(error_domain(&cancelled), cancelled.code()),
+            None
+        );
+
+        let download = ns_error("WebKitErrorDomain", 102, Some("https://a.example/f.zip"));
+        assert_eq!(error_domain(&download), ErrorDomain::WebKit);
+        assert_eq!(load_failure(error_domain(&download), download.code()), None);
+        assert_eq!(
+            error_domain(&ns_error("WKErrorDomain", 2, None)),
+            ErrorDomain::View
+        );
+        assert_eq!(
+            error_domain(&ns_error("NSPOSIXErrorDomain", 61, None)),
+            ErrorDomain::Other
+        );
+        // An address a tab cannot have is not kept.
+        let odd = ns_error("NSURLErrorDomain", -1002, Some("gopher://a.example/"));
+        assert_eq!(failing_url(&odd), None);
+    }
+
+    #[test]
+    fn a_held_failure_goes_out_under_its_tab() {
+        let failed = WebEvent::LoadFailed {
+            tab: NO_TAB,
+            url: None,
+            why: LoadFailure::TimedOut,
+        };
+        assert_eq!(
+            retarget(failed, TabId(7)),
+            WebEvent::LoadFailed {
+                tab: TabId(7),
+                url: None,
+                why: LoadFailure::TimedOut,
+            }
+        );
     }
 }

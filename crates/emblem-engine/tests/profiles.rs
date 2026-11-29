@@ -1001,6 +1001,7 @@ fn entry(name: &str, state: emblem_domain::DownloadState) -> emblem_domain::Down
         done: 0,
         total: None,
         private: false,
+        no_pause: false,
     }
 }
 
@@ -1058,6 +1059,7 @@ fn start_download(w: &mut Phone, tab: TabId, id: u64) -> Res<()> {
         url: Some(url("https://files.example/big.bin")?),
         name: format!("big{id}.bin"),
         path: format!("/d/big{id}.bin"),
+        no_pause: false,
     })?;
     Ok(())
 }

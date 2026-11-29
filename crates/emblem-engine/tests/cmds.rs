@@ -2472,6 +2472,51 @@ fn submit_with_nothing_typed_is_bad_params() -> Res<()> {
     Ok(())
 }
 
+/// QA F-E: `emblem://nonsense` and `emblem://` were sent to the search engine. Now nothing is
+/// opened, navigated or written, and the answer names the page for the notice.
+#[test]
+fn submit_of_an_unknown_emblem_page_sends_nothing_anywhere() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    let before = w.tab(a)?.url.clone();
+    let applied = w.web.applied.len();
+    let records = w.host.persisted.len();
+    for (text, name) in [
+        ("emblem://nonsense", "nonsense"),
+        ("  EMBLEM://NonSense/x ", "nonsense"),
+        ("emblem://", ""),
+        ("emblem:", ""),
+        ("emblem://newtab", "newtab"),
+    ] {
+        for private in [false, true] {
+            let err = w
+                .ui("field.submit", json!({ "text": text, "private": private }))
+                .expect_err(text);
+            assert_eq!(err.code, ErrorCode::NotFound, "{text:?}");
+            assert_eq!(
+                err.message,
+                format!("{}: {name}", cmds::NO_SUCH_PAGE),
+                "{text:?}"
+            );
+        }
+    }
+    // No navigation (to a search engine or anywhere), no new tab, nothing written.
+    assert_eq!(w.web.applied.len(), applied);
+    assert!(
+        !w.web.applied.iter().any(
+            |e| matches!(e, Effect::Navigate { url, .. } if url.as_str().contains("duckduckgo"))
+        )
+    );
+    assert_eq!(w.ids(), [a.0]);
+    assert_eq!(w.tab(a)?.url, before);
+    assert_eq!(w.host.persisted.len(), records);
+    // A page Emblem has still opens from the field.
+    let out = w.ui("field.submit", json!({ "text": "emblem://history" }))?;
+    assert_eq!(out["intent"], json!("go"));
+    assert_eq!(w.tab(a)?.url, Some(url("emblem://history")?));
+    Ok(())
+}
+
 #[test]
 fn focus_is_a_window_command_that_asks_for_the_focus() -> Res<()> {
     let mut w = World::new()?;
@@ -4819,6 +4864,71 @@ fn page_open_welcome_opens_the_page() -> Res<()> {
     Ok(())
 }
 
+/// QA: the first launch showed the Welcome page next to an empty blank tab. The launch of a new
+/// profile is `session.restore` of nothing (one blank tab) and then `page.open welcome` from the
+/// window: Welcome now takes that blank tab, and the window has one tab.
+#[test]
+fn the_first_launch_shows_welcome_in_the_blank_tab_it_restored() -> Res<()> {
+    let mut w = World::new()?;
+    w.restore(&[], None)?;
+    assert_eq!(w.ids(), [1]);
+    let id = open_page(&mut w, "welcome")?;
+    assert_eq!(id, TabId(1), "Welcome took the blank tab");
+    assert_eq!(w.ids(), [1]);
+    assert_eq!(w.selected(), Some(id));
+    assert_eq!(w.life(id)?, Life::Internal);
+    assert_eq!(w.tab(id)?.url, Some(url("emblem://welcome")?));
+    assert_eq!(w.tab(id)?.title, "Welcome");
+    assert!(w.state().settings.welcome_shown);
+    // No view was made for it, and nothing was closed (Reopen Closed Tab has no blank tab).
+    assert!(w.web.applied.is_empty(), "{:?}", w.web.applied);
+    assert!(w.state().strip.closed.is_empty());
+    // Skip closes the page: the window is left with a blank tab, as after any last close.
+    w.ui("tab.close", json!({ "id": id.0 }))?;
+    assert_eq!(w.ids().len(), 1);
+    let left = w.state().strip.selected_tab().ok_or("no tab")?;
+    assert!(left.is_blank());
+    Ok(())
+}
+
+/// Welcome replaces nothing the person has: only a lone, selected, untouched, non-private blank
+/// tab, and only for Welcome.
+#[test]
+fn welcome_never_replaces_a_tab_that_is_not_a_lone_blank_one() -> Res<()> {
+    // A blank tab and a page: Welcome opens next to them.
+    let mut w = World::new()?;
+    w.restore(&[], None)?;
+    w.ui("tab.new", json!({ "url": "https://a.example/" }))?;
+    w.ui("tab.select", json!({ "id": 1 }))?;
+    let id = open_page(&mut w, "welcome")?;
+    assert_ne!(id, TabId(1));
+    assert_eq!(w.ids().len(), 3);
+    assert_eq!(w.tab(TabId(1))?.url, None);
+
+    // One tab with a page in it.
+    let mut w = World::new()?;
+    w.restore(&[("https://a.example/", false)], Some(0))?;
+    let id = open_page(&mut w, "welcome")?;
+    assert_ne!(id, TabId(1));
+    assert_eq!(w.tab(TabId(1))?.url, Some(url("https://a.example/")?));
+
+    // One private blank tab.
+    let mut w = World::new()?;
+    let out = w.ui("tab.newPrivate", json!({}))?;
+    let private: TabId = serde_json::from_value(out["id"].clone())?;
+    let id = open_page(&mut w, "welcome")?;
+    assert_ne!(id, private);
+    assert!(w.tab(private)?.private && w.tab(private)?.url.is_none());
+
+    // Another page, from a lone blank tab: the blank tab stays (only Welcome takes it).
+    let mut w = World::new()?;
+    w.restore(&[], None)?;
+    let id = open_page(&mut w, "history")?;
+    assert_ne!(id, TabId(1));
+    assert_eq!(w.ids().len(), 2);
+    Ok(())
+}
+
 #[test]
 fn navigating_into_and_out_of_an_internal_page() -> Res<()> {
     let mut w = World::new()?;
@@ -6487,7 +6597,18 @@ fn started(tab: TabId, id: u64, name: &str) -> Res<WebEvent> {
         url: Some(url(&format!("https://u:pw@files.example/{name}"))?),
         name: name.to_owned(),
         path: format!("/Downloads/{name}"),
+        no_pause: false,
     })
+}
+
+/// `started`, from a server that cannot send the rest later (no ranges, or no `ETag` and no
+/// `Last-Modified`): a pause would keep no resume data.
+fn started_no_pause(tab: TabId, id: u64, name: &str) -> Res<WebEvent> {
+    let mut e = started(tab, id, name)?;
+    if let WebEvent::DownloadStarted { no_pause, .. } = &mut e {
+        *no_pause = true;
+    }
+    Ok(e)
 }
 
 fn download_state(w: &World, id: u64) -> Option<DownloadState> {
@@ -6581,6 +6702,64 @@ fn private_download_vanishes_after_finish() -> Res<()> {
         probe["downloads"],
         json!([{ "id": 7, "name": "p.bin", "state": "running" }])
     );
+    Ok(())
+}
+
+/// QA 0.1.0 (downloads 1): a click on Pause never ends in a failure the person cannot get out of.
+/// A download whose server cannot send the rest later is never paused: the engine refuses,
+/// sends the web engine nothing, and the download runs on to its end.
+#[test]
+fn a_download_that_cannot_resume_is_never_paused() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    w.web_event(started_no_pause(a, 1, "slow.bin")?)?;
+    assert!(w.state().downloads.entries[&DownloadId(1)].no_pause);
+    let pauses = |w: &World| w.count(|e| matches!(e, Effect::PauseDownload { .. }));
+    let refused = w.ui("download.pause", json!({ "id": 1 }));
+    assert_eq!(
+        refused.as_ref().err().map(|e| e.code),
+        Some(ErrorCode::Unavailable),
+        "{refused:?}"
+    );
+    assert_eq!(pauses(&w), 0, "the web engine was not asked to stop it");
+    assert_eq!(download_state(&w, 1), Some(DownloadState::Running));
+    w.web_event(WebEvent::DownloadFinished { id: DownloadId(1) })?;
+    assert_eq!(download_state(&w, 1), Some(DownloadState::Finished));
+
+    // One that can resume still pauses as before.
+    w.web_event(started(a, 2, "ranged.bin")?)?;
+    assert!(!w.state().downloads.entries[&DownloadId(2)].no_pause);
+    w.ui("download.pause", json!({ "id": 2 }))?;
+    assert_eq!(pauses(&w), 1);
+    assert_eq!(download_state(&w, 2), Some(DownloadState::Paused));
+    Ok(())
+}
+
+/// QA 0.1.0 (downloads 1): a pause that WebKit answered with no resume data (a server that said it
+/// takes ranges and then did not) ends as a failure that cannot resume, never as a row stuck on
+/// Paused with a Resume that cannot work.
+#[test]
+fn a_pause_that_kept_no_data_is_a_failure_that_cannot_resume() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    w.web_event(started(a, 1, "a.bin")?)?;
+    w.ui("download.pause", json!({ "id": 1 }))?;
+    // The pause's own report with data changes nothing.
+    w.web_event(WebEvent::DownloadFailed {
+        id: DownloadId(1),
+        resumable: true,
+    })?;
+    assert_eq!(download_state(&w, 1), Some(DownloadState::Paused));
+    // With none: failed for good.
+    w.web_event(WebEvent::DownloadFailed {
+        id: DownloadId(1),
+        resumable: false,
+    })?;
+    assert_eq!(
+        download_state(&w, 1),
+        Some(DownloadState::Failed { resumable: false })
+    );
+    assert!(w.ui("download.resume", json!({ "id": 1 })).is_err());
     Ok(())
 }
 
@@ -6875,6 +7054,7 @@ fn remove_lets_resume_data_go_and_long_fields_are_cut() -> Res<()> {
         url: Some(url(&format!("https://a.example/{}", "u".repeat(9000)))?),
         name: "n".repeat(3000),
         path: "/d/x".to_owned(),
+        no_pause: false,
     })?;
     let d = &w.state().downloads.entries[&DownloadId(1)];
     assert_eq!(d.name.len(), 1024);

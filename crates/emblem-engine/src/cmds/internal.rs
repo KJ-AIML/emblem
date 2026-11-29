@@ -5,7 +5,9 @@
 //!   The keymap binds ⌘Y, ⇧⌘J, ⌘, ⌥⌘B and ⌥⌘L to it. `page.open {page: "welcome"}` (the launch
 //!   for a new profile, and Emblem > Welcome…) also sets the first-run marker
 //!   `Settings::welcome_shown` the first time, when the page opens rather than when it ends, so a
-//!   crash cannot show it again.
+//!   crash cannot show it again. When the window's only tab is an untouched blank one (what
+//!   `session.restore` leaves for a new profile), Welcome is shown in that tab rather than next
+//!   to it (`welcome_takes`): the first launch has one tab, not an empty one beside the page.
 //! - `open_page`: what `page.open` does, and what `tab.new`, `tab.navigate` and `field.submit`
 //!   do with a page's URL. There is at most one tab per page: an opener finds the page's tab
 //!   before it makes one.
@@ -67,7 +69,8 @@ pub(crate) struct OpenPageParams {
 
 /// `page.open {page}`, UI: selects the tab that shows `page`, or opens one after the selected
 /// tab and selects it. The tab is `Life::Internal`, titled with the page's name, and gets no web
-/// view. Answers the tab's id. For the Welcome page it also sets `welcome_shown` (once).
+/// view. Answers the tab's id. For the Welcome page it also sets `welcome_shown` (once), and the
+/// window's only tab, when that is an untouched blank one, becomes the page (`welcome_takes`).
 pub(crate) struct PageOpen;
 
 impl Command for PageOpen {
@@ -96,13 +99,40 @@ impl Command for PageOpen {
     }
 
     fn run(ctx: &mut Ctx<'_>, p: OpenPageParams) -> Result<Outcome<Opened>, CmdError> {
-        let id = open_page(ctx, p.page.into(), false)?;
+        let page = InternalPage::from(p.page);
+        let id = match (welcome_takes(ctx, p.page), page.url()) {
+            (Some(blank), Some(url)) => super::tab::navigate_tab(ctx, blank, url)?,
+            _ => open_page(ctx, page, false)?,
+        };
         if p.page == PageName::Welcome && !ctx.state().settings.welcome_shown {
             let mut settings = ctx.state().settings.clone();
             settings.welcome_shown = true;
             ctx.emit(Event::SettingsChanged(settings));
         }
         Ok(Outcome::Ready(Opened { id }))
+    }
+}
+
+/// The tab the Welcome page is shown in instead of a new one: the window's only tab, when it is
+/// selected, blank (`Tab::is_blank`: no address, no view, never navigated), not private and the
+/// person's own (not a bench tab). That is the tab `session.restore` leaves for a new profile, so
+/// the first launch shows Welcome alone. `None` for any other page, for a script, and whenever
+/// there is more than that one tab: nothing the person opened is ever replaced.
+fn welcome_takes<'a>(ctx: &Ctx<'a>, page: PageName) -> Option<&'a Tab> {
+    if page != PageName::Welcome || ctx.surface() != Surface::Ui {
+        return None;
+    }
+    let strip = &ctx.state().strip;
+    match strip.tabs.as_slice() {
+        [only]
+            if strip.selected == Some(only.id)
+                && only.is_blank()
+                && !only.private
+                && only.origin == TabOrigin::User =>
+        {
+            Some(only)
+        }
+        _ => None,
     }
 }
 

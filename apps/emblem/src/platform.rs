@@ -53,6 +53,19 @@ pub const PLAIN_PASTE_ACCEL: &str = "cmd-shift-v";
 #[cfg(windows)]
 pub const PLAIN_PASTE_ACCEL: &str = "ctrl-shift-v";
 
+/// Close Tab's first step (QA F-D): `true` when a native panel had the keyboard (the About panel):
+/// it was closed (or, a sheet or a file panel, left alone) and no tab may close.
+#[cfg(target_os = "macos")]
+pub fn close_tab_in_native_panel() -> bool {
+    emblem_sys_mac::close_tab_in_native_panel()
+}
+
+/// Windows: the app shows no native panel of its own that ⌘W/Ctrl+W could reach.
+#[cfg(windows)]
+pub fn close_tab_in_native_panel() -> bool {
+    false
+}
+
 /// The OS's open panel is in, so a page can ask the person for a file. The Welcome page offers
 /// "Bring your bookmarks" only then (`welcome::light_layout`).
 #[cfg(target_os = "macos")]

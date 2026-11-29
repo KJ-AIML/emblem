@@ -16,7 +16,7 @@
 #   scripts/notices.sh --check   change nothing; exit 1 and show the diff when the file is stale
 #
 # After adding, removing or upgrading a dependency, run `scripts/notices.sh` and commit the
-# result. `scripts/ci-local.sh` and CI run `--check`. Emblem's own crates (LicenseRef-Proprietary)
+# result. `scripts/ci-local.sh` and CI run `--check`. Emblem's own crates (`emblem`, `emblem-*`, `xtask`)
 # are left out, so a version bump of the workspace does not change the file.
 set -euo pipefail
 
@@ -52,7 +52,7 @@ rows() {
       split($1, id, "@")
       lic = ""
       for (i = 2; i <= NF; i++) if ($i == "X") lic = lic (lic == "" ? "" : ", ") head[i]
-      if (lic != "LicenseRef-Proprietary") print "| " id[1] " | " id[2] " | " lic " |"
+      if (id[1] !~ /^(emblem(-.*)?|xtask)$/) print "| " id[1] " | " id[2] " | " lic " |"
     }' | LC_ALL=C sort
 }
 
@@ -80,7 +80,7 @@ cargo deny list -f tsv | awk -F'\t' '
   {
     lic = ""
     for (i = 2; i <= NF; i++) if ($i == "X") lic = lic (lic == "" ? "" : ", ") head[i]
-    if (lic != "LicenseRef-Proprietary") print $1
+    split($1, id, "@"); if (id[1] !~ /^(emblem(-.*)?|xtask)$/) print $1
   }' | LC_ALL=C sort > "$work/ids"
 if [ ! -s "$work/ids" ]; then
   echo "notices: cargo deny list returned no third-party crates" >&2

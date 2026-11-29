@@ -94,6 +94,37 @@ impl Hold {
     }
 }
 
+/// Why a page could not be loaded (`Event::TabLoadFailed`). A closed set: the web engine maps its
+/// own error codes to one of these, so no word of the engine's or the page's text ever reaches the
+/// person; the window words each one in a fixed sentence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum LoadFailure {
+    /// No server has that name (the name does not resolve).
+    NotFound,
+    /// The server refused the connection, or could not be connected to.
+    Refused,
+    /// The server did not answer in time.
+    TimedOut,
+    /// This computer is not connected to the internet.
+    Offline,
+    /// Any other reason the page could not be loaded.
+    Other,
+}
+
+/// The last load of a tab failed before it became a page: the tab still shows the page it had.
+/// Runtime only (see `Tab::failed`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoadFailed {
+    /// The address that could not be loaded, when the web engine could read it. The window shows
+    /// its host only.
+    pub url: Option<SiteUrl>,
+    pub why: LoadFailure,
+    /// Which failure of this run it is (`BrowserState::load_failures`): the window says each one
+    /// once, and tells two failures of the same address apart.
+    pub serial: u64,
+}
+
 /// One tab.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tab {
@@ -171,6 +202,13 @@ pub struct Tab {
     /// the session does not keep it, and a new, restored or reopened tab starts with it clear.
     #[serde(default)]
     pub pip: bool,
+    /// The tab's last load failed before it became a page (`Event::TabLoadFailed`): a wrong
+    /// address, a server that is down, no network. The window says so while the tab is selected.
+    /// Cleared when the tab is given a page or starts another load (`TabNavigated`,
+    /// `TabLoadBegan`) and when its view goes. Runtime only: never in the session, and a new,
+    /// restored or reopened tab starts with it clear.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed: Option<LoadFailed>,
 }
 
 impl Tab {
@@ -197,6 +235,7 @@ impl Tab {
             dialogs: Vec::new(),
             navs: 0,
             pip: false,
+            failed: None,
         }
     }
 

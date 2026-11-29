@@ -208,7 +208,7 @@ impl Persisted<Record> {
     ///   `ProfileSwitched` give `Record::Profiles`, likewise. None names a tab that the record holds.
     ///   `VaultNeverAdded` and `VaultNeverRemoved` give `Record::VaultNever`, the whole list; the
     ///   seven other vault events give `None` (runtime only, P4).
-    ///   `TabLoadBegan` gives `None` (this run only). So does `SidebarFolded` (the window's fold, this
+    ///   `TabLoadBegan` and `TabLoadFailed` give `None` (this run only). So does `SidebarFolded` (the window's fold, this
     ///   run only).
     /// - `TabLife` and `TabHold` give `None`: a session keeps neither (a restored tab is a
     ///   `Record` with no holds), so there is nothing to write. `PressureChanged`,
@@ -315,6 +315,7 @@ impl Persisted<Record> {
             | Event::TabZoomed { .. }
             | Event::SiteZoomed { .. }
             | Event::TabLoadBegan { .. }
+            | Event::TabLoadFailed { .. }
             | Event::VaultIndexLoaded { .. }
             | Event::VaultOfferShown { .. }
             | Event::VaultOfferClosed { .. }
@@ -838,6 +839,15 @@ mod tests {
             b.emit(Event::TabLoadBegan {
                 id: TabId(1),
                 at: Millis(1)
+            }),
+            None
+        );
+        // Nor is a failed load, or the address that failed.
+        assert_eq!(
+            b.emit(Event::TabLoadFailed {
+                id: TabId(1),
+                url: emblem_primitives::SiteUrl::parse("https://nowhere.invalid/").ok(),
+                why: emblem_domain::LoadFailure::NotFound,
             }),
             None
         );

@@ -73,7 +73,7 @@ use std::sync::Arc;
 use emblem_blueprint::{Flags, Keymap, WindowAction};
 use emblem_domain::{BrowserState, FindStatus, FindStep, Pressure};
 use emblem_engine::{Call, Engine, EngineError, Outcome, SaveKind, WebEvent};
-use emblem_primitives::{Clock, ReplyId, TabId};
+use emblem_primitives::{Clock, DownloadId, ReplyId, TabId};
 use futures::StreamExt as _;
 use futures::channel::mpsc::UnboundedReceiver;
 use gpui::{
@@ -90,7 +90,7 @@ use crate::platform::sys::{Edit, PressureSubscription, pressure, trampoline};
 use crate::script::{self, Router};
 use crate::timers;
 use crate::ui::find_bar::{self, Anchor, FindEdit, FindModel, Search};
-use crate::ui::notice::{self, Board, Down, Notice};
+use crate::ui::notice::{self, Board, Down, FailureNotice, Notice};
 use crate::ui::window::WindowView;
 use crate::wiring::{self, AppHost, ProfileOp, RecordKind, SystemClock, Web, log};
 
@@ -152,6 +152,8 @@ pub struct Browser {
     /// The timer that takes the notice down. It exists only while a notice does (dropping it
     /// cancels it), so an idle browser has no timer for this.
     notice_timer: Option<Task<()>>,
+    /// Which failed load of the selected tab the bar says (`FailureNotice`).
+    failure: FailureNotice,
     /// The kinds the last call dropped a record for (`AppHost::take_dropped`), for `ui`.
     dropped: Vec<RecordKind>,
     /// The find bar (⌘F): what it searches, its text, its answer (`find_bar::FindModel`). R4: only
@@ -225,6 +227,7 @@ impl Browser {
             quitting: Rc::new(Cell::new(false)),
             board: Board::default(),
             notice_timer: None,
+            failure: FailureNotice::default(),
             dropped: Vec::new(),
             find: FindModel::default(),
             find_timer: None,
@@ -272,6 +275,16 @@ impl Browser {
     /// The person pressed **×**: the notice goes, and its timer with it; a notice that waited goes
     /// up.
     pub fn dismiss_notice(&mut self, cx: &mut Context<Browser>) {
+        // **×** on "Click what you want to hide" is Esc: the pick in the page ends with it. A second
+        // ⇧⌘H is how the engine cancels one, and `settle` then takes the notice down (`reap_pick`);
+        // taking down only the words left the picker on in the page with no word of how to leave.
+        let showing = self.board.showing().map(|n| n.text.as_str());
+        if dismiss_cancels_pick(self.pick_wait.is_some(), showing) {
+            let _ = self.ui(CURTAIN_PICK, json!({}), cx);
+            if self.pick_wait.is_none() {
+                return;
+            }
+        }
         match self.board.take_down(None) {
             Down::Nothing => {}
             Down::Cleared => {
@@ -806,8 +819,31 @@ impl Browser {
 
     /// A web event (from WebKit, or a timer of ours) through `Engine::on_web_event`.
     pub fn web_event(&mut self, e: WebEvent, cx: &mut Context<Browser>) {
+        // A download that starts, finishes or fails says so in the notice bar (`notice::for_download`,
+        // from its row before and after the engine took the event).
+        let download = download_of(&e).map(|id| {
+            let row = self.engine.snapshot().downloads.entries.get(&id).cloned();
+            (id, row, e.clone())
+        });
         if let Err(err) = self.engine.on_web_event(e, &mut self.web, &mut self.host) {
             log(&format!("web event: {err}"));
+        }
+        if let Some((id, before, e)) = download {
+            let after = self.engine.snapshot().downloads.entries.get(&id);
+            match notice::for_download(&e, before.as_ref(), after) {
+                // The start answers the person's click: it takes the bar.
+                Some(said) if matches!(e, WebEvent::DownloadStarted { .. }) => {
+                    let serial = self.board.show(said);
+                    self.start_notice_timer(serial, cx);
+                }
+                // The end comes later, on its own: it waits for a notice that shows.
+                Some(said) => {
+                    if let Some(serial) = self.board.offer(said) {
+                        self.start_notice_timer(serial, cx);
+                    }
+                }
+                None => {}
+            }
         }
         self.settle("web event", cx);
     }
@@ -860,6 +896,13 @@ impl Browser {
         if !owed.profile_ops.is_empty() {
             self.run_profile_ops(owed.profile_ops, cx);
         }
+        // F-G: the web engine mirrors the sites allowed to open pop-ups (**Always allow**, a
+        // profile switch, settings), so such a page's `window.open` gets a live window, not nil.
+        // A copy only when the list changed (`WkEngine::set_popup_sites`).
+        #[cfg(target_os = "macos")]
+        self.web
+            .page
+            .set_popup_sites(&self.engine.snapshot().settings.popup_sites);
         // The Dock follows the downloads list (no timer: only after a call or an event).
         let downloads = &self.engine.snapshot().downloads;
         self.dock.show(downloads.running(), downloads.progress());
@@ -873,6 +916,12 @@ impl Browser {
         // person hears it once per kind, since what they just changed is not being saved.
         self.dropped = self.host.take_dropped();
         if let Some(serial) = self.board.after_call(&self.host.take_withheld()) {
+            self.start_notice_timer(serial, cx);
+        }
+        // A page the selected tab could not load: said while it stands, and taken down as soon as
+        // it does not (a page came, another load, another tab).
+        let failed = self.engine.snapshot().selected_load_failure();
+        if let Some(serial) = self.failure.follow(&mut self.board, failed) {
             self.start_notice_timer(serial, cx);
         }
         // Find: the bar leaves a page that is not the one it opened on, and takes its answers.
@@ -1019,6 +1068,23 @@ pub(crate) fn pin_toggle_params(tab: &emblem_domain::Tab) -> Value {
 /// (`is_action_available`), so the item is enabled exactly then.
 pub(crate) fn can_pin(state: &BrowserState) -> bool {
     state.strip.selected_tab().is_some()
+}
+
+/// The download a web event is about when it may change what the notice bar says: one that
+/// starts, finishes or fails (never its progress).
+fn download_of(e: &WebEvent) -> Option<DownloadId> {
+    match e {
+        WebEvent::DownloadStarted { id, .. }
+        | WebEvent::DownloadFinished { id }
+        | WebEvent::DownloadFailed { id, .. } => Some(*id),
+        _ => None,
+    }
+}
+
+/// Does **×** on the notice that is up end a pick: a pick is out (`pick_wait`) and the notice is the
+/// one that told the person how to choose? (`Browser::dismiss_notice`)
+fn dismiss_cancels_pick(pick_out: bool, showing: Option<&str>) -> bool {
+    pick_out && showing == Some(notice::PICKING)
 }
 
 /// A Paste and Go that waits for the page's answer.
@@ -1730,10 +1796,23 @@ pub fn run_unless_silent<R>(id: &str, spaces_on: bool, run: impl FnOnce() -> R) 
     }
 }
 
+/// Does command `id` go to a native panel that has the keyboard instead of to the browser? Only
+/// Close Tab asks (`ask`: `platform::close_tab_in_native_panel`, which closes the About panel and
+/// answers `true`); every other command runs as it always did, and `ask` is not called for it.
+pub fn native_panel_takes(id: &str, ask: impl FnOnce() -> bool) -> bool {
+    id == "tab.close" && ask()
+}
+
 /// Registers what the app's commands, keys and menu items do.
 fn install_command_handlers(browser: &Entity<Browser>, cx: &mut App) {
     let runner = browser.clone();
     cx.on_action(move |command: &RunCommand, cx: &mut App| {
+        if trampoline::guard(|| {
+            native_panel_takes(command.id, crate::platform::close_tab_in_native_panel)
+        }) {
+            // ⌘W with the About panel in front closed that panel: no tab closes (QA F-D).
+            return;
+        }
         let ran = with_browser(&runner, cx, |b, cx| {
             run_unless_silent(command.id, b.state().settings.flags.spaces, || {
                 b.ui(command.id, command.params(), cx)
@@ -2064,6 +2143,37 @@ mod tests {
         }
         // ctrl-Tab is a tab key with a ctrl in it: it stays.
         assert!(off.contains(&"ctrl-tab"));
+    }
+
+    /// QA F-D: only Close Tab asks whether a native panel (the About panel) has the keyboard, and
+    /// when one took it the tab is not closed; when the browser has it the tab closes.
+    #[test]
+    fn close_tab_goes_to_a_native_panel_that_has_the_keyboard() {
+        assert!(native_panel_takes("tab.close", || true));
+        assert!(!native_panel_takes("tab.close", || false));
+        // Every other command runs as before, without a look at the key window.
+        for id in [
+            "tab.new",
+            "tab.reopen",
+            "tab.reload",
+            "window.toggleSidebar",
+        ] {
+            assert!(
+                !native_panel_takes(id, unreachable_ask),
+                "{id} asked the key window"
+            );
+        }
+        // The RunCommand handler asks before it runs anything.
+        let source = include_str!("app.rs");
+        let handlers = &source[source.find("fn install_command_handlers(").unwrap()..];
+        let ask = handlers.find("native_panel_takes(command.id").unwrap();
+        let run = handlers.find("run_unless_silent(command.id").unwrap();
+        assert!(ask < run);
+    }
+
+    fn unreachable_ask() -> bool {
+        // Answering `true` here would wrongly swallow the command: the assertion above catches it.
+        true
     }
 
     /// The handlers let a key the flag-off app does not take go on, and the install follows the
@@ -2972,6 +3082,37 @@ mod tests {
         for bad in bad_paths {
             assert!(!may_reveal(&dir, &bad), "{}", bad.display());
         }
+    }
+
+    /// B3 pass: **×** on "Click what you want to hide. Esc cancels." took the words down and left the
+    /// picker on in the page, so the next click hid a whole `<main>` with no word of how to leave.
+    /// × on that notice, and only that one, ends the pick like Esc (a second ⇧⌘H).
+    #[test]
+    fn the_cross_on_the_picking_notice_ends_the_pick() {
+        assert!(dismiss_cancels_pick(true, Some(notice::PICKING)));
+        assert!(
+            !dismiss_cancels_pick(false, Some(notice::PICKING)),
+            "no pick out"
+        );
+        assert!(
+            !dismiss_cancels_pick(true, Some("Hidden")),
+            "another notice"
+        );
+        assert!(!dismiss_cancels_pick(true, None), "no notice");
+        // The wiring: the cross runs the same command the key does, and a pick that is still out
+        // afterwards (it could not be cancelled) leaves the old way: the words go down.
+        let app = include_str!("app.rs");
+        let body = &app[app.find("    pub fn dismiss_notice(").unwrap()..];
+        let body = &body[..body.find("\n    }\n").unwrap()];
+        assert!(
+            body.contains("dismiss_cancels_pick(self.pick_wait.is_some(), showing)"),
+            "{body}"
+        );
+        assert!(
+            body.contains("self.ui(CURTAIN_PICK, json!({}), cx)"),
+            "{body}"
+        );
+        assert!(body.contains("self.board.take_down(None)"), "{body}");
     }
 
     #[test]
