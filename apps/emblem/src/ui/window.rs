@@ -846,8 +846,9 @@ impl WindowView {
         let offer_list = cx.new(|cx| OfferList::new(browser.clone(), cx));
         let history = cx.new(|cx| HistoryPage::new(browser.clone(), cx));
         let bookmarks = cx.new(|cx| BookmarksPage::new(browser.clone(), cx));
-        let settings = cx.new(|cx| SettingsPage::new(browser.clone(), cx));
         let slot_focus = cx.focus_handle();
+        let settings =
+            cx.new(|cx| SettingsPage::new(browser.clone(), slot_focus.clone(), window, cx));
         let welcome =
             cx.new(|cx| WelcomePage::new(browser.clone(), host.clone(), slot_focus.clone(), cx));
         let bar = cx.new(|cx| BookmarksBar::new(browser.clone(), cx));

@@ -41,10 +41,12 @@ use std::rc::Rc;
 use crate::platform::sys::{HostView, trampoline};
 use emblem_domain::Strip;
 use emblem_primitives::SurfaceId;
-use gpui::{App, Bounds, Entity, FocusHandle, Hsla, Pixels, canvas, div, prelude::*, px};
+use gpui::{
+    App, Bounds, Entity, FocusHandle, Hsla, KeyDownEvent, Pixels, canvas, div, prelude::*, px,
+};
 
 use crate::app::Browser;
-use crate::ui::pages::newtab;
+use crate::ui::pages::{newtab, settings};
 
 /// The window's `HostView`, shared by the window and the slot's canvas.
 pub type SharedHost = Rc<RefCell<Option<HostView>>>;
@@ -74,9 +76,31 @@ pub fn page_slot(
     let newtab = newtab::NewTabSlot::new(browser, host, focus);
     let browser = browser.clone();
     let host = host.clone();
+    let keys = focus.clone();
     slot_sizing(div())
         .id("page-slot")
         .track_focus(focus)
+        // Tab from the page itself (the slot has the keyboard, no control of the page has) goes to
+        // the page's first tab stop, Shift-Tab to its last (Settings' switches and buttons). A
+        // control's own Tab is its page's. Nothing for a web page: AppKit gives it its keys.
+        .on_key_down(move |e: &KeyDownEvent, window, cx| {
+            trampoline::guard(|| {
+                if !keys.is_focused(window) {
+                    return;
+                }
+                match settings::key_act_of(e) {
+                    settings::KeyAct::Next => {
+                        cx.stop_propagation();
+                        window.focus_next(cx);
+                    }
+                    settings::KeyAct::Back => {
+                        cx.stop_propagation();
+                        window.focus_prev(cx);
+                    }
+                    _ => {}
+                }
+            });
+        })
         .relative()
         .rounded_bl(px(radii.gpui))
         .rounded_br(px(radii.gpui))

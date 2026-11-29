@@ -21,10 +21,23 @@
 //!   A value it refuses, or a change that would break a safety rule, shows in the notice bar and
 //!   the row keeps what the state has: the page draws only from the state.
 //!
+//! - **The keyboard** (QA 0.1.0, settings 4). Every switch and every button (a stepper's − and +, a
+//!   picker and its options, a site's ×, the updater's buttons) is a GPUI tab stop, in reading order
+//!   (the order they are drawn). Tab goes to the next, Shift-Tab to the one before (`key_act`; the
+//!   page slot sends the first Tab from the page itself in, `page_slot`), and the search field's Tab
+//!   goes on to the first control. Space and Return press the focused control with the very handler
+//!   a click runs (`SettingsPage::control`: one `Rc` for both, so the two can never drift), and Esc
+//!   gives the keyboard back to the page. A control focused from the keyboard has a ring in the
+//!   accent colour (`focus_visible`, so a click draws none); a dimmed control is not a stop.
+//!
 //! Chrome as the history and downloads pages: a column of at most 720 points, a 22 point title,
 //! hairline rules. What the page decides (which rows a search keeps, what a row's control shows,
 //! where a stepper goes next) is plain functions of the schema and the settings, unit tested here;
 //! the view only draws it.
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use emblem_blueprint::{
     FLAG_PREFIX, FieldKind, FieldMeta, Section, Settings, Status, duration_text,
@@ -33,7 +46,7 @@ use emblem_domain::InternalPage;
 use emblem_domain::update::{UpdateRuntime, UpdateState, UpdateStep};
 use gpui::{
     AnyElement, App, Context, Entity, FocusHandle, FontWeight, IntoElement, KeyDownEvent,
-    MouseButton, Render, Subscription, Window, div, prelude::*, px,
+    Modifiers, MouseButton, MouseUpEvent, Render, Subscription, Window, div, prelude::*, px,
 };
 use serde_json::{Value, json};
 
@@ -132,6 +145,12 @@ pub struct Row {
     /// Drawn faint (a feature that is not built yet).
     pub dimmed: bool,
     pub notes: Vec<Note>,
+}
+
+/// What pressing the switch of `key`, now `on`, asks: `settings.set {key, value: !on}`. A click and
+/// Space or Return both run it (`SettingsPage::control`).
+pub fn switch_change(key: &'static str, on: bool) -> (&'static str, Value) {
+    (key, json!(!on))
 }
 
 /// The value at `key` (`shield`, `flags.bookmarks_bar`) in the serialised settings.
@@ -336,6 +355,54 @@ enum Look {
     Off,
 }
 
+// ---- the keyboard -------------------------------------------------------------------------------
+
+/// What a key does on the settings page (see the module docs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyAct {
+    /// Space or Return: the focused control does what a click does.
+    Press,
+    /// Tab: the next control.
+    Next,
+    /// Shift-Tab: the control before.
+    Back,
+    /// Esc: the keyboard goes back to the page.
+    Leave,
+    /// Not the page's: the key goes on (a shortcut, a letter).
+    Pass,
+}
+
+/// What `key` (GPUI's name of it) does with `shift` held; `command` is any of ⌘, ⌃, ⌥ or fn held, and
+/// a key with one of those is a shortcut, never the page's.
+pub fn key_act(key: &str, shift: bool, command: bool) -> KeyAct {
+    if command {
+        return KeyAct::Pass;
+    }
+    match (key, shift) {
+        ("space" | "enter", false) => KeyAct::Press,
+        ("tab", false) => KeyAct::Next,
+        ("tab", true) => KeyAct::Back,
+        ("escape", _) => KeyAct::Leave,
+        _ => KeyAct::Pass,
+    }
+}
+
+/// `key_act` of a key event.
+pub fn key_act_of(event: &KeyDownEvent) -> KeyAct {
+    let m: &Modifiers = &event.keystroke.modifiers;
+    key_act(
+        &event.keystroke.key,
+        m.shift,
+        m.platform || m.control || m.alt || m.function,
+    )
+}
+
+/// What a control does when it is pressed, by a click or by Space or Return: one handler for both.
+type OnPress = Rc<dyn Fn(&mut SettingsPage, &mut Context<SettingsPage>)>;
+
+/// The width of the focus ring around a control, in points.
+const RING: f32 = 2.;
+
 /// The page's view: it keeps the search field, the field that adds a site to each list, and which
 /// picker is open. What it draws comes from the browser's state, never from its own copy of a
 /// value: a change the command refused leaves the row as it was.
@@ -350,6 +417,11 @@ pub struct SettingsPage {
     picker_focus: FocusHandle,
     /// A picker was just opened: its options take the keyboard at the next draw.
     focus_picker: bool,
+    /// The page slot's focus (the page has the keyboard): where Esc gives it back.
+    slot_focus: FocusHandle,
+    /// Each control's focus (a tab stop), by its element id: kept across frames, so the control
+    /// the keyboard is on stays focused while the page is drawn again.
+    stops: RefCell<BTreeMap<(&'static str, usize), FocusHandle>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -369,25 +441,36 @@ pub fn picker_after_key(
 }
 
 impl SettingsPage {
-    pub fn new(browser: Entity<Browser>, cx: &mut Context<SettingsPage>) -> SettingsPage {
+    pub fn new(
+        browser: Entity<Browser>,
+        slot_focus: FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<SettingsPage>,
+    ) -> SettingsPage {
         let search = cx
             .new(|cx| TextInput::new(String::new(), false, "Search settings", cx).width(px(360.)));
         let mut subscriptions = vec![
             // A key in the search, or a click in it: the rows it keeps may have changed.
             cx.observe(&search, |_, _, cx| cx.notify()),
-            cx.subscribe(
+            cx.subscribe_in(
                 &search,
-                |this: &mut SettingsPage, input, e: &InputEvent, cx| {
-                    // Escape closes an open picker first, else empties the field.
-                    if matches!(e, InputEvent::Cancel) {
-                        let (open, taken) = picker_after_key(this.open_picker, "escape", false);
-                        this.open_picker = open;
-                        if taken {
-                            cx.notify();
-                        } else {
-                            input.update(cx, |i, cx| i.clear(cx));
+                window,
+                |this: &mut SettingsPage, input, e: &InputEvent, window, cx| {
+                    crate::platform::sys::trampoline::guard(|| match e {
+                        // Escape closes an open picker first, else empties the field.
+                        InputEvent::Cancel => {
+                            let (open, taken) = picker_after_key(this.open_picker, "escape", false);
+                            this.open_picker = open;
+                            if taken {
+                                cx.notify();
+                            } else {
+                                input.update(cx, |i, cx| i.clear(cx));
+                            }
                         }
-                    }
+                        // Tab goes on to the first control.
+                        InputEvent::Next => window.focus_next(cx),
+                        InputEvent::Submit => {}
+                    });
                 },
             ),
             // A setting changed (this page's, or the tab strip's own toggle), or the page was
@@ -422,8 +505,69 @@ impl SettingsPage {
             open_picker: None,
             picker_focus: cx.focus_handle(),
             focus_picker: false,
+            slot_focus,
+            stops: RefCell::new(BTreeMap::new()),
             _subscriptions: subscriptions,
         }
+    }
+
+    /// The focus of the control `id`: the same handle every frame, a tab stop.
+    fn stop(&self, id: (&'static str, usize), cx: &mut Context<SettingsPage>) -> FocusHandle {
+        let Ok(mut stops) = self.stops.try_borrow_mut() else {
+            return cx.focus_handle().tab_stop(true);
+        };
+        stops
+            .entry(id)
+            .or_insert_with(|| cx.focus_handle().tab_stop(true))
+            .clone()
+    }
+
+    /// A control: `inner` as it looks, in a focusable ring. A click (the left button's release)
+    /// and Space or Return run the same `on` (Tab, Shift-Tab and Esc are the page's). The ring is
+    /// drawn in the accent colour while the control has the keyboard from the keyboard
+    /// (`focus_visible`); it takes no room of the row's (its negative margin is its width).
+    fn control(
+        &self,
+        id: (&'static str, usize),
+        radius: f32,
+        theme: Theme,
+        cx: &mut Context<SettingsPage>,
+        inner: impl IntoElement,
+        on: OnPress,
+    ) -> AnyElement {
+        let stop = self.stop(id, cx).tab_stop(true);
+        let click = on.clone();
+        div()
+            .id(id)
+            .track_focus(&stop)
+            .flex_none()
+            .m(px(-RING))
+            .border(px(RING))
+            .rounded(px(radius + RING))
+            .border_color(gpui::transparent_black())
+            .focus_visible(|s| s.border_color(theme.accent))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(guarded(
+                    move |this: &mut SettingsPage,
+                          _: &MouseUpEvent,
+                          _: &mut Window,
+                          cx: &mut Context<SettingsPage>| click(this, cx),
+                )),
+            )
+            .on_key_down(cx.listener(guarded(
+                move |this: &mut SettingsPage,
+                      e: &KeyDownEvent,
+                      _: &mut Window,
+                      cx: &mut Context<SettingsPage>| {
+                    if key_act_of(e) == KeyAct::Press {
+                        cx.stop_propagation();
+                        on(this, cx);
+                    }
+                },
+            )))
+            .child(inner)
+            .into_any_element()
     }
 
     /// Is the settings page the selected tab? Nothing is drawn again while it is not on screen.
@@ -490,7 +634,6 @@ impl SettingsPage {
         on: impl Fn(&mut SettingsPage, &mut Context<SettingsPage>) + 'static,
     ) -> AnyElement {
         let button = div()
-            .id(id)
             .flex_none()
             .px(px(8.))
             .py(px(2.))
@@ -505,17 +648,24 @@ impl SettingsPage {
             .text_color(theme.ink)
             .child(label.into());
         if look != Look::Off {
-            button
-                .hover(|s| s.bg(theme.tab_hover))
-                .on_mouse_up(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        crate::platform::sys::trampoline::guard(|| on(this, cx));
-                    }),
-                )
-                .into_any_element()
+            let on: OnPress = Rc::new(on);
+            self.control(
+                id,
+                5.,
+                theme,
+                cx,
+                button.hover(|s| s.bg(theme.tab_hover)),
+                on,
+            )
         } else {
-            button.opacity(0.4).into_any_element()
+            // Dim, and it does nothing: not a tab stop. It keeps its focus handle, so a stepper the
+            // keyboard took to its bound keeps the keyboard and Tab goes on from it.
+            let kept = self.stop(id, cx).tab_stop(false);
+            button
+                .id(id)
+                .track_focus(&kept)
+                .opacity(0.4)
+                .into_any_element()
         }
     }
 
@@ -528,22 +678,13 @@ impl SettingsPage {
         theme: Theme,
         cx: &mut Context<SettingsPage>,
     ) -> AnyElement {
-        div()
-            .id(("settings-switch", id))
+        let look = div()
             .relative()
             .flex_none()
             .w(px(36.))
             .h(px(20.))
             .rounded(px(10.))
             .bg(if on { theme.accent } else { theme.tile })
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(move |this, _, _, cx| {
-                    crate::platform::sys::trampoline::guard(|| {
-                        this.set(key, json!(!on), cx);
-                    });
-                }),
-            )
             .child(
                 div()
                     .absolute()
@@ -552,8 +693,20 @@ impl SettingsPage {
                     .size(px(16.))
                     .rounded(px(8.))
                     .bg(theme.page),
-            )
-            .into_any_element()
+            );
+        let (key, to) = switch_change(key, on);
+        self.control(
+            ("settings-switch", id),
+            10.,
+            theme,
+            cx,
+            look,
+            Rc::new(
+                move |this: &mut SettingsPage, cx: &mut Context<SettingsPage>| {
+                    this.set(key, to.clone(), cx);
+                },
+            ),
+        )
     }
 
     /// The Updates block (see the module docs): the version, the state, and its buttons.
@@ -897,6 +1050,28 @@ impl Render for SettingsPage {
         }
         div()
             .id("settings-page")
+            // From a control: Tab and Shift-Tab go to the next or the one before, in the order
+            // drawn; Esc gives the keyboard back to the page (the slot).
+            .on_key_down(cx.listener(guarded(
+                |this: &mut SettingsPage,
+                 e: &KeyDownEvent,
+                 window: &mut Window,
+                 cx: &mut Context<SettingsPage>| match key_act_of(e) {
+                    KeyAct::Next => {
+                        cx.stop_propagation();
+                        window.focus_next(cx);
+                    }
+                    KeyAct::Back => {
+                        cx.stop_propagation();
+                        window.focus_prev(cx);
+                    }
+                    KeyAct::Leave => {
+                        cx.stop_propagation();
+                        window.focus(&this.slot_focus, cx);
+                    }
+                    KeyAct::Press | KeyAct::Pass => {}
+                },
+            )))
             .size_full()
             .overflow_y_scroll()
             .flex()
@@ -1159,6 +1334,46 @@ mod tests {
         {
             assert!(row(f, &json).notes.is_empty(), "{}", f.key);
         }
+    }
+
+    /// QA 0.1.0 (settings 4): Tab and Shift-Tab move between the controls, Space and Return press
+    /// the focused one, Esc leaves; a key with ⌘, ⌃, ⌥ or fn is a shortcut and never the page's.
+    #[test]
+    fn the_keyboard_moves_presses_and_leaves() {
+        assert_eq!(key_act("tab", false, false), KeyAct::Next);
+        assert_eq!(key_act("tab", true, false), KeyAct::Back);
+        assert_eq!(key_act("space", false, false), KeyAct::Press);
+        assert_eq!(key_act("enter", false, false), KeyAct::Press);
+        assert_eq!(key_act("escape", false, false), KeyAct::Leave);
+        assert_eq!(key_act("escape", true, false), KeyAct::Leave);
+        for (key, shift) in [
+            ("space", true),
+            ("enter", true),
+            ("a", false),
+            ("down", false),
+            ("backspace", false),
+        ] {
+            assert_eq!(key_act(key, shift, false), KeyAct::Pass, "{key} {shift}");
+        }
+        // ⌃Tab is the recent-tab switcher, ⌘Return and ⌥Space are shortcuts.
+        for key in ["tab", "space", "enter", "escape"] {
+            assert_eq!(key_act(key, false, true), KeyAct::Pass, "{key}");
+            assert_eq!(key_act(key, true, true), KeyAct::Pass, "{key}");
+        }
+    }
+
+    /// QA 0.1.0 (settings 4): a switch, pressed by a click or by Space or Return (one handler for
+    /// both), asks for the other value of its own key.
+    #[test]
+    fn a_pressed_switch_asks_for_the_other_value() {
+        assert_eq!(
+            switch_change("flags.bookmarks_bar", false),
+            ("flags.bookmarks_bar", json!(true))
+        );
+        assert_eq!(
+            switch_change("flags.bookmarks_bar", true),
+            ("flags.bookmarks_bar", json!(false))
+        );
     }
 
     #[test]
