@@ -294,10 +294,7 @@ pub fn install_handlers(browser: &gpui::Entity<Browser>, cx: &mut App) {
         trampoline::guard(|| on_main_window(cx, |window| window.zoom_window()));
     });
     cx.on_action(|_: &BringAllToFront, cx: &mut App| {
-        trampoline::guard(|| {
-            cx.activate(true);
-            on_main_window(cx, |window| window.activate_window());
-        });
+        trampoline::guard(|| bring_to_front(cx));
     });
     // The red button's path: Emblem has one window, and closing it quits (`Browser::quit` writes
     // what is pending first).
@@ -317,6 +314,13 @@ pub fn install_handlers(browser: &gpui::Entity<Browser>, cx: &mut App) {
 /// may be the active one). An action runs while GPUI is updating the window the key or the menu
 /// reached, and a window cannot be updated again inside its own update (the call would fail
 /// without a word), so it is done at the end of the turn, `defer`red.
+/// The app comes to the front and its main window with it (Window > Bring All to Front; a link
+/// another app opened in Emblem, `links`).
+pub(crate) fn bring_to_front(cx: &mut App) {
+    cx.activate(true);
+    on_main_window(cx, |window| window.activate_window());
+}
+
 fn on_main_window(cx: &mut App, f: impl FnOnce(&mut gpui::Window) + 'static) {
     let Some(main) = main_window(cx) else {
         return;
