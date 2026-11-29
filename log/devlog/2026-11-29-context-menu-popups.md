@@ -1,0 +1,31 @@
+# 2026-11-29: the page's context menu opens tabs and downloads; an allowed site's pop-up is a live window
+
+QA (driving the real app) for 0.1.0: F-B "Open Link / Image in New Window" was always a blocked pop-up; F-C "Download Linked File / Image" did nothing; F-G after **Always allow** a page's `window.open` still returned `null`, and the blocked pop-ups bar did not change.
+
+## Causes
+- **F-B.** The item is WebKit's own (`ContextMenuItemTagOpenLinkInNewWindow`): WebKit asks `createWebView…` for a window, and the delegate only lets a window through with a DOM gesture from the ledger (`gesture.rs`). Picking a native menu item is no DOM event, so the window had `gesture: false` and the engine listed it as blocked.
+- **F-C.** WebKit's context-menu downloads are started in the UI process and handed only to the private navigation-delegate method `_webView:contextMenuDidCreateDownload:`. Emblem implements only the public `navigationAction/navigationResponse:didBecomeDownload:`, so the download had no delegate and nobody picked a destination: no file, no notice. The log line `sandbox_extension_issue_file failed for : 2` is NOT the cause: it shows up for every working download in the WindowServer tests too.
+- **F-G.** The web engine never knew the allow list (`Settings::popup_sites`): only the engine checked it, after the fact, and made a tab with `CreateView` (no `window.opener`), while WebKit had already been given nil, so the script got `null`. The bar kept offering **Always allow** after the site was allowed: nothing on it changed, which read as "it did not refresh" (the window re-renders after every call, `Browser::settle` → `cx.notify()`).
+
+## Fix
+- `context_menu.rs` (new): every page view is a `PageView`, a `WKWebView` subclass that overrides the public `-[NSView willOpenMenu:withEvent:]` (calls super first). `plan` (pure) decides per item identifier: "Open Link / Image / Video in New Window" → retitled "… in New Tab" and retargeted; "Download Linked File / Image / Video" → retargeted to run WebKit's action of the matching "Open … in New Window" item (it names the same address); a download with no such item, and every one of these items in a reading or pending view, is dropped; everything else (Back, Forward, Reload, Open Link, Copy Link, Copy Image, ...) is untouched.
+- A retargeted item calls `Delegate::emblemMenuChosen:`, which arms `gesture::MenuChoice` (one-shot, 2 s) and sends WebKit's original target/action with `-[NSApplication sendAction:to:from:]` (no WebKit selector named anywhere).
+- `Delegate::open_window` now follows `gesture::window_plan` (pure): a menu "new tab" → nil and `Opened {surface: None, gesture: true, background: true}` (the engine opens a background tab on the opener's store, as for a ⌘-click; a private opener's tab is private); a menu download → nil and `startDownloadUsingRequest:completionHandler:` on the opener's view, adopted as trusted (`Downloads`, so it shows on the Downloads page; a private tab's view downloads on its own store, R4 as before); a gesture or an allowed site with room → a pending view (so `window.open` returns a window); else nil, blocked as before.
+- F-G: `WkEngine::set_popup_sites` mirrors the allow list into `Popups`; `Browser::settle` calls it after every engine call (only a change is copied). A pending view made for an allowed site without a gesture forgets the opener's gesture (`Delegate::forget_opener_gesture`), so a download from its first page still asks: **Always allow** is about pop-ups, not downloads. The bar shows "Pop-ups allowed on <site>" instead of the button once the site is on the list (`blocked_popups::allow_choice`).
+
+## Tests
+- Unit (`gesture`): `a_menu_pick_opens_a_tab_without_a_gesture_on_the_page`, `a_script_window_open_without_a_gesture_is_still_blocked`, `a_gesture_or_an_allowed_site_gets_a_live_window`.
+- Unit (`context_menu`): 5 tests of `plan` over WebKit's identifiers (rename, download via the matching open item, lone download dropped, the rest kept, reading view drops).
+- Unit (app, `blocked_popups`): `after_always_allow_the_bar_says_so_instead_of_offering_it_again`.
+- WindowServer (`tests/wk.rs`): `context_menu_new_tab_and_download_are_the_persons` (a menu with WebKit's identifiers, `willOpenMenu:withEvent:` on the real page view, then `performActionForItemAtIndex:`: the new-tab pick gives `Opened {gesture: true, background: true, surface: None}`, the page's own `window.open` right after is still `gesture: false`, the download pick gives `DownloadStarted` under the tab with no question and the file lands); `an_allowed_site_gets_a_live_window` (`window.open(...) !== null` is `true` on the list, `false` off it). The 14 existing pop-up tests pass.
+- Mutation checks (each test FAILED with the mutation, passed restored): `window_plan` with a menu pick → `NoView`; `window_plan` giving a view without gesture or allowance; `open_window` ignoring the menu pick (live test: 4 checks fail, the exact QA symptom `Opened {gesture: false}`); `open_window` ignoring the allowed site (live); `allow_choice` never `Allowed`; `plan` keeping a lone download item.
+
+## Decisions
+- [decided-by-agent] A context-menu "new tab" opens in the background (Chrome's and Safari's default), like a ⌘-click.
+- [decided-by-agent] The allow list reaches the web engine by a mirror call in `Browser::settle`, not a new `Effect`: it is a copy of a setting, and an effect would need an arm in every `WebEngine` (Windows included) and a send at launch, at a profile switch and at every settings change.
+- [decided-by-agent] The menu items are recognised by the string values of WebKit's `WKMenuItemIdentifier…` names (declared in a private header, but only compared as strings: no private selector is called). An item WebKit renames is left as WebKit made it.
+
+## Still open
+- Not driven with a real right click here (owner's machine in use): QA to re-drive "Open Link in New Tab", "Open Image in New Tab", "Download Linked File", "Download Image" on `/tmp/emblem-qa/fixtures/qa/ctx.html`, in a normal and a private tab.
+- A menu pick whose WebKit action asks for no window (a `javascript:` link) leaves the pick armed for 2 s: a page pop-up in that time would open as a background tab instead of being listed.
+- "Download Video" and "Open Video in New Tab" follow the same path but were not driven.

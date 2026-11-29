@@ -873,6 +873,13 @@ impl Browser {
         if !owed.profile_ops.is_empty() {
             self.run_profile_ops(owed.profile_ops, cx);
         }
+        // F-G: the web engine mirrors the sites allowed to open pop-ups (**Always allow**, a
+        // profile switch, settings), so such a page's `window.open` gets a live window, not nil.
+        // A copy only when the list changed (`WkEngine::set_popup_sites`).
+        #[cfg(target_os = "macos")]
+        self.web
+            .page
+            .set_popup_sites(&self.engine.snapshot().settings.popup_sites);
         // The Dock follows the downloads list (no timer: only after a call or an event).
         let downloads = &self.engine.snapshot().downloads;
         self.dock.show(downloads.running(), downloads.progress());
