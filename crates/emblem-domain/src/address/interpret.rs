@@ -2,12 +2,19 @@
 //!
 //! The rules, in order, on the text with its blanks trimmed:
 //! 1. Nothing left: `Empty`.
-//! 2. It starts with a scheme (`word:`) that is not a `host:port`: it is a URL or a search. It is
-//!    a URL only when `SiteUrl::parse` takes it, so `javascript:`, `data:`, `mailto:` and `ftp:`
-//!    text is searched for, never opened. Blanks are allowed inside only for `http`, `https` and
-//!    `file`, where the URL parser escapes them (a path with a space); `about:` text with a blank
-//!    is a search.
-//! 3. Otherwise it looks like a host when it has no blanks, no `@` before the first `/`, `?` or
+//! 2. It starts with Emblem's own scheme (`emblem:`, any case): it is one of Emblem's pages
+//!    (`emblem://history`, as `SiteUrl::parse` knows them) or `UnknownPage`, never a search, so
+//!    a mistyped page name is not sent to a search engine. `UnknownPage` carries the name that
+//!    was typed for the person to be told (`emblem://nonsense` is `nonsense`; `emblem://` alone,
+//!    or a name with nothing readable in it, is an empty name): only ASCII letters, digits, `-`,
+//!    `_` and `.` are kept, in lower case, and at most `MAX_PAGE_NAME_CHARS` of them, `…` after a
+//!    cut. Blanks after a known page (`emblem://history?q=a b`) are escaped by the URL parser.
+//! 3. It starts with another scheme (`word:`) that is not a `host:port`: it is a URL or a search.
+//!    It is a URL only when `SiteUrl::parse` takes it, so `javascript:`, `data:`, `mailto:` and
+//!    `ftp:` text is searched for, never opened. Blanks are allowed inside only for `http`,
+//!    `https` and `file`, where the URL parser escapes them (a path with a space); `about:` text
+//!    with a blank is a search.
+//! 4. Otherwise it looks like a host when it has no blanks, no `@` before the first `/`, `?` or
 //!    `#`, and one of these holds: the host is an IP literal (`192.168.1.1`, `[::1]`); it is
 //!    `localhost` or a name under a special-use or private-network suffix (`.localhost`,
 //!    `.local`, `.test`, `.internal`, `.lan`, `.home.arpa`, and `home.arpa` itself); it has a
@@ -15,7 +22,7 @@
 //!    crate, compiled in; `rust.rs` yes, `a.b` and `index.html` no). Then it is a URL, with
 //!    `https://` put in front; with `http://` for IP literals, local names and ports, because a
 //!    development server rarely has a certificate (`:443` is `https`).
-//! 4. Anything else is a search.
+//! 5. Anything else is a search.
 //!
 //! The search URL comes from `SearchEngine::query_url`. A typed name is never sent anywhere by
 //! this module: it only builds a `SiteUrl`.
@@ -30,9 +37,19 @@ pub enum Intent {
     Go(SiteUrl),
     /// Search for `query` (the trimmed text); `url` is the engine's results page.
     Search { query: String, url: SiteUrl },
+    /// `emblem:` text that is none of Emblem's pages (rule 2 of the module docs): nothing is
+    /// opened or sent anywhere. `name` is what was typed after `emblem://`, made safe to show
+    /// (empty for `emblem://` alone).
+    UnknownPage { name: String },
     /// Nothing typed.
     Empty,
 }
+
+/// The longest page name an `UnknownPage` carries, in characters (before the `…` of a cut).
+pub const MAX_PAGE_NAME_CHARS: usize = 32;
+
+/// Emblem's own scheme, as typed text starts with it (`emblem:`).
+const OWN_SCHEME: &str = "emblem";
 
 /// Reads `input` as the rules in the module docs say, searching with `engine`.
 pub fn interpret(input: &str, engine: SearchEngine) -> Intent {
@@ -40,10 +57,51 @@ pub fn interpret(input: &str, engine: SearchEngine) -> Intent {
     if text.is_empty() {
         return Intent::Empty;
     }
+    if is_own_scheme(text) {
+        return match SiteUrl::parse(text) {
+            Ok(url) if url.is_internal() => Intent::Go(url),
+            _ => Intent::UnknownPage {
+                name: page_name(text),
+            },
+        };
+    }
     match as_url(text) {
         Some(url) => Intent::Go(url),
         None => search(text, engine),
     }
+}
+
+/// Does `text` (trimmed) start with `emblem:`, in any case, other than as the host `emblem` with
+/// a port (`emblem:8080`, rule 4)?
+fn is_own_scheme(text: &str) -> bool {
+    scheme_len(text).is_some_and(|len| {
+        text.get(..len)
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case(OWN_SCHEME))
+            && text.get(len + 1..).is_some_and(|rest| !port_follows(rest))
+    })
+}
+
+/// The page name in `emblem:` text that is no page (rule 2): what follows the scheme and its
+/// slashes, up to a path, query, fragment, port or blank, after any `user@`; only the characters a page
+/// name can have, in lower case, cut at `MAX_PAGE_NAME_CHARS` with `…`.
+fn page_name(text: &str) -> String {
+    let after = text.get(OWN_SCHEME.len() + 1..).unwrap_or("");
+    let after = after.trim_start_matches(['/', '\\']);
+    let authority = after
+        .split(|c: char| matches!(c, '/' | '\\' | '?' | '#') || c.is_whitespace())
+        .next()
+        .unwrap_or("");
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    let host = host.split(':').next().unwrap_or(host);
+    let mut kept = host
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .map(|c| c.to_ascii_lowercase());
+    let mut name: String = kept.by_ref().take(MAX_PAGE_NAME_CHARS).collect();
+    if kept.next().is_some() {
+        name.push('\u{2026}');
+    }
+    name
 }
 
 fn search(text: &str, engine: SearchEngine) -> Intent {
@@ -58,7 +116,7 @@ fn search(text: &str, engine: SearchEngine) -> Intent {
     }
 }
 
-/// `text` (trimmed, not empty) as a page, if rules 2 and 3 of the module docs make it one.
+/// `text` (trimmed, not empty) as a page, if rules 3 and 4 of the module docs make it one.
 fn as_url(text: &str) -> Option<SiteUrl> {
     match scheme_len(text) {
         Some(len) if !port_follows(text.get(len + 1..)?) => explicit_url(text),
@@ -100,7 +158,7 @@ fn explicit_url(text: &str) -> Option<SiteUrl> {
     Some(url)
 }
 
-/// Text typed without a scheme, read as a host (rule 3 of the module docs).
+/// Text typed without a scheme, read as a host (rule 4 of the module docs).
 fn typed_host(text: &str) -> Option<SiteUrl> {
     if text.chars().any(char::is_whitespace) {
         return None;
@@ -567,6 +625,103 @@ mod tests {
         // A scheme with nothing after it is not a page.
         assert!(is_search("https://"));
         assert!(is_search("http://exa mple.com"));
+    }
+
+    fn unknown(input: &str) -> Option<String> {
+        match interpret(input, DDG) {
+            Intent::UnknownPage { name } => Some(name),
+            _ => None,
+        }
+    }
+
+    /// QA F-E: `emblem://nonsense` and `emblem://` went to the search engine.
+    #[test]
+    fn emblem_text_is_never_a_search() {
+        for engine in [SearchEngine::DuckDuckGo, SearchEngine::Google] {
+            for text in [
+                "emblem://nonsense",
+                "emblem://",
+                "emblem:",
+                "EMBLEM://Nonsense",
+                "  emblem://newtab  ",
+                "emblem:history",
+                "emblem:///history",
+                "emblem://history.evil.example",
+                "emblem://u:p@settings",
+                "emblem://history:80",
+                "emblem://no such page",
+                "emblem://hist ory",
+            ] {
+                let got = interpret(text, engine);
+                assert!(
+                    matches!(got, Intent::UnknownPage { .. }),
+                    "{text:?} with {engine:?}: {got:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_unknown_page_carries_the_typed_name_made_safe() {
+        assert_eq!(unknown("emblem://nonsense").as_deref(), Some("nonsense"));
+        assert_eq!(
+            unknown("EMBLEM://NonSense/x?y#z").as_deref(),
+            Some("nonsense")
+        );
+        assert_eq!(unknown("emblem://newtab").as_deref(), Some("newtab"));
+        assert_eq!(unknown("emblem:history").as_deref(), Some("history"));
+        // `emblem://` alone, and a name with nothing readable in it, is an empty name.
+        for bare in [
+            "emblem://",
+            "emblem:",
+            "emblem:///",
+            "emblem://<>\"\u{202e}",
+        ] {
+            assert_eq!(unknown(bare).as_deref(), Some(""), "{bare:?}");
+        }
+        // Credentials and a port are never part of the name; nor are blanks and what follows.
+        assert_eq!(unknown("emblem://u:secret@nope").as_deref(), Some("nope"));
+        assert_eq!(unknown("emblem://nope:8080").as_deref(), Some("nope"));
+        assert_eq!(unknown("emblem://no such page").as_deref(), Some("no"));
+        // Only letters, digits, `-`, `_` and `.`: no markup, no direction marks, no newlines.
+        assert_eq!(
+            unknown("emblem://a<b>c\u{202e}d\u{200b}\u{e9}-f_g.h").as_deref(),
+            Some("abcd-f_g.h")
+        );
+        // The length is capped, and a cut is marked.
+        let long = format!("emblem://{}", "x".repeat(500));
+        let name = unknown(&long).unwrap_or_default();
+        assert_eq!(name.chars().count(), MAX_PAGE_NAME_CHARS + 1);
+        assert!(name.ends_with('\u{2026}'));
+        let exact = format!("emblem://{}", "y".repeat(MAX_PAGE_NAME_CHARS));
+        assert_eq!(unknown(&exact), Some("y".repeat(MAX_PAGE_NAME_CHARS)));
+    }
+
+    #[test]
+    fn emblem_pages_still_open() {
+        for page in [
+            "history",
+            "bookmarks",
+            "downloads",
+            "settings",
+            "hidden",
+            "passwords",
+            "welcome",
+        ] {
+            assert_eq!(go(&format!("emblem://{page}")), format!("emblem://{page}"));
+            assert_eq!(
+                go(&format!("Emblem://{}", page.to_ascii_uppercase())),
+                format!("emblem://{page}")
+            );
+        }
+        assert_eq!(go("emblem://reader?tab=3"), "emblem://reader?tab=3");
+        // Blanks after a known page are escaped, not a reason to search.
+        assert_eq!(go("emblem://history?q=a b"), "emblem://history?q=a%20b");
+        // `emblem` as a host with a port is a host, as any other name is (rule 4).
+        assert_eq!(go("emblem:8080"), "http://emblem:8080/");
+        // A word that only starts like the scheme is not it.
+        assert!(is_search("emblems: a history"));
+        assert!(is_search("emblem browser"));
     }
 
     #[test]

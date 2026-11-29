@@ -47,7 +47,7 @@ pub mod user_agent;
 pub mod vault;
 pub mod zoom;
 
-pub use address::{Intent, Search, Suggestion, interpret, rank, search};
+pub use address::{Intent, MAX_PAGE_NAME_CHARS, Search, Suggestion, interpret, rank, search};
 pub use bookmarks::{BookmarkError, BookmarkTree};
 pub use clean_link::strip_click_ids;
 pub use dialogs::{Dialog, DialogAnswer, DialogKind, Secret};

@@ -42,7 +42,9 @@ pub mod trash;
 pub mod unpack;
 pub mod user_temp;
 pub mod window;
-pub use app::{AboutInfo, Edit, activate_pid, send_edit, set_help_menu, show_about};
+pub use app::{
+    AboutInfo, Edit, activate_pid, close_tab_in_native_panel, send_edit, set_help_menu, show_about,
+};
 pub use dock::{Dock, reveal_in_finder};
 pub use error::SysError;
 pub use host_view::HostView;

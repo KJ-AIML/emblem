@@ -567,8 +567,8 @@ fn files_under(dir: &Path) -> Vec<PathBuf> {
     found
 }
 
-/// The first-run Welcome page (Review Focus 1 to 3): a new world shows it once, in a normal tab, and
-/// sets the marker as it opens, so the next launch (or one after a crash) does not show it again.
+/// The first-run Welcome page (Review Focus 1 to 3): a new world shows it once, in a normal tab (the
+/// blank one the restore left: the window has that one tab), and sets the marker as it opens, so the next launch (or one after a crash) does not show it again.
 #[test]
 fn a_new_profile_gets_welcome_once_and_a_relaunch_does_not() -> Res<()> {
     let dir = tempfile::tempdir()?;
@@ -590,6 +590,8 @@ fn a_new_profile_gets_welcome_once_and_a_relaunch_does_not() -> Res<()> {
     assert!(!tab.private);
     assert_eq!(run.state().strip.selected, Some(id));
     assert!(run.state().settings.welcome_shown);
+    // QA: Welcome took the blank tab the restore left; no empty tab sits beside it.
+    assert_eq!(run.state().strip.tabs.len(), 1, "{:?}", run.urls());
     // A crash right after: the marker was written when the page opened.
     run.finish();
     let mut run = Run::launch(dir.path())?;

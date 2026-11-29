@@ -234,6 +234,10 @@ pub(crate) enum SubmitKind {
     Search,
 }
 
+/// The start of `field.submit`'s message for `emblem:` text that is none of Emblem's pages; the
+/// page name follows it after `: ` (empty for `emblem://` alone).
+pub const NO_SUCH_PAGE: &str = "no such Emblem page";
+
 /// What `field.submit` answers.
 #[derive(Debug, Clone, Copy, Serialize, JsonSchema)]
 pub(crate) struct Submitted {
@@ -246,7 +250,10 @@ pub(crate) struct Submitted {
 /// settings): a page or a search. Both load in the selected tab (as `tab.navigate` does), or in
 /// a new tab when no tab is selected or `private` is true (a new private tab, selected from the
 /// window and a bench tab from a script, as `tab.new` does). Click IDs are taken off a page's URL
-/// (`clean_link`); a search URL is the engine's own. Nothing typed is `BadParams`.
+/// (`clean_link`); a search URL is the engine's own. Nothing typed is `BadParams`. `emblem:` text
+/// that is none of Emblem's pages (`emblem://nonsense`, `emblem://`) is `NotFound` with the message
+/// `NO_SUCH_PAGE`, `: ` and the name `interpret` made safe to show: nothing is opened, and nothing
+/// goes to the search engine (QA F-E).
 ///
 /// R4: for a script on a real world a private selected tab counts as no tab selected (the page
 /// opens in a bench tab, and the private tab is not touched), and `private: true` is
@@ -293,6 +300,14 @@ impl Command for FieldSubmit {
                 ErrorCode::BadParams,
                 "nothing typed",
             ),
+            Example::err(
+                SubmitParams {
+                    text: "emblem://nonsense".to_owned(),
+                    private: false,
+                },
+                ErrorCode::NotFound,
+                "no Emblem page of that name: nothing is opened or searched for",
+            ),
         ]
     }
 
@@ -309,6 +324,12 @@ impl Command for FieldSubmit {
         let (url, intent) = match interpret(&p.text, st.settings.search_engine) {
             Intent::Go(url) => (strip_click_ids(&url), SubmitKind::Go),
             Intent::Search { url, .. } => (url, SubmitKind::Search),
+            Intent::UnknownPage { name } => {
+                return Err(CmdError::new(
+                    ErrorCode::NotFound,
+                    format!("{NO_SUCH_PAGE}: {name}"),
+                ));
+            }
             Intent::Empty => return Err(CmdError::bad_params("nothing was typed")),
         };
         let selected = st

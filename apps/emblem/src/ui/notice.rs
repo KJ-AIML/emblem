@@ -280,6 +280,14 @@ pub fn error_text(command: &str, code: ErrorCode, message: &str) -> Option<Strin
             _ => Some(READER_UNAVAILABLE.to_owned()),
         };
     }
+    // An `emblem:` address typed in the field that is none of Emblem's pages (QA F-E): nothing was
+    // opened or searched for; the person is told so, the name as the engine made it safe.
+    if command == "field.submit"
+        && code == ErrorCode::NotFound
+        && let Some(said) = no_such_page(message)
+    {
+        return Some(said);
+    }
     // A reader address typed in the field, or sent to a tab (`cmds::internal::page_of`).
     if matches!(command, "field.submit" | "tab.new" | "tab.navigate")
         && code == ErrorCode::Unavailable
@@ -329,6 +337,32 @@ pub fn error_text(command: &str, code: ErrorCode, message: &str) -> Option<Strin
         // A list that moved: the item the person pressed Remove on is not there any more.
         "curtain.remove" if code == ErrorCode::NotFound => "That is already gone.".to_owned(),
         _ => generic(code).to_owned(),
+    })
+}
+
+/// What is said for `emblem://` typed with no page name after it.
+pub const NO_PAGE_NAME: &str = "Type a page name after emblem://, like emblem://history.";
+
+/// The longest page name told back, in characters: `interpret`'s cap and its ellipsis.
+const SHOWN_PAGE_NAME_CHARS: usize = emblem_domain::MAX_PAGE_NAME_CHARS + 1;
+
+/// What `field.submit` says for `emblem:` text that is none of Emblem's pages: its message is
+/// `cmds::NO_SUCH_PAGE`, `: ` and the name (`None` for any other message). The name is filtered
+/// again here (letters, digits, `-`, `_`, `.`, the cut's ellipsis; capped), so the sentence
+/// holds nothing else whatever the message carried.
+pub fn no_such_page(message: &str) -> Option<String> {
+    let name = message
+        .strip_prefix(emblem_engine::cmds::NO_SUCH_PAGE)?
+        .strip_prefix(": ")?;
+    let name: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '\u{2026}'))
+        .take(SHOWN_PAGE_NAME_CHARS)
+        .collect();
+    Some(if name.is_empty() {
+        NO_PAGE_NAME.to_owned()
+    } else {
+        format!("There is no Emblem page called {name}.")
     })
 }
 
@@ -1043,6 +1077,75 @@ mod tests {
                 .as_deref(),
             Some("Picture in picture is not available on this page.")
         );
+    }
+
+    /// QA F-E: what the window says for an `emblem:` address that is no page, from the real
+    /// engine's answer to `field.submit`.
+    #[test]
+    fn an_unknown_emblem_page_typed_says_there_is_no_such_page() {
+        use emblem_domain::BrowserState;
+        use emblem_engine::{Call, Engine, Outcome, Registry, cmds};
+        use emblem_testkit::{FakeClock, FakeHost, FakeWeb};
+        use std::sync::Arc;
+
+        let mut engine = Engine::new(
+            Registry::build(cmds::all()).unwrap(),
+            BrowserState::default(),
+            Arc::new(FakeClock::new(0)),
+        );
+        let (mut web, mut host) = (FakeWeb::new(), FakeHost::new());
+        let mut said = |text: &str| {
+            let got = engine.execute(
+                "field.submit",
+                json!({ "text": text }),
+                Call::ui(),
+                &mut web,
+                &mut host,
+            );
+            let got = got.map(|out| match out {
+                Outcome::Ready(v) => v,
+                Outcome::Pending(_) => Value::Null,
+            });
+            for_result("field.submit", &got).unwrap()
+        };
+        let nonsense = said("emblem://nonsense");
+        assert_eq!(nonsense.kind, NoticeKind::Problem);
+        assert_eq!(nonsense.text, "There is no Emblem page called nonsense.");
+        assert_eq!(
+            said("EMBLEM://NewTab/x?y").text,
+            "There is no Emblem page called newtab."
+        );
+        assert_eq!(said("emblem://").text, NO_PAGE_NAME);
+        assert_eq!(said("emblem://<>\u{202e}").text, NO_PAGE_NAME);
+        // A long name is cut, and the cut is shown.
+        let long = said(&format!("emblem://{}", "a".repeat(300))).text;
+        assert!(
+            long.contains('\u{2026}') && long.chars().count() < 80,
+            "{long}"
+        );
+        // Nothing went to the search engine.
+        assert!(web.applied.is_empty(), "{:?}", web.applied);
+    }
+
+    #[test]
+    fn only_the_engines_no_such_page_message_names_a_page() {
+        // Whatever a message carries beyond the safe characters is not shown.
+        let sent = format!(
+            "{}: a<script>b\nc\u{202e}d {}",
+            emblem_engine::cmds::NO_SUCH_PAGE,
+            "z".repeat(200)
+        );
+        let shown = no_such_page(&sent).unwrap();
+        assert!(
+            shown.starts_with("There is no Emblem page called ascriptbcdzz"),
+            "{shown}"
+        );
+        assert!(!shown.contains('<') && !shown.contains('\n') && !shown.contains('\u{202e}'));
+        assert!(shown.chars().count() < 80, "{shown}");
+        // Any other NotFound of the field is the generic words.
+        assert_eq!(no_such_page("no tab 3"), None);
+        let other = for_result("field.submit", &failed(ErrorCode::NotFound)).unwrap();
+        assert_eq!(other.text, generic(ErrorCode::NotFound));
     }
 
     #[test]
