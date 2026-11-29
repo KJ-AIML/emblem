@@ -1,27 +1,30 @@
 # Known issues in 0.1.0
 
-Found by driving the release build with a real mouse and keyboard before the first release (three passes, about 125 controls, test worlds only). None of these loses data or breaks browsing. They are listed so nobody has to find them by surprise. Only the first item is planned for a specific release; the rest are not scheduled yet.
+Found by driving the release build with a real mouse and keyboard before the first release (four passes, about 200 controls, test worlds only). Most of what those passes found was fixed before the release; what is left is listed here so nobody has to find it by surprise. None of it loses data. Nothing here is scheduled for a particular release.
 
 ## Worth knowing
 
-| Issue | What you see | Status |
-|---|---|---|
-| No message when a page cannot be loaded | A wrong address or a server that is down leaves the previous page on screen and shows nothing. It can feel like the app is stuck. | Planned for 0.1.1 (a "can't reach this address" notice) |
-| macOS asks "find devices on local networks" | The first time a page on your own network (a router page, a dev server) is opened, macOS shows its permission prompt. Emblem does not yet explain it in the prompt text. | Not scheduled |
-| Pausing a download the server cannot resume | If the server does not support resuming, Pause ends the download as Failed and there is no Resume button. Start it again from the page. | Not scheduled |
-| A download starting gives no sign | There is no badge on the Downloads button while a file is coming in; open the Downloads page to see it. | Not scheduled |
-| Settings is not keyboard-operable | The switches and steppers on the Settings page cannot be reached with Tab. Use the mouse. | Not scheduled |
+| Issue | What you see |
+|---|---|
+| macOS asks "find devices on local networks" | The first time a page on your own network (a router page, a dev server) is opened, macOS shows its permission prompt. The bundle does not yet carry a sentence of ours for it. |
+| JavaScript alert, confirm and sign-in banners | They are answered with the mouse. The keyboard answers only while a text field in the banner has the focus, and right after the click that raised the banner Return and Esc go to the page. This is on purpose: it stops a page from tricking a key press into "OK". |
+| A typed download address can ask "The page started it without a click" | In a tab whose last navigation was already a download, typing another download address shows that question although you typed the address. Choosing **Download** works. |
+| Esc does not stop a page that is loading | Use ⌘. or the stop button. |
 
 ## Smaller
 
-- Dialog banners (JavaScript alert, confirm, sign-in) are answered with the mouse. The keyboard answers only while a text field in the banner has focus. This is on purpose: it stops a page from tricking a key press into "OK".
-- A page's `window.open` call gets no window object back, even after "Always allow" for pop-ups on that site.
-- The blocked pop-ups bar does not always refresh after you change the choice.
+- A TLS handshake that fails without a certificate question (error -1200) says nothing.
+- Choosing Skip on a Welcome page that was opened beside a page leaves one extra blank tab.
+- Tab from the "Add a site" fields in Settings does not move on.
 - There is no right-click menu on a tab in the sidebar.
 - The window size is not restored at the next launch.
-- With the bookmarks bar on, the last lines of the Settings page (the Web Inspector note) are cut off at the bottom.
-- First launch opens the Welcome page next to an empty tab.
-- The confirm card for deleting a saved password does not name the entry. The tab-position choice in Settings does not close with Esc.
+- A page's `window.open` from a pop-up that was allowed returns a window; one that was blocked returns nothing (as in other browsers).
+- A normal tab's address suggestions can offer "Switch to tab" for a private tab (the sidebar shows private tabs too).
+- For an unknown `emblem://` page the suggestion list still says "Search for …"; choosing it shows the notice and searches nothing.
+- A notice that is not about a failed page ("Hidden…", "This tab has no web page to rename.") stays when you switch to another tab.
+- A page that failed to load changes its tab's letter icon to the failed host's.
+- The Bookmarks menu item still reads "Show Bookmarks Bar" while the bar is shown.
+- With about 13 tabs across the top, the selected tab shows only its icon and badge.
 
 ## Not in 0.1.0 (by plan)
 
