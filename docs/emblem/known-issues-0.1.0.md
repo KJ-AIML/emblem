@@ -6,7 +6,6 @@ Found by driving the release build with a real mouse and keyboard before the fir
 
 | Issue | What you see |
 |---|---|
-| macOS asks "find devices on local networks" | The first time a page on your own network (a router page, a dev server) is opened, macOS shows its permission prompt. The bundle does not yet carry a sentence of ours for it. |
 | JavaScript alert, confirm and sign-in banners | They are answered with the mouse. The keyboard answers only while a text field in the banner has the focus, and right after the click that raised the banner Return and Esc go to the page. This is on purpose: it stops a page from tricking a key press into "OK". |
 | A typed download address can ask "The page started it without a click" | In a tab whose last navigation was already a download, typing another download address shows that question although you typed the address. Choosing **Download** works. |
 | Esc does not stop a page that is loading | Use ⌘. or the stop button. |

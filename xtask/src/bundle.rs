@@ -117,6 +117,9 @@ fn xml_escape(s: &str) -> String {
 
 /// The bundle's `Info.plist` for app version `version`. Pure: the same text every time.
 ///
+/// What macOS shows under its "find devices on local networks" question (`NSLocalNetworkUsageDescription`).
+pub const LOCAL_NETWORK_USAGE: &str = "Emblem connects to devices on your own network only to open pages you ask for, such as your router's page or a site you are building.";
+
 /// `NSAllowsArbitraryLoadsInWebContent`: a browser's pages load `http://` sites, and without the
 /// key App Transport Security drops every cleartext load to a named host from a bundled app's
 /// web views (IP addresses and `localhost` are exempt, `ok.localhost` is not: the Shield control
@@ -126,6 +129,11 @@ fn xml_escape(s: &str) -> String {
 /// downloads should be. The three usage descriptions: a page may ask for the camera, the
 /// microphone or the location, and without the strings macOS ends an unsandboxed app that the
 /// person has let use one.
+///
+/// `NSLocalNetworkUsageDescription`: the first time a page on the person's own network (a router
+/// page, a development server, `192.168.x.x`) is opened, macOS asks "find devices on local networks";
+/// without the key the question carries no sentence of ours (QA 0.1.0: the prompt also stole the
+/// keyboard focus of the test runs).
 ///
 /// `id` is the bundle identifier: `BUNDLE_ID` for the shipped app; the bench's bundle has its own
 /// (`bench::BENCH_BUNDLE_ID`).
@@ -170,6 +178,7 @@ pub fn info_plist(version: &str, id: &str) -> String {
         ("NSCameraUsageDescription", usage("camera")),
         ("NSMicrophoneUsageDescription", usage("microphone")),
         ("NSLocationWhenInUseUsageDescription", usage("location")),
+        ("NSLocalNetworkUsageDescription", text(LOCAL_NETWORK_USAGE)),
     ]);
     let mut out = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
@@ -188,6 +197,43 @@ pub fn info_plist(version: &str, id: &str) -> String {
 /// `bench-seed`.
 pub fn build_args() -> Vec<&'static str> {
     vec!["build", "--release", "--locked", "-p", "emblem"]
+}
+
+/// What the home folder is written as in the shipped binary.
+pub const HOME_REMAP: &str = "/home/user";
+
+/// The rustc flags for the bundle's release build, or `None` to leave the environment as it is.
+/// The binary names the paths of the code it was built from (panic locations, the standard library
+/// and the registry's crates); built on a person's Mac they start with their home folder, which a
+/// downloaded app must not carry (QA 0.1.0 found the owner's folder name in the binary). So the
+/// build adds `--remap-path-prefix=<HOME>=/home/user` to the flags that are already set
+/// (`CARGO_ENCODED_RUSTFLAGS` first, else `RUSTFLAGS` split on blanks), and passes the lot as
+/// `CARGO_ENCODED_RUSTFLAGS`: its separator is not a blank, so a home folder with a space in its
+/// name stays one argument. Cargo keys its build cache on the flag list, so a bundle build and a
+/// plain `cargo build --release` do not share compiled crates. `None` when `HOME` is unset, empty
+/// or the root.
+pub fn bundle_rustflags(
+    encoded: Option<&str>,
+    plain: Option<&str>,
+    home: Option<&str>,
+) -> Option<Vec<String>> {
+    let home = home
+        .map(|h| h.trim_end_matches('/'))
+        .filter(|h| !h.is_empty())?;
+    let mut flags: Vec<String> = match (encoded, plain) {
+        (Some(e), _) => e
+            .split('\u{1f}')
+            .filter(|f| !f.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        (None, Some(p)) => p.split_whitespace().map(str::to_owned).collect(),
+        (None, None) => Vec::new(),
+    };
+    let remap = format!("--remap-path-prefix={home}={HOME_REMAP}");
+    if !flags.contains(&remap) {
+        flags.push(remap);
+    }
+    Some(flags)
 }
 
 /// The arguments of the feature check that runs before the build.
@@ -661,6 +707,15 @@ fn make_bundle(root: &Path, out: &Path, identity: Option<&str>) -> Result<PathBu
     let built = Instant::now();
     let mut cmd = crate::cargo_command();
     cmd.args(build_args()).current_dir(root);
+    // The shipped binary must not carry the build machine's home folder (the paths panics and debug
+    // info name): see `bundle_rustflags`.
+    if let Some(flags) = bundle_rustflags(
+        std::env::var("CARGO_ENCODED_RUSTFLAGS").ok().as_deref(),
+        std::env::var("RUSTFLAGS").ok().as_deref(),
+        std::env::var("HOME").ok().as_deref(),
+    ) {
+        cmd.env("CARGO_ENCODED_RUSTFLAGS", flags.join("\u{1f}"));
+    }
     bench::run_status(cmd, &format!("cargo {}", build_args().join(" ")))?;
     println!("bundle: built in {:.1?}", built.elapsed());
 
@@ -957,6 +1012,13 @@ mod tests {
                 "{key}"
             );
         }
+        // The local-network question carries a sentence of ours, and the sentence promises nothing
+        // the app does not do.
+        assert_eq!(
+            get(&plist, "NSLocalNetworkUsageDescription"),
+            Some(&s(LOCAL_NETWORK_USAGE)),
+        );
+        assert!(LOCAL_NETWORK_USAGE.len() > 40 && LOCAL_NETWORK_USAGE.is_ascii());
         // no key twice (a dict reader would keep only one of them)
         let mut keys: Vec<&str> = plist.iter().map(|(k, _)| k.as_str()).collect();
         let n = keys.len();
@@ -1005,6 +1067,53 @@ mod tests {
     }
 
     // ---- the build ---------------------------------------------------------------------------
+
+    #[test]
+    fn the_bundle_build_remaps_the_home_folder_and_keeps_the_flags_already_set() {
+        let remap = "--remap-path-prefix=/Users/jo=/home/user".to_owned();
+        // nothing set: just the remap
+        assert_eq!(
+            bundle_rustflags(None, None, Some("/Users/jo")),
+            Some(vec![remap.clone()])
+        );
+        // a trailing slash does not change the prefix
+        assert_eq!(
+            bundle_rustflags(None, None, Some("/Users/jo/")),
+            Some(vec![remap.clone()])
+        );
+        // RUSTFLAGS set: kept, split on blanks, remap last
+        assert_eq!(
+            bundle_rustflags(None, Some("-C target-cpu=native"), Some("/Users/jo")),
+            Some(vec!["-C".into(), "target-cpu=native".into(), remap.clone()])
+        );
+        // the encoded variable wins over RUSTFLAGS, as it does in cargo
+        assert_eq!(
+            bundle_rustflags(Some("-Cx\u{1f}-Cy"), Some("-Cz"), Some("/Users/jo")),
+            Some(vec!["-Cx".into(), "-Cy".into(), remap.clone()])
+        );
+        // already there: not added twice
+        assert_eq!(
+            bundle_rustflags(None, Some(&remap), Some("/Users/jo")),
+            Some(vec![remap.clone()])
+        );
+        // a home folder with a blank in it stays ONE argument
+        assert_eq!(
+            bundle_rustflags(None, None, Some("/Users/Jo Smith")),
+            Some(vec![
+                "--remap-path-prefix=/Users/Jo Smith=/home/user".into()
+            ])
+        );
+        // no usable home: leave the environment alone
+        for home in [None, Some(""), Some("/")] {
+            assert_eq!(bundle_rustflags(None, Some("-Cx"), home), None, "{home:?}");
+        }
+        // the build step actually uses it
+        let source = include_str!("bundle.rs");
+        let step = &source[source.find("fn make_bundle(").unwrap()..];
+        let step = &step[..step.find("\n}\n").unwrap()];
+        assert!(step.contains("bundle_rustflags("), "{step}");
+        assert!(step.contains("CARGO_ENCODED_RUSTFLAGS"), "{step}");
+    }
 
     #[test]
     fn bundle_build_excludes_bench_seed() {
