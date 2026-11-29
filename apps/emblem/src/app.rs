@@ -1746,10 +1746,23 @@ pub fn run_unless_silent<R>(id: &str, spaces_on: bool, run: impl FnOnce() -> R) 
     }
 }
 
+/// Does command `id` go to a native panel that has the keyboard instead of to the browser? Only
+/// Close Tab asks (`ask`: `platform::close_tab_in_native_panel`, which closes the About panel and
+/// answers `true`); every other command runs as it always did, and `ask` is not called for it.
+pub fn native_panel_takes(id: &str, ask: impl FnOnce() -> bool) -> bool {
+    id == "tab.close" && ask()
+}
+
 /// Registers what the app's commands, keys and menu items do.
 fn install_command_handlers(browser: &Entity<Browser>, cx: &mut App) {
     let runner = browser.clone();
     cx.on_action(move |command: &RunCommand, cx: &mut App| {
+        if trampoline::guard(|| {
+            native_panel_takes(command.id, crate::platform::close_tab_in_native_panel)
+        }) {
+            // ⌘W with the About panel in front closed that panel: no tab closes (QA F-D).
+            return;
+        }
         let ran = with_browser(&runner, cx, |b, cx| {
             run_unless_silent(command.id, b.state().settings.flags.spaces, || {
                 b.ui(command.id, command.params(), cx)
@@ -2080,6 +2093,37 @@ mod tests {
         }
         // ctrl-Tab is a tab key with a ctrl in it: it stays.
         assert!(off.contains(&"ctrl-tab"));
+    }
+
+    /// QA F-D: only Close Tab asks whether a native panel (the About panel) has the keyboard, and
+    /// when one took it the tab is not closed; when the browser has it the tab closes.
+    #[test]
+    fn close_tab_goes_to_a_native_panel_that_has_the_keyboard() {
+        assert!(native_panel_takes("tab.close", || true));
+        assert!(!native_panel_takes("tab.close", || false));
+        // Every other command runs as before, without a look at the key window.
+        for id in [
+            "tab.new",
+            "tab.reopen",
+            "tab.reload",
+            "window.toggleSidebar",
+        ] {
+            assert!(
+                !native_panel_takes(id, unreachable_ask),
+                "{id} asked the key window"
+            );
+        }
+        // The RunCommand handler asks before it runs anything.
+        let source = include_str!("app.rs");
+        let handlers = &source[source.find("fn install_command_handlers(").unwrap()..];
+        let ask = handlers.find("native_panel_takes(command.id").unwrap();
+        let run = handlers.find("run_unless_silent(command.id").unwrap();
+        assert!(ask < run);
+    }
+
+    fn unreachable_ask() -> bool {
+        // Answering `true` here would wrongly swallow the command: the assertion above catches it.
+        true
     }
 
     /// The handlers let a key the flag-off app does not take go on, and the install follows the

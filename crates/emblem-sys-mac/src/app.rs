@@ -5,7 +5,9 @@
 //!
 //! The standard menus' two AppKit halves that GPUI at the pinned revision does not do: the About
 //! panel (`show_about`) and the Help menu (`set_help_menu`, which makes AppKit put its search field
-//! in the menu the app names "Help"). Hide, Hide Others, Show All, Minimize and Zoom are GPUI's own
+//! in the menu the app names "Help"), and Close Tab's look at the key window
+//! (`close_tab_in_native_panel`: ⌘W with the About panel in front closes the panel, not a tab).
+//! Hide, Hide Others, Show All, Minimize and Zoom are GPUI's own
 //! (`App::hide`, `Window::minimize_window`, ...), so the app does them without AppKit calls.
 //!
 //! GPUI builds the menu bar (`set_menus`). Its `OsAction` items send `cut:`, `copy:`, `paste:` and
@@ -17,14 +19,14 @@
 
 use emblem_domain::ExternalUrl;
 use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
-use objc2::{AnyThread, MainThreadMarker, sel};
+use objc2::runtime::{AnyObject, NSObjectProtocol};
+use objc2::{AnyThread, ClassType, MainThreadMarker, sel};
 use objc2_app_kit::{
     NSAboutPanelOptionApplicationName, NSAboutPanelOptionApplicationVersion,
     NSAboutPanelOptionCredits, NSAboutPanelOptionKey, NSApplication,
     NSApplicationActivationOptions, NSColor, NSFont, NSFontAttributeName,
     NSForegroundColorAttributeName, NSMutableParagraphStyle, NSParagraphStyleAttributeName,
-    NSRunningApplication, NSTextAlignment, NSWorkspace,
+    NSRunningApplication, NSSavePanel, NSTextAlignment, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_foundation::{
     NSAttributedString, NSBundle, NSDictionary, NSFileManager, NSString, NSURL,
@@ -238,6 +240,79 @@ pub fn show_about(info: &AboutInfo<'_>) -> bool {
     true
 }
 
+/// The class names of GPUI's own windows (`gpui_macos` `window.rs`): the browser window is a
+/// `GPUIWindow`; the overlays (`overlay`) are `GPUIPanel`s.
+const GPUI_WINDOW_CLASSES: [&str; 2] = ["GPUIWindow", "GPUIPanel"];
+
+/// What the window that has the keyboard is, as far as Close Tab (⌘W) cares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyWindow<'a> {
+    /// Its Objective-C class name (`GPUIWindow` for the browser window).
+    pub class_name: &'a str,
+    /// It is a sheet attached to another window.
+    pub sheet: bool,
+    /// It is an open or save panel (`NSSavePanel` or a subclass): its completion handler must run,
+    /// which closing its window would skip.
+    pub file_panel: bool,
+    /// It has a close button (`NSWindowStyleMask::Closable`).
+    pub closable: bool,
+}
+
+/// What Close Tab (⌘W, File > Close Tab) does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseTabTarget {
+    /// The browser has the keyboard (or no window has): the selected tab closes.
+    Tab,
+    /// A native panel of AppKit's has it (the About panel, a detached Web Inspector): it closes,
+    /// as its close button would, and no tab does.
+    Panel,
+    /// A native window that must not be closed this way has it (a sheet, an open or save panel,
+    /// one with no close button): nothing happens, and no tab closes either.
+    Nothing,
+}
+
+/// Decides Close Tab from the window that has the keyboard (`None`: no window has it). Only one of
+/// GPUI's windows lets the tab close: ⌘W with the About panel in front must never close a tab
+/// behind it.
+pub fn close_tab_target(key: Option<&KeyWindow<'_>>) -> CloseTabTarget {
+    match key {
+        None => CloseTabTarget::Tab,
+        Some(window) if GPUI_WINDOW_CLASSES.contains(&window.class_name) => CloseTabTarget::Tab,
+        Some(window) if window.sheet || window.file_panel || !window.closable => {
+            CloseTabTarget::Nothing
+        }
+        Some(_) => CloseTabTarget::Panel,
+    }
+}
+
+/// Close Tab's first step: when a native (non-GPUI) window has the keyboard, closes it if it is a
+/// plain panel (`close_tab_target`: `performClose:`, the close button's own path) and answers
+/// `true`: the caller must not close a tab then. `false` when the browser (or nothing) has the
+/// keyboard, and off the main thread (the caller closes the tab, as before).
+pub fn close_tab_in_native_panel() -> bool {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return false;
+    };
+    let Some(window) = NSApplication::sharedApplication(mtm).keyWindow() else {
+        return false;
+    };
+    let class_name = window.class().name().to_string_lossy().into_owned();
+    let facts = KeyWindow {
+        class_name: &class_name,
+        sheet: window.isSheet(),
+        file_panel: window.isKindOfClass(NSSavePanel::class()),
+        closable: window.styleMask().contains(NSWindowStyleMask::Closable),
+    };
+    match close_tab_target(Some(&facts)) {
+        CloseTabTarget::Tab => false,
+        CloseTabTarget::Panel => {
+            window.performClose(None);
+            true
+        }
+        CloseTabTarget::Nothing => true,
+    }
+}
+
 /// Makes the menu titled `title` in the app's menu bar the Help menu (`NSApp.helpMenu`), so AppKit
 /// puts its search field at the top: typing there finds any menu item of the app. GPUI at the
 /// pinned revision builds the menu but never names it (it does name "Window" and "Services").
@@ -404,6 +479,76 @@ mod tests {
         };
         assert!(!show_about(&info));
         assert!(!set_help_menu("Help"));
+    }
+
+    fn key(class_name: &str) -> KeyWindow<'_> {
+        KeyWindow {
+            class_name,
+            sheet: false,
+            file_panel: false,
+            closable: true,
+        }
+    }
+
+    /// QA F-D: ⌘W with the About panel in front closed the selected tab behind it.
+    #[test]
+    fn close_tab_closes_a_native_panel_never_the_tab_behind_it() {
+        // The browser window (or nothing) has the keyboard: the tab closes.
+        assert_eq!(close_tab_target(None), CloseTabTarget::Tab);
+        assert_eq!(
+            close_tab_target(Some(&key("GPUIWindow"))),
+            CloseTabTarget::Tab
+        );
+        assert_eq!(
+            close_tab_target(Some(&key("GPUIPanel"))),
+            CloseTabTarget::Tab
+        );
+        // The About panel, a detached Web Inspector, the colour panel: the panel closes.
+        for native in ["NSPanel", "NSWindow", "WKInspectorWindow", "NSColorPanel"] {
+            assert_eq!(
+                close_tab_target(Some(&key(native))),
+                CloseTabTarget::Panel,
+                "{native}"
+            );
+        }
+        // A name that only looks like GPUI's is not one of its windows.
+        assert_eq!(
+            close_tab_target(Some(&key("GPUIWindowX"))),
+            CloseTabTarget::Panel
+        );
+        // A sheet, an open or save panel, a window with no close button: left alone, and no tab
+        // closes either.
+        let sheet = KeyWindow {
+            sheet: true,
+            ..key("NSPanel")
+        };
+        let file = KeyWindow {
+            file_panel: true,
+            ..key("NSSavePanel")
+        };
+        let fixed = KeyWindow {
+            closable: false,
+            ..key("NSPanel")
+        };
+        for window in [sheet, file, fixed] {
+            assert_eq!(
+                close_tab_target(Some(&window)),
+                CloseTabTarget::Nothing,
+                "{window:?}"
+            );
+        }
+        // GPUI's own windows close the tab whatever their style says.
+        let browser = KeyWindow {
+            closable: false,
+            ..key("GPUIWindow")
+        };
+        assert_eq!(close_tab_target(Some(&browser)), CloseTabTarget::Tab);
+    }
+
+    #[test]
+    fn close_tab_off_the_main_thread_leaves_it_to_the_tab() {
+        // libtest runs tests on worker threads: no key window is read, the tab closes as before.
+        assert!(!close_tab_in_native_panel());
     }
 
     #[test]
