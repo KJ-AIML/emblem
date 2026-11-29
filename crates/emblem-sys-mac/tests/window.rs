@@ -19,7 +19,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use emblem_primitives::SurfaceId;
-use emblem_sys_mac::{HostView, Overlay, pressure, trampoline};
+use emblem_sys_mac::{
+    CloseTabTarget, HostView, Overlay, close_tab_target_of, pressure, trampoline,
+};
 use gpui::{
     App, AppContext, AsyncApp, Bounds, Context, Div, FocusHandle, KeyBinding, KeyDownEvent,
     MouseButton, MouseMoveEvent, Pixels, Render, Window, WindowBounds, WindowHandle, WindowOptions,
@@ -30,10 +32,13 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject};
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-    NSApplication, NSEvent, NSEventModifierFlags, NSEventType, NSResponder, NSView, NSWindow,
-    NSWindowButton, NSWindowStyleMask,
+    NSApplication, NSBackingStoreType, NSEvent, NSEventModifierFlags, NSEventType, NSPanel,
+    NSResponder, NSView, NSWindow, NSWindowButton, NSWindowStyleMask,
 };
-use objc2_foundation::{NSPoint, NSProcessInfo, NSRect, NSSize, NSString};
+use objc2_foundation::{
+    NSKeyValueObservingOptions, NSObjectNSKeyValueObserverRegistration, NSPoint, NSProcessInfo,
+    NSRect, NSSize, NSString,
+};
 
 const NAME: &str = "window_hosting_and_overlay";
 const BAR: f32 = 40.0;
@@ -764,6 +769,70 @@ async fn run(handle: WindowHandle<Root>, host: Host, cx: &mut AsyncApp) -> Repor
         format!("view {}", class_name(&gpui_view)),
     );
     wait(cx, 300).await;
+
+    // ---- Close Tab (⌘W): which window it closes (QA pass C: it closed the whole browser window) ----
+    // The decision is made from the REAL window's class, which at run time is a KVO subclass of
+    // `GPUIWindow` once anything observes the window: both forms must give the tab. The check
+    // makes sure the KVO subclass is really there, so it cannot pass vacuously.
+    let plain_class = class_name(&ns_window);
+    r.check(
+        "close tab: the GPUI window closes the tab",
+        close_tab_target_of(&ns_window) == CloseTabTarget::Tab,
+        format!("class {plain_class}"),
+    );
+    let observer = NSObject::new();
+    let key_path = NSString::from_str("alphaValue");
+    // SAFETY: on the main thread; `observer` is a plain NSObject that is removed below before it is
+    // dropped, and "alphaValue" is not changed while it observes, so `observeValueForKeyPath:` (which
+    // NSObject does not implement) is never sent.
+    unsafe {
+        ns_window.addObserver_forKeyPath_options_context(
+            &observer,
+            &key_path,
+            NSKeyValueObservingOptions::New,
+            std::ptr::null_mut(),
+        );
+    }
+    let observed_class = class_name(&ns_window);
+    r.check(
+        "close tab: the observed GPUI window (KVO subclass) closes the tab",
+        observed_class.starts_with("NSKVONotifying_")
+            && close_tab_target_of(&ns_window) == CloseTabTarget::Tab,
+        format!("class {observed_class}"),
+    );
+    // SAFETY: the observer added just above, with the same key path.
+    unsafe { ns_window.removeObserver_forKeyPath(&observer, &key_path) };
+    // A plain NSPanel (what the About panel is, `orderFrontStandardAboutPanel`) is the one window
+    // Close Tab closes itself; a plain NSWindow is not.
+    let about_like = NSPanel::initWithContentRect_styleMask_backing_defer(
+        mtm.alloc::<NSPanel>(),
+        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(200.0, 100.0)),
+        NSWindowStyleMask::Titled | NSWindowStyleMask::Closable,
+        NSBackingStoreType::Buffered,
+        false,
+    );
+    r.check(
+        "close tab: a plain NSPanel is closed, not the tab",
+        close_tab_target_of(&about_like) == CloseTabTarget::Panel,
+        format!("class {}", class_name(&about_like)),
+    );
+    // SAFETY: as above, on the panel.
+    unsafe {
+        about_like.addObserver_forKeyPath_options_context(
+            &observer,
+            &key_path,
+            NSKeyValueObservingOptions::New,
+            std::ptr::null_mut(),
+        );
+    }
+    r.check(
+        "close tab: a plain NSPanel under KVO is still closed, not the tab",
+        class_name(&about_like).starts_with("NSKVONotifying_")
+            && close_tab_target_of(&about_like) == CloseTabTarget::Panel,
+        format!("class {}", class_name(&about_like)),
+    );
+    // SAFETY: the observer added just above, with the same key path.
+    unsafe { about_like.removeObserver_forKeyPath(&observer, &key_path) };
 
     // ---- place: the slot's canvas places the probe on every frame ----
     let probe = KeyProbe::new_view(mtm);

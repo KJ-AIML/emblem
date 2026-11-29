@@ -26,7 +26,7 @@ use objc2_app_kit::{
     NSAboutPanelOptionCredits, NSAboutPanelOptionKey, NSApplication,
     NSApplicationActivationOptions, NSColor, NSFont, NSFontAttributeName,
     NSForegroundColorAttributeName, NSMutableParagraphStyle, NSParagraphStyleAttributeName,
-    NSRunningApplication, NSSavePanel, NSTextAlignment, NSWindowStyleMask, NSWorkspace,
+    NSRunningApplication, NSSavePanel, NSTextAlignment, NSWindow, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_foundation::{
     NSAttributedString, NSBundle, NSDictionary, NSFileManager, NSString, NSURL,
@@ -240,14 +240,22 @@ pub fn show_about(info: &AboutInfo<'_>) -> bool {
     true
 }
 
-/// The class names of GPUI's own windows (`gpui_macos` `window.rs`): the browser window is a
-/// `GPUIWindow`; the overlays (`overlay`) are `GPUIPanel`s.
-const GPUI_WINDOW_CLASSES: [&str; 2] = ["GPUIWindow", "GPUIPanel"];
+/// What Objective-C puts before a class name when an object of it is observed with KVO: the object's
+/// class becomes a hidden subclass `NSKVONotifying_<Class>`. The browser window is one at run time
+/// (`NSKVONotifying_GPUIWindow`), which a check of the plain name misses (QA pass C, release-blocker:
+/// ⌘W closed the whole window).
+const KVO_PREFIX: &str = "NSKVONotifying_";
+
+/// Is `class_name` exactly AppKit's plain `NSPanel` (the standard About panel is one), looking past
+/// KVO's hidden subclass? GPUI's own windows (`GPUIWindow`, `GPUIPanel`) and every other class are not.
+pub fn is_plain_panel(class_name: &str) -> bool {
+    class_name.strip_prefix(KVO_PREFIX).unwrap_or(class_name) == "NSPanel"
+}
 
 /// What the window that has the keyboard is, as far as Close Tab (⌘W) cares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeyWindow<'a> {
-    /// Its Objective-C class name (`GPUIWindow` for the browser window).
+    /// Its Objective-C class name (`NSKVONotifying_GPUIWindow` for the browser window at run time).
     pub class_name: &'a str,
     /// It is a sheet attached to another window.
     pub sheet: bool,
@@ -263,7 +271,7 @@ pub struct KeyWindow<'a> {
 pub enum CloseTabTarget {
     /// The browser has the keyboard (or no window has): the selected tab closes.
     Tab,
-    /// A native panel of AppKit's has it (the About panel, a detached Web Inspector): it closes,
+    /// AppKit's plain panel has it (the About panel): it closes,
     /// as its close button would, and no tab does.
     Panel,
     /// A native window that must not be closed this way has it (a sheet, an open or save panel,
@@ -271,18 +279,35 @@ pub enum CloseTabTarget {
     Nothing,
 }
 
-/// Decides Close Tab from the window that has the keyboard (`None`: no window has it). Only one of
-/// GPUI's windows lets the tab close: ⌘W with the About panel in front must never close a tab
-/// behind it.
+/// Decides Close Tab from the window that has the keyboard (`None`: no window has it). The default
+/// is the tab: Close Tab closes a panel only when the key window is positively AppKit's plain
+/// `NSPanel` (the About panel), so ⌘W with the About panel in front never closes a tab behind it and
+/// no other window of the app, GPUI's above all, is ever closed instead of the tab. A sheet or an
+/// open or save panel is left alone (closing its window would skip its completion handler), and
+/// no tab closes either.
 pub fn close_tab_target(key: Option<&KeyWindow<'_>>) -> CloseTabTarget {
     match key {
         None => CloseTabTarget::Tab,
-        Some(window) if GPUI_WINDOW_CLASSES.contains(&window.class_name) => CloseTabTarget::Tab,
-        Some(window) if window.sheet || window.file_panel || !window.closable => {
-            CloseTabTarget::Nothing
+        Some(window) if window.sheet || window.file_panel => CloseTabTarget::Nothing,
+        Some(window) if is_plain_panel(window.class_name) && window.closable => {
+            CloseTabTarget::Panel
         }
-        Some(_) => CloseTabTarget::Panel,
+        Some(window) if is_plain_panel(window.class_name) => CloseTabTarget::Nothing,
+        Some(_) => CloseTabTarget::Tab,
     }
+}
+
+/// `close_tab_target` for a real window: its class, whether it is a sheet or an open or save panel,
+/// and whether it has a close button.
+pub fn close_tab_target_of(window: &NSWindow) -> CloseTabTarget {
+    let class_name = window.class().name().to_string_lossy().into_owned();
+    let facts = KeyWindow {
+        class_name: &class_name,
+        sheet: window.isSheet(),
+        file_panel: window.isKindOfClass(NSSavePanel::class()),
+        closable: window.styleMask().contains(NSWindowStyleMask::Closable),
+    };
+    close_tab_target(Some(&facts))
 }
 
 /// Close Tab's first step: when a native (non-GPUI) window has the keyboard, closes it if it is a
@@ -296,14 +321,7 @@ pub fn close_tab_in_native_panel() -> bool {
     let Some(window) = NSApplication::sharedApplication(mtm).keyWindow() else {
         return false;
     };
-    let class_name = window.class().name().to_string_lossy().into_owned();
-    let facts = KeyWindow {
-        class_name: &class_name,
-        sheet: window.isSheet(),
-        file_panel: window.isKindOfClass(NSSavePanel::class()),
-        closable: window.styleMask().contains(NSWindowStyleMask::Closable),
-    };
-    match close_tab_target(Some(&facts)) {
+    match close_tab_target_of(&window) {
         CloseTabTarget::Tab => false,
         CloseTabTarget::Panel => {
             window.performClose(None);
@@ -490,33 +508,42 @@ mod tests {
         }
     }
 
-    /// QA F-D: ⌘W with the About panel in front closed the selected tab behind it.
+    /// QA F-D: ⌘W with the About panel in front closed the selected tab behind it. QA pass C: the
+    /// first fix closed the whole browser window, whose class at run time is
+    /// `NSKVONotifying_GPUIWindow`. The default is the tab; only a plain `NSPanel` is closed.
     #[test]
-    fn close_tab_closes_a_native_panel_never_the_tab_behind_it() {
-        // The browser window (or nothing) has the keyboard: the tab closes.
+    fn close_tab_closes_the_about_panel_and_never_anything_else() {
         assert_eq!(close_tab_target(None), CloseTabTarget::Tab);
-        assert_eq!(
-            close_tab_target(Some(&key("GPUIWindow"))),
-            CloseTabTarget::Tab
-        );
-        assert_eq!(
-            close_tab_target(Some(&key("GPUIPanel"))),
-            CloseTabTarget::Tab
-        );
-        // The About panel, a detached Web Inspector, the colour panel: the panel closes.
-        for native in ["NSPanel", "NSWindow", "WKInspectorWindow", "NSColorPanel"] {
+        // The browser window, with and without KVO's hidden subclass, GPUI's overlay panels, and
+        // every other kind of window: the tab closes, as it always did.
+        for tab in [
+            "GPUIWindow",
+            "NSKVONotifying_GPUIWindow",
+            "GPUIPanel",
+            "NSKVONotifying_GPUIPanel",
+            "NSWindow",
+            "NSKVONotifying_NSWindow",
+            "WKInspectorWindow",
+            "NSColorPanel",
+            "GPUIWindowX",
+            "NSPanelX",
+            "",
+        ] {
             assert_eq!(
-                close_tab_target(Some(&key(native))),
-                CloseTabTarget::Panel,
-                "{native}"
+                close_tab_target(Some(&key(tab))),
+                CloseTabTarget::Tab,
+                "{tab}"
             );
         }
-        // A name that only looks like GPUI's is not one of its windows.
-        assert_eq!(
-            close_tab_target(Some(&key("GPUIWindowX"))),
-            CloseTabTarget::Panel
-        );
-        // A sheet, an open or save panel, a window with no close button: left alone, and no tab
+        // The About panel: the panel closes.
+        for panel in ["NSPanel", "NSKVONotifying_NSPanel"] {
+            assert_eq!(
+                close_tab_target(Some(&key(panel))),
+                CloseTabTarget::Panel,
+                "{panel}"
+            );
+        }
+        // A sheet, an open or save panel, a panel with no close button: left alone, and no tab
         // closes either.
         let sheet = KeyWindow {
             sheet: true,
@@ -540,7 +567,7 @@ mod tests {
         // GPUI's own windows close the tab whatever their style says.
         let browser = KeyWindow {
             closable: false,
-            ..key("GPUIWindow")
+            ..key("NSKVONotifying_GPUIWindow")
         };
         assert_eq!(close_tab_target(Some(&browser)), CloseTabTarget::Tab);
     }

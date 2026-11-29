@@ -612,12 +612,23 @@ impl SettingsPage {
     }
 
     /// A key while a picker's options hold the keyboard: Esc closes them (`picker_after_key`).
-    fn picker_key(&mut self, e: &KeyDownEvent, cx: &mut Context<SettingsPage>) {
+    fn picker_key(
+        &mut self,
+        e: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<SettingsPage>,
+    ) {
         let m = &e.keystroke.modifiers;
         let modified = m.platform || m.control || m.alt || m.function || m.shift;
         let (open, taken) = picker_after_key(self.open_picker, &e.keystroke.key, modified);
         if taken {
             self.open_picker = open;
+            // The options that held the keyboard are not drawn any more: give it back to the page
+            // (the slot), where Tab comes in again. Left on them, the keyboard was lost until a
+            // click (QA pass C).
+            if open.is_none() {
+                window.focus(&self.slot_focus, cx);
+            }
             cx.stop_propagation();
             cx.notify();
         }
@@ -872,9 +883,9 @@ impl SettingsPage {
                         .on_key_down(cx.listener(guarded(
                             |this: &mut SettingsPage,
                              e: &KeyDownEvent,
-                             _: &mut Window,
+                             window: &mut Window,
                              cx: &mut Context<SettingsPage>| {
-                                this.picker_key(e, cx)
+                                this.picker_key(e, window, cx)
                             },
                         )))
                         .flex()
@@ -1138,7 +1149,16 @@ mod tests {
             options.contains(".track_focus(&self.picker_focus)"),
             "{options}"
         );
-        assert!(options.contains("this.picker_key(e, cx)"), "{options}");
+        assert!(
+            options.contains("this.picker_key(e, window, cx)"),
+            "{options}"
+        );
+        let key_fn = &source[source.find("    fn picker_key(").unwrap()..];
+        let key_fn = &key_fn[..key_fn.find("\n    }\n").unwrap()];
+        assert!(
+            key_fn.contains("window.focus(&self.slot_focus, cx);"),
+            "closing the picker must hand the keyboard back to the page: {key_fn}"
+        );
         assert!(source.contains("window.focus(&self.picker_focus, cx)"));
         assert!(source.contains("this.focus_picker = this.open_picker.is_some();"));
     }

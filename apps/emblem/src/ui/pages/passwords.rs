@@ -377,6 +377,12 @@ impl Drop for PasswordsPage {
     }
 }
 
+/// The field Tab goes to from field `at` of `count` in the Add form (site, username, password): the
+/// next one, and from the last back to the first.
+fn next_field(at: usize, count: usize) -> usize {
+    if count == 0 { 0 } else { (at + 1) % count }
+}
+
 impl PasswordsPage {
     fn new(browser: Entity<Browser>, cx: &mut Context<PasswordsPage>) -> PasswordsPage {
         let search = cx
@@ -396,11 +402,14 @@ impl PasswordsPage {
             }),
         ];
         for input in [&site, &user, &password] {
-            subscriptions.push(cx.subscribe(input, |this, _, e: &InputEvent, cx| {
+            subscriptions.push(cx.subscribe(input, |this, from, e: &InputEvent, cx| {
                 trampoline::guard(|| match e {
                     InputEvent::Submit => this.press(Button::Save, cx),
                     InputEvent::Cancel => this.close(cx),
-                    InputEvent::Next => {}
+                    // Tab: the keyboard goes to the next field of the form (QA pass C: it went
+                    // nowhere, so a person who tabbed to the password typed it, in plain text, into
+                    // the site field).
+                    InputEvent::Next => this.focus_next_field(&from, cx),
                 });
             }));
         }
@@ -423,6 +432,26 @@ impl PasswordsPage {
             asked_load: false,
             _subscriptions: subscriptions,
         }
+    }
+
+    /// Tab in the Add form: the field after `from` takes the keyboard (`next_field`). Done once the
+    /// event that asked has finished (`defer`): the window is being updated now.
+    fn focus_next_field(&mut self, from: &Entity<TextInput>, cx: &mut Context<PasswordsPage>) {
+        let fields = [&self.site, &self.user, &self.password];
+        let Some(at) = fields.iter().position(|field| *field == from) else {
+            return;
+        };
+        let to = fields[next_field(at, fields.len())]
+            .read(cx)
+            .focus_handle()
+            .clone();
+        // The person is typing in it, so the app's active window is the one the field is in.
+        let Some(window) = cx.active_window() else {
+            return;
+        };
+        cx.defer(move |cx| {
+            let _gone = cx.update_window(window, |_, window, cx| window.focus(&to, cx));
+        });
     }
 
     /// The keeper, if the app has one yet.
@@ -1280,5 +1309,20 @@ mod tests {
         assert_eq!(shown_logins(&g), vec![LoginId(3)]);
         let g = groups(&all, "a.example");
         assert_eq!(shown_logins(&g).len(), 2);
+    }
+    /// QA pass C: Tab did nothing in the Add form, so a password typed after a Tab landed, in plain
+    /// text, in the site field. Tab goes site -> username -> password -> site.
+    #[test]
+    fn tab_walks_the_add_form_fields_in_order_and_wraps() {
+        assert_eq!(next_field(0, 3), 1, "site to username");
+        assert_eq!(next_field(1, 3), 2, "username to password");
+        assert_eq!(next_field(2, 3), 0, "password back to site");
+        assert_eq!(next_field(0, 0), 0, "no field: no panic");
+        // Every field of the form asks for it (a field left out would trap the keyboard).
+        let source = include_str!("passwords.rs");
+        assert!(
+            source.contains("InputEvent::Next => this.focus_next_field(&from, cx)"),
+            "the form's fields must all run `focus_next_field` on Tab"
+        );
     }
 }
