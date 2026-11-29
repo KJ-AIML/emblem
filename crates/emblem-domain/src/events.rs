@@ -19,7 +19,7 @@ use crate::popups::BlockedPopup;
 use crate::profiles::Profile;
 use crate::spaces::Space;
 use crate::state::BrowserState;
-use crate::tabs::{Hold, Life, Pressure, Tab};
+use crate::tabs::{Hold, Life, LoadFailure, Pressure, Tab};
 use crate::update::UpdateState;
 use crate::vault::{Kept, OfferShown, SavePrompt, signin};
 
@@ -217,6 +217,15 @@ pub enum Event {
         id: TabId,
         at: Millis,
     },
+    /// The load of the tab `id` failed before it became a page, for `why` (a wrong address, a
+    /// server that is down, no network): the tab keeps the page it had and remembers the failure
+    /// (`Tab::failed`) so the window can say it. `url` is the address that failed, when the web
+    /// engine could read it. Runtime only, so never written, whatever the tab (R4).
+    TabLoadFailed {
+        id: TabId,
+        url: Option<SiteUrl>,
+        why: LoadFailure,
+    },
     /// The tab `tab` (a reader tab, `emblem://reader?tab=<source>`) shows the reading page `html`
     /// of the page `url` that tab `source` was on: the state keeps it (`BrowserState::readers`)
     /// so the tab can sleep and wake. Runtime only, so never written, whatever the tab (R4: the
@@ -404,7 +413,7 @@ impl Event {
     /// `Profile*`: they write the lists, which hold no tab; `SpaceEntered` and `SpaceRemoved` also
     /// leave the session, see `Persisted::companion`; a private tab is never moved, and what a space
     /// holds of one is in memory only); `PressureChanged`, `TabCrashReloaded`, `TabLoading`,
-    /// `TabLoadBegan`, `PopupBlocked` and `PopupTaken`, `DialogQueued`, `DialogClosed`,
+    /// `TabLoadBegan`, `TabLoadFailed`, `PopupBlocked` and `PopupTaken`, `DialogQueued`, `DialogClosed`,
     /// `ReaderOpened`, `PickBegan`, `PickEnded`, `PipChanged`, `UpdateChanged`, `SidebarFolded`,
     /// `TabZoomed`, `SiteZoomed` and `CertBypassed` are `Never` (they belong to this run). An event
     /// about a tab the state does not know is `Never`, so a mistake can only lose a write, not leak
@@ -458,6 +467,7 @@ impl Event {
             | Event::TabZoomed { .. }
             | Event::SiteZoomed { .. }
             | Event::TabLoadBegan { .. }
+            | Event::TabLoadFailed { .. }
             | Event::VaultIndexLoaded { .. }
             | Event::VaultOfferShown { .. }
             | Event::VaultOfferClosed { .. }
@@ -795,6 +805,13 @@ mod tests {
                 at: Millis(5),
             };
             assert_eq!(began.persistence(&st), Persistence::Never, "{tab}");
+            // So is a failed load, whose address never reaches the disk (R4), whatever the tab.
+            let failed = Event::TabLoadFailed {
+                id: TabId(tab),
+                url: Some(url("https://user:pass@example.com/p?q=1")),
+                why: LoadFailure::Refused,
+            };
+            assert_eq!(failed.persistence(&st), Persistence::Never, "{tab}");
         }
     }
 
@@ -1139,6 +1156,11 @@ mod tests {
             Event::TabLoading {
                 id: TabId(4),
                 loading: true,
+            },
+            Event::TabLoadFailed {
+                id: TabId(4),
+                url: None,
+                why: LoadFailure::Offline,
             },
         ];
         events.extend(about(4));

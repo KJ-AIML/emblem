@@ -8,7 +8,7 @@
 
 use emblem_domain::update::UpdateFailure;
 use emblem_domain::vault::{FieldKind, PageRect, Site};
-use emblem_domain::{DialogKind, ExternalUrl, FindStatus, IconKey, IconLink, Png};
+use emblem_domain::{DialogKind, ExternalUrl, FindStatus, IconKey, IconLink, LoadFailure, Png};
 use emblem_primitives::{
     DialogId, DownloadId, ErrorCode, HoldId, ReplyId, Secret, SiteUrl, SurfaceId, TabId, Username,
 };
@@ -281,6 +281,18 @@ pub enum WebEvent {
     LoadFinished { tab: TabId },
     /// The content process of the tab died.
     ContentCrashed { tab: TabId },
+    /// The main frame's load in the tab failed before it became a page (a name that does not
+    /// resolve, a server that refuses or does not answer, no network): the view still shows the
+    /// page it had. `why` is one of a fixed set, never the web engine's or the page's text; `url`
+    /// is the address that failed, when the web engine could read it. Not sent for a load that
+    /// was cancelled (a newer navigation, Stop), one a download took over, a certificate the
+    /// system does not trust (that is a `Dialog`), or a reading view's. `LoadFinished` follows, as
+    /// for every load that ends.
+    LoadFailed {
+        tab: TabId,
+        url: Option<SiteUrl>,
+        why: LoadFailure,
+    },
     /// The answer to an `Effect::Eval`: the result as text, or the page's error text.
     EvalResult {
         reply: ReplyId,
@@ -485,6 +497,16 @@ mod tests {
             },
             WebEvent::LoadFinished { tab: TabId(1) },
             WebEvent::ContentCrashed { tab: TabId(2) },
+            WebEvent::LoadFailed {
+                tab: TabId(1),
+                url: Some(url()),
+                why: LoadFailure::NotFound,
+            },
+            WebEvent::LoadFailed {
+                tab: TabId(1),
+                url: None,
+                why: LoadFailure::Other,
+            },
             WebEvent::EvalResult {
                 reply: ReplyId(3),
                 value: Ok("hello".to_owned()),

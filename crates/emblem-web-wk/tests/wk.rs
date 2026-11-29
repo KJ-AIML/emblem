@@ -79,6 +79,7 @@ const TESTS: &[&str] = &[
     "opaque_frame_prompt_is_not_shown",
     "restore_blank_tab_ends_load_and_uncovers",
     "restore_after_failed_first_load_ends",
+    "a_refused_load_says_why_before_it_ends",
     "screenshot_does_not_write_through_hard_link",
     "destroy_during_load_emits_nothing_after",
     "rules_prune_to_one_list",
@@ -2162,6 +2163,70 @@ fn restore_after_failed_first_load_ends(mtm: MainThreadMarker, port: u16, r: &mu
         format!("{surface:?}"),
     );
     sleep_and_wake(&mut h, r, "after a failed first load");
+}
+
+/// A port nothing listens on (bound, then let go: no other test uses it in between), unlike port
+/// 9, which WebKit refuses itself (a restricted port).
+fn closed_port() -> Option<u16> {
+    let listener = TcpListener::bind("127.0.0.1:0").ok()?;
+    listener.local_addr().ok().map(|a| a.port())
+}
+
+/// A page whose server refuses the connection: the delegate says why (`LoadFailed {Refused}`,
+/// with the address that failed, credentials removed), before the load ends (`LoadFinished`);
+/// a load the engine stops sends no failure.
+fn a_refused_load_says_why_before_it_ends(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    let Some(closed) = closed_port() else {
+        r.check("a closed port", false, "could not bind 127.0.0.1:0");
+        return;
+    };
+    let url = SiteUrl::parse(&format!("http://user:pw@127.0.0.1:{closed}/x?q=1")).ok();
+    let surface = h.apply(Effect::CreateView {
+        tab: T1,
+        url,
+        private: false,
+        share_store_with: None,
+        store: StoreKey::World,
+    });
+    if let Ok(Some(s)) = surface {
+        h.show(s);
+    }
+    let failed = h.wait(
+        10000,
+        |e| matches!(e, WebEvent::LoadFailed { tab, .. } if *tab == T1),
+    );
+    let want = WebEvent::LoadFailed {
+        tab: T1,
+        url: SiteUrl::parse(&format!("http://127.0.0.1:{closed}/x?q=1")).ok(),
+        why: emblem_domain::LoadFailure::Refused,
+    };
+    r.check(
+        "a refused connection says Refused, with the address and no credentials",
+        failed.as_ref() == Some(&want),
+        format!("{failed:?}"),
+    );
+    let ended = h.wait(5000, |e| *e == WebEvent::LoadFinished { tab: T1 });
+    r.check("and the load ends", ended.is_some(), format!("{surface:?}"));
+
+    // Stopped by the engine before it could fail: a cancel, which says nothing.
+    let slow = h.url("/slow/stopped");
+    let _ = h.apply(Effect::Navigate { tab: T1, url: slow });
+    h.spin(200);
+    let _ = h.apply(Effect::StopLoading { tab: T1 });
+    let _ = h.wait(5000, |e| *e == WebEvent::LoadFinished { tab: T1 });
+    h.spin(500);
+    let said = h
+        .seen
+        .iter()
+        .any(|e| matches!(e, WebEvent::LoadFailed { .. }));
+    r.check(
+        "a stopped load says no failure",
+        !said,
+        format!("{:?}", h.seen),
+    );
 }
 
 fn screenshot_does_not_write_through_hard_link(mtm: MainThreadMarker, port: u16, r: &mut Report) {
@@ -5033,6 +5098,9 @@ fn run(name: &str, mtm: MainThreadMarker, port: u16, r: &mut Report) {
         }
         "restore_after_failed_first_load_ends" => {
             restore_after_failed_first_load_ends(mtm, port, r)
+        }
+        "a_refused_load_says_why_before_it_ends" => {
+            a_refused_load_says_why_before_it_ends(mtm, port, r)
         }
         "screenshot_does_not_write_through_hard_link" => {
             screenshot_does_not_write_through_hard_link(mtm, port, r)

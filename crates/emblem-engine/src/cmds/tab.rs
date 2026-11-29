@@ -1357,6 +1357,15 @@ impl Command for TabWebEvent {
                 }
                 super::vault::on_load_finished(ctx, tab);
             }
+            // The tab keeps the page it had; it remembers why the new one did not come, and the
+            // window says so while the tab is selected (`BrowserState::selected_load_failure`). A
+            // tab with no view has no load to fail: a late report.
+            WebEvent::LoadFailed { tab, url, why } => {
+                if find(tab).is_some_and(|t| t.life.has_view()) {
+                    let url = url.filter(|u| !u.is_internal());
+                    ctx.emit(Event::TabLoadFailed { id: tab, url, why });
+                }
+            }
             WebEvent::ContentCrashed { tab } => {
                 // The page's process is gone, and a picker with it (the engine failed its reply).
                 if ctx.state().picks.contains_key(&tab) {
@@ -1491,6 +1500,7 @@ fn event_tab(e: &WebEvent) -> Option<TabId> {
         | WebEvent::Title { tab, .. }
         | WebEvent::LoadFinished { tab }
         | WebEvent::ContentCrashed { tab }
+        | WebEvent::LoadFailed { tab, .. }
         | WebEvent::IconLinks { tab, .. }
         | WebEvent::ExternalScheme { tab, .. }
         | WebEvent::PipChanged { tab, .. }

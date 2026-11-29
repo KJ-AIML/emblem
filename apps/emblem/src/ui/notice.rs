@@ -32,12 +32,18 @@
 //!   runs (`picking`, held for the pick's whole minute) and goes down when the pick ends
 //!   (`Browser::reap_pick`); the pick's answer says "Hidden" or why it could not hide that
 //!   (`for_result` with the engine's own short reasons, never anything of the page).
+//! - A page that cannot be loaded (a wrong address, a name that does not resolve, a server that
+//!   refuses or does not answer, no network): `load_failed` says it in one fixed sentence per
+//!   reason with the address's host only, while that tab is selected (`FailureNotice`: a background
+//!   tab's failure is said when the person selects it, and the notice goes as soon as a page comes,
+//!   another load starts or another tab is selected).
 
 use std::collections::BTreeSet;
 use std::time::Duration;
 
+use emblem_domain::{LoadFailed, LoadFailure};
 use emblem_engine::EngineError;
-use emblem_primitives::ErrorCode;
+use emblem_primitives::{ErrorCode, SiteUrl, TabId};
 use emblem_store::{BookmarksOutcome, CurtainLoad};
 use gpui::{AnyElement, Entity, MouseButton, div, prelude::*, px};
 use serde_json::Value;
@@ -613,6 +619,71 @@ fn startup_parts(read_only: &BTreeSet<RecordKind>, bookmarks: BookmarksOutcome) 
         }
     }
     parts
+}
+
+/// How long a failed load's notice stays: longer than a command's, since the page under it still
+/// shows what it showed before and nothing else says the load failed. It goes sooner when the
+/// failure no longer stands (`FailureNotice`).
+pub const FAILED_LOAD_HOLD: Duration = Duration::from_secs(10);
+
+/// What is said when the selected tab's page could not be loaded: a fixed sentence for each
+/// reason, with the HOST of the address only (never its path, query, port or `user:pass@`), and
+/// nothing of WebKit's or the page's own words.
+pub fn load_failed(url: Option<&SiteUrl>, why: LoadFailure) -> Notice {
+    let host = url.and_then(SiteUrl::host_str).filter(|h| !h.is_empty());
+    let text = match (why, host) {
+        (LoadFailure::Other, Some(host)) => format!("Couldn't load the page from {host}."),
+        (LoadFailure::Other, None) => "Couldn't load the page.".to_owned(),
+        (why, host) => {
+            let host = host.unwrap_or("the site");
+            let reason = match why {
+                LoadFailure::NotFound => "no server has that name",
+                LoadFailure::Refused => "the server refused the connection",
+                LoadFailure::TimedOut => "the server took too long to answer",
+                LoadFailure::Offline => "you are not connected to the internet",
+                LoadFailure::Other => "the page could not be loaded",
+            };
+            format!("Can't reach {host}: {reason}.")
+        }
+    };
+    Notice::problem(text).held_for(FAILED_LOAD_HOLD)
+}
+
+/// The failed load the bar says (`Browser::settle`, after every call and web event): the selected
+/// tab's (`BrowserState::selected_load_failure`), put up once when it is new or the person selects
+/// a tab whose load failed, and taken down as soon as it no longer stands (the page came after
+/// all, the person asked for another address or a reload, or selected another tab), so a stale
+/// notice never says a page failed once it has loaded. Pure, with the `Board`, so it is unit
+/// tested.
+#[derive(Debug, Default)]
+pub struct FailureNotice {
+    /// The failure said (its tab and `LoadFailed::serial`), and the serial of its notice on the
+    /// board.
+    said: Option<((TabId, u64), u64)>,
+}
+
+impl FailureNotice {
+    /// Follows `now`, the selected tab's failure. `Some(serial)` when a notice went up (the
+    /// failure's, or one that waited for the bar after it went down) and needs its timer.
+    pub fn follow(&mut self, board: &mut Board, now: Option<(TabId, &LoadFailed)>) -> Option<u64> {
+        let key = now.map(|(tab, failed)| (tab, failed.serial));
+        let mut up = None;
+        if let Some((said, serial)) = self.said
+            && Some(said) != key
+        {
+            self.said = None;
+            // Only its own notice: one that replaced it since stays.
+            if board.take_down(Some(serial)) == Down::Next {
+                up = Some(board.serial());
+            }
+        }
+        if let (Some((tab, failed)), None) = (now, self.said) {
+            let serial = board.show(load_failed(failed.url.as_ref(), failed.why));
+            self.said = Some(((tab, failed.serial), serial));
+            up = Some(serial);
+        }
+        up
+    }
 }
 
 /// The bar for `notice`: its words, and **×**.
@@ -2008,5 +2079,166 @@ mod tests {
                 "{other}"
             );
         }
+    }
+
+    const EVERY_FAILURE: [LoadFailure; 5] = [
+        LoadFailure::NotFound,
+        LoadFailure::Refused,
+        LoadFailure::TimedOut,
+        LoadFailure::Offline,
+        LoadFailure::Other,
+    ];
+
+    /// The words the QA pass looks for: one fixed sentence per reason, with the host.
+    #[test]
+    fn a_failed_load_is_told_in_its_reasons_sentence_with_the_host() {
+        let url = SiteUrl::parse("http://example.test/").unwrap();
+        let said = |why| load_failed(Some(&url), why);
+        assert_eq!(
+            said(LoadFailure::NotFound).text,
+            "Can't reach example.test: no server has that name."
+        );
+        assert_eq!(
+            said(LoadFailure::Refused).text,
+            "Can't reach example.test: the server refused the connection."
+        );
+        assert_eq!(
+            said(LoadFailure::TimedOut).text,
+            "Can't reach example.test: the server took too long to answer."
+        );
+        assert_eq!(
+            said(LoadFailure::Offline).text,
+            "Can't reach example.test: you are not connected to the internet."
+        );
+        assert_eq!(
+            said(LoadFailure::Other).text,
+            "Couldn't load the page from example.test."
+        );
+        for why in EVERY_FAILURE {
+            assert_eq!(said(why).kind, NoticeKind::Problem, "{why:?}");
+            assert_eq!(said(why).hold, FAILED_LOAD_HOLD, "{why:?}");
+        }
+        // No address that could be read: the same reasons, with no host.
+        assert_eq!(
+            load_failed(None, LoadFailure::Refused).text,
+            "Can't reach the site: the server refused the connection."
+        );
+        assert_eq!(
+            load_failed(None, LoadFailure::Other).text,
+            "Couldn't load the page."
+        );
+    }
+
+    /// Only the host is ever shown: never the credentials, the port, the path, the query or the
+    /// fragment of the address that failed.
+    #[test]
+    fn a_failed_load_shows_the_host_and_nothing_else_of_the_address() {
+        let url = SiteUrl::parse(
+            "https://alice:hunter2@shop.example.test:8443/basketq/4271?tokenx=s3cr3t&refz=mailq#payz",
+        )
+        .unwrap();
+        for why in EVERY_FAILURE {
+            let text = load_failed(Some(&url), why).text;
+            assert!(text.contains("shop.example.test"), "{why:?}: {text}");
+            for leak in [
+                "alice", "hunter2", "8443", "basketq", "4271", "tokenx", "s3cr3t", "refz", "mailq",
+                "payz", "?", "#", "@", "/", "=", "&",
+            ] {
+                assert!(!text.contains(leak), "{why:?} shows {leak:?}: {text}");
+            }
+        }
+        // An IP address is a host too.
+        let local = SiteUrl::parse("http://127.0.0.1:9/x").unwrap();
+        assert_eq!(
+            load_failed(Some(&local), LoadFailure::Refused).text,
+            "Can't reach 127.0.0.1: the server refused the connection."
+        );
+    }
+
+    fn failure(url: &str, why: LoadFailure, serial: u64) -> LoadFailed {
+        LoadFailed {
+            url: SiteUrl::parse(url).ok(),
+            why,
+            serial,
+        }
+    }
+
+    /// The failure is said once when it is the selected tab's; it is not said again while it
+    /// stands (after its notice timed out, or after every other call); it goes down as soon as
+    /// it no longer stands, so a page that loaded is never followed by a stale "Can't reach".
+    #[test]
+    fn a_failed_loads_notice_follows_the_failure_and_never_outlives_it() {
+        let mut board = Board::default();
+        let mut watch = FailureNotice::default();
+        let a = TabId(1);
+        let b = TabId(2);
+        let refused = failure("http://a.test/", LoadFailure::Refused, 1);
+
+        // Nothing failed: nothing said.
+        assert_eq!(watch.follow(&mut board, None), None);
+        assert_eq!(board.showing(), None);
+
+        // The selected tab's load fails: said, once.
+        let up = watch.follow(&mut board, Some((a, &refused)));
+        assert_eq!(up, Some(board.serial()));
+        let text = board.showing().map(|n| n.text.clone());
+        assert_eq!(
+            text.as_deref(),
+            Some("Can't reach a.test: the server refused the connection.")
+        );
+        assert_eq!(watch.follow(&mut board, Some((a, &refused))), None);
+        // Its timer took it down: not said again for the same failure.
+        assert_eq!(board.take_down(up), Down::Cleared);
+        assert_eq!(watch.follow(&mut board, Some((a, &refused))), None);
+        assert_eq!(board.showing(), None);
+
+        // The same address fails again (a new failure): said again.
+        let again = failure("http://a.test/", LoadFailure::Refused, 2);
+        assert!(watch.follow(&mut board, Some((a, &again))).is_some());
+        assert!(board.showing().is_some());
+
+        // A page loaded (the failure is gone): the notice goes at once, not after its time.
+        assert_eq!(watch.follow(&mut board, None), None);
+        assert_eq!(board.showing(), None, "a stale failure is still said");
+
+        // A notice the person's own command put up since is not taken down with it.
+        let timed_out = failure("https://b.test/x", LoadFailure::TimedOut, 3);
+        watch.follow(&mut board, Some((b, &timed_out)));
+        board.show(Notice::info("Bookmarked"));
+        watch.follow(&mut board, None);
+        assert_eq!(board.showing().map(|n| n.text.as_str()), Some("Bookmarked"));
+        board.take_down(None);
+
+        // Another tab is selected: its failure is said in place of the first one's, and the
+        // first one's is said again when the person comes back to that tab.
+        watch.follow(&mut board, Some((a, &again)));
+        watch.follow(&mut board, Some((b, &timed_out)));
+        assert_eq!(
+            board.showing().map(|n| n.text.as_str()),
+            Some("Can't reach b.test: the server took too long to answer.")
+        );
+        // A tab that did not fail: nothing is said of the other one's.
+        assert_eq!(watch.follow(&mut board, None), None);
+        assert_eq!(board.showing(), None);
+        assert!(watch.follow(&mut board, Some((a, &again))).is_some());
+        let text = board.showing().map(|n| n.text.clone());
+        assert_eq!(
+            text.as_deref(),
+            Some("Can't reach a.test: the server refused the connection.")
+        );
+    }
+
+    /// When the failure's notice goes down, a notice that waited for the bar goes up and needs
+    /// its timer.
+    #[test]
+    fn a_notice_that_waited_goes_up_when_the_failure_ends() {
+        let mut board = Board::default();
+        let mut watch = FailureNotice::default();
+        let offline = failure("https://a.test/", LoadFailure::Offline, 1);
+        watch.follow(&mut board, Some((TabId(1), &offline)));
+        assert_eq!(board.offer(Notice::info("waiting")), None);
+        let up = watch.follow(&mut board, None);
+        assert_eq!(up, Some(board.serial()));
+        assert_eq!(board.showing().map(|n| n.text.as_str()), Some("waiting"));
     }
 }

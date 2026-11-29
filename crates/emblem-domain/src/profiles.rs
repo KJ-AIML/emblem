@@ -273,7 +273,7 @@ impl BrowserState {
     ///   given twice in a run, so a late event of a view the old profile had destroyed names no tab
     ///   of this one), the pressure, the world and engine facts the app set at start (`world_is_test`,
     ///   `kill_for_test`, `sheets_missing`, `pip_missing`, `has_inspector`, `has_sign_in_forms`, `shield_test_extra`), the updater, the
-    ///   sidebar fold, the profiles registry (with its current profile) and the world's vault (its
+    ///   sidebar fold, the count of failed loads, the profiles registry (with its current profile) and the world's vault (its
     ///   index, Never sites and last import; P4).
     /// - **Replaced by `parts`:** the spaces, the history, the icons and their order, the
     ///   downloads, the bookmarks and the Curtain's rules.
@@ -322,6 +322,7 @@ impl BrowserState {
             sidebar_folded,
             zoom: _,
             vault,
+            load_failures,
         } = self;
         let ProfileParts {
             spaces,
@@ -357,6 +358,9 @@ impl BrowserState {
             curtain,
             update,
             sidebar_folded,
+            // The count of failed loads goes on, like the ids: a failure the window said before
+            // the switch is never taken for one after it.
+            load_failures,
             // One vault per world, shared by every profile (P4 decision 16): the index, the Never
             // sites and the last import stay; what belonged to a tab (the offer, the prompt, the
             // sign-ins in flight, a focused field) goes with the tabs.
