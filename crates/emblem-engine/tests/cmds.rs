@@ -4864,6 +4864,71 @@ fn page_open_welcome_opens_the_page() -> Res<()> {
     Ok(())
 }
 
+/// QA: the first launch showed the Welcome page next to an empty blank tab. The launch of a new
+/// profile is `session.restore` of nothing (one blank tab) and then `page.open welcome` from the
+/// window: Welcome now takes that blank tab, and the window has one tab.
+#[test]
+fn the_first_launch_shows_welcome_in_the_blank_tab_it_restored() -> Res<()> {
+    let mut w = World::new()?;
+    w.restore(&[], None)?;
+    assert_eq!(w.ids(), [1]);
+    let id = open_page(&mut w, "welcome")?;
+    assert_eq!(id, TabId(1), "Welcome took the blank tab");
+    assert_eq!(w.ids(), [1]);
+    assert_eq!(w.selected(), Some(id));
+    assert_eq!(w.life(id)?, Life::Internal);
+    assert_eq!(w.tab(id)?.url, Some(url("emblem://welcome")?));
+    assert_eq!(w.tab(id)?.title, "Welcome");
+    assert!(w.state().settings.welcome_shown);
+    // No view was made for it, and nothing was closed (Reopen Closed Tab has no blank tab).
+    assert!(w.web.applied.is_empty(), "{:?}", w.web.applied);
+    assert!(w.state().strip.closed.is_empty());
+    // Skip closes the page: the window is left with a blank tab, as after any last close.
+    w.ui("tab.close", json!({ "id": id.0 }))?;
+    assert_eq!(w.ids().len(), 1);
+    let left = w.state().strip.selected_tab().ok_or("no tab")?;
+    assert!(left.is_blank());
+    Ok(())
+}
+
+/// Welcome replaces nothing the person has: only a lone, selected, untouched, non-private blank
+/// tab, and only for Welcome.
+#[test]
+fn welcome_never_replaces_a_tab_that_is_not_a_lone_blank_one() -> Res<()> {
+    // A blank tab and a page: Welcome opens next to them.
+    let mut w = World::new()?;
+    w.restore(&[], None)?;
+    w.ui("tab.new", json!({ "url": "https://a.example/" }))?;
+    w.ui("tab.select", json!({ "id": 1 }))?;
+    let id = open_page(&mut w, "welcome")?;
+    assert_ne!(id, TabId(1));
+    assert_eq!(w.ids().len(), 3);
+    assert_eq!(w.tab(TabId(1))?.url, None);
+
+    // One tab with a page in it.
+    let mut w = World::new()?;
+    w.restore(&[("https://a.example/", false)], Some(0))?;
+    let id = open_page(&mut w, "welcome")?;
+    assert_ne!(id, TabId(1));
+    assert_eq!(w.tab(TabId(1))?.url, Some(url("https://a.example/")?));
+
+    // One private blank tab.
+    let mut w = World::new()?;
+    let out = w.ui("tab.newPrivate", json!({}))?;
+    let private: TabId = serde_json::from_value(out["id"].clone())?;
+    let id = open_page(&mut w, "welcome")?;
+    assert_ne!(id, private);
+    assert!(w.tab(private)?.private && w.tab(private)?.url.is_none());
+
+    // Another page, from a lone blank tab: the blank tab stays (only Welcome takes it).
+    let mut w = World::new()?;
+    w.restore(&[], None)?;
+    let id = open_page(&mut w, "history")?;
+    assert_ne!(id, TabId(1));
+    assert_eq!(w.ids().len(), 2);
+    Ok(())
+}
+
 #[test]
 fn navigating_into_and_out_of_an_internal_page() -> Res<()> {
     let mut w = World::new()?;

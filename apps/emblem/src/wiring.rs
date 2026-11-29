@@ -1644,8 +1644,9 @@ pub fn test_shield_extra(value: &str) -> Vec<Rule> {
 }
 
 /// What the launch runs after `session.restore` for a new profile (`main` and the profile tests
-/// both call this): `page.open {page: "welcome"}` from the window, which opens the Welcome page in a
-/// normal tab, selected, and sets `welcome_shown` as it opens. `None` for a profile that has seen
+/// both call this): `page.open {page: "welcome"}` from the window, which shows the Welcome page in
+/// the blank tab the restore left (the only tab: the window has one tab, not an empty one beside
+/// the page), selected, and sets `welcome_shown` as it opens. `None` for a profile that has seen
 /// it, has data, or whose selected tab is private (`welcome::first_run_decision`). `state` is the
 /// state after the restore; `session` the stored session it was given. A test world follows the
 /// same rule with its own profile and marker (R9).
