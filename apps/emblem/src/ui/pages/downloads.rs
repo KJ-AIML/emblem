@@ -1,6 +1,9 @@
 //! The downloads page (`emblem://downloads`, ⇧⌘J): the list, newest first. Each row shows the
 //! file's name, the site it came from, its size and its state, with the buttons its state allows
-//! (`Row::buttons`): pause, resume, cancel, show in Finder, remove. At most `MAX_ROWS` (200) rows are
+//! (`Row::buttons`): pause, resume, cancel, show in Finder, remove. Pause is offered only for a
+//! download whose server can send the rest later (`DownloadEntry::no_pause`): for any other a pause
+//! would only end it. A failed row says why and what is left to do (`Row::note`). At most
+//! `MAX_ROWS` (200) rows are
 //! drawn, the newest, with a line that counts the rest. **Clear list** removes the
 //! rows that are over; it never deletes a file. A private tab's download is marked "Private" and
 //! is listed only while it runs or is paused (R4).
@@ -32,7 +35,18 @@ pub struct Row {
     pub private: bool,
     /// (label, command), in the order drawn.
     pub buttons: Vec<(&'static str, &'static str)>,
+    /// A line under the row that says why it stopped and the way on (a failed row only).
+    pub note: Option<&'static str>,
 }
+
+/// What a failed row whose resume data is kept says: why, and the way on (its Resume button).
+pub const FAILED_RESUMABLE: &str =
+    "It stopped before it was complete. Resume continues from where it stopped.";
+
+/// What a failed row with no resume data says: why, and the way on. The server did not let it go
+/// on from where it stopped (it sent no way to ask for the rest), so only a new download gets it.
+pub const FAILED_FOR_GOOD: &str = "It stopped before it was complete and its server can't \
+     continue it. To get the file, download it again from its page.";
 
 /// The most rows drawn at once (the list holds up to `downloads::DOWNLOAD_CAP`); the rest are
 /// counted, as on the bookmarks page.
@@ -82,6 +96,8 @@ fn row(id: DownloadId, d: &DownloadEntry) -> Row {
         DownloadState::Cancelled => "Cancelled",
     };
     let mut buttons = match d.state {
+        // No Pause for a download whose server cannot send the rest later: it would only end it.
+        DownloadState::Running if d.no_pause => vec![("Cancel", "download.cancel")],
         DownloadState::Running => vec![("Pause", "download.pause"), ("Cancel", "download.cancel")],
         DownloadState::Paused => vec![("Resume", "download.resume"), ("Cancel", "download.cancel")],
         DownloadState::Failed { resumable: true } => vec![("Resume", "download.resume")],
@@ -89,6 +105,11 @@ fn row(id: DownloadId, d: &DownloadEntry) -> Row {
         DownloadState::Failed { resumable: false } | DownloadState::Cancelled => vec![],
     };
     buttons.push(("Remove", "download.remove"));
+    let note = match d.state {
+        DownloadState::Failed { resumable: true } => Some(FAILED_RESUMABLE),
+        DownloadState::Failed { resumable: false } => Some(FAILED_FOR_GOOD),
+        _ => None,
+    };
     Row {
         id,
         name: d.name.clone(),
@@ -97,6 +118,7 @@ fn row(id: DownloadId, d: &DownloadEntry) -> Row {
         state,
         private: d.private,
         buttons,
+        note,
     }
 }
 
@@ -248,7 +270,10 @@ pub fn page(state: &BrowserState, theme: Theme, browser: &Entity<Browser>) -> An
                                 .text_color(theme.ink_dim)
                                 .truncate()
                                 .child(detail.join(" · ")),
-                        ),
+                        )
+                        .children(r.note.map(|note| {
+                            div().text_size(px(11.)).text_color(theme.warn).child(note)
+                        })),
                 )
                 .child(buttons),
         );
@@ -298,6 +323,7 @@ mod tests {
             done: 1_500_000,
             total: Some(4_000_000),
             private: false,
+            no_pause: false,
         }
     }
 
@@ -385,6 +411,45 @@ mod tests {
             ["download.remove"]
         );
         assert_eq!(commands(DownloadState::Cancelled), ["download.remove"]);
+    }
+
+    /// QA 0.1.0 (downloads 1): Pause is offered only for a download whose server can send the rest
+    /// later; a failed row always says why it stopped and what is left to do.
+    #[test]
+    fn pause_only_when_it_can_resume_and_a_failed_row_says_why() {
+        let mut cannot = entry(DownloadState::Running);
+        cannot.no_pause = true;
+        let commands: Vec<&str> = row(DownloadId(1), &cannot)
+            .buttons
+            .into_iter()
+            .map(|(_, c)| c)
+            .collect();
+        assert_eq!(commands, ["download.cancel", "download.remove"]);
+        assert_eq!(row(DownloadId(1), &cannot).note, None);
+        let can = row(DownloadId(1), &entry(DownloadState::Running));
+        assert_eq!(can.buttons[0], ("Pause", "download.pause"));
+
+        let failed = row(
+            DownloadId(1),
+            &entry(DownloadState::Failed { resumable: false }),
+        );
+        assert_eq!(failed.state, "Failed");
+        assert_eq!(failed.note, Some(FAILED_FOR_GOOD));
+        assert!(FAILED_FOR_GOOD.contains("download it again"));
+        let interrupted = row(
+            DownloadId(1),
+            &entry(DownloadState::Failed { resumable: true }),
+        );
+        assert_eq!(interrupted.note, Some(FAILED_RESUMABLE));
+        assert_eq!(interrupted.buttons[0], ("Resume", "download.resume"));
+        for state in [
+            DownloadState::Running,
+            DownloadState::Paused,
+            DownloadState::Finished,
+            DownloadState::Cancelled,
+        ] {
+            assert_eq!(row(DownloadId(1), &entry(state)).note, None, "{state:?}");
+        }
     }
 
     #[test]

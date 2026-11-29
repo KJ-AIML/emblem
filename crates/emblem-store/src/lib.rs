@@ -1545,6 +1545,7 @@ mod tests {
             done: 1,
             total: Some(1),
             private: false,
+            no_pause: false,
         })
         .unwrap()
     }

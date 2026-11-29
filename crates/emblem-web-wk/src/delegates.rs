@@ -194,6 +194,7 @@ pub(crate) fn retarget(e: WebEvent, tab: TabId) -> WebEvent {
             url,
             name,
             path,
+            no_pause,
             ..
         } => WebEvent::DownloadStarted {
             tab,
@@ -201,6 +202,7 @@ pub(crate) fn retarget(e: WebEvent, tab: TabId) -> WebEvent {
             url,
             name,
             path,
+            no_pause,
         },
         WebEvent::CloseRequested { .. } => WebEvent::CloseRequested { tab },
         WebEvent::PipChanged { active, .. } => WebEvent::PipChanged { tab, active },

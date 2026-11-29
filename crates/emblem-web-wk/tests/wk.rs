@@ -97,6 +97,7 @@ const TESTS: &[&str] = &[
     "download_fixture_file_lands_in_dir",
     "navigation_that_becomes_download_ends_its_load",
     "download_progress_pause_resume",
+    "download_without_ranges_is_never_paused",
     "download_cancel_removes_partial_file",
     "concurrent_same_name_downloads",
     "popup_download_lands_under_its_tab",
@@ -303,6 +304,9 @@ fn answer(mut stream: TcpStream) {
     }
     if path.starts_with("/slow-file") {
         return reply_slow_file(&mut stream, range.unwrap_or(0), "slow.bin");
+    }
+    if path.starts_with("/slow-norange") {
+        return reply_slow_no_ranges(&mut stream);
     }
     if path.starts_with("/slow-x") {
         return reply_slow_file(&mut stream, range.unwrap_or(0), "x.bin");
@@ -567,6 +571,28 @@ fn reply_slow_file(stream: &mut TcpStream, from: usize, name: &str) {
     );
     let chunk = vec![b'z'; SLOW_CHUNK];
     let mut sent = from;
+    while sent < SLOW_SIZE {
+        let n = SLOW_CHUNK.min(SLOW_SIZE - sent);
+        if stream.write_all(&chunk[..n]).is_err() {
+            return;
+        }
+        sent += n;
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// `/slow-norange`: `/slow-file`'s bytes from a server that says nothing of ranges or of the
+/// file's version (no `Accept-Ranges`, no `ETag`, no `Last-Modified`), as the QA's slow server
+/// (`slow.py`): WebKit can keep no resume data for it.
+fn reply_slow_no_ranges(stream: &mut TcpStream) {
+    let _ = write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\
+         Content-Disposition: attachment; filename=\"norange.bin\"\r\n\
+         Content-Length: {SLOW_SIZE}\r\nConnection: close\r\n\r\n"
+    );
+    let chunk = vec![b'n'; SLOW_CHUNK];
+    let mut sent = 0;
     while sent < SLOW_SIZE {
         let n = SLOW_CHUNK.min(SLOW_SIZE - sent);
         if stream.write_all(&chunk[..n]).is_err() {
@@ -5128,6 +5154,9 @@ fn run(name: &str, mtm: MainThreadMarker, port: u16, r: &mut Report) {
             navigation_that_becomes_download_ends_its_load(mtm, port, r)
         }
         "download_progress_pause_resume" => download_progress_pause_resume(mtm, port, r),
+        "download_without_ranges_is_never_paused" => {
+            download_without_ranges_is_never_paused(mtm, port, r)
+        }
         "download_cancel_removes_partial_file" => {
             download_cancel_removes_partial_file(mtm, port, r)
         }
@@ -5724,6 +5753,66 @@ fn download_progress_pause_resume(mtm: MainThreadMarker, port: u16, r: &mut Repo
     );
     h.spin(300);
     r.check("over: no timer", !h.engine.download_polling(), "over");
+}
+
+/// QA 0.1.0 (downloads 1): the paused-without-resume-data path. A server that says nothing of
+/// ranges or of the file's version gets `DownloadStarted {no_pause: true}`, and a pause of its
+/// download (which WebKit would answer with no resume data, ending it) leaves it running to its
+/// end: never a failure. One with ranges and an `ETag` is `no_pause: false`.
+fn download_without_ranges_is_never_paused(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    h.open(T1, "/page", false);
+    let url = h.url("/slow-norange");
+    h.apply(Effect::StartDownload { tab: T1, url }).ok();
+    let started = h.wait(5000, |e| started_id(e).is_some());
+    let Some(id) = started.as_ref().and_then(started_id) else {
+        r.check("the download starts", false, format!("{:?}", h.seen));
+        return;
+    };
+    r.check(
+        "a server with no ranges and no version: no pause",
+        matches!(
+            &started,
+            Some(WebEvent::DownloadStarted { no_pause: true, .. })
+        ),
+        format!("{started:?}"),
+    );
+    h.spin(400);
+    h.apply(Effect::PauseDownload { id }).ok();
+    let done = h.wait(15_000, |e| {
+        matches!(e, WebEvent::DownloadFinished { id: i } | WebEvent::DownloadFailed { id: i, .. } if *i == id)
+    });
+    r.check(
+        "the pause is ignored: it runs on to its end, never a failure",
+        done == Some(WebEvent::DownloadFinished { id }),
+        format!("{:?}", h.seen),
+    );
+    let size = std::fs::metadata(h.dir.join("Downloads").join("norange.bin")).map(|m| m.len());
+    r.check(
+        "the whole file is there",
+        size.as_ref().ok() == u64::try_from(SLOW_SIZE).ok().as_ref(),
+        format!("{size:?}"),
+    );
+    // A server that takes ranges and names the version: Pause is offered.
+    let url = h.url("/slow-file");
+    h.apply(Effect::StartDownload { tab: T1, url }).ok();
+    let ranged = h.wait(5000, |e| started_id(e).is_some_and(|i| i != id));
+    r.check(
+        "a server with ranges and an ETag: it can pause",
+        matches!(
+            &ranged,
+            Some(WebEvent::DownloadStarted {
+                no_pause: false,
+                ..
+            })
+        ),
+        format!("{ranged:?}"),
+    );
+    if let Some(other) = ranged.as_ref().and_then(started_id) {
+        h.apply(Effect::CancelDownload { id: other }).ok();
+    }
 }
 
 fn download_cancel_removes_partial_file(mtm: MainThreadMarker, port: u16, r: &mut Report) {

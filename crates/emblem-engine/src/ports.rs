@@ -376,12 +376,17 @@ pub enum WebEvent {
     /// folder): `name` is the file's name, `path` where it goes. `url` is where it comes from
     /// (`None` for an address that is not a `SiteUrl`, a `blob:`). Its ids are the web engine's,
     /// from the first one the app gave it. Not for a pending view's page (`tab` 0 then).
+    /// `no_pause`: the server's response did not say it can send the rest later
+    /// (`Accept-Ranges: bytes` and an `ETag` or a `Last-Modified`), so a pause would keep no resume
+    /// data: the engine offers no Pause for it and the web engine never stops it for one.
     DownloadStarted {
         tab: TabId,
         id: DownloadId,
         url: Option<SiteUrl>,
         name: String,
         path: String,
+        #[serde(default)]
+        no_pause: bool,
     },
     /// Bytes received by the download `id` (`total`: the size, when known). Only while
     /// `Effect::WatchDownloads {on: true}` holds, and only when they changed.
@@ -584,6 +589,7 @@ mod tests {
                 url: Some(url()),
                 name: "a.bin".to_owned(),
                 path: "/d/a.bin".to_owned(),
+                no_pause: true,
             },
             WebEvent::DownloadProgress {
                 id: DownloadId(3),

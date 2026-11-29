@@ -61,6 +61,7 @@ fn downloads_dropped_for_room_are_deleted_from_the_table_and_a_restart_loads_the
                 done: 0,
                 total: Some(1),
                 private: false,
+                no_pause: false,
             },
         });
         emit(Event::DownloadChanged {
@@ -117,6 +118,7 @@ fn a_bench_tabs_downloads_at_the_cap_leave_no_ghost_row() -> Res<()> {
             done: 1,
             total: Some(1),
             private: false,
+            no_pause: false,
         })
     };
     let cap = u64::try_from(DOWNLOAD_CAP)?;

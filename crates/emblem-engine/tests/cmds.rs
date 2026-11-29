@@ -6597,7 +6597,18 @@ fn started(tab: TabId, id: u64, name: &str) -> Res<WebEvent> {
         url: Some(url(&format!("https://u:pw@files.example/{name}"))?),
         name: name.to_owned(),
         path: format!("/Downloads/{name}"),
+        no_pause: false,
     })
+}
+
+/// `started`, from a server that cannot send the rest later (no ranges, or no `ETag` and no
+/// `Last-Modified`): a pause would keep no resume data.
+fn started_no_pause(tab: TabId, id: u64, name: &str) -> Res<WebEvent> {
+    let mut e = started(tab, id, name)?;
+    if let WebEvent::DownloadStarted { no_pause, .. } = &mut e {
+        *no_pause = true;
+    }
+    Ok(e)
 }
 
 fn download_state(w: &World, id: u64) -> Option<DownloadState> {
@@ -6691,6 +6702,64 @@ fn private_download_vanishes_after_finish() -> Res<()> {
         probe["downloads"],
         json!([{ "id": 7, "name": "p.bin", "state": "running" }])
     );
+    Ok(())
+}
+
+/// QA 0.1.0 (downloads 1): a click on Pause never ends in a failure the person cannot get out of.
+/// A download whose server cannot send the rest later is never paused: the engine refuses,
+/// sends the web engine nothing, and the download runs on to its end.
+#[test]
+fn a_download_that_cannot_resume_is_never_paused() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    w.web_event(started_no_pause(a, 1, "slow.bin")?)?;
+    assert!(w.state().downloads.entries[&DownloadId(1)].no_pause);
+    let pauses = |w: &World| w.count(|e| matches!(e, Effect::PauseDownload { .. }));
+    let refused = w.ui("download.pause", json!({ "id": 1 }));
+    assert_eq!(
+        refused.as_ref().err().map(|e| e.code),
+        Some(ErrorCode::Unavailable),
+        "{refused:?}"
+    );
+    assert_eq!(pauses(&w), 0, "the web engine was not asked to stop it");
+    assert_eq!(download_state(&w, 1), Some(DownloadState::Running));
+    w.web_event(WebEvent::DownloadFinished { id: DownloadId(1) })?;
+    assert_eq!(download_state(&w, 1), Some(DownloadState::Finished));
+
+    // One that can resume still pauses as before.
+    w.web_event(started(a, 2, "ranged.bin")?)?;
+    assert!(!w.state().downloads.entries[&DownloadId(2)].no_pause);
+    w.ui("download.pause", json!({ "id": 2 }))?;
+    assert_eq!(pauses(&w), 1);
+    assert_eq!(download_state(&w, 2), Some(DownloadState::Paused));
+    Ok(())
+}
+
+/// QA 0.1.0 (downloads 1): a pause that WebKit answered with no resume data (a server that said it
+/// takes ranges and then did not) ends as a failure that cannot resume, never as a row stuck on
+/// Paused with a Resume that cannot work.
+#[test]
+fn a_pause_that_kept_no_data_is_a_failure_that_cannot_resume() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    w.web_event(started(a, 1, "a.bin")?)?;
+    w.ui("download.pause", json!({ "id": 1 }))?;
+    // The pause's own report with data changes nothing.
+    w.web_event(WebEvent::DownloadFailed {
+        id: DownloadId(1),
+        resumable: true,
+    })?;
+    assert_eq!(download_state(&w, 1), Some(DownloadState::Paused));
+    // With none: failed for good.
+    w.web_event(WebEvent::DownloadFailed {
+        id: DownloadId(1),
+        resumable: false,
+    })?;
+    assert_eq!(
+        download_state(&w, 1),
+        Some(DownloadState::Failed { resumable: false })
+    );
+    assert!(w.ui("download.resume", json!({ "id": 1 })).is_err());
     Ok(())
 }
 
@@ -6985,6 +7054,7 @@ fn remove_lets_resume_data_go_and_long_fields_are_cut() -> Res<()> {
         url: Some(url(&format!("https://a.example/{}", "u".repeat(9000)))?),
         name: "n".repeat(3000),
         path: "/d/x".to_owned(),
+        no_pause: false,
     })?;
     let d = &w.state().downloads.entries[&DownloadId(1)];
     assert_eq!(d.name.len(), 1024);

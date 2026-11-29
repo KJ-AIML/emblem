@@ -1470,6 +1470,7 @@ mod tests {
             done: 1,
             total: Some(1),
             private: false,
+            no_pause: false,
         }
     }
 
@@ -2250,6 +2251,7 @@ mod tests {
                 done: 1,
                 total: Some(1),
                 private: false,
+                no_pause: false,
             },
         );
         st.apply(&visited(1, "https://a.example/", "A", 10));

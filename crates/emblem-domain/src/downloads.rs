@@ -91,6 +91,11 @@ pub struct DownloadEntry {
     /// From a private tab: listed only while it runs, never written (R4).
     #[serde(default, skip_serializing_if = "is_false")]
     pub private: bool,
+    /// The server did not say it can send the rest later (WebKit keeps no resume data for such a
+    /// download): Pause is not offered and `download.pause` refuses, so a click on Pause never
+    /// turns a running download into a failed one.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub no_pause: bool,
 }
 
 /// The list of downloads (see the module docs).
@@ -583,6 +588,7 @@ mod tests {
             done: 0,
             total: None,
             private: false,
+            no_pause: false,
         }
     }
 

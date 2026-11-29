@@ -8,7 +8,8 @@
 //!   (a cancel, a pause that kept its resume data) changes nothing.
 //! - `download.pause`, `download.resume`, `download.cancel` (UI): the web engine does it
 //!   (`PauseDownload`, `ResumeDownload`, `CancelDownload`; the resume data stays in its memory)
-//!   and the row says so at once.
+//!   and the row says so at once. A download whose server cannot send the rest later
+//!   (`DownloadStarted {no_pause}`) is never paused: a pause would only end it.
 //! - `download.reveal {id}` (UI): `Effect::RevealInFinder`.
 //! - `download.remove {id}` (UI): the row goes (a live download is cancelled first); the file
 //!   stays. `download.clear {}` (UI): every row that is over goes; no file is ever deleted.
@@ -78,6 +79,7 @@ pub(super) fn on_event(ctx: &mut Ctx<'_>, e: WebEvent) {
             url,
             name,
             path,
+            no_pause,
         } => {
             if downloads.entries.contains_key(&id) {
                 return;
@@ -103,6 +105,7 @@ pub(super) fn on_event(ctx: &mut Ctx<'_>, e: WebEvent) {
                     done: 0,
                     total: None,
                     private,
+                    no_pause,
                 },
             });
         }
@@ -188,7 +191,9 @@ fn one_examples(note: &'static str) -> Vec<Example<OneDownload>> {
 }
 
 /// `download.pause {id}`, UI: a running download pauses (`PauseDownload`; its resume data stays
-/// in the web engine's memory). `Unavailable` when it is not running.
+/// in the web engine's memory). `Unavailable` when it is not running, or when its server did not
+/// say it can send the rest later (`DownloadEntry::no_pause`): WebKit would keep no resume data,
+/// and the pause would end the download as a failure.
 pub(crate) struct DownloadPause;
 
 impl Command for DownloadPause {
@@ -207,6 +212,15 @@ impl Command for DownloadPause {
         let d = row(ctx, p.id)?;
         if d.state != DownloadState::Running {
             return Err(wrong_state(p.id, d, "paused"));
+        }
+        if d.no_pause {
+            return Err(CmdError::new(
+                ErrorCode::Unavailable,
+                format!(
+                    "download {} can't be paused: its server doesn't allow it",
+                    p.id.0
+                ),
+            ));
         }
         ctx.effect(Effect::PauseDownload { id: p.id });
         ctx.emit(Event::DownloadChanged {

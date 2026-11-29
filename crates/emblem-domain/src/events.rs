@@ -736,6 +736,7 @@ mod tests {
             done: 0,
             total: Some(10),
             private: false,
+            no_pause: false,
         }
     }
 
