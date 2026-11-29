@@ -12,7 +12,8 @@
 //!   an update is installed the next time the person opens Emblem. The `auto_update` switch is a row
 //!   like any other.
 //! - Each row has the control its kind needs: a switch (`Bool`), a picker (`Choice`), a stepper
-//!   (`Duration`) or a list of sites with a field to add one (`HostSet`).
+//!   (`Duration`) or a list of sites with a field to add one (`HostSet`). An open picker's options
+//!   hold the keyboard, and Esc closes them (`picker_after_key`), as Esc closes every popover.
 //! - A field whose feature is not built yet is dimmed, says "Not available yet" and has no
 //!   control. A field that is read once at launch says "Takes effect after you restart Emblem";
 //!   one with a warning (the script socket) shows it in the warning colour.
@@ -31,12 +32,13 @@ use emblem_blueprint::{
 use emblem_domain::InternalPage;
 use emblem_domain::update::{UpdateRuntime, UpdateState, UpdateStep};
 use gpui::{
-    AnyElement, App, Context, Entity, FontWeight, IntoElement, MouseButton, Render, Subscription,
-    Window, div, prelude::*, px,
+    AnyElement, App, Context, Entity, FocusHandle, FontWeight, IntoElement, KeyDownEvent,
+    MouseButton, Render, Subscription, Window, div, prelude::*, px,
 };
 use serde_json::{Value, json};
 
 use crate::app::{Browser, with_browser};
+use crate::ui::guarded;
 use crate::ui::text_input::{InputEvent, TextInput};
 use crate::ui::theme::Theme;
 
@@ -344,7 +346,26 @@ pub struct SettingsPage {
     adders: Vec<(&'static str, Entity<TextInput>)>,
     /// The picker whose options are showing.
     open_picker: Option<&'static str>,
+    /// The keyboard of the open picker's options (Esc closes them).
+    picker_focus: FocusHandle,
+    /// A picker was just opened: its options take the keyboard at the next draw.
+    focus_picker: bool,
     _subscriptions: Vec<Subscription>,
+}
+
+/// What a key does to the pickers: the picker open after it, and whether the key was taken. Esc
+/// (with no modifier) closes an open picker; any other key, or Esc with none open, leaves them as
+/// they are and goes on.
+pub fn picker_after_key(
+    open: Option<&'static str>,
+    key: &str,
+    modified: bool,
+) -> (Option<&'static str>, bool) {
+    if key == "escape" && !modified && open.is_some() {
+        (None, true)
+    } else {
+        (open, false)
+    }
 }
 
 impl SettingsPage {
@@ -354,12 +375,21 @@ impl SettingsPage {
         let mut subscriptions = vec![
             // A key in the search, or a click in it: the rows it keeps may have changed.
             cx.observe(&search, |_, _, cx| cx.notify()),
-            cx.subscribe(&search, |_, input, e: &InputEvent, cx| {
-                // Escape empties the field.
-                if matches!(e, InputEvent::Cancel) {
-                    input.update(cx, |i, cx| i.clear(cx));
-                }
-            }),
+            cx.subscribe(
+                &search,
+                |this: &mut SettingsPage, input, e: &InputEvent, cx| {
+                    // Escape closes an open picker first, else empties the field.
+                    if matches!(e, InputEvent::Cancel) {
+                        let (open, taken) = picker_after_key(this.open_picker, "escape", false);
+                        this.open_picker = open;
+                        if taken {
+                            cx.notify();
+                        } else {
+                            input.update(cx, |i, cx| i.clear(cx));
+                        }
+                    }
+                },
+            ),
             // A setting changed (this page's, or the tab strip's own toggle), or the page was
             // selected: draw again.
             cx.observe(&browser, |this, _, cx| {
@@ -390,6 +420,8 @@ impl SettingsPage {
             search,
             adders,
             open_picker: None,
+            picker_focus: cx.focus_handle(),
+            focus_picker: false,
             _subscriptions: subscriptions,
         }
     }
@@ -432,6 +464,18 @@ impl SettingsPage {
         };
         if self.set(key, json!(list), cx).is_some() {
             input.update(cx, |i, cx| i.clear(cx));
+        }
+    }
+
+    /// A key while a picker's options hold the keyboard: Esc closes them (`picker_after_key`).
+    fn picker_key(&mut self, e: &KeyDownEvent, cx: &mut Context<SettingsPage>) {
+        let m = &e.keystroke.modifiers;
+        let modified = m.platform || m.control || m.alt || m.function || m.shift;
+        let (open, taken) = picker_after_key(self.open_picker, &e.keystroke.key, modified);
+        if taken {
+            self.open_picker = open;
+            cx.stop_propagation();
+            cx.notify();
         }
     }
 
@@ -664,11 +708,26 @@ impl SettingsPage {
                         } else {
                             Some(key)
                         };
+                        this.focus_picker = this.open_picker.is_some();
                         cx.notify();
                     },
                 ));
                 if open {
-                    let mut choices = div().flex().flex_wrap().gap(px(6.)).pt(px(8.));
+                    let mut choices = div()
+                        .id(("settings-options", next()))
+                        .track_focus(&self.picker_focus)
+                        .on_key_down(cx.listener(guarded(
+                            |this: &mut SettingsPage,
+                             e: &KeyDownEvent,
+                             _: &mut Window,
+                             cx: &mut Context<SettingsPage>| {
+                                this.picker_key(e, cx)
+                            },
+                        )))
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(6.))
+                        .pt(px(8.));
                     for (option, label) in options.iter().copied() {
                         choices = choices.child(self.button(
                             ("settings-option", next()),
@@ -801,6 +860,10 @@ impl SettingsPage {
 impl Render for SettingsPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::for_appearance(window.appearance());
+        // A picker opened by a click: its options take the keyboard, so Esc reaches them.
+        if std::mem::take(&mut self.focus_picker) && self.open_picker.is_some() {
+            window.focus(&self.picker_focus, cx);
+        }
         let settings = self.settings(cx);
         let query = self.search.read(cx).text().to_owned();
         let sections = visible(&query);
@@ -865,6 +928,45 @@ impl Render for SettingsPage {
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    /// QA: the tab-position list (any picker's options) did not close with Esc.
+    #[test]
+    fn esc_closes_an_open_picker_and_nothing_else() {
+        assert_eq!(
+            picker_after_key(Some("tabs_position"), "escape", false),
+            (None, true)
+        );
+        // Not taken: Esc with nothing open (the search field empties instead), a modified Esc, and
+        // any other key.
+        assert_eq!(picker_after_key(None, "escape", false), (None, false));
+        assert_eq!(
+            picker_after_key(Some("tabs_position"), "escape", true),
+            (Some("tabs_position"), false)
+        );
+        for key in ["enter", "space", "down", "a", "tab"] {
+            assert_eq!(
+                picker_after_key(Some("tabs_position"), key, false),
+                (Some("tabs_position"), false),
+                "{key}"
+            );
+        }
+    }
+
+    /// The options hold the keyboard and send keys to `picker_key`; the search field's Esc closes
+    /// a picker before it empties the field (on top of the behaviour test above).
+    #[test]
+    fn the_options_take_the_keyboard_for_esc() {
+        let source = include_str!("settings.rs");
+        let options = &source[source.find("let mut choices = div()").unwrap_or(0)..];
+        let options = &options[..options.find(".pt(px(8.))").unwrap_or(0)];
+        assert!(
+            options.contains(".track_focus(&self.picker_focus)"),
+            "{options}"
+        );
+        assert!(options.contains("this.picker_key(e, cx)"), "{options}");
+        assert!(source.contains("window.focus(&self.picker_focus, cx)"));
+        assert!(source.contains("this.focus_picker = this.open_picker.is_some();"));
+    }
 
     fn default_json() -> Value {
         serde_json::to_value(Settings::default()).unwrap_or_default()
