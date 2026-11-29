@@ -160,7 +160,7 @@ Live state: [ROADMAP.md](ROADMAP.md) and the pinned issue "Where we are: phase s
 
 ## Read next
 
-[CONTRIBUTING.md](CONTRIBUTING.md) · [CONTRIBUTING-WINDOWS.md](CONTRIBUTING-WINDOWS.md) · [docs/CODEMAP.md](docs/CODEMAP.md) · [ROADMAP.md](ROADMAP.md) · [SECURITY.md](SECURITY.md) (how to report a vulnerability) · [AGENTS.md](AGENTS.md) (the short rule book, written for AI agents and binding for everyone) · [update runbook](docs/emblem/updates.md)
+[CONTRIBUTING.md](CONTRIBUTING.md) · [CONTRIBUTING-WINDOWS.md](CONTRIBUTING-WINDOWS.md) · [docs/CODEMAP.md](docs/CODEMAP.md) · [ROADMAP.md](ROADMAP.md) · [SECURITY.md](SECURITY.md) (how to report a vulnerability) · [AGENTS.md](AGENTS.md) (the short rule book, written for AI agents and binding for everyone) · [update runbook](docs/emblem/updates.md) · [known issues in 0.1.0](docs/emblem/known-issues-0.1.0.md)
 
 ## Licence
 
