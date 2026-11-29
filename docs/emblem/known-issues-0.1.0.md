@@ -13,6 +13,7 @@ Found by driving the release build with a real mouse and keyboard before the fir
 
 ## Smaller
 
+- A download started by typing its address leaves that address on the tab (the page shown is still the old one), and a page that failed to load keeps the failed address; the session saves it, so a reload or a restore asks for the download or the page again.
 - A TLS handshake that fails without a certificate question (error -1200) says nothing.
 - Choosing Skip on a Welcome page that was opened beside a page leaves one extra blank tab.
 - Tab from the "Add a site" fields in Settings does not move on.
