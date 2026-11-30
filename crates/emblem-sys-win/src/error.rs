@@ -20,3 +20,13 @@ pub enum SysError {
     #[error("system call {call} failed: error {errno}")]
     Os { call: &'static str, errno: i32 },
 }
+
+impl SysError {
+    /// The last Win32 error (`GetLastError`), for the call that just failed.
+    pub(crate) fn last_os(call: &'static str) -> SysError {
+        SysError::Os {
+            call,
+            errno: std::io::Error::last_os_error().raw_os_error().unwrap_or(0),
+        }
+    }
+}
