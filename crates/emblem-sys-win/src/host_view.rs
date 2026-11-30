@@ -265,6 +265,7 @@ impl HostView {
             // SAFETY: subclass was not installed, so reclaim the Box immediately.
             drop(unsafe { Box::from_raw(raw) });
         }
+        crate::dock::register_main_window(hwnd);
 
         Ok(HostView {
             hwnd,
@@ -492,6 +493,7 @@ impl HostView {
 
 impl Drop for HostView {
     fn drop(&mut self) {
+        crate::dock::unregister_main_window(self.hwnd);
         if self.subclass_installed {
             // SAFETY: removes the subclass installed in `attach`; safe even if `WM_NCDESTROY`
             // already removed it.

@@ -73,10 +73,14 @@ pub(crate) fn scheme_of(raw: &str) -> Option<String> {
 /// Note: WebView2 reports `COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN` (`0`) alongside `IsSuccess ==
 /// false` for Chromium network errors outside the other 17 enum buckets — notably
 /// `net::ERR_CONNECTION_REFUSED` on loopback/refused ports — so `UNKNOWN` maps to `Other` (never
-/// called when `IsSuccess == true`).
+/// called when `IsSuccess == true`). Conversely, `COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED`
+/// (`9`) is what WebView2 reports for `net::ERR_ABORTED` when Chromium aborts a navigation that
+/// converted into a download (mirroring WebKit's `WebKitErrorFrameLoadInterruptedByPolicyChange`),
+/// so it maps to `None` alongside `OPERATION_CANCELED`.
 pub(crate) fn load_failure(status: COREWEBVIEW2_WEB_ERROR_STATUS) -> Option<LoadFailure> {
     match status {
         COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED
+        | COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED
         | COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_COMMON_NAME_IS_INCORRECT
         | COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_EXPIRED
         | COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_IS_INVALID
@@ -90,7 +94,6 @@ pub(crate) fn load_failure(status: COREWEBVIEW2_WEB_ERROR_STATUS) -> Option<Load
         COREWEBVIEW2_WEB_ERROR_STATUS_TIMEOUT => Some(LoadFailure::TimedOut),
         COREWEBVIEW2_WEB_ERROR_STATUS_DISCONNECTED => Some(LoadFailure::Offline),
         COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN
-        | COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED
         | COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_RESET
         | COREWEBVIEW2_WEB_ERROR_STATUS_ERROR_HTTP_INVALID_SERVER_RESPONSE
         | COREWEBVIEW2_WEB_ERROR_STATUS_REDIRECT_FAILED
@@ -301,10 +304,7 @@ mod tests {
             ),
             (COREWEBVIEW2_WEB_ERROR_STATUS_TIMEOUT, Some(F::TimedOut)),
             (COREWEBVIEW2_WEB_ERROR_STATUS_DISCONNECTED, Some(F::Offline)),
-            (
-                COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED,
-                Some(F::Other),
-            ),
+            (COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED, None),
             (
                 COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_RESET,
                 Some(F::Other),
@@ -363,6 +363,22 @@ mod tests {
             done,
             NavCompletion {
                 failed: Some((Some(second), LoadFailure::NotFound)),
+                finished: true
+            }
+        );
+
+        // Download conversion (`net::ERR_ABORTED` -> CONNECTION_ABORTED) suppresses bogus LoadFailed.
+        let dl = safe_url("https://dl.example/report.bin").unwrap();
+        tracker.on_starting(20, Some(dl.clone()));
+        assert_eq!(
+            tracker.on_completed(
+                Some(20),
+                false,
+                COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED,
+                Some(dl),
+            ),
+            NavCompletion {
+                failed: None,
                 finished: true
             }
         );

@@ -7,6 +7,7 @@
 //! with `emblem-sys-win` through `apps/emblem`.
 
 pub mod dialog;
+pub mod download;
 pub mod env;
 pub mod erase;
 pub mod find;
@@ -32,6 +33,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment;
 use windows::Win32::Foundation::HWND;
 
 use crate::dialog::Desk;
+use crate::download::Downloads;
 use crate::erase::Erasures;
 use crate::popup::{PopupHandoff, Popups};
 use crate::view::{
@@ -158,7 +160,7 @@ fn start_environment(
 pub struct WvEngine {
     world: World,
     profile_dir: PathBuf,
-    downloads: DownloadSetup,
+    downloads: Rc<Downloads>,
     events: Events,
     env: Rc<RefCell<EnvState>>,
     views: Rc<RefCell<BTreeMap<TabId, View>>>,
@@ -198,6 +200,7 @@ impl WvEngine {
         let views: Rc<RefCell<BTreeMap<TabId, View>>> = Rc::new(RefCell::new(BTreeMap::new()));
         let desk = Rc::new(Desk::default());
         let popups = Rc::new(Popups::new());
+        let downloads = Downloads::new(downloads, Rc::clone(&events), Rc::downgrade(&desk));
         let on_accel: AcceleratorSlot = Rc::default();
         let on_focus: FocusSlot = Rc::default();
 
@@ -259,6 +262,7 @@ impl WvEngine {
             let env_weak = Rc::downgrade(&env_state);
             let desk_weak = Rc::downgrade(&desk);
             let popups_weak = Rc::downgrade(&popups);
+            let downloads_weak = Rc::downgrade(&downloads);
             let events_cb = Rc::clone(&events);
             let on_accel_cb = Rc::clone(&on_accel);
             let on_focus_cb = Rc::clone(&on_focus);
@@ -294,6 +298,7 @@ impl WvEngine {
                         open_pending: Rc::clone(&noop_pending),
                         desk: desk_weak.clone(),
                         popups: popups_weak.clone(),
+                        downloads: downloads_weak.clone(),
                     })
                     .ok()?;
                     view.attach_environment(&ready_env);
@@ -371,7 +376,21 @@ impl WvEngine {
 
     /// The world's downloads folder (R9).
     pub fn downloads_dir(&self) -> &Path {
-        &self.downloads.dir
+        self.downloads.dir()
+    }
+
+    /// Number of downloads currently held (running, paused, failed-resumable, or awaiting dialog).
+    /// Used by integration tests and diagnostics (mirrors `WkEngine::downloads_held`).
+    #[doc(hidden)]
+    pub fn downloads_held(&self) -> usize {
+        self.downloads.held()
+    }
+
+    /// Number of downloads cancelled because their view hit the per-view cap.
+    /// Used by integration tests and diagnostics (mirrors `WkEngine::downloads_refused`).
+    #[doc(hidden)]
+    pub fn downloads_refused(&self) -> u64 {
+        self.downloads.refused()
     }
 
     /// Password forms flag hook (no-op until W5; `Capabilities::sign_in_forms == false`).
@@ -463,7 +482,9 @@ impl WvEngine {
         if let Some(old) = self.views.borrow_mut().remove(&tab) {
             old.destroy();
         }
-        self.popups.drop_of(tab);
+        for dropped in self.popups.drop_of(tab) {
+            self.downloads.view_rejected(dropped);
+        }
         self.naps.remove(&tab);
         if !private {
             self.erasures.cancel(&store);
@@ -490,6 +511,7 @@ impl WvEngine {
             open_pending: Rc::clone(&self.open_pending),
             desk: Rc::downgrade(&self.desk),
             popups: Rc::downgrade(&self.popups),
+            downloads: Rc::downgrade(&self.downloads),
         })?;
 
         let ready_env = {
@@ -527,6 +549,8 @@ impl WvEngine {
         self.naps.remove(&tab);
         let view_inner = Rc::clone(&view.inner);
         self.views.borrow_mut().insert(tab, view);
+        // Replay buffered download events before the view's own held events (matches `emblem-web-wk`).
+        self.downloads.adopted(surface, tab);
         // Replay buffered events after inserting `view` and dropping the `self.views` borrow.
         View { inner: view_inner }.adopt(tab);
         Ok(surface)
@@ -546,7 +570,9 @@ impl WvEngine {
 
     fn forget_view(&mut self, tab: TabId) {
         self.naps.remove(&tab);
-        self.popups.drop_of(tab);
+        for dropped in self.popups.drop_of(tab) {
+            self.downloads.view_rejected(dropped);
+        }
         if let Some(view) = self.views.borrow_mut().remove(&tab) {
             view.destroy();
         }
@@ -578,6 +604,7 @@ impl WvEngine {
 
 impl Drop for WvEngine {
     fn drop(&mut self) {
+        self.downloads.cancel_all();
         self.popups.clear_all();
         let views = std::mem::take(&mut *self.views.borrow_mut());
         for view in views.into_values() {
@@ -591,10 +618,16 @@ impl WebEngine for WvEngine {
         self.caps
     }
 
+    fn seed_download_ids(&mut self, next: u64) {
+        self.downloads.seed(next);
+    }
+
     fn apply(&mut self, e: &Effect) -> Result<Option<SurfaceId>, WebError> {
         // Retry locked profile erasures and prune expired/closed pending popups (zero timers).
         self.erasures.sweep();
-        self.popups.prune(Instant::now());
+        for expired in self.popups.prune(Instant::now()) {
+            self.downloads.view_rejected(expired);
+        }
 
         // Explicit arm for every Effect variant (no `_ =>` wildcard, per P7 plan).
         match e {
@@ -609,6 +642,7 @@ impl WebEngine for WvEngine {
                 .map(Some),
             Effect::AdoptView { tab, surface } => self.adopt_view(*tab, *surface).map(Some),
             Effect::RejectView { surface } => {
+                self.downloads.view_rejected(*surface);
                 let _was_closed = self.popups.take_closed(*surface);
                 if let Some(view) = self.popups.take(*surface) {
                     view.destroy();
@@ -742,6 +776,7 @@ impl WebEngine for WvEngine {
                 if matches!(key, StoreKey::World) {
                     return Err(WebError::new("the world's own data store is never erased"));
                 }
+                let _cancelled = self.downloads.cancel_for_store(key);
                 self.naps.retain(|_, nap| &nap.store != key);
                 for view in self.views.borrow().values() {
                     if !view.private() && &view.store() == key {
@@ -749,6 +784,29 @@ impl WebEngine for WvEngine {
                     }
                 }
                 self.erasures.erase(key)?;
+                Ok(None)
+            }
+            Effect::WatchDownloads { on } => {
+                self.downloads.watch(*on);
+                Ok(None)
+            }
+            Effect::StartDownload { tab, url } => {
+                if !self.world.is_test() {
+                    return Err(WebError::new("a test download is for test worlds only"));
+                }
+                self.run_on_view(*tab, PendingOp::StartDownload(url.clone()))?;
+                Ok(None)
+            }
+            Effect::PauseDownload { id } => {
+                self.downloads.pause(*id);
+                Ok(None)
+            }
+            Effect::ResumeDownload { id } => {
+                self.downloads.resume(*id);
+                Ok(None)
+            }
+            Effect::CancelDownload { id } => {
+                self.downloads.cancel(*id);
                 Ok(None)
             }
 
@@ -785,7 +843,6 @@ impl WebEngine for WvEngine {
             | Effect::SetHidden { .. }
             | Effect::EndPick { .. }
             | Effect::InspectorOff
-            | Effect::WatchDownloads { .. }
             | Effect::PauseMedia { .. }
             | Effect::VaultCheckSignIn { .. }
             | Effect::SetFormsEnabled { .. } => Ok(None),
@@ -793,18 +850,6 @@ impl WebEngine for WvEngine {
             // Explicitly unsupported until W3 / W4 (never a wildcard, never a panic).
             Effect::CreateReaderView { .. } => {
                 Err(WebError::new("unsupported on Windows: CreateReaderView"))
-            }
-            Effect::StartDownload { .. } => {
-                Err(WebError::new("unsupported on Windows: StartDownload"))
-            }
-            Effect::PauseDownload { .. } => {
-                Err(WebError::new("unsupported on Windows: PauseDownload"))
-            }
-            Effect::ResumeDownload { .. } => {
-                Err(WebError::new("unsupported on Windows: ResumeDownload"))
-            }
-            Effect::CancelDownload { .. } => {
-                Err(WebError::new("unsupported on Windows: CancelDownload"))
             }
             Effect::StartPick { .. } => Err(WebError::new("unsupported on Windows: StartPick")),
             Effect::PictureInPicture { .. } => {

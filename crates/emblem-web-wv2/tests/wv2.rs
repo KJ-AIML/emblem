@@ -63,6 +63,9 @@ mod win {
         "warm_new_tab_and_guard_survives_panic",
         "find_on_page_counts_steps_modes_and_clears",
         "page_zoom_scales_and_resets_factor",
+        "downloads_trusted_collision_disposition_and_seed",
+        "downloads_untrusted_dialog_allow_privacy_and_gesture",
+        "downloads_progress_pause_resume_cancel_and_erase_store",
     ];
 
     const T1: TabId = TabId(1);
@@ -124,6 +127,7 @@ mod win {
             .to_owned();
         let mut cookie = String::new();
         let mut auth = String::new();
+        let mut range = String::new();
         loop {
             let mut line = String::new();
             match reader.read_line(&mut line) {
@@ -138,10 +142,87 @@ mod win {
                             cookie = v.trim().to_owned();
                         } else if k.eq_ignore_ascii_case("authorization") {
                             auth = v.trim().to_owned();
+                        } else if k.eq_ignore_ascii_case("range") {
+                            range = v.trim().to_owned();
                         }
                     }
                 }
             }
+        }
+
+        // Binary / slow streaming download fixtures.
+        if path == "/dl/report.bin" {
+            let payload: Vec<u8> = (0_usize..4096)
+                .map(|i| u8::try_from(i % 251).unwrap_or(0))
+                .collect();
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\
+                 Content-Disposition: attachment; filename=\"report.bin\"\r\n\
+                 Cache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(&payload);
+            return;
+        }
+        if path == "/dl/custom" {
+            let payload = b"CUSTOM_PAYLOAD_OK";
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\
+                 Content-Disposition: attachment; filename=\"../../safe-custom.txt\"\r\n\
+                 Cache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(payload);
+            return;
+        }
+        if path == "/dl/slow" {
+            const TOTAL: usize = 131_072; // 128 KiB
+            const CHUNK: usize = 8_192;
+            let start = range
+                .strip_prefix("bytes=")
+                .and_then(|r| r.split('-').next())
+                .and_then(|n| n.parse::<usize>().ok())
+                .filter(|&n| n < TOTAL)
+                .unwrap_or(0);
+            let remaining = TOTAL.saturating_sub(start);
+            let head = if start > 0 {
+                format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\n\
+                     Content-Disposition: attachment; filename=\"slow.bin\"\r\n\
+                     Accept-Ranges: bytes\r\nETag: \"slow-v1\"\r\n\
+                     Content-Range: bytes {start}-{}/{TOTAL}\r\n\
+                     Content-Length: {remaining}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                    TOTAL.saturating_sub(1)
+                )
+            } else {
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\
+                     Content-Disposition: attachment; filename=\"slow.bin\"\r\n\
+                     Accept-Ranges: bytes\r\nETag: \"slow-v1\"\r\n\
+                     Content-Length: {TOTAL}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+                )
+            };
+            if stream.write_all(head.as_bytes()).is_err() {
+                return;
+            }
+            let mut offset = start;
+            while offset < TOTAL {
+                let end = (offset + CHUNK).min(TOTAL);
+                let buf: Vec<u8> = (offset..end)
+                    .map(|i| u8::try_from(i % 251).unwrap_or(0))
+                    .collect();
+                if stream.write_all(&buf).is_err() {
+                    return;
+                }
+                let _ = stream.flush();
+                offset = end;
+                if offset < TOTAL {
+                    std::thread::sleep(Duration::from_millis(120));
+                }
+            }
+            return;
         }
 
         let (status, extra_headers, body): (&str, &str, String) = match path.as_str() {
@@ -249,6 +330,17 @@ mod win {
                 "",
                 "<!doctype html><html><head><title>Find Page</title></head><body>\
                  <p>alpha beta Alpha gamma alphabet alpha-one ALPHA</p></body></html>"
+                    .to_owned(),
+            ),
+            "/dl/host" => (
+                "200 OK",
+                "",
+                "<!doctype html><html><head><title>DL Host</title></head><body>\
+                 <a id=\"get\" href=\"/dl/report.bin\" download>Get</a>\
+                 <script>\
+                 window.startDriveBy = () => { setTimeout(() => { location.href = '/dl/report.bin'; }, 40); };\
+                 window.clickDownload = () => { document.getElementById('get').click(); };\
+                 </script></body></html>"
                     .to_owned(),
             ),
             _ => (
@@ -1697,6 +1789,547 @@ mod win {
                     (w100 - base_w).abs() <= 2.0,
                     &format!("100% zoom restores baseline: base={base_w}, restored={w100}"),
                 );
+            }
+
+            "downloads_trusted_collision_disposition_and_seed" => {
+                let Some(_s1) =
+                    create_and_load(&mut h, T1, url(port, "/"), false, StoreKey::World, r)
+                else {
+                    h.shutdown();
+                    return;
+                };
+                let dl_dir = h.engine.downloads_dir().to_path_buf();
+
+                // 1. First trusted `StartDownload` -> saves `report.bin` inside world's Downloads dir.
+                let _ = h.take_events();
+                r.check(
+                    h.apply(&Effect::StartDownload {
+                        tab: T1,
+                        url: url(port, "/dl/report.bin"),
+                    })
+                    .is_ok(),
+                    "StartDownload(report.bin #1)",
+                );
+                let started1 = h.wait_for(15_000, |e| {
+                    matches!(e, WebEvent::DownloadStarted { tab: T1, .. })
+                });
+                let Some(WebEvent::DownloadStarted {
+                    id: id1,
+                    name: name1,
+                    path: path1,
+                    ..
+                }) = started1
+                else {
+                    r.check(
+                        false,
+                        &format!("expected DownloadStarted #1, got {started1:?}"),
+                    );
+                    h.shutdown();
+                    return;
+                };
+                r.check(id1 == DownloadId(1), &format!("id1={id1:?}"));
+                r.check(name1 == "report.bin", &format!("name1={name1}"));
+                r.check(
+                    Path::new(&path1).parent() == Some(dl_dir.as_path()),
+                    &format!("path1 inside downloads dir: {path1}"),
+                );
+                let fin1 = h.wait_for(15_000, |e| *e == WebEvent::DownloadFinished { id: id1 });
+                r.check(fin1.is_some(), "DownloadFinished #1");
+                let bytes1 = std::fs::read(&path1).unwrap_or_default();
+                r.check(
+                    bytes1.len() == 4096
+                        && bytes1.first() == Some(&0)
+                        && bytes1.get(250) == Some(&250),
+                    &format!("file #1 bytes len={}", bytes1.len()),
+                );
+                // Ensure converting navigation to download emitted no bogus LoadFailed.
+                let evs = h.take_events();
+                let bogus_fail: Vec<_> = evs
+                    .iter()
+                    .filter(|e| matches!(e, WebEvent::LoadFailed { .. }))
+                    .collect();
+                r.check(
+                    bogus_fail.is_empty(),
+                    &format!("no bogus LoadFailed on download navigation: {bogus_fail:?}"),
+                );
+
+                // 2. Second download of same filename picks `report (2).bin`, never overwrites.
+                r.check(
+                    h.apply(&Effect::StartDownload {
+                        tab: T1,
+                        url: url(port, "/dl/report.bin"),
+                    })
+                    .is_ok(),
+                    "StartDownload(report.bin #2)",
+                );
+                let started2 = h.wait_for(15_000, |e| {
+                    matches!(e, WebEvent::DownloadStarted { tab: T1, .. })
+                });
+                if let Some(WebEvent::DownloadStarted {
+                    id: id2,
+                    name: name2,
+                    path: path2,
+                    ..
+                }) = started2
+                {
+                    r.check(
+                        name2 == "report (2).bin",
+                        &format!("collision name2={name2}"),
+                    );
+                    r.check(path2 != path1, "collision picked distinct path");
+                    r.check(
+                        h.wait_for(15_000, |e| *e == WebEvent::DownloadFinished { id: id2 })
+                            .is_some(),
+                        "DownloadFinished #2",
+                    );
+                    r.check(
+                        std::fs::read(&path2).map_or(0, |b| b.len()) == 4096,
+                        "collision file #2 has full 4096 bytes",
+                    );
+                } else {
+                    r.check(
+                        false,
+                        &format!("expected DownloadStarted #2, got {started2:?}"),
+                    );
+                }
+
+                // 3. `seed_download_ids` raises counter and never lowers it; Content-Disposition
+                //    path traversal (`../../safe-custom.txt`) sanitizes to `safe-custom.txt`.
+                h.engine.seed_download_ids(100);
+                h.engine.seed_download_ids(5);
+                let _ = h.take_events();
+                r.check(
+                    h.apply(&Effect::StartDownload {
+                        tab: T1,
+                        url: url(port, "/dl/custom"),
+                    })
+                    .is_ok(),
+                    "StartDownload(/dl/custom)",
+                );
+                let started3 = h.wait_for(15_000, |e| {
+                    matches!(e, WebEvent::DownloadStarted { tab: T1, .. })
+                });
+                if let Some(WebEvent::DownloadStarted {
+                    id: id3,
+                    name: name3,
+                    path: path3,
+                    ..
+                }) = started3
+                {
+                    r.check(id3 == DownloadId(100), &format!("seeded id3={id3:?}"));
+                    r.check(
+                        name3 == "safe-custom.txt",
+                        &format!("sanitized name3={name3}"),
+                    );
+                    r.check(
+                        Path::new(&path3).parent() == Some(dl_dir.as_path()),
+                        &format!("traversal stayed in downloads dir: {path3}"),
+                    );
+                    r.check(
+                        h.wait_for(15_000, |e| *e == WebEvent::DownloadFinished { id: id3 })
+                            .is_some(),
+                        "DownloadFinished #3",
+                    );
+                    r.check(
+                        std::fs::read(&path3).as_deref().ok()
+                            == Some(b"CUSTOM_PAYLOAD_OK".as_slice()),
+                        "custom file bytes match",
+                    );
+                } else {
+                    r.check(
+                        false,
+                        &format!("expected DownloadStarted #3, got {started3:?}"),
+                    );
+                }
+                r.check(
+                    h.engine.downloads_held() == 0,
+                    &format!(
+                        "all finished downloads dropped: held={}",
+                        h.engine.downloads_held()
+                    ),
+                );
+            }
+
+            "downloads_untrusted_dialog_allow_privacy_and_gesture" => {
+                let Some(_s1) =
+                    create_and_load(&mut h, T1, url(port, "/dl/host"), false, StoreKey::World, r)
+                else {
+                    h.shutdown();
+                    return;
+                };
+
+                // 1. Script-driven drive-by download with no gesture -> DialogKind::Download;
+                //    Cancel prevents any DownloadStarted or file on disk.
+                let _ = h.take_events();
+                let _ = h.eval(T1, "window.startDriveBy(); 'ok'");
+                let dlg1 = h.wait_for(10_000, |e| {
+                    matches!(
+                        e,
+                        WebEvent::Dialog {
+                            tab: T1,
+                            kind: DialogKind::Download { .. },
+                            ..
+                        }
+                    )
+                });
+                if let Some(WebEvent::Dialog {
+                    id,
+                    kind: DialogKind::Download { site, name },
+                    ..
+                }) = dlg1
+                {
+                    r.check(site == "127.0.0.1", &format!("dialog site={site}"));
+                    r.check(name == "report.bin", &format!("dialog name={name}"));
+                    r.check(
+                        h.apply(&Effect::AnswerDialog {
+                            id,
+                            answer: DialogAnswer::Cancel,
+                        })
+                        .is_ok(),
+                        "AnswerDialog(Download Cancel)",
+                    );
+                } else {
+                    let rest = h.take_events();
+                    r.check(
+                        false,
+                        &format!("expected Download dialog #1, got {dlg1:?}; events={rest:?}"),
+                    );
+                    h.shutdown();
+                    return;
+                }
+                h.pump_for(300);
+                let any_started = h
+                    .take_events()
+                    .into_iter()
+                    .any(|e| matches!(e, WebEvent::DownloadStarted { .. }));
+                r.check(
+                    !any_started,
+                    "cancelled download never emitted DownloadStarted",
+                );
+                r.check(
+                    h.engine.downloads_held() == 0,
+                    &format!(
+                        "cancelled download dropped: held={}",
+                        h.engine.downloads_held()
+                    ),
+                );
+
+                // 2. GestureForTest + `<a download>` click -> trusted, downloads without dialog.
+                let _ = h.take_events();
+                r.check(
+                    h.apply(&Effect::GestureForTest { tab: T1 }).is_ok(),
+                    "GestureForTest before <a download>",
+                );
+                let _ = h.eval(T1, "window.clickDownload(); 'ok'");
+                let g_start = h.wait_for(10_000, |e| {
+                    matches!(e, WebEvent::DownloadStarted { tab: T1, .. })
+                });
+                if let Some(WebEvent::DownloadStarted { id, .. }) = g_start {
+                    r.check(true, "gesture download started without dialog");
+                    r.check(
+                        h.wait_for(10_000, |e| *e == WebEvent::DownloadFinished { id })
+                            .is_some(),
+                        "gesture download finished",
+                    );
+                } else {
+                    r.check(
+                        false,
+                        &format!("expected gesture DownloadStarted, got {g_start:?}"),
+                    );
+                }
+
+                // 3. Untrusted drive-by -> Accept -> downloads AND remembers site for normal tabs.
+                let _ = h.take_events();
+                let _ = h.eval(T1, "window.startDriveBy(); 'ok'");
+                let dlg2 = h.wait_for(10_000, |e| {
+                    matches!(
+                        e,
+                        WebEvent::Dialog {
+                            tab: T1,
+                            kind: DialogKind::Download { .. },
+                            ..
+                        }
+                    )
+                });
+                if let Some(WebEvent::Dialog { id, .. }) = dlg2 {
+                    r.check(
+                        h.apply(&Effect::AnswerDialog {
+                            id,
+                            answer: DialogAnswer::Accept,
+                        })
+                        .is_ok(),
+                        "AnswerDialog(Download Accept)",
+                    );
+                } else {
+                    r.check(false, &format!("expected Download dialog #2, got {dlg2:?}"));
+                    h.shutdown();
+                    return;
+                }
+                let a_start = h.wait_for(10_000, |e| {
+                    matches!(e, WebEvent::DownloadStarted { tab: T1, .. })
+                });
+                if let Some(WebEvent::DownloadStarted { id, .. }) = a_start {
+                    r.check(
+                        h.wait_for(10_000, |e| *e == WebEvent::DownloadFinished { id })
+                            .is_some(),
+                        "accepted download finished",
+                    );
+                } else {
+                    r.check(
+                        false,
+                        &format!("expected accepted DownloadStarted, got {a_start:?}"),
+                    );
+                }
+
+                // 4. Subsequent drive-by on same site in normal tab proceeds without asking.
+                let _ = h.take_events();
+                let _ = h.eval(T1, "window.startDriveBy(); 'ok'");
+                let repeat_start = h.wait_for(10_000, |e| {
+                    matches!(e, WebEvent::DownloadStarted { tab: T1, .. })
+                });
+                if let Some(WebEvent::DownloadStarted { id, .. }) = repeat_start {
+                    r.check(true, "remembered site downloaded without re-asking");
+                    let _ = h.wait_for(10_000, |e| *e == WebEvent::DownloadFinished { id });
+                } else {
+                    r.check(
+                        false,
+                        &format!("expected repeat DownloadStarted, got {repeat_start:?}"),
+                    );
+                }
+
+                // 5. Private tab on the same site MUST still ask (R4 privacy partition).
+                let Some(_s2) =
+                    create_and_load(&mut h, T2, url(port, "/dl/host"), true, StoreKey::World, r)
+                else {
+                    h.shutdown();
+                    return;
+                };
+                let _ = h.take_events();
+                let _ = h.eval(T2, "window.startDriveBy(); 'ok'");
+                let priv_dlg = h.wait_for(10_000, |e| {
+                    matches!(
+                        e,
+                        WebEvent::Dialog {
+                            tab: T2,
+                            kind: DialogKind::Download { .. },
+                            ..
+                        }
+                    )
+                });
+                if let Some(WebEvent::Dialog { id, .. }) = priv_dlg {
+                    r.check(true, "private tab still asked (R4 privacy partition)");
+                    let _ = h.apply(&Effect::AnswerDialog {
+                        id,
+                        answer: DialogAnswer::Cancel,
+                    });
+                } else {
+                    r.check(
+                        false,
+                        &format!("expected private tab Download dialog, got {priv_dlg:?}"),
+                    );
+                }
+            }
+
+            "downloads_progress_pause_resume_cancel_and_erase_store" => {
+                let Some(_s1) =
+                    create_and_load(&mut h, T1, url(port, "/"), false, StoreKey::World, r)
+                else {
+                    h.shutdown();
+                    return;
+                };
+
+                // 1. WatchDownloads(true) + StartDownload(/dl/slow) -> Progress + Pause + Resume -> Finished.
+                r.check(
+                    h.apply(&Effect::WatchDownloads { on: true }).is_ok(),
+                    "WatchDownloads(true)",
+                );
+                let _ = h.take_events();
+                r.check(
+                    h.apply(&Effect::StartDownload {
+                        tab: T1,
+                        url: url(port, "/dl/slow"),
+                    })
+                    .is_ok(),
+                    "StartDownload(/dl/slow #1)",
+                );
+                let started = h.wait_for(15_000, |e| {
+                    matches!(e, WebEvent::DownloadStarted { tab: T1, .. })
+                });
+                let Some(WebEvent::DownloadStarted {
+                    id: id1,
+                    path: path1,
+                    ..
+                }) = started
+                else {
+                    r.check(
+                        false,
+                        &format!("expected slow DownloadStarted #1, got {started:?}"),
+                    );
+                    h.shutdown();
+                    return;
+                };
+
+                let prog = h.wait_for(10_000, |e| {
+                    matches!(
+                        e,
+                        WebEvent::DownloadProgress {
+                            id,
+                            done,
+                            total: Some(131_072),
+                        } if *id == id1 && *done > 0
+                    )
+                });
+                r.check(
+                    prog.is_some(),
+                    &format!("received DownloadProgress: {prog:?}"),
+                );
+
+                // Pause mid-transfer -> must stay held and NOT emit DownloadFailed.
+                r.check(
+                    h.apply(&Effect::PauseDownload { id: id1 }).is_ok(),
+                    "PauseDownload(#1)",
+                );
+                h.pump_for(400);
+                let failed_on_pause = h
+                    .take_events()
+                    .into_iter()
+                    .any(|e| matches!(e, WebEvent::DownloadFailed { id, .. } if id == id1));
+                r.check(!failed_on_pause, "PauseDownload emitted no DownloadFailed");
+                r.check(
+                    h.engine.downloads_held() == 1,
+                    &format!(
+                        "paused download remains held: {}",
+                        h.engine.downloads_held()
+                    ),
+                );
+
+                // Resume -> completes with exact 131_072 bytes.
+                r.check(
+                    h.apply(&Effect::ResumeDownload { id: id1 }).is_ok(),
+                    "ResumeDownload(#1)",
+                );
+                let fin1 = h.wait_for(15_000, |e| *e == WebEvent::DownloadFinished { id: id1 });
+                r.check(fin1.is_some(), "resumed slow download finished");
+                let bytes1 = std::fs::read(&path1).unwrap_or_default();
+                r.check(
+                    bytes1.len() == 131_072,
+                    &format!("resumed file size={}", bytes1.len()),
+                );
+
+                // 2. CancelDownload mid-stream -> stops cleanly, removes partial file, held == 0.
+                let _ = h.take_events();
+                r.check(
+                    h.apply(&Effect::StartDownload {
+                        tab: T1,
+                        url: url(port, "/dl/slow"),
+                    })
+                    .is_ok(),
+                    "StartDownload(/dl/slow #2 for cancel)",
+                );
+                let started2 = h.wait_for(15_000, |e| {
+                    matches!(e, WebEvent::DownloadStarted { tab: T1, .. })
+                });
+                if let Some(WebEvent::DownloadStarted {
+                    id: id2,
+                    path: path2,
+                    ..
+                }) = started2
+                {
+                    let _ = h.wait_for(5_000, |e| {
+                        matches!(e, WebEvent::DownloadProgress { id, done, .. } if *id == id2 && *done > 0)
+                    });
+                    r.check(
+                        h.apply(&Effect::CancelDownload { id: id2 }).is_ok(),
+                        "CancelDownload(#2)",
+                    );
+                    h.pump_for(300);
+                    r.check(
+                        h.engine.downloads_held() == 0,
+                        &format!(
+                            "cancelled download dropped: held={}",
+                            h.engine.downloads_held()
+                        ),
+                    );
+                    r.check(
+                        !Path::new(&path2).exists(),
+                        &format!("cancelled partial file removed: {path2}"),
+                    );
+                } else {
+                    r.check(
+                        false,
+                        &format!("expected slow DownloadStarted #2, got {started2:?}"),
+                    );
+                }
+
+                // 3. EraseStore cancels downloads belonging to that store (leaving World unaffected).
+                let Ok(p2_id) = ProfileId::parse("dl-erase-test") else {
+                    r.check(false, "ProfileId::parse(dl-erase-test)");
+                    h.shutdown();
+                    return;
+                };
+                let p2_store = StoreKey::Profile(p2_id);
+                let Some(_s2) =
+                    create_and_load(&mut h, T2, url(port, "/"), false, p2_store.clone(), r)
+                else {
+                    h.shutdown();
+                    return;
+                };
+                let _ = h.take_events();
+                r.check(
+                    h.apply(&Effect::StartDownload {
+                        tab: T2,
+                        url: url(port, "/dl/slow"),
+                    })
+                    .is_ok(),
+                    "StartDownload(/dl/slow #3 on profile store)",
+                );
+                let started3 = h.wait_for(15_000, |e| {
+                    matches!(e, WebEvent::DownloadStarted { tab: T2, .. })
+                });
+                if let Some(WebEvent::DownloadStarted {
+                    id: id3,
+                    path: path3,
+                    ..
+                }) = started3
+                {
+                    let _ = h.wait_for(5_000, |e| {
+                        matches!(e, WebEvent::DownloadProgress { id, done, .. } if *id == id3 && *done > 0)
+                    });
+                    let _ = h.apply(&Effect::DestroyView {
+                        tab: T2,
+                        snapshot: false,
+                    });
+                    let erased = h.apply(&Effect::EraseStore { key: p2_store });
+                    let failed3 = h.wait_for(2_000, |e| {
+                        *e == WebEvent::DownloadFailed {
+                            id: id3,
+                            resumable: false,
+                        }
+                    });
+                    h.pump_for(250);
+                    r.check(erased == Ok(None), &format!("EraseStore ok: {erased:?}"));
+                    r.check(
+                        failed3.is_some(),
+                        "EraseStore emitted DownloadFailed(resumable: false)",
+                    );
+                    r.check(
+                        h.engine.downloads_held() == 0,
+                        &format!(
+                            "erased-store download dropped: held={}",
+                            h.engine.downloads_held()
+                        ),
+                    );
+                    r.check(
+                        !Path::new(&path3).exists(),
+                        &format!("erased-store partial file removed: {path3}"),
+                    );
+                } else {
+                    r.check(
+                        false,
+                        &format!("expected slow DownloadStarted #3, got {started3:?}"),
+                    );
+                }
+                let _ = h.apply(&Effect::WatchDownloads { on: false });
             }
 
             other => {
