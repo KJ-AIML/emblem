@@ -20,13 +20,16 @@ The live state is the pinned issue [#1 "Where we are: phase status"](https://git
 Scope: everything above, with the `passwords` flag off by default, plus the automatic updater tracking this repo's GitHub Releases. Checklist: [#18](https://github.com/KJ-AIML/emblem/issues/18).
 
 - [x] P0-P4, P3e, P5a, P6 chrome merged on the release line
-- [ ] Updater pointed at GitHub Releases (separate branch, in progress)
+- [x] Updater pointed at GitHub Releases
 - [x] MIT licence, README, CONTRIBUTING, CODEMAP, SECURITY, this roadmap
-- [ ] Update key generated, constants filled, bundle, zip, appcast, signatures (owner, `docs/emblem/updates.md`)
-- [ ] Real signing identity and the "no keychain prompt after a rebuild" check (owner)
-- [ ] `cargo xtask bench daily` on a quiet machine
+- [x] Update key generated, constants filled, bundle, zip, appcast, signatures
+- [x] `gh release create v0.1.0` (published 2026-11-29); Emblem can be the default web browser
+- [ ] Real signing identity and the "no keychain prompt after a rebuild" check with the passwords flag on (owner; the identity "Emblem Local Signing" signed 0.1.0)
+- [ ] `cargo xtask bench daily` on a quiet machine, and the comparison with other browsers: [#47](https://github.com/KJ-AIML/emblem/issues/47)
 - [ ] Licence holder line confirmed (owner)
-- [ ] `gh release create v0.1.0`, then the repository made public (owner)
+- [ ] The repository made public, then the updater's first-release check (owner)
+
+What is left after the release, and where findings of real use go: [#46](https://github.com/KJ-AIML/emblem/issues/46) (0.1.1) and `docs/emblem/known-issues-0.1.0.md`.
 
 Owner decisions and checks: [#16](https://github.com/KJ-AIML/emblem/issues/16).
 
