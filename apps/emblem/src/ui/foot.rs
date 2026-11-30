@@ -327,6 +327,14 @@ pub fn downloads_command() -> Command {
     }
 }
 
+/// What the Windows sidebar foot's Settings button runs (`Ctrl+,` / `emblem://settings`).
+pub fn settings_command() -> Command {
+    Command {
+        id: "page.open",
+        params: json!({ "page": "settings" }),
+    }
+}
+
 /// What a press on the new-tab page's chip does (`open_profile_menu`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChipRoute {
@@ -1015,6 +1023,14 @@ impl Foot {
         self.run(&downloads_command(), window, cx);
     }
 
+    /// A left press on the Windows Settings button: opens `emblem://settings`.
+    fn pressed_settings(&mut self, window: &mut Window, cx: &mut Context<Foot>) {
+        if self.session.is_open() {
+            self.end_later(window, cx);
+        }
+        self.run(&settings_command(), window, cx);
+    }
+
     /// A left press on a dot: the space is entered (nothing for the current one).
     fn pressed_dot(&mut self, space: SpaceId, window: &mut Window, cx: &mut Context<Foot>) {
         let current = self.browser.read(cx).state().spaces.current();
@@ -1320,7 +1336,9 @@ impl Render for Foot {
         let theme = Theme::for_appearance(window.appearance());
         let model = self.model(cx);
         let width = self.sidebar_w();
-        let layout = model.layout(width);
+        let extra_left = if cfg!(windows) { BTN + 2. } else { 0. };
+        let dots_w = (width - extra_left).max(0.);
+        let layout = model.layout(dots_w);
         let dim = Hsla::from(theme.ink_dim);
         let open_from = self.pop.anchor().and(self.anchor).map(|(a, _)| a);
         let downloads = layout.downloads.then(|| {
@@ -1338,12 +1356,27 @@ impl Render for Foot {
                     )),
                 )
         });
+        let settings = (cfg!(windows) && layout.downloads).then(|| {
+            Foot::button("foot-settings", false, theme)
+                .child(icon(Icon::Settings, px(ICON), dim))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(guarded(
+                        |this: &mut Foot,
+                         _: &MouseDownEvent,
+                         window: &mut Window,
+                         cx: &mut Context<Foot>| {
+                            this.pressed_settings(window, cx);
+                        },
+                    )),
+                )
+        });
         let dots: Vec<AnyElement> = layout
             .dots
             .iter()
             .enumerate()
             .map(|(i, slot)| {
-                let x = slot_center_x(width, &layout.dots, i);
+                let x = slot_center_x(dots_w, &layout.dots, i) + extra_left / 2.;
                 self.dot_cell(i, *slot, &model.spaces, x, theme, cx)
             })
             .collect();
@@ -1364,6 +1397,15 @@ impl Render for Foot {
                     )),
                 )
         });
+        let left_buttons = (downloads.is_some() || settings.is_some()).then(|| {
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(2.))
+                .children(downloads)
+                .children(settings)
+        });
         let row = div()
             .flex()
             .items_center()
@@ -1373,7 +1415,7 @@ impl Render for Foot {
             .px(px(PAD_X))
             .pt(px(PAD_TOP))
             .pb(px(PAD_BOTTOM))
-            .children(downloads)
+            .children(left_buttons)
             .child(
                 div()
                     .flex()
@@ -1943,6 +1985,17 @@ mod tests {
         let command = downloads_command();
         assert_eq!(command.id, "page.open");
         assert_eq!(command.params, json!({ "page": "downloads" }));
+        let registry = emblem_engine::Registry::build(emblem_engine::cmds::all()).unwrap();
+        let spec = registry.get(command.id).expect("page.open is registered");
+        assert!(spec.surfaces().contains(emblem_engine::Surface::Ui));
+        assert!(spec.check_params(&command.params).is_ok());
+    }
+
+    #[test]
+    fn the_settings_button_runs_the_settings_command() {
+        let command = settings_command();
+        assert_eq!(command.id, "page.open");
+        assert_eq!(command.params, json!({ "page": "settings" }));
         let registry = emblem_engine::Registry::build(emblem_engine::cmds::all()).unwrap();
         let spec = registry.get(command.id).expect("page.open is registered");
         assert!(spec.surfaces().contains(emblem_engine::Surface::Ui));

@@ -237,11 +237,19 @@ pub struct Bar {
     pub maximized: bool,
 }
 
-/// The toolbar element: `field` is the address pill's field box (the window's, with its
+/// Optional child slots handed to [`toolbar`]: an optional leading button (Windows folded-sidebar
+/// menu trigger) and the address pill field.
+pub struct Slots {
+    pub leading: Option<AnyElement>,
+    pub field: Option<AnyElement>,
+}
+
+/// The toolbar element: `slots.field` is the address pill's field box (the window's, with its
 /// suggestions canvas), placed at `geometry`'s pill; `None` where the pill is not shown (the new-tab
-/// page has a search box of its own). `bar` says where it is (`Bar`). The hairline under it is the
-/// accent while the selected page loads. `root` is the window's view, which a click on a button
-/// reports to (`button`).
+/// page has a search box of its own). `slots.leading` places an optional compact button before the
+/// sidebar toggle (used on Windows when the sidebar is folded so the app menu stays reachable).
+/// `bar` says where it is (`Bar`). The hairline under it is the accent while the selected page loads.
+/// `root` is the window's view, which a click on a button reports to (`button`).
 pub fn toolbar(
     browser: &Entity<Browser>,
     root: &WeakEntity<WindowView>,
@@ -249,7 +257,7 @@ pub fn toolbar(
     theme: Theme,
     colours: &FrameColours,
     bar: Bar,
-    field: Option<AnyElement>,
+    slots: Slots,
 ) -> AnyElement {
     let Bar {
         width,
@@ -257,12 +265,18 @@ pub fn toolbar(
         drags,
         maximized,
     } = bar;
+    let Slots { leading, field } = slots;
+    let leading_w = if leading.is_some() {
+        BUTTON + BUTTON_GAP
+    } else {
+        0.
+    };
     let who = (browser, root);
     let tab = state.strip.selected_tab();
     let loading = tab.is_some_and(|t| t.loading);
     let states = button_states(tab, STOP_COMMAND.is_some());
     let reserve = crate::ui::win_caption::right_reserve(cfg!(windows));
-    let place = geometry_with_right(width, inset, reserve);
+    let place = geometry_with_right(width, inset + leading_w, reserve);
     let grab = |d: gpui::Div| if drags { drag_area() } else { d };
     let act = |on: bool, command: &'static str| on.then_some(command);
     let reload = reload_button(states);
@@ -312,6 +326,7 @@ pub fn toolbar(
                 .flex_none()
                 .items_center()
                 .gap(px(BUTTON_GAP))
+                .children(leading)
                 .children(buttons),
         );
     match (place.pill, field) {

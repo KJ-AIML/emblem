@@ -1,7 +1,11 @@
 //! One WebView2 page view: its Win32 container `HWND` (initially parked under `HWND_MESSAGE`
 //! until `HostView::place` reparents it into GPUI's window), its `ICoreWebView2Controller` and
-//! `ICoreWebView2`, queued operations while async creation completes, and all W1 event handlers
-//! wrapped in `wv::guard` (R5, ADR-007).
+//! `ICoreWebView2`, queued operations while async creation completes, background memory-target
+//! throttling, `NavigationStarting` / `NavigationCompleted` (`LoadFailed`), `ProcessFailed`
+//! (`ContentCrashed` + browser-process recovery), `KillContentForTest` (`Page.crash`),
+//! `NewWindowRequested` / `WindowCloseRequested` (pending views), `ScriptDialogOpening` /
+//! `BasicAuthenticationRequested` / `ServerCertificateErrorDetected` / `PermissionRequested`
+//! (held dialogs), and `LaunchingExternalUriScheme`, all wrapped in `wv::guard` (R5, ADR-007).
 
 #![allow(unsafe_code)]
 
@@ -9,21 +13,36 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::{Rc, Weak};
 use std::sync::OnceLock;
+use std::time::Instant;
 
-use emblem_domain::IconLink;
+use emblem_domain::dialogs::cert_excused;
+use emblem_domain::popups::{self, ExternalUrl};
+use emblem_domain::{DialogKind, FindQuery, FindStep, IconLink};
 use emblem_engine::{WebError, WebEvent};
 use emblem_primitives::{ReplyId, SiteUrl, StoreKey, SurfaceId, TabId};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG, COREWEBVIEW2_KEY_EVENT_KIND,
     COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
-    COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, ICoreWebView2, ICoreWebView2_15,
-    ICoreWebView2Controller, ICoreWebView2Environment,
+    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+    COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, COREWEBVIEW2_PERMISSION_STATE_DENY,
+    COREWEBVIEW2_PROCESS_FAILED_KIND, COREWEBVIEW2_SCRIPT_DIALOG_KIND,
+    COREWEBVIEW2_SCRIPT_DIALOG_KIND_ALERT, COREWEBVIEW2_SCRIPT_DIALOG_KIND_BEFOREUNLOAD,
+    COREWEBVIEW2_SCRIPT_DIALOG_KIND_CONFIRM, COREWEBVIEW2_SCRIPT_DIALOG_KIND_PROMPT,
+    COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_ALWAYS_ALLOW,
+    COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_CANCEL, COREWEBVIEW2_WEB_ERROR_STATUS,
+    ICoreWebView2, ICoreWebView2_10, ICoreWebView2_14, ICoreWebView2_15, ICoreWebView2_18,
+    ICoreWebView2_19, ICoreWebView2Controller, ICoreWebView2Environment,
 };
 use webview2_com::{
-    AcceleratorKeyPressedEventHandler, CapturePreviewCompletedHandler,
+    AcceleratorKeyPressedEventHandler, BasicAuthenticationRequestedEventHandler,
+    CallDevToolsProtocolMethodCompletedHandler, CapturePreviewCompletedHandler,
     CreateCoreWebView2ControllerCompletedHandler, DocumentTitleChangedEventHandler,
     ExecuteScriptCompletedHandler, FaviconChangedEventHandler, FocusChangedEventHandler,
-    NavigationCompletedEventHandler, SourceChangedEventHandler, take_pwstr,
+    LaunchingExternalUriSchemeEventHandler, NavigationCompletedEventHandler,
+    NavigationStartingEventHandler, NewWindowRequestedEventHandler,
+    PermissionRequestedEventHandler, ProcessFailedEventHandler, ScriptDialogOpeningEventHandler,
+    ServerCertificateErrorDetectedEventHandler, SourceChangedEventHandler,
+    WindowCloseRequestedEventHandler, take_pwstr,
 };
 use windows::Win32::Foundation::{HGLOBAL, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
@@ -38,10 +57,28 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR, w};
 
-use crate::{AcceleratorKey, AcceleratorSlot, Events, FocusSlot, env, snapshot, wv};
+use crate::dialog::{self, Desk, Handler, Once, ScriptKind};
+use crate::find::{self, FindRequest, FindState};
+use crate::gesture::{self, Ledger, WindowPlan};
+use crate::nav::{self, CrashAction, NavTracker, Scheme};
+use crate::popup::{PopupHandoff, Popups};
+use crate::{AcceleratorKey, AcceleratorSlot, Events, FocusSlot, env, erase, snapshot, wv};
 
 /// Maximum bytes read from a `CapturePreview` PNG stream (64 MiB safety cap).
 const MAX_SCREENSHOT_BYTES: usize = 64 << 20;
+
+/// Maximum events buffered on a pending view before `Effect::AdoptView` claims it.
+const HELD_CAP: usize = 64;
+
+/// Placeholder tab id used inside buffered events while a popup view is still pending.
+const PENDING_TAB: TabId = TabId(0);
+
+/// Callback invoked when WebView2 reports `BROWSER_PROCESS_EXITED` for an environment generation.
+pub(crate) type BrowserExitCallback = Rc<dyn Fn(u64)>;
+
+/// Callback invoked by `NewWindowRequested` to allocate and attach a pending popup view.
+pub(crate) type OpenPendingCallback =
+    Rc<dyn Fn(TabId, bool, StoreKey, PopupHandoff) -> Option<SurfaceId>>;
 
 /// Operations queued on a view while its `ICoreWebView2Controller` is still initializing.
 pub(crate) enum PendingOp {
@@ -60,28 +97,50 @@ pub(crate) enum PendingOp {
         reply: ReplyId,
     },
     SetZoom(u16),
+    Find {
+        query: FindQuery,
+        case: bool,
+        word: bool,
+        step: FindStep,
+        reply: ReplyId,
+    },
+    FindEnd,
+    KillContent,
 }
 
 /// Shared interior of one view, accessed on the UI thread by `WvEngine`, Win32 `wnd_proc`, and
 /// WebView2 COM handlers.
 pub(crate) struct ViewInner {
-    pub(crate) tab: TabId,
+    /// `None` while this view is a pending popup awaiting `Effect::AdoptView`.
+    pub(crate) tab: Option<TabId>,
     pub(crate) surface: SurfaceId,
     pub(crate) private: bool,
     pub(crate) store: StoreKey,
+    pub(crate) env_generation: u64,
     pub(crate) hwnd: HWND,
     pub(crate) profile_dir: PathBuf,
     pub(crate) events: Events,
     pub(crate) on_accel: AcceleratorSlot,
     pub(crate) on_focus: FocusSlot,
+    pub(crate) on_browser_exit: BrowserExitCallback,
+    pub(crate) open_pending: OpenPendingCallback,
+    pub(crate) desk: Weak<Desk>,
+    pub(crate) popups: Weak<Popups>,
+    pub(crate) ledger: Ledger,
+    pub(crate) popup_handoff: Option<PopupHandoff>,
+    pub(crate) held_events: Vec<WebEvent>,
+    pub(crate) environment: Option<ICoreWebView2Environment>,
     pub(crate) controller: Option<ICoreWebView2Controller>,
     pub(crate) webview: Option<ICoreWebView2>,
+    pub(crate) find_state: FindState,
     pub(crate) pending: Vec<PendingOp>,
     pub(crate) last_url: Option<SiteUrl>,
+    pub(crate) last_title: Option<String>,
+    pub(crate) nav: NavTracker,
     pub(crate) destroyed: bool,
 }
 
-/// One live page view owned by `WvEngine`.
+/// One live page view owned by `WvEngine` (or held pending in `Popups`).
 pub(crate) struct View {
     pub(crate) inner: Rc<RefCell<ViewInner>>,
 }
@@ -109,6 +168,84 @@ fn ensure_container_class() -> Result<(), WebError> {
             "RegisterClassW failed for WebView2 container",
         ))
     }
+}
+
+/// Applies visibility and `ICoreWebView2_19` memory usage target level (Plan Decision 13: hidden
+/// background tabs drop to `LOW` memory target; visible active tabs return to `NORMAL`).
+fn apply_visibility_and_memory_level(
+    ctrl: &ICoreWebView2Controller,
+    webview: Option<&ICoreWebView2>,
+    visible: bool,
+) {
+    // SAFETY: updates controller visibility on the UI thread.
+    let _ok = unsafe { ctrl.SetIsVisible(visible) };
+    if let Some(wv) = webview
+        && let Ok(wv19) = wv.cast::<ICoreWebView2_19>()
+    {
+        let level = if visible {
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+        } else {
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+        };
+        // SAFETY: updates WebView2 memory target level on a live `ICoreWebView2_19`.
+        let _ok = unsafe { wv19.SetMemoryUsageTargetLevel(level) };
+    }
+}
+
+/// Rebinds the `tab` field of a view-scoped `WebEvent` when replaying held events on `AdoptView`.
+pub(crate) fn rebind_tab(event: WebEvent, tab: TabId) -> WebEvent {
+    match event {
+        WebEvent::Committed { url, .. } => WebEvent::Committed { tab, url },
+        WebEvent::Title { title, .. } => WebEvent::Title { tab, title },
+        WebEvent::LoadFinished { .. } => WebEvent::LoadFinished { tab },
+        WebEvent::LoadFailed { url, why, .. } => WebEvent::LoadFailed { tab, url, why },
+        WebEvent::ContentCrashed { .. } => WebEvent::ContentCrashed { tab },
+        WebEvent::Dialog {
+            id, kind, origin, ..
+        } => WebEvent::Dialog {
+            tab,
+            id,
+            kind,
+            origin,
+        },
+        WebEvent::CloseRequested { .. } => WebEvent::CloseRequested { tab },
+        WebEvent::ExternalScheme { url, gesture, .. } => {
+            WebEvent::ExternalScheme { tab, url, gesture }
+        }
+        WebEvent::IconLinks { page, links, .. } => WebEvent::IconLinks { tab, page, links },
+        other => other,
+    }
+}
+
+/// Sends `event` immediately if the view has a `TabId`, or buffers it in `held_events` (coalescing
+/// consecutive `Title`s, capped at `HELD_CAP`) if the view is still pending. Returns `false` if
+/// the view was destroyed or the held buffer is full.
+fn emit_or_hold(rc: &Rc<RefCell<ViewInner>>, event: WebEvent) -> bool {
+    let send_now = {
+        let mut inner = rc.borrow_mut();
+        if inner.destroyed {
+            return false;
+        }
+        if let Some(tab) = inner.tab {
+            Some((Rc::clone(&inner.events), rebind_tab(event, tab)))
+        } else {
+            if let WebEvent::Title { .. } = event
+                && matches!(inner.held_events.last(), Some(WebEvent::Title { .. }))
+            {
+                inner.held_events.pop();
+            }
+            if inner.held_events.len() < HELD_CAP {
+                inner.held_events.push(event);
+                None
+            } else {
+                return false;
+            }
+        }
+    };
+    if let Some((events, ev)) = send_now {
+        events(ev);
+    }
+    true
 }
 
 /// Win32 window procedure for each view's container `HWND`.
@@ -143,8 +280,11 @@ unsafe extern "system" fn container_wnd_proc(
                         WM_SIZE => sync_controller_bounds(hwnd, ctrl),
                         WM_SHOWWINDOW => {
                             let visible = wparam.0 != 0;
-                            // SAFETY: updates controller visibility on the UI thread.
-                            let _ok = unsafe { ctrl.SetIsVisible(visible) };
+                            apply_visibility_and_memory_level(
+                                ctrl,
+                                inner.webview.as_ref(),
+                                visible,
+                            );
                         }
                         WM_SETFOCUS => {
                             // SAFETY: moves focus into the live WebView2 controller.
@@ -173,15 +313,21 @@ fn sync_controller_bounds(hwnd: HWND, ctrl: &ICoreWebView2Controller) {
 
 /// Arguments to create one WebView2 [`View`].
 pub(crate) struct ViewParams {
-    pub(crate) tab: TabId,
+    pub(crate) tab: Option<TabId>,
     pub(crate) surface: SurfaceId,
     pub(crate) private: bool,
     pub(crate) store: StoreKey,
+    pub(crate) env_generation: u64,
     pub(crate) initial_url: Option<SiteUrl>,
+    pub(crate) popup_handoff: Option<PopupHandoff>,
     pub(crate) profile_dir: PathBuf,
     pub(crate) events: Events,
     pub(crate) on_accel: AcceleratorSlot,
     pub(crate) on_focus: FocusSlot,
+    pub(crate) on_browser_exit: BrowserExitCallback,
+    pub(crate) open_pending: OpenPendingCallback,
+    pub(crate) desk: Weak<Desk>,
+    pub(crate) popups: Weak<Popups>,
 }
 
 impl View {
@@ -193,11 +339,17 @@ impl View {
             surface,
             private,
             store,
+            env_generation,
             initial_url,
+            popup_handoff,
             profile_dir,
             events,
             on_accel,
             on_focus,
+            on_browser_exit,
+            open_pending,
+            desk,
+            popups,
         } = params;
         ensure_container_class()?;
         // SAFETY: `GetModuleHandleW(None)` returns the current module handle.
@@ -223,6 +375,7 @@ impl View {
         .map_err(|e| WebError::new(format!("CreateWindowExW failed: {e}")))?;
 
         let mut pending = Vec::new();
+        let seeded_url = initial_url.clone();
         if let Some(url) = initial_url {
             pending.push(PendingOp::Navigate(url));
         }
@@ -232,15 +385,27 @@ impl View {
             surface,
             private,
             store,
+            env_generation,
             hwnd,
             profile_dir,
             events,
             on_accel,
             on_focus,
+            on_browser_exit,
+            open_pending,
+            desk,
+            popups,
+            ledger: Ledger::default(),
+            popup_handoff,
+            held_events: Vec::new(),
+            environment: None,
             controller: None,
             webview: None,
+            find_state: FindState::default(),
             pending,
-            last_url: None,
+            last_url: seeded_url,
+            last_title: None,
+            nav: NavTracker::default(),
             destroyed: false,
         }));
 
@@ -261,7 +426,106 @@ impl View {
     }
 
     pub(crate) fn last_url(&self) -> Option<SiteUrl> {
-        self.inner.borrow().last_url.clone()
+        let inner = self.inner.borrow();
+        inner
+            .last_url
+            .clone()
+            .or_else(|| inner.nav.pending_url())
+            .or_else(|| {
+                inner.pending.iter().rev().find_map(|op| match op {
+                    PendingOp::Navigate(url) => Some(url.clone()),
+                    _ => None,
+                })
+            })
+    }
+
+    /// Assigns `tab` to a pending popup view and replays any buffered events under `tab`.
+    pub(crate) fn adopt(&self, tab: TabId) {
+        let (events, held) = {
+            let mut inner = self.inner.borrow_mut();
+            inner.tab = Some(tab);
+            (
+                Rc::clone(&inner.events),
+                std::mem::take(&mut inner.held_events),
+            )
+        };
+        for ev in held {
+            events(rebind_tab(ev, tab));
+        }
+    }
+
+    /// Marks a user gesture on this view's pop-up ledger (`Effect::GestureForTest`).
+    pub(crate) fn mark_gesture(&self, now: Instant) {
+        self.inner.borrow().ledger.mark(now);
+    }
+
+    /// Marks that Basic Auth credentials were submitted for this view so the intermediate 401
+    /// `NavigationCompleted` does not prematurely emit `LoadFinished` before Chromium retries.
+    pub(crate) fn mark_auth_retrying(&self) {
+        self.inner.borrow_mut().nav.on_auth_retrying();
+    }
+
+    /// Resets a dead WebView2 controller/webview (after `BROWSER_PROCESS_EXITED`) on the existing
+    /// container `HWND` so the tab can reload cleanly on a freshly started environment.
+    pub(crate) fn reset_for_new_environment(&self, new_generation: u64) {
+        let target_url = self.last_url();
+        let (old_controller, desk, surface) = {
+            let mut inner = self.inner.borrow_mut();
+            inner.env_generation = new_generation;
+            inner.environment = None;
+            inner.webview = None;
+            inner.find_state.clear();
+            inner.nav = NavTracker::default();
+            inner.pending.clear();
+            if let Some(url) = target_url {
+                inner.pending.push(PendingOp::Navigate(url));
+            }
+            (inner.controller.take(), inner.desk.upgrade(), inner.surface)
+        };
+        if let Some(desk) = desk {
+            desk.answer_all_of(surface);
+        }
+        if let Some(ctrl) = old_controller {
+            // SAFETY: best-effort close of a controller whose browser process already exited.
+            let _ok = unsafe { ctrl.Close() };
+        }
+    }
+
+    pub(crate) fn private(&self) -> bool {
+        self.inner.borrow().private
+    }
+
+    pub(crate) fn store(&self) -> StoreKey {
+        self.inner.borrow().store.clone()
+    }
+
+    pub(crate) fn env_generation(&self) -> u64 {
+        self.inner.borrow().env_generation
+    }
+
+    /// Requests profile erasure on this view's `ICoreWebView2` if its controller is already ready.
+    pub(crate) fn request_profile_erase(&self) {
+        let webview = self.inner.borrow().webview.clone();
+        if let Some(wv) = webview {
+            erase::request_live_profile_erase(&wv);
+        }
+    }
+
+    /// Marks this view crashed (e.g. after `BROWSER_PROCESS_EXITED`) and returns whether a fresh
+    /// `ContentCrashed` event should be emitted for it.
+    pub(crate) fn mark_crashed(&self) -> bool {
+        let (emitted, desk, surface) = {
+            let mut inner = self.inner.borrow_mut();
+            if inner.destroyed {
+                return false;
+            }
+            inner.find_state.clear();
+            (inner.nav.on_crashed(), inner.desk.upgrade(), inner.surface)
+        };
+        if emitted && let Some(desk) = desk {
+            desk.answer_all_of(surface);
+        }
+        emitted
     }
 
     /// Starts async WebView2 controller creation inside `environment`.
@@ -279,15 +543,30 @@ impl View {
         }
     }
 
-    /// Closes the WebView2 controller and destroys the container `HWND`.
-    pub(crate) fn destroy(&self) {
-        let (ctrl, hwnd) = {
+    /// Closes the WebView2 controller, cancels held dialogs/deferrals, and destroys the container
+    /// `HWND`.
+    pub(crate) fn destroy(self) {
+        let (ctrl, hwnd, handoff, desk, surface) = {
             let mut inner = self.inner.borrow_mut();
             inner.destroyed = true;
             inner.pending.clear();
+            inner.held_events.clear();
+            inner.environment = None;
             inner.webview = None;
-            (inner.controller.take(), inner.hwnd)
+            inner.find_state.clear();
+            (
+                inner.controller.take(),
+                inner.hwnd,
+                inner.popup_handoff.take(),
+                inner.desk.upgrade(),
+                inner.surface,
+            )
         };
+        if let Some(desk) = desk {
+            desk.answer_all_of(surface);
+        }
+        // Dropping `handoff` completes any pending `NewWindowRequested` deferral cleanly.
+        drop(handoff);
         if let Some(ctrl) = ctrl {
             // SAFETY: closes the live WebView2 controller on the UI thread.
             let _ok = unsafe { ctrl.Close() };
@@ -304,7 +583,10 @@ impl View {
 /// back to `CreateCoreWebView2Controller` on older runtimes.
 pub(crate) fn attach_controller(inner: &Rc<RefCell<ViewInner>>, env: &ICoreWebView2Environment) {
     let (hwnd, private, store, destroyed) = {
-        let guard = inner.borrow();
+        let mut guard = inner.borrow_mut();
+        if !guard.destroyed {
+            guard.environment = Some(env.clone());
+        }
         (
             guard.hwnd,
             guard.private,
@@ -341,24 +623,21 @@ pub(crate) fn attach_controller(inner: &Rc<RefCell<ViewInner>>, env: &ICoreWebVi
         },
     ));
 
-    if let Some(env10) = env::as_env10(env)
-        // SAFETY: creates controller options on a live `ICoreWebView2Environment10`.
-        && let Ok(options) = unsafe { env10.CreateCoreWebView2ControllerOptions() }
-    {
-        let profile_name = HSTRING::from(env::profile_name_for(&store));
-        // SAFETY: configures profile name and InPrivate mode on fresh controller options.
-        let _p = unsafe { options.SetProfileName(PCWSTR::from_raw(profile_name.as_ptr())) };
-        // SAFETY: configures InPrivate mode for private tabs (R4, Plan Decision 10).
-        let _priv = unsafe { options.SetIsInPrivateModeEnabled(private) };
-        // SAFETY: `hwnd` is a live container window and `handler` is wrapped in `wv::guard`.
-        let res =
-            unsafe { env10.CreateCoreWebView2ControllerWithOptions(hwnd, &options, &handler) };
-        if let Err(e) = res {
-            wv::report(&format!(
-                "CreateCoreWebView2ControllerWithOptions call failed: {e}"
-            ));
+    if let Some(env10) = env::as_env10(env) {
+        // SAFETY: allocates controller options on the live `ICoreWebView2Environment10`.
+        if let Ok(options) = unsafe { env10.CreateCoreWebView2ControllerOptions() } {
+            let profile_name = HSTRING::from(env::profile_name_for(&store));
+            // SAFETY: sets profile name on live `ICoreWebView2ControllerOptions`.
+            let _p = unsafe { options.SetProfileName(PCWSTR::from_raw(profile_name.as_ptr())) };
+            // SAFETY: sets InPrivate mode flag (R4) on live `ICoreWebView2ControllerOptions`.
+            let _i = unsafe { options.SetIsInPrivateModeEnabled(private) };
+            // SAFETY: creates the WebView2 controller parented to our live `hwnd` with guarded handler.
+            let res =
+                unsafe { env10.CreateCoreWebView2ControllerWithOptions(hwnd, &options, &handler) };
+            if res.is_ok() {
+                return;
+            }
         }
-        return;
     }
 
     // SAFETY: fallback on runtimes without Environment10; `hwnd` is live and `handler` guarded.
@@ -367,7 +646,8 @@ pub(crate) fn attach_controller(inner: &Rc<RefCell<ViewInner>>, env: &ICoreWebVi
     }
 }
 
-/// Finishes configuring a newly created `ICoreWebView2Controller` and flushes queued operations.
+/// Finishes configuring a newly created `ICoreWebView2Controller`, completes any popup handoff,
+/// and flushes queued operations.
 fn on_controller_ready(rc: &Rc<RefCell<ViewInner>>, controller: ICoreWebView2Controller) {
     let (destroyed, hwnd) = {
         let inner = rc.borrow();
@@ -392,7 +672,7 @@ fn on_controller_ready(rc: &Rc<RefCell<ViewInner>>, controller: ICoreWebView2Con
     // off, devtools off until W4).
     // SAFETY: reads `ICoreWebView2Settings` from the live `ICoreWebView2`.
     if let Ok(settings) = unsafe { webview.Settings() } {
-        // SAFETY: updates boolean settings on a live `ICoreWebView2Settings`.
+        // SAFETY: disables default modal JS dialogs so Emblem owns them via `ScriptDialogOpening`.
         let _a = unsafe { settings.SetAreDefaultScriptDialogsEnabled(false) };
         // SAFETY: hides the Chromium hover status bar.
         let _b = unsafe { settings.SetIsStatusBarEnabled(false) };
@@ -400,37 +680,88 @@ fn on_controller_ready(rc: &Rc<RefCell<ViewInner>>, controller: ICoreWebView2Con
         let _c = unsafe { settings.SetIsZoomControlEnabled(false) };
         // SAFETY: DevTools stay off until W4 / `web_inspector` flag (R6).
         let _d = unsafe { settings.SetAreDevToolsEnabled(false) };
+        // SAFETY: disables Edge's built-in error page so a failed load keeps the previous page
+        // intact and lets Emblem's `WebEvent::LoadFailed` notice report the error (ADR-001).
+        let _e = unsafe { settings.SetIsBuiltInErrorPageEnabled(false) };
     }
 
     register_event_handlers(rc, &controller, &webview);
 
-    // Sync initial bounds and visibility with the container `HWND`.
+    // Sync initial bounds, visibility, and memory target level with the container `HWND`.
     sync_controller_bounds(hwnd, &controller);
     // SAFETY: checks whether `HostView` has already shown the container window.
     let visible = unsafe { IsWindowVisible(hwnd).as_bool() };
-    // SAFETY: sets initial WebView2 visibility to match the container.
-    let _ok = unsafe { controller.SetIsVisible(visible) };
+    apply_visibility_and_memory_level(&controller, Some(&webview), visible);
 
-    let queued = {
+    let (queued, handoff, wv_for_handoff) = {
         let mut inner = rc.borrow_mut();
         inner.controller = Some(controller);
-        inner.webview = Some(webview);
-        std::mem::take(&mut inner.pending)
+        inner.webview = Some(webview.clone());
+        let queued = std::mem::take(&mut inner.pending);
+        let handoff = inner.popup_handoff.take();
+        (queued, handoff, webview)
     };
+
+    // Complete popup handoff after event handlers are installed so immediate navigations are caught.
+    if let Some(handoff) = handoff {
+        handoff.complete_with_webview(&wv_for_handoff);
+    }
 
     for op in queued {
         execute_op(rc, op);
     }
 }
 
-/// Hooks `SourceChanged`, `DocumentTitleChanged`, `NavigationCompleted`, `FaviconChanged`,
-/// `GotFocus`, and `AcceleratorKeyPressed`, every handler wrapped in `wv::guard` (R5).
+/// Hooks all WebView2 navigation, crash, focus, accelerator, popup, dialog, permission, and
+/// external-scheme COM events, every handler wrapped in `wv::guard` (R5).
 fn register_event_handlers(
     rc: &Rc<RefCell<ViewInner>>,
     controller: &ICoreWebView2Controller,
     webview: &ICoreWebView2,
 ) {
-    // 1. SourceChanged -> WebEvent::Committed
+    // 1. NavigationStarting -> block `emblem:` internal URLs, record active navigation id & url
+    {
+        let weak = Rc::downgrade(rc);
+        let handler = NavigationStartingEventHandler::create(Box::new(move |_sender, args| {
+            wv::guard(|| {
+                let Some(rc) = weak.upgrade() else { return };
+                let Some(args) = args else { return };
+                let mut raw_uri = PWSTR::null();
+                // SAFETY: `Uri` writes a `CoTaskMemAlloc` string freed by `take_pwstr`.
+                let ok = unsafe { args.Uri(&mut raw_uri) }.is_ok();
+                let uri = if ok && !raw_uri.is_null() {
+                    take_pwstr(raw_uri)
+                } else {
+                    String::new()
+                };
+                if nav::scheme_of(&uri)
+                    .as_deref()
+                    .is_some_and(|s| nav::classify_scheme(s) == Scheme::Ours)
+                {
+                    // SAFETY: cancels an `emblem:` navigation inside WebView2 (GPUI owns internal pages).
+                    let _ok = unsafe { args.SetCancel(true) };
+                    return;
+                }
+                let mut nav_id = 0_u64;
+                // SAFETY: reads `NavigationId` from live event args.
+                let has_id = unsafe { args.NavigationId(&mut nav_id) }.is_ok();
+                let target_url = nav::safe_url(&uri);
+                let mut inner = rc.borrow_mut();
+                if inner.destroyed {
+                    return;
+                }
+                if has_id {
+                    inner.nav.on_starting(nav_id, target_url);
+                }
+            });
+            Ok(())
+        }));
+        let mut token = 0_i64;
+        // SAFETY: registers guarded `NavigationStarting` COM event handler on live `ICoreWebView2`.
+        let _ok = unsafe { webview.add_NavigationStarting(&handler, &mut token) };
+    }
+
+    // 2. SourceChanged -> WebEvent::Committed (+ cancels dialogs of the previous document)
     {
         let weak = Rc::downgrade(rc);
         let handler = SourceChangedEventHandler::create(Box::new(move |sender, _args| {
@@ -438,17 +769,32 @@ fn register_event_handlers(
                 let Some(rc) = weak.upgrade() else { return };
                 let Some(wv) = sender else { return };
                 if let Some(url) = read_source_url(&wv) {
-                    let mut inner = rc.borrow_mut();
-                    if inner.destroyed {
-                        return;
-                    }
-                    let changed = inner.last_url.as_ref() != Some(&url);
+                    let (changed, used_fallback, desk, surface) = {
+                        let mut inner = rc.borrow_mut();
+                        if inner.destroyed || inner.nav.is_crashed() {
+                            return;
+                        }
+                        let changed = inner.last_url.as_ref() != Some(&url);
+                        let used_fallback = if changed {
+                            inner.last_url = Some(url.clone());
+                            inner.find_state.take_end()
+                        } else {
+                            false
+                        };
+                        (changed, used_fallback, inner.desk.upgrade(), inner.surface)
+                    };
                     if changed {
-                        inner.last_url = Some(url.clone());
-                        let tab = inner.tab;
-                        let events = Rc::clone(&inner.events);
-                        drop(inner);
-                        events(WebEvent::Committed { tab, url });
+                        find::end(&wv, used_fallback);
+                        if let Some(desk) = desk {
+                            desk.answer_all_of(surface);
+                        }
+                        let _sent = emit_or_hold(
+                            &rc,
+                            WebEvent::Committed {
+                                tab: PENDING_TAB,
+                                url,
+                            },
+                        );
                     }
                 }
             });
@@ -459,7 +805,7 @@ fn register_event_handlers(
         let _ok = unsafe { webview.add_SourceChanged(&handler, &mut token) };
     }
 
-    // 2. DocumentTitleChanged -> WebEvent::Title
+    // 3. DocumentTitleChanged -> WebEvent::Title (deduplicated, suppressed when crashed)
     {
         let weak = Rc::downgrade(rc);
         let handler = DocumentTitleChangedEventHandler::create(Box::new(move |sender, _args| {
@@ -470,14 +816,27 @@ fn register_event_handlers(
                 // SAFETY: `DocumentTitle` writes a `CoTaskMemAlloc` string freed by `take_pwstr`.
                 if unsafe { wv.DocumentTitle(&mut raw) }.is_ok() && !raw.is_null() {
                     let title = take_pwstr(raw);
-                    let inner = rc.borrow();
-                    if inner.destroyed {
-                        return;
+                    let emit = {
+                        let mut inner = rc.borrow_mut();
+                        if inner.destroyed
+                            || inner.nav.is_crashed()
+                            || inner.last_title.as_deref() == Some(title.as_str())
+                        {
+                            false
+                        } else {
+                            inner.last_title = Some(title.clone());
+                            true
+                        }
+                    };
+                    if emit {
+                        let _sent = emit_or_hold(
+                            &rc,
+                            WebEvent::Title {
+                                tab: PENDING_TAB,
+                                title,
+                            },
+                        );
                     }
-                    let tab = inner.tab;
-                    let events = Rc::clone(&inner.events);
-                    drop(inner);
-                    events(WebEvent::Title { tab, title });
                 }
             });
             Ok(())
@@ -487,31 +846,73 @@ fn register_event_handlers(
         let _ok = unsafe { webview.add_DocumentTitleChanged(&handler, &mut token) };
     }
 
-    // 3. NavigationCompleted -> WebEvent::Committed (if not yet sent) + WebEvent::LoadFinished
+    // 4. NavigationCompleted -> WebEvent::Committed / WebEvent::LoadFailed + WebEvent::LoadFinished
     {
         let weak = Rc::downgrade(rc);
-        let handler = NavigationCompletedEventHandler::create(Box::new(move |sender, _args| {
+        let handler = NavigationCompletedEventHandler::create(Box::new(move |sender, args| {
             wv::guard(|| {
                 let Some(rc) = weak.upgrade() else { return };
-                let (tab, events, committed) = {
+                let mut is_success = BOOL(1);
+                let mut status = COREWEBVIEW2_WEB_ERROR_STATUS::default();
+                let mut nav_id_raw = 0_u64;
+                let mut has_id = false;
+                if let Some(a) = args.as_ref() {
+                    // SAFETY: reads `IsSuccess`, `WebErrorStatus`, and `NavigationId` from live args.
+                    let _s = unsafe { a.IsSuccess(&mut is_success) };
+                    // SAFETY: reads `WebErrorStatus` from live args.
+                    let _w = unsafe { a.WebErrorStatus(&mut status) };
+                    // SAFETY: reads `NavigationId` from live args.
+                    has_id = unsafe { a.NavigationId(&mut nav_id_raw) }.is_ok();
+                }
+                let ok = is_success.as_bool();
+                let source_url = sender.as_ref().and_then(read_source_url);
+                let (committed, completion) = {
                     let mut inner = rc.borrow_mut();
                     if inner.destroyed {
                         return;
                     }
-                    let committed = sender.as_ref().and_then(read_source_url).and_then(|url| {
-                        if inner.last_url.as_ref() != Some(&url) {
-                            inner.last_url = Some(url.clone());
-                            Some(url)
-                        } else {
-                            None
-                        }
-                    });
-                    (inner.tab, Rc::clone(&inner.events), committed)
+                    let completion = inner.nav.on_completed(
+                        has_id.then_some(nav_id_raw),
+                        ok,
+                        status,
+                        source_url.clone(),
+                    );
+                    let committed = if ok && completion.finished {
+                        source_url.and_then(|url| {
+                            if inner.last_url.as_ref() != Some(&url) {
+                                inner.last_url = Some(url.clone());
+                                Some(url)
+                            } else {
+                                None
+                            }
+                        })
+                    } else {
+                        None
+                    };
+                    (committed, completion)
                 };
                 if let Some(url) = committed {
-                    events(WebEvent::Committed { tab, url });
+                    let _sent = emit_or_hold(
+                        &rc,
+                        WebEvent::Committed {
+                            tab: PENDING_TAB,
+                            url,
+                        },
+                    );
                 }
-                events(WebEvent::LoadFinished { tab });
+                if let Some((url, why)) = completion.failed {
+                    let _sent = emit_or_hold(
+                        &rc,
+                        WebEvent::LoadFailed {
+                            tab: PENDING_TAB,
+                            url,
+                            why,
+                        },
+                    );
+                }
+                if completion.finished {
+                    let _sent = emit_or_hold(&rc, WebEvent::LoadFinished { tab: PENDING_TAB });
+                }
             });
             Ok(())
         }));
@@ -520,7 +921,72 @@ fn register_event_handlers(
         let _ok = unsafe { webview.add_NavigationCompleted(&handler, &mut token) };
     }
 
-    // 4. FaviconChanged (ICoreWebView2_15) -> WebEvent::IconLinks (non-private tabs only, R4)
+    // 5. ProcessFailed -> WebEvent::ContentCrashed (renderer) or environment restart (browser)
+    {
+        let weak = Rc::downgrade(rc);
+        let handler = ProcessFailedEventHandler::create(Box::new(move |_sender, args| {
+            wv::guard(|| {
+                let Some(rc) = weak.upgrade() else { return };
+                let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
+                if let Some(a) = args.as_ref() {
+                    // SAFETY: reads `ProcessFailedKind` from live event args.
+                    let _k = unsafe { a.ProcessFailedKind(&mut kind) };
+                }
+                match nav::classify_crash(kind) {
+                    CrashAction::BrowserProcessExited => {
+                        let (gen_id, on_exit) = {
+                            let inner = rc.borrow();
+                            if inner.destroyed {
+                                return;
+                            }
+                            (inner.env_generation, Rc::clone(&inner.on_browser_exit))
+                        };
+                        wv::report("WebView2 browser process exited; recreating environment");
+                        on_exit(gen_id);
+                    }
+                    CrashAction::RendererCrashed => {
+                        let (crashed, desk, popups, tab, surface) = {
+                            let mut inner = rc.borrow_mut();
+                            if inner.destroyed || !inner.nav.on_crashed() {
+                                (false, None, None, None, inner.surface)
+                            } else {
+                                inner.find_state.clear();
+                                (
+                                    true,
+                                    inner.desk.upgrade(),
+                                    inner.popups.upgrade(),
+                                    inner.tab,
+                                    inner.surface,
+                                )
+                            }
+                        };
+                        if crashed {
+                            if let Some(desk) = desk {
+                                desk.answer_all_of(surface);
+                            }
+                            if let (Some(popups), Some(tab)) = (popups, tab) {
+                                popups.drop_of(tab);
+                            }
+                            let _sent =
+                                emit_or_hold(&rc, WebEvent::ContentCrashed { tab: PENDING_TAB });
+                        }
+                    }
+                    CrashAction::AuxiliaryProcess => {
+                        wv::report(&format!(
+                            "WebView2 auxiliary process exited (kind={}); continuing",
+                            kind.0
+                        ));
+                    }
+                }
+            });
+            Ok(())
+        }));
+        let mut token = 0_i64;
+        // SAFETY: registers guarded `ProcessFailed` COM event handler on live `ICoreWebView2`.
+        let _ok = unsafe { webview.add_ProcessFailed(&handler, &mut token) };
+    }
+
+    // 6. FaviconChanged (ICoreWebView2_15) -> WebEvent::IconLinks (adopted non-private tabs only, R4)
     if let Ok(wv15) = webview.cast::<ICoreWebView2_15>() {
         let weak = Rc::downgrade(rc);
         let handler = FaviconChangedEventHandler::create(Box::new(move |sender, _args| {
@@ -528,11 +994,12 @@ fn register_event_handlers(
                 let Some(rc) = weak.upgrade() else { return };
                 let (tab, private, page, events) = {
                     let inner = rc.borrow();
-                    if inner.destroyed || inner.private {
+                    let Some(tab) = inner.tab else { return };
+                    if inner.destroyed || inner.private || inner.nav.is_crashed() {
                         return;
                     }
                     (
-                        inner.tab,
+                        tab,
                         inner.private,
                         inner.last_url.clone(),
                         Rc::clone(&inner.events),
@@ -571,7 +1038,528 @@ fn register_event_handlers(
         let _ok = unsafe { wv15.add_FaviconChanged(&handler, &mut token) };
     }
 
-    // 5. GotFocus -> report page click / focus to HostView (Plan Decision 8)
+    // 7. NewWindowRequested -> pending view (AdoptView/RejectView) or blocked popup / external scheme
+    {
+        let weak = Rc::downgrade(rc);
+        let handler = NewWindowRequestedEventHandler::create(Box::new(move |_sender, args| {
+            wv::guard(|| {
+                let Some(rc) = weak.upgrade() else { return };
+                let Some(args) = args else { return };
+                // Always mark handled so WebView2 never opens an unmanaged Edge popup window.
+                // SAFETY: tells WebView2 that Emblem owns this new-window request.
+                let _h = unsafe { args.SetHandled(true) };
+
+                let mut raw_uri = PWSTR::null();
+                // SAFETY: `Uri` writes a `CoTaskMemAlloc` string freed by `take_pwstr`.
+                let uri_ok = unsafe { args.Uri(&mut raw_uri) }.is_ok();
+                let uri = if uri_ok && !raw_uri.is_null() {
+                    take_pwstr(raw_uri)
+                } else {
+                    String::new()
+                };
+                let mut user_init = BOOL(0);
+                // SAFETY: reads Chromium's trusted user-activation flag from live event args.
+                let _u = unsafe { args.IsUserInitiated(&mut user_init) };
+
+                let (opener, private, store, gesture, allowed_site, room, events, open_pending) = {
+                    let inner = rc.borrow();
+                    if inner.destroyed {
+                        return;
+                    }
+                    // Pending views cannot open windows of their own.
+                    let Some(opener) = inner.tab else { return };
+                    let now = Instant::now();
+                    let gesture = inner.ledger.take_with_native(user_init.as_bool(), now);
+                    let popups = inner.popups.upgrade();
+                    let allowed_site = popups.as_ref().is_some_and(|p| {
+                        inner
+                            .last_url
+                            .as_ref()
+                            .and_then(popups::site_of)
+                            .is_some_and(|site| p.site_allowed(&site))
+                    });
+                    let room = popups.as_ref().is_some_and(|p| p.has_room(opener));
+                    (
+                        opener,
+                        inner.private,
+                        inner.store.clone(),
+                        gesture,
+                        allowed_site,
+                        room,
+                        Rc::clone(&inner.events),
+                        Rc::clone(&inner.open_pending),
+                    )
+                };
+
+                if let Some(scheme) = nav::scheme_of(&uri) {
+                    match nav::classify_scheme(&scheme) {
+                        Scheme::Ours => return,
+                        Scheme::Other => {
+                            if let Ok(url) = ExternalUrl::parse(&uri) {
+                                events(WebEvent::ExternalScheme {
+                                    tab: opener,
+                                    url,
+                                    gesture,
+                                });
+                            }
+                            return;
+                        }
+                        Scheme::Web => {}
+                    }
+                }
+
+                let target_url = if uri.is_empty() {
+                    None
+                } else {
+                    nav::safe_url(&uri)
+                };
+
+                let surface = match gesture::window_plan(gesture, allowed_site, room) {
+                    WindowPlan::Pending => {
+                        // SAFETY: takes a deferral on live `NewWindowRequested` args so the new
+                        // controller can be created asynchronously and passed to `SetNewWindow`.
+                        match unsafe { args.GetDeferral() } {
+                            Ok(deferral) => open_pending(
+                                opener,
+                                private,
+                                store,
+                                PopupHandoff::new(args, deferral),
+                            ),
+                            Err(_) => None,
+                        }
+                    }
+                    WindowPlan::NoView => None,
+                };
+
+                events(WebEvent::Opened {
+                    opener,
+                    surface,
+                    url: target_url,
+                    gesture,
+                    background: false,
+                });
+            });
+            Ok(())
+        }));
+        let mut token = 0_i64;
+        // SAFETY: registers guarded `NewWindowRequested` COM event handler on live `ICoreWebView2`.
+        let _ok = unsafe { webview.add_NewWindowRequested(&handler, &mut token) };
+    }
+
+    // 8. WindowCloseRequested -> WebEvent::CloseRequested or pending closed_by_page
+    {
+        let weak = Rc::downgrade(rc);
+        let handler = WindowCloseRequestedEventHandler::create(Box::new(move |_sender, _args| {
+            wv::guard(|| {
+                let Some(rc) = weak.upgrade() else { return };
+                let (tab, surface, events, popups) = {
+                    let inner = rc.borrow();
+                    if inner.destroyed {
+                        return;
+                    }
+                    (
+                        inner.tab,
+                        inner.surface,
+                        Rc::clone(&inner.events),
+                        inner.popups.upgrade(),
+                    )
+                };
+                if let Some(tab) = tab {
+                    events(WebEvent::CloseRequested { tab });
+                } else if let Some(popups) = popups {
+                    let _closed = popups.close_by_page(surface);
+                }
+            });
+            Ok(())
+        }));
+        let mut token = 0_i64;
+        // SAFETY: registers guarded `WindowCloseRequested` COM event handler on live `ICoreWebView2`.
+        let _ok = unsafe { webview.add_WindowCloseRequested(&handler, &mut token) };
+    }
+
+    // 9. ScriptDialogOpening -> held non-blocking Dialog (Alert, Confirm, Prompt)
+    {
+        let weak = Rc::downgrade(rc);
+        let handler = ScriptDialogOpeningEventHandler::create(Box::new(move |_sender, args| {
+            wv::guard(|| {
+                let Some(rc) = weak.upgrade() else { return };
+                let Some(args) = args else { return };
+                let mut kind_raw = COREWEBVIEW2_SCRIPT_DIALOG_KIND::default();
+                // SAFETY: reads `Kind` from live `ScriptDialogOpening` args.
+                if unsafe { args.Kind(&mut kind_raw) }.is_err() {
+                    return;
+                }
+                let script_kind = match kind_raw {
+                    COREWEBVIEW2_SCRIPT_DIALOG_KIND_ALERT => ScriptKind::Alert,
+                    COREWEBVIEW2_SCRIPT_DIALOG_KIND_CONFIRM => ScriptKind::Confirm,
+                    COREWEBVIEW2_SCRIPT_DIALOG_KIND_PROMPT => ScriptKind::Prompt,
+                    COREWEBVIEW2_SCRIPT_DIALOG_KIND_BEFOREUNLOAD => {
+                        // Never trap navigation/close behind `beforeunload`.
+                        // SAFETY: accepts leave immediately on live `beforeunload` args.
+                        let _ok = unsafe { args.Accept() };
+                        return;
+                    }
+                    _ => return,
+                };
+
+                let mut raw_uri = PWSTR::null();
+                // SAFETY: reads requesting frame URI freed by `take_pwstr`.
+                let uri_ok = unsafe { args.Uri(&mut raw_uri) }.is_ok();
+                let uri = if uri_ok && !raw_uri.is_null() {
+                    take_pwstr(raw_uri)
+                } else {
+                    String::new()
+                };
+                // Refuse opaque/sandboxed frames (e.g. `about:srcdoc`) with no site to name.
+                let Some(origin) = dialog::dialog_origin(&uri) else {
+                    return;
+                };
+
+                let mut raw_msg = PWSTR::null();
+                // SAFETY: reads dialog message string freed by `take_pwstr`.
+                let msg_ok = unsafe { args.Message(&mut raw_msg) }.is_ok();
+                let message = if msg_ok && !raw_msg.is_null() {
+                    take_pwstr(raw_msg)
+                } else {
+                    String::new()
+                };
+
+                let default_text = if script_kind == ScriptKind::Prompt {
+                    let mut raw_def = PWSTR::null();
+                    // SAFETY: reads prompt default text freed by `take_pwstr`.
+                    let def_ok = unsafe { args.DefaultText(&mut raw_def) }.is_ok();
+                    if def_ok && !raw_def.is_null() {
+                        take_pwstr(raw_def)
+                    } else {
+                        String::new()
+                    }
+                } else {
+                    String::new()
+                };
+
+                let (destroyed, surface, desk) = {
+                    let inner = rc.borrow();
+                    (inner.destroyed, inner.surface, inner.desk.upgrade())
+                };
+                if destroyed {
+                    return;
+                }
+                let Some(desk) = desk else { return };
+                // SAFETY: takes a deferral on live `ScriptDialogOpening` args so UI stays unblocked.
+                let Ok(deferral) = (unsafe { args.GetDeferral() }) else {
+                    return;
+                };
+
+                let dialog_kind = match script_kind {
+                    ScriptKind::Alert => DialogKind::Alert { message },
+                    ScriptKind::Confirm => DialogKind::Confirm { message },
+                    ScriptKind::Prompt => DialogKind::Prompt {
+                        message,
+                        default: default_text.clone(),
+                    },
+                }
+                .clipped();
+
+                let once = Once::new(Handler::Script {
+                    kind: script_kind,
+                    default: default_text,
+                    args,
+                    deferral,
+                });
+                let Some(id) = desk.hold(surface, once, None) else {
+                    return;
+                };
+                if !emit_or_hold(
+                    &rc,
+                    WebEvent::Dialog {
+                        tab: PENDING_TAB,
+                        id,
+                        kind: dialog_kind,
+                        origin,
+                    },
+                ) {
+                    desk.answer(id, &emblem_domain::DialogAnswer::Cancel);
+                }
+            });
+            Ok(())
+        }));
+        let mut token = 0_i64;
+        // SAFETY: registers guarded `ScriptDialogOpening` COM event handler on live `ICoreWebView2`.
+        let _ok = unsafe { webview.add_ScriptDialogOpening(&handler, &mut token) };
+    }
+
+    // 10. PermissionRequested -> deny all (R6: camera, mic, location, notifications stay off)
+    {
+        let handler = PermissionRequestedEventHandler::create(Box::new(move |_sender, args| {
+            wv::guard(|| {
+                if let Some(args) = args {
+                    // SAFETY: denies web permission request on live args (R6).
+                    let _ok = unsafe { args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY) };
+                }
+            });
+            Ok(())
+        }));
+        let mut token = 0_i64;
+        // SAFETY: registers guarded `PermissionRequested` COM event handler on live `ICoreWebView2`.
+        let _ok = unsafe { webview.add_PermissionRequested(&handler, &mut token) };
+    }
+
+    // 11. BasicAuthenticationRequested (ICoreWebView2_10) -> DialogKind::BasicAuth
+    if let Ok(wv10) = webview.cast::<ICoreWebView2_10>() {
+        let weak = Rc::downgrade(rc);
+        let handler =
+            BasicAuthenticationRequestedEventHandler::create(Box::new(move |_sender, args| {
+                wv::guard(|| {
+                    let Some(rc) = weak.upgrade() else { return };
+                    let Some(args) = args else { return };
+                    let mut raw_uri = PWSTR::null();
+                    // SAFETY: reads challenged URI freed by `take_pwstr`.
+                    let uri_ok = unsafe { args.Uri(&mut raw_uri) }.is_ok();
+                    let uri = if uri_ok && !raw_uri.is_null() {
+                        take_pwstr(raw_uri)
+                    } else {
+                        String::new()
+                    };
+                    let Some(origin) = dialog::dialog_origin(&uri) else {
+                        // SAFETY: cancels BasicAuth for opaque/unparseable origin.
+                        let _c = unsafe { args.SetCancel(true) };
+                        return;
+                    };
+                    let mut raw_challenge = PWSTR::null();
+                    // SAFETY: reads HTTP `WWW-Authenticate` challenge string freed by `take_pwstr`.
+                    let ch_ok = unsafe { args.Challenge(&mut raw_challenge) }.is_ok();
+                    let challenge = if ch_ok && !raw_challenge.is_null() {
+                        take_pwstr(raw_challenge)
+                    } else {
+                        String::new()
+                    };
+                    let realm = dialog::extract_realm(&challenge);
+                    let host = origin.host_str().unwrap_or("").to_owned();
+
+                    let (destroyed, surface, desk) = {
+                        let inner = rc.borrow();
+                        (inner.destroyed, inner.surface, inner.desk.upgrade())
+                    };
+                    if destroyed {
+                        // SAFETY: view already destroyed; cancel auth.
+                        let _c = unsafe { args.SetCancel(true) };
+                        return;
+                    }
+                    let Some(desk) = desk else {
+                        // SAFETY: desk unavailable; cancel auth.
+                        let _c = unsafe { args.SetCancel(true) };
+                        return;
+                    };
+                    // SAFETY: takes a deferral on live BasicAuth args so UI stays unblocked.
+                    let Ok(deferral) = (unsafe { args.GetDeferral() }) else {
+                        // SAFETY: cancel auth when deferral cannot be acquired.
+                        let _c = unsafe { args.SetCancel(true) };
+                        return;
+                    };
+                    let once = Once::new(Handler::BasicAuth { args, deferral });
+                    let Some(id) = desk.hold(surface, once, None) else {
+                        return;
+                    };
+                    if !emit_or_hold(
+                        &rc,
+                        WebEvent::Dialog {
+                            tab: PENDING_TAB,
+                            id,
+                            kind: DialogKind::BasicAuth { realm, host }.clipped(),
+                            origin,
+                        },
+                    ) {
+                        desk.answer(id, &emblem_domain::DialogAnswer::Cancel);
+                    }
+                });
+                Ok(())
+            }));
+        let mut token = 0_i64;
+        // SAFETY: registers guarded `BasicAuthenticationRequested` COM handler on `ICoreWebView2_10`.
+        let _ok = unsafe { wv10.add_BasicAuthenticationRequested(&handler, &mut token) };
+    }
+
+    // 12. ServerCertificateErrorDetected (ICoreWebView2_14) -> cert_excused / bypass / DialogKind::CertError
+    if let Ok(wv14) = webview.cast::<ICoreWebView2_14>() {
+        let weak = Rc::downgrade(rc);
+        let handler =
+            ServerCertificateErrorDetectedEventHandler::create(Box::new(move |_sender, args| {
+                wv::guard(|| {
+                    let Some(rc) = weak.upgrade() else { return };
+                    let Some(args) = args else { return };
+                    let mut raw_uri = PWSTR::null();
+                    // SAFETY: reads failing request URI freed by `take_pwstr`.
+                    let uri_ok = unsafe { args.RequestUri(&mut raw_uri) }.is_ok();
+                    let uri = if uri_ok && !raw_uri.is_null() {
+                        take_pwstr(raw_uri)
+                    } else {
+                        String::new()
+                    };
+                    let mut status = COREWEBVIEW2_WEB_ERROR_STATUS::default();
+                    // SAFETY: reads `ErrorStatus` from live certificate error args.
+                    let _st = unsafe { args.ErrorStatus(&mut status) };
+
+                    let Some(req_url) = nav::safe_url(&uri) else {
+                        // SAFETY: refuses unparseable certificate request URI.
+                        let _a = unsafe {
+                            args.SetAction(COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_CANCEL)
+                        };
+                        return;
+                    };
+                    let host = req_url.host_str().unwrap_or("");
+                    if cert_excused(host) {
+                        // SAFETY: excuses loopback (`localhost`, `127.0.0.0/8`, `::1`) per inv §5.
+                        let _a = unsafe {
+                            args.SetAction(
+                                COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_ALWAYS_ALLOW,
+                            )
+                        };
+                        return;
+                    }
+
+                    let (destroyed, private, surface, desk, active_url) = {
+                        let inner = rc.borrow();
+                        let active_url = inner.nav.pending_url().or_else(|| inner.last_url.clone());
+                        (
+                            inner.destroyed,
+                            inner.private,
+                            inner.surface,
+                            inner.desk.upgrade(),
+                            active_url,
+                        )
+                    };
+                    if destroyed {
+                        // SAFETY: view already gone; cancel certificate load.
+                        let _a = unsafe {
+                            args.SetAction(COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_CANCEL)
+                        };
+                        return;
+                    }
+                    let Some(desk) = desk else {
+                        // SAFETY: desk gone; cancel certificate load.
+                        let _a = unsafe {
+                            args.SetAction(COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_CANCEL)
+                        };
+                        return;
+                    };
+
+                    let site = dialog::site_of_host(host);
+                    if site.as_deref().is_some_and(|s| desk.bypassed(private, s)) {
+                        // SAFETY: site was allowed ("Visit anyway") this run for this privacy level.
+                        let _a = unsafe {
+                            args.SetAction(
+                                COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_ALWAYS_ALLOW,
+                            )
+                        };
+                        return;
+                    }
+
+                    // Only ask for the active main-frame host; silently cancel subresources.
+                    if !dialog::matches_main_frame_host(&req_url, active_url.as_ref()) {
+                        // SAFETY: silently refuses subresource certificate errors (inv §5).
+                        let _a = unsafe {
+                            args.SetAction(COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_CANCEL)
+                        };
+                        return;
+                    }
+                    let (Some(origin), Some(cert_key)) = (
+                        dialog::dialog_origin(req_url.as_str()),
+                        dialog::host_port_key(&req_url),
+                    ) else {
+                        // SAFETY: refuses certificate error without valid origin/host key.
+                        let _a = unsafe {
+                            args.SetAction(COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_CANCEL)
+                        };
+                        return;
+                    };
+
+                    // SAFETY: takes a deferral on live certificate error args.
+                    let Ok(deferral) = (unsafe { args.GetDeferral() }) else {
+                        // SAFETY: cancel on deferral failure.
+                        let _a = unsafe {
+                            args.SetAction(COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_CANCEL)
+                        };
+                        return;
+                    };
+                    let once = Once::new(Handler::Cert { args, deferral });
+                    let bypass_entry = site.map(|s| (private, s));
+                    let Some(id) = desk.hold(surface, once, Some((cert_key, bypass_entry))) else {
+                        return;
+                    };
+                    if !emit_or_hold(
+                        &rc,
+                        WebEvent::Dialog {
+                            tab: PENDING_TAB,
+                            id,
+                            kind: DialogKind::CertError {
+                                summary: dialog::cert_summary(status),
+                            },
+                            origin,
+                        },
+                    ) {
+                        desk.answer(id, &emblem_domain::DialogAnswer::Cancel);
+                    }
+                });
+                Ok(())
+            }));
+        let mut token = 0_i64;
+        // SAFETY: registers guarded `ServerCertificateErrorDetected` COM handler on `ICoreWebView2_14`.
+        let _ok = unsafe { wv14.add_ServerCertificateErrorDetected(&handler, &mut token) };
+    }
+
+    // 13. LaunchingExternalUriScheme (ICoreWebView2_18) -> cancel + WebEvent::ExternalScheme
+    if let Ok(wv18) = webview.cast::<ICoreWebView2_18>() {
+        let weak = Rc::downgrade(rc);
+        let handler =
+            LaunchingExternalUriSchemeEventHandler::create(Box::new(move |_sender, args| {
+                wv::guard(|| {
+                    let Some(rc) = weak.upgrade() else { return };
+                    let Some(args) = args else { return };
+                    // Always cancel: Emblem handles external apps via `Effect::OpenExternal`.
+                    // SAFETY: cancels WebView2's direct shell launch so Emblem confirms first.
+                    let _c = unsafe { args.SetCancel(true) };
+
+                    let mut raw_uri = PWSTR::null();
+                    // SAFETY: reads external URI string freed by `take_pwstr`.
+                    let uri_ok = unsafe { args.Uri(&mut raw_uri) }.is_ok();
+                    let uri = if uri_ok && !raw_uri.is_null() {
+                        take_pwstr(raw_uri)
+                    } else {
+                        String::new()
+                    };
+                    let Ok(url) = ExternalUrl::parse(&uri) else {
+                        return;
+                    };
+                    let mut user_init = BOOL(0);
+                    // SAFETY: reads Chromium's trusted user-activation flag.
+                    let _u = unsafe { args.IsUserInitiated(&mut user_init) };
+
+                    let gesture = {
+                        let inner = rc.borrow();
+                        if inner.destroyed {
+                            return;
+                        }
+                        inner
+                            .ledger
+                            .take_with_native(user_init.as_bool(), Instant::now())
+                    };
+                    let _sent = emit_or_hold(
+                        &rc,
+                        WebEvent::ExternalScheme {
+                            tab: PENDING_TAB,
+                            url,
+                            gesture,
+                        },
+                    );
+                });
+                Ok(())
+            }));
+        let mut token = 0_i64;
+        // SAFETY: registers guarded `LaunchingExternalUriScheme` COM handler on `ICoreWebView2_18`.
+        let _ok = unsafe { wv18.add_LaunchingExternalUriScheme(&handler, &mut token) };
+    }
+
+    // 14. GotFocus -> report page click / focus to HostView (Plan Decision 8)
     {
         let weak = Rc::downgrade(rc);
         let handler = FocusChangedEventHandler::create(Box::new(move |_sender, _args| {
@@ -597,7 +1585,7 @@ fn register_event_handlers(
         let _ok = unsafe { controller.add_GotFocus(&handler, &mut token) };
     }
 
-    // 6. AcceleratorKeyPressed -> forward app bindings (Ctrl+L, Ctrl+T, etc.) to GPUI (Decision 8)
+    // 15. AcceleratorKeyPressed -> forward app bindings (Ctrl+L, Ctrl+T, etc.) to GPUI (Decision 8)
     {
         let weak = Rc::downgrade(rc);
         let handler = AcceleratorKeyPressedEventHandler::create(Box::new(move |_sender, args| {
@@ -667,25 +1655,36 @@ fn read_source_url(webview: &ICoreWebView2) -> Option<SiteUrl> {
         return None;
     }
     let text = take_pwstr(raw);
-    SiteUrl::parse(&text).ok()
+    nav::safe_url(&text)
 }
 
 /// Runs an operation against a live WebView2 controller/webview.
 fn execute_op(rc: &Rc<RefCell<ViewInner>>, op: PendingOp) {
-    let (tab, webview, controller, events, profile_dir) = {
+    let (webview, controller, environment, events, profile_dir, desk, surface) = {
         let inner = rc.borrow();
         if inner.destroyed {
             return;
         }
         (
-            inner.tab,
             inner.webview.clone(),
             inner.controller.clone(),
+            inner.environment.clone(),
             Rc::clone(&inner.events),
             inner.profile_dir.clone(),
+            inner.desk.upgrade(),
+            inner.surface,
         )
     };
     let Some(webview) = webview else { return };
+
+    // Cancel held dialogs before starting a navigation so an `alert` never blocks leaving the page.
+    if matches!(
+        op,
+        PendingOp::Navigate(_) | PendingOp::Reload | PendingOp::Back | PendingOp::Forward
+    ) && let Some(desk) = desk
+    {
+        desk.answer_all_of(surface);
+    }
 
     match op {
         PendingOp::Navigate(url) => {
@@ -693,14 +1692,14 @@ fn execute_op(rc: &Rc<RefCell<ViewInner>>, op: PendingOp) {
             // SAFETY: navigates live `ICoreWebView2` to a NUL-terminated `HSTRING` URL.
             if let Err(e) = unsafe { webview.Navigate(PCWSTR::from_raw(wide.as_ptr())) } {
                 wv::report(&format!("Navigate failed: {e}"));
-                events(WebEvent::LoadFinished { tab });
+                let _sent = emit_or_hold(rc, WebEvent::LoadFinished { tab: PENDING_TAB });
             }
         }
         PendingOp::Reload => {
             // SAFETY: reloads live `ICoreWebView2`.
             if let Err(e) = unsafe { webview.Reload() } {
                 wv::report(&format!("Reload failed: {e}"));
-                events(WebEvent::LoadFinished { tab });
+                let _sent = emit_or_hold(rc, WebEvent::LoadFinished { tab: PENDING_TAB });
             }
         }
         PendingOp::Back => {
@@ -711,11 +1710,10 @@ fn execute_op(rc: &Rc<RefCell<ViewInner>>, op: PendingOp) {
                 // SAFETY: navigates back in live `ICoreWebView2`.
                 if let Err(e) = unsafe { webview.GoBack() } {
                     wv::report(&format!("GoBack failed: {e}"));
-                    events(WebEvent::LoadFinished { tab });
+                    let _sent = emit_or_hold(rc, WebEvent::LoadFinished { tab: PENDING_TAB });
                 }
             } else {
-                // Match macOS contract: a history move at the end never leaves the tab loading.
-                events(WebEvent::LoadFinished { tab });
+                let _sent = emit_or_hold(rc, WebEvent::LoadFinished { tab: PENDING_TAB });
             }
         }
         PendingOp::Forward => {
@@ -726,16 +1724,16 @@ fn execute_op(rc: &Rc<RefCell<ViewInner>>, op: PendingOp) {
                 // SAFETY: navigates forward in live `ICoreWebView2`.
                 if let Err(e) = unsafe { webview.GoForward() } {
                     wv::report(&format!("GoForward failed: {e}"));
-                    events(WebEvent::LoadFinished { tab });
+                    let _sent = emit_or_hold(rc, WebEvent::LoadFinished { tab: PENDING_TAB });
                 }
             } else {
-                events(WebEvent::LoadFinished { tab });
+                let _sent = emit_or_hold(rc, WebEvent::LoadFinished { tab: PENDING_TAB });
             }
         }
         PendingOp::Stop => {
             // SAFETY: stops current load in live `ICoreWebView2`.
             let _ok = unsafe { webview.Stop() };
-            events(WebEvent::LoadFinished { tab });
+            let _sent = emit_or_hold(rc, WebEvent::LoadFinished { tab: PENDING_TAB });
         }
         PendingOp::Eval {
             script,
@@ -773,6 +1771,56 @@ fn execute_op(rc: &Rc<RefCell<ViewInner>>, op: PendingOp) {
                 let _ok = unsafe { ctrl.SetZoomFactor(factor) };
             }
         }
+        PendingOp::Find {
+            query,
+            case,
+            word,
+            step,
+            reply,
+        } => {
+            let can_step_native =
+                rc.borrow()
+                    .find_state
+                    .can_step_native(query.as_str(), case, word);
+            let mode = find::run(
+                &webview,
+                environment.as_ref(),
+                can_step_native,
+                FindRequest {
+                    query: &query,
+                    case,
+                    word,
+                    step,
+                    reply,
+                },
+                events,
+            );
+            rc.borrow_mut()
+                .find_state
+                .apply_mode(query.as_str(), case, word, mode);
+        }
+        PendingOp::FindEnd => {
+            let used_fallback = rc.borrow_mut().find_state.take_end();
+            find::end(&webview, used_fallback);
+        }
+        PendingOp::KillContent => {
+            // `Page.crash` terminates the renderer before CDP can reply, so its completion handler
+            // routinely receives an error when the crash succeeds; keep it guarded and quiet.
+            let handler =
+                CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_res, _json| {
+                    wv::guard(|| {});
+                    Ok(())
+                }));
+            // SAFETY: calls Chromium DevTools `Page.crash` on a live `ICoreWebView2` in a test
+            // world with a `wv::guard`-wrapped handler.
+            let res =
+                unsafe { webview.CallDevToolsProtocolMethod(w!("Page.crash"), w!("{}"), &handler) };
+            if let Err(e) = res {
+                wv::report(&format!(
+                    "CallDevToolsProtocolMethod(Page.crash) failed: {e}"
+                ));
+            }
+        }
     }
 }
 
@@ -798,46 +1846,55 @@ fn capture_screenshot(
     events: Events,
 ) {
     // SAFETY: allocates an in-memory COM `IStream` freed automatically when released.
-    let Ok(stream) = (unsafe { CreateStreamOnHGlobal(HGLOBAL::default(), true) }) else {
-        events(WebEvent::ScreenshotDone { reply, ok: false });
-        return;
+    let stream: IStream = match unsafe { CreateStreamOnHGlobal(HGLOBAL::default(), true) } {
+        Ok(s) => s,
+        Err(e) => {
+            wv::report(&format!("CreateStreamOnHGlobal failed: {e}"));
+            events(WebEvent::ScreenshotDone { reply, ok: false });
+            return;
+        }
     };
-    let stream_for_cb = stream.clone();
+    let stream_read = stream.clone();
     let ev = Rc::clone(&events);
     let handler = CapturePreviewCompletedHandler::create(Box::new(move |res| {
         wv::guard(|| {
             let ok = res.is_ok()
-                && read_stream_bytes(&stream_for_cb)
+                && read_stream_bytes(&stream_read)
                     .and_then(|bytes| snapshot::write_screenshot(&profile_dir, &name, &bytes).ok())
                     .is_some();
             ev(WebEvent::ScreenshotDone { reply, ok });
         });
         Ok(())
     }));
-    // SAFETY: `stream` is a live COM `IStream` and `handler` is wrapped in `wv::guard`.
-    if unsafe {
+    // SAFETY: captures a PNG preview into our live `IStream` with a `wv::guard`-wrapped handler.
+    let call_res = unsafe {
         webview.CapturePreview(
             COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
             &stream,
             &handler,
         )
-    }
-    .is_err()
-    {
+    };
+    if let Err(e) = call_res {
+        wv::report(&format!("CapturePreview call failed: {e}"));
         events(WebEvent::ScreenshotDone { reply, ok: false });
     }
 }
 
 fn read_stream_bytes(stream: &IStream) -> Option<Vec<u8>> {
-    // SAFETY: rewinds the live in-memory `IStream` to offset 0 before reading.
+    // SAFETY: rewinds our private in-memory `IStream` to byte 0 before reading.
     unsafe { stream.Seek(0, STREAM_SEEK_SET, None) }.ok()?;
     let mut out = Vec::new();
     let mut chunk = [0_u8; 8192];
     loop {
         let mut read = 0_u32;
-        let len = u32::try_from(chunk.len()).ok()?;
-        // SAFETY: `chunk` is a writable buffer of `len` bytes.
-        let hr = unsafe { stream.Read(chunk.as_mut_ptr().cast(), len, Some(&mut read)) };
+        // SAFETY: reads up to `chunk.len()` bytes into `chunk` from our live `IStream`.
+        let hr = unsafe {
+            stream.Read(
+                chunk.as_mut_ptr().cast(),
+                u32::try_from(chunk.len()).ok()?,
+                Some(&mut read),
+            )
+        };
         if hr.is_err() {
             return None;
         }
@@ -848,7 +1905,7 @@ fn read_stream_bytes(stream: &IStream) -> Option<Vec<u8>> {
         if out.len().saturating_add(n) > MAX_SCREENSHOT_BYTES {
             return None;
         }
-        out.extend_from_slice(chunk.get(..n)?);
+        out.extend_from_slice(&chunk[..n]);
     }
     Some(out)
 }
@@ -858,10 +1915,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn decode_eval_json_unquotes_strings_and_enforces_max_units() {
-        assert_eq!(decode_eval_json("\"hello\"", 10), Ok("hello".to_owned()));
-        assert_eq!(decode_eval_json("null", 10), Ok(String::new()));
-        assert_eq!(decode_eval_json("42", 10), Ok("42".to_owned()));
-        assert!(decode_eval_json("\"123456\"", 5).is_err());
+    fn decode_eval_json_unwraps_strings_and_enforces_limit() {
+        assert_eq!(decode_eval_json(r#""hello""#, 16), Ok("hello".to_owned()));
+        assert_eq!(decode_eval_json("null", 16), Ok(String::new()));
+        assert_eq!(decode_eval_json("42", 16), Ok("42".to_owned()));
+        assert!(decode_eval_json(r#""too long""#, 4).is_err());
+    }
+
+    #[test]
+    fn rebind_tab_updates_buffered_view_events() {
+        let url = SiteUrl::parse("https://popup.example/").unwrap();
+        assert_eq!(
+            rebind_tab(
+                WebEvent::Committed {
+                    tab: PENDING_TAB,
+                    url: url.clone(),
+                },
+                TabId(7)
+            ),
+            WebEvent::Committed { tab: TabId(7), url }
+        );
+        assert_eq!(
+            rebind_tab(
+                WebEvent::Title {
+                    tab: PENDING_TAB,
+                    title: "Hi".to_owned(),
+                },
+                TabId(7)
+            ),
+            WebEvent::Title {
+                tab: TabId(7),
+                title: "Hi".to_owned(),
+            }
+        );
+        assert_eq!(
+            rebind_tab(WebEvent::LoadFinished { tab: PENDING_TAB }, TabId(7)),
+            WebEvent::LoadFinished { tab: TabId(7) }
+        );
     }
 }

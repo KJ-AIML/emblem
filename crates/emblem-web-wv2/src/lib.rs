@@ -6,23 +6,38 @@
 //! L5 crates never depend on each other; `emblem-web-wv2` shares only `windows::Win32::Foundation::HWND`
 //! with `emblem-sys-win` through `apps/emblem`.
 
+pub mod dialog;
 pub mod env;
+pub mod erase;
+pub mod find;
+pub mod gesture;
+pub mod nav;
+pub mod popup;
 pub mod snapshot;
 mod view;
 pub mod wv;
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
+use std::time::Instant;
 
 use emblem_domain::vault::Site;
 use emblem_engine::{Capabilities, Effect, WebEngine, WebError, WebEvent};
-use emblem_primitives::{DownloadId, HoldId, Secret, SiteUrl, SurfaceId, TabId, Username, World};
+use emblem_primitives::{
+    DownloadId, HoldId, Secret, SiteUrl, StoreKey, SurfaceId, TabId, Username, World,
+};
 use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment;
 use windows::Win32::Foundation::HWND;
 
-use crate::view::{PendingOp, View, ViewInner, ViewParams, attach_controller};
+use crate::dialog::Desk;
+use crate::erase::Erasures;
+use crate::popup::{PopupHandoff, Popups};
+use crate::view::{
+    BrowserExitCallback, OpenPendingCallback, PendingOp, View, ViewInner, ViewParams,
+    attach_controller,
+};
 
 /// Where the web engine sends its events (called on the UI thread).
 pub type EventSink = Box<dyn Fn(WebEvent)>;
@@ -55,26 +70,106 @@ pub struct DownloadSetup {
     pub first_id: DownloadId,
 }
 
+/// Saved state of a sleeping tab (`DestroyView { snapshot: true }`) kept in memory until
+/// `RestoreView` wakes it (or `DestroyView { snapshot: false }` / `EraseStore` forgets it).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Nap {
+    url: Option<SiteUrl>,
+    private: bool,
+    store: StoreKey,
+}
+
 enum EnvState {
     Creating {
+        generation: u64,
         waiting: Vec<Weak<RefCell<ViewInner>>>,
     },
-    Ready(ICoreWebView2Environment),
+    Ready {
+        generation: u64,
+        env: ICoreWebView2Environment,
+    },
+    /// Browser process exited; the next `CreateView` / `Reload` recreates the environment once.
+    NeedsRestart {
+        next_generation: u64,
+    },
     Failed(String),
+}
+
+impl EnvState {
+    fn current_generation(&self) -> u64 {
+        match self {
+            EnvState::Creating { generation, .. } | EnvState::Ready { generation, .. } => {
+                *generation
+            }
+            EnvState::NeedsRestart { next_generation } => *next_generation,
+            EnvState::Failed(_) => 0,
+        }
+    }
+}
+
+/// Starts asynchronous WebView2 environment creation for `generation` and attaches any views
+/// queued while creation was in flight.
+fn start_environment(
+    profile_dir: &Path,
+    env_state: &Rc<RefCell<EnvState>>,
+    generation: u64,
+) -> Result<(), WebError> {
+    let env_for_cb = Rc::clone(env_state);
+    env::create_environment(profile_dir, move |result| {
+        let waiting = {
+            let mut state = env_for_cb.borrow_mut();
+            let waiting = match &mut *state {
+                EnvState::Creating {
+                    generation: g,
+                    waiting,
+                } if *g == generation => std::mem::take(waiting),
+                _ => return,
+            };
+            match result {
+                Ok(environment) => {
+                    *state = EnvState::Ready {
+                        generation,
+                        env: environment,
+                    };
+                }
+                Err(msg) => {
+                    wv::report(&msg);
+                    *state = EnvState::Failed(msg);
+                }
+            }
+            waiting
+        };
+        let ready_env = match &*env_for_cb.borrow() {
+            EnvState::Ready { generation: g, env } if *g == generation => Some(env.clone()),
+            _ => None,
+        };
+        if let Some(environment) = ready_env {
+            for weak in waiting {
+                if let Some(rc) = weak.upgrade() {
+                    attach_controller(&rc, &environment);
+                }
+            }
+        }
+    })
+    .map_err(WebError::new)
 }
 
 /// The Windows web engine (`WebEngine` over WebView2).
 pub struct WvEngine {
-    _world: World,
+    world: World,
     profile_dir: PathBuf,
     downloads: DownloadSetup,
     events: Events,
     env: Rc<RefCell<EnvState>>,
-    views: BTreeMap<TabId, View>,
-    sleep_urls: BTreeMap<TabId, SiteUrl>,
-    next_surface: u64,
+    views: Rc<RefCell<BTreeMap<TabId, View>>>,
+    naps: BTreeMap<TabId, Nap>,
+    erasures: Erasures,
+    desk: Rc<Desk>,
+    popups: Rc<Popups>,
     on_accel: AcceleratorSlot,
     on_focus: FocusSlot,
+    on_browser_exit: BrowserExitCallback,
+    open_pending: OpenPendingCallback,
     caps: Capabilities,
 }
 
@@ -95,41 +190,119 @@ impl WvEngine {
             ));
         }
 
+        // Sweep any profile folders left queued for deletion before WebView2 opens its user-data
+        // folder (Plan Decision 9).
+        let erasures = Erasures::sweep_at_start(profile_dir.clone());
+
+        let events: Events = Rc::from(events);
+        let views: Rc<RefCell<BTreeMap<TabId, View>>> = Rc::new(RefCell::new(BTreeMap::new()));
+        let desk = Rc::new(Desk::default());
+        let popups = Rc::new(Popups::new());
+        let on_accel: AcceleratorSlot = Rc::default();
+        let on_focus: FocusSlot = Rc::default();
+
         let env_state = Rc::new(RefCell::new(EnvState::Creating {
+            generation: 1,
             waiting: Vec::new(),
         }));
-        let env_for_cb = Rc::clone(&env_state);
-        env::create_environment(&profile_dir, move |result| {
-            let waiting = {
-                let mut state = env_for_cb.borrow_mut();
-                let waiting = match &mut *state {
-                    EnvState::Creating { waiting } => std::mem::take(waiting),
-                    _ => Vec::new(),
-                };
-                match result {
-                    Ok(environment) => {
-                        *state = EnvState::Ready(environment);
-                    }
-                    Err(msg) => {
-                        wv::report(&msg);
-                        *state = EnvState::Failed(msg);
-                    }
-                }
-                waiting
+        start_environment(&profile_dir, &env_state, 1)?;
+
+        let env_for_exit = Rc::downgrade(&env_state);
+        let views_for_exit = Rc::downgrade(&views);
+        let popups_for_exit = Rc::downgrade(&popups);
+        let events_for_exit = Rc::clone(&events);
+        let on_browser_exit: BrowserExitCallback = Rc::new(move |failed_gen: u64| {
+            let Some(env_rc) = env_for_exit.upgrade() else {
+                return;
             };
-            let ready_env = match &*env_for_cb.borrow() {
-                EnvState::Ready(e) => Some(e.clone()),
-                _ => None,
-            };
-            if let Some(environment) = ready_env {
-                for weak in waiting {
-                    if let Some(rc) = weak.upgrade() {
-                        attach_controller(&rc, &environment);
+            let transitioned = {
+                let mut state = env_rc.borrow_mut();
+                match *state {
+                    EnvState::Ready { generation, .. } | EnvState::Creating { generation, .. }
+                        if generation == failed_gen =>
+                    {
+                        *state = EnvState::NeedsRestart {
+                            next_generation: generation.saturating_add(1),
+                        };
+                        true
                     }
+                    _ => false,
                 }
+            };
+            if !transitioned {
+                return;
             }
-        })
-        .map_err(WebError::new)?;
+            if let Some(popups_rc) = popups_for_exit.upgrade() {
+                popups_rc.clear_all();
+            }
+            let crashed_tabs: Vec<TabId> = views_for_exit
+                .upgrade()
+                .map(|views_rc| {
+                    views_rc
+                        .borrow()
+                        .iter()
+                        .filter_map(|(&tab, view)| {
+                            (view.env_generation() == failed_gen && view.mark_crashed())
+                                .then_some(tab)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            for tab in crashed_tabs {
+                events_for_exit(WebEvent::ContentCrashed { tab });
+            }
+        });
+
+        // Weak-capturing factory for `NewWindowRequested` to allocate a pending popup view on the
+        // live shared WebView2 environment without holding strong `Rc` cycles.
+        let open_pending: OpenPendingCallback = {
+            let env_weak = Rc::downgrade(&env_state);
+            let desk_weak = Rc::downgrade(&desk);
+            let popups_weak = Rc::downgrade(&popups);
+            let events_cb = Rc::clone(&events);
+            let on_accel_cb = Rc::clone(&on_accel);
+            let on_focus_cb = Rc::clone(&on_focus);
+            let on_exit_cb = Rc::clone(&on_browser_exit);
+            let profile_dir_cb = profile_dir.clone();
+            let noop_pending: OpenPendingCallback = Rc::new(|_, _, _, _| None);
+            Rc::new(
+                move |opener: TabId,
+                      private: bool,
+                      store: StoreKey,
+                      handoff: PopupHandoff|
+                      -> Option<SurfaceId> {
+                    let env_rc = env_weak.upgrade()?;
+                    let popups_rc = popups_weak.upgrade()?;
+                    let (generation, ready_env) = match &*env_rc.borrow() {
+                        EnvState::Ready { generation, env } => (*generation, env.clone()),
+                        _ => return None,
+                    };
+                    let surface = popups_rc.new_surface();
+                    let view = View::new(ViewParams {
+                        tab: None,
+                        surface,
+                        private,
+                        store,
+                        env_generation: generation,
+                        initial_url: None,
+                        popup_handoff: Some(handoff),
+                        profile_dir: profile_dir_cb.clone(),
+                        events: Rc::clone(&events_cb),
+                        on_accel: Rc::clone(&on_accel_cb),
+                        on_focus: Rc::clone(&on_focus_cb),
+                        on_browser_exit: Rc::clone(&on_exit_cb),
+                        open_pending: Rc::clone(&noop_pending),
+                        desk: desk_weak.clone(),
+                        popups: popups_weak.clone(),
+                    })
+                    .ok()?;
+                    view.attach_environment(&ready_env);
+                    popups_rc
+                        .insert_pending(surface, opener, view)
+                        .then_some(surface)
+                },
+            )
+        };
 
         // Full struct literal (never `..Default::default()`, per P7 plan): any capability added on
         // the Mac line fails to compile here until explicitly decided.
@@ -138,7 +311,7 @@ impl WvEngine {
             user_scripts_at_start: true,
             isolated_world: false,
             session_state: false,
-            kill_for_test: false,
+            kill_for_test: true,
             host_style_sheets: false,
             pip: false,
             inspector: false,
@@ -147,16 +320,20 @@ impl WvEngine {
         };
 
         Ok(WvEngine {
-            _world: world.clone(),
+            world: world.clone(),
             profile_dir,
             downloads,
-            events: Rc::from(events),
+            events,
             env: env_state,
-            views: BTreeMap::new(),
-            sleep_urls: BTreeMap::new(),
-            next_surface: 1,
-            on_accel: Rc::default(),
-            on_focus: Rc::default(),
+            views,
+            naps: BTreeMap::new(),
+            erasures,
+            desk,
+            popups,
+            on_accel,
+            on_focus,
+            on_browser_exit,
+            open_pending,
             caps,
         })
     }
@@ -171,12 +348,20 @@ impl WvEngine {
         *self.on_focus.borrow_mut() = Some(handler);
     }
 
+    /// Updates the set of sites (registrable domains) allowed to open pop-ups without a gesture
+    /// (`Settings::popup_sites`, mirroring `WkEngine::set_popup_sites`).
+    pub fn set_popup_sites(&mut self, sites: &BTreeSet<String>) {
+        let _changed = self.popups.set_allowed(sites);
+    }
+
     /// The container `HWND` of `surface`, for `HostView::place` (`None` once destroyed).
     pub fn native_view(&self, surface: SurfaceId) -> Option<HWND> {
         self.views
+            .borrow()
             .values()
             .find(|v| v.surface() == surface)
             .map(View::hwnd)
+            .or_else(|| self.popups.native_view(surface))
     }
 
     /// The world's profile folder.
@@ -189,10 +374,10 @@ impl WvEngine {
         &self.downloads.dir
     }
 
-    /// Password forms flag hook (no-op in W1; `Capabilities::sign_in_forms == false` until W5).
+    /// Password forms flag hook (no-op until W5; `Capabilities::sign_in_forms == false`).
     pub fn set_forms_enabled(&mut self, _on: bool) {}
 
-    /// Vault hold hooks (no-ops in W1 while `sign_in_forms == false`; real W5 implementation follows).
+    /// Vault hold hooks (no-ops until W5 while `sign_in_forms == false`).
     pub fn vault_with_hold<R>(&self, _hold: HoldId, _f: impl FnOnce(&Secret) -> R) -> Option<R> {
         None
     }
@@ -211,10 +396,61 @@ impl WvEngine {
         Ok(())
     }
 
-    fn alloc_surface(&mut self) -> SurfaceId {
-        let id = SurfaceId(self.next_surface);
-        self.next_surface = self.next_surface.saturating_add(1);
-        id
+    fn ensure_environment_running(&mut self) -> Result<(), WebError> {
+        let restart_gen = match &*self.env.borrow() {
+            EnvState::NeedsRestart { next_generation } => Some(*next_generation),
+            _ => None,
+        };
+        if let Some(gen_id) = restart_gen {
+            *self.env.borrow_mut() = EnvState::Creating {
+                generation: gen_id,
+                waiting: Vec::new(),
+            };
+            start_environment(&self.profile_dir, &self.env, gen_id)?;
+        }
+        Ok(())
+    }
+
+    fn reload_view(&mut self, tab: TabId) -> Result<(), WebError> {
+        self.ensure_environment_running()?;
+        let current_gen = self.env.borrow().current_generation();
+        let needs_reattach = {
+            let views = self.views.borrow();
+            let view = views
+                .get(&tab)
+                .ok_or_else(|| WebError::new(format!("tab {} has no view", tab.0)))?;
+            view.env_generation() != current_gen
+        };
+        if !needs_reattach {
+            return self.run_on_view(tab, PendingOp::Reload);
+        }
+        let view_inner = {
+            let views = self.views.borrow();
+            let view = views
+                .get(&tab)
+                .ok_or_else(|| WebError::new(format!("tab {} has no view", tab.0)))?;
+            view.reset_for_new_environment(current_gen);
+            Rc::clone(&view.inner)
+        };
+        let ready_env = {
+            let mut state = self.env.borrow_mut();
+            match &mut *state {
+                EnvState::Creating { waiting, .. } => {
+                    waiting.push(Rc::downgrade(&view_inner));
+                    None
+                }
+                EnvState::Ready { env, .. } => Some(env.clone()),
+                EnvState::NeedsRestart { .. } => None,
+                EnvState::Failed(msg) => return Err(WebError::new(msg.clone())),
+            }
+        };
+        if let Some(environment) = ready_env {
+            let views = self.views.borrow();
+            if let Some(view) = views.get(&tab) {
+                view.attach_environment(&environment);
+            }
+        }
+        Ok(())
     }
 
     fn create_view_for(
@@ -222,53 +458,128 @@ impl WvEngine {
         tab: TabId,
         url: Option<SiteUrl>,
         private: bool,
-        store: emblem_primitives::StoreKey,
+        store: StoreKey,
     ) -> Result<SurfaceId, WebError> {
-        if let Some(old) = self.views.remove(&tab) {
+        if let Some(old) = self.views.borrow_mut().remove(&tab) {
             old.destroy();
         }
-        self.sleep_urls.remove(&tab);
-        let surface = self.alloc_surface();
+        self.popups.drop_of(tab);
+        self.naps.remove(&tab);
+        if !private {
+            self.erasures.cancel(&store);
+        }
+
+        // If the browser process previously exited, restart the shared WebView2 environment once.
+        self.ensure_environment_running()?;
+
+        let env_generation = self.env.borrow().current_generation();
+        let surface = self.popups.new_surface();
         let view = View::new(ViewParams {
-            tab,
+            tab: Some(tab),
             surface,
             private,
             store,
+            env_generation,
             initial_url: url,
+            popup_handoff: None,
             profile_dir: self.profile_dir.clone(),
             events: Rc::clone(&self.events),
             on_accel: Rc::clone(&self.on_accel),
             on_focus: Rc::clone(&self.on_focus),
+            on_browser_exit: Rc::clone(&self.on_browser_exit),
+            open_pending: Rc::clone(&self.open_pending),
+            desk: Rc::downgrade(&self.desk),
+            popups: Rc::downgrade(&self.popups),
         })?;
 
         let ready_env = {
             let mut state = self.env.borrow_mut();
             match &mut *state {
-                EnvState::Creating { waiting } => {
+                EnvState::Creating { waiting, .. } => {
                     waiting.push(Rc::downgrade(&view.inner));
                     None
                 }
-                EnvState::Ready(environment) => Some(environment.clone()),
+                EnvState::Ready { env, .. } => Some(env.clone()),
+                EnvState::NeedsRestart { .. } => None,
                 EnvState::Failed(msg) => return Err(WebError::new(msg.clone())),
             }
         };
         if let Some(environment) = ready_env {
             view.attach_environment(&environment);
         }
-        self.views.insert(tab, view);
+        self.views.borrow_mut().insert(tab, view);
         Ok(surface)
     }
 
-    fn view(&self, tab: TabId) -> Result<&View, WebError> {
-        self.views
+    fn adopt_view(&mut self, tab: TabId, surface: SurfaceId) -> Result<SurfaceId, WebError> {
+        if self.popups.take_closed(surface) {
+            return Err(WebError::closed_by_page("the page closed its own window"));
+        }
+        let Some(view) = self.popups.take(surface) else {
+            return Err(WebError::new(format!(
+                "no pending view for surface {}",
+                surface.0
+            )));
+        };
+        if let Some(old) = self.views.borrow_mut().remove(&tab) {
+            old.destroy();
+        }
+        self.naps.remove(&tab);
+        let view_inner = Rc::clone(&view.inner);
+        self.views.borrow_mut().insert(tab, view);
+        // Replay buffered events after inserting `view` and dropping the `self.views` borrow.
+        View { inner: view_inner }.adopt(tab);
+        Ok(surface)
+    }
+
+    fn sleep_view(&mut self, tab: TabId) {
+        if let Some(view) = self.views.borrow_mut().remove(&tab) {
+            let nap = Nap {
+                url: view.last_url(),
+                private: view.private(),
+                store: view.store(),
+            };
+            self.naps.insert(tab, nap);
+            view.destroy();
+        }
+    }
+
+    fn forget_view(&mut self, tab: TabId) {
+        self.naps.remove(&tab);
+        self.popups.drop_of(tab);
+        if let Some(view) = self.views.borrow_mut().remove(&tab) {
+            view.destroy();
+        }
+    }
+
+    fn restore_view(&mut self, tab: TabId) -> Result<SurfaceId, WebError> {
+        let Some(nap) = self.naps.remove(&tab) else {
+            return Err(WebError::new(format!("tab {} has no sleep state", tab.0)));
+        };
+        let has_url = nap.url.is_some();
+        let surface = self.create_view_for(tab, nap.url, nap.private, nap.store)?;
+        if !has_url {
+            // A sleeping tab with no URL (blank or failed first load) starts no navigation; finish
+            // immediately so `tab.wait` never hangs (matches `emblem-web-wk`).
+            (self.events)(WebEvent::LoadFinished { tab });
+        }
+        Ok(surface)
+    }
+
+    fn run_on_view(&self, tab: TabId, op: PendingOp) -> Result<(), WebError> {
+        let views = self.views.borrow();
+        let view = views
             .get(&tab)
-            .ok_or_else(|| WebError::new(format!("tab {} has no view", tab.0)))
+            .ok_or_else(|| WebError::new(format!("tab {} has no view", tab.0)))?;
+        view.run_or_queue(op);
+        Ok(())
     }
 }
 
 impl Drop for WvEngine {
     fn drop(&mut self) {
-        let views = std::mem::take(&mut self.views);
+        self.popups.clear_all();
+        let views = std::mem::take(&mut *self.views.borrow_mut());
         for view in views.into_values() {
             view.destroy();
         }
@@ -281,6 +592,10 @@ impl WebEngine for WvEngine {
     }
 
     fn apply(&mut self, e: &Effect) -> Result<Option<SurfaceId>, WebError> {
+        // Retry locked profile erasures and prune expired/closed pending popups (zero timers).
+        self.erasures.sweep();
+        self.popups.prune(Instant::now());
+
         // Explicit arm for every Effect variant (no `_ =>` wildcard, per P7 plan).
         match e {
             Effect::CreateView {
@@ -292,41 +607,70 @@ impl WebEngine for WvEngine {
             } => self
                 .create_view_for(*tab, url.clone(), *private, store.clone())
                 .map(Some),
-            Effect::DestroyView { tab, snapshot: _ } => {
-                if let Some(view) = self.views.remove(tab) {
-                    if let Some(url) = view.last_url() {
-                        self.sleep_urls.insert(*tab, url);
-                    }
+            Effect::AdoptView { tab, surface } => self.adopt_view(*tab, *surface).map(Some),
+            Effect::RejectView { surface } => {
+                let _was_closed = self.popups.take_closed(*surface);
+                if let Some(view) = self.popups.take(*surface) {
                     view.destroy();
                 }
                 Ok(None)
             }
-            Effect::RestoreView { tab } => {
-                let url = self.sleep_urls.remove(tab);
-                self.create_view_for(*tab, url, false, emblem_primitives::StoreKey::World)
-                    .map(Some)
+            Effect::DestroyView { tab, snapshot } => {
+                if *snapshot {
+                    self.sleep_view(*tab);
+                } else {
+                    self.forget_view(*tab);
+                }
+                Ok(None)
             }
+            Effect::RestoreView { tab } => self.restore_view(*tab).map(Some),
             Effect::Navigate { tab, url } => {
-                self.view(*tab)?
-                    .run_or_queue(PendingOp::Navigate(url.clone()));
+                self.run_on_view(*tab, PendingOp::Navigate(url.clone()))?;
                 Ok(None)
             }
             Effect::Reload { tab } => {
-                self.view(*tab)?.run_or_queue(PendingOp::Reload);
+                self.reload_view(*tab)?;
                 Ok(None)
             }
             Effect::Back { tab } => {
-                self.view(*tab)?.run_or_queue(PendingOp::Back);
+                self.run_on_view(*tab, PendingOp::Back)?;
                 Ok(None)
             }
             Effect::Forward { tab } => {
-                self.view(*tab)?.run_or_queue(PendingOp::Forward);
+                self.run_on_view(*tab, PendingOp::Forward)?;
                 Ok(None)
             }
             Effect::StopLoading { tab } => {
-                if let Some(view) = self.views.get(tab) {
+                if let Some(view) = self.views.borrow().get(tab) {
                     view.run_or_queue(PendingOp::Stop);
                 }
+                Ok(None)
+            }
+            Effect::AnswerDialog { id, answer } => {
+                if matches!(answer, emblem_domain::DialogAnswer::Credentials { .. })
+                    && let Some(surface) = self.desk.basic_auth_surface(*id)
+                    && let Some(view) = self
+                        .views
+                        .borrow()
+                        .values()
+                        .find(|v| v.surface() == surface)
+                {
+                    view.mark_auth_retrying();
+                }
+                self.desk.answer(*id, answer);
+                Ok(None)
+            }
+            Effect::GestureForTest { tab } => {
+                if !self.world.is_test() {
+                    return Err(WebError::new(
+                        "simulating a gesture is for test worlds only",
+                    ));
+                }
+                let views = self.views.borrow();
+                let view = views
+                    .get(tab)
+                    .ok_or_else(|| WebError::new(format!("tab {} has no view", tab.0)))?;
+                view.mark_gesture(Instant::now());
                 Ok(None)
             }
             Effect::Eval {
@@ -335,24 +679,76 @@ impl WebEngine for WvEngine {
                 reply,
                 max_units,
             } => {
-                self.view(*tab)?.run_or_queue(PendingOp::Eval {
-                    script: script.clone(),
-                    reply: *reply,
-                    max_units: *max_units,
-                });
+                self.run_on_view(
+                    *tab,
+                    PendingOp::Eval {
+                        script: script.clone(),
+                        reply: *reply,
+                        max_units: *max_units,
+                    },
+                )?;
                 Ok(None)
             }
             Effect::Screenshot { tab, name, reply } => {
-                self.view(*tab)?.run_or_queue(PendingOp::Screenshot {
-                    name: name.clone(),
-                    reply: *reply,
-                });
+                self.run_on_view(
+                    *tab,
+                    PendingOp::Screenshot {
+                        name: name.clone(),
+                        reply: *reply,
+                    },
+                )?;
                 Ok(None)
             }
             Effect::SetPageZoom { tab, permille } => {
-                if let Some(view) = self.views.get(tab) {
+                if let Some(view) = self.views.borrow().get(tab) {
                     view.run_or_queue(PendingOp::SetZoom(*permille));
                 }
+                Ok(None)
+            }
+            Effect::Find {
+                tab,
+                query,
+                case,
+                word,
+                step,
+                reply,
+            } => {
+                self.run_on_view(
+                    *tab,
+                    PendingOp::Find {
+                        query: query.clone(),
+                        case: *case,
+                        word: *word,
+                        step: *step,
+                        reply: *reply,
+                    },
+                )?;
+                Ok(None)
+            }
+            Effect::FindEnd { tab } => {
+                if let Some(view) = self.views.borrow().get(tab) {
+                    view.run_or_queue(PendingOp::FindEnd);
+                }
+                Ok(None)
+            }
+            Effect::KillContentForTest { tab } => {
+                if !self.world.is_test() {
+                    return Err(WebError::new("killing a page is for test worlds only"));
+                }
+                self.run_on_view(*tab, PendingOp::KillContent)?;
+                Ok(None)
+            }
+            Effect::EraseStore { key } => {
+                if matches!(key, StoreKey::World) {
+                    return Err(WebError::new("the world's own data store is never erased"));
+                }
+                self.naps.retain(|_, nap| &nap.store != key);
+                for view in self.views.borrow().values() {
+                    if !view.private() && &view.store() == key {
+                        view.request_profile_erase();
+                    }
+                }
+                self.erasures.erase(key)?;
                 Ok(None)
             }
 
@@ -383,34 +779,20 @@ impl WebEngine for WvEngine {
             | Effect::VaultImport { .. }
             | Effect::VaultTrashFile => Ok(None),
 
-            // Startup / cleanup no-ops until W2–W5 implement them cleanly.
+            // Startup / cleanup no-ops until W3–W5 implement them cleanly.
             Effect::InstallRules { .. }
             | Effect::RemoveRules
             | Effect::SetHidden { .. }
             | Effect::EndPick { .. }
-            | Effect::FindEnd { .. }
             | Effect::InspectorOff
             | Effect::WatchDownloads { .. }
-            | Effect::EraseStore { .. }
             | Effect::PauseMedia { .. }
             | Effect::VaultCheckSignIn { .. }
             | Effect::SetFormsEnabled { .. } => Ok(None),
 
-            // Explicitly unsupported in W1 (never a wildcard, never a panic).
+            // Explicitly unsupported until W3 / W4 (never a wildcard, never a panic).
             Effect::CreateReaderView { .. } => {
                 Err(WebError::new("unsupported on Windows: CreateReaderView"))
-            }
-            Effect::AdoptView { .. } => Err(WebError::new("unsupported on Windows: AdoptView")),
-            Effect::RejectView { .. } => Err(WebError::new("unsupported on Windows: RejectView")),
-            Effect::AnswerDialog { .. } => {
-                Err(WebError::new("unsupported on Windows: AnswerDialog"))
-            }
-            Effect::GestureForTest { .. } => {
-                Err(WebError::new("unsupported on Windows: GestureForTest"))
-            }
-            Effect::Find { .. } => Err(WebError::new("unsupported on Windows: Find")),
-            Effect::KillContentForTest { .. } => {
-                Err(WebError::new("unsupported on Windows: KillContentForTest"))
             }
             Effect::StartDownload { .. } => {
                 Err(WebError::new("unsupported on Windows: StartDownload"))

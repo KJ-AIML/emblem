@@ -1,10 +1,10 @@
 #![cfg(windows)]
 //! `emblem-sys-win` (L5): the Windows system layer (ADR-007).
 //!
-//! Real W1 modules: `trampoline`, `host_view`, `overlay`, `window`, `time_zone`, `os`, `app`,
-//! `dock` (`reveal_in_finder`), `user_temp`, `key_watch` (`control_down`).
+//! Real W1–W2 modules: `trampoline`, `host_view`, `overlay`, `window`, `time_zone`, `os`, `app`,
+//! `dock` (`reveal_in_finder`), `user_temp`, `key_watch` (`control_down`), `pressure`, `proc`.
 //! Remaining modules expose the exact facade signatures used by `apps/emblem` (`platform::sys`)
-//! and fail closed / no-op cleanly until W2–W6.
+//! and fail closed / no-op cleanly until W3–W6.
 //!
 //! Layer rules: ADR-001 "Crate tree", ADR-007; checked by `cargo xtask verify` (`layers`, `unsafe`).
 //! L5 crates never depend on each other.
@@ -23,6 +23,7 @@ pub mod overlay;
 pub mod panels;
 pub mod pasteboard;
 pub mod pressure;
+pub mod proc;
 pub mod relaunch;
 pub mod safari;
 pub mod search_import;

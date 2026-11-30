@@ -1,4 +1,4 @@
-//! The window's icons (P6): thirteen outline SVGs embedded in the binary and drawn by GPUI's
+//! The window's icons (P6 + P7 S4): fourteen outline SVGs embedded in the binary and drawn by GPUI's
 //! `svg()` element, tinted by the text colour.
 //!
 //! The files are under `apps/emblem/assets/icons/`: a 16 pt grid, a 1.5 pt stroke, round caps and
@@ -29,11 +29,12 @@ pub enum Icon {
     Lock,
     Folder,
     Globe,
+    Settings,
 }
 
 impl Icon {
     /// Every icon, in the order of the enum.
-    pub const ALL: [Icon; 13] = [
+    pub const ALL: [Icon; 14] = [
         Icon::Sidebar,
         Icon::Back,
         Icon::Forward,
@@ -47,6 +48,7 @@ impl Icon {
         Icon::Lock,
         Icon::Folder,
         Icon::Globe,
+        Icon::Settings,
     ];
 
     /// The asset path GPUI loads the icon by (`Assets::load`).
@@ -65,6 +67,7 @@ impl Icon {
             Icon::Lock => "icons/lock.svg",
             Icon::Folder => "icons/folder.svg",
             Icon::Globe => "icons/globe.svg",
+            Icon::Settings => "icons/settings.svg",
         }
     }
 
@@ -84,6 +87,7 @@ impl Icon {
             Icon::Lock => include_bytes!("../../assets/icons/lock.svg"),
             Icon::Folder => include_bytes!("../../assets/icons/folder.svg"),
             Icon::Globe => include_bytes!("../../assets/icons/globe.svg"),
+            Icon::Settings => include_bytes!("../../assets/icons/settings.svg"),
         }
     }
 
@@ -133,7 +137,7 @@ mod tests {
 
     #[test]
     fn every_icon_has_an_svg_with_a_view_box_and_no_script() {
-        assert_eq!(Icon::ALL.len(), 13);
+        assert_eq!(Icon::ALL.len(), 14);
         for icon in Icon::ALL {
             let svg = text(icon);
             assert!(!svg.is_empty(), "{icon:?}: not UTF-8 or empty");
@@ -155,9 +159,9 @@ mod tests {
     #[test]
     fn each_icon_has_its_own_path_and_its_own_file() {
         let paths: BTreeSet<&str> = Icon::ALL.iter().map(|i| i.path()).collect();
-        assert_eq!(paths.len(), 13, "no path twice");
+        assert_eq!(paths.len(), 14, "no path twice");
         let sources: BTreeSet<&[u8]> = Icon::ALL.iter().map(|i| i.svg()).collect();
-        assert_eq!(sources.len(), 13, "no two icons draw the same");
+        assert_eq!(sources.len(), 14, "no two icons draw the same");
         for icon in Icon::ALL {
             assert!(icon.path().starts_with("icons/"), "{icon:?}");
             assert!(icon.path().ends_with(".svg"), "{icon:?}");
@@ -196,9 +200,9 @@ mod tests {
             }
         }
         let listed = |dir: &str| Assets.list(dir).map(|l| l.len()).unwrap_or(usize::MAX);
-        assert_eq!(listed("icons"), 13);
-        assert_eq!(listed("icons/"), 13);
-        assert_eq!(listed(""), 13);
+        assert_eq!(listed("icons"), 14);
+        assert_eq!(listed("icons/"), 14);
+        assert_eq!(listed(""), 14);
         assert_eq!(listed("icons/c"), 2, "chevron-down, close");
         assert_eq!(listed("fonts"), 0);
     }

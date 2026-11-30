@@ -48,3 +48,9 @@ windows = { workspace = true, features = [
 
 [target.'cfg(windows)'.dev-dependencies]
 tempfile.workspace = true
+
+# WebView2 needs an STA UI thread and Win32 message loop, which libtest worker threads are not;
+# this target has its own `main` and runs only with `-- --ignored` (mirrors `emblem-web-wk`'s `wk`).
+[[test]]
+name = "wv2"
+harness = false

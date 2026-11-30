@@ -898,8 +898,7 @@ impl Browser {
         }
         // F-G: the web engine mirrors the sites allowed to open pop-ups (**Always allow**, a
         // profile switch, settings), so such a page's `window.open` gets a live window, not nil.
-        // A copy only when the list changed (`WkEngine::set_popup_sites`).
-        #[cfg(target_os = "macos")]
+        // A copy only when the list changed (`PageEngine::set_popup_sites`).
         self.web
             .page
             .set_popup_sites(&self.engine.snapshot().settings.popup_sites);

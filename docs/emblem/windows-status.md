@@ -1,34 +1,48 @@
 # Emblem on Windows: status
 
-Updated: 2026-11-27 by the Windows agent (Gemini).
-Machine: Windows 11 Home 26300, x86_64 (`AMD64`), WebView2 runtime `158.0.4370.33`, Windows SDK `10.0.26100.0` (`fxc.exe` present), Visual Studio 2022 Community MSVC `14.44.35207`, `rustc 1.99.0`.
-Based on `main`: `9978414` (W0-G PR #34 + W1 shared prep PR #33 merged: 2026-11-27).
+Updated: 2026-11-30 by the Windows agent (Gemini).
+Machine: Windows 11 Home 26300, x86_64 (`AMD64`), WebView2 runtime `158.0.4370.45`, Windows SDK `10.0.26100.0` (`rc.exe` + `fxc.exe` present), Visual Studio 2022 Community MSVC `14.44.35207`, `rustc 1.99.0`.
+Based on `main`: `69c06a4` (Mac 0.1.0 release, Peel icon #38, Welcome page #39, 0.1.0 QA fixes #40, default browser #41).
 
-## Steps
+## Steps (Issue #42 preview order: S0 -> S1 -> S2 -> S3 -> S4)
 
 | Step | Branch | State | Last commit | Notes |
 |---|---|---|---|---|
 | W0-S | `win/w0-cfg` | merged (`9b7ab76`) | `b66723e` | PR #32 merged (Mac + Windows green, #19 closed). |
 | W0-G | `w0g` (Mac) | merged (`83e4dc2`) | `9a5dedb` | PR #34 merged (#20 closed); `scripts/ci-local.ps1` and `cargo xtask verify` verified green on real Windows 11 and GitHub Actions `windows-latest`. |
 | W1 (prep) | `win/w1-window` | merged (`9978414`) | `0fb1fb9` | PR #33 merged (Mac + Windows CI green): `b6` (`Keymap::for_pc`), `b1` (`data_root` + `profile_dir_in`), `b7` (`platform.rs` facade + `WkEngine::native_view`). |
-| W1 | `win/w1-webview2` | PR open / awaiting Mac CI + owner visual check | `b60e299` | Real Windows GPUI window + live WebView2 pages (`emblem-sys-win`, `emblem-web-wv2`, `apps/emblem` wiring, custom Windows caption buttons, `win_accel` `Ctrl+L` bridge, WebView2-missing fallback). `scripts/ci-local.ps1` ok (**2,595 tests passed, 0 failed**), live smoke tests (`--world w1smoke2`, `--world w1single`) green, 4/4 mutations killed. |
-| W1b | — | not started | — | Script pipe (#17). |
-| W2 | — | not started | — | Tabs, sleep, session, crashes, profiles, private, first numbers (#22). |
-| W3 | — | not started | — | Shield + isolated-world proof + user scripts (#23). |
-| W4 | — | not started | — | Page tools (#24). |
-| W5 | — | not started | — | Passwords on Windows (#25); P4 is already merged on `main`. |
-| W6 | — | not started | — | Packaging + updater (#26). |
+| W1 | `win/w1-webview2` | merged (`7d1cba1`) | `86a9760` | PR #35 merged (#21): Windows GPUI window + live WebView2 pages, custom caption buttons, `win_accel` `Ctrl+L` bridge, WebView2-missing fallback, taskbar/Alt+Tab icon from `assets/Emblem.icns`. |
+| S0 (sync `main`) | `win/s0-sync-main` | PR #43 open / Mac verified (`7b514c7`) | `9242bd1` | Synced to `origin/main` `69c06a4` (+61 commits). Fixed the one Windows `LockFileEx` test failure in `profile_tests.rs` (`crash_copy` -> `#[cfg(unix)]` + new cross-platform immediate-commit test via `AppHost::world_write_count`). `scripts/ci-local.ps1` ok (**2,673 passed, 0 failed, 2 ignored**); live `--world s0smoke` green with Peel icon. Mac stack verification green (`3,096 passed, 0 failed`). |
+| S1 (W6 setup) | `win/w6-setup` | PR #36 rebased / Mac verified (`7b514c7`) | `f3a5fe5` | Windows release packaging & setup (#26 part 1, #42 S1): `windows_subsystem = "windows"` on release, `apps/emblem/build.rs` embedded Peel `.ico` + `VERSIONINFO` from `assets/Emblem.icns`, R9 `Emblem\emblem.exe` installed-app rule, `packaging/windows/` per-user installer + uninstaller + Inno Setup 6 `.iss` + `build-release.ps1` using pre-release tags (`--prerelease`). `scripts/ci-local.ps1` ok (2,675 passed); full zip + setup.exe + sandbox install/upgrade/uninstall verified. |
+| S2 / W2-A | `win/w2a-lifecycle-crash-loadfailed` | PR #44 open / Mac verified (`7b514c7`) | `ffb7a61` | Lifecycle (`SetIsVisible`, `SetMemoryUsageTargetLevel`, sleep/restore preserving `private`/`store`), `WebEvent::LoadFailed` (all 18 WebView2 error statuses), `ProcessFailed` + browser-exit restart + CDP `Page.crash` (`kill_for_test = true`), `EraseStore`, Win32 `pressure` watcher (`LowMemoryResourceNotification` + 60 s escalator), `emblem-sys-win::proc` (`PrivateWorkingSetSize`, `cpu_time_ns`, `process_name`, `children`). `scripts/ci-local.ps1` ok (**2,690 passed, 0 failed, 2 ignored**); live `--world w2asmoke2` green. |
+| S2 / W2-B | `win/w2b-popups-dialogs` | PR #45 open / Mac verified (`7b514c7`) | `3cdc36a` | Pop-ups (`NewWindowRequested` deferrals, `AdoptView`/`RejectView`, `WindowCloseRequested`, `GestureForTest`, `set_popup_sites`), held non-blocking dialogs (`Alert`/`Confirm`/`Prompt`, `BasicAuth`, `CertError` with loopback excuse + per-privacy bypass), `PermissionRequested` deny-all (R6), `LaunchingExternalUriScheme`. `scripts/ci-local.ps1` ok (**2,701 passed, 0 failed, 2 ignored**). |
+| S2 / W2-C | `win/w2c-live-tests-and-numbers` | pushed / Mac verified (`7b514c7`) | `ffd7f09` | Live WebView2 integration suite `tests/wv2.rs` (**11 passed, 0 failed, 84 checks** proving R1/R4/R5, `LoadFailed`, profiles/EraseStore, dialogs, Basic Auth, pop-ups, `ExternalScheme`), runtime fixes (`UNKNOWN` -> `LoadFailure::Other` for `ERR_CONNECTION_REFUSED`, `SetIsBuiltInErrorPageEnabled(false)`), and first Windows 11 release numbers (**278 ms** cold start, **19.45 MiB** own / **89.69 MiB** total 50-tab Private WS, **0.21%** WV2 idle CPU, upstream `gpui_windows` VSync finding at `1.41%`). Completes **S2 / W2 (#22)**. |
+| S3 (W4 min) | `win/s3-find-zoom` | pushed / Mac verified (`7b514c7`) | `27b1523` | Native `ICoreWebView2_28::Find()` (`Effect::Find` / `Effect::FindEnd`, `case`, `word`, `Start`/`Next`/`Prev` via `ActiveMatchIndexChanged`, fallback DOM `indexOf` + `CSS.highlights`, R4 query redaction, clear on navigation) + Basic Auth retry `LoadFinished` race fix + live WebView2 Find (19 checks) and Page Zoom (10 checks) tests. Live suite **13 passed, 0 failed, 113 checks**; `scripts/ci-local.ps1` ok (**2,705 passed, 0 failed, 15 ignored**). Zero shared files touched. |
+| S4 (preview) | `win/s4-preview-package` | ready (this branch) | *(this branch)* | Combined S0 + S1 + S2 + S3 + Windows Option A App Menu (`[Peel] Emblem ⌄` header replacing empty macOS traffic-light gap, `Overlay<WinMenuPanel>` menu above WebView2, compact folded/top-tabs trigger, 1-click `⚙` Settings button in sidebar foot). Mac verified full stack at `7b514c7` (`fmt`, `clippy -D warnings`, `cargo xtask verify`: **3,096 passed, 0 failed**). Packaging hardened for `v0.1.0-win-preview.2` (`packaging/windows/build-release.ps1` only, zero Rust edits): `--remap-path-prefix` via `CARGO_ENCODED_RUSTFLAGS` + binary path-leak scan (0 `C:\Users\` hits), `ZipArchive` POSIX `/` entries, clean-tree provenance check + commit SHA in notes, UTF-8 without BOM. `scripts/ci-local.ps1` ok (**2,713 passed, 0 failed, 15 ignored**). |
+| W1b / W3 / W5 / W6p2 | — | later (post-preview) | — | Script pipe (#17), Shield (#23), passwords (#25), auto-updater (#26 part 2). |
 
 ## Needs Mac verify (shared code)
 
-Branch `win/w1-webview2` (zero gate files edited; `emblem-sys-win` and `emblem-web-wv2` compile empty on macOS via `#![cfg(windows)]`):
+Cumulative shared-code changes across S0 + S1 + S2 + S3 + S4 (zero gate files edited, zero `Cargo.toml`/`Cargo.lock` changes outside locked Win32 features in `crates/emblem-sys-win/Cargo.toml`):
 
-- `dbd71a5` `chore(P7-W1): scaffold emblem-sys-win and emblem-web-wv2 with approved Windows deps`: root `Cargo.toml` `[workspace.dependencies]` + `Cargo.lock` (+3 crates: `webview2-com` 0.39.1 / `-sys` / `-macros`; shares GPUI's `windows v0.62.2` with zero duplicate `windows` crates).
-- `b60e299` `feat(P7-W1): wire apps/emblem for Windows GPUI window and WebView2`: `apps/emblem/Cargo.toml`, `apps/emblem/src/{main,app,platform,wiring,script,replies,updater,profile_tests,win_accel}.rs`, `apps/emblem/src/ui/{mod,field,offer_list,save_prompt,toolbar,window,win_caption,wv2_missing}.rs`.
+- S0 (`win/s0-sync-main`):
+  - `apps/emblem/src/wiring.rs`: adds `#[cfg(test)] pub(crate) fn world_write_count(&self) -> u64`.
+  - `apps/emblem/src/profile_tests.rs`: gates `crash_copy` and `a_crash_right_after_welcome_opens_does_not_show_it_again` to `#[cfg(unix)]` (two separate attributes `#[test]` + `#[cfg(unix)]`) and adds cross-platform `a_welcome_marker_is_committed_before_the_debounce_window_closes`.
+- S1 (`win/w6-setup`):
+  - `apps/emblem/build.rs`: exits immediately when `CARGO_CFG_TARGET_OS != "windows"` (verify zero `dead_code`/clippy warnings on macOS under `-D warnings`).
+  - `apps/emblem/src/main.rs`: `windows_subsystem = "windows"` on Windows release builds (`#![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]`).
+  - `apps/emblem/src/world_args.rs`: keeps macOS `.app/Contents/MacOS/` behavior unchanged and adds cross-platform tests for Windows `Emblem/emblem.exe`.
+- S2 / W2-B (`win/w2b-popups-dialogs`):
+  - `apps/emblem/src/app.rs`: removes `#[cfg(target_os = "macos")]` above `self.web.page.set_popup_sites(&self.engine.snapshot().settings.popup_sites)` so Windows mirrors allowed pop-up sites identically to macOS.
+- S4 Option A UI (`win/s4-preview-package`):
+  - `apps/emblem/assets/icons/settings.svg` + `apps/emblem/src/ui/icons.rs`: adds `Icon::Settings` (`Icon::ALL` 13 -> 14, matching existing 16 pt 1.5 pt stroke rules).
+  - `apps/emblem/src/ui/win_menu.rs` + `apps/emblem/src/ui/mod.rs`: pure cross-platform Windows App Menu model + GPUI `Overlay<WinMenuPanel>` (compiled on all OSes with runtime `if cfg!(windows)` gating so macOS has zero dead-code warnings and zero runtime overlays).
+  - `apps/emblem/src/ui/{sidebar.rs,foot.rs,toolbar.rs,window.rs}`: optional `Parts::header`, `toolbar::Slots`, Windows-only `foot-settings` button, and `Overlay<WinMenuPanel>` lifecycle (macOS layout and behavior unchanged).
+- S2 / W2-A, S2 / W2-C, S3: **zero additional shared files touched.**
 
-Note for Mac verification:
-- On macOS, `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo xtask verify`, and `cargo deny check licenses bans` should pass cleanly with zero warnings (plus new cross-platform unit tests in `win_accel.rs`, `ui/win_caption.rs`, `ui/wv2_missing.rs`, and `ui/toolbar.rs`).
-- All Windows-only behavior is behind `#[cfg(windows)]` or `cfg!(windows)`; macOS `Keymap::default()`, traffic lights, menu bar, Unix script socket, and `emblem-sys-mac`/`emblem-web-wk` paths are unchanged.
+Mac verification status:
+- **Verified green on macOS at `7b514c7` (2026-11-30, issue #42):** `cargo fmt --all --check` ok, `cargo clippy --workspace --all-targets -- -D warnings` ok (no warnings), `cargo xtask verify` ok (**3,096 passed, 0 failed**).
+- Subsequent `preview.2` hardening touches only `packaging/windows/build-release.ps1`, docs, and devlog (zero Rust or shared-code changes).
 
 ## Proposed gate changes (for the Mac controller, after the owner's OK — issue #20 / W0-G)
 
