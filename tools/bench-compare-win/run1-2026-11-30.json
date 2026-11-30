@@ -1,0 +1,366 @@
+{
+    "timestamp":  "2026-11-30T22:33:53.1757058+07:00",
+    "hardware":  {
+                     "cpu":  "Intel(R) Core(TM) i5-14400F",
+                     "cores":  10,
+                     "threads":  16,
+                     "ram_gib":  31.8,
+                     "os":  "Microsoft Windows 11 Home (Build 26300)"
+                 },
+    "shared_webview2_disk_mib":  1151.54,
+    "firefox_installed":  false,
+    "browsers":  {
+                     "Emblem":  {
+                                    "version":  "0.1.0",
+                                    "disk_mib":  25.97,
+                                    "cold_start":  {
+                                                       "window_ms_runs":  [
+                                                                              301,
+                                                                              299,
+                                                                              288
+                                                                          ],
+                                                       "window_ms_median":  299,
+                                                       "paint_ms_runs":  [
+                                                                             740,
+                                                                             708,
+                                                                             5573
+                                                                         ],
+                                                       "paint_ms_median":  740
+                                                   },
+                                    "single_tab":  {
+                                                       "memory":  {
+                                                                      "processes":  7,
+                                                                      "root_pws_mib":  19.82,
+                                                                      "root_commit_mib":  129.05,
+                                                                      "total_pws_mib":  95.75,
+                                                                      "total_commit_mib":  294.78,
+                                                                      "total_ws_mib":  389.04
+                                                                  },
+                                                       "idle_cpu_total":  3.125,
+                                                       "idle_cpu_root":  1.719,
+                                                       "idle_cpu_helpers":  1.406
+                                                   },
+                                    "stress_tabs":  {
+                                                        "tabs_10":  {
+                                                                        "processes":  16,
+                                                                        "root_pws_mib":  20.83,
+                                                                        "root_commit_mib":  129.92,
+                                                                        "total_pws_mib":  284.95,
+                                                                        "total_commit_mib":  612.33,
+                                                                        "total_ws_mib":  797.97
+                                                                    },
+                                                        "tabs_25":  {
+                                                                        "processes":  31,
+                                                                        "root_pws_mib":  21.7,
+                                                                        "root_commit_mib":  130.7,
+                                                                        "total_pws_mib":  540.57,
+                                                                        "total_commit_mib":  1087.52,
+                                                                        "total_ws_mib":  1380.02
+                                                                    },
+                                                        "tabs_50":  {
+                                                                        "processes":  56,
+                                                                        "root_pws_mib":  22.62,
+                                                                        "root_commit_mib":  131.6,
+                                                                        "total_pws_mib":  976.49,
+                                                                        "total_commit_mib":  1868.64,
+                                                                        "total_ws_mib":  2337.21
+                                                                    }
+                                                    },
+                                    "restore_50_tabs":  {
+                                                            "window_ms":  393,
+                                                            "tabs_woken":  1,
+                                                            "memory":  {
+                                                                           "processes":  7,
+                                                                           "root_pws_mib":  20.25,
+                                                                           "root_commit_mib":  130.41,
+                                                                           "total_pws_mib":  97.86,
+                                                                           "total_commit_mib":  302.54,
+                                                                           "total_ws_mib":  392
+                                                                       }
+                                                        },
+                                    "engine_stress":  {
+                                                          "key":  "eng_Emblem",
+                                                          "userAgent":  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0",
+                                                          "dom_ms":  28.3,
+                                                          "js_ms":  14.3,
+                                                          "crypto_math_ms":  47.3,
+                                                          "mem_spike_ms":  16.7,
+                                                          "canvas_fps":  145.7,
+                                                          "canvas_render_ms":  0.8,
+                                                          "canvas_p95_ms":  5.5
+                                                      },
+                                    "post_engine_mem":  {
+                                                            "processes":  7,
+                                                            "root_pws_mib":  20.27,
+                                                            "root_commit_mib":  167.7,
+                                                            "total_pws_mib":  156.48,
+                                                            "total_commit_mib":  411.59,
+                                                            "total_ws_mib":  455.43
+                                                        }
+                                },
+                     "Chrome":  {
+                                    "version":  "158.0.8127.38",
+                                    "disk_mib":  524.11,
+                                    "cold_start":  {
+                                                       "window_ms_runs":  [
+                                                                              237,
+                                                                              235,
+                                                                              227
+                                                                          ],
+                                                       "window_ms_median":  235,
+                                                       "paint_ms_runs":  [
+                                                                             377,
+                                                                             366,
+                                                                             366
+                                                                         ],
+                                                       "paint_ms_median":  366
+                                                   },
+                                    "single_tab":  {
+                                                       "memory":  {
+                                                                      "processes":  10,
+                                                                      "root_pws_mib":  46.94,
+                                                                      "root_commit_mib":  60.35,
+                                                                      "total_pws_mib":  147.82,
+                                                                      "total_commit_mib":  299.66,
+                                                                      "total_ws_mib":  541.89
+                                                                  },
+                                                       "idle_cpu_total":  5.625,
+                                                       "idle_cpu_root":  4.297,
+                                                       "idle_cpu_helpers":  1.328
+                                                   },
+                                    "stress_tabs":  {
+                                                        "tabs_10":  {
+                                                                        "processes":  19,
+                                                                        "root_pws_mib":  53.58,
+                                                                        "root_commit_mib":  62.39,
+                                                                        "total_pws_mib":  333.75,
+                                                                        "total_commit_mib":  568.43,
+                                                                        "total_ws_mib":  1076.88
+                                                                    },
+                                                        "tabs_25":  {
+                                                                        "processes":  34,
+                                                                        "root_pws_mib":  79.07,
+                                                                        "root_commit_mib":  92.55,
+                                                                        "total_pws_mib":  643.88,
+                                                                        "total_commit_mib":  1010.27,
+                                                                        "total_ws_mib":  2002
+                                                                    },
+                                                        "tabs_50":  {
+                                                                        "processes":  60,
+                                                                        "root_pws_mib":  111.71,
+                                                                        "root_commit_mib":  125.17,
+                                                                        "total_pws_mib":  1114.99,
+                                                                        "total_commit_mib":  1681.58,
+                                                                        "total_ws_mib":  3491.02
+                                                                    }
+                                                    },
+                                    "restore_50_tabs":  {
+                                                            "window_ms":  296,
+                                                            "tabs_woken":  15,
+                                                            "memory":  {
+                                                                           "processes":  23,
+                                                                           "root_pws_mib":  74.89,
+                                                                           "root_commit_mib":  84.98,
+                                                                           "total_pws_mib":  433.02,
+                                                                           "total_commit_mib":  684.21,
+                                                                           "total_ws_mib":  1311.27
+                                                                       }
+                                                        },
+                                    "engine_stress":  {
+                                                          "key":  "eng_Chrome",
+                                                          "userAgent":  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36",
+                                                          "dom_ms":  34.3,
+                                                          "js_ms":  15.4,
+                                                          "crypto_math_ms":  47.1,
+                                                          "mem_spike_ms":  16.2,
+                                                          "canvas_fps":  156.9,
+                                                          "canvas_render_ms":  0.73,
+                                                          "canvas_p95_ms":  5.5
+                                                      },
+                                    "post_engine_mem":  {
+                                                            "processes":  9,
+                                                            "root_pws_mib":  31.86,
+                                                            "root_commit_mib":  40.9,
+                                                            "total_pws_mib":  334.29,
+                                                            "total_commit_mib":  499.77,
+                                                            "total_ws_mib":  713.43
+                                                        }
+                                },
+                     "Edge":  {
+                                  "version":  "158.0.4370.45",
+                                  "disk_mib":  1176.71,
+                                  "cold_start":  {
+                                                     "window_ms_runs":  [
+                                                                            272,
+                                                                            269,
+                                                                            242
+                                                                        ],
+                                                     "window_ms_median":  269,
+                                                     "paint_ms_runs":  [
+                                                                           388,
+                                                                           370,
+                                                                           409
+                                                                       ],
+                                                     "paint_ms_median":  388
+                                                 },
+                                  "single_tab":  {
+                                                     "memory":  {
+                                                                    "processes":  8,
+                                                                    "root_pws_mib":  49.11,
+                                                                    "root_commit_mib":  59.21,
+                                                                    "total_pws_mib":  109.9,
+                                                                    "total_commit_mib":  230.25,
+                                                                    "total_ws_mib":  428.15
+                                                                },
+                                                     "idle_cpu_total":  3.437,
+                                                     "idle_cpu_root":  3.125,
+                                                     "idle_cpu_helpers":  0.312
+                                                 },
+                                  "stress_tabs":  {
+                                                      "tabs_10":  {
+                                                                      "processes":  18,
+                                                                      "root_pws_mib":  58.13,
+                                                                      "root_commit_mib":  69.77,
+                                                                      "total_pws_mib":  313.68,
+                                                                      "total_commit_mib":  546.35,
+                                                                      "total_ws_mib":  994.68
+                                                                  },
+                                                      "tabs_25":  {
+                                                                      "processes":  32,
+                                                                      "root_pws_mib":  79.9,
+                                                                      "root_commit_mib":  91.18,
+                                                                      "total_pws_mib":  639.51,
+                                                                      "total_commit_mib":  1018.67,
+                                                                      "total_ws_mib":  1871.69
+                                                                  },
+                                                      "tabs_50":  {
+                                                                      "processes":  57,
+                                                                      "root_pws_mib":  103.38,
+                                                                      "root_commit_mib":  114.8,
+                                                                      "total_pws_mib":  1150.89,
+                                                                      "total_commit_mib":  1777.46,
+                                                                      "total_ws_mib":  3342.77
+                                                                  }
+                                                  },
+                                  "restore_50_tabs":  {
+                                                          "window_ms":  388,
+                                                          "tabs_woken":  12,
+                                                          "memory":  {
+                                                                         "processes":  20,
+                                                                         "root_pws_mib":  77.06,
+                                                                         "root_commit_mib":  88.11,
+                                                                         "total_pws_mib":  382.76,
+                                                                         "total_commit_mib":  641.39,
+                                                                         "total_ws_mib":  1132.59
+                                                                     }
+                                                      },
+                                  "engine_stress":  {
+                                                        "key":  "eng_Edge",
+                                                        "userAgent":  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0",
+                                                        "dom_ms":  31.3,
+                                                        "js_ms":  15.5,
+                                                        "crypto_math_ms":  47.6,
+                                                        "mem_spike_ms":  17,
+                                                        "canvas_fps":  155.3,
+                                                        "canvas_render_ms":  0.63,
+                                                        "canvas_p95_ms":  5.5
+                                                    },
+                                  "post_engine_mem":  {
+                                                          "processes":  7,
+                                                          "root_pws_mib":  39.61,
+                                                          "root_commit_mib":  46.84,
+                                                          "total_pws_mib":  161.29,
+                                                          "total_commit_mib":  315.7,
+                                                          "total_ws_mib":  457.85
+                                                      }
+                              },
+                     "Brave":  {
+                                   "version":  "158.1.100.59",
+                                   "disk_mib":  1100.49,
+                                   "cold_start":  {
+                                                      "window_ms_runs":  [
+                                                                             273,
+                                                                             265,
+                                                                             245
+                                                                         ],
+                                                      "window_ms_median":  265,
+                                                      "paint_ms_runs":  [
+                                                                            387,
+                                                                            392,
+                                                                            382
+                                                                        ],
+                                                      "paint_ms_median":  387
+                                                  },
+                                   "single_tab":  {
+                                                      "memory":  {
+                                                                     "processes":  8,
+                                                                     "root_pws_mib":  84.16,
+                                                                     "root_commit_mib":  93.69,
+                                                                     "total_pws_mib":  146.93,
+                                                                     "total_commit_mib":  285.46,
+                                                                     "total_ws_mib":  478.94
+                                                                 },
+                                                      "idle_cpu_total":  2.578,
+                                                      "idle_cpu_root":  2.109,
+                                                      "idle_cpu_helpers":  0.469
+                                                  },
+                                   "stress_tabs":  {
+                                                       "tabs_10":  {
+                                                                       "processes":  17,
+                                                                       "root_pws_mib":  78.3,
+                                                                       "root_commit_mib":  86.71,
+                                                                       "total_pws_mib":  332.42,
+                                                                       "total_commit_mib":  545.14,
+                                                                       "total_ws_mib":  1054.27
+                                                                   },
+                                                       "tabs_25":  {
+                                                                       "processes":  32,
+                                                                       "root_pws_mib":  111.2,
+                                                                       "root_commit_mib":  120.72,
+                                                                       "total_pws_mib":  647.5,
+                                                                       "total_commit_mib":  1000.7,
+                                                                       "total_ws_mib":  2028.99
+                                                                   },
+                                                       "tabs_50":  {
+                                                                       "processes":  58,
+                                                                       "root_pws_mib":  130.3,
+                                                                       "root_commit_mib":  140.94,
+                                                                       "total_pws_mib":  1120.83,
+                                                                       "total_commit_mib":  1697.89,
+                                                                       "total_ws_mib":  3585.12
+                                                                   }
+                                                   },
+                                   "restore_50_tabs":  {
+                                                           "window_ms":  269,
+                                                           "tabs_woken":  0,
+                                                           "memory":  {
+                                                                          "processes":  7,
+                                                                          "root_pws_mib":  83.95,
+                                                                          "root_commit_mib":  92.68,
+                                                                          "total_pws_mib":  196.21,
+                                                                          "total_commit_mib":  399.1,
+                                                                          "total_ws_mib":  522.74
+                                                                      }
+                                                       },
+                                   "engine_stress":  {
+                                                         "key":  "eng_Brave",
+                                                         "userAgent":  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36",
+                                                         "dom_ms":  34.3,
+                                                         "js_ms":  16,
+                                                         "crypto_math_ms":  47.4,
+                                                         "mem_spike_ms":  19.1,
+                                                         "canvas_fps":  156.8,
+                                                         "canvas_render_ms":  0.77,
+                                                         "canvas_p95_ms":  5.5
+                                                     },
+                                   "post_engine_mem":  {
+                                                           "processes":  8,
+                                                           "root_pws_mib":  37.02,
+                                                           "root_commit_mib":  45.29,
+                                                           "total_pws_mib":  439.8,
+                                                           "total_commit_mib":  597.88,
+                                                           "total_ws_mib":  771.96
+                                                       }
+                               }
+                 }
+}
