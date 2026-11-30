@@ -41,8 +41,12 @@ pub fn openable(urls: &[String]) -> Vec<String> {
 
 /// `text` as the address to open, or `None` when Emblem does not open it.
 fn openable_one(text: &str) -> Option<String> {
+    #[cfg(windows)]
     let candidate = windows_path_to_file_url(text);
+    #[cfg(windows)]
     let raw = candidate.as_deref().unwrap_or(text);
+    #[cfg(not(windows))]
+    let raw = text;
     let url = SiteUrl::parse(raw).ok()?;
     match url.scheme() {
         "http" | "https" => Some(url.as_str().to_owned()),
@@ -58,6 +62,7 @@ fn openable_one(text: &str) -> Option<String> {
 /// browser shell launches pass through the same `file:` and HTML-extension checks as macOS.
 /// Refuses UNC shares (`\\server\share\...`), drive-relative paths (`C:page.html`), and control
 /// characters.
+#[cfg(windows)]
 fn windows_path_to_file_url(text: &str) -> Option<String> {
     let trimmed = text.trim();
     let stripped = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
@@ -103,6 +108,7 @@ fn windows_path_to_file_url(text: &str) -> Option<String> {
     Some(encoded)
 }
 
+#[cfg(windows)]
 fn hex_upper(nibble: u8) -> char {
     match nibble {
         0..=9 => char::from(b'0' + nibble),
@@ -125,34 +131,50 @@ fn is_html_file(url: &str) -> bool {
     })
 }
 
+/// Filters `urls` through `openable`, logs dropped entries, and opens each accepted URL via
+/// `tab.new`. Returns `true` if at least one tab was opened.
+fn open_batch(urls: &[String], browser: &Entity<Browser>, cx: &mut App) -> bool {
+    let wanted = openable(urls);
+    if wanted.len() < urls.len() {
+        crate::wiring::log(&format!(
+            "links: {} of {} not opened (not a web page or an HTML file here, or too many)",
+            urls.len() - wanted.len(),
+            urls.len()
+        ));
+    }
+    if wanted.is_empty() {
+        return false;
+    }
+    for url in wanted {
+        with_browser(browser, cx, |b, cx| {
+            b.ui("tab.new", json!({ "url": url }), cx);
+        });
+    }
+    true
+}
+
+/// Opens command-line URLs passed at cold launch on Windows synchronously during `start` (before
+/// `ui::window::open`) so WebView2 controller creation and navigation start immediately instead of
+/// waiting for the first async executor tick (Issue #53).
+#[cfg(windows)]
+pub fn open_initial(urls: &[String], browser: &Entity<Browser>, cx: &mut App) {
+    let _opened = open_batch(urls, browser, cx);
+}
+
 /// Opens, as the requests arrive on `links`, what `openable` lets through: one new tab each, then
 /// the window to the front. Runs for the life of the app (the browser is held weakly).
 pub fn consume(mut links: UnboundedReceiver<Vec<String>>, browser: &Entity<Browser>, cx: &mut App) {
     let browser = browser.downgrade();
     cx.spawn(async move |cx: &mut AsyncApp| {
         while let Some(urls) = links.next().await {
-            let wanted = openable(&urls);
-            if wanted.len() < urls.len() {
-                crate::wiring::log(&format!(
-                    "links: {} of {} not opened (not a web page or an HTML file here, or too many)",
-                    urls.len() - wanted.len(),
-                    urls.len()
-                ));
-            }
-            if wanted.is_empty() {
-                continue;
-            }
             let Some(browser) = browser.upgrade() else {
                 break;
             };
             cx.update(|cx| {
                 trampoline::guard(|| {
-                    for url in wanted {
-                        with_browser(&browser, cx, |b, cx| {
-                            b.ui("tab.new", json!({ "url": url }), cx);
-                        });
+                    if open_batch(&urls, &browser, cx) {
+                        crate::menu::bring_to_front(cx);
                     }
-                    crate::menu::bring_to_front(cx);
                 });
             });
         }
@@ -246,6 +268,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn windows_local_html_paths_convert_and_unsafe_paths_are_refused() {
         assert_eq!(
             all(&[

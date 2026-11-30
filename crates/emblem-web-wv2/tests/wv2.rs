@@ -66,6 +66,7 @@ mod win {
         "downloads_trusted_collision_disposition_and_seed",
         "downloads_untrusted_dialog_allow_privacy_and_gesture",
         "downloads_progress_pause_resume_cancel_and_erase_store",
+        "prewarm_warm_spare_adopts_and_shutdown_unlocks",
     ];
 
     const T1: TabId = TabId(1);
@@ -445,8 +446,15 @@ mod win {
 
     impl Harness {
         fn new() -> Result<Self, String> {
+            Self::new_with_prewarm(None)
+        }
+
+        fn new_with_prewarm(warm_store: Option<&StoreKey>) -> Result<Self, String> {
             let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
             let profile_dir = dir.path().to_path_buf();
+            if let Some(store) = warm_store {
+                emblem_web_wv2::prewarm_environment(&profile_dir, Some(store));
+            }
             let host_hwnd = create_host_window()?;
             let events: Rc<RefCell<Vec<WebEvent>>> = Rc::new(RefCell::new(Vec::new()));
             let sink_events = Rc::clone(&events);
@@ -697,6 +705,83 @@ mod win {
     // ---- individual live tests ----------------------------------------------------------------
 
     fn run_test(name: &str, port: u16, r: &mut Report) {
+        if name == "prewarm_warm_spare_adopts_and_shutdown_unlocks" {
+            // 1. Pre-warmed controller for `StoreKey::World` is adopted cleanly by the first tab.
+            let mut h1 = match Harness::new_with_prewarm(Some(&StoreKey::World)) {
+                Ok(h) => h,
+                Err(e) => {
+                    r.check(
+                        false,
+                        &format!("Harness::new_with_prewarm(World) failed: {e}"),
+                    );
+                    return;
+                }
+            };
+            let wv_dir1 = h1.profile_dir.join("WebView2");
+            if create_and_load(&mut h1, T1, url(port, "/"), false, StoreKey::World, r).is_some() {
+                let title = h1.eval(T1, "document.title");
+                r.check(
+                    title.as_deref() == Ok("Home Page"),
+                    &format!("prewarmed tab title: {title:?}"),
+                );
+                let found = h1.find(T1, "Home", false, false, FindStep::Start);
+                r.check(
+                    matches!(found, Ok(FindStatus { total, .. }) if total >= 1),
+                    &format!("prewarmed tab native find works: {found:?}"),
+                );
+            }
+            // Explicit shutdown unlocks `<profile>\WebView2` promptly (Issue #53).
+            h1.engine.shutdown();
+            let t_unlock = Instant::now();
+            let mut unlocked = false;
+            while t_unlock.elapsed() < Duration::from_secs(3) {
+                pump_once(25);
+                if std::fs::remove_dir_all(&wv_dir1).is_ok() || !wv_dir1.exists() {
+                    unlocked = true;
+                    break;
+                }
+            }
+            r.check(
+                unlocked,
+                &format!(
+                    "WebView2 folder unlocked promptly after shutdown ({} ms)",
+                    t_unlock.elapsed().as_millis()
+                ),
+            );
+            h1.shutdown();
+
+            // 2. Mismatched pre-warmed store (`Profile(p2)`) is discarded cleanly when first tab
+            //    opens on `StoreKey::World`.
+            if let Ok(p2) = ProfileId::parse("p2") {
+                let p2_store = StoreKey::Profile(p2);
+                match Harness::new_with_prewarm(Some(&p2_store)) {
+                    Ok(mut h2) => {
+                        if create_and_load(
+                            &mut h2,
+                            T1,
+                            url(port, "/second"),
+                            false,
+                            StoreKey::World,
+                            r,
+                        )
+                        .is_some()
+                        {
+                            let title = h2.eval(T1, "document.title");
+                            r.check(
+                                title.as_deref() == Ok("Second Page"),
+                                &format!("mismatched spare fallback title: {title:?}"),
+                            );
+                        }
+                        h2.shutdown();
+                    }
+                    Err(e) => {
+                        r.check(false, &format!("Harness::new_with_prewarm(p2) failed: {e}"));
+                    }
+                }
+            }
+            return;
+        }
+
         let mut h = match Harness::new() {
             Ok(h) => h,
             Err(e) => {

@@ -1674,6 +1674,64 @@ pub fn restore_params(session: Option<&SessionDoc>) -> Value {
     serde_json::json!({ "doc": doc })
 }
 
+/// Predicts whether cold launch will immediately open a non-private web view (via an openable
+/// command-line link or a restored selected non-blank web tab), and if so returns the exact
+/// [`StoreKey`] that `session.restore` / `tab.new` will use.
+///
+/// Returns `None` for blank New Tab, Welcome, or internal `emblem://` launches so Windows never
+/// pre-warms a WebView2 controller or spawns `msedgewebview2.exe` when no web view is needed (R1,
+/// Issue #53).
+#[cfg(any(windows, test))]
+pub fn startup_warm_store(
+    settings: &Settings,
+    profiles: &Profiles,
+    part: &ProfilePart,
+    has_openable_link: bool,
+) -> Option<StoreKey> {
+    let current_profile = profiles.current();
+    let fallback_spaces;
+    let known = match part.spaces.as_ref() {
+        Some(spaces) => spaces,
+        None => {
+            fallback_spaces = home_spaces(profiles.current_profile());
+            &fallback_spaces
+        }
+    };
+    let restored = part
+        .session
+        .clone()
+        .map(|doc| doc.restore_spaces(&mut emblem_primitives::IdGen::new(), Millis(0), known));
+    let show = if settings.flags.spaces {
+        restored
+            .as_ref()
+            .map_or(emblem_primitives::SpaceId::FIRST, |r| r.current)
+    } else {
+        emblem_primitives::SpaceId::FIRST
+    };
+    let restored_wakes_web = restored.as_ref().is_some_and(|r| {
+        r.strips.get(&show).is_some_and(|strip| {
+            let chosen = strip
+                .selected_tab()
+                .or_else(|| strip.tabs.iter().find(|t| !t.pinned))
+                .or_else(|| strip.tabs.first());
+            chosen.is_some_and(|tab| {
+                tab.life == emblem_domain::Life::Record && !tab.is_blank() && !tab.is_reader()
+            })
+        })
+    });
+    if !has_openable_link && !restored_wakes_web {
+        return None;
+    }
+    let space = known.get(show).unwrap_or_else(|| known.current_space());
+    if !space.shares_sign_ins {
+        Some(StoreKey::Space(current_profile.clone(), space.id))
+    } else if current_profile.is_personal() {
+        Some(StoreKey::World)
+    } else {
+        Some(StoreKey::Profile(current_profile.clone()))
+    }
+}
+
 /// Where downloads go (R9): `~/Downloads` in the real world; a test world's own
 /// `<profile>/Downloads`, so a test run never writes into the person's folder.
 pub fn downloads_dir(home: &Path, world: &World, profile_dir: &Path) -> PathBuf {
@@ -2774,5 +2832,200 @@ mod tests {
             ..SessionDoc::default()
         };
         assert_eq!(restore_params(Some(&doc))["doc"]["version"], 1);
+    }
+
+    #[test]
+    fn startup_warm_store_respects_r1_and_matches_session_and_spaces() {
+        use emblem_domain::SessionTab;
+        use emblem_primitives::SpaceId;
+
+        let settings = Settings::default();
+        let profiles = Profiles::default();
+
+        // 1. Fresh/blank profile with no link -> None (zero WebView2 processes for Welcome/New Tab).
+        let empty = ProfilePart::empty();
+        assert_eq!(
+            startup_warm_store(&settings, &profiles, &empty, false),
+            None
+        );
+
+        // 2. Openable CLI link on fresh profile -> StoreKey::World.
+        assert_eq!(
+            startup_warm_store(&settings, &profiles, &empty, true),
+            Some(StoreKey::World)
+        );
+
+        // 3. Restored session whose selected tab is blank or internal -> None.
+        let mut part = ProfilePart::empty();
+        part.session = Some(SessionDoc {
+            version: 1,
+            tabs: vec![
+                SessionTab {
+                    url: Some(SiteUrl::parse("https://example.com/").unwrap()),
+                    title: "Ex".to_owned(),
+                    pinned: false,
+                    name: None,
+                },
+                SessionTab {
+                    url: None,
+                    title: String::new(),
+                    pinned: false,
+                    name: None,
+                },
+            ],
+            selected: Some(1),
+            ..SessionDoc::default()
+        });
+        assert_eq!(startup_warm_store(&settings, &profiles, &part, false), None);
+
+        let mut internal_part = ProfilePart::empty();
+        internal_part.session = Some(SessionDoc {
+            version: 1,
+            tabs: vec![SessionTab {
+                url: Some(SiteUrl::parse("emblem://history").unwrap()),
+                title: "History".to_owned(),
+                pinned: false,
+                name: None,
+            }],
+            selected: Some(0),
+            ..SessionDoc::default()
+        });
+        assert_eq!(
+            startup_warm_store(&settings, &profiles, &internal_part, false),
+            None
+        );
+
+        // 4. Restored session with selected web tab -> Some(StoreKey::World).
+        let mut web_part = ProfilePart::empty();
+        web_part.session = Some(SessionDoc {
+            version: 1,
+            tabs: vec![SessionTab {
+                url: Some(SiteUrl::parse("https://example.com/").unwrap()),
+                title: "Ex".to_owned(),
+                pinned: false,
+                name: None,
+            }],
+            selected: Some(0),
+            ..SessionDoc::default()
+        });
+        assert_eq!(
+            startup_warm_store(&settings, &profiles, &web_part, false),
+            Some(StoreKey::World)
+        );
+
+        // 5. `selected: None` picks first unpinned tab (blank -> None), or first pinned when all pinned.
+        let mut pinned_and_blank = ProfilePart::empty();
+        pinned_and_blank.session = Some(SessionDoc {
+            version: 1,
+            tabs: vec![
+                SessionTab {
+                    url: Some(SiteUrl::parse("https://example.com/").unwrap()),
+                    title: "Pin".to_owned(),
+                    pinned: true,
+                    name: None,
+                },
+                SessionTab {
+                    url: None,
+                    title: String::new(),
+                    pinned: false,
+                    name: None,
+                },
+            ],
+            selected: None,
+            ..SessionDoc::default()
+        });
+        assert_eq!(
+            startup_warm_store(&settings, &profiles, &pinned_and_blank, false),
+            None
+        );
+
+        let mut all_pinned = ProfilePart::empty();
+        all_pinned.session = Some(SessionDoc {
+            version: 1,
+            tabs: vec![SessionTab {
+                url: Some(SiteUrl::parse("https://example.com/").unwrap()),
+                title: "Pin".to_owned(),
+                pinned: true,
+                name: None,
+            }],
+            selected: None,
+            ..SessionDoc::default()
+        });
+        assert_eq!(
+            startup_warm_store(&settings, &profiles, &all_pinned, false),
+            Some(StoreKey::World)
+        );
+
+        // 6. Non-Personal profile -> StoreKey::Profile(p2).
+        let p2 = ProfileId::parse("p2").unwrap();
+        let p2_profiles = Profiles::from_parts(
+            vec![
+                emblem_domain::Profile {
+                    id: ProfileId::personal(),
+                    name: "Personal".to_owned(),
+                },
+                emblem_domain::Profile {
+                    id: p2.clone(),
+                    name: "Work".to_owned(),
+                },
+            ],
+            p2.clone(),
+        );
+        assert_eq!(
+            startup_warm_store(&settings, &p2_profiles, &empty, true),
+            Some(StoreKey::Profile(p2.clone()))
+        );
+
+        // 7. Signed-out space: uses StoreKey::Space when `spaces` flag is on, falls back to
+        //    SpaceId::FIRST (Profile(p2)) when `spaces` flag is off.
+        let s2 = SpaceId::from_raw(2);
+        let spaces = Spaces::from_parts(
+            vec![
+                emblem_domain::Space {
+                    id: SpaceId::FIRST,
+                    name: "Work".to_owned(),
+                    icon: "🏠".to_owned(),
+                    shares_sign_ins: true,
+                    accent: 0,
+                },
+                emblem_domain::Space {
+                    id: s2,
+                    name: "Isolated".to_owned(),
+                    icon: "💼".to_owned(),
+                    shares_sign_ins: false,
+                    accent: 0,
+                },
+            ],
+            s2,
+        );
+        let mut space_part = ProfilePart::empty();
+        space_part.spaces = Some(spaces);
+        space_part.session = Some(SessionDoc {
+            version: 1,
+            tabs: vec![SessionTab {
+                url: Some(SiteUrl::parse("https://work.example/").unwrap()),
+                title: "Work".to_owned(),
+                pinned: false,
+                name: None,
+            }],
+            selected: Some(0),
+            current_space: s2,
+            spaces: Vec::new(),
+        });
+        let mut spaces_on = Settings::default();
+        spaces_on.flags.spaces = true;
+        assert_eq!(
+            startup_warm_store(&spaces_on, &p2_profiles, &space_part, false),
+            Some(StoreKey::Space(p2.clone(), s2))
+        );
+        // Flag off -> SessionRestore shows SpaceId::FIRST (empty -> no restored web tab, but CLI link uses Profile(p2)).
+        assert_eq!(
+            startup_warm_store(&settings, &p2_profiles, &space_part, false),
+            None
+        );
+        assert_eq!(
+            startup_warm_store(&settings, &p2_profiles, &space_part, true),
+            Some(StoreKey::Profile(p2))
+        );
     }
 }

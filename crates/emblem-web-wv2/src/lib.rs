@@ -22,14 +22,16 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use emblem_domain::vault::Site;
 use emblem_engine::{Capabilities, Effect, WebEngine, WebError, WebEvent};
 use emblem_primitives::{
     DownloadId, HoldId, Secret, SiteUrl, StoreKey, SurfaceId, TabId, Username, World,
 };
-use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment;
+use webview2_com::Microsoft::Web::WebView2::Win32::{
+    ICoreWebView2Controller, ICoreWebView2Environment,
+};
 use windows::Win32::Foundation::HWND;
 
 use crate::dialog::Desk;
@@ -38,7 +40,8 @@ use crate::erase::Erasures;
 use crate::popup::{PopupHandoff, Popups};
 use crate::view::{
     BrowserExitCallback, OpenPendingCallback, PendingOp, View, ViewInner, ViewParams,
-    attach_controller,
+    adopt_ready_controller, attach_controller, close_controller, create_controller_on_parking,
+    pump_messages_until,
 };
 
 /// Where the web engine sends its events (called on the UI thread).
@@ -156,6 +159,200 @@ fn start_environment(
     .map_err(WebError::new)
 }
 
+/// Optional launch-time pre-warmed controller for the first web tab (Issue #53).
+/// Only started when the caller knows launch will immediately create a non-private web view for
+/// `store` (command-line URL or restored non-blank web tab), keeping blank/internal launches at
+/// zero WebView2 processes (R1).
+enum WarmSpare {
+    Creating {
+        store: StoreKey,
+        waiting: Option<Weak<RefCell<ViewInner>>>,
+    },
+    Ready {
+        store: StoreKey,
+        controller: ICoreWebView2Controller,
+    },
+    Consumed,
+}
+
+fn discard_warm_spare(spare: &Rc<RefCell<WarmSpare>>) {
+    let old = std::mem::replace(&mut *spare.borrow_mut(), WarmSpare::Consumed);
+    if let WarmSpare::Ready { controller, .. } = old {
+        close_controller(controller);
+    }
+}
+
+fn discard_warm_spare_if_store(spare: &Rc<RefCell<WarmSpare>>, key: &StoreKey) {
+    let matches = match &*spare.borrow() {
+        WarmSpare::Creating { store, .. } | WarmSpare::Ready { store, .. } => store == key,
+        WarmSpare::Consumed => false,
+    };
+    if matches {
+        discard_warm_spare(spare);
+    }
+}
+
+fn start_warm_spare(
+    env: &ICoreWebView2Environment,
+    store: StoreKey,
+    spare: &Rc<RefCell<WarmSpare>>,
+) {
+    *spare.borrow_mut() = WarmSpare::Creating {
+        store: store.clone(),
+        waiting: None,
+    };
+    let spare_cb = Rc::clone(spare);
+    let env_cb = env.clone();
+    let started =
+        create_controller_on_parking(env, &store, false, None, move |result, controller| {
+            enum Action {
+                Attach(Rc<RefCell<ViewInner>>, ICoreWebView2Controller),
+                Close(ICoreWebView2Controller),
+                Report(String),
+                None,
+            }
+            let action = {
+                let mut guard = spare_cb.borrow_mut();
+                match (&mut *guard, result, controller) {
+                    (WarmSpare::Creating { store, waiting }, Ok(()), Some(ctrl)) => {
+                        if let Some(weak) = waiting.take() {
+                            *guard = WarmSpare::Consumed;
+                            if let Some(rc) = weak.upgrade() {
+                                Action::Attach(rc, ctrl)
+                            } else {
+                                Action::Close(ctrl)
+                            }
+                        } else {
+                            let store = store.clone();
+                            *guard = WarmSpare::Ready {
+                                store,
+                                controller: ctrl,
+                            };
+                            Action::None
+                        }
+                    }
+                    (WarmSpare::Creating { .. }, Err(e), _) => {
+                        *guard = WarmSpare::Consumed;
+                        Action::Report(format!("CreateCoreWebView2Controller (warm) failed: {e}"))
+                    }
+                    (WarmSpare::Creating { .. }, Ok(()), None) => {
+                        *guard = WarmSpare::Consumed;
+                        Action::Report(
+                            "CreateCoreWebView2Controller (warm) returned null".to_owned(),
+                        )
+                    }
+                    (_, _, Some(ctrl)) => Action::Close(ctrl),
+                    (_, _, None) => Action::None,
+                }
+            };
+            match action {
+                Action::Attach(rc, ctrl) => adopt_ready_controller(&rc, &env_cb, ctrl),
+                Action::Close(ctrl) => close_controller(ctrl),
+                Action::Report(msg) => wv::report(&msg),
+                Action::None => {}
+            }
+        });
+    if !started {
+        *spare.borrow_mut() = WarmSpare::Consumed;
+    }
+}
+
+struct PrewarmedEnv {
+    profile_dir: PathBuf,
+    env_state: Rc<RefCell<EnvState>>,
+    spare: Rc<RefCell<WarmSpare>>,
+    erasures: Erasures,
+}
+
+thread_local! {
+    /// Optional UI-thread pre-warmed WebView2 environment (and first controller when launch will
+    /// open a web page) started before GPUI finishes initializing DirectX/shaders so
+    /// `msedgewebview2.exe` boots in parallel with GPUI (Issue #53).
+    static PREWARMED_ENV: RefCell<Option<PrewarmedEnv>> = const { RefCell::new(None) };
+}
+
+/// Starts asynchronous WebView2 environment creation early on the UI thread (before GPUI
+/// initializes DirectX and opens the window) so WebView2 boots in parallel with GPUI.
+///
+/// When `warm_store` is `Some(store)` (i.e. launch is opening a command-line URL or restoring a
+/// selected non-blank web tab), briefly pumps STA messages (~8 ms, capped at 60 ms) for the
+/// environment handle and immediately kicks off one controller on the hidden `HWND_MESSAGE`
+/// parking window so `msedgewebview2.exe` boots concurrently with GPUI's DirectX setup. When
+/// `warm_store` is `None` (blank New Tab, Welcome, or internal page), no controller or WebView2
+/// browser process is spawned (R1).
+///
+/// Sweeps any pending profile erasures first (Plan Decision 9). Consumed automatically by
+/// [`WvEngine::new`] when called for the same `profile_dir`.
+pub fn prewarm_environment(profile_dir: &Path, warm_store: Option<&StoreKey>) {
+    if env::runtime_version().is_none() {
+        return;
+    }
+    let already_matches = PREWARMED_ENV.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|pre| pre.profile_dir == profile_dir)
+    });
+    if already_matches {
+        return;
+    }
+    clear_prewarmed_environment();
+    let erasures = Erasures::sweep_at_start(profile_dir.to_path_buf());
+    let env_state = Rc::new(RefCell::new(EnvState::Creating {
+        generation: 1,
+        waiting: Vec::new(),
+    }));
+    let spare = Rc::new(RefCell::new(WarmSpare::Consumed));
+    if start_environment(profile_dir, &env_state, 1).is_ok() {
+        if let Some(store) = warm_store {
+            pump_messages_until(Duration::from_millis(60), || {
+                !matches!(&*env_state.borrow(), EnvState::Creating { .. })
+            });
+            let ready_env = match &*env_state.borrow() {
+                EnvState::Ready { env, .. } => Some(env.clone()),
+                _ => None,
+            };
+            if let Some(environment) = ready_env {
+                start_warm_spare(&environment, store.clone(), &spare);
+            }
+        }
+        PREWARMED_ENV.with(|slot| {
+            *slot.borrow_mut() = Some(PrewarmedEnv {
+                profile_dir: profile_dir.to_path_buf(),
+                env_state,
+                spare,
+                erasures,
+            });
+        });
+    }
+}
+
+type PrewarmedParts = (Rc<RefCell<EnvState>>, Rc<RefCell<WarmSpare>>, Erasures);
+
+fn take_prewarmed_environment(profile_dir: &Path) -> Option<PrewarmedParts> {
+    PREWARMED_ENV.with(|slot| {
+        let matches = slot
+            .borrow()
+            .as_ref()
+            .is_some_and(|pre| pre.profile_dir == profile_dir);
+        if matches {
+            slot.borrow_mut()
+                .take()
+                .map(|pre| (pre.env_state, pre.spare, pre.erasures))
+        } else {
+            None
+        }
+    })
+}
+
+fn clear_prewarmed_environment() {
+    PREWARMED_ENV.with(|slot| {
+        if let Some(pre) = slot.borrow_mut().take() {
+            discard_warm_spare(&pre.spare);
+            *pre.env_state.borrow_mut() = EnvState::Failed("shutdown".to_owned());
+        }
+    });
+}
+
 /// The Windows web engine (`WebEngine` over WebView2).
 pub struct WvEngine {
     world: World,
@@ -163,6 +360,7 @@ pub struct WvEngine {
     downloads: Rc<Downloads>,
     events: Events,
     env: Rc<RefCell<EnvState>>,
+    spare: Rc<RefCell<WarmSpare>>,
     views: Rc<RefCell<BTreeMap<TabId, View>>>,
     naps: BTreeMap<TabId, Nap>,
     erasures: Erasures,
@@ -186,15 +384,29 @@ impl WvEngine {
         events: EventSink,
         downloads: DownloadSetup,
     ) -> Result<WvEngine, WebError> {
-        if env::runtime_version().is_none() {
-            return Err(WebError::new(
-                "Microsoft Edge WebView2 Runtime is not installed",
-            ));
-        }
-
-        // Sweep any profile folders left queued for deletion before WebView2 opens its user-data
-        // folder (Plan Decision 9).
-        let erasures = Erasures::sweep_at_start(profile_dir.clone());
+        let (env_state, spare, erasures) =
+            if let Some(pre) = take_prewarmed_environment(&profile_dir) {
+                pre
+            } else {
+                if env::runtime_version().is_none() {
+                    return Err(WebError::new(
+                        "Microsoft Edge WebView2 Runtime is not installed",
+                    ));
+                }
+                // Sweep any profile folders left queued for deletion before WebView2 opens its
+                // user-data folder (Plan Decision 9).
+                let erasures = Erasures::sweep_at_start(profile_dir.clone());
+                let env_state = Rc::new(RefCell::new(EnvState::Creating {
+                    generation: 1,
+                    waiting: Vec::new(),
+                }));
+                start_environment(&profile_dir, &env_state, 1)?;
+                (
+                    env_state,
+                    Rc::new(RefCell::new(WarmSpare::Consumed)),
+                    erasures,
+                )
+            };
 
         let events: Events = Rc::from(events);
         let views: Rc<RefCell<BTreeMap<TabId, View>>> = Rc::new(RefCell::new(BTreeMap::new()));
@@ -204,13 +416,8 @@ impl WvEngine {
         let on_accel: AcceleratorSlot = Rc::default();
         let on_focus: FocusSlot = Rc::default();
 
-        let env_state = Rc::new(RefCell::new(EnvState::Creating {
-            generation: 1,
-            waiting: Vec::new(),
-        }));
-        start_environment(&profile_dir, &env_state, 1)?;
-
         let env_for_exit = Rc::downgrade(&env_state);
+        let spare_for_exit = Rc::downgrade(&spare);
         let views_for_exit = Rc::downgrade(&views);
         let popups_for_exit = Rc::downgrade(&popups);
         let events_for_exit = Rc::clone(&events);
@@ -234,6 +441,9 @@ impl WvEngine {
             };
             if !transitioned {
                 return;
+            }
+            if let Some(spare_rc) = spare_for_exit.upgrade() {
+                discard_warm_spare(&spare_rc);
             }
             if let Some(popups_rc) = popups_for_exit.upgrade() {
                 popups_rc.clear_all();
@@ -330,6 +540,7 @@ impl WvEngine {
             downloads,
             events,
             env: env_state,
+            spare,
             views,
             naps: BTreeMap::new(),
             erasures,
@@ -357,6 +568,24 @@ impl WvEngine {
     /// (`Settings::popup_sites`, mirroring `WkEngine::set_popup_sites`).
     pub fn set_popup_sites(&mut self, sites: &BTreeSet<String>) {
         let _changed = self.popups.set_allowed(sites);
+    }
+
+    /// Cleanly cancels active downloads, closes all live WebView2 controllers, and releases the
+    /// shared environment so `msedgewebview2.exe` flushes and unlocks `<profile_dir>\WebView2`
+    /// promptly on app quit instead of waiting for a broken-pipe host-death timeout (Issue #53).
+    /// Safe to call twice.
+    pub fn shutdown(&mut self) {
+        self.downloads.cancel_all();
+        self.popups.clear_all();
+        discard_warm_spare(&self.spare);
+        let views = std::mem::take(&mut *self.views.borrow_mut());
+        for view in views.into_values() {
+            view.destroy();
+        }
+        self.naps.clear();
+        *self.env.borrow_mut() = EnvState::Failed("shutdown".to_owned());
+        clear_prewarmed_environment();
+        view::destroy_parking_hwnd();
     }
 
     /// The container `HWND` of `surface`, for `HostView::place` (`None` once destroyed).
@@ -493,6 +722,7 @@ impl WvEngine {
         // If the browser process previously exited, restart the shared WebView2 environment once.
         self.ensure_environment_running()?;
 
+        let store_key = store.clone();
         let env_generation = self.env.borrow().current_generation();
         let surface = self.popups.new_surface();
         let view = View::new(ViewParams {
@@ -527,7 +757,42 @@ impl WvEngine {
             }
         };
         if let Some(environment) = ready_env {
-            view.attach_environment(&environment);
+            enum Claim {
+                Adopt(ICoreWebView2Controller),
+                WaitOnSpare,
+                CreateFresh,
+            }
+            let claim = if !private && env_generation == 1 {
+                let mut guard = self.spare.borrow_mut();
+                match &mut *guard {
+                    WarmSpare::Ready { store: s, .. } if *s == store_key => {
+                        let old = std::mem::replace(&mut *guard, WarmSpare::Consumed);
+                        match old {
+                            WarmSpare::Ready { controller, .. } => Claim::Adopt(controller),
+                            WarmSpare::Creating { .. } | WarmSpare::Consumed => Claim::CreateFresh,
+                        }
+                    }
+                    WarmSpare::Creating { store: s, waiting }
+                        if *s == store_key && waiting.is_none() =>
+                    {
+                        *waiting = Some(Rc::downgrade(&view.inner));
+                        Claim::WaitOnSpare
+                    }
+                    WarmSpare::Consumed => Claim::CreateFresh,
+                    WarmSpare::Ready { .. } | WarmSpare::Creating { .. } => {
+                        drop(guard);
+                        discard_warm_spare(&self.spare);
+                        Claim::CreateFresh
+                    }
+                }
+            } else {
+                Claim::CreateFresh
+            };
+            match claim {
+                Claim::Adopt(ctrl) => adopt_ready_controller(&view.inner, &environment, ctrl),
+                Claim::WaitOnSpare => view.set_environment(&environment),
+                Claim::CreateFresh => view.attach_environment(&environment),
+            }
         }
         self.views.borrow_mut().insert(tab, view);
         Ok(surface)
@@ -604,12 +869,7 @@ impl WvEngine {
 
 impl Drop for WvEngine {
     fn drop(&mut self) {
-        self.downloads.cancel_all();
-        self.popups.clear_all();
-        let views = std::mem::take(&mut *self.views.borrow_mut());
-        for view in views.into_values() {
-            view.destroy();
-        }
+        self.shutdown();
     }
 }
 
@@ -776,6 +1036,7 @@ impl WebEngine for WvEngine {
                 if matches!(key, StoreKey::World) {
                     return Err(WebError::new("the world's own data store is never erased"));
                 }
+                discard_warm_spare_if_store(&self.spare, key);
                 let _cancelled = self.downloads.cancel_for_store(key);
                 self.naps.retain(|_, nap| &nap.store != key);
                 for view in self.views.borrow().values() {

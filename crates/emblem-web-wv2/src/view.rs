@@ -13,7 +13,7 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::{Rc, Weak};
 use std::sync::OnceLock;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use emblem_domain::dialogs::cert_excused;
 use emblem_domain::popups::{self, ExternalUrl};
@@ -52,10 +52,11 @@ use windows::Win32::System::Com::{IStream, STREAM_SEEK_SET};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetClientRect,
-    GetWindowLongPtrW, HWND_MESSAGE, IsWindow, IsWindowVisible, RegisterClassW, SetWindowLongPtrW,
-    WM_NCDESTROY, WM_SETFOCUS, WM_SHOWWINDOW, WM_SIZE, WNDCLASSW, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
-    WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetClientRect,
+    GetWindowLongPtrW, HWND_MESSAGE, IsWindow, IsWindowVisible, MSG, MsgWaitForMultipleObjects,
+    PM_REMOVE, PeekMessageW, PostQuitMessage, QS_ALLINPUT, RegisterClassW, SetWindowLongPtrW,
+    TranslateMessage, WM_NCDESTROY, WM_QUIT, WM_SETFOCUS, WM_SHOWWINDOW, WM_SIZE,
+    WM_WINDOWPOSCHANGED, WNDCLASSW, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_POPUP,
 };
 use windows::core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR, w};
 
@@ -142,6 +143,7 @@ pub(crate) struct ViewInner {
     pub(crate) pending: Vec<PendingOp>,
     pub(crate) last_url: Option<SiteUrl>,
     pub(crate) last_title: Option<String>,
+    pub(crate) last_visible: Option<bool>,
     pub(crate) nav: NavTracker,
     pub(crate) destroyed: bool,
 }
@@ -152,6 +154,106 @@ pub(crate) struct View {
 }
 
 static CLASS_REGISTERED: OnceLock<bool> = OnceLock::new();
+
+thread_local! {
+    /// Dedicated hidden `HWND_MESSAGE` parking window for `CreateCoreWebView2ControllerWithOptions`.
+    /// Never reparented or restyled mid-flight while WebView2 initializes; once the controller is
+    /// ready, `on_controller_ready` moves it cleanly into the view's real container via
+    /// `ICoreWebView2Controller::SetParentWindow` (Issue #53).
+    static PARKING_HWND: RefCell<Option<HWND>> = const { RefCell::new(None) };
+}
+
+fn parking_hwnd() -> Option<HWND> {
+    PARKING_HWND.with(|slot| {
+        if let Some(existing) = *slot.borrow() {
+            // SAFETY: checks whether our cached parking window is still live on the UI thread.
+            if unsafe { IsWindow(Some(existing)).as_bool() } {
+                return Some(existing);
+            }
+        }
+        ensure_container_class().ok()?;
+        // SAFETY: `GetModuleHandleW(None)` returns the current executable's `HMODULE`.
+        let hinstance = unsafe { GetModuleHandleW(None) }.unwrap_or_default();
+        // SAFETY: creates a private message-only (`HWND_MESSAGE`) parking window that is never
+        // shown, visible to the taskbar/Alt+Tab, or reparented while WebView2 creates its
+        // controller.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("EmblemWebView2Container"),
+                w!(""),
+                WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+                0,
+                0,
+                1,
+                1,
+                Some(HWND_MESSAGE),
+                None,
+                Some(hinstance.into()),
+                None,
+            )
+        }
+        .ok()?;
+        *slot.borrow_mut() = Some(hwnd);
+        Some(hwnd)
+    })
+}
+
+pub(crate) fn destroy_parking_hwnd() {
+    PARKING_HWND.with(|slot| {
+        if let Some(hwnd) = slot.borrow_mut().take() {
+            // SAFETY: destroys our UI-thread parking window on engine shutdown if still live.
+            if unsafe { IsWindow(Some(hwnd)).as_bool() } {
+                // SAFETY: `hwnd` was created by `parking_hwnd`.
+                let _ok = unsafe { DestroyWindow(hwnd) };
+            }
+        }
+    });
+}
+
+/// Closes a WebView2 controller on the UI thread (used when discarding an unused pre-warmed spare).
+pub(crate) fn close_controller(controller: ICoreWebView2Controller) {
+    // SAFETY: closes a live `ICoreWebView2Controller` on the STA UI thread.
+    let _ok = unsafe { controller.Close() };
+}
+
+/// Pumps STA Win32/COM messages on the UI thread until `done()` returns `true` or `timeout`
+/// elapses, sleeping at 0% CPU between messages via `MsgWaitForMultipleObjects`.
+pub(crate) fn pump_messages_until(timeout: Duration, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + timeout;
+    let mut msg = MSG::default();
+    loop {
+        if done() {
+            return;
+        }
+        // SAFETY: drains queued Win32/COM messages on this STA UI thread.
+        while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() } {
+            if msg.message == WM_QUIT {
+                let code = i32::try_from(msg.wParam.0).unwrap_or(0);
+                // SAFETY: re-posts `WM_QUIT` so the main application loop handles shutdown cleanly.
+                unsafe { PostQuitMessage(code) };
+                return;
+            }
+            // SAFETY: standard STA message dispatch.
+            unsafe {
+                let _t = TranslateMessage(&msg);
+                let _d = DispatchMessageW(&msg);
+            }
+            if done() {
+                return;
+            }
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return;
+        };
+        let wait_ms = u32::try_from(remaining.as_millis()).unwrap_or(u32::MAX);
+        if wait_ms == 0 {
+            return;
+        }
+        // SAFETY: blocks efficiently until a message arrives for this thread or `wait_ms` expires.
+        let _wake = unsafe { MsgWaitForMultipleObjects(None, false, wait_ms, QS_ALLINPUT) };
+    }
+}
 
 fn ensure_container_class() -> Result<(), WebError> {
     let ok = *CLASS_REGISTERED.get_or_init(|| {
@@ -294,18 +396,21 @@ unsafe extern "system" fn container_wnd_proc(
                 let upgraded = weak.upgrade();
                 let _kept = Weak::into_raw(weak);
                 if let Some(rc) = upgraded
-                    && let Ok(inner) = rc.try_borrow()
-                    && let Some(ctrl) = inner.controller.as_ref()
+                    && let Ok(mut inner) = rc.try_borrow_mut()
+                    && let Some(ctrl) = inner.controller.clone()
                 {
                     match msg {
-                        WM_SIZE => sync_controller_bounds(hwnd, ctrl),
+                        WM_SIZE => sync_controller_bounds(hwnd, &ctrl),
                         WM_SHOWWINDOW => {
                             let visible = wparam.0 != 0;
-                            apply_visibility_and_memory_level(
-                                ctrl,
-                                inner.webview.as_ref(),
-                                visible,
-                            );
+                            sync_visibility(&mut inner, &ctrl, visible);
+                        }
+                        WM_WINDOWPOSCHANGED => {
+                            // `SetWindowPos(..., SWP_SHOWWINDOW | SWP_HIDEWINDOW)` does not emit
+                            // `WM_SHOWWINDOW`, so also mirror visibility changes here.
+                            // SAFETY: `IsWindowVisible` safely inspects our live container `HWND`.
+                            let visible = unsafe { IsWindowVisible(hwnd).as_bool() };
+                            sync_visibility(&mut inner, &ctrl, visible);
                         }
                         WM_SETFOCUS => {
                             // SAFETY: moves focus into the live WebView2 controller.
@@ -321,6 +426,16 @@ unsafe extern "system" fn container_wnd_proc(
         // SAFETY: forwards unhandled messages to Win32 default window procedure.
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     })
+}
+
+/// Updates WebView2 visibility and memory target level only when `visible` changed from the last
+/// value applied to `ctrl`.
+fn sync_visibility(inner: &mut ViewInner, ctrl: &ICoreWebView2Controller, visible: bool) {
+    if inner.last_visible == Some(visible) {
+        return;
+    }
+    inner.last_visible = Some(visible);
+    apply_visibility_and_memory_level(ctrl, inner.webview.as_ref(), visible);
 }
 
 fn sync_controller_bounds(hwnd: HWND, ctrl: &ICoreWebView2Controller) {
@@ -431,6 +546,7 @@ impl View {
             pending,
             last_url: seeded_url,
             last_title: None,
+            last_visible: None,
             nav: NavTracker::default(),
             destroyed: false,
         }));
@@ -500,6 +616,7 @@ impl View {
             inner.env_generation = new_generation;
             inner.environment = None;
             inner.webview = None;
+            inner.last_visible = None;
             inner.find_state.clear();
             inner.nav = NavTracker::default();
             inner.pending.clear();
@@ -554,6 +671,14 @@ impl View {
         emitted
     }
 
+    /// Records `environment` on this view (used when adopting a pre-warmed controller).
+    pub(crate) fn set_environment(&self, environment: &ICoreWebView2Environment) {
+        let mut inner = self.inner.borrow_mut();
+        if !inner.destroyed {
+            inner.environment = Some(environment.clone());
+        }
+    }
+
     /// Starts async WebView2 controller creation inside `environment`.
     pub(crate) fn attach_environment(&self, environment: &ICoreWebView2Environment) {
         attach_controller(&self.inner, environment);
@@ -579,6 +704,7 @@ impl View {
             inner.held_events.clear();
             inner.environment = None;
             inner.webview = None;
+            inner.last_visible = None;
             inner.find_state.clear();
             (
                 inner.controller.take(),
@@ -605,6 +731,80 @@ impl View {
     }
 }
 
+/// Launches `CreateCoreWebView2ControllerWithOptions` (with profile + InPrivate flags) on the
+/// stable `HWND_MESSAGE` parking window, falling back to `CreateCoreWebView2Controller` on older
+/// runtimes. `on_done` runs once on the UI thread inside `wv::guard`. Returns `true` when the
+/// async request was accepted.
+pub(crate) fn create_controller_on_parking(
+    env: &ICoreWebView2Environment,
+    store: &StoreKey,
+    private: bool,
+    fallback_hwnd: Option<HWND>,
+    on_done: impl FnOnce(windows::core::Result<()>, Option<ICoreWebView2Controller>) + 'static,
+) -> bool {
+    let Some(create_hwnd) = parking_hwnd().or(fallback_hwnd) else {
+        return false;
+    };
+    let mut done = Some(on_done);
+    let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
+        move |result, controller| {
+            wv::guard(|| {
+                if let Some(cb) = done.take() {
+                    cb(result, controller);
+                } else if let Some(ctrl) = controller {
+                    // SAFETY: duplicate completion callback; close immediately.
+                    let _ok = unsafe { ctrl.Close() };
+                }
+            });
+            Ok(())
+        },
+    ));
+
+    if let Some(env10) = env::as_env10(env) {
+        // SAFETY: allocates controller options on the live `ICoreWebView2Environment10`.
+        if let Ok(options) = unsafe { env10.CreateCoreWebView2ControllerOptions() } {
+            let profile_name = HSTRING::from(env::profile_name_for(store));
+            // SAFETY: sets profile name on live `ICoreWebView2ControllerOptions`.
+            let _p = unsafe { options.SetProfileName(PCWSTR::from_raw(profile_name.as_ptr())) };
+            // SAFETY: sets InPrivate mode flag (R4) on live `ICoreWebView2ControllerOptions`.
+            let _i = unsafe { options.SetIsInPrivateModeEnabled(private) };
+            // SAFETY: creates the WebView2 controller on our stable `create_hwnd` with guarded handler.
+            let res = unsafe {
+                env10.CreateCoreWebView2ControllerWithOptions(create_hwnd, &options, &handler)
+            };
+            if res.is_ok() {
+                return true;
+            }
+        }
+    }
+
+    // SAFETY: fallback on runtimes without Environment10; `create_hwnd` is live and `handler` guarded.
+    match unsafe { env.CreateCoreWebView2Controller(create_hwnd, &handler) } {
+        Ok(()) => true,
+        Err(e) => {
+            wv::report(&format!("CreateCoreWebView2Controller call failed: {e}"));
+            false
+        }
+    }
+}
+
+/// Adopts an already-created `ICoreWebView2Controller` (from the launch pre-warm spare) onto
+/// `inner`, attaching `env` first so native find and other environment APIs work identically to a
+/// view created normally.
+pub(crate) fn adopt_ready_controller(
+    inner: &Rc<RefCell<ViewInner>>,
+    env: &ICoreWebView2Environment,
+    controller: ICoreWebView2Controller,
+) {
+    {
+        let mut guard = inner.borrow_mut();
+        if !guard.destroyed {
+            guard.environment = Some(env.clone());
+        }
+    }
+    on_controller_ready(inner, controller);
+}
+
 /// Launches `CreateCoreWebView2ControllerWithOptions` (with profile + InPrivate flags) or falls
 /// back to `CreateCoreWebView2Controller` on older runtimes.
 pub(crate) fn attach_controller(inner: &Rc<RefCell<ViewInner>>, env: &ICoreWebView2Environment) {
@@ -625,51 +825,29 @@ pub(crate) fn attach_controller(inner: &Rc<RefCell<ViewInner>>, env: &ICoreWebVi
     }
 
     let weak = Rc::downgrade(inner);
-    let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
+    let _started = create_controller_on_parking(
+        env,
+        &store,
+        private,
+        Some(hwnd),
         move |result, controller| {
-            wv::guard(|| {
-                let Some(rc) = weak.upgrade() else {
-                    if let Some(ctrl) = controller {
-                        // SAFETY: view dropped before controller completed; close immediately.
-                        let _ok = unsafe { ctrl.Close() };
-                    }
-                    return;
-                };
-                match (result, controller) {
-                    (Ok(()), Some(ctrl)) => on_controller_ready(&rc, ctrl),
-                    (Err(e), _) => {
-                        wv::report(&format!("CreateCoreWebView2Controller failed: {e}"));
-                    }
-                    (Ok(()), None) => {
-                        wv::report("CreateCoreWebView2Controller returned null");
-                    }
+            let Some(rc) = weak.upgrade() else {
+                if let Some(ctrl) = controller {
+                    close_controller(ctrl);
                 }
-            });
-            Ok(())
-        },
-    ));
-
-    if let Some(env10) = env::as_env10(env) {
-        // SAFETY: allocates controller options on the live `ICoreWebView2Environment10`.
-        if let Ok(options) = unsafe { env10.CreateCoreWebView2ControllerOptions() } {
-            let profile_name = HSTRING::from(env::profile_name_for(&store));
-            // SAFETY: sets profile name on live `ICoreWebView2ControllerOptions`.
-            let _p = unsafe { options.SetProfileName(PCWSTR::from_raw(profile_name.as_ptr())) };
-            // SAFETY: sets InPrivate mode flag (R4) on live `ICoreWebView2ControllerOptions`.
-            let _i = unsafe { options.SetIsInPrivateModeEnabled(private) };
-            // SAFETY: creates the WebView2 controller parented to our live `hwnd` with guarded handler.
-            let res =
-                unsafe { env10.CreateCoreWebView2ControllerWithOptions(hwnd, &options, &handler) };
-            if res.is_ok() {
                 return;
+            };
+            match (result, controller) {
+                (Ok(()), Some(ctrl)) => on_controller_ready(&rc, ctrl),
+                (Err(e), _) => {
+                    wv::report(&format!("CreateCoreWebView2Controller failed: {e}"));
+                }
+                (Ok(()), None) => {
+                    wv::report("CreateCoreWebView2Controller returned null");
+                }
             }
-        }
-    }
-
-    // SAFETY: fallback on runtimes without Environment10; `hwnd` is live and `handler` guarded.
-    if let Err(e) = unsafe { env.CreateCoreWebView2Controller(hwnd, &handler) } {
-        wv::report(&format!("CreateCoreWebView2Controller call failed: {e}"));
-    }
+        },
+    );
 }
 
 /// Finishes configuring a newly created `ICoreWebView2Controller`, completes any popup handoff,
@@ -713,7 +891,10 @@ fn on_controller_ready(rc: &Rc<RefCell<ViewInner>>, controller: ICoreWebView2Con
 
     register_event_handlers(rc, &controller, &webview);
 
-    // Sync initial bounds, visibility, and memory target level with the container `HWND`.
+    // Move the controller from the stable parking window into this view's real container `HWND`,
+    // then sync initial bounds, visibility, and memory target level.
+    // SAFETY: `hwnd` is this view's live container window on the UI thread.
+    let _reparent = unsafe { controller.SetParentWindow(hwnd) };
     sync_controller_bounds(hwnd, &controller);
     // SAFETY: checks whether `HostView` has already shown the container window.
     let visible = unsafe { IsWindowVisible(hwnd).as_bool() };
@@ -721,6 +902,7 @@ fn on_controller_ready(rc: &Rc<RefCell<ViewInner>>, controller: ICoreWebView2Con
 
     let (queued, handoff, wv_for_handoff) = {
         let mut inner = rc.borrow_mut();
+        inner.last_visible = Some(visible);
         inner.controller = Some(controller);
         inner.webview = Some(webview.clone());
         let queued = std::mem::take(&mut inner.pending);
